@@ -23,7 +23,13 @@
     "allowed_peer_sniper_models": [
       "gpt-6.3-astra"
     ],
-    "aliases": {}
+    "aliases": {},
+    "role_overrides": {
+      "chief_of_staff": "worker",
+      "researcher": "worker",
+      "skeptic": "worker",
+      "verifier": "worker"
+    }
   },
   "banned_models": {
     "universal_substrings": [
@@ -98,6 +104,23 @@
     "max_parallel_l1": 8,
     "max_parallel_l2_per_l1": 6,
     "max_workers_per_l2": 5
+  },
+  "planning": {
+    "enabled": true,
+    "auto_research_before_plan": true,
+    "require_issue_plan": false,
+    "default_max_l2_per_l1": 6
+  },
+  "routing": {
+    "mode": "balanced",
+    "allow_fallback": true,
+    "respect_role_overrides": true
+  },
+  "chief_of_staff": {
+    "enabled": true,
+    "role": "chief_of_staff",
+    "default_model_tier": "worker",
+    "allow_at_levels": ["L0", "L1", "L2"]
   },
   "antigravity_project_id": ""
 }

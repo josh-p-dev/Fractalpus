@@ -45,6 +45,11 @@
           "type": "object",
           "additionalProperties": { "type": "string" },
           "description": "Optional shorthand alias -> canonical model slug map."
+        },
+        "role_overrides": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 },
+          "description": "Optional DRY level-agnostic role -> model slug or tier alias map (e.g., chief_of_staff, researcher, architect, skeptic, verifier, integrator, builder) so L0/L1/L2 reuse identical role definitions at economical tiers."
         }
       }
     },
@@ -222,6 +227,7 @@
     "topology": {
       "type": "object",
       "additionalProperties": false,
+      "description": "Strict 3-tier topology lock: L0 -> org_bus:L1, L1 -> org_bus:L2, native /swarm workers (swarm add) strictly at L2 ONLY (zero native /swarm workers at L0 or L1).",
       "properties": {
         "fanout_law": {
           "type": "object",
@@ -244,6 +250,42 @@
         "max_parallel_l1": { "type": "integer", "minimum": 1 },
         "max_parallel_l2_per_l1": { "type": "integer", "minimum": 1 },
         "max_workers_per_l2": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "planning": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional research-first wave planning defaults.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "auto_research_before_plan": { "type": "boolean", "default": true },
+        "require_issue_plan": { "type": "boolean", "default": false },
+        "default_max_l2_per_l1": { "type": "integer", "minimum": 1, "default": 6 }
+      }
+    },
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional model routing policy defaults.",
+      "properties": {
+        "mode": { "type": "string", "enum": ["balanced", "budget-fast", "frontier-heavy"], "default": "balanced" },
+        "allow_fallback": { "type": "boolean", "default": true },
+        "respect_role_overrides": { "type": "boolean", "default": true }
+      }
+    },
+    "chief_of_staff": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional Chief of Staff delegation defaults (e.g., L1-Chief-of-Staff via org_bus.py --level L1 --role chief_of_staff; zero native /swarm workers at L0 or L1).",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "role": { "type": "string", "minLength": 1, "default": "chief_of_staff" },
+        "default_model_tier": { "type": "string", "minLength": 1, "default": "worker" },
+        "allow_at_levels": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["L0", "L1", "L2"] },
+          "default": ["L0", "L1", "L2"]
+        }
       }
     }
   }

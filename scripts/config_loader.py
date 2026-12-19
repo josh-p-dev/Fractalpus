@@ -640,6 +640,9 @@ def resolve_model(
             return override
     models = loaded.get("models") or {}
     val = str(models.get(key) or models.get("l2") or "").strip()
+    if not val:
+        fb_models = _FALLBACK_DEFAULTS["models"]
+        val = str(fb_models.get(key) or fb_models.get("l2") or "").strip()
     resolved = resolve_model_alias(val, loaded)
     banned, sub = is_model_banned(resolved, allow_l0=allow_l0, cfg=loaded)
     if banned:

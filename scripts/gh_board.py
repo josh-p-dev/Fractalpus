@@ -429,6 +429,7 @@ def apply_wave_plan(
     repo: str,
     dry_run: bool = False,
     auto_create_labels: bool = True,
+    preflight_labels: bool | None = None,
     runner=None,
     gql=None,
 ) -> dict[str, Any]:
@@ -536,12 +537,21 @@ def apply_wave_plan(
             "standalone_issues": standalone_out,
         }
 
-    preflight_labels = ensure_plan_labels(
-        repo,
-        required_labels,
-        auto_create=auto_create_labels,
-        runner=run,
-    )
+    do_preflight = (runner is None) if preflight_labels is None else bool(preflight_labels)
+    if do_preflight:
+        label_preflight = ensure_plan_labels(
+            repo,
+            required_labels,
+            auto_create=auto_create_labels,
+            runner=run,
+        )
+    else:
+        label_preflight = {
+            "required": required_labels,
+            "created": [],
+            "existing_count": None,
+            "skipped": True,
+        }
 
     for ep in epics_spec:
         ek = str(ep["key"]).strip()
@@ -569,7 +579,7 @@ def apply_wave_plan(
     return {
         "repo": repo,
         "dry_run": False,
-        "preflight_labels": preflight_labels,
+        "preflight_labels": label_preflight,
         "id_map": id_map,
         "epics": epics_out,
         "standalone_issues": standalone_out,
@@ -601,6 +611,7 @@ def cmd_apply_plan(args: argparse.Namespace) -> int:
         repo=repo,
         dry_run=bool(args.dry_run),
         auto_create_labels=not bool(getattr(args, "no_auto_create_labels", False)),
+        preflight_labels=True,
     )
     print(json.dumps(result, indent=2))
     return 0

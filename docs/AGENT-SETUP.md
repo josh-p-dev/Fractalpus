@@ -1,6 +1,6 @@
-# Fractalpus (`v1.1.0`) — Agent-Native Setup & Configuration Reference
+# Fractalpus (`v1.2.0`) — Agent-Native Setup & Configuration Reference
 
-This guide is designed for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v1.1.0`** (*Octopus fractalis agenticus*).
+This guide is designed for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v1.2.0`** (*Octopus fractalis agenticus*).
 
 > Looking for the ultra-compact machine manifest? Read [`../llms.txt`](../llms.txt).
 
@@ -16,6 +16,18 @@ This guide is designed for both human maintainers and autonomous AI agents (Anti
 ---
 
 ## 2. Cross-OS Installation
+
+### Self-Contained Wheel Install (Recommended — Zero Clone)
+
+`v1.2.0` packages a collision-free `fractalpus/` Python namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin tree bundled inside `fractalpus/_plugin_root/` via the in-tree PEP 517 backend (`fractalpus/_build_backend.py`). Top-level `scripts/` and `hooks/` packages are never installed into downstream `site-packages/`.
+
+```bash
+pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
+fractalpus install --mode copy
+fractalpus doctor --repo /path/to/your-repo
+```
+
+### Editable Local Clone (For Contributors)
 
 Clone the repository and optionally install the `fractalpus` console entry point (zero dependencies):
 
@@ -80,28 +92,38 @@ fractalpus fleet add /path/to/your-repo
 fractalpus fleet list
 fractalpus fleet remove /path/to/your-repo
 
+# Upgrade one repo from GitHub (updates .ops/fractalpus.lock.json, refreshes plugin copy, runs doctor)
+fractalpus upgrade --from-github --ref main --auto-upgrade --dry-run --json
+fractalpus upgrade --from-github --ref main --repo /path/to/your-repo
+
 # Upgrade one repo OR the entire fleet (supports dry-run & JSON)
 fractalpus upgrade --repo /path/to/your-repo
 fractalpus upgrade --all-repos --dry-run --json
+
+# First-class CLI passthrough for org_bus and gh_board
+fractalpus bus --help
+fractalpus board --help
 ```
 
-### Upgrade & `v1.1.0` Release Workflow
+### Upgrade & `v1.2.0` Release Workflow
 
-Fractalpus `v1.1.0` ships **wheel bundling parity** across all **13 bundled skills** (`astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`), the **8-role native PCP engine** (`scripts/pcp_engine.py`), and `assets/logo.svg` (`share/fractalpus/assets/logo.svg`), plus hard-enforced `L0`/`L1` topology blocking and structured RSI telemetry (`fractalpus metrics`). Building `--no-isolation` wheel/sdist smoke tests requires `setuptools>=77.0.3` and `wheel`.
+Fractalpus `v1.2.0` ships a **collision-free `fractalpus/` Python package namespace**, a **100% self-contained wheel plugin root** (`fractalpus/_plugin_root/`), first-class `fractalpus bus` / `fractalpus board` passthrough subcommands, and one-command downstream pulls via `fractalpus upgrade --from-github [--ref main] [--auto-upgrade] [--dry-run] [--json]` with atomic `.ops/fractalpus.lock.json` tracking. It preserves full bundling parity across all **13 bundled skills** (`astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`), the **8-role native PCP engine** (`scripts/pcp_engine.py`), and `assets/logo.svg` (`fractalpus/_plugin_root/assets/logo.svg` and `share/fractalpus/assets/logo.svg`), plus hard-enforced `L0`/`L1` topology blocking and structured RSI telemetry (`fractalpus metrics`). Building `--no-isolation` wheel/sdist smoke tests requires `setuptools>=77.0.3` and `wheel`.
 
-To upgrade an existing `v1.0.0` installation or fleet to `v1.1.0`:
+To upgrade an existing installation or fleet to `v1.2.0`:
 
 ```bash
-# 1. Pull latest release / tag (e.g. v1.1.0) and reinstall package
+# Option A: Zero-clone downstream pull from GitHub (atomic .ops/fractalpus.lock.json + doctor)
+fractalpus upgrade --from-github --ref main --auto-upgrade --dry-run --json
+fractalpus upgrade --from-github --ref main --repo /path/to/your-repo
+
+# Option B: Editable clone pull
 git pull --ff-only
 pip install -e .
-
-# 2. Refresh plugin install (symlink or copy mode) and migrate repo(s)
 fractalpus upgrade --repo /path/to/your-repo
 fractalpus upgrade --all-repos --dry-run --json   # preview fleet migration
 fractalpus upgrade --all-repos                    # apply fleet migration
 
-# 3. Verify health and baseline RSI telemetry
+# Verify health and baseline RSI telemetry
 fractalpus status --repo /path/to/your-repo
 fractalpus doctor --repo /path/to/your-repo
 fractalpus metrics --ops-dir /path/to/ops --markdown

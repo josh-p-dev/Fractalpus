@@ -152,13 +152,13 @@ def test_release_workflow_uses_hard_assertions_and_full_manifest() -> None:
     assert "::warning::" not in step_text, "release.yml inspection step must not emit soft ::warning::"
     assert "assert not missing_whl_data" in step_text
     assert "assert not missing_sdist_data" in step_text
-    assert '.data/data/share/fractalpus/{rel}' in step_text
+    assert "fractalpus/_plugin_root/{rel}" in step_text
     assert 'replace("\\\\", "/")' in step_text
 
     skill_names = _discover_skill_names()
     assert len(skill_names) == 13
     for required in (
-        "scripts/rsi_metrics.py",
+        "fractalpus/_plugin_root/scripts/rsi_metrics.py",
         "hooks.json",
         "rules/AGENTS.md",
         "pcp/base.md",
@@ -205,11 +205,13 @@ def test_live_build_wheel_and_sdist_bundling_parity(tmp_path: Path) -> None:
         whl_names = [n.replace("\\", "/") for n in zf.namelist()]
         leaked = [n for n in whl_names if n.startswith(".ops/") or any(m in n for m in forbidden_markers)]
         assert leaked == [], f"Leaked forbidden entries in wheel: {leaked}"
-        assert "scripts/rsi_metrics.py" in whl_names
+        assert "fractalpus/_plugin_root/scripts/rsi_metrics.py" in whl_names
+        colliding = [n for n in whl_names if n.startswith(("scripts/", "hooks/"))]
+        assert colliding == [], f"Wheel leaks top-level colliding packages: {colliding}"
 
         for rel in expected_data:
-            suffix = f".data/data/share/fractalpus/{rel}"
-            assert any(n.endswith(suffix) for n in whl_names), f"Missing {suffix!r} in wheel"
+            member = f"fractalpus/_plugin_root/{rel}"
+            assert member in whl_names, f"Missing {member!r} in wheel"
 
         meta_files = [n for n in whl_names if n.endswith(".dist-info/METADATA")]
         assert len(meta_files) == 1, meta_files
@@ -555,11 +557,12 @@ def test_all_pcp_roles_documented_in_core_docs() -> None:
 
 
 def test_wave3_key_capabilities_documented() -> None:
-    """Core docs must cover Wave-3 v1.1.0 capabilities and key runtime modules."""
+    """Core docs must cover Wave-3+ capabilities, live version, and key runtime modules."""
     docs = _read_docs()
+    live_version = fractalpus_cli.get_plugin_version()
     required_terms = (
         "fractalpus metrics",
-        "1.1.0",
+        live_version,
         "fractal_topology_guard.py",
         "pcp_recovery_hook.py",
         "rsi_metrics.py",

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-18
+
+Packaging, namespace-isolation, and zero-friction downstream upgrade release (`v1.2.0`).
+
+### Added
+- **Collision-Free `fractalpus/` Python Package Namespace (`#64`):**
+  - Added the `fractalpus/` namespace package (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with lazy submodule loading and `fractalpus.get_plugin_root()`, `get_scripts_dir()`, and `get_hooks_dir()` path helpers (`fractalpus/_paths.py`).
+  - Updated console entry point in `pyproject.toml` to `fractalpus = "fractalpus.cli:main"` and stopped shipping top-level `scripts/` and `hooks/` packages into downstream `site-packages/`.
+- **Self-Contained Wheel Plugin Root via In-Tree PEP 517 Backend (`#64`):**
+  - Added `fractalpus/_build_backend.py` wrapping `setuptools.build_meta` to bundle the complete canonical plugin tree (`plugin.json`, `fractalpus.config.json`, `fractalpus.config.schema.json`, `hooks.json`, `hooks/`, `scripts/`, `skills/`, `rules/`, `pcp/`, `templates/`, `examples/`, `assets/`) under `fractalpus/_plugin_root/` with regenerated PEP 376 `RECORD` and atomic archive writes.
+  - `pip install`, `fractalpus install --mode copy`, and `fractalpus doctor` now work 100% standalone with zero local git clone and zero false `WARN`s.
+- **First-Class `fractalpus bus` & `fractalpus board` CLI Passthrough (`#65`):**
+  - Added `fractalpus bus ...` and `fractalpus board ...` subcommands forwarding arguments verbatim to `org_bus` and `gh_board`, preserving `sys.argv` and exit codes.
+- **One-Command Downstream Pull (`fractalpus upgrade --from-github`, `#65`):**
+  - Added `fractalpus upgrade --from-github [--ref main] [--auto-upgrade] [--dry-run] [--json]` with atomic `.ops/fractalpus.lock.json` pinning, plugin copy refresh, idempotent repo migrations, fail-closed error handling, and post-upgrade `fractalpus doctor` verification.
+- **Live Isolated-Venv Release Gate (`#66`):**
+  - Hardened `.github/workflows/release.yml` with anti-collision assertions (`fractalpus/` only, zero top-level `scripts/` or `hooks/`), `_plugin_root` completeness checks, and a live isolated-venv wheel install + `fractalpus install --mode copy` + `fractalpus init` + `fractalpus doctor` + `bus`/`board` verification step.
+  - Added end-to-end isolated-venv and CLI passthrough/upgrade tests in `tests/test_wave5_wheel_namespace.py`.
+
 ## [1.1.0] - 2026-12-18
 
 Feature and reliability release covering the Wave 1 upgrade lifecycle & CI automation, Wave 2 RSI fan-out (Epics `#18`, `#20`, `#19`), and Wave 3 packaging/metrics/physics milestones (`v1.1.0`).
@@ -72,6 +91,7 @@ Initial public MIT release of **Fractalpus** (*Octopus fractalis agenticus*), a 
   - Zero-dependency `pyproject.toml` packaging and MIT `LICENSE`.
   - Unit test suite in `tests/test_fractalpus_config_and_cli.py`.
 
-[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/josh-p-dev/Fractalpus/releases/tag/v1.0.0

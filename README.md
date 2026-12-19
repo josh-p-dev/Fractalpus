@@ -14,7 +14,7 @@
       </p>
       <p>
         <a href="#license"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-8b5cf6.svg" /></a>
-        <img alt="Version: v1.1.0" src="https://img.shields.io/badge/version-v1.1.0-a855f7.svg" />
+        <img alt="Version: v1.2.0" src="https://img.shields.io/badge/version-v1.2.0-a855f7.svg" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-22d3ee.svg" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-34d399.svg" />
         <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-c084fc.svg" /></a>
@@ -26,8 +26,8 @@
         <a href="#single-file-configuration">One-File Config</a> &middot;
         <a href="docs/AGENT-SETUP.md">Agent Setup</a>
       </p>
-      <pre><code>git clone https://github.com/josh-p-dev/Fractalpus.git
-pip install -e ./Fractalpus &amp;&amp; fractalpus install
+      <pre><code>pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
+fractalpus install --mode copy
 fractalpus init /path/to/your-repo</code></pre>
       <blockquote>
         <strong>For AI Agents:</strong> Read <a href="llms.txt"><code>llms.txt</code></a> for the compact contract, or <a href="docs/AGENT-SETUP.md"><code>docs/AGENT-SETUP.md</code></a> for the full schema &amp; cross-OS setup.
@@ -162,7 +162,17 @@ Long missions never die to context rot — they **pass the baton**:
 
 ## 30-Second Quick Start
 
-### 1. Install
+### 1. Install (Zero-Clone Self-Contained Wheel)
+
+`v1.2.0` ships a collision-free `fractalpus/` Python package namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin root bundled under `fractalpus/_plugin_root/` (no top-level `scripts/` or `hooks/` packages leaked into `site-packages/`):
+
+```bash
+pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
+fractalpus install --mode copy
+fractalpus doctor --repo /path/to/your-repo
+```
+
+For local development from a clone:
 
 ```bash
 git clone https://github.com/josh-p-dev/Fractalpus.git
@@ -171,7 +181,7 @@ pip install -e .          # optional: installs the `fractalpus` CLI (zero deps)
 fractalpus install        # links into your Antigravity plugins dir
 ```
 
-*(Prefer copy mode on Windows without symlink rights? Run `fractalpus install --mode copy --force`. Manual install or cross-OS details live in [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md).)*
+*(Prefer copy mode on Windows without symlink rights? Run `fractalpus install --mode copy --force`. To pull updates downstream in one command, run `fractalpus upgrade --from-github [--ref main] [--auto-upgrade] [--dry-run] [--json]`, which atomically updates `.ops/fractalpus.lock.json` and runs `fractalpus doctor`. Manual install or cross-OS details live in [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md).)*
 
 ### 2. Initialize Any Repository
 
@@ -371,13 +381,15 @@ Run via `fractalpus <command>` (after `pip install -e .`) or `python -B scripts/
 | `fractalpus install` | `--target <dir>`, `--mode symlink\|copy`, `--force` | Link or copy Fractalpus into your Antigravity plugins directory |
 | `fractalpus init <repo_dir>` | `--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--project`, `--mission`, `--preset`, `--codex-hooks`, `--force` | Stamp `.ops/`, `AGENTS.md`, and optional `.codex/` hooks into any repo |
 | `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version, install mode/target, repo schema version, and conflicts |
-| `fractalpus upgrade` | `--repo <dir>`, `--all-repos`, `--dry-run`, `--json` | Refresh plugin install and migrate one repo or an entire registered fleet (`upgrade --all-repos`) |
+| `fractalpus upgrade` | `--repo <dir>`, `--from-github`, `--ref main`, `--auto-upgrade`, `--all-repos`, `--dry-run`, `--json` | Pull from GitHub (updating `.ops/fractalpus.lock.json`), refresh plugin install, migrate one repo or an entire fleet (`upgrade --all-repos`), and verify with `doctor` |
 | `fractalpus fleet list\|add\|remove` | `<repo_dir>`, `--json` | Manage registered repositories for fleet-wide upgrades and status |
 | `fractalpus models show` | `--repo <dir>`, `--config <path>`, `--json` | Display effective model tiers, role overrides, and active bans |
 | `fractalpus models set` | `--l0`, `--l1`, `--l2`, `--worker`, `--subagent`, `--peer-sniper`, `--ban`, `--clear-bans`, `--repo`, `--config` | Atomically update model tiers and/or banned model substrings |
 | `fractalpus preset [name]` | `--list`, `--repo <dir>`, `--config <path>` | List or apply a preset config from `examples/` |
 | `fractalpus doctor` | `--repo <dir>`, `--json` | Validate configs, `git`, `gh`, `hooks.json`, core scripts, and `.ops/` state |
 | `fractalpus metrics` | `--ops-dir <dir>`, `--json`, `--markdown`, `--out <path>` | Aggregate empirical cross-wave RSI telemetry (wall-clock, step efficiency, compactions, rotation & CI catch rate) |
+| `fractalpus bus ...` | `<org_bus args>` | First-class passthrough forwarding arguments verbatim to `fractalpus.org_bus` / `org_bus.py` |
+| `fractalpus board ...` | `<gh_board args>` | First-class passthrough forwarding arguments verbatim to `fractalpus.gh_board` / `gh_board.py` |
 
 ---
 
@@ -393,7 +405,7 @@ Apply any preset with `fractalpus preset <name>` (or pass `--repo <dir>` to writ
 
 ---
 
-## Slash Commands (13 Bundled Skills — `v1.1.0` Wheel Parity)
+## Slash Commands (13 Bundled Skills — `v1.2.0` Self-Contained Wheel Parity)
 
 | Command | Role / Purpose |
 | :--- | :--- |
@@ -423,9 +435,13 @@ Fractalpus/
 ├── plugin.json                     # Plugin manifest
 ├── hooks.json                      # Lifecycle hooks (SessionStart, PreInvocation, PreToolUse)
 ├── pyproject.toml                  # Zero-dep Python >= 3.10 package (`fractalpus` CLI; setuptools>=77.0.3 & wheel for --no-isolation smoke tests)
+├── fractalpus/                     # Collision-free Python package namespace (bundled _plugin_root/ in wheel)
+│   ├── __init__.py                 # Lazy exports: cli, org_bus, gh_board, config_loader, migrations, hooks
+│   ├── _build_backend.py           # In-tree PEP 517 backend bundling _plugin_root/ & deterministic sdist
+│   └── _paths.py                   # Wheel-aware get_plugin_root() / scripts / hooks path resolution
 ├── assets/
 │   ├── fractalpus-hero.jpg         # Official Octopus fractalis agenticus hero artwork (1152×1712)
-│   ├── logo.svg                    # Bioluminescent violet-cyan fractal octopus emblem (bundled as share/fractalpus/assets/logo.svg in wheel)
+│   ├── logo.svg                    # Bioluminescent violet-cyan fractal octopus emblem (bundled in _plugin_root/ & share/fractalpus/assets/logo.svg)
 │   ├── fractal-topology-animated.svg  # Pure-CSS animated L0->L1->L2->Worker neural cascade
 │   └── shift-relay-animated.svg    # Pure-CSS animated Shift N->Parent->N+1 & /pcp diagram
 ├── docs/

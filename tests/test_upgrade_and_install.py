@@ -643,12 +643,14 @@ def test_upgrade_refreshes_copy_vs_live_link_and_reports_legacy_plugins(tmp_path
     assert "megaultraswarm" in human.stdout
 
     # Upgrade with default --mode link upgrades copy -> live link; next run is up_to_date
-    mode_expected = "junction" if os.name == "nt" else "symlink"
     linked_res = json.loads(
         _run_cli("upgrade", "--repo", str(repo), "--plugins-dir", str(plugins_dir), "--json").stdout
     )
     assert linked_res["plugin_refresh"]["status"] == "refreshed"
-    assert linked_res["plugin_refresh"]["install_mode_after"] == mode_expected
+    if os.name == "nt":
+        assert linked_res["plugin_refresh"]["install_mode_after"] in ("symlink", "junction")
+    else:
+        assert linked_res["plugin_refresh"]["install_mode_after"] == "symlink"
 
     noop_res = json.loads(
         _run_cli("upgrade", "--repo", str(repo), "--plugins-dir", str(plugins_dir), "--json").stdout

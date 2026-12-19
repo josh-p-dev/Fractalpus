@@ -416,7 +416,7 @@ def test_upgrade_from_github_winerror_32_hint(
     plugins_dir = tmp_path / "plugins"
     plugins_dir.mkdir()
 
-    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(fractalpus_cli, "_is_windows", lambda: True)
     monkeypatch.setattr(
         fractalpus_cli,
         "_resolve_github_ref",

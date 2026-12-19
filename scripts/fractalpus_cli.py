@@ -1573,9 +1573,14 @@ _WIN_EXE_LOCK_HINT = (
 )
 
 
+def _is_windows() -> bool:
+    """Return True when running on Windows."""
+    return os.name == "nt"
+
+
 def _format_win_pip_lock_hint(detail: str) -> str:
     """Return an actionable hint if pip failed on Windows due to a locked fractalpus.exe."""
-    if os.name != "nt":
+    if not _is_windows():
         return ""
     low = (detail or "").lower()
     is_lock = (

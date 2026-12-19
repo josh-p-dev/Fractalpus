@@ -37,12 +37,84 @@ import config_loader  # noqa: E402
 import pcp_engine  # noqa: E402
 import gh_board  # noqa: E402
 
+_DEFAULT_L3_MODEL = "gemini-helium-medium"
+_DEFAULT_L3_SUBAGENT_MODEL = "gemini-helium-medium"
+_DEPTH_EXCEEDED_RE = re.compile(r"^(?:l|level[-_\s]?)?([4-9]|\d{2,})$", re.IGNORECASE)
+VALID_BUS_LEVELS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "worker")
+VALID_DELEGATION_MODES: frozenset[str] = frozenset({"direct_sniper", "mode_a", "mode_b", "hybrid", "none"})
+VALID_GRAVEYARD_TRUST_TIERS: frozenset[str] = frozenset({"receipt_verified", "unverified_note"})
+
+
+def normalize_bus_level(raw: str | None, default: str = "l0") -> str:
+    """Normalize level (l0|l1|l2|l3|worker) and hard-reject L4+ (depth > 3) with ValueError."""
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    m = _DEPTH_EXCEEDED_RE.match(val)
+    if m:
+        depth = m.group(1)
+        raise ValueError(
+            f"Unsupported hierarchy depth {raw!r} (L{depth}): Fractalpus strictly caps depth at L3 "
+            "(L0 -> L1 -> L2 -> L3). L4+ is forbidden."
+        )
+    if val in ("0", "l0", "level0", "level-0", "level_0"):
+        return "l0"
+    if val in ("1", "l1", "level1", "level-1", "level_1"):
+        return "l1"
+    if val in ("2", "l2", "level2", "level-2", "level_2"):
+        return "l2"
+    if val in ("3", "l3", "level3", "level-3", "level_3"):
+        return "l3"
+    if val in ("worker", "swarm", "swarm_worker", "specialist"):
+        return "worker"
+    return pcp_engine.normalize_level(raw, default=default)
+
+
+def _format_level_display(norm_lvl: str) -> str:
+    return "worker" if norm_lvl == "worker" else norm_lvl.upper()
+
+
+def _infer_level_and_role(slot: str = "", tags: list[str] | None = None, title: str = "") -> tuple[str, str]:
+    inferred_lvl, inferred_role = pcp_engine.infer_level_and_role(slot=slot, tags=tags, title=title)
+    slot_l = str(slot or "").lower()
+    tags_l = " ".join(str(t) for t in (tags or [])).lower()
+    title_l = str(title or "").lower()
+    l3_re = re.compile(r"(?:^|[^a-z0-9])(?:l3|level3|level-3|level_3)(?:$|[^a-z0-9])")
+    l012_re = re.compile(r"(?:^|[^a-z0-9])(?:l0|l1|l2|level0|level1|level2|level-0|level-1|level-2|level_0|level_1|level_2)(?:$|[^a-z0-9])")
+    for txt in (slot_l, tags_l, title_l):
+        if l3_re.search(txt):
+            return "l3", inferred_role
+        if l012_re.search(txt):
+            break
+    return inferred_lvl, inferred_role
+
+
+def _resolve_tier_model_safe(
+    tier: str,
+    *,
+    cfg: dict[str, Any] | None = None,
+    cwd: pathlib.Path | None = None,
+) -> str:
+    """Resolve model tier safely with Wave-6A-compatible defaults for l3 / l3_subagent."""
+    loaded = cfg if cfg is not None else config_loader.load_config(cwd)
+    key = str(tier or "").strip().lower()
+    models = loaded.get("models") if isinstance(loaded.get("models"), dict) else {}
+    if key == "l3":
+        raw = str(models.get("l3") or _DEFAULT_L3_MODEL).strip()
+        return config_loader.resolve_model_alias(raw, loaded)
+    if key == "l3_subagent":
+        raw = str(models.get("l3_subagent") or _DEFAULT_L3_SUBAGENT_MODEL).strip()
+        return config_loader.resolve_model_alias(raw, loaded)
+    return config_loader.resolve_model(key, cfg=loaded)
+
+
 # Single-source defaults loaded from fractalpus.config.json (overridable per-user, per-repo, or via env).
 _DEFAULT_CFG = config_loader.load_config()
 DEFAULT_MODELS_BY_LEVEL: dict[str, str] = {
     "l0": config_loader.resolve_model("l0", cfg=_DEFAULT_CFG),
     "l1": config_loader.resolve_model("l1", cfg=_DEFAULT_CFG),
     "l2": config_loader.resolve_model("l2", cfg=_DEFAULT_CFG),
+    "l3": _resolve_tier_model_safe("l3", cfg=_DEFAULT_CFG),
     "worker": config_loader.resolve_model("worker", cfg=_DEFAULT_CFG),
 }
 ALLOWED_CHILD_MODELS = config_loader.resolve_allowed_models(allow_l0=False, cfg=_DEFAULT_CFG)
@@ -82,14 +154,15 @@ def _enforce_gh_issue_binding(
     level: str,
     epic_issue: str,
     ticket_issue: str,
+    parent_issue: str = "",
     no_gh_issue: bool = False,
     cwd: pathlib.Path | None = None,
 ) -> None:
-    """When config declares github.repo (and enforce_issue_binding is true), L1/L2 MUST bind --epic and --issue."""
+    """When config declares github.repo (and enforce_issue_binding is true), L1/L2 bind --epic/--issue and L3 binds --issue or --parent-issue."""
     if no_gh_issue:
         return
-    norm_lvl = pcp_engine.normalize_level(level)
-    if norm_lvl not in ("l1", "l2"):
+    norm_lvl = normalize_bus_level(level)
+    if norm_lvl not in ("l1", "l2", "l3"):
         return
     gh_cfg = config_loader.resolve_github(cwd=cwd)
     if not gh_cfg.get("enforce_issue_binding", True):
@@ -99,6 +172,16 @@ def _enforce_gh_issue_binding(
         return
     has_epic = bool(str(epic_issue or "").strip())
     has_issue = bool(str(ticket_issue or "").strip())
+    has_parent = bool(str(parent_issue or "").strip())
+    if norm_lvl == "l3":
+        if has_issue or has_parent:
+            return
+        raise ValueError(
+            f"Refusing to launch L3 slot {slot!r} without GitHub Issue binding "
+            f"(missing --issue or --parent-issue; `github.repo={gh_repo!r}`). "
+            "L3 leaves inherit their parent L2/Epic issue via `--parent-issue <N>` or bind `--issue <M>`, "
+            "or pass `--no-gh-issue` strictly for repo-meta chores."
+        )
     if not (has_epic and has_issue):
         missing = [name for flag, name in ((has_epic, "--epic"), (has_issue, "--issue")) if not flag]
         raise ValueError(
@@ -120,7 +203,7 @@ def check_peer_swarm_fairness_from_issues(
     allow_peer_takeover: bool = False,
 ) -> None:
     """Mechanically prevent poaching peer-swarm tickets OR starving peer swarms of first-class feature work."""
-    norm_lvl = pcp_engine.normalize_level(level)
+    norm_lvl = normalize_bus_level(level)
     if norm_lvl not in ("l1", "l2") or not peer_swarms:
         return
     issue_by_num = {str(it.get("number")): it for it in open_issues if isinstance(it, dict)}
@@ -157,7 +240,7 @@ def _enforce_peer_swarm_fairness(
 ) -> None:
     if no_gh_issue:
         return
-    norm_lvl = pcp_engine.normalize_level(level)
+    norm_lvl = normalize_bus_level(level)
     if norm_lvl not in ("l1", "l2"):
         return
     cfg = _find_org_config(cwd)
@@ -246,8 +329,11 @@ def resolve_default_model(
     explicit: str = "",
     cwd: pathlib.Path | None = None,
 ) -> str:
-    norm_lvl = pcp_engine.normalize_level(level)
-    return config_loader.resolve_model(norm_lvl, explicit=explicit, cwd=cwd)
+    norm_lvl = normalize_bus_level(level)
+    cfg = config_loader.load_config(cwd)
+    if explicit.strip():
+        return config_loader.resolve_model_alias(explicit.strip(), cfg)
+    return _resolve_tier_model_safe(norm_lvl, cfg=cfg, cwd=cwd)
 
 
 def validate_child_model(
@@ -266,6 +352,7 @@ def validate_child_model(
             f"L0={config_loader.resolve_model('l0', cfg=cfg)}, "
             f"L1={config_loader.resolve_model('l1', cfg=cfg)}, "
             f"L2={config_loader.resolve_model('l2', cfg=cfg)}, "
+            f"L3={_resolve_tier_model_safe('l3', cfg=cfg)}, "
             f"worker={config_loader.resolve_model('worker', cfg=cfg)})."
         )
 
@@ -611,10 +698,10 @@ def route_model_for_role(
 
     Reads `models.role_overrides` defensively from `config_loader.load_config(cwd)` without
     requiring changes to `config_loader.py`, routes `chief_of_staff` to cheap worker tier even
-    at L1 when unconfigured, and always enforces banned-model and child-only rules via
-    `validate_child_model`.
+    at L1 when unconfigured, supports `level='l3'` safely with fallback defaults, and always
+    enforces banned-model and child-only rules via `validate_child_model`.
     """
-    norm_lvl = pcp_engine.normalize_level(level)
+    norm_lvl = normalize_bus_level(level)
     norm_role = normalize_composable_role(role)
     allow_l0 = norm_lvl == "l0"
     cfg = config_loader.load_config(cwd)
@@ -623,15 +710,17 @@ def route_model_for_role(
     norm_overrides = {normalize_composable_role(k): str(v or "").strip() for k, v in role_overrides.items() if str(v or "").strip()}
 
     if explicit.strip():
-        model = config_loader.resolve_model(norm_lvl, explicit=explicit, cfg=cfg)
+        model = config_loader.resolve_model_alias(explicit.strip(), cfg)
     elif norm_role in norm_overrides:
         raw_ov = norm_overrides[norm_role]
-        if raw_ov.lower() in ("l0", "l1", "l2", "worker", "subagent"):
-            model = config_loader.resolve_model(raw_ov, cfg=cfg)
+        if raw_ov.lower() in ("l0", "l1", "l2", "l3", "l3_subagent", "worker", "subagent"):
+            model = _resolve_tier_model_safe(raw_ov.lower(), cfg=cfg, cwd=cwd)
         else:
             model = config_loader.resolve_model_alias(raw_ov, cfg)
     elif norm_lvl == "l0":
         model = config_loader.resolve_model("l0", cfg=cfg)
+    elif norm_lvl == "l3":
+        model = _resolve_tier_model_safe("l3", cfg=cfg, cwd=cwd)
     elif norm_role == "chief_of_staff":
         model = config_loader.resolve_model("worker", cfg=cfg)
     elif norm_lvl == "l1":
@@ -660,9 +749,9 @@ def build_dry_role_prompt(
 
     Dynamically loads `<plugin_root>/pcp/levels/<norm_level>.md` and
     `<plugin_root>/pcp/roles/<norm_role>.md` if present on disk; falls back to a concise
-    built-in header when a role file is missing. Preserves `/swarm` on line 1.
+    built-in header when a role/level file is missing. Preserves `/swarm` on line 1.
     """
-    norm_lvl = pcp_engine.normalize_level(level)
+    norm_lvl = normalize_bus_level(level)
     norm_role = normalize_composable_role(role)
     root = pathlib.Path(plugin_root) if plugin_root else pcp_engine.resolve_plugin_root()
     parts: list[str] = []
@@ -808,12 +897,75 @@ def _atomic_write_json(path: pathlib.Path, obj: Any) -> None:
         raise
 
 
+def _resolve_primary_repo_root(ws_root: pathlib.Path | None) -> pathlib.Path | None:
+    """If `ws_root` is a linked git worktree, return the primary repository root via `--git-common-dir`."""
+    if ws_root is None:
+        return None
+    try:
+        resolved_ws = ws_root.resolve()
+    except OSError:
+        return None
+    rc, out, _ = _run_cmd_capture(["git", "-C", str(resolved_ws), "rev-parse", "--git-common-dir"])
+    if rc != 0 or not out.strip():
+        return None
+    common_dir = pathlib.Path(out.strip())
+    if not common_dir.is_absolute():
+        common_dir = (resolved_ws / common_dir)
+    try:
+        common_dir = common_dir.resolve()
+    except OSError:
+        return None
+    primary_root = common_dir.parent if common_dir.name == ".git" else common_dir
+    if not primary_root.exists():
+        return None
+    if _norm_dedup_path_key(primary_root) == _norm_dedup_path_key(resolved_ws):
+        return None
+    return primary_root
+
+
+def _index_shift_card_to_central_dir(
+    card: dict[str, Any],
+    written_cards: list[pathlib.Path],
+    *,
+    ws_root: pathlib.Path | None,
+    explicit_shifts_dir: str = "",
+) -> list[pathlib.Path]:
+    """When launching against a git worktree without explicit `--shifts-dir`, ALSO index `<cid>.json` into the primary repo's central shifts dir."""
+    cid = str(card.get("conversation_id") or "").strip()
+    if not cid or str(explicit_shifts_dir or "").strip():
+        return written_cards
+    primary_root = _resolve_primary_repo_root(ws_root)
+    if primary_root is None:
+        return written_cards
+    try:
+        primary_cfg = config_loader.load_config(primary_root)
+        primary_paths = config_loader.resolve_paths(primary_root, cfg=primary_cfg)
+        raw_sdir = str(primary_paths.get("shifts_dir") or "").strip()
+        raw_ops = str(primary_paths.get("ops_runtime_dir") or "").strip()
+        if raw_sdir:
+            central_sdir = pathlib.Path(raw_sdir).resolve()
+        elif raw_ops:
+            central_sdir = (pathlib.Path(raw_ops) / "shifts").resolve()
+        else:
+            central_sdir = pcp_engine.resolve_shifts_dir(primary_root, org_cfg=primary_cfg).resolve()
+    except Exception:
+        central_sdir = pcp_engine.resolve_shifts_dir(primary_root).resolve()
+
+    central_card = central_sdir / f"{cid}.json"
+    existing_keys = {_norm_dedup_path_key(p) for p in written_cards}
+    if _norm_dedup_path_key(central_card) in existing_keys:
+        return written_cards
+    _atomic_write_json(central_card, card)
+    return list(written_cards) + [central_card]
+
+
 def cmd_launch(args: argparse.Namespace) -> int:
     spec_path = pathlib.Path(args.manifest).resolve()
     manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
     resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
     proj_id = resolve_project_id(args.project_id, manifest=manifest, cwd=resolved_cwd)
     manifest["project_id"] = proj_id
+    cli_parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
 
     # Pre-flight owned_globs overlap check across active + candidate entries before launching any conversation.
     allow_overlap = bool(getattr(args, "allow_glob_overlap", False))
@@ -854,16 +1006,19 @@ def cmd_launch(args: argparse.Namespace) -> int:
         brief_text = pathlib.Path(entry["brief_path"]).read_text(encoding="utf-8")
 
         tags = list(entry.get("tags") or [])
-        inferred_lvl, inferred_role = pcp_engine.infer_level_and_role(
+        inferred_lvl, inferred_role = _infer_level_and_role(
             slot=entry["slot"], tags=tags, title=entry.get("title", ""),
         )
-        pcp_level = str(entry.get("level") or inferred_lvl)
+        raw_pcp_level = str(entry.get("level") or inferred_lvl)
+        norm_bus_lvl = normalize_bus_level(raw_pcp_level)
+        pcp_level = _format_level_display(norm_bus_lvl)
         pcp_role = normalize_composable_role(str(entry.get("role") or inferred_role))
         if entry.get("sniper"):
             sfiles = validate_sniper_scope(list(entry.get("sniper_files") or []))
             entry["sniper_files"] = sfiles
             entry["owned_globs"] = list(dict.fromkeys(list(entry.get("owned_globs") or []) + sfiles))
             if not entry.get("level"):
+                norm_bus_lvl = "l2"
                 pcp_level = "L2"
             if not entry.get("role"):
                 pcp_role = "builder"
@@ -880,12 +1035,9 @@ def cmd_launch(args: argparse.Namespace) -> int:
         raw_epic = str(entry.get("epic_issue") or manifest.get("epic_issue") or "").strip()
         ticket_val = str(entry.get("ticket_issue") or "").strip()
         epic_val = raw_epic or parent_issue_val
-        no_gh = bool(
-            args.no_gh_issue
-            or entry.get("no_gh_issue")
-            or manifest.get("no_gh_issue")
-            or (parent_issue_val and not ticket_val)
-        )
+        is_l3 = norm_bus_lvl == "l3"
+        explicit_no_gh = bool(args.no_gh_issue or entry.get("no_gh_issue") or manifest.get("no_gh_issue"))
+        no_gh = bool(explicit_no_gh or ((not is_l3) and parent_issue_val and not ticket_val))
 
         if bool(entry.get("auto_role_layer") or manifest.get("auto_role_layer")):
             brief_text = build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
@@ -903,6 +1055,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             level=pcp_level,
             epic_issue=epic_val,
             ticket_issue=ticket_val,
+            parent_issue=parent_issue_val,
             no_gh_issue=no_gh,
             cwd=resolved_cwd,
         )
@@ -928,10 +1081,20 @@ def cmd_launch(args: argparse.Namespace) -> int:
             raise RuntimeError(f"CreateConversation returned no id for {entry['slot']}: {conv}")
 
         # Persist conversation_id IMMEDIATELY before shift-card minting so crashes never orphan children!
+        pcp_parent = str(
+            entry.get("parent_conversation_id")
+            or entry.get("parent_cid")
+            or cli_parent_cid
+            or manifest.get("parent_conversation_id")
+            or manifest.get("parent_cid")
+            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+        )
         entry["conversation_id"] = cid
         entry["effective_model_arg"] = used_model
         entry["launch_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         entry["status"] = "launched"
+        if pcp_parent:
+            entry["parent_conversation_id"] = pcp_parent
         if parent_issue_val:
             entry["parent_issue"] = parent_issue_val
         if no_gh:
@@ -939,13 +1102,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
         _atomic_write_json(spec_path, manifest)
 
         # Auto-hand per-shift DRY PCP card bound to this exact conversation_id
-        pcp_parent = str(
-            entry.get("parent_conversation_id")
-            or manifest.get("parent_conversation_id")
-            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
-        )
         card_out = out_dir / "pcp_card.json"
-        _, written_cards = pcp_engine.mint_shift_card(
+        card_obj, written_cards = pcp_engine.mint_shift_card(
             conversation_id=cid,
             level=pcp_level,
             role=pcp_engine_role,
@@ -966,7 +1124,15 @@ def cmd_launch(args: argparse.Namespace) -> int:
             shifts_dir=args.shifts_dir or None,
             strict_index=True,
         )
+        written_cards = _index_shift_card_to_central_dir(
+            card_obj,
+            written_cards,
+            ws_root=resolved_cwd,
+            explicit_shifts_dir=str(args.shifts_dir or ""),
+        )
         card_extra: dict[str, Any] = {}
+        if pcp_engine.normalize_level(pcp_level) != norm_bus_lvl:
+            card_extra["level"] = pcp_level
         if pcp_role != pcp_engine_role:
             card_extra["composable_role"] = pcp_role
         if parent_issue_val:
@@ -999,7 +1165,7 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     brief_text = pathlib.Path(args.brief_file).read_text(encoding="utf-8")
     tags = [t.strip() for t in args.tags.split(",") if t.strip()]
 
-    inferred_lvl, inferred_role = pcp_engine.infer_level_and_role(slot=args.slot, tags=tags, title=args.title)
+    inferred_lvl, inferred_role = _infer_level_and_role(slot=args.slot, tags=tags, title=args.title)
     is_sniper = bool(getattr(args, "sniper", False))
     sniper_files: list[str] = []
     raw_owned_globs = [str(g) for g in (getattr(args, "owned_glob", None) or []) if str(g).strip()]
@@ -1011,14 +1177,16 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
             if sf.lower() not in {g.lower() for g in owned_globs}:
                 owned_globs.append(sf)
 
-    pcp_level = args.level or ("L2" if is_sniper else inferred_lvl)
+    raw_pcp_level = args.level or ("L2" if is_sniper else inferred_lvl)
+    norm_bus_lvl = normalize_bus_level(raw_pcp_level)
+    pcp_level = _format_level_display(norm_bus_lvl)
     pcp_role = normalize_composable_role(args.role or ("builder" if is_sniper else inferred_role))
     pcp_engine_role = _map_role_for_pcp_engine(pcp_role)
     valid_pcp_roles = set(getattr(pcp_engine, "VALID_ROLES", ("coordinator", "researcher", "builder", "skeptic")))
     if pcp_role not in valid_pcp_roles and pcp_role not in {normalize_composable_role(t) for t in tags}:
         tags.append(pcp_role)
 
-    if args.allow_l0_model and pcp_engine.normalize_level(pcp_level) != "l0":
+    if args.allow_l0_model and norm_bus_lvl != "l0":
         raise ValueError("--allow-l0-model is strictly restricted to L0 shift rotations (--level L0).")
 
     # Pre-flight owned_globs overlap check against existing registry entries before creating conversation.
@@ -1042,7 +1210,8 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     raw_epic = str(args.epic or "").strip()
     raw_issue = str(args.issue or "").strip()
     epic_val = raw_epic or parent_issue_val
-    is_no_gh = bool(args.no_gh_issue or (parent_issue_val and not raw_issue))
+    is_l3 = norm_bus_lvl == "l3"
+    is_no_gh = bool(args.no_gh_issue or ((not is_l3) and parent_issue_val and not raw_issue))
 
     resolved_model = route_model_for_role(
         pcp_level,
@@ -1056,6 +1225,7 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         level=pcp_level,
         epic_issue=epic_val,
         ticket_issue=raw_issue,
+        parent_issue=parent_issue_val,
         no_gh_issue=is_no_gh,
         cwd=resolved_cwd,
     )
@@ -1111,7 +1281,7 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
 
     pcp_parent = args.parent_cid or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
     card_out = out_dir / "pcp_card.json"
-    _, written_cards = pcp_engine.mint_shift_card(
+    card_obj, written_cards = pcp_engine.mint_shift_card(
         conversation_id=cid,
         level=pcp_level,
         role=pcp_engine_role,
@@ -1132,7 +1302,15 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         shifts_dir=args.shifts_dir or None,
         strict_index=True,
     )
+    written_cards = _index_shift_card_to_central_dir(
+        card_obj,
+        written_cards,
+        ws_root=resolved_cwd,
+        explicit_shifts_dir=str(args.shifts_dir or ""),
+    )
     card_extra: dict[str, Any] = {}
+    if pcp_engine.normalize_level(pcp_level) != norm_bus_lvl:
+        card_extra["level"] = pcp_level
     if pcp_role != pcp_engine_role:
         card_extra["composable_role"] = pcp_role
     if parent_issue_val:
@@ -1178,8 +1356,201 @@ def _check_matching_done_sentinel(dp: pathlib.Path, *, expected_cid: str, expect
     return False, "INVALID_DONE"
 
 
+def _build_status_tree(
+    manifest: dict[str, Any],
+    *,
+    shifts_dir: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Build a hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3) from manifest + shift cards."""
+    cards_by_cid: dict[str, dict[str, Any]] = {}
+    if shifts_dir is not None and shifts_dir.is_dir():
+        try:
+            card_paths = sorted(shifts_dir.glob("*.json"))
+        except OSError:
+            card_paths = []
+        for cp in card_paths:
+            card = _read_json_dict_quiet(cp)
+            if card is None:
+                continue
+            card_cid = str(card.get("conversation_id") or cp.stem).strip()
+            if card_cid:
+                cards_by_cid[card_cid] = card
+
+    manifest_parent = str(
+        manifest.get("parent_conversation_id") or manifest.get("parent_cid") or ""
+    ).strip()
+
+    nodes: dict[str, dict[str, Any]] = {}
+    anon_nodes: list[dict[str, Any]] = []
+
+    def _node_from_entry(e: dict[str, Any]) -> dict[str, Any]:
+        cid = str(e.get("conversation_id") or "").strip()
+        card = cards_by_cid.get(cid, {}) if cid else {}
+        slot = str(e.get("slot") or card.get("slot") or "").strip()
+        tags = list(e.get("tags") or [])
+        title = str(e.get("title") or card.get("title") or "")
+        inf_lvl, inf_role = _infer_level_and_role(slot=slot, tags=tags, title=title)
+        raw_lvl = str(e.get("pcp_level") or e.get("level") or card.get("level") or inf_lvl).strip()
+        try:
+            lvl_disp = _format_level_display(normalize_bus_level(raw_lvl))
+        except ValueError:
+            lvl_disp = raw_lvl
+        role = str(
+            e.get("composable_role")
+            or e.get("pcp_role")
+            or e.get("role")
+            or card.get("composable_role")
+            or card.get("role")
+            or inf_role
+        ).strip()
+        dp = pathlib.Path(e["done_sentinel"]) if e.get("done_sentinel") else (
+            pathlib.Path(card["done_sentinel"]) if card.get("done_sentinel") else None
+        )
+        done_ok, done_state = (
+            _check_matching_done_sentinel(dp, expected_cid=cid, expected_slot=slot)
+            if (dp and cid)
+            else (False, "missing")
+        )
+        if done_ok:
+            status = "DONE"
+        elif e.get("status"):
+            status = str(e["status"])
+        elif card.get("status"):
+            status = str(card["status"])
+        elif cid:
+            status = get_conv_state(cid)
+        else:
+            status = "UNLAUNCHED"
+        parent_cid = str(
+            e.get("parent_conversation_id")
+            or e.get("parent_cid")
+            or card.get("parent_conversation_id")
+            or manifest_parent
+            or ""
+        ).strip()
+        if parent_cid == cid:
+            parent_cid = ""
+        return {
+            "conversation_id": cid,
+            "slot": slot,
+            "level": lvl_disp,
+            "role": role,
+            "status": status,
+            "parent_conversation_id": parent_cid,
+            "depth": 0,
+            "children": [],
+        }
+
+    for e in manifest.get("conversations", []):
+        if not isinstance(e, dict):
+            continue
+        node = _node_from_entry(e)
+        if node["conversation_id"]:
+            nodes[node["conversation_id"]] = node
+        else:
+            anon_nodes.append(node)
+
+    # Pull in descendant shift cards from shifts_dir (supports discovering L2/L3 cards under manifest L1/L2s).
+    added = True
+    while added:
+        added = False
+        for card_cid, card in cards_by_cid.items():
+            if card_cid in nodes:
+                continue
+            parent_cid = str(card.get("parent_conversation_id") or "").strip()
+            if parent_cid and parent_cid in nodes:
+                slot = str(card.get("slot") or "").strip()
+                title = str(card.get("title") or "")
+                inf_lvl, inf_role = _infer_level_and_role(slot=slot, title=title)
+                raw_lvl = str(card.get("level") or inf_lvl).strip()
+                try:
+                    lvl_disp = _format_level_display(normalize_bus_level(raw_lvl))
+                except ValueError:
+                    lvl_disp = raw_lvl
+                role = str(card.get("composable_role") or card.get("role") or inf_role).strip()
+                dp = pathlib.Path(card["done_sentinel"]) if card.get("done_sentinel") else None
+                done_ok, _ = (
+                    _check_matching_done_sentinel(dp, expected_cid=card_cid, expected_slot=slot)
+                    if dp
+                    else (False, "missing")
+                )
+                status = "DONE" if done_ok else str(card.get("status") or get_conv_state(card_cid))
+                nodes[card_cid] = {
+                    "conversation_id": card_cid,
+                    "slot": slot,
+                    "level": lvl_disp,
+                    "role": role,
+                    "status": status,
+                    "parent_conversation_id": parent_cid if parent_cid != card_cid else "",
+                    "depth": 0,
+                    "children": [],
+                }
+                added = True
+
+    all_nodes = list(nodes.values()) + anon_nodes
+    children_map: dict[str, list[dict[str, Any]]] = {}
+    roots: list[dict[str, Any]] = []
+    for node in all_nodes:
+        parent_cid = node["parent_conversation_id"]
+        if parent_cid and parent_cid in nodes and parent_cid != node["conversation_id"]:
+            children_map.setdefault(parent_cid, []).append(node)
+        else:
+            roots.append(node)
+
+    def _sort_key(n: dict[str, Any]) -> tuple[str, str]:
+        return (n["slot"], n["conversation_id"])
+
+    roots.sort(key=_sort_key)
+    max_depth = 0
+    total_nodes = 0
+    visited: set[str] = set()
+
+    def _assign(node: dict[str, Any], depth: int) -> None:
+        nonlocal max_depth, total_nodes
+        cid = node["conversation_id"]
+        if cid:
+            if cid in visited:
+                return
+            visited.add(cid)
+        node["depth"] = depth
+        if depth > max_depth:
+            max_depth = depth
+        total_nodes += 1
+        kids = [
+            k for k in sorted(children_map.get(cid, []), key=_sort_key)
+            if not k["conversation_id"] or k["conversation_id"] not in visited
+        ] if cid else []
+        node["children"] = kids
+        for kid in kids:
+            _assign(kid, depth + 1)
+
+    for root in roots:
+        _assign(root, 0)
+
+    # Guard against pure parent cycles with no root: break any unvisited nodes into roots.
+    for node in sorted(nodes.values(), key=_sort_key):
+        if node["conversation_id"] not in visited:
+            roots.append(node)
+            _assign(node, 0)
+
+    return {
+        "roots": roots,
+        "max_depth": max_depth,
+        "total_nodes": total_nodes,
+    }
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     manifest = json.loads(pathlib.Path(args.manifest).resolve().read_text(encoding="utf-8-sig"))
+    if bool(getattr(args, "tree", False)):
+        shifts_dir = _resolve_shifts_dir_for_manifest(
+            manifest,
+            shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+            repo_root=str(getattr(args, "repo_root", "") or ""),
+        )
+        tree = _build_status_tree(manifest, shifts_dir=shifts_dir)
+        print(json.dumps(tree, indent=2), flush=True)
+        return 0
     rows = []
     for e in manifest.get("conversations", []):
         cid = str(e.get("conversation_id") or "")
@@ -1605,12 +1976,19 @@ def _resolve_shifts_dir_for_manifest(
     ws_hint = pathlib.Path(repo_root_hint) if repo_root_hint else None
     if raw_shifts_dir:
         return pathlib.Path(raw_shifts_dir).resolve()
+    primary_root = _resolve_primary_repo_root(ws_hint)
+    effective_hint = primary_root if primary_root is not None else ws_hint
     try:
-        paths_cfg = config_loader.resolve_paths(ws_hint)
+        paths_cfg = config_loader.resolve_paths(effective_hint)
         sdir_cfg = str(paths_cfg.get("shifts_dir") or "").strip()
-        return pathlib.Path(sdir_cfg).resolve() if sdir_cfg else pcp_engine.resolve_shifts_dir(ws_hint)
+        if sdir_cfg:
+            return pathlib.Path(sdir_cfg).resolve()
+        raw_ops = str(paths_cfg.get("ops_runtime_dir") or "").strip()
+        if raw_ops:
+            return (pathlib.Path(raw_ops) / "shifts").resolve()
+        return pcp_engine.resolve_shifts_dir(effective_hint)
     except Exception:
-        return pcp_engine.resolve_shifts_dir(ws_hint)
+        return pcp_engine.resolve_shifts_dir(effective_hint)
 
 
 def _norm_dedup_path_key(path: pathlib.Path) -> str:
@@ -1930,6 +2308,24 @@ def _is_nonempty_str(val: Any) -> bool:
     return isinstance(val, str) and bool(val.strip())
 
 
+def _validate_l3_telemetry_fields(data: dict[str, Any]) -> list[str]:
+    """Validate optional L3 delegation telemetry fields in DONE.json."""
+    errs: list[str] = []
+    for key in ("l3_children_count", "l3_subagents_count"):
+        if key in data and data[key] is not None:
+            val = data[key]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                errs.append(f"invalid_{key}:{val!r}")
+    if "independent_verifier_used" in data and data["independent_verifier_used"] is not None:
+        if not isinstance(data["independent_verifier_used"], bool):
+            errs.append(f"invalid_independent_verifier_used:{data['independent_verifier_used']!r}")
+    if "delegation_mode" in data and data["delegation_mode"] is not None:
+        dm = data["delegation_mode"]
+        if not isinstance(dm, str) or not dm.strip() or dm.strip() not in VALID_DELEGATION_MODES:
+            errs.append(f"invalid_delegation_mode:{dm!r}")
+    return errs
+
+
 def _validate_honesty_fields(data: dict[str, Any]) -> list[str]:
     """Validate optional Founder v1.2.0 DONE.json honesty ladder and capability-accounting fields."""
     errs: list[str] = []
@@ -2185,6 +2581,7 @@ def validate_json_packet(
             if not dp.is_file() or dp.stat().st_size == 0:
                 errs.append(f"deliverable_missing_or_empty:{deliv}")
         errs.extend(_validate_honesty_fields(data))
+        errs.extend(_validate_l3_telemetry_fields(data))
         # Mechanical GitHub Board closeout gate when sibling pcp_card.json binds a GitHub issue/epic
         sibling_card = path.parent / "pcp_card.json"
         if sibling_card.is_file():
@@ -2271,8 +2668,29 @@ BLACKBOARD_TYPED_SCHEMAS: dict[str, frozenset[str]] = {
     "contract": frozenset({"boundary", "interface", "owner", "frozen"}),
     "blocker": frozenset({"blocked_slot", "owner", "issue", "workaround"}),
     "discovery": frozenset({"evidence", "file_line", "confidence"}),
-    "graveyard": frozenset({"hypothesis", "falsified_by", "boundary_conditions"}),
+    "graveyard": frozenset({
+        "hypothesis",
+        "hypothesis_tested",
+        "falsified_by",
+        "falsifying_receipt",
+        "boundary_conditions",
+        "do_instead",
+        "signature",
+        "files_touched",
+    }),
 }
+
+
+def _has_graveyard_receipt(payload: dict[str, Any] | None) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    for k in ("falsifying_receipt", "falsified_by"):
+        v = payload.get(k)
+        if isinstance(v, str) and v.strip():
+            return True
+        if isinstance(v, list) and len(v) > 0:
+            return True
+    return False
 
 
 def _validate_blackboard_primitive(val: Any, *, label: str) -> Any:
@@ -2444,6 +2862,67 @@ def _blackboard_sort_key(data: dict[str, Any], filename: str) -> tuple[str, int,
     )
 
 
+def _find_blackboard_entry_file(
+    scope_dir: pathlib.Path,
+    bb_dir: pathlib.Path,
+    entry_id: str,
+) -> tuple[pathlib.Path, dict[str, Any]] | None:
+    target_id = str(entry_id or "").strip()
+    if not target_id or not scope_dir.exists() or not scope_dir.is_dir():
+        return None
+    for fp in sorted(scope_dir.glob("*.json")):
+        if fp.name.startswith("."):
+            continue
+        try:
+            resolved_fp = _assert_within_dir(fp, bb_dir, label="blackboard entry")
+            if not resolved_fp.is_file():
+                continue
+            data = json.loads(resolved_fp.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and str(data.get("id") or "").strip() == target_id:
+            return resolved_fp, data
+    return None
+
+
+def blackboard_supersede(
+    *,
+    scope: str,
+    old_id: str,
+    superseded_by: str,
+    invalid_at: str = "",
+    ops_dir: str = "",
+    blackboard_dir: str = "",
+    cwd: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Close an existing blackboard entry in-place (bi-temporal: never delete)."""
+    safe_scope = _sanitize_scope_segment(scope, label="blackboard scope")
+    clean_old = str(old_id or "").strip()
+    clean_new = str(superseded_by or "").strip()
+    if not clean_old:
+        raise ValueError("Superseded entry id (`old_id`) must be a non-empty string.")
+    if not clean_new:
+        raise ValueError("`superseded_by` must be a non-empty entry id string.")
+    if str(invalid_at or "").strip():
+        if _parse_iso_utc(invalid_at) is None:
+            raise ValueError(f"Invalid `invalid_at` timestamp: {invalid_at!r}")
+        eff_invalid_at = str(invalid_at).strip()
+    else:
+        eff_invalid_at = _utc_now_iso()
+
+    bb_dir = resolve_blackboard_dir(ops_dir=ops_dir, blackboard_dir=blackboard_dir, cwd=cwd)
+    scope_dir = _assert_within_dir(bb_dir / safe_scope, bb_dir, label="blackboard scope dir")
+    found = _find_blackboard_entry_file(scope_dir, bb_dir, clean_old)
+    if found is None:
+        raise ValueError(f"Blackboard entry {clean_old!r} not found in scope {safe_scope!r}.")
+    fp, data = found
+    data["invalid_at"] = eff_invalid_at
+    data["superseded_by"] = clean_new
+    data["status"] = "superseded"
+    _atomic_write_json(fp, data)
+    return data
+
+
 def blackboard_post(
     *,
     scope: str,
@@ -2455,6 +2934,12 @@ def blackboard_post(
     status: str = "",
     payload: dict[str, Any] | None = None,
     strict_schema: bool = False,
+    valid_from: str = "",
+    invalid_at: str = "",
+    superseded_by: str = "",
+    trust_tier: str = "",
+    receipt_verified: bool | None = None,
+    supersedes: str = "",
     ops_dir: str = "",
     blackboard_dir: str = "",
     cwd: pathlib.Path | None = None,
@@ -2494,8 +2979,69 @@ def blackboard_post(
                 f"{sorted(expected_keys)}."
             )
 
+    clean_supersedes = str(supersedes or "").strip()
+    graveyard_meta: dict[str, Any] = {}
+    if norm_kind == "graveyard":
+        has_receipt = _has_graveyard_receipt(clean_payload)
+        raw_tier = str(trust_tier or "").strip().lower()
+        if not raw_tier and clean_payload and isinstance(clean_payload.get("trust_tier"), str):
+            raw_tier = str(clean_payload["trust_tier"]).strip().lower()
+        if raw_tier:
+            if raw_tier not in VALID_GRAVEYARD_TRUST_TIERS:
+                raise ValueError(
+                    f"Invalid graveyard trust_tier {raw_tier!r}; expected one of {sorted(VALID_GRAVEYARD_TRUST_TIERS)}."
+                )
+            eff_tier = raw_tier
+        elif receipt_verified is True:
+            eff_tier = "receipt_verified"
+        elif receipt_verified is False:
+            eff_tier = "unverified_note"
+        else:
+            eff_tier = "receipt_verified" if has_receipt else "unverified_note"
+
+        if (eff_tier == "receipt_verified" or receipt_verified is True or strict_schema) and not has_receipt:
+            raise ValueError(
+                "Graveyard entry requires non-empty receipt evidence (`falsifying_receipt` or `falsified_by`) "
+                "when trust_tier='receipt_verified' or --strict-schema is set."
+            )
+        if receipt_verified is False and eff_tier == "receipt_verified":
+            raise ValueError(
+                "Conflicting graveyard provenance: trust_tier='receipt_verified' cannot have receipt_verified=False."
+            )
+        eff_verified = bool(eff_tier == "receipt_verified" and has_receipt)
+
+        raw_vf = str(valid_from or "").strip()
+        if not raw_vf and clean_payload and isinstance(clean_payload.get("valid_from"), str):
+            raw_vf = str(clean_payload["valid_from"]).strip()
+        if raw_vf and _parse_iso_utc(raw_vf) is None:
+            raise ValueError(f"Invalid graveyard valid_from timestamp: {raw_vf!r}")
+
+        raw_ia = str(invalid_at or "").strip()
+        if not raw_ia and clean_payload and isinstance(clean_payload.get("invalid_at"), str):
+            raw_ia = str(clean_payload["invalid_at"]).strip()
+        if raw_ia and _parse_iso_utc(raw_ia) is None:
+            raise ValueError(f"Invalid graveyard invalid_at timestamp: {raw_ia!r}")
+
+        raw_sb = str(superseded_by or "").strip()
+        if not raw_sb and clean_payload and isinstance(clean_payload.get("superseded_by"), str):
+            raw_sb = str(clean_payload["superseded_by"]).strip()
+
+        graveyard_meta = {
+            "valid_from": raw_vf,  # filled with created_utc below if empty
+            "invalid_at": raw_ia or None,
+            "superseded_by": raw_sb or None,
+            "trust_tier": eff_tier,
+            "receipt_verified": eff_verified,
+        }
+
     bb_dir = resolve_blackboard_dir(ops_dir=ops_dir, blackboard_dir=blackboard_dir, cwd=cwd)
     scope_dir = _assert_within_dir(bb_dir / safe_scope, bb_dir, label="blackboard scope dir")
+    if clean_supersedes:
+        if _find_blackboard_entry_file(scope_dir, bb_dir, clean_supersedes) is None:
+            raise ValueError(
+                f"Cannot supersede missing blackboard entry {clean_supersedes!r} in scope {safe_scope!r}."
+            )
+
     created_ns, created_seq = _next_blackboard_stamp()
     now = datetime.fromtimestamp(created_ns // 1_000_000_000, tz=timezone.utc)
     ts_compact = now.strftime("%Y%m%dT%H%M%SZ")
@@ -2521,7 +3067,22 @@ def blackboard_post(
         entry["status"] = norm_status
     if clean_payload is not None:
         entry["payload"] = clean_payload
+    if graveyard_meta:
+        graveyard_meta["valid_from"] = graveyard_meta["valid_from"] or created_utc
+        entry.update(graveyard_meta)
+    if clean_supersedes:
+        entry["supersedes"] = clean_supersedes
     _atomic_write_json(target, entry)
+    if clean_supersedes:
+        blackboard_supersede(
+            scope=safe_scope,
+            old_id=clean_supersedes,
+            superseded_by=entry_id,
+            invalid_at=created_utc,
+            ops_dir=ops_dir,
+            blackboard_dir=blackboard_dir,
+            cwd=cwd,
+        )
     return entry
 
 
@@ -2534,6 +3095,8 @@ def blackboard_read(
     key: str = "",
     since_utc: str = "",
     limit: int = 0,
+    for_injection: bool = False,
+    include_superseded: bool = False,
     ops_dir: str = "",
     blackboard_dir: str = "",
     cwd: pathlib.Path | None = None,
@@ -2591,9 +3154,26 @@ def blackboard_read(
             except Exception as exc:
                 print(f"[blackboard] warning: skipping invalid entry {fp}: {exc}", file=sys.stderr)
                 continue
-            if norm_kind and str(data.get("kind") or "").strip().lower() != norm_kind:
+            data_kind = str(data.get("kind") or "").strip().lower()
+            data_status = str(data.get("status") or "").strip().lower()
+            has_invalid_at = _is_nonempty_str(data.get("invalid_at"))
+            has_superseded_by = _is_nonempty_str(data.get("superseded_by"))
+            if for_injection:
+                if data_kind == "graveyard":
+                    if (
+                        data.get("receipt_verified") is not True
+                        or str(data.get("trust_tier") or "").strip().lower() != "receipt_verified"
+                        or has_invalid_at
+                        or has_superseded_by
+                        or data_status == "superseded"
+                    ):
+                        continue
+            elif not include_superseded and norm_status != "superseded":
+                if has_invalid_at or has_superseded_by:
+                    continue
+            if norm_kind and data_kind != norm_kind:
                 continue
-            if norm_status and str(data.get("status") or "").strip().lower() != norm_status:
+            if norm_status and data_status != norm_status:
                 continue
             if filter_key and str(data.get("key") or "").strip() != filter_key:
                 continue
@@ -2674,6 +3254,12 @@ def cmd_board_post(args: argparse.Namespace) -> int:
             status=str(getattr(args, "status", "") or ""),
             payload=payload,
             strict_schema=bool(getattr(args, "strict_schema", False)),
+            valid_from=str(getattr(args, "valid_from", "") or ""),
+            invalid_at=str(getattr(args, "invalid_at", "") or ""),
+            superseded_by=str(getattr(args, "superseded_by", "") or ""),
+            trust_tier=str(getattr(args, "trust_tier", "") or ""),
+            receipt_verified=getattr(args, "receipt_verified", None),
+            supersedes=str(getattr(args, "supersedes", "") or ""),
             ops_dir=args.ops_dir,
             blackboard_dir=args.blackboard_dir,
         )
@@ -2694,6 +3280,8 @@ def cmd_board_read(args: argparse.Namespace) -> int:
             key=args.key,
             since_utc=args.since_utc,
             limit=args.limit,
+            for_injection=bool(getattr(args, "for_injection", False)),
+            include_superseded=bool(getattr(args, "include_superseded", False)),
             ops_dir=args.ops_dir,
             blackboard_dir=args.blackboard_dir,
         )
@@ -3365,10 +3953,11 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
 
 
 def cmd_rotate_shift(args: argparse.Namespace) -> int:
+    norm_role_level = normalize_bus_level(args.role_level)
     return _run_lifecycle_action(
         action="rotate-shift",
         shift_id=args.shift_id,
-        role_level=args.role_level,
+        role_level=_format_level_display(norm_role_level),
         conversation_id=args.conversation_id,
         parent_cid=args.parent_cid,
         trigger_level=args.trigger_level,
@@ -3563,6 +4152,7 @@ def main() -> int:
     p_launch.add_argument("--project-id", default="")
     p_launch.add_argument("--repo-root", default="")
     p_launch.add_argument("--shifts-dir", default="")
+    p_launch.add_argument("--parent-cid", default="", help="Default parent conversation ID for manifest entries omitting parent_conversation_id")
     p_launch.add_argument("--force-relaunch", action="store_true")
     p_launch.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
     p_launch.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after Founder reassignment")
@@ -3573,13 +4163,13 @@ def main() -> int:
     p_one = sub.add_parser("launch-one")
     p_one.add_argument("--slot", required=True)
     p_one.add_argument("--title", required=True)
-    p_one.add_argument("--model", default="", help="Model slug; defaults from .ops/fractalpus.json / level tier (L0=neon-high, L1=neon-medium, L2=helium-high, worker=helium-medium)")
+    p_one.add_argument("--model", default="", help="Model slug; defaults from .ops/fractalpus.json / level tier (L0=neon-high, L1=neon-medium, L2=helium-high, L3=helium-medium, worker=helium-medium)")
     p_one.add_argument("--tags", default="")
     p_one.add_argument("--brief-file", required=True)
     p_one.add_argument("--output-dir", required=True)
     p_one.add_argument("--registry-json", default="")
     p_one.add_argument("--project-id", default="")
-    p_one.add_argument("--level", default="", help="PCP level (L0|L1|L2|worker); inferred from slot/tags if omitted")
+    p_one.add_argument("--level", default="", help="PCP level (L0|L1|L2|L3|worker); inferred from slot/tags if omitted")
     p_one.add_argument("--role", default="", help=f"PCP role ({'|'.join(COMPOSABLE_ROLES)}); inferred if omitted")
     p_one.add_argument("--parent-cid", default="", help="Parent conversation ID for shift card")
     p_one.add_argument("--child-manifest", default="", help="Child manifest path recorded in PCP shift card")
@@ -3632,6 +4222,9 @@ def main() -> int:
 
     p_status = sub.add_parser("status")
     p_status.add_argument("--manifest", required=True)
+    p_status.add_argument("--tree", action="store_true", help="Emit hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3) JSON instead of flat array")
+    p_status.add_argument("--shifts-dir", default="", help="Override shifts index directory for --tree lookup")
+    p_status.add_argument("--repo-root", default="", help="Workspace root hint for --tree shift card lookup")
     p_status.set_defaults(func=cmd_status)
 
     p_watch = sub.add_parser("watch")
@@ -3680,6 +4273,12 @@ def main() -> int:
     p_bpost.add_argument("--status", default="", help=f"Optional entry status ({'|'.join(sorted(VALID_BLACKBOARD_STATUSES))})")
     p_bpost.add_argument("--payload-json", default="", help="Optional JSON object dict of typed schema payload fields")
     p_bpost.add_argument("--strict-schema", action="store_true", help="Require typed payload keys for typed blackboard kinds")
+    p_bpost.add_argument("--trust-tier", choices=sorted(VALID_GRAVEYARD_TRUST_TIERS), default="", help="Graveyard trust tier (receipt_verified|unverified_note)")
+    p_bpost.add_argument("--receipt-verified", type=_parse_optional_bool, default=None, metavar="{true,false}", help="Optional graveyard receipt_verified flag")
+    p_bpost.add_argument("--valid-from", default="", help="Optional UTC ISO valid_from timestamp (auto-populated if omitted)")
+    p_bpost.add_argument("--invalid-at", default="", help="Optional UTC ISO invalid_at timestamp")
+    p_bpost.add_argument("--superseded-by", default="", help="Optional entry ID superseding this entry")
+    p_bpost.add_argument("--supersedes", default="", help="Close an existing entry ID in-place (sets invalid_at, superseded_by, status=superseded)")
     p_bpost.add_argument("--ops-dir", default="")
     p_bpost.add_argument("--blackboard-dir", default="")
     p_bpost.set_defaults(func=cmd_board_post)
@@ -3692,6 +4291,8 @@ def main() -> int:
     p_bread.add_argument("--key", default="")
     p_bread.add_argument("--since-utc", default="")
     p_bread.add_argument("--limit", type=int, default=0, help="Max most-recent entries to return (sorted oldest-first)")
+    p_bread.add_argument("--for-injection", action="store_true", help="Strictly exclude unverified or superseded graveyard entries for auto-injection")
+    p_bread.add_argument("--include-superseded", action="store_true", help="Include bi-temporally closed/superseded entries")
     p_bread.add_argument("--ops-dir", default="")
     p_bread.add_argument("--blackboard-dir", default="")
     p_bread.add_argument("--json", action="store_true", help="No-op compat flag; stdout is always JSON")
@@ -3730,7 +4331,7 @@ def main() -> int:
 
     p_rs = sub.add_parser("rotate-shift")
     p_rs.add_argument("--shift-id", required=True)
-    p_rs.add_argument("--role-level", choices=["L0", "L1", "L2"], default="L0")
+    p_rs.add_argument("--role-level", choices=["L0", "L1", "L2", "L3"], default="L0")
     p_rs.add_argument("--conversation-id", default="")
     p_rs.add_argument("--parent-cid", default="")
     p_rs.add_argument("--trigger-level", choices=sorted(VALID_TRIGGER_LEVELS), default="yellow")

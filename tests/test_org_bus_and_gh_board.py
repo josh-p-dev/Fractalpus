@@ -1195,3 +1195,605 @@ def test_gh_board_resolve_repo_fallback_to_gh_cli(
     monkeypatch.setattr(gh_board, "run_gh", lambda args, stdin_text=None: json.dumps({"nameWithOwner": "acme/from-gh"}))
     assert gh_board.resolve_repo("", cwd=empty_repo) == "acme/from-gh"
     assert gh_board.resolve_repo("acme/explicit", cwd=empty_repo) == "acme/explicit"
+
+
+# ---------------------------------------------------------------------------
+# Wave 6B (Issue #84): L3, L4 Reject, status --tree, DONE telemetry,
+# worktree central shift-card indexing, bi-temporal graveyard, launch --parent-cid
+# ---------------------------------------------------------------------------
+
+
+def test_org_bus_l3_routing_and_hard_l4_reject(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_org_env(monkeypatch)
+    repo = tmp_path / "repo"
+    _write_repo_config(repo, {"antigravity_project_id": "proj-l3"})
+
+    # Default L3 model routing (works even before Wave 6A updates fractalpus.config.json)
+    assert org_bus.DEFAULT_MODELS_BY_LEVEL["l3"] == "gemini-helium-medium"
+    for raw in ("L3", "l3", "3", "level3", "level-3", "level_3"):
+        assert org_bus.normalize_bus_level(raw) == "l3"
+        assert org_bus.resolve_default_model(raw, cwd=repo) == "gemini-helium-medium"
+    assert org_bus.route_model_for_role("L3", "builder", cwd=repo) == "gemini-helium-medium"
+
+    # Respects models.l3 config override and role_overrides
+    custom_repo = tmp_path / "custom_repo"
+    _write_repo_config(
+        custom_repo,
+        {
+            "antigravity_project_id": "proj-l3-custom",
+            "models": {
+                "l3": "gemini-helium-low",
+                "l3_subagent": "gemini-helium-low",
+                "role_overrides": {"builder": "l3_subagent"},
+            },
+        },
+    )
+    assert org_bus.resolve_default_model("L3", cwd=custom_repo) == "gemini-helium-low"
+    assert org_bus.route_model_for_role("L3", "builder", cwd=custom_repo) == "gemini-helium-low"
+
+    # DRY role prompt does not crash if pcp/levels/l3.md does not exist yet
+    prompt = org_bus.build_dry_role_prompt("/swarm\n# Leaf\nRun checks.\n", level="L3", role="builder")
+    assert prompt.startswith("/swarm\n")
+    assert "L3" in prompt
+
+    # Hard reject L4+ / depth > 3 everywhere
+    for bad_lvl in ("L4", "l4", "4", "L5", "level4", "level-4", "level_4", "L10"):
+        with pytest.raises(ValueError, match="caps depth at L3"):
+            org_bus.normalize_bus_level(bad_lvl)
+        with pytest.raises(ValueError, match="caps depth at L3"):
+            org_bus.resolve_default_model(bad_lvl, cwd=repo)
+        with pytest.raises(ValueError, match="caps depth at L3"):
+            org_bus.route_model_for_role(bad_lvl, "builder", cwd=repo)
+        with pytest.raises(ValueError, match="caps depth at L3"):
+            org_bus.build_dry_role_prompt("# Task", level=bad_lvl, role="builder")
+
+
+def test_org_bus_launch_one_l3_inheritance_and_l4_reject(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_org_env(monkeypatch)
+    repo = tmp_path / "repo"
+    _write_repo_config(
+        repo,
+        {
+            "antigravity_project_id": "proj-l3-launch",
+            "github": {"repo": "acme/demo-app", "enforce_issue_binding": True},
+        },
+    )
+    brief = tmp_path / "brief.md"
+    brief.write_text("# L3 Leaf\nExecute scoped check.\n", encoding="utf-8")
+    out_dir = tmp_path / "out_l3"
+    shifts_dir = tmp_path / "shifts"
+    calls: list[dict[str, Any]] = []
+
+    def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        return {"conversation": {"id": f"cid-l3-{len(calls)}", "model": payload["model"]}}
+
+    monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
+
+    base = [
+        "org_bus.py", "launch-one",
+        "--slot", "l3_leaf",
+        "--title", "L3 Leaf Builder",
+        "--brief-file", str(brief),
+        "--output-dir", str(out_dir),
+        "--repo-root", str(repo),
+        "--shifts-dir", str(shifts_dir),
+    ]
+
+    # L4 rejected before RPC
+    monkeypatch.setattr(sys, "argv", base + ["--level", "L4", "--no-gh-issue"])
+    with pytest.raises(ValueError, match="caps depth at L3"):
+        org_bus.main()
+    assert calls == []
+
+    # L3 without --issue or --parent-issue rejected before RPC
+    monkeypatch.setattr(sys, "argv", base + ["--level", "L3", "--epic", "83"])
+    with pytest.raises(ValueError, match="missing --issue or --parent-issue"):
+        org_bus.main()
+    assert calls == []
+
+    # L3 with --parent-issue inherits parent Epic without setting no_gh_issue=True
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        base + ["--level", "L3", "--role", "builder", "--parent-issue", "83", "--parent-cid", "cid-l2-p", "--auto-role-layer"],
+    )
+    assert org_bus.main() == 0
+    rec = json.loads(capsys.readouterr().out)
+    assert rec["pcp_level"] == "L3"
+    assert rec["effective_model_arg"] == "gemini-helium-medium"
+    assert rec.get("no_gh_issue") is None
+    card = json.loads((out_dir / "pcp_card.json").read_text(encoding="utf-8"))
+    assert card["level"] == "L3"
+    assert card["parent_issue"] == "83"
+    assert card.get("no_gh_issue") is None
+    idx_card = json.loads((shifts_dir / "cid-l3-1.json").read_text(encoding="utf-8"))
+    assert idx_card["level"] == "L3"
+
+    # L3 with --issue only also succeeds
+    monkeypatch.setattr(sys, "argv", base + ["--level", "L3", "--issue", "84"])
+    assert org_bus.main() == 0
+    assert len(calls) == 2
+
+
+def test_org_bus_launch_manifest_parent_cid_and_l4_reject(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_org_env(monkeypatch)
+    repo = tmp_path / "repo"
+    _write_repo_config(repo, {"antigravity_project_id": "proj-m-pcid"})
+    brief = tmp_path / "brief.md"
+    brief.write_text("# Task\n", encoding="utf-8")
+    shifts_dir = tmp_path / "shifts"
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "no_gh_issue": True,
+                "parent_conversation_id": "cid-manifest-default",
+                "conversations": [
+                    {
+                        "slot": "l3_inherit",
+                        "title": "L3 Inherit",
+                        "level": "L3",
+                        "brief_path": str(brief),
+                        "output_dir": str(tmp_path / "out1"),
+                    },
+                    {
+                        "slot": "l3_explicit",
+                        "title": "L3 Explicit",
+                        "level": "L3",
+                        "parent_conversation_id": "cid-entry-explicit",
+                        "brief_path": str(brief),
+                        "output_dir": str(tmp_path / "out2"),
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    calls: list[dict[str, Any]] = []
+
+    def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        return {"conversation": {"id": f"cid-mc-{len(calls)}", "model": payload["model"]}}
+
+    monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "org_bus.py", "launch",
+            "--manifest", str(manifest_path),
+            "--repo-root", str(repo),
+            "--shifts-dir", str(shifts_dir),
+            "--parent-cid", "cid-cli-override",
+        ],
+    )
+    assert org_bus.main() == 0
+    updated = json.loads(manifest_path.read_text(encoding="utf-8"))
+    by_slot = {c["slot"]: c for c in updated["conversations"]}
+    assert by_slot["l3_inherit"]["parent_conversation_id"] == "cid-cli-override"
+    assert by_slot["l3_explicit"]["parent_conversation_id"] == "cid-entry-explicit"
+    assert json.loads((shifts_dir / "cid-mc-1.json").read_text(encoding="utf-8"))["parent_conversation_id"] == "cid-cli-override"
+    assert json.loads((shifts_dir / "cid-mc-2.json").read_text(encoding="utf-8"))["parent_conversation_id"] == "cid-entry-explicit"
+
+    # L4 manifest entry fails closed before RPC
+    bad_manifest = tmp_path / "bad_manifest.json"
+    bad_manifest.write_text(
+        json.dumps(
+            {
+                "no_gh_issue": True,
+                "conversations": [
+                    {
+                        "slot": "l4_illegal",
+                        "title": "Illegal L4",
+                        "level": "L4",
+                        "brief_path": str(brief),
+                        "output_dir": str(tmp_path / "out_bad"),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls.clear()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["org_bus.py", "launch", "--manifest", str(bad_manifest), "--repo-root", str(repo), "--shifts-dir", str(shifts_dir)],
+    )
+    with pytest.raises(ValueError, match="caps depth at L3"):
+        org_bus.main()
+    assert calls == []
+
+
+def test_org_bus_rotate_shift_l3_and_reject_l4(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import types
+
+    _clear_org_env(monkeypatch)
+    repo = tmp_path / "repo"
+    _write_repo_config(repo, {"antigravity_project_id": "proj-rot"})
+    hf_out = tmp_path / "handoff"
+    monkeypatch.setattr(
+        org_bus,
+        "collect_live_shift_snapshot",
+        lambda **kwargs: {
+            "collected_utc": "2026-12-18T20:00:00Z",
+            "repo_root": str(repo),
+            "ops_dir": str(tmp_path / "ops"),
+            "git_head": "1e2c638",
+            "git_status": "## feat/test",
+            "worktrees": [],
+            "open_prs": [],
+            "open_issues": [],
+            "children": [],
+        },
+    )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "org_bus.py", "rotate-shift",
+            "--shift-id", "l3-shift-1",
+            "--role-level", "L3",
+            "--repo-root", str(repo),
+            "--handoff-out", str(hf_out),
+            "--no-retire",
+        ],
+    )
+    assert org_bus.main() == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["handoff_valid"] is True
+    hf_data = json.loads((hf_out / "SHIFT_HANDOFF.json").read_text(encoding="utf-8"))
+    assert hf_data["role_level"] == "L3"
+
+    # CLI rejects L4
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["org_bus.py", "rotate-shift", "--shift-id", "l4-bad", "--role-level", "L4", "--dry-run"],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        org_bus.main()
+    assert exc_info.value.code == 2
+
+    # Direct cmd_rotate_shift call raises ValueError on L4
+    ns = types.SimpleNamespace(
+        shift_id="l4-bad",
+        role_level="L4",
+        conversation_id="",
+        parent_cid="",
+        trigger_level="yellow",
+        trigger_reason=[],
+        intent="",
+        next_move=[],
+        manifest="",
+        repo_root=str(repo),
+        ops_dir="",
+        current_md="",
+        handoff_out=str(hf_out),
+        no_retire=True,
+        dry_run=True,
+        archive=False,
+        artifact_dir="",
+    )
+    with pytest.raises(ValueError, match="caps depth at L3"):
+        org_bus.cmd_rotate_shift(ns)
+
+
+def test_org_bus_status_tree_and_flat_backward_compat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_org_env(monkeypatch)
+    shifts_dir = tmp_path / "shifts"
+    shifts_dir.mkdir()
+    deliv = tmp_path / "deliverable.md"
+    deliv.write_text("# Done\n", encoding="utf-8")
+    done_l3 = tmp_path / "DONE_l3.json"
+    done_l3.write_text(json.dumps(_valid_done_payload(slot="l3_leaf", cid="cid-l3", deliverable=deliv)), encoding="utf-8")
+
+    # Manifest holds L0 -> L1 -> L2; L3 is discovered from shifts_dir!
+    # Unrelated orphan card in shifts_dir must NOT pollute the tree.
+    (shifts_dir / "cid-l3.json").write_text(
+        json.dumps({
+            "conversation_id": "cid-l3",
+            "slot": "l3_leaf",
+            "level": "L3",
+            "role": "builder",
+            "parent_conversation_id": "cid-l2",
+            "done_sentinel": str(done_l3),
+        }),
+        encoding="utf-8",
+    )
+    (shifts_dir / "cid-unrelated.json").write_text(
+        json.dumps({
+            "conversation_id": "cid-unrelated",
+            "slot": "other_wave",
+            "level": "L1",
+            "role": "coordinator",
+            "parent_conversation_id": "cid-other-root",
+        }),
+        encoding="utf-8",
+    )
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps({
+            "conversations": [
+                {"slot": "l0_root", "conversation_id": "cid-l0", "level": "L0", "role": "coordinator"},
+                {"slot": "l1_lead", "conversation_id": "cid-l1", "level": "L1", "role": "coordinator", "parent_conversation_id": "cid-l0"},
+                {"slot": "l2_b", "conversation_id": "cid-l2", "level": "L2", "role": "builder", "parent_conversation_id": "cid-l1"},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(org_bus, "get_conv_state", lambda cid: "RUNNING")
+
+    # 1. Default status (NO --tree) returns exact flat JSON array
+    monkeypatch.setattr(sys, "argv", ["org_bus.py", "status", "--manifest", str(manifest)])
+    assert org_bus.main() == 0
+    flat = json.loads(capsys.readouterr().out)
+    assert isinstance(flat, list)
+    assert [r["slot"] for r in flat] == ["l0_root", "l1_lead", "l2_b"]
+
+    # 2. status --tree builds full L0 -> L1 -> L2 -> L3 tree
+    monkeypatch.setattr(sys, "argv", ["org_bus.py", "status", "--manifest", str(manifest), "--tree", "--shifts-dir", str(shifts_dir)])
+    assert org_bus.main() == 0
+    tree = json.loads(capsys.readouterr().out)
+    assert tree["max_depth"] == 3
+    assert tree["total_nodes"] == 4
+    assert len(tree["roots"]) == 1
+    l0 = tree["roots"][0]
+    assert l0["conversation_id"] == "cid-l0" and l0["depth"] == 0
+    l1 = l0["children"][0]
+    assert l1["conversation_id"] == "cid-l1" and l1["depth"] == 1
+    l2 = l1["children"][0]
+    assert l2["conversation_id"] == "cid-l2" and l2["depth"] == 2
+    l3 = l2["children"][0]
+    assert l3["conversation_id"] == "cid-l3" and l3["depth"] == 3 and l3["level"] == "L3" and l3["status"] == "DONE"
+
+    # 3. Cycle safety: pure 2-node cycle terminates cleanly
+    cycle_manifest = tmp_path / "cycle.json"
+    cycle_manifest.write_text(
+        json.dumps({
+            "conversations": [
+                {"slot": "a", "conversation_id": "cid-a", "parent_conversation_id": "cid-b"},
+                {"slot": "b", "conversation_id": "cid-b", "parent_conversation_id": "cid-a"},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["org_bus.py", "status", "--manifest", str(cycle_manifest), "--tree", "--shifts-dir", str(tmp_path / "empty_shifts")])
+    assert org_bus.main() == 0
+    cyc = json.loads(capsys.readouterr().out)
+    assert cyc["total_nodes"] == 2
+
+
+def test_org_bus_validate_done_l3_telemetry_fields(tmp_path: Path) -> None:
+    deliv = tmp_path / "deliverable.md"
+    deliv.write_text("# Deliverable\nVerified.\n", encoding="utf-8")
+    done_file = tmp_path / "DONE.json"
+
+    # Valid DONE with all optional L3 fields across every valid delegation_mode
+    for mode in ("direct_sniper", "mode_a", "mode_b", "hybrid", "none"):
+        done_file.write_text(
+            json.dumps(
+                _valid_done_payload(
+                    deliverable=deliv,
+                    extra={
+                        "l3_children_count": 2,
+                        "l3_subagents_count": 0,
+                        "independent_verifier_used": True,
+                        "delegation_mode": mode,
+                    },
+                )
+            ),
+            encoding="utf-8",
+        )
+        assert org_bus.validate_json_packet(done_file, "done") == []
+
+    # Invalid cases rejected
+    bad_cases = [
+        ({"l3_children_count": True}, "invalid_l3_children_count"),
+        ({"l3_children_count": -1}, "invalid_l3_children_count"),
+        ({"l3_subagents_count": 1.5}, "invalid_l3_subagents_count"),
+        ({"l3_subagents_count": "2"}, "invalid_l3_subagents_count"),
+        ({"independent_verifier_used": "true"}, "invalid_independent_verifier_used"),
+        ({"independent_verifier_used": 1}, "invalid_independent_verifier_used"),
+        ({"delegation_mode": ""}, "invalid_delegation_mode"),
+        ({"delegation_mode": "chaos"}, "invalid_delegation_mode"),
+    ]
+    for extra, expected_err in bad_cases:
+        done_file.write_text(json.dumps(_valid_done_payload(deliverable=deliv, extra=extra)), encoding="utf-8")
+        errs = org_bus.validate_json_packet(done_file, "done")
+        assert any(expected_err in e for e in errs), f"Expected {expected_err} for {extra}, got {errs}"
+
+
+def test_org_bus_worktree_central_shift_card_indexing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess
+
+    _clear_org_env(monkeypatch)
+    primary = tmp_path / "primary_repo"
+    primary.mkdir()
+    wt = tmp_path / "wt_feature"
+
+    subprocess.run(["git", "-C", str(primary), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(primary), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(primary), "config", "user.name", "Test"], check=True, capture_output=True)
+    (primary / "README.md").write_text("# Primary\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(primary), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(primary), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(primary), "worktree", "add", "-b", "feat/wt", str(wt)], check=True, capture_output=True)
+
+    central_ops = tmp_path / "central_ops"
+    _write_repo_config(
+        primary,
+        {
+            "antigravity_project_id": "proj-wt",
+            "paths": {"ops_runtime_dir": str(central_ops)},
+        },
+    )
+    # Worktree does NOT have central_ops configured locally
+    _write_repo_config(wt, {"antigravity_project_id": "proj-wt"})
+
+    brief = tmp_path / "brief.md"
+    brief.write_text("# Worktree Task\n", encoding="utf-8")
+    out_dir = tmp_path / "out_wt"
+
+    monkeypatch.setattr(
+        org_bus,
+        "call_cs",
+        lambda method, payload: {"conversation": {"id": "cid-wt-1", "model": payload["model"]}},
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "org_bus.py", "launch-one",
+            "--slot", "l3_wt",
+            "--title", "L3 Worktree Task",
+            "--level", "L3",
+            "--brief-file", str(brief),
+            "--output-dir", str(out_dir),
+            "--repo-root", str(wt),
+            "--no-gh-issue",
+        ],
+    )
+    assert org_bus.main() == 0
+    rec = json.loads(capsys.readouterr().out)
+    central_card = (central_ops / "shifts" / "cid-wt-1.json").resolve()
+    assert central_card.is_file(), f"Expected central shift card at {central_card}, got {rec['pcp_card_indices']}"
+    assert (out_dir / "pcp_card.json").is_file()
+    indexed_resolved = {str(Path(p).resolve()) for p in rec["pcp_card_indices"]}
+    assert str(central_card) in indexed_resolved
+    assert json.loads(central_card.read_text(encoding="utf-8"))["level"] == "L3"
+
+
+def test_org_bus_bi_temporal_graveyard_blackboard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_org_env(monkeypatch)
+    bb_dir = tmp_path / "bb"
+
+    # 1. Missing receipt rejected for receipt_verified / --strict-schema
+    with pytest.raises(ValueError, match="falsifying_receipt"):
+        org_bus.blackboard_post(
+            scope="wave6",
+            kind="graveyard",
+            message="No receipt attempt",
+            payload={"hypothesis": "Skip locks"},
+            trust_tier="receipt_verified",
+            blackboard_dir=str(bb_dir),
+        )
+    with pytest.raises(ValueError, match="falsifying_receipt"):
+        org_bus.blackboard_post(
+            scope="wave6",
+            kind="graveyard",
+            message="Strict missing receipt",
+            payload={"hypothesis": "Skip locks"},
+            strict_schema=True,
+            blackboard_dir=str(bb_dir),
+        )
+
+    # 2. Verified graveyard entry auto-populates bi-temporal & provenance fields without mutating payload
+    orig_payload = {
+        "hypothesis_tested": "Cache TTL 0",
+        "falsifying_receipt": "pytest exit=1: stale read",
+        "boundary_conditions": "Windows NTFS",
+        "do_instead": "Use atomic replace",
+    }
+    e1 = org_bus.blackboard_post(
+        scope="wave6",
+        kind="graveyard",
+        message="TTL 0 failed",
+        payload=orig_payload,
+        strict_schema=True,
+        blackboard_dir=str(bb_dir),
+    )
+    assert e1["payload"] == orig_payload
+    assert e1["valid_from"]
+    assert e1["invalid_at"] is None
+    assert e1["superseded_by"] is None
+    assert e1["trust_tier"] == "receipt_verified"
+    assert e1["receipt_verified"] is True
+
+    # 3. Unverified note allowed when explicitly marked, excluded from --for-injection
+    e_unv = org_bus.blackboard_post(
+        scope="wave6",
+        kind="graveyard",
+        message="Rumor only",
+        payload={"hypothesis": "Maybe flaky"},
+        trust_tier="unverified_note",
+        blackboard_dir=str(bb_dir),
+    )
+    assert e_unv["trust_tier"] == "unverified_note"
+    assert e_unv["receipt_verified"] is False
+
+    # 4. Supersede closes e1 in-place without deleting it
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "org_bus.py", "board-post",
+            "--scope", "wave6",
+            "--kind", "graveyard",
+            "--message", "TTL 0 updated receipt",
+            "--payload-json", json.dumps({"hypothesis_tested": "Cache TTL 0 v2", "falsifying_receipt": "exit=2"}),
+            "--supersedes", e1["id"],
+            "--blackboard-dir", str(bb_dir),
+        ],
+    )
+    assert org_bus.main() == 0
+    e2 = json.loads(capsys.readouterr().out)
+    assert e2["supersedes"] == e1["id"]
+
+    # File count is still 3 (closed in-place, NEVER deleted)
+    scope_files = list((bb_dir / "wave6").glob("*.json"))
+    assert len(scope_files) == 3
+
+    # Default read excludes bi-temporally closed e1; include_superseded=True includes all 3
+    default_entries = org_bus.blackboard_read(scope="wave6", kind="graveyard", blackboard_dir=str(bb_dir))
+    assert [x["id"] for x in default_entries] == [e_unv["id"], e2["id"]]
+
+    all_entries = org_bus.blackboard_read(
+        scope="wave6", kind="graveyard", include_superseded=True, blackboard_dir=str(bb_dir),
+    )
+    by_id = {x["id"]: x for x in all_entries}
+    assert set(by_id.keys()) == {e1["id"], e_unv["id"], e2["id"]}
+    assert by_id[e1["id"]]["status"] == "superseded"
+    assert by_id[e1["id"]]["superseded_by"] == e2["id"]
+    assert by_id[e1["id"]]["invalid_at"] is not None
+
+    # --for-injection strictly excludes BOTH unverified_note AND superseded entries
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["org_bus.py", "board-read", "--scope", "wave6", "--kind", "graveyard", "--for-injection", "--blackboard-dir", str(bb_dir)],
+    )
+    assert org_bus.main() == 0
+    inj = json.loads(capsys.readouterr().out)
+    assert [x["id"] for x in inj] == [e2["id"]]
+

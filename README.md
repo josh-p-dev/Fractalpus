@@ -13,7 +13,7 @@
         <strong>L0</strong> Mantle &rarr; <strong>L1</strong> Primary Arms &rarr; <strong>L2</strong> Sub-Branches &rarr; <strong>L3</strong> Mode A Leads &rarr; <strong>Native <code>/swarm</code> Atomic Subagents</strong>
       </p>
       <p>
-        <a href="#license"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-8b5cf6.svg" /></a>
+        <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-8b5cf6.svg" /></a>
         <img alt="Version: 1.4.0" src="https://img.shields.io/badge/version-1.4.0-a855f7.svg" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-22d3ee.svg" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-34d399.svg" />
@@ -258,7 +258,7 @@ fractalpus doctor --repo .
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+MIT + NO CLAUDE License (MITNC-1.0) — see [`LICENSE`](LICENSE). The [upstream license](https://github.com/the-shop/mitnc) provides MIT-style permissions while excluding Anthropic, PBC and specified affiliates and operations from those rights.
 
 <p align="center">
   <img src="assets/logo.svg" alt="Fractalpus Emblem" width="28" height="28" /><br/>

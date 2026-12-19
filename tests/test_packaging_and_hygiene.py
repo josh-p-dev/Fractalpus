@@ -512,6 +512,11 @@ def test_live_sdist_and_wheel_build_smoke(tmp_path: Path) -> None:
         assert leaked == [], leaked
         assert "fractalpus/cli.py" in names
         assert "fractalpus/_plugin_root/scripts/fractalpus_cli.py" in names
+        license_bytes = (REPO_ROOT / "LICENSE").read_bytes()
+        assert zf.read("fractalpus/_plugin_root/LICENSE") == license_bytes
+        legacy_licenses = [n for n in names if n.endswith(".data/data/share/fractalpus/LICENSE")]
+        assert len(legacy_licenses) == 1, legacy_licenses
+        assert zf.read(legacy_licenses[0]) == license_bytes
         for hook_name in expected_hooks:
             assert f"fractalpus/_plugin_root/hooks/{hook_name}" in names
             assert any(

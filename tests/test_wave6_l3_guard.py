@@ -2,7 +2,7 @@
 
 Invokes `hooks/fractal_topology_guard.py` and `hooks/pcp_recovery_hook.py` via real
 `subprocess.run` stdin/stdout JSON contracts (Anti-TDD Law), using `tmp_path` exclusively
-for 100% public MIT hygiene.
+for 100% public hygiene.
 
 Covers:
   1. `hooks.json` live activation contract (`run_command`, `invoke_subagent`, Impulse-Gate)

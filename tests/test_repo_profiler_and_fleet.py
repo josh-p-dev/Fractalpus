@@ -958,7 +958,7 @@ class TestPackagingAndConfig:
             data = _tomllib.loads(text)
             assert data["build-system"]["requires"] == ["setuptools>=77.0.3", "wheel"]
             project = data["project"]
-            assert project["license"] == "MIT"
+            assert project["license"] == "LicenseRef-MITNC-1.0"
             assert project["license-files"] == ["LICENSE"]
             assert "License :: OSI Approved :: MIT License" not in project.get("classifiers", [])
             plugin = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
@@ -982,7 +982,7 @@ class TestPackagingAndConfig:
                 )
         else:
             assert 'requires = ["setuptools>=77.0.3", "wheel"]' in text
-            assert 'license = "MIT"' in text
+            assert 'license = "LicenseRef-MITNC-1.0"' in text
             assert 'license-files = ["LICENSE"]' in text
             assert "License :: OSI Approved :: MIT License" not in text
             assert "[tool.setuptools.data-files]" in text

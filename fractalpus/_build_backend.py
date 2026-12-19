@@ -71,6 +71,7 @@ def prepare_metadata_for_build_editable(
 
 # Canonical plugin payload bundled into `fractalpus/_plugin_root/` and sdists.
 ROOT_FILES: tuple[str, ...] = (
+    "LICENSE",
     "plugin.json",
     "fractalpus.config.json",
     "fractalpus.config.schema.json",

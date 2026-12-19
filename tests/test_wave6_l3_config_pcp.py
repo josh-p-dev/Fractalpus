@@ -152,7 +152,7 @@ def test_l2_contract_flips_to_atomic_l3_decomposition() -> None:
     assert "1 file" in text and "sniper" in text.lower()
     assert re.search(r"independent\s+verifier\s+separation", text, re.IGNORECASE)
     assert "never grades its own edits" in text.lower()
-    assert "org_bus.py launch-one --level L3" in text
+    assert "fractalpus bus launch-one --level L3" in text
     assert 'swarm{action:"add"' in text
     assert "WHY Fractalpus Parallelism Works" in text
 
@@ -168,7 +168,7 @@ def test_l3_contract_size_content_and_hygiene() -> None:
         "{{MODEL_L3}}",
         "{{MODEL_L3_SUBAGENT}}",
         "{{MAX_SUBAGENTS_PER_L3}}",
-        "org_bus.py launch-one --level L3",
+        "fractalpus bus launch-one --level L3",
         "l3-impl",
         "l3-test",
         "l3-docs",
@@ -178,7 +178,7 @@ def test_l3_contract_size_content_and_hygiene() -> None:
         "l3_subagents_count",
         "independent_verifier_used",
         "delegation_mode",
-        "org_bus.py validate --kind done",
+        "fractalpus bus validate --kind done",
     ):
         assert required in text, f"pcp/levels/l3.md missing required token: {required!r}"
 

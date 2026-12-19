@@ -48,6 +48,7 @@ import math
 import re
 import sys
 import tempfile
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -81,6 +82,137 @@ _TIER_COST_RANK: dict[str, int] = {
     "l0": 5,
     "peer_sniper": 6,
 }
+
+# Default tier-to-model mapping table (v2).
+DEFAULT_TIER_MODELS: dict[str, str] = {
+    "subagent": "helium-low",
+    "worker": "helium-low",
+    "l3": "helium-low",
+    "l2": "helium-medium",
+    "l1": "helium-medium",
+    "l0": "helium-medium",
+    "peer_sniper": "gpt-6.3-astra",
+}
+
+
+def resolve_tier_model(tier: str, config: Mapping[str, Any] | None = None) -> str:
+    """Resolve a routing tier to its configured model name.
+
+    ``config`` may be a direct ``{tier: model}`` mapping or a config dict
+    containing a ``"tier_models"`` sub-mapping.
+    """
+    normalized_tier = _validate_tier(tier)
+    overrides: Mapping[str, Any] = {}
+    if config is not None:
+        nested = config.get("tier_models")
+        if isinstance(nested, Mapping):
+            overrides = nested
+        else:
+            overrides = config
+    override = overrides.get(normalized_tier)
+    if isinstance(override, str) and override.strip():
+        return override.strip()
+    return DEFAULT_TIER_MODELS[normalized_tier]
+
+
+# ---------------------------------------------------------------------------
+# Engine-level in-memory usage-limit tracker (v2)
+# ---------------------------------------------------------------------------
+
+
+class EngineLimitTracker:
+    """Track per-engine 429/quota refusals in memory for the current run."""
+
+    def __init__(self) -> None:
+        self._limited_until: dict[str, float] = {}
+
+    def record_limit(self, engine_key: str, retry_after_s: float | None = None) -> None:
+        key = str(engine_key).strip().lower()
+        if not key:
+            raise ValueError("engine_key must be a non-empty string")
+        if retry_after_s is None:
+            self._limited_until[key] = float("inf")
+        else:
+            if isinstance(retry_after_s, bool) or not isinstance(retry_after_s, (int, float)):
+                raise ValueError("retry_after_s must be a number or None")
+            delay = max(0.0, float(retry_after_s))
+            self._limited_until[key] = time.monotonic() + delay
+
+    def is_limited(self, engine_key: str) -> bool:
+        key = str(engine_key).strip().lower()
+        if not key:
+            return False
+        until = self._limited_until.get(key)
+        if until is None:
+            return False
+        if until == float("inf"):
+            return True
+        if time.monotonic() >= until:
+            del self._limited_until[key]
+            return False
+        return True
+
+    def reset(self) -> None:
+        self._limited_until.clear()
+
+
+_ENGINE_LIMIT_TRACKER = EngineLimitTracker()
+
+
+def record_engine_limit(engine_key: str, retry_after_s: float | None = None) -> None:
+    """Record a 429/quota refusal for an engine account key."""
+    _ENGINE_LIMIT_TRACKER.record_limit(engine_key, retry_after_s=retry_after_s)
+
+
+def is_engine_limited(engine_key: str) -> bool:
+    """Return True if ``engine_key`` is currently marked usage-limited."""
+    return _ENGINE_LIMIT_TRACKER.is_limited(engine_key)
+
+
+def reset_engine_limits() -> None:
+    """Clear all recorded engine usage limits."""
+    _ENGINE_LIMIT_TRACKER.reset()
+
+
+def _maybe_run_jev_shadow(kind: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Lazily invoke ``jev_adapter`` in fail-safe shadow mode.
+
+    Never raises and never alters the deterministic local routing result.
+    """
+    try:
+        import jev_adapter  # type: ignore[import-not-found]
+    except Exception as exc:
+        return {
+            "status": "unavailable",
+            "reason": f"jev_adapter import failed: {exc}",
+        }
+
+    fn_name = "judge_routing" if kind == "recommend" else "judge_diff_risk"
+    fn = getattr(jev_adapter, fn_name, None) or getattr(jev_adapter, "shadow_judge", None)
+    if not callable(fn):
+        return {
+            "status": "unavailable",
+            "reason": f"jev_adapter.{fn_name} not found",
+        }
+
+    try:
+        raw = fn(dict(payload))
+    except Exception as exc:
+        return {
+            "status": "unavailable",
+            "reason": f"jev_adapter error: {exc}",
+        }
+
+    if not isinstance(raw, Mapping):
+        return {
+            "status": "invalid",
+            "reason": f"expected mapping from jev_adapter, got {type(raw).__name__}",
+        }
+    status = raw.get("status", "ok")
+    if status in ("unavailable", "invalid"):
+        return dict(raw)
+    return dict(raw)
+
 
 # Risk calibration thresholds (strictly in [0.0, 1.0]).
 ELEVATED_THRESHOLD: float = 0.50
@@ -473,6 +605,7 @@ def recommend_tier(
     *,
     min_samples: int = 5,
     default_tier: str = "worker",
+    use_jev: bool = False,
 ) -> dict[str, Any]:
     """Deterministically recommend a model tier in shadow mode.
 
@@ -546,7 +679,7 @@ def recommend_tier(
     total_samples = len(records)
     if not eligible:
         confidence = round(min(0.25, 0.05 * total_samples), 4)
-        return {
+        result: dict[str, Any] = {
             "recommended_tier": fallback_tier,
             "confidence": confidence,
             "sample_count": total_samples,
@@ -557,6 +690,12 @@ def recommend_tier(
                 f"(total_samples={total_samples}); keeping fallback tier '{fallback_tier}'."
             ),
         }
+        if use_jev:
+            result["jev_shadow"] = _maybe_run_jev_shadow(
+                "recommend",
+                {"task_features": query_features, "local_result": dict(result)},
+            )
+        return result
 
     eligible.sort(reverse=True)
     best_score, _neg_cost, _neg_idx, best_tier = eligible[0]
@@ -572,7 +711,7 @@ def recommend_tier(
         4,
     )
 
-    return {
+    result = {
         "recommended_tier": best_tier,
         "confidence": confidence,
         "sample_count": total_samples,
@@ -584,6 +723,12 @@ def recommend_tier(
             f"adjusted_score={best_info['adjusted_score']:.4f})."
         ),
     }
+    if use_jev:
+        result["jev_shadow"] = _maybe_run_jev_shadow(
+            "recommend",
+            {"task_features": query_features, "local_result": dict(result)},
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -618,6 +763,7 @@ def score_diff_risk(
     *,
     diff_text: str | None = None,
     diff_lines: int | None = None,
+    use_jev: bool = False,
 ) -> dict[str, Any]:
     """Classify diff risk for selective SWE-Verifier-Lite escalation.
 
@@ -758,13 +904,23 @@ def score_diff_risk(
         else:
             reason = f"Routine low-risk diff (score={risk_score:.4f} < {ELEVATED_THRESHOLD:.2f}); no escalation."
 
-    return {
+    result: dict[str, Any] = {
         "risk_score": risk_score,
         "escalate": escalate,
         "escalation_target": escalation_target,
         "matched_rules": matched_rules,
         "reason": reason,
     }
+    if use_jev:
+        result["jev_shadow"] = _maybe_run_jev_shadow(
+            "score-diff",
+            {
+                "files": normalized_files,
+                "diff_lines": effective_diff_lines,
+                "local_result": dict(result),
+            },
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -990,6 +1146,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_reco.add_argument("--min-samples", default="5", dest="min_samples", help="Minimum samples before recommending.")
     p_reco.add_argument("--default-tier", default="worker", dest="default_tier", help="Fallback tier when sparse.")
     p_reco.add_argument("--ledger", default=DEFAULT_LEDGER_REL, help="Path to routing_ledger.jsonl.")
+    p_reco.add_argument("--jev", action="store_true", help="Attach optional Jev shadow judgment if available.")
     p_reco.add_argument("--json", action="store_true", help="Output recommendation as JSON.")
 
     # score-diff
@@ -997,6 +1154,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--files", nargs="*", default=[], help="Modified file paths.")
     p_diff.add_argument("--diff-file", default=None, dest="diff_file", help="Path to unified diff file.")
     p_diff.add_argument("--diff-lines", default=None, dest="diff_lines", help="Explicit changed line count.")
+    p_diff.add_argument("--jev", action="store_true", help="Attach optional Jev shadow judgment if available.")
     p_diff.add_argument("--json", action="store_true", help="Output risk assessment as JSON.")
 
     return parser
@@ -1063,6 +1221,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 features,
                 min_samples=min_samples,
                 default_tier=args.default_tier,
+                use_jev=bool(args.jev),
             )
             if args.json:
                 print(json.dumps(rec, indent=2, sort_keys=True, allow_nan=False))
@@ -1084,7 +1243,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             diff_lines_val: int | None = None
             if args.diff_lines is not None:
                 diff_lines_val = _parse_int_arg(args.diff_lines, "--diff-lines")
-            risk = score_diff_risk(args.files, diff_text=diff_text, diff_lines=diff_lines_val)
+            risk = score_diff_risk(
+                args.files,
+                diff_text=diff_text,
+                diff_lines=diff_lines_val,
+                use_jev=bool(args.jev),
+            )
             if args.json:
                 print(json.dumps(risk, indent=2, sort_keys=True, allow_nan=False))
             else:

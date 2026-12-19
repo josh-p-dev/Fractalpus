@@ -1,0 +1,465 @@
+"""Offline unit tests for scripts/jev_adapter.py.
+
+Uses only stdlib unittest + unittest.mock. Zero network, zero real API keys.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+from urllib import error as urllib_error
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import jev_adapter  # noqa: E402
+
+
+class _FakeHTTPResponse:
+    """Minimal context-manager mock for urllib.request.urlopen responses."""
+
+    def __init__(self, body: bytes | str, status: int = 200, headers: dict | None = None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self._fp = io.BytesIO(body)
+        self.status = status
+        self.headers = headers or {}
+
+    def read(self, amt: int = -1) -> bytes:
+        return self._fp.read(amt)
+
+    def getcode(self) -> int:
+        return self.status
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._fp.close()
+
+
+def _make_http_error(code: int, body: str = "{}", headers: dict | None = None) -> urllib_error.HTTPError:
+    return urllib_error.HTTPError(
+        url="https://api.example.invalid/v1/systemone",
+        code=code,
+        msg=f"HTTP {code}",
+        hdrs=headers or {},
+        fp=io.BytesIO(body.encode("utf-8")),
+    )
+
+
+def _ok_systemone_payload(model: str = "jev-1.16.0", answers: list | None = None) -> dict:
+    return {
+        "model": model,
+        "usage": {"input_tokens": 42},
+        "answers": answers
+        if answers is not None
+        else [
+            {"id": "q1", "type": "noul", "probability": 0.85},
+            {"id": "q2", "type": "choice", "probabilities": {"a": 0.8, "b": 0.2}},
+        ],
+    }
+
+
+class TestIsConfigured(unittest.TestCase):
+    def test_unset(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(jev_adapter.is_configured())
+
+    def test_whitespace_only(self):
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "   \t\n  "}, clear=True):
+            self.assertFalse(jev_adapter.is_configured())
+
+    def test_bom_only(self):
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "\ufeff\ufeff   "}, clear=True):
+            self.assertFalse(jev_adapter.is_configured())
+
+    def test_valid_key(self):
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "test-fake-key-123"}, clear=True):
+            self.assertTrue(jev_adapter.is_configured())
+
+
+class TestStateDigest(unittest.TestCase):
+    def test_deterministic_for_reordered_keys(self):
+        a = {"z": 1, "a": {"y": 2, "x": 3}}
+        b = {"a": {"x": 3, "y": 2}, "z": 1}
+        self.assertEqual(jev_adapter.compute_state_digest(a), jev_adapter.compute_state_digest(b))
+
+    def test_sensitive_to_value_changes(self):
+        a = {"k": "v1"}
+        b = {"k": "v2"}
+        self.assertNotEqual(jev_adapter.compute_state_digest(a), jev_adapter.compute_state_digest(b))
+
+
+class TestRequestHygiene(unittest.TestCase):
+    def _validate(self, payload):
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
+            with mock.patch("urllib.request.urlopen") as m_open:
+                res = jev_adapter.ask_pack(payload, questions=[{"id": "q1", "type": "noul", "prompt": "?"}])
+                m_open.assert_not_called()
+                return res
+
+    def test_rejects_nan(self):
+        res = self._validate({"x": math.nan})
+        self.assertEqual(res.status, "invalid")
+
+    def test_rejects_infinity(self):
+        res = self._validate({"x": math.inf})
+        self.assertEqual(res.status, "invalid")
+
+    def test_rejects_neg_infinity(self):
+        res = self._validate({"x": -math.inf})
+        self.assertEqual(res.status, "invalid")
+
+    def test_rejects_deep_nesting(self):
+        obj: dict = {"leaf": 1}
+        for _ in range(70):
+            obj = {"n": obj}
+        res = self._validate(obj)
+        self.assertEqual(res.status, "invalid")
+
+    def test_rejects_oversized_body(self):
+        big = {"blob": "a" * (32 * 1024 * 1024 + 16)}
+        res = self._validate(big)
+        self.assertEqual(res.status, "invalid")
+
+
+class TestAskPackHappyPathAndCache(unittest.TestCase):
+    def test_happy_path_and_digest_cache_hit(self):
+        seen_requests = []
+        cache: dict = {}
+
+        def fake_urlopen(req, timeout=None):
+            seen_requests.append(req)
+            return _FakeHTTPResponse(json.dumps(_ok_systemone_payload()))
+
+        state = {"task": "route", "score": 0.5}
+        questions = [
+            {"id": "q1", "type": "noul", "prompt": "Is valid?"},
+            {"id": "q2", "type": "choice", "criteria": ["a", "b"], "prompt": "Pick one"},
+        ]
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-bearer-token"}, clear=True):
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                r1 = jev_adapter.ask_pack(state, questions=questions, cache=cache)
+                r2 = jev_adapter.ask_pack(state, questions=questions, cache=cache)
+
+        self.assertEqual(len(seen_requests), 1, "Second call with same digest should hit cache")
+        req = seen_requests[0]
+        self.assertTrue(req.full_url.endswith("/v1/systemone"))
+        self.assertEqual(req.get_method(), "POST")
+        auth = req.get_header("Authorization") or req.headers.get("Authorization")
+        self.assertEqual(auth, "Bearer fake-bearer-token")
+        sent_body = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(sent_body.get("model"), "jev-1.16.0")
+
+        self.assertEqual(r1.status, "ok")
+        self.assertEqual(r1.answered_model, "jev-1.16.0")
+        self.assertEqual(r1.input_tokens, 42)
+        self.assertEqual(r1.state_digest, jev_adapter.compute_state_digest(state))
+        self.assertEqual(r2.state_digest, r1.state_digest)
+
+
+class TestMissingApiKey(unittest.TestCase):
+    def test_missing_api_key(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch("urllib.request.urlopen") as m_open:
+                res = jev_adapter.ask_pack({"k": 1}, questions=[{"id": "q1", "type": "noul", "prompt": "?"}])
+                m_open.assert_not_called()
+        self.assertEqual(res.status, "unavailable")
+        self.assertEqual(res.fallback_reason, "missing_api_key")
+
+
+class TestHTTPErrorsAndRetries(unittest.TestCase):
+    def _run_with_side_effect(self, side_effect, **kwargs):
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
+            with mock.patch("time.sleep") as m_sleep:
+                with mock.patch("urllib.request.urlopen", side_effect=side_effect) as m_open:
+                    res = jev_adapter.ask_pack(
+                        {"err_case": id(side_effect)},
+                        questions=[{"id": "q1", "type": "noul", "prompt": "?"}],
+                        **kwargs,
+                    )
+                    return res, m_open.call_count, m_sleep.call_args_list
+
+    def test_client_errors_no_retry_invalid(self):
+        for code in (400, 413, 415, 422):
+            with self.subTest(code=code):
+                res, calls, _ = self._run_with_side_effect([_make_http_error(code)])
+                self.assertEqual(calls, 1)
+                self.assertEqual(res.status, "invalid")
+
+    def test_401_no_retry_auth_failed(self):
+        res, calls, _ = self._run_with_side_effect([_make_http_error(401)])
+        self.assertEqual(calls, 1)
+        self.assertEqual(res.status, "unavailable")
+        self.assertEqual(res.fallback_reason, "auth_failed")
+
+    def test_429_retries_with_retry_after_and_exhausts(self):
+        err = _make_http_error(429, headers={"Retry-After": "2"})
+        res, calls, sleeps = self._run_with_side_effect([err, err, err, err, err])
+        self.assertGreater(calls, 1)
+        self.assertTrue(len(sleeps) >= 1)
+        self.assertEqual(res.status, "unavailable")
+        self.assertEqual(res.fallback_reason, "http_429")
+
+    def test_529_retries_with_backoff_and_exhausts(self):
+        err = _make_http_error(529)
+        res, calls, sleeps = self._run_with_side_effect([err, err, err, err, err])
+        self.assertGreater(calls, 1)
+        self.assertTrue(len(sleeps) >= 1)
+        self.assertEqual(res.status, "unavailable")
+
+    def test_network_urlerror_and_timeout(self):
+        for exc in (urllib_error.URLError("dns failure"), TimeoutError("timed out")):
+            with self.subTest(exc=type(exc).__name__):
+                res, _, _ = self._run_with_side_effect([exc, exc, exc, exc, exc])
+                self.assertEqual(res.status, "unavailable")
+
+
+class TestResponseValidation(unittest.TestCase):
+    def _ask_with_raw(self, raw_body: str):
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
+            with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(raw_body)):
+                return jev_adapter.ask_pack(
+                    {"resp_case": hash(raw_body)},
+                    questions=[{"id": "q1", "type": "noul", "prompt": "?"}],
+                )
+
+    def test_missing_model_is_invalid(self):
+        res = self._ask_with_raw(json.dumps({"usage": {"input_tokens": 1}, "answers": []}))
+        self.assertEqual(res.status, "invalid")
+
+    def test_non_finite_float_is_invalid(self):
+        res = self._ask_with_raw('{"model":"jev-1.16.0","answers":[{"id":"q1","probability":NaN}]}')
+        self.assertEqual(res.status, "invalid")
+
+    def test_probability_out_of_range_is_invalid(self):
+        for bad_p in (-0.1, 1.2):
+            with self.subTest(p=bad_p):
+                body = json.dumps({"model": "jev-1.16.0", "answers": [{"id": "q1", "probability": bad_p}]})
+                res = self._ask_with_raw(body)
+                self.assertEqual(res.status, "invalid")
+
+
+class TestAgentNativeHelpers(unittest.TestCase):
+    def test_check_companion_noul(self):
+        self.assertEqual(jev_adapter.check_companion_noul(0.85), "yes")
+        self.assertEqual(jev_adapter.check_companion_noul(0.15), "no")
+        self.assertEqual(jev_adapter.check_companion_noul(0.50), "uncertain")
+
+    def test_choice_separation(self):
+        p_max, ratio = jev_adapter.choice_separation({"a": 0.75, "b": 0.25})
+        self.assertAlmostEqual(p_max, 0.75)
+        self.assertAlmostEqual(ratio, 3.0)
+
+        p_max_zero, ratio_zero = jev_adapter.choice_separation({"a": 1.0, "b": 0.0})
+        self.assertAlmostEqual(p_max_zero, 1.0)
+        self.assertIsNone(ratio_zero)
+
+    def test_score_mad_confidence_unimodal_vs_bimodal(self):
+        unimodal = jev_adapter.score_mad_confidence([0.0, 0.0, 1.0, 0.0, 0.0])
+        bimodal = jev_adapter.score_mad_confidence([0.5, 0.0, 0.0, 0.0, 0.5])
+        self.assertGreater(unimodal, bimodal)
+
+    def test_verify_order_flags_disagreement(self):
+        responses = [
+            _FakeHTTPResponse(
+                json.dumps(
+                    {
+                        "model": "jev-1.16.0",
+                        "usage": {"input_tokens": 10},
+                        "answers": [{"id": "q1", "type": "choice", "probabilities": {"a": 0.9, "b": 0.1}}],
+                    }
+                )
+            ),
+            _FakeHTTPResponse(
+                json.dumps(
+                    {
+                        "model": "jev-1.16.0",
+                        "usage": {"input_tokens": 10},
+                        "answers": [{"id": "q1", "type": "choice", "probabilities": {"a": 0.1, "b": 0.9}}],
+                    }
+                )
+            ),
+        ]
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
+            with mock.patch("urllib.request.urlopen", side_effect=responses):
+                res = jev_adapter.ask_pack(
+                    {"order_test": 1},
+                    questions=[{"id": "q1", "type": "choice", "criteria": ["a", "b"], "prompt": "?"}],
+                    verify_order=True,
+                )
+        self.assertIsNotNone(res.answer)
+        self.assertTrue(res.answer.get("review_needed"))
+
+
+class TestListModels(unittest.TestCase):
+    def test_list_models_mocked_get(self):
+        seen = []
+
+        def fake_urlopen(req, timeout=None):
+            seen.append(req)
+            return _FakeHTTPResponse(json.dumps({"data": [{"id": "jev-1.16.0"}]}))
+
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                res = jev_adapter.list_models()
+
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].full_url.endswith("/v1/models"))
+        self.assertEqual(seen[0].get_method(), "GET")
+        self.assertIn("jev-1.16.0", json.dumps(res))
+
+
+class TestClassifyRoutingFallback(unittest.TestCase):
+    def test_merge_on_ok_vs_fallback_on_unavailable(self):
+        local = {"route": "default", "confidence": 0.5}
+        ok_decision = jev_adapter.JevDecision(
+            status="ok",
+            answer={"model": "jev-1.16.0", "answers": [{"id": "q1", "probability": 0.9}]},
+            requested_model="jev-1.16.0",
+            answered_model="jev-1.16.0",
+            state_digest="abc",
+            latency_ms=10,
+            attempts=1,
+            input_tokens=5,
+            fallback_reason=None,
+        )
+        merged = jev_adapter.classify_routing_fallback(ok_decision, local)
+        self.assertEqual(merged.get("jev_status"), "ok")
+        self.assertEqual(merged.get("routing_source"), "jev")
+
+        unavail_decision = jev_adapter.JevDecision(
+            status="unavailable",
+            answer=None,
+            requested_model="jev-1.16.0",
+            answered_model=None,
+            state_digest="abc",
+            latency_ms=0,
+            attempts=0,
+            input_tokens=None,
+            fallback_reason="missing_api_key",
+        )
+        fell_back = jev_adapter.classify_routing_fallback(unavail_decision, local)
+        self.assertEqual(fell_back.get("route"), "default")
+        self.assertEqual(fell_back.get("jev_status"), "unavailable")
+        self.assertEqual(fell_back.get("jev_fallback_reason"), "missing_api_key")
+        self.assertEqual(fell_back.get("routing_source"), "local")
+
+
+class TestCLIDryRun(unittest.TestCase):
+    def test_cli_dry_run_default_no_network(self):
+        script = SCRIPTS_DIR / "jev_adapter.py"
+        env = {k: v for k, v in os.environ.items() if k != "JEV_API_KEY"}
+        proc = subprocess.run(
+            [sys.executable, str(script), "--dry-run"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("dry", (proc.stdout + proc.stderr).lower())
+
+
+class TestKeyResolutionAndCLI(unittest.TestCase):
+    def test_key_resolution_priority_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_key_file = tmp_path / "env_key.txt"
+            env_key_file.write_text("\ufefffrom-env-file-key\n", encoding="utf-8")
+
+            local_key_file = tmp_path / "local_key.txt"
+            local_key_file.write_text("from-local-config-key\n", encoding="utf-8")
+
+            ops_dir = tmp_path / ".ops"
+            ops_dir.mkdir(parents=True, exist_ok=True)
+            local_cfg = ops_dir / "fractalpus.local.json"
+            local_cfg.write_text(json.dumps({"jev_key_file": str(local_key_file)}), encoding="utf-8")
+
+            # (a) env wins over env_file and local_config
+            with mock.patch.dict(
+                os.environ,
+                {"JEV_API_KEY": "from-env-key", "JEV_API_KEY_FILE": str(env_key_file)},
+                clear=True,
+            ):
+                key, source = jev_adapter.resolve_api_key(local_config_path=local_cfg)
+                self.assertEqual(key, "from-env-key")
+                self.assertEqual(source, "env")
+
+            # (b) env_file wins over local_config
+            with mock.patch.dict(
+                os.environ,
+                {"JEV_API_KEY_FILE": str(env_key_file)},
+                clear=True,
+            ):
+                key, source = jev_adapter.resolve_api_key(local_config_path=local_cfg)
+                self.assertEqual(key, "from-env-file-key")
+                self.assertEqual(source, "env_file")
+
+            # (c) local_config used when env and env_file unset
+            with mock.patch.dict(os.environ, {}, clear=True):
+                key, source = jev_adapter.resolve_api_key(local_config_path=local_cfg)
+                self.assertEqual(key, "from-local-config-key")
+                self.assertEqual(source, "local_config")
+
+            # (d) none when all absent
+            local_cfg.unlink()
+            with mock.patch.dict(os.environ, {}, clear=True):
+                key, source = jev_adapter.resolve_api_key(local_config_path=local_cfg)
+                self.assertIsNone(key)
+                self.assertEqual(source, "none")
+
+    def test_configure_key_from_file_does_not_leak_secret(self):
+        secret_value = "FAKE_TEST_SECRET_DO_NOT_PRINT_987654"
+        script = SCRIPTS_DIR / "jev_adapter.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            key_file = tmp_path / "fake_key.txt"
+            key_file.write_text(f"\ufeff{secret_value}\n", encoding="utf-8")
+
+            env = {k: v for k, v in os.environ.items() if k not in ("JEV_API_KEY", "JEV_API_KEY_FILE")}
+            proc = subprocess.run(
+                [sys.executable, str(script), "configure-key", "--from-file", str(key_file)],
+                capture_output=True,
+                text=True,
+                cwd=str(tmp_path),
+                env=env,
+                timeout=15,
+            )
+            combined = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 0, msg=combined)
+            self.assertNotIn(secret_value, combined)
+            self.assertIn("configured", combined.lower())
+
+    def test_status_subcommand_no_secret_leak(self):
+        secret_value = "FAKE_STATUS_SECRET_SHOULD_NEVER_PRINT"
+        script = SCRIPTS_DIR / "jev_adapter.py"
+        env = {k: v for k, v in os.environ.items() if k != "JEV_API_KEY_FILE"}
+        env["JEV_API_KEY"] = secret_value
+        proc = subprocess.run(
+            [sys.executable, str(script), "status"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        combined = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, msg=combined)
+        self.assertNotIn(secret_value, combined)
+        self.assertIn("jev-1.16.0", combined)
+        self.assertIn("env", combined)
+
+
+if __name__ == "__main__":
+    unittest.main()

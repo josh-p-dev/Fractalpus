@@ -540,7 +540,30 @@ class TestFractalTopologyGuard:
             assert rem["terminationBehavior"] == ""
             assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 1}) == {}
 
-        for lvl in ("L2", "worker"):
+        l2_art = tmp_path / "l2_rem_art"
+        l2_rem = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(l2_art),
+            "invocationNum": 0,
+        })
+        l2_msg = l2_rem["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "[FRACTAL-TOPOLOGY GUARD]" in l2_msg
+        assert "L2->L3" in l2_msg
+        assert len(l2_msg.splitlines()) == 4
+        assert "escape hatch" in l2_msg.lower()
+        assert "invoke_subagent" in l2_msg and "swarm" in l2_msg
+        assert "org_bus.py launch-one --level L3" in l2_msg
+        assert "verifier" in l2_msg.lower()
+        assert l2_rem["terminationBehavior"] == ""
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(l2_art),
+            "invocationNum": 1,
+        }) == {}
+
+        for lvl in ("L3", "worker"):
             assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0}) == {}
 
     def test_subprocess_cli_and_self_test(self, tmp_path: Path) -> None:
@@ -785,6 +808,324 @@ class TestFractalTopologyGuard:
                 "toolCall": {"name": "write_file", "args": {"Path": str(repo / "src" / "app.py")}},
             })
             assert deny_parent["decision"] == "deny", f"{lvl} artifact==parent allowed src/app.py: {deny_parent}"
+
+    def test_l3_normalization_and_fanout_law_compat(self, tmp_path: Path) -> None:
+        repo = tmp_path / "l3_repo"
+        ops = repo / ".ops"
+        ops.mkdir(parents=True)
+        cwd = str(repo)
+
+        for raw_lvl in ("L3", "l3", "level-3", "level_3", "level3", "level 3", "3"):
+            assert fractal_topology_guard._normalize_level(raw_lvl) == "L3"
+            assert fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": raw_lvl,
+                "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "impl.py")}},
+            }) == {"decision": "allow"}
+            assert fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": raw_lvl,
+                "toolCall": {"name": "swarm", "args": {"action": "add", "name": "sub-1"}},
+            }) == {"decision": "allow"}
+            assert fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": raw_lvl,
+                "toolCall": {"name": "invoke_subagent", "args": {"Role": "Verifier"}},
+            }) == {"decision": "allow"}
+
+        # L2 dual-mode law "org_bus:L3|swarm:worker" must NOT block swarm add or trigger L0/L1 reminder
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"topology": {"fanout_law": {"L2": "org_bus:L3|swarm:worker", "L3": "swarm:subagent"}}}),
+            encoding="utf-8",
+        )
+        l2_art = tmp_path / "l2_dual_art"
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(l2_art),
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "worker-1"}},
+        }) == {"decision": "allow"}
+        rem = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(l2_art),
+            "invocationNum": 0,
+        })
+        assert "L2->L3 Decomposition Contract" in rem["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        # Strict L2 law without |swarm: still blocks swarm add
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"topology": {"fanout_law": {"L2": "org_bus:L3"}}}),
+            encoding="utf-8",
+        )
+        strict_swarm = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(l2_art),
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "worker-2"}},
+        })
+        assert strict_swarm["decision"] == "deny"
+        assert "launch-one --level L3" in strict_swarm["reason"]
+
+    def test_l2_sidecar_nudge_strict_sniper_and_delegation(self, tmp_path: Path) -> None:
+        repo = tmp_path / "l2_sidecar_repo"
+        ops = repo / ".ops"
+        ops.mkdir(parents=True)
+        cwd = str(repo)
+
+        # Concern bucket classifier checks
+        assert fractal_topology_guard._classify_concern_bucket("scripts/org_bus.py") == "code"
+        assert fractal_topology_guard._classify_concern_bucket("crates/core/lib.rs") == "code"
+        assert fractal_topology_guard._classify_concern_bucket("app/index.ts") == "code"
+        assert fractal_topology_guard._classify_concern_bucket("tests/test_hooks_e2e.py") == "tests"
+        assert fractal_topology_guard._classify_concern_bucket("pkg/foo_test.py") == "tests"
+        assert fractal_topology_guard._classify_concern_bucket("docs/guide.md") == "docs"
+        assert fractal_topology_guard._classify_concern_bucket("pcp/levels/l3.md") == "docs"
+        assert fractal_topology_guard._classify_concern_bucket("README.md") == "docs"
+        assert fractal_topology_guard._classify_concern_bucket("fractalpus.config.json") == "config"
+        assert fractal_topology_guard._classify_concern_bucket("pyproject.toml") == "config"
+
+        # Default nudge mode: 1 file + metadata edits stay silent; 2nd concern via apply_patch queues nudge
+        art = tmp_path / "nudge_art"
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / ".ops" / "plan.md")}},
+        }) == {"decision": "allow"}
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "a.py")}},
+        }) == {"decision": "allow"}
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art),
+            "invocationNum": 1,
+        }) == {}
+
+        # Crossing edit with impulse pattern still emits Impulse-Gate AND queues pending_nudge
+        cross_res = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art),
+            "toolCall": {
+                "name": "edit_file",
+                "args": {"Path": str(repo / "tests" / "test_a.py"), "Replacement": "time.sleep(0.1)"},
+            },
+        })
+        assert "[IMPULSE-GATE — CURE THE SOURCE]" in cross_res["injectSteps"][0]["systemMessage"]["systemMessage"]
+        state_file = art / "scratch" / ".topology_l2_state.json"
+        assert state_file.is_file()
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        assert state["pending_nudge"] is True
+        assert sorted(state["concern_buckets"]) == ["code", "tests"]
+
+        nudge = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art),
+            "invocationNum": 2,
+        })
+        nudge_msg = nudge["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "[FRACTAL-TOPOLOGY L2->L3 NUDGE]" in nudge_msg
+        assert "org_bus.py launch-one --level L3" in nudge_msg
+        assert "invoke_subagent" in nudge_msg
+        assert "verifier" in nudge_msg.lower()
+        assert json.loads(state_file.read_text(encoding="utf-8"))["pending_nudge"] is False
+
+        # Concern-only threshold crossing when soft_limit is raised to 5
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"topology": {"l2_direct_edit_soft_limit": 5}}),
+            encoding="utf-8",
+        )
+        art_c = tmp_path / "concern_art"
+        patch = "\n".join([
+            "*** Begin Patch",
+            "*** Update File: scripts/m.py",
+            "*** Update File: docs/m.md",
+            "*** End Patch",
+        ])
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art_c),
+            "toolCall": {"name": "apply_patch", "args": {"patch": patch}},
+        }) == {"decision": "allow"}
+        assert json.loads((art_c / "scratch" / ".topology_l2_state.json").read_text(encoding="utf-8"))["pending_nudge"] is True
+
+        # Strict mode blocks crossing edit until L3/subagent delegation; verifier_spawned tracks role/name
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"topology": {"l2_enforce_mode": "strict"}}),
+            encoding="utf-8",
+        )
+        art_s = tmp_path / "strict_art"
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art_s),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "s1.py")}},
+        }) == {"decision": "allow"}
+        blocked = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art_s),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "s2.py"), "Replacement": "time.sleep(1)"}},
+        })
+        assert blocked["decision"] == "deny"
+        assert "[FRACTAL-TOPOLOGY GUARD] STRICT L2->L3 BLOCK" in blocked["reason"]
+        # Non-verifier worker brief mentioning "verify" must NOT set verifier_spawned
+        fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art_s),
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "l3-impl", "brief": "verify locally"}},
+        })
+        s_state = json.loads((art_s / "scratch" / ".topology_l2_state.json").read_text(encoding="utf-8"))
+        assert s_state["l3_delegations"] == 1 and s_state["verifier_spawned"] is False
+        # Unlocked after delegation
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art_s),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "s2.py")}},
+        }) == {"decision": "allow"}
+        # Skeptic subagent sets verifier_spawned
+        fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art_s),
+            "toolCall": {"name": "invoke_subagent", "args": {"Role": "Skeptic Reviewer"}},
+        })
+        s_state2 = json.loads((art_s / "scratch" / ".topology_l2_state.json").read_text(encoding="utf-8"))
+        assert s_state2["l3_delegations"] == 2 and s_state2["verifier_spawned"] is True
+
+        # Shift card sniper:true allows <=2 files even in strict mode, blocks on 3rd
+        art_sn = tmp_path / "sniper_art"
+        card_dir = art_sn / "scratch"
+        card_dir.mkdir(parents=True)
+        (card_dir / "pcp_card.json").write_text(
+            json.dumps({
+                "conversation_id": "cid-sniper-test",
+                "level": "L2",
+                "role": "builder",
+                "sniper": True,
+            }),
+            encoding="utf-8",
+        )
+        for rel in ("scripts/sn1.py", "scripts/sn2.py"):
+            assert fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "conversationId": "cid-sniper-test",
+                "artifactDirectoryPath": str(art_sn),
+                "toolCall": {"name": "edit_file", "args": {"Path": str(repo / rel)}},
+            }) == {"decision": "allow"}
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "conversationId": "cid-sniper-test",
+            "artifactDirectoryPath": str(art_sn),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "sn3.py")}},
+        })["decision"] == "deny"
+
+        # Off mode disables L2 PreInvocation reminder and sidecar enforcement
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"topology": {"l2_enforce_mode": "off"}}),
+            encoding="utf-8",
+        )
+        art_off = tmp_path / "off_art"
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art_off),
+            "invocationNum": 0,
+        }) == {}
+        for rel in ("scripts/o1.py", "scripts/o2.py", "docs/o.md"):
+            assert fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": "L2",
+                "artifactDirectoryPath": str(art_off),
+                "toolCall": {"name": "edit_file", "args": {"Path": str(repo / rel)}},
+            }) == {"decision": "allow"}
+        assert not (art_off / "scratch" / ".topology_l2_state.json").exists()
+
+        # Unwritable artifactDirectoryPath falls back to tempdir cleanly
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"topology": {"l2_enforce_mode": "nudge"}}),
+            encoding="utf-8",
+        )
+        bad_art = tmp_path / "not_a_dir"
+        bad_art.write_text("file", encoding="utf-8")
+        fb_cid = f"cid-fb-{os.getpid()}"
+        fb_path = fractal_topology_guard._l2_temp_state_path({"conversationId": fb_cid})
+        try:
+            for rel in ("scripts/f1.py", "tests/test_f1.py"):
+                assert fractal_topology_guard.handle_payload({
+                    "cwd": cwd,
+                    "level": "L2",
+                    "conversationId": fb_cid,
+                    "artifactDirectoryPath": str(bad_art),
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(repo / rel)}},
+                }) == {"decision": "allow"}
+            assert fb_path.is_file()
+            fb_nudge = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": "L2",
+                "conversationId": fb_cid,
+                "artifactDirectoryPath": str(bad_art),
+                "invocationNum": 1,
+            })
+            assert "[FRACTAL-TOPOLOGY L2->L3 NUDGE]" in fb_nudge["injectSteps"][0]["systemMessage"]["systemMessage"]
+        finally:
+            fb_path.unlink(missing_ok=True)
+
+    def test_l4_launch_hard_blocked_at_all_levels(self, tmp_path: Path) -> None:
+        repo = tmp_path / "l4_repo"
+        repo.mkdir()
+        cwd = str(repo)
+
+        bad_cmds = (
+            "python -B scripts/org_bus.py launch-one --level L4 --role builder",
+            "python -B scripts/org_bus.py launch-one --level=L5 --role builder",
+            "fractalpus bus launch --level level-4",
+            'fractalpus bus launch-one --level "level_4" --role builder',
+            "python scripts/org_bus.py launch-one --level level4",
+            "python scripts/org_bus.py launch-batch --level 4 --manifest m.json",
+            "gh pr create --title x; python scripts/org_bus.py launch-one --level L4",
+        )
+        for lvl in ("L0", "L1", "L2", "L3", "worker"):
+            for cmd in bad_cmds:
+                res = fractal_topology_guard.handle_payload({
+                    "cwd": cwd,
+                    "level": lvl,
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                })
+                assert res["decision"] == "deny", (lvl, cmd, res)
+                assert "[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: Depth > L3 (L4+) is forbidden" in res["reason"]
+
+        for tool_name in ("bash", "shell", "exec_command", "terminal", "powershell", "cmd"):
+            res = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": "L3",
+                "tool_name": tool_name,
+                "tool_input": {"command": "python scripts/org_bus.py launch-one --level L4"},
+            })
+            assert res["hookSpecificOutput"]["permissionDecision"] == "deny", (tool_name, res)
+
+        # Valid L3 launch and harmless mentions are NOT blocked
+        for ok_cmd in (
+            "python -B scripts/org_bus.py launch-one --level L3 --role builder",
+            "python -B scripts/org_bus.py launch-one --level L2 --role builder",
+            'git commit -m "block org_bus.py launch-one --level L4"',
+            'echo "org_bus.py launch-one --level L4"',
+        ):
+            ok_res = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": "L3",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": ok_cmd}},
+            })
+            assert ok_res == {"decision": "allow"}, (ok_cmd, ok_res)
 
 
 # =============================================================================

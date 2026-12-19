@@ -9,6 +9,7 @@ Commands:
   fractalpus models set [flags]    Atomically update model tiers and/or banned models in ONE command.
   fractalpus preset <name|--list>  List or apply a preset config from examples/.
   fractalpus doctor                Validate config, git, gh CLI, hooks, and repo state.
+  fractalpus metrics               Aggregate empirical cross-wave RSI telemetry from ops artifacts.
 """
 from __future__ import annotations
 
@@ -260,6 +261,25 @@ def _try_load_profiler_module() -> Any | None:
 
         return repo_profiler
     except Exception:
+        return None
+
+
+def _try_load_rsi_metrics_module() -> Any | None:
+    """Import scripts/rsi_metrics.py via package import first, then sibling path fallback."""
+    try:
+        from scripts import rsi_metrics  # type: ignore[import-not-found]
+
+        return rsi_metrics
+    except ImportError:
+        pass
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import rsi_metrics  # type: ignore[import-not-found]
+
+        return rsi_metrics
+    except ImportError:
         return None
 
 
@@ -1702,6 +1722,29 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if has_fail else 0
 
 
+def cmd_metrics(args: argparse.Namespace) -> int:
+    rsi_metrics_mod = _try_load_rsi_metrics_module()
+    main_fn = getattr(rsi_metrics_mod, "main", None) if rsi_metrics_mod is not None else None
+    if not callable(main_fn):
+        msg = "RSI metrics module (scripts/rsi_metrics.py) is unavailable"
+        if getattr(args, "json", False):
+            print(json.dumps({"error": msg}))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    forwarded: list[str] = []
+    if args.ops_dir:
+        forwarded.extend(["--ops-dir", str(args.ops_dir)])
+    if args.json:
+        forwarded.append("--json")
+    elif args.markdown:
+        forwarded.append("--markdown")
+    out_path = getattr(args, "out", "")
+    if out_path:
+        forwarded.extend(["--out", str(out_path)])
+    return int(main_fn(forwarded))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fractalpus",
@@ -1821,6 +1864,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
     p_doctor.add_argument("--json", action="store_true", help="Output JSON.")
     p_doctor.set_defaults(func=cmd_doctor)
+
+    # metrics
+    p_metrics = sub.add_parser("metrics", help="Aggregate empirical cross-wave RSI telemetry from ops artifacts.")
+    p_metrics.add_argument(
+        "--ops-dir",
+        dest="ops_dir",
+        default="",
+        help="Path to the ops runtime directory (defaults to config paths.ops_runtime_dir if configured).",
+    )
+    metrics_fmt = p_metrics.add_mutually_exclusive_group()
+    metrics_fmt.add_argument("--json", action="store_true", help="Emit structured JSON report.")
+    metrics_fmt.add_argument("--markdown", action="store_true", help="Emit Markdown summary report (default).")
+    p_metrics.add_argument("--out", default="", help="Optional output file path (written atomically).")
+    p_metrics.set_defaults(func=cmd_metrics)
 
     return parser
 

@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -83,6 +84,81 @@ def paths_equal(a: Path, b: Path) -> bool:
         return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
     except OSError:
         return False
+
+
+def resolve_primary_repo_root(ws: Path | None) -> Path | None:
+    """Resolve the primary repository root when `ws` is inside a linked git worktree.
+
+    Uses pure-Python `.git` file (`gitdir:` + `commondir`) parsing first, then falls back
+    to `git rev-parse --git-common-dir` with a short timeout. Returns `None` if `ws` is
+    not a linked worktree or resolution fails.
+    """
+    if ws is None:
+        return None
+    try:
+        ws_res = ws.resolve()
+    except OSError:
+        return None
+
+    git_entry = ws_res / ".git"
+    common_git_dir: Path | None = None
+
+    if git_entry.is_file():
+        try:
+            text = git_entry.read_text(encoding="utf-8-sig").strip()
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.lower().startswith("gitdir:"):
+                    raw_gitdir = stripped.split(":", 1)[1].strip()
+                    if not raw_gitdir:
+                        break
+                    gd_path = Path(raw_gitdir)
+                    gd_path = gd_path.resolve() if gd_path.is_absolute() else (ws_res / gd_path).resolve()
+                    commondir_file = gd_path / "commondir"
+                    if commondir_file.is_file():
+                        raw_cd = commondir_file.read_text(encoding="utf-8-sig").strip()
+                        if raw_cd:
+                            cd_path = Path(raw_cd)
+                            common_git_dir = cd_path.resolve() if cd_path.is_absolute() else (gd_path / cd_path).resolve()
+                    elif gd_path.parent.name == "worktrees" and gd_path.parent.parent.name == ".git":
+                        common_git_dir = gd_path.parent.parent.resolve()
+                    break
+        except OSError:
+            common_git_dir = None
+
+        if common_git_dir is None:
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(ws_res), "rev-parse", "--git-common-dir"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    raw_out = (proc.stdout or "").strip()
+                    if raw_out:
+                        cd_path = Path(raw_out)
+                        common_git_dir = cd_path.resolve() if cd_path.is_absolute() else (ws_res / cd_path).resolve()
+            except (OSError, subprocess.SubprocessError):
+                common_git_dir = None
+
+    if common_git_dir is None or not common_git_dir.is_dir():
+        return None
+    if common_git_dir.name == ".git":
+        primary = common_git_dir.parent.resolve()
+        if not paths_equal(primary, ws_res):
+            return primary
+    return None
+
+
+def _workspaces_match(a: Path, b: Path) -> bool:
+    """Return True when `a` and `b` are equal or share the same primary git repo root."""
+    if paths_equal(a, b):
+        return True
+    root_a = resolve_primary_repo_root(a) or a
+    root_b = resolve_primary_repo_root(b) or b
+    return paths_equal(root_a, root_b)
 
 
 def resolve_workspace_root(
@@ -188,20 +264,27 @@ def resolve_validated_board_path(ws_root: Path) -> tuple[Path | None, str]:
     return real, "ok"
 
 
-def normalize_level(raw: str | None, default: str = "l0") -> str:
+def normalize_level(
+    raw: str | None,
+    default: str | None = None,
+    *,
+    strict: bool = False,
+) -> str | None:
     val = str(raw or "").strip().lower()
     if val in VALID_LEVELS:
         return val
-    if val in ("0", "level0", "level-0"):
+    if val in ("0", "level0", "level-0", "level_0"):
         return "l0"
-    if val in ("1", "level1", "level-1"):
+    if val in ("1", "level1", "level-1", "level_1"):
         return "l1"
-    if val in ("2", "level2", "level-2"):
+    if val in ("2", "level2", "level-2", "level_2"):
         return "l2"
     if val in ("3", "level3", "level-3", "level_3"):
         return "l3"
     if val in ("swarm", "swarm_worker", "specialist"):
         return "worker"
+    if strict:
+        raise ValueError(f"Invalid level {raw!r}; expected one of {VALID_LEVELS}.")
     return default
 
 
@@ -370,7 +453,7 @@ def mint_shift_card(
     """Mint and persist a per-shift PCP card. Raises on index write failure if strict_index=True."""
     ws = resolve_workspace_root(workspace_root)
     now = _utc_now()
-    lvl_norm = normalize_level(level)
+    lvl_norm = normalize_level(level, strict=True) if str(level or "").strip() else "l1"
     card: dict[str, Any] = {
         "schema_version": "1.0",
         "conversation_id": str(conversation_id or "").strip(),
@@ -422,7 +505,7 @@ def _card_matches_identity(card: dict[str, Any], cid: str, ws: Path | None) -> b
     card_ws = str(card.get("workspace_root") or "").strip()
     if ws is not None and card_ws:
         try:
-            if not paths_equal(Path(card_ws), ws):
+            if not _workspaces_match(Path(card_ws), ws):
                 return False
         except OSError:
             return False
@@ -470,6 +553,18 @@ def resolve_shift_card(
             _add_shift_cand("ops_runtime_shift_index", Path(rt) / "shifts" / f"{cid}.json")
         if ws is not None:
             _add_shift_cand("repo_ops_shift_index", ws / ".ops" / "shifts" / f"{cid}.json")
+        primary_ws = resolve_primary_repo_root(ws)
+        if primary_ws is not None:
+            primary_cfg = load_org_config(primary_ws)
+            p_paths_cfg = primary_cfg.get("paths") or {}
+            p_sdir_cfg = str(p_paths_cfg.get("shifts_dir") or "").strip()
+            p_resolved_sdir = resolve_shifts_dir(primary_ws, org_cfg=primary_cfg)
+            p_rt = str(p_paths_cfg.get("ops_runtime_dir") or primary_cfg.get("ops_runtime_dir") or "").strip()
+            if p_sdir_cfg:
+                _add_shift_cand("configured_shifts_index", p_resolved_sdir / f"{cid}.json")
+            if p_rt:
+                _add_shift_cand("ops_runtime_shift_index", Path(p_rt) / "shifts" / f"{cid}.json")
+            _add_shift_cand("repo_ops_shift_index", primary_ws / ".ops" / "shifts" / f"{cid}.json")
         if pdata:
             _add_shift_cand("plugin_data_shift_index", Path(pdata) / "shifts" / f"{cid}.json")
         _add_shift_cand("resolved_shifts_index", resolved_sdir / f"{cid}.json")
@@ -486,7 +581,7 @@ def resolve_shift_card(
 
     # Interactive fallback (zero manual setup for manually opened sessions)
     idef = org_cfg.get("interactive_defaults") or {}
-    def_lvl = normalize_level(idef.get("level") or org_cfg.get("default_interactive_level"), default="l0")
+    def_lvl = normalize_level(idef.get("level") or org_cfg.get("default_interactive_level"), default="l0") or "l0"
     def_role = normalize_role(idef.get("role") or org_cfg.get("default_interactive_role"), default="coordinator")
     fallback: dict[str, Any] = {
         "schema_version": "1.0",
@@ -707,7 +802,7 @@ def render_pcp(
 ) -> dict[str, Any]:
     proot = plugin_root or resolve_plugin_root()
     ws = workspace_root or resolve_workspace_root(card.get("workspace_root") or None)
-    level_key = normalize_level(card.get("level"), default="l0")
+    level_key = normalize_level(card.get("level"), default="l0") or "l0"
     role_key = normalize_role(card.get("role"), default="coordinator")
     rot_thresh = rotation_threshold if rotation_threshold is not None else get_rotation_compaction_threshold(ws)
 
@@ -971,6 +1066,9 @@ def cmd_render(args: argparse.Namespace) -> int:
     )
     if args.level:
         lvl = normalize_level(args.level)
+        if lvl is None:
+            print(json.dumps({"error": f"Invalid level: {args.level!r}"}), file=sys.stderr)
+            return 2
         card["level"] = lvl.upper() if lvl != "worker" else "worker"
     if args.role:
         card["role"] = normalize_role(args.role)

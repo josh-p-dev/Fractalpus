@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import sys
 import tempfile
@@ -37,6 +38,10 @@ import pcp_engine  # noqa: E402
 
 SCHEMA_VERSION = "1.2"
 _MAX_PENDING_CI_CHECKS = 64
+_MAX_TOUCHED_FILES = 15
+_MAX_RECENT_FAILURES = 5
+_MAX_FAILURE_CMD_CHARS = 120
+_MAX_COMPACTION_TRAIL_CHARS = 780
 _ATOMIC_REPLACE_ATTEMPTS = 5
 _ATOMIC_REPLACE_BASE_SLEEP = 0.05
 
@@ -52,6 +57,7 @@ _COMMAND_TOOL_NAMES: frozenset[str] = frozenset({
 _COMMAND_ARG_KEYS: tuple[str, ...] = ("CommandLine", "command", "cmd", "command_line", "Command")
 _FILE_EDIT_TOOL_NAMES: frozenset[str] = frozenset({
     "write_file",
+    "write_to_file",
     "edit_file",
     "write",
     "edit",
@@ -137,6 +143,9 @@ def _default_state(conv_id: str, transcript_path: str) -> dict[str, Any]:
         "ops_steps": 0,
         "strategy_steps": 0,
         "pending_ci_checks": [],
+        "pending_commands": [],
+        "touched_files": [],
+        "recent_failures": [],
         "ci_commands_seen": 0,
         "ci_failed_count": 0,
         "ci_caught": None,
@@ -152,12 +161,77 @@ def _reset_telemetry_accumulators(state: dict[str, Any]) -> None:
     state["ops_steps"] = 0
     state["strategy_steps"] = 0
     state["pending_ci_checks"] = []
+    state["pending_commands"] = []
+    state["touched_files"] = []
+    state["recent_failures"] = []
     state["ci_commands_seen"] = 0
     state["ci_failed_count"] = 0
     state["ci_caught"] = None
     state["ci_failed"] = None
     state["ci_passed"] = None
     state["telemetry_emitted_sig"] = ""
+
+
+def _normalize_touched_path(raw_path: str) -> str:
+    norm = raw_path.replace("\\", "/").strip()
+    if not norm:
+        return ""
+    norm = posixpath.normpath(norm)
+    if norm == ".":
+        return ""
+    return norm
+
+
+def _record_touched_file(touched: list[str], raw_path: str) -> None:
+    norm = _normalize_touched_path(raw_path)
+    if not norm:
+        return
+    if norm in touched:
+        touched.remove(norm)
+    touched.append(norm)
+    if len(touched) > _MAX_TOUCHED_FILES:
+        del touched[:-_MAX_TOUCHED_FILES]
+
+
+def _normalize_command_text(cmd_text: str) -> str:
+    return " ".join(cmd_text.split())[:_MAX_FAILURE_CMD_CHARS]
+
+
+def _align_pending_queues(pending_ci: list[bool], pending_cmds: list[str]) -> tuple[list[bool], list[str]]:
+    if len(pending_ci) > _MAX_PENDING_CI_CHECKS:
+        pending_ci = pending_ci[-_MAX_PENDING_CI_CHECKS:]
+    if len(pending_cmds) < len(pending_ci):
+        pending_cmds = [""] * (len(pending_ci) - len(pending_cmds)) + pending_cmds
+    elif len(pending_cmds) > len(pending_ci):
+        pending_cmds = pending_cmds[-len(pending_ci):] if pending_ci else []
+    return pending_ci, pending_cmds
+
+
+def _sanitize_recent_failures(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        ec = item.get("exit_code")
+        if not _is_int_not_bool(ec) or ec == 0:
+            continue
+        cmd = _normalize_command_text(str(item.get("cmd") or "")) or "<command>"
+        out.append({"cmd": cmd, "exit_code": ec})
+    if len(out) > _MAX_RECENT_FAILURES:
+        del out[:-_MAX_RECENT_FAILURES]
+    return out
+
+
+def _sanitize_touched_files(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            _record_touched_file(out, item)
+    return out
 
 
 def _load_state(paths: list[Path], conv_id: str, transcript_path: str) -> dict[str, Any]:
@@ -174,8 +248,17 @@ def _load_state(paths: list[Path], conv_id: str, transcript_path: str) -> dict[s
                 continue
             merged = _default_state(conv_id, transcript_path)
             merged.update(data)
-            if not isinstance(merged.get("pending_ci_checks"), list):
-                merged["pending_ci_checks"] = []
+            pending_ci = [bool(x) for x in merged["pending_ci_checks"]] if isinstance(merged.get("pending_ci_checks"), list) else []
+            pending_cmds = (
+                [_normalize_command_text(x) if isinstance(x, str) else "" for x in merged["pending_commands"]]
+                if isinstance(merged.get("pending_commands"), list)
+                else []
+            )
+            pending_ci, pending_cmds = _align_pending_queues(pending_ci, pending_cmds)
+            merged["pending_ci_checks"] = pending_ci
+            merged["pending_commands"] = pending_cmds
+            merged["touched_files"] = _sanitize_touched_files(merged.get("touched_files"))
+            merged["recent_failures"] = _sanitize_recent_failures(merged.get("recent_failures"))
             return merged
         except Exception:
             continue
@@ -225,12 +308,12 @@ def _is_ops_target_path(raw_path: str) -> bool:
     return bool(_OPS_TARGET_PATH_RE.search(norm))
 
 
-def _classify_tool_call(tool_call: dict[str, Any]) -> tuple[str, bool | None]:
-    """Classify a transcript tool_call into ('ops'|'strategy', is_ci_cmd_or_none).
+def _inspect_tool_call(tool_call: dict[str, Any]) -> tuple[str, bool | None, str, list[str]]:
+    """Inspect a transcript tool_call into (bucket, is_ci_cmd_or_none, cmd_text, edited_paths).
 
     Returns `is_ci_cmd` as a bool ONLY for command-execution calls (which yield a
     corresponding `GENERIC` record with `exit_code`); non-command tools return None
-    so `pending_ci_checks` stays FIFO-aligned with real command exit codes.
+    so `pending_ci_checks` and `pending_commands` stay FIFO-aligned with real exit codes.
     """
     raw_name = str(tool_call.get("name") or tool_call.get("tool") or "").strip().lower()
     tool_name = raw_name.rsplit(":", 1)[-1] if ":" in raw_name else raw_name
@@ -261,15 +344,16 @@ def _classify_tool_call(tool_call: dict[str, Any]) -> tuple[str, bool | None]:
 
     if tool_name in _COMMAND_TOOL_NAMES or cmd_text:
         is_ci_cmd = bool(_CI_CMD_RE.search(cmd_text)) if cmd_text else False
+        trimmed_cmd = _normalize_command_text(cmd_text)
         if cmd_text:
             if "org_bus.py" in cmd_text.lower():
                 if _ORG_BUS_LAUNCH_RE.search(cmd_text):
-                    return "strategy", is_ci_cmd
+                    return "strategy", is_ci_cmd, trimmed_cmd, []
                 if _ORG_BUS_OPS_RE.search(cmd_text):
-                    return "ops", is_ci_cmd
+                    return "ops", is_ci_cmd, trimmed_cmd, []
             if _OPS_CMD_RE.search(cmd_text):
-                return "ops", is_ci_cmd
-        return "strategy", is_ci_cmd
+                return "ops", is_ci_cmd, trimmed_cmd, []
+        return "strategy", is_ci_cmd, trimmed_cmd, []
 
     if tool_name in _FILE_EDIT_TOOL_NAMES:
         if tool_name == "apply_patch":
@@ -281,16 +365,23 @@ def _classify_tool_call(tool_call: dict[str, Any]) -> tuple[str, bool | None]:
                         break
             targets = _PATCH_TARGET_RE.findall(patch_text)
             if targets and all(_is_ops_target_path(t) for t in targets):
-                return "ops", None
-            return "strategy", None
+                return "ops", None, "", targets
+            return "strategy", None, "", targets
         for key in _PATH_ARG_KEYS:
             if key in args and isinstance(args[key], str):
                 target_path = _unwrap_arg_str(args[key])
                 if target_path:
-                    return ("ops", None) if _is_ops_target_path(target_path) else ("strategy", None)
-        return "strategy", None
+                    bucket = "ops" if _is_ops_target_path(target_path) else "strategy"
+                    return bucket, None, "", [target_path]
+        return "strategy", None, "", []
 
-    return "strategy", None
+    return "strategy", None, "", []
+
+
+def _classify_tool_call(tool_call: dict[str, Any]) -> tuple[str, bool | None]:
+    """Classify a transcript tool_call into ('ops'|'strategy', is_ci_cmd_or_none)."""
+    bucket, is_ci_cmd, _, _ = _inspect_tool_call(tool_call)
+    return bucket, is_ci_cmd
 
 
 def _scan_telemetry_delta(
@@ -314,7 +405,14 @@ def _scan_telemetry_delta(
     max_step = int(state.get("steps") or 0)
     ops_steps = int(state.get("ops_steps") or 0)
     strategy_steps = int(state.get("strategy_steps") or 0)
-    pending: list[bool] = [bool(x) for x in (state.get("pending_ci_checks") or [])]
+    raw_pending = [bool(x) for x in (state.get("pending_ci_checks") or [])]
+    raw_pending_cmds = [
+        _normalize_command_text(x) if isinstance(x, str) else ""
+        for x in (state.get("pending_commands") or [])
+    ]
+    pending, pending_cmds = _align_pending_queues(raw_pending, raw_pending_cmds)
+    touched_files = _sanitize_touched_files(state.get("touched_files"))
+    recent_failures = _sanitize_recent_failures(state.get("recent_failures"))
     ci_commands_seen = int(state.get("ci_commands_seen") or 0)
     ci_failed_count = int(state.get("ci_failed_count") or 0)
     ci_caught: bool | None = state.get("ci_caught") if isinstance(state.get("ci_caught"), bool) else None
@@ -341,19 +439,32 @@ def _scan_telemetry_delta(
             for tc in obj["tool_calls"]:
                 if not isinstance(tc, dict):
                     continue
-                bucket, is_ci_cmd = _classify_tool_call(tc)
+                bucket, is_ci_cmd, cmd_text, edited_paths = _inspect_tool_call(tc)
                 if bucket == "ops":
                     ops_steps += 1
                 else:
                     strategy_steps += 1
+                for path in edited_paths:
+                    _record_touched_file(touched_files, path)
                 if is_ci_cmd is not None:
                     pending.append(is_ci_cmd)
+                    pending_cmds.append(cmd_text)
                     if len(pending) > _MAX_PENDING_CI_CHECKS:
                         del pending[:-_MAX_PENDING_CI_CHECKS]
+                    if len(pending_cmds) > _MAX_PENDING_CI_CHECKS:
+                        del pending_cmds[:-_MAX_PENDING_CI_CHECKS]
         elif rec_type == "GENERIC":
             exit_code = obj.get("exit_code")
             if _is_int_not_bool(exit_code) and pending:
                 is_ci = pending.pop(0)
+                cmd_str = pending_cmds.pop(0) if pending_cmds else ""
+                if exit_code != 0:
+                    recent_failures.append({
+                        "cmd": (cmd_str or "<command>")[:_MAX_FAILURE_CMD_CHARS],
+                        "exit_code": exit_code,
+                    })
+                    if len(recent_failures) > _MAX_RECENT_FAILURES:
+                        del recent_failures[:-_MAX_RECENT_FAILURES]
                 if is_ci:
                     ci_commands_seen += 1
                     if exit_code != 0:
@@ -370,11 +481,191 @@ def _scan_telemetry_delta(
     state["ops_steps"] = ops_steps
     state["strategy_steps"] = strategy_steps
     state["pending_ci_checks"] = pending
+    state["pending_commands"] = pending_cmds
+    state["touched_files"] = touched_files
+    state["recent_failures"] = recent_failures
     state["ci_commands_seen"] = ci_commands_seen
     state["ci_failed_count"] = ci_failed_count
     state["ci_caught"] = ci_caught
     state["ci_failed"] = ci_failed
     state["ci_passed"] = ci_passed
+
+
+def _trim_with_ellipsis(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    return text[: limit - 3].rstrip() + "..."
+
+
+def _shorten_path_for_trail(path: str, max_len: int) -> str:
+    clean = path.replace("`", "'")
+    if len(clean) <= max_len or max_len <= 4:
+        return clean[:max_len] if max_len > 0 else ""
+    parts = clean.split("/")
+    base = parts[-1]
+    if len(base) + 4 <= max_len:
+        return f".../{base}"
+    return "..." + clean[-(max_len - 3):]
+
+
+def _format_touched_files_line(touched: list[str], budget: int) -> str:
+    if not touched or budget <= 0:
+        return ""
+    prefix = f"- **Touched files ({len(touched)}):** "
+    if len(prefix) >= budget:
+        return ""
+    avail = budget - len(prefix)
+    # Try keeping all items first; if too wide, drop oldest items with "+N older, ".
+    selected: list[str] = []
+    for start_idx in range(len(touched)):
+        subset = touched[start_idx:]
+        note = f"+{start_idx} older, " if start_idx > 0 else ""
+        rendered_items = ", ".join(f"`{p.replace(chr(96), chr(39))}`" for p in subset)
+        candidate = note + rendered_items
+        if len(candidate) <= avail:
+            selected = [candidate]
+            break
+    if selected:
+        return prefix + selected[0]
+    # Even the single newest path is too long; shorten its prefix cleanly.
+    omitted = len(touched) - 1
+    note = f"+{omitted} older, " if omitted > 0 else ""
+    item_budget = avail - len(note) - 2  # surrounding backticks
+    if item_budget <= 4:
+        # Drop the "+N older, " note if necessary to preserve the newest filename.
+        note = ""
+        item_budget = avail - 2
+    if item_budget <= 0:
+        return _trim_with_ellipsis(prefix.rstrip(), budget)
+    short_last = _shorten_path_for_trail(touched[-1], item_budget)
+    return prefix + note + f"`{short_last}`"
+
+
+def _format_recent_failures_block(failures: list[dict[str, Any]], budget: int) -> str:
+    if not failures or budget <= 0:
+        return ""
+    header = f"- **Recent failures ({len(failures)}):**"
+    if len(header) >= budget:
+        return ""
+    # Prefer keeping the newest failure records when budget is tight.
+    rem = budget - len(header)
+    kept_rev: list[str] = []
+    for item in reversed(failures):
+        ec = item["exit_code"]
+        cmd = str(item["cmd"]).replace("`", "'")
+        line_prefix = f"  - `rc={ec}` `"
+        line_suffix = "`"
+        overhead = 1 + len(line_prefix) + len(line_suffix)  # leading newline
+        if overhead >= rem:
+            if not kept_rev:
+                cmd_budget = rem - overhead
+                if cmd_budget > 0:
+                    kept_rev.append(line_prefix + _trim_with_ellipsis(cmd, cmd_budget) + line_suffix)
+            break
+        full_line = line_prefix + cmd + line_suffix
+        if 1 + len(full_line) <= rem:
+            kept_rev.append(full_line)
+            rem -= 1 + len(full_line)
+        else:
+            cmd_budget = rem - overhead
+            if not kept_rev:
+                # Guarantee at least the newest failure shows with truncated command.
+                kept_rev.append(line_prefix + _trim_with_ellipsis(cmd, cmd_budget) + line_suffix)
+                rem = 0
+            elif cmd_budget >= 24:
+                kept_rev.append(line_prefix + _trim_with_ellipsis(cmd, cmd_budget) + line_suffix)
+                rem = 0
+            break
+    if not kept_rev:
+        return ""
+    kept_rev.reverse()
+    return "\n".join([header, *kept_rev])
+
+
+def format_compaction_trail(state: dict[str, Any], max_chars: int = _MAX_COMPACTION_TRAIL_CHARS) -> str:
+    """Render a deterministic bounded markdown anchor trail (`< 800` chars).
+
+    Returns empty string when neither `touched_files` nor `recent_failures` is non-empty.
+    """
+    touched = _sanitize_touched_files(state.get("touched_files"))
+    failures = _sanitize_recent_failures(state.get("recent_failures"))
+    if not touched and not failures:
+        return ""
+    heading = "## Anchored Compaction Trail"
+    if max_chars <= len(heading):
+        return _trim_with_ellipsis(heading, max_chars)
+
+    body_budget = max_chars - len(heading) - 1  # single newline after heading
+    if touched and failures:
+        # Allocate budget proportionally while reserving room for both sections.
+        raw_fail_est = len(_format_recent_failures_block(failures, body_budget))
+        raw_touch_est = len(_format_touched_files_line(touched, body_budget))
+        if raw_fail_est + 1 + raw_touch_est <= body_budget:
+            touch_budget = raw_touch_est
+            fail_budget = raw_fail_est
+        else:
+            fail_budget = min(raw_fail_est, max(120, (body_budget - 1) * 55 // 100))
+            touch_budget = body_budget - 1 - fail_budget
+            if raw_touch_est < touch_budget:
+                fail_budget = body_budget - 1 - raw_touch_est
+                touch_budget = raw_touch_est
+        touch_block = _format_touched_files_line(touched, touch_budget)
+        fail_block = _format_recent_failures_block(failures, fail_budget)
+        parts = [heading]
+        if touch_block:
+            parts.append(touch_block)
+        if fail_block:
+            parts.append(fail_block)
+        block = "\n".join(parts)
+    elif touched:
+        touch_block = _format_touched_files_line(touched, body_budget)
+        block = f"{heading}\n{touch_block}" if touch_block else heading
+    else:
+        fail_block = _format_recent_failures_block(failures, body_budget)
+        block = f"{heading}\n{fail_block}" if fail_block else heading
+
+    if len(block) > max_chars:
+        return _trim_with_ellipsis(block, max_chars)
+    return block
+
+
+def _append_compaction_trail(base_text: str, trail: str, max_chars: int) -> str:
+    """Append `trail` to `base_text` while strictly honoring `max_chars`."""
+    if not trail:
+        return base_text[:max_chars] if len(base_text) > max_chars else base_text
+    if max_chars <= 0:
+        return ""
+    if len(trail) >= max_chars:
+        return _trim_with_ellipsis(trail, max_chars)
+    combined = f"{base_text}\n\n{trail}" if base_text else trail
+    if len(combined) <= max_chars:
+        return combined
+
+    budget_for_base = max_chars - len(trail) - 2
+    if budget_for_base <= 0:
+        return _trim_with_ellipsis(trail, max_chars)
+
+    marker = "\n\n## [SHIFT_ROTATION_TRIGGER]"
+    idx = base_text.find(marker)
+    if idx != -1:
+        footer = base_text[idx:]
+        head = base_text[:idx]
+        head_budget = budget_for_base - len(footer)
+        if head_budget > 0:
+            result = f"{_trim_with_ellipsis(head, head_budget)}{footer}\n\n{trail}"
+        else:
+            keep_footer = base_text[idx + 2 :]
+            result = f"{_trim_with_ellipsis(keep_footer, budget_for_base)}\n\n{trail}"
+    else:
+        result = f"{_trim_with_ellipsis(base_text, budget_for_base)}\n\n{trail}"
+
+    if len(result) > max_chars:
+        return result[:max_chars]
+    return result
 
 
 def build_telemetry_snapshot(state: dict[str, Any], conversation_id: str = "") -> dict[str, Any]:
@@ -546,6 +837,10 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
         output_format="markdown",
     )
 
+    max_pcp_chars = int(getattr(pcp_engine, "MAX_PCP_CHARS", 8192))
+    trail = format_compaction_trail(state, max_chars=_MAX_COMPACTION_TRAIL_CHARS)
+    final_text = _append_compaction_trail(rendered["text"], trail, max_pcp_chars)
+
     if telemetry_changed:
         wrote = _write_telemetry_sidecar(card, conv_id, snapshot)
         if wrote is not False:
@@ -558,7 +853,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     _save_state(state_paths, state)
 
     return {
-        "injectSteps": [{"systemMessage": {"systemMessage": rendered["text"]}}],
+        "injectSteps": [{"systemMessage": {"systemMessage": final_text}}],
         "terminationBehavior": "",
     }
 
@@ -646,7 +941,104 @@ def _run_self_test() -> int:
         r3 = handle_pre_invocation(dict(base_payload, invocationNum=0, initialNumSteps=20))
         assert "checkpoint_step=19" in r3["injectSteps"][0]["systemMessage"]["systemMessage"], r3
 
-    print(f"PASS: all 7 pcp_recovery_hook checks verified (in-process fast-path={dt_ms:.2f} ms, RUNNING ignored, mid-turn CP#1, debounce, CP#2 rotation, transcript-replace reset).")
+        # 8. Anchored compaction trail: 15-cap dedup touched_files, 5-cap recent_failures, <800 chars, <=MAX_PCP_CHARS, reset
+        tr_trail = Path(td) / "transcript_trail.jsonl"
+        cid_trail = "conv-pcp-trail-1"
+        art_trail = Path(td) / "art_trail"
+        pcp_engine.mint_shift_card(
+            conversation_id=cid_trail,
+            level="L2",
+            role="builder",
+            slot="l2_trail_test",
+            parent_conversation_id="conv-l1",
+            workspace_root=root,
+            custom_pins=["Keep compaction trail intact"],
+            strict_index=True,
+        )
+        tool_calls: list[dict[str, Any]] = []
+        # Edit 18 distinct files (mix backslashes + ./ prefix) and re-edit file_00 to verify LRU dedup
+        for i in range(18):
+            if i == 0:
+                p = r".\src\mod_00.py"
+            else:
+                p = f"src/mod_{i:02d}.py"
+            tool_calls.append({"name": "write_to_file", "args": {"Path": p}})
+        tool_calls.append({"name": "apply_patch", "args": {"patch": "*** Begin Patch\n*** Update File: src/mod_00.py\n*** End Patch"}})
+        # Emit 7 commands: 6 non-zero failures + 1 zero exit (must keep last 5 non-zero)
+        exit_codes: list[int] = []
+        for i in range(7):
+            cmd = f"pytest tests/test_case_{i:02d}.py " + ("--verbose " * 15)
+            tool_calls.append({"name": "run_command", "args": {"CommandLine": cmd}})
+            exit_codes.append(0 if i == 3 else (i + 1))
+
+        lines = [json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": tool_calls})]
+        for idx, ec in enumerate(exit_codes, start=2):
+            lines.append(json.dumps({"step_index": idx, "source": "MODEL", "type": "GENERIC", "exit_code": ec}))
+        lines.append(json.dumps({
+            "step_index": 20, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "cp-trail",
+        }))
+        tr_trail.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        trail_payload = {
+            "conversationId": cid_trail,
+            "transcriptPath": str(tr_trail),
+            "artifactDirectoryPath": str(art_trail),
+            "cwd": str(root),
+            "invocationNum": 0,
+            "initialNumSteps": 21,
+        }
+        r_trail = handle_pre_invocation(trail_payload)
+        msg_trail = r_trail["injectSteps"][0]["systemMessage"]["systemMessage"]
+        max_pcp = int(getattr(pcp_engine, "MAX_PCP_CHARS", 8192))
+        assert len(msg_trail) <= max_pcp, f"Exceeded MAX_PCP_CHARS: {len(msg_trail)} > {max_pcp}"
+        assert "## Anchored Compaction Trail" in msg_trail, msg_trail
+        assert "src/mod_00.py" in msg_trail, msg_trail
+        assert "rc=7" in msg_trail, msg_trail
+
+        st_trail = _load_state(_primary_and_fallback_state_files(trail_payload), cid_trail, str(tr_trail))
+        assert len(st_trail["touched_files"]) == _MAX_TOUCHED_FILES, st_trail["touched_files"]
+        assert st_trail["touched_files"][-1] == "src/mod_00.py", st_trail["touched_files"]
+        assert "src/mod_01.py" not in st_trail["touched_files"]
+        assert "src/mod_03.py" not in st_trail["touched_files"]
+        assert "src/mod_04.py" in st_trail["touched_files"]
+        assert len(st_trail["recent_failures"]) == _MAX_RECENT_FAILURES, st_trail["recent_failures"]
+        assert [f["exit_code"] for f in st_trail["recent_failures"]] == [2, 3, 5, 6, 7], st_trail["recent_failures"]
+        assert all(len(f["cmd"]) <= _MAX_FAILURE_CMD_CHARS for f in st_trail["recent_failures"])
+
+        trail_only = format_compaction_trail(st_trail)
+        assert 0 < len(trail_only) < 800, f"Trail too long: {len(trail_only)}"
+
+        # Ensure _append_compaction_trail enforces MAX_PCP_CHARS and preserves SHIFT_ROTATION_TRIGGER
+        huge_base = "X" * 8000 + "\n\n## [SHIFT_ROTATION_TRIGGER]\nRotate now."
+        capped = _append_compaction_trail(huge_base, trail_only, max_pcp)
+        assert len(capped) <= max_pcp
+        assert "## [SHIFT_ROTATION_TRIGGER]" in capped
+        assert "## Anchored Compaction Trail" in capped
+
+        # Legacy pending_ci_checks without pending_commands stays aligned on load
+        legacy_state_path = art_trail / "scratch" / ".pcp_state.json"
+        legacy_obj = json.loads(legacy_state_path.read_text(encoding="utf-8"))
+        legacy_obj["pending_ci_checks"] = [True, False]
+        legacy_obj.pop("pending_commands", None)
+        legacy_state_path.write_text(json.dumps(legacy_obj), encoding="utf-8")
+        reloaded = _load_state([legacy_state_path], cid_trail, str(tr_trail))
+        assert len(reloaded["pending_ci_checks"]) == 2
+        assert len(reloaded["pending_commands"]) == 2
+
+        # Transcript replace resets touched_files, recent_failures, and pending_commands
+        tr_trail.write_text(
+            json.dumps({"step_index": 3, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "reset"}) + "\n",
+            encoding="utf-8",
+        )
+        r_reset = handle_pre_invocation(dict(trail_payload, initialNumSteps=4))
+        msg_reset = r_reset["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "## Anchored Compaction Trail" not in msg_reset
+        st_reset = _load_state(_primary_and_fallback_state_files(trail_payload), cid_trail, str(tr_trail))
+        assert st_reset["touched_files"] == []
+        assert st_reset["recent_failures"] == []
+        assert st_reset["pending_commands"] == []
+
+    print(f"PASS: all 8 pcp_recovery_hook checks verified (in-process fast-path={dt_ms:.2f} ms, RUNNING ignored, mid-turn CP#1, debounce, CP#2 rotation, transcript-replace reset, compaction trail buffers & caps).")
     return 0
 
 

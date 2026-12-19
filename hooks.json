@@ -113,6 +113,26 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/fractal_topology_guard.py || python3 ./hooks/fractal_topology_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/fractal_topology_guard.py || python3 ./hooks/fractal_topology_guard.py",
+            "timeout": 5
+          }
+        ]
       }
     ]
   }

@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import difflib
 import fnmatch
+import hashlib
 import html as _html
 import json
 import math
@@ -81,6 +83,14 @@ _WINDOWS_CI_TEXT_RE = re.compile(r"\bwindows\b.{0,40}\b(?:ci|winerror|symlink|bo
 _PACKAGING_TEXT_RE = re.compile(r"\b(?:pyproject\.toml|manifest\.in|wheel|sdist|packaging|setuptools)\b", re.IGNORECASE)
 
 _DEFAULT_MIN_SAMPLES: int = 3
+_SCORECARD_DOWNGRADE_MIN_TELEMETRY: int = 5
+_DEFAULT_BRAIN_DIR: Path = Path.home() / ".gemini" / "antigravity" / "brain"
+_UUID_CID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+_WAVE_NUM_RE = re.compile(r"wave[-_]?(\d+)", re.IGNORECASE)
+_THIRD_PARTY_LLAMA_RE = re.compile(r"(?:^|[-_\s])llama[-_]?(?:l)?3(?:$|[-_\s\d])", re.IGNORECASE)
 _COMPLETED_STATUSES: frozenset[str] = frozenset({"completed", "done", "succeeded", "success"})
 _FAILED_OR_BLOCKED_STATUSES: frozenset[str] = frozenset({
     "failed",
@@ -91,6 +101,8 @@ _FAILED_OR_BLOCKED_STATUSES: frozenset[str] = frozenset({
     "cancelled",
     "canceled",
 })
+_TERMINAL_STATUSES: frozenset[str] = _COMPLETED_STATUSES | _FAILED_OR_BLOCKED_STATUSES
+_EXPLICIT_LEVELS: frozenset[str] = frozenset({"L0", "L1", "L2", "L3"})
 _LIGHTWEIGHT_ROLES: frozenset[str] = frozenset({
     "chief_of_staff",
     "researcher",
@@ -195,16 +207,19 @@ def _classify_model_tier(model: str, level: str = "") -> str:
         return "l1"
     if "helium-high" in m or "helium_high" in m:
         return "l2"
-    if _L3_SUBAGENT_TOKEN_RE.search(m):
-        return "l3_subagent"
-    if _L3_TOKEN_RE.search(m):
-        return "l3"
     if "helium-medium" in m or "helium-low" in m or "helium_medium" in m or "helium_low" in m:
         if _norm_level(level) == "L3":
             return "l3"
         return "worker"
     if "astra" in m:
         return "peer_sniper"
+    # P1-E8: Exclude third-party model families like llama-l3-8b / llama3 from Fractalpus L3 tier.
+    if _THIRD_PARTY_LLAMA_RE.search(m):
+        return "other"
+    if _L3_SUBAGENT_TOKEN_RE.search(m):
+        return "l3_subagent"
+    if _L3_TOKEN_RE.search(m):
+        return "l3"
     return "other"
 
 
@@ -215,7 +230,7 @@ def _load_json_file(path: Path, warnings: list[str], ops_dir: Path) -> Any | Non
         rel = path.name
     try:
         text = path.read_text(encoding="utf-8-sig")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         warnings.append(f"unreadable_file: {rel} ({exc.__class__.__name__})")
         return None
     try:
@@ -223,6 +238,21 @@ def _load_json_file(path: Path, warnings: list[str], ops_dir: Path) -> Any | Non
     except json.JSONDecodeError as exc:
         warnings.append(f"malformed_json: {rel} (line {exc.lineno}, col {exc.colno})")
         return None
+
+
+def _unlinked_cid(path: Path, ops_dir: Path, file_wave: str, slot_fb: str, extra: str = "") -> str:
+    """Build a collision-free synthetic CID for unlinked artifacts using a sha256 path hash."""
+    try:
+        rel = _rel_label(path, ops_dir)
+    except ValueError:
+        rel = path.name
+    raw_key = f"{rel}:{extra}" if extra else rel
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:8]
+    return f"unlinked:{file_wave}:{slot_fb}:{digest}"
+
+
+def _is_valid_uuid_cid(cid: str) -> bool:
+    return bool(cid and _UUID_CID_RE.match(cid))
 
 
 def _rel_label(path: Path, ops_dir: Path) -> str:
@@ -357,8 +387,15 @@ def _new_record(cid: str) -> dict[str, Any]:
         "ops_steps": None,
         "strategy_steps": None,
         "compactions": None,
+        "compaction_source": "none",
         "cost_usd": None,
         "tokens": None,
+        "token_estimate": None,
+        "token_estimate_source": "none",
+        "has_transcript": False,
+        "transcript_backfilled": False,
+        "transcript_exit_codes": 0,
+        "error_message_count": 0,
         "ci_caught": None,
         "ci_failed": None,
         "ci_passed": None,
@@ -444,15 +481,17 @@ def _merge_mast_buckets(target: dict[str, int], data: dict[str, Any]) -> None:
 
 
 def _apply_optional_telemetry(rec: dict[str, Any], data: dict[str, Any]) -> None:
-    if _is_number(data.get("steps")) and rec["step_source"] != "explicit":
-        rec["steps"] = int(data["steps"]) if float(data["steps"]).is_integer() else float(data["steps"])
+    if _is_finite_nonneg_number(data.get("steps")) and rec["step_source"] != "explicit":
+        val = float(data["steps"])
+        rec["steps"] = int(val) if val.is_integer() else val
         rec["step_source"] = "explicit"
-    if _is_number(data.get("ops_steps")) and rec["ops_steps"] is None:
+    if _is_finite_nonneg_number(data.get("ops_steps")) and rec["ops_steps"] is None:
         rec["ops_steps"] = float(data["ops_steps"])
-    if _is_number(data.get("strategy_steps")) and rec["strategy_steps"] is None:
+    if _is_finite_nonneg_number(data.get("strategy_steps")) and rec["strategy_steps"] is None:
         rec["strategy_steps"] = float(data["strategy_steps"])
-    if _is_number(data.get("compactions")) and rec["compactions"] is None:
+    if _is_finite_nonneg_number(data.get("compactions")) and rec["compaction_source"] != "explicit":
         rec["compactions"] = float(data["compactions"])
+        rec["compaction_source"] = "explicit"
     if _is_finite_nonneg_number(data.get("cost_usd")) and rec["cost_usd"] is None:
         rec["cost_usd"] = float(data["cost_usd"])
     if rec["tokens"] is None:
@@ -511,7 +550,371 @@ def _apply_optional_telemetry(rec: dict[str, Any], data: dict[str, Any]) -> None
     _merge_mast_buckets(rec["mast_failure_buckets"], data)
 
 
-def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+def _set_status_with_precedence(rec: dict[str, Any], raw_status: Any) -> None:
+    """Update status without allowing a non-terminal status to overwrite a terminal status."""
+    if not isinstance(raw_status, str):
+        return
+    new_status = raw_status.strip().lower()
+    if not new_status:
+        return
+    cur_status = str(rec.get("status") or "").strip().lower()
+    if not cur_status or cur_status not in _TERMINAL_STATUSES or new_status in _TERMINAL_STATUSES:
+        rec["status"] = new_status
+
+
+def _set_level_with_precedence(rec: dict[str, Any], raw_level: Any) -> None:
+    """Update level without allowing an empty/inferred level to overwrite an explicit L0..L3 level."""
+    lvl = _norm_level(raw_level)
+    if not lvl:
+        return
+    cur = _norm_level(rec.get("level"))
+    if not cur or (cur not in _EXPLICIT_LEVELS and lvl in _EXPLICIT_LEVELS):
+        rec["level"] = lvl
+
+
+def _merge_records(dst: dict[str, Any], src: dict[str, Any]) -> None:
+    """Conservatively merge telemetry from a near-miss duplicate record into the canonical record."""
+    for flag in ("has_done", "has_handoff", "has_pcp_card", "has_registry"):
+        dst[flag] = bool(dst.get(flag)) or bool(src.get(flag))
+    _set_status_with_precedence(dst, src.get("status"))
+    _set_level_with_precedence(dst, src.get("level"))
+
+    for key in (
+        "slot",
+        "title",
+        "role",
+        "composable_role",
+        "parent_conversation_id",
+        "epic_issue",
+        "ticket_issue",
+        "pr_url",
+        "trigger_level",
+        "delegation_mode",
+    ):
+        if not dst.get(key) and src.get(key):
+            dst[key] = src[key]
+
+    if src.get("wave_explicit") and not dst.get("wave_explicit") and src.get("wave"):
+        dst["wave"] = src["wave"]
+        dst["wave_explicit"] = True
+    elif not dst.get("wave") and src.get("wave"):
+        dst["wave"] = src["wave"]
+
+    # Model precedence: effective_model_arg wins over fallback sources.
+    if src.get("model"):
+        if src.get("model_source") == "effective_model_arg" and dst.get("model_source") != "effective_model_arg":
+            dst["model"] = src["model"]
+            dst["model_source"] = "effective_model_arg"
+        elif dst.get("model_source") == "none":
+            dst["model"] = src["model"]
+            dst["model_source"] = src.get("model_source") or "model"
+
+    # Timestamps: earliest start, latest end.
+    for start_key in ("launch_utc", "created_utc"):
+        s_dt = _parse_iso_utc(src.get(start_key))
+        d_dt = _parse_iso_utc(dst.get(start_key))
+        if s_dt is not None and (d_dt is None or s_dt < d_dt):
+            dst[start_key] = src[start_key]
+    for end_key in ("completed_utc", "handoff_utc"):
+        s_dt = _parse_iso_utc(src.get(end_key))
+        d_dt = _parse_iso_utc(dst.get(end_key))
+        if s_dt is not None and (d_dt is None or s_dt > d_dt):
+            dst[end_key] = src[end_key]
+
+    _merge_unique_int_list(dst["issues"], src.get("issues"))
+    for list_key in ("trigger_reasons", "open_tensions", "unresolved_tensions", "verified_receipts", "tags"):
+        _merge_unique_str_list(dst[list_key], src.get(list_key))
+
+    # Numeric telemetry: explicit > transcript > trigger_reason > none.
+    src_rank = {"explicit": 3, "transcript": 2, "trigger_reason": 1, "none": 0}
+    if src.get("steps") is not None:
+        if dst.get("steps") is None or src_rank.get(str(src.get("step_source")), 0) > src_rank.get(str(dst.get("step_source")), 0):
+            dst["steps"] = src["steps"]
+            dst["step_source"] = src.get("step_source") or "explicit"
+    if src.get("compactions") is not None:
+        if dst.get("compactions") is None or src_rank.get(str(src.get("compaction_source")), 0) > src_rank.get(str(dst.get("compaction_source")), 0):
+            dst["compactions"] = src["compactions"]
+            dst["compaction_source"] = src.get("compaction_source") or "explicit"
+    for num_key in ("ops_steps", "strategy_steps", "cost_usd", "tokens"):
+        if dst.get(num_key) is None and src.get(num_key) is not None:
+            dst[num_key] = src[num_key]
+    if dst.get("token_estimate") is None and src.get("token_estimate") is not None:
+        dst["token_estimate"] = src["token_estimate"]
+        dst["token_estimate_source"] = src.get("token_estimate_source") or "none"
+
+    for bool_key in ("gh_issue_updated", "ci_caught", "ci_failed", "ci_passed", "tier_escalated", "role_override_applied"):
+        if dst.get(bool_key) is None and isinstance(src.get(bool_key), bool):
+            dst[bool_key] = src[bool_key]
+    if isinstance(src.get("independent_verifier_used"), bool):
+        if dst.get("independent_verifier_used") is None or src["independent_verifier_used"]:
+            dst["independent_verifier_used"] = src["independent_verifier_used"]
+
+    for cnt_key in ("l3_children_count", "l3_subagents_count"):
+        s_val = src.get(cnt_key)
+        d_val = dst.get(cnt_key)
+        if isinstance(s_val, int):
+            dst[cnt_key] = max(d_val, s_val) if isinstance(d_val, int) else s_val
+
+    for bkey, bval in (src.get("mast_failure_buckets") or {}).items():
+        if isinstance(bval, int) and bval > 0:
+            dst["mast_failure_buckets"][bkey] = max(dst["mast_failure_buckets"].get(bkey, 0), bval)
+
+
+def _dedupe_near_miss_truncated_cids(
+    records: dict[str, dict[str, Any]],
+    warnings: list[str],
+) -> None:
+    """Conservatively reconcile malformed/truncated CID typos sharing the exact same (wave, slot).
+
+    Never merges two distinct valid 36-char UUIDs in the same slot (e.g. shift rotations).
+    """
+    groups: dict[tuple[str, str], list[str]] = {}
+    for cid, rec in records.items():
+        if cid.startswith("unlinked:"):
+            continue
+        wave = str(rec.get("wave") or "").strip()
+        slot = str(rec.get("slot") or "").strip()
+        if not wave or not slot:
+            continue
+        groups.setdefault((wave, slot), []).append(cid)
+
+    to_delete: list[str] = []
+    for (wave, slot), cids in sorted(groups.items()):
+        if len(cids) < 2:
+            continue
+        valid_cids = [c for c in cids if _is_valid_uuid_cid(c)]
+        invalid_cids = [c for c in cids if not _is_valid_uuid_cid(c)]
+        if not valid_cids or not invalid_cids:
+            continue
+        for bad_cid in sorted(invalid_cids):
+            bad_rec = records.get(bad_cid)
+            if bad_rec is None:
+                continue
+            bad_parent = str(bad_rec.get("parent_conversation_id") or "").strip()
+            bad_epic = str(bad_rec.get("epic_issue") or "").strip()
+            best_cid: str | None = None
+            best_score = -1.0
+            for good_cid in sorted(valid_cids):
+                good_rec = records[good_cid]
+                good_parent = str(good_rec.get("parent_conversation_id") or "").strip()
+                good_epic = str(good_rec.get("epic_issue") or "").strip()
+                ratio = difflib.SequenceMatcher(None, bad_cid.lower(), good_cid.lower()).ratio()
+                same_parent = bool(bad_parent and good_parent and bad_parent == good_parent)
+                same_epic = bool(bad_epic and good_epic and bad_epic == good_epic)
+                if ratio >= 0.90 or same_parent or same_epic:
+                    score = ratio + (0.05 if same_parent else 0.0) + (0.02 if same_epic else 0.0)
+                    if score > best_score:
+                        best_score = score
+                        best_cid = good_cid
+            if best_cid is not None:
+                _merge_records(records[best_cid], bad_rec)
+                to_delete.append(bad_cid)
+                warnings.append(f"merged_truncated_cid: {bad_cid} -> {best_cid} (wave={wave}, slot={slot})")
+
+    for bad_cid in to_delete:
+        records.pop(bad_cid, None)
+
+
+def _extract_nonzero_exit_code_count(entry: dict[str, Any]) -> int:
+    """Count non-zero numeric exit_code markers in a transcript entry."""
+    count = 0
+    raw_ec = entry.get("exit_code")
+    if isinstance(raw_ec, int) and not isinstance(raw_ec, bool) and raw_ec != 0:
+        count += 1
+    for sub_key in ("result", "metadata", "command_result"):
+        sub = entry.get(sub_key)
+        if isinstance(sub, dict):
+            sub_ec = sub.get("exit_code")
+            if isinstance(sub_ec, int) and not isinstance(sub_ec, bool) and sub_ec != 0:
+                count += 1
+    return count
+
+
+def _parse_transcript_jsonl(transcript_path: Path, warnings: list[str], label: str) -> dict[str, Any] | None:
+    """Parse Antigravity transcript.jsonl for honesty-ladder telemetry backfill."""
+    try:
+        raw_text = transcript_path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        warnings.append(f"unreadable_transcript: {label} ({exc.__class__.__name__})")
+        return None
+
+    total_entries = 0
+    malformed_lines = 0
+    planner_responses = 0
+    max_step_index: int | None = None
+    compactions = 0
+    error_messages = 0
+    nonzero_exit_codes = 0
+    has_explicit_tokens = False
+    explicit_tokens_sum = 0.0
+    total_chars = 0
+    model_seen = ""
+
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            entry = json.loads(s)
+        except json.JSONDecodeError:
+            malformed_lines += 1
+            continue
+        if not isinstance(entry, dict):
+            continue
+        total_entries += 1
+        total_chars += len(s)
+
+        etype = str(entry.get("type") or "").strip().upper()
+        if etype == "PLANNER_RESPONSE":
+            planner_responses += 1
+        elif etype == "CHECKPOINT":
+            compactions += 1
+        elif etype == "ERROR_MESSAGE":
+            error_messages += 1
+
+        si = entry.get("step_index")
+        if isinstance(si, int) and not isinstance(si, bool) and si >= 0:
+            if max_step_index is None or si > max_step_index:
+                max_step_index = si
+
+        nonzero_exit_codes += _extract_nonzero_exit_code_count(entry)
+
+        if not model_seen and isinstance(entry.get("model"), str) and entry["model"].strip():
+            model_seen = entry["model"].strip()
+
+        has_in = _is_finite_nonneg_number(entry.get("input_tokens"))
+        has_out = _is_finite_nonneg_number(entry.get("output_tokens"))
+        if has_in or has_out:
+            has_explicit_tokens = True
+            explicit_tokens_sum += (float(entry["input_tokens"]) if has_in else 0.0) + (
+                float(entry["output_tokens"]) if has_out else 0.0
+            )
+
+    if malformed_lines > 0:
+        warnings.append(f"malformed_transcript_lines: {label} (count={malformed_lines})")
+
+    if planner_responses > 0:
+        steps = planner_responses
+    elif max_step_index is not None:
+        steps = max_step_index + 1
+    else:
+        steps = total_entries
+
+    if has_explicit_tokens:
+        token_estimate: int | float = int(explicit_tokens_sum) if explicit_tokens_sum.is_integer() else round(explicit_tokens_sum, 2)
+        token_estimate_source = "transcript_tokens"
+    else:
+        token_estimate = total_chars // 4
+        token_estimate_source = "estimated_char4"
+
+    return {
+        "steps": steps,
+        "compactions": compactions,
+        "token_estimate": token_estimate,
+        "token_estimate_source": token_estimate_source,
+        "error_message_count": error_messages,
+        "transcript_exit_codes": nonzero_exit_codes,
+        "model": model_seen,
+    }
+
+
+def _derive_mast_failure_buckets(rec: dict[str, Any]) -> None:
+    """Deterministically populate canonical MAST buckets (FM-1.1..FM-3.3) from observable signals.
+
+    Explicitly recorded DONE.json buckets are always preserved.
+    Taxonomy mapping:
+      FM-1.1: Spec/metadata gap (unlinked synthetic conversation_id).
+      FM-1.3: Step repetition / excessive compactions (>= 3 compactions).
+      FM-1.5: Unaware of termination (timeout, or red handoff without DONE).
+      FM-2.3: Task derailment (blocked, aborted, cancelled, or canceled).
+      FM-2.4: Information withholding (completed DONE still carrying open_tensions).
+      FM-2.5: Ignored input / runtime error messages in transcript.
+      FM-2.6: Reasoning-action mismatch (non-zero command exit codes in transcript).
+      FM-3.1: Premature termination (status failed or error).
+      FM-3.2: Incomplete verification (ci_failed=True without ci_caught=True).
+      FM-3.3: Incorrect verification (completed DONE with gh_issue_updated=False).
+    """
+    buckets: dict[str, int] = rec["mast_failure_buckets"]
+    cid = str(rec.get("conversation_id") or "")
+    status = str(rec.get("status") or "").strip().lower()
+    compactions = rec.get("compactions")
+
+    if cid.startswith("unlinked:"):
+        buckets.setdefault("FM-1.1", 1)
+    if _is_finite_nonneg_number(compactions) and float(compactions) >= 3.0:
+        buckets.setdefault("FM-1.3", 1)
+    if status == "timeout" or (rec.get("has_handoff") and not rec.get("has_done") and rec.get("trigger_level") == "red"):
+        buckets.setdefault("FM-1.5", 1)
+    if status in {"blocked", "aborted", "cancelled", "canceled"}:
+        buckets.setdefault("FM-2.3", 1)
+    if rec.get("has_done") and len(rec.get("open_tensions") or []) > 0:
+        buckets.setdefault("FM-2.4", 1)
+    if int(rec.get("error_message_count") or 0) > 0:
+        buckets.setdefault("FM-2.5", int(rec["error_message_count"]))
+    if int(rec.get("transcript_exit_codes") or 0) > 0:
+        buckets.setdefault("FM-2.6", int(rec["transcript_exit_codes"]))
+    if status in {"failed", "error"}:
+        buckets.setdefault("FM-3.1", 1)
+    if rec.get("ci_failed") is True and rec.get("ci_caught") is not True:
+        buckets.setdefault("FM-3.2", 1)
+    if rec.get("has_done") and status in _COMPLETED_STATUSES and rec.get("gh_issue_updated") is False:
+        buckets.setdefault("FM-3.3", 1)
+
+
+def _backfill_from_transcripts(
+    records: dict[str, dict[str, Any]],
+    brain_dir: Path | None,
+    warnings: list[str],
+) -> tuple[int, int]:
+    """Backfill missing steps/compactions/token_estimate from Antigravity transcript.jsonl."""
+    effective_brain_dir = brain_dir if brain_dir is not None else _DEFAULT_BRAIN_DIR
+    found_count = 0
+    backfilled_count = 0
+    if not effective_brain_dir.exists() or not effective_brain_dir.is_dir():
+        return found_count, backfilled_count
+
+    for cid, rec in records.items():
+        if not cid or cid.startswith("unlinked:"):
+            continue
+        t_path = effective_brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if not t_path.is_file():
+            continue
+        parsed = _parse_transcript_jsonl(t_path, warnings, cid)
+        if parsed is None:
+            continue
+        found_count += 1
+        rec["has_transcript"] = True
+        rec["error_message_count"] = parsed["error_message_count"]
+        rec["transcript_exit_codes"] = parsed["transcript_exit_codes"]
+
+        backfilled = False
+        if rec["steps"] is None and rec["step_source"] != "explicit":
+            rec["steps"] = parsed["steps"]
+            rec["step_source"] = "transcript"
+            backfilled = True
+        if rec["compactions"] is None and rec["compaction_source"] != "explicit":
+            rec["compactions"] = parsed["compactions"]
+            rec["compaction_source"] = "transcript"
+            backfilled = True
+        if rec["tokens"] is None and rec["token_estimate"] is None:
+            rec["token_estimate"] = parsed["token_estimate"]
+            rec["token_estimate_source"] = parsed["token_estimate_source"]
+            backfilled = True
+        if not rec["model"] and parsed["model"]:
+            rec["model"] = parsed["model"]
+            rec["model_source"] = "transcript"
+        rec["transcript_backfilled"] = backfilled
+        if backfilled:
+            backfilled_count += 1
+
+    return found_count, backfilled_count
+
+
+def scan_ops_dir(
+    ops_dir: Path,
+    *,
+    brain_dir: Path | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Scan ops_dir recursively and return (records_by_cid, discovery_stats)."""
     ops_dir = ops_dir.resolve()
     warnings: list[str] = []
@@ -557,13 +960,13 @@ def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
             continue
         registries_parsed += 1
         file_wave = _infer_wave_from_path(path, ops_dir)
-        for entry in convs:
+        for entry_idx, entry in enumerate(convs):
             if not isinstance(entry, dict):
                 continue
             cid = str(entry.get("conversation_id") or "").strip()
             if not cid:
                 slot_fb = str(entry.get("slot") or "unknown").strip() or "unknown"
-                cid = f"unlinked:{file_wave}:{slot_fb}"
+                cid = _unlinked_cid(path, ops_dir, file_wave, slot_fb, extra=str(entry_idx))
                 warnings.append(f"missing_conversation_id: {_rel_label(path, ops_dir)} slot={slot_fb}")
             registry_entries_seen += 1
             rec = _get(cid)
@@ -573,9 +976,7 @@ def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
             if not rec["title"] and isinstance(entry.get("title"), str):
                 rec["title"] = entry["title"].strip()
 
-            lvl = _norm_level(entry.get("pcp_level") or entry.get("level"))
-            if lvl and not rec["level"]:
-                rec["level"] = lvl
+            _set_level_with_precedence(rec, entry.get("pcp_level") or entry.get("level"))
             role = _norm_role(entry.get("pcp_role") or entry.get("role"))
             if role and not rec["role"]:
                 rec["role"] = role
@@ -646,9 +1047,7 @@ def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
                 rec["slot"] = data["slot"].strip()
             if not rec["title"] and isinstance(data.get("title"), str):
                 rec["title"] = data["title"].strip()
-            lvl = _norm_level(data.get("pcp_level") or data.get("level"))
-            if lvl and not rec["level"]:
-                rec["level"] = lvl
+            _set_level_with_precedence(rec, data.get("pcp_level") or data.get("level"))
             role = _norm_role(data.get("pcp_role") or data.get("role"))
             if role and not rec["role"]:
                 rec["role"] = role
@@ -691,15 +1090,13 @@ def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
         cid = str(data.get("conversation_id") or "").strip()
         if not cid:
             slot_fb = str(data.get("slot") or path.parent.name).strip() or path.parent.name
-            cid = f"unlinked:{file_wave}:{slot_fb}"
+            cid = _unlinked_cid(path, ops_dir, file_wave, slot_fb)
             warnings.append(f"missing_conversation_id: {_rel_label(path, ops_dir)} slot={slot_fb}")
         rec = _get(cid)
         rec["has_done"] = True
         if not rec["slot"] and isinstance(data.get("slot"), str):
             rec["slot"] = data["slot"].strip()
-        lvl = _norm_level(data.get("pcp_level") or data.get("level"))
-        if lvl and not rec["level"]:
-            rec["level"] = lvl
+        _set_level_with_precedence(rec, data.get("pcp_level") or data.get("level"))
         role = _norm_role(data.get("pcp_role") or data.get("role"))
         if role and not rec["role"]:
             rec["role"] = role
@@ -709,8 +1106,7 @@ def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
         parent = str(data.get("parent_conversation_id") or "").strip()
         if parent and not rec["parent_conversation_id"]:
             rec["parent_conversation_id"] = parent
-        if isinstance(data.get("status"), str) and data["status"].strip():
-            rec["status"] = data["status"].strip().lower()
+        _set_status_with_precedence(rec, data.get("status"))
         comp = str(data.get("completed_utc") or "").strip()
         if comp and _parse_iso_utc(comp) is not None:
             rec["completed_utc"] = comp
@@ -750,15 +1146,13 @@ def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
         cid = str(data.get("conversation_id") or "").strip()
         if not cid:
             shift_fb = str(data.get("shift_id") or path.parent.name).strip() or path.parent.name
-            cid = f"unlinked:{file_wave}:{shift_fb}"
+            cid = _unlinked_cid(path, ops_dir, file_wave, shift_fb)
             warnings.append(f"missing_conversation_id: {_rel_label(path, ops_dir)} shift={shift_fb}")
         rec = _get(cid)
         rec["has_handoff"] = True
         if not rec["slot"] and isinstance(data.get("shift_id"), str):
             rec["slot"] = data["shift_id"].strip()
-        lvl = _norm_level(data.get("role_level"))
-        if lvl and not rec["level"]:
-            rec["level"] = lvl
+        _set_level_with_precedence(rec, data.get("role_level"))
         parent = str(data.get("parent_conversation_id") or "").strip()
         if parent and not rec["parent_conversation_id"]:
             rec["parent_conversation_id"] = parent
@@ -807,6 +1201,27 @@ def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
                 rec["wave"] = inherited
                 rec["wave_explicit"] = True
 
+    # Conservatively reconcile near-miss truncated CID typos in the exact same (wave, slot).
+    _dedupe_near_miss_truncated_cids(records, warnings)
+
+    # Honesty-ladder transcript backfill (never crashes on missing brain dir or malformed lines).
+    transcript_found_count, transcript_backfilled_count = _backfill_from_transcripts(records, brain_dir, warnings)
+
+    # Deterministic MAST failure bucket derivation from observable record & transcript signals.
+    for rec in records.values():
+        _derive_mast_failure_buckets(rec)
+
+    unique_convs = len(records)
+    complete_telemetry_count = sum(
+        1
+        for rec in records.values()
+        if rec.get("steps") is not None
+        and rec.get("compactions") is not None
+        and (rec.get("tokens") is not None or rec.get("token_estimate") is not None)
+    )
+    backfill_coverage_pct = round((transcript_found_count / unique_convs) * 100.0, 1) if unique_convs > 0 else 0.0
+    telemetry_coverage_pct = round((complete_telemetry_count / unique_convs) * 100.0, 1) if unique_convs > 0 else 0.0
+
     stats: dict[str, Any] = {
         "registries_scanned": registries_parsed,
         "registry_entries_seen": registry_entries_seen,
@@ -815,7 +1230,11 @@ def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
         "pcp_duplicates_removed": pcp_duplicates_removed,
         "done_files_scanned": done_parsed,
         "handoff_files_scanned": handoffs_parsed,
-        "unique_conversations": len(records),
+        "unique_conversations": unique_convs,
+        "transcript_found_count": transcript_found_count,
+        "transcript_backfilled_count": transcript_backfilled_count,
+        "backfill_coverage_pct": backfill_coverage_pct,
+        "telemetry_coverage_pct": telemetry_coverage_pct,
         "warnings": warnings,
     }
     return records, stats
@@ -881,54 +1300,55 @@ def _classify_ops_or_strategy(rec: dict[str, Any]) -> str:
 def _compute_tree_depths(
     all_records_by_cid: dict[str, dict[str, Any]],
 ) -> tuple[dict[str, int], int]:
-    """Compute cycle-safe tree depth per conversation_id (L0=0, L1=1, L2=2, L3=3)."""
+    """Compute cycle-safe tree depth per conversation_id iteratively (L0=0, L1=1, L2=2, L3=3)."""
     memo: dict[str, int] = {}
     cycle_edges: set[tuple[str, str]] = set()
     cycle_members: set[str] = set()
 
-    def _walk(cid: str, path: list[str], visiting: set[str]) -> int:
-        if cid in memo:
-            return memo[cid]
-        rec = all_records_by_cid.get(cid)
-        if rec is None:
-            return 0
-        base = _LEVEL_BASE_DEPTH.get(_norm_level(rec.get("level")), 0)
-        parent_cid = str(rec.get("parent_conversation_id") or "").strip()
-        if not parent_cid or parent_cid not in all_records_by_cid:
-            memo[cid] = base
-            return base
-        if parent_cid == cid or parent_cid in visiting:
-            cycle_edges.add((cid, parent_cid))
-            if parent_cid == cid:
-                cycle_members.add(cid)
-            else:
-                idx = path.index(parent_cid)
-                cycle_members.update(path[idx:])
-                cycle_members.add(cid)
-            memo[cid] = base
-            return base
-        path.append(cid)
-        visiting.add(cid)
-        try:
-            parent_depth = _walk(parent_cid, path, visiting)
-        finally:
-            visiting.discard(cid)
-            path.pop()
-        if cid in cycle_members:
-            depth = base
-        else:
-            rec_lvl = _norm_level(rec.get("level"))
-            parent_lvl = _norm_level((all_records_by_cid.get(parent_cid) or {}).get("level"))
-            if rec_lvl and parent_lvl and rec_lvl == parent_lvl:
-                # Lateral shift rotation (e.g. L0 shift2 -> L0 shift1) does not increase org depth.
-                depth = parent_depth
-            else:
-                depth = parent_depth + 1
-        memo[cid] = depth
-        return depth
+    for start_cid in sorted(all_records_by_cid):
+        if start_cid in memo:
+            continue
+        path: list[str] = []
+        path_index: dict[str, int] = {}
+        cur = start_cid
+        while cur not in memo:
+            rec = all_records_by_cid.get(cur)
+            if rec is None:
+                break
+            parent_cid = str(rec.get("parent_conversation_id") or "").strip()
+            path_index[cur] = len(path)
+            path.append(cur)
+            if not parent_cid or parent_cid not in all_records_by_cid:
+                break
+            if parent_cid == cur:
+                cycle_edges.add((cur, parent_cid))
+                cycle_members.add(cur)
+                break
+            if parent_cid in path_index:
+                cycle_edges.add((cur, parent_cid))
+                cycle_members.update(path[path_index[parent_cid]:])
+                cycle_members.add(cur)
+                break
+            cur = parent_cid
 
-    for cid in sorted(all_records_by_cid):
-        _walk(cid, [], set())
+        for node_cid in reversed(path):
+            if node_cid in memo:
+                continue
+            rec = all_records_by_cid[node_cid]
+            base = _LEVEL_BASE_DEPTH.get(_norm_level(rec.get("level")), 0)
+            parent_cid = str(rec.get("parent_conversation_id") or "").strip()
+            if node_cid in cycle_members or not parent_cid or parent_cid not in memo:
+                memo[node_cid] = base
+            else:
+                parent_depth = memo[parent_cid]
+                rec_lvl = _norm_level(rec.get("level"))
+                parent_lvl = _norm_level((all_records_by_cid.get(parent_cid) or {}).get("level"))
+                if rec_lvl and parent_lvl and rec_lvl == parent_lvl:
+                    # Lateral shift rotation (e.g. L0 shift2 -> L0 shift1) does not increase org depth.
+                    memo[node_cid] = parent_depth
+                else:
+                    memo[node_cid] = parent_depth + 1
+
     return memo, len(cycle_edges)
 
 
@@ -965,9 +1385,11 @@ def _compute_depth_telemetry(
         parent_cid = str(node.get("parent_conversation_id") or "").strip()
         lvl = _norm_level(node.get("level"))
         role = _norm_role(node.get("composable_role")) or _norm_role(node.get("role"))
+        node_status = str(node.get("status") or "").strip().lower()
         if parent_cid and lvl == "L3":
             l3_children_by_parent.setdefault(parent_cid, set()).add(cid)
-        if parent_cid and role in _VERIFIER_ROLES:
+        # P1-E4: Only passing/completed independent verifiers count toward verifier_separation_rate.
+        if parent_cid and role in _VERIFIER_ROLES and node_status in _COMPLETED_STATUSES:
             verifier_children_by_parent.setdefault(parent_cid, set()).add(cid)
             verifier_siblings_by_parent.setdefault(parent_cid, set()).add(cid)
 
@@ -1113,7 +1535,8 @@ def _compute_group_metrics(
     compaction_vals: list[float] = []
 
     ci_reported = 0
-    ci_caught = 0
+    ci_failed_count = 0
+    ci_caught_count = 0
     ci_text_mentions = 0
     windows_ci_mentions = 0
     packaging_mentions = 0
@@ -1143,20 +1566,22 @@ def _compute_group_metrics(
             st = "in_progress"
         by_status[st] = by_status.get(st, 0) + 1
 
-        if rec.get("has_done") and rec.get("status") == "completed":
+        if rec.get("has_done") and str(rec.get("status") or "").strip().lower() in _COMPLETED_STATUSES:
             completed_done += 1
             for num in rec.get("issues") or []:
                 completed_issue_ids.add(num)
 
         start_dt, _ = _record_start(rec)
         end_dt, _ = _record_end(rec)
-        if start_dt is not None:
-            starts.append(start_dt)
-        if end_dt is not None:
-            ends.append(end_dt)
-        if start_dt is not None and end_dt is not None and end_dt >= start_dt:
-            paired_durations.append((end_dt - start_dt).total_seconds())
-            intervals.append((start_dt, end_dt))
+        # P1-E9: Guard reversed timestamps (end_dt < start_dt) by excluding the invalid interval.
+        if not (start_dt is not None and end_dt is not None and end_dt < start_dt):
+            if start_dt is not None:
+                starts.append(start_dt)
+            if end_dt is not None:
+                ends.append(end_dt)
+            if start_dt is not None and end_dt is not None:
+                paired_durations.append((end_dt - start_dt).total_seconds())
+                intervals.append((start_dt, end_dt))
 
         model = rec.get("model") or ""
         if model:
@@ -1174,14 +1599,17 @@ def _compute_group_metrics(
             tl = rec.get("trigger_level") or "unspecified"
             trigger_levels[tl] = trigger_levels.get(tl, 0) + 1
 
-        if _is_number(rec.get("compactions")):
+        if _is_finite_nonneg_number(rec.get("compactions")):
             compaction_vals.append(float(rec["compactions"]))
 
         has_ci_bool = any(isinstance(rec.get(k), bool) for k in ("ci_caught", "ci_failed", "ci_passed"))
         if has_ci_bool:
             ci_reported += 1
-            if bool(rec.get("ci_caught")) or bool(rec.get("ci_failed")):
-                ci_caught += 1
+            # P1-E5: Count failures and caught failures accurately; ci_failed=True & ci_caught=False yields 0.0, not 1.0.
+            if rec.get("ci_failed") is True:
+                ci_failed_count += 1
+                if rec.get("ci_caught") is True:
+                    ci_caught_count += 1
 
         text_blob = "\n".join(
             (rec.get("open_tensions") or [])
@@ -1196,19 +1624,19 @@ def _compute_group_metrics(
             if _PACKAGING_TEXT_RE.search(text_blob):
                 packaging_mentions += 1
 
-        if _is_number(rec.get("steps")):
+        if _is_finite_nonneg_number(rec.get("steps")):
             all_steps_reported += 1
             src = rec.get("step_source") or "explicit"
             step_sources[src] = step_sources.get(src, 0) + 1
 
         if lvl in {"L0", "L1"}:
             l0_l1_total += 1
-            if _is_number(rec.get("steps")):
+            if _is_finite_nonneg_number(rec.get("steps")):
                 l0_l1_steps_vals.append(float(rec["steps"]))
 
-        if _is_number(rec.get("ops_steps")):
+        if _is_finite_nonneg_number(rec.get("ops_steps")):
             ops_steps_vals.append(float(rec["ops_steps"]))
-        if _is_number(rec.get("strategy_steps")):
+        if _is_finite_nonneg_number(rec.get("strategy_steps")):
             strategy_steps_vals.append(float(rec["strategy_steps"]))
 
         cls = _classify_ops_or_strategy(rec)
@@ -1253,22 +1681,32 @@ def _compute_group_metrics(
     if l0_l1_steps_total is not None and l0_l1_steps_total > 0:
         l0_l1_step_efficiency = round(completed_done / l0_l1_steps_total, 4)
 
+    proxy_ratio: float | None = round(ops_convs / strategy_convs, 4) if strategy_convs > 0 else None
     explicit_ops_strat = bool(ops_steps_vals and strategy_steps_vals)
+    explicit_step_ratio: float | None = None
     if explicit_ops_strat:
         strat_sum = sum(strategy_steps_vals)
         ops_sum = sum(ops_steps_vals)
+        explicit_step_ratio = round(ops_sum / strat_sum, 4) if strat_sum > 0 else None
         ops_to_strategy_ratio: dict[str, Any] = {
-            "value": round(ops_sum / strat_sum, 4) if strat_sum > 0 else None,
+            "value": explicit_step_ratio,
             "method": "explicit_steps",
+            "proxy_ratio": proxy_ratio,
+            "explicit_step_ratio": explicit_step_ratio,
             "ops_value": ops_sum,
             "strategy_value": strat_sum,
+            "ops_conversations": ops_convs,
+            "strategy_conversations": strategy_convs,
+            "unclassified_conversations": unclassified_convs,
             "recorded_count": min(len(ops_steps_vals), len(strategy_steps_vals)),
             "total_count": total,
         }
     else:
         ops_to_strategy_ratio = {
-            "value": round(ops_convs / strategy_convs, 4) if strategy_convs > 0 else None,
+            "value": proxy_ratio,
             "method": "conversation_proxy",
+            "proxy_ratio": proxy_ratio,
+            "explicit_step_ratio": None,
             "ops_conversations": ops_convs,
             "strategy_conversations": strategy_convs,
             "unclassified_conversations": unclassified_convs,
@@ -1320,8 +1758,13 @@ def _compute_group_metrics(
             "total_count": total,
         },
         "ci_catch_rate": {
-            "value": round(ci_caught / ci_reported, 4) if ci_reported > 0 else None,
-            "caught_count": ci_caught,
+            "value": (
+                round(ci_caught_count / ci_failed_count, 4)
+                if ci_failed_count > 0
+                else (0.0 if ci_reported > 0 else None)
+            ),
+            "caught_count": ci_caught_count,
+            "failed_count": ci_failed_count,
             "reported_count": ci_reported,
             "total_count": total,
             "source": "explicit" if ci_reported > 0 else "none",
@@ -1344,6 +1787,19 @@ def _compute_group_metrics(
     }
 
 
+def _is_l3_epoch_wave(wave_name: str, wave_records: list[dict[str, Any]]) -> bool:
+    """Return True only for L3-epoch waves (wave >= 6 or explicit L3 schema present)."""
+    m = _WAVE_NUM_RE.search(wave_name)
+    if m and int(m.group(1)) >= 6:
+        return True
+    for r in wave_records:
+        if _norm_level(r.get("level")) == "L3":
+            return True
+        if r.get("l3_children_count") is not None or r.get("l3_subagents_count") is not None:
+            return True
+    return False
+
+
 def _build_recommendations(
     waves: dict[str, dict[str, Any]],
     root: dict[str, Any],
@@ -1351,6 +1807,10 @@ def _build_recommendations(
     records: list[dict[str, Any]],
 ) -> list[dict[str, str]]:
     recs: list[dict[str, str]] = []
+    records_by_wave: dict[str, list[dict[str, Any]]] = {}
+    for r in records:
+        w = str(r.get("wave") or "root")
+        records_by_wave.setdefault(w, []).append(r)
 
     comp = overall["compactions"]
     if comp["recorded_count"] == 0 and comp["total_count"] > 0:
@@ -1411,7 +1871,11 @@ def _build_recommendations(
                 "action": "Re-run rsi_metrics.py after wave closeout to compare wall-clock and parallelism deltas.",
             })
         dt = wm.get("depth_telemetry") or {}
-        if int(dt.get("completed_l2_count") or 0) >= 3 and float(dt.get("l3_utilization_pct") or 0.0) == 0.0:
+        if (
+            _is_l3_epoch_wave(wave_name, records_by_wave.get(wave_name, []))
+            and int(dt.get("completed_l2_count") or 0) >= 3
+            and float(dt.get("l3_utilization_pct") or 0.0) == 0.0
+        ):
             recs.append({
                 "priority": "P1",
                 "category": "l3_underutilization",
@@ -1504,11 +1968,22 @@ def _evaluate_role_tier(
     cost_mean: float | None,
     tiers_observed: dict[str, int],
     min_samples: int,
+    recorded_steps: int = 0,
+    recorded_cost_or_tokens: int = 0,
 ) -> tuple[str | None, str]:
     if sample_size < min_samples:
         return None, f"insufficient samples ({sample_size}/{min_samples})"
     if terminal_count == 0 or success_rate is None:
         return None, f"no terminal outcomes recorded (0/{sample_size})"
+
+    can_downgrade = (
+        recorded_steps >= _SCORECARD_DOWNGRADE_MIN_TELEMETRY
+        and recorded_cost_or_tokens >= _SCORECARD_DOWNGRADE_MIN_TELEMETRY
+    )
+    downgrade_gate_reason = (
+        f"downgrade gated: recorded_steps={recorded_steps}/{_SCORECARD_DOWNGRADE_MIN_TELEMETRY}, "
+        f"recorded_cost_or_tokens={recorded_cost_or_tokens}/{_SCORECARD_DOWNGRADE_MIN_TELEMETRY}"
+    )
 
     dom_tier = _dominant_tier(tiers_observed)
     handoff_rate = handoff_count / sample_size if sample_size > 0 else 0.0
@@ -1560,6 +2035,8 @@ def _evaluate_role_tier(
                 f"escalate l2->l1: high friction (compactions_mean={comp_txt}, handoff_rate={handoff_rate:.2f})",
             )
         if success_rate >= _SCORECARD_HIGH_SUCCESS and light_profile:
+            if not can_downgrade:
+                return "l2", f"retain l2 ({downgrade_gate_reason})"
             return (
                 "worker",
                 f"downgrade l2->worker: success_rate={success_rate:.2f} across {terminal_count}/{sample_size} terminal runs with lightweight profile",
@@ -1571,11 +2048,15 @@ def _evaluate_role_tier(
 
     if dom_tier == "l1":
         if success_rate >= _SCORECARD_HIGH_SUCCESS and role_key in _LIGHTWEIGHT_ROLES:
+            if not can_downgrade:
+                return "l1", f"retain l1 ({downgrade_gate_reason})"
             return (
                 "worker",
                 f"downgrade l1->worker: success_rate={success_rate:.2f} on lightweight role",
             )
         if success_rate >= _SCORECARD_HIGH_SUCCESS and role_key != "coordinator":
+            if not can_downgrade:
+                return "l1", f"retain l1 ({downgrade_gate_reason})"
             if steps_mean is not None and steps_mean <= _SCORECARD_LIGHT_STEPS_MAX and (
                 cost_mean is None or cost_mean <= _SCORECARD_LIGHT_COST_MAX
             ):
@@ -1624,6 +2105,7 @@ def build_role_scorecards(
         comp_vals: list[float] = []
         cost_vals: list[float] = []
         token_vals: list[float] = []
+        recorded_cost_or_tokens = 0
         models_observed: dict[str, int] = {}
         tiers_observed: dict[str, int] = {}
 
@@ -1648,10 +2130,14 @@ def build_role_scorecards(
                 steps_vals.append(float(rec["steps"]))
             if _is_finite_nonneg_number(rec.get("compactions")):
                 comp_vals.append(float(rec["compactions"]))
-            if _is_finite_nonneg_number(rec.get("cost_usd")):
+            has_cost = _is_finite_nonneg_number(rec.get("cost_usd"))
+            has_tokens = _is_finite_nonneg_number(rec.get("tokens"))
+            if has_cost:
                 cost_vals.append(float(rec["cost_usd"]))
-            if _is_finite_nonneg_number(rec.get("tokens")):
+            if has_tokens:
                 token_vals.append(float(rec["tokens"]))
+            if has_cost or has_tokens:
+                recorded_cost_or_tokens += 1
 
             model = str(rec.get("model") or "").strip()
             if model:
@@ -1715,6 +2201,8 @@ def build_role_scorecards(
             cost_mean=cost_mean,
             tiers_observed=tiers_observed,
             min_samples=min_samples,
+            recorded_steps=len(steps_vals),
+            recorded_cost_or_tokens=recorded_cost_or_tokens,
         )
 
         scorecards[role_key] = {
@@ -1724,6 +2212,8 @@ def build_role_scorecards(
             "completed_count": completed_count,
             "failed_or_blocked_count": failed_or_blocked_count,
             "handoff_count": handoff_count,
+            "recorded_steps": len(steps_vals),
+            "recorded_cost_or_tokens": recorded_cost_or_tokens,
             "success_rate": success_rate,
             "duration_seconds": dur_block,
             "steps": {"recorded": len(steps_vals), "mean": steps_mean, "total": steps_total},
@@ -1797,20 +2287,31 @@ def recommend_role_overrides(
             terminal_count = int(card.get("terminal_count") or 0)
             sr = card.get("success_rate")
             comp_mean = (card.get("compactions") or {}).get("mean") if isinstance(card.get("compactions"), dict) else None
-            steps_mean = (card.get("steps") or {}).get("mean") if isinstance(card.get("steps"), dict) else None
-            cost_mean = (card.get("cost_usd") or {}).get("mean") if isinstance(card.get("cost_usd"), dict) else None
+            steps_block = card.get("steps") if isinstance(card.get("steps"), dict) else {}
+            cost_block = card.get("cost_usd") if isinstance(card.get("cost_usd"), dict) else {}
+            tok_block = card.get("tokens") if isinstance(card.get("tokens"), dict) else {}
+            steps_mean = steps_block.get("mean")
+            cost_mean = cost_block.get("mean")
+            rec_steps = int(card.get("recorded_steps") if _is_finite_nonneg_number(card.get("recorded_steps")) else (steps_block.get("recorded") or 0))
+            rec_cost_or_tok = int(
+                card.get("recorded_cost_or_tokens")
+                if _is_finite_nonneg_number(card.get("recorded_cost_or_tokens"))
+                else max(int(cost_block.get("recorded") or 0), int(tok_block.get("recorded") or 0))
+            )
             tiers_obs = card.get("tiers_observed") if isinstance(card.get("tiers_observed"), dict) else {}
             evaluated, _ = _evaluate_role_tier(
                 role_key,
                 sample_size=sample_size,
                 terminal_count=terminal_count,
-                success_rate=float(sr) if _is_number(sr) else None,
-                compactions_mean=float(comp_mean) if _is_number(comp_mean) else None,
+                success_rate=float(sr) if _is_finite_nonneg_number(sr) else None,
+                compactions_mean=float(comp_mean) if _is_finite_nonneg_number(comp_mean) else None,
                 handoff_count=int(card.get("handoff_count") or 0),
-                steps_mean=float(steps_mean) if _is_number(steps_mean) else None,
-                cost_mean=float(cost_mean) if _is_number(cost_mean) else None,
+                steps_mean=float(steps_mean) if _is_finite_nonneg_number(steps_mean) else None,
+                cost_mean=float(cost_mean) if _is_finite_nonneg_number(cost_mean) else None,
                 tiers_observed=tiers_obs,
                 min_samples=min_samples,
+                recorded_steps=rec_steps,
+                recorded_cost_or_tokens=rec_cost_or_tok,
             )
             cand = evaluated or ""
         if not cand:
@@ -2081,11 +2582,12 @@ def build_report(
     *,
     min_samples: int = _DEFAULT_MIN_SAMPLES,
     cfg: dict[str, Any] | None = None,
+    brain_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Scan ops_dir and produce the complete structured RSI telemetry report."""
     if min_samples < 1:
         raise ValueError(f"min_samples must be >= 1, got {min_samples!r}")
-    records_map, stats = scan_ops_dir(ops_dir)
+    records_map, stats = scan_ops_dir(ops_dir, brain_dir=brain_dir)
     all_recs = list(records_map.values())
     depths_by_cid, cycles_detected = _compute_tree_depths(records_map)
 
@@ -2126,6 +2628,13 @@ def build_report(
     overall_metrics["wall_clock_seconds"] = None
     overall_metrics["parallelism_factor"] = None
     overall_metrics["window_note"] = "Computed per wave only (root/L0 shifts excluded from wave wall-clock and parallelism)."
+    # Surface coverage metrics and MAST failure buckets on overall as well as discovery / top-level.
+    overall_metrics["transcript_found_count"] = stats["transcript_found_count"]
+    overall_metrics["transcript_backfilled_count"] = stats["transcript_backfilled_count"]
+    overall_metrics["backfill_coverage_pct"] = stats["backfill_coverage_pct"]
+    overall_metrics["telemetry_coverage_pct"] = stats["telemetry_coverage_pct"]
+    mast_summary = dict((overall_metrics.get("depth_telemetry") or {}).get("mast_failure_buckets") or {})
+    overall_metrics["mast_failure_buckets"] = mast_summary
 
     recommendations = _build_recommendations(waves_metrics, root_metrics, overall_metrics, all_recs)
     wave_deltas = compute_wave_deltas(waves_metrics)
@@ -2160,11 +2669,20 @@ def build_report(
             "steps": r["steps"],
             "step_source": r["step_source"],
             "compactions": r["compactions"],
+            "compaction_source": r["compaction_source"],
+            "tokens": r["tokens"],
+            "token_estimate": r["token_estimate"],
+            "token_estimate_source": r["token_estimate_source"],
+            "has_transcript": r["has_transcript"],
+            "transcript_backfilled": r["transcript_backfilled"],
+            "transcript_exit_codes": r["transcript_exit_codes"],
+            "error_message_count": r["error_message_count"],
             "trigger_level": r["trigger_level"] or None,
             "l3_children_count": r["l3_children_count"],
             "l3_subagents_count": r["l3_subagents_count"],
             "independent_verifier_used": r["independent_verifier_used"],
             "delegation_mode": r["delegation_mode"] or None,
+            "mast_failure_buckets": dict(sorted((r.get("mast_failure_buckets") or {}).items())),
             "has_done": r["has_done"],
             "has_handoff": r["has_handoff"],
         })
@@ -2178,6 +2696,7 @@ def build_report(
         "root": _strip_internal_fields(root_metrics),
         "waves": {k: _strip_internal_fields(v) for k, v in waves_metrics.items()},
         "wave_deltas": wave_deltas,
+        "mast_failure_buckets": mast_summary,
         "parent_cid_anomalies": parent_cid_anomalies,
         "recommendations": recommendations,
         "role_scorecards": role_scorecards,
@@ -2227,6 +2746,12 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"(`{disc['pcp_cards_raw_files']}` raw files, `{disc['pcp_duplicates_removed']}` duplicates removed)"
         ),
         f"- **Unique Conversations:** `{disc['unique_conversations']}` | **Warnings:** `{len(disc['warnings'])}`",
+        (
+            f"- **Transcript Backfill Coverage:** `{disc.get('backfill_coverage_pct', 0.0):.1f}%` "
+            f"(`{disc.get('transcript_found_count', 0)}/{disc['unique_conversations']}` found, "
+            f"`{disc.get('transcript_backfilled_count', 0)}` backfilled) | "
+            f"**Telemetry Coverage:** `{disc.get('telemetry_coverage_pct', 0.0):.1f}%`"
+        ),
         "",
         "## Overall Summary (All Unique Conversations)",
         "",
@@ -2490,6 +3015,12 @@ def render_text(report: dict[str, Any]) -> str:
         f"Generated (UTC): {report['generated_utc']}",
         f"Unique Conversations: {disc['unique_conversations']} | Completed DONE: {ov['completed_done_count']} | Warnings: {len(disc['warnings'])}",
         (
+            f"Coverage: backfill={disc.get('backfill_coverage_pct', 0.0):.1f}% "
+            f"({disc.get('transcript_found_count', 0)}/{disc['unique_conversations']} found, "
+            f"{disc.get('transcript_backfilled_count', 0)} backfilled) | "
+            f"telemetry={disc.get('telemetry_coverage_pct', 0.0):.1f}%"
+        ),
+        (
             f"KPIs: max_tree_depth={ov_dt.get('max_tree_depth', 0)} | "
             f"l3_utilization_pct={ov_dt.get('l3_utilization_pct', 0.0):.1f}% | "
             f"verifier_separation_rate={ov_dt.get('verifier_separation_rate', 0.0):.1f}% | "
@@ -2520,6 +3051,10 @@ def render_text(report: dict[str, Any]) -> str:
                 f"  - {wd['from_wave']} -> {wd['to_wave']}: dL3={dl3} dVerSep={dvs} "
                 f"dCost={dcp} dConvs={wd['delta_conversations_total']:+d} dDepth={wd['delta_max_tree_depth']:+d}"
             )
+
+    mast_overall = report.get("mast_failure_buckets") or ov_dt.get("mast_failure_buckets") or {}
+    if mast_overall:
+        lines.extend(["", f"MAST Failure Buckets: {json.dumps(mast_overall, sort_keys=True)}"])
 
     lines.extend(["", f"Parent-CID Anomalies ({len(anomalies)}):"])
     if anomalies:
@@ -2768,6 +3303,16 @@ def render_html(report: dict[str, Any]) -> str:
         for r in recs
     ) or '<div class="empty">No recommendations.</div>'
 
+    # MAST Failure Buckets summary.
+    mast_overall = report.get("mast_failure_buckets") or ov_dt.get("mast_failure_buckets") or {}
+    if mast_overall:
+        mast_html = " ".join(
+            f'<span class="badge warn"><code>{esc(k)}</code>: {int(v)}</span>'
+            for k, v in sorted(mast_overall.items())
+        )
+    else:
+        mast_html = '<div class="alert-ok"><span class="badge ok">OK</span> Zero MAST failure buckets triggered.</div>'
+
     svg_chart = _render_wave_svg_chart(waves)
     tree_html = _render_html_tree(shifts)
     ascii_tree = esc(render_ascii_tree(shifts))
@@ -2945,6 +3490,11 @@ def render_html(report: dict[str, Any]) -> str:
       <div class="kpi-value">{esc(cpvs_str)}</div>
       <div class="kpi-sub">Tier cost units: {int(ov_dt.get('total_tier_cost_units') or 0)}</div>
     </div>
+    <div class="kpi">
+      <div class="kpi-label">backfill_coverage_pct</div>
+      <div class="kpi-value">{float(disc.get('backfill_coverage_pct') or 0.0):.1f}%</div>
+      <div class="kpi-sub">Telemetry: {float(disc.get('telemetry_coverage_pct') or 0.0):.1f}% ({int(disc.get('transcript_found_count') or 0)}/{int(disc.get('unique_conversations') or 0)} transcripts)</div>
+    </div>
   </section>
 
   <section class="panel">
@@ -2984,6 +3534,11 @@ def render_html(report: dict[str, Any]) -> str:
         <tbody>{tier_rows}</tbody>
       </table>
     </div>
+  </section>
+
+  <section class="panel">
+    <h2>MAST Failure Buckets</h2>
+    {mast_html}
   </section>
 
   <section class="panel">
@@ -3034,6 +3589,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=_DEFAULT_MIN_SAMPLES,
         help="Minimum sample size per role for role_overrides recommendations (default: 3, must be >= 1).",
+    )
+    parser.add_argument(
+        "--brain-dir",
+        default="",
+        help="Optional Antigravity brain directory containing <cid>/.system_generated/logs/transcript.jsonl.",
     )
     parser.add_argument("--self-test", action="store_true", help="Run built-in unit self-test and exit.")
     return parser
@@ -3144,7 +3704,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: --ops-dir does not exist or is not a directory: {ops_dir}", file=sys.stderr)
         return 2
 
-    report = build_report(ops_dir, min_samples=args.min_samples)
+    brain_raw = str(args.brain_dir or "").strip()
+    brain_dir = Path(brain_raw) if brain_raw else None
+    report = build_report(ops_dir, min_samples=args.min_samples, brain_dir=brain_dir)
     chosen_fmt = args.format
     if chosen_fmt is None:
         chosen_fmt = "json" if args.json else "md"

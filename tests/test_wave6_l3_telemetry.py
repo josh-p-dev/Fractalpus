@@ -400,9 +400,9 @@ class TestWave6L3Telemetry(unittest.TestCase):
             "_text_signals": {},
         }
 
-        # >= 3 completed L2s with 0.0% L3 utilization -> triggers P1 l3_underutilization
+        # >= 3 completed L2s with 0.0% L3 utilization in L3-epoch wave (wave6+) -> triggers P1 l3_underutilization
         recs_hit = rsi_metrics._build_recommendations(
-            {"wave_a": _make_wave(3, 0.0)}, {}, empty_overall, []
+            {"wave6": _make_wave(3, 0.0)}, {}, empty_overall, []
         )
         hits = [r for r in recs_hit if r["category"] == "l3_underutilization"]
         self.assertEqual(len(hits), 1)
@@ -410,15 +410,39 @@ class TestWave6L3Telemetry(unittest.TestCase):
         self.assertIn("Mode A", hits[0]["action"])
         self.assertIn("Mode B", hits[0]["action"])
 
+        # Pre-L3 historical waves (wave1..wave5) -> skipped even with >= 3 completed L2s at 0.0%
+        for pre_wave in ("wave1", "wave2", "wave3", "wave4", "wave5"):
+            recs_pre = rsi_metrics._build_recommendations(
+                {pre_wave: _make_wave(4, 0.0)}, {}, empty_overall, []
+            )
+            self.assertFalse(
+                any(r["category"] == "l3_underutilization" for r in recs_pre),
+                msg=f"Unexpected l3_underutilization on pre-L3 wave {pre_wave}",
+            )
+
+        # Non-numbered wave WITH explicit L3 schema record -> triggers P1 l3_underutilization
+        l3_schema_rec = {
+            **rsi_metrics._new_record("c-l3-schema"),
+            "wave": "wave_custom",
+            "level": "L2",
+            "l3_children_count": 0,
+        }
+        recs_schema = rsi_metrics._build_recommendations(
+            {"wave_custom": _make_wave(3, 0.0)}, {}, empty_overall, [l3_schema_rec]
+        )
+        self.assertEqual(
+            len([r for r in recs_schema if r["category"] == "l3_underutilization"]), 1
+        )
+
         # < 3 completed L2s with 0.0% -> does NOT trigger
         recs_few = rsi_metrics._build_recommendations(
-            {"wave_b": _make_wave(2, 0.0)}, {}, empty_overall, []
+            {"wave6": _make_wave(2, 0.0)}, {}, empty_overall, []
         )
         self.assertFalse(any(r["category"] == "l3_underutilization" for r in recs_few))
 
         # >= 3 completed L2s with > 0.0% -> does NOT trigger
         recs_used = rsi_metrics._build_recommendations(
-            {"wave_c": _make_wave(4, 25.0)}, {}, empty_overall, []
+            {"wave6": _make_wave(4, 25.0)}, {}, empty_overall, []
         )
         self.assertFalse(any(r["category"] == "l3_underutilization" for r in recs_used))
 
@@ -490,6 +514,93 @@ class TestWave6L3Telemetry(unittest.TestCase):
         out = rsi_metrics.recommend_role_overrides(scorecards, min_samples=3, cfg=cfg)
         self.assertEqual(out["role_overrides"], {"builder": "l3", "verifier": "l3_subagent"})
         self.assertEqual(out["skipped_low_confidence"], [])
+
+    def test_p1_e4_non_completed_verifiers_excluded_from_separation_rate(self) -> None:
+        for bad_status in ("failed", "blocked", "error", "aborted", "cancelled", "canceled"):
+            recs: dict[str, dict[str, Any]] = {
+                "p": {**rsi_metrics._new_record("p"), "level": "L1"},
+                "b": {
+                    **rsi_metrics._new_record("b"),
+                    "level": "L2",
+                    "role": "builder",
+                    "parent_conversation_id": "p",
+                    "has_done": True,
+                    "status": "completed",
+                },
+                "v_sib": {
+                    **rsi_metrics._new_record("v_sib"),
+                    "level": "L2",
+                    "role": "verifier",
+                    "parent_conversation_id": "p",
+                    "has_done": True,
+                    "status": bad_status,
+                },
+                "v_child": {
+                    **rsi_metrics._new_record("v_child"),
+                    "level": "L3",
+                    "role": "skeptic",
+                    "parent_conversation_id": "b",
+                    "has_done": True,
+                    "status": bad_status,
+                },
+            }
+            depths, cyc = rsi_metrics._compute_tree_depths(recs)
+            dt = rsi_metrics._compute_depth_telemetry(
+                list(recs.values()),
+                all_records_by_cid=recs,
+                depths_by_cid=depths,
+                cycles_detected=cyc,
+                completed_done=1,
+            )
+            self.assertEqual(
+                dt["verifier_separated_count"],
+                0,
+                msg=f"Verifier with status={bad_status!r} must not count toward separation",
+            )
+            self.assertEqual(dt["verifier_separation_rate"], 0.0)
+
+    def test_p1_e8_third_party_llama_l3_not_classified_as_l3(self) -> None:
+        for model in ("llama-l3-8b", "llama-l3-70b-instruct", "meta-llama/llama3-8b", "llama_l3"):
+            self.assertNotEqual(
+                rsi_metrics._classify_model_tier(model),
+                "l3",
+                msg=f"{model!r} must not be classified as Fractalpus l3 tier",
+            )
+        self.assertEqual(rsi_metrics._classify_model_tier("tier-l3"), "l3")
+        self.assertEqual(rsi_metrics._classify_model_tier("l3_subagent"), "l3_subagent")
+
+    def test_p2_iterative_compute_tree_depths_1100_nodes_no_recursion_error(self) -> None:
+        # 1100-node lateral L0 shift chain.
+        lateral: dict[str, dict[str, Any]] = {}
+        prev = ""
+        for i in range(1100):
+            cid = f"lat-{i}"
+            lateral[cid] = {
+                **rsi_metrics._new_record(cid),
+                "level": "L0",
+                "parent_conversation_id": prev,
+            }
+            prev = cid
+        depths_lat, cycles_lat = rsi_metrics._compute_tree_depths(lateral)
+        self.assertEqual(cycles_lat, 0)
+        self.assertEqual(depths_lat["lat-0"], 0)
+        self.assertEqual(depths_lat["lat-1099"], 0)
+
+        # 1100-node chain with alternating/unleveled nodes + trailing cycle.
+        deep: dict[str, dict[str, Any]] = {}
+        prev = ""
+        for i in range(1100):
+            cid = f"deep-{i}"
+            deep[cid] = {
+                **rsi_metrics._new_record(cid),
+                "level": "",
+                "parent_conversation_id": prev,
+            }
+            prev = cid
+        deep["deep-0"]["parent_conversation_id"] = "deep-1099"
+        depths_deep, cycles_deep = rsi_metrics._compute_tree_depths(deep)
+        self.assertGreaterEqual(cycles_deep, 1)
+        self.assertEqual(len(depths_deep), 1100)
 
 
 if __name__ == "__main__":

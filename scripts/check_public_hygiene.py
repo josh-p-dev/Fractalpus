@@ -103,7 +103,7 @@ _SEMVER_RE = re.compile(
 
 # Hygiene patterns: constructed without embedding literal secret headers or sample leaks.
 _WINDOWS_USER_PATH_RE = re.compile(
-    r"[A-Za-z]:\\{1,2}Users\\{1,2}([A-Za-z0-9._<>-]+)",
+    r"[A-Za-z]:(?:\\{1,2}|/)Users(?:\\{1,2}|/)([A-Za-z0-9._<>-]+)",
     re.IGNORECASE,
 )
 _MACOS_USER_PATH_RE = re.compile(
@@ -138,6 +138,11 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "github_fine_grained_pat",
         re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
         "Possible GitHub fine-grained PAT detected.",
+    ),
+    (
+        "gitlab_pat",
+        re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"),
+        "Possible GitLab personal access token detected.",
     ),
     (
         "google_api_key",
@@ -217,7 +222,7 @@ def scan_file_text(rel_path: str, text: str) -> list[dict[str, Any]]:
         for rule, pattern, message in _PATH_PATTERNS:
             for match in pattern.finditer(line):
                 user_part = match.group(1)
-                if _is_placeholder_user(user_part):
+                if _is_placeholder_user(user_part.rstrip(".,;:!?)")):
                     continue
                 findings.append({
                     "kind": "hygiene",
@@ -225,7 +230,7 @@ def scan_file_text(rel_path: str, text: str) -> list[dict[str, Any]]:
                     "path": rel_path,
                     "line": line_no,
                     "column": match.start() + 1,
-                    "match": match.group(0),
+                    "match": match.group(0).rstrip(".,;:!?)"),
                     "message": message,
                 })
 
@@ -294,18 +299,67 @@ def _discover_repo_files(repo_root: Path) -> list[str]:
     return sorted(discovered)
 
 
+def _looks_like_decoded_text(text: str) -> bool:
+    """Return True if decoded text has no embedded NULs and is mostly printable/whitespace."""
+    if "\x00" in text:
+        return False
+    if not text:
+        return True
+    printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
+    return (printable / len(text)) >= 0.85
+
+
 def _read_text_if_utf8(file_path: Path) -> str | None:
-    """Return UTF-8 text if file appears non-binary, otherwise None."""
+    """Return decoded UTF-8 or UTF-16 text if file appears non-binary, otherwise None."""
     try:
         raw = file_path.read_bytes()
     except OSError:
         return None
-    if b"\x00" in raw:
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
         return None
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
+    if raw.startswith(b"\xff\xfe"):
+        payload = raw[2:]
+        if len(payload) % 2 != 0:
+            return None
+        try:
+            text = payload.decode("utf-16-le")
+        except UnicodeDecodeError:
+            return None
+        return text if _looks_like_decoded_text(text) else None
+    if raw.startswith(b"\xfe\xff"):
+        payload = raw[2:]
+        if len(payload) % 2 != 0:
+            return None
+        try:
+            text = payload.decode("utf-16-be")
+        except UnicodeDecodeError:
+            return None
+        return text if _looks_like_decoded_text(text) else None
+    if b"\x00" not in raw:
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if len(raw) < 4 or len(raw) % 2 != 0:
         return None
+    even_bytes = raw[0::2]
+    odd_bytes = raw[1::2]
+    half = len(even_bytes)
+    even_nul_ratio = even_bytes.count(0) / half
+    odd_nul_ratio = odd_bytes.count(0) / half
+    if odd_nul_ratio >= 0.70 and even_nul_ratio <= 0.10:
+        try:
+            text = raw.decode("utf-16-le")
+        except UnicodeDecodeError:
+            return None
+        return text if _looks_like_decoded_text(text) else None
+    if even_nul_ratio >= 0.70 and odd_nul_ratio <= 0.10:
+        try:
+            text = raw.decode("utf-16-be")
+        except UnicodeDecodeError:
+            return None
+        return text if _looks_like_decoded_text(text) else None
+    return None
 
 
 def _parse_pyproject_version_fallback(text: str) -> str | None:
@@ -880,34 +934,32 @@ def _evaluate_doc_sync(repo_root: Path, version: str | None) -> tuple[dict[str, 
                     f"{const_name} in {rel_src} does not match pcp/roles/*.md ({', '.join(details)}).",
                 ))
 
-    pcp_levels: list[str] = []
-    if (repo_root / "pcp" / "levels").exists():
-        pcp_levels, levels_err = _discover_pcp_levels(repo_root)
-        if levels_err:
-            findings.append(_doc_sync_finding("missing_or_empty_pcp_levels", "pcp/levels", levels_err))
-        else:
-            levels_set = set(pcp_levels)
-            for rel_src, const_name in _LEVEL_REGISTRY_SOURCES:
-                src_path = repo_root / rel_src
-                if not src_path.is_file():
-                    continue
-                const_levels, const_err = _extract_tuple_constant_ast(src_path, const_name)
-                if const_err:
-                    findings.append(_doc_sync_finding("level_registry_mismatch", rel_src, const_err))
-                    continue
-                if const_levels is not None and set(const_levels) != levels_set:
-                    missing_in_code = sorted(levels_set - set(const_levels))
-                    extra_in_code = sorted(set(const_levels) - levels_set)
-                    details = []
-                    if missing_in_code:
-                        details.append(f"missing={missing_in_code}")
-                    if extra_in_code:
-                        details.append(f"extra={extra_in_code}")
-                    findings.append(_doc_sync_finding(
-                        "level_registry_mismatch",
-                        rel_src,
-                        f"{const_name} in {rel_src} does not match pcp/levels/*.md ({', '.join(details)}).",
-                    ))
+    pcp_levels, levels_err = _discover_pcp_levels(repo_root)
+    if levels_err:
+        findings.append(_doc_sync_finding("missing_or_empty_pcp_levels", "pcp/levels", levels_err))
+    else:
+        levels_set = set(pcp_levels)
+        for rel_src, const_name in _LEVEL_REGISTRY_SOURCES:
+            src_path = repo_root / rel_src
+            if not src_path.is_file():
+                continue
+            const_levels, const_err = _extract_tuple_constant_ast(src_path, const_name)
+            if const_err:
+                findings.append(_doc_sync_finding("level_registry_mismatch", rel_src, const_err))
+                continue
+            if const_levels is not None and set(const_levels) != levels_set:
+                missing_in_code = sorted(levels_set - set(const_levels))
+                extra_in_code = sorted(set(const_levels) - levels_set)
+                details = []
+                if missing_in_code:
+                    details.append(f"missing={missing_in_code}")
+                if extra_in_code:
+                    details.append(f"extra={extra_in_code}")
+                findings.append(_doc_sync_finding(
+                    "level_registry_mismatch",
+                    rel_src,
+                    f"{const_name} in {rel_src} does not match pcp/levels/*.md ({', '.join(details)}).",
+                ))
 
     skills, skills_err = _discover_skills(repo_root)
     if skills_err:

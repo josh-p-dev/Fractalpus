@@ -128,6 +128,8 @@ fractalpus upgrade --all-repos                    # apply fleet migration
 fractalpus status --repo /path/to/your-repo
 fractalpus doctor --repo /path/to/your-repo
 fractalpus metrics --ops-dir /path/to/ops --markdown
+fractalpus top [--ops-dir <dir>] [--watch <s>] [--all] [--json]
+fractalpus train --help
 ```
 
 Files stamped by `init`:

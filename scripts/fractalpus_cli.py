@@ -9,9 +9,11 @@ Commands:
   fractalpus models set [flags]    Atomically update model tiers and/or banned models in ONE command.
   fractalpus preset <name|--list>  List or apply a preset config from examples/.
   fractalpus doctor                Validate config, git, gh CLI, hooks, and repo state.
-  fractalpus metrics               Aggregate empirical cross-wave RSI telemetry from ops artifacts.
+  fractalpus metrics               Aggregate empirical cross-wave RSI telemetry or routing summary.
+  fractalpus top                   Show human-first live ASCII tree of active agent conversations.
   fractalpus bus <args...>         Forward commands verbatim to org_bus.
   fractalpus board <args...>       Forward commands verbatim to gh_board.
+  fractalpus train <args...>       Forward commands verbatim to merge_train.
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,6 +44,8 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "l0": "gemini-4-neon-high",
         "l1": "gemini-4-neon-medium",
         "l2": "gemini-helium-high",
+        "l3": "gemini-helium-medium",
+        "l3_subagent": "gemini-helium-medium",
         "worker": "gemini-helium-medium",
         "subagent": "gemini-helium-medium",
         "peer_sniper": "gpt-6.3-astra",
@@ -55,6 +60,12 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         ],
         "allowed_peer_sniper_models": ["gpt-6.3-astra"],
         "aliases": {},
+        "role_overrides": {
+            "chief_of_staff": "worker",
+            "researcher": "worker",
+            "skeptic": "worker",
+            "verifier": "worker",
+        },
     },
     "banned_models": {
         "universal_substrings": [],
@@ -90,7 +101,7 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "require_sub_issues_per_wave": True,
         "labels": {
             "status": ["status:ready", "status:in-progress", "status:in-review", "status:blocked"],
-            "level": ["level:l0", "level:l1", "level:l2"],
+            "level": ["level:l0", "level:l1", "level:l2", "level:l3"],
             "priority": ["priority:p0", "priority:p1", "priority:p2"],
             "type": ["type:epic", "type:feature", "type:bug", "type:hygiene"],
         },
@@ -109,7 +120,8 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "fanout_law": {
             "L0": "org_bus:L1",
             "L1": "org_bus:L2",
-            "L2": "swarm:worker",
+            "L2": "swarm:worker|org_bus:L3",
+            "L3": "swarm:subagent",
         },
         "enforce_topology_hook": True,
         "forbid_direct_code_edits_at": ["L0", "L1"],
@@ -123,6 +135,27 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "max_parallel_l1": 8,
         "max_parallel_l2_per_l1": 6,
         "max_workers_per_l2": 5,
+        "max_parallel_l3_per_l2": 4,
+        "max_subagents_per_l3": 4,
+        "l2_direct_edit_soft_limit": 2,
+        "l2_enforce_mode": "nudge",
+    },
+    "planning": {
+        "enabled": True,
+        "auto_research_before_plan": True,
+        "require_issue_plan": False,
+        "default_max_l2_per_l1": 6,
+    },
+    "routing": {
+        "mode": "balanced",
+        "allow_fallback": True,
+        "respect_role_overrides": True,
+    },
+    "chief_of_staff": {
+        "enabled": True,
+        "role": "chief_of_staff",
+        "default_model_tier": "worker",
+        "allow_at_levels": ["L0", "L1", "L2", "L3"],
     },
     "antigravity_project_id": "",
 }
@@ -1261,10 +1294,12 @@ def cmd_init(args: argparse.Namespace) -> int:
         (templates_dir / "CURRENT.md.tmpl", ops_dir / "CURRENT.md", args.force),
         (templates_dir / "AGENTS.project.md.tmpl", repo_dir / "AGENTS.md", args.force),
     ]
+    missing_templates = [src for src, _dst, _overwrite in outputs if not src.is_file()]
+    if missing_templates:
+        missing_str = ", ".join(str(p) for p in missing_templates)
+        print(f"error: missing required template(s): {missing_str}", file=sys.stderr)
+        return 1
     for src, dst, overwrite in outputs:
-        if not src.is_file():
-            print(f"warn: missing template {src}", file=sys.stderr)
-            continue
         if overwrite or not dst.is_file():
             rendered = _render_template(src.read_text(encoding="utf-8"), tmpl_vars)
             if auto_profile is not None and profiler_mod is not None and dst.name == "AGENTS.md":
@@ -1325,13 +1360,43 @@ def cmd_install(args: argparse.Namespace) -> int:
     return 1
 
 
+_TEMP_PLUGIN_DIR_RE = re.compile(r"^\..*\.(?:staging|backup)-")
+
+
+def _is_temp_plugin_dir(name: str) -> bool:
+    """Return True if *name* is a dot-prefixed installer staging or backup directory."""
+    if not name:
+        return False
+    return (
+        name.startswith(".fractalpus.staging-")
+        or name.startswith(".fractalpus.backup-")
+        or bool(_TEMP_PLUGIN_DIR_RE.match(name))
+    )
+
+
+def _filter_legacy_plugins(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop dot-prefixed staging/backup temp dirs from legacy-plugin conflict reports."""
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_name = str(item.get("name") or "").strip()
+        if not raw_name:
+            raw_path = str(item.get("path") or "").strip()
+            raw_name = Path(raw_path).name if raw_path else ""
+        if _is_temp_plugin_dir(raw_name):
+            continue
+        out.append(item)
+    return out
+
+
 def _detect_legacy_plugins(plugins_dir: Path) -> list[dict[str, Any]]:
     """Detect conflicting or legacy sibling plugins (e.g. megaultraswarm or duplicate fractalpus)."""
     found: list[dict[str, Any]] = []
     if not plugins_dir.is_dir():
         return found
     for entry in sorted(plugins_dir.iterdir(), key=lambda p: p.name.lower()):
-        if entry.name.lower() == "fractalpus":
+        if entry.name.lower() == "fractalpus" or _is_temp_plugin_dir(entry.name):
             continue
         if not (entry.is_dir() or entry.is_symlink() or _is_junction(entry)):
             continue
@@ -1731,12 +1796,105 @@ def _resolve_upgrade_mode(
     return "link"
 
 
+def _migration_report_has_error(mig_report: dict[str, Any] | None) -> bool:
+    """Return True if a migrations.run_repo_upgrade report indicates an error."""
+    if not isinstance(mig_report, dict):
+        return False
+    if mig_report.get("status") == "error":
+        return True
+    cfg_rep = mig_report.get("config")
+    if isinstance(cfg_rep, dict) and cfg_rep.get("status") == "error":
+        return True
+    agents_rep = mig_report.get("agents_md")
+    if isinstance(agents_rep, dict) and agents_rep.get("status") == "error":
+        return True
+    return False
+
+
+def _read_repo_schema_version(repo_dir: Path) -> str:
+    """Read schema_version from .ops/fractalpus.json (default '1.0')."""
+    cfg_path = repo_dir / ".ops" / "fractalpus.json"
+    if cfg_path.is_file():
+        try:
+            data = _read_json(cfg_path)
+            sv = str(data.get("schema_version") or "").strip()
+            if sv:
+                return sv
+        except Exception:
+            pass
+    return "1.0"
+
+
+def _sync_repo_lockfile(
+    repo_dir: Path,
+    plugin_root: Path,
+    *,
+    extra_fields: dict[str, Any] | None = None,
+) -> Path:
+    """Atomically write/update .ops/fractalpus.lock.json preserving existing metadata."""
+    lock_path = repo_dir / ".ops" / "fractalpus.lock.json"
+    existing: dict[str, Any] = {}
+    if lock_path.is_file():
+        try:
+            existing = _read_json(lock_path)
+        except Exception:
+            existing = {}
+    now_iso = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    payload = dict(existing)
+    if extra_fields:
+        payload.update(extra_fields)
+    payload["schema_version"] = _read_repo_schema_version(repo_dir)
+    payload["installed_version"] = get_plugin_version(plugin_root)
+    payload["updated_utc"] = now_iso
+    _atomic_write_json(lock_path, payload)
+    return lock_path
+
+
+def _try_prune_cards() -> dict[str, Any] | None:
+    """Invoke org_bus.prune_cards (if available) to backfill retired shift cards."""
+    org_bus_mod = _load_script_module("org_bus")
+    if org_bus_mod is None:
+        return None
+    fn = getattr(org_bus_mod, "prune_cards", None)
+    if not callable(fn):
+        fn = getattr(org_bus_mod, "prune-cards", None)
+    if not callable(fn):
+        return None
+    try:
+        res = fn()
+        return res if isinstance(res, dict) else {"ok": True, "result": res}
+    except Exception:
+        return None
+
+
+def _collect_modified_files(
+    mig_report: dict[str, Any] | None,
+    *,
+    lockfile_written: bool = False,
+) -> list[str]:
+    """Return crisp list of repo-relative files modified by upgrade."""
+    modified: list[str] = []
+    if isinstance(mig_report, dict):
+        cfg_rep = mig_report.get("config")
+        if isinstance(cfg_rep, dict) and cfg_rep.get("changed"):
+            modified.append(".ops/fractalpus.json")
+        if lockfile_written:
+            modified.append(".ops/fractalpus.lock.json")
+        agents_rep = mig_report.get("agents_md")
+        if isinstance(agents_rep, dict) and agents_rep.get("changed"):
+            modified.append("AGENTS.md")
+    elif lockfile_written:
+        modified.append(".ops/fractalpus.lock.json")
+    return modified
+
+
 def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> int:
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     repo_slug = os.environ.get("FRACTALPUS_GITHUB_REPO", "").strip() or _DEFAULT_GITHUB_REPO
     ref = str(getattr(args, "ref", "main") or "main").strip() or "main"
     dry_run = bool(args.dry_run)
     auto_upgrade = bool(getattr(args, "auto_upgrade", False))
+    all_repos = bool(getattr(args, "all_repos", False))
     lock_path = repo_dir / ".ops" / "fractalpus.lock.json"
 
     resolved = _resolve_github_ref(repo_slug, ref)
@@ -1927,6 +2085,158 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         return 1
 
     migrations_mod = _try_load_migrations_module()
+    installed_version = get_plugin_version(plugin_root)
+    now_iso = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    base_lock_fields: dict[str, Any] = {
+        "repo": repo_slug,
+        "ref": ref,
+        "commit_sha": commit_sha,
+        "previous_version": previous_version,
+        "installed_version": installed_version,
+        "package_spec": package_spec,
+        "updated_utc": now_iso,
+    }
+
+    if all_repos:
+        list_fn = getattr(migrations_mod, "list_fleet_repos", None) if migrations_mod is not None else None
+        if not callable(list_fn):
+            msg = "fleet registry helpers unavailable in scripts/migrations.py"
+            if args.json:
+                print(json.dumps({"all_repos": True, "from_github": True, "dry_run": False, "error": msg}, indent=2))
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+        try:
+            fleet = list_fn()
+        except ValueError as exc:
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "all_repos": True,
+                            "from_github": True,
+                            "dry_run": False,
+                            "plugin_refresh": plugin_report,
+                            "error": str(exc),
+                            "repos": [],
+                            "summary": {"total": 0, "upgraded": 0, "unchanged": 0, "missing": 0, "errors": 1},
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            return 1
+
+        repo_results: list[dict[str, Any]] = []
+        upgraded_count = 0
+        unchanged_count = 0
+        missing_count = 0
+        error_count = 0
+
+        for entry in fleet.get("repos") or []:
+            entry_path_str = str(entry.get("path") or "")
+            entry_path = Path(entry_path_str)
+            entry_name = str(entry.get("name") or entry_path.name)
+            if not entry.get("exists", entry_path.is_dir()):
+                repo_results.append({
+                    "path": entry_path_str,
+                    "name": entry_name,
+                    "status": "missing",
+                    "changed": False,
+                    "lockfile_written": False,
+                })
+                missing_count += 1
+                continue
+            try:
+                rep = migrations_mod.run_repo_upgrade(
+                    repo_dir=entry_path,
+                    plugin_root=plugin_root,
+                    dry_run=False,
+                    migrate_legacy=bool(args.migrate_legacy),
+                    plugins_dir=plugins_dir,
+                )
+            except Exception as exc:
+                repo_results.append({
+                    "path": entry_path_str,
+                    "name": entry_name,
+                    "status": "error",
+                    "changed": False,
+                    "lockfile_written": False,
+                    "error": str(exc),
+                })
+                error_count += 1
+                continue
+
+            if _migration_report_has_error(rep):
+                repo_results.append({
+                    "path": entry_path_str,
+                    "name": entry_name,
+                    "status": "error",
+                    "changed": bool(rep.get("changed")) if isinstance(rep, dict) else False,
+                    "lockfile_written": False,
+                    "report": rep,
+                    "error": "repo migration failed",
+                })
+                error_count += 1
+                continue
+
+            _sync_repo_lockfile(entry_path, plugin_root, extra_fields=base_lock_fields)
+            repo_changed = bool(rep.get("changed")) if isinstance(rep, dict) else False
+            if repo_changed:
+                status = "upgraded"
+                upgraded_count += 1
+            else:
+                status = "unchanged"
+                unchanged_count += 1
+            repo_results.append({
+                "path": entry_path_str,
+                "name": entry_name,
+                "status": status,
+                "changed": repo_changed,
+                "lockfile_written": True,
+                "modified_files": _collect_modified_files(rep, lockfile_written=True),
+                "report": rep,
+            })
+
+        payload_all_gh: dict[str, Any] = {
+            "all_repos": True,
+            "from_github": True,
+            "auto_upgrade": auto_upgrade,
+            "dry_run": False,
+            "repo": repo_slug,
+            "ref": ref,
+            "commit_sha": commit_sha,
+            "installed_version": installed_version,
+            "registry_path": fleet.get("registry_path"),
+            "plugin_refresh": plugin_report,
+            "migration_note": MIGRATION_NOTE_V1_2,
+            "repos": repo_results,
+            "summary": {
+                "total": len(repo_results),
+                "upgraded": upgraded_count,
+                "unchanged": unchanged_count,
+                "missing": missing_count,
+                "errors": error_count,
+            },
+        }
+        has_all_error = error_count > 0
+        if args.json:
+            print(json.dumps(payload_all_gh, indent=2))
+        else:
+            print("Fractalpus Upgrade --from-github --all-repos:")
+            print(f"  repo     : {repo_slug}@{ref} -> {commit_sha}")
+            print(f"  version  : {previous_version} -> {installed_version}")
+            print(f"  plugin   : [{plugin_report['status']}] {plugin_report['reason']}")
+            for item in repo_results:
+                print(f"  - [{item['status']}] {item['name']} ({item['path']})")
+            s = payload_all_gh["summary"]
+            print(
+                f"Summary: total={s['total']}, upgraded={s['upgraded']}, "
+                f"unchanged={s['unchanged']}, missing={s['missing']}, errors={s['errors']}"
+            )
+        return 1 if has_all_error else 0
+
     mig_report: dict[str, Any] | None = None
     if migrations_mod is not None and callable(getattr(migrations_mod, "run_repo_upgrade", None)):
         mig_report = migrations_mod.run_repo_upgrade(
@@ -1937,19 +2247,42 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             plugins_dir=plugins_dir,
         )
 
-    installed_version = get_plugin_version(plugin_root)
-    now_iso = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    lock_payload: dict[str, Any] = {
-        "schema_version": "1.0",
-        "repo": repo_slug,
-        "ref": ref,
-        "commit_sha": commit_sha,
-        "previous_version": previous_version,
-        "installed_version": installed_version,
-        "package_spec": package_spec,
-        "updated_utc": now_iso,
-    }
-    _atomic_write_json(lock_path, lock_payload)
+    if _migration_report_has_error(mig_report):
+        payload_mig_err: dict[str, Any] = {
+            "repo_dir": str(repo_dir),
+            "from_github": True,
+            "auto_upgrade": auto_upgrade,
+            "dry_run": False,
+            "status": "error",
+            "changed": bool(mig_report.get("changed")) if isinstance(mig_report, dict) else False,
+            "repo": repo_slug,
+            "ref": ref,
+            "commit_sha": commit_sha,
+            "previous_commit_sha": prev_sha,
+            "previous_version": previous_version,
+            "installed_version": installed_version,
+            "package_spec": package_spec,
+            "lockfile_path": str(lock_path),
+            "lockfile_written": False,
+            "pip": {
+                "ok": True,
+                "skipped": False,
+                "force_reinstall": need_force_reinstall,
+                "detail": pip_detail,
+            },
+            "plugin_refresh": plugin_report,
+            "migrations": mig_report,
+            "doctor": {"ok": False, "skipped": True, "checks": []},
+            "error": "repo migration failed; lockfile was not written",
+        }
+        if args.json:
+            print(json.dumps(payload_mig_err, indent=2))
+        else:
+            print("error: repo migration failed; lockfile was not written", file=sys.stderr)
+        return 1
+
+    _sync_repo_lockfile(repo_dir, plugin_root, extra_fields=base_lock_fields)
+    modified_files = _collect_modified_files(mig_report, lockfile_written=True)
 
     doctor_result = _run_doctor_checks(repo_dir=repo_dir, plugins_dir=plugins_dir)
     doctor_ok = bool(doctor_result.get("ok"))
@@ -1972,6 +2305,7 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         "package_spec": package_spec,
         "lockfile_path": str(lock_path),
         "lockfile_written": True,
+        "modified_files": modified_files,
         "pip": {
             "ok": True,
             "skipped": False,
@@ -1997,6 +2331,7 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         print(f"  plugin   : [{plugin_report['status']}] {plugin_report['reason']}")
         print(f"  lockfile : wrote {lock_path}")
         print(f"  doctor   : {'OK' if doctor_ok else 'FAIL'}")
+        print(f"Modified files to commit: {', '.join(modified_files) if modified_files else '(none)'}")
         print(f"  {MIGRATION_NOTE_V1_2}")
     return 0 if doctor_ok else 1
 
@@ -2165,6 +2500,14 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         return 1 if has_all_error else 0
 
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    cfg_path = repo_dir / ".ops" / "fractalpus.json"
+    cfg_existed = cfg_path.is_file()
+    cfg_orig_bytes: bytes | None = None
+    if not args.dry_run and cfg_existed:
+        try:
+            cfg_orig_bytes = cfg_path.read_bytes()
+        except OSError:
+            cfg_orig_bytes = None
 
     plugin_report = _refresh_plugin_install(
         plugin_root=plugin_root,
@@ -2179,6 +2522,28 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         migrate_legacy=bool(args.migrate_legacy),
         plugins_dir=plugins_dir,
     )
+
+    lockfile_written = False
+    lockfile_error: str | None = None
+    if not args.dry_run and not _migration_report_has_error(mig_report):
+        try:
+            _sync_repo_lockfile(repo_dir, plugin_root)
+            lockfile_written = True
+        except Exception as exc:
+            lockfile_error = str(exc)
+            # Roll back .ops/fractalpus.json so config & lockfile never drift apart.
+            try:
+                if cfg_orig_bytes is not None:
+                    tmp_rb = cfg_path.with_suffix(".json.rollback.tmp")
+                    tmp_rb.write_bytes(cfg_orig_bytes)
+                    os.replace(tmp_rb, cfg_path)
+                elif not cfg_existed and cfg_path.is_file():
+                    cfg_path.unlink()
+            except OSError:
+                pass
+
+    if not args.dry_run and lockfile_error is None:
+        _try_prune_cards()
 
     if not args.dry_run and repo_dir.is_dir():
         reg_fn = getattr(migrations_mod, "register_fleet_repo", None)
@@ -2197,25 +2562,34 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     warnings: list[str] = []
     if plugin_report.get("status") == "error":
         warnings.append(f"plugin refresh failed: {plugin_report['reason']}")
+    if lockfile_error is not None:
+        warnings.append(f"lockfile update failed (rolled back config): {lockfile_error}")
     warnings.extend(mig_report.get("warnings") or [])
+
+    legacy_filtered = _filter_legacy_plugins(list(mig_report.get("legacy_plugins") or []))
+    modified_files = _collect_modified_files(mig_report, lockfile_written=lockfile_written)
 
     payload: dict[str, Any] = {
         "repo_dir": mig_report.get("repo_dir", str(repo_dir)),
         "dry_run": bool(args.dry_run),
-        "changed": bool(plugin_report.get("changed") or mig_report.get("changed")),
+        "changed": bool(plugin_report.get("changed") or mig_report.get("changed") or lockfile_written),
         "plugin_refresh": plugin_report,
         "config": mig_report.get("config", {}),
         "agents_md": mig_report.get("agents_md", {}),
-        "legacy_plugins": mig_report.get("legacy_plugins", []),
+        "legacy_plugins": legacy_filtered,
+        "lockfile_written": lockfile_written,
+        "modified_files": modified_files,
         "migration_note": MIGRATION_NOTE_V1_2,
         "actions": actions,
         "warnings": warnings,
     }
+    if lockfile_error is not None:
+        payload["error"] = f"lockfile update failed: {lockfile_error}"
 
     has_error = (
         plugin_report.get("status") == "error"
-        or payload["config"].get("status") == "error"
-        or payload["agents_md"].get("status") == "error"
+        or lockfile_error is not None
+        or _migration_report_has_error(mig_report)
     )
 
     if args.json:
@@ -2247,6 +2621,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         print("Warnings:")
         for w in warnings:
             print(f"  ! {w}")
+    print(f"Modified files to commit: {', '.join(modified_files) if modified_files else '(none)'}")
     print(f"  {MIGRATION_NOTE_V1_2}")
     print("Result:", "ERROR" if has_error else ("CHANGES PLANNED" if (args.dry_run and payload["changed"]) else "OK"))
     return 1 if has_error else 0
@@ -2380,6 +2755,42 @@ def cmd_models_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _build_ban_check_config(
+    plugin_root: Path,
+    target_cfg: dict[str, Any],
+    *,
+    target_path: Path | None = None,
+    include_effective: bool = True,
+) -> dict[str, Any]:
+    """Union plugin, user, optional effective, target, and env banned-model lists."""
+    ban_sources: list[Any] = [
+        _load_base_config(plugin_root).get("banned_models"),
+    ]
+    user_cfg_env = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
+    user_cfg_path = (
+        Path(user_cfg_env).expanduser()
+        if user_cfg_env
+        else (Path.home() / ".config" / "fractalpus" / "config.json")
+    )
+    if user_cfg_path.is_file():
+        try:
+            ban_sources.append(_read_json(user_cfg_path).get("banned_models"))
+        except Exception:
+            pass
+    if include_effective and target_path is not None:
+        inferred_repo = target_path.parent.parent if target_path.parent.name == ".ops" else target_path.parent
+        eff_cfg = _load_effective_config(
+            repo_dir=inferred_repo,
+            config_path=target_path if target_path.is_file() else None,
+        )
+        ban_sources.append(eff_cfg.get("banned_models"))
+    ban_sources.append(target_cfg.get("banned_models"))
+    env_bans = _get_env_banned_substrings()
+    if env_bans:
+        ban_sources.append({"universal_substrings": env_bans})
+    return {"banned_models": _merge_banned_models(*ban_sources)}
+
+
 def cmd_models_set(args: argparse.Namespace) -> int:
     target = _resolve_target_config_path(
         config_arg=args.config,
@@ -2422,32 +2833,12 @@ def cmd_models_set(args: argparse.Namespace) -> int:
 
     # P1-A4: Always union plugin/user/env bans with target config bans so partial repo dicts
     # cannot wipe global or FRACTALPUS_BANNED_MODELS bans.
-    inferred_repo = target.parent.parent if target.parent.name == ".ops" else target.parent
-    ban_sources: list[Any] = [
-        _load_base_config(plugin_root).get("banned_models"),
-    ]
-    user_cfg_env = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
-    user_cfg_path = (
-        Path(user_cfg_env).expanduser()
-        if user_cfg_env
-        else (Path.home() / ".config" / "fractalpus" / "config.json")
+    ban_check_cfg = _build_ban_check_config(
+        plugin_root,
+        cfg,
+        target_path=target,
+        include_effective=not bool(args.clear_bans),
     )
-    if user_cfg_path.is_file():
-        try:
-            ban_sources.append(_read_json(user_cfg_path).get("banned_models"))
-        except Exception:
-            pass
-    if not args.clear_bans:
-        eff_cfg = _load_effective_config(
-            repo_dir=inferred_repo,
-            config_path=target if target.is_file() else None,
-        )
-        ban_sources.append(eff_cfg.get("banned_models"))
-    ban_sources.append(cfg.get("banned_models"))
-    env_bans = _get_env_banned_substrings()
-    if env_bans:
-        ban_sources.append({"universal_substrings": env_bans})
-    ban_check_cfg = {"banned_models": _merge_banned_models(*ban_sources)}
 
     for cli_attr, cfg_key in _MODEL_KEY_MAP.items():
         val = getattr(args, cli_attr, None)
@@ -2511,7 +2902,35 @@ def cmd_preset(args: argparse.Namespace) -> int:
         repo_arg=args.repo,
         create_if_missing=bool(args.repo or args.config),
     )
-    merged = _apply_preset_to_path(preset_path, target)
+    preset_data = _read_json(preset_path)
+    base = _read_json(target) if target.is_file() else _load_base_config(plugin_root)
+    merged = _deep_merge(base, preset_data)
+    ban_check_cfg = _build_ban_check_config(
+        plugin_root,
+        merged,
+        target_path=target,
+        include_effective=True,
+    )
+    # Honor an explicit preset-level child_only_substrings override (e.g. frontier-heavy)
+    # while ALWAYS enforcing unioned universal bans across plugin/user/target/env layers.
+    preset_bm = preset_data.get("banned_models")
+    if isinstance(preset_bm, dict) and isinstance(preset_bm.get("child_only_substrings"), list):
+        bm_override = dict(ban_check_cfg["banned_models"])
+        bm_override["child_only_substrings"] = [
+            str(s).strip() for s in preset_bm["child_only_substrings"] if str(s).strip()
+        ]
+        ban_check_cfg = {"banned_models": bm_override}
+    for tier, model in _get_models_dict(merged).items():
+        if tier in _MODEL_KEY_MAP or tier in ("l0", "l1", "l2", "l3", "l3_subagent", "worker", "subagent", "peer_sniper"):
+            allow_l0 = tier in ("l0", "peer_sniper")
+            hit = _find_banned_substring(model, ban_check_cfg, allow_l0=allow_l0)
+            if hit is not None:
+                print(
+                    f"error: preset {preset_path.name} sets model {model!r} for tier '{tier}' matching banned substring {hit!r}",
+                    file=sys.stderr,
+                )
+                return 1
+    _atomic_write_json(target, merged)
     print(f"applied preset {preset_path.name} -> {target}")
     models = _get_models_dict(merged)
     for tier, model in models.items():
@@ -2582,10 +3001,55 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
         except Exception as exc:
             add_check("local_config", "FAIL", f"invalid JSON in {local_cfg_path}: {exc}")
 
+    # 2b2. Config <-> lockfile sync check
+    sync_cfg_path = repo_dir / ".ops" / "fractalpus.json"
+    sync_lock_path = repo_dir / ".ops" / "fractalpus.lock.json"
+    has_sync_cfg = sync_cfg_path.is_file()
+    has_sync_lock = sync_lock_path.is_file()
+    if has_sync_cfg and has_sync_lock:
+        try:
+            sync_cfg = _read_json(sync_cfg_path)
+            sync_lock = _read_json(sync_lock_path)
+        except Exception as exc:
+            add_check("config_lock_sync", "FAIL", f"invalid JSON in config or lockfile: {exc}")
+        else:
+            cfg_sv = str(sync_cfg.get("schema_version") or "").strip()
+            lock_sv = str(sync_lock.get("schema_version") or "").strip()
+            lock_ver = str(sync_lock.get("installed_version") or "").strip()
+            plugin_ver = get_plugin_version(plugin_root)
+            if cfg_sv and lock_sv and cfg_sv != lock_sv:
+                add_check(
+                    "config_lock_sync",
+                    "FAIL",
+                    f"schema_version mismatch: fractalpus.json={cfg_sv} vs fractalpus.lock.json={lock_sv}",
+                )
+            elif lock_ver and plugin_ver and lock_ver != plugin_ver:
+                add_check(
+                    "config_lock_sync",
+                    "WARN",
+                    f"version drift: lockfile installed_version={lock_ver} vs plugin={plugin_ver}",
+                )
+            else:
+                add_check(
+                    "config_lock_sync",
+                    "PASS",
+                    f"config and lockfile synced (schema={cfg_sv or 'unset'}, version={lock_ver or plugin_ver})",
+                )
+    elif has_sync_cfg != has_sync_lock:
+        present = sync_cfg_path.name if has_sync_cfg else sync_lock_path.name
+        missing = sync_lock_path.name if has_sync_cfg else sync_cfg_path.name
+        add_check(
+            "config_lock_sync",
+            "WARN",
+            f"only {present} exists ({missing} missing); run 'fractalpus upgrade' to sync",
+        )
+
     # 2c. Duplicate / legacy plugin detection (WARN only during cutover)
     migrations_mod = _try_load_migrations_module()
     if migrations_mod is not None and callable(getattr(migrations_mod, "detect_legacy_plugins", None)):
-        plugin_conflicts = migrations_mod.detect_legacy_plugins(plugins_dir=plugins_dir)
+        plugin_conflicts = _filter_legacy_plugins(
+            list(migrations_mod.detect_legacy_plugins(plugins_dir=plugins_dir) or [])
+        )
     else:
         plugin_conflicts = _detect_legacy_plugins(plugins_dir)
     if plugin_conflicts:
@@ -2646,10 +3110,14 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
                 if not (isinstance(v, int) and not isinstance(v, bool) and v >= 1):
                     topo_errors.append(f"{k} must be a positive integer")
             for k in ("max_parallel_l3_per_l2", "max_subagents_per_l3", "l2_direct_edit_soft_limit"):
+                min_val = 0 if k == "l2_direct_edit_soft_limit" else 1
                 if k in topo:
                     v = topo[k]
-                    if not (isinstance(v, int) and not isinstance(v, bool) and v >= 1):
-                        topo_errors.append(f"{k} must be a positive integer (>= 1)")
+                    if not (isinstance(v, int) and not isinstance(v, bool) and v >= min_val):
+                        if min_val == 0:
+                            topo_errors.append(f"{k} must be a non-negative integer (>= 0)")
+                        else:
+                            topo_errors.append(f"{k} must be a positive integer (>= 1)")
                     else:
                         l3_topo_summary.append(f"{k}={v}")
                 else:
@@ -2790,6 +3258,40 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_metrics(args: argparse.Namespace) -> int:
+    if getattr(args, "routing", False):
+        routing_mod = _load_script_module("routing_bandit")
+        if routing_mod is None:
+            msg = "Routing bandit module (scripts/routing_bandit.py) is unavailable"
+            if getattr(args, "json", False):
+                print(json.dumps({"error": msg}))
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+        ledger_arg = str(getattr(args, "ledger", "") or "").strip()
+        summarize_fn = getattr(routing_mod, "summarize_ledger", None)
+        if callable(summarize_fn):
+            summary = summarize_fn(ledger_arg or None)
+            if getattr(args, "json", False):
+                print(json.dumps(summary, indent=2))
+            else:
+                fmt_fn = getattr(routing_mod, "format_summary_text", None)
+                if callable(fmt_fn):
+                    print(fmt_fn(summary))
+                else:
+                    print(json.dumps(summary, indent=2))
+            return 0
+        forwarded_routing: list[str] = ["summary"]
+        if ledger_arg:
+            forwarded_routing.extend(["--ledger", ledger_arg])
+        if getattr(args, "json", False):
+            forwarded_routing.append("--json")
+        return _dispatch_script_main(
+            "routing_bandit",
+            forwarded_routing,
+            prog_label="fractalpus metrics --routing",
+            pass_argv=True,
+        )
+
     rsi_metrics_mod = _try_load_rsi_metrics_module()
     main_fn = getattr(rsi_metrics_mod, "main", None) if rsi_metrics_mod is not None else None
     if not callable(main_fn):
@@ -2809,6 +3311,11 @@ def cmd_metrics(args: argparse.Namespace) -> int:
     out_path = getattr(args, "out", "")
     if out_path:
         forwarded.extend(["--out", str(out_path)])
+    min_samples = getattr(args, "min_samples", None)
+    if min_samples is not None:
+        forwarded.extend(["--min-samples", str(min_samples)])
+    if getattr(args, "self_test", False):
+        forwarded.append("--self-test")
     return int(main_fn(forwarded))
 
 
@@ -2822,26 +3329,26 @@ def _normalize_exit_code(code: Any) -> int:
     return 1
 
 
-def _dispatch_board(forwarded: list[str]) -> int:
-    gh_board_mod = _load_script_module("gh_board")
-    main_fn = getattr(gh_board_mod, "main", None) if gh_board_mod is not None else None
+def _dispatch_script_main(
+    module_name: str,
+    forwarded: list[str],
+    *,
+    prog_label: str,
+    pass_argv: bool = True,
+) -> int:
+    """Shared passthrough helper for sibling CLI scripts."""
+    mod = _load_script_module(module_name)
+    main_fn = getattr(mod, "main", None) if mod is not None else None
     if not callable(main_fn):
-        print("error: scripts/gh_board.py is unavailable", file=sys.stderr)
+        print(f"error: scripts/{module_name}.py is unavailable", file=sys.stderr)
         return 1
-    try:
-        return _normalize_exit_code(main_fn(forwarded))
-    except SystemExit as exc:
-        return _normalize_exit_code(exc.code)
-
-
-def _dispatch_bus(forwarded: list[str]) -> int:
-    org_bus_mod = _load_script_module("org_bus")
-    main_fn = getattr(org_bus_mod, "main", None) if org_bus_mod is not None else None
-    if not callable(main_fn):
-        print("error: scripts/org_bus.py is unavailable", file=sys.stderr)
-        return 1
+    if pass_argv:
+        try:
+            return _normalize_exit_code(main_fn(forwarded))
+        except SystemExit as exc:
+            return _normalize_exit_code(exc.code)
     prev_argv = sys.argv
-    sys.argv = ["fractalpus bus", *forwarded]
+    sys.argv = [prog_label, *forwarded]
     try:
         return _normalize_exit_code(main_fn())
     except SystemExit as exc:
@@ -2850,12 +3357,436 @@ def _dispatch_bus(forwarded: list[str]) -> int:
         sys.argv = prev_argv
 
 
+def _dispatch_board(forwarded: list[str]) -> int:
+    return _dispatch_script_main("gh_board", forwarded, prog_label="fractalpus board", pass_argv=True)
+
+
+def _dispatch_bus(forwarded: list[str]) -> int:
+    return _dispatch_script_main("org_bus", forwarded, prog_label="fractalpus bus", pass_argv=False)
+
+
+def _dispatch_train(forwarded: list[str]) -> int:
+    return _dispatch_script_main("merge_train", forwarded, prog_label="fractalpus train", pass_argv=True)
+
+
+_PASSTHROUGH_DISPATCH = {
+    "bus": _dispatch_bus,
+    "board": _dispatch_board,
+    "train": _dispatch_train,
+}
+
+
 def cmd_bus(args: argparse.Namespace) -> int:
     return _dispatch_bus(list(getattr(args, "bus_args", []) or []))
 
 
 def cmd_board(args: argparse.Namespace) -> int:
     return _dispatch_board(list(getattr(args, "board_args", []) or []))
+
+
+def cmd_train(args: argparse.Namespace) -> int:
+    return _dispatch_train(list(getattr(args, "train_args", []) or []))
+
+
+# ---------------------------------------------------------------------------
+# `fractalpus top` — Pure-Python (<2s) human-first live conversation tree
+# ---------------------------------------------------------------------------
+
+_RETIRED_STATUSES: frozenset[str] = frozenset({
+    "retired",
+    "archived",
+    "done",
+    "completed",
+    "closed",
+})
+
+
+def _parse_iso_utc(raw: str | None) -> _dt.datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = _dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    return dt.astimezone(_dt.timezone.utc)
+
+
+def _format_age_short(
+    ts_iso: str | None,
+    *,
+    now_dt: _dt.datetime | None = None,
+) -> str:
+    """Format elapsed age from an ISO-8601 timestamp as '12s', '4m', '2h', '3d', or '?'."""
+    dt = _parse_iso_utc(ts_iso)
+    if dt is None:
+        return "?"
+    ref = now_dt or _dt.datetime.now(_dt.timezone.utc)
+    secs = max(0, int((ref - dt).total_seconds()))
+    if secs < 60:
+        return f"{secs}s"
+    mins = secs // 60
+    if mins < 60:
+        return f"{mins}m"
+    hours = mins // 60
+    if hours < 48:
+        return f"{hours}h"
+    days = hours // 24
+    return f"{days}d"
+
+
+def _compute_budget_pill(
+    steps: int | None,
+    age_hours: float | None,
+    budgets: dict[str, Any] | None = None,
+) -> str:
+    """Compute GREEN/YELLOW/RED shift budget pill without faking unknown steps as 0."""
+    b = budgets or {}
+    yellow_steps = int(b.get("yellow_steps", 160))
+    red_steps = int(b.get("red_steps", 280))
+    yellow_age = float(b.get("yellow_age_hours", 4.0))
+    red_age = float(b.get("red_age_hours", 8.0))
+    if steps is not None:
+        if steps >= red_steps:
+            return "RED"
+        if steps >= yellow_steps:
+            return "YELLOW"
+    if age_hours is not None:
+        if age_hours >= red_age:
+            return "RED"
+        if age_hours >= yellow_age:
+            return "YELLOW"
+    return "GREEN"
+
+
+def _safe_read_json_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        data = _read_json(path)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _merge_node_fields(target: dict[str, Any], incoming: dict[str, Any]) -> None:
+    for key, val in incoming.items():
+        if val is None or val == "":
+            continue
+        if key not in target or target[key] in (None, ""):
+            target[key] = val
+
+
+def _ingest_conversation_entry(
+    nodes: dict[str, dict[str, Any]],
+    entry: dict[str, Any],
+    *,
+    source_path: Path,
+) -> None:
+    cid = str(entry.get("conversation_id") or "").strip()
+    if not cid:
+        return
+    node = nodes.setdefault(cid, {"conversation_id": cid})
+    level = str(entry.get("level") or entry.get("pcp_level") or "").strip().upper()
+    role = str(entry.get("role") or entry.get("pcp_role") or "").strip()
+    output_dir_raw = str(entry.get("output_dir") or "").strip()
+    if not output_dir_raw:
+        done_raw = str(entry.get("done_sentinel") or "").strip()
+        if done_raw:
+            output_dir_raw = str(Path(done_raw).parent)
+    rec: dict[str, Any] = {
+        "slot": str(entry.get("slot") or "").strip(),
+        "title": str(entry.get("title") or "").strip(),
+        "level": level,
+        "role": role,
+        "parent_conversation_id": str(entry.get("parent_conversation_id") or "").strip(),
+        "epic_issue": str(entry.get("epic_issue") or "").strip(),
+        "ticket_issue": str(entry.get("ticket_issue") or "").strip(),
+        "output_dir": output_dir_raw,
+        "done_sentinel": str(entry.get("done_sentinel") or "").strip(),
+        "status": str(entry.get("status") or "").strip().lower(),
+        "launch_utc": str(entry.get("launch_utc") or entry.get("created_utc") or "").strip(),
+        "updated_utc": str(entry.get("updated_utc") or "").strip(),
+        "pr_number": entry.get("pr_number"),
+        "pr_url": str(entry.get("pr_url") or "").strip(),
+        "source": source_path.name,
+    }
+    _merge_node_fields(node, rec)
+    if rec["updated_utc"]:
+        prev_u = _parse_iso_utc(node.get("updated_utc"))
+        cur_u = _parse_iso_utc(rec["updated_utc"])
+        if cur_u and (prev_u is None or cur_u > prev_u):
+            node["updated_utc"] = rec["updated_utc"]
+    if rec["status"] in _RETIRED_STATUSES:
+        node["status"] = rec["status"]
+
+
+def _collect_top_snapshot(
+    ops_dir: Path,
+    *,
+    manifest_path: Path | None = None,
+    include_all: bool = False,
+    budgets: dict[str, Any] | None = None,
+    now_dt: _dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Read manifests, shift cards, telemetry, and DONE sentinels in pure Python (<2s)."""
+    t0 = time.perf_counter()
+    ref_now = now_dt or _dt.datetime.now(_dt.timezone.utc)
+    nodes: dict[str, dict[str, Any]] = {}
+
+    if manifest_path is not None:
+        mdata = _safe_read_json_dict(manifest_path)
+        if mdata:
+            convs = mdata.get("conversations")
+            if isinstance(convs, list):
+                for item in convs:
+                    if isinstance(item, dict):
+                        _ingest_conversation_entry(nodes, item, source_path=manifest_path)
+            elif mdata.get("conversation_id"):
+                _ingest_conversation_entry(nodes, mdata, source_path=manifest_path)
+    elif ops_dir.is_dir():
+        for mpath in sorted(ops_dir.glob("MANIFEST_*.json")):
+            if not mpath.is_file():
+                continue
+            mdata = _safe_read_json_dict(mpath)
+            if not mdata:
+                continue
+            convs = mdata.get("conversations")
+            if isinstance(convs, list):
+                for item in convs:
+                    if isinstance(item, dict):
+                        _ingest_conversation_entry(nodes, item, source_path=mpath)
+        shifts_dir = ops_dir / "shifts"
+        if shifts_dir.is_dir():
+            for spath in sorted(shifts_dir.glob("*.json")):
+                if not spath.is_file():
+                    continue
+                sdata = _safe_read_json_dict(spath)
+                if sdata and sdata.get("conversation_id"):
+                    _ingest_conversation_entry(nodes, sdata, source_path=spath)
+
+    # Enrich each node directly from its output_dir (zero recursive walks, zero subprocesses).
+    total_count = 0
+    active_count = 0
+    retired_count = 0
+    result_nodes: list[dict[str, Any]] = []
+
+    for cid, node in nodes.items():
+        total_count += 1
+        out_dir_str = str(node.get("output_dir") or "").strip()
+        done_sentinel_str = str(node.get("done_sentinel") or "").strip()
+        done_path: Path | None = None
+        if done_sentinel_str:
+            cand = Path(done_sentinel_str)
+            if cand.is_file():
+                done_path = cand
+        if done_path is None and out_dir_str:
+            cand = Path(out_dir_str) / "DONE.json"
+            if cand.is_file():
+                done_path = cand
+
+        is_retired = bool(done_path is not None or str(node.get("status") or "").lower() in _RETIRED_STATUSES)
+        if done_path is not None:
+            ddata = _safe_read_json_dict(done_path)
+            if ddata:
+                if ddata.get("pr_number") and not node.get("pr_number"):
+                    node["pr_number"] = ddata.get("pr_number")
+                if ddata.get("pr_url") and not node.get("pr_url"):
+                    node["pr_url"] = str(ddata.get("pr_url"))
+                if ddata.get("status") and not node.get("status"):
+                    node["status"] = str(ddata.get("status")).lower()
+            try:
+                mtime_iso = _dt.datetime.fromtimestamp(done_path.stat().st_mtime, tz=_dt.timezone.utc).isoformat().replace("+00:00", "Z")
+                if not node.get("updated_utc"):
+                    node["updated_utc"] = mtime_iso
+            except OSError:
+                pass
+
+        # Read manifest_telemetry_<cid>.json if present in output_dir.
+        steps: int | None = None
+        compactions: int | None = None
+        if out_dir_str:
+            telem_path = Path(out_dir_str) / f"manifest_telemetry_{cid}.json"
+            if telem_path.is_file():
+                tdata = _safe_read_json_dict(telem_path)
+                if tdata:
+                    for trow in tdata.get("conversations") or []:
+                        if isinstance(trow, dict) and str(trow.get("conversation_id") or "") == cid:
+                            raw_steps = trow.get("steps")
+                            if isinstance(raw_steps, int) and not isinstance(raw_steps, bool):
+                                steps = raw_steps
+                            raw_comp = trow.get("compactions")
+                            if isinstance(raw_comp, int) and not isinstance(raw_comp, bool):
+                                compactions = raw_comp
+                            break
+
+        ts_ref = str(node.get("updated_utc") or node.get("launch_utc") or "").strip() or None
+        dt_ref = _parse_iso_utc(ts_ref)
+        age_seconds: int | None = None
+        age_hours: float | None = None
+        if dt_ref is not None:
+            age_seconds = max(0, int((ref_now - dt_ref).total_seconds()))
+            age_hours = round(age_seconds / 3600.0, 2)
+        age_label = _format_age_short(ts_ref, now_dt=ref_now)
+        budget_pill = _compute_budget_pill(steps, age_hours, budgets)
+
+        enriched = {
+            "conversation_id": cid,
+            "short_id": cid[:8],
+            "slot": str(node.get("slot") or ""),
+            "title": str(node.get("title") or ""),
+            "level": str(node.get("level") or "?"),
+            "role": str(node.get("role") or "?"),
+            "parent_conversation_id": str(node.get("parent_conversation_id") or ""),
+            "epic_issue": str(node.get("epic_issue") or ""),
+            "ticket_issue": str(node.get("ticket_issue") or ""),
+            "pr_number": node.get("pr_number"),
+            "pr_url": str(node.get("pr_url") or ""),
+            "status": str(node.get("status") or ("done" if is_retired else "active")),
+            "retired": is_retired,
+            "steps": steps,
+            "compactions": compactions,
+            "budget": budget_pill,
+            "budget_pill": budget_pill,
+            "age_seconds": age_seconds,
+            "age_label": age_label,
+            "last_activity_utc": ts_ref or "",
+        }
+        if is_retired:
+            retired_count += 1
+        else:
+            active_count += 1
+        if include_all or not is_retired:
+            result_nodes.append(enriched)
+
+    result_nodes.sort(key=lambda n: (n["level"], n["slot"] or n["short_id"], n["conversation_id"]))
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "generated_utc": ref_now.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "ops_dir": str(ops_dir),
+        "active_only": not include_all,
+        "counts": {
+            "total": total_count,
+            "active": active_count,
+            "retired": retired_count,
+            "shown": len(result_nodes),
+        },
+        "nodes": result_nodes,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def _render_top_tree(snapshot: dict[str, Any]) -> str:
+    """Render a human-first ASCII parent->child tree from a top snapshot."""
+    nodes: list[dict[str, Any]] = list(snapshot.get("nodes") or [])
+    counts = snapshot.get("counts") or {}
+    mode_txt = "active-only" if snapshot.get("active_only", True) else "all"
+    header = (
+        f"Fractalpus Top ({mode_txt}: {counts.get('active', 0)} active, "
+        f"{counts.get('retired', 0)} retired, {counts.get('total', 0)} total, "
+        f"{snapshot.get('elapsed_ms', 0.0):.1f}ms)"
+    )
+    if not nodes:
+        return f"{header}\n  (no conversations to display)"
+
+    by_id: dict[str, dict[str, Any]] = {str(n["conversation_id"]): n for n in nodes}
+    children_map: dict[str, list[dict[str, Any]]] = {}
+    roots: list[dict[str, Any]] = []
+    for n in nodes:
+        pid = str(n.get("parent_conversation_id") or "")
+        if pid and pid in by_id and pid != n["conversation_id"]:
+            children_map.setdefault(pid, []).append(n)
+        else:
+            roots.append(n)
+
+    def _format_node_line(n: dict[str, Any], prefix: str) -> str:
+        name = str(n.get("slot") or n.get("short_id") or "?")
+        lvl = str(n.get("level") or "?")
+        role = str(n.get("role") or "?")
+        issue_bits: list[str] = []
+        if n.get("ticket_issue"):
+            issue_bits.append(f"#{n['ticket_issue']}")
+        elif n.get("epic_issue"):
+            issue_bits.append(f"#{n['epic_issue']}")
+        if n.get("pr_number"):
+            issue_bits.append(f"PR#{n['pr_number']}")
+        issue_txt = f" {' '.join(issue_bits)}" if issue_bits else ""
+        pill = str(n.get("budget_pill") or "GREEN")
+        age = str(n.get("age_label") or "?")
+        steps = n.get("steps")
+        steps_txt = f" ({steps}st)" if isinstance(steps, int) else ""
+        return f"{prefix}{name} [{lvl}/{role}]{issue_txt} [{pill}]{steps_txt} {age}"
+
+    lines = [header]
+    visited: set[str] = set()
+
+    def _walk(node: dict[str, Any], indent: str, is_last: bool, is_root: bool) -> None:
+        cid = str(node["conversation_id"])
+        if cid in visited:
+            return
+        visited.add(cid)
+        if is_root:
+            connector = ""
+            next_indent = ""
+        else:
+            connector = "`- " if is_last else "|- "
+            next_indent = indent + ("   " if is_last else "|  ")
+        lines.append(_format_node_line(node, indent + connector))
+        kids = children_map.get(cid) or []
+        for idx, child in enumerate(kids):
+            _walk(child, next_indent, idx == len(kids) - 1, False)
+
+    for r_idx, root in enumerate(roots):
+        _walk(root, "", r_idx == len(roots) - 1, True)
+    return "\n".join(lines)
+
+
+def cmd_top(args: argparse.Namespace) -> int:
+    watch_sec = getattr(args, "watch", None)
+    if watch_sec is not None and watch_sec <= 0:
+        print("error: --watch interval must be > 0 seconds", file=sys.stderr)
+        return 2
+
+    ops_arg = str(getattr(args, "ops_dir", "") or "").strip()
+    if ops_arg:
+        ops_dir = Path(ops_arg).expanduser()
+    else:
+        eff_cfg = _load_effective_config(repo_dir=Path.cwd().resolve())
+        cfg_ops = str((eff_cfg.get("paths") or {}).get("ops_runtime_dir") or "").strip()
+        ops_dir = Path(cfg_ops).expanduser() if cfg_ops else (Path.cwd().resolve() / ".ops")
+
+    eff_cfg_budgets = _load_effective_config(repo_dir=Path.cwd().resolve()).get("shift_budgets") or {}
+    manifest_arg = str(getattr(args, "manifest", "") or "").strip()
+    manifest_path = Path(manifest_arg).expanduser() if manifest_arg else None
+    include_all = bool(getattr(args, "all", False))
+    as_json = bool(getattr(args, "json", False))
+
+    def _emit_once() -> None:
+        snap = _collect_top_snapshot(
+            ops_dir,
+            manifest_path=manifest_path,
+            include_all=include_all,
+            budgets=eff_cfg_budgets if isinstance(eff_cfg_budgets, dict) else {},
+        )
+        if as_json:
+            print(json.dumps(snap, indent=2))
+        else:
+            print(_render_top_tree(snap))
+
+    if watch_sec is None:
+        _emit_once()
+        return 0
+
+    try:
+        while True:
+            _emit_once()
+            time.sleep(float(watch_sec))
+    except KeyboardInterrupt:
+        return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3012,7 +3943,20 @@ def build_parser() -> argparse.ArgumentParser:
     metrics_fmt.add_argument("--json", action="store_true", help="Emit structured JSON report.")
     metrics_fmt.add_argument("--markdown", action="store_true", help="Emit Markdown summary report (default).")
     p_metrics.add_argument("--out", default="", help="Optional output file path (written atomically).")
+    p_metrics.add_argument("--min-samples", dest="min_samples", type=int, default=None, help="Minimum samples forwarded to rsi_metrics.")
+    p_metrics.add_argument("--self-test", dest="self_test", action="store_true", help="Run rsi_metrics built-in self-test.")
+    p_metrics.add_argument("--routing", action="store_true", help="Show routing_bandit empirical prior ledger summary.")
+    p_metrics.add_argument("--ledger", default="", help="Optional path to routing_ledger.jsonl (used with --routing).")
     p_metrics.set_defaults(func=cmd_metrics)
+
+    # top
+    p_top = sub.add_parser("top", help="Show human-first live ASCII tree of active agent conversations.")
+    p_top.add_argument("--ops-dir", dest="ops_dir", default="", help="Path to ops runtime directory.")
+    p_top.add_argument("--manifest", default="", help="Optional explicit MANIFEST_*.json path.")
+    p_top.add_argument("--watch", type=float, default=None, help="Refresh interval in seconds (> 0).")
+    p_top.add_argument("--all", action="store_true", help="Include retired/completed conversations.")
+    p_top.add_argument("--json", action="store_true", help="Emit structured JSON snapshot.")
+    p_top.set_defaults(func=cmd_top)
 
     # bus
     p_bus = sub.add_parser("bus", add_help=False, help="Forward commands verbatim to org_bus.")
@@ -3024,15 +3968,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_board.add_argument("board_args", nargs=argparse.REMAINDER)
     p_board.set_defaults(func=cmd_board)
 
+    # train
+    p_train = sub.add_parser("train", add_help=False, help="Forward commands verbatim to merge_train.")
+    p_train.add_argument("train_args", nargs=argparse.REMAINDER)
+    p_train.set_defaults(func=cmd_train)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv and raw_argv[0] == "bus":
-        return _dispatch_bus(raw_argv[1:])
-    if raw_argv and raw_argv[0] == "board":
-        return _dispatch_board(raw_argv[1:])
+    if raw_argv and raw_argv[0] in _PASSTHROUGH_DISPATCH:
+        return _PASSTHROUGH_DISPATCH[raw_argv[0]](raw_argv[1:])
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     return int(args.func(args))

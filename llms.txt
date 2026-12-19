@@ -34,6 +34,8 @@ fractalpus board --help
 
 # 6. Aggregate empirical cross-wave RSI & depth telemetry (v1.3.0)
 fractalpus metrics --ops-dir /path/to/ops --markdown   # also: --json, --out <path>
+fractalpus top [--ops-dir <dir>] [--watch <s>] [--all] [--json]
+fractalpus train --help
 ```
 
 ## Customize Models, Role Overrides, Bans & Topology (6-Layer Merge)

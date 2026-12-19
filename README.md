@@ -407,6 +407,8 @@ Run via `fractalpus <command>` (after `pip install -e .`) or `python -B scripts/
 | `fractalpus metrics` | `--ops-dir <dir>`, `--json`, `--markdown`, `--out <path>` | Aggregate empirical cross-wave RSI & depth telemetry (`max_tree_depth`, `l3_utilization_pct`, `verifier_separation_rate`, `cost_per_verified_slice`, PILOT/MAST routing) |
 | `fractalpus bus ...` | `status --tree`, `launch-one --level L3 --parent-cid <cid>`, `<org_bus args>` | First-class passthrough forwarding arguments verbatim to `fractalpus.org_bus` / `org_bus.py` |
 | `fractalpus board ...` | `bootstrap`, `board`, `create` (`level:L3`), `<gh_board args>` | First-class passthrough forwarding arguments verbatim to `fractalpus.gh_board` / `gh_board.py` |
+| `fractalpus top` | `--ops-dir <dir>`, `--manifest <path>`, `--watch <s>`, `--all`, `--json` | Show live ASCII tree of active agent conversations |
+| `fractalpus train ...` | `<merge_train args>` | First-class passthrough forwarding arguments verbatim to `merge_train.py` |
 
 ---
 

@@ -1307,6 +1307,7 @@ class TestRsiMetrics(unittest.TestCase):
                     "completed_utc": "2026-12-19T01:05:00Z",  # 300s
                     "issues": [1],
                     "compactions": 1,
+                    "ci_failed": True,
                     "ci_caught": True,
                 },
             )
@@ -1359,12 +1360,15 @@ class TestRsiMetrics(unittest.TestCase):
             self.assertEqual(ov["compactions"]["avg_per_shift"], 0.75)
             self.assertEqual(ov["ci_catch_rate"]["source"], "explicit")
             self.assertEqual(ov["ci_catch_rate"]["reported_count"], 3)
+            self.assertEqual(ov["ci_catch_rate"]["failed_count"], 1)
             self.assertEqual(ov["ci_catch_rate"]["caught_count"], 1)
-            self.assertAlmostEqual(ov["ci_catch_rate"]["value"], 0.3333, places=4)
+            self.assertAlmostEqual(ov["ci_catch_rate"]["value"], 1.0, places=4)
             self.assertEqual(ov["l0_l1_step_efficiency"]["l0_l1_steps_total"], 150.0)
             self.assertAlmostEqual(ov["l0_l1_step_efficiency"]["value"], 3 / 150.0, places=4)
             self.assertEqual(ov["ops_to_strategy_ratio"]["method"], "explicit_steps")
             self.assertAlmostEqual(ov["ops_to_strategy_ratio"]["value"], 0.5, places=4)
+            self.assertAlmostEqual(ov["ops_to_strategy_ratio"]["explicit_step_ratio"], 0.5, places=4)
+            self.assertIn("proxy_ratio", ov["ops_to_strategy_ratio"])
 
             tiers = ov["model_tier_mix"]["by_tier"]
             self.assertEqual(tiers["l0"]["count"], 1)
@@ -1657,6 +1661,439 @@ class TestRsiMetrics(unittest.TestCase):
                 with redirect_stderr(err_buf):
                     rc = rsi_metrics.main(bad_args)
                 self.assertEqual(rc, 2, msg=f"Expected exit 2 for {bad_args}")
+
+
+class TestWave7fTelemetryTruth(unittest.TestCase):
+    """Wave 7F-1 (#122): telemetry truth fixes, transcript backfill, MAST, and Astra Bucket E."""
+
+    @staticmethod
+    def _write_json(path: Path, payload: object, *, encoding: str = "utf-8") -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2), encoding=encoding)
+        return path
+
+    def test_downgrade_gating_requires_steps_and_cost_or_tokens(self) -> None:
+        # Both < 5 -> gated (retains l2).
+        tier_both_low, reason_both_low = rsi_metrics._evaluate_role_tier(
+            "verifier",
+            sample_size=5,
+            terminal_count=5,
+            success_rate=1.0,
+            compactions_mean=0.0,
+            handoff_count=0,
+            steps_mean=10.0,
+            cost_mean=0.1,
+            tiers_observed={"l2": 5},
+            min_samples=3,
+            recorded_steps=4,
+            recorded_cost_or_tokens=4,
+        )
+        self.assertEqual(tier_both_low, "l2")
+        self.assertIn("downgrade gated", reason_both_low)
+
+        # steps >= 5 but cost_or_tokens < 5 -> gated (retains l2).
+        tier_cost_low, reason_cost_low = rsi_metrics._evaluate_role_tier(
+            "verifier",
+            sample_size=5,
+            terminal_count=5,
+            success_rate=1.0,
+            compactions_mean=0.0,
+            handoff_count=0,
+            steps_mean=10.0,
+            cost_mean=0.1,
+            tiers_observed={"l2": 5},
+            min_samples=3,
+            recorded_steps=5,
+            recorded_cost_or_tokens=4,
+        )
+        self.assertEqual(tier_cost_low, "l2")
+        self.assertIn("downgrade gated", reason_cost_low)
+
+        # cost_or_tokens >= 5 but steps < 5 -> gated (retains l1).
+        tier_steps_low, reason_steps_low = rsi_metrics._evaluate_role_tier(
+            "verifier",
+            sample_size=5,
+            terminal_count=5,
+            success_rate=1.0,
+            compactions_mean=0.0,
+            handoff_count=0,
+            steps_mean=10.0,
+            cost_mean=0.1,
+            tiers_observed={"l1": 5},
+            min_samples=3,
+            recorded_steps=4,
+            recorded_cost_or_tokens=5,
+        )
+        self.assertEqual(tier_steps_low, "l1")
+        self.assertIn("downgrade gated", reason_steps_low)
+
+        # Both >= 5 -> downgrade allowed (l2 -> worker).
+        tier_ok, reason_ok = rsi_metrics._evaluate_role_tier(
+            "verifier",
+            sample_size=5,
+            terminal_count=5,
+            success_rate=1.0,
+            compactions_mean=0.0,
+            handoff_count=0,
+            steps_mean=10.0,
+            cost_mean=0.1,
+            tiers_observed={"l2": 5},
+            min_samples=3,
+            recorded_steps=5,
+            recorded_cost_or_tokens=5,
+        )
+        self.assertEqual(tier_ok, "worker")
+        self.assertIn("downgrade", reason_ok)
+
+        # Also verify build_role_scorecards exposes recorded_steps and recorded_cost_or_tokens.
+        recs = [
+            {
+                **rsi_metrics._new_record(f"cid-v-{i}"),
+                "role": "verifier",
+                "level": "L2",
+                "model": "gemini-helium-high",
+                "has_done": True,
+                "status": "completed",
+                "steps": 12,
+                "tokens": 1000,
+            }
+            for i in range(5)
+        ]
+        sc = rsi_metrics.build_role_scorecards(recs, min_samples=3)["verifier"]
+        self.assertEqual(sc["recorded_steps"], 5)
+        self.assertEqual(sc["recorded_cost_or_tokens"], 5)
+        self.assertEqual(sc["recommended_tier"], "worker")
+
+    def test_ops_to_strategy_separate_proxy_and_explicit_step_ratios(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops = Path(tmp) / "ops_o2s"
+            ops.mkdir()
+            self._write_json(
+                ops / "MANIFEST_WAVE6.json",
+                {
+                    "conversations": [
+                        {
+                            "slot": "l1_coord",
+                            "conversation_id": "cid-coord",
+                            "effective_model_arg": "gemini-4-neon-medium",
+                            "launch_utc": "2026-12-19T01:00:00Z",
+                            "pcp_level": "L1",
+                            "pcp_role": "coordinator",
+                        },
+                        {
+                            "slot": "l2_hygiene",
+                            "conversation_id": "cid-ops",
+                            "effective_model_arg": "gemini-helium-high",
+                            "launch_utc": "2026-12-19T01:00:00Z",
+                            "pcp_level": "L2",
+                            "pcp_role": "hygiene",
+                        },
+                    ]
+                },
+            )
+            self._write_json(
+                ops / "wave6" / "l1_coord" / "DONE.json",
+                {
+                    "slot": "l1_coord",
+                    "status": "completed",
+                    "conversation_id": "cid-coord",
+                    "completed_utc": "2026-12-19T01:05:00Z",
+                    "ops_steps": 15,
+                    "strategy_steps": 30,
+                },
+            )
+            report = rsi_metrics.build_report(ops, brain_dir=Path(tmp) / "no_brain")
+            o2s = report["overall"]["ops_to_strategy_ratio"]
+            self.assertEqual(o2s["method"], "explicit_steps")
+            self.assertAlmostEqual(o2s["explicit_step_ratio"], 0.5, places=4)
+            self.assertAlmostEqual(o2s["value"], 0.5, places=4)
+            self.assertAlmostEqual(o2s["proxy_ratio"], 1.0, places=4)
+
+    def test_exact_cid_dedup_precedence_and_truncated_cid_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops = Path(tmp) / "ops_dedupe"
+            ops.mkdir()
+
+            # 1. Exact CID duplicate: terminal status + explicit L2 (via DONE.json) must survive non-terminal _v2 overwrite.
+            exact_cid = "11111111-2222-3333-4444-555555555555"
+            self._write_json(
+                ops / "wave6" / "l2_exact" / "DONE.json",
+                {
+                    "slot": "l2_exact",
+                    "conversation_id": exact_cid,
+                    "pcp_level": "L2",
+                    "pcp_role": "builder",
+                    "status": "completed",
+                    "completed_utc": "2026-12-19T01:05:00Z",
+                    "steps": 42,
+                },
+            )
+            self._write_json(
+                ops / "MANIFEST_WAVE6_v2.json",
+                {
+                    "conversations": [
+                        {
+                            "slot": "l2_exact",
+                            "conversation_id": exact_cid,
+                            "status": "launched",
+                        }
+                    ]
+                },
+            )
+
+            # 2. Truncated CID typo vs valid 36-char UUID in same (wave, slot).
+            trunc_cid = "28bb0160-cc92-41aa-a24a-ba4467cc00"
+            valid_cid = "28bb0160-cc92-41aa-a24a-ba446706cc00"
+            self._write_json(
+                ops / "wave6" / "l2_registry.json",
+                {
+                    "conversations": [
+                        {
+                            "slot": "l2_w6d2_hygiene_v130",
+                            "conversation_id": trunc_cid,
+                            "pcp_level": "L2",
+                            "pcp_role": "hygiene",
+                            "status": "completed",
+                            "steps": 18,
+                        },
+                        {
+                            "slot": "l2_w6d2_hygiene_v130",
+                            "conversation_id": valid_cid,
+                            "pcp_level": "L2",
+                            "pcp_role": "hygiene",
+                            "status": "launched",
+                        },
+                    ]
+                },
+            )
+            self._write_json(
+                ops / "wave6" / "l2_w6d2_hygiene_v130" / "DONE.json",
+                {
+                    "slot": "l2_w6d2_hygiene_v130",
+                    "conversation_id": trunc_cid,
+                    "status": "completed",
+                    "completed_utc": "2026-12-19T01:10:00Z",
+                },
+            )
+
+            # 3. Two distinct valid 36-char UUIDs in the SAME slot must remain separate (shift rotation).
+            rot_a = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1"
+            rot_b = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee2"
+            self._write_json(
+                ops / "wave6" / "l2_rot_registry.json",
+                {
+                    "conversations": [
+                        {"slot": "l2_rotated", "conversation_id": rot_a, "pcp_level": "L2", "status": "completed"},
+                        {"slot": "l2_rotated", "conversation_id": rot_b, "pcp_level": "L2", "status": "completed"},
+                    ]
+                },
+            )
+
+            report = rsi_metrics.build_report(ops, brain_dir=Path(tmp) / "no_brain")
+            by_cid = {s["conversation_id"]: s for s in report["shifts"]}
+
+            # Exact CID preserved terminal status & explicit L2.
+            self.assertIn(exact_cid, by_cid)
+            self.assertEqual(by_cid[exact_cid]["status"], "completed")
+            self.assertEqual(by_cid[exact_cid]["level"], "L2")
+            self.assertEqual(by_cid[exact_cid]["steps"], 42)
+
+            # Truncated CID merged cleanly into valid 36-char UUID with terminal status & telemetry preserved.
+            self.assertNotIn(trunc_cid, by_cid)
+            self.assertIn(valid_cid, by_cid)
+            self.assertEqual(by_cid[valid_cid]["status"], "completed")
+            self.assertEqual(by_cid[valid_cid]["level"], "L2")
+            self.assertEqual(by_cid[valid_cid]["steps"], 18)
+            self.assertTrue(by_cid[valid_cid]["has_done"])
+            self.assertTrue(
+                any("merged_truncated_cid" in w for w in report["discovery"]["warnings"])
+            )
+
+            # Distinct valid 36-char UUIDs in same slot stay separate.
+            self.assertIn(rot_a, by_cid)
+            self.assertIn(rot_b, by_cid)
+
+    def test_transcript_backfill_explicit_tokens_char4_and_malformed_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops = Path(tmp) / "ops_tx"
+            brain = Path(tmp) / "brain"
+            ops.mkdir()
+            cid_tok = "10000000-0000-4000-8000-000000000001"
+            cid_char4 = "10000000-0000-4000-8000-000000000002"
+            cid_miss = "10000000-0000-4000-8000-000000000003"
+
+            self._write_json(
+                ops / "MANIFEST_WAVE6.json",
+                {
+                    "conversations": [
+                        {"slot": "s_tok", "conversation_id": cid_tok, "pcp_level": "L2", "status": "completed"},
+                        {"slot": "s_char4", "conversation_id": cid_char4, "pcp_level": "L2", "status": "completed"},
+                        {"slot": "s_miss", "conversation_id": cid_miss, "pcp_level": "L2", "status": "completed"},
+                    ]
+                },
+            )
+
+            # Transcript 1: explicit input_tokens/output_tokens + CHECKPOINT + malformed line + ERROR_MESSAGE.
+            t1 = brain / cid_tok / ".system_generated" / "logs" / "transcript.jsonl"
+            t1.parent.mkdir(parents=True, exist_ok=True)
+            t1.write_text(
+                "\n".join([
+                    json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "input_tokens": 120, "output_tokens": 80, "model": "gemini-helium-high"}),
+                    json.dumps({"step_index": 1, "type": "CHECKPOINT", "status": "DONE"}),
+                    "{malformed jsonl line",
+                    json.dumps({"step_index": 2, "type": "ERROR_MESSAGE", "content": "boom"}),
+                    json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "input_tokens": 50, "output_tokens": 50}),
+                ]),
+                encoding="utf-8",
+            )
+
+            # Transcript 2: no explicit tokens -> char // 4 fallback tagged estimated_char4.
+            t2 = brain / cid_char4 / ".system_generated" / "logs" / "transcript.jsonl"
+            t2.parent.mkdir(parents=True, exist_ok=True)
+            t2.write_text(
+                "\n".join([
+                    json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "content": "x" * 400}),
+                    json.dumps({"step_index": 1, "type": "CHECKPOINT", "status": "DONE"}),
+                ]),
+                encoding="utf-8",
+            )
+
+            report = rsi_metrics.build_report(ops, brain_dir=brain)
+            by_cid = {s["conversation_id"]: s for s in report["shifts"]}
+
+            r_tok = by_cid[cid_tok]
+            self.assertTrue(r_tok["has_transcript"])
+            self.assertTrue(r_tok["transcript_backfilled"])
+            self.assertEqual(r_tok["steps"], 2)
+            self.assertEqual(r_tok["step_source"], "transcript")
+            self.assertEqual(r_tok["compactions"], 1)
+            self.assertEqual(r_tok["compaction_source"], "transcript")
+            self.assertEqual(r_tok["token_estimate"], 300)
+            self.assertEqual(r_tok["token_estimate_source"], "transcript_tokens")
+            self.assertEqual(r_tok["error_message_count"], 1)
+
+            r_c4 = by_cid[cid_char4]
+            self.assertTrue(r_c4["has_transcript"])
+            self.assertEqual(r_c4["steps"], 1)
+            self.assertEqual(r_c4["compactions"], 1)
+            self.assertGreater(r_c4["token_estimate"], 0)
+            self.assertEqual(r_c4["token_estimate_source"], "estimated_char4")
+
+            # Coverage metrics emitted in both discovery & overall (2 of 3 found & backfilled = 66.7%).
+            for section in (report["discovery"], report["overall"]):
+                self.assertEqual(section["transcript_found_count"], 2)
+                self.assertEqual(section["transcript_backfilled_count"], 2)
+                self.assertAlmostEqual(section["backfill_coverage_pct"], 66.7, places=1)
+                self.assertAlmostEqual(section["telemetry_coverage_pct"], 66.7, places=1)
+
+    def test_deterministic_mast_failure_buckets_and_explicit_preservation(self) -> None:
+        rec = {
+            **rsi_metrics._new_record("cid-mast-1"),
+            "status": "failed",
+            "compactions": 3,
+            "error_message_count": 2,
+            "transcript_exit_codes": 4,
+            "ci_failed": True,
+            "ci_caught": False,
+            "mast_failure_buckets": {"FM-2.1": 7},
+        }
+        rsi_metrics._derive_mast_failure_buckets(rec)
+        b = rec["mast_failure_buckets"]
+        self.assertEqual(b["FM-2.1"], 7)  # explicit DONE.json bucket preserved
+        self.assertEqual(b["FM-1.3"], 1)  # compactions >= 3
+        self.assertEqual(b["FM-2.5"], 2)  # error_message_count
+        self.assertEqual(b["FM-2.6"], 4)  # transcript_exit_codes
+        self.assertEqual(b["FM-3.1"], 1)  # failed status
+        self.assertEqual(b["FM-3.2"], 1)  # ci_failed=True, ci_caught=False
+
+    def test_astra_bucket_e_items_e3_e5_e6_e7_e9_e10(self) -> None:
+        # P1-E3: status="done" and status="completed" unified in completed counts.
+        recs_e3 = [
+            {**rsi_metrics._new_record("c1"), "has_done": True, "status": "done", "level": "L2"},
+            {**rsi_metrics._new_record("c2"), "has_done": True, "status": "completed", "level": "L2"},
+        ]
+        m_e3 = rsi_metrics._compute_group_metrics(
+            recs_e3,
+            scope="wave",
+            all_records_by_cid={r["conversation_id"]: r for r in recs_e3},
+        )
+        self.assertEqual(m_e3["completed_done_count"], 2)
+
+        # P1-E5: ci_failed=True, ci_caught=False must yield 0.0 (NOT 1.0).
+        recs_e5 = [
+            {**rsi_metrics._new_record("c_fail"), "ci_failed": True, "ci_caught": False},
+        ]
+        m_e5 = rsi_metrics._compute_group_metrics(
+            recs_e5,
+            scope="wave",
+            all_records_by_cid={"c_fail": recs_e5[0]},
+        )
+        self.assertEqual(m_e5["ci_catch_rate"]["failed_count"], 1)
+        self.assertEqual(m_e5["ci_catch_rate"]["caught_count"], 0)
+        self.assertEqual(m_e5["ci_catch_rate"]["value"], 0.0)
+
+        # P1-E6: reject negative numbers, NaN, Infinity, -Infinity in numeric telemetry fields.
+        for bad_val in (-1, -0.01, float("nan"), float("inf"), float("-inf")):
+            r_bad = rsi_metrics._new_record("c_bad")
+            rsi_metrics._apply_optional_telemetry(
+                r_bad,
+                {
+                    "steps": bad_val,
+                    "ops_steps": bad_val,
+                    "strategy_steps": bad_val,
+                    "compactions": bad_val,
+                    "tokens": bad_val,
+                    "cost_usd": bad_val,
+                },
+            )
+            self.assertIsNone(r_bad["steps"], msg=f"Accepted bad steps={bad_val!r}")
+            self.assertIsNone(r_bad["ops_steps"], msg=f"Accepted bad ops_steps={bad_val!r}")
+            self.assertIsNone(r_bad["strategy_steps"], msg=f"Accepted bad strategy_steps={bad_val!r}")
+            self.assertIsNone(r_bad["compactions"], msg=f"Accepted bad compactions={bad_val!r}")
+            self.assertIsNone(r_bad["tokens"], msg=f"Accepted bad tokens={bad_val!r}")
+            self.assertIsNone(r_bad["cost_usd"], msg=f"Accepted bad cost_usd={bad_val!r}")
+
+        # P1-E7: two unlinked DONE.json files sharing wave and basename/parent folder name do NOT collide.
+        with tempfile.TemporaryDirectory() as tmp:
+            ops = Path(tmp) / "ops_unlinked"
+            self._write_json(
+                ops / "wave6" / "a" / "shared" / "DONE.json",
+                {"slot": "shared", "status": "completed", "completed_utc": "2026-12-19T01:00:00Z"},
+            )
+            self._write_json(
+                ops / "wave6" / "b" / "shared" / "DONE.json",
+                {"slot": "shared", "status": "completed", "completed_utc": "2026-12-19T01:01:00Z"},
+            )
+            report = rsi_metrics.build_report(ops, brain_dir=Path(tmp) / "no_brain")
+            self.assertEqual(report["discovery"]["unique_conversations"], 2)
+            self.assertEqual(report["waves"]["wave6"]["completed_done_count"], 2)
+
+        # P1-E9: reversed timestamps (end_dt < start_dt) do NOT pollute wall_clock_seconds or paired_durations.
+        r_rev = {
+            **rsi_metrics._new_record("c_rev"),
+            "launch_utc": "2026-12-19T02:00:00Z",
+            "completed_utc": "2026-12-19T01:00:00Z",
+            "status": "completed",
+            "has_done": True,
+        }
+        m_rev = rsi_metrics._compute_group_metrics(
+            [r_rev],
+            scope="wave",
+            all_records_by_cid={"c_rev": r_rev},
+        )
+        self.assertIsNone(m_rev["wall_clock_seconds"])
+        self.assertIsNone(m_rev["sum_child_duration_seconds"])
+        self.assertIsNone(m_rev["parallelism_factor"])
+
+        # P1-E10: invalid UTF-8 bytes in JSON file handled cleanly by _load_json_file().
+        with tempfile.TemporaryDirectory() as tmp:
+            ops = Path(tmp)
+            bad_utf8 = ops / "bad_utf8.json"
+            bad_utf8.write_bytes(b"\xff\xfe\x00\x01not-utf8")
+            warnings: list[str] = []
+            res = rsi_metrics._load_json_file(bad_utf8, warnings, ops)
+            self.assertIsNone(res)
+            self.assertTrue(any("UnicodeDecodeError" in w for w in warnings), warnings)
 
 
 if __name__ == "__main__":

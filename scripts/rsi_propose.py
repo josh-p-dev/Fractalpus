@@ -201,6 +201,77 @@ def _short_text(text: str, max_len: int) -> str:
     return clean[: max_len - 3].rstrip() + "..."
 
 
+def evaluate_ci_fail_loop_guard(
+    error_history: list[dict[str, Any] | str],
+    *,
+    threshold: int = 2,
+) -> dict[str, Any]:
+    """2-strike fast-fail loop guard for repeated CI/error signatures (cures ci_failed 17x scar).
+
+    Escalate with the primary receipt (FM-2.4) once the same normalized error signature
+    has been seen ``threshold`` (default 2) or more times.
+    """
+    limit = max(1, int(threshold))
+    counts: collections.Counter[str] = collections.Counter()
+    primary_receipts: dict[str, str] = {}
+    last_sig = ""
+    for item in error_history:
+        if isinstance(item, dict):
+            raw_sig = str(item.get("signature") or item.get("error") or item.get("kind") or "").strip()
+            receipt = str(item.get("receipt") or item.get("message") or raw_sig).strip()
+        else:
+            raw_sig = str(item or "").strip()
+            receipt = raw_sig
+        if not raw_sig:
+            continue
+        norm_sig = _slugify(raw_sig, max_len=48)
+        counts[norm_sig] += 1
+        primary_receipts.setdefault(norm_sig, _short_text(receipt, 240))
+        last_sig = norm_sig
+
+    if not last_sig:
+        return {
+            "action": "allow",
+            "fast_fail": False,
+            "signature": "",
+            "count": 0,
+            "threshold": limit,
+            "primary_receipt": "",
+            "mast_code": "",
+            "message": "",
+        }
+
+    hit_count = counts[last_sig]
+    receipt = primary_receipts[last_sig]
+    if hit_count >= limit:
+        return {
+            "action": "escalate",
+            "fast_fail": True,
+            "signature": last_sig,
+            "count": hit_count,
+            "threshold": limit,
+            "primary_receipt": receipt,
+            "mast_code": "FM-1.3",
+            "message": (
+                f"[CI FAST-FAIL] Signature '{last_sig}' repeated {hit_count}x (limit={limit}). "
+                f"Stop retrying and escalate with primary receipt (FM-2.4): {receipt}"
+            ),
+        }
+    return {
+        "action": "retry",
+        "fast_fail": False,
+        "signature": last_sig,
+        "count": hit_count,
+        "threshold": limit,
+        "primary_receipt": receipt,
+        "mast_code": "",
+        "message": (
+            f"[CI RETRY 1/{limit}] Signature '{last_sig}' seen {hit_count}x. "
+            f"Fix root cause before re-running CI. Receipt: {receipt}"
+        ),
+    }
+
+
 def _rel_posix(path: Path, root: Path) -> str:
     try:
         return path.resolve().relative_to(root.resolve()).as_posix()

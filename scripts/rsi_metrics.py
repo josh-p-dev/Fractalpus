@@ -818,6 +818,106 @@ def _parse_transcript_jsonl(transcript_path: Path, warnings: list[str], label: s
     }
 
 
+def _is_helium_low_model(model: Any) -> bool:
+    """Return True when an explicit model slug targets the helium-low tier."""
+    if not isinstance(model, str):
+        return False
+    norm = model.strip().lower()
+    return "helium-low" in norm or "helium_low" in norm
+
+
+def compute_efficiency_metrics(
+    records: list[dict[str, Any]],
+    *,
+    preinvocation_samples: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute v1.5.0 efficiency telemetry gauges from conversation records.
+
+    Returns:
+      - tool_calls_per_turn: average parallel tool calls per assistant turn (None if unavailable).
+      - helium_low_pass_rate: completed / terminal for helium-low tier (None if no terminal samples).
+      - low_tier_rework_rate: fraction of helium-low terminal runs requiring rework/escalation.
+      - preinvocation_chars: total, count, avg, and delta character gauge for PreInvocation hooks.
+    """
+    total_tool_calls = 0.0
+    total_turns = 0.0
+    for rec in records:
+        tc = rec.get("tool_calls")
+        if _is_finite_nonneg_number(tc):
+            total_tool_calls += float(tc)
+        elif isinstance(rec.get("tool_calls_count"), (int, float)) and _is_finite_nonneg_number(rec.get("tool_calls_count")):
+            total_tool_calls += float(rec["tool_calls_count"])
+        turns = rec.get("assistant_turns")
+        if not _is_finite_nonneg_number(turns):
+            turns = rec.get("turns")
+        if not _is_finite_nonneg_number(turns):
+            turns = rec.get("steps")
+        if _is_finite_nonneg_number(turns):
+            total_turns += float(turns)
+    tool_calls_per_turn: float | None = round(total_tool_calls / total_turns, 4) if total_turns > 0 else None
+
+    hl_terminal = 0
+    hl_completed = 0
+    hl_rework = 0
+    for rec in records:
+        if not _is_helium_low_model(rec.get("model")):
+            continue
+        status = str(rec.get("status") or "").strip().lower()
+        if status not in _TERMINAL_STATUSES:
+            continue
+        hl_terminal += 1
+        if status in _COMPLETED_STATUSES:
+            hl_completed += 1
+        reworked = (
+            rec.get("tier_escalated") is True
+            or status in _FAILED_OR_BLOCKED_STATUSES
+            or int(rec.get("error_message_count") or 0) > 0
+            or int(rec.get("transcript_exit_codes") or 0) > 0
+        )
+        if reworked:
+            hl_rework += 1
+
+    helium_low_pass_rate: float | None = round(hl_completed / hl_terminal, 4) if hl_terminal > 0 else None
+    low_tier_rework_rate: float | None = round(hl_rework / hl_terminal, 4) if hl_terminal > 0 else None
+
+    samples = preinvocation_samples or []
+    pre_total = 0
+    pre_delta = 0
+    pre_count = 0
+    per_hook: dict[str, int] = {}
+    for sample in samples:
+        if not isinstance(sample, dict):
+            continue
+        chars_raw = sample.get("chars")
+        if not _is_finite_nonneg_number(chars_raw):
+            continue
+        chars = int(chars_raw)
+        hook_name = str(sample.get("hook") or "unknown").strip() or "unknown"
+        pre_total += chars
+        pre_count += 1
+        per_hook[hook_name] = per_hook.get(hook_name, 0) + chars
+        delta_raw = sample.get("delta")
+        if isinstance(delta_raw, (int, float)) and not isinstance(delta_raw, bool) and math.isfinite(float(delta_raw)):
+            pre_delta += int(delta_raw)
+
+    preinvocation_chars: dict[str, Any] = {
+        "total_chars": pre_total,
+        "count": pre_count,
+        "avg_chars": round(pre_total / pre_count, 2) if pre_count > 0 else 0.0,
+        "delta_chars": pre_delta,
+        "per_hook": per_hook,
+    }
+
+    return {
+        "tool_calls_per_turn": tool_calls_per_turn,
+        "helium_low_pass_rate": helium_low_pass_rate,
+        "helium_low_terminal_count": hl_terminal,
+        "helium_low_completed_count": hl_completed,
+        "low_tier_rework_rate": low_tier_rework_rate,
+        "preinvocation_chars": preinvocation_chars,
+    }
+
+
 def _derive_mast_failure_buckets(rec: dict[str, Any]) -> None:
     """Deterministically populate canonical MAST buckets (FM-1.1..FM-3.3) from observable signals.
 

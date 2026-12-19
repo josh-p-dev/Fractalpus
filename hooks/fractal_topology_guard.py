@@ -1802,36 +1802,156 @@ def _extract_written_text(tool_name: str, tool_input: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
-def _format_impulse_gate(reason: str) -> str:
+_IMPULSE_STATE: dict[str, dict[str, int]] = {}
+
+
+def reset_impulse_gate_state(session_id: str | None = None) -> None:
+    """Clear in-memory impulse-gate escalation counts (all sessions or one session)."""
+    if session_id is None:
+        _IMPULSE_STATE.clear()
+    else:
+        _IMPULSE_STATE.pop(str(session_id), None)
+
+
+def _format_impulse_gate(reason: str, *, escalation_level: str = "whisper", count: int = 1) -> str:
+    """Format helpful-peer coaching message for whisper -> yell -> block escalation."""
+    next_action = (
+        "Run the failing command or read the exact primary source, fix the root cause, "
+        "and verify with a targeted test instead of adding a workaround."
+    )
+    if escalation_level == "block":
+        return (
+            f"[IMPULSE-GATE — CURE THE SOURCE] [BLOCK ({count}x)] Trigger: {reason}\n"
+            f"1) Original end-user outcome? Failure family: band-aid/silent-swallow masking real defects.\n"
+            f"2) Why it matters: repeated stubs hide upstream failures and compound rework.\n"
+            f"3) Does this diff cure the source or mask it? Next action: {next_action}"
+        )
+    if escalation_level == "yell":
+        return (
+            f"[IMPULSE-GATE — CURE THE SOURCE] [YELL ({count}x)] Trigger: {reason}\n"
+            f"1) Original end-user outcome? Failure family: band-aid/workaround instead of root cure.\n"
+            f"2) Why it matters: a third hit triggers a hard block.\n"
+            f"3) Does this diff cure the source or mask it? Next action: {next_action}"
+        )
     return (
-        f"[IMPULSE-GATE — CURE THE SOURCE] Trigger: {reason}\n"
-        "1) Original end-user outcome?\n"
-        "2) First upstream causal failure observed?\n"
-        "3) Does this diff cure the source or tape a band-aid / temporarily disable replaced code?"
+        f"[IMPULSE-GATE — CURE THE SOURCE] [WHISPER ({count}x)] Trigger: {reason}\n"
+        f"1) Original end-user outcome? Prevents band-aid/silent-failure regressions.\n"
+        f"2) Why it matters: fix the upstream cause or confirm why this is intentional.\n"
+        f"3) Does this diff cure the source or mask it? Next action: {next_action}"
     )
 
 
-def evaluate_impulse_gate(tool_name: str, tool_input: dict[str, Any]) -> str:
-    """Return a non-deadlocking 3-line Cure-the-Source self-audit when an impulse pattern fires."""
+def _record_impulse_hit(session_id: str, signature: str, state_path: Path | None = None) -> tuple[int, str]:
+    """Increment per-session/per-signature impulse counter and return (count, escalation_level)."""
+    sid = str(session_id or "default")
+    sig = str(signature or "unknown")
+    bucket: dict[str, int]
+    if state_path is not None:
+        data: dict[str, dict[str, int]] = {}
+        try:
+            if state_path.is_file():
+                loaded = json.loads(state_path.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded, dict):
+                    data = loaded
+        except Exception:
+            data = {}
+        bucket = dict(data.get(sid) or {})
+        count = int(bucket.get(sig) or 0) + 1
+        bucket[sig] = count
+        data[sid] = bucket
+        try:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+    else:
+        bucket = _IMPULSE_STATE.setdefault(sid, {})
+        count = int(bucket.get(sig) or 0) + 1
+        bucket[sig] = count
+
+    if count >= 3:
+        return count, "block"
+    if count == 2:
+        return count, "yell"
+    return count, "whisper"
+
+
+def impulse_gate_decision(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    *,
+    session_id: str | None = None,
+    state_path: Path | None = None,
+) -> dict[str, Any]:
+    """Evaluate stateful whisper -> yell -> block impulse gate for a tool call."""
     if not isinstance(tool_input, dict):
-        return ""
+        return {"level": "allow", "signature": "", "count": 0, "message": "", "block": False}
     norm = str(tool_name or "").strip()
+    matched_reason = ""
     if norm == "run_command":
         for key in ("CommandLine", "command", "cmd"):
             val = tool_input.get(key)
             if isinstance(val, str) and val.strip():
                 if _IMPULSE_GH_PR_CREATE_RE.search(val):
-                    return _format_impulse_gate("gh pr create")
-                return ""
-        return ""
-    if norm in _IMPULSE_EDIT_TOOLS:
+                    matched_reason = "gh pr create"
+                break
+    elif norm in _IMPULSE_EDIT_TOOLS:
         written = _extract_written_text(norm, tool_input)
-        if not written:
-            return ""
-        for label, pat in _IMPULSE_PATTERNS:
-            if pat.search(written):
-                return _format_impulse_gate(label)
-    return ""
+        if written:
+            for label, pat in _IMPULSE_PATTERNS:
+                if pat.search(written):
+                    matched_reason = label
+                    break
+    if not matched_reason:
+        return {"level": "allow", "signature": "", "count": 0, "message": "", "block": False}
+
+    sid = session_id if session_id is not None else "default"
+    count, esc_level = _record_impulse_hit(sid, matched_reason, state_path=state_path)
+    msg = _format_impulse_gate(matched_reason, escalation_level=esc_level, count=count)
+    return {
+        "level": esc_level,
+        "signature": matched_reason,
+        "count": count,
+        "message": msg,
+        "block": esc_level == "block",
+    }
+
+
+def evaluate_impulse_gate(
+    tool_name: str,
+    tool_input: dict[str, Any],
+    *,
+    session_id: str | None = None,
+    state_path: Path | None = None,
+) -> str:
+    """Return stateful whisper -> yell -> block coaching message when an impulse pattern fires."""
+    decision = impulse_gate_decision(
+        tool_name,
+        tool_input,
+        session_id=session_id,
+        state_path=state_path,
+    )
+    return str(decision.get("message") or "")
+
+
+def build_compact_preinvocation_reminder(
+    level: str,
+    *,
+    state_changed: bool = False,
+    escalation_level: str = "",
+    detail: str = "",
+) -> str:
+    """Return a concise 1-line PreInvocation reminder on normal turns; expand only on change/escalation."""
+    lvl = _normalize_level(level)
+    esc = str(escalation_level or "").strip().lower()
+    if not state_changed and esc not in {"whisper", "yell", "block"}:
+        return f"[FRACTAL {lvl}] Batch parallel calls; stay inside owned_globs; verify with primary receipts."
+    extra = f" {detail.strip()}" if detail and detail.strip() else ""
+    tag = f"ESCALATE:{esc.upper()}" if esc in {"whisper", "yell", "block"} else "STATE-CHANGE"
+    return (
+        f"[FRACTAL {lvl} | {tag}] Review the prior signal before continuing.{extra}\n"
+        "Next action: fix the root cause on the exact failing line and re-run the targeted test."
+    )
 
 
 def _allow_response(harness: str) -> dict[str, Any]:

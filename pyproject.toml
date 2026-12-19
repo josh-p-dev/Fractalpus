@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fractalpus"
-version = "1.0.0"
+version = "1.1.0"
 description = "Portable multi-level agent organization (L0/L1/L2 /swarm, DRY /pcp post-compaction recovery, shift handoffs, and single-file model-tier configuration) for any repository."
 readme = "README.md"
 license = "MIT"
@@ -59,12 +59,16 @@ include = ["scripts*", "hooks*"]
 "share/fractalpus/rules" = ["rules/*.md"]
 "share/fractalpus/skills/astra-sniper" = ["skills/astra-sniper/*.md"]
 "share/fractalpus/skills/borax-party" = ["skills/borax-party/*.md"]
+"share/fractalpus/skills/chief-of-staff" = ["skills/chief-of-staff/*.md"]
 "share/fractalpus/skills/gh-board" = ["skills/gh-board/*.md"]
 "share/fractalpus/skills/init-org" = ["skills/init-org/*.md"]
 "share/fractalpus/skills/l0" = ["skills/l0/*.md"]
 "share/fractalpus/skills/l1" = ["skills/l1/*.md"]
 "share/fractalpus/skills/l2" = ["skills/l2/*.md"]
+"share/fractalpus/skills/ops-delegate" = ["skills/ops-delegate/*.md"]
 "share/fractalpus/skills/pcp" = ["skills/pcp/*.md"]
+"share/fractalpus/skills/research-plan" = ["skills/research-plan/*.md"]
+"share/fractalpus/skills/rsi-loop" = ["skills/rsi-loop/*.md"]
 "share/fractalpus/skills/shift-handoff" = ["skills/shift-handoff/*.md"]
 "share/fractalpus/templates" = ["templates/*"]
 "share/fractalpus/examples" = ["examples/*.json"]

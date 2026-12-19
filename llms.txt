@@ -1,6 +1,6 @@
-# Fractalpus
+# Fractalpus (`v1.1.0`)
 
-> Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*) for any repository. Enforces `L0 -> L1 -> L2 -> Leaf Workers` fractal `/swarm` topology, single-file model-tier routing, compaction-proof `/pcp` prompts, GitHub Epics & Sub-Issues, and lossless shift handoffs.
+> Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*) for any repository. Enforces `L0 -> L1 -> L2 -> Leaf Workers` fractal `/swarm` topology, single-file model-tier routing, compaction-proof 8-role `/pcp` prompts, GitHub Epics & Sub-Issues, structured RSI telemetry (`fractalpus metrics`), and lossless shift handoffs. All **13 bundled skills** and **8 PCP roles** ship with `v1.1.0` wheel bundling parity.
 
 ## Quick Start (Install, Configure, Init, Verify)
 
@@ -21,6 +21,9 @@ fractalpus upgrade --all-repos --dry-run --json
 
 # 4. Verify config, git, gh CLI, hooks, runtime scripts, and .ops/ state
 fractalpus doctor --repo /path/to/your-repo
+
+# 5. Aggregate empirical cross-wave RSI telemetry (Wave 3 / v1.1.0)
+fractalpus metrics --ops-dir /path/to/ops --markdown   # also: --json, --out <path>
 ```
 
 ## Customize Models, Role Overrides, Bans & Topology (6-Layer Merge)
@@ -34,7 +37,7 @@ Lowest -> highest precedence in `scripts/config_loader.py`:
 5. **Explicit config file:** `$FRACTALPUS_CONFIG` (or `explicit_config_path`)
 6. **Env override:** `FRACTALPUS_*` environment variables (and `ANTIGRAVITY_PROJECT_ID`)
 
-Optional top-level Wave 2 sections: `planning`, `routing`, `chief_of_staff`, plus `models.role_overrides` mapping DRY level-agnostic roles (`chief_of_staff`, `researcher`, `architect`, `skeptic`, `verifier`, `integrator`, `builder`) to economical tiers (e.g. `worker` / `gemini-helium-medium`, respecting `banned_models`).
+Optional top-level config sections: `planning`, `routing`, `chief_of_staff`, plus `models.role_overrides` mapping the **8-role native PCP engine** (`scripts/pcp_engine.py`: `coordinator`, `chief_of_staff`, `researcher`, `architect`, `builder`, `verifier`, `integrator`, `skeptic`) to economical tiers (e.g. `worker` / `gemini-helium-medium`, respecting `banned_models`).
 
 ```bash
 # Atomic tier swap (no manual JSON edits required)
@@ -59,7 +62,7 @@ Fractalpus enforces a strict 3-tier topology: **`L0 -> L1 via org_bus.py`**, **`
 - **L1 (Primary Arms):** Spawns independent **L2** conversations via `scripts/org_bus.py launch-one --level L2 ...` (`fanout_law.L1 = "org_bus:L2"`). Default `max_parallel_l2_per_l1: 6`. Zero direct code edits and zero native `/swarm` workers.
 - **L2 (Fractal Sub-Branches):** Owns an intra-L2 `/swarm` board and spawns leaf workers (`fanout_law.L2 = "swarm:worker"`, `workspace:"inherit"`). Default `max_workers_per_l2: 5`.
 - **Leaf Workers / Subagents:** Execute disjoint file edits and focused checks under L2 ownership.
-- **DRY Level-Agnostic Roles (`chief_of_staff`, `researcher`, `architect`, `skeptic`, `verifier`, `integrator`, `builder`):** Reused across `L0`/`L1`/`L2` via `models.role_overrides` (e.g., launch `L1-Chief-of-Staff` with `org_bus.py --level L1 --role chief_of_staff` instead of spawning ad-hoc native workers at `L0`).
+- **DRY 8-Role Native PCP Engine (`scripts/pcp_engine.py`):** `coordinator`, `chief_of_staff`, `researcher`, `architect`, `builder`, `verifier`, `integrator`, `skeptic` — reused across `L0`/`L1`/`L2` via `models.role_overrides` (e.g., launch `L1-Chief-of-Staff` with `org_bus.py --level L1 --role chief_of_staff` instead of spawning ad-hoc native workers at `L0`).
 
 ### Mechanical Enforcement (`hooks/fractal_topology_guard.py`)
 
@@ -78,7 +81,7 @@ Configured via the `topology` block in `fractalpus.config.json` (or `.ops/fracta
 ```
 
 - Blocks direct source edits at `L0` and `L1` (`PreToolUse` on edit/write tools), while permitting orchestration files matching `allowed_coordinator_edit_globs`.
-- Guards `swarm add` so native `/swarm` workers run **strictly at L2 ONLY** (zero native `/swarm` workers at `L0`/`L1`; coordinators delegate downward via `org_bus.py`).
+- **Hard-blocks `swarm{action:"add"}` at `L0` and `L1`**, allowing native `/swarm` workers **strictly at `L2` ONLY** (coordinators delegate downward via `/ops-delegate` and `org_bus.py`).
 - Fires on `PreInvocation` to remind active levels of their exact fan-out contract.
 
 ## GitHub Issues Coordination Backbone (Core Pillar)
@@ -100,23 +103,24 @@ python -B scripts/gh_board.py transition --issue <M> --status in-review --commen
 python -B scripts/gh_board.py close --issue <M> --comment "Merged in #<PR> (<SHA>)"
 ```
 
-## Compaction Recovery & Lossless Shift Relay
+## Compaction Recovery, Structured RSI Telemetry & Lossless Shift Relay
 
-- **`hooks/pcp_recovery_hook.py`:** Detects `SYSTEM` `CHECKPOINT` compactions. On `CHECKPOINT #1`, restores compiled DRY PCP (`Base + Level + Role + Project + Pins`). On `CHECKPOINT #2+` (`pcp_rotation_compactions`), emits `[SHIFT_ROTATION_TRIGGER]`.
+- **`hooks/pcp_recovery_hook.py`:** Detects `SYSTEM` `CHECKPOINT` compactions and records structured compaction/rotation telemetry. On `CHECKPOINT #1`, restores compiled 8-role DRY PCP (`Base + Level + Role + Project + Pins`). On `CHECKPOINT #2+` (`pcp_rotation_compactions`), emits `[SHIFT_ROTATION_TRIGGER]`.
+- **`scripts/rsi_metrics.py` + `fractalpus metrics`:** Aggregates empirical cross-wave RSI telemetry (`--ops-dir`, `--json`, `--markdown`, `--out`) across registries, `DONE.json`, `SHIFT_HANDOFF.json`, and deduplicated `pcp_card.json` files (wall-clock, parallelism, step efficiency, compactions, rotation rate, CI catch rate, and ops-to-strategy ratio).
 - **5-Step Shift Handshake:** `1.` Shift N writes `SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` and runs `org_bus.py validate --kind handoff` -> `2.` Parent audits -> `3.` Parent spawns Shift N+1 (`org_bus.py launch-one`) -> `4.` Shift N+1 performs cold-start audit and sends `[HANDOFF_ACK]` -> `5.` Parent runs `org_bus.py retire --conversation-id <ID> --archive`.
 
 ## Key Documentation & Entrypoints
 
-- [README.md](README.md): Visual overview, animated architecture diagrams, Quick Start, CLI & slash-command reference, and the **RSI Ethos** creed.
-- [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md): Complete agent-native setup, full config schema (including `topology`), cross-OS install notes, presets, and troubleshooting.
+- [README.md](README.md): Visual overview, animated architecture diagrams, Quick Start, CLI & 13-skill reference, and the **RSI Ethos** creed.
+- [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md): Complete agent-native setup, full config schema (including `topology`), `v1.1.0` upgrade workflow, cross-OS install notes, presets, and troubleshooting.
 - [fractalpus.config.json](fractalpus.config.json): Single-source default configuration.
 - [fractalpus.config.schema.json](fractalpus.config.schema.json): JSON Schema (Draft 2020-12) for validation.
 - [hooks.json](hooks.json): Lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`).
-- [scripts/fractalpus_cli.py](scripts/fractalpus_cli.py): `init` (`--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`), `install`, `status`, `upgrade` (`--all-repos`, `--dry-run`, `--json`), `fleet list|add|remove`, `models`, `preset`, `doctor`.
+- [scripts/fractalpus_cli.py](scripts/fractalpus_cli.py): `init` (`--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`), `install`, `status`, `upgrade` (`--all-repos`, `--dry-run`, `--json`), `fleet list|add|remove`, `models`, `preset`, `doctor`, `metrics` (`--ops-dir`, `--json`, `--markdown`, `--out`).
 - [scripts/org_bus.py](scripts/org_bus.py): Conversation launcher (`--level L1 --role chief_of_staff`), batch/blackboard ops, `close-wave`, `rotate-shift`, zero-token `watch`, packet validator, `retire --archive`.
 - [scripts/gh_board.py](scripts/gh_board.py): GitHub Epics, native Sub-Issues, `apply-plan`, status/level labels.
-- [scripts/rsi_metrics.py](scripts/rsi_metrics.py): RSI step-count, delegation, and shift health metrics.
-- [scripts/pcp_engine.py](scripts/pcp_engine.py): Composable DRY Post-Compaction Prompt compiler.
+- [scripts/rsi_metrics.py](scripts/rsi_metrics.py): Structured cross-wave RSI telemetry aggregator backing `fractalpus metrics`.
+- [scripts/pcp_engine.py](scripts/pcp_engine.py): Composable 8-role DRY Post-Compaction Prompt compiler (`coordinator`, `chief_of_staff`, `researcher`, `architect`, `builder`, `verifier`, `integrator`, `skeptic`).
 - [scripts/invoke_astra_portable.py](scripts/invoke_astra_portable.py): Scoped 1-pass read-only cross-harness peer sniper.
 - [examples/](examples/): `preset-balanced.json`, `preset-frontier-heavy.json`, `preset-budget-fast.json`.
-- [skills/](skills/): `/init-org`, `/l0`, `/l1`, `/l2`, `/pcp`, `/ops-delegate`, `/gh-board`, `/shift-handoff`, `/astra-sniper`, `/borax-party`.
+- [skills/](skills/) (13 bundled skills, `v1.1.0` wheel parity): `astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`.

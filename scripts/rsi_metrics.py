@@ -103,7 +103,32 @@ _LIGHTWEIGHT_ROLES: frozenset[str] = frozenset({
     "chore",
     "qa",
 })
-_TIER_COST_RANK: dict[str, int] = {"worker": 0, "l2": 1, "l1": 2, "l0": 3}
+_TIER_COST_RANK: dict[str, int] = {
+    "l3_subagent": 0,
+    "l3": 0,
+    "worker": 0,
+    "l2": 1,
+    "l1": 2,
+    "l0": 3,
+}
+_TIER_COST_UNITS: dict[str, int] = {
+    "l0": 8,
+    "l1": 4,
+    "l2": 2,
+    "l3": 1,
+    "l3_subagent": 1,
+    "worker": 1,
+}
+_LEVEL_BASE_DEPTH: dict[str, int] = {
+    "L0": 0,
+    "L1": 1,
+    "L2": 2,
+    "L3": 3,
+    "WORKER": 3,
+}
+_VERIFIER_ROLES: frozenset[str] = frozenset({"verifier", "skeptic"})
+_L3_TOKEN_RE = re.compile(r"(?:^|[-_\s])l3(?:$|[-_\s])", re.IGNORECASE)
+_L3_SUBAGENT_TOKEN_RE = re.compile(r"(?:^|[-_\s])l3[-_]?subagent(?:$|[-_\s])", re.IGNORECASE)
 _SCORECARD_HIGH_SUCCESS: float = 0.85
 _SCORECARD_LOW_SUCCESS: float = 0.60
 _SCORECARD_HIGH_COMPACTION_RATE: float = 1.5
@@ -145,7 +170,7 @@ def _norm_level(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
     s = raw.strip().upper()
-    if s in {"L0", "L1", "L2"}:
+    if s in {"L0", "L1", "L2", "L3"}:
         return s
     if s == "WORKER":
         return "WORKER"
@@ -158,8 +183,8 @@ def _norm_role(raw: Any) -> str:
     return raw.strip().lower().replace("-", "_").replace(" ", "_")
 
 
-def _classify_model_tier(model: str) -> str:
-    """Map an explicit model slug to a tier without fabricating missing values."""
+def _classify_model_tier(model: str, level: str = "") -> str:
+    """Map an explicit model slug (and optional level) to a tier without fabricating missing values."""
     if not model:
         return "unknown"
     m = model.strip().lower()
@@ -169,7 +194,13 @@ def _classify_model_tier(model: str) -> str:
         return "l1"
     if "helium-high" in m or "helium_high" in m:
         return "l2"
+    if _L3_SUBAGENT_TOKEN_RE.search(m):
+        return "l3_subagent"
+    if _L3_TOKEN_RE.search(m):
+        return "l3"
     if "helium-medium" in m or "helium-low" in m or "helium_medium" in m or "helium_low" in m:
+        if _norm_level(level) == "L3":
+            return "l3"
         return "worker"
     if "astra" in m:
         return "peer_sniper"
@@ -334,6 +365,13 @@ def _new_record(cid: str) -> dict[str, Any]:
         "unresolved_tensions": [],
         "verified_receipts": [],
         "tags": [],
+        "l3_children_count": None,
+        "l3_subagents_count": None,
+        "independent_verifier_used": None,
+        "delegation_mode": "",
+        "tier_escalated": None,
+        "role_override_applied": None,
+        "mast_failure_buckets": {},
     }
 
 
@@ -378,6 +416,32 @@ def _extract_steps_from_reasons(reasons: list[str]) -> int | None:
     return None
 
 
+def _merge_mast_buckets(target: dict[str, int], data: dict[str, Any]) -> None:
+    raw_map = data.get("mast_failure_buckets")
+    if isinstance(raw_map, dict):
+        for k, v in raw_map.items():
+            key = str(k).strip()
+            if key and isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                target[key] = max(target.get(key, 0), v)
+    elif isinstance(raw_map, list):
+        for item in raw_map:
+            if isinstance(item, str) and item.strip():
+                key = item.strip()
+                target[key] = target.get(key, 1)
+    for list_key in ("mast_tags", "failure_buckets"):
+        raw_list = data.get(list_key)
+        if isinstance(raw_list, list):
+            for item in raw_list:
+                if isinstance(item, str) and item.strip():
+                    key = item.strip()
+                    target[key] = target.get(key, 1)
+    for str_key in ("mast_failure_bucket", "failure_bucket", "mast_tag"):
+        raw_str = data.get(str_key)
+        if isinstance(raw_str, str) and raw_str.strip():
+            key = raw_str.strip()
+            target[key] = target.get(key, 1)
+
+
 def _apply_optional_telemetry(rec: dict[str, Any], data: dict[str, Any]) -> None:
     if _is_number(data.get("steps")) and rec["step_source"] != "explicit":
         rec["steps"] = int(data["steps"]) if float(data["steps"]).is_integer() else float(data["steps"])
@@ -411,6 +475,39 @@ def _apply_optional_telemetry(rec: dict[str, Any], data: dict[str, Any]) -> None
         rec["ci_failed"] = data["ci_failed"]
     if isinstance(data.get("ci_passed"), bool) and rec["ci_passed"] is None:
         rec["ci_passed"] = data["ci_passed"]
+
+    for count_key in ("l3_children_count", "l3_subagents_count"):
+        raw_cnt = data.get(count_key)
+        if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 0:
+            prev = rec.get(count_key)
+            rec[count_key] = max(prev, raw_cnt) if isinstance(prev, int) else raw_cnt
+    if isinstance(data.get("independent_verifier_used"), bool):
+        if rec["independent_verifier_used"] is None or data["independent_verifier_used"]:
+            rec["independent_verifier_used"] = data["independent_verifier_used"]
+    dm = data.get("delegation_mode")
+    if isinstance(dm, str) and dm.strip() and not rec["delegation_mode"]:
+        rec["delegation_mode"] = dm.strip().lower()
+
+    # Optional PILOT/MAST routing telemetry.
+    if isinstance(data.get("tier_escalated"), bool) and rec["tier_escalated"] is None:
+        rec["tier_escalated"] = data["tier_escalated"]
+    elif isinstance(data.get("model_escalated"), bool) and rec["tier_escalated"] is None:
+        rec["tier_escalated"] = data["model_escalated"]
+    elif isinstance(data.get("escalated_from_tier"), str) and data["escalated_from_tier"].strip() and rec["tier_escalated"] is None:
+        rec["tier_escalated"] = True
+
+    if isinstance(data.get("role_override_applied"), bool) and rec["role_override_applied"] is None:
+        rec["role_override_applied"] = data["role_override_applied"]
+    elif isinstance(data.get("override_applied"), bool) and rec["role_override_applied"] is None:
+        rec["role_override_applied"] = data["override_applied"]
+    elif "role_override" in data and data["role_override"] is not None and rec["role_override_applied"] is None:
+        ro_val = data["role_override"]
+        if isinstance(ro_val, bool):
+            rec["role_override_applied"] = ro_val
+        elif isinstance(ro_val, str) and ro_val.strip():
+            rec["role_override_applied"] = True
+
+    _merge_mast_buckets(rec["mast_failure_buckets"], data)
 
 
 def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
@@ -529,7 +626,13 @@ def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
             cid = str(data.get("conversation_id") or "").strip()
             if not cid:
                 continue
-            if not (data.get("level") or data.get("role") or data.get("schema_version")):
+            if not (
+                data.get("pcp_level")
+                or data.get("level")
+                or data.get("pcp_role")
+                or data.get("role")
+                or data.get("schema_version")
+            ):
                 continue
             pcp_raw_files += 1
             if cid in seen_pcp_cids:
@@ -542,12 +645,23 @@ def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
                 rec["slot"] = data["slot"].strip()
             if not rec["title"] and isinstance(data.get("title"), str):
                 rec["title"] = data["title"].strip()
-            lvl = _norm_level(data.get("level"))
+            lvl = _norm_level(data.get("pcp_level") or data.get("level"))
             if lvl and not rec["level"]:
                 rec["level"] = lvl
-            role = _norm_role(data.get("role"))
+            role = _norm_role(data.get("pcp_role") or data.get("role"))
             if role and not rec["role"]:
                 rec["role"] = role
+            crole = _norm_role(data.get("composable_role"))
+            if crole and not rec["composable_role"]:
+                rec["composable_role"] = crole
+            eff = str(data.get("effective_model_arg") or "").strip()
+            mod = str(data.get("model") or "").strip()
+            if eff and rec["model_source"] != "effective_model_arg":
+                rec["model"] = eff
+                rec["model_source"] = "effective_model_arg"
+            elif mod and rec["model_source"] == "none":
+                rec["model"] = mod
+                rec["model_source"] = "pcp_card"
             created = str(data.get("created_utc") or "").strip()
             if created and _parse_iso_utc(created) is not None and not rec["created_utc"]:
                 rec["created_utc"] = created
@@ -558,6 +672,7 @@ def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
                 rec["epic_issue"] = str(data.get("epic_issue")).strip()
             if not rec["ticket_issue"] and data.get("ticket_issue") is not None:
                 rec["ticket_issue"] = str(data.get("ticket_issue")).strip()
+            _apply_optional_telemetry(rec, data)
 
             file_wave = _infer_wave_from_path(path, ops_dir)
             if not is_flat:
@@ -581,6 +696,18 @@ def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
         rec["has_done"] = True
         if not rec["slot"] and isinstance(data.get("slot"), str):
             rec["slot"] = data["slot"].strip()
+        lvl = _norm_level(data.get("pcp_level") or data.get("level"))
+        if lvl and not rec["level"]:
+            rec["level"] = lvl
+        role = _norm_role(data.get("pcp_role") or data.get("role"))
+        if role and not rec["role"]:
+            rec["role"] = role
+        crole = _norm_role(data.get("composable_role"))
+        if crole and not rec["composable_role"]:
+            rec["composable_role"] = crole
+        parent = str(data.get("parent_conversation_id") or "").strip()
+        if parent and not rec["parent_conversation_id"]:
+            rec["parent_conversation_id"] = parent
         if isinstance(data.get("status"), str) and data["status"].strip():
             rec["status"] = data["status"].strip().lower()
         comp = str(data.get("completed_utc") or "").strip()
@@ -653,12 +780,31 @@ def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, An
 
         _set_wave(rec, file_wave, explicit=file_wave != "root")
 
+    # Inherit wave from parent chain for non-L0 records only present in flat shifts/<cid>.json (cycle-safe).
+    def _resolve_inherited_wave(cid: str) -> str:
+        cur = cid
+        seen: set[str] = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            node = records.get(cur)
+            if node is None:
+                break
+            if node["wave_explicit"] and node["wave"] and node["wave"] != "root":
+                return node["wave"]
+            cur = node.get("parent_conversation_id") or ""
+        return ""
+
     # Separate L0 shifts cleanly into "root" unless they explicitly belong to a non-root wave dir.
     for rec in records.values():
         if not rec["wave"]:
             rec["wave"] = "root"
         if rec["level"] == "L0" and not rec["wave_explicit"]:
             rec["wave"] = "root"
+        elif rec["wave"] == "root" and not rec["wave_explicit"] and rec["level"] != "L0":
+            inherited = _resolve_inherited_wave(rec["conversation_id"])
+            if inherited:
+                rec["wave"] = inherited
+                rec["wave_explicit"] = True
 
     stats: dict[str, Any] = {
         "registries_scanned": registries_parsed,
@@ -731,7 +877,224 @@ def _classify_ops_or_strategy(rec: dict[str, Any]) -> str:
     return "unclassified"
 
 
-def _compute_group_metrics(recs: list[dict[str, Any]], *, scope: str) -> dict[str, Any]:
+def _compute_tree_depths(
+    all_records_by_cid: dict[str, dict[str, Any]],
+) -> tuple[dict[str, int], int]:
+    """Compute cycle-safe tree depth per conversation_id (L0=0, L1=1, L2=2, L3=3)."""
+    memo: dict[str, int] = {}
+    cycle_edges: set[tuple[str, str]] = set()
+    cycle_members: set[str] = set()
+
+    def _walk(cid: str, path: list[str], visiting: set[str]) -> int:
+        if cid in memo:
+            return memo[cid]
+        rec = all_records_by_cid.get(cid)
+        if rec is None:
+            return 0
+        base = _LEVEL_BASE_DEPTH.get(_norm_level(rec.get("level")), 0)
+        parent_cid = str(rec.get("parent_conversation_id") or "").strip()
+        if not parent_cid or parent_cid not in all_records_by_cid:
+            memo[cid] = base
+            return base
+        if parent_cid == cid or parent_cid in visiting:
+            cycle_edges.add((cid, parent_cid))
+            if parent_cid == cid:
+                cycle_members.add(cid)
+            else:
+                idx = path.index(parent_cid)
+                cycle_members.update(path[idx:])
+                cycle_members.add(cid)
+            memo[cid] = base
+            return base
+        path.append(cid)
+        visiting.add(cid)
+        try:
+            parent_depth = _walk(parent_cid, path, visiting)
+        finally:
+            visiting.discard(cid)
+            path.pop()
+        if cid in cycle_members:
+            depth = base
+        else:
+            rec_lvl = _norm_level(rec.get("level"))
+            parent_lvl = _norm_level((all_records_by_cid.get(parent_cid) or {}).get("level"))
+            if rec_lvl and parent_lvl and rec_lvl == parent_lvl:
+                # Lateral shift rotation (e.g. L0 shift2 -> L0 shift1) does not increase org depth.
+                depth = parent_depth
+            else:
+                depth = parent_depth + 1
+        memo[cid] = depth
+        return depth
+
+    for cid in sorted(all_records_by_cid):
+        _walk(cid, [], set())
+    return memo, len(cycle_edges)
+
+
+def _tier_cost_unit(rec: dict[str, Any]) -> int:
+    model = rec.get("model") or ""
+    lvl = _norm_level(rec.get("level"))
+    tier = _classify_model_tier(model, level=lvl) if model else "unknown"
+    if tier in _TIER_COST_UNITS:
+        return _TIER_COST_UNITS[tier]
+    if lvl == "L0":
+        return 8
+    if lvl == "L1":
+        return 4
+    if lvl == "L2":
+        return 2
+    if lvl in {"L3", "WORKER"}:
+        return 1
+    return 1
+
+
+def _compute_depth_telemetry(
+    recs: list[dict[str, Any]],
+    *,
+    all_records_by_cid: dict[str, dict[str, Any]],
+    depths_by_cid: dict[str, int],
+    cycles_detected: int,
+    completed_done: int,
+) -> dict[str, Any]:
+    """Compute depth, L3 utilization, verifier separation, cost/slice, and PILOT/MAST routing telemetry."""
+    l3_children_by_parent: dict[str, set[str]] = {}
+    verifier_children_by_parent: dict[str, set[str]] = {}
+    verifier_siblings_by_parent: dict[str, set[str]] = {}
+    for cid, node in all_records_by_cid.items():
+        parent_cid = str(node.get("parent_conversation_id") or "").strip()
+        lvl = _norm_level(node.get("level"))
+        role = _norm_role(node.get("composable_role")) or _norm_role(node.get("role"))
+        if parent_cid and lvl == "L3":
+            l3_children_by_parent.setdefault(parent_cid, set()).add(cid)
+        if parent_cid and role in _VERIFIER_ROLES:
+            verifier_children_by_parent.setdefault(parent_cid, set()).add(cid)
+            verifier_siblings_by_parent.setdefault(parent_cid, set()).add(cid)
+
+    max_tree_depth = max((depths_by_cid.get(r["conversation_id"], 0) for r in recs), default=0)
+    l3_cids = {r["conversation_id"] for r in recs if _norm_level(r.get("level")) == "L3"}
+    l3_convs_count = len(l3_cids)
+
+    l2_total = 0
+    l2_with_l3 = 0
+    completed_l2_count = 0
+    completed_l2_l3_count = 0
+    verifier_separated_count = 0
+    total_cost_units = 0
+    l3_children_total = 0
+    l3_subagents_total = 0
+
+    delegation_modes: dict[str, int] = {}
+    delegation_mode_recorded = 0
+    tier_escalation_recorded = 0
+    tier_escalated_count = 0
+    role_override_recorded = 0
+    role_override_count = 0
+    mast_buckets: dict[str, int] = {}
+
+    for rec in recs:
+        cid = rec["conversation_id"]
+        lvl = _norm_level(rec.get("level"))
+        status = str(rec.get("status") or "").strip().lower()
+        is_completed = bool(rec.get("has_done")) and status in _COMPLETED_STATUSES
+        total_cost_units += _tier_cost_unit(rec)
+
+        rec_l3_children = rec.get("l3_children_count")
+        rec_l3_subagents = rec.get("l3_subagents_count")
+        if isinstance(rec_l3_children, int):
+            l3_children_total += rec_l3_children
+        if isinstance(rec_l3_subagents, int):
+            l3_subagents_total += rec_l3_subagents
+
+        if lvl == "L2":
+            l2_total += 1
+            has_mode_a_child = bool(l3_children_by_parent.get(cid))
+            has_reported_l3 = (isinstance(rec_l3_children, int) and rec_l3_children > 0) or (
+                isinstance(rec_l3_subagents, int) and rec_l3_subagents > 0
+            )
+            if has_mode_a_child or has_reported_l3:
+                l2_with_l3 += 1
+            if is_completed:
+                completed_l2_count += 1
+
+        if lvl in {"L2", "L3"} and is_completed:
+            completed_l2_l3_count += 1
+            parent_cid = str(rec.get("parent_conversation_id") or "").strip()
+            has_child_verifier = any(vcid != cid for vcid in verifier_children_by_parent.get(cid, set()))
+            has_sibling_verifier = bool(parent_cid) and any(
+                vcid != cid for vcid in verifier_siblings_by_parent.get(parent_cid, set())
+            )
+            if rec.get("independent_verifier_used") is True or has_child_verifier or has_sibling_verifier:
+                verifier_separated_count += 1
+
+        dm = str(rec.get("delegation_mode") or "").strip().lower()
+        if dm:
+            delegation_mode_recorded += 1
+            delegation_modes[dm] = delegation_modes.get(dm, 0) + 1
+
+        if isinstance(rec.get("tier_escalated"), bool):
+            tier_escalation_recorded += 1
+            if rec["tier_escalated"]:
+                tier_escalated_count += 1
+        if isinstance(rec.get("role_override_applied"), bool):
+            role_override_recorded += 1
+            if rec["role_override_applied"]:
+                role_override_count += 1
+        for bkey, bval in (rec.get("mast_failure_buckets") or {}).items():
+            mast_buckets[bkey] = mast_buckets.get(bkey, 0) + int(bval)
+
+    l3_utilization_pct = round((l2_with_l3 / l2_total) * 100.0, 1) if l2_total > 0 else 0.0
+    verifier_separation_rate = (
+        round((verifier_separated_count / completed_l2_l3_count) * 100.0, 1)
+        if completed_l2_l3_count > 0
+        else 0.0
+    )
+    cost_per_verified_slice = round(total_cost_units / completed_done, 4) if completed_done > 0 else None
+    tier_escalation_rate = (
+        round(tier_escalated_count / tier_escalation_recorded, 4)
+        if tier_escalation_recorded > 0
+        else None
+    )
+    role_override_rate = (
+        round(role_override_count / role_override_recorded, 4)
+        if role_override_recorded > 0
+        else None
+    )
+
+    return {
+        "max_tree_depth": max_tree_depth,
+        "cycles_detected": cycles_detected,
+        "l3_conversations_count": l3_convs_count,
+        "l2_total_count": l2_total,
+        "l2_with_l3_count": l2_with_l3,
+        "completed_l2_count": completed_l2_count,
+        "l3_utilization_pct": l3_utilization_pct,
+        "l3_children_total": l3_children_total,
+        "l3_subagents_total": l3_subagents_total,
+        "verifier_separated_count": verifier_separated_count,
+        "completed_l2_l3_count": completed_l2_l3_count,
+        "verifier_separation_rate": verifier_separation_rate,
+        "total_tier_cost_units": total_cost_units,
+        "cost_per_verified_slice": cost_per_verified_slice,
+        "delegation_modes": dict(sorted(delegation_modes.items())),
+        "delegation_mode_recorded_count": delegation_mode_recorded,
+        "tier_escalation_rate": tier_escalation_rate,
+        "tier_escalated_count": tier_escalated_count,
+        "tier_escalation_recorded_count": tier_escalation_recorded,
+        "role_override_rate": role_override_rate,
+        "role_override_count": role_override_count,
+        "role_override_recorded_count": role_override_recorded,
+        "mast_failure_buckets": dict(sorted(mast_buckets.items())),
+    }
+
+
+def _compute_group_metrics(
+    recs: list[dict[str, Any]],
+    *,
+    scope: str,
+    all_records_by_cid: dict[str, dict[str, Any]] | None = None,
+    depths_by_cid: dict[str, int] | None = None,
+    cycles_detected: int = 0,
+) -> dict[str, Any]:
     total = len(recs)
     starts: list[_dt.datetime] = []
     ends: list[_dt.datetime] = []
@@ -798,7 +1161,7 @@ def _compute_group_metrics(recs: list[dict[str, Any]], *, scope: str) -> dict[st
         if model:
             model_recorded += 1
             model_key = model
-            tier_key = _classify_model_tier(model)
+            tier_key = _classify_model_tier(model, level=lvl)
         else:
             model_key = "unrecorded"
             tier_key = "unknown"
@@ -912,6 +1275,18 @@ def _compute_group_metrics(recs: list[dict[str, Any]], *, scope: str) -> dict[st
             "total_count": total,
         }
 
+    if all_records_by_cid is None:
+        all_records_by_cid = {r["conversation_id"]: r for r in recs}
+    if depths_by_cid is None:
+        depths_by_cid, cycles_detected = _compute_tree_depths(all_records_by_cid)
+    depth_telemetry = _compute_depth_telemetry(
+        recs,
+        all_records_by_cid=all_records_by_cid,
+        depths_by_cid=depths_by_cid,
+        cycles_detected=cycles_detected,
+        completed_done=completed_done,
+    )
+
     return {
         "scope": scope,
         "conversations_total": total,
@@ -926,6 +1301,7 @@ def _compute_group_metrics(recs: list[dict[str, Any]], *, scope: str) -> dict[st
         "paired_duration_coverage": {"recorded": len(paired_durations), "total": total},
         "parallelism_factor": parallelism_factor,
         "max_concurrent_shifts": _max_concurrency(intervals),
+        "depth_telemetry": depth_telemetry,
         "model_tier_mix": {
             "coverage": {"recorded": model_recorded, "total": total},
             "by_model": _pct_map(by_model_counts, total),
@@ -1033,6 +1409,20 @@ def _build_recommendations(
                 "finding": f"{wave_name} has {wm['conversations_total']} active conversation(s) with 0 completed DONE.json files yet.",
                 "action": "Re-run rsi_metrics.py after wave closeout to compare wall-clock and parallelism deltas.",
             })
+        dt = wm.get("depth_telemetry") or {}
+        if int(dt.get("completed_l2_count") or 0) >= 3 and float(dt.get("l3_utilization_pct") or 0.0) == 0.0:
+            recs.append({
+                "priority": "P1",
+                "category": "l3_underutilization",
+                "finding": (
+                    f"{wave_name} completed {dt['completed_l2_count']} L2 shift(s) with 0.0% L3 utilization "
+                    f"(max_tree_depth={dt.get('max_tree_depth', 0)})."
+                ),
+                "action": (
+                    "Decompose multi-file or multi-concern L2 work via Mode A top-level L3 conversations "
+                    "(`org_bus.py launch-one --level L3`) or Mode B atomic scoped subagents (`swarm`/`invoke_subagent`)."
+                ),
+            })
 
     # Cheap-role routing opportunity (check non-L0 Neon Medium share vs ops/worker tasks).
     ops_on_l1 = [
@@ -1135,7 +1525,7 @@ def _evaluate_role_tier(
         )
     )
 
-    if dom_tier in {"", "worker"}:
+    if dom_tier in {"", "worker", "l3", "l3_subagent"}:
         label = dom_tier or "unspecified"
         if success_rate < _SCORECARD_LOW_SUCCESS:
             return (
@@ -1265,7 +1655,7 @@ def build_role_scorecards(
             model = str(rec.get("model") or "").strip()
             if model:
                 models_observed[model] = models_observed.get(model, 0) + 1
-                tier = _classify_model_tier(model)
+                tier = _classify_model_tier(model, level=str(rec.get("level") or ""))
                 tiers_observed[tier] = tiers_observed.get(tier, 0) + 1
 
         terminal_count = completed_count + failed_or_blocked_count
@@ -1369,7 +1759,7 @@ def recommend_role_overrides(
         low = cand.strip().lower()
         if config_loader is None:
             return cand.strip()
-        if low in {"l0", "l1", "l2", "worker", "subagent", "peer_sniper"}:
+        if low in {"l0", "l1", "l2", "l3", "l3_subagent", "worker", "subagent", "peer_sniper"}:
             return config_loader.resolve_model(low, cfg=loaded_cfg)
         return config_loader.resolve_model_alias(cand.strip(), loaded_cfg)
 
@@ -1452,6 +1842,7 @@ def build_report(
         raise ValueError(f"min_samples must be >= 1, got {min_samples!r}")
     records_map, stats = scan_ops_dir(ops_dir)
     all_recs = list(records_map.values())
+    depths_by_cid, cycles_detected = _compute_tree_depths(records_map)
 
     root_recs = [r for r in all_recs if r.get("wave") == "root"]
     wave_groups: dict[str, list[dict[str, Any]]] = {}
@@ -1462,10 +1853,28 @@ def build_report(
 
     waves_metrics: dict[str, dict[str, Any]] = {}
     for w in sorted(wave_groups):
-        waves_metrics[w] = _compute_group_metrics(wave_groups[w], scope=f"wave:{w}")
+        waves_metrics[w] = _compute_group_metrics(
+            wave_groups[w],
+            scope=f"wave:{w}",
+            all_records_by_cid=records_map,
+            depths_by_cid=depths_by_cid,
+            cycles_detected=cycles_detected,
+        )
 
-    root_metrics = _compute_group_metrics(root_recs, scope="root_l0")
-    overall_metrics = _compute_group_metrics(all_recs, scope="overall")
+    root_metrics = _compute_group_metrics(
+        root_recs,
+        scope="root_l0",
+        all_records_by_cid=records_map,
+        depths_by_cid=depths_by_cid,
+        cycles_detected=cycles_detected,
+    )
+    overall_metrics = _compute_group_metrics(
+        all_recs,
+        scope="overall",
+        all_records_by_cid=records_map,
+        depths_by_cid=depths_by_cid,
+        cycles_detected=cycles_detected,
+    )
     # Overall wall-clock is intentionally NOT mixed across root L0 + waves; report sum of wave windows separately.
     wave_wall_clocks = [wm["wall_clock_seconds"] for wm in waves_metrics.values() if wm["wall_clock_seconds"] is not None]
     overall_metrics["sum_wave_wall_clock_seconds"] = round(sum(wave_wall_clocks), 2) if wave_wall_clocks else None
@@ -1489,12 +1898,14 @@ def build_report(
         dur = round((end_dt - start_dt).total_seconds(), 2) if (start_dt and end_dt and end_dt >= start_dt) else None
         shifts_summary.append({
             "conversation_id": r["conversation_id"],
+            "parent_conversation_id": r["parent_conversation_id"] or None,
             "wave": r["wave"],
             "slot": r["slot"] or None,
             "level": r["level"] or None,
+            "tree_depth": depths_by_cid.get(r["conversation_id"], 0),
             "role": r["composable_role"] or r["role"] or None,
             "model": r["model"] or None,
-            "model_tier": _classify_model_tier(r["model"]) if r["model"] else "unknown",
+            "model_tier": _classify_model_tier(r["model"], level=r["level"]) if r["model"] else "unknown",
             "status": r["status"] or ("handed_off" if r["has_handoff"] else "in_progress"),
             "duration_seconds": dur,
             "start_source": start_src,
@@ -1503,6 +1914,10 @@ def build_report(
             "step_source": r["step_source"],
             "compactions": r["compactions"],
             "trigger_level": r["trigger_level"] or None,
+            "l3_children_count": r["l3_children_count"],
+            "l3_subagents_count": r["l3_subagents_count"],
+            "independent_verifier_used": r["independent_verifier_used"],
+            "delegation_mode": r["delegation_mode"] or None,
             "has_done": r["has_done"],
             "has_handoff": r["has_handoff"],
         })
@@ -1622,6 +2037,34 @@ def render_markdown(report: dict[str, Any]) -> str:
             )
     else:
         lines.append("| *(no wave directories detected)* | 0 | 0 | N/A | N/A | N/A | 0/0 | N/A |")
+
+    # Depth & L3 Delegation Telemetry.
+    ov_dt = ov.get("depth_telemetry") or {}
+    lines.extend([
+        "",
+        "## Depth & L3 Delegation Telemetry",
+        "",
+        "| Scope | Max Depth | L3 Convs | L3 Util | Verifier Sep | Cost/Slice | Delegation Modes | Tier Esc. | Role Override |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |",
+    ])
+
+    def _dt_row(label: str, dt: dict[str, Any]) -> str:
+        cpvs = f"{dt['cost_per_verified_slice']:.2f}" if dt.get("cost_per_verified_slice") is not None else "N/A"
+        modes = json.dumps(dt.get("delegation_modes") or {}, sort_keys=True)
+        esc = f"{dt['tier_escalation_rate'] * 100:.1f}%" if dt.get("tier_escalation_rate") is not None else "N/A"
+        ovr = f"{dt['role_override_rate'] * 100:.1f}%" if dt.get("role_override_rate") is not None else "N/A"
+        return (
+            f"| `{label}` | {dt.get('max_tree_depth', 0)} | {dt.get('l3_conversations_count', 0)} | "
+            f"{dt.get('l3_utilization_pct', 0.0):.1f}% | {dt.get('verifier_separation_rate', 0.0):.1f}% | "
+            f"{cpvs} | `{modes}` | {esc} | {ovr} |"
+        )
+
+    lines.append(_dt_row("overall", ov_dt))
+    for wname, wm in sorted(waves.items()):
+        lines.append(_dt_row(wname, wm.get("depth_telemetry") or {}))
+    if ov_dt.get("mast_failure_buckets"):
+        lines.append("")
+        lines.append(f"- **MAST Failure Buckets (Overall):** `{json.dumps(ov_dt['mast_failure_buckets'], sort_keys=True)}`")
 
     # Root / L0 section.
     root_st = root["l0_l1_step_efficiency"]
@@ -1811,9 +2254,22 @@ def _run_self_test() -> int:
     )
     assert ro_ban["role_overrides"] == {}, ro_ban
 
-    # 4. --min-samples validation rejects < 1 with exit 2.
+    # 4. L3 normalization, tier classification & cycle-safe depth walk.
+    assert _norm_level("l3") == "L3"
+    assert _classify_model_tier("l3") == "l3"
+    assert _classify_model_tier("l3_subagent") == "l3_subagent"
+    assert _classify_model_tier("gemini-helium-medium", level="L3") == "l3"
+    assert _classify_model_tier("gemini-helium-medium") == "worker"
+    cyc_nodes = {
+        "a": {**_new_record("a"), "level": "L1", "parent_conversation_id": "b"},
+        "b": {**_new_record("b"), "level": "L2", "parent_conversation_id": "a"},
+    }
+    cyc_depths, cyc_count = _compute_tree_depths(cyc_nodes)
+    assert cyc_count >= 1 and isinstance(cyc_depths["a"], int) and isinstance(cyc_depths["b"], int)
+
+    # 5. --min-samples validation rejects < 1 with exit 2.
     assert main(["--min-samples", "0"]) == 2
-    print("PASS: rsi_metrics self-test verified (null-vs-0 cost/tokens, scorecards, role_overrides, banned-model guard, --min-samples).")
+    print("PASS: rsi_metrics self-test verified (null-vs-0 cost/tokens, scorecards, role_overrides, banned-model guard, L3 depth/cycles, --min-samples).")
     return 0
 
 

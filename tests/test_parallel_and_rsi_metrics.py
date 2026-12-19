@@ -1373,6 +1373,13 @@ class TestRsiMetrics(unittest.TestCase):
             self.assertEqual(tiers["worker"]["count"], 1)
             self.assertEqual(tiers["l0"]["pct"], 25.0)
 
+            # Depth telemetry is present on overall, root, and wave1; wave1 has <3 completed L2s so no l3_underutilization.
+            self.assertIn("depth_telemetry", ov)
+            self.assertIn("depth_telemetry", root)
+            self.assertIn("depth_telemetry", w1)
+            self.assertEqual(w1["depth_telemetry"]["completed_l2_count"], 2)
+            self.assertFalse(any(r["category"] == "l3_underutilization" for r in report["recommendations"]))
+
     def test_wave1_shaped_sparse_data_no_fabrication(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ops = Path(tmp) / "ops_w1"

@@ -179,7 +179,7 @@ fractalpus install        # links into your Antigravity plugins dir
 fractalpus init --auto /path/to/your-repo
 ```
 
-Pass `--auto` to profile the repo automatically, `--interactive` for guided setup, `--github-repo owner/name`, `--worktree-root <dir>`, `--ops-runtime-dir <dir>`, `--codex-hooks` to stamp portable `.codex/` hooks, or `--preset frontier-heavy` to apply a preset immediately. Or open the repo in your harness and run `/init-org`. That stamps:
+Pass `--auto` to profile the repo automatically—it also auto-detects `github.repo` (`owner/repo`) from `git remote get-url origin` (SSH or HTTPS) and enables `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true` in `.ops/fractalpus.json`—or use `--interactive` for guided setup, `--github-repo owner/name`, `--worktree-root <dir>`, `--ops-runtime-dir <dir>`, `--codex-hooks` to stamp portable `.codex/` hooks, or `--preset frontier-heavy` to apply a preset immediately. Or open the repo in your harness and run `/init-org`. That stamps:
 
 | File | Purpose |
 | :--- | :--- |
@@ -197,7 +197,7 @@ Pass `--auto` to profile the repo automatically, `--interactive` for guided setu
 fractalpus doctor --repo /path/to/your-repo
 ```
 
-Validates `fractalpus.config.json`, optional `.ops/fractalpus.json`, `git`, `gh` CLI, `hooks.json`, core runtime scripts, and repo `.ops/` state.
+Validates `fractalpus.config.json`, optional `.ops/fractalpus.json`, `git`, `gh` CLI, `hooks.json`, core runtime scripts, and repo `.ops/` state. In CI, `scripts/check_public_hygiene.py` enforces leak scanning plus schema/version and CLI/role/skill/version doc-sync parity.
 
 ---
 
@@ -422,10 +422,10 @@ Fractalpus/
 ├── llms.txt                        # Compact agent-native manifest (read this first!)
 ├── plugin.json                     # Plugin manifest
 ├── hooks.json                      # Lifecycle hooks (SessionStart, PreInvocation, PreToolUse)
-├── pyproject.toml                  # Zero-dep Python >= 3.10 package (`fractalpus` CLI)
+├── pyproject.toml                  # Zero-dep Python >= 3.10 package (`fractalpus` CLI; setuptools>=77.0.3 & wheel for --no-isolation smoke tests)
 ├── assets/
 │   ├── fractalpus-hero.jpg         # Official Octopus fractalis agenticus hero artwork (1152×1712)
-│   ├── logo.svg                    # Bioluminescent violet-cyan fractal octopus emblem
+│   ├── logo.svg                    # Bioluminescent violet-cyan fractal octopus emblem (bundled as share/fractalpus/assets/logo.svg in wheel)
 │   ├── fractal-topology-animated.svg  # Pure-CSS animated L0->L1->L2->Worker neural cascade
 │   └── shift-relay-animated.svg    # Pure-CSS animated Shift N->Parent->N+1 & /pcp diagram
 ├── docs/

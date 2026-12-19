@@ -58,7 +58,7 @@ Useful flags:
 
 | Flag | Purpose |
 | :--- | :--- |
-| `--auto` | Profile repository layout automatically and populate sensible defaults |
+| `--auto` | Profile repository layout automatically, auto-detect `github.repo` (`owner/repo`) from `git remote get-url origin` (SSH or HTTPS), and enable `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true` in `.ops/fractalpus.json` |
 | `--interactive` | Run guided interactive setup prompts |
 | `--github-repo <owner/name>` | Bind the repository's GitHub Issues board (`github.repo`) |
 | `--worktree-root <dir>` | Write machine-local worktree root into gitignored `.ops/fractalpus.local.json` |
@@ -87,7 +87,7 @@ fractalpus upgrade --all-repos --dry-run --json
 
 ### Upgrade & `v1.1.0` Release Workflow
 
-Fractalpus `v1.1.0` ships **wheel bundling parity** across all **13 bundled skills** (`astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`) and the **8-role native PCP engine** (`scripts/pcp_engine.py`), plus hard-enforced `L0`/`L1` topology blocking and structured RSI telemetry (`fractalpus metrics`).
+Fractalpus `v1.1.0` ships **wheel bundling parity** across all **13 bundled skills** (`astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`), the **8-role native PCP engine** (`scripts/pcp_engine.py`), and `assets/logo.svg` (`share/fractalpus/assets/logo.svg`), plus hard-enforced `L0`/`L1` topology blocking and structured RSI telemetry (`fractalpus metrics`). Building `--no-isolation` wheel/sdist smoke tests requires `setuptools>=77.0.3` and `wheel`.
 
 To upgrade an existing `v1.0.0` installation or fleet to `v1.1.0`:
 
@@ -134,6 +134,8 @@ fractalpus doctor --repo /path/to/your-repo --json
 - `git` and `gh` CLI availability
 - `hooks.json` integrity and core runtime scripts (`config_loader.py`, `org_bus.py`, `gh_board.py`, `pcp_engine.py`, `fractal_topology_guard.py`, etc.)
 - Repository `.ops/` state (`MISSION.json`, `CURRENT.md`, `fractalpus.json`)
+
+For CI parity verification, run `python -B scripts/check_public_hygiene.py` (enforces leak scanning plus schema/version and CLI/role/skill/version doc-sync parity).
 
 ---
 

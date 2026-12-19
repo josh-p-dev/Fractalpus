@@ -81,7 +81,7 @@ jobs:
       - name: Install package, test, and build tooling
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]" build
+          python -m pip install -e ".[dev]" build "setuptools>=77.0.3" wheel
 
       - name: Run pytest suite
         run: pytest -v
@@ -109,8 +109,11 @@ jobs:
           expected_code = (
               "scripts/fractalpus_cli.py",
               "scripts/config_loader.py",
+              "scripts/migrations.py",
               "scripts/org_bus.py",
               "scripts/gh_board.py",
+              "scripts/pcp_engine.py",
+              "scripts/repo_profiler.py",
               "scripts/rsi_metrics.py",
               "hooks/guard_universal_safety.py",
               "hooks/fractal_topology_guard.py",
@@ -120,6 +123,7 @@ jobs:
               "fractalpus.config.json",
               "fractalpus.config.schema.json",
               "hooks.json",
+              "assets/logo.svg",
               "rules/AGENTS.md",
               "pcp/base.md",
               "pcp/levels/l0.md",

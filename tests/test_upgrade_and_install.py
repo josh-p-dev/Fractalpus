@@ -642,9 +642,25 @@ def test_upgrade_refreshes_copy_vs_live_link_and_reports_legacy_plugins(tmp_path
     assert "Fractalpus Upgrade (dry-run):" in human.stdout
     assert "megaultraswarm" in human.stdout
 
-    # Upgrade with default --mode link upgrades copy -> live link; next run is up_to_date
-    linked_res = json.loads(
+    # Default upgrade without --mode preserves existing copy mode (Wave 6E)
+    preserved_res = json.loads(
         _run_cli("upgrade", "--repo", str(repo), "--plugins-dir", str(plugins_dir), "--json").stdout
+    )
+    assert preserved_res["plugin_refresh"]["status"] == "refreshed"
+    assert preserved_res["plugin_refresh"]["install_mode_after"] == "copy"
+
+    # Explicit --mode link upgrades copy -> live link; next run is up_to_date
+    linked_res = json.loads(
+        _run_cli(
+            "upgrade",
+            "--repo",
+            str(repo),
+            "--plugins-dir",
+            str(plugins_dir),
+            "--mode",
+            "link",
+            "--json",
+        ).stdout
     )
     assert linked_res["plugin_refresh"]["status"] == "refreshed"
     if os.name == "nt":

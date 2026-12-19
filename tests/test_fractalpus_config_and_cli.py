@@ -355,8 +355,8 @@ def test_default_topology_config_presets_and_pcp_headers(tmp_path: Path) -> None
     assert tv["MODEL_L3_SUBAGENT"] == "gemini-helium-medium"
 
     for lvl, needle in (
-        ("l0.md", "org_bus.py launch-one --level L1"),
-        ("l1.md", "org_bus.py launch-one --level L2"),
+        ("l0.md", "fractalpus bus launch-one --level L1"),
+        ("l1.md", "fractalpus bus launch-one --level L2"),
         ("l2.md", 'swarm{action:"add"'),
     ):
         raw = (REPO_ROOT / "pcp" / "levels" / lvl).read_text(encoding="utf-8")
@@ -382,7 +382,7 @@ def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
         assert res["decision"] == "deny", res
         reason = res["reason"]
         assert "[FRACTAL-TOPOLOGY GUARD]" in reason
-        assert f"python -B scripts/org_bus.py launch-one --level {expected_target}" in reason
+        assert f"fractalpus bus launch-one --level {expected_target}" in reason
         assert "isolated context windows" in reason
         assert "max_parallel_l1=8" in reason
         assert "max_parallel_l2_per_l1=6" in reason
@@ -395,7 +395,7 @@ def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
             "toolCall": {"name": "swarm", "args": {"action": "add", "name": "flat-worker"}},
         })
         assert sw["decision"] == "deny", sw
-        assert f"org_bus.py launch-one --level {expected_target}" in sw["reason"]
+        assert f"fractalpus bus launch-one --level {expected_target}" in sw["reason"]
 
         # Coordinator metadata paths are allowed
         for rel in (
@@ -449,13 +449,13 @@ def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
         "conversationId": "conv-l1-guard-test",
         "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "main.py")}},
     })
-    assert sc_deny["decision"] == "deny" and "org_bus.py launch-one --level L2" in sc_deny["reason"]
+    assert sc_deny["decision"] == "deny" and "fractalpus bus launch-one --level L2" in sc_deny["reason"]
 
     # 4. PreInvocation turn-start reminder for L0/L1 and L2->L3 contract, silent on invocationNum > 0
     rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L0", "invocationNum": 0})
     rem_msg = rem["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[FRACTAL-TOPOLOGY GUARD]" in rem_msg
-    assert "gh_board.py" in rem_msg
+    assert "fractalpus board" in rem_msg
     assert "Epics & Sub-Issues" in rem_msg
     assert "--epic <N> --issue <M>" in rem_msg
     assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L0", "invocationNum": 1}) == {}
@@ -473,7 +473,7 @@ def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
         "tool_input": {"file_path": str(repo / "lib" / "core.py")},
     })
     assert cx["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "org_bus.py launch-one --level L2" in cx["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "fractalpus bus launch-one --level L2" in cx["hookSpecificOutput"]["permissionDecisionReason"]
 
     # 6. enforce_topology_hook: false disables guard cleanly
     ops = repo / ".ops"

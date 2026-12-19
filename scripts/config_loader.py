@@ -20,6 +20,7 @@ import copy
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,12 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         ],
         "allowed_peer_sniper_models": ["gpt-6.3-astra"],
         "aliases": {},
+        "role_overrides": {
+            "chief_of_staff": "worker",
+            "researcher": "worker",
+            "skeptic": "worker",
+            "verifier": "worker",
+        },
     },
     "banned_models": {
         "universal_substrings": [],
@@ -123,18 +130,46 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "max_workers_per_l2": 5,
     },
     "antigravity_project_id": "",
+    "planning": {
+        "enabled": True,
+        "auto_research_before_plan": True,
+        "require_issue_plan": False,
+        "default_max_l2_per_l1": 6,
+    },
+    "routing": {
+        "mode": "balanced",
+        "allow_fallback": True,
+        "respect_role_overrides": True,
+    },
+    "chief_of_staff": {
+        "enabled": True,
+        "role": "chief_of_staff",
+        "default_model_tier": "worker",
+        "allow_at_levels": ["L0", "L1", "L2"],
+    },
 }
+
+
+def _has_plugin_markers(path: Path) -> bool:
+    return (path / "fractalpus.config.json").is_file() or (path / "pcp").is_dir()
 
 
 def resolve_plugin_root(plugin_root: Path | None = None) -> Path:
     if plugin_root is not None:
         return Path(plugin_root)
-    env_root = os.environ.get("PLUGIN_ROOT", "").strip()
-    if env_root:
-        p = Path(env_root)
-        if (p / "fractalpus.config.json").is_file() or (p / "pcp").is_dir():
-            return p
-    return Path(__file__).resolve().parent.parent
+    for env_key in ("FRACTALPUS_ROOT", "PLUGIN_ROOT"):
+        env_root = os.environ.get(env_key, "").strip()
+        if env_root:
+            p = Path(env_root)
+            if _has_plugin_markers(p):
+                return p
+    source_root = Path(__file__).resolve().parent.parent
+    if _has_plugin_markers(source_root):
+        return source_root
+    wheel_share = Path(sys.prefix) / "share" / "fractalpus"
+    if _has_plugin_markers(wheel_share):
+        return wheel_share
+    return source_root
 
 
 def _read_json_dict(path: Path) -> dict[str, Any]:
@@ -357,25 +392,85 @@ def resolve_model_alias(model: str, cfg: dict[str, Any]) -> str:
     return model
 
 
+def _normalize_tier_key(tier: str) -> str:
+    key = str(tier or "").strip().lower()
+    if key in ("0", "level0", "level-0"):
+        return "l0"
+    if key in ("1", "level1", "level-1"):
+        return "l1"
+    if key in ("2", "level2", "level-2"):
+        return "l2"
+    if key in ("swarm", "swarm_worker", "specialist"):
+        return "worker"
+    return key
+
+
+def resolve_role_model_override(
+    role: str,
+    *,
+    allow_l0: bool = False,
+    cwd: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> str | None:
+    """Resolve optional `models.role_overrides[<role>]` honoring tier aliases and bans."""
+    raw_role = str(role or "").strip().lower()
+    if not raw_role:
+        return None
+    loaded = cfg if cfg is not None else load_config(cwd)
+    models = loaded.get("models") or {}
+    overrides = models.get("role_overrides")
+    if not isinstance(overrides, dict):
+        return None
+
+    norm_role = raw_role.replace("-", "_").replace(" ", "_")
+    target = ""
+    for candidate_key in (raw_role, norm_role):
+        val = overrides.get(candidate_key)
+        if isinstance(val, str) and val.strip():
+            target = val.strip()
+            break
+    if not target:
+        for k, v in overrides.items():
+            if isinstance(k, str) and k.strip().lower().replace("-", "_").replace(" ", "_") == norm_role:
+                if isinstance(v, str) and v.strip():
+                    target = v.strip()
+                    break
+    if not target:
+        return None
+
+    tier_key = _normalize_tier_key(target)
+    if tier_key in ("l0", "l1", "l2", "worker", "subagent", "peer_sniper"):
+        tier_val = str(models.get(tier_key) or "").strip()
+        resolved = resolve_model_alias(tier_val, loaded) if tier_val else ""
+    else:
+        resolved = resolve_model_alias(target, loaded)
+
+    if not resolved:
+        return None
+    banned, _ = is_model_banned(resolved, allow_l0=allow_l0, cfg=loaded)
+    if banned:
+        return None
+    return resolved
+
+
 def resolve_model(
     tier: str,
     *,
     explicit: str = "",
+    role: str | None = None,
     cwd: str | Path | None = None,
     cfg: dict[str, Any] | None = None,
 ) -> str:
     loaded = cfg if cfg is not None else load_config(cwd)
     if explicit.strip():
         return resolve_model_alias(explicit.strip(), loaded)
-    key = tier.strip().lower()
-    if key in ("0", "level0", "level-0"):
-        key = "l0"
-    elif key in ("1", "level1", "level-1"):
-        key = "l1"
-    elif key in ("2", "level2", "level-2"):
-        key = "l2"
-    elif key in ("swarm", "swarm_worker", "specialist"):
-        key = "worker"
+    key = _normalize_tier_key(tier)
+    routing = loaded.get("routing") if isinstance(loaded.get("routing"), dict) else {}
+    respect_overrides = _coerce_bool(routing.get("respect_role_overrides", True), True)
+    if role and respect_overrides:
+        override = resolve_role_model_override(role, allow_l0=(key == "l0"), cfg=loaded)
+        if override:
+            return override
     models = loaded.get("models") or {}
     val = str(models.get(key) or models.get("l2") or "").strip()
     return resolve_model_alias(val, loaded)

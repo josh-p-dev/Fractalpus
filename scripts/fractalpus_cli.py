@@ -137,7 +137,13 @@ def find_plugin_root() -> Path:
         if cand.is_dir():
             return cand
     # scripts/fractalpus_cli.py -> plugin root is parent of scripts/
-    return Path(__file__).resolve().parent.parent
+    source_root = Path(__file__).resolve().parent.parent
+    if (source_root / "fractalpus.config.json").is_file():
+        return source_root
+    wheel_share = Path(sys.prefix) / "share" / "fractalpus"
+    if (wheel_share / "fractalpus.config.json").is_file():
+        return wheel_share
+    return source_root
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -239,6 +245,20 @@ def _try_load_migrations_module() -> Any | None:
         import migrations  # type: ignore[import-not-found]
 
         return migrations
+    except Exception:
+        return None
+
+
+def _try_load_profiler_module() -> Any | None:
+    """Import scripts/repo_profiler.py from the active plugin root when available."""
+    plugin_root = find_plugin_root()
+    scripts_dir = str(plugin_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import repo_profiler  # type: ignore[import-not-found]
+
+        return repo_profiler
     except Exception:
         return None
 
@@ -658,6 +678,36 @@ def cmd_init(args: argparse.Namespace) -> int:
         preset_answer = _prompt_with_default(preset_label, preset_name)
         preset_name = preset_answer
 
+    # 0. Optional repo auto-profiling (--auto)
+    profiler_mod: Any | None = None
+    auto_profile: dict[str, Any] | None = None
+    auto_summary: dict[str, Any] | None = None
+    if getattr(args, "auto", False):
+        profiler_mod = _try_load_profiler_module()
+        if profiler_mod is None or not callable(getattr(profiler_mod, "profile_repo", None)):
+            print("error: repo profiler module (scripts/repo_profiler.py) is unavailable", file=sys.stderr)
+            return 1
+        auto_profile = profiler_mod.profile_repo(repo_dir)
+        mono = auto_profile.get("monorepo") if isinstance(auto_profile.get("monorepo"), dict) else {}
+        cmds = auto_profile.get("commands") if isinstance(auto_profile.get("commands"), dict) else {}
+        auto_summary = {
+            "primary_stack": str(auto_profile.get("primary_stack") or "Generic"),
+            "languages": list(auto_profile.get("languages") or []),
+            "frameworks": list(auto_profile.get("frameworks") or []),
+            "package_managers": list(auto_profile.get("package_managers") or []),
+            "commands": {
+                "build": list(cmds.get("build") or []),
+                "test": list(cmds.get("test") or []),
+                "lint": list(cmds.get("lint") or []),
+                "typecheck": list(cmds.get("typecheck") or []),
+            },
+            "monorepo": {
+                "is_monorepo": bool(mono.get("is_monorepo", False)),
+                "tool": str(mono.get("tool") or ""),
+                "workspaces": list(mono.get("workspaces") or []),
+            },
+        }
+
     # 1. .ops/fractalpus.json (kept portable — never receives machine-local path overrides)
     cfg_target = ops_dir / "fractalpus.json"
     if preset_name:
@@ -676,6 +726,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     cfg["github"] = gh_section
 
     if args.force or not cfg_target.is_file():
+        if auto_summary is not None:
+            if args.force and cfg_target.is_file() and not preset_name:
+                try:
+                    existing_cfg = _read_json(cfg_target)
+                except Exception:
+                    existing_cfg = None
+                if isinstance(existing_cfg, dict):
+                    cfg = _deep_merge(cfg, existing_cfg)
+            cfg["repo_profile"] = auto_summary
         _atomic_write_json(cfg_target, cfg)
         print(f"wrote {cfg_target}")
     else:
@@ -734,10 +793,23 @@ def cmd_init(args: argparse.Namespace) -> int:
             continue
         if overwrite or not dst.is_file():
             rendered = _render_template(src.read_text(encoding="utf-8"), tmpl_vars)
+            if auto_profile is not None and profiler_mod is not None and dst.name == "AGENTS.md":
+                head, sep, _tail = rendered.partition("## 3. Project-Specific Rules")
+                if sep:
+                    rendered = head + profiler_mod.render_agents_project_rules(auto_profile)
             _atomic_write_text(dst, rendered)
             print(f"wrote {dst}")
         else:
             print(f"kept  {dst} (use --force to overwrite)")
+
+    # 2b. Optional .ops/pcp/project.md overlay (--auto)
+    if auto_profile is not None and profiler_mod is not None:
+        pcp_project_path = ops_dir / "pcp" / "project.md"
+        if args.force or not pcp_project_path.is_file():
+            _atomic_write_text(pcp_project_path, profiler_mod.render_project_pcp_md(auto_profile))
+            print(f"wrote {pcp_project_path}")
+        else:
+            print(f"kept  {pcp_project_path} (use --force to overwrite)")
 
     # 3. Optional .codex/ hooks
     if args.codex_hooks:
@@ -756,6 +828,13 @@ def cmd_init(args: argparse.Namespace) -> int:
                 print(f"wrote {dst}")
             else:
                 print(f"kept  {dst} (use --force to overwrite)")
+
+    _mig = _try_load_migrations_module()
+    if _mig is not None and callable(getattr(_mig, "register_fleet_repo", None)):
+        try:
+            _mig.register_fleet_repo(repo_dir, name=project_name, auto=True)
+        except Exception:
+            pass
 
     print(f"Fractalpus initialized in {repo_dir}")
     return 0
@@ -981,13 +1060,156 @@ def _refresh_plugin_install(
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
     plugin_root = find_plugin_root().resolve()
-    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     plugins_dir = Path(args.plugins_dir).expanduser().resolve() if args.plugins_dir else _default_plugins_parent_dir()
 
     migrations_mod = _try_load_migrations_module()
     if migrations_mod is None or not callable(getattr(migrations_mod, "run_repo_upgrade", None)):
         print("error: scripts/migrations.py is unavailable", file=sys.stderr)
         return 1
+
+    if getattr(args, "all_repos", False):
+        plugin_report = _refresh_plugin_install(
+            plugin_root=plugin_root,
+            plugins_dir=plugins_dir,
+            mode=args.mode,
+            dry_run=bool(args.dry_run),
+        )
+        list_fn = getattr(migrations_mod, "list_fleet_repos", None)
+        if not callable(list_fn):
+            msg = "fleet registry helpers unavailable in scripts/migrations.py"
+            if args.json:
+                print(json.dumps({"all_repos": True, "dry_run": bool(args.dry_run), "error": msg}, indent=2))
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+        try:
+            fleet = list_fn()
+        except ValueError as exc:
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "all_repos": True,
+                            "dry_run": bool(args.dry_run),
+                            "plugin_refresh": plugin_report,
+                            "error": str(exc),
+                            "repos": [],
+                            "summary": {
+                                "total": 0,
+                                "upgraded": 0,
+                                "unchanged": 0,
+                                "missing": 0,
+                                "errors": 1,
+                            },
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            return 1
+
+        repo_results: list[dict[str, Any]] = []
+        upgraded_count = 0
+        unchanged_count = 0
+        missing_count = 0
+        error_count = 0
+
+        for entry in fleet.get("repos") or []:
+            entry_path_str = str(entry.get("path") or "")
+            entry_path = Path(entry_path_str)
+            entry_name = str(entry.get("name") or entry_path.name)
+            if not entry.get("exists", entry_path.is_dir()):
+                repo_results.append({
+                    "path": entry_path_str,
+                    "name": entry_name,
+                    "status": "missing",
+                    "changed": False,
+                })
+                missing_count += 1
+                continue
+            try:
+                rep = migrations_mod.run_repo_upgrade(
+                    repo_dir=entry_path,
+                    plugin_root=plugin_root,
+                    dry_run=bool(args.dry_run),
+                    migrate_legacy=bool(args.migrate_legacy),
+                    plugins_dir=plugins_dir,
+                )
+            except Exception as exc:
+                repo_results.append({
+                    "path": entry_path_str,
+                    "name": entry_name,
+                    "status": "error",
+                    "changed": False,
+                    "error": str(exc),
+                })
+                error_count += 1
+                continue
+
+            repo_has_error = (
+                rep.get("config", {}).get("status") == "error"
+                or rep.get("agents_md", {}).get("status") == "error"
+            )
+            repo_changed = bool(rep.get("changed"))
+            if repo_has_error:
+                status = "error"
+                error_count += 1
+            elif repo_changed:
+                status = "upgraded"
+                upgraded_count += 1
+            else:
+                status = "unchanged"
+                unchanged_count += 1
+
+            repo_results.append({
+                "path": entry_path_str,
+                "name": entry_name,
+                "status": status,
+                "changed": repo_changed,
+                "report": rep,
+            })
+
+        payload_all: dict[str, Any] = {
+            "all_repos": True,
+            "dry_run": bool(args.dry_run),
+            "registry_path": fleet.get("registry_path"),
+            "plugin_refresh": plugin_report,
+            "repos": repo_results,
+            "summary": {
+                "total": len(repo_results),
+                "upgraded": upgraded_count,
+                "unchanged": unchanged_count,
+                "missing": missing_count,
+                "errors": error_count,
+            },
+        }
+        has_all_error = error_count > 0 or plugin_report.get("status") == "error"
+        if args.json:
+            print(json.dumps(payload_all, indent=2))
+            return 1 if has_all_error else 0
+
+        mode_label = "Fractalpus Upgrade --all-repos (dry-run):" if args.dry_run else "Fractalpus Upgrade --all-repos:"
+        print(mode_label)
+        print(f"  plugin   : [{plugin_report['status']}] {plugin_report['reason']}")
+        print(f"  registry : {payload_all['registry_path']}")
+        print(f"Repos ({len(repo_results)}):")
+        if not repo_results:
+            print("  (no repositories registered)")
+        for item in repo_results:
+            print(f"  - [{item['status']}] {item['name']} ({item['path']})")
+            if item.get("error"):
+                print(f"      ! {item['error']}")
+        s = payload_all["summary"]
+        print(
+            f"Summary: total={s['total']}, upgraded={s['upgraded']}, "
+            f"unchanged={s['unchanged']}, missing={s['missing']}, errors={s['errors']}"
+        )
+        planned_changes = bool(plugin_report.get("changed") or upgraded_count > 0)
+        print("Result:", "ERROR" if has_all_error else ("CHANGES PLANNED" if (args.dry_run and planned_changes) else "OK"))
+        return 1 if has_all_error else 0
+
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
 
     plugin_report = _refresh_plugin_install(
         plugin_root=plugin_root,
@@ -1002,6 +1224,14 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         migrate_legacy=bool(args.migrate_legacy),
         plugins_dir=plugins_dir,
     )
+
+    if not args.dry_run and repo_dir.is_dir():
+        reg_fn = getattr(migrations_mod, "register_fleet_repo", None)
+        if callable(reg_fn):
+            try:
+                reg_fn(repo_dir, auto=True)
+            except Exception:
+                pass
 
     prefix = "[dry-run] " if args.dry_run else ""
     actions: list[str] = []
@@ -1063,6 +1293,102 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             print(f"  ! {w}")
     print("Result:", "ERROR" if has_error else ("CHANGES PLANNED" if (args.dry_run and payload["changed"]) else "OK"))
     return 1 if has_error else 0
+
+
+def cmd_fleet_list(args: argparse.Namespace) -> int:
+    migrations_mod = _try_load_migrations_module()
+    if migrations_mod is None or not callable(getattr(migrations_mod, "list_fleet_repos", None)):
+        msg = "scripts/migrations.py fleet helpers are unavailable"
+        if args.json:
+            print(json.dumps({"error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    try:
+        data = migrations_mod.list_fleet_repos()
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    repos = data.get("repos") or []
+    print(f"Fleet Registry ({data['registry_path']}): {len(repos)} repo(s)")
+    if not repos:
+        print("  (no repositories registered)")
+        return 0
+    for item in repos:
+        state = "ok" if item.get("exists") else "missing"
+        print(f"  - {item.get('name', '')}  {item.get('path', '')}  [{state}]")
+    return 0
+
+
+def cmd_fleet_add(args: argparse.Namespace) -> int:
+    migrations_mod = _try_load_migrations_module()
+    if migrations_mod is None or not callable(getattr(migrations_mod, "register_fleet_repo", None)):
+        msg = "scripts/migrations.py fleet helpers are unavailable"
+        if args.json:
+            print(json.dumps({"error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    repo_path = Path(args.repo_dir).expanduser().resolve()
+    if not repo_path.is_dir():
+        msg = f"directory does not exist: {repo_path}"
+        if args.json:
+            print(json.dumps({"error": msg, "path": str(repo_path)}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    try:
+        result = migrations_mod.register_fleet_repo(repo_path, name=args.name)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    entry = result.get("entry") or {}
+    print(f"{result.get('action', 'updated')}: {entry.get('name', '')} ({entry.get('path', '')}) -> {result.get('registry_path', '')}")
+    return 0
+
+
+def cmd_fleet_remove(args: argparse.Namespace) -> int:
+    migrations_mod = _try_load_migrations_module()
+    if migrations_mod is None or not callable(getattr(migrations_mod, "remove_fleet_repo", None)):
+        msg = "scripts/migrations.py fleet helpers are unavailable"
+        if args.json:
+            print(json.dumps({"error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    try:
+        result = migrations_mod.remove_fleet_repo(args.target)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not result.get("removed"):
+        msg = f"repository not found in fleet registry: {args.target}"
+        if args.json:
+            print(json.dumps({**result, "error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    for entry in result.get("removed_entries") or []:
+        print(f"removed: {entry.get('name', '')} ({entry.get('path', '')})")
+    return 0
 
 
 def cmd_models_show(args: argparse.Namespace) -> int:
@@ -1398,6 +1724,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--worktree-root", dest="worktree_root", help="Write machine-local paths.worktree_root into .ops/fractalpus.local.json.")
     p_init.add_argument("--ops-runtime-dir", dest="ops_runtime_dir", help="Write machine-local paths.ops_runtime_dir into .ops/fractalpus.local.json.")
     p_init.add_argument("--interactive", action="store_true", help="Run interactive setup prompts (EOF falls back to defaults).")
+    p_init.add_argument("--auto", action="store_true", help="Auto-profile the repo and tailor .ops/pcp/project.md, AGENTS.md rules, and .ops/fractalpus.json.")
     p_init.add_argument("--preset", help="Optional preset name from examples/ to apply to .ops/fractalpus.json.")
     p_init.add_argument("--codex-hooks", action="store_true", help="Also stamp .codex/hooks.json and .codex/run_hook.py.")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing stamped files.")
@@ -1425,6 +1752,7 @@ def build_parser() -> argparse.ArgumentParser:
     # upgrade
     p_upgrade = sub.add_parser("upgrade", help="Refresh plugin install and run idempotent .ops/ and AGENTS.md migrations.")
     p_upgrade.add_argument("--repo", help="Repository directory to upgrade (defaults to cwd).")
+    p_upgrade.add_argument("--all-repos", action="store_true", help="Upgrade all repositories registered in the fleet registry.")
     p_upgrade.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files or plugin install.")
     p_upgrade.add_argument("--migrate-legacy", action="store_true", help="Merge missing keys from .ops/ORG_CONFIG.json and archive it.")
     p_upgrade.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
@@ -1436,6 +1764,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)
+
+    # fleet
+    p_fleet = sub.add_parser("fleet", help="Manage the multi-repo fleet registry.")
+    fleet_sub = p_fleet.add_subparsers(dest="fleet_command", required=True)
+
+    p_f_list = fleet_sub.add_parser("list", help="List registered repositories.")
+    p_f_list.add_argument("--json", action="store_true", help="Output JSON.")
+    p_f_list.set_defaults(func=cmd_fleet_list)
+
+    p_f_add = fleet_sub.add_parser("add", help="Register a repository directory in the fleet registry.")
+    p_f_add.add_argument("repo_dir", help="Repository directory path.")
+    p_f_add.add_argument("--name", help="Optional custom display name (defaults to directory basename).")
+    p_f_add.add_argument("--json", action="store_true", help="Output JSON.")
+    p_f_add.set_defaults(func=cmd_fleet_add)
+
+    p_f_remove = fleet_sub.add_parser("remove", help="Remove a repository from the fleet registry by path or name.")
+    p_f_remove.add_argument("target", help="Repository path or registered name.")
+    p_f_remove.add_argument("--json", action="store_true", help="Output JSON.")
+    p_f_remove.set_defaults(func=cmd_fleet_remove)
 
     # models
     p_models = sub.add_parser("models", help="Inspect or update model tiers in one command.")

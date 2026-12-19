@@ -124,7 +124,15 @@ On a `2xx` response, the adapter MUST validate:
 
 ---
 
-## 8. Public-Safety & Hygiene Guarantees
+## 8. Context Assembly & Rubric Composition
+
+- **Scoped Context Assembly:** Feed Jev the minimal sufficient evidence view (issue contract, diff hunk, touched file role, failing receipt excerpt) — never raw full transcripts or unrelated repo dumps.
+- **Anchored Rubrics:** Write unambiguous, observable criteria for `noul` / `choice` / `score` questions. Pair forced `choice` questions with a companion `noul` guard, and use meaningful option labels since question IDs are hidden from the model.
+- **Logic Composition Over Raw Probabilities:** Combine Jev's calibrated probabilities with deterministic Python rules (`p_max / p_second` separation, MAD bimodal confidence, multi-chunk `max` for risk / `min` for pass, and Brier tracking in `routing_ledger.jsonl` against real outcomes).
+
+---
+
+## 9. Public-Safety & Hygiene Guarantees
 
 - This contract and its implementations MUST contain **zero** private repository names, **zero** machine-local or personal filesystem paths, and **zero** embedded API keys or secrets.
 - Telemetry and audit logs MUST record only opaque request digests, pinned model names, status codes, latency, and validated numeric summaries.

@@ -5,6 +5,7 @@ import datetime as dt
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -563,12 +564,18 @@ def test_cli_audit_rejects_negative_stale_hours(monkeypatch: pytest.MonkeyPatch)
 
 def test_fractalpus_cli_forwards_board_audit(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: list[list[str]] = []
+    real_loader = fractalpus_cli._load_script_module
 
     def _fake_board_main(argv: list[str]) -> int:
         captured.append(list(argv))
         return 0
 
-    monkeypatch.setattr(gh_board, "main", _fake_board_main)
+    def _fake_load_script_module(name: str) -> Any:
+        if name == "gh_board":
+            return SimpleNamespace(main=_fake_board_main)
+        return real_loader(name)
+
+    monkeypatch.setattr(fractalpus_cli, "_load_script_module", _fake_load_script_module)
     rc = fractalpus_cli.main(["board", "audit", "--repo", "acme/demo", "--strict", "--json"])
     assert rc == 0
     assert captured == [["audit", "--repo", "acme/demo", "--strict", "--json"]]

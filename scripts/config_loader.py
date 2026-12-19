@@ -3,11 +3,16 @@
 Merge precedence (lowest -> highest):
   1. Plugin default `<PLUGIN_ROOT>/fractalpus.config.json`
   2. Optional user override `~/.config/fractalpus/config.json` (or `$FRACTALPUS_USER_CONFIG`)
-  3. Optional per-repo override `<repo>/.ops/ORG_CONFIG.json` (legacy compat) then `<repo>/.ops/fractalpus.json`
-  4. Optional explicit JSON file via `$FRACTALPUS_CONFIG` (or `explicit_config_path`)
-  5. Environment variable overrides (`FRACTALPUS_MODEL_*`, `FRACTALPUS_BANNED_MODELS`,
+  3. Optional per-repo committed config: `<repo>/.ops/ORG_CONFIG.json` (legacy compat)
+     then `<repo>/.ops/fractalpus.json`
+  4. Optional machine-local gitignored repo override: `<repo>/.ops/fractalpus.local.json`
+     (highest repo file layer; ideal for local drive-specific `paths.worktree_root`,
+     `paths.ops_runtime_dir`, `paths.shifts_dir`, and `antigravity_project_id` while
+     keeping `.ops/fractalpus.json` portable and safe to commit in public repos)
+  5. Optional explicit JSON file via `$FRACTALPUS_CONFIG` (or `explicit_config_path`)
+  6. Environment variable overrides (`FRACTALPUS_MODEL_*`, `FRACTALPUS_BANNED_MODELS`,
      `FRACTALPUS_WORKTREE_ROOT`, `FRACTALPUS_OPS_RUNTIME_DIR`, `FRACTALPUS_CURRENT_STATE_PATH`,
-     `FRACTALPUS_GITHUB_REPO`, `ANTIGRAVITY_PROJECT_ID`)
+     `FRACTALPUS_SHIFTS_DIR`, `FRACTALPUS_GITHUB_REPO`, `ANTIGRAVITY_PROJECT_ID`)
 """
 from __future__ import annotations
 
@@ -18,7 +23,12 @@ import re
 from pathlib import Path
 from typing import Any
 
-REPO_CONFIG_FILENAMES: tuple[str, ...] = ("ORG_CONFIG.json", "fractalpus.json")
+LOCAL_CONFIG_FILENAME: str = "fractalpus.local.json"
+REPO_CONFIG_FILENAMES: tuple[str, ...] = (
+    "ORG_CONFIG.json",
+    "fractalpus.json",
+    LOCAL_CONFIG_FILENAME,
+)
 _TEMPLATE_TOKEN_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 
 # Minimal fallback ONLY if plugin fractalpus.config.json is deleted/unreadable.
@@ -234,6 +244,16 @@ def find_repo_root(cwd: str | Path | None = None) -> Path | None:
     return None
 
 
+def resolve_local_config_path(repo_root: str | Path) -> Path:
+    """Return the path to a repo's machine-local override file (`.ops/fractalpus.local.json`)."""
+    return Path(repo_root) / ".ops" / LOCAL_CONFIG_FILENAME
+
+
+def has_local_config(repo_root: str | Path) -> bool:
+    """Return True if `<repo_root>/.ops/fractalpus.local.json` exists as a regular file."""
+    return resolve_local_config_path(repo_root).is_file()
+
+
 def _default_user_config_path() -> Path:
     env_p = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
     if env_p:
@@ -307,7 +327,8 @@ def load_config(
     if ucfg:
         cfg = _deep_merge(cfg, _normalize_legacy_keys(ucfg))
 
-    # 3. Repo-level config (.ops/ORG_CONFIG.json then .ops/fractalpus.json)
+    # 3. Committed repo-level config (.ops/ORG_CONFIG.json then .ops/fractalpus.json)
+    # 4. Machine-local gitignored repo override (.ops/fractalpus.local.json)
     repo_root = find_repo_root(cwd) if cwd is not None else find_repo_root()
     if repo_root is not None:
         ops_dir = repo_root / ".ops"
@@ -316,7 +337,7 @@ def load_config(
             if rcfg:
                 cfg = _deep_merge(cfg, _normalize_legacy_keys(rcfg))
 
-    # 4. Explicit override JSON ($FRACTALPUS_CONFIG or arg)
+    # 5. Explicit override JSON ($FRACTALPUS_CONFIG or arg)
     exp = Path(explicit_config_path) if explicit_config_path else (
         Path(os.environ["FRACTALPUS_CONFIG"]) if os.environ.get("FRACTALPUS_CONFIG", "").strip() else None
     )
@@ -325,7 +346,7 @@ def load_config(
         if ecfg:
             cfg = _deep_merge(cfg, _normalize_legacy_keys(ecfg))
 
-    # 5. Env var overrides
+    # 6. Env var overrides
     return _apply_env_overrides(cfg)
 
 
@@ -426,6 +447,21 @@ def resolve_allowed_peer_sniper_models(
     if configured:
         base.append(resolve_model_alias(configured, loaded))
     return frozenset(base)
+
+
+def resolve_paths(
+    cwd: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Return normalized `paths` dict from the effective merged config."""
+    loaded = cfg if cfg is not None else load_config(cwd)
+    base = dict(_FALLBACK_DEFAULTS["paths"])
+    ov = loaded.get("paths")
+    if isinstance(ov, dict):
+        for k in base:
+            if k in ov and ov[k] is not None:
+                base[k] = str(ov[k]).strip()
+    return base
 
 
 def resolve_shift_budgets(

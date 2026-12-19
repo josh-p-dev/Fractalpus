@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to **Fractalpus** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Cross-OS GitHub Actions CI workflow (`.github/workflows/ci.yml`) running `pytest -v`, `fractalpus doctor`, `org_bus.py --self-test`, `gh_board.py --self-test`, `guard_universal_safety.py --self-test`, and `check_public_hygiene.py` across Ubuntu, Windows, and macOS on Python 3.10, 3.12, and 3.13.
+- Tag-triggered SemVer release workflow (`.github/workflows/release.yml`) validating version parity against `pyproject.toml` and `plugin.json`, verifying zero-dependency wheel and sdist builds, and publishing GitHub Releases with attached artifacts.
+- Project `CHANGELOG.md` and `CONTRIBUTING.md`.
+
+## [1.0.0] - 2026-12-18
+
+Initial public MIT release of **Fractalpus** (*Octopus fractalis agenticus*), a zero-dependency, config-driven multi-level agent organization OS for Python 3.10+.
+
+### Added
+- **Multi-Level Fractal Organization (`L0 -> L1 -> L2 -> Leaf Workers`):**
+  - `scripts/org_bus.py` for launching isolated `L0`, `L1`, and `L2` `/swarm` conversations, zero-token OS watching (`watch`), strict handoff/DONE packet validation (`validate`), and clean shift archival (`retire --archive`).
+  - `hooks/fractal_topology_guard.py` mechanical `PreInvocation` and `PreToolUse` guard enforcing the `topology.fanout_law`, protecting coordinator levels (`L0`, `L1`) from direct source edits outside `allowed_coordinator_edit_globs`, and guiding downward fan-out.
+  - Universal Layer-1 org constitution in `rules/AGENTS.md` and invocable slash-command skills in `skills/` (`/init-org`, `/l0`, `/l1`, `/l2`, `/pcp`, `/gh-board`, `/shift-handoff`, `/astra-sniper`, `/borax-party`).
+- **Single-File Configuration & CLI:**
+  - `fractalpus.config.json` and Draft 2020-12 `fractalpus.config.schema.json` covering `models`, `banned_models`, `topology`, `shift_budgets`, `paths`, `interactive_defaults`, `github`, and `safety_rails`.
+  - `scripts/config_loader.py` implementing 4-layer config deep-merge (plugin defaults -> user overrides -> repo `.ops/fractalpus.json` -> `FRACTALPUS_*` env vars), with legacy `.ops/ORG_CONFIG.json` compatibility.
+  - `scripts/fractalpus_cli.py` (`fractalpus` entry point) providing `install`, `init`, `models show`, `models set`, `preset`, and `doctor` (including `--json` machine-readable output).
+  - Curated drop-in presets in `examples/` (`preset-balanced.json`, `preset-frontier-heavy.json`, `preset-budget-fast.json`).
+  - Portable repository cartridge templates in `templates/` (`AGENTS.project.md.tmpl`, `CURRENT.md.tmpl`, `MISSION.json.tmpl`, `codex_hooks.json`, `codex_run_hook.py`).
+- **Compaction Recovery & Lossless Shift Relay (`/pcp`):**
+  - `scripts/pcp_engine.py` and composable DRY overlays in `pcp/` (`base.md`, `levels/{l0,l1,l2,worker}.md`, `roles/{builder,coordinator,researcher,skeptic}.md`).
+  - Lifecycle hooks in `hooks.json` and `hooks/`: `session_start.py`, `pcp_recovery_hook.py` (restores PCP on `CHECKPOINT #1`, emits `[SHIFT_ROTATION_TRIGGER]` at `CHECKPOINT #2+`), `shift_staleness_guard.py`, and `guard_universal_safety.py`.
+- **GitHub Issues Coordination Pillar (`/gh-board`):**
+  - `scripts/gh_board.py` for Jira-style label bootstrapping (`bootstrap`), board inspection (`board`), native Sub-Issue creation under Epics (`create --epic`), atomic status transitions (`transition`), close receipts (`close`), and peer-swarm anti-hogging checks.
+- **Cross-Harness Peer Red-Teaming:**
+  - `scripts/invoke_astra_portable.py` wrapper for scoped, read-only cross-harness peer audits.
+- **Documentation, Visual Assets & Packaging:**
+  - `README.md` with two-column cosmic hero artwork, `#0d1117` poster blend, feature matrix, Quick Start, CLI reference, and preset gallery.
+  - `llms.txt` compact agent-native manifest and `docs/AGENT-SETUP.md` full setup, schema, and troubleshooting reference.
+  - Custom SVG and hero artwork in `assets/` (`fractalpus-hero.jpg`, `logo.svg`, `fractal-topology-animated.svg`, `shift-relay-animated.svg`).
+  - Zero-dependency `pyproject.toml` packaging and MIT `LICENSE`.
+  - Unit test suite in `tests/test_fractalpus_config_and_cli.py`.
+
+[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/josh-p-dev/Fractalpus/releases/tag/v1.0.0

@@ -1571,6 +1571,93 @@ class TestRsiMetrics(unittest.TestCase):
                 rc = rsi_metrics.main(["--ops-dir", str(Path(tmp) / "does_not_exist")])
             self.assertEqual(rc, 2)
 
+    def test_cli_format_flags_and_backward_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops = Path(tmp) / "ops_cli_compat"
+            ops.mkdir()
+            self._write_json(
+                ops / "MANIFEST_WAVE1.json",
+                {
+                    "project_id": "p",
+                    "conversations": [
+                        {
+                            "slot": "l1_w1",
+                            "conversation_id": "cid-l1-w1",
+                            "effective_model_arg": "gemini-4-neon-medium",
+                            "launch_utc": "2026-12-19T01:00:00Z",
+                            "output_dir": str(ops / "wave1" / "l1_w1"),
+                            "pcp_level": "L1",
+                            "pcp_role": "coordinator",
+                        }
+                    ],
+                },
+            )
+            self._write_json(
+                ops / "wave1" / "l1_w1" / "DONE.json",
+                {
+                    "slot": "l1_w1",
+                    "status": "completed",
+                    "conversation_id": "cid-l1-w1",
+                    "completed_utc": "2026-12-19T01:02:00Z",
+                },
+            )
+
+            # 1. Default CLI invocation (no --format, no --json) emits Markdown.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = rsi_metrics.main(["--ops-dir", str(ops)])
+            self.assertEqual(rc, 0)
+            default_md = buf.getvalue()
+            for heading in (
+                "Fractalpus RSI Telemetry Report",
+                "Wave-over-Wave Delta",
+                "Parent-CID Integrity Alerts",
+                "4-Tier Hierarchy Tree",
+            ):
+                self.assertIn(heading, default_md)
+
+            # 2. --json without --format emits valid JSON with expected lists.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = rsi_metrics.main(["--ops-dir", str(ops), "--json"])
+            self.assertEqual(rc, 0)
+            parsed = json.loads(buf.getvalue())
+            self.assertIsInstance(parsed.get("wave_deltas"), list)
+            self.assertIsInstance(parsed.get("parent_cid_anomalies"), list)
+
+            # 3. --format text emits plain text with Wave Deltas: or Hierarchy Tree:.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = rsi_metrics.main(["--ops-dir", str(ops), "--format", "text"])
+            self.assertEqual(rc, 0)
+            text_out = buf.getvalue()
+            self.assertTrue(
+                "Wave Deltas:" in text_out or "Hierarchy Tree:" in text_out,
+                text_out,
+            )
+
+            # 4. --format html emits self-contained HTML with no external http(s) URLs.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = rsi_metrics.main(["--ops-dir", str(ops), "--format", "html"])
+            self.assertEqual(rc, 0)
+            html_out = buf.getvalue()
+            self.assertIn("<!DOCTYPE html>", html_out)
+            self.assertIn("<svg", html_out)
+            self.assertIn("<details", html_out)
+            self.assertNotIn("http://", html_out)
+            self.assertNotIn("https://", html_out)
+
+            # 5. Conflicting flags return exit code 2.
+            for bad_args in (
+                ["--ops-dir", str(ops), "--json", "--format", "html"],
+                ["--ops-dir", str(ops), "--markdown", "--format", "text"],
+            ):
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    rc = rsi_metrics.main(bad_args)
+                self.assertEqual(rc, 2, msg=f"Expected exit 2 for {bad_args}")
+
 
 if __name__ == "__main__":
     unittest.main()

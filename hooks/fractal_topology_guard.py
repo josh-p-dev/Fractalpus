@@ -50,6 +50,8 @@ _DEFAULT_TOPOLOGY: dict[str, Any] = {
     "max_workers_per_l2": 5,
 }
 
+_HARD_BLOCK_SWARM_ADD_LEVELS: frozenset[str] = frozenset({"L0", "L1"})
+
 _DIRECT_EDIT_TOOLS = {
     "edit_file",
     "write_file",
@@ -131,15 +133,17 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
 
 
 def _normalize_level(raw: Any) -> str:
-    """Normalize arbitrary level string to `L0`, `L1`, `L2`, or `worker`."""
+    """Normalize arbitrary level string to `L0`, `L1`, `L2`, or `worker` (fail-closed to `L0`)."""
     text = str(raw or "").strip().lower()
-    if text in ("l0", "level0", "level 0", "0"):
+    if text in ("l0", "level-0", "level_0", "level0", "level 0", "0"):
         return "L0"
-    if text in ("l1", "level1", "level 1", "1"):
+    if text in ("l1", "level-1", "level_1", "level1", "level 1", "1"):
         return "L1"
-    if text in ("l2", "level2", "level 2", "2"):
+    if text in ("l2", "level-2", "level_2", "level2", "level 2", "2"):
         return "L2"
-    return "worker"
+    if text in ("worker", "swarm", "swarm_worker"):
+        return "worker"
+    return "L0"
 
 
 def _resolve_workspace_root(payload: dict[str, Any]) -> Path | None:
@@ -185,9 +189,9 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
         if isinstance(card, dict) and card.get("level"):
             return _normalize_level(card.get("level"))
     except Exception:
-        pass
+        return "L0"
 
-    return "worker"
+    return "L0"
 
 
 def _compile_glob(pattern: str) -> re.Pattern[str]:
@@ -268,9 +272,18 @@ def _extract_tool_info(payload: dict[str, Any]) -> tuple[str | None, dict[str, A
 
     if "tool_name" in payload or "tool" in payload:
         name = payload.get("tool_name") if "tool_name" in payload else payload.get("tool")
-        args = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else (
-            payload.get("input") if isinstance(payload.get("input"), dict) else {}
-        )
+        tool_input = payload.get("tool_input")
+        generic_input = payload.get("input")
+        if isinstance(tool_input, dict) and tool_input:
+            args = tool_input
+        elif isinstance(generic_input, dict) and generic_input:
+            args = generic_input
+        elif isinstance(tool_input, dict):
+            args = tool_input
+        elif isinstance(generic_input, dict):
+            args = generic_input
+        else:
+            args = {}
         return (str(name) if name is not None else "", args, "codex_or_generic")
 
     return (None, {}, "antigravity")
@@ -300,7 +313,7 @@ def _extract_target_paths(tool_name: str, args: dict[str, Any]) -> list[str]:
 
 def _is_swarm_add(tool_name: str, args: dict[str, Any]) -> bool:
     norm = tool_name.strip().lower()
-    if norm == "swarm" or norm.endswith("_swarm") or norm.endswith(":swarm"):
+    if norm == "swarm" or norm.endswith("_swarm") or norm.endswith(":swarm") or norm.endswith("/swarm"):
         return str(args.get("action") or "").strip().lower() == "add"
     return False
 
@@ -327,8 +340,14 @@ def build_guard_message(
     max_l1 = topo.get("max_parallel_l1", 8)
     max_l2 = topo.get("max_parallel_l2_per_l1", 6)
     max_w = topo.get("max_workers_per_l2", 5)
+    role_choices = (
+        "chief_of_staff|researcher|architect|builder|coordinator|verifier|integrator|skeptic"
+        if next_level == "L1"
+        else "chief_of_staff|researcher|architect|builder|verifier|integrator|skeptic"
+    )
     cmd = (
         f"python -B scripts/org_bus.py launch-one --level {next_level} "
+        f"--role <{role_choices}> --auto-role-layer "
         f'--slot <slot> --title "<title>" --epic <N> --issue <M> --brief-file <brief.md> --output-dir <dir>'
     )
     gh_plan = (
@@ -352,9 +371,12 @@ def build_guard_message(
         )
     if violation_kind == "swarm_add":
         return (
-            f"[FRACTAL-TOPOLOGY GUARD] {level} must not call flat `swarm add` (`{law}`). "
+            f'[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: {level} must not call flat `swarm{{action:"add"}}` '
+            f"(effective law: `{law}`; unconditionally blocked at L0/L1). "
             f"Launch an independent {next_level} conversation instead:\n"
             f"  {cmd}\n"
+            f"Non-`add` swarm actions (status, kill, model, models, title) remain allowed. "
+            f"L2 owns intra-L2 `/swarm` worker boards.\n"
             f"{gh_plan}\n"
             f"{why}"
         )
@@ -407,7 +429,9 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     return _deny_response(msg, harness)
             return _allow_response(harness)
 
-        if _is_swarm_add(tool_name, args) and law_val.startswith("org_bus:"):
+        if _is_swarm_add(tool_name, args) and (
+            level in _HARD_BLOCK_SWARM_ADD_LEVELS or law_val.startswith("org_bus:")
+        ):
             msg = build_guard_message(level, "swarm_add", "swarm:add", topo)
             return _deny_response(msg, harness)
 
@@ -538,7 +562,24 @@ def _run_self_test() -> int:
         })
         assert r10.get("hookSpecificOutput", {}).get("permissionDecision") == "deny", r10
 
-    print("PASS: all 10 fractal_topology_guard checks verified.")
+        # 11. Hard-block L0/L1 swarm add even when fanout_law is overridden to swarm:worker
+        ops_dir.mkdir(parents=True, exist_ok=True)
+        (ops_dir / "fractalpus.json").write_text(
+            json.dumps({"topology": {"fanout_law": {"L0": "swarm:worker", "L1": "swarm:worker"}}}),
+            encoding="utf-8",
+        )
+        for lvl, expected in (("L0", "L1"), ("L1", "L2")):
+            r11 = handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "swarm", "args": {"action": "add", "name": "bypass-attempt"}},
+            })
+            assert r11.get("decision") == "deny", f"{lvl} override bypass: {r11}"
+            assert f"org_bus.py launch-one --level {expected} --role <" in r11["reason"], r11
+            assert "--auto-role-layer" in r11["reason"], r11
+        (ops_dir / "fractalpus.json").unlink()
+
+    print("PASS: all 11 fractal_topology_guard checks verified.")
     return 0
 
 

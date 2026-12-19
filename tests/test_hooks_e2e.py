@@ -201,15 +201,39 @@ class TestFractalTopologyGuard:
         repo.mkdir()
         cwd = str(repo)
 
-        for lvl, target in (("L0", "L1"), ("L1", "L2")):
-            for tool_name in ("swarm", "default_api:swarm"):
+        l0_roles = "<chief_of_staff|researcher|architect|builder|coordinator|verifier|integrator|skeptic>"
+        l1_roles = "<chief_of_staff|researcher|architect|builder|verifier|integrator|skeptic>"
+        for lvl, target, roles in (("L0", "L1", l0_roles), ("L1", "L2", l1_roles)):
+            expected_cmd = f"org_bus.py launch-one --level {target} --role {roles} --auto-role-layer"
+            for tool_name in ("swarm", "default_api:swarm", "tools/swarm", "mcp_swarm"):
                 deny = fractal_topology_guard.handle_payload({
                     "cwd": cwd,
                     "level": lvl,
-                    "toolCall": {"name": tool_name, "args": {"action": "add", "name": "worker-1"}},
+                    "toolCall": {"name": tool_name, "args": {"action": " ADD ", "name": "worker-1"}},
                 })
-                assert deny["decision"] == "deny"
-                assert f"org_bus.py launch-one --level {target}" in deny["reason"]
+                assert deny["decision"] == "deny", f"{lvl} {tool_name}: {deny}"
+                assert expected_cmd in deny["reason"], deny["reason"]
+
+            # Codex tool_name/tool_input and generic tool/input formats
+            cx_deny = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "tool_name": "default_api:swarm",
+                "tool_input": {"action": "Add", "name": "cx-worker"},
+            })
+            assert cx_deny["hookSpecificOutput"]["permissionDecision"] == "deny"
+            assert expected_cmd in cx_deny["hookSpecificOutput"]["permissionDecisionReason"]
+
+            # Empty tool_input dict must not shadow a populated generic input dict
+            shadow_deny = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "tool_name": "tools/swarm",
+                "tool_input": {},
+                "input": {"action": "add", "name": "shadow-worker"},
+            })
+            assert shadow_deny["hookSpecificOutput"]["permissionDecision"] == "deny"
+            assert expected_cmd in shadow_deny["hookSpecificOutput"]["permissionDecisionReason"]
 
             for action in ("status", "kill", "model", "title", "models"):
                 ok = fractal_topology_guard.handle_payload({
@@ -219,13 +243,110 @@ class TestFractalTopologyGuard:
                 })
                 assert ok == {"decision": "allow"}, f"{lvl} swarm {action}: {ok}"
 
-        for lvl in ("L2", "worker"):
+        for lvl in ("L2", "level-2", "level_2", "level2", "worker", "swarm", "swarm_worker"):
             ok = fractal_topology_guard.handle_payload({
                 "cwd": cwd,
                 "level": lvl,
                 "toolCall": {"name": "swarm", "args": {"action": "add", "name": "worker-1"}},
             })
             assert ok == {"decision": "allow"}, f"{lvl} swarm add: {ok}"
+
+        for action in ("status", "kill", "model", "title", "models"):
+            ok_l2 = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": "L2",
+                "toolCall": {"name": "swarm", "args": {"action": action}},
+            })
+            assert ok_l2 == {"decision": "allow"}, f"L2 swarm {action}: {ok_l2}"
+
+    def test_swarm_add_hard_blocked_even_on_fanout_law_override(self, tmp_path: Path) -> None:
+        repo = tmp_path / "hardblock_repo"
+        ops = repo / ".ops"
+        ops.mkdir(parents=True)
+        cwd = str(repo)
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"topology": {"fanout_law": {"L0": "swarm:worker", "L1": "swarm:worker"}}}),
+            encoding="utf-8",
+        )
+        l0_roles = "<chief_of_staff|researcher|architect|builder|coordinator|verifier|integrator|skeptic>"
+        l1_roles = "<chief_of_staff|researcher|architect|builder|verifier|integrator|skeptic>"
+        for lvl, target, roles in (("L0", "L1", l0_roles), ("L1", "L2", l1_roles)):
+            deny = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "swarm", "args": {"action": "add", "name": "bypass"}},
+            })
+            assert deny["decision"] == "deny", f"{lvl} unexpectedly allowed: {deny}"
+            assert f"org_bus.py launch-one --level {target} --role {roles} --auto-role-layer" in deny["reason"]
+
+        # enforce_topology_hook: false kill-switch remains respected
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"topology": {"enforce_topology_hook": False}}),
+            encoding="utf-8",
+        )
+        ok = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L0",
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "killswitch"}},
+        })
+        assert ok == {"decision": "allow"}
+
+    def test_fail_closed_level_resolution_and_normalization(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        repo = tmp_path / "failclosed_repo"
+        repo.mkdir()
+        cwd = str(repo)
+
+        # level-0 / level-1 / level_0 / level_1 / garbage strings fail closed to L0 or L1 -> deny
+        for raw_lvl, expected_target in (
+            ("level-0", "L1"),
+            ("level_0", "L1"),
+            ("level0", "L1"),
+            ("level-1", "L2"),
+            ("level_1", "L2"),
+            ("level1", "L2"),
+            ("unknown-tier", "L1"),
+            ("garbage!!!", "L1"),
+        ):
+            deny = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": raw_lvl,
+                "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
+            })
+            assert deny["decision"] == "deny", f"{raw_lvl!r} not denied: {deny}"
+            assert f"org_bus.py launch-one --level {expected_target}" in deny["reason"]
+
+        # Missing/unregistered conversationId resolves to L0 -> denied
+        unreg = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "conversationId": "cid-does-not-exist",
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
+        })
+        assert unreg["decision"] == "deny", unreg
+        assert "org_bus.py launch-one --level L1" in unreg["reason"]
+
+        missing_cid = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
+        })
+        assert missing_cid["decision"] == "deny", missing_cid
+        assert "org_bus.py launch-one --level L1" in missing_cid["reason"]
+
+        # Exception in resolve_shift_card fails closed to L0 -> denied
+        def _boom(**_kwargs: Any) -> Any:
+            raise RuntimeError("shift card lookup failed")
+
+        monkeypatch.setattr(pcp_engine, "resolve_shift_card", _boom)
+        exc_deny = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "conversationId": "cid-boom",
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
+        })
+        assert exc_deny["decision"] == "deny", exc_deny
+        assert "org_bus.py launch-one --level L1" in exc_deny["reason"]
 
     def test_codex_and_antigravity_payload_formats(self, tmp_path: Path) -> None:
         repo = tmp_path / "fmt_repo"
@@ -434,6 +555,20 @@ class TestFractalTopologyGuard:
             raw_bytes_prefix=b"\xef\xbb\xbf",
         )
         assert deny["decision"] == "deny"
+
+        _, l1_swarm_deny = _run_hook_cli(
+            "fractal_topology_guard.py",
+            {
+                "cwd": str(repo),
+                "level": "L1",
+                "toolCall": {"name": "swarm", "args": {"action": "add", "name": "flat-worker"}},
+            },
+            cwd=repo,
+            raw_bytes_prefix=b"\xef\xbb\xbf",
+        )
+        assert l1_swarm_deny["decision"] == "deny"
+        assert "org_bus.py launch-one --level L2 --role " in l1_swarm_deny["reason"]
+        assert "--auto-role-layer" in l1_swarm_deny["reason"]
 
         _, empty_out = _run_hook_cli("fractal_topology_guard.py", "", cwd=repo)
         assert empty_out == {}

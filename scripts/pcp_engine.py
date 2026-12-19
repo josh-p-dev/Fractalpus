@@ -6,7 +6,7 @@ base layers + per-shift cards + dynamic mid-shift pins:
   Layer Stack:
     1. `<PLUGIN_ROOT>/pcp/base.md`              (universal org invariants)
     2. `<PLUGIN_ROOT>/pcp/levels/<level>.md`    (l0 | l1 | l2 | worker)
-    3. `<PLUGIN_ROOT>/pcp/roles/<role>.md`      (coordinator | researcher | builder | skeptic)
+    3. `<PLUGIN_ROOT>/pcp/roles/<role>.md`      (coordinator | chief_of_staff | researcher | architect | builder | verifier | integrator | skeptic)
     4. `<repo>/.ops/pcp/project.md`             (optional project overlay from /init-org)
     5. Card `custom_layers`                     (optional per-shift extra files or inline notes)
     6. Live Shift Card bindings                 (slot, parent_cid, brief, manifests, deliverables)
@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -39,7 +40,16 @@ if str(_THIS_DIR) not in sys.path:
 import config_loader  # noqa: E402
 
 VALID_LEVELS = ("l0", "l1", "l2", "worker")
-VALID_ROLES = ("coordinator", "researcher", "builder", "skeptic")
+VALID_ROLES: tuple[str, ...] = (
+    "coordinator",
+    "chief_of_staff",
+    "researcher",
+    "architect",
+    "builder",
+    "verifier",
+    "integrator",
+    "skeptic",
+)
 MAX_PCP_CHARS = int(config_loader.resolve_shift_budgets().get("max_pcp_chars", 8192))
 MAX_SINGLE_PIN_CHARS = int(config_loader.resolve_shift_budgets().get("max_single_pin_chars", 400))
 MAX_PINS_BLOCK_CHARS = int(config_loader.resolve_shift_budgets().get("max_pins_block_chars", 1600))
@@ -197,31 +207,76 @@ def normalize_role(raw: str | None, default: str = "coordinator") -> str:
     val = str(raw or "").strip().lower()
     if not val:
         return default
-    cleaned = "".join(ch for ch in val if ch.isalnum() or ch in ("-", "_"))
-    return cleaned or default
+    val = re.sub(r"[-\s]+", "_", val)
+    val = re.sub(r"[^a-z0-9_]", "", val)
+    val = re.sub(r"_+", "_", val).strip("_")
+    return val or default
+
+
+def _has_tok(text: str, *tokens: str) -> bool:
+    if not text or not tokens:
+        return False
+    alts = "|".join(re.escape(t.lower()) for t in tokens)
+    return bool(re.search(rf"(?:^|[^a-z0-9])(?:{alts})(?:$|[^a-z0-9])", text))
+
+
+_LEVEL_TOKEN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("l2", ("l2", "level2", "level-2", "level_2")),
+    ("l1", ("l1", "level1", "level-1", "level_1")),
+    ("l0", ("l0", "level0", "level-0", "level_0")),
+    ("worker", ("worker", "swarm-worker", "swarm_worker")),
+)
+
+_ROLE_TOKEN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("chief_of_staff", ("chief_of_staff", "chief-of-staff", "chief of staff", "cos")),
+    ("verifier", ("verifier", "verify", "verification", "validator", "validate")),
+    ("integrator", ("integrator", "integrate", "integration", "consolidator", "consolidate", "merge_lead", "merge-lead")),
+    ("skeptic", ("skeptic", "audit", "auditor", "redteam", "red-team", "red_team", "qa")),
+    ("architect", ("architect", "architecture", "blueprint", "design", "spec", "schema")),
+    (
+        "researcher",
+        (
+            "researcher",
+            "research",
+            "recon",
+            "forensic",
+            "forensics",
+            "archaeology",
+            "archaeologist",
+            "investigate",
+            "investigator",
+            "investigation",
+            "scout",
+        ),
+    ),
+    ("builder", ("builder", "build", "impl", "implement", "implementation", "prototype", "code", "fix", "patch")),
+)
+
+
+def _match_rule(text: str, rules: tuple[tuple[str, tuple[str, ...]], ...]) -> str | None:
+    for name, tokens in rules:
+        if _has_tok(text, *tokens):
+            return name
+    return None
 
 
 def infer_level_and_role(slot: str = "", tags: list[str] | None = None, title: str = "") -> tuple[str, str]:
-    blob = f"{slot} {' '.join(tags or [])} {title}".lower()
-    if any(tok in blob for tok in ("l2", "level2", "level-2")):
-        level = "l2"
-    elif any(tok in blob for tok in ("l1", "level1", "level-1")):
-        level = "l1"
-    elif any(tok in blob for tok in ("l0", "level0", "level-0")):
-        level = "l0"
-    elif "worker" in blob or "swarm-worker" in blob:
-        level = "worker"
-    else:
-        level = "l1"
+    slot_l = str(slot or "").lower()
+    tags_l = " ".join(str(t) for t in (tags or [])).lower()
+    title_l = str(title or "").lower()
+    full_blob = f"{slot_l} {tags_l} {title_l}"
 
-    if any(tok in blob for tok in ("skeptic", "audit", "redteam", "red-team", "qa")):
-        role = "skeptic"
-    elif any(tok in blob for tok in ("recon", "research", "forensic", "archaeolog", "investigat")):
-        role = "researcher"
-    elif any(tok in blob for tok in ("build", "impl", "prototype", "code", "fix", "patch")):
-        role = "builder"
-    else:
-        role = "coordinator"
+    level = (
+        _match_rule(slot_l, _LEVEL_TOKEN_RULES)
+        or _match_rule(tags_l, _LEVEL_TOKEN_RULES)
+        or _match_rule(title_l, _LEVEL_TOKEN_RULES)
+        or "l1"
+    )
+    role = (
+        _match_rule(slot_l, _ROLE_TOKEN_RULES)
+        or _match_rule(full_blob, _ROLE_TOKEN_RULES)
+        or "coordinator"
+    )
     return level, role
 
 
@@ -389,14 +444,32 @@ def resolve_shift_card(
     if artifact_dir:
         candidates.append(("artifact_scratch_card", Path(artifact_dir) / "scratch" / "pcp_card.json", True))
     if cid:
-        rt = str((org_cfg.get("paths") or {}).get("ops_runtime_dir") or org_cfg.get("ops_runtime_dir") or "").strip()
-        if rt:
-            candidates.append(("ops_runtime_shift_index", Path(rt) / "shifts" / f"{cid}.json", True))
-        if ws is not None:
-            candidates.append(("repo_ops_shift_index", ws / ".ops" / "shifts" / f"{cid}.json", True))
+        seen_paths: set[str] = set()
+
+        def _add_shift_cand(source: str, path: Path) -> None:
+            try:
+                key = os.path.normcase(str(path.resolve()))
+            except OSError:
+                key = os.path.normcase(str(path))
+            if key not in seen_paths:
+                seen_paths.add(key)
+                candidates.append((source, path, True))
+
+        paths_cfg = org_cfg.get("paths") or {}
+        sdir_cfg = str(paths_cfg.get("shifts_dir") or "").strip()
+        resolved_sdir = resolve_shifts_dir(ws, org_cfg=org_cfg)
+        rt = str(paths_cfg.get("ops_runtime_dir") or org_cfg.get("ops_runtime_dir") or "").strip()
         pdata = os.environ.get("PLUGIN_DATA", "").strip()
+
+        if sdir_cfg:
+            _add_shift_cand("configured_shifts_index", resolved_sdir / f"{cid}.json")
+        if rt:
+            _add_shift_cand("ops_runtime_shift_index", Path(rt) / "shifts" / f"{cid}.json")
+        if ws is not None:
+            _add_shift_cand("repo_ops_shift_index", ws / ".ops" / "shifts" / f"{cid}.json")
         if pdata:
-            candidates.append(("plugin_data_shift_index", Path(pdata) / "shifts" / f"{cid}.json", True))
+            _add_shift_cand("plugin_data_shift_index", Path(pdata) / "shifts" / f"{cid}.json")
+        _add_shift_cand("resolved_shifts_index", resolved_sdir / f"{cid}.json")
 
     for source, path, enforce_identity in candidates:
         data = _read_json_safe(path)

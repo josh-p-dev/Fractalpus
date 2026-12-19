@@ -1,30 +1,37 @@
-# Fractalpus (`v1.1.0`)
+# Fractalpus (`v1.2.0`)
 
-> Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*) for any repository. Enforces `L0 -> L1 -> L2 -> Leaf Workers` fractal `/swarm` topology, single-file model-tier routing, compaction-proof 8-role `/pcp` prompts, GitHub Epics & Sub-Issues, structured RSI telemetry (`fractalpus metrics`), and lossless shift handoffs. All **13 bundled skills**, **8 PCP roles**, and `assets/logo.svg` (`share/fractalpus/assets/logo.svg`) ship with `v1.1.0` wheel bundling parity (`setuptools>=77.0.3` and `wheel` required for `--no-isolation` smoke tests).
+> Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*) for any repository. Enforces `L0 -> L1 -> L2 -> Leaf Workers` fractal `/swarm` topology, single-file model-tier routing, compaction-proof 8-role `/pcp` prompts, GitHub Epics & Sub-Issues, structured RSI telemetry (`fractalpus metrics`), collision-free `fractalpus/` wheel namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`), first-class `fractalpus bus` / `fractalpus board` passthrough, and lossless shift handoffs. All **13 bundled skills**, **8 PCP roles**, and `assets/logo.svg` (`fractalpus/_plugin_root/assets/logo.svg` and `share/fractalpus/assets/logo.svg`) ship in a 100% self-contained wheel (`setuptools>=77.0.3` and `wheel` required for `--no-isolation` smoke tests).
 
 ## Quick Start (Install, Configure, Init, Verify)
 
 ```bash
-# 1. Clone and install CLI (pure Python 3.10+ stdlib, zero third-party deps)
-git clone https://github.com/josh-p-dev/Fractalpus.git
-cd Fractalpus
-pip install -e .
-fractalpus install                # links into Antigravity plugins dir (use --mode copy if symlinks fail)
+# 1. Self-contained wheel install (zero local git clone, zero site-packages collision)
+pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
+fractalpus install --mode copy
+fractalpus doctor --repo /path/to/your-repo
+
+# Or clone and install editable for local development (pure Python 3.10+ stdlib, zero third-party deps)
+# git clone https://github.com/josh-p-dev/Fractalpus.git && cd Fractalpus && pip install -e . && fractalpus install
 
 # 2. Initialize any target repository (stamps AGENTS.md, .ops/, optional .codex/)
 # --auto auto-detects github.repo (owner/repo) from git remote origin (SSH/HTTPS) and sets
 # github.enforce_issue_binding: true and require_sub_issues_per_wave: true in .ops/fractalpus.json
 fractalpus init --auto /path/to/your-repo   # also: --interactive, --github-repo, --worktree-root, --ops-runtime-dir
 
-# 3. Fleet management, status & upgrades
+# 3. Fleet management, status & zero-friction GitHub upgrades (.ops/fractalpus.lock.json)
 fractalpus status --repo /path/to/your-repo
 fractalpus fleet add /path/to/your-repo      # also: fleet list | fleet remove
+fractalpus upgrade --from-github --ref main --auto-upgrade --dry-run --json
 fractalpus upgrade --all-repos --dry-run --json
 
 # 4. Verify config, git, gh CLI, hooks, runtime scripts, and .ops/ state
 fractalpus doctor --repo /path/to/your-repo
 
-# 5. Aggregate empirical cross-wave RSI telemetry (Wave 3 / v1.1.0)
+# 5. First-class CLI passthrough for org_bus & gh_board
+fractalpus bus --help
+fractalpus board --help
+
+# 6. Aggregate empirical cross-wave RSI telemetry (Wave 3+ / v1.2.0)
 fractalpus metrics --ops-dir /path/to/ops --markdown   # also: --json, --out <path>
 ```
 
@@ -114,11 +121,12 @@ python -B scripts/gh_board.py close --issue <M> --comment "Merged in #<PR> (<SHA
 ## Key Documentation & Entrypoints
 
 - [README.md](README.md): Visual overview, animated architecture diagrams, Quick Start, CLI & 13-skill reference, and the **RSI Ethos** creed.
-- [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md): Complete agent-native setup, full config schema (including `topology`), `v1.1.0` upgrade workflow, cross-OS install notes, presets, and troubleshooting.
+- [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md): Complete agent-native setup, full config schema (including `topology`), `v1.2.0` self-contained wheel & upgrade workflow, cross-OS install notes, presets, and troubleshooting.
+- [fractalpus/](fractalpus/): Collision-free Python package namespace (`cli`, `org_bus`, `gh_board`, `config_loader`, `migrations`, `hooks`) with in-tree PEP 517 backend (`_build_backend.py`) bundling `_plugin_root/`.
 - [fractalpus.config.json](fractalpus.config.json): Single-source default configuration.
 - [fractalpus.config.schema.json](fractalpus.config.schema.json): JSON Schema (Draft 2020-12) for validation.
 - [hooks.json](hooks.json): Lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`).
-- [scripts/fractalpus_cli.py](scripts/fractalpus_cli.py): `init` (`--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`), `install`, `status`, `upgrade` (`--all-repos`, `--dry-run`, `--json`), `fleet list|add|remove`, `models`, `preset`, `doctor`, `metrics` (`--ops-dir`, `--json`, `--markdown`, `--out`).
+- [scripts/fractalpus_cli.py](scripts/fractalpus_cli.py): `init` (`--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`), `install`, `status`, `upgrade` (`--from-github`, `--ref main`, `--auto-upgrade`, `--all-repos`, `--dry-run`, `--json`), `fleet list|add|remove`, `models`, `preset`, `doctor`, `metrics` (`--ops-dir`, `--json`, `--markdown`, `--out`), `bus`, `board`.
 - [scripts/org_bus.py](scripts/org_bus.py): Conversation launcher (`--level L1 --role chief_of_staff`), batch/blackboard ops, `close-wave`, `rotate-shift`, zero-token `watch`, packet validator, `retire --archive`.
 - [scripts/gh_board.py](scripts/gh_board.py): GitHub Epics, native Sub-Issues, `apply-plan`, status/level labels.
 - [scripts/rsi_metrics.py](scripts/rsi_metrics.py): Structured cross-wave RSI telemetry aggregator backing `fractalpus metrics`.
@@ -126,4 +134,4 @@ python -B scripts/gh_board.py close --issue <M> --comment "Merged in #<PR> (<SHA
 - [scripts/pcp_engine.py](scripts/pcp_engine.py): Composable 8-role DRY Post-Compaction Prompt compiler (`coordinator`, `chief_of_staff`, `researcher`, `architect`, `builder`, `verifier`, `integrator`, `skeptic`).
 - [scripts/invoke_astra_portable.py](scripts/invoke_astra_portable.py): Scoped 1-pass read-only cross-harness peer sniper.
 - [examples/](examples/): `preset-balanced.json`, `preset-frontier-heavy.json`, `preset-budget-fast.json`.
-- [skills/](skills/) (13 bundled skills, `v1.1.0` wheel parity): `astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`.
+- [skills/](skills/) (13 bundled skills, `v1.2.0` self-contained wheel parity): `astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`.

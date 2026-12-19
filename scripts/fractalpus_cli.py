@@ -10,11 +10,15 @@ Commands:
   fractalpus preset <name|--list>  List or apply a preset config from examples/.
   fractalpus doctor                Validate config, git, gh CLI, hooks, and repo state.
   fractalpus metrics               Aggregate empirical cross-wave RSI telemetry from ops artifacts.
+  fractalpus bus <args...>         Forward commands verbatim to org_bus.
+  fractalpus board <args...>       Forward commands verbatim to gh_board.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import importlib
+import importlib.util
 import json
 import os
 import re
@@ -23,6 +27,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -132,15 +139,26 @@ _MODEL_KEY_MAP = {
 
 def find_plugin_root() -> Path:
     """Locate the Fractalpus plugin/repo root directory."""
-    env_root = os.environ.get("FRACTALPUS_ROOT", "").strip()
-    if env_root:
-        cand = Path(env_root).expanduser().resolve()
-        if cand.is_dir():
-            return cand
+    for env_var in ("FRACTALPUS_ROOT", "PLUGIN_ROOT"):
+        env_root = os.environ.get(env_var, "").strip()
+        if env_root:
+            cand = Path(env_root).expanduser().resolve()
+            if cand.is_dir():
+                return cand
     # scripts/fractalpus_cli.py -> plugin root is parent of scripts/
+    # Handles both repo checkouts and <site-packages>/fractalpus/_plugin_root/scripts/.
     source_root = Path(__file__).resolve().parent.parent
     if (source_root / "fractalpus.config.json").is_file():
         return source_root
+    # Installed wheel package bundle: <site-packages>/fractalpus/_plugin_root
+    try:
+        spec = importlib.util.find_spec("fractalpus")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.origin:
+        bundled = Path(spec.origin).resolve().parent / "_plugin_root"
+        if (bundled / "fractalpus.config.json").is_file():
+            return bundled
     wheel_share = Path(sys.prefix) / "share" / "fractalpus"
     if (wheel_share / "fractalpus.config.json").is_file():
         return wheel_share
@@ -189,61 +207,91 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return out
 
 
+def _is_path_within(child: Path, parent: Path) -> bool:
+    """Return True if *child* resolves inside *parent*."""
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _load_script_from_file(mod_key: str, script_path: Path) -> Any | None:
+    """Load *script_path* via spec_from_file_location, reusing matching sys.modules entries."""
+    resolved_target = script_path.resolve()
+    base_name = script_path.stem
+    for candidate_mod in (
+        sys.modules.get(mod_key),
+        sys.modules.get(f"scripts.{base_name}"),
+        sys.modules.get(base_name),
+    ):
+        candidate_file = getattr(candidate_mod, "__file__", None) if candidate_mod is not None else None
+        if candidate_file:
+            try:
+                if Path(candidate_file).resolve() == resolved_target:
+                    return candidate_mod
+            except OSError:
+                pass
+    spec = importlib.util.spec_from_file_location(mod_key, resolved_target)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_key] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(mod_key, None)
+        return None
+    return mod
+
+
 def _load_script_module(module_name: str, *, plugin_root: Path | None = None) -> Any | None:
     """Import a sibling runtime module safely in repo checkouts and installed wheels.
 
     Precedence:
-    1. Explicit FRACTALPUS_ROOT/scripts/<module_name>.py override (when env var is set and file exists).
-    2. Package import (`importlib.import_module(f"scripts.{module_name}")`) — works in
-       installed wheels, editable installs, and `python -m scripts.fractalpus_cli`.
-    3. Active `plugin_root / "scripts"` (only if directory exists on disk).
-    4. Sibling directory (`Path(__file__).resolve().parent`) for direct script execution.
+    1. Explicit FRACTALPUS_ROOT / PLUGIN_ROOT scripts/<module_name>.py override.
+    2. Package import (`importlib.import_module(f"scripts.{module_name}")`), ONLY when
+       the imported module's `__file__` actually resides inside Fractalpus's own scripts
+       directory (guards against unrelated downstream user `scripts` packages).
+    3. Direct `spec_from_file_location` load from `resolved_root / "scripts"` or the
+       CLI's sibling directory (without adding nonexistent directories to `sys.path`).
     """
-    import importlib
-    import importlib.util
-
-    env_root = os.environ.get("FRACTALPUS_ROOT", "").strip()
-    if env_root:
-        override_path = (
-            Path(env_root).expanduser().resolve() / "scripts" / f"{module_name}.py"
-        )
+    for env_var in ("FRACTALPUS_ROOT", "PLUGIN_ROOT"):
+        env_root = os.environ.get(env_var, "").strip()
+        if not env_root:
+            continue
+        override_path = Path(env_root).expanduser().resolve() / "scripts" / f"{module_name}.py"
         if override_path.is_file():
-            override_name = f"_fractalpus_override_{module_name}"
-            for candidate_mod in (
-                sys.modules.get(override_name),
-                sys.modules.get(f"scripts.{module_name}"),
-                sys.modules.get(module_name),
-            ):
-                candidate_file = (
-                    getattr(candidate_mod, "__file__", None) if candidate_mod is not None else None
-                )
-                if candidate_file:
-                    try:
-                        if Path(candidate_file).resolve() == override_path:
-                            return candidate_mod
-                    except OSError:
-                        pass
-            spec = importlib.util.spec_from_file_location(override_name, override_path)
-            if spec is not None and spec.loader is not None:
-                mod = importlib.util.module_from_spec(spec)
-                sys.modules[override_name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                except Exception:
-                    sys.modules.pop(override_name, None)
-                    return None
-                return mod
+            loaded = _load_script_from_file(f"_fractalpus_override_{module_name}", override_path)
+            if loaded is not None:
+                return loaded
+
+    resolved_root = plugin_root if plugin_root is not None else find_plugin_root()
+    root_scripts_dir = resolved_root / "scripts" if resolved_root is not None else None
+    sibling_scripts_dir = Path(__file__).resolve().parent
+    explicit_root_has_script = (
+        plugin_root is not None
+        and root_scripts_dir is not None
+        and (root_scripts_dir / f"{module_name}.py").is_file()
+    )
 
     try:
-        return importlib.import_module(f"scripts.{module_name}")
+        pkg_mod = importlib.import_module(f"scripts.{module_name}")
     except ImportError:
-        pass
+        pkg_mod = None
+    if pkg_mod is not None:
+        pkg_file_raw = getattr(pkg_mod, "__file__", None)
+        if pkg_file_raw:
+            pkg_file = Path(pkg_file_raw)
+            in_root_scripts = root_scripts_dir is not None and _is_path_within(pkg_file, root_scripts_dir)
+            in_sibling_scripts = _is_path_within(pkg_file, sibling_scripts_dir)
+            if in_root_scripts or (not explicit_root_has_script and in_sibling_scripts):
+                return pkg_mod
 
     candidate_dirs: list[Path] = []
-    resolved_root = plugin_root if plugin_root is not None else find_plugin_root()
-    if resolved_root is not None:
-        candidate_dirs.append(resolved_root / "scripts")
-    candidate_dirs.append(Path(__file__).resolve().parent)
+    if root_scripts_dir is not None:
+        candidate_dirs.append(root_scripts_dir)
+    candidate_dirs.append(sibling_scripts_dir)
 
     seen_dirs: set[Path] = set()
     for scripts_dir in candidate_dirs:
@@ -256,13 +304,12 @@ def _load_script_module(module_name: str, *, plugin_root: Path | None = None) ->
         if resolved_dir in seen_dirs:
             continue
         seen_dirs.add(resolved_dir)
-        dir_str = str(scripts_dir)
-        if dir_str not in sys.path:
-            sys.path.insert(0, dir_str)
-        try:
-            return importlib.import_module(module_name)
-        except ImportError:
+        script_path = resolved_dir / f"{module_name}.py"
+        if not script_path.is_file():
             continue
+        loaded = _load_script_from_file(f"_fractalpus_script_{module_name}", script_path)
+        if loaded is not None:
+            return loaded
     return None
 
 
@@ -1158,9 +1205,356 @@ def _refresh_plugin_install(
     return report
 
 
-def cmd_upgrade(args: argparse.Namespace) -> int:
+_DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
+_SHA_HEX_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _resolve_github_ref(repo_slug: str, ref: str, *, timeout: int = 10) -> dict[str, Any]:
+    """Resolve a GitHub branch, tag, or commit SHA via GitHub API with git ls-remote fallback."""
+    repo_clean = repo_slug.strip()
+    ref_clean = ref.strip()
+    if not repo_clean or not ref_clean:
+        return {
+            "ok": False,
+            "error": "repo_slug and ref must be non-empty",
+            "repo": repo_clean,
+            "ref": ref_clean,
+            "commit_sha": None,
+        }
+
+    api_error = ""
+    api_url = f"https://api.github.com/repos/{repo_clean}/commits/{urllib.parse.quote(ref_clean, safe='')}"
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "fractalpus-cli",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_body = resp.read().decode("utf-8")
+        data = json.loads(raw_body)
+        sha = str(data.get("sha") or "").strip() if isinstance(data, dict) else ""
+        if _SHA_HEX_RE.match(sha):
+            return {
+                "ok": True,
+                "repo": repo_clean,
+                "ref": ref_clean,
+                "commit_sha": sha.lower(),
+                "source": "github_api",
+            }
+        api_error = "GitHub API response missing valid 40-char commit sha"
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+        api_error = str(exc)
+
+    try:
+        proc = subprocess.run(
+            ["git", "ls-remote", f"https://github.com/{repo_clean}.git", ref_clean],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "ok": False,
+            "error": f"github_api: {api_error}; git_ls_remote: {exc}",
+            "repo": repo_clean,
+            "ref": ref_clean,
+            "commit_sha": None,
+        }
+
+    if proc.returncode == 0:
+        parsed_rows: list[tuple[str, str]] = []
+        for line in proc.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and _SHA_HEX_RE.match(parts[0]):
+                parsed_rows.append((parts[0].lower(), parts[1]))
+        if parsed_rows:
+            preferred = (
+                f"refs/tags/{ref_clean}^{{}}",
+                f"refs/heads/{ref_clean}",
+                f"refs/tags/{ref_clean}",
+                ref_clean,
+            )
+            chosen_sha = parsed_rows[0][0]
+            for target_ref in preferred:
+                for row_sha, row_ref in parsed_rows:
+                    if row_ref == target_ref:
+                        chosen_sha = row_sha
+                        break
+                else:
+                    continue
+                break
+            return {
+                "ok": True,
+                "repo": repo_clean,
+                "ref": ref_clean,
+                "commit_sha": chosen_sha,
+                "source": "git_ls_remote",
+            }
+        ls_detail = f"no matching ref {ref_clean!r}"
+    else:
+        ls_detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+
+    return {
+        "ok": False,
+        "error": f"github_api: {api_error}; git_ls_remote: {ls_detail}",
+        "repo": repo_clean,
+        "ref": ref_clean,
+        "commit_sha": None,
+    }
+
+
+def _pip_install_from_github(package_spec: str) -> tuple[bool, str]:
+    """Install/upgrade Fractalpus from a GitHub VCS spec using the active Python interpreter."""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--upgrade", package_spec],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    detail = f"{proc.stdout}\n{proc.stderr}".strip()
+    return proc.returncode == 0, detail
+
+
+def _resolve_upgrade_mode(requested_mode: str | None, *, plugin_root: Path, from_github: bool) -> str:
+    if requested_mode is not None:
+        return requested_mode
+    if from_github and plugin_root.name == "_plugin_root":
+        return "copy"
+    return "link"
+
+
+def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> int:
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    repo_slug = os.environ.get("FRACTALPUS_GITHUB_REPO", "").strip() or _DEFAULT_GITHUB_REPO
+    ref = str(getattr(args, "ref", "main") or "main").strip() or "main"
+    dry_run = bool(args.dry_run)
+    auto_upgrade = bool(getattr(args, "auto_upgrade", False))
+    lock_path = repo_dir / ".ops" / "fractalpus.lock.json"
+
+    resolved = _resolve_github_ref(repo_slug, ref)
+    if not resolved.get("ok"):
+        err_msg = str(resolved.get("error") or f"failed to resolve {repo_slug}@{ref}")
+        payload_err: dict[str, Any] = {
+            "repo_dir": str(repo_dir),
+            "from_github": True,
+            "auto_upgrade": auto_upgrade,
+            "dry_run": dry_run,
+            "status": "error",
+            "changed": False,
+            "repo": repo_slug,
+            "ref": ref,
+            "commit_sha": None,
+            "lockfile_path": str(lock_path),
+            "lockfile_written": False,
+            "pip": {"ok": False, "skipped": True, "detail": "ref resolution failed"},
+            "doctor": {"ok": False, "skipped": True, "checks": []},
+            "error": err_msg,
+        }
+        if args.json:
+            print(json.dumps(payload_err, indent=2))
+        else:
+            print(f"error: failed to resolve {repo_slug}@{ref}: {err_msg}", file=sys.stderr)
+        return 1
+
+    commit_sha = str(resolved["commit_sha"])
+    prev_lock: dict[str, Any] = {}
+    if lock_path.is_file():
+        try:
+            prev_lock = _read_json(lock_path)
+        except Exception:
+            prev_lock = {}
+    prev_sha = str(prev_lock.get("commit_sha") or "").strip() or None
+    prev_ref = str(prev_lock.get("ref") or "").strip() or None
+    previous_version = get_plugin_version()
+    package_spec = f"fractalpus @ git+https://github.com/{repo_slug}.git@{ref}"
+    changed = (not lock_path.is_file()) or (prev_sha != commit_sha) or (prev_ref != ref)
+
+    if dry_run:
+        plugin_root = find_plugin_root().resolve()
+        effective_mode = _resolve_upgrade_mode(args.mode, plugin_root=plugin_root, from_github=True)
+        plugin_report = _refresh_plugin_install(
+            plugin_root=plugin_root,
+            plugins_dir=plugins_dir,
+            mode=effective_mode,
+            dry_run=True,
+        )
+        payload_dry: dict[str, Any] = {
+            "repo_dir": str(repo_dir),
+            "from_github": True,
+            "auto_upgrade": auto_upgrade,
+            "dry_run": True,
+            "status": "planned_upgrade" if changed else "up_to_date",
+            "changed": changed,
+            "repo": repo_slug,
+            "ref": ref,
+            "commit_sha": commit_sha,
+            "previous_commit_sha": prev_sha,
+            "previous_version": previous_version,
+            "installed_version": previous_version,
+            "package_spec": package_spec,
+            "lockfile_path": str(lock_path),
+            "lockfile_written": False,
+            "pip": {"ok": True, "skipped": True, "detail": "dry-run"},
+            "plugin_refresh": plugin_report,
+            "doctor": {"ok": True, "skipped": True, "checks": []},
+        }
+        if args.json:
+            print(json.dumps(payload_dry, indent=2))
+        else:
+            print("Fractalpus Upgrade --from-github (dry-run):")
+            print(f"  status   : {payload_dry['status']}")
+            print(f"  repo     : {repo_slug}@{ref} -> {commit_sha}")
+            print(f"  spec     : {package_spec}")
+            print(f"  plugin   : [{plugin_report['status']}] {plugin_report['reason']}")
+            print(f"  lockfile : {lock_path} (not written in dry-run)")
+        return 0
+
+    pip_ok, pip_detail = _pip_install_from_github(package_spec)
+    if not pip_ok:
+        payload_pip_err: dict[str, Any] = {
+            "repo_dir": str(repo_dir),
+            "from_github": True,
+            "auto_upgrade": auto_upgrade,
+            "dry_run": False,
+            "status": "error",
+            "changed": False,
+            "repo": repo_slug,
+            "ref": ref,
+            "commit_sha": commit_sha,
+            "previous_commit_sha": prev_sha,
+            "previous_version": previous_version,
+            "installed_version": previous_version,
+            "package_spec": package_spec,
+            "lockfile_path": str(lock_path),
+            "lockfile_written": False,
+            "pip": {"ok": False, "skipped": False, "detail": pip_detail},
+            "doctor": {"ok": False, "skipped": True, "checks": []},
+            "error": f"pip install failed: {pip_detail}",
+        }
+        if args.json:
+            print(json.dumps(payload_pip_err, indent=2))
+        else:
+            print(f"error: pip install failed for {package_spec}: {pip_detail}", file=sys.stderr)
+        return 1
+
     plugin_root = find_plugin_root().resolve()
+    effective_mode = _resolve_upgrade_mode(args.mode, plugin_root=plugin_root, from_github=True)
+    plugin_report = _refresh_plugin_install(
+        plugin_root=plugin_root,
+        plugins_dir=plugins_dir,
+        mode=effective_mode,
+        dry_run=False,
+    )
+    if plugin_report.get("status") == "error":
+        payload_refresh_err: dict[str, Any] = {
+            "repo_dir": str(repo_dir),
+            "from_github": True,
+            "auto_upgrade": auto_upgrade,
+            "dry_run": False,
+            "status": "error",
+            "changed": False,
+            "repo": repo_slug,
+            "ref": ref,
+            "commit_sha": commit_sha,
+            "previous_commit_sha": prev_sha,
+            "previous_version": previous_version,
+            "installed_version": get_plugin_version(plugin_root),
+            "package_spec": package_spec,
+            "lockfile_path": str(lock_path),
+            "lockfile_written": False,
+            "pip": {"ok": True, "skipped": False, "detail": pip_detail},
+            "plugin_refresh": plugin_report,
+            "doctor": {"ok": False, "skipped": True, "checks": []},
+            "error": f"plugin refresh failed: {plugin_report.get('reason', '')}",
+        }
+        if args.json:
+            print(json.dumps(payload_refresh_err, indent=2))
+        else:
+            print(f"error: plugin refresh failed: {plugin_report.get('reason', '')}", file=sys.stderr)
+        return 1
+
+    migrations_mod = _try_load_migrations_module()
+    mig_report: dict[str, Any] | None = None
+    if migrations_mod is not None and callable(getattr(migrations_mod, "run_repo_upgrade", None)):
+        mig_report = migrations_mod.run_repo_upgrade(
+            repo_dir=repo_dir,
+            plugin_root=plugin_root,
+            dry_run=False,
+            migrate_legacy=bool(args.migrate_legacy),
+            plugins_dir=plugins_dir,
+        )
+
+    installed_version = get_plugin_version(plugin_root)
+    now_iso = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    lock_payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "repo": repo_slug,
+        "ref": ref,
+        "commit_sha": commit_sha,
+        "previous_version": previous_version,
+        "installed_version": installed_version,
+        "package_spec": package_spec,
+        "updated_utc": now_iso,
+    }
+    _atomic_write_json(lock_path, lock_payload)
+
+    doctor_result = _run_doctor_checks(repo_dir=repo_dir, plugins_dir=plugins_dir)
+    doctor_ok = bool(doctor_result.get("ok"))
+    any_changed = bool(
+        changed or plugin_report.get("changed") or (mig_report and mig_report.get("changed"))
+    )
+    payload_live: dict[str, Any] = {
+        "repo_dir": str(repo_dir),
+        "from_github": True,
+        "auto_upgrade": auto_upgrade,
+        "dry_run": False,
+        "status": "upgraded" if any_changed else "up_to_date",
+        "changed": any_changed,
+        "repo": repo_slug,
+        "ref": ref,
+        "commit_sha": commit_sha,
+        "previous_commit_sha": prev_sha,
+        "previous_version": previous_version,
+        "installed_version": installed_version,
+        "package_spec": package_spec,
+        "lockfile_path": str(lock_path),
+        "lockfile_written": True,
+        "pip": {"ok": True, "skipped": False, "detail": pip_detail},
+        "plugin_refresh": plugin_report,
+        "migrations": mig_report,
+        "doctor": {
+            "ok": doctor_ok,
+            "skipped": False,
+            "checks": doctor_result.get("checks", []),
+        },
+    }
+    if args.json:
+        print(json.dumps(payload_live, indent=2))
+    else:
+        print("Fractalpus Upgrade --from-github:")
+        print(f"  status   : {payload_live['status']}")
+        print(f"  repo     : {repo_slug}@{ref} -> {commit_sha}")
+        print(f"  version  : {previous_version} -> {installed_version}")
+        print(f"  plugin   : [{plugin_report['status']}] {plugin_report['reason']}")
+        print(f"  lockfile : wrote {lock_path}")
+        print(f"  doctor   : {'OK' if doctor_ok else 'FAIL'}")
+    return 0 if doctor_ok else 1
+
+
+def cmd_upgrade(args: argparse.Namespace) -> int:
     plugins_dir = Path(args.plugins_dir).expanduser().resolve() if args.plugins_dir else _default_plugins_parent_dir()
+    if getattr(args, "from_github", False) or getattr(args, "auto_upgrade", False):
+        return _cmd_upgrade_from_github(args, plugins_dir=plugins_dir)
+
+    plugin_root = find_plugin_root().resolve()
+    effective_mode = _resolve_upgrade_mode(args.mode, plugin_root=plugin_root, from_github=False)
 
     migrations_mod = _try_load_migrations_module()
     if migrations_mod is None or not callable(getattr(migrations_mod, "run_repo_upgrade", None)):
@@ -1171,7 +1565,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         plugin_report = _refresh_plugin_install(
             plugin_root=plugin_root,
             plugins_dir=plugins_dir,
-            mode=args.mode,
+            mode=effective_mode,
             dry_run=bool(args.dry_run),
         )
         list_fn = getattr(migrations_mod, "list_fleet_repos", None)
@@ -1314,7 +1708,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     plugin_report = _refresh_plugin_install(
         plugin_root=plugin_root,
         plugins_dir=plugins_dir,
-        mode=args.mode,
+        mode=effective_mode,
         dry_run=bool(args.dry_run),
     )
     mig_report = migrations_mod.run_repo_upgrade(
@@ -1615,10 +2009,9 @@ def _run_tool_version(cmd: list[str]) -> tuple[bool, str]:
         return False, str(exc)
 
 
-def cmd_doctor(args: argparse.Namespace) -> int:
+def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
+    """Run all Fractalpus health checks and return `{"ok": bool, "checks": list}`."""
     plugin_root = find_plugin_root()
-    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
-    plugins_dir = Path(args.plugins_dir).expanduser().resolve() if args.plugins_dir else _default_plugins_parent_dir()
     checks: list[dict[str, str]] = []
 
     def add_check(name: str, status: str, detail: str) -> None:
@@ -1793,13 +2186,22 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             add_check(rel, "WARN", f"missing ({p})")
 
     has_fail = any(c["status"] == "FAIL" for c in checks)
+    return {"ok": not has_fail, "checks": checks}
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    plugins_dir = Path(args.plugins_dir).expanduser().resolve() if args.plugins_dir else _default_plugins_parent_dir()
+    result = _run_doctor_checks(repo_dir=repo_dir, plugins_dir=plugins_dir)
+    checks = result["checks"]
+    ok = bool(result["ok"])
     if args.json:
-        print(json.dumps({"ok": not has_fail, "checks": checks}, indent=2))
+        print(json.dumps(result, indent=2))
     else:
         for c in checks:
             print(f"[{c['status']:4s}] {c['name']:18s} - {c['detail']}")
-        print("Result:", "FAIL" if has_fail else "OK")
-    return 1 if has_fail else 0
+        print("Result:", "OK" if ok else "FAIL")
+    return 0 if ok else 1
 
 
 def cmd_metrics(args: argparse.Namespace) -> int:
@@ -1823,6 +2225,52 @@ def cmd_metrics(args: argparse.Namespace) -> int:
     if out_path:
         forwarded.extend(["--out", str(out_path)])
     return int(main_fn(forwarded))
+
+
+def _normalize_exit_code(code: Any) -> int:
+    if code is None:
+        return 0
+    if isinstance(code, bool):
+        return int(code)
+    if isinstance(code, int):
+        return code
+    return 1
+
+
+def _dispatch_board(forwarded: list[str]) -> int:
+    gh_board_mod = _load_script_module("gh_board")
+    main_fn = getattr(gh_board_mod, "main", None) if gh_board_mod is not None else None
+    if not callable(main_fn):
+        print("error: scripts/gh_board.py is unavailable", file=sys.stderr)
+        return 1
+    try:
+        return _normalize_exit_code(main_fn(forwarded))
+    except SystemExit as exc:
+        return _normalize_exit_code(exc.code)
+
+
+def _dispatch_bus(forwarded: list[str]) -> int:
+    org_bus_mod = _load_script_module("org_bus")
+    main_fn = getattr(org_bus_mod, "main", None) if org_bus_mod is not None else None
+    if not callable(main_fn):
+        print("error: scripts/org_bus.py is unavailable", file=sys.stderr)
+        return 1
+    prev_argv = sys.argv
+    sys.argv = ["fractalpus bus", *forwarded]
+    try:
+        return _normalize_exit_code(main_fn())
+    except SystemExit as exc:
+        return _normalize_exit_code(exc.code)
+    finally:
+        sys.argv = prev_argv
+
+
+def cmd_bus(args: argparse.Namespace) -> int:
+    return _dispatch_bus(list(getattr(args, "bus_args", []) or []))
+
+
+def cmd_board(args: argparse.Namespace) -> int:
+    return _dispatch_board(list(getattr(args, "board_args", []) or []))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1880,10 +2328,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_upgrade.add_argument("--migrate-legacy", action="store_true", help="Merge missing keys from .ops/ORG_CONFIG.json and archive it.")
     p_upgrade.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
     p_upgrade.add_argument(
+        "--from-github",
+        action="store_true",
+        help="Fetch and install the latest wheel/source from GitHub, refresh plugin install, write lockfile, and run doctor.",
+    )
+    p_upgrade.add_argument(
+        "--auto-upgrade",
+        action="store_true",
+        help="Non-interactive downstream pull alias for --from-github.",
+    )
+    p_upgrade.add_argument(
+        "--ref",
+        default="main",
+        help="Git branch, tag, or commit SHA to install with --from-github (default: main).",
+    )
+    p_upgrade.add_argument(
         "--mode",
         choices=("link", "junction", "symlink", "copy"),
-        default="link",
-        help="Plugin install mode when installing/refreshing (default: link).",
+        default=None,
+        help="Plugin install mode when installing/refreshing (default: link, or copy for wheel _plugin_root).",
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)
@@ -1959,12 +2422,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_metrics.add_argument("--out", default="", help="Optional output file path (written atomically).")
     p_metrics.set_defaults(func=cmd_metrics)
 
+    # bus
+    p_bus = sub.add_parser("bus", add_help=False, help="Forward commands verbatim to org_bus.")
+    p_bus.add_argument("bus_args", nargs=argparse.REMAINDER)
+    p_bus.set_defaults(func=cmd_bus)
+
+    # board
+    p_board = sub.add_parser("board", add_help=False, help="Forward commands verbatim to gh_board.")
+    p_board.add_argument("board_args", nargs=argparse.REMAINDER)
+    p_board.set_defaults(func=cmd_board)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "bus":
+        return _dispatch_bus(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "board":
+        return _dispatch_board(raw_argv[1:])
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     return int(args.func(args))
 
 

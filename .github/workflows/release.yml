@@ -106,6 +106,16 @@ jobs:
           assert len(sdists) == 1, f"Expected 1 sdist, found: {sdists}"
 
           forbidden_markers = ("/.ops/", "__pycache__/", ".pyc")
+          expected_pkg = (
+              "fractalpus/__init__.py",
+              "fractalpus/_paths.py",
+              "fractalpus/cli.py",
+              "fractalpus/org_bus.py",
+              "fractalpus/gh_board.py",
+              "fractalpus/config_loader.py",
+              "fractalpus/migrations.py",
+              "fractalpus/hooks/__init__.py",
+          )
           expected_code = (
               "scripts/fractalpus_cli.py",
               "scripts/config_loader.py",
@@ -117,6 +127,7 @@ jobs:
               "scripts/rsi_metrics.py",
               "hooks/guard_universal_safety.py",
               "hooks/fractal_topology_guard.py",
+              "hooks/session_start.py",
           )
           expected_data = (
               "plugin.json",
@@ -164,15 +175,25 @@ jobs:
           # Wheel inspection
           whl_path = wheels[0]
           with zipfile.ZipFile(whl_path, "r") as zf:
-              whl_names = zf.namelist()
+              whl_names = [n.replace("\\", "/") for n in zf.namelist()]
               leaked = [
                   n for n in whl_names
                   if n.startswith(".ops/") or any(m in n for m in forbidden_markers)
               ]
               assert not leaked, f"Leaked forbidden entries in wheel {whl_path.name}: {leaked}"
 
+              colliding = [n for n in whl_names if n.startswith(("scripts/", "hooks/"))]
+              assert not colliding, (
+                  f"Wheel {whl_path.name} leaks colliding top-level packages: {colliding}"
+              )
+
+              for rel in expected_pkg:
+                  assert rel in whl_names, f"Missing expected package module in wheel: {rel}"
+
               for rel in expected_code:
-                  assert rel in whl_names, f"Missing expected module in wheel: {rel}"
+                  bundled = f"fractalpus/_plugin_root/{rel}"
+                  assert bundled in whl_names, f"Missing bundled runtime module in wheel: {bundled}"
+              assert "fractalpus/_plugin_root/scripts/rsi_metrics.py" in whl_names
 
               meta_files = [n for n in whl_names if n.endswith(".dist-info/METADATA")]
               assert len(meta_files) == 1, f"Expected 1 METADATA in wheel, found: {meta_files}"
@@ -187,31 +208,31 @@ jobs:
               ep_files = [n for n in whl_names if n.endswith(".dist-info/entry_points.txt")]
               assert len(ep_files) == 1, f"Expected 1 entry_points.txt in wheel, found: {ep_files}"
               ep_text = zf.read(ep_files[0]).decode("utf-8")
-              assert "fractalpus = scripts.fractalpus_cli:main" in ep_text, (
+              assert "fractalpus = fractalpus.cli:main" in ep_text, (
                   f"Missing expected console_script entry point in {ep_files[0]}:\n{ep_text}"
               )
 
               missing_whl_data = [
                   rel
                   for rel in expected_data
-                  if not any(
-                      n.replace("\\", "/").endswith(f".data/data/share/fractalpus/{rel}")
-                      for n in whl_names
-                  )
+                  if f"fractalpus/_plugin_root/{rel}" not in whl_names
               ]
               assert not missing_whl_data, (
-                  f"Wheel {whl_path.name} is missing bundled data files: {missing_whl_data}"
+                  f"Wheel {whl_path.name} is missing bundled _plugin_root data files: {missing_whl_data}"
               )
 
           # Sdist inspection
           sdist_path = sdists[0]
           with tarfile.open(sdist_path, "r:gz") as tf:
-              sdist_names = tf.getnames()
+              sdist_names = [n.replace("\\", "/") for n in tf.getnames()]
               leaked_sdist = [
                   n for n in sdist_names
                   if any(m in n for m in forbidden_markers)
               ]
               assert not leaked_sdist, f"Leaked forbidden entries in sdist {sdist_path.name}: {leaked_sdist}"
+
+              for rel in expected_pkg:
+                  assert any(n.endswith(f"/{rel}") for n in sdist_names), f"Missing expected package module in sdist: {rel}"
 
               for rel in expected_code:
                   assert any(n.endswith(f"/{rel}") for n in sdist_names), f"Missing expected module in sdist: {rel}"
@@ -219,13 +240,141 @@ jobs:
               missing_sdist_data = [
                   rel
                   for rel in expected_data
-                  if not any(n.replace("\\", "/").endswith(f"/{rel}") for n in sdist_names)
+                  if not any(n.endswith(f"/{rel}") for n in sdist_names)
               ]
               assert not missing_sdist_data, (
                   f"Sdist {sdist_path.name} is missing bundled data files: {missing_sdist_data}"
               )
 
           print(f"OK: verified zero-dep wheel ({whl_path.name}) and sdist ({sdist_path.name})")
+          PY
+
+      - name: Live isolated-venv wheel install & doctor gate
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python -B - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import tempfile
+          import venv
+
+          version = os.environ["VERSION"]
+          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found: {wheels}"
+          whl_path = wheels[0].resolve()
+
+          with tempfile.TemporaryDirectory(prefix="fractalpus-venv-gate-") as tmp:
+              tmp_root = pathlib.Path(tmp)
+              venv_dir = tmp_root / "venv"
+              empty_cwd = tmp_root / "empty_cwd"
+              tmp_plugins = tmp_root / "plugins"
+              tmp_repo = tmp_root / "sample_repo"
+              empty_cwd.mkdir()
+              tmp_plugins.mkdir()
+              tmp_repo.mkdir()
+
+              venv.EnvBuilder(with_pip=True).create(venv_dir)
+              if os.name == "nt":
+                  vpy = venv_dir / "Scripts" / "python.exe"
+                  vcli = venv_dir / "Scripts" / "fractalpus.exe"
+              else:
+                  vpy = venv_dir / "bin" / "python"
+                  vcli = venv_dir / "bin" / "fractalpus"
+
+              subprocess.run(
+                  [str(vpy), "-m", "pip", "install", "--no-deps", str(whl_path)],
+                  cwd=str(empty_cwd),
+                  check=True,
+              )
+
+              env = os.environ.copy()
+              env.pop("FRACTALPUS_ROOT", None)
+              env.pop("PLUGIN_ROOT", None)
+              env.pop("PYTHONPATH", None)
+
+              # 1. Verify namespace isolation & package imports from empty cwd
+              import_check = (
+                  "import importlib.util, fractalpus; "
+                  "from fractalpus import org_bus, gh_board, cli, config_loader, migrations; "
+                  "assert importlib.util.find_spec('scripts') is None, 'scripts leaked into site-packages'; "
+                  "assert importlib.util.find_spec('hooks') is None, 'hooks leaked into site-packages'; "
+                  "root = fractalpus.get_plugin_root(); "
+                  "assert '_plugin_root' in root.parts, f'unexpected plugin root: {root}'; "
+                  f"assert fractalpus.__version__ == {version!r}, f'version mismatch: {{fractalpus.__version__}}'; "
+                  "print(f'OK: imports isolated, plugin_root={root}')"
+              )
+              subprocess.run([str(vpy), "-c", import_check], cwd=str(empty_cwd), env=env, check=True)
+
+              # 2. Verify CLI version, bus --help, and board --help
+              ver_proc = subprocess.run(
+                  [str(vcli), "--version"],
+                  cwd=str(empty_cwd),
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              assert version in ver_proc.stdout, f"Unexpected --version output: {ver_proc.stdout!r}"
+              subprocess.run([str(vcli), "bus", "--help"], cwd=str(empty_cwd), env=env, check=True)
+              subprocess.run([str(vcli), "board", "--help"], cwd=str(empty_cwd), env=env, check=True)
+
+              # 3. Verify copy install produces complete standalone plugin dir
+              target = tmp_plugins / "fractalpus"
+              subprocess.run(
+                  [str(vcli), "install", "--mode", "copy", "--target", str(target), "--force"],
+                  cwd=str(empty_cwd),
+                  env=env,
+                  check=True,
+              )
+              for rel in (
+                  "plugin.json",
+                  "hooks.json",
+                  "fractalpus.config.json",
+                  "hooks/fractal_topology_guard.py",
+                  "hooks/session_start.py",
+                  "scripts/org_bus.py",
+                  "scripts/gh_board.py",
+                  "skills",
+                  "pcp",
+                  "rules",
+                  "templates",
+                  "examples",
+                  "assets",
+              ):
+                  assert (target / rel).exists(), f"Missing copied plugin path: {target / rel}"
+
+              # 4. Verify init + doctor pass with zero false WARNs
+              subprocess.run([str(vcli), "init", str(tmp_repo)], cwd=str(empty_cwd), env=env, check=True)
+              doc_proc = subprocess.run(
+                  [str(vcli), "doctor", "--repo", str(tmp_repo), "--plugins-dir", str(tmp_plugins), "--json"],
+                  cwd=str(empty_cwd),
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              report = json.loads(doc_proc.stdout)
+              assert report.get("ok") is True, f"doctor failed: {report}"
+              statuses = {c["name"]: c["status"] for c in report.get("checks", [])}
+              for req_check in (
+                  "plugin_config",
+                  "repo_config",
+                  "plugin_conflicts",
+                  "hooks_json",
+                  "topology_config",
+                  "topology_guard_hook",
+                  "core_scripts",
+                  "github_board",
+                  ".ops/MISSION.json",
+                  ".ops/CURRENT.md",
+              ):
+                  assert statuses.get(req_check) == "PASS", (
+                      f"Expected {req_check}=PASS in isolated-venv doctor, got {statuses.get(req_check)!r}; all={statuses}"
+                  )
+              print("OK: live isolated-venv wheel install, copy install, init, doctor, bus & board passed")
           PY
 
       - name: Extract release notes from CHANGELOG.md

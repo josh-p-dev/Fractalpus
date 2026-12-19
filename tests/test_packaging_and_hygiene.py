@@ -363,7 +363,7 @@ def test_packaging_metadata_zero_deps_and_version_parity() -> None:
     assert meta["requires_python"] == ">=3.10"
     scripts = meta["scripts"]
     assert isinstance(scripts, dict)
-    assert scripts.get("fractalpus") == "scripts.fractalpus_cli:main"
+    assert scripts.get("fractalpus") == "fractalpus.cli:main"
     assert meta["version"] == plugin["version"]
 
 
@@ -392,10 +392,13 @@ def test_live_sdist_and_wheel_build_smoke(tmp_path: Path) -> None:
     # Note: pyproject.toml does not yet bundle root plugin data files (plugin.json,
     # fractalpus.config*.json); tracked as a follow-up outside Epic #3's scope.
     with zipfile.ZipFile(wheels[0], "r") as zf:
-        names = zf.namelist()
+        names = [n.replace("\\", "/") for n in zf.namelist()]
         leaked = [n for n in names if n.startswith(".ops/") or any(m in n for m in forbidden)]
         assert leaked == [], leaked
-        assert "scripts/fractalpus_cli.py" in names
+        assert "fractalpus/cli.py" in names
+        assert "fractalpus/_plugin_root/scripts/fractalpus_cli.py" in names
+        colliding = [n for n in names if n.startswith(("scripts/", "hooks/"))]
+        assert colliding == [], f"Wheel leaks top-level colliding packages: {colliding}"
 
         meta_files = [n for n in names if n.endswith(".dist-info/METADATA")]
         assert len(meta_files) == 1, meta_files
@@ -409,10 +412,11 @@ def test_live_sdist_and_wheel_build_smoke(tmp_path: Path) -> None:
         ep_files = [n for n in names if n.endswith(".dist-info/entry_points.txt")]
         assert len(ep_files) == 1, ep_files
         ep_text = zf.read(ep_files[0]).decode("utf-8")
-        assert "fractalpus = scripts.fractalpus_cli:main" in ep_text
+        assert "fractalpus = fractalpus.cli:main" in ep_text
 
     with tarfile.open(sdists[0], "r:gz") as tf:
         sdist_names = tf.getnames()
         leaked_sdist = [n for n in sdist_names if any(m in n for m in forbidden)]
         assert leaked_sdist == [], leaked_sdist
         assert any(n.endswith("/scripts/fractalpus_cli.py") for n in sdist_names)
+        assert any(n.endswith("/fractalpus/cli.py") for n in sdist_names)

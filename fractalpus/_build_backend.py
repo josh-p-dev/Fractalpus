@@ -1,0 +1,350 @@
+"""In-tree PEP 517 build backend for Fractalpus (pure Python 3.10+ stdlib).
+
+Delegates metadata/editable builds to `setuptools.build_meta`, then injects the
+canonical plugin payload (root manifests, hooks, scripts, skills, rules, pcp,
+templates, examples, assets) into:
+  - Wheel: `fractalpus/_plugin_root/<rel_posix>` with regenerated PEP 376 RECORD
+  - Sdist: `<top_prefix>/<rel_posix>` with deterministic tar/gzip metadata
+
+Always writes to a fresh sibling temp archive and atomically swaps via
+`os.replace()` so repeated builds never append duplicate entries.
+"""
+from __future__ import annotations
+
+import base64
+import csv
+import gzip
+import hashlib
+import io
+import os
+import tarfile
+import tempfile
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from setuptools import build_meta as _setuptools_backend
+
+# Delegate standard PEP 517 hooks directly to setuptools.
+get_requires_for_build_wheel = _setuptools_backend.get_requires_for_build_wheel
+get_requires_for_build_sdist = _setuptools_backend.get_requires_for_build_sdist
+get_requires_for_build_editable = _setuptools_backend.get_requires_for_build_editable
+prepare_metadata_for_build_wheel = _setuptools_backend.prepare_metadata_for_build_wheel
+prepare_metadata_for_build_editable = _setuptools_backend.prepare_metadata_for_build_editable
+build_editable = _setuptools_backend.build_editable
+
+# Canonical plugin payload bundled into `fractalpus/_plugin_root/` and sdists.
+ROOT_FILES: tuple[str, ...] = (
+    "plugin.json",
+    "fractalpus.config.json",
+    "fractalpus.config.schema.json",
+    "hooks.json",
+)
+ROOT_DIRS: tuple[str, ...] = (
+    "hooks",
+    "scripts",
+    "skills",
+    "rules",
+    "pcp",
+    "templates",
+    "examples",
+    "assets",
+)
+
+EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".ops",
+        "__pycache__",
+        ".pytest_cache",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        "node_modules",
+    }
+)
+EXCLUDED_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo", ".pyd", ".tmp")
+
+_BUNDLE_PREFIX = "fractalpus/_plugin_root/"
+_ZIP_DATE_TIME = (2020, 1, 1, 0, 0, 0)
+_TAR_MTIME = 1577836800  # 2020-01-01T00:00:00Z
+_REGULAR_FILE_MODE = 0o644
+_ZIP_REGULAR_ATTR = (0o100000 | _REGULAR_FILE_MODE) << 16
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _is_excluded_dir(name: str) -> bool:
+    return name in EXCLUDED_DIR_NAMES or name.endswith(".egg-info")
+
+
+def _is_excluded_file(name: str) -> bool:
+    low = name.lower()
+    return low.endswith(EXCLUDED_SUFFIXES)
+
+
+def _should_exclude_sdist_member(rel_parts: tuple[str, ...]) -> bool:
+    """Exclude runtime/cache leaks from existing sdist members while preserving *.egg-info."""
+    if not rel_parts:
+        return False
+    for part in rel_parts[:-1]:
+        if part in (".ops", "__pycache__", ".pytest_cache", ".git"):
+            return True
+    last = rel_parts[-1]
+    if last in (".ops", "__pycache__", ".pytest_cache", ".git"):
+        return True
+    return _is_excluded_file(last)
+
+
+def _should_exclude_wheel_member(arcname: str) -> bool:
+    parts = [p for p in arcname.replace("\\", "/").split("/") if p]
+    if not parts:
+        return False
+    for part in parts[:-1]:
+        if _is_excluded_dir(part):
+            return True
+    return _is_excluded_file(parts[-1])
+
+
+def _iter_plugin_files(repo_root: Path) -> list[tuple[str, Path]]:
+    """Return sorted `(rel_posix, abs_path)` pairs for the canonical plugin bundle."""
+    collected: dict[str, Path] = {}
+
+    for rel_name in ROOT_FILES:
+        abs_path = repo_root / rel_name
+        if abs_path.is_file() and not _is_excluded_file(abs_path.name):
+            collected[rel_name] = abs_path
+
+    for root_dir_name in ROOT_DIRS:
+        base_dir = repo_root / root_dir_name
+        if not base_dir.is_dir():
+            continue
+        for current_root, dirnames, filenames in os.walk(base_dir):
+            dirnames[:] = sorted(d for d in dirnames if not _is_excluded_dir(d))
+            current_path = Path(current_root)
+            for fname in sorted(filenames):
+                if _is_excluded_file(fname):
+                    continue
+                abs_file = current_path / fname
+                rel_posix = abs_file.relative_to(repo_root).as_posix()
+                collected[rel_posix] = abs_file
+
+    return sorted(collected.items(), key=lambda item: item[0])
+
+
+def _record_digest(data: bytes) -> str:
+    digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+    return f"sha256={digest}"
+
+
+def _make_zip_info(arcname: str, *, external_attr: int = _ZIP_REGULAR_ATTR) -> zipfile.ZipInfo:
+    info = zipfile.ZipInfo(filename=arcname, date_time=_ZIP_DATE_TIME)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system = 3  # Unix
+    info.external_attr = external_attr
+    return info
+
+
+def _build_record_bytes(entries: list[tuple[str, bytes]], record_path: str) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=",", quotechar='"', lineterminator="\n")
+    for arcname, payload in entries:
+        writer.writerow([arcname, _record_digest(payload), str(len(payload))])
+    writer.writerow([record_path, "", ""])
+    return buf.getvalue().encode("utf-8")
+
+
+def _cleanup_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def build_wheel(
+    wheel_directory: str | os.PathLike[str],
+    config_settings: dict[str, Any] | None = None,
+    metadata_directory: str | os.PathLike[str] | None = None,
+) -> str:
+    """Build wheel via setuptools, then repack with `fractalpus/_plugin_root/*`."""
+    whl_name = _setuptools_backend.build_wheel(
+        wheel_directory,
+        config_settings=config_settings,
+        metadata_directory=metadata_directory,
+    )
+    whl_path = Path(wheel_directory) / whl_name
+    repo_root = _repo_root()
+    plugin_files = _iter_plugin_files(repo_root)
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".fractalpus-",
+        suffix=".whl.tmp",
+        dir=str(whl_path.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    try:
+        record_path: str | None = None
+        recorded_entries: list[tuple[str, bytes]] = []
+        written_names: set[str] = set()
+
+        with zipfile.ZipFile(whl_path, "r") as src_zf, zipfile.ZipFile(
+            tmp_path, "w", compression=zipfile.ZIP_DEFLATED
+        ) as dst_zf:
+            for item in src_zf.infolist():
+                norm_name = item.filename.replace("\\", "/")
+                if norm_name.endswith(".dist-info/RECORD") and norm_name.count("/") == 1:
+                    record_path = norm_name
+                    continue
+                if norm_name.startswith(_BUNDLE_PREFIX):
+                    continue
+                if item.is_dir():
+                    continue
+                if _should_exclude_wheel_member(norm_name):
+                    continue
+                if norm_name in written_names:
+                    continue
+
+                payload = src_zf.read(item.filename)
+                out_info = zipfile.ZipInfo(filename=norm_name, date_time=_ZIP_DATE_TIME)
+                out_info.compress_type = zipfile.ZIP_DEFLATED
+                out_info.create_system = item.create_system
+                out_info.external_attr = item.external_attr or _ZIP_REGULAR_ATTR
+                dst_zf.writestr(out_info, payload)
+                written_names.add(norm_name)
+                recorded_entries.append((norm_name, payload))
+
+            if record_path is None:
+                raise RuntimeError(f"Could not locate *.dist-info/RECORD inside {whl_path}")
+
+            for rel_posix, abs_path in plugin_files:
+                arcname = f"{_BUNDLE_PREFIX}{rel_posix}"
+                if arcname in written_names:
+                    continue
+                payload = abs_path.read_bytes()
+                out_info = _make_zip_info(arcname)
+                dst_zf.writestr(out_info, payload)
+                written_names.add(arcname)
+                recorded_entries.append((arcname, payload))
+
+            record_bytes = _build_record_bytes(recorded_entries, record_path)
+            dst_zf.writestr(_make_zip_info(record_path), record_bytes)
+
+        os.replace(tmp_path, whl_path)
+    except Exception:
+        _cleanup_quietly(tmp_path)
+        raise
+
+    return whl_name
+
+
+def _normalize_tar_name(name: str) -> str:
+    norm = name.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.rstrip("/")
+
+
+def build_sdist(
+    sdist_directory: str | os.PathLike[str],
+    config_settings: dict[str, Any] | None = None,
+) -> str:
+    """Build sdist via setuptools, then repack cleanly with canonical plugin files."""
+    sdist_name = _setuptools_backend.build_sdist(
+        sdist_directory,
+        config_settings=config_settings,
+    )
+    sdist_path = Path(sdist_directory) / sdist_name
+    repo_root = _repo_root()
+    plugin_files = _iter_plugin_files(repo_root)
+
+    default_prefix = (
+        sdist_name[: -len(".tar.gz")]
+        if sdist_name.endswith(".tar.gz")
+        else Path(sdist_name).stem
+    )
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".fractalpus-",
+        suffix=".tar.gz.tmp",
+        dir=str(sdist_path.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    try:
+        top_prefix: str | None = None
+        seen_names: set[str] = set()
+
+        with tarfile.open(sdist_path, "r:gz") as src_tf, open(tmp_path, "wb") as raw_out:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, mtime=0) as gz_out:
+                with tarfile.open(fileobj=gz_out, mode="w", format=tarfile.PAX_FORMAT) as dst_tf:
+                    for member in src_tf.getmembers():
+                        norm_name = _normalize_tar_name(member.name)
+                        if not norm_name:
+                            continue
+                        parts = tuple(p for p in norm_name.split("/") if p)
+                        if not parts:
+                            continue
+                        if top_prefix is None:
+                            top_prefix = parts[0]
+                        rel_parts = parts[1:] if parts[0] == top_prefix else parts
+                        if _should_exclude_sdist_member(rel_parts):
+                            continue
+                        if norm_name in seen_names:
+                            continue
+
+                        clean_info = tarfile.TarInfo(name=norm_name)
+                        clean_info.type = member.type
+                        clean_info.mode = member.mode
+                        clean_info.uid = 0
+                        clean_info.gid = 0
+                        clean_info.uname = ""
+                        clean_info.gname = ""
+                        clean_info.mtime = member.mtime
+                        clean_info.linkname = member.linkname
+                        clean_info.size = member.size
+
+                        if member.isfile():
+                            extracted = src_tf.extractfile(member)
+                            if extracted is None:
+                                continue
+                            data = extracted.read()
+                            clean_info.size = len(data)
+                            dst_tf.addfile(clean_info, io.BytesIO(data))
+                        elif member.isdir():
+                            clean_info.size = 0
+                            dst_tf.addfile(clean_info)
+                        else:
+                            dst_tf.addfile(clean_info)
+
+                        seen_names.add(norm_name)
+
+                    prefix = top_prefix or default_prefix
+                    for rel_posix, abs_path in plugin_files:
+                        arcname = f"{prefix}/{rel_posix}"
+                        if arcname in seen_names:
+                            continue
+                        data = abs_path.read_bytes()
+                        info = tarfile.TarInfo(name=arcname)
+                        info.type = tarfile.REGTYPE
+                        info.mode = _REGULAR_FILE_MODE
+                        info.uid = 0
+                        info.gid = 0
+                        info.uname = ""
+                        info.gname = ""
+                        info.mtime = _TAR_MTIME
+                        info.size = len(data)
+                        dst_tf.addfile(info, io.BytesIO(data))
+                        seen_names.add(arcname)
+
+        os.replace(tmp_path, sdist_path)
+    except Exception:
+        _cleanup_quietly(tmp_path)
+        raise
+
+    return sdist_name

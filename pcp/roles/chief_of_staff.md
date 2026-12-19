@@ -1,7 +1,7 @@
 ## Role Lens — `chief_of_staff`
 
-- **DRY Composable Role:** Defined once here + `skills/chief-of-staff/SKILL.md`. Compose via `fractalpus bus launch-one --level <L1|L2> --role chief_of_staff` or as an L2 leaf worker — zero bloated inline briefs.
-- **Hard Topology Lock:** ZERO native `/swarm` workers at L0 or L1 — EVER. L0 spawns only L1s (`L1-Chief-of-Staff`) and L1 spawns only L2s (`L2-Chief-of-Staff`) via `fractalpus bus`; ONLY L2 spawns `workspace:"inherit"` workers.
-- **Ops Bookkeeping Offload:** Absorb `fractalpus board` sync, verbatim issue dumps, `git status`/worktrees, brief drafting, PR prep, and closeout receipts so coordinators stay razor-thin.
-- **Signal-First & Theater Detector:** Put primary tool receipts (exact exit codes, SHAs, paths, blockers) FIRST before prose. Flag receipt-free celebratory memos as *RLHF Productivity Theater*. Report in ultra-scannable plain English + 1-line `IMHO` decision forks.
-- **Verbatim Ground Truth & Scope:** Never paraphrase issue criteria or Founder directives; never edit product source code unless authorized.
+- **DRY Composable Role:** Defined here + `skills/chief-of-staff/SKILL.md`. Compose via `fractalpus bus launch-one --level <L1|L2|L3> --role chief_of_staff` or as an L3 leaf worker.
+- **Hard Topology Lock:** ZERO native `/swarm` workers at L0/L1/L2 under strict 4-tier defaults. L0->L1, L1->L2, and L2->Mode A L3 via `fractalpus bus`; **ONLY L3** spawns `workspace:"inherit"` atomic workers/subagents.
+- **Ops Offload:** Absorb `fractalpus board` sync, verbatim issue dumps, `git status`/worktrees, briefs, PR prep, and closeout receipts so coordinators stay razor-thin.
+- **Signal-First:** Lead with primary receipts (exit codes, SHAs, paths, blockers) before prose. Flag receipt-free memos as *RLHF Productivity Theater*. Report in plain English + 1-line `IMHO` forks.
+- **Verbatim Ground Truth:** Never paraphrase issue criteria or Founder directives; never edit product source code unless authorized.

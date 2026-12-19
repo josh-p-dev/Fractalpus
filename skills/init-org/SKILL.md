@@ -1,51 +1,39 @@
 ---
 name: init-org
 description: >-
-  Bootstrap the Fractalpus Layer-2 project cartridge into any repository:
-  stamps a lean <1,000-token repo AGENTS.md (with Cross-Harness Universal Org
-  Kernel for Codex/Astra), .ops/MISSION.json, .ops/CURRENT.md (auto-injected by
-  SessionStart), .ops/fractalpus.json, and a portable .codex/ bridge.
+  Bootstrap Fractalpus Layer-2 cartridge into any repo: lean AGENTS.md,
+  .ops/MISSION.json, .ops/CURRENT.md, .ops/fractalpus.json, .codex/ bridge.
 ---
 
-# `/init-org` — Bootstrap Fractalpus Layer-2 Cartridge in Any Project
+# `/init-org` — Bootstrap Layer-2 Cartridge
 
-Use this skill (or the one-line CLI `fractalpus init <repo_dir>`) to wire a new or existing repository into **Fractalpus** cleanly — without duplicating Layer-1 plugin prose or leaving cross-harness CLI agents blind.
+Wire any repo into Fractalpus without duplicating plugin prose (`pcp/base.md`, `rules/AGENTS.md` stay canonical).
 
-## Fast 1-Command CLI Path
+## 1-Command CLI
 ```bash
 fractalpus init .
-```
-Or customize model tiers immediately in one command:
-```bash
 fractalpus preset balanced
 fractalpus models set --l0 gemini-4-neon-high --l1 gemini-4-neon-medium --l2 gemini-helium-high --l3 gemini-helium-medium --l3-subagent gemini-helium-low --worker gemini-helium-medium
 ```
 
 ## Manual / Agent-Guided Flow
+### Step 1: Discover Repo Ground Truth
+1. Inspect `git rev-parse --show-toplevel`, `AGENTS.md`, `GEMINI.md`, `.ops/`, `.codex/`, build/test manifests.
+2. Note `$ANTIGRAVITY_PROJECT_ID` for `.ops/fractalpus.json` and `fractalpus bus`.
+3. Ask Founder only for missing facts: 1-2 sentence vision, active milestone, `safety_rails.forbidden_path_patterns`.
 
-### Step 1: Discover Repo Ground Truth (Read-Only First)
-1. Inspect the repository root (`git rev-parse --show-toplevel`, existing `AGENTS.md`, `GEMINI.md`, `.ops/`, `.codex/`, build/test manifests like `Cargo.toml`, `package.json`, `pyproject.toml`).
-2. Check `$ANTIGRAVITY_PROJECT_ID` (if set) so `.ops/fractalpus.json` records the project UUID cleanly for `fractalpus bus`.
-3. Ask the Founder only for missing facts you cannot infer from the repo: 1-2 sentence North-Star Vision, active milestone, and any hard stack/path/spend locks (`safety_rails.forbidden_path_patterns`).
+### Step 2: Stamp the 5 Cartridge Files
+Never silently delete existing `AGENTS.md` safety rules; migrate and verify coverage first.
 
-### Step 2: Stamp the 5 Layer-2 Cartridge Files
-If `AGENTS.md` already exists, **never silently delete existing safety rules** — migrate project-specific invariants into the lean template and verify 100% coverage before replacing.
+1. **`<repo>/AGENTS.md` (`<= 4.5 KB`):** Compact Cross-Harness Org Kernel (Codex does not expand `@include`) pointing to `pcp/base.md`, `rules/AGENTS.md`, and `.ops/fractalpus.json` tiers (`models.l0,l1,l2,l3,l3_subagent,worker,subagent,peer_sniper`).
+2. **`<repo>/.ops/fractalpus.json`:** Minimal overlay inheriting plugin `fractalpus.config.json` (project ID, `github.repo`, `github.peer_swarms`, `worktree_root`, `models`, `banned_models`, `shift_budgets`, `safety_rails`).
+3. **`.ops/MISSION.json`, `.ops/CURRENT.md`, `.ops/pcp/project.md`, `.ops/.gitignore`:**
+   - `MISSION.json`: `status: "active"`, `scope_repo: "."`, `revision: 1`, `authorized_by: "founder"`, `superseded_by: null`.
+   - `CURRENT.md` (`<= 80` lines): Goal, Active Fronts, Recent Landings, Blockers, Next Decision.
+   - `pcp/project.md` (`<= 1.5 KB`): Overlay for `/pcp` `5x8` matrix (`l0,l1,l2,l3,worker` x 8 roles).
+   - `.gitignore`: Ignore `shifts/` and `worktrees/`.
+4. **`.codex/` bridge:** Copy `templates/codex_run_hook.py` -> `.codex/run_hook.py` and `templates/codex_hooks.json` -> `.codex/hooks.json` (UTF-8 no BOM; no hardcoded usernames).
+5. **Culture ledger (optional):** `.ops/GRAVEYARD.md`, `.ops/SCOREBOARD.md` (`/borax-party`).
 
-1. **`<repo>/AGENTS.md` (Target: `<= 4.5 KB` / `~1,000` tokens):**
-   Codex CLI reads `<repo>/AGENTS.md` and `<repo>/.agents/skills/` directly (no `@include` expansion), so inline a compact **Cross-Harness Org Kernel**: Honesty Ladder, Anti-Monkey-Paw, Safety Rails, and a pointer to `.ops/fractalpus.json` for config-driven model tiers (`models.l0`, `models.l1`, `models.l2`, `models.l3`, `models.l3_subagent`, `models.worker`, `models.subagent`, `models.peer_sniper`).
-2. **`<repo>/.ops/fractalpus.json` (Per-Repo Config Overlay):**
-   Inherits every default from the plugin's `fractalpus.config.json` (and optional `~/.config/fractalpus/config.json`) and overrides only what this repository needs (project ID, `github.repo`, `github.peer_swarms`, `worktree_root`, `models`, `banned_models`, `shift_budgets`, `safety_rails`).
-3. **`<repo>/.ops/MISSION.json`, `<repo>/.ops/CURRENT.md`, `<repo>/.ops/pcp/project.md` & `.ops/.gitignore`:**
-   - `.ops/MISSION.json`: `status: "active"`, `scope_repo: "."`, `revision: 1`, `authorized_by: "founder"`, `superseded_by: null`.
-   - `.ops/CURRENT.md` (`<= 80` lines): Current Goal, Active Fronts & Owners, Verified Recent Landings, Active Blockers, Next Decision Needed.
-   - `.ops/pcp/project.md` (`<= 1.5 KB`): Compact project-specific post-compaction overlay composed automatically by `/pcp` across the `5x8` PCP matrix (5 levels `l0, l1, l2, l3, worker` x 8 roles).
-   - `.ops/.gitignore`: Add `shifts/` and `worktrees/` so local runtime state never dirties `git status`.
-4. **Portable Cross-Harness Bridge (`<repo>/.codex/`):**
-   - Copy `<PLUGIN_ROOT>/templates/codex_run_hook.py` -> `<repo>/.codex/run_hook.py` and `<PLUGIN_ROOT>/templates/codex_hooks.json` -> `<repo>/.codex/hooks.json` (UTF-8 **without BOM**).
-   - `run_hook.py` resolves `guard_universal_safety.py` across `FRACTALPUS_ROOT`, `.agents/plugins/fractalpus/hooks/`, and `~/.gemini/config/plugins/fractalpus/hooks/` — zero hardcoded usernames in git!
-5. **Optional Culture Ledger:** Starter `<repo>/.ops/GRAVEYARD.md` and `<repo>/.ops/SCOREBOARD.md` (see `/borax-party`).
-
-### Step 3: Verify Before Declaring Done
-1. Run `fractalpus doctor` (or `python <PLUGIN_ROOT>/hooks/session_start.py --self-test`).
-2. Confirm `<repo>/AGENTS.md` is lean and zero secrets or machine-local paths leaked into tracked files.
-3. Summarize the stamped files and open a clean feature-branch PR.
+### Step 3: Verify
+Run `fractalpus doctor` (or `python <PLUGIN_ROOT>/hooks/session_start.py --self-test`), confirm zero leaked secrets/local paths, and open a feature-branch PR.

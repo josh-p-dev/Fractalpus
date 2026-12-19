@@ -1,6 +1,8 @@
 # Contributing to Fractalpus
 
-Thank you for contributing to **Fractalpus** (*Octopus fractalis agenticus*), an MIT-licensed, zero-dependency multi-level agent organization OS.
+Thank you for contributing to **Fractalpus** (*Octopus fractalis agenticus*), an MIT-licensed, zero-dependency multi-level agent organization OS (`v1.4.0`).
+
+For full installation, CLI reference, 4-tier topology, configuration schema, and Wave 7 details, see [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md).
 
 ## Prerequisites
 
@@ -24,22 +26,70 @@ On Windows PowerShell 5.1, run commands one per line or separated by `;` rather 
 Run the same checks enforced by `.github/workflows/ci.yml`:
 
 ```bash
-pytest -v
+python -B -m pytest -q
 fractalpus doctor
-python -B scripts/org_bus.py --self-test
-python -B scripts/gh_board.py --self-test
+fractalpus bus --self-test
+fractalpus board --self-test
 python -B hooks/guard_universal_safety.py --self-test
 python -B scripts/check_public_hygiene.py
 ```
 
-*(If `fractalpus` is not on your `PATH`, invoke `python -B scripts/fractalpus_cli.py doctor`.)*
+*(If `fractalpus` is not on your `PATH`, invoke `python -m fractalpus.cli <command>`.)*
 
 ## Engineering Principles
 
 1. **Zero Runtime Dependencies:** Core code in `scripts/` and `hooks/` must use only the Python 3.10+ standard library. Keep `dependencies = []` in `pyproject.toml`. Test-only dependencies belong under `[project.optional-dependencies].dev`.
 2. **Cross-OS Compatibility:** Support **Ubuntu (Linux)**, **Windows (PowerShell 5.1+)**, and **macOS**. Use `pathlib.Path` for file operations, explicit UTF-8 encoding (`encoding="utf-8"`), and cross-platform CLI invocations. Avoid assuming POSIX-only shell syntax in workflows, hooks, or scripts.
 3. **Single Source of Truth:** Read configuration via `scripts/config_loader.py` rather than hardcoding model slugs, budgets, or topology rules. When updating config defaults, keep `fractalpus.config.json`, `fractalpus.config.schema.json`, presets in `examples/`, and docs in sync.
-4. **Honesty & Real Verification:** Report exact test and command outputs. Never weaken tests or add toy fixtures just to make a check pass.
+4. **Native `fractalpus` CLI Only:** Document and use native `fractalpus` CLI commands (`fractalpus bus`, `fractalpus board`, `fractalpus metrics`, `fractalpus doctor`, etc.) in guides, skills, and contributor workflows.
+5. **Honesty & Real Verification:** Report exact test and command outputs. Never weaken tests or add toy fixtures just to make a check pass. Clearly distinguish shipped files from staged config schemas or sibling-Epic roadmap items.
+
+## Strict 4-Tier Topology & Worktree Discipline
+
+Fractalpus `v1.4.0` enforces a strict 4-tier architecture by default (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
+
+```text
+L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents
+```
+
+- **L0, L1, and L2** coordinate, plan, and delegate downward via `fractalpus bus launch-one --level <L1|L2|L3> ...` — they do not spawn native `/swarm` workers for product code edits.
+- **Top-Level Mode A L3** is the execution tier that spawns native `/swarm` atomic subagents (`l3-impl`, `l3-test`, `l3-docs`, and read-only `l3-verifier`/`l3-skeptic`). `L4+` is hard-blocked.
+- **Worktree Discipline:** Keep git worktrees off OS system drives where configured (`paths.worktree_root`). Use disjoint owned file globs per slice, never edit outside your assigned worktree, and clean up merged worktrees with `git worktree remove <path>` (never `rm -rf`).
+
+## Working With GitHub Issues & Multi-Level Swarms
+
+Fractalpus uses GitHub Issues (Epics, native Sub-Issues, status labels, and PR-to-Issue gates) as its shared coordination board:
+
+```bash
+# Inspect live Epics, queues, and active tickets
+fractalpus board board
+
+# Audit board drift and orphans with remediation hints
+fractalpus board audit
+
+# Create a Sub-Issue under an Epic
+fractalpus board create --title "Describe task" --epic <EPIC_NUMBER>
+
+# Transition ticket status on claim and PR open
+fractalpus board transition --issue <ISSUE_NUMBER> --status in-progress
+fractalpus board transition --issue <ISSUE_NUMBER> --status in-review --comment "PR #<PR> (<head-SHA>)"
+
+# Close after merge with the exact main SHA
+fractalpus board close --issue <ISSUE_NUMBER> --comment "Merged in #<PR> (<main-SHA>)"
+```
+
+When orchestrating multi-level shifts with `fractalpus bus`:
+
+```bash
+# Inspect the live 4-tier ASCII tree
+fractalpus bus status --tree
+
+# Bind shifts to an open Epic/Sub-Issue and validate DONE.json before closeout
+fractalpus bus validate --kind done --file <path>/DONE.json
+
+# Wait reactively instead of polling loops
+fractalpus bus watch
+```
 
 ## Branch & Pull Request Workflow
 
@@ -50,39 +100,17 @@ python -B scripts/check_public_hygiene.py
 - Ensure all CI matrix checks (`ubuntu-latest`, `windows-latest`, `macos-latest` across Python `3.10`, `3.12`, and `3.13`) pass before merge.
 - After merge, fast-forward your local `main` branch (`git pull --ff-only origin main`) and remove merged worktrees with `git worktree remove <path>`.
 
-## Public MIT Hygiene Rules
+## Pre-PR Hygiene, Parity & Doc-Sync Checklist
 
-Before opening a PR, run `python -B scripts/check_public_hygiene.py`. Contributions must NOT contain:
+Before opening a PR, confirm:
 
-- **Personal filesystem paths** (e.g., `<USER_HOME>`-specific absolute paths with real usernames on Windows, macOS, or Linux). Use placeholders like `<USER_HOME>`, `$HOME`, `%USERPROFILE%`, or `pathlib.Path.home()`.
-- **Secrets, tokens, API keys, or credentials** (never commit `.env` files, personal access tokens, or private keys).
-- **Private/internal network addresses** (avoid RFC1918 LAN IPs or internal hostnames).
-- **Local runtime artifacts** (`.ops/`, `__pycache__/`, `*.pyc`, `dist/`, `build/`, `.pytest_cache/`).
-- **Version drift:** When cutting a release, keep `[project].version` in `pyproject.toml`, `"version"` in `plugin.json`, `CHANGELOG.md`, and the Git tag (`vX.Y.Z`) strictly aligned.
-
-## Working With GitHub Issues & Multi-Level Swarms
-
-Fractalpus uses GitHub Issues (Epics, native Sub-Issues, status labels, and PR-to-Issue gates) as its shared coordination board:
-
-```bash
-# Inspect live Epics, queues, and active tickets
-python -B scripts/gh_board.py board
-
-# Create a Sub-Issue under an Epic
-python -B scripts/gh_board.py create --title "Describe task" --epic <EPIC_NUMBER>
-
-# Transition ticket status on claim and PR open
-python -B scripts/gh_board.py transition --issue <ISSUE_NUMBER> --status in-progress
-python -B scripts/gh_board.py transition --issue <ISSUE_NUMBER> --status in-review --comment "PR #<PR> (<head-SHA>)"
-
-# Close after merge with the exact main SHA
-python -B scripts/gh_board.py close --issue <ISSUE_NUMBER> --comment "Merged in #<PR> (<main-SHA>)"
-```
-
-When orchestrating multi-level shifts (`L0 -> L1 -> L2`) with `scripts/org_bus.py`:
-- Keep git worktrees off OS system drives where configured (`paths.worktree_root`).
-- Bind shifts to an open Epic/Sub-Issue (`--epic` / `--issue`) and sync status transitions before validating `DONE.json` (`python -B scripts/org_bus.py validate --kind done --file <path>/DONE.json`).
-- Use event-driven waiting (`org_bus.py watch`) instead of polling loops.
+- [ ] `python -B -m pytest -q` passes with zero regressions.
+- [ ] `python -B scripts/check_public_hygiene.py` exits `0` (zero leaks, version/schema parity, and doc-sync parity).
+- [ ] **No personal filesystem paths** (use placeholders like `<USER_HOME>`, `$HOME`, `%USERPROFILE%`, or `pathlib.Path.home()`).
+- [ ] **No secrets, tokens, API keys, credentials, or private RFC1918 LAN IPs**.
+- [ ] **No local runtime artifacts** (`.ops/`, `__pycache__/`, `*.pyc`, `dist/`, `build/`, `.pytest_cache/`).
+- [ ] **Version parity:** When cutting a release, keep `[project].version` in `pyproject.toml`, `"version"` in `plugin.json`, `## [X.Y.Z]` in `CHANGELOG.md`, `docs/AGENT-SETUP.md`, and the Git tag (`vX.Y.Z`) strictly aligned.
+- [ ] **Doc-sync parity:** Changes to top-level `fractalpus` CLI commands, `pcp/levels/*.md`, `pcp/roles/*.md`, or `skills/*/SKILL.md` are reflected in `README.md`, `llms.txt`, and `docs/AGENT-SETUP.md`.
 
 ## Releases
 

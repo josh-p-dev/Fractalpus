@@ -243,6 +243,20 @@ def _try_load_migrations_module() -> Any | None:
         return None
 
 
+def _try_load_profiler_module() -> Any | None:
+    """Import scripts/repo_profiler.py from the active plugin root when available."""
+    plugin_root = find_plugin_root()
+    scripts_dir = str(plugin_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import repo_profiler  # type: ignore[import-not-found]
+
+        return repo_profiler
+    except Exception:
+        return None
+
+
 def _load_effective_config(repo_dir: Path | None = None, config_path: Path | None = None) -> dict[str, Any]:
     plugin_root = find_plugin_root()
     loaded = _try_load_config_module(repo_dir=repo_dir, config_path=config_path)
@@ -658,6 +672,36 @@ def cmd_init(args: argparse.Namespace) -> int:
         preset_answer = _prompt_with_default(preset_label, preset_name)
         preset_name = preset_answer
 
+    # 0. Optional repo auto-profiling (--auto)
+    profiler_mod: Any | None = None
+    auto_profile: dict[str, Any] | None = None
+    auto_summary: dict[str, Any] | None = None
+    if getattr(args, "auto", False):
+        profiler_mod = _try_load_profiler_module()
+        if profiler_mod is None or not callable(getattr(profiler_mod, "profile_repo", None)):
+            print("error: repo profiler module (scripts/repo_profiler.py) is unavailable", file=sys.stderr)
+            return 1
+        auto_profile = profiler_mod.profile_repo(repo_dir)
+        mono = auto_profile.get("monorepo") if isinstance(auto_profile.get("monorepo"), dict) else {}
+        cmds = auto_profile.get("commands") if isinstance(auto_profile.get("commands"), dict) else {}
+        auto_summary = {
+            "primary_stack": str(auto_profile.get("primary_stack") or "Generic"),
+            "languages": list(auto_profile.get("languages") or []),
+            "frameworks": list(auto_profile.get("frameworks") or []),
+            "package_managers": list(auto_profile.get("package_managers") or []),
+            "commands": {
+                "build": list(cmds.get("build") or []),
+                "test": list(cmds.get("test") or []),
+                "lint": list(cmds.get("lint") or []),
+                "typecheck": list(cmds.get("typecheck") or []),
+            },
+            "monorepo": {
+                "is_monorepo": bool(mono.get("is_monorepo", False)),
+                "tool": str(mono.get("tool") or ""),
+                "workspaces": list(mono.get("workspaces") or []),
+            },
+        }
+
     # 1. .ops/fractalpus.json (kept portable — never receives machine-local path overrides)
     cfg_target = ops_dir / "fractalpus.json"
     if preset_name:
@@ -676,6 +720,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     cfg["github"] = gh_section
 
     if args.force or not cfg_target.is_file():
+        if auto_summary is not None:
+            if args.force and cfg_target.is_file() and not preset_name:
+                try:
+                    existing_cfg = _read_json(cfg_target)
+                except Exception:
+                    existing_cfg = None
+                if isinstance(existing_cfg, dict):
+                    cfg = _deep_merge(cfg, existing_cfg)
+            cfg["repo_profile"] = auto_summary
         _atomic_write_json(cfg_target, cfg)
         print(f"wrote {cfg_target}")
     else:
@@ -734,10 +787,23 @@ def cmd_init(args: argparse.Namespace) -> int:
             continue
         if overwrite or not dst.is_file():
             rendered = _render_template(src.read_text(encoding="utf-8"), tmpl_vars)
+            if auto_profile is not None and profiler_mod is not None and dst.name == "AGENTS.md":
+                head, sep, _tail = rendered.partition("## 3. Project-Specific Rules")
+                if sep:
+                    rendered = head + profiler_mod.render_agents_project_rules(auto_profile)
             _atomic_write_text(dst, rendered)
             print(f"wrote {dst}")
         else:
             print(f"kept  {dst} (use --force to overwrite)")
+
+    # 2b. Optional .ops/pcp/project.md overlay (--auto)
+    if auto_profile is not None and profiler_mod is not None:
+        pcp_project_path = ops_dir / "pcp" / "project.md"
+        if args.force or not pcp_project_path.is_file():
+            _atomic_write_text(pcp_project_path, profiler_mod.render_project_pcp_md(auto_profile))
+            print(f"wrote {pcp_project_path}")
+        else:
+            print(f"kept  {pcp_project_path} (use --force to overwrite)")
 
     # 3. Optional .codex/ hooks
     if args.codex_hooks:
@@ -756,6 +822,13 @@ def cmd_init(args: argparse.Namespace) -> int:
                 print(f"wrote {dst}")
             else:
                 print(f"kept  {dst} (use --force to overwrite)")
+
+    _mig = _try_load_migrations_module()
+    if _mig is not None and callable(getattr(_mig, "register_fleet_repo", None)):
+        try:
+            _mig.register_fleet_repo(repo_dir, name=project_name)
+        except Exception:
+            pass
 
     print(f"Fractalpus initialized in {repo_dir}")
     return 0
@@ -1398,6 +1471,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--worktree-root", dest="worktree_root", help="Write machine-local paths.worktree_root into .ops/fractalpus.local.json.")
     p_init.add_argument("--ops-runtime-dir", dest="ops_runtime_dir", help="Write machine-local paths.ops_runtime_dir into .ops/fractalpus.local.json.")
     p_init.add_argument("--interactive", action="store_true", help="Run interactive setup prompts (EOF falls back to defaults).")
+    p_init.add_argument("--auto", action="store_true", help="Auto-profile the repo and tailor .ops/pcp/project.md, AGENTS.md rules, and .ops/fractalpus.json.")
     p_init.add_argument("--preset", help="Optional preset name from examples/ to apply to .ops/fractalpus.json.")
     p_init.add_argument("--codex-hooks", action="store_true", help="Also stamp .codex/hooks.json and .codex/run_hook.py.")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing stamped files.")

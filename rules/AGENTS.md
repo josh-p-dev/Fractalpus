@@ -21,6 +21,10 @@ Never hardcode model IDs — resolve via `scripts/config_loader.py` from `fracta
   - Offload board sync, verbatim issues, briefs, worktrees, and PR prep to `chief_of_staff` (`/chief-of-staff`, `/ops-delegate`): L0 launches `fractalpus bus launch-one --level L1 --role chief_of_staff`; L1 launches `--level L2 --role chief_of_staff`; L2 launches `--level L3 --role chief_of_staff --auto-role-layer`.
   - Run `/research-plan` (Phase 1 read-only scouts -> disjoint `plan.md`, contract-first, Prior-Art Pyramid + graveyard scan) before non-trivial multi-L1/L2/L3 coding (escape hatch: 1-file `--sniper` hotfix).
   - Run `/rsi-loop` (*"Friction is a gift. Signal-to-noisemaxx... Reduce, Reuse, Recycle."*) to fold wave friction into minimal, MAST-tagged PRs and delete superseded rules. Wait reactively via `fractalpus bus watch` (`WaitMsBeforeAsync=500`) or `swarm_wait` — never LLM polling loops.
+- **Work Efficiently (Batch Every Turn):**
+  - Batch all independent searches, reads, and edits/writes in parallel in the same turn (read whole files within limits, or substantial ranges + headers if editing).
+  - Combine dependent steps and independent checks into one shell call (`&&` / `;` on POSIX/`pwsh`; `;` + `$LASTEXITCODE` on Windows PowerShell 5.1 — never `&&` in PS 5.1).
+  - Never one call per turn; never re-read unchanged content; fix all reported errors before re-running; never skip checks or re-run passing tests without new edits.
 
 ## 4. Hard Safety Rails & Board Sync
 1. Zero secrets, credentials, or `safety_rails.forbidden_path_patterns` access.

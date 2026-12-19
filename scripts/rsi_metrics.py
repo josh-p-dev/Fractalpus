@@ -3,7 +3,7 @@
 Pure Python 3.10+ standard library, zero external dependencies, cross-OS.
 
 CLI usage:
-    python -B scripts/rsi_metrics.py [--ops-dir PATH] [--json | --markdown] [--out PATH] [--min-samples N]
+    python -B scripts/rsi_metrics.py [--ops-dir PATH] [--format {text,json,md,html} | --json | --markdown] [--out PATH] [--min-samples N]
     python -B scripts/rsi_metrics.py --self-test
 
 Exit codes:
@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import fnmatch
+import html as _html
 import json
 import math
 import os
@@ -1827,6 +1828,250 @@ def recommend_role_overrides(
     }
 
 
+def _natural_wave_key(name: str) -> tuple[tuple[int, int | str], ...]:
+    """Sort wave names naturally so wave2 precedes wave10."""
+    parts = re.split(r"(\d+)", str(name).lower())
+    return tuple((0, int(tok)) if tok.isdigit() else (1, tok) for tok in parts if tok)
+
+
+def levenshtein_distance(a: str, b: str, *, max_dist: int | None = None) -> int:
+    """Compute Levenshtein edit distance with optional early-exit cutoff."""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if max_dist is not None and abs(la - lb) > max_dist:
+        return max_dist + 1
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    if la > lb:
+        a, b = b, a
+        la, lb = lb, la
+    prev = list(range(la + 1))
+    for j in range(1, lb + 1):
+        bj = b[j - 1]
+        cur = [j] + [0] * la
+        row_min = cur[0]
+        for i in range(1, la + 1):
+            cost = 0 if a[i - 1] == bj else 1
+            val = min(prev[i] + 1, cur[i - 1] + 1, prev[i - 1] + cost)
+            cur[i] = val
+            if val < row_min:
+                row_min = val
+        if max_dist is not None and row_min > max_dist:
+            return max_dist + 1
+        prev = cur
+    return prev[la]
+
+
+def detect_parent_cid_anomalies(
+    records_map: dict[str, dict[str, Any]],
+    *,
+    max_typo_distance: int = 3,
+) -> list[dict[str, Any]]:
+    """Detect missing or near-miss typo parent_conversation_id references.
+
+    Excludes root L0 cards (whose parent may be null/empty or an external root label).
+    """
+    real_cids = sorted(cid for cid in records_map if not cid.startswith("unlinked:"))
+    known_cids = set(records_map.keys())
+    anomalies: list[dict[str, Any]] = []
+
+    for cid in sorted(records_map):
+        rec = records_map[cid]
+        parent = str(rec.get("parent_conversation_id") or "").strip()
+        if not parent or parent in known_cids:
+            continue
+        if _norm_level(rec.get("level")) == "L0":
+            continue
+
+        best_cid: str | None = None
+        best_dist: int | None = None
+        for cand in real_cids:
+            if cand == cid:
+                continue
+            dist = levenshtein_distance(parent, cand, max_dist=max_typo_distance)
+            if 0 < dist <= max_typo_distance:
+                if best_dist is None or dist < best_dist or (dist == best_dist and cand < (best_cid or "")):
+                    best_dist = dist
+                    best_cid = cand
+
+        if best_cid is not None and best_dist is not None:
+            anomalies.append({
+                "conversation_id": cid,
+                "slot": rec.get("slot") or None,
+                "wave": rec.get("wave") or "root",
+                "level": rec.get("level") or None,
+                "parent_conversation_id": parent,
+                "kind": "near_miss_typo",
+                "suggested_parent_cid": best_cid,
+                "edit_distance": best_dist,
+            })
+        else:
+            anomalies.append({
+                "conversation_id": cid,
+                "slot": rec.get("slot") or None,
+                "wave": rec.get("wave") or "root",
+                "level": rec.get("level") or None,
+                "parent_conversation_id": parent,
+                "kind": "unknown_parent",
+                "suggested_parent_cid": None,
+                "edit_distance": None,
+            })
+
+    return anomalies
+
+
+def compute_wave_deltas(waves_metrics: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compute deterministic consecutive wave-over-wave RSI velocity and ROI deltas."""
+    ordered = sorted(waves_metrics.keys(), key=_natural_wave_key)
+    deltas: list[dict[str, Any]] = []
+
+    def _sub_float(a: Any, b: Any, ndigits: int) -> float | None:
+        if _is_number(a) and _is_number(b):
+            return round(float(b) - float(a), ndigits)
+        return None
+
+    for idx in range(len(ordered) - 1):
+        from_w = ordered[idx]
+        to_w = ordered[idx + 1]
+        fm = waves_metrics[from_w]
+        tm = waves_metrics[to_w]
+        fdt = fm.get("depth_telemetry") or {}
+        tdt = tm.get("depth_telemetry") or {}
+        deltas.append({
+            "from_wave": from_w,
+            "to_wave": to_w,
+            "delta_l3_utilization_pct": _sub_float(fdt.get("l3_utilization_pct"), tdt.get("l3_utilization_pct"), 1),
+            "delta_verifier_separation_rate": _sub_float(
+                fdt.get("verifier_separation_rate"),
+                tdt.get("verifier_separation_rate"),
+                1,
+            ),
+            "delta_cost_per_verified_slice": _sub_float(
+                fdt.get("cost_per_verified_slice"),
+                tdt.get("cost_per_verified_slice"),
+                4,
+            ),
+            "delta_conversations_total": int(tm.get("conversations_total") or 0) - int(fm.get("conversations_total") or 0),
+            "delta_max_tree_depth": int(tdt.get("max_tree_depth") or 0) - int(fdt.get("max_tree_depth") or 0),
+        })
+    return deltas
+
+
+def _normalize_tree_records(
+    records: dict[str, dict[str, Any]] | list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    by_cid: dict[str, dict[str, Any]] = {}
+    items = records.values() if isinstance(records, dict) else records
+    for rec in items:
+        if not isinstance(rec, dict):
+            continue
+        cid = str(rec.get("conversation_id") or "").strip()
+        if cid:
+            by_cid[cid] = rec
+    return by_cid
+
+
+def _tree_node_sort_key(rec: dict[str, Any]) -> tuple[int, tuple[tuple[int, int | str], ...], str, str, str]:
+    lvl = _norm_level(rec.get("level"))
+    lvl_rank = _LEVEL_BASE_DEPTH.get(lvl, 9)
+    wave_key = _natural_wave_key(str(rec.get("wave") or "root"))
+    ts = str(rec.get("launch_utc") or rec.get("created_utc") or "")
+    slot = str(rec.get("slot") or "")
+    cid = str(rec.get("conversation_id") or "")
+    return (lvl_rank, wave_key, ts, slot, cid)
+
+
+def _format_tree_node_label(rec: dict[str, Any]) -> str:
+    cid = str(rec.get("conversation_id") or "")
+    name = str(rec.get("slot") or "").strip() or (cid[:8] if cid else "unknown")
+    lvl = _norm_level(rec.get("level")) or "?"
+    role = _norm_role(rec.get("composable_role")) or _norm_role(rec.get("role")) or "?"
+    model = str(rec.get("model") or "").strip() or "unrecorded"
+    status = str(rec.get("status") or "").strip().lower() or (
+        "handed_off" if rec.get("has_handoff") else "in_progress"
+    )
+    return f"{name} [{lvl}/{role} | {model} | {status}]"
+
+
+def _build_tree_structure(
+    records: dict[str, dict[str, Any]] | list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]], list[str]]:
+    by_cid = _normalize_tree_records(records)
+    children: dict[str, list[str]] = {}
+    roots: list[str] = []
+
+    for cid, rec in by_cid.items():
+        parent = str(rec.get("parent_conversation_id") or "").strip()
+        if not parent or parent not in by_cid or parent == cid:
+            roots.append(cid)
+        else:
+            children.setdefault(parent, []).append(cid)
+
+    roots.sort(key=lambda c: _tree_node_sort_key(by_cid[c]))
+    for parent in children:
+        children[parent].sort(key=lambda c: _tree_node_sort_key(by_cid[c]))
+
+    # Ensure pure cycle components (no external root) are still attached deterministically.
+    reachable: set[str] = set()
+    stack = list(roots)
+    while stack:
+        cur = stack.pop()
+        if cur in reachable:
+            continue
+        reachable.add(cur)
+        stack.extend(children.get(cur, ()))
+    remaining = sorted((c for c in by_cid if c not in reachable), key=lambda c: _tree_node_sort_key(by_cid[c]))
+    for cid in remaining:
+        if cid in reachable:
+            continue
+        roots.append(cid)
+        stack = [cid]
+        while stack:
+            cur = stack.pop()
+            if cur in reachable:
+                continue
+            reachable.add(cur)
+            stack.extend(children.get(cur, ()))
+
+    return by_cid, children, roots
+
+
+def render_ascii_tree(records: dict[str, dict[str, Any]] | list[dict[str, Any]]) -> str:
+    """Render a cycle-safe pure-ASCII L0 -> L1 -> L2 -> L3 hierarchy tree."""
+    by_cid, children, roots = _build_tree_structure(records)
+    if not by_cid:
+        return "(no conversations)"
+
+    lines: list[str] = []
+    expanded: set[str] = set()
+
+    def _walk(cid: str, prefix: str, is_last: bool, is_root: bool, ancestors: set[str]) -> None:
+        label = _format_tree_node_label(by_cid[cid])
+        connector = "" if is_root else ("\\-- " if is_last else "|-- ")
+        if cid in ancestors:
+            lines.append(f"{prefix}{connector}{label} [CYCLE]")
+            return
+        if cid in expanded:
+            lines.append(f"{prefix}{connector}{label} [REF]")
+            return
+        lines.append(f"{prefix}{connector}{label}")
+        expanded.add(cid)
+        next_prefix = "" if is_root else (prefix + ("    " if is_last else "|   "))
+        kids = children.get(cid, [])
+        next_anc = ancestors | {cid}
+        for idx, kid in enumerate(kids):
+            _walk(kid, next_prefix, idx == len(kids) - 1, False, next_anc)
+
+    for idx, root_cid in enumerate(roots):
+        if root_cid in expanded:
+            continue
+        _walk(root_cid, "", idx == len(roots) - 1, True, set())
+    return "\n".join(lines)
+
+
 def _strip_internal_fields(metrics: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in metrics.items() if not k.startswith("_")}
 
@@ -1852,7 +2097,7 @@ def build_report(
             wave_groups.setdefault(w, []).append(r)
 
     waves_metrics: dict[str, dict[str, Any]] = {}
-    for w in sorted(wave_groups):
+    for w in sorted(wave_groups, key=_natural_wave_key):
         waves_metrics[w] = _compute_group_metrics(
             wave_groups[w],
             scope=f"wave:{w}",
@@ -1883,6 +2128,8 @@ def build_report(
     overall_metrics["window_note"] = "Computed per wave only (root/L0 shifts excluded from wave wall-clock and parallelism)."
 
     recommendations = _build_recommendations(waves_metrics, root_metrics, overall_metrics, all_recs)
+    wave_deltas = compute_wave_deltas(waves_metrics)
+    parent_cid_anomalies = detect_parent_cid_anomalies(records_map)
     role_scorecards = build_role_scorecards(all_recs, min_samples=min_samples)
     recommended_role_overrides = recommend_role_overrides(
         role_scorecards,
@@ -1930,6 +2177,8 @@ def build_report(
         "overall": _strip_internal_fields(overall_metrics),
         "root": _strip_internal_fields(root_metrics),
         "waves": {k: _strip_internal_fields(v) for k, v in waves_metrics.items()},
+        "wave_deltas": wave_deltas,
+        "parent_cid_anomalies": parent_cid_anomalies,
         "recommendations": recommendations,
         "role_scorecards": role_scorecards,
         "recommended_role_overrides": recommended_role_overrides,
@@ -2021,7 +2270,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         "| --- | ---: | ---: | --- | ---: | ---: | ---: | --- |",
     ])
     if waves:
-        for wname, wm in sorted(waves.items()):
+        for wname in sorted(waves, key=_natural_wave_key):
+            wm = waves[wname]
             pf = f"{wm['parallelism_factor']:.2f}x" if wm["parallelism_factor"] is not None else "N/A"
             pk = str(wm["max_concurrent_shifts"]) if wm["max_concurrent_shifts"] is not None else "N/A"
             cov = f"{wm['paired_duration_coverage']['recorded']}/{wm['paired_duration_coverage']['total']}"
@@ -2060,11 +2310,40 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
 
     lines.append(_dt_row("overall", ov_dt))
-    for wname, wm in sorted(waves.items()):
+    for wname in sorted(waves, key=_natural_wave_key):
+        wm = waves[wname]
         lines.append(_dt_row(wname, wm.get("depth_telemetry") or {}))
     if ov_dt.get("mast_failure_buckets"):
         lines.append("")
         lines.append(f"- **MAST Failure Buckets (Overall):** `{json.dumps(ov_dt['mast_failure_buckets'], sort_keys=True)}`")
+
+    # Wave-over-Wave Deltas.
+    wave_deltas = report.get("wave_deltas") or []
+    lines.extend([
+        "",
+        "## Wave-over-Wave Delta",
+        "",
+        "| Transition | d L3 Util (pp) | d Verifier Sep (pp) | d Cost/Slice | d Convs | d Max Depth |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    def _fmt_signed(val: Any, fmt: str) -> str:
+        if not _is_number(val):
+            return "N/A"
+        fval = float(val)
+        return f"{fval:+{fmt}}"
+
+    if wave_deltas:
+        for wd in wave_deltas:
+            lines.append(
+                f"| `{wd['from_wave']} -> {wd['to_wave']}` | "
+                f"{_fmt_signed(wd.get('delta_l3_utilization_pct'), '.1f')} | "
+                f"{_fmt_signed(wd.get('delta_verifier_separation_rate'), '.1f')} | "
+                f"{_fmt_signed(wd.get('delta_cost_per_verified_slice'), '.4f')} | "
+                f"{wd['delta_conversations_total']:+d} | "
+                f"{wd['delta_max_tree_depth']:+d} |"
+            )
+    else:
+        lines.append("| *(fewer than 2 waves)* | N/A | N/A | N/A | N/A | N/A |")
 
     # Root / L0 section.
     root_st = root["l0_l1_step_efficiency"]
@@ -2154,6 +2433,39 @@ def render_markdown(report: dict[str, Any]) -> str:
     for idx, rec in enumerate(report["recommendations"], start=1):
         lines.append(f"{idx}. **[{rec['priority']}] ({rec['category']})** {rec['finding']} — *Action:* {rec['action']}")
 
+    # Parent-CID Integrity Alerts.
+    anomalies = report.get("parent_cid_anomalies") or []
+    lines.extend([
+        "",
+        "## Parent-CID Integrity Alerts",
+        "",
+    ])
+    if anomalies:
+        lines.extend([
+            "| Slot / CID | Wave | Level | Parent CID | Kind | Suggested Parent | Edit Dist |",
+            "| --- | --- | --- | --- | --- | --- | ---: |",
+        ])
+        for an in anomalies:
+            lbl = an.get("slot") or str(an.get("conversation_id") or "")[:8]
+            sugg = f"`{an['suggested_parent_cid']}`" if an.get("suggested_parent_cid") else "N/A"
+            ed = str(an["edit_distance"]) if an.get("edit_distance") is not None else "N/A"
+            lines.append(
+                f"| `{lbl}` | `{an.get('wave') or 'root'}` | `{an.get('level') or '?'}` | "
+                f"`{an.get('parent_conversation_id')}` | `{an.get('kind')}` | {sugg} | {ed} |"
+            )
+    else:
+        lines.append("- None detected (all non-L0 parent references resolve).")
+
+    # 4-Tier ASCII Hierarchy Tree.
+    lines.extend([
+        "",
+        "## 4-Tier Hierarchy Tree",
+        "",
+        "```text",
+        render_ascii_tree(report.get("shifts") or []),
+        "```",
+    ])
+
     if disc["warnings"]:
         lines.extend(["", "## Warnings", ""])
         for w in disc["warnings"]:
@@ -2161,6 +2473,541 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     lines.append("")
     return "\n".join(lines)
+
+
+def render_text(report: dict[str, Any]) -> str:
+    """Render structured RSI telemetry report as concise plain text."""
+    disc = report["discovery"]
+    ov = report["overall"]
+    ov_dt = ov.get("depth_telemetry") or {}
+    waves = report.get("waves") or {}
+    wave_deltas = report.get("wave_deltas") or []
+    anomalies = report.get("parent_cid_anomalies") or []
+    cpvs = f"{ov_dt['cost_per_verified_slice']:.2f}" if ov_dt.get("cost_per_verified_slice") is not None else "N/A"
+
+    lines: list[str] = [
+        f"Fractalpus RSI Telemetry Report ({report['ops_dir_name']})",
+        f"Generated (UTC): {report['generated_utc']}",
+        f"Unique Conversations: {disc['unique_conversations']} | Completed DONE: {ov['completed_done_count']} | Warnings: {len(disc['warnings'])}",
+        (
+            f"KPIs: max_tree_depth={ov_dt.get('max_tree_depth', 0)} | "
+            f"l3_utilization_pct={ov_dt.get('l3_utilization_pct', 0.0):.1f}% | "
+            f"verifier_separation_rate={ov_dt.get('verifier_separation_rate', 0.0):.1f}% | "
+            f"cost_per_verified_slice={cpvs}"
+        ),
+        "",
+        "Waves:",
+    ]
+    if waves:
+        for wname in sorted(waves, key=_natural_wave_key):
+            wm = waves[wname]
+            dt = wm.get("depth_telemetry") or {}
+            lines.append(
+                f"  - {wname}: convs={wm['conversations_total']} done={wm['completed_done_count']} "
+                f"max_depth={dt.get('max_tree_depth', 0)} l3_util={dt.get('l3_utilization_pct', 0.0):.1f}% "
+                f"verifier_sep={dt.get('verifier_separation_rate', 0.0):.1f}%"
+            )
+    else:
+        lines.append("  (none)")
+
+    if wave_deltas:
+        lines.extend(["", "Wave Deltas:"])
+        for wd in wave_deltas:
+            dl3 = f"{wd['delta_l3_utilization_pct']:+.1f}pp" if _is_number(wd.get("delta_l3_utilization_pct")) else "N/A"
+            dvs = f"{wd['delta_verifier_separation_rate']:+.1f}pp" if _is_number(wd.get("delta_verifier_separation_rate")) else "N/A"
+            dcp = f"{wd['delta_cost_per_verified_slice']:+.4f}" if _is_number(wd.get("delta_cost_per_verified_slice")) else "N/A"
+            lines.append(
+                f"  - {wd['from_wave']} -> {wd['to_wave']}: dL3={dl3} dVerSep={dvs} "
+                f"dCost={dcp} dConvs={wd['delta_conversations_total']:+d} dDepth={wd['delta_max_tree_depth']:+d}"
+            )
+
+    lines.extend(["", f"Parent-CID Anomalies ({len(anomalies)}):"])
+    if anomalies:
+        for an in anomalies:
+            lbl = an.get("slot") or str(an.get("conversation_id") or "")[:8]
+            extra = (
+                f" -> suggest {an['suggested_parent_cid']} (dist={an['edit_distance']})"
+                if an.get("suggested_parent_cid")
+                else ""
+            )
+            lines.append(f"  - [{an['kind']}] {lbl} ({an.get('wave')}) parent={an['parent_conversation_id']}{extra}")
+    else:
+        lines.append("  (none)")
+
+    lines.extend(["", "Recommendations:"])
+    for idx, rec in enumerate(report.get("recommendations") or [], start=1):
+        lines.append(f"  {idx}. [{rec['priority']}] ({rec['category']}) {rec['finding']}")
+
+    lines.extend(["", "Hierarchy Tree:", render_ascii_tree(report.get("shifts") or []), ""])
+    return "\n".join(lines)
+
+
+def _render_wave_svg_chart(waves: dict[str, dict[str, Any]]) -> str:
+    """Build a self-contained pure SVG grouped bar + sparkline chart for wave metrics."""
+    esc = _html.escape
+    ordered = sorted(waves.keys(), key=_natural_wave_key)
+    if not ordered:
+        return '<div class="empty">No wave directories detected yet.</div>'
+
+    width = max(560, 110 + len(ordered) * 96)
+    height = 240
+    pad_l, pad_r, pad_t, pad_b = 52, 24, 30, 56
+    plot_w = width - pad_l - pad_r
+    plot_h = height - pad_t - pad_b
+    group_w = plot_w / len(ordered)
+    bar_w = min(24.0, max(10.0, group_w * 0.28))
+
+    parts: list[str] = [
+        f'<svg viewBox="0 0 {width} {height}" width="100%" height="{height}" '
+        'role="img" aria-label="Wave-over-wave L3 utilization and verifier separation chart">',
+        '<rect x="0" y="0" width="100%" height="100%" rx="10" fill="#0f172a"/>',
+    ]
+
+    # Grid lines (0%, 25%, 50%, 75%, 100%).
+    for tick in (0, 25, 50, 75, 100):
+        y = pad_t + plot_h - (tick / 100.0) * plot_h
+        parts.append(
+            f'<line x1="{pad_l}" y1="{y:.1f}" x2="{width - pad_r}" y2="{y:.1f}" '
+            'stroke="#1e293b" stroke-width="1"/>'
+        )
+        parts.append(
+            f'<text x="{pad_l - 8}" y="{y + 4:.1f}" text-anchor="end" '
+            f'fill="#94a3b8" font-size="11">{tick}%</text>'
+        )
+
+    l3_points: list[str] = []
+    vs_points: list[str] = []
+    for idx, wname in enumerate(ordered):
+        dt = (waves[wname].get("depth_telemetry") or {})
+        l3_val = max(0.0, min(100.0, float(dt.get("l3_utilization_pct") or 0.0)))
+        vs_val = max(0.0, min(100.0, float(dt.get("verifier_separation_rate") or 0.0)))
+        cx = pad_l + idx * group_w + group_w / 2.0
+
+        l3_h = (l3_val / 100.0) * plot_h
+        vs_h = (vs_val / 100.0) * plot_h
+        l3_y = pad_t + plot_h - l3_h
+        vs_y = pad_t + plot_h - vs_h
+
+        parts.append(
+            f'<rect x="{cx - bar_w - 2:.1f}" y="{l3_y:.1f}" width="{bar_w:.1f}" height="{l3_h:.1f}" '
+            f'rx="3" fill="#38bdf8"><title>{esc(wname)} L3 Utilization: {l3_val:.1f}%</title></rect>'
+        )
+        parts.append(
+            f'<rect x="{cx + 2:.1f}" y="{vs_y:.1f}" width="{bar_w:.1f}" height="{vs_h:.1f}" '
+            f'rx="3" fill="#34d399"><title>{esc(wname)} Verifier Separation: {vs_val:.1f}%</title></rect>'
+        )
+        l3_points.append(f"{cx - bar_w / 2.0 - 2:.1f},{l3_y:.1f}")
+        vs_points.append(f"{cx + bar_w / 2.0 + 2:.1f},{vs_y:.1f}")
+
+        parts.append(
+            f'<text x="{cx:.1f}" y="{height - pad_b + 18}" text-anchor="middle" '
+            f'fill="#e2e8f0" font-size="11">{esc(wname)}</text>'
+        )
+        parts.append(
+            f'<text x="{cx:.1f}" y="{height - pad_b + 33}" text-anchor="middle" '
+            f'fill="#64748b" font-size="10">d={int(dt.get("max_tree_depth") or 0)}</text>'
+        )
+
+    if len(ordered) >= 2:
+        parts.append(
+            f'<polyline fill="none" stroke="#7dd3fc" stroke-width="2" points="{" ".join(l3_points)}"/>'
+        )
+        parts.append(
+            f'<polyline fill="none" stroke="#6ee7b7" stroke-width="2" stroke-dasharray="4 3" points="{" ".join(vs_points)}"/>'
+        )
+
+    # Legend.
+    parts.extend([
+        f'<rect x="{pad_l}" y="9" width="10" height="10" rx="2" fill="#38bdf8"/>',
+        f'<text x="{pad_l + 15}" y="18" fill="#cbd5e1" font-size="11">L3 Utilization (%)</text>',
+        f'<rect x="{pad_l + 145}" y="9" width="10" height="10" rx="2" fill="#34d399"/>',
+        f'<text x="{pad_l + 160}" y="18" fill="#cbd5e1" font-size="11">Verifier Separation (%)</text>',
+        "</svg>",
+    ])
+    return "".join(parts)
+
+
+def _render_html_tree(records: dict[str, dict[str, Any]] | list[dict[str, Any]]) -> str:
+    """Render a cycle-safe expandable HTML <details> 4-tier hierarchy tree."""
+    esc = _html.escape
+    by_cid, children, roots = _build_tree_structure(records)
+    if not by_cid:
+        return '<div class="empty">No conversations found.</div>'
+
+    expanded: set[str] = set()
+
+    def _node_badge(rec: dict[str, Any]) -> str:
+        cid = str(rec.get("conversation_id") or "")
+        name = str(rec.get("slot") or "").strip() or (cid[:8] if cid else "unknown")
+        lvl = _norm_level(rec.get("level")) or "?"
+        role = _norm_role(rec.get("composable_role")) or _norm_role(rec.get("role")) or "?"
+        model = str(rec.get("model") or "").strip() or "unrecorded"
+        status = str(rec.get("status") or "").strip().lower() or (
+            "handed_off" if rec.get("has_handoff") else "in_progress"
+        )
+        lvl_cls = f"lvl-{lvl.lower()}" if lvl in {"L0", "L1", "L2", "L3"} else "lvl-other"
+        return (
+            f'<span class="node-label">{esc(name)}</span> '
+            f'<span class="badge {esc(lvl_cls)}">{esc(lvl)}/{esc(role)}</span> '
+            f'<span class="badge muted">{esc(model)}</span> '
+            f'<span class="badge status">{esc(status)}</span>'
+        )
+
+    def _walk(cid: str, ancestors: set[str]) -> str:
+        rec = by_cid[cid]
+        if cid in ancestors:
+            return f'<li class="tree-leaf">{_node_badge(rec)} <span class="badge warn">CYCLE</span></li>'
+        if cid in expanded:
+            return f'<li class="tree-leaf">{_node_badge(rec)} <span class="badge muted">REF</span></li>'
+        expanded.add(cid)
+        kids = children.get(cid, [])
+        if not kids:
+            return f'<li class="tree-leaf">{_node_badge(rec)}</li>'
+        lvl = _norm_level(rec.get("level"))
+        open_attr = " open" if lvl in {"L0", "L1"} else ""
+        next_anc = ancestors | {cid}
+        kids_html = "".join(_walk(kid, next_anc) for kid in kids)
+        return (
+            f'<li class="tree-branch"><details{open_attr}>'
+            f'<summary>{_node_badge(rec)} <span class="child-count">({len(kids)})</span></summary>'
+            f'<ul class="tree-list">{kids_html}</ul></details></li>'
+        )
+
+    root_items = "".join(_walk(rcid, set()) for rcid in roots if rcid not in expanded)
+    return f'<ul class="tree-list tree-root">{root_items}</ul>'
+
+
+def render_html(report: dict[str, Any]) -> str:
+    """Render a self-contained single-file zero-CDN dark-mode interactive HTML Swarm Cockpit."""
+    esc = _html.escape
+    disc = report["discovery"]
+    ov = report["overall"]
+    ov_dt = ov.get("depth_telemetry") or {}
+    waves = report.get("waves") or {}
+    wave_deltas = report.get("wave_deltas") or []
+    anomalies = report.get("parent_cid_anomalies") or []
+    recs = report.get("recommendations") or []
+    shifts = report.get("shifts") or []
+
+    cpvs_str = f"{ov_dt['cost_per_verified_slice']:.2f}" if ov_dt.get("cost_per_verified_slice") is not None else "N/A"
+    max_depth = int(ov_dt.get("max_tree_depth") or 0)
+    l3_util = float(ov_dt.get("l3_utilization_pct") or 0.0)
+    ver_sep = float(ov_dt.get("verifier_separation_rate") or 0.0)
+
+    def _fmt_delta_cell(val: Any, suffix: str = "", fmt: str = ".1f") -> str:
+        if not _is_number(val):
+            return '<span class="muted-txt">N/A</span>'
+        fv = float(val)
+        cls = "delta-pos" if fv > 0 else ("delta-neg" if fv < 0 else "muted-txt")
+        return f'<span class="{cls}">{fv:+{fmt}}{esc(suffix)}</span>'
+
+    # Wave deltas rows.
+    if wave_deltas:
+        delta_rows = "".join(
+            f"<tr>"
+            f"<td><code>{esc(wd['from_wave'])} &rarr; {esc(wd['to_wave'])}</code></td>"
+            f"<td class=\"num\">{_fmt_delta_cell(wd.get('delta_l3_utilization_pct'), 'pp', '.1f')}</td>"
+            f"<td class=\"num\">{_fmt_delta_cell(wd.get('delta_verifier_separation_rate'), 'pp', '.1f')}</td>"
+            f"<td class=\"num\">{_fmt_delta_cell(wd.get('delta_cost_per_verified_slice'), '', '.4f')}</td>"
+            f"<td class=\"num\">{int(wd['delta_conversations_total']):+d}</td>"
+            f"<td class=\"num\">{int(wd['delta_max_tree_depth']):+d}</td>"
+            f"</tr>"
+            for wd in wave_deltas
+        )
+    else:
+        delta_rows = '<tr><td colspan="6" class="empty">Fewer than 2 waves available for delta comparison.</td></tr>'
+
+    # Level breakdown rows.
+    by_level = ov.get("by_level") or {}
+    lvl_total = max(1, int(ov.get("conversations_total") or 0))
+    level_rows = "".join(
+        f"<tr><td><span class=\"badge lvl-{esc(lvl.lower() if lvl in {'L0','L1','L2','L3'} else 'other')}\">{esc(lvl)}</span></td>"
+        f"<td class=\"num\">{cnt}</td>"
+        f"<td class=\"num\">{(cnt / lvl_total) * 100.0:.1f}%</td>"
+        f"<td><div class=\"bar\"><div class=\"bar-fill\" style=\"width:{min(100.0, (cnt / lvl_total) * 100.0):.1f}%\"></div></div></td></tr>"
+        for lvl, cnt in sorted(by_level.items())
+    ) or '<tr><td colspan="4" class="empty">No level records.</td></tr>'
+
+    # Model-tier breakdown rows.
+    by_tier = ((ov.get("model_tier_mix") or {}).get("by_tier") or {})
+    tier_rows = "".join(
+        f"<tr><td><code>{esc(tier)}</code></td>"
+        f"<td class=\"num\">{info['count']}</td>"
+        f"<td class=\"num\">{info['pct']:.1f}%</td>"
+        f"<td><div class=\"bar\"><div class=\"bar-fill alt\" style=\"width:{min(100.0, float(info['pct'])):.1f}%\"></div></div></td></tr>"
+        for tier, info in sorted(by_tier.items())
+    ) or '<tr><td colspan="4" class="empty">No model tier records.</td></tr>'
+
+    # Anomaly badges.
+    if anomalies:
+        anomaly_html = "".join(
+            f'<div class="alert-row">'
+            f'<span class="badge {"warn" if an.get("kind") == "near_miss_typo" else "crit"}">{esc(an.get("kind"))}</span> '
+            f'<code>{esc(an.get("slot") or str(an.get("conversation_id") or "")[:8])}</code> '
+            f'<span class="muted-txt">({esc(an.get("wave") or "root")}, {esc(an.get("level") or "?")})</span> '
+            f'parent=<code>{esc(an.get("parent_conversation_id"))}</code>'
+            + (
+                f' &rarr; suggested=<code>{esc(an["suggested_parent_cid"])}</code> '
+                f'<span class="badge info">dist={int(an["edit_distance"])}</span>'
+                if an.get("suggested_parent_cid")
+                else ""
+            )
+            + "</div>"
+            for an in anomalies
+        )
+    else:
+        anomaly_html = '<div class="alert-ok"><span class="badge ok">OK</span> Zero parent-CID anomalies detected.</div>'
+
+    # Recommendations.
+    rec_html = "".join(
+        f'<div class="rec-card">'
+        f'<span class="badge {"crit" if r["priority"] == "P0" else ("warn" if r["priority"] == "P1" else "info")}">{esc(r["priority"])}</span> '
+        f'<span class="badge muted">{esc(r["category"])}</span> '
+        f'<div class="rec-body"><strong>{esc(r["finding"])}</strong>'
+        f'<div class="rec-action">Action: {esc(r["action"])}</div></div></div>'
+        for r in recs
+    ) or '<div class="empty">No recommendations.</div>'
+
+    svg_chart = _render_wave_svg_chart(waves)
+    tree_html = _render_html_tree(shifts)
+    ascii_tree = esc(render_ascii_tree(shifts))
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fractalpus Swarm RSI Cockpit - {esc(report['ops_dir_name'])}</title>
+<style>
+  :root {{
+    color-scheme: dark;
+    --bg: #0b1020;
+    --card: #11182c;
+    --border: #1e293b;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --crit: #f87171;
+    --violet: #a78bfa;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    line-height: 1.45;
+  }}
+  .wrap {{ max-width: 1180px; margin: 0 auto; }}
+  header {{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+    margin-bottom: 20px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+  }}
+  h1 {{ margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; }}
+  h2 {{ margin: 0 0 12px; font-size: 1.05rem; color: #f1f5f9; }}
+  .meta {{ color: var(--muted); font-size: 0.85rem; }}
+  .kpis {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
+  }}
+  .kpi {{
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+  }}
+  .kpi-label {{ color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em; }}
+  .kpi-value {{ font-size: 1.9rem; font-weight: 700; margin-top: 6px; color: var(--accent); }}
+  .kpi-sub {{ color: var(--muted); font-size: 0.8rem; margin-top: 4px; }}
+  .grid-2 {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
+  }}
+  .panel {{
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    margin-bottom: 18px;
+  }}
+  .grid-2 .panel {{ margin-bottom: 0; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 0.88rem; }}
+  th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }}
+  th {{ color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }}
+  td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  code {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: #0f172a;
+    padding: 2px 5px;
+    border-radius: 5px;
+    font-size: 0.84em;
+    color: #bae6fd;
+  }}
+  .bar {{ height: 8px; background: #0f172a; border-radius: 999px; overflow: hidden; min-width: 80px; }}
+  .bar-fill {{ height: 100%; background: var(--accent); }}
+  .bar-fill.alt {{ background: var(--violet); }}
+  .badge {{
+    display: inline-block;
+    font-size: 0.74rem;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-weight: 600;
+    border: 1px solid transparent;
+    vertical-align: middle;
+  }}
+  .badge.ok {{ background: rgba(52,211,153,.14); color: var(--ok); border-color: rgba(52,211,153,.35); }}
+  .badge.warn {{ background: rgba(251,191,36,.14); color: var(--warn); border-color: rgba(251,191,36,.35); }}
+  .badge.crit {{ background: rgba(248,113,113,.14); color: var(--crit); border-color: rgba(248,113,113,.35); }}
+  .badge.info {{ background: rgba(56,189,248,.14); color: var(--accent); border-color: rgba(56,189,248,.35); }}
+  .badge.muted {{ background: #1e293b; color: var(--muted); }}
+  .badge.status {{ background: #0f172a; color: #cbd5e1; border-color: #334155; }}
+  .badge.lvl-l0 {{ background: rgba(167,139,250,.18); color: #ddd6fe; }}
+  .badge.lvl-l1 {{ background: rgba(56,189,248,.18); color: #bae6fd; }}
+  .badge.lvl-l2 {{ background: rgba(52,211,153,.18); color: #a7f3d0; }}
+  .badge.lvl-l3 {{ background: rgba(251,191,36,.18); color: #fde68a; }}
+  .badge.lvl-other {{ background: #1e293b; color: #cbd5e1; }}
+  .delta-pos {{ color: var(--ok); font-weight: 600; }}
+  .delta-neg {{ color: var(--crit); font-weight: 600; }}
+  .muted-txt {{ color: var(--muted); }}
+  .empty {{ color: var(--muted); font-style: italic; padding: 8px 0; }}
+  .alert-row, .rec-card {{
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: #0f172a;
+    border: 1px solid var(--border);
+    margin-bottom: 8px;
+  }}
+  .alert-ok {{ padding: 10px 12px; border-radius: 8px; background: rgba(52,211,153,.08); border: 1px solid rgba(52,211,153,.25); }}
+  .rec-body {{ margin-top: 6px; }}
+  .rec-action {{ color: var(--muted); font-size: 0.85rem; margin-top: 3px; }}
+  .tree-list {{ list-style: none; padding-left: 20px; margin: 6px 0; border-left: 1px dashed #334155; }}
+  .tree-root {{ padding-left: 0; border-left: none; }}
+  .tree-leaf, .tree-branch {{ margin: 5px 0; }}
+  summary {{ cursor: pointer; padding: 3px 0; }}
+  .node-label {{ font-weight: 600; color: #f8fafc; }}
+  .child-count {{ color: var(--muted); font-size: 0.78rem; }}
+  pre.ascii {{
+    background: #0f172a;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    overflow-x: auto;
+    font-size: 0.8rem;
+    color: #cbd5e1;
+  }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Fractalpus Swarm RSI Cockpit</h1>
+      <div class="meta">Ops Dir: <code>{esc(report['ops_dir_name'])}</code> &middot; Generated UTC: <code>{esc(report['generated_utc'])}</code></div>
+    </div>
+    <div>
+      <span class="badge info">{int(disc['unique_conversations'])} conversations</span>
+      <span class="badge ok">{int(ov['completed_done_count'])} done</span>
+      <span class="badge {'warn' if anomalies else 'ok'}">{len(anomalies)} anomalies</span>
+    </div>
+  </header>
+
+  <section class="kpis">
+    <div class="kpi">
+      <div class="kpi-label">max_tree_depth</div>
+      <div class="kpi-value">{max_depth}</div>
+      <div class="kpi-sub">Cycles detected: {int(ov_dt.get('cycles_detected') or 0)}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">l3_utilization_pct</div>
+      <div class="kpi-value">{l3_util:.1f}%</div>
+      <div class="kpi-sub">{int(ov_dt.get('l2_with_l3_count') or 0)}/{int(ov_dt.get('l2_total_count') or 0)} L2s delegated</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">verifier_separation_rate</div>
+      <div class="kpi-value">{ver_sep:.1f}%</div>
+      <div class="kpi-sub">{int(ov_dt.get('verifier_separated_count') or 0)}/{int(ov_dt.get('completed_l2_l3_count') or 0)} verified independently</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">cost_per_verified_slice</div>
+      <div class="kpi-value">{esc(cpvs_str)}</div>
+      <div class="kpi-sub">Tier cost units: {int(ov_dt.get('total_tier_cost_units') or 0)}</div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Wave-over-Wave Utilization &amp; Verification</h2>
+    {svg_chart}
+  </section>
+
+  <section class="panel">
+    <h2>Wave-over-Wave Delta</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Transition</th>
+          <th class="num">&Delta; L3 Util</th>
+          <th class="num">&Delta; Verifier Sep</th>
+          <th class="num">&Delta; Cost/Slice</th>
+          <th class="num">&Delta; Convs</th>
+          <th class="num">&Delta; Max Depth</th>
+        </tr>
+      </thead>
+      <tbody>{delta_rows}</tbody>
+    </table>
+  </section>
+
+  <section class="grid-2">
+    <div class="panel">
+      <h2>Per-Level Breakdown</h2>
+      <table>
+        <thead><tr><th>Level</th><th class="num">Count</th><th class="num">Share</th><th>Distribution</th></tr></thead>
+        <tbody>{level_rows}</tbody>
+      </table>
+    </div>
+    <div class="panel">
+      <h2>Model-Tier Breakdown</h2>
+      <table>
+        <thead><tr><th>Tier</th><th class="num">Count</th><th class="num">Share</th><th>Distribution</th></tr></thead>
+        <tbody>{tier_rows}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Parent-CID Integrity Alerts</h2>
+    {anomaly_html}
+  </section>
+
+  <section class="panel">
+    <h2>Top RSI Recommendations</h2>
+    {rec_html}
+  </section>
+
+  <section class="panel">
+    <h2>4-Tier Hierarchy Tree (Interactive)</h2>
+    {tree_html}
+    <details style="margin-top:12px;">
+      <summary class="muted-txt">Show plain ASCII tree</summary>
+      <pre class="ascii">{ascii_tree}</pre>
+    </details>
+  </section>
+</div>
+</body>
+</html>
+"""
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2175,6 +3022,12 @@ def _build_parser() -> argparse.ArgumentParser:
     fmt = parser.add_mutually_exclusive_group()
     fmt.add_argument("--json", action="store_true", help="Emit structured JSON report.")
     fmt.add_argument("--markdown", action="store_true", help="Emit Markdown summary report (default).")
+    parser.add_argument(
+        "--format",
+        choices=("text", "json", "md", "html"),
+        default=None,
+        help="Output format: text, json, md, or html (overrides default when provided).",
+    )
     parser.add_argument("--out", default="", help="Optional output file path (written atomically).")
     parser.add_argument(
         "--min-samples",
@@ -2292,8 +3145,23 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     report = build_report(ops_dir, min_samples=args.min_samples)
-    if args.json:
+    chosen_fmt = args.format
+    if chosen_fmt is None:
+        chosen_fmt = "json" if args.json else "md"
+    else:
+        if args.json and chosen_fmt != "json":
+            print(f"Error: conflicting flags --json and --format {chosen_fmt}", file=sys.stderr)
+            return 2
+        if args.markdown and chosen_fmt != "md":
+            print(f"Error: conflicting flags --markdown and --format {chosen_fmt}", file=sys.stderr)
+            return 2
+
+    if chosen_fmt == "json":
         output = json.dumps(report, indent=2) + "\n"
+    elif chosen_fmt == "html":
+        output = render_html(report)
+    elif chosen_fmt == "text":
+        output = render_text(report)
     else:
         output = render_markdown(report)
 

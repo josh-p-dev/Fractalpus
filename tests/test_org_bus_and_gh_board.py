@@ -1555,7 +1555,7 @@ def test_org_bus_status_tree_and_flat_backward_compat(
     assert [r["slot"] for r in flat] == ["l0_root", "l1_lead", "l2_b"]
 
     # 2. status --tree builds full L0 -> L1 -> L2 -> L3 tree
-    monkeypatch.setattr(sys, "argv", ["org_bus.py", "status", "--manifest", str(manifest), "--tree", "--shifts-dir", str(shifts_dir)])
+    monkeypatch.setattr(sys, "argv", ["org_bus.py", "status", "--manifest", str(manifest), "--tree", "--json", "--shifts-dir", str(shifts_dir)])
     assert org_bus.main() == 0
     tree = json.loads(capsys.readouterr().out)
     assert tree["max_depth"] == 3
@@ -1581,7 +1581,7 @@ def test_org_bus_status_tree_and_flat_backward_compat(
         }),
         encoding="utf-8",
     )
-    monkeypatch.setattr(sys, "argv", ["org_bus.py", "status", "--manifest", str(cycle_manifest), "--tree", "--shifts-dir", str(tmp_path / "empty_shifts")])
+    monkeypatch.setattr(sys, "argv", ["org_bus.py", "status", "--manifest", str(cycle_manifest), "--tree", "--json", "--shifts-dir", str(tmp_path / "empty_shifts")])
     assert org_bus.main() == 0
     cyc = json.loads(capsys.readouterr().out)
     assert cyc["total_nodes"] == 2

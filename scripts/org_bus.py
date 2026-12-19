@@ -299,7 +299,14 @@ def _atomic_write_json(path: pathlib.Path, obj: Any) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(obj, indent=2) + "\n")
-        os.replace(tmp, str(path))
+        for attempt in range(5):
+            try:
+                os.replace(tmp, str(path))
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     except BaseException:
         try:
             os.unlink(tmp)
@@ -788,6 +795,944 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Region B (Issue #25): Blackboard, Safe Worktree Audit & Lifecycle CLIs
+# ---------------------------------------------------------------------------
+
+VALID_BLACKBOARD_KINDS = frozenset({"contract", "discovery", "unblock", "warning", "note"})
+
+
+def _atomic_write_text(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, str(path))
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _sanitize_scope_segment(scope: str, *, label: str = "scope") -> str:
+    import re
+
+    cleaned = str(scope or "").strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", cleaned)
+    ):
+        raise ValueError(
+            f"Invalid {label} {scope!r}: must match [A-Za-z0-9._-]+ with no path separators or '..'."
+        )
+    return cleaned
+
+
+def _strip_win_extended_prefix(path_str: str) -> str:
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_str[len("\\\\?\\UNC\\"):]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[len("\\\\?\\"):]
+    return path_str
+
+
+def _canonical_path(path: str | pathlib.Path) -> pathlib.Path:
+    return pathlib.Path(_strip_win_extended_prefix(str(pathlib.Path(path).resolve())))
+
+
+def _assert_within_dir(target: pathlib.Path, root: pathlib.Path, *, label: str = "path") -> pathlib.Path:
+    resolved_root = _canonical_path(root)
+    resolved_target = _canonical_path(target)
+    if not resolved_target.is_relative_to(resolved_root):
+        raise ValueError(
+            f"Refusing {label} outside root boundary: {resolved_target} is not within {resolved_root}"
+        )
+    return resolved_target
+
+
+def resolve_blackboard_dir(
+    *,
+    ops_dir: str = "",
+    blackboard_dir: str = "",
+    cwd: pathlib.Path | None = None,
+) -> pathlib.Path:
+    """Order: --blackboard-dir -> <ops_dir>/blackboard -> config ops_runtime_dir/blackboard -> <cwd>/.ops/blackboard."""
+    if str(blackboard_dir or "").strip():
+        return pathlib.Path(blackboard_dir).resolve()
+    if str(ops_dir or "").strip():
+        return pathlib.Path(ops_dir).resolve() / "blackboard"
+    base_cwd = pathlib.Path(cwd).resolve() if cwd is not None else pathlib.Path.cwd().resolve()
+    paths = config_loader.resolve_paths(base_cwd)
+    runtime_dir = str(paths.get("ops_runtime_dir") or "").strip()
+    if runtime_dir:
+        return pathlib.Path(runtime_dir).resolve() / "blackboard"
+    return base_cwd / ".ops" / "blackboard"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_utc(val: str) -> datetime | None:
+    if not _is_nonempty_str(val):
+        return None
+    try:
+        dt = datetime.fromisoformat(str(val).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def blackboard_post(
+    *,
+    scope: str,
+    kind: str,
+    message: str,
+    author: str = "",
+    key: str = "",
+    tags: list[str] | None = None,
+    ops_dir: str = "",
+    blackboard_dir: str = "",
+    cwd: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    import secrets
+
+    safe_scope = _sanitize_scope_segment(scope, label="blackboard scope")
+    norm_kind = str(kind or "").strip().lower()
+    if norm_kind not in VALID_BLACKBOARD_KINDS:
+        raise ValueError(
+            f"Invalid blackboard kind {kind!r}; expected one of {sorted(VALID_BLACKBOARD_KINDS)}."
+        )
+    if not _is_nonempty_str(message):
+        raise ValueError("Blackboard message must be a non-empty string.")
+    bb_dir = resolve_blackboard_dir(ops_dir=ops_dir, blackboard_dir=blackboard_dir, cwd=cwd)
+    scope_dir = _assert_within_dir(bb_dir / safe_scope, bb_dir, label="blackboard scope dir")
+    now = datetime.now(timezone.utc)
+    ts_compact = now.strftime("%Y%m%dT%H%M%SZ")
+    created_utc = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    token = secrets.token_hex(4)
+    entry_id = f"bb-{ts_compact}-{token}"
+    filename = f"{ts_compact}_{time.time_ns()}_{os.getpid()}_{token}.json"
+    target = _assert_within_dir(scope_dir / filename, bb_dir, label="blackboard entry")
+    clean_tags = [t.strip() for t in (tags or []) if isinstance(t, str) and t.strip()]
+    entry: dict[str, Any] = {
+        "id": entry_id,
+        "scope": safe_scope,
+        "kind": norm_kind,
+        "author": str(author or "").strip(),
+        "key": str(key or "").strip(),
+        "message": str(message),
+        "created_utc": created_utc,
+        "tags": clean_tags,
+    }
+    _atomic_write_json(target, entry)
+    return entry
+
+
+def blackboard_read(
+    *,
+    scope: str = "",
+    kind: str = "",
+    key: str = "",
+    since_utc: str = "",
+    limit: int = 0,
+    ops_dir: str = "",
+    blackboard_dir: str = "",
+    cwd: pathlib.Path | None = None,
+) -> list[dict[str, Any]]:
+    bb_dir = resolve_blackboard_dir(ops_dir=ops_dir, blackboard_dir=blackboard_dir, cwd=cwd)
+    since_dt: datetime | None = None
+    if str(since_utc or "").strip():
+        since_dt = _parse_iso_utc(since_utc)
+        if since_dt is None:
+            raise ValueError(f"Invalid --since-utc timestamp: {since_utc!r}")
+    norm_kind = str(kind or "").strip().lower()
+    if norm_kind and norm_kind not in VALID_BLACKBOARD_KINDS:
+        raise ValueError(
+            f"Invalid blackboard kind {kind!r}; expected one of {sorted(VALID_BLACKBOARD_KINDS)}."
+        )
+    filter_key = str(key or "").strip()
+
+    safe_scope = _sanitize_scope_segment(scope, label="blackboard scope") if str(scope or "").strip() else ""
+    if not bb_dir.exists():
+        return []
+    if safe_scope:
+        scope_dirs = [_assert_within_dir(bb_dir / safe_scope, bb_dir, label="blackboard scope dir")]
+    else:
+        canon_bb = _canonical_path(bb_dir)
+        scope_dirs = sorted(
+            p for p in bb_dir.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and _canonical_path(p).is_relative_to(canon_bb)
+        )
+
+    items: list[tuple[str, str, dict[str, Any]]] = []
+    for sd in scope_dirs:
+        if not sd.exists() or not sd.is_dir():
+            continue
+        for fp in sorted(sd.glob("*.json")):
+            if fp.name.startswith("."):
+                continue
+            try:
+                resolved_fp = _assert_within_dir(fp, bb_dir, label="blackboard entry")
+                if not resolved_fp.is_file():
+                    continue
+                data = json.loads(resolved_fp.read_text(encoding="utf-8-sig"))
+                if not isinstance(data, dict):
+                    raise ValueError("entry root is not a JSON object")
+            except Exception as exc:
+                print(f"[blackboard] warning: skipping invalid entry {fp}: {exc}", file=sys.stderr)
+                continue
+            if norm_kind and str(data.get("kind") or "").strip().lower() != norm_kind:
+                continue
+            if filter_key and str(data.get("key") or "").strip() != filter_key:
+                continue
+            if since_dt is not None:
+                entry_dt = _parse_iso_utc(str(data.get("created_utc") or ""))
+                if entry_dt is None or entry_dt < since_dt:
+                    continue
+            items.append((str(data.get("created_utc") or ""), fp.name, data))
+
+    items.sort(key=lambda t: (t[0], t[1]))
+    entries = [t[2] for t in items]
+    if limit and limit > 0:
+        entries = entries[-limit:]
+    return entries
+
+
+def blackboard_clear(
+    *,
+    scope: str,
+    key: str = "",
+    dry_run: bool = False,
+    ops_dir: str = "",
+    blackboard_dir: str = "",
+    cwd: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    safe_scope = _sanitize_scope_segment(scope, label="blackboard scope")
+    bb_dir = resolve_blackboard_dir(ops_dir=ops_dir, blackboard_dir=blackboard_dir, cwd=cwd)
+    scope_dir = _assert_within_dir(bb_dir / safe_scope, bb_dir, label="blackboard scope dir")
+    if scope_dir == _canonical_path(bb_dir):
+        raise ValueError("Refusing to clear the blackboard root directory directly.")
+    if not scope_dir.exists() or not scope_dir.is_dir():
+        return {"cleared": 0, "dry_run": bool(dry_run), "scope": safe_scope}
+    filter_key = str(key or "").strip()
+    cleared = 0
+    for fp in sorted(scope_dir.glob("*.json")):
+        if fp.name.startswith("."):
+            continue
+        if fp.is_symlink():
+            continue
+        resolved_fp = _assert_within_dir(fp, bb_dir, label="blackboard entry")
+        if not resolved_fp.is_file():
+            continue
+        if filter_key:
+            try:
+                data = json.loads(resolved_fp.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(data, dict) or str(data.get("key") or "").strip() != filter_key:
+                continue
+        if not dry_run:
+            resolved_fp.unlink()
+        cleared += 1
+    return {"cleared": cleared, "dry_run": bool(dry_run), "scope": safe_scope}
+
+
+def cmd_board_post(args: argparse.Namespace) -> int:
+    tags = [t.strip() for t in str(args.tags or "").split(",") if t.strip()]
+    entry = blackboard_post(
+        scope=args.scope,
+        kind=args.kind,
+        message=args.message,
+        author=args.author,
+        key=args.key,
+        tags=tags,
+        ops_dir=args.ops_dir,
+        blackboard_dir=args.blackboard_dir,
+    )
+    print(json.dumps(entry, indent=2), flush=True)
+    return 0
+
+
+def cmd_board_read(args: argparse.Namespace) -> int:
+    entries = blackboard_read(
+        scope=args.scope,
+        kind=args.kind,
+        key=args.key,
+        since_utc=args.since_utc,
+        limit=args.limit,
+        ops_dir=args.ops_dir,
+        blackboard_dir=args.blackboard_dir,
+    )
+    print(json.dumps(entries, indent=2), flush=True)
+    return 0
+
+
+def cmd_board_clear(args: argparse.Namespace) -> int:
+    res = blackboard_clear(
+        scope=args.scope,
+        key=args.key,
+        dry_run=bool(args.dry_run),
+        ops_dir=args.ops_dir,
+        blackboard_dir=args.blackboard_dir,
+    )
+    print(json.dumps(res, indent=2), flush=True)
+    return 0
+
+
+def parse_git_worktree_porcelain(text: str) -> list[dict[str, Any]]:
+    """Parse `git worktree list --porcelain` output into structured dicts."""
+    worktrees: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+
+    def _flush() -> None:
+        nonlocal cur
+        if cur is not None and cur.get("path"):
+            worktrees.append(cur)
+        cur = None
+
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            _flush()
+            continue
+        if line.startswith("worktree "):
+            _flush()
+            cur = {
+                "path": line[len("worktree "):].strip(),
+                "head": "",
+                "branch": "",
+                "detached": False,
+                "bare": False,
+                "prunable": False,
+            }
+        elif cur is None:
+            continue
+        elif line.startswith("HEAD "):
+            cur["head"] = line[len("HEAD "):].strip()
+        elif line.startswith("branch "):
+            b = line[len("branch "):].strip()
+            if b.startswith("refs/heads/"):
+                b = b[len("refs/heads/"):]
+            cur["branch"] = b
+        elif line == "detached":
+            cur["detached"] = True
+        elif line == "bare":
+            cur["bare"] = True
+        elif line == "prunable" or line.startswith("prunable "):
+            cur["prunable"] = True
+    _flush()
+    return worktrees
+
+
+def _norm_resolved_path(path: str | pathlib.Path) -> str:
+    return os.path.normcase(str(_canonical_path(path)))
+
+
+def classify_worktrees(
+    worktrees: list[dict[str, Any]],
+    *,
+    main_repo_root: pathlib.Path,
+    active_branches: set[str] | None = None,
+    active_paths: set[str] | None = None,
+) -> dict[str, Any]:
+    """Classify worktrees into `protected`, `active`, and `stale` using Path.resolve() normalization."""
+    main_norm = _norm_resolved_path(main_repo_root)
+    branches_set = {str(b).strip() for b in (active_branches or set()) if str(b).strip()}
+    paths_norm = {_norm_resolved_path(p) for p in (active_paths or set()) if str(p).strip()}
+    protected: list[dict[str, Any]] = []
+    active: list[dict[str, Any]] = []
+    stale: list[dict[str, Any]] = []
+
+    for wt in worktrees:
+        item = dict(wt)
+        raw_path = str(wt.get("path") or "").strip()
+        if not raw_path:
+            continue
+        wt_path = pathlib.Path(raw_path)
+        wt_norm = _norm_resolved_path(wt_path)
+        exists = wt_path.exists()
+        item["resolved_path"] = str(wt_path.resolve())
+        item["exists"] = exists
+        branch = str(wt.get("branch") or "").strip()
+
+        if wt_norm == main_norm:
+            item["reason"] = "main_repo_root"
+            protected.append(item)
+        elif wt.get("bare"):
+            item["reason"] = "bare"
+            protected.append(item)
+        elif wt.get("prunable"):
+            item["reason"] = "prunable"
+            stale.append(item)
+        elif not exists:
+            item["reason"] = "missing_path"
+            stale.append(item)
+        elif branch and branch in branches_set:
+            item["reason"] = "active_branch"
+            active.append(item)
+        elif wt_norm in paths_norm:
+            item["reason"] = "active_path"
+            active.append(item)
+        else:
+            item["reason"] = "untracked_branch_and_path"
+            stale.append(item)
+
+    return {
+        "main_repo_root": str(pathlib.Path(main_repo_root).resolve()),
+        "protected": protected,
+        "active": active,
+        "stale": stale,
+    }
+
+
+def _run_cmd_capture(cmd: list[str], *, cwd: pathlib.Path | None = None) -> tuple[int, str, str]:
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except OSError as exc:
+        return 127, "", str(exc)
+
+
+def _extract_active_from_manifest(manifest_path: str) -> tuple[set[str], set[str]]:
+    active_branches: set[str] = set()
+    active_paths: set[str] = set()
+    if not str(manifest_path or "").strip():
+        return active_branches, active_paths
+    mp = pathlib.Path(manifest_path)
+    if not mp.is_file():
+        return active_branches, active_paths
+    data = json.loads(mp.read_text(encoding="utf-8-sig"))
+    for entry in data.get("conversations", []):
+        if not isinstance(entry, dict):
+            continue
+        status = str(entry.get("status") or "").strip().lower()
+        if status in ("completed", "retired", "closed", "failed"):
+            continue
+        for bk in ("branch", "git_branch"):
+            bv = str(entry.get(bk) or "").strip()
+            if bv:
+                active_branches.add(bv)
+        for pk in ("worktree_path", "worktree"):
+            pv = str(entry.get(pk) or "").strip()
+            if pv:
+                active_paths.add(pv)
+    return active_branches, active_paths
+
+
+def audit_worktrees(
+    *,
+    repo_root: pathlib.Path,
+    apply: bool = False,
+    prune: bool = False,
+    manifest: str = "",
+    run_cmd: Any = None,
+) -> tuple[dict[str, Any], int]:
+    runner = run_cmd or _run_cmd_capture
+    resolved_root = pathlib.Path(repo_root).resolve()
+    rc, out, err = runner(["git", "-C", str(resolved_root), "worktree", "list", "--porcelain"])
+    if rc != 0:
+        return {"error": f"git worktree list failed (rc={rc}): {err.strip()}"}, 1
+    worktrees = parse_git_worktree_porcelain(out)
+    active_branches, active_paths = _extract_active_from_manifest(manifest)
+    report = classify_worktrees(
+        worktrees,
+        main_repo_root=resolved_root,
+        active_branches=active_branches,
+        active_paths=active_paths,
+    )
+    report["mode"] = "apply" if apply else ("prune" if prune else "audit")
+    report["removed"] = []
+    report["errors"] = []
+    report["pruned"] = False
+    exit_code = 0
+
+    if apply:
+        main_norm = _norm_resolved_path(resolved_root)
+        for wt in report["stale"]:
+            if not wt.get("exists") or wt.get("prunable"):
+                continue
+            wt_path = pathlib.Path(str(wt["path"]))
+            if _norm_resolved_path(wt_path) == main_norm:
+                continue
+            # Strictly `git worktree remove` without `--force` (never rm -rf / shutil.rmtree).
+            r_rc, r_out, r_err = runner(["git", "-C", str(resolved_root), "worktree", "remove", str(wt_path)])
+            if r_rc == 0:
+                report["removed"].append(str(wt.get("resolved_path") or wt_path))
+            else:
+                report["errors"].append({
+                    "path": str(wt.get("resolved_path") or wt_path),
+                    "returncode": r_rc,
+                    "stderr": (r_err or r_out).strip(),
+                })
+                exit_code = 1
+
+    if prune:
+        p_rc, p_out, p_err = runner(["git", "-C", str(resolved_root), "worktree", "prune"])
+        report["pruned"] = p_rc == 0
+        if p_rc != 0:
+            report["errors"].append({
+                "action": "prune",
+                "returncode": p_rc,
+                "stderr": (p_err or p_out).strip(),
+            })
+            exit_code = 1
+
+    return report, exit_code
+
+
+def cmd_audit_worktrees(args: argparse.Namespace) -> int:
+    repo_root = pathlib.Path(args.repo_root).resolve() if args.repo_root else pathlib.Path.cwd().resolve()
+    report, rc = audit_worktrees(
+        repo_root=repo_root,
+        apply=bool(args.apply),
+        prune=bool(args.prune),
+        manifest=args.manifest,
+    )
+    print(json.dumps(report, indent=2), flush=True)
+    return rc
+
+
+def collect_live_shift_snapshot(
+    *,
+    repo_root: pathlib.Path,
+    ops_dir: pathlib.Path | None = None,
+    gh_repo: str = "",
+    manifest_path: pathlib.Path | None = None,
+    run_cmd: Any = None,
+) -> dict[str, Any]:
+    runner = run_cmd or _run_cmd_capture
+    resolved_root = pathlib.Path(repo_root).resolve()
+    rc_head, out_head, _ = runner(["git", "-C", str(resolved_root), "rev-parse", "--short", "HEAD"])
+    git_head = out_head.strip() if rc_head == 0 else "unknown"
+    rc_stat, out_stat, _ = runner(["git", "-C", str(resolved_root), "status", "-sb"])
+    git_status = out_stat.strip() if rc_stat == 0 else ""
+    rc_wt, out_wt, _ = runner(["git", "-C", str(resolved_root), "worktree", "list", "--porcelain"])
+    worktrees = parse_git_worktree_porcelain(out_wt) if rc_wt == 0 else []
+
+    pr_cmd = ["gh", "pr", "list", "--state", "open", "--json", "number,title,headRefName,url"]
+    if gh_repo:
+        pr_cmd.extend(["--repo", gh_repo])
+    rc_pr, out_pr, _ = runner(pr_cmd)
+    open_prs: list[dict[str, Any]] = []
+    if rc_pr == 0 and out_pr.strip():
+        try:
+            parsed = json.loads(out_pr)
+            if isinstance(parsed, list):
+                open_prs = parsed
+        except ValueError:
+            open_prs = []
+
+    issue_cmd = ["gh", "issue", "list", "--state", "open", "--limit", "50", "--json", "number,title,labels"]
+    if gh_repo:
+        issue_cmd.extend(["--repo", gh_repo])
+    rc_iss, out_iss, _ = runner(issue_cmd)
+    open_issues: list[dict[str, Any]] = []
+    if rc_iss == 0 and out_iss.strip():
+        try:
+            parsed = json.loads(out_iss)
+            if isinstance(parsed, list):
+                open_issues = parsed
+        except ValueError:
+            open_issues = []
+
+    children: list[dict[str, Any]] = []
+    if manifest_path is not None and manifest_path.is_file():
+        try:
+            mdata = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            mdata = {}
+        for entry in mdata.get("conversations", []):
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("conversation_id") or "").strip()
+            slot = str(entry.get("slot") or "").strip()
+            raw_dp = str(entry.get("done_sentinel") or "").strip()
+            if not raw_dp and entry.get("output_dir"):
+                raw_dp = str(pathlib.Path(entry["output_dir"]) / "DONE.json")
+            done_ok = False
+            done_state = "missing"
+            if raw_dp:
+                done_ok, done_state = _check_matching_done_sentinel(
+                    pathlib.Path(raw_dp),
+                    expected_cid=cid,
+                    expected_slot=slot,
+                )
+            children.append({
+                "slot": slot,
+                "conversation_id": cid,
+                "done_sentinel": raw_dp,
+                "done_ok": done_ok,
+                "done_state": done_state,
+            })
+
+    return {
+        "collected_utc": _utc_now_iso(),
+        "repo_root": str(resolved_root),
+        "ops_dir": str(ops_dir.resolve()) if ops_dir is not None else "",
+        "git_head": git_head,
+        "git_status": git_status,
+        "worktrees": worktrees,
+        "open_prs": open_prs,
+        "open_issues": open_issues,
+        "children": children,
+    }
+
+
+def render_shift_handoff_md(handoff: dict[str, Any]) -> str:
+    """Render a validated SHIFT_HANDOFF dict into readable Markdown."""
+    lines: list[str] = [
+        f"# Shift Handoff — {handoff.get('shift_id', '')}",
+        "",
+        f"- **Schema Version:** `{handoff.get('schema_version', '')}`",
+        f"- **Role / Level:** `{handoff.get('role_level', '')}`",
+        f"- **Conversation ID:** `{handoff.get('conversation_id', '')}`",
+        f"- **Parent Conversation ID:** `{handoff.get('parent_conversation_id', '')}`",
+        f"- **Handoff UTC:** `{handoff.get('handoff_utc', '')}`",
+        f"- **Trigger Level:** `{handoff.get('trigger_level', '')}`",
+        "",
+        "## Trigger Reasons",
+    ]
+    for r in handoff.get("trigger_reasons") or []:
+        lines.append(f"- {r}")
+    lines.extend([
+        "",
+        "## Original Intent (Verbatim)",
+        str(handoff.get("original_intent_verbatim") or ""),
+        "",
+        "## Verified Receipts",
+    ])
+    receipts = handoff.get("verified_receipts") or []
+    if receipts:
+        for r in receipts:
+            lines.append(f"- {r}")
+    else:
+        lines.append("- (none recorded)")
+    lines.extend([
+        "",
+        "## Active State",
+        "```json",
+        json.dumps(handoff.get("active_state") or {}, indent=2),
+        "```",
+        "",
+        "## Rejected Paths",
+    ])
+    rejected = handoff.get("rejected_paths") or []
+    if rejected:
+        for r in rejected:
+            lines.append(f"- {r}")
+    else:
+        lines.append("- (none)")
+    lines.extend(["", "## Unresolved Tensions"])
+    tensions = handoff.get("unresolved_tensions") or []
+    if tensions:
+        for t in tensions:
+            lines.append(f"- {t}")
+    else:
+        lines.append("- (none)")
+    lines.extend(["", "## First Three Moves"])
+    for idx, move in enumerate(handoff.get("first_three_moves") or [], start=1):
+        lines.append(f"{idx}. {move}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def update_current_md(
+    current_path: pathlib.Path,
+    *,
+    summary_lines: list[str],
+    max_chars: int = 4096,
+) -> dict[str, Any]:
+    """Atomically write `.ops/CURRENT.md`, respecting `max_chars`."""
+    budget = max(64, int(max_chars))
+    marker = "...(truncated to fit max_chars)\n"
+    text = "\n".join(summary_lines).rstrip("\n") + "\n"
+    truncated = False
+    if len(text) > budget:
+        truncated = True
+        keep = max(0, budget - len(marker))
+        clipped = text[:keep]
+        nl_idx = clipped.rfind("\n")
+        if nl_idx > 0:
+            clipped = clipped[: nl_idx + 1]
+        text = clipped + marker
+        if len(text) > budget:
+            text = text[:budget]
+    _atomic_write_text(current_path, text)
+    return {"path": str(current_path), "chars": len(text), "truncated": truncated}
+
+
+def _retire_conversation_quiet(cid: str, *, archive: bool = False, prefix: str = "[SHIFT-ENDED]") -> dict[str, Any]:
+    d = call_cs("GetConversation", {"conversationId": cid})
+    c = d.get("conversation", d)
+    old_title = c.get("annotations", {}).get("title") or c.get("state", {}).get("summary") or cid
+    new_title = old_title if old_title.startswith(prefix) else f"{prefix} {old_title}"
+    old_tags = list(c.get("annotations", {}).get("tags") or c.get("metadata", {}).get("tags") or [])
+    if "shift-ended" not in old_tags:
+        old_tags.append("shift-ended")
+    call_cs(
+        "UpdateConversation",
+        {
+            "conversationId": cid,
+            "annotations": {
+                "title": new_title,
+                "pinned": False,
+                "archived": bool(archive),
+                "tags": old_tags,
+            },
+        },
+    )
+    return {"retired": cid, "new_title": new_title, "archived": bool(archive)}
+
+
+def _run_lifecycle_action(
+    *,
+    action: str,
+    shift_id: str,
+    role_level: str,
+    conversation_id: str,
+    parent_cid: str,
+    trigger_level: str,
+    trigger_reasons: list[str],
+    intent: str,
+    next_moves: list[str],
+    manifest: str,
+    repo_root_arg: str,
+    ops_dir_arg: str,
+    current_md_arg: str,
+    handoff_out_arg: str,
+    no_retire: bool,
+    dry_run: bool,
+    archive: bool,
+) -> int:
+    safe_id = _sanitize_scope_segment(shift_id, label="shift_id")
+    repo_root = pathlib.Path(repo_root_arg).resolve() if repo_root_arg else pathlib.Path.cwd().resolve()
+    cfg = config_loader.load_config(repo_root)
+    paths = config_loader.resolve_paths(repo_root, cfg=cfg)
+    ops_dir = (
+        pathlib.Path(ops_dir_arg).resolve()
+        if str(ops_dir_arg or "").strip()
+        else pathlib.Path(paths["ops_runtime_dir"]).resolve()
+        if str(paths.get("ops_runtime_dir") or "").strip()
+        else repo_root / ".ops"
+    )
+    if str(current_md_arg or "").strip():
+        current_md_path = pathlib.Path(current_md_arg)
+    else:
+        raw_cur = str(paths.get("current_state_path") or ".ops/CURRENT.md").strip()
+        cur_p = pathlib.Path(raw_cur)
+        current_md_path = cur_p if cur_p.is_absolute() else (repo_root / cur_p)
+
+    if str(handoff_out_arg or "").strip():
+        ho_p = pathlib.Path(handoff_out_arg)
+        if ho_p.suffix.lower() == ".json":
+            handoff_json_path = ho_p
+            handoff_md_path = ho_p.with_suffix(".md")
+        else:
+            handoff_json_path = ho_p / "SHIFT_HANDOFF.json"
+            handoff_md_path = ho_p / "SHIFT_HANDOFF.md"
+    else:
+        handoff_json_path = ops_dir / "shifts" / safe_id / "SHIFT_HANDOFF.json"
+        handoff_md_path = handoff_json_path.with_suffix(".md")
+
+    gh_repo = str((cfg.get("github") or {}).get("repo") or cfg.get("github_repo") or "").strip()
+    manifest_path = pathlib.Path(manifest).resolve() if str(manifest or "").strip() else None
+    snapshot = collect_live_shift_snapshot(
+        repo_root=repo_root,
+        ops_dir=ops_dir,
+        gh_repo=gh_repo,
+        manifest_path=manifest_path,
+    )
+
+    now_utc = snapshot["collected_utc"]
+    effective_cid = str(conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or f"{safe_id}-local").strip()
+    clean_reasons = [str(r).strip() for r in trigger_reasons if str(r).strip()]
+    if not clean_reasons:
+        clean_reasons = [f"{action}:{safe_id}"]
+    clean_moves = [str(m).strip() for m in next_moves if str(m).strip()]
+    default_moves = [
+        f"Review git HEAD `{snapshot['git_head']}` and live status before editing.",
+        "Inspect open PRs/issues and remaining unresolved tensions.",
+        "Launch next wave or shift from this validated SHIFT_HANDOFF.json.",
+    ]
+    for dm in default_moves:
+        if len(clean_moves) >= 3:
+            break
+        clean_moves.append(dm)
+
+    done_children = [c for c in snapshot["children"] if c.get("done_ok") and c.get("conversation_id")]
+    pending_children = [c for c in snapshot["children"] if not c.get("done_ok")]
+    tensions = [
+        f"child {c.get('slot') or c.get('conversation_id')} not DONE (state={c.get('done_state')})"
+        for c in pending_children
+    ]
+    receipts = [
+        f"git_head={snapshot['git_head']}",
+        f"worktrees={len(snapshot['worktrees'])}",
+        f"open_prs={len(snapshot['open_prs'])}",
+        f"open_issues={len(snapshot['open_issues'])}",
+        f"children_done={len(done_children)}/{len(snapshot['children'])}",
+    ]
+
+    handoff: dict[str, Any] = {
+        "schema_version": "1.0",
+        "shift_id": safe_id,
+        "role_level": role_level,
+        "conversation_id": effective_cid,
+        "parent_conversation_id": str(parent_cid or "").strip(),
+        "handoff_utc": now_utc,
+        "trigger_level": trigger_level,
+        "trigger_reasons": clean_reasons,
+        "original_intent_verbatim": str(intent or f"{action} {safe_id}").strip(),
+        "verified_receipts": receipts,
+        "active_state": {
+            "git_head": snapshot["git_head"],
+            "git_status": snapshot["git_status"],
+            "worktrees_count": len(snapshot["worktrees"]),
+            "open_prs": [pr.get("number") for pr in snapshot["open_prs"] if isinstance(pr, dict)],
+            "open_issues_count": len(snapshot["open_issues"]),
+            "children_done": [c.get("slot") for c in done_children],
+            "children_pending": [c.get("slot") for c in pending_children],
+        },
+        "rejected_paths": [],
+        "unresolved_tensions": tensions,
+        "first_three_moves": clean_moves,
+    }
+
+    if dry_run:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_hf = pathlib.Path(td) / "SHIFT_HANDOFF.json"
+            _atomic_write_json(tmp_hf, handoff)
+            handoff_errors = validate_json_packet(tmp_hf, "handoff")
+    else:
+        _atomic_write_json(handoff_json_path, handoff)
+        _atomic_write_text(handoff_md_path, render_shift_handoff_md(handoff))
+        handoff_errors = validate_json_packet(handoff_json_path, "handoff")
+
+    retired: list[dict[str, Any]] = []
+    would_retire: list[str] = []
+    retire_errors: list[dict[str, Any]] = []
+    for c in done_children:
+        cid = str(c["conversation_id"])
+        if dry_run or no_retire:
+            would_retire.append(cid)
+            continue
+        try:
+            retired.append(_retire_conversation_quiet(cid, archive=archive))
+        except Exception as exc:
+            retire_errors.append({"conversation_id": cid, "error": str(exc)})
+
+    current_md_info: dict[str, Any] = {"path": str(current_md_path), "updated": False}
+    if not dry_run:
+        max_chars = int(config_loader.resolve_shift_budgets(repo_root, cfg=cfg).get("max_current_chars", 4096))
+        summary_lines = [
+            "# Live Ops Board (`.ops/CURRENT.md`)",
+            "",
+            f"- **Last Action:** `{action}` (`{safe_id}`)",
+            f"- **Updated UTC:** `{now_utc}`",
+            f"- **Main HEAD:** `{snapshot['git_head']}`",
+            f"- **Worktrees:** `{len(snapshot['worktrees'])}`",
+            f"- **Open PRs:** `{len(snapshot['open_prs'])}` | **Open Issues:** `{len(snapshot['open_issues'])}`",
+            f"- **Children DONE:** `{len(done_children)}/{len(snapshot['children'])}` | **Retired:** `{len(retired)}`",
+            f"- **Handoff JSON:** `{handoff_json_path}`",
+            f"- **Handoff MD:** `{handoff_md_path}`",
+            "",
+            "## First Three Moves",
+            *[f"{i}. {m}" for i, m in enumerate(clean_moves[:3], start=1)],
+        ]
+        meta = update_current_md(current_md_path, summary_lines=summary_lines, max_chars=max_chars)
+        current_md_info = {**meta, "updated": True}
+
+    receipt = {
+        "action": action,
+        "shift_id": safe_id,
+        "dry_run": bool(dry_run),
+        "no_retire": bool(no_retire),
+        "handoff_valid": len(handoff_errors) == 0,
+        "handoff_errors": handoff_errors,
+        "handoff_json": str(handoff_json_path),
+        "handoff_md": str(handoff_md_path),
+        "current_md": current_md_info,
+        "retired": retired,
+        "would_retire": would_retire,
+        "retire_errors": retire_errors,
+        "snapshot": snapshot,
+    }
+    print(json.dumps(receipt, indent=2), flush=True)
+    return 0 if (receipt["handoff_valid"] and not retire_errors) else 1
+
+
+def cmd_close_wave(args: argparse.Namespace) -> int:
+    return _run_lifecycle_action(
+        action="close-wave",
+        shift_id=args.wave,
+        role_level="L0",
+        conversation_id="",
+        parent_cid="",
+        trigger_level="phase_boundary",
+        trigger_reasons=[f"close-wave:{args.wave}"],
+        intent=args.intent,
+        next_moves=args.next_move,
+        manifest=args.manifest,
+        repo_root_arg=args.repo_root,
+        ops_dir_arg=args.ops_dir,
+        current_md_arg=args.current_md,
+        handoff_out_arg=args.handoff_out,
+        no_retire=bool(args.no_retire),
+        dry_run=bool(args.dry_run),
+        archive=bool(args.archive),
+    )
+
+
+def cmd_rotate_shift(args: argparse.Namespace) -> int:
+    return _run_lifecycle_action(
+        action="rotate-shift",
+        shift_id=args.shift_id,
+        role_level=args.role_level,
+        conversation_id=args.conversation_id,
+        parent_cid=args.parent_cid,
+        trigger_level=args.trigger_level,
+        trigger_reasons=args.trigger_reason,
+        intent=args.intent,
+        next_moves=args.next_move,
+        manifest=args.manifest,
+        repo_root_arg=args.repo_root,
+        ops_dir_arg=args.ops_dir,
+        current_md_arg=args.current_md,
+        handoff_out_arg=args.handoff_out,
+        no_retire=bool(args.no_retire),
+        dry_run=bool(args.dry_run),
+        archive=bool(args.archive),
+    )
+
+
 def _run_self_test() -> int:
     # 1. Model policy enforcement & level defaults
     validate_child_model("gemini-4-neon-high", allow_l0=True)
@@ -1016,6 +1961,77 @@ def main() -> int:
     p_val.add_argument("--kind", choices=["done", "handoff"], required=True)
     p_val.add_argument("--file", required=True)
     p_val.set_defaults(func=cmd_validate)
+
+    # Region B (Issue #25): Blackboard, Safe Worktree Audit & Lifecycle CLIs
+    p_bpost = sub.add_parser("board-post")
+    p_bpost.add_argument("--scope", required=True)
+    p_bpost.add_argument("--kind", choices=sorted(VALID_BLACKBOARD_KINDS), required=True)
+    p_bpost.add_argument("--message", required=True)
+    p_bpost.add_argument("--author", default="")
+    p_bpost.add_argument("--key", default="")
+    p_bpost.add_argument("--tags", default="")
+    p_bpost.add_argument("--ops-dir", default="")
+    p_bpost.add_argument("--blackboard-dir", default="")
+    p_bpost.set_defaults(func=cmd_board_post)
+
+    p_bread = sub.add_parser("board-read")
+    p_bread.add_argument("--scope", default="")
+    p_bread.add_argument("--kind", default="")
+    p_bread.add_argument("--key", default="")
+    p_bread.add_argument("--since-utc", default="")
+    p_bread.add_argument("--limit", type=int, default=0, help="Max most-recent entries to return (sorted oldest-first)")
+    p_bread.add_argument("--ops-dir", default="")
+    p_bread.add_argument("--blackboard-dir", default="")
+    p_bread.set_defaults(func=cmd_board_read)
+
+    p_bclear = sub.add_parser("board-clear")
+    p_bclear.add_argument("--scope", required=True)
+    p_bclear.add_argument("--key", default="")
+    p_bclear.add_argument("--dry-run", action="store_true")
+    p_bclear.add_argument("--ops-dir", default="")
+    p_bclear.add_argument("--blackboard-dir", default="")
+    p_bclear.set_defaults(func=cmd_board_clear)
+
+    p_awt = sub.add_parser("audit-worktrees")
+    p_awt.add_argument("--repo-root", default="")
+    p_awt.add_argument("--apply", action="store_true", help="Remove stale existing worktrees via `git worktree remove` (never --force or rm -rf)")
+    p_awt.add_argument("--prune", action="store_true", help="Run `git worktree prune` after audit/apply")
+    p_awt.add_argument("--manifest", default="")
+    p_awt.add_argument("--json", action="store_true")
+    p_awt.set_defaults(func=cmd_audit_worktrees)
+
+    p_cw = sub.add_parser("close-wave")
+    p_cw.add_argument("--wave", required=True)
+    p_cw.add_argument("--manifest", default="")
+    p_cw.add_argument("--repo-root", default="")
+    p_cw.add_argument("--ops-dir", default="")
+    p_cw.add_argument("--current-md", default="")
+    p_cw.add_argument("--handoff-out", default="")
+    p_cw.add_argument("--intent", default="")
+    p_cw.add_argument("--next-move", action="append", default=[])
+    p_cw.add_argument("--no-retire", action="store_true")
+    p_cw.add_argument("--dry-run", action="store_true")
+    p_cw.add_argument("--archive", action="store_true")
+    p_cw.set_defaults(func=cmd_close_wave)
+
+    p_rs = sub.add_parser("rotate-shift")
+    p_rs.add_argument("--shift-id", required=True)
+    p_rs.add_argument("--role-level", choices=["L0", "L1", "L2"], default="L0")
+    p_rs.add_argument("--conversation-id", default="")
+    p_rs.add_argument("--parent-cid", default="")
+    p_rs.add_argument("--trigger-level", choices=sorted(VALID_TRIGGER_LEVELS), default="yellow")
+    p_rs.add_argument("--trigger-reason", action="append", default=[])
+    p_rs.add_argument("--intent", default="")
+    p_rs.add_argument("--next-move", action="append", default=[])
+    p_rs.add_argument("--manifest", default="")
+    p_rs.add_argument("--repo-root", default="")
+    p_rs.add_argument("--ops-dir", default="")
+    p_rs.add_argument("--current-md", default="")
+    p_rs.add_argument("--handoff-out", default="")
+    p_rs.add_argument("--no-retire", action="store_true")
+    p_rs.add_argument("--dry-run", action="store_true")
+    p_rs.add_argument("--archive", action="store_true")
+    p_rs.set_defaults(func=cmd_rotate_shift)
 
     args = ap.parse_args()
     if args.self_test:

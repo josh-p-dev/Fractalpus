@@ -1758,7 +1758,11 @@ def _compute_group_metrics(
             "total_count": total,
         },
         "ci_catch_rate": {
-            "value": round(ci_caught_count / ci_failed_count, 4) if ci_failed_count > 0 else None,
+            "value": (
+                round(ci_caught_count / ci_failed_count, 4)
+                if ci_failed_count > 0
+                else (0.0 if ci_reported > 0 else None)
+            ),
             "caught_count": ci_caught_count,
             "failed_count": ci_failed_count,
             "reported_count": ci_reported,

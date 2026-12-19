@@ -157,6 +157,36 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "default_model_tier": "worker",
         "allow_at_levels": ["L0", "L1", "L2", "L3"],
     },
+    "supervisor": {
+        "enabled": True,
+        "stall_seconds": 420,
+        "loop_threshold": 3,
+        "max_restarts": 1,
+        "restart_policy": "one_for_one",
+        "auto_escalate_model": True,
+    },
+    "graveyard": {
+        "enabled": True,
+        "path": ".ops/graveyard.jsonl",
+        "inject_max_scars": 3,
+        "inject_max_chars": 800,
+        "require_receipt_verified": True,
+    },
+    "contract_lock": {
+        "enabled": True,
+        "lockfile": ".ops/contract.sha256",
+    },
+    "merge_train": {
+        "enabled": True,
+        "ast_interface_check": True,
+        "default_test_cmd": "python -B -m pytest -q",
+    },
+    "adaptive_routing": {
+        "mode": "shadow",
+        "ledger_path": ".ops/routing_ledger.jsonl",
+        "high_risk_threshold": 0.7,
+        "min_samples_for_rec": 5,
+    },
     "antigravity_project_id": "",
 }
 
@@ -1830,24 +1860,43 @@ def _sync_repo_lockfile(
     plugin_root: Path,
     *,
     extra_fields: dict[str, Any] | None = None,
-) -> Path:
-    """Atomically write/update .ops/fractalpus.lock.json preserving existing metadata."""
+) -> tuple[Path, bool]:
+    """Atomically write/update .ops/fractalpus.lock.json when semantic fields change.
+
+    Returns ``(lock_path, written)``.
+    """
     lock_path = repo_dir / ".ops" / "fractalpus.lock.json"
     existing: dict[str, Any] = {}
+    existing_valid = False
     if lock_path.is_file():
         try:
-            existing = _read_json(lock_path)
+            loaded = _read_json(lock_path)
+            if isinstance(loaded, dict):
+                existing = loaded
+                existing_valid = True
         except Exception:
             existing = {}
-    now_iso = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            existing_valid = False
     payload = dict(existing)
     if extra_fields:
-        payload.update(extra_fields)
+        for key, value in extra_fields.items():
+            if key != "updated_utc":
+                payload[key] = value
     payload["schema_version"] = _read_repo_schema_version(repo_dir)
     payload["installed_version"] = get_plugin_version(plugin_root)
-    payload["updated_utc"] = now_iso
+    if existing_valid:
+        semantic_existing = {k: v for k, v in existing.items() if k != "updated_utc"}
+        semantic_next = {k: v for k, v in payload.items() if k != "updated_utc"}
+        if semantic_existing == semantic_next:
+            return lock_path, False
+    if extra_fields and "updated_utc" in extra_fields:
+        payload["updated_utc"] = extra_fields["updated_utc"]
+    else:
+        payload["updated_utc"] = (
+            _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        )
     _atomic_write_json(lock_path, payload)
-    return lock_path
+    return lock_path, True
 
 
 def _try_prune_cards() -> dict[str, Any] | None:
@@ -2181,7 +2230,9 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
                 error_count += 1
                 continue
 
-            _sync_repo_lockfile(entry_path, plugin_root, extra_fields=base_lock_fields)
+            _lock_path, repo_lockfile_written = _sync_repo_lockfile(
+                entry_path, plugin_root, extra_fields=base_lock_fields
+            )
             repo_changed = bool(rep.get("changed")) if isinstance(rep, dict) else False
             if repo_changed:
                 status = "upgraded"
@@ -2194,8 +2245,8 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
                 "name": entry_name,
                 "status": status,
                 "changed": repo_changed,
-                "lockfile_written": True,
-                "modified_files": _collect_modified_files(rep, lockfile_written=True),
+                "lockfile_written": repo_lockfile_written,
+                "modified_files": _collect_modified_files(rep, lockfile_written=repo_lockfile_written),
                 "report": rep,
             })
 
@@ -2281,8 +2332,10 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             print("error: repo migration failed; lockfile was not written", file=sys.stderr)
         return 1
 
-    _sync_repo_lockfile(repo_dir, plugin_root, extra_fields=base_lock_fields)
-    modified_files = _collect_modified_files(mig_report, lockfile_written=True)
+    _lock_path, lockfile_written = _sync_repo_lockfile(
+        repo_dir, plugin_root, extra_fields=base_lock_fields
+    )
+    modified_files = _collect_modified_files(mig_report, lockfile_written=lockfile_written)
 
     doctor_result = _run_doctor_checks(repo_dir=repo_dir, plugins_dir=plugins_dir)
     doctor_ok = bool(doctor_result.get("ok"))
@@ -2304,7 +2357,7 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         "installed_version": installed_version,
         "package_spec": package_spec,
         "lockfile_path": str(lock_path),
-        "lockfile_written": True,
+        "lockfile_written": lockfile_written,
         "modified_files": modified_files,
         "pip": {
             "ok": True,
@@ -2329,7 +2382,7 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         print(f"  repo     : {repo_slug}@{ref} -> {commit_sha}")
         print(f"  version  : {previous_version} -> {installed_version}")
         print(f"  plugin   : [{plugin_report['status']}] {plugin_report['reason']}")
-        print(f"  lockfile : wrote {lock_path}")
+        print(f"  lockfile : {'wrote' if lockfile_written else 'up_to_date'} {lock_path}")
         print(f"  doctor   : {'OK' if doctor_ok else 'FAIL'}")
         print(f"Modified files to commit: {', '.join(modified_files) if modified_files else '(none)'}")
         print(f"  {MIGRATION_NOTE_V1_2}")
@@ -2527,8 +2580,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     lockfile_error: str | None = None
     if not args.dry_run and not _migration_report_has_error(mig_report):
         try:
-            _sync_repo_lockfile(repo_dir, plugin_root)
-            lockfile_written = True
+            _lock_path, lockfile_written = _sync_repo_lockfile(repo_dir, plugin_root)
         except Exception as exc:
             lockfile_error = str(exc)
             # Roll back .ops/fractalpus.json so config & lockfile never drift apart.
@@ -2568,17 +2620,21 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
 
     legacy_filtered = _filter_legacy_plugins(list(mig_report.get("legacy_plugins") or []))
     modified_files = _collect_modified_files(mig_report, lockfile_written=lockfile_written)
+    if lockfile_written:
+        actions.append(f"{prefix}lockfile: updated .ops/fractalpus.lock.json")
+
+    config_payload = dict(mig_report.get("config") or {})
+    config_payload["lockfile_written"] = lockfile_written
+    config_payload["modified_files"] = modified_files
 
     payload: dict[str, Any] = {
         "repo_dir": mig_report.get("repo_dir", str(repo_dir)),
         "dry_run": bool(args.dry_run),
         "changed": bool(plugin_report.get("changed") or mig_report.get("changed") or lockfile_written),
         "plugin_refresh": plugin_report,
-        "config": mig_report.get("config", {}),
+        "config": config_payload,
         "agents_md": mig_report.get("agents_md", {}),
         "legacy_plugins": legacy_filtered,
-        "lockfile_written": lockfile_written,
-        "modified_files": modified_files,
         "migration_note": MIGRATION_NOTE_V1_2,
         "actions": actions,
         "warnings": warnings,

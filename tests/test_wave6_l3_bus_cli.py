@@ -307,7 +307,7 @@ def test_cli_doctor_passes_with_full_l3_config(tmp_path: Path, enforce_mode: str
         ("topology", "max_parallel_l3_per_l2", True, "topology_config"),
         ("topology", "max_subagents_per_l3", 0, "topology_config"),
         ("topology", "max_subagents_per_l3", -2, "topology_config"),
-        ("topology", "l2_direct_edit_soft_limit", 0, "topology_config"),
+        ("topology", "l2_direct_edit_soft_limit", -1, "topology_config"),
         ("topology", "l2_enforce_mode", "invalid-mode", "topology_config"),
         ("topology", "l2_enforce_mode", 42, "topology_config"),
     ],

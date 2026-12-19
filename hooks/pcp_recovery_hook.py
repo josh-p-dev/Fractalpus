@@ -19,6 +19,7 @@ fires right after a tool result!):
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import posixpath
@@ -26,6 +27,7 @@ import re
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -44,6 +46,8 @@ _MAX_FAILURE_CMD_CHARS = 120
 _MAX_COMPACTION_TRAIL_CHARS = 780
 _ATOMIC_REPLACE_ATTEMPTS = 5
 _ATOMIC_REPLACE_BASE_SLEEP = 0.05
+_WIN_SHARING_ERRS: frozenset[int] = frozenset({5, 32, 33})
+_MAX_STATE_INT = 10_000_000_000
 
 _COMMAND_TOOL_NAMES: frozenset[str] = frozenset({
     "run_command",
@@ -100,6 +104,38 @@ def _safe_cid(conversation_id: str) -> str:
 
 def _is_int_not_bool(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _sanitize_nonneg_int(val: Any, default: int = 0, max_val: int = _MAX_STATE_INT) -> int:
+    if not _is_int_not_bool(val):
+        return default
+    if val < 0 or val > max_val:
+        return default
+    return val
+
+
+def _dedupe_strs(items: Any) -> list[str]:
+    if not isinstance(items, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if not isinstance(item, str) or not item:
+            continue
+        if item in seen:
+            continue
+        seen.add(item)
+        out.append(item)
+    return out
+
+
+def _norm_fs_path(raw: str) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s:
+        return ""
+    return os.path.normcase(os.path.normpath(s))
 
 
 def _unwrap_arg_str(val: Any) -> str:
@@ -198,7 +234,10 @@ def _normalize_command_text(cmd_text: str) -> str:
 
 
 def _align_pending_queues(pending_ci: list[bool], pending_cmds: list[str]) -> tuple[list[bool], list[str]]:
-    if len(pending_ci) > _MAX_PENDING_CI_CHECKS:
+    if len(pending_ci) > _MAX_PENDING_CI_CHECKS and len(pending_cmds) > _MAX_PENDING_CI_CHECKS:
+        pending_ci = pending_ci[-_MAX_PENDING_CI_CHECKS:]
+        pending_cmds = pending_cmds[-_MAX_PENDING_CI_CHECKS:]
+    elif len(pending_ci) > _MAX_PENDING_CI_CHECKS:
         pending_ci = pending_ci[-_MAX_PENDING_CI_CHECKS:]
     if len(pending_cmds) < len(pending_ci):
         pending_cmds = [""] * (len(pending_ci) - len(pending_cmds)) + pending_cmds
@@ -234,8 +273,45 @@ def _sanitize_touched_files(raw: Any) -> list[str]:
     return out
 
 
+def _sanitize_state_fields(data: dict[str, Any], conv_id: str, transcript_path: str) -> dict[str, Any]:
+    merged = _default_state(conv_id, transcript_path)
+    merged.update(data)
+    for num_key in (
+        "last_offset",
+        "checkpoint_count",
+        "rotation_triggered_at_count",
+        "compactions",
+        "steps",
+        "ops_steps",
+        "strategy_steps",
+        "ci_commands_seen",
+        "ci_failed_count",
+    ):
+        merged[num_key] = _sanitize_nonneg_int(merged.get(num_key), 0)
+    merged["checkpoint_ids"] = _dedupe_strs(merged.get("checkpoint_ids"))
+    merged["injected_checkpoint_ids"] = _dedupe_strs(merged.get("injected_checkpoint_ids"))
+    for bool_key in ("ci_caught", "ci_failed", "ci_passed"):
+        val = merged.get(bool_key)
+        merged[bool_key] = val if isinstance(val, bool) else None
+    pending_ci = [bool(x) for x in merged["pending_ci_checks"]] if isinstance(merged.get("pending_ci_checks"), list) else []
+    pending_cmds = (
+        [_normalize_command_text(x) if isinstance(x, str) else "" for x in merged["pending_commands"]]
+        if isinstance(merged.get("pending_commands"), list)
+        else []
+    )
+    pending_ci, pending_cmds = _align_pending_queues(pending_ci, pending_cmds)
+    merged["pending_ci_checks"] = pending_ci
+    merged["pending_commands"] = pending_cmds
+    merged["touched_files"] = _sanitize_touched_files(merged.get("touched_files"))
+    merged["recent_failures"] = _sanitize_recent_failures(merged.get("recent_failures"))
+    return merged
+
+
 def _load_state(paths: list[Path], conv_id: str, transcript_path: str) -> dict[str, Any]:
-    for path in paths:
+    norm_req_tr = _norm_fs_path(transcript_path)
+    best_key: tuple[int, int, int, int] | None = None
+    best_state: dict[str, Any] | None = None
+    for idx, path in enumerate(paths):
         if not path.is_file():
             continue
         try:
@@ -244,25 +320,86 @@ def _load_state(paths: list[Path], conv_id: str, transcript_path: str) -> dict[s
                 continue
             if data.get("conversation_id") != conv_id:
                 continue
-            if transcript_path and data.get("transcript_path") and data.get("transcript_path") != transcript_path:
+            raw_cand_tr = data.get("transcript_path")
+            norm_cand_tr = _norm_fs_path(raw_cand_tr) if isinstance(raw_cand_tr, str) else ""
+            if norm_req_tr and norm_cand_tr and norm_cand_tr != norm_req_tr:
                 continue
-            merged = _default_state(conv_id, transcript_path)
-            merged.update(data)
-            pending_ci = [bool(x) for x in merged["pending_ci_checks"]] if isinstance(merged.get("pending_ci_checks"), list) else []
-            pending_cmds = (
-                [_normalize_command_text(x) if isinstance(x, str) else "" for x in merged["pending_commands"]]
-                if isinstance(merged.get("pending_commands"), list)
-                else []
+            sanitized = _sanitize_state_fields(data, conv_id, transcript_path)
+            key = (
+                sanitized["last_offset"],
+                len(sanitized["checkpoint_ids"]),
+                sanitized["steps"],
+                -idx,
             )
-            pending_ci, pending_cmds = _align_pending_queues(pending_ci, pending_cmds)
-            merged["pending_ci_checks"] = pending_ci
-            merged["pending_commands"] = pending_cmds
-            merged["touched_files"] = _sanitize_touched_files(merged.get("touched_files"))
-            merged["recent_failures"] = _sanitize_recent_failures(merged.get("recent_failures"))
-            return merged
+            if best_key is None or key > best_key:
+                best_key = key
+                best_state = sanitized
         except Exception:
             continue
-    return _default_state(conv_id, transcript_path)
+    return best_state if best_state is not None else _default_state(conv_id, transcript_path)
+
+
+@contextlib.contextmanager
+def _state_rmw_lock(state_paths: list[Path], conv_id: str, timeout_s: float = 5.0) -> Iterator[None]:
+    """Best-effort cross-process advisory lock for state RMW serialization."""
+    _ = state_paths
+    lock_path = Path(tempfile.gettempdir()) / f"fractalpus_pcp_lock_{_safe_cid(conv_id)}.lock"
+    fd: int | None = None
+    locked = False
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    try:
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+            if os.name == "nt":
+                import msvcrt
+
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"0")
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.01)
+            else:
+                import fcntl
+
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.01)
+        except OSError:
+            pass
+        yield
+    finally:
+        if fd is not None:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
@@ -271,12 +408,17 @@ def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(obj, indent=2) + "\n")
-        last_exc: PermissionError | None = None
+        last_exc: OSError | None = None
         for attempt in range(_ATOMIC_REPLACE_ATTEMPTS):
             try:
                 os.replace(tmp, str(path))
                 return
-            except PermissionError as exc:
+            except OSError as exc:
+                is_retryable = isinstance(exc, PermissionError) or (
+                    getattr(exc, "winerror", None) in _WIN_SHARING_ERRS
+                )
+                if not is_retryable:
+                    raise
                 last_exc = exc
                 if attempt + 1 < _ATOMIC_REPLACE_ATTEMPTS:
                     time.sleep(_ATOMIC_REPLACE_BASE_SLEEP * (attempt + 1))
@@ -389,22 +531,26 @@ def _scan_telemetry_delta(
     start_offset: int,
     end_offset: int,
     state: dict[str, Any],
-) -> None:
-    """Incrementally scan only completed bytes `[start_offset : end_offset]` for telemetry."""
+) -> bool:
+    """Incrementally scan only completed bytes `[start_offset : end_offset]` for telemetry.
+
+    Returns True when no scan was needed or scanning succeeded, and False on OSError
+    (leaving `state` unmodified so callers do not advance `last_offset`).
+    """
     if end_offset <= start_offset:
-        return
+        return True
     try:
         with Path(transcript_path).open("rb") as fh:
             fh.seek(start_offset)
             chunk = fh.read(end_offset - start_offset)
     except OSError:
-        return
+        return False
     if not chunk:
-        return
+        return True
 
-    max_step = int(state.get("steps") or 0)
-    ops_steps = int(state.get("ops_steps") or 0)
-    strategy_steps = int(state.get("strategy_steps") or 0)
+    max_step = _sanitize_nonneg_int(state.get("steps"), 0)
+    ops_steps = _sanitize_nonneg_int(state.get("ops_steps"), 0)
+    strategy_steps = _sanitize_nonneg_int(state.get("strategy_steps"), 0)
     raw_pending = [bool(x) for x in (state.get("pending_ci_checks") or [])]
     raw_pending_cmds = [
         _normalize_command_text(x) if isinstance(x, str) else ""
@@ -413,8 +559,8 @@ def _scan_telemetry_delta(
     pending, pending_cmds = _align_pending_queues(raw_pending, raw_pending_cmds)
     touched_files = _sanitize_touched_files(state.get("touched_files"))
     recent_failures = _sanitize_recent_failures(state.get("recent_failures"))
-    ci_commands_seen = int(state.get("ci_commands_seen") or 0)
-    ci_failed_count = int(state.get("ci_failed_count") or 0)
+    ci_commands_seen = _sanitize_nonneg_int(state.get("ci_commands_seen"), 0)
+    ci_failed_count = _sanitize_nonneg_int(state.get("ci_failed_count"), 0)
     ci_caught: bool | None = state.get("ci_caught") if isinstance(state.get("ci_caught"), bool) else None
     ci_failed: bool | None = state.get("ci_failed") if isinstance(state.get("ci_failed"), bool) else None
     ci_passed: bool | None = state.get("ci_passed") if isinstance(state.get("ci_passed"), bool) else None
@@ -449,10 +595,8 @@ def _scan_telemetry_delta(
                 if is_ci_cmd is not None:
                     pending.append(is_ci_cmd)
                     pending_cmds.append(cmd_text)
-                    if len(pending) > _MAX_PENDING_CI_CHECKS:
-                        del pending[:-_MAX_PENDING_CI_CHECKS]
-                    if len(pending_cmds) > _MAX_PENDING_CI_CHECKS:
-                        del pending_cmds[:-_MAX_PENDING_CI_CHECKS]
+                    if len(pending) > _MAX_PENDING_CI_CHECKS or len(pending_cmds) > _MAX_PENDING_CI_CHECKS:
+                        pending, pending_cmds = _align_pending_queues(pending, pending_cmds)
         elif rec_type == "GENERIC":
             exit_code = obj.get("exit_code")
             if _is_int_not_bool(exit_code) and pending:
@@ -489,6 +633,7 @@ def _scan_telemetry_delta(
     state["ci_caught"] = ci_caught
     state["ci_failed"] = ci_failed
     state["ci_passed"] = ci_passed
+    return True
 
 
 def _trim_with_ellipsis(text: str, limit: int) -> str:
@@ -635,10 +780,74 @@ def format_compaction_trail(state: dict[str, Any], max_chars: int = _MAX_COMPACT
 
 def _append_compaction_trail(base_text: str, trail: str, max_chars: int) -> str:
     """Append `trail` to `base_text` while strictly honoring `max_chars`."""
-    if not trail:
-        return base_text[:max_chars] if len(base_text) > max_chars else base_text
     if max_chars <= 0:
         return ""
+
+    # Detect shift rotation trigger marker with strict priority order.
+    trigger_idx = -1
+    trigger_sep_len = 0
+    for marker, sep_len in (
+        ("\n\n## [SHIFT_ROTATION_TRIGGER]", 2),
+        ("## [SHIFT_ROTATION_TRIGGER]", 0),
+        ("[SHIFT_ROTATION_TRIGGER]", 0),
+    ):
+        found = base_text.find(marker)
+        if found != -1:
+            trigger_idx = found
+            trigger_sep_len = sep_len
+            break
+
+    if trigger_idx != -1:
+        if trigger_sep_len > 0:
+            head = base_text[:trigger_idx]
+            trigger_footer = base_text[trigger_idx + trigger_sep_len :]
+        else:
+            line_start = base_text.rfind("\n", 0, trigger_idx)
+            if line_start != -1:
+                head = base_text[:line_start].rstrip("\r\n")
+                trigger_footer = base_text[line_start + 1 :]
+            else:
+                head = base_text[:trigger_idx].rstrip("\r\n")
+                trigger_footer = base_text[trigger_idx:]
+
+        if not trail:
+            if len(base_text) <= max_chars:
+                return base_text
+            if len(trigger_footer) >= max_chars:
+                return trigger_footer[:max_chars]
+            head_budget = max_chars - len(trigger_footer) - 2
+            if head and head_budget > 0:
+                return f"{_trim_with_ellipsis(head, head_budget)}\n\n{trigger_footer}"[:max_chars]
+            return trigger_footer[:max_chars]
+
+        combined = f"{base_text}\n\n{trail}" if base_text else trail
+        if len(combined) <= max_chars:
+            return combined
+
+        if len(trigger_footer) >= max_chars:
+            return trigger_footer[:max_chars]
+
+        rem_after_footer = max_chars - len(trigger_footer)
+        if rem_after_footer <= 2:
+            return trigger_footer[:max_chars]
+
+        if len(trail) + 2 <= rem_after_footer:
+            head_budget = rem_after_footer - len(trail) - 4
+            if head and head_budget > 0:
+                result = f"{_trim_with_ellipsis(head, head_budget)}\n\n{trigger_footer}\n\n{trail}"
+            else:
+                result = f"{trigger_footer}\n\n{trail}"
+        else:
+            trail_budget = rem_after_footer - 2
+            if trail_budget > 0:
+                result = f"{trigger_footer}\n\n{_trim_with_ellipsis(trail, trail_budget)}"
+            else:
+                result = trigger_footer[:max_chars]
+
+        return result[:max_chars] if len(result) > max_chars else result
+
+    if not trail:
+        return base_text[:max_chars] if len(base_text) > max_chars else base_text
     if len(trail) >= max_chars:
         return _trim_with_ellipsis(trail, max_chars)
     combined = f"{base_text}\n\n{trail}" if base_text else trail
@@ -649,20 +858,7 @@ def _append_compaction_trail(base_text: str, trail: str, max_chars: int) -> str:
     if budget_for_base <= 0:
         return _trim_with_ellipsis(trail, max_chars)
 
-    marker = "\n\n## [SHIFT_ROTATION_TRIGGER]"
-    idx = base_text.find(marker)
-    if idx != -1:
-        footer = base_text[idx:]
-        head = base_text[:idx]
-        head_budget = budget_for_base - len(footer)
-        if head_budget > 0:
-            result = f"{_trim_with_ellipsis(head, head_budget)}{footer}\n\n{trail}"
-        else:
-            keep_footer = base_text[idx + 2 :]
-            result = f"{_trim_with_ellipsis(keep_footer, budget_for_base)}\n\n{trail}"
-    else:
-        result = f"{_trim_with_ellipsis(base_text, budget_for_base)}\n\n{trail}"
-
+    result = f"{_trim_with_ellipsis(base_text, budget_for_base)}\n\n{trail}"
     if len(result) > max_chars:
         return result[:max_chars]
     return result
@@ -676,14 +872,14 @@ def build_telemetry_snapshot(state: dict[str, Any], conversation_id: str = "") -
     - Includes `ci_caught`, `ci_failed`, `ci_passed` ONLY when explicitly bool (never fake False).
     """
     snapshot: dict[str, Any] = {
-        "compactions": int(state.get("compactions") or 0),
-        "steps": int(state.get("steps") or 0),
+        "compactions": _sanitize_nonneg_int(state.get("compactions"), 0),
+        "steps": _sanitize_nonneg_int(state.get("steps"), 0),
     }
     cid = str(conversation_id or state.get("conversation_id") or "").strip()
     if cid:
         snapshot["conversation_id"] = cid
-    ops_steps = int(state.get("ops_steps") or 0)
-    strategy_steps = int(state.get("strategy_steps") or 0)
+    ops_steps = _sanitize_nonneg_int(state.get("ops_steps"), 0)
+    strategy_steps = _sanitize_nonneg_int(state.get("strategy_steps"), 0)
     if ops_steps + strategy_steps > 0:
         snapshot["ops_steps"] = ops_steps
         snapshot["strategy_steps"] = strategy_steps
@@ -727,6 +923,42 @@ def _write_telemetry_sidecar(card: dict[str, Any], conv_id: str, snapshot: dict[
         return False
 
 
+def _resolve_shift_card_with_worktree_fallback(
+    conv_id: str,
+    art_path: Path | None,
+    cwd: str | None,
+    ws_paths: list[str] | None,
+) -> tuple[dict[str, Any], str, Path | None]:
+    """Resolve shift card, falling back to primary repo root when linked worktree lacks sentinel."""
+    card, card_source, card_path = pcp_engine.resolve_shift_card(
+        conversation_id=conv_id,
+        artifact_dir=art_path,
+        cwd=cwd,
+        workspace_paths=ws_paths,
+    )
+    if str(card.get("done_sentinel") or "").strip():
+        return card, card_source, card_path
+
+    ws_root = pcp_engine.resolve_workspace_root(cwd, ws_paths)
+    primary_ws = pcp_engine.resolve_primary_repo_root(ws_root)
+    if primary_ws is None or (ws_root is not None and _norm_fs_path(str(primary_ws)) == _norm_fs_path(str(ws_root))):
+        return card, card_source, card_path
+
+    retry_card, retry_source, retry_path = pcp_engine.resolve_shift_card(
+        conversation_id=conv_id,
+        artifact_dir=art_path,
+        cwd=str(primary_ws),
+        workspace_paths=None,
+    )
+    if str(retry_card.get("done_sentinel") or "").strip() or (
+        retry_source
+        and retry_source not in ("interactive", "default", "none")
+        and card_source in ("", "interactive", "default", "none")
+    ):
+        return retry_card, retry_source, retry_path
+    return card, card_source, card_path
+
+
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     transcript_path = payload.get("transcriptPath")
     if not isinstance(transcript_path, str) or not transcript_path.strip():
@@ -737,125 +969,126 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
 
     state_paths = _primary_and_fallback_state_files(payload)
-    state = _load_state(state_paths, conv_id, transcript_path)
+    with _state_rmw_lock(state_paths, conv_id):
+        state = _load_state(state_paths, conv_id, transcript_path)
 
-    scan = pcp_engine.scan_transcript_checkpoints(
-        transcript_path,
-        last_offset=int(state.get("last_offset") or 0),
-        known_ids=list(state.get("checkpoint_ids") or []),
-        prev_fingerprint=str(state.get("fingerprint") or ""),
-    )
-    if not scan["exists"]:
-        return {}
-
-    prev_offset = int(state.get("last_offset") or 0)
-    new_offset = int(scan["new_offset"])
-    replaced = bool(scan["replaced"])
-    prev_steps = int(state.get("steps") or 0)
-    prev_emitted_sig = str(state.get("telemetry_emitted_sig") or "")
-    prev_schema = str(state.get("schema_version") or "")
-
-    raw_init_steps = payload.get("initialNumSteps")
-    init_steps = raw_init_steps if (_is_int_not_bool(raw_init_steps) and raw_init_steps >= 0) else 0
-
-    if replaced:
-        _reset_telemetry_accumulators(state)
-        injected_ids: list[str] = []
-        delta_start = 0
-    else:
-        injected_ids = list(state.get("injected_checkpoint_ids") or [])
-        delta_start = prev_offset
-
-    if new_offset > delta_start:
-        _scan_telemetry_delta(transcript_path, delta_start, new_offset, state)
-
-    injected_set = set(injected_ids)
-    all_ids: list[str] = list(scan["checkpoint_ids"])
-    uninjected = [cp_id for cp_id in all_ids if cp_id not in injected_set]
-
-    state["fingerprint"] = scan["fingerprint"]
-    state["last_offset"] = new_offset
-    state["checkpoint_ids"] = all_ids
-    state["checkpoint_count"] = len(all_ids)
-    state["compactions"] = len(all_ids)
-    state["steps"] = max(int(state.get("steps") or 0), init_steps)
-
-    snapshot = build_telemetry_snapshot(state, conv_id)
-    snap_sig = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
-    telemetry_changed = snap_sig != prev_emitted_sig
-    state_changed = (
-        replaced
-        or new_offset != prev_offset
-        or int(state["steps"]) != prev_steps
-        or telemetry_changed
-        or prev_schema != SCHEMA_VERSION
-    )
-
-    if not uninjected:
-        if not state_changed:
+        prev_offset = _sanitize_nonneg_int(state.get("last_offset"), 0)
+        known_ids = _dedupe_strs(state.get("checkpoint_ids"))
+        scan = pcp_engine.scan_transcript_checkpoints(
+            transcript_path,
+            last_offset=prev_offset,
+            known_ids=known_ids,
+            prev_fingerprint=str(state.get("fingerprint") or ""),
+        )
+        if not scan["exists"]:
             return {}
-        state["injected_checkpoint_ids"] = injected_ids
-        if telemetry_changed:
-            ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
-            cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
-            card, _, _ = pcp_engine.resolve_shift_card(
-                conversation_id=conv_id,
-                artifact_dir=art_path,
-                cwd=cwd,
-                workspace_paths=ws_paths,
-            )
+
+        new_offset = _sanitize_nonneg_int(scan["new_offset"], prev_offset)
+        replaced = bool(scan["replaced"])
+        prev_steps = _sanitize_nonneg_int(state.get("steps"), 0)
+        prev_emitted_sig = str(state.get("telemetry_emitted_sig") or "")
+        prev_schema = str(state.get("schema_version") or "")
+
+        raw_init_steps = payload.get("initialNumSteps")
+        init_steps = raw_init_steps if (_is_int_not_bool(raw_init_steps) and raw_init_steps >= 0) else 0
+
+        if replaced:
+            _reset_telemetry_accumulators(state)
+            injected_ids: list[str] = []
+            delta_start = 0
+        else:
+            injected_ids = _dedupe_strs(state.get("injected_checkpoint_ids"))
+            delta_start = prev_offset
+
+        delta_ok = True
+        if new_offset > delta_start:
+            delta_ok = _scan_telemetry_delta(transcript_path, delta_start, new_offset, state)
+
+        injected_set = set(injected_ids)
+        all_ids: list[str] = _dedupe_strs(scan["checkpoint_ids"])
+        uninjected = [cp_id for cp_id in all_ids if cp_id not in injected_set]
+
+        if not delta_ok and not uninjected:
+            return {}
+
+        effective_offset = new_offset if delta_ok else delta_start
+
+        state["fingerprint"] = scan["fingerprint"]
+        state["last_offset"] = effective_offset
+        state["checkpoint_ids"] = all_ids
+        state["checkpoint_count"] = len(all_ids)
+        state["compactions"] = len(all_ids)
+        state["steps"] = max(_sanitize_nonneg_int(state.get("steps"), 0), init_steps)
+
+        snapshot = build_telemetry_snapshot(state, conv_id)
+        snap_sig = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+        telemetry_changed = snap_sig != prev_emitted_sig
+        state_changed = (
+            replaced
+            or effective_offset != prev_offset
+            or int(state["steps"]) != prev_steps
+            or telemetry_changed
+            or prev_schema != SCHEMA_VERSION
+        )
+
+        if not uninjected:
+            if not state_changed:
+                return {}
+            state["injected_checkpoint_ids"] = injected_ids
+            sidecar_updated = False
+            if telemetry_changed:
+                ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
+                cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+                card, _, _ = _resolve_shift_card_with_worktree_fallback(conv_id, art_path, cwd, ws_paths)
+                wrote = _write_telemetry_sidecar(card, conv_id, snapshot)
+                if wrote is True:
+                    state["telemetry_emitted_sig"] = snap_sig
+                    sidecar_updated = True
+            if replaced or effective_offset != prev_offset or int(state["steps"]) != prev_steps or prev_schema != SCHEMA_VERSION or sidecar_updated:
+                _save_state(state_paths, state)
+            return {}
+
+        newest_id = uninjected[-1]
+        newest_step = scan["latest_step_index"]
+        if newest_step is None and newest_id.startswith("step:"):
+            try:
+                newest_step = int(newest_id.split(":", 1)[1])
+            except ValueError:
+                newest_step = None
+
+        ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
+        cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+        ws_root = pcp_engine.resolve_workspace_root(cwd, ws_paths)
+
+        card, card_source, _ = _resolve_shift_card_with_worktree_fallback(conv_id, art_path, cwd, ws_paths)
+        rendered = pcp_engine.render_pcp(
+            card=card,
+            card_source=card_source,
+            workspace_root=ws_root,
+            checkpoint_count=len(all_ids),
+            checkpoint_step=newest_step,
+            output_format="markdown",
+        )
+
+        max_pcp_chars = int(getattr(pcp_engine, "MAX_PCP_CHARS", 8192))
+        trail = format_compaction_trail(state, max_chars=_MAX_COMPACTION_TRAIL_CHARS)
+        final_text = _append_compaction_trail(rendered["text"], trail, max_pcp_chars)
+
+        if telemetry_changed or uninjected:
             wrote = _write_telemetry_sidecar(card, conv_id, snapshot)
-            if wrote is not False:
+            if wrote is True:
                 state["telemetry_emitted_sig"] = snap_sig
+
+        state["injected_checkpoint_ids"] = list(all_ids)
+        state["last_injected_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if rendered["rotation_triggered"]:
+            state["rotation_triggered_at_count"] = len(all_ids)
         _save_state(state_paths, state)
-        return {}
 
-    newest_id = uninjected[-1]
-    newest_step = scan["latest_step_index"]
-    if newest_step is None and newest_id.startswith("step:"):
-        try:
-            newest_step = int(newest_id.split(":", 1)[1])
-        except ValueError:
-            newest_step = None
-
-    ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
-    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
-    ws_root = pcp_engine.resolve_workspace_root(cwd, ws_paths)
-
-    card, card_source, _ = pcp_engine.resolve_shift_card(
-        conversation_id=conv_id,
-        artifact_dir=art_path,
-        cwd=cwd,
-        workspace_paths=ws_paths,
-    )
-    rendered = pcp_engine.render_pcp(
-        card=card,
-        card_source=card_source,
-        workspace_root=ws_root,
-        checkpoint_count=len(all_ids),
-        checkpoint_step=newest_step,
-        output_format="markdown",
-    )
-
-    max_pcp_chars = int(getattr(pcp_engine, "MAX_PCP_CHARS", 8192))
-    trail = format_compaction_trail(state, max_chars=_MAX_COMPACTION_TRAIL_CHARS)
-    final_text = _append_compaction_trail(rendered["text"], trail, max_pcp_chars)
-
-    if telemetry_changed:
-        wrote = _write_telemetry_sidecar(card, conv_id, snapshot)
-        if wrote is not False:
-            state["telemetry_emitted_sig"] = snap_sig
-
-    state["injected_checkpoint_ids"] = list(all_ids)
-    state["last_injected_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    if rendered["rotation_triggered"]:
-        state["rotation_triggered_at_count"] = len(all_ids)
-    _save_state(state_paths, state)
-
-    return {
-        "injectSteps": [{"systemMessage": {"systemMessage": final_text}}],
-        "terminationBehavior": "",
-    }
+        return {
+            "injectSteps": [{"systemMessage": {"systemMessage": final_text}}],
+            "terminationBehavior": "",
+        }
 
 
 def _run_self_test() -> int:

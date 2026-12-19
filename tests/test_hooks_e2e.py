@@ -535,10 +535,17 @@ class TestFractalTopologyGuard:
         for lvl in ("L0", "L1"):
             rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0})
             msg = rem["injectSteps"][0]["systemMessage"]["systemMessage"]
-            assert "[FRACTAL-TOPOLOGY GUARD]" in msg
-            assert f"Active caller level is {lvl}" in msg
-            assert "fractalpus board" in msg
+            assert msg.startswith(f"[FRACTAL-TOPOLOGY GUARD] {lvl} | GREEN | delegate via fractalpus bus launch-one --level ")
+            assert "\n" not in msg
             assert rem["terminationBehavior"] == ""
+            pc = fractal_topology_guard.handle_payload(
+                {"cwd": cwd, "level": lvl, "invocationNum": 1, "postCompaction": True}
+            )
+            pc_msg = pc["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert "[FRACTAL-TOPOLOGY GUARD]" in pc_msg
+            assert f"Active caller level is {lvl}" in pc_msg
+            assert "fractalpus board" in pc_msg
+            assert "\n" in pc_msg
             assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 1}) == {}
 
         l2_art = tmp_path / "l2_rem_art"
@@ -548,7 +555,19 @@ class TestFractalTopologyGuard:
             "artifactDirectoryPath": str(l2_art),
             "invocationNum": 0,
         })
-        l2_msg = l2_rem["injectSteps"][0]["systemMessage"]["systemMessage"]
+        l2_pulse = l2_rem["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert l2_pulse == (
+            "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | delegate via fractalpus bus launch-one --level L3 (L2->L3 Mode A/B)"
+        )
+        assert "\n" not in l2_pulse
+        l2_pc = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(l2_art),
+            "invocationNum": 1,
+            "postCompaction": True,
+        })
+        l2_msg = l2_pc["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert "[FRACTAL-TOPOLOGY GUARD]" in l2_msg
         assert "L2->L3" in l2_msg
         assert len(l2_msg.splitlines()) == 4
@@ -852,7 +871,17 @@ class TestFractalTopologyGuard:
             "artifactDirectoryPath": str(l2_art),
             "invocationNum": 0,
         })
-        assert "L2->L3 Decomposition Contract" in rem["injectSteps"][0]["systemMessage"]["systemMessage"]
+        rem_msg = rem["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert rem_msg.startswith("[FRACTAL-TOPOLOGY GUARD] L2 | GREEN |")
+        assert "\n" not in rem_msg
+        rem_pc = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(l2_art),
+            "invocationNum": 1,
+            "postCompaction": True,
+        })
+        assert "L2->L3 Decomposition Contract" in rem_pc["injectSteps"][0]["systemMessage"]["systemMessage"]
 
         # Strict L2 law without |swarm: still blocks swarm add
         (ops / "fractalpus.json").write_text(
@@ -977,12 +1006,23 @@ class TestFractalTopologyGuard:
         })
         assert blocked["decision"] == "deny"
         assert "[FRACTAL-TOPOLOGY GUARD] STRICT L2->L3 BLOCK" in blocked["reason"]
-        # Non-verifier worker brief mentioning "verify" must NOT set verifier_spawned
-        fractal_topology_guard.handle_payload({
+        # Strict mode: L2 native `swarm add` is unconditionally denied (no delegation counted)
+        swarm_denied = fractal_topology_guard.handle_payload({
             "cwd": cwd,
             "level": "L2",
             "artifactDirectoryPath": str(art_s),
             "toolCall": {"name": "swarm", "args": {"action": "add", "name": "l3-impl", "brief": "verify locally"}},
+        })
+        assert swarm_denied["decision"] == "deny"
+        assert "fractalpus bus launch-one --level L3" in swarm_denied["reason"]
+        s_state0 = json.loads((art_s / "scratch" / ".topology_l2_state.json").read_text(encoding="utf-8"))
+        assert s_state0["l3_delegations"] == 0
+        # Non-verifier subagent mentioning "verify" must NOT set verifier_spawned
+        fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art_s),
+            "toolCall": {"name": "invoke_subagent", "args": {"Role": "Implementer", "brief": "verify locally"}},
         })
         s_state = json.loads((art_s / "scratch" / ".topology_l2_state.json").read_text(encoding="utf-8"))
         assert s_state["l3_delegations"] == 1 and s_state["verifier_spawned"] is False
@@ -1139,9 +1179,13 @@ class TestFractalTopologyGuard:
             rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0})
             msg = rem["injectSteps"][0]["systemMessage"]["systemMessage"]
             assert "fractalpus bus launch-one --level" in msg
-            assert "fractalpus board" in msg
-            assert "python -B scripts/org_bus.py" not in msg
-            assert "gh_board.py" not in msg
+            assert "\n" not in msg
+            pc_msg = fractal_topology_guard.handle_payload(
+                {"cwd": cwd, "level": lvl, "invocationNum": 1, "postCompaction": True}
+            )["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert "fractalpus board" in pc_msg
+            assert "python -B scripts/org_bus.py" not in msg + pc_msg
+            assert "gh_board.py" not in msg + pc_msg
 
         l2_art = tmp_path / "cli_tmpl_l2_art"
         l2_rem = fractal_topology_guard.handle_payload({
@@ -1153,6 +1197,16 @@ class TestFractalTopologyGuard:
         l2_msg = l2_rem["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert "fractalpus bus launch-one --level L3" in l2_msg
         assert "python -B scripts/org_bus.py" not in l2_msg
+        l2_pc = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(l2_art),
+            "invocationNum": 1,
+            "postCompaction": True,
+        })
+        l2_pc_msg = l2_pc["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "fractalpus bus launch-one --level L3" in l2_pc_msg
+        assert "python -B scripts/org_bus.py" not in l2_pc_msg
 
         # build_guard_message variants
         for kind in ("reminder", "swarm_add", "direct_edit"):

@@ -186,7 +186,7 @@ def test_single_source_config_propagates_to_runtime_modules(tmp_path: Path, monk
     assert "custom-worker-model" in text
     assert "legacy-bad-model" in text
     assert "Fractal Topology Mandate" in text
-    assert "org_bus.py launch-one" in text
+    assert "fractalpus bus launch-one" in text
 
     # 4. shift_staleness_guard thresholds
     thresholds = shift_staleness_guard._load_thresholds(str(repo))
@@ -454,15 +454,27 @@ def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
     # 4. PreInvocation turn-start reminder for L0/L1 and L2->L3 contract, silent on invocationNum > 0
     rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L0", "invocationNum": 0})
     rem_msg = rem["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "[FRACTAL-TOPOLOGY GUARD]" in rem_msg
-    assert "fractalpus board" in rem_msg
-    assert "Epics & Sub-Issues" in rem_msg
-    assert "--epic <N> --issue <M>" in rem_msg
+    assert rem_msg.startswith("[FRACTAL-TOPOLOGY GUARD] L0 | GREEN | delegate via fractalpus bus launch-one")
+    assert "\n" not in rem_msg
+    rem_pc = fractal_topology_guard.handle_payload(
+        {"cwd": cwd, "level": "L0", "invocationNum": 1, "postCompaction": True}
+    )
+    rem_pc_msg = rem_pc["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "[FRACTAL-TOPOLOGY GUARD]" in rem_pc_msg
+    assert "fractalpus board" in rem_pc_msg
+    assert "Epics & Sub-Issues" in rem_pc_msg
+    assert "--epic <N> --issue <M>" in rem_pc_msg
     assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L0", "invocationNum": 1}) == {}
     l2_rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L2", "invocationNum": 0})
     l2_rem_msg = l2_rem["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "[FRACTAL-TOPOLOGY GUARD]" in l2_rem_msg
-    assert "L2->L3 Decomposition Contract" in l2_rem_msg
+    assert l2_rem_msg.startswith("[FRACTAL-TOPOLOGY GUARD] L2 | GREEN |")
+    assert "\n" not in l2_rem_msg
+    l2_pc = fractal_topology_guard.handle_payload(
+        {"cwd": cwd, "level": "L2", "invocationNum": 1, "postCompaction": True}
+    )
+    l2_pc_msg = l2_pc["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "[FRACTAL-TOPOLOGY GUARD]" in l2_pc_msg
+    assert "L2->L3 Decomposition Contract" in l2_pc_msg
     assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L2", "invocationNum": 1}) == {}
 
     # 5. Codex payload format returns hookSpecificOutput deny

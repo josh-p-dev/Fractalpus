@@ -32,9 +32,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import pcp_engine  # noqa: E402
 
-EXPECTED_GUARD_CMD = (
-    "python ./hooks/fractal_topology_guard.py || python3 ./hooks/fractal_topology_guard.py"
-)
+EXPECTED_GUARD_CMD = "python ./hooks/fractal_topology_guard.py"
 MAX_PCP_CHARS = int(getattr(pcp_engine, "MAX_PCP_CHARS", 8192))
 
 
@@ -335,6 +333,25 @@ class TestL2SidecarTrackerAndModes:
         )
         assert rem.get("terminationBehavior") == ""
         msg = _extract_system_message(rem)
+        assert msg == (
+            "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | "
+            "delegate via fractalpus bus launch-one --level L3 (L2->L3 Mode A/B)"
+        )
+        assert "\n" not in msg
+
+        pc = _run_hook_cli(
+            "fractal_topology_guard.py",
+            {
+                "cwd": str(repo),
+                "level": "L2",
+                "artifactDirectoryPath": str(art),
+                "invocationNum": 1,
+                "postCompaction": True,
+            },
+            cwd=repo,
+        )
+        msg = _extract_system_message(pc)
+        assert "\n" in msg
         assert "[FRACTAL-TOPOLOGY GUARD]" in msg
         assert "L2->L3" in msg
         assert "Mode A" in msg and "fractalpus bus launch-one --level L3" in msg
@@ -482,10 +499,6 @@ class TestL2SidecarTrackerAndModes:
         "delegation_call,expected_verifier",
         [
             (
-                {"name": "swarm", "args": {"action": "add", "name": "l3-verifier", "Role": "Verifier"}},
-                True,
-            ),
-            (
                 {"name": "invoke_subagent", "args": {"Role": "Independent Skeptic"}},
                 True,
             ),
@@ -573,6 +586,25 @@ class TestL2SidecarTrackerAndModes:
             cwd=repo,
         )
         assert r3 == {"decision": "allow"}
+
+    def test_strict_mode_denies_l2_native_swarm_add(self, tmp_path: Path) -> None:
+        repo = tmp_path / "l2_strict_swarm_repo"
+        repo.mkdir()
+        _write_topology_config(repo, {"l2_enforce_mode": "strict"})
+        art = tmp_path / "l2_strict_swarm_art"
+        res = _run_hook_cli(
+            "fractal_topology_guard.py",
+            {
+                "cwd": str(repo),
+                "level": "L2",
+                "artifactDirectoryPath": str(art),
+                "toolCall": {"name": "swarm", "args": {"action": "add", "name": "l3-verifier"}},
+            },
+            cwd=repo,
+        )
+        assert res.get("decision") == "deny"
+        assert "fractalpus bus launch-one --level L3" in res.get("reason", "")
+        assert "--auto-role-layer" in res.get("reason", "")
 
     def test_shift_card_sniper_true_allows_two_files_without_nudge_or_block(self, tmp_path: Path) -> None:
         # Test under BOTH nudge and strict modes using a real shift card on disk

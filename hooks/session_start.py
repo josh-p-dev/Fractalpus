@@ -37,9 +37,9 @@ _SEMVER_RE = re.compile(
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
 _AUTONOMIC_REFLEX = (
-    "Autonomic Fractalpus Reflex: (1) L0->L1->L2->worker via `org_bus.py` — zero native `/swarm` or direct code edits at L0/L1; "
+    "Autonomic Fractalpus Reflex: (1) L0->L1->L2->worker via `fractalpus bus` — zero native `/swarm` or direct code edits at L0/L1; "
     "(2) offload ops/bookkeeping to `chief_of_staff`; (3) run `/research-plan` before non-trivial builds; "
-    "(4) live-sync GitHub Issues (`gh_board.py`); (5) update docs in every code PR."
+    "(4) live-sync GitHub Issues (`fractalpus board`); (5) update docs in every code PR."
 )
 
 
@@ -229,7 +229,7 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     no_edit = ",".join(str(x).upper() for x in (topo.get("forbid_direct_code_edits_at") or ["l0", "l1"]))
     header_bits.append(
         f"Fractal Topology Mandate (limits: {max_l1} L1 | {max_l2} L2/L1 | {max_wk} workers/L2; no direct code edits at {no_edit}): "
-        "Spawn L1/L2 via `python -B scripts/org_bus.py launch-one --level <L1|L2> --slot <slot> --title \"<title>\" --epic <N> --issue <M> --brief-file <brief.md> --output-dir <dir>` "
+        "Spawn L1/L2 via `fractalpus bus launch-one --level <L1|L2> --slot <slot> --title \"<title>\" --epic <N> --issue <M> --brief-file <brief.md> --output-dir <dir>` "
         "and L2 workers via `swarm{action:\"add\", workspace:\"inherit\"}`. WHY Fractalpus Parallelism Works:\n"
         "- Isolated context windows & zero context rot across independent conversations.\n"
         "- Independent `/swarm` boards at every level (zero cross-talk, reactive wakeup).\n"
@@ -247,21 +247,21 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
             header_bits.append(
                 f"Peer-Swarm Co-Ownership Mandate ({pname} | roles={proles} | label={olb} | min_feature_lanes={min_ft}{relay_txt}): "
                 f"NEVER hog the backlog or relegate {pname} to docs/hygiene grunt work! Keep >= {min_ft} unblocked, first-class "
-                f"feature tickets (`{olb}`, non-hygiene) curated on GitHub Issues (`org_bus.py` mechanically blocks "
+                f"feature tickets (`{olb}`, non-hygiene) curated on GitHub Issues (`fractalpus bus` mechanically blocks "
                 f"local L1/L2 launches if peer feature lanes drop below {min_ft} or if you poach `{olb}`!), and post crisp SHA + lane updates on the relay at every wave."
             )
     gh_repo = config_loader.resolve_github_repo(cfg=cfg)
     if gh_repo:
         header_bits.append(
-            f"GitHub Board Mandate (repo={gh_repo}): Plan on GitHub Epics & Sub-Issues (`gh_board.py`) BEFORE spawning waves; "
-            f"run `python -B \"{plugin_root}/scripts/gh_board.py\" board` on wake-up, bind every L1/L2 to a distinct "
-            "`--epic <N> --issue <M>` + disjoint file boundary (`org_bus.py` enforces this!), and sync status & receipts "
+            f"GitHub Board Mandate (repo={gh_repo}): Plan on GitHub Epics & Sub-Issues (`fractalpus board`) BEFORE spawning waves; "
+            f"run `fractalpus board` on wake-up, bind every L1/L2 to a distinct "
+            "`--epic <N> --issue <M>` + disjoint file boundary (`fractalpus bus` enforces this!), and sync status & receipts "
             "on claim (`in-progress`), PR open (`in-review`, required with `gh_issue_updated: true` before `DONE.json` validates!), "
             "and merge (`close`/SHA)."
         )
     else:
         header_bits.append(
-            "GitHub Issues Planning Law: Plan on GitHub Epics & Sub-Issues (`gh_board.py`) BEFORE spawning waves; "
+            "GitHub Issues Planning Law: Plan on GitHub Epics & Sub-Issues (`fractalpus board`) BEFORE spawning waves; "
             "bind every L1/L2 to a distinct `--epic <N> --issue <M>` + disjoint file boundary; "
             "sync status & receipts on claim (`in-progress`), PR open (`in-review`), and merge (`close`/SHA). "
             "(Set `github.repo` in `.ops/fractalpus.json` to enable hard pre-launch enforcement.)"
@@ -368,10 +368,11 @@ def _run_self_test() -> int:
         r_gh = build_session_injection({"cwd": str(root)})
         msg_gh = r_gh["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert "GitHub Board Mandate (repo=owner/repo)" in msg_gh, r_gh
-        assert "Epics & Sub-Issues" in msg_gh and "gh_board.py" in msg_gh, r_gh
+        assert "Epics & Sub-Issues" in msg_gh and "fractalpus board" in msg_gh, r_gh
         assert "Model Routing Mandate: L0=gemini-4-neon-high | default L1=gemini-4-neon-medium | default L2=gemini-helium-high | default subagent/worker=gemini-helium-medium" in msg_gh, r_gh
         assert "Fractal Topology Mandate" in msg_gh, r_gh
-        assert "org_bus.py launch-one" in msg_gh, r_gh
+        assert "fractalpus bus launch-one" in msg_gh, r_gh
+        assert "org_bus.py" not in msg_gh and "gh_board.py" not in msg_gh, r_gh
         assert "Peer-Swarm Co-Ownership Mandate (Partner Swarm" in msg_gh, r_gh
         assert _AUTONOMIC_REFLEX in msg_gh, r_gh
         assert "Research-First & RSI Mandate" in msg_gh, r_gh

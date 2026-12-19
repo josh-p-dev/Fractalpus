@@ -17,6 +17,8 @@ swarm actions (`status`, `kill`, `model`, `title`, etc.).
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 import os
 import posixpath
@@ -24,8 +26,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator, TypeVar
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -74,11 +77,44 @@ _COMMAND_TOOLS: frozenset[str] = frozenset({
 })
 _COMMAND_ARG_KEYS: tuple[str, ...] = ("CommandLine", "command", "cmd", "command_line", "script")
 _CMD_SEGMENT_SPLIT_RE = re.compile(r"[;\r\n|&]+")
-_NON_EXEC_PREFIXES: tuple[str, ...] = ("git ", "echo ", "write-output ", "printf ")
-_ORG_BUS_CMD_RE = re.compile(r"(?:org_bus\.py\b|\bfractalpus\s+bus\b)", re.IGNORECASE)
+_NON_EXEC_PREFIXES: tuple[str, ...] = (
+    "git ",
+    "echo ",
+    "write-output ",
+    "printf ",
+    "#",
+    "set-content ",
+    "pytest ",
+    "rg ",
+    "select-string ",
+    "write-host ",
+)
+_PYTEST_MOD_PREFIX_RE = re.compile(r"^(?:python3?|py)\s+(?:-\S+\s+)*-m\s+pytest\b", re.IGNORECASE)
+_ORG_BUS_CMD_RE = re.compile(
+    r"(?:org_bus\.py\b|\bfractalpus\s+bus\b|-m\s+scripts\.org_bus\b|-m\s+fractalpus(?:\.cli)?\s+bus\b)",
+    re.IGNORECASE,
+)
 _BUS_LAUNCH_SUBCMD_RE = re.compile(r"\blaunch(?:-[a-z0-9]+)?\b", re.IGNORECASE)
-_LEVEL_FLAG_RE = re.compile(r"--level(?:=|\s+)(?P<val>[\"']?[A-Za-z0-9_-]+[\"']?)", re.IGNORECASE)
+_LEVEL_FLAG_RE = re.compile(
+    r"--lev(?:e(?:l)?)?(?:=|\s+)(?P<val>[\"']?\$?[A-Za-z0-9_.-]+[\"']?)",
+    re.IGNORECASE,
+)
+_PS_SCALAR_ASSIGN_RE = re.compile(
+    r"^\s*\$(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?P<val>\"[^\"]*\"|'[^']*'|[^\s;@()]+)\s*$"
+)
+_PS_ARRAY_ASSIGN_RE = re.compile(
+    r"^\s*\$(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*@\((?P<body>[^)]*)\)\s*$"
+)
+_PS_VAR_REF_RE = re.compile(r"[\$@]([A-Za-z_][A-Za-z0-9_]*)")
 _DEPTH_LEVEL_RE = re.compile(r"^(?:l|level[-_\s]?)?(?P<num>\d+)$", re.IGNORECASE)
+_SHA256_LINE_RE = re.compile(r"^[0-9a-fA-F]{64}[ \t]+\*?(.+?)\s*$")
+_UNLOCK_LEVEL_L0_L1: frozenset[str] = frozenset({
+    "l0", "level-0", "level_0", "level0", "level 0", "0",
+    "l1", "level-1", "level_1", "level1", "level 1", "1",
+})
+_CONTRACT_FILENAME = "contract.sha256"
+_CONTRACT_UNLOCK_FILENAME = "contract_unlock.json"
+_T = TypeVar("_T")
 
 _DOC_BASENAMES: frozenset[str] = frozenset({"readme.md", "llms.txt", "changelog.md"})
 _CODE_EXTENSIONS: frozenset[str] = frozenset({".py", ".ts", ".js", ".rs", ".go"})
@@ -220,11 +256,17 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
         "max_workers_per_l2",
         "max_parallel_l3_per_l2",
         "max_subagents_per_l3",
-        "l2_direct_edit_soft_limit",
     ):
         val = raw.get(int_key) if int_key in raw else raw_cfg_topo.get(int_key)
         if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
             merged[int_key] = val
+    raw_soft = raw_cfg_topo.get("l2_direct_edit_soft_limit")
+    if isinstance(raw_soft, int) and not isinstance(raw_soft, bool) and raw_soft >= 0:
+        merged["l2_direct_edit_soft_limit"] = raw_soft
+    else:
+        val_soft = raw.get("l2_direct_edit_soft_limit")
+        if isinstance(val_soft, int) and not isinstance(val_soft, bool) and val_soft >= 0:
+            merged["l2_direct_edit_soft_limit"] = val_soft
     mode_val = raw.get("l2_enforce_mode") if "l2_enforce_mode" in raw else raw_cfg_topo.get("l2_enforce_mode")
     if isinstance(mode_val, str):
         norm_mode = mode_val.strip().lower()
@@ -373,9 +415,20 @@ def _compile_glob(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(out), flags)
 
 
+def _strip_extended_length_prefix(raw: str) -> str:
+    """Strip Windows extended-length prefixes (`\\\\?\\`, `//?/`, `\\\\?\\UNC\\`, `//?/UNC/`)."""
+    s = raw.replace("\\", "/")
+    low = s.lower()
+    if low.startswith("//?/unc/"):
+        return "//" + s[8:]
+    if low.startswith("//?/"):
+        return s[4:]
+    return s
+
+
 def _resolve_target_path(path_str: str, ws_root: Path | None) -> Path | None:
     """Normalize separators and resolve `path_str` against `ws_root` when relative."""
-    raw = path_str.replace("\\", "/").strip()
+    raw = _strip_extended_length_prefix(path_str).strip()
     if not raw:
         return None
     try:
@@ -385,6 +438,11 @@ def _resolve_target_path(path_str: str, ws_root: Path | None) -> Path | None:
         return (ws_root / p).resolve(strict=False)
     except (OSError, ValueError):
         return None
+
+
+def _norm_path_key(path: Path) -> str:
+    """Return a separator- and case-normalized string key for exact path comparison."""
+    return os.path.normcase(os.path.normpath(str(path.resolve(strict=False))))
 
 
 def _path_is_within(child: Path, parent: Path) -> bool:
@@ -431,7 +489,7 @@ def _resolve_allowed_coordinator_dirs(payload: dict[str, Any], ws_root: Path | N
 
 def _candidate_paths(path_str: str, ws_root: Path | None) -> list[str]:
     """Build normalized POSIX candidate strings for glob matching (traversal-safe)."""
-    raw = path_str.replace("\\", "/").strip()
+    raw = _strip_extended_length_prefix(path_str).strip()
     if not raw:
         return []
     abs_p = _resolve_target_path(raw, ws_root)
@@ -616,25 +674,76 @@ def _extract_command_text(args: dict[str, Any]) -> str:
     return ""
 
 
-def _iter_bus_launch_level_values(cmd_text: str) -> list[str]:
-    """Extract `--level` argument values from `org_bus.py` / `fractalpus bus` launch segments."""
-    if not cmd_text:
-        return []
-    values: list[str] = []
+def _parse_ps_variables(cmd_text: str) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Parse simple PowerShell scalar and array assignments from `cmd_text`."""
+    scalar_vars: dict[str, str] = {}
+    array_vars: dict[str, list[str]] = {}
     for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
         stripped = seg.strip()
         if not stripped:
             continue
-        if stripped.lower().startswith(_NON_EXEC_PREFIXES):
+        m_arr = _PS_ARRAY_ASSIGN_RE.match(stripped)
+        if m_arr:
+            var_name = m_arr.group("var").lower()
+            body = m_arr.group("body")
+            tokens: list[str] = []
+            for raw_tok in body.split(","):
+                tok = raw_tok.strip().strip("\"'")
+                if tok:
+                    tokens.append(tok)
+            if tokens:
+                array_vars[var_name] = tokens
+            continue
+        m_sc = _PS_SCALAR_ASSIGN_RE.match(stripped)
+        if m_sc:
+            var_name = m_sc.group("var").lower()
+            val = m_sc.group("val").strip().strip("\"'")
+            if val:
+                scalar_vars[var_name] = val
+    return scalar_vars, array_vars
+
+
+def _is_non_exec_segment(stripped: str) -> bool:
+    low = stripped.lower()
+    if low.startswith(_NON_EXEC_PREFIXES):
+        return True
+    if _PYTEST_MOD_PREFIX_RE.match(stripped):
+        return True
+    return False
+
+
+def _iter_bus_launch_level_values(cmd_text: str) -> list[str]:
+    """Extract `--level` argument values from `org_bus.py` / `fractalpus bus` launch segments."""
+    if not cmd_text:
+        return []
+    scalar_vars, array_vars = _parse_ps_variables(cmd_text)
+    values: list[str] = []
+    for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
+        stripped = seg.strip()
+        if not stripped or _is_non_exec_segment(stripped):
             continue
         if not _ORG_BUS_CMD_RE.search(stripped):
             continue
-        if not _BUS_LAUNCH_SUBCMD_RE.search(stripped):
-            continue
-        for match in _LEVEL_FLAG_RE.finditer(stripped):
-            val = match.group("val").strip().strip("\"'")
-            if val:
-                values.append(val)
+        candidates: list[str] = [stripped]
+        for v_match in _PS_VAR_REF_RE.finditer(stripped):
+            v_key = v_match.group(1).lower()
+            if v_key in array_vars:
+                candidates.append(stripped + " " + " ".join(array_vars[v_key]))
+        seen_vals: list[str] = []
+        for cand in candidates:
+            if not _BUS_LAUNCH_SUBCMD_RE.search(cand):
+                continue
+            for match in _LEVEL_FLAG_RE.finditer(cand):
+                raw_val = match.group("val").strip().strip("\"'")
+                if not raw_val:
+                    continue
+                if raw_val.startswith("$"):
+                    resolved = scalar_vars.get(raw_val[1:].lower())
+                    if resolved:
+                        seen_vals.append(resolved)
+                else:
+                    seen_vals.append(raw_val)
+        values.extend(seen_vals)
     return values
 
 
@@ -794,14 +903,97 @@ def _load_l2_state(payload: dict[str, Any]) -> dict[str, Any]:
     return best_state if best_state is not None else _default_l2_state()
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+def _l2_state_lock_path(payload: dict[str, Any]) -> Path:
+    primary = _l2_state_path(payload)
+    return primary.with_suffix(primary.suffix + ".lock")
+
+
+@contextmanager
+def _l2_state_lock(lock_path: Path, timeout_s: float = 2.0) -> Iterator[None]:
+    """Cross-process bounded file lock (msvcrt on Windows, fcntl on POSIX)."""
+    fh = None
+    locked = False
+    try:
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(lock_path, "a+b")
+        except OSError:
+            fh = None
+        if fh is not None:
+            deadline = time.monotonic() + max(0.05, float(timeout_s))
+            delay = 0.005
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"\0")
+                    fh.flush()
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(delay)
+                        delay = min(0.05, delay * 1.5)
+            else:
+                import fcntl
+
+                while True:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(delay)
+                        delay = min(0.05, delay * 1.5)
+        yield
+    finally:
+        if fh is not None:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any], *, max_attempts: int = 8) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".topo_l2_", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
-        os.replace(tmp_path, path)
+        last_err: OSError | None = None
+        for attempt in range(max(1, int(max_attempts))):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except (PermissionError, OSError) as exc:
+                last_err = exc
+                if attempt + 1 >= max_attempts:
+                    raise
+                time.sleep(min(0.05, 0.005 * (attempt + 1)))
+        if last_err is not None:
+            raise last_err
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -822,6 +1014,20 @@ def _save_l2_state(payload: dict[str, Any], state: dict[str, Any]) -> None:
                 _atomic_write_json(temp_path, state)
             except OSError:
                 pass
+
+
+def _modify_l2_state(
+    payload: dict[str, Any],
+    mutator: Callable[[dict[str, Any]], tuple[bool, _T]],
+) -> tuple[dict[str, Any], _T]:
+    """Perform a cross-process locked read-modify-write cycle on L2 sidecar state."""
+    lock_path = _l2_state_lock_path(payload)
+    with _l2_state_lock(lock_path):
+        state = _load_l2_state(payload)
+        should_save, result = mutator(state)
+        if should_save:
+            _save_l2_state(payload, state)
+        return state, result
 
 
 def _resolve_is_sniper(payload: dict[str, Any], ws_root: Path | None) -> bool:
@@ -846,6 +1052,312 @@ def _resolve_is_sniper(payload: dict[str, Any], ws_root: Path | None) -> bool:
         return isinstance(card, dict) and card.get("sniper") is True
     except Exception:
         return False
+
+
+def _is_post_compaction(payload: dict[str, Any]) -> bool:
+    """Return True when payload signals a post-compaction / checkpoint resumption turn."""
+    for flag in ("postCompaction", "compacted", "isPostCompaction"):
+        if payload.get(flag) is True:
+            return True
+    ckpt = payload.get("checkpointNum")
+    if isinstance(ckpt, int) and not isinstance(ckpt, bool) and ckpt > 0:
+        return True
+    return False
+
+
+def _build_pre_invocation_pulse(level: str, pulse_msg: str = "") -> str:
+    """Return a crisp single-line PreInvocation pulse (zero newlines)."""
+    if level == "L0":
+        base = "[FRACTAL-TOPOLOGY GUARD] L0 | GREEN | delegate via fractalpus bus launch-one --level L1"
+    elif level == "L1":
+        base = "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | delegate via fractalpus bus launch-one --level L2"
+    else:
+        base = "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | delegate via fractalpus bus launch-one --level L3 (L2->L3 Mode A/B)"
+    clean_pulse = " ".join(pulse_msg.splitlines()).strip() if pulse_msg else ""
+    return f"{base} | {clean_pulse}" if clean_pulse else base
+
+
+def _build_l2_strict_swarm_add_block_message(topo: dict[str, Any]) -> str:
+    max_l3 = topo.get("max_parallel_l3_per_l2", 4)
+    return (
+        '[FRACTAL-TOPOLOGY GUARD] STRICT L2->L3 BLOCK: L2 must not call native `swarm{action:"add"}` '
+        'when `l2_enforce_mode == "strict"`.\n'
+        "Launch an independent Mode A top-level L3 conversation instead:\n"
+        "  fractalpus bus launch-one --level L3 --role builder --auto-role-layer "
+        '--slot <slot> --title "<title>" --epic <N> --issue <M> --brief-file <brief.md> --output-dir <dir> '
+        f"(max {max_l3} per L2)\n"
+        "`invoke_subagent` remains available for read-only lookups."
+    )
+
+
+def _build_l2_soft_limit_zero_block_message(target: str, topo: dict[str, Any]) -> str:
+    max_l3 = topo.get("max_parallel_l3_per_l2", 4)
+    return (
+        f"[FRACTAL-TOPOLOGY GUARD] STRICT L2->L3 BLOCK: Direct L2 product edit to `{target}` is forbidden "
+        "when `l2_enforce_mode == \"strict\"` and `l2_direct_edit_soft_limit=0`.\n"
+        "Delegate ALL product edits via Mode A top-level L3:\n"
+        "  fractalpus bus launch-one --level L3 --role builder --auto-role-layer "
+        '--slot <slot> --title "<title>" --epic <N> --issue <M> --brief-file <brief.md> --output-dir <dir> '
+        f"(max {max_l3} per L2)"
+    )
+
+
+def _build_contract_lock_deny_message(pinned_path: str, manifest_path: Path, detail: str = "") -> str:
+    suffix = f" ({detail})" if detail else ""
+    return (
+        f"[FRACTAL-TOPOLOGY GUARD] IMMUTABLE CONTRACT LOCK: `{pinned_path}` is pinned by "
+        f"`{_CONTRACT_FILENAME}` (`{manifest_path.as_posix()}`){suffix}. "
+        "Edits to contract-pinned files are denied at ALL levels (L0/L1/L2/L3/worker) "
+        "unless an explicit L1/L0 unlock token is provided with BOTH a non-empty `Reason` "
+        "and a non-expired ISO-8601 UTC `Expiry` "
+        "(via payload `contractUnlock`/`contract_unlock`, `.ops/contract_unlock.json`, "
+        "or `<artifactDirectoryPath>/scratch/contract_unlock.json`)."
+    )
+
+
+def _find_contract_manifests(targets: list[Path], ws_root: Path | None) -> list[Path]:
+    """Locate `contract.sha256` files under `ws_root`, `ws_root/.ops`, and target ancestors."""
+    seen: set[str] = set()
+    found: list[Path] = []
+
+    def _check(candidate: Path) -> None:
+        try:
+            key = _norm_path_key(candidate)
+            if key in seen:
+                return
+            if candidate.is_file():
+                seen.add(key)
+                found.append(candidate)
+        except OSError:
+            pass
+
+    ws_key: str | None = None
+    if ws_root is not None:
+        ws_resolved = ws_root.resolve(strict=False)
+        ws_key = _norm_path_key(ws_resolved)
+        _check(ws_resolved / _CONTRACT_FILENAME)
+        _check(ws_resolved / ".ops" / _CONTRACT_FILENAME)
+        for t in targets:
+            cur = t.resolve(strict=False).parent
+            if not _path_is_within(cur, ws_resolved):
+                continue
+            for _ in range(32):
+                _check(cur / _CONTRACT_FILENAME)
+                if _norm_path_key(cur) == ws_key:
+                    break
+                parent = cur.parent
+                if parent == cur:
+                    break
+                cur = parent
+    return found
+
+
+def _parse_contract_sha256(manifest_path: Path, ws_root: Path | None) -> dict[str, tuple[str, Path]]:
+    """Parse `<64-hex>  <relpath>` / `<64-hex> *<relpath>` entries into `{norm_key: (display_rel, manifest_path)}`."""
+    pinned: dict[str, tuple[str, Path]] = {}
+    try:
+        content = manifest_path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return pinned
+
+    manifest_dir = manifest_path.resolve(strict=False).parent
+    is_root_ops = False
+    if ws_root is not None:
+        ws_ops = (ws_root.resolve(strict=False) / ".ops").resolve(strict=False)
+        is_root_ops = _norm_path_key(manifest_dir) == _norm_path_key(ws_ops)
+    base_dir = ws_root.resolve(strict=False) if (is_root_ops and ws_root is not None) else manifest_dir
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _SHA256_LINE_RE.match(line)
+        if not m:
+            continue
+        raw_rel = _strip_extended_length_prefix(m.group(1)).strip()
+        if not raw_rel:
+            continue
+        rel_path = Path(raw_rel)
+        try:
+            resolved = rel_path.resolve(strict=False) if rel_path.is_absolute() else (base_dir / rel_path).resolve(strict=False)
+        except (OSError, ValueError):
+            continue
+        display = raw_rel.lstrip("./")
+        pinned[_norm_path_key(resolved)] = (display, manifest_path)
+        if is_root_ops and not rel_path.is_absolute() and not display.lower().startswith(".ops/"):
+            alt = (manifest_dir / rel_path).resolve(strict=False)
+            try:
+                if alt.is_file():
+                    pinned[_norm_path_key(alt)] = (display, manifest_path)
+            except OSError:
+                pass
+    return pinned
+
+
+def _parse_utc_iso_expiry(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 UTC timestamp (supporting trailing `Z`); fail closed on invalid/naive."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z") or text.endswith("z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def _is_valid_unlock_authority(token: dict[str, Any]) -> bool:
+    for key in ("unlocked_by", "level", "authorized_by"):
+        val = token.get(key)
+        if isinstance(val, str) and val.strip().lower() in _UNLOCK_LEVEL_L0_L1:
+            return True
+    return False
+
+
+def _token_matches_target(
+    token: dict[str, Any],
+    target_key: str,
+    display_rel: str,
+    ws_root: Path | None,
+) -> bool:
+    candidates: list[str] = []
+    for key in ("path", "target", "file", "contract_path"):
+        val = token.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
+    paths_val = token.get("paths")
+    if isinstance(paths_val, list):
+        for item in paths_val:
+            if isinstance(item, str) and item.strip():
+                candidates.append(item.strip())
+    if not candidates:
+        return False
+    disp_norm = _strip_extended_length_prefix(display_rel).strip().lstrip("./").lower()
+    for raw in candidates:
+        if raw == "*":
+            return True
+        raw_norm = _strip_extended_length_prefix(raw).strip().lstrip("./").lower()
+        if raw_norm == disp_norm:
+            return True
+        resolved = _resolve_target_path(raw, ws_root)
+        if resolved is not None and _norm_path_key(resolved) == target_key:
+            return True
+    return False
+
+
+def _load_unlock_tokens(payload: dict[str, Any], ws_root: Path | None) -> tuple[list[dict[str, Any]], bool]:
+    """Collect unlock token dicts from payload, `.ops/contract_unlock.json`, and scratch.
+
+    Returns `(tokens, saw_corrupt_json)`.
+    """
+    tokens: list[dict[str, Any]] = []
+    saw_corrupt = False
+
+    def _extend_from_obj(obj: Any) -> None:
+        if isinstance(obj, dict):
+            tokens.append(obj)
+        elif isinstance(obj, list):
+            for item in obj:
+                if isinstance(item, dict):
+                    tokens.append(item)
+
+    for key in ("contractUnlock", "contract_unlock"):
+        if key in payload:
+            _extend_from_obj(payload.get(key))
+
+    token_files: list[Path] = []
+    if ws_root is not None:
+        token_files.append(ws_root / ".ops" / _CONTRACT_UNLOCK_FILENAME)
+    art_dir = payload.get("artifactDirectoryPath")
+    if isinstance(art_dir, str) and art_dir.strip():
+        token_files.append(Path(art_dir.strip()) / "scratch" / _CONTRACT_UNLOCK_FILENAME)
+
+    for tf in token_files:
+        try:
+            if not tf.is_file():
+                continue
+            raw_text = tf.read_text(encoding="utf-8-sig")
+            data = json.loads(raw_text)
+        except (OSError, ValueError, TypeError):
+            saw_corrupt = True
+            continue
+        if isinstance(data, (dict, list)):
+            _extend_from_obj(data)
+        else:
+            saw_corrupt = True
+    return tokens, saw_corrupt
+
+
+def _check_contract_lock(
+    target_strs: list[str],
+    payload: dict[str, Any],
+    ws_root: Path | None,
+) -> str | None:
+    """Return a denial message if any target is pinned by `contract.sha256` without a valid L1/L0 unlock."""
+    if not target_strs:
+        return None
+    resolved_targets: list[Path] = []
+    for raw in target_strs:
+        p = _resolve_target_path(raw, ws_root)
+        if p is not None:
+            resolved_targets.append(p)
+    if not resolved_targets:
+        return None
+
+    manifests = _find_contract_manifests(resolved_targets, ws_root)
+    if not manifests:
+        return None
+
+    pinned: dict[str, tuple[str, Path]] = {}
+    for mf in manifests:
+        pinned.update(_parse_contract_sha256(mf, ws_root))
+    if not pinned:
+        return None
+
+    matches: list[tuple[str, str, Path]] = []
+    for t_path in resolved_targets:
+        t_key = _norm_path_key(t_path)
+        if t_key in pinned:
+            display_rel, mf_path = pinned[t_key]
+            matches.append((t_key, display_rel, mf_path))
+    if not matches:
+        return None
+
+    tokens, saw_corrupt = _load_unlock_tokens(payload, ws_root)
+    now_utc = datetime.now(timezone.utc)
+
+    for t_key, display_rel, mf_path in matches:
+        unlocked = False
+        detail = "corrupt unlock JSON" if saw_corrupt else ""
+        for tok in tokens:
+            if not _token_matches_target(tok, t_key, display_rel, ws_root):
+                continue
+            if not _is_valid_unlock_authority(tok):
+                detail = "unlock token must be authorized by L0/L1"
+                continue
+            reason_val = tok.get("reason") if "reason" in tok else tok.get("Reason")
+            if not isinstance(reason_val, str) or not reason_val.strip():
+                detail = "unlock token missing non-empty Reason"
+                continue
+            expiry_raw = tok.get("expiry") if "expiry" in tok else tok.get("Expiry")
+            expiry_dt = _parse_utc_iso_expiry(expiry_raw)
+            if expiry_dt is None:
+                detail = "unlock token missing/invalid ISO-8601 UTC Expiry"
+                continue
+            if expiry_dt <= now_utc:
+                detail = "unlock token expired"
+                continue
+            unlocked = True
+            break
+        if not unlocked:
+            return _build_contract_lock_deny_message(display_rel, mf_path, detail=detail)
+    return None
 
 
 def _build_l4_block_message(bad_level: str) -> str:
@@ -1359,11 +1871,20 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             if blocked_lvl is not None:
                 return _deny_response(_build_l4_block_message(blocked_lvl), harness)
 
-        if tool_name.strip().lower() in _DIRECT_EDIT_TOOLS_LOWER and level in forbid_edit_levels:
+        is_direct_edit = tool_name.strip().lower() in _DIRECT_EDIT_TOOLS_LOWER
+        if is_direct_edit:
+            extracted_targets = _extract_target_paths(tool_name, args)
+            if extracted_targets:
+                lock_deny = _check_contract_lock(extracted_targets, payload, ws_root)
+                if lock_deny is not None:
+                    return _deny_response(lock_deny, harness)
+        else:
+            extracted_targets = []
+
+        if is_direct_edit and level in forbid_edit_levels:
             allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
             allowed_dirs = _resolve_allowed_coordinator_dirs(payload, ws_root)
-            targets = _extract_target_paths(tool_name, args)
-            if not targets:
+            if not extracted_targets:
                 msg = build_guard_message(
                     level,
                     "direct_edit",
@@ -1371,7 +1892,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     topo,
                 )
                 return _deny_response(msg, harness)
-            for target in targets:
+            for target in extracted_targets:
                 if not is_allowed_coordinator_path(
                     target,
                     allowed_globs,
@@ -1382,65 +1903,76 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     return _deny_response(msg, harness)
             return _allow_response(harness)
 
-        if _is_swarm_add(tool_name, args) and (
-            level in _HARD_BLOCK_SWARM_ADD_LEVELS or _is_strict_org_bus_law(law_val)
-        ):
-            msg = build_guard_message(level, "swarm_add", "swarm:add", topo)
-            return _deny_response(msg, harness)
+        l2_mode = str(topo.get("l2_enforce_mode", "nudge")).lower()
+        if _is_swarm_add(tool_name, args):
+            if level in _HARD_BLOCK_SWARM_ADD_LEVELS or _is_strict_org_bus_law(law_val):
+                msg = build_guard_message(level, "swarm_add", "swarm:add", topo)
+                return _deny_response(msg, harness)
+            if level == "L2" and l2_mode == "strict":
+                return _deny_response(_build_l2_strict_swarm_add_block_message(topo), harness)
 
-        if level == "L2" and topo.get("l2_enforce_mode", "nudge") != "off":
+        if level == "L2" and l2_mode != "off":
             is_del, is_verif = _is_l3_delegation_call(tool_name, args)
             if is_del:
-                state = _load_l2_state(payload)
-                state["l3_delegations"] = int(state.get("l3_delegations") or 0) + 1
-                state["pending_nudge"] = False
-                if is_verif:
-                    state["verifier_spawned"] = True
-                _save_l2_state(payload, state)
-            elif tool_name.strip().lower() in _DIRECT_EDIT_TOOLS_LOWER:
-                targets = _extract_target_paths(tool_name, args)
-                if targets:
-                    allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
-                    allowed_dirs = _resolve_allowed_coordinator_dirs(payload, ws_root)
-                    tracked_any = False
-                    state = _load_l2_state(payload)
-                    edited_files = list(state.get("edited_files") or [])
-                    concern_buckets = list(state.get("concern_buckets") or [])
-                    for target in targets:
-                        if is_allowed_coordinator_path(
-                            target,
-                            allowed_globs,
-                            ws_root,
-                            allowed_dirs=allowed_dirs,
-                        ):
-                            continue
-                        cands = _candidate_paths(target, ws_root)
-                        norm_target = cands[0] if cands else target.replace("\\", "/").strip()
-                        if not norm_target:
-                            continue
-                        tracked_any = True
-                        if norm_target not in edited_files:
-                            edited_files.append(norm_target)
-                        bucket = _classify_concern_bucket(norm_target)
-                        if bucket and bucket not in concern_buckets:
-                            concern_buckets.append(bucket)
-                    if tracked_any:
-                        state["edited_files"] = edited_files
-                        state["concern_buckets"] = concern_buckets
-                        soft_limit = int(topo.get("l2_direct_edit_soft_limit", 2))
-                        l2_mode = str(topo.get("l2_enforce_mode", "nudge")).lower()
+                def _inc_del(st: dict[str, Any]) -> tuple[bool, None]:
+                    st["l3_delegations"] = int(st.get("l3_delegations") or 0) + 1
+                    st["pending_nudge"] = False
+                    if is_verif:
+                        st["verifier_spawned"] = True
+                    return True, None
+
+                _modify_l2_state(payload, _inc_del)
+            elif is_direct_edit and extracted_targets:
+                allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
+                allowed_dirs = _resolve_allowed_coordinator_dirs(payload, ws_root)
+                soft_limit = int(topo.get("l2_direct_edit_soft_limit", 2))
+                product_targets: list[str] = []
+                for target in extracted_targets:
+                    if is_allowed_coordinator_path(
+                        target,
+                        allowed_globs,
+                        ws_root,
+                        allowed_dirs=allowed_dirs,
+                    ):
+                        continue
+                    cands = _candidate_paths(target, ws_root)
+                    norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
+                    if norm_target:
+                        product_targets.append(norm_target)
+
+                if product_targets:
+                    if l2_mode == "strict" and soft_limit == 0:
+                        return _deny_response(
+                            _build_l2_soft_limit_zero_block_message(product_targets[0], topo),
+                            harness,
+                        )
+
+                    def _track_edit(st: dict[str, Any]) -> tuple[bool, str | None]:
+                        edited_files = list(st.get("edited_files") or [])
+                        concern_buckets = list(st.get("concern_buckets") or [])
+                        for norm_target in product_targets:
+                            if norm_target not in edited_files:
+                                edited_files.append(norm_target)
+                            bucket = _classify_concern_bucket(norm_target)
+                            if bucket and bucket not in concern_buckets:
+                                concern_buckets.append(bucket)
+                        st["edited_files"] = edited_files
+                        st["concern_buckets"] = concern_buckets
                         crossed = (
                             len(edited_files) >= soft_limit or len(concern_buckets) >= 2
-                        ) and int(state.get("l3_delegations") or 0) == 0
+                        ) and int(st.get("l3_delegations") or 0) == 0
                         if crossed:
                             is_sniper = len(edited_files) <= 2 and _resolve_is_sniper(payload, ws_root)
                             if not is_sniper:
                                 if l2_mode == "strict":
-                                    _save_l2_state(payload, state)
-                                    return _deny_response(_build_l2_strict_block_message(state, topo), harness)
+                                    return True, _build_l2_strict_block_message(st, topo)
                                 if l2_mode == "nudge":
-                                    state["pending_nudge"] = True
-                        _save_l2_state(payload, state)
+                                    st["pending_nudge"] = True
+                        return True, None
+
+                    _, deny_msg = _modify_l2_state(payload, _track_edit)
+                    if deny_msg is not None:
+                        return _deny_response(deny_msg, harness)
 
         impulse_msg = evaluate_impulse_gate(tool_name, args)
         if impulse_msg:
@@ -1453,33 +1985,47 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     # PreInvocation mode
     inv_num = int(payload.get("invocationNum") or 0)
-    if (level in forbid_edit_levels or _is_strict_org_bus_law(law_val)) and inv_num == 0:
-        msg = build_guard_message(level, "reminder", level, topo)
+    post_compact = _is_post_compaction(payload)
+    if (level in forbid_edit_levels or _is_strict_org_bus_law(law_val)) and (inv_num == 0 or post_compact):
+        pulse_msg = ""
         if ws_root is not None:
             pulse = evaluate_portfolio_pulse(ws_root)
             pulse_msg = str(pulse.get("message") or "").strip()
+        if post_compact:
+            msg = build_guard_message(level, "reminder", level, topo)
             if pulse_msg:
                 msg = f"{msg}\n{pulse_msg}"
+        else:
+            msg = _build_pre_invocation_pulse(level, pulse_msg)
         return {
             "injectSteps": [{"systemMessage": {"systemMessage": msg}}],
             "terminationBehavior": "",
         }
 
     if level == "L2" and topo.get("l2_enforce_mode", "nudge") != "off":
-        state = _load_l2_state(payload)
-        if state.get("pending_nudge"):
-            nudge_msg = _build_l2_pending_nudge(state, topo)
-            state["pending_nudge"] = False
-            _save_l2_state(payload, state)
-            if inv_num == 0:
+        def _consume_nudge(st: dict[str, Any]) -> tuple[bool, str | None]:
+            if st.get("pending_nudge"):
+                nudge = _build_l2_pending_nudge(st, topo)
+                st["pending_nudge"] = False
+                return True, nudge
+            return False, None
+
+        _, nudge_msg = _modify_l2_state(payload, _consume_nudge)
+        if nudge_msg is not None:
+            if inv_num == 0 or post_compact:
                 nudge_msg = f"{_build_l2_pre_invocation_reminder(topo)}\n{nudge_msg}"
             return {
                 "injectSteps": [{"systemMessage": {"systemMessage": nudge_msg}}],
                 "terminationBehavior": "",
             }
-        if inv_num == 0:
+        if post_compact:
             return {
                 "injectSteps": [{"systemMessage": {"systemMessage": _build_l2_pre_invocation_reminder(topo)}}],
+                "terminationBehavior": "",
+            }
+        if inv_num == 0:
+            return {
+                "injectSteps": [{"systemMessage": {"systemMessage": _build_pre_invocation_pulse("L2")}}],
                 "terminationBehavior": "",
             }
 
@@ -1587,14 +2133,16 @@ def _run_self_test() -> int:
         assert r8.get("decision") == "allow", r8
         (ops_dir / "fractalpus.json").unlink()
 
-        # 9. PreInvocation turn start (invocationNum=0) for L0/L1/L2 injects; invocationNum=1 or L3/worker -> {}
-        for lvl in ("L0", "L1"):
+        # 9. PreInvocation 1-line pulse (invocationNum=0) & full reminder on postCompaction; invocationNum=1 or L3/worker -> {}
+        for lvl, target_lvl in (("L0", "L1"), ("L1", "L2")):
             r9 = handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0})
             msg9 = r9["injectSteps"][0]["systemMessage"]["systemMessage"]
-            assert "[FRACTAL-TOPOLOGY GUARD]" in msg9, r9
-            assert "fractalpus board" in msg9 and "Epics & Sub-Issues" in msg9, msg9
-            assert "python -B scripts/org_bus.py" not in msg9, msg9
+            assert msg9 == f"[FRACTAL-TOPOLOGY GUARD] {lvl} | GREEN | delegate via fractalpus bus launch-one --level {target_lvl}", msg9
+            assert "\n" not in msg9, msg9
             assert handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 1}) == {}
+            r9_pc = handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 1, "postCompaction": True})
+            msg9_pc = r9_pc["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert "fractalpus board" in msg9_pc and "Epics & Sub-Issues" in msg9_pc and "\n" in msg9_pc, msg9_pc
         l2_rem_art = Path(td) / "art_l2_rem"
         r9_l2 = handle_payload({
             "cwd": cwd,
@@ -1603,10 +2151,18 @@ def _run_self_test() -> int:
             "invocationNum": 0,
         })
         msg9_l2 = r9_l2["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert "[FRACTAL-TOPOLOGY GUARD]" in msg9_l2 and "L2->L3" in msg9_l2, r9_l2
-        assert "Mode A" in msg9_l2 and "Mode B" in msg9_l2 and "verifier" in msg9_l2.lower(), msg9_l2
-        assert "fractalpus bus launch-one --level L3" in msg9_l2, msg9_l2
-        assert "python -B scripts/org_bus.py" not in msg9_l2, msg9_l2
+        assert msg9_l2 == "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | delegate via fractalpus bus launch-one --level L3 (L2->L3 Mode A/B)", msg9_l2
+        assert "\n" not in msg9_l2, msg9_l2
+        r9_l2_pc = handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(l2_rem_art),
+            "invocationNum": 1,
+            "checkpointNum": 2,
+        })
+        msg9_l2_pc = r9_l2_pc["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "L2->L3" in msg9_l2_pc and "Mode A" in msg9_l2_pc and "Mode B" in msg9_l2_pc and "verifier" in msg9_l2_pc.lower(), msg9_l2_pc
+        assert "fractalpus bus launch-one --level L3" in msg9_l2_pc, msg9_l2_pc
         assert handle_payload({
             "cwd": cwd,
             "level": "L2",
@@ -1875,13 +2431,22 @@ def _run_self_test() -> int:
             }) == {"decision": "allow"}
         assert _load_l2_state({"artifactDirectoryPath": str(sniper_art)})["pending_nudge"] is False
 
-        # Strict mode blocks crossing edit until delegation
+        # Strict mode blocks L2 swarm add, blocks crossing edit until delegation, and allows invoke_subagent
         strict_art = Path(td) / "art_l2_strict"
         ops_dir.mkdir(parents=True, exist_ok=True)
         (ops_dir / "fractalpus.json").write_text(
             json.dumps({"topology": {"l2_enforce_mode": "strict"}}),
             encoding="utf-8",
         )
+        strict_swarm = handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(strict_art),
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "native-w"}},
+        })
+        assert strict_swarm.get("decision") == "deny", strict_swarm
+        assert "fractalpus bus launch-one --level L3" in strict_swarm["reason"], strict_swarm
+        assert "invoke_subagent" in strict_swarm["reason"], strict_swarm
         assert handle_payload({
             "cwd": cwd,
             "level": "L2",
@@ -1910,13 +2475,41 @@ def _run_self_test() -> int:
             "artifactDirectoryPath": str(strict_art),
             "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "y.py")}},
         }) == {"decision": "allow"}
+
+        # Strict mode with l2_direct_edit_soft_limit=0 blocks VERY FIRST edit unconditionally
+        soft0_art = Path(td) / "art_l2_soft0"
+        (ops_dir / "fractalpus.json").write_text(
+            json.dumps({"topology": {"l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 0}}),
+            encoding="utf-8",
+        )
+        assert _load_topology(repo)["l2_direct_edit_soft_limit"] == 0
+        handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(soft0_art),
+            "toolCall": {"name": "invoke_subagent", "args": {"Role": "l3-impl"}},
+        })
+        soft0_deny = handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "sniper": True,
+            "artifactDirectoryPath": str(soft0_art),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "first.py")}},
+        })
+        assert soft0_deny.get("decision") == "deny", soft0_deny
+        assert "l2_direct_edit_soft_limit=0" in soft0_deny["reason"], soft0_deny
+        assert "fractalpus bus launch-one --level L3" in soft0_deny["reason"], soft0_deny
         (ops_dir / "fractalpus.json").unlink()
 
-        # 16. Hard-block L4+ launches at ANY level
+        # 16. Hard-block L4+ launches at ANY level + P2 regex/bypass/false-positive checks
         for lvl in ("L0", "L1", "L2", "L3", "worker"):
             for bad_cmd in (
                 "python -B scripts/org_bus.py launch-one --level L4 --role builder",
                 "fractalpus bus launch --level level-5",
+                "python -m scripts.org_bus launch-one --lev=L4",
+                "python -m fractalpus.cli bus launch-one --level L4",
+                '$lvl = "L4"; fractalpus bus launch-one --level $lvl',
+                '$a = @("--level", "L4"); fractalpus bus launch-one @a',
             ):
                 blk = handle_payload({
                     "cwd": cwd,
@@ -1926,7 +2519,108 @@ def _run_self_test() -> int:
                 assert blk.get("decision") == "deny", (lvl, bad_cmd, blk)
                 assert "HARD BLOCK: Depth > L3 (L4+) is forbidden" in blk["reason"], blk
 
-    print("PASS: all 16 fractal_topology_guard checks verified.")
+        for benign_cmd in (
+            "# fractalpus bus launch-one --level L4",
+            "pytest -k l4_block # fractalpus bus launch-one --level L4",
+            "python -m pytest tests/test_guard.py -k 'fractalpus bus launch-one --level L4'",
+            "rg 'fractalpus bus launch-one --level L4' hooks/",
+            "Select-String 'fractalpus bus launch-one --level L4' hooks/fractal_topology_guard.py",
+            "Write-Host 'fractalpus bus launch-one --level L4'",
+            "Set-Content note.txt 'fractalpus bus launch-one --level L4'",
+        ):
+            ok_cmd = handle_payload({
+                "cwd": cwd,
+                "level": "L2",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": benign_cmd}},
+            })
+            assert ok_cmd.get("decision") == "allow", (benign_cmd, ok_cmd)
+
+        assert _strip_extended_length_prefix(r"\\?\C:\repo\src\a.py") == "C:/repo/src/a.py"
+        assert _strip_extended_length_prefix(r"\\?\UNC\server\share\a.py") == "//server/share/a.py"
+
+        # 17. Immutable contract lock (contract.sha256)
+        fake_hash = "a" * 64
+        (repo / _CONTRACT_FILENAME).write_text(f"# pinned\n{fake_hash}  src/locked.py\n", encoding="utf-8")
+        (ops_dir / _CONTRACT_FILENAME).write_text(f"{fake_hash} *.ops/CURRENT.md\n", encoding="utf-8")
+        for lvl in ("L0", "L1", "L2", "L3", "worker"):
+            cd_deny = handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "locked.py")}},
+            })
+            assert cd_deny.get("decision") == "deny" and "contract.sha256" in cd_deny["reason"], (lvl, cd_deny)
+        # apply_patch pinned target denied
+        ap_deny = handle_payload({
+            "cwd": cwd,
+            "level": "L3",
+            "toolCall": {"name": "apply_patch", "args": {"patch": "*** Begin Patch\n*** Update File: src/locked.py\n*** End Patch"}},
+        })
+        assert ap_deny.get("decision") == "deny" and "contract.sha256" in ap_deny["reason"], ap_deny
+        # L0 allowed coordinator path still blocked when pinned
+        l0_ops_deny = handle_payload({
+            "cwd": cwd,
+            "level": "L0",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / ".ops" / "CURRENT.md")}},
+        })
+        assert l0_ops_deny.get("decision") == "deny" and "contract.sha256" in l0_ops_deny["reason"], l0_ops_deny
+        # Bad unlock tokens fail closed (expired, missing reason, non-L1, corrupt JSON)
+        for bad_tok in (
+            {"path": "src/locked.py", "unlocked_by": "L1", "Reason": "ok", "Expiry": "2020-01-01T00:00:00Z"},
+            {"path": "src/locked.py", "unlocked_by": "L1", "Reason": "  ", "Expiry": "2099-01-01T00:00:00Z"},
+            {"path": "src/locked.py", "unlocked_by": "L2", "Reason": "ok", "Expiry": "2099-01-01T00:00:00Z"},
+            {"path": "src/locked.py", "unlocked_by": "invalid_role", "Reason": "ok", "Expiry": "2099-01-01T00:00:00Z"},
+        ):
+            bd = handle_payload({
+                "cwd": cwd,
+                "level": "L3",
+                "contractUnlock": bad_tok,
+                "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "locked.py")}},
+            })
+            assert bd.get("decision") == "deny", (bad_tok, bd)
+        (ops_dir / _CONTRACT_UNLOCK_FILENAME).write_text("{corrupt", encoding="utf-8")
+        assert handle_payload({
+            "cwd": cwd,
+            "level": "L3",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "locked.py")}},
+        }).get("decision") == "deny"
+        # Valid L1 unlock token allows edit
+        (ops_dir / _CONTRACT_UNLOCK_FILENAME).write_text(
+            json.dumps({
+                "path": "src/locked.py",
+                "unlocked_by": "L1",
+                "Reason": "Approved contract bump",
+                "Expiry": "2099-01-01T00:00:00Z",
+            }),
+            encoding="utf-8",
+        )
+        assert handle_payload({
+            "cwd": cwd,
+            "level": "L3",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "locked.py")}},
+        }).get("decision") == "allow"
+        (ops_dir / _CONTRACT_UNLOCK_FILENAME).unlink()
+        (ops_dir / _CONTRACT_FILENAME).unlink()
+        (repo / _CONTRACT_FILENAME).unlink()
+
+        # 18. P1-B6 atomic write retry + _l2_state_lock / _modify_l2_state
+        retry_path = Path(td) / "retry_state.json"
+        orig_replace = os.replace
+        calls = {"n": 0}
+
+        def _flaky_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise PermissionError("simulated transient lock")
+            orig_replace(src, dst)
+
+        os.replace = _flaky_replace  # type: ignore[assignment]
+        try:
+            _atomic_write_json(retry_path, {"ok": True})
+        finally:
+            os.replace = orig_replace  # type: ignore[assignment]
+        assert calls["n"] == 3 and json.loads(retry_path.read_text(encoding="utf-8")) == {"ok": True}
+
+    print("PASS: all 18 fractal_topology_guard checks verified.")
     return 0
 
 

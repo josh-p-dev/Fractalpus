@@ -649,11 +649,15 @@ _DOC_SYNC_SURFACE_PATHS: tuple[str, ...] = (
     _CHANGELOG_DOC,
     "scripts/fractalpus_cli.py",
     "pcp/roles",
+    "pcp/levels",
     "skills",
 )
 _ROLE_REGISTRY_SOURCES: tuple[tuple[str, str], ...] = (
     ("scripts/pcp_engine.py", "VALID_ROLES"),
     ("scripts/org_bus.py", "COMPOSABLE_ROLES"),
+)
+_LEVEL_REGISTRY_SOURCES: tuple[tuple[str, str], ...] = (
+    ("scripts/pcp_engine.py", "VALID_LEVELS"),
 )
 
 
@@ -812,6 +816,17 @@ def _discover_pcp_roles(repo_root: Path) -> tuple[list[str], str | None]:
     return roles, None
 
 
+def _discover_pcp_levels(repo_root: Path) -> tuple[list[str], str | None]:
+    """Return sorted level stems from pcp/levels/*.md."""
+    levels_dir = repo_root / "pcp" / "levels"
+    if not levels_dir.is_dir():
+        return [], "Missing pcp/levels directory."
+    levels = sorted({p.stem for p in levels_dir.glob("*.md") if p.is_file()})
+    if not levels:
+        return [], "No pcp/levels/*.md files found."
+    return levels, None
+
+
 def _discover_skills(repo_root: Path) -> tuple[list[str], str | None]:
     """Return sorted skill directory names from skills/*/SKILL.md."""
     skills_dir = repo_root / "skills"
@@ -864,6 +879,35 @@ def _evaluate_doc_sync(repo_root: Path, version: str | None) -> tuple[dict[str, 
                     rel_src,
                     f"{const_name} in {rel_src} does not match pcp/roles/*.md ({', '.join(details)}).",
                 ))
+
+    pcp_levels: list[str] = []
+    if (repo_root / "pcp" / "levels").exists():
+        pcp_levels, levels_err = _discover_pcp_levels(repo_root)
+        if levels_err:
+            findings.append(_doc_sync_finding("missing_or_empty_pcp_levels", "pcp/levels", levels_err))
+        else:
+            levels_set = set(pcp_levels)
+            for rel_src, const_name in _LEVEL_REGISTRY_SOURCES:
+                src_path = repo_root / rel_src
+                if not src_path.is_file():
+                    continue
+                const_levels, const_err = _extract_tuple_constant_ast(src_path, const_name)
+                if const_err:
+                    findings.append(_doc_sync_finding("level_registry_mismatch", rel_src, const_err))
+                    continue
+                if const_levels is not None and set(const_levels) != levels_set:
+                    missing_in_code = sorted(levels_set - set(const_levels))
+                    extra_in_code = sorted(set(const_levels) - levels_set)
+                    details = []
+                    if missing_in_code:
+                        details.append(f"missing={missing_in_code}")
+                    if extra_in_code:
+                        details.append(f"extra={extra_in_code}")
+                    findings.append(_doc_sync_finding(
+                        "level_registry_mismatch",
+                        rel_src,
+                        f"{const_name} in {rel_src} does not match pcp/levels/*.md ({', '.join(details)}).",
+                    ))
 
     skills, skills_err = _discover_skills(repo_root)
     if skills_err:
@@ -947,6 +991,7 @@ def _evaluate_doc_sync(repo_root: Path, version: str | None) -> tuple[dict[str, 
         "ok": len(findings) == 0,
         "cli_commands": cli_commands,
         "pcp_roles": pcp_roles,
+        "pcp_levels": pcp_levels,
         "skills": skills,
         "version": version,
         "docs_checked": docs_checked,
@@ -1005,6 +1050,7 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
             "ok": True,
             "cli_commands": [],
             "pcp_roles": [],
+            "pcp_levels": [],
             "skills": [],
             "version": version,
             "docs_checked": [],
@@ -1035,7 +1081,8 @@ def _format_human_report(report: dict[str, Any]) -> str:
     if isinstance(doc_sync, dict) and doc_sync.get("checked"):
         lines.append(
             f"  doc_sync: cli={len(doc_sync['cli_commands'])} roles={len(doc_sync['pcp_roles'])} "
-            f"skills={len(doc_sync['skills'])} docs={len(doc_sync['docs_checked'])}"
+            f"skills={len(doc_sync['skills'])} docs={len(doc_sync['docs_checked'])} "
+            f"levels={len(doc_sync.get('pcp_levels', []))}"
         )
     findings = report["findings"]
     if findings:

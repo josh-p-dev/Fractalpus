@@ -41,3 +41,10 @@ Track verified wins in `<repo>/.ops/SCOREBOARD.md` (or the project's existing le
 | **Legacy Bloat / Dead-Shim Purge** | **+15** | Measurable deletion of obsolete scaffolding/slop |
 
 > **Golden Rule of Integrity:** Never self-award unverified points, and celebrate a **fast honest falsification** just as loudly as a breakthrough — catching a dead end in 20 minutes saves future shifts days.
+
+---
+
+## 4. Workflow CLI Touchpoints
+- Track cleanup tickets, Borax hunts, and graveyard follow-ups via `fractalpus board` (`fractalpus board board`, `fractalpus board create`, `fractalpus board transition`, `fractalpus board close`).
+- Inspect shift efficiency, friction, and ROI metrics via `fractalpus metrics`.
+- Coordinate active wave status and closeouts via `fractalpus bus status --tree` and `fractalpus bus validate --kind done --file <DONE.json>`.

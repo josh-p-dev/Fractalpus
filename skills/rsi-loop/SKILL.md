@@ -46,6 +46,12 @@ Turn real wave friction into small, sharper, compounding upgrades across `pcp/ro
 ## 2. The 4-Step Loop (`Observe -> Diagnose -> Patch -> Verify`)
 1. **Observe (during and at wave close):**
    - Capture crisp friction receipts inside `deliverable.md` and `SHIFT_HANDOFF.md`: step bloat, merge conflicts, missed pre-flight checks, repeated test/CI failures, or inline-brief duplication.
+   - Run empirical telemetry across ops artifacts:
+     ```bash
+     fractalpus metrics --ops-dir "<ops_dir>" --markdown
+     fractalpus metrics --ops-dir "<ops_dir>" --json --out "<ops_dir>/rsi_metrics.json"
+     ```
+     Includes L3 depth telemetry (`l3_subagents_count`, independent verifier usage, delegation mode) alongside wave counts.
    - Cite exact commands, exit codes, `file:line` references, or observed counts — never vague complaints.
    - **Tag every failure with a MAST bucket:**
      - `MAST-SPEC` — ambiguous/overlapping roles, missing contracts, bad topology, context/memory bottleneck.
@@ -64,14 +70,15 @@ Turn real wave friction into small, sharper, compounding upgrades across `pcp/ro
 
    - **"Sand Out of the Inline-6" ROI Formula:** Rank candidate RSI PRs by **compounding cross-shift toil eliminated ÷ maintenance & token cost**. Prioritize fixes that permanently remove recurring friction across every future shift over clever one-off tweaks.
 3. **Patch (minimal PR + Anti-Overcorrection Law):**
-   - Bundle high-ROI lessons into focused PRs tied to a GitHub Epic/Issue (`gh_board.py`).
+   - Bundle high-ROI lessons into focused PRs tied to a GitHub Epic/Issue (`fractalpus board`, including `level:L3` when applicable).
    - **Reason + Expiry + Anti-Pendulum Check:** Every new rule MUST state *why* (causal failure receipt) and its *expiry/validity precondition* for indefinite reuse vs. auto-retirement. Test mentally against untouched cases so fixing failure A never breaks case B.
    - **Hedge Preservation:** Preserve tentative hedges (`"maybe"`, `"?"`, open hypotheses) as open design questions — never harden them into permanent bans.
    - Add a failing-first test or self-test for every program guard, contract, or budget ceiling. Never hardcode model IDs, user paths, or repo-specific values in universal plugin rules.
 4. **Verify (measure the next wave):**
-   - Re-measure objective operational metrics on the next wave against baseline:
+   - Re-measure objective operational metrics on the next wave via `fractalpus metrics --ops-dir "<ops_dir>" --markdown` (or `--json --out <path>`) against baseline:
      - Coordinator steps per wave (target `< 30` via `/ops-delegate`).
-     - Zero native `/swarm` workers at `L0`/`L1` (Hard Topology Lock; DRY roles via `org_bus.py --level <L1|L2> --role <role>`).
+     - 4-tier Hard Topology Lock (`L0 -> L1 -> L2 -> L3 -> Atomic Subagents`; L4+ strictly forbidden): zero native `/swarm` workers at `L0`/`L1`; `5x8` PCP matrix via `fractalpus bus launch-one --level <L1|L2|L3> --role <role> --auto-role-layer`; verified live via `fractalpus bus status --tree`.
+     - L3 depth & closeout integrity (`level:L3`, `fractalpus bus validate --kind done`, independent verifier separation).
      - Merge conflict count across parallel child branches (target `0`).
      - First-pass verification / hygiene / CI gate pass rate (by MAST bucket).
      - Human re-prompts needed for missed conventions or scope drift.

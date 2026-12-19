@@ -9,7 +9,7 @@ description: >-
 
 # `/astra-sniper` — Portable Cross-Harness Peer Sniper Protocol
 
-Pair your primary `L0`/`L1`/`L2` `/swarm` orchestration with independent **cross-harness peer verification** (`models.peer_sniper` in `fractalpus.config.json`, invoked via `codex exec`) to catch blind spots, confirmation bias, and monkey's-paw shortcuts across model families.
+Pair your primary `L0`/`L1`/`L2`/`L3` `/swarm` orchestration with independent **cross-harness peer verification** (`models.peer_sniper` in `fractalpus.config.json`, invoked via `codex exec`) to catch blind spots, confirmation bias, and monkey's-paw shortcuts across model families.
 
 ---
 

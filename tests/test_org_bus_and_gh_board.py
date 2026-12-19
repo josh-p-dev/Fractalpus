@@ -1798,3 +1798,436 @@ def test_org_bus_bi_temporal_graveyard_blackboard(
     inj = json.loads(capsys.readouterr().out)
     assert [x["id"] for x in inj] == [e2["id"]]
 
+
+# ---------------------------------------------------------------------------
+# Issue #120 + Shift 5 dogfood: owned_globs validation, apply-plan
+# --check-disjoint preflight, Parent Epic body tagging & audit native parent links
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("scripts/gh_board.py", "scripts/gh_board.py"),
+        (r"scripts\gh_board.py", "scripts/gh_board.py"),
+        ("./scripts/./gh_board.py", "scripts/gh_board.py"),
+        ("scripts//sub///a.py", "scripts/sub/a.py"),
+        ("scripts/", "scripts"),
+        ("  scripts/foo/*.py  ", "scripts/foo/*.py"),
+    ],
+)
+def test_gh_board_normalize_owned_glob_valid(raw: str, expected: str) -> None:
+    assert gh_board.normalize_owned_glob(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_pattern",
+    [
+        "",
+        "   ",
+        ".",
+        "./",
+        "/",
+        "/etc/passwd",
+        r"C:\Fractalpus\scripts\gh_board.py",
+        "C:/repo/a.py",
+        "../secret.py",
+        "scripts/../tests/a.py",
+        123,
+        None,
+    ],
+)
+def test_gh_board_normalize_owned_glob_rejects_invalid(bad_pattern: Any) -> None:
+    with pytest.raises(ValueError):
+        gh_board.normalize_owned_glob(bad_pattern)
+
+
+@pytest.mark.parametrize(
+    ("pat_a", "pat_b"),
+    [
+        ("scripts/gh_board.py", "scripts/gh_board.py"),
+        (r"scripts\gh_board.py", "scripts/gh_board.py"),
+        ("scripts/GH_Board.py", "scripts/gh_board.py"),
+        ("scripts/*.py", "scripts/gh_board.py"),
+        ("scripts/**", "scripts/sub/a.py"),
+        ("scripts/**/a.py", "scripts/a.py"),
+        ("scripts/**/a.py", "scripts/sub/deep/a.py"),
+        ("scripts/**.py", "scripts/sub/a.py"),
+        ("scripts/a?.py", "scripts/a1.py"),
+        ("scripts", "scripts/sub/a.py"),
+        ("scripts/", "scripts/sub/a.py"),
+        ("scripts/*", "scripts/sub/a.py"),
+        ("scripts/**/sub", "scripts/x/sub/a.py"),
+        ("a", "a/**"),
+        ("scripts/*a*.py", "scripts/*b*.py"),
+    ],
+)
+def test_gh_board_globs_may_overlap_true(pat_a: str, pat_b: str) -> None:
+    assert gh_board.globs_may_overlap(pat_a, pat_b) is True
+    assert gh_board.globs_may_overlap(pat_b, pat_a) is True
+
+
+@pytest.mark.parametrize(
+    ("pat_a", "pat_b"),
+    [
+        ("scripts/a.py", "scripts/b.py"),
+        ("scripts/*.py", "scripts/sub/a.py"),
+        ("docs/**", "scripts/**"),
+        ("scripts/sub", "scripts/sub_other/a.py"),
+        ("scripts/a?.py", "scripts/a12.py"),
+        ("scripts/a?.py", "scripts/b1.py"),
+        ("scripts/**/a.py", "scripts/sub/deep/b.py"),
+        ("scripts/**.py", "scripts/sub/a.md"),
+        ("scripts/test_*.py", "scripts/gh_*.py"),
+        ("scripts/*.py", "scripts/*.md"),
+    ],
+)
+def test_gh_board_globs_may_overlap_false(pat_a: str, pat_b: str) -> None:
+    assert gh_board.globs_may_overlap(pat_a, pat_b) is False
+    assert gh_board.globs_may_overlap(pat_b, pat_a) is False
+
+
+def test_gh_board_validate_wave_plan_owned_globs() -> None:
+    valid_plan = {
+        "epics": [
+            {
+                "key": "ep1",
+                "title": "Epic 1",
+                "owned_globs": ["scripts/gh_board.py", r"tests\test_a.py"],
+                "sub_issues": [
+                    {"key": "s1", "title": "Sub 1", "owned_globs": ["scripts/gh_board.py"]},
+                    {"key": "s2", "title": "Sub 2", "owned_globs": []},
+                ],
+            }
+        ],
+        "standalone_issues": [
+            {"key": "i1", "title": "Standalone", "owned_globs": ["docs/*.md"]},
+        ],
+    }
+    assert gh_board.validate_wave_plan(valid_plan) == []
+
+    invalid_cases = [
+        ("scripts/a.py", "owned_globs"),
+        (123, "owned_globs"),
+        ({}, "owned_globs"),
+        ([""], "non-empty string"),
+        (["   "], "non-empty string"),
+        ([123], "non-empty string"),
+        ([None], "non-empty string"),
+        (["/etc/passwd"], "relative"),
+        ([r"C:\foo\bar.py"], "relative"),
+        (["../secret"], "traversal"),
+    ]
+    for bad_globs, match_text in invalid_cases:
+        ep_plan = {"epics": [{"key": "ep1", "title": "Epic 1", "owned_globs": bad_globs}]}
+        ep_errs = gh_board.validate_wave_plan(ep_plan)
+        assert ep_errs and any(match_text in e for e in ep_errs), f"Epic {bad_globs!r}: {ep_errs}"
+
+        sub_plan = {
+            "epics": [
+                {
+                    "key": "ep1",
+                    "title": "Epic 1",
+                    "sub_issues": [{"key": "s1", "title": "Sub 1", "owned_globs": bad_globs}],
+                }
+            ]
+        }
+        sub_errs = gh_board.validate_wave_plan(sub_plan)
+        assert sub_errs and any(match_text in e for e in sub_errs), f"Sub {bad_globs!r}: {sub_errs}"
+
+
+def test_gh_board_find_epic_glob_overlaps_and_check_disjoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    overlapping_plan = {
+        "epics": [
+            {
+                "key": "ep_a",
+                "title": "Board Disjointness",
+                "owned_globs": ["scripts/*.py"],
+            },
+            {
+                "key": "ep_b",
+                "title": "Merge Train",
+                "owned_globs": ["docs/**"],
+                "sub_issues": [
+                    {"key": "s_b1", "title": "Touch gh_board", "owned_globs": [r"scripts\gh_board.py"]},
+                ],
+            },
+        ]
+    }
+    overlaps = gh_board.find_epic_glob_overlaps(overlapping_plan)
+    assert overlaps == [
+        {
+            "epic_a": "ep_a",
+            "epic_a_title": "Board Disjointness",
+            "glob_a": "scripts/*.py",
+            "epic_b": "ep_b",
+            "epic_b_title": "Merge Train",
+            "glob_b": "scripts/gh_board.py",
+        }
+    ]
+
+    gh_calls: list[list[str]] = []
+    gql_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _fail_if_called(args: list[str], stdin_text: str | None = None) -> str:
+        gh_calls.append(list(args))
+        raise AssertionError(f"Should not call gh when --check-disjoint fails: {args}")
+
+    def _fail_if_gql(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+        gql_calls.append((query, variables or {}))
+        raise AssertionError("Should not call GraphQL when --check-disjoint fails")
+
+    with pytest.raises(ValueError, match="ep_a.*Board Disjointness.*scripts/\\*\\.py.*ep_b.*Merge Train.*scripts/gh_board\\.py"):
+        gh_board.apply_wave_plan(
+            overlapping_plan,
+            repo="acme/demo",
+            check_disjoint=True,
+            preflight_labels=True,
+            runner=_fail_if_called,
+            gql=_fail_if_gql,
+        )
+    assert gh_calls == []
+    assert gql_calls == []
+
+    # CLI apply-plan --check-disjoint returns exit code 1 with diagnostic on stderr and zero gh calls
+    monkeypatch.setattr(gh_board, "run_gh", _fail_if_called)
+    plan_file = tmp_path / "overlap_plan.json"
+    plan_file.write_text(json.dumps(overlapping_plan), encoding="utf-8")
+    rc = gh_board.main(["apply-plan", "--file", str(plan_file), "--repo", "acme/demo", "--check-disjoint"])
+    assert rc == 1
+    err_out = capsys.readouterr().err
+    assert "ep_a" in err_out and "ep_b" in err_out
+    assert "Board Disjointness" in err_out and "Merge Train" in err_out
+    assert "scripts/*.py" in err_out and "scripts/gh_board.py" in err_out
+    assert gh_calls == []
+
+    # Disjoint sibling epics pass check_disjoint cleanly in dry-run mode
+    disjoint_plan = {
+        "epics": [
+            {"key": "ep_a", "title": "Board Work", "owned_globs": ["scripts/gh_board.py"]},
+            {"key": "ep_b", "title": "Docs Work", "owned_globs": ["docs/**"]},
+        ]
+    }
+    res = gh_board.apply_wave_plan(
+        disjoint_plan,
+        repo="acme/demo",
+        dry_run=True,
+        check_disjoint=True,
+        runner=_fail_if_called,
+        gql=_fail_if_gql,
+    )
+    assert res["dry_run"] is True
+    disjoint_file = tmp_path / "disjoint_plan.json"
+    disjoint_file.write_text(json.dumps(disjoint_plan), encoding="utf-8")
+    rc_ok = gh_board.main(["apply-plan", "--file", str(disjoint_file), "--repo", "acme/demo", "--dry-run", "--check-disjoint"])
+    assert rc_ok == 0
+    assert json.loads(capsys.readouterr().out)["dry_run"] is True
+
+
+def test_gh_board_ensure_parent_epic_body_and_apply_plan_tagging() -> None:
+    assert gh_board.ensure_parent_epic_body("", 118) == "Parent Epic: #118\n"
+    assert gh_board.ensure_parent_epic_body("Task details.", 118) == "Parent Epic: #118\n\nTask details."
+    assert gh_board.ensure_parent_epic_body("Parent Epic: #118\n\nDetails", 118) == "Parent Epic: #118\n\nDetails"
+    assert gh_board.ensure_parent_epic_body("Already part of #118.", 118) == "Already part of #118."
+    assert gh_board.ensure_parent_epic_body("Tracked under epic #118", 118) == "Tracked under epic #118"
+    # Reference to a different epic should still tag the actual parent epic.
+    assert gh_board.ensure_parent_epic_body("Follow-up to Epic #99", 118).startswith("Parent Epic: #118\n\n")
+
+    plan = {
+        "epics": [
+            {
+                "key": "ep1",
+                "title": "Wave 7E Epic",
+                "body": "Epic body",
+                "sub_issues": [
+                    {"key": "s_empty", "title": "Empty body sub", "body": ""},
+                    {"key": "s_plain", "title": "Plain body sub", "body": "Do the thing."},
+                    {"key": "s_has_ref", "title": "Already tagged", "body": "Parent Epic: #118\n\nExisting."},
+                    {"key": "s_existing", "title": "Reused issue", "existing_issue": 125},
+                ],
+            }
+        ]
+    }
+    created_bodies: dict[str, str] = {}
+    next_num = {"value": 118}
+    linked_pairs: list[tuple[str, str]] = []
+
+    def _fake_runner(args: list[str], stdin_text: str | None = None) -> str:
+        if args[:2] == ["issue", "create"]:
+            title = args[args.index("--title") + 1]
+            num = next_num["value"]
+            next_num["value"] += 1
+            created_bodies[title] = stdin_text or ""
+            return f"https://github.com/acme/demo/issues/{num}\n"
+        if args[:2] == ["issue", "view"]:
+            num = int(args[2])
+            return json.dumps({
+                "id": f"I_{num}",
+                "number": num,
+                "title": f"Issue {num}",
+                "labels": [],
+                "url": f"https://github.com/acme/demo/issues/{num}",
+            })
+        raise AssertionError(f"Unexpected gh command: {args}")
+
+    def _fake_gql(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+        assert "addSubIssue" in query
+        assert variables is not None
+        linked_pairs.append((variables["parentId"], variables["childId"]))
+        return {"data": {"addSubIssue": {"issue": {"number": 118}}}}
+
+    result = gh_board.apply_wave_plan(
+        plan,
+        repo="acme/demo",
+        preflight_labels=False,
+        runner=_fake_runner,
+        gql=_fake_gql,
+    )
+    assert result["id_map"]["ep1"] == 118
+    assert created_bodies["Empty body sub"] == "Parent Epic: #118\n"
+    assert created_bodies["Plain body sub"] == "Parent Epic: #118\n\nDo the thing."
+    assert created_bodies["Already tagged"] == "Parent Epic: #118\n\nExisting."
+    assert "Reused issue" not in created_bodies
+    assert len(linked_pairs) == 4
+    # Caller's plan dict must not have been mutated.
+    assert plan["epics"][0]["sub_issues"][0]["body"] == ""
+    assert plan["epics"][0]["sub_issues"][1]["body"] == "Do the thing."
+
+
+def test_gh_board_audit_native_parent_links(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import re as _re
+
+    # 1. Partial GraphQL errors alongside valid repository node still resolve valid parents.
+    def _partial_gql_runner(args: list[str], stdin_text: str | None = None) -> str:
+        assert args == ["api", "graphql", "--input", "-"]
+        payload = json.loads(stdin_text or "{}")
+        pairs = _re.findall(r"(\w+)\s*:\s*issue\s*\(\s*number\s*:\s*(\d+)\s*\)", payload["query"])
+        repo_node: dict[str, Any] = {}
+        for alias, num_str in pairs:
+            num = int(num_str)
+            if num == 201:
+                repo_node[alias] = {"parent": {"number": 118}}
+            elif num == 202:
+                repo_node[alias] = {"parent": None}
+        return json.dumps({
+            "data": {"repository": repo_node},
+            "errors": [{"message": "Transient error on unrelated field"}],
+        })
+
+    assert gh_board.fetch_native_parent_links("acme/demo", [201, 202, 201], runner=_partial_gql_runner) == {201: 118}
+    assert gh_board.fetch_native_parent_links("invalid-repo", [201], runner=_partial_gql_runner) == {}
+
+    # 2. Zero GraphQL calls when every open level:L2 issue already has a body parent ref.
+    gql_count = {"n": 0}
+
+    def _counting_gql(args: list[str], stdin_text: str | None = None) -> str:
+        gql_count["n"] += 1
+        raise AssertionError("Should not invoke GraphQL when no candidate lacks a parent ref")
+
+    already_linked = [
+        {"number": 10, "title": "Body ref", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": "Parent Epic: #118"},
+        {"number": 11, "title": "Epic itself", "state": "OPEN", "labels": [{"name": "level:L2"}, {"name": "type:epic"}], "body": ""},
+    ]
+    assert gh_board._enrich_native_parent_links("acme/demo", already_linked, runner=_counting_gql) == already_linked
+    assert gql_count["n"] == 0
+
+    # 3. Full audit CLI: native-linked issue #201 is NOT flagged; true orphan #202 IS flagged.
+    def _audit_gh_mock(args: list[str], stdin_text: str | None = None) -> str:
+        if args[:2] == ["issue", "list"]:
+            return json.dumps([
+                {"number": 201, "title": "Native sub-issue", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": ""},
+                {"number": 202, "title": "True orphan", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": ""},
+                {"number": 203, "title": "Body linked", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": "Parent Epic: #118"},
+            ])
+        if args[:2] == ["pr", "list"]:
+            return "[]"
+        if args == ["api", "graphql", "--input", "-"]:
+            return _partial_gql_runner(args, stdin_text)
+        raise AssertionError(f"Unexpected gh command: {args}")
+
+    monkeypatch.setattr(gh_board, "run_gh", _audit_gh_mock)
+    assert gh_board.main(["audit", "--repo", "acme/demo", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    orphans = [f["issue_number"] for f in report["findings"] if f["kind"] == "orphan_sub_issue"]
+    assert orphans == [202]
+
+    # 4. GraphQL / gh failure gracefully falls back without crashing audit.
+    def _failing_gql_mock(args: list[str], stdin_text: str | None = None) -> str:
+        if args[:2] == ["issue", "list"]:
+            return json.dumps([
+                {"number": 201, "title": "Native sub-issue", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": ""},
+            ])
+        if args[:2] == ["pr", "list"]:
+            return "[]"
+        if args == ["api", "graphql", "--input", "-"]:
+            raise RuntimeError("gh api graphql failed: offline")
+        raise AssertionError(f"Unexpected gh command: {args}")
+
+    monkeypatch.setattr(gh_board, "run_gh", _failing_gql_mock)
+    assert gh_board.main(["audit", "--repo", "acme/demo", "--json"]) == 0
+    fallback_report = json.loads(capsys.readouterr().out)
+    assert [f["issue_number"] for f in fallback_report["findings"] if f["kind"] == "orphan_sub_issue"] == [201]
+
+
+@pytest.mark.parametrize(
+    ("pat_a", "pat_b", "expected"),
+    [
+        ("scripts/a**b.py", "scripts/ax/yb.py", True),
+        ("scripts/a**b.py", "scripts/a/b.py", True),
+        ("scripts/foo**bar.py", "scripts/foo/x/bar.py", True),
+        ("scripts/foo**.py", "scripts/foo/sub/bar.py", True),
+        ("scripts/a**b.py", "scripts/ab.py", True),
+        ("scripts/a**b**c.py", "scripts/ax/by/zc.py", True),
+        ("scripts/foo**.py", "scripts/bar/sub/a.py", False),
+        ("scripts/foo**.py", "scripts/foo/sub/a.md", False),
+    ],
+)
+def test_gh_board_inline_globstar_variants(pat_a: str, pat_b: str, expected: bool) -> None:
+    assert gh_board.globs_may_overlap(pat_a, pat_b) is expected
+    assert gh_board.globs_may_overlap(pat_b, pat_a) is expected
+
+
+def test_gh_board_check_disjoint_fails_before_resolve_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_org_env(monkeypatch)
+    empty_dir = tmp_path / "no_config"
+    empty_dir.mkdir()
+    monkeypatch.chdir(empty_dir)
+
+    gh_calls: list[list[str]] = []
+
+    def _fail_any_gh(args: list[str], stdin_text: str | None = None) -> str:
+        gh_calls.append(list(args))
+        raise AssertionError(f"gh must not be invoked (not even repo view) before --check-disjoint: {args}")
+
+    monkeypatch.setattr(gh_board, "run_gh", _fail_any_gh)
+
+    plan_file = tmp_path / "overlap_no_repo.json"
+    plan_file.write_text(
+        json.dumps({
+            "epics": [
+                {"key": "ep1", "title": "Epic One", "owned_globs": ["scripts/foo**.py"]},
+                {"key": "ep2", "title": "Epic Two", "owned_globs": ["scripts/foo/sub/bar.py"]},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    rc = gh_board.main(["apply-plan", "--file", str(plan_file), "--check-disjoint"])
+    assert rc == 1
+    err_out = capsys.readouterr().err
+    assert "ep1" in err_out and "ep2" in err_out
+    assert "Epic One" in err_out and "Epic Two" in err_out
+    assert gh_calls == []
+
+
+

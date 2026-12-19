@@ -1,0 +1,418 @@
+"""Tests for public hygiene scanning, CI/release workflows, docs, and packaging."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import check_public_hygiene  # noqa: E402
+
+try:
+    import tomllib as _tomllib  # Python 3.11+
+except ModuleNotFoundError:  # Python 3.10 fallback
+    _tomllib = None
+
+
+def _win_user_path(username: str, *, double_backslash: bool = False) -> str:
+    sep = chr(92) * (2 if double_backslash else 1)
+    return f"C:{sep}Users{sep}{username}{sep}project"
+
+
+def _posix_user_path(prefix: str, username: str) -> str:
+    return f"/{prefix}/{username}/project"
+
+
+def _ipv4(*octets: int) -> str:
+    return ".".join(str(o) for o in octets)
+
+
+def _copy_manifest_repo(dest: Path) -> Path:
+    """Copy minimal manifest/config/preset files into a clean synthetic temp repo."""
+    dest.mkdir(parents=True, exist_ok=True)
+    for rel in (
+        "plugin.json",
+        "pyproject.toml",
+        "fractalpus.config.schema.json",
+        "fractalpus.config.json",
+    ):
+        shutil.copy2(REPO_ROOT / rel, dest / rel)
+    examples_dest = dest / "examples"
+    examples_dest.mkdir(parents=True, exist_ok=True)
+    for preset in sorted((REPO_ROOT / "examples").glob("preset-*.json")):
+        shutil.copy2(preset, examples_dest / preset.name)
+    return dest
+
+
+def _run_hygiene_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(SCRIPTS_DIR / "check_public_hygiene.py"), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+
+
+def _parse_pyproject_metadata(path: Path) -> dict[str, object]:
+    """Read key [project] fields using tomllib on 3.11+ or stdlib regexes on 3.10."""
+    text = path.read_text(encoding="utf-8")
+    if _tomllib is not None:
+        data = _tomllib.loads(text)
+        project = data["project"]
+        return {
+            "version": project["version"],
+            "requires_python": project["requires-python"],
+            "dependencies": project["dependencies"],
+            "scripts": project["scripts"],
+        }
+
+    version = check_public_hygiene._parse_pyproject_version_fallback(text)
+    req_py_match = re.search(r'(?m)^\s*requires-python\s*=\s*"([^"]+)"\s*$', text)
+    deps_match = re.search(r"(?m)^\s*dependencies\s*=\s*\[\s*\]\s*$", text)
+    script_match = re.search(r'(?m)^\s*fractalpus\s*=\s*"([^"]+)"\s*$', text)
+    return {
+        "version": version,
+        "requires_python": req_py_match.group(1) if req_py_match else None,
+        "dependencies": [] if deps_match else None,
+        "scripts": {"fractalpus": script_match.group(1)} if script_match else {},
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. scripts/check_public_hygiene.py (Issue #9)
+# ---------------------------------------------------------------------------
+
+
+def test_live_repo_hygiene_scan_and_cli_json() -> None:
+    report = check_public_hygiene.scan_repo(REPO_ROOT)
+    assert report["ok"] is True, report["findings"]
+    assert report["findings"] == []
+    assert report["files_scanned"] > 0
+    assert report["parity"]["ok"] is True
+    assert report["parity"]["version_match"] is True
+    assert report["parity"]["schema_version_match"] is True
+
+    proc = _run_hygiene_cli("--repo", str(REPO_ROOT), "--json")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["findings"] == []
+    assert payload["parity"]["ok"] is True
+
+
+def test_hygiene_personal_path_detection_and_placeholders() -> None:
+    sample_leaks = "\n".join([
+        f"win_single={_win_user_path('alice')}",
+        f'win_double="{_win_user_path("bob", double_backslash=True)}"',
+        f"macos={_posix_user_path('Users', 'carol')}",
+        f"linux={_posix_user_path('home', 'dave')}",
+    ])
+    findings = check_public_hygiene.scan_file_text("sample.txt", sample_leaks)
+    rules = [f["rule"] for f in findings]
+    assert rules.count("windows_user_path") == 2
+    assert rules.count("macos_user_path") == 1
+    assert rules.count("linux_home_path") == 1
+
+    safe_placeholders: list[str] = []
+    for name in ("<user>", "username", "runner", "runneradmin"):
+        safe_placeholders.append(_win_user_path(name))
+        safe_placeholders.append(_win_user_path(name, double_backslash=True))
+        safe_placeholders.append(_posix_user_path("Users", name))
+        safe_placeholders.append(_posix_user_path("home", name))
+    assert check_public_hygiene.scan_file_text("docs.md", "\n".join(safe_placeholders)) == []
+
+
+def test_hygiene_secret_detection_and_redaction() -> None:
+    # Construct synthetic secrets dynamically so this test file stays clean.
+    synthetic_cases = (
+        ("github_pat", "ghp_" + "A" * 24),
+        ("github_fine_grained_pat", "github_pat_" + "B" * 24),
+        ("openai_api_key", "sk-" + "C" * 24),
+        ("openai_api_key", "sk-proj-" + "D" * 24),
+        ("google_api_key", "AIzaSy" + "E" * 33),
+        ("huggingface_token", "hf_" + "F" * 24),
+        ("aws_access_key", "AKIA" + "0123456789ABCDEF"),
+        ("slack_token", "xoxb-" + "G" * 16),
+        ("private_key_header", "-----BEGIN " + "PRIVATE KEY-----"),
+    )
+    content = "\n".join(f"item_{i}={secret}" for i, (_, secret) in enumerate(synthetic_cases))
+    findings = check_public_hygiene.scan_file_text("secrets.txt", content)
+
+    expected_rules = [rule for rule, _ in synthetic_cases]
+    actual_rules = [f["rule"] for f in findings]
+    for rule in set(expected_rules):
+        assert actual_rules.count(rule) == expected_rules.count(rule), (rule, actual_rules)
+
+    for finding, (_, raw_secret) in zip(findings, synthetic_cases):
+        assert finding["match"] != raw_secret
+        assert raw_secret not in json.dumps(finding)
+        assert "..." in finding["match"] or finding["match"] == "<redacted>"
+
+
+def test_hygiene_rfc1918_ip_detection_and_boundaries() -> None:
+    private_ips = [
+        _ipv4(10, 0, 0, 1),
+        _ipv4(192, 168, 1, 42),
+        _ipv4(172, 16, 5, 9),
+        _ipv4(172, 31, 255, 1),
+    ]
+    findings = check_public_hygiene.scan_file_text("net.conf", "\n".join(private_ips))
+    assert [f["rule"] for f in findings] == ["rfc1918_ip"] * len(private_ips)
+    assert [f["match"] for f in findings] == private_ips
+
+    non_private_ips = [
+        _ipv4(172, 15, 0, 1),
+        _ipv4(172, 32, 0, 1),
+        _ipv4(192, 168, 999, 1),
+        _ipv4(8, 8, 8, 8),
+    ]
+    assert check_public_hygiene.scan_file_text("public.conf", "\n".join(non_private_ips)) == []
+
+
+def test_hygiene_skips_binary_null_and_non_utf8_files(tmp_path: Path) -> None:
+    repo = _copy_manifest_repo(tmp_path / "binary_repo")
+    leak = ("ghp_" + "Z" * 24).encode("ascii")
+    (repo / "image.png").write_bytes(b"\x89PNG\r\n\x1a\n" + leak)
+    (repo / "nul_bytes.txt").write_bytes(b"header\x00" + leak)
+    (repo / "bad_utf8.txt").write_bytes(b"\xff\xfe\x80" + leak)
+
+    report = check_public_hygiene.scan_repo(repo)
+    assert report["ok"] is True, report["findings"]
+    assert report["findings"] == []
+
+
+def test_parity_version_mismatch_and_invalid_semver(tmp_path: Path) -> None:
+    # Version mismatch
+    mismatch_repo = _copy_manifest_repo(tmp_path / "ver_mismatch")
+    plugin = json.loads((mismatch_repo / "plugin.json").read_text(encoding="utf-8"))
+    plugin["version"] = "2.0.0"
+    (mismatch_repo / "plugin.json").write_text(json.dumps(plugin, indent=2), encoding="utf-8")
+
+    proc = _run_hygiene_cli("--repo", str(mismatch_repo), "--json")
+    assert proc.returncode == 1
+    data = json.loads(proc.stdout)
+    assert any(f["rule"] == "version_mismatch" for f in data["findings"])
+
+    # Invalid SemVer
+    bad_semver_repo = _copy_manifest_repo(tmp_path / "bad_semver")
+    plugin["version"] = "v1.0"
+    (bad_semver_repo / "plugin.json").write_text(json.dumps(plugin, indent=2), encoding="utf-8")
+
+    proc_bad = _run_hygiene_cli("--repo", str(bad_semver_repo), "--json")
+    assert proc_bad.returncode == 1
+    bad_data = json.loads(proc_bad.stdout)
+    assert any(f["rule"] == "invalid_semver" for f in bad_data["findings"])
+
+
+def test_parity_python310_toml_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _copy_manifest_repo(tmp_path / "py310_fallback")
+    monkeypatch.setattr(check_public_hygiene, "_tomllib", None)
+
+    version, err = check_public_hygiene._read_pyproject_version(repo / "pyproject.toml")
+    assert err is None
+    expected = json.loads((repo / "plugin.json").read_text(encoding="utf-8"))["version"]
+    assert version == expected
+
+    report = check_public_hygiene.scan_repo(repo)
+    assert report["ok"] is True, report["findings"]
+    assert report["parity"]["pyproject_version"] == expected
+
+
+def test_parity_schema_version_and_validation_errors(tmp_path: Path) -> None:
+    # schema_version mismatch
+    sv_repo = _copy_manifest_repo(tmp_path / "sv_mismatch")
+    cfg = json.loads((sv_repo / "fractalpus.config.json").read_text(encoding="utf-8"))
+    cfg["schema_version"] = "9.9"
+    (sv_repo / "fractalpus.config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    proc_sv = _run_hygiene_cli("--repo", str(sv_repo), "--json")
+    assert proc_sv.returncode == 1
+    assert any(f["rule"] == "schema_version_mismatch" for f in json.loads(proc_sv.stdout)["findings"])
+
+    # additionalProperties: false inside models
+    extra_repo = _copy_manifest_repo(tmp_path / "extra_key")
+    cfg = json.loads((extra_repo / "fractalpus.config.json").read_text(encoding="utf-8"))
+    cfg["models"]["unexpected_tier"] = "some-model"
+    (extra_repo / "fractalpus.config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    proc_extra = _run_hygiene_cli("--repo", str(extra_repo), "--json")
+    assert proc_extra.returncode == 1
+    assert any(f["rule"] == "schema_additional_property" for f in json.loads(proc_extra.stdout)["findings"])
+
+    # Invalid enum
+    enum_repo = _copy_manifest_repo(tmp_path / "bad_enum")
+    cfg = json.loads((enum_repo / "fractalpus.config.json").read_text(encoding="utf-8"))
+    cfg["models"]["peer_sniper_effort"] = "extreme"
+    (enum_repo / "fractalpus.config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    proc_enum = _run_hygiene_cli("--repo", str(enum_repo), "--json")
+    assert proc_enum.returncode == 1
+    assert any(f["rule"] == "schema_enum_mismatch" for f in json.loads(proc_enum.stdout)["findings"])
+
+    # Below minimum
+    min_repo = _copy_manifest_repo(tmp_path / "bad_min")
+    cfg = json.loads((min_repo / "fractalpus.config.json").read_text(encoding="utf-8"))
+    cfg["shift_budgets"]["yellow_steps"] = 0
+    (min_repo / "fractalpus.config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    proc_min = _run_hygiene_cli("--repo", str(min_repo), "--json")
+    assert proc_min.returncode == 1
+    assert any(f["rule"] == "schema_minimum_violation" for f in json.loads(proc_min.stdout)["findings"])
+
+    # Type mismatch: bool supplied where integer is required
+    type_repo = _copy_manifest_repo(tmp_path / "bad_type")
+    cfg = json.loads((type_repo / "fractalpus.config.json").read_text(encoding="utf-8"))
+    cfg["shift_budgets"]["yellow_steps"] = True
+    (type_repo / "fractalpus.config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    proc_type = _run_hygiene_cli("--repo", str(type_repo), "--json")
+    assert proc_type.returncode == 1
+    assert any(f["rule"] == "schema_type_mismatch" for f in json.loads(proc_type.stdout)["findings"])
+
+
+def test_hygiene_cli_exit_2_on_missing_repo(tmp_path: Path) -> None:
+    missing = tmp_path / "does-not-exist"
+    proc = _run_hygiene_cli("--repo", str(missing))
+    assert proc.returncode == 2
+    assert "does not exist" in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# 2. CI & Release Workflows (Issues #8 & #10)
+# ---------------------------------------------------------------------------
+
+
+def test_ci_workflow_matrix_and_checks() -> None:
+    ci_path = WORKFLOWS_DIR / "ci.yml"
+    assert ci_path.is_file()
+    text = ci_path.read_text(encoding="utf-8")
+
+    for required in (
+        "ubuntu-latest",
+        "windows-latest",
+        "macos-latest",
+        '"3.10"',
+        '"3.12"',
+        '"3.13"',
+        "pytest",
+        "fractalpus doctor",
+        "org_bus.py --self-test",
+        "gh_board.py --self-test",
+        "guard_universal_safety.py --self-test",
+        "check_public_hygiene.py",
+    ):
+        assert required in text, f"Missing {required!r} in ci.yml"
+
+
+def test_release_workflow_tag_parity_build_and_publish() -> None:
+    rel_path = WORKFLOWS_DIR / "release.yml"
+    assert rel_path.is_file()
+    text = rel_path.read_text(encoding="utf-8")
+
+    for required in (
+        '"v*"',
+        "pyproject.toml",
+        "plugin.json",
+        "pytest",
+        "check_public_hygiene.py",
+        "python -m build",
+        "Requires-Dist:",
+        "entry_points.txt",
+        "gh release create",
+    ):
+        assert required in text, f"Missing {required!r} in release.yml"
+
+
+# ---------------------------------------------------------------------------
+# 3. Docs & Packaging Smoke Tests (Issue #10)
+# ---------------------------------------------------------------------------
+
+
+def test_changelog_and_contributing_docs() -> None:
+    changelog_path = REPO_ROOT / "CHANGELOG.md"
+    assert changelog_path.is_file()
+    changelog = changelog_path.read_text(encoding="utf-8")
+    assert "Keep a Changelog" in changelog
+    assert "## [1.0.0]" in changelog
+    assert "### Added" in changelog
+
+    contrib_path = REPO_ROOT / "CONTRIBUTING.md"
+    assert contrib_path.is_file()
+    contributing = contrib_path.read_text(encoding="utf-8")
+    assert contributing.strip()
+    assert "check_public_hygiene.py" in contributing
+    assert "pytest" in contributing
+    assert check_public_hygiene.scan_file_text("CONTRIBUTING.md", contributing) == []
+
+
+def test_packaging_metadata_zero_deps_and_version_parity() -> None:
+    meta = _parse_pyproject_metadata(REPO_ROOT / "pyproject.toml")
+    plugin = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+
+    assert meta["dependencies"] == []
+    assert meta["requires_python"] == ">=3.10"
+    scripts = meta["scripts"]
+    assert isinstance(scripts, dict)
+    assert scripts.get("fractalpus") == "scripts.fractalpus_cli:main"
+    assert meta["version"] == plugin["version"]
+
+
+def test_live_sdist_and_wheel_build_smoke(tmp_path: Path) -> None:
+    if importlib.util.find_spec("build") is None:
+        pytest.skip("build package not installed")
+
+    dist_dir = tmp_path / "dist"
+    proc = subprocess.run(
+        [sys.executable, "-m", "build", "--no-isolation", "--sdist", "--wheel", "--outdir", str(dist_dir)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"build failed:\n{proc.stdout}\n{proc.stderr}"
+
+    wheels = sorted(dist_dir.glob("*.whl"))
+    sdists = sorted(dist_dir.glob("*.tar.gz"))
+    assert len(wheels) == 1, wheels
+    assert len(sdists) == 1, sdists
+
+    forbidden = ("/.ops/", "__pycache__/", ".pyc")
+
+    # Note: pyproject.toml does not yet bundle root plugin data files (plugin.json,
+    # fractalpus.config*.json); tracked as a follow-up outside Epic #3's scope.
+    with zipfile.ZipFile(wheels[0], "r") as zf:
+        names = zf.namelist()
+        leaked = [n for n in names if n.startswith(".ops/") or any(m in n for m in forbidden)]
+        assert leaked == [], leaked
+        assert "scripts/fractalpus_cli.py" in names
+
+        meta_files = [n for n in names if n.endswith(".dist-info/METADATA")]
+        assert len(meta_files) == 1, meta_files
+        headers = zf.read(meta_files[0]).decode("utf-8").split("\n\n", 1)[0].splitlines()
+        runtime_reqs = [
+            line for line in headers
+            if line.startswith("Requires-Dist:") and "; extra ==" not in line
+        ]
+        assert runtime_reqs == [], runtime_reqs
+
+        ep_files = [n for n in names if n.endswith(".dist-info/entry_points.txt")]
+        assert len(ep_files) == 1, ep_files
+        ep_text = zf.read(ep_files[0]).decode("utf-8")
+        assert "fractalpus = scripts.fractalpus_cli:main" in ep_text
+
+    with tarfile.open(sdists[0], "r:gz") as tf:
+        sdist_names = tf.getnames()
+        leaked_sdist = [n for n in sdist_names if any(m in n for m in forbidden)]
+        assert leaked_sdist == [], leaked_sdist
+        assert any(n.endswith("/scripts/fractalpus_cli.py") for n in sdist_names)

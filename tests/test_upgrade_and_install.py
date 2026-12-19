@@ -67,7 +67,7 @@ def test_semver_single_source_parity() -> None:
     pyproject_ver = _read_pyproject_version(REPO_ROOT)
     helper_ver = fractalpus_cli.get_plugin_version(REPO_ROOT)
 
-    assert plugin_ver == "1.0.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", plugin_ver)
     assert pyproject_ver == plugin_ver
     assert helper_ver == plugin_ver
 
@@ -224,7 +224,7 @@ def test_status_not_installed_and_repo_metadata(tmp_path: Path) -> None:
     data = json.loads(proc.stdout)
 
     assert Path(data["plugin_root"]).resolve() == REPO_ROOT.resolve()
-    assert data["upstream_version"] == "1.0.0"
+    assert data["upstream_version"] == fractalpus_cli.get_plugin_version(REPO_ROOT)
     assert Path(data["installed_path"]) == plugins_dir.resolve() / "fractalpus"
     assert data["install_mode"] == "not_installed"
     assert data["install_target"] is None
@@ -277,7 +277,7 @@ def test_status_copy_install_and_legacy_plugin_detection(tmp_path: Path) -> None
 
     assert data["install_mode"] == "copy"
     assert data["install_target"] is None
-    assert data["installed_version"] == "1.0.0"
+    assert data["installed_version"] == fractalpus_cli.get_plugin_version(REPO_ROOT)
     assert data["up_to_date"] is True
     assert data["repo"]["has_legacy_org_config"] is False
     assert data["repo"]["has_local_override"] is False
@@ -315,7 +315,7 @@ def test_status_linked_install_mode(tmp_path: Path) -> None:
     assert data["install_mode"] == mode
     assert data["install_target"] is not None
     assert Path(data["install_target"]).resolve() == REPO_ROOT.resolve()
-    assert data["installed_version"] == "1.0.0"
+    assert data["installed_version"] == fractalpus_cli.get_plugin_version(REPO_ROOT)
     assert data["up_to_date"] is True
 
 
@@ -623,7 +623,7 @@ def test_upgrade_refreshes_copy_vs_live_link_and_reports_legacy_plugins(tmp_path
     assert data["plugin_refresh"]["status"] == "refreshed"
     assert data["plugin_refresh"]["changed"] is True
     assert data["plugin_refresh"]["version_before"] == "0.5.0"
-    assert data["plugin_refresh"]["version_after"] == "1.0.0"
+    assert data["plugin_refresh"]["version_after"] == fractalpus_cli.get_plugin_version(REPO_ROOT)
     assert not stale_file.exists()
     assert len(data["legacy_plugins"]) == 1
     assert data["legacy_plugins"][0]["name"] == "megaultraswarm"

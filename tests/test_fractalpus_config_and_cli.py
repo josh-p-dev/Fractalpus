@@ -327,7 +327,7 @@ def test_default_topology_config_presets_and_pcp_headers(tmp_path: Path) -> None
     assert topo["fanout_law"] == {
         "L0": "org_bus:L1",
         "L1": "org_bus:L2",
-        "L2": "org_bus:L3|swarm:worker",
+        "L2": "swarm:worker|org_bus:L3",
         "L3": "swarm:subagent",
     }
     assert topo["enforce_topology_hook"] is True

@@ -117,7 +117,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "fanout_law": {
             "L0": "org_bus:L1",
             "L1": "org_bus:L2",
-            "L2": "org_bus:L3|swarm:worker",
+            "L2": "swarm:worker|org_bus:L3",
             "L3": "swarm:subagent",
         },
         "enforce_topology_hook": True,

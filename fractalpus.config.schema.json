@@ -229,7 +229,7 @@
     "topology": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Strict 4-tier topology lock: L0 -> org_bus:L1, L1 -> org_bus:L2, L2 -> org_bus:L3|swarm:worker, L3 -> swarm:subagent (zero native /swarm workers at L0 or L1).",
+      "description": "Strict 4-tier topology lock: L0 -> org_bus:L1, L1 -> org_bus:L2, L2 -> swarm:worker|org_bus:L3, L3 -> swarm:subagent (zero native /swarm workers at L0 or L1).",
       "properties": {
         "fanout_law": {
           "type": "object",

@@ -238,13 +238,13 @@ def test_e2e_retire_stamps_shift_and_pcp_cards_and_hides_from_status(tmp_path: p
         assert rows_all["cid-retire-1"]["status"] == "retired"
 
         # Bare status --tree also excludes retired unless --include-retired
-        tree_active = _run_py(ORG_BUS_SCRIPT, ["status", "--tree", "--repo-root", str(repo)], env_extra=env)
+        tree_active = _run_py(ORG_BUS_SCRIPT, ["status", "--tree", "--json", "--repo-root", str(repo)], env_extra=env)
         assert tree_active.returncode == 0, tree_active.stderr
         tree_data = json.loads(tree_active.stdout)
         assert tree_data["total_nodes"] == 1
         assert tree_data["roots"][0]["conversation_id"] == "cid-active-1"
 
-        tree_all = _run_py(ORG_BUS_SCRIPT, ["status", "--tree", "--repo-root", str(repo), "--include-retired"], env_extra=env)
+        tree_all = _run_py(ORG_BUS_SCRIPT, ["status", "--tree", "--json", "--repo-root", str(repo), "--include-retired"], env_extra=env)
         assert tree_all.returncode == 0, tree_all.stderr
         assert json.loads(tree_all.stdout)["total_nodes"] == 2
         assert state["convs"]["cid-retire-1"]["annotations"]["archived"] is True
@@ -444,7 +444,7 @@ def test_e2e_bare_status_and_tree_include_model_parent_level_role_steps_watchdog
     assert rows["cid-l2-unknown"]["watchdog_zone"] == "UNKNOWN"
 
     # Bare status --tree builds full L1 -> L2 -> L3 hierarchy without --manifest
-    proc_tree = _run_py(ORG_BUS_SCRIPT, ["status", "--tree"], cwd=repo)
+    proc_tree = _run_py(ORG_BUS_SCRIPT, ["status", "--tree", "--json"], cwd=repo)
     assert proc_tree.returncode == 0, f"stderr={proc_tree.stderr}\nstdout={proc_tree.stdout}"
     tree = json.loads(proc_tree.stdout)
     assert tree["total_nodes"] == 4

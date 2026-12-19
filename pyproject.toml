@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fractalpus"
-version = "1.0.0"
+version = "1.1.0"
 description = "Portable multi-level agent organization (L0/L1/L2 /swarm, DRY /pcp post-compaction recovery, shift handoffs, and single-file model-tier configuration) for any repository."
 readme = "README.md"
 license = "MIT"

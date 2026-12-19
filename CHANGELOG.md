@@ -7,10 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-18
+
+Feature and reliability release covering the Wave 1 upgrade lifecycle & CI automation, Wave 2 RSI fan-out (Epics `#18`, `#20`, `#19`), and Wave 3 packaging/metrics/physics milestones (`v1.1.0`).
+
 ### Added
-- Cross-OS GitHub Actions CI workflow (`.github/workflows/ci.yml`) running `pytest -v`, `fractalpus doctor`, `org_bus.py --self-test`, `gh_board.py --self-test`, `guard_universal_safety.py --self-test`, and `check_public_hygiene.py` across Ubuntu, Windows, and macOS on Python 3.10, 3.12, and 3.13.
-- Tag-triggered SemVer release workflow (`.github/workflows/release.yml`) validating version parity against `pyproject.toml` and `plugin.json`, verifying zero-dependency wheel and sdist builds, and publishing GitHub Releases with attached artifacts.
-- Project `CHANGELOG.md` and `CONTRIBUTING.md`.
+- **Wave 1 / post-`v1.0.0` (Upgrade Lifecycle, Local Config & Cross-OS CI):**
+  - Upgrade lifecycle (`fractalpus status`, `fractalpus upgrade`, `--migrate-legacy`, `scripts/migrations.py`) with idempotent `.ops/` and `AGENTS.md` migrations and legacy plugin conflict detection (`#15`).
+  - Guided `fractalpus init --interactive` setup and machine-local `.ops/fractalpus.local.json` override layer (`#15`).
+  - Cross-OS GitHub Actions CI workflow (`.github/workflows/ci.yml`) running `pytest -v`, `fractalpus doctor`, `org_bus.py --self-test`, `gh_board.py --self-test`, `guard_universal_safety.py --self-test`, and `check_public_hygiene.py` across Ubuntu, Windows, and macOS on Python 3.10, 3.12, and 3.13 (`#16`).
+  - Tag-triggered SemVer release workflow (`.github/workflows/release.yml`) validating version parity against `pyproject.toml` and `plugin.json`, verifying zero-dependency wheel and sdist builds, and publishing GitHub Releases with attached artifacts (`#16`).
+  - Public hygiene scanner (`scripts/check_public_hygiene.py`), `CONTRIBUTING.md`, and `CHANGELOG.md` (`#16`).
+- **Wave 2 RSI Fan-Out (Epics `#18`, `#20`, `#19`):**
+  - **Automatic Deep Research, DRY Roles & Topology Lock (Epic `#18`, `#31`):**
+    - Automatic deep research and pre-flight planning banner in `hooks/session_start.py`.
+    - 4 new composable PCP roles (`architect`, `chief_of_staff`, `integrator`, `verifier`) alongside upgraded `researcher` and `skeptic` overlays in `pcp/roles/`.
+    - 4 new skills (`chief-of-staff`, `ops-delegate`, `research-plan`, `rsi-loop`) in `skills/`.
+    - Hard Topology Lock and Fractalpus RSI Creed in `rules/AGENTS.md` and `pcp/levels/{l0,l1,l2}.md`.
+  - **Universal Repo Auto-Profiler, Fleet Upgrade & Packaging (Epic `#20`, `#32`):**
+    - Universal repo auto-profiler (`scripts/repo_profiler.py`) and `fractalpus init --auto`.
+    - Multi-repo fleet registry (`fractalpus fleet list|add|remove`) and `fractalpus upgrade --all-repos`.
+    - PEP 639 packaging metadata and `[tool.setuptools.data-files]` wheel bundling in `pyproject.toml`.
+    - `models.role_overrides` config/preset defaults and `find_plugin_root()` wheel fallback.
+  - **Extreme Parallelism Guards, Ops CLIs & RSI Telemetry (Epic `#19`, `#33`):**
+    - `owned_globs` overlap guards, role-based model routing, and `launch-sniper` scope validation in `scripts/org_bus.py`.
+    - Declarative GitHub planning via `scripts/gh_board.py apply-plan`.
+    - Cross-shift blackboard (`board-post`, `board-read`, `board-clear`), safe worktree audit (`audit-worktrees`), and single-shot `close-wave` / `rotate-shift` CLIs in `scripts/org_bus.py`.
+    - Empirical RSI telemetry engine (`scripts/rsi_metrics.py`).
+- **Wave 3 (`v1.1.0`):**
+  - Mechanical topology physics, 8-role native PCP engine, and structured RSI telemetry (Epic `#34`).
+  - Wheel bundling parity for all 13 skills (adding `chief-of-staff`, `ops-delegate`, `research-plan`, `rsi-loop`) and hard CI wheel-content assertions in `.github/workflows/release.yml` (`#39`).
+  - `fractalpus metrics [--ops-dir] [--json] [--markdown]` CLI subcommand delegating to `scripts/rsi_metrics.py` (`#40`).
+
+### Fixed
+- **Windows CI Compatibility (`#17`, `#30`):** Decoded UTF-8-sig BOM stdin safely in `hooks/fractal_topology_guard.py` and added Windows NTFS junction/symlink acceptance in `tests/test_upgrade_and_install.py`.
+- **Dynamic Live Version Assertions (`#41`):** Replaced hardcoded `"1.0.0"` live-version assertions in `tests/test_upgrade_and_install.py` with SemVer/dynamic `fractalpus_cli.get_plugin_version(REPO_ROOT)` checks.
 
 ## [1.0.0] - 2026-12-18
 
@@ -41,5 +72,6 @@ Initial public MIT release of **Fractalpus** (*Octopus fractalis agenticus*), a 
   - Zero-dependency `pyproject.toml` packaging and MIT `LICENSE`.
   - Unit test suite in `tests/test_fractalpus_config_and_cli.py`.
 
-[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/josh-p-dev/Fractalpus/releases/tag/v1.0.0

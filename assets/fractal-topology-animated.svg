@@ -1,0 +1,410 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 590" width="1040" height="590" role="img" aria-label="Fractalpus Fractal Fan-Out Topology">
+  <defs>
+    <radialGradient id="bgCosmos" cx="50%" cy="22%" r="78%">
+      <stop offset="0%" stop-color="#19113b"/>
+      <stop offset="48%" stop-color="#080b1d"/>
+      <stop offset="100%" stop-color="#02030a"/>
+    </radialGradient>
+    <radialGradient id="nebulaCyan" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#6d4aff" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#02030a" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="nebulaViolet" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#c084fc" stop-opacity="0.20"/>
+      <stop offset="60%" stop-color="#4c1d95" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#02030a" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="l0Mantle" cx="48%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#a78bfa"/>
+      <stop offset="42%" stop-color="#5b3aa6"/>
+      <stop offset="100%" stop-color="#1e1344"/>
+    </radialGradient>
+    <linearGradient id="axonCyanViolet" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#67e8f9"/>
+      <stop offset="50%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="cardBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#121734" stop-opacity="0.94"/>
+      <stop offset="100%" stop-color="#090c1f" stop-opacity="0.96"/>
+    </linearGradient>
+    <linearGradient id="l1Stroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#8b5cf6"/>
+    </linearGradient>
+    <linearGradient id="l2Stroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#e879f9"/>
+    </linearGradient>
+    <radialGradient id="eyeAmber" cx="44%" cy="40%" r="55%">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="55%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#92400e"/>
+    </radialGradient>
+    <filter id="glowSoft" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="glowTight" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="2.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <style><![CDATA[
+      .title { font: 700 20px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.14em; fill: #d6d1c6; }
+      .subtitle { font: italic 400 13px ui-serif, Georgia, 'Times New Roman', serif; fill: #a7b0cc; letter-spacing: 0.03em; }
+      .label-lg { font: 700 13px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.06em; fill: #f1f5f9; }
+      .label-md { font: 600 12px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.04em; fill: #e2e8f0; }
+      .mono { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #67e8f9; }
+      .mono-dim { font: 500 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94a3b8; }
+      .mono-violet { font: 600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #d8b4fe; }
+      .mono-amber { font: 600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #fcd34d; }
+      .pill-text { font: 600 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #cffafe; }
+      .worker-text { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #e9d5ff; }
+
+      .axon-pulse {
+        stroke-dasharray: 12 18;
+        animation: flowDown 2.8s linear infinite;
+      }
+      .axon-pulse-2 {
+        stroke-dasharray: 10 16;
+        animation: flowDown 2.3s linear infinite;
+        animation-delay: -0.9s;
+      }
+      .axon-pulse-3 {
+        stroke-dasharray: 8 14;
+        animation: flowDown 1.9s linear infinite;
+        animation-delay: -0.4s;
+      }
+      .sniper-dash {
+        stroke-dasharray: 7 7;
+        animation: flowRight 3.2s linear infinite;
+      }
+      .watch-dash {
+        stroke-dasharray: 5 7;
+        animation: flowRight 4.5s linear infinite;
+      }
+      .mantle-breath {
+        animation: breathe 4.2s ease-in-out infinite;
+        transform-origin: 520px 128px;
+      }
+      .node-shimmer {
+        animation: shimmer 3.6s ease-in-out infinite;
+      }
+      .node-shimmer-b {
+        animation: shimmer 3.6s ease-in-out infinite;
+        animation-delay: -1.8s;
+      }
+      .tip-glow {
+        animation: tipPulse 2.4s ease-in-out infinite;
+      }
+      .tip-glow-b {
+        animation: tipPulse 2.4s ease-in-out infinite;
+        animation-delay: -1.2s;
+      }
+      .star-a { animation: twinkle 3.8s ease-in-out infinite; }
+      .star-b { animation: twinkle 4.7s ease-in-out infinite; animation-delay: -1.9s; }
+      .star-c { animation: twinkle 5.3s ease-in-out infinite; animation-delay: -3.1s; }
+
+      @keyframes flowDown {
+        from { stroke-dashoffset: 60; }
+        to { stroke-dashoffset: 0; }
+      }
+      @keyframes flowRight {
+        from { stroke-dashoffset: 28; }
+        to { stroke-dashoffset: 0; }
+      }
+      @keyframes breathe {
+        0%, 100% { opacity: 0.72; transform: scale(1); }
+        50% { opacity: 1; transform: scale(1.06); }
+      }
+      @keyframes shimmer {
+        0%, 100% { opacity: 0.85; }
+        50% { opacity: 1; }
+      }
+      @keyframes tipPulse {
+        0%, 100% { opacity: 0.55; }
+        50% { opacity: 1; }
+      }
+      @keyframes twinkle {
+        0%, 100% { opacity: 0.25; }
+        50% { opacity: 0.9; }
+      }
+    ]]></style>
+  </defs>
+
+  <!-- Deep space backdrop -->
+  <rect x="0" y="0" width="1040" height="590" rx="18" fill="url(#bgCosmos)" stroke="#262c52" stroke-width="1.5"/>
+  <ellipse cx="520" cy="145" rx="340" ry="135" fill="url(#nebulaCyan)"/>
+  <ellipse cx="265" cy="340" rx="250" ry="140" fill="url(#nebulaViolet)"/>
+  <ellipse cx="775" cy="340" rx="250" ry="140" fill="url(#nebulaViolet)"/>
+
+  <!-- Starfield -->
+  <g fill="#cffafe">
+    <circle class="star-a" cx="56" cy="54" r="1.2"/>
+    <circle class="star-b" cx="148" cy="118" r="1.0"/>
+    <circle class="star-c" cx="92" cy="212" r="1.3" fill="#c084fc"/>
+    <circle class="star-a" cx="218" cy="64" r="0.9"/>
+    <circle class="star-b" cx="322" cy="96" r="1.1" fill="#e879f9"/>
+    <circle class="star-c" cx="718" cy="72" r="1.0"/>
+    <circle class="star-a" cx="892" cy="48" r="1.3" fill="#c084fc"/>
+    <circle class="star-b" cx="972" cy="186" r="1.1"/>
+    <circle class="star-c" cx="944" cy="312" r="1.2" fill="#e879f9"/>
+    <circle class="star-a" cx="74" cy="368" r="1.1"/>
+    <circle class="star-b" cx="182" cy="532" r="1.0" fill="#c084fc"/>
+    <circle class="star-c" cx="864" cy="526" r="1.1"/>
+    <circle class="star-a" cx="984" cy="472" r="1.0"/>
+    <circle class="star-b" cx="520" cy="315" r="0.9"/>
+  </g>
+
+  <!-- Header -->
+  <text x="520" y="38" text-anchor="middle" class="title">FRACTAL FAN-OUT TOPOLOGY</text>
+  <text x="520" y="57" text-anchor="middle" class="subtitle">Octopus fractalis agenticus  ·  L0 Central Mantle  →  L1 Primary Arms  →  L2 Sub-Branches  →  Leaf Workers</text>
+
+  <!-- Horizontal tier guide hairlines -->
+  <g stroke="#2a325c" stroke-width="0.8" stroke-dasharray="3 6" opacity="0.42">
+    <line x1="44" y1="270" x2="996" y2="270"/>
+    <line x1="44" y1="404" x2="996" y2="404"/>
+  </g>
+
+  <!-- Ghost outer fractal arms suggesting up to max_parallel_l1: 8 -->
+  <g fill="none" stroke="#4c3585" stroke-width="2" opacity="0.28" stroke-linecap="round">
+    <path d="M475 140 C370 120 220 135 128 196 C100 214 96 238 112 248"/>
+    <path d="M565 140 C670 120 820 135 912 196 C940 214 944 238 928 248"/>
+    <path d="M480 156 C395 162 290 198 182 222"/>
+    <path d="M560 156 C645 162 750 198 858 222"/>
+  </g>
+
+  <!-- Connection: L0 -> GitHub Issues Board (symmetrical upper-left pillar) -->
+  <path d="M388 128 C348 128 322 128 282 128" fill="none" stroke="#22d3ee" stroke-width="1.8" opacity="0.35"/>
+  <path class="sniper-dash" d="M388 128 C348 128 322 128 282 128" fill="none" stroke="#22d3ee" stroke-width="2.2" filter="url(#glowTight)"/>
+  <rect x="289" y="106" width="90" height="17" rx="8" fill="#0b1830" stroke="#22d3ee" stroke-width="0.9"/>
+  <text x="334" y="118" text-anchor="middle" class="mono">sync &amp; bind</text>
+
+  <!-- Connection: L0 -> Peer Sniper -->
+  <path d="M652 128 C692 128 718 128 758 128" fill="none" stroke="#e879f9" stroke-width="1.8" opacity="0.35"/>
+  <path class="sniper-dash" d="M652 128 C692 128 718 128 758 128" fill="none" stroke="#e879f9" stroke-width="2.2" filter="url(#glowTight)"/>
+  <rect x="656" y="106" width="96" height="17" rx="8" fill="#170f2e" stroke="#a855f7" stroke-width="0.9"/>
+  <text x="704" y="118" text-anchor="middle" class="mono-violet">1-pass read-only</text>
+
+  <!-- Primary Axon Paths: L0 -> L1 Arms -->
+  <g fill="none" stroke-linecap="round">
+    <!-- Base dark glowing cables -->
+    <path d="M480 162 C415 202 335 190 278 240" stroke="#1e3a5f" stroke-width="8" opacity="0.65"/>
+    <path d="M560 162 C625 202 705 190 762 240" stroke="#1e3a5f" stroke-width="8" opacity="0.65"/>
+    <path d="M480 162 C415 202 335 190 278 240" stroke="url(#axonCyanViolet)" stroke-width="2.8" opacity="0.65"/>
+    <path d="M560 162 C625 202 705 190 762 240" stroke="url(#axonCyanViolet)" stroke-width="2.8" opacity="0.65"/>
+    <!-- Pulsing neural impulses -->
+    <path class="axon-pulse" d="M480 162 C415 202 335 190 278 240" stroke="#67e8f9" stroke-width="3.2" filter="url(#glowTight)"/>
+    <path class="axon-pulse" d="M560 162 C625 202 705 190 762 240" stroke="#67e8f9" stroke-width="3.2" filter="url(#glowTight)"/>
+  </g>
+
+  <!-- L1 peer zero-token watch arc -->
+  <path class="watch-dash" d="M388 270 C455 256 585 256 652 270" fill="none" stroke="#22d3ee" stroke-width="1.3" opacity="0.65"/>
+  <rect x="444" y="250" width="152" height="17" rx="8" fill="#0b132b" stroke="#22d3ee" stroke-opacity="0.55" stroke-width="0.9"/>
+  <text x="520" y="262" text-anchor="middle" class="pill-text">zero-token watch · org_bus</text>
+
+  <!-- L0 -> L1 org_bus.py pills -->
+  <g>
+    <rect x="330" y="185" width="84" height="18" rx="9" fill="#0c1530" stroke="#22d3ee" stroke-width="1"/>
+    <text x="372" y="197" text-anchor="middle" class="pill-text">org_bus.py</text>
+
+    <rect x="626" y="185" width="84" height="18" rx="9" fill="#0c1530" stroke="#22d3ee" stroke-width="1"/>
+    <text x="668" y="197" text-anchor="middle" class="pill-text">org_bus.py</text>
+  </g>
+
+  <!-- Secondary Axon Paths: L1 Arms -> L2 Fractal Sub-Branches -->
+  <g fill="none" stroke-linecap="round">
+    <!-- Base -->
+    <path d="M242 299 C205 335 162 332 142 372" stroke="#2a1e52" stroke-width="6" opacity="0.7"/>
+    <path d="M312 299 C352 335 385 332 400 372" stroke="#2a1e52" stroke-width="6" opacity="0.7"/>
+    <path d="M728 299 C688 335 655 332 640 372" stroke="#2a1e52" stroke-width="6" opacity="0.7"/>
+    <path d="M798 299 C835 335 878 332 898 372" stroke="#2a1e52" stroke-width="6" opacity="0.7"/>
+    <!-- Static glow spine -->
+    <path d="M242 299 C205 335 162 332 142 372" stroke="url(#l2Stroke)" stroke-width="2.2" opacity="0.6"/>
+    <path d="M312 299 C352 335 385 332 400 372" stroke="url(#l2Stroke)" stroke-width="2.2" opacity="0.6"/>
+    <path d="M728 299 C688 335 655 332 640 372" stroke="url(#l2Stroke)" stroke-width="2.2" opacity="0.6"/>
+    <path d="M798 299 C835 335 878 332 898 372" stroke="url(#l2Stroke)" stroke-width="2.2" opacity="0.6"/>
+    <!-- Impulse pulses -->
+    <path class="axon-pulse-2" d="M242 299 C205 335 162 332 142 372" stroke="#e879f9" stroke-width="2.6" filter="url(#glowTight)"/>
+    <path class="axon-pulse-2" d="M312 299 C352 335 385 332 400 372" stroke="#67e8f9" stroke-width="2.6" filter="url(#glowTight)"/>
+    <path class="axon-pulse-2" d="M728 299 C688 335 655 332 640 372" stroke="#67e8f9" stroke-width="2.6" filter="url(#glowTight)"/>
+    <path class="axon-pulse-2" d="M798 299 C835 335 878 332 898 372" stroke="#e879f9" stroke-width="2.6" filter="url(#glowTight)"/>
+  </g>
+
+  <!-- L1 -> L2 org_bus pills -->
+  <g>
+    <rect x="220" y="328" width="114" height="17" rx="8.5" fill="#13102d" stroke="#8b5cf6" stroke-width="0.9"/>
+    <text x="277" y="340" text-anchor="middle" class="mono-violet">org_bus:L2 (default)</text>
+
+    <rect x="706" y="328" width="114" height="17" rx="8.5" fill="#13102d" stroke="#8b5cf6" stroke-width="0.9"/>
+    <text x="763" y="340" text-anchor="middle" class="mono-violet">org_bus:L2 (default)</text>
+  </g>
+
+  <!-- Leaf Worker fractal curls: L2 -> Leaf Workers -->
+  <g fill="none" stroke-linecap="round">
+    <!-- L2-1 -> @builder, @skeptic -->
+    <path d="M126 432 C110 456 98 462 94 484" stroke="#8b5cf6" stroke-width="1.8" opacity="0.55"/>
+    <path d="M158 432 C176 456 196 462 204 484" stroke="#8b5cf6" stroke-width="1.8" opacity="0.55"/>
+    <path class="axon-pulse-3" d="M126 432 C110 456 98 462 94 484" stroke="#67e8f9" stroke-width="2.2"/>
+    <path class="axon-pulse-3" d="M158 432 C176 456 196 462 204 484" stroke="#c084fc" stroke-width="2.2"/>
+
+    <!-- L2-2 -> @builder, @worker -->
+    <path d="M385 432 C372 456 360 462 356 484" stroke="#8b5cf6" stroke-width="1.8" opacity="0.55"/>
+    <path d="M415 432 C432 456 446 462 452 484" stroke="#8b5cf6" stroke-width="1.8" opacity="0.55"/>
+    <path class="axon-pulse-3" d="M385 432 C372 456 360 462 356 484" stroke="#c084fc" stroke-width="2.2"/>
+    <path class="axon-pulse-3" d="M415 432 C432 456 446 462 452 484" stroke="#67e8f9" stroke-width="2.2"/>
+
+    <!-- L2-3 -> @researcher, @skeptic -->
+    <path d="M625 432 C610 456 594 462 588 484" stroke="#8b5cf6" stroke-width="1.8" opacity="0.55"/>
+    <path d="M655 432 C670 456 680 462 686 484" stroke="#8b5cf6" stroke-width="1.8" opacity="0.55"/>
+    <path class="axon-pulse-3" d="M625 432 C610 456 594 462 588 484" stroke="#67e8f9" stroke-width="2.2"/>
+    <path class="axon-pulse-3" d="M655 432 C670 456 680 462 686 484" stroke="#c084fc" stroke-width="2.2"/>
+
+    <!-- L2-4 -> leaf subagent, @worker -->
+    <path d="M882 432 C868 456 850 462 840 484" stroke="#8b5cf6" stroke-width="1.8" opacity="0.55"/>
+    <path d="M914 432 C930 456 942 462 946 484" stroke="#8b5cf6" stroke-width="1.8" opacity="0.55"/>
+    <path class="axon-pulse-3" d="M882 432 C868 456 850 462 840 484" stroke="#c084fc" stroke-width="2.2"/>
+    <path class="axon-pulse-3" d="M914 432 C930 456 942 462 946 484" stroke="#67e8f9" stroke-width="2.2"/>
+  </g>
+
+  <!-- L0 CENTRAL MANTLE NODE -->
+  <g>
+    <ellipse class="mantle-breath" cx="520" cy="128" rx="116" ry="52" fill="#22d3ee" opacity="0.14" filter="url(#glowSoft)"/>
+    <!-- Octopus mantle emblem behind card edge -->
+    <path d="M520 74 C495 74 478 88 478 106 C478 117 486 125 496 128 L544 128 C554 125 562 117 562 106 C562 88 545 74 520 74 Z" fill="url(#l0Mantle)" stroke="#67e8f9" stroke-width="1.3" opacity="0.92"/>
+    <!-- Mantle neural veins -->
+    <path d="M520 80 L520 112 M505 84 C510 92 515 96 520 100 C525 96 530 92 535 84" fill="none" stroke="#67e8f9" stroke-width="1.3" opacity="0.75"/>
+    <!-- Twin golden-amber eyes -->
+    <circle cx="502" cy="107" r="6.2" fill="#09071a" stroke="#a78bfa" stroke-width="1.1"/>
+    <circle cx="502" cy="107" r="4.4" fill="url(#eyeAmber)"/>
+    <ellipse cx="502" cy="107" rx="1.9" ry="2.6" fill="#05060f"/>
+    <circle cx="500.4" cy="105.4" r="1.1" fill="#ffffff"/>
+    <circle cx="538" cy="107" r="6.2" fill="#09071a" stroke="#a78bfa" stroke-width="1.1"/>
+    <circle cx="538" cy="107" r="4.4" fill="url(#eyeAmber)"/>
+    <ellipse cx="538" cy="107" rx="1.9" ry="2.6" fill="#05060f"/>
+    <circle cx="536.4" cy="105.4" r="1.1" fill="#ffffff"/>
+
+    <!-- L0 info plate -->
+    <rect x="388" y="121" width="264" height="58" rx="12" fill="url(#cardBg)" stroke="#22d3ee" stroke-width="1.8"/>
+    <text x="520" y="142" text-anchor="middle" class="label-lg">L0 CENTRAL MANTLE</text>
+    <text x="520" y="158" text-anchor="middle" class="mono">Executive Orchestrator · models.l0</text>
+    <text x="520" y="171" text-anchor="middle" class="mono-amber" font-size="9.5">strategy &amp; routing · no direct code edits</text>
+  </g>
+
+  <!-- GITHUB ISSUES BOARD SATELLITE (symmetrical upper-left core pillar) -->
+  <g class="node-shimmer-b">
+    <rect x="68" y="99" width="212" height="58" rx="12" fill="url(#cardBg)" stroke="#22d3ee" stroke-width="1.5"/>
+    <circle cx="88" cy="120" r="5" fill="#22d3ee" filter="url(#glowTight)"/>
+    <text x="102" y="124" class="label-md">GITHUB ISSUES BOARD</text>
+    <text x="82" y="140" class="mono">Epics · native Sub-Issues</text>
+    <text x="82" y="151" class="mono-dim">shared memory · gh_board.py</text>
+  </g>
+
+  <!-- PEER SNIPER SATELLITE -->
+  <g class="node-shimmer">
+    <rect x="760" y="99" width="212" height="58" rx="12" fill="url(#cardBg)" stroke="#e879f9" stroke-width="1.5"/>
+    <circle cx="780" cy="120" r="5" fill="#e879f9" filter="url(#glowTight)"/>
+    <text x="794" y="124" class="label-md">CROSS-HARNESS SNIPER</text>
+    <text x="774" y="140" class="mono-violet">models.peer_sniper · red-team</text>
+    <text x="774" y="151" class="mono-dim">invoke_astra_portable.py</text>
+  </g>
+
+  <!-- L1 PRIMARY ARM NODES -->
+  <g class="node-shimmer">
+    <rect x="152" y="241" width="250" height="58" rx="12" fill="url(#cardBg)" stroke="url(#l1Stroke)" stroke-width="1.7"/>
+    <circle cx="174" cy="262" r="5" fill="#22d3ee" filter="url(#glowTight)"/>
+    <text x="188" y="266" class="label-md">L1 PRIMARY ARM A</text>
+    <text x="170" y="282" class="mono">Domain Lead · models.l1 · /swarm</text>
+    <text x="170" y="293" class="mono-amber" font-size="9.5">coordinates L2s · max_parallel_l1: 8</text>
+  </g>
+
+  <g class="node-shimmer-b">
+    <rect x="638" y="241" width="250" height="58" rx="12" fill="url(#cardBg)" stroke="url(#l1Stroke)" stroke-width="1.7"/>
+    <circle cx="660" cy="262" r="5" fill="#22d3ee" filter="url(#glowTight)"/>
+    <text x="674" y="266" class="label-md">L1 PRIMARY ARM B</text>
+    <text x="656" y="282" class="mono">Domain Lead · models.l1 · /swarm</text>
+    <text x="656" y="293" class="mono-amber" font-size="9.5">coordinates L2s · no direct code edits</text>
+  </g>
+
+  <!-- L2 FRACTAL SUB-BRANCH NODES -->
+  <g>
+    <!-- L2-1 -->
+    <rect x="58" y="373" width="168" height="58" rx="11" fill="url(#cardBg)" stroke="url(#l2Stroke)" stroke-width="1.5"/>
+    <circle cx="76" cy="393" r="4" fill="#c084fc" filter="url(#glowTight)"/>
+    <text x="88" y="397" class="label-md">L2 SUB-BRANCH</text>
+    <text x="72" y="412" class="mono-violet">Execution · models.l2</text>
+    <text x="72" y="424" class="mono-dim">/swarm · DONE.json gate</text>
+
+    <!-- L2-2 -->
+    <rect x="316" y="373" width="168" height="58" rx="11" fill="url(#cardBg)" stroke="url(#l2Stroke)" stroke-width="1.5"/>
+    <circle cx="334" cy="393" r="4" fill="#67e8f9" filter="url(#glowTight)"/>
+    <text x="346" y="397" class="label-md">L2 SUB-BRANCH</text>
+    <text x="330" y="412" class="mono">Deep Builder · models.l2</text>
+    <text x="330" y="424" class="mono-dim">/swarm · PR &amp; tests</text>
+
+    <!-- L2-3 -->
+    <rect x="556" y="373" width="168" height="58" rx="11" fill="url(#cardBg)" stroke="url(#l2Stroke)" stroke-width="1.5"/>
+    <circle cx="574" cy="393" r="4" fill="#67e8f9" filter="url(#glowTight)"/>
+    <text x="586" y="397" class="label-md">L2 SUB-BRANCH</text>
+    <text x="570" y="412" class="mono">Deep Recon · models.l2</text>
+    <text x="570" y="424" class="mono-dim">/swarm · evidence-first</text>
+
+    <!-- L2-4 -->
+    <rect x="814" y="373" width="168" height="58" rx="11" fill="url(#cardBg)" stroke="url(#l2Stroke)" stroke-width="1.5"/>
+    <circle cx="832" cy="393" r="4" fill="#c084fc" filter="url(#glowTight)"/>
+    <text x="844" y="397" class="label-md">L2 SUB-BRANCH</text>
+    <text x="828" y="412" class="mono-violet">QA / Release · models.l2</text>
+    <text x="828" y="424" class="mono-dim">/swarm · max 6 / L1</text>
+  </g>
+
+  <!-- LEAF WORKER PILLS (workspace:"inherit") -->
+  <g>
+    <rect x="44" y="486" width="96" height="30" rx="15" fill="#13102e" stroke="#67e8f9" stroke-width="1.1"/>
+    <circle class="tip-glow" cx="59" cy="501" r="3.2" fill="#67e8f9"/>
+    <text x="98" y="505" text-anchor="middle" class="worker-text">@builder</text>
+
+    <rect x="154" y="486" width="98" height="30" rx="15" fill="#13102e" stroke="#c084fc" stroke-width="1.1"/>
+    <circle class="tip-glow-b" cx="169" cy="501" r="3.2" fill="#e879f9"/>
+    <text x="208" y="505" text-anchor="middle" class="worker-text">@skeptic</text>
+
+    <rect x="306" y="486" width="96" height="30" rx="15" fill="#13102e" stroke="#c084fc" stroke-width="1.1"/>
+    <circle class="tip-glow" cx="321" cy="501" r="3.2" fill="#e879f9"/>
+    <text x="360" y="505" text-anchor="middle" class="worker-text">@builder</text>
+
+    <rect x="414" y="486" width="90" height="30" rx="15" fill="#13102e" stroke="#67e8f9" stroke-width="1.1"/>
+    <circle class="tip-glow-b" cx="429" cy="501" r="3.2" fill="#67e8f9"/>
+    <text x="465" y="505" text-anchor="middle" class="worker-text">@worker</text>
+
+    <rect x="530" y="486" width="110" height="30" rx="15" fill="#13102e" stroke="#67e8f9" stroke-width="1.1"/>
+    <circle class="tip-glow" cx="545" cy="501" r="3.2" fill="#67e8f9"/>
+    <text x="592" y="505" text-anchor="middle" class="worker-text">@researcher</text>
+
+    <rect x="650" y="486" width="96" height="30" rx="15" fill="#13102e" stroke="#c084fc" stroke-width="1.1"/>
+    <circle class="tip-glow-b" cx="665" cy="501" r="3.2" fill="#e879f9"/>
+    <text x="704" y="505" text-anchor="middle" class="worker-text">@skeptic</text>
+
+    <rect x="786" y="486" width="106" height="30" rx="15" fill="#13102e" stroke="#c084fc" stroke-width="1.1"/>
+    <circle class="tip-glow" cx="801" cy="501" r="3.2" fill="#e879f9"/>
+    <text x="846" y="505" text-anchor="middle" class="worker-text">subagent</text>
+
+    <rect x="904" y="486" width="92" height="30" rx="15" fill="#13102e" stroke="#67e8f9" stroke-width="1.1"/>
+    <circle class="tip-glow-b" cx="919" cy="501" r="3.2" fill="#67e8f9"/>
+    <text x="956" y="505" text-anchor="middle" class="worker-text">@worker</text>
+  </g>
+
+  <!-- Footer legend bar -->
+  <rect x="44" y="538" width="952" height="34" rx="10" fill="#090d22" stroke="#2c3563" stroke-width="1"/>
+  <text x="520" y="559" text-anchor="middle" class="mono">
+    <tspan fill="#67e8f9">FAN-OUT LAW:</tspan>
+    <tspan fill="#e2e8f0"> L0 → org_bus:L1   ·   L1 → org_bus:L2   ·   L2 → swarm:worker (</tspan><tspan fill="#d8b4fe">workspace:"inherit"</tspan><tspan fill="#e2e8f0">, max 5 / L2)   ·   </tspan>
+    <tspan fill="#fcd34d">hooks/fractal_topology_guard.py</tspan>
+  </text>
+</svg>

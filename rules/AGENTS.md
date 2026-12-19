@@ -32,12 +32,12 @@ Never hardcode model IDs inside prompts, hooks, or workflows — resolve them fr
 3. Stop processes strictly by exact numeric PID (never by process name). Remove worktrees with `git worktree remove` (never `rm -rf`).
 4. Zero unapproved billable cloud spend. Never restart live production services or mutate schema while active user sessions are open.
 5. Never invent fake "quota-conservation" excuses to stop early. Automatic `/pcp` recovery (`hooks/pcp_recovery_hook.py`) restores DRY Role+LevelN invariants on `CHECKPOINT #1` and emits `[SHIFT_ROTATION_TRIGGER]` at `shift_budgets.pcp_rotation_compactions`+ — trigger `/shift-handoff` cleanly and retire finished shifts via `org_bus.py retire --archive`.
-6. **Mandatory GitHub Issues & Epic Board Sync (`scripts/gh_board.py`):** Whenever `github_board.repo` (or legacy `github_repo`) is declared, GitHub Issues is the live source of truth (`org_bus.py` enforces this mechanically):
-   - **Wake-Up & Wave Planning:** Run `python -B <plugin>/scripts/gh_board.py board` first; create missing Epics/Sub-Issues via `gh_board.py create --epic <N>` BEFORE spawning shifts.
-   - **Claim / Spawn:** Bind every L1/L2 shift to `--epic <N> --issue <M>` (`epic_issue`/`ticket_issue`) and transition -> `status:in-progress`.
-   - **PR Opened (`DONE.json` Gate):** Transition -> `status:in-review` citing PR URL & head SHA, then set `"gh_issue_updated": true` in `DONE.json`.
+6. **Mandatory GitHub Issues & Epic Board Sync (`scripts/gh_board.py`):** Whenever `github.repo` (or legacy `github_board.repo` / `github_repo`) is declared, GitHub Issues is the live source of truth (`org_bus.py` enforces this mechanically):
+   - **Wake-Up & Wave Planning:** Run `python -B <plugin>/scripts/gh_board.py board` first; plan on GitHub Epics & Sub-Issues via `gh_board.py create --epic <N>` BEFORE spawning shifts.
+   - **Claim / Spawn:** Bind every L1/L2 shift to a distinct `--epic <N> --issue <M>` + disjoint file boundary (`epic_issue`/`ticket_issue`) and transition -> `status:in-progress`.
+   - **PR Opened (`DONE.json` Gate):** Transition -> `status:in-review` citing PR URL & head SHA, then set `"gh_issue_updated": true` (plus SHA citation) in `DONE.json`.
    - **PR Merged / Closed:** Immediately post merged `main` SHA via `gh_board.py transition` (if human gates remain) or `gh_board.py close` (when complete).
-7. **Peer-Swarm Co-Ownership & Anti-Hogging Law (Opt-In):** Whenever `peer_swarms` is non-empty in config:
+7. **Peer-Swarm Co-Ownership & Anti-Hogging Law (Opt-In):** Whenever `github.peer_swarms` (or legacy `peer_swarms`) is non-empty in config:
    - Keep `>= min_ready_feature_tickets` high-agency, creative/architectural `feature` tickets (`owner:<peer>`, disjoint file boundaries) ready on GitHub Issues — **never relegate peer swarms to docs, lint, or `type:hygiene` grunt work.**
    - `org_bus.py` blocks poaching any `owner:<peer>` ticket and blocks launching local L1/L2 shifts when a peer swarm's ready feature queue drops below `min_ready_feature_tickets`.
 

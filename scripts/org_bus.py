@@ -81,24 +81,28 @@ def _enforce_gh_issue_binding(
     no_gh_issue: bool = False,
     cwd: pathlib.Path | None = None,
 ) -> None:
-    """When config declares github_board.repo (and require_issue_binding is true), L1/L2 MUST bind an Epic or Ticket."""
+    """When config declares github.repo (and enforce_issue_binding is true), L1/L2 MUST bind --epic and --issue."""
     if no_gh_issue:
         return
     norm_lvl = pcp_engine.normalize_level(level)
     if norm_lvl not in ("l1", "l2"):
         return
-    cfg = _find_org_config(cwd)
-    gh_cfg = cfg.get("github_board") or {}
-    if not gh_cfg.get("require_issue_binding", True):
+    gh_cfg = config_loader.resolve_github(cwd=cwd)
+    if not gh_cfg.get("enforce_issue_binding", True):
         return
-    gh_repo = config_loader.resolve_github_repo(cfg=cfg)
+    gh_repo = str(gh_cfg.get("repo") or "").strip()
     if not gh_repo:
         return
-    if not (str(epic_issue or "").strip() or str(ticket_issue or "").strip()):
+    has_epic = bool(str(epic_issue or "").strip())
+    has_issue = bool(str(ticket_issue or "").strip())
+    if not (has_epic and has_issue):
+        missing = [name for flag, name in ((has_epic, "--epic"), (has_issue, "--issue")) if not flag]
         raise ValueError(
-            f"Refusing to launch {norm_lvl.upper()} slot {slot!r} without GitHub Issue binding (`github_board.repo={gh_repo!r}`). "
-            "Create/select a GitHub Epic or Ticket via `gh_board.py` first and pass `--epic`/`--issue` "
-            "(`epic_issue`/`ticket_issue` in manifest), or pass `--no-gh-issue` strictly for repo-meta chores."
+            f"Refusing to launch {norm_lvl.upper()} slot {slot!r} without GitHub Issue binding "
+            f"(missing {' and '.join(missing)}; `github.repo={gh_repo!r}`). "
+            "Plan on GitHub Epics & Sub-Issues via `gh_board.py` first and pass `--epic <N> --issue <M>` "
+            "(`epic_issue`/`ticket_issue` in manifest; for an L1 Epic owner you may pass `--epic <N> --issue <N>`), "
+            "or pass `--no-gh-issue` strictly for repo-meta chores."
         )
 
 
@@ -759,6 +763,19 @@ def validate_json_packet(
                     f"missing_gh_issue_sync:run `gh_board.py transition --issue {bound_ticket} ...` "
                     "and set `\"gh_issue_updated\": true` in DONE.json"
                 )
+            pr_opened = any(
+                _is_nonempty_str(str(data.get(k) or "")) if data.get(k) is not None else False
+                for k in ("pr_url", "pr_number", "pr")
+            )
+            has_sha_citation = any(
+                _is_nonempty_str(str(data.get(k) or "")) if data.get(k) is not None else False
+                for k in ("commit_sha", "head_sha", "merge_sha", "sha", "pr_sha", "gh_comment_url")
+            )
+            if bound_ticket and pr_opened and not has_sha_citation:
+                errs.append(
+                    f"missing_pr_sha_citation:include `commit_sha`/`head_sha`/`merge_sha`/`sha` "
+                    f"(or `gh_comment_url`) when a PR is opened for bound issue #{bound_ticket}"
+                )
     return errs
 
 
@@ -875,14 +892,19 @@ def _run_self_test() -> int:
             resolved, src, _ = pcp_engine.resolve_shift_card(conversation_id="cid-auto-pcp", cwd=root)
             assert src == "repo_ops_shift_index" and resolved["level"] == "L1" and resolved["custom_pins"] == ["Verify auto-minted shift card"]
 
-            # 6. Mechanical GitHub Issue binding & DONE.json gh_issue_updated gate
+            # 6. Mechanical GitHub Issue binding & DONE.json gh_issue_updated + PR/SHA gate
             (root / ".ops" / "ORG_CONFIG.json").write_text(
                 json.dumps({"antigravity_project_id": "proj-uuid-test-123", "github_repo": "owner/repo"}),
                 encoding="utf-8",
             )
             try:
                 _enforce_gh_issue_binding(slot="l1_untracked", level="L1", epic_issue="", ticket_issue="", cwd=root)
-                raise AssertionError("Expected rejection when launching L1 without GitHub issue on github_repo project")
+                raise AssertionError("Expected rejection when launching L1 without GitHub issue on github.repo project")
+            except ValueError:
+                pass
+            try:
+                _enforce_gh_issue_binding(slot="l2_no_sub", level="L2", epic_issue="17", ticket_issue="", cwd=root)
+                raise AssertionError("Expected rejection when launching L2 with --epic only and missing --issue")
             except ValueError:
                 pass
             _enforce_gh_issue_binding(slot="l1_tracked", level="L1", epic_issue="17", ticket_issue="40", cwd=root)
@@ -911,6 +933,16 @@ def _run_self_test() -> int:
                 "slot": "l2_gh", "status": "completed", "conversation_id": "cid-gh-bound",
                 "deliverable_path": str(deliv), "completed_utc": "2026-12-17T22:00:00Z",
                 "gh_issue_updated": True,
+                "pr_url": "https://github.com/owner/repo/pull/55",
+            }), encoding="utf-8")
+            sha_errs = validate_json_packet(dn, "done")
+            assert any(e.startswith("missing_pr_sha_citation:") for e in sha_errs), sha_errs
+            dn.write_text(json.dumps({
+                "slot": "l2_gh", "status": "completed", "conversation_id": "cid-gh-bound",
+                "deliverable_path": str(deliv), "completed_utc": "2026-12-17T22:00:00Z",
+                "gh_issue_updated": True,
+                "pr_url": "https://github.com/owner/repo/pull/55",
+                "head_sha": "abc1234",
             }), encoding="utf-8")
             assert validate_json_packet(dn, "done") == [], validate_json_packet(dn, "done")
         finally:

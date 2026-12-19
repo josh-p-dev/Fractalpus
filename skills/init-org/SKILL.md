@@ -34,7 +34,7 @@ If `AGENTS.md` already exists, **never silently delete existing safety rules** â
 1. **`<repo>/AGENTS.md` (Target: `<= 4.5 KB` / `~1,000` tokens):**
    Codex CLI reads `<repo>/AGENTS.md` and `<repo>/.agents/skills/` directly (no `@include` expansion), so inline a compact **Cross-Harness Org Kernel**: Honesty Ladder, Anti-Monkey-Paw, Safety Rails, and a pointer to `.ops/fractalpus.json` for config-driven model tiers (`models.l0`, `models.l1`, `models.l2`, `models.worker`, `models.subagent`, `models.peer_sniper`).
 2. **`<repo>/.ops/fractalpus.json` (Per-Repo Config Overlay):**
-   Inherits every default from the plugin's `fractalpus.config.json` (and optional `~/.config/fractalpus/config.json`) and overrides only what this repository needs (project ID, `github_board.repo`, `peer_swarms`, `worktree_root`, `models`, `banned_models`, `shift_budgets`, `safety_rails`).
+   Inherits every default from the plugin's `fractalpus.config.json` (and optional `~/.config/fractalpus/config.json`) and overrides only what this repository needs (project ID, `github.repo`, `github.peer_swarms`, `worktree_root`, `models`, `banned_models`, `shift_budgets`, `safety_rails`).
 3. **`<repo>/.ops/MISSION.json`, `<repo>/.ops/CURRENT.md`, `<repo>/.ops/pcp/project.md` & `.ops/.gitignore`:**
    - `.ops/MISSION.json`: `status: "active"`, `scope_repo: "."`, `revision: 1`, `authorized_by: "founder"`, `superseded_by: null`.
    - `.ops/CURRENT.md` (`<= 80` lines): Current Goal, Active Fronts & Owners, Verified Recent Landings, Active Blockers, Next Decision Needed.

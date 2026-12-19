@@ -1,0 +1,108 @@
+# Fractalpus
+
+> Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*) for any repository. Enforces `L0 -> L1 -> L2 -> Leaf Workers` fractal `/swarm` topology, single-file model-tier routing, compaction-proof `/pcp` prompts, GitHub Epics & Sub-Issues, and lossless shift handoffs.
+
+## Quick Start (Install, Configure, Init, Verify)
+
+```bash
+# 1. Clone and install CLI (pure Python 3.10+ stdlib, zero third-party deps)
+git clone https://github.com/josh-p-dev/Fractalpus.git
+cd Fractalpus
+pip install -e .
+fractalpus install                # links into Antigravity plugins dir (use --mode copy if symlinks fail)
+
+# 2. Initialize any target repository (stamps AGENTS.md, .ops/, optional .codex/)
+fractalpus init /path/to/your-repo
+
+# 3. Verify config, git, gh CLI, hooks, runtime scripts, and .ops/ state
+fractalpus doctor --repo /path/to/your-repo
+```
+
+## Customize Models, Bans & Topology in ONE Place
+
+- **Plugin defaults:** `fractalpus.config.json` (validated by `fractalpus.config.schema.json`)
+- **User override:** `~/.config/fractalpus/config.json` (or OS config dir)
+- **Repo override:** `<repo>/.ops/fractalpus.json` (highest file priority; inherits unset keys)
+- **Env override:** `FRACTALPUS_*` environment variables
+
+```bash
+# Atomic tier swap (no manual JSON edits required)
+fractalpus models set \
+  --l0 gemini-4-neon-high \
+  --l1 gemini-4-neon-medium \
+  --l2 gemini-helium-high \
+  --worker gemini-helium-medium
+
+# Inspect effective tiers and active bans
+fractalpus models show --repo /path/to/your-repo
+
+# Apply a curated preset: balanced | frontier-heavy | budget-fast
+fractalpus preset balanced --repo /path/to/your-repo
+```
+
+## Mandatory Fractal Fan-Out Law
+
+Fractalpus separates strategic coordination from direct code edits and isolates context windows at every tier:
+
+- **L0 (Central Mantle):** Spawns independent **L1** conversations via `scripts/org_bus.py launch-one --level L1 ...` (`fanout_law.L0 = "org_bus:L1"`). Default `max_parallel_l1: 8`.
+- **L1 (Primary Arms):** Spawns independent **L2** conversations via `scripts/org_bus.py launch-one --level L2 ...` (`fanout_law.L1 = "org_bus:L2"`). Default `max_parallel_l2_per_l1: 6`.
+- **L2 (Fractal Sub-Branches):** Owns an intra-L2 `/swarm` board and spawns leaf workers (`fanout_law.L2 = "swarm:worker"`, `workspace:"inherit"`). Default `max_workers_per_l2: 5`.
+- **Leaf Workers / Subagents:** Execute disjoint file edits and focused checks under L2 ownership.
+
+### Mechanical Enforcement (`hooks/fractal_topology_guard.py`)
+
+Configured via the `topology` block in `fractalpus.config.json` (or `.ops/fractalpus.json`):
+
+```json
+"topology": {
+  "fanout_law": { "L0": "org_bus:L1", "L1": "org_bus:L2", "L2": "swarm:worker" },
+  "enforce_topology_hook": true,
+  "forbid_direct_code_edits_at": ["L0", "L1"],
+  "allowed_coordinator_edit_globs": [".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md"],
+  "max_parallel_l1": 8,
+  "max_parallel_l2_per_l1": 6,
+  "max_workers_per_l2": 5
+}
+```
+
+- Blocks direct source edits at `L0` and `L1` (`PreToolUse` on edit/write tools), while permitting orchestration files matching `allowed_coordinator_edit_globs`.
+- Guards `swarm add` so coordinators delegate downward through `org_bus.py` instead of flattening work into one giant context window.
+- Fires on `PreInvocation` to remind active levels of their exact fan-out contract.
+
+## GitHub Issues Coordination Backbone (Core Pillar)
+
+GitHub Issues (Epics, native Sub-Issues, status labels, and PR-to-Issue gates) are Fractalpus's **shared memory and async coordination backbone**, letting **10–50 parallel agents** self-direct without stepping on each other:
+
+- **Loop:** `Epic (#E) -> Sub-Issue (#T) -> L1 shift -> L2 shift -> PR -> Merged SHA receipt`
+- **No collisions:** Every L1/L2 shift binds to an explicit Epic/Sub-Issue (`--epic`/`--issue`), preventing duplicate work and orphan branches.
+- **No stale status:** `DONE.json` and shift handoffs require live GitHub Issue sync (`in-progress` -> `in-review` -> `close` with merged SHA).
+- **Config (`github` block):** `repo`, `enforce_issue_binding`, `require_sub_issues_per_wave`, `labels`, `peer_swarms` (in `fractalpus.config.json` / `.ops/fractalpus.json`).
+
+```bash
+python -B scripts/gh_board.py bootstrap                         # stamp Jira-style labels (alias: bootstrap-labels)
+python -B scripts/gh_board.py board                             # inspect Epics, queues & in-flight shifts
+python -B scripts/gh_board.py create --title "..." --epic <N>   # create ticket & link native Sub-Issue
+python -B scripts/gh_board.py transition --issue <M> --status in-progress
+python -B scripts/gh_board.py transition --issue <M> --status in-review --comment "PR #..."
+python -B scripts/gh_board.py close --issue <M> --comment "Merged in #<PR> (<SHA>)"
+```
+
+## Compaction Recovery & Lossless Shift Relay
+
+- **`hooks/pcp_recovery_hook.py`:** Detects `SYSTEM` `CHECKPOINT` compactions. On `CHECKPOINT #1`, restores compiled DRY PCP (`Base + Level + Role + Project + Pins`). On `CHECKPOINT #2+` (`pcp_rotation_compactions`), emits `[SHIFT_ROTATION_TRIGGER]`.
+- **5-Step Shift Handshake:** `1.` Shift N writes `SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` and runs `org_bus.py validate --kind handoff` -> `2.` Parent audits -> `3.` Parent spawns Shift N+1 (`org_bus.py launch-one`) -> `4.` Shift N+1 performs cold-start audit and sends `[HANDOFF_ACK]` -> `5.` Parent runs `org_bus.py retire --conversation-id <ID> --archive`.
+
+## Key Documentation & Entrypoints
+
+- [README.md](README.md): Visual overview, animated architecture diagrams, Quick Start, CLI & slash-command reference.
+- [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md): Complete agent-native setup, full config schema (including `topology`), cross-OS install notes, presets, and troubleshooting.
+- [fractalpus.config.json](fractalpus.config.json): Single-source default configuration.
+- [fractalpus.config.schema.json](fractalpus.config.schema.json): JSON Schema (Draft 2020-12) for validation.
+- [hooks.json](hooks.json): Lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`).
+- [scripts/fractalpus_cli.py](scripts/fractalpus_cli.py): `init`, `install`, `models`, `preset`, `doctor`.
+- [scripts/org_bus.py](scripts/org_bus.py): Conversation launcher, zero-token `watch`, packet validator, `retire --archive`.
+- [scripts/gh_board.py](scripts/gh_board.py): GitHub Epics, native Sub-Issues, status/level labels.
+- [scripts/pcp_engine.py](scripts/pcp_engine.py): Composable DRY Post-Compaction Prompt compiler.
+- [scripts/invoke_astra_portable.py](scripts/invoke_astra_portable.py): Scoped 1-pass read-only cross-harness peer sniper.
+- [examples/](examples/): `preset-balanced.json`, `preset-frontier-heavy.json`, `preset-budget-fast.json`.
+- [skills/](skills/): `/init-org`, `/l0`, `/l1`, `/l2`, `/pcp`, `/gh-board`, `/shift-handoff`, `/astra-sniper`, `/borax-party`.

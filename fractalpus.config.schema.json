@@ -96,8 +96,60 @@
         "role": { "type": "string" }
       }
     },
+    "github": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "First-class GitHub Issues orchestration config (Epics, native Sub-Issues, label taxonomy, PR-to-Issue gates, and opt-in peer swarms).",
+      "properties": {
+        "repo": { "type": "string", "default": "" },
+        "enforce_issue_binding": { "type": "boolean", "default": true },
+        "require_sub_issues_per_wave": { "type": "boolean", "default": true },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "properties": {
+            "status": { "type": "array", "items": { "type": "string" } },
+            "level": { "type": "array", "items": { "type": "string" } },
+            "priority": { "type": "array", "items": { "type": "string" } },
+            "type": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "area_labels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string" },
+              "color": { "type": "string" },
+              "description": { "type": "string" }
+            }
+          }
+        },
+        "peer_swarms": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "required": ["owner_label"],
+            "properties": {
+              "name": { "type": "string" },
+              "roles": { "type": "array", "items": { "type": "string" } },
+              "owner_label": { "type": "string" },
+              "min_ready_feature_tickets": { "type": "integer", "minimum": 1 },
+              "relay_issue": { "type": ["integer", "string", "null"] }
+            }
+          }
+        }
+      }
+    },
     "github_board": {
       "type": "object",
+      "deprecated": true,
+      "description": "Legacy v1.0 alias merged into `github`.",
       "additionalProperties": false,
       "properties": {
         "repo": { "type": "string" },
@@ -118,6 +170,8 @@
     },
     "peer_swarms": {
       "type": "array",
+      "deprecated": true,
+      "description": "Legacy v1.0 alias merged into `github.peer_swarms`.",
       "default": [],
       "items": {
         "type": "object",
@@ -145,6 +199,33 @@
         "block_direct_main_push": { "type": "boolean", "default": true },
         "block_rm_rf_worktree": { "type": "boolean", "default": true },
         "block_kill_by_name": { "type": "boolean", "default": true }
+      }
+    },
+    "topology": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fanout_law": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "L0": { "type": "string" },
+            "L1": { "type": "string" },
+            "L2": { "type": "string" }
+          }
+        },
+        "enforce_topology_hook": { "type": "boolean", "default": true },
+        "forbid_direct_code_edits_at": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "allowed_coordinator_edit_globs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "max_parallel_l1": { "type": "integer", "minimum": 1 },
+        "max_parallel_l2_per_l1": { "type": "integer", "minimum": 1 },
+        "max_workers_per_l2": { "type": "integer", "minimum": 1 }
       }
     }
   }

@@ -72,12 +72,18 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "level": "l0",
         "role": "coordinator",
     },
-    "github_board": {
+    "github": {
         "repo": "",
-        "area_labels": [],
-        "require_issue_binding": True,
+        "enforce_issue_binding": True,
+        "require_sub_issues_per_wave": True,
+        "labels": {
+            "status": ["status:ready", "status:in-progress", "status:in-review", "status:blocked"],
+            "level": ["level:l0", "level:l1", "level:l2"],
+            "priority": ["priority:p0", "priority:p1", "priority:p2"],
+            "type": ["type:epic", "type:feature", "type:bug", "type:hygiene"],
+        },
+        "peer_swarms": [],
     },
-    "peer_swarms": [],
     "safety_rails": {
         "forbidden_path_patterns": [],
         "max_staged_blob_mb": 50,
@@ -86,6 +92,25 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "block_direct_main_push": True,
         "block_rm_rf_worktree": True,
         "block_kill_by_name": True,
+    },
+    "topology": {
+        "fanout_law": {
+            "L0": "org_bus:L1",
+            "L1": "org_bus:L2",
+            "L2": "swarm:worker",
+        },
+        "enforce_topology_hook": True,
+        "forbid_direct_code_edits_at": ["L0", "L1"],
+        "allowed_coordinator_edit_globs": [
+            ".ops/**",
+            "**/SHIFT_HANDOFF.*",
+            "**/deliverable.md",
+            "**/DONE.json",
+            "**/*_brief.md",
+        ],
+        "max_parallel_l1": 8,
+        "max_parallel_l2_per_l1": 6,
+        "max_workers_per_l2": 5,
     },
     "antigravity_project_id": "",
 }
@@ -245,10 +270,43 @@ def _render_template(template_text: str, values: dict[str, str]) -> str:
     return out
 
 
-def _detect_repo_slug(repo_dir: Path) -> str:
+def _detect_github_repo(repo_dir: Path) -> str:
+    """Return `owner/repo` strictly if `origin` points at GitHub, else empty string."""
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo_dir), "config", "--get", "remote.origin.url"],
+            ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        url = proc.stdout.strip()
+        if not url or "github.com" not in url.lower():
+            return ""
+        if url.endswith(".git"):
+            url = url[:-4]
+        if url.startswith("git@") and ":" in url:
+            slug = url.split(":", 1)[1].strip("/")
+        elif "github.com/" in url.lower():
+            idx = url.lower().index("github.com/") + len("github.com/")
+            slug = url[idx:].strip("/")
+        else:
+            return ""
+        parts = [p for p in slug.split("/") if p]
+        if len(parts) >= 2:
+            return f"{parts[0]}/{parts[1]}"
+    except Exception:
+        pass
+    return ""
+
+
+def _detect_repo_slug(repo_dir: Path) -> str:
+    detected = _detect_github_repo(repo_dir)
+    if detected:
+        return detected
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -322,6 +380,13 @@ def cmd_init(args: argparse.Namespace) -> int:
         cfg = _deep_merge(_load_base_config(plugin_root), _read_json(preset_path))
     else:
         cfg = _load_base_config(plugin_root)
+
+    gh_section = cfg.get("github")
+    if not isinstance(gh_section, dict):
+        gh_section = dict(_FALLBACK_DEFAULT_CONFIG["github"])
+    if not str(gh_section.get("repo") or "").strip():
+        gh_section["repo"] = _detect_github_repo(repo_dir)
+    cfg["github"] = gh_section
 
     if args.force or not cfg_target.is_file():
         _atomic_write_json(cfg_target, cfg)
@@ -592,14 +657,52 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     # 5. Hooks manifest & scripts
     hooks_json = plugin_root / "hooks.json"
+    hooks_raw_text = ""
     if hooks_json.is_file():
         try:
             _read_json(hooks_json)
+            hooks_raw_text = hooks_json.read_text(encoding="utf-8")
             add_check("hooks_json", "PASS", f"valid ({hooks_json})")
         except Exception as exc:
             add_check("hooks_json", "FAIL", f"invalid JSON: {exc}")
     else:
         add_check("hooks_json", "WARN", f"not found at {hooks_json}")
+
+    # 5b. Topology config
+    try:
+        eff_cfg = _load_effective_config(repo_dir=repo_dir)
+        topo = eff_cfg.get("topology")
+        topo_errors: list[str] = []
+        if not isinstance(topo, dict):
+            topo_errors.append("missing or non-object 'topology'")
+        else:
+            if not isinstance(topo.get("fanout_law"), dict):
+                topo_errors.append("fanout_law must be an object")
+            if not isinstance(topo.get("enforce_topology_hook"), bool):
+                topo_errors.append("enforce_topology_hook must be a boolean")
+            if not isinstance(topo.get("forbid_direct_code_edits_at"), list):
+                topo_errors.append("forbid_direct_code_edits_at must be a list")
+            if not isinstance(topo.get("allowed_coordinator_edit_globs"), list):
+                topo_errors.append("allowed_coordinator_edit_globs must be a list")
+            for k in ("max_parallel_l1", "max_parallel_l2_per_l1", "max_workers_per_l2"):
+                v = topo.get(k)
+                if not (isinstance(v, int) and not isinstance(v, bool) and v >= 1):
+                    topo_errors.append(f"{k} must be a positive integer")
+        if topo_errors:
+            add_check("topology_config", "FAIL", "; ".join(topo_errors))
+        else:
+            add_check("topology_config", "PASS", "effective topology config valid")
+    except Exception as exc:
+        add_check("topology_config", "FAIL", f"error loading topology config: {exc}")
+
+    # 5c. Topology guard hook
+    guard_hook = plugin_root / "hooks" / "fractal_topology_guard.py"
+    if guard_hook.is_file() and "fractal_topology_guard.py" in hooks_raw_text:
+        add_check("topology_guard_hook", "PASS", f"present and wired ({guard_hook})")
+    elif not guard_hook.is_file():
+        add_check("topology_guard_hook", "WARN", f"missing ({guard_hook})")
+    else:
+        add_check("topology_guard_hook", "WARN", "present but not wired in hooks.json")
 
     # 6. Core runtime scripts
     scripts_dir = plugin_root / "scripts"
@@ -609,6 +712,39 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         add_check("core_scripts", "WARN", f"missing: {', '.join(missing_scripts)}")
     else:
         add_check("core_scripts", "PASS", "all core scripts present")
+
+    # 6b. GitHub Issues board pillar (config + gh_board.py)
+    gh_script = scripts_dir / "gh_board.py"
+    try:
+        eff_gh_cfg = _load_effective_config(repo_dir=repo_dir)
+        gh_obj = eff_gh_cfg.get("github")
+        gh_errors: list[str] = []
+        if not isinstance(gh_obj, dict):
+            gh_errors.append("missing or non-object 'github'")
+        else:
+            if not isinstance(gh_obj.get("repo", ""), str):
+                gh_errors.append("github.repo must be a string")
+            if not isinstance(gh_obj.get("enforce_issue_binding", True), bool):
+                gh_errors.append("github.enforce_issue_binding must be a boolean")
+            if not isinstance(gh_obj.get("require_sub_issues_per_wave", True), bool):
+                gh_errors.append("github.require_sub_issues_per_wave must be a boolean")
+            if not isinstance(gh_obj.get("labels", {}), dict):
+                gh_errors.append("github.labels must be an object")
+            if not isinstance(gh_obj.get("peer_swarms", []), list):
+                gh_errors.append("github.peer_swarms must be a list")
+        if gh_errors:
+            add_check("github_board", "FAIL", "; ".join(gh_errors))
+        elif not gh_script.is_file():
+            add_check("github_board", "WARN", f"missing ({gh_script})")
+        else:
+            gh_repo = str((gh_obj or {}).get("repo") or "").strip()
+            enforce_txt = "enforced" if (gh_obj or {}).get("enforce_issue_binding", True) else "optional"
+            repo_txt = f"repo={gh_repo}" if gh_repo else "repo=unconfigured"
+            status_val = "PASS" if (ok_gh or not gh_repo) else "WARN"
+            note = "" if (ok_gh or not gh_repo) else " (gh CLI unavailable)"
+            add_check("github_board", status_val, f"gh_board.py ready ({repo_txt}, binding={enforce_txt}){note}")
+    except Exception as exc:
+        add_check("github_board", "FAIL", f"error loading github config: {exc}")
 
     # 7. Repo .ops state
     for rel in (".ops/MISSION.json", ".ops/CURRENT.md"):

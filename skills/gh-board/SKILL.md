@@ -16,7 +16,7 @@ Resolve `<PLUGIN_ROOT>` (`~/.gemini/config/plugins/fractalpus` or `.agents/plugi
 
 1. **Bootstrap Jira Labels on a Repo (Idempotent, Run During `/init-org`):**
    ```bash
-   python "<PLUGIN_ROOT>/scripts/gh_board.py" bootstrap
+   python "<PLUGIN_ROOT>/scripts/gh_board.py" bootstrap-labels
    ```
 2. **View High-SNR Executive Backlog Roll-Up:**
    ```bash
@@ -33,11 +33,12 @@ Resolve `<PLUGIN_ROOT>` (`~/.gemini/config/plugins/fractalpus` or `.agents/plugi
    ```bash
    python "<PLUGIN_ROOT>/scripts/gh_board.py" transition --issue 102 --status in-progress --comment "Claimed by L2 shift <conversation_id>."
    python "<PLUGIN_ROOT>/scripts/gh_board.py" transition --issue 102 --status in-review --comment "PR #<pr> (<head_sha>) opened; tests green."
+   python "<PLUGIN_ROOT>/scripts/gh_board.py" comment --issue 102 --body "Verification receipt: ..."
    python "<PLUGIN_ROOT>/scripts/gh_board.py" close --issue 102 --comment "Merged in PR #<pr> (<merge_sha>); verified on main."
    ```
 
 ## Hard Mechanical Discipline (`org_bus.py` + `session_start.py`)
-- **Pre-Launch Gate:** When `github_board.repo` is configured in `fractalpus.config.json` / `.ops/fractalpus.json`, `org_bus.py launch` / `launch-one` blocks L1/L2 launches lacking `--epic`/`--issue` unless `--no-gh-issue` is explicitly set for repo-meta chores.
-- **Pre-Closeout Gate:** `org_bus.py validate --kind done` rejects `DONE.json` unless `"gh_issue_updated": true` is set whenever the shift's `pcp_card.json` binds an Epic or Ticket.
-- **Peer-Swarm Anti-Hogging & Anti-Poaching Gate (Opt-In `peer_swarms`):** When `peer_swarms` is non-empty in config, `gh_board.py board` highlights peer-swarm lanes (`owner:<peer>`) and flags any deficit below `min_ready_feature_tickets`. `org_bus.py` blocks poaching `owner:<peer>` tickets and blocks local L1/L2 launches when a peer swarm's ready feature queue drops below the configured threshold.
+- **Pre-Launch Gate:** When `github.repo` is configured in `fractalpus.config.json` / `.ops/fractalpus.json` (and `github.enforce_issue_binding` is `true`), `org_bus.py launch` / `launch-one` blocks L1/L2 launches lacking `--epic` and `--issue` unless `--no-gh-issue` is explicitly set for repo-meta chores.
+- **Pre-Closeout Gate:** `org_bus.py validate --kind done` rejects `DONE.json` unless `"gh_issue_updated": true` is set (plus SHA citation when a PR was opened) whenever the shift's `pcp_card.json` binds an Epic or Ticket.
+- **Peer-Swarm Anti-Hogging & Anti-Poaching Gate (Opt-In `github.peer_swarms`):** When `github.peer_swarms` is non-empty in config, `gh_board.py board` highlights peer-swarm lanes (`owner:<peer>`) and flags any deficit below `min_ready_feature_tickets`. `org_bus.py` blocks poaching `owner:<peer>` tickets and blocks local L1/L2 launches when a peer swarm's ready feature queue drops below the configured threshold.
 - Never mark an issue closed without a merged PR SHA and verified test receipt.

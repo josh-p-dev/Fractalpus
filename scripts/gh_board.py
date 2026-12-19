@@ -2,17 +2,19 @@
 
 Zero hardcoded repository or project names! Resolves repository in order:
   1. `--repo owner/name`
-  2. `config_loader` (`.ops/fractalpus.json` -> `github_board.repo`, or legacy `.ops/ORG_CONFIG.json`)
+  2. `config_loader` (`.ops/fractalpus.json` -> `github.repo`, or legacy `.ops/ORG_CONFIG.json`)
   3. `gh repo view --json nameWithOwner`
 
 Capabilities:
-  - `bootstrap`: Idempotently stamp standard Fractalpus Jira labels (`type:*`, `priority:*`,
-    `level:*`, `status:*`, `harness:*`, plus optional custom `area:*` from config).
+  - `bootstrap` (alias: `bootstrap-labels`): Idempotently stamp standard Fractalpus Jira labels
+    (`type:*`, `priority:*`, `level:*`, `status:*`, `harness:*`, plus configured `github.labels`
+    and optional `github.area_labels`).
   - `create`: Create an Epic or Ticket, optionally attach native GitHub `issueType`, link to parent
     `--epic <num>` via GraphQL `addSubIssue`, and add to GitHub Project v2 if configured.
   - `link`: Wire existing child ticket `#M` as a native GitHub sub-issue of Epic `#N`.
   - `transition`: Atomically swap `status:*` labels (`ready` | `in-progress` | `in-review` |
-    `blocked-decision` | `blocked-compute`), optionally sync Project v2 column & post shift note.
+    `blocked` | `blocked-decision` | `blocked-compute`), optionally post shift note.
+  - `comment`: Post a receipt or status comment on an issue (`--body` or `--body-file`).
   - `close`: Strip stale `status:*` labels, post merged PR/SHA receipt comment, and close a finished issue.
   - `board`: Render a high-SNR JSON or Markdown roll-up of active Epics, child tickets, and Board gates.
 """
@@ -49,6 +51,7 @@ STANDARD_LABELS: tuple[tuple[str, str, str], ...] = (
     ("status:ready", "0E8A16", "Unblocked, scoped, and ready for swarm pickup"),
     ("status:in-progress", "1D76DB", "Actively claimed by a live shift"),
     ("status:in-review", "5319E7", "PR open and undergoing @skeptic / Astra audit"),
+    ("status:blocked", "D93F0B", "Blocked on external dependency or decision"),
     ("status:blocked-decision", "E99695", "Awaiting explicit Founder / Board decision"),
     ("status:blocked-compute", "F9D0C4", "Awaiting external compute / GPU allocation"),
 )
@@ -57,6 +60,7 @@ VALID_STATUSES = frozenset({
     "ready",
     "in-progress",
     "in-review",
+    "blocked",
     "blocked-decision",
     "blocked-compute",
     "blocked-gpu",
@@ -126,12 +130,30 @@ def build_add_subissue_mutation(parent_node_id: str, child_node_id: str) -> dict
 
 def cmd_bootstrap(args: argparse.Namespace) -> int:
     repo = resolve_repo(args.repo)
-    cfg = _load_org_config()
-    extra = (cfg.get("github_board") or {}).get("area_labels") or []
+    gh_cfg = config_loader.resolve_github(cfg=_load_org_config())
     labels = list(STANDARD_LABELS)
-    for item in extra:
+    seen = {name.lower() for name, _, _ in labels}
+    group_colors = {
+        "status": "1D76DB",
+        "level": "0052CC",
+        "priority": "D93F0B",
+        "type": "0E8A16",
+    }
+    for grp, items in (gh_cfg.get("labels") or {}).items():
+        if not isinstance(items, list):
+            continue
+        color = group_colors.get(str(grp).lower(), "EDEDED")
+        for item in items:
+            name = str(item).strip()
+            if name and name.lower() not in seen:
+                labels.append((name, color, f"Configured {grp} label"))
+                seen.add(name.lower())
+    for item in gh_cfg.get("area_labels") or []:
         if isinstance(item, dict) and item.get("name"):
-            labels.append((str(item["name"]), str(item.get("color") or "EDEDED"), str(item.get("description") or "")))
+            name = str(item["name"]).strip()
+            if name and name.lower() not in seen:
+                labels.append((name, str(item.get("color") or "EDEDED"), str(item.get("description") or "")))
+                seen.add(name.lower())
     for name, color, desc in labels:
         run_gh(["label", "create", name, "-R", repo, "--color", color, "--description", desc, "--force"])
     print(json.dumps({"repo": repo, "synced_labels": len(labels)}))
@@ -185,6 +207,16 @@ def cmd_transition(args: argparse.Namespace) -> int:
     if args.comment:
         run_gh(["issue", "comment", str(args.issue), "-R", repo, "--body-file", "-"], stdin_text=args.comment)
     print(json.dumps({"repo": repo, "issue": args.issue, "added": add_lb, "removed": rem_lbs}))
+    return 0
+
+
+def cmd_comment(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    body = pathlib.Path(args.body_file).read_text(encoding="utf-8") if args.body_file else (args.body or "")
+    if not body.strip():
+        raise ValueError("Comment body cannot be empty; pass --body or --body-file.")
+    run_gh(["issue", "comment", str(args.issue), "-R", repo, "--body-file", "-"], stdin_text=body)
+    print(json.dumps({"repo": repo, "issue": args.issue, "commented": True}))
     return 0
 
 
@@ -249,8 +281,7 @@ def evaluate_peer_swarm_lanes(
 
 def cmd_board(args: argparse.Namespace) -> int:
     repo = resolve_repo(args.repo)
-    cfg = _load_org_config()
-    peer_cfg = cfg.get("peer_swarms") if isinstance(cfg.get("peer_swarms"), list) else []
+    peer_cfg = config_loader.resolve_peer_swarms(cfg=_load_org_config())
     issues = json.loads(
         run_gh([
             "issue", "list", "-R", repo, "--state", "open", "--limit", "100",
@@ -274,7 +305,7 @@ def cmd_board(args: argparse.Namespace) -> int:
             decisions.append(line)
         elif "status:in-progress" in lbs or "status:in-review" in lbs:
             active.append(line)
-        elif "status:blocked-compute" in lbs or "status:blocked-gpu" in lbs:
+        elif "status:blocked" in lbs or "status:blocked-compute" in lbs or "status:blocked-gpu" in lbs:
             blocked.append(line)
         else:
             ready.append(line)
@@ -308,37 +339,16 @@ def cmd_board(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_self_test() -> int:
-    assert len(STANDARD_LABELS) >= 18
-    add_lb, rem_lbs = compute_status_label_delta(["type:bug", "status:ready", "status:blocked-decision"], "in-progress")
-    assert add_lb == "status:in-progress" and sorted(rem_lbs) == ["status:blocked-decision", "status:ready"]
-    try:
-        compute_status_label_delta([], "bogus-state")
-        raise AssertionError("Expected ValueError on invalid status")
-    except ValueError:
-        pass
-    mut = build_add_subissue_mutation("I_parent123", "I_child456")
-    assert "addSubIssue" in mut["query"] and mut["variables"]["parentId"] == "I_parent123"
-    assert compute_close_label_removals(["feature", "status:in-review", "level:L2"]) == ["status:in-review"]
-    sample_issues = [
-        {"number": 11, "title": "API Pagination", "labels": [{"name": "owner:partner-swarm"}, {"name": "feature"}]},
-        {"number": 99, "title": "Typo cleanup", "labels": [{"name": "owner:partner-swarm"}, {"name": "type:hygiene"}, {"name": "feature"}]},
-    ]
-    rep = evaluate_peer_swarm_lanes(sample_issues, [{"name": "Partner Swarm", "owner_label": "owner:partner-swarm", "min_ready_feature_tickets": 2}])
-    assert rep[0]["feature_count"] == 1 and rep[0]["healthy"] is False, rep
-    sample_issues.append({"number": 42, "title": "Webhook Retries", "labels": [{"name": "owner:partner-swarm"}, {"name": "type:feature"}]})
-    rep2 = evaluate_peer_swarm_lanes(sample_issues, [{"name": "Partner Swarm", "owner_label": "owner:partner-swarm", "min_ready_feature_tickets": 2}])
-    assert rep2[0]["feature_count"] == 2 and rep2[0]["healthy"] is True, rep2
-    print("PASS: portable gh_board self-test verified (Jira label taxonomy, atomic status transitions, close cleanup, native addSubIssue mutation, peer-swarm anti-hogging gate).")
-    return 0
-
-
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Fractalpus Jira-Grade GitHub Epic & Ticket CLI")
     ap.add_argument("--self-test", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
 
-    p_boot = sub.add_parser("bootstrap", help="Idempotently stamp Jira-style labels on GitHub repo")
+    p_boot = sub.add_parser(
+        "bootstrap",
+        aliases=["bootstrap-labels"],
+        help="Idempotently stamp Jira-style labels on GitHub repo",
+    )
     p_boot.add_argument("--repo", default="")
     p_boot.set_defaults(func=cmd_bootstrap)
 
@@ -365,6 +375,13 @@ def main(argv: list[str] | None = None) -> int:
     p_tr.add_argument("--comment", default="")
     p_tr.set_defaults(func=cmd_transition)
 
+    p_cm = sub.add_parser("comment", help="Post a receipt or status comment on a GitHub issue")
+    p_cm.add_argument("--repo", default="")
+    p_cm.add_argument("--issue", type=int, required=True)
+    p_cm.add_argument("--body", default="")
+    p_cm.add_argument("--body-file", default="")
+    p_cm.set_defaults(func=cmd_comment)
+
     p_cl = sub.add_parser("close", help="Strip status:* labels, post merged SHA receipt comment, and close issue")
     p_cl.add_argument("--repo", default="")
     p_cl.add_argument("--issue", type=int, required=True)
@@ -375,7 +392,42 @@ def main(argv: list[str] | None = None) -> int:
     p_bd.add_argument("--repo", default="")
     p_bd.add_argument("--format", choices=["markdown", "json"], default="markdown")
     p_bd.set_defaults(func=cmd_board)
+    return ap
 
+
+def _run_self_test() -> int:
+    assert len(STANDARD_LABELS) >= 19
+    add_lb, rem_lbs = compute_status_label_delta(["type:bug", "status:ready", "status:blocked-decision"], "in-progress")
+    assert add_lb == "status:in-progress" and sorted(rem_lbs) == ["status:blocked-decision", "status:ready"]
+    blk_lb, blk_rem = compute_status_label_delta(["status:in-progress"], "blocked")
+    assert blk_lb == "status:blocked" and blk_rem == ["status:in-progress"]
+    try:
+        compute_status_label_delta([], "bogus-state")
+        raise AssertionError("Expected ValueError on invalid status")
+    except ValueError:
+        pass
+    mut = build_add_subissue_mutation("I_parent123", "I_child456")
+    assert "addSubIssue" in mut["query"] and mut["variables"]["parentId"] == "I_parent123"
+    assert compute_close_label_removals(["feature", "status:in-review", "level:L2"]) == ["status:in-review"]
+    sample_issues = [
+        {"number": 11, "title": "API Pagination", "labels": [{"name": "owner:partner-swarm"}, {"name": "feature"}]},
+        {"number": 99, "title": "Typo cleanup", "labels": [{"name": "owner:partner-swarm"}, {"name": "type:hygiene"}, {"name": "feature"}]},
+    ]
+    rep = evaluate_peer_swarm_lanes(sample_issues, [{"name": "Partner Swarm", "owner_label": "owner:partner-swarm", "min_ready_feature_tickets": 2}])
+    assert rep[0]["feature_count"] == 1 and rep[0]["healthy"] is False, rep
+    sample_issues.append({"number": 42, "title": "Webhook Retries", "labels": [{"name": "owner:partner-swarm"}, {"name": "type:feature"}]})
+    rep2 = evaluate_peer_swarm_lanes(sample_issues, [{"name": "Partner Swarm", "owner_label": "owner:partner-swarm", "min_ready_feature_tickets": 2}])
+    assert rep2[0]["feature_count"] == 2 and rep2[0]["healthy"] is True, rep2
+    parser = _build_parser()
+    assert parser.parse_args(["bootstrap-labels"]).func is cmd_bootstrap
+    cm_args = parser.parse_args(["comment", "--issue", "12", "--body", "receipt"])
+    assert cm_args.func is cmd_comment and cm_args.issue == 12 and cm_args.body == "receipt"
+    print("PASS: portable gh_board self-test verified (Jira label taxonomy, bootstrap-labels alias, comment, atomic status transitions including blocked, close cleanup, native addSubIssue mutation, peer-swarm anti-hogging gate).")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _build_parser()
     args = ap.parse_args(argv)
     if args.self_test:
         return _run_self_test()

@@ -63,12 +63,18 @@
     "current_state_path": ".ops/CURRENT.md",
     "shifts_dir": ""
   },
-  "github_board": {
+  "github": {
     "repo": "",
-    "area_labels": [],
-    "require_issue_binding": true
+    "enforce_issue_binding": true,
+    "require_sub_issues_per_wave": true,
+    "labels": {
+      "status": ["status:ready", "status:in-progress", "status:in-review", "status:blocked"],
+      "level": ["level:l0", "level:l1", "level:l2"],
+      "priority": ["priority:p0", "priority:p1", "priority:p2"],
+      "type": ["type:epic", "type:feature", "type:bug", "type:hygiene"]
+    },
+    "peer_swarms": []
   },
-  "peer_swarms": [],
   "safety_rails": {
     "forbidden_path_patterns": [],
     "max_staged_blob_mb": 50,
@@ -77,5 +83,18 @@
     "block_direct_main_push": true,
     "block_rm_rf_worktree": true,
     "block_kill_by_name": true
+  },
+  "topology": {
+    "fanout_law": {
+      "L0": "org_bus:L1",
+      "L1": "org_bus:L2",
+      "L2": "swarm:worker"
+    },
+    "enforce_topology_hook": true,
+    "forbid_direct_code_edits_at": ["L0", "L1"],
+    "allowed_coordinator_edit_globs": [".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md"],
+    "max_parallel_l1": 8,
+    "max_parallel_l2_per_l1": 6,
+    "max_workers_per_l2": 5
   }
 }

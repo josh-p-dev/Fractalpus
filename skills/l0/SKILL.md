@@ -44,7 +44,7 @@ When work splits across 2+ independent domains (architecture, infra, runtime, QA
    - Hard Rules: Config-driven tiers (`fractalpus.config.json`), `workspace:"inherit"`, non-overlapping file ownership, Honesty Ladder.
    - Deliverables: Transition your GitHub Ticket -> `in-review` (`gh_board.py transition`), write `<output_dir>/deliverable.md` FIRST, retire workers, write atomic `<output_dir>/DONE.json` (with `"gh_issue_updated": true`) SECOND, then `send_message` L0.
    ```
-2. Ensure every L1/L2 slot has a GitHub Epic/Ticket (`gh_board.py create --epic <N>` if missing, then `gh_board.py transition --issue <M> --status in-progress`) and write `<ops_runtime_dir>/MANIFEST_L1.json` listing `epic_issue` and `ticket_issue` on every slot (`org_bus.py` blocks untracked L1/L2 launches when `github_board.repo` is configured).
+2. Ensure every L1/L2 slot has a GitHub Epic/Ticket (`gh_board.py create --epic <N>` if missing, then `gh_board.py transition --issue <M> --status in-progress`) and write `<ops_runtime_dir>/MANIFEST_L1.json` listing `epic_issue` and `ticket_issue` on every slot (`org_bus.py` blocks untracked L1/L2 launches when `github.repo` is configured).
 3. Launch all L1s in one command:
    ```bash
    python -X utf8 "<PLUGIN_ROOT>/scripts/org_bus.py" launch --manifest "<ops_runtime_dir>/MANIFEST_L1.json"
@@ -77,4 +77,4 @@ When an L1 hits Yellow/Red staleness, completes a phase boundary, or shifts scop
    ```bash
    python -X utf8 "<PLUGIN_ROOT>/scripts/org_bus.py" retire --conversation-id "<OLD_L1_CID>" --archive
    ```
-5. **Mandatory Post-Merge GitHub Board, Peer-Swarm Parity & `.ops` Sync:** On every PR merge, immediately run `gh_board.py close` (or `transition --status in-review` if follow-ups remain), update `<repo>/.ops/CURRENT.md` / `.ops/MISSION.json`, and when `peer_swarms` is non-empty in config ensure peer swarms always have `>= min_ready_feature_tickets` unblocked, first-class feature tickets ready.
+5. **Mandatory Post-Merge GitHub Board, Peer-Swarm Parity & `.ops` Sync:** On every PR merge, immediately run `gh_board.py close` (or `transition --status in-review` if follow-ups remain), update `<repo>/.ops/CURRENT.md` / `.ops/MISSION.json`, and when `github.peer_swarms` is non-empty in config ensure peer swarms always have `>= min_ready_feature_tickets` unblocked, first-class feature tickets ready.

@@ -72,12 +72,18 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "level": "l0",
         "role": "coordinator",
     },
-    "github_board": {
+    "github": {
         "repo": "",
-        "area_labels": [],
-        "require_issue_binding": True,
+        "enforce_issue_binding": True,
+        "require_sub_issues_per_wave": True,
+        "labels": {
+            "status": ["status:ready", "status:in-progress", "status:in-review", "status:blocked"],
+            "level": ["level:l0", "level:l1", "level:l2"],
+            "priority": ["priority:p0", "priority:p1", "priority:p2"],
+            "type": ["type:epic", "type:feature", "type:bug", "type:hygiene"],
+        },
+        "peer_swarms": [],
     },
-    "peer_swarms": [],
     "safety_rails": {
         "forbidden_path_patterns": [],
         "max_staged_blob_mb": 50,
@@ -86,6 +92,25 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "block_direct_main_push": True,
         "block_rm_rf_worktree": True,
         "block_kill_by_name": True,
+    },
+    "topology": {
+        "fanout_law": {
+            "L0": "org_bus:L1",
+            "L1": "org_bus:L2",
+            "L2": "swarm:worker",
+        },
+        "enforce_topology_hook": True,
+        "forbid_direct_code_edits_at": ["L0", "L1"],
+        "allowed_coordinator_edit_globs": [
+            ".ops/**",
+            "**/SHIFT_HANDOFF.*",
+            "**/deliverable.md",
+            "**/DONE.json",
+            "**/*_brief.md",
+        ],
+        "max_parallel_l1": 8,
+        "max_parallel_l2_per_l1": 6,
+        "max_workers_per_l2": 5,
     },
     "antigravity_project_id": "",
 }
@@ -168,13 +193,23 @@ def _normalize_legacy_keys(raw: dict[str, Any]) -> dict[str, Any]:
     if idef:
         data["interactive_defaults"] = idef
 
-    gh = dict(data.get("github_board") or {}) if isinstance(data.get("github_board"), dict) else {}
+    gh = copy.deepcopy(data.get("github")) if isinstance(data.get("github"), dict) else {}
+    legacy_gh_board = data.get("github_board")
+    if isinstance(legacy_gh_board, dict):
+        if isinstance(legacy_gh_board.get("repo"), str) and legacy_gh_board["repo"].strip():
+            gh.setdefault("repo", legacy_gh_board["repo"].strip())
+        if isinstance(legacy_gh_board.get("area_labels"), list):
+            gh.setdefault("area_labels", copy.deepcopy(legacy_gh_board["area_labels"]))
+        if "require_issue_binding" in legacy_gh_board:
+            gh.setdefault("enforce_issue_binding", legacy_gh_board["require_issue_binding"])
     if isinstance(data.get("github_repo"), str) and data["github_repo"].strip():
         gh.setdefault("repo", data["github_repo"].strip())
     if isinstance(data.get("github_area_labels"), list):
-        gh.setdefault("area_labels", data["github_area_labels"])
+        gh.setdefault("area_labels", copy.deepcopy(data["github_area_labels"]))
+    if isinstance(data.get("peer_swarms"), list):
+        gh.setdefault("peer_swarms", copy.deepcopy(data["peer_swarms"]))
     if gh:
-        data["github_board"] = gh
+        data["github"] = gh
 
     sr = dict(data.get("safety_rails") or {}) if isinstance(data.get("safety_rails"), dict) else {}
     if isinstance(data.get("forbidden_path_patterns"), list):
@@ -245,7 +280,7 @@ def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
 
     gh_repo = os.environ.get("FRACTALPUS_GITHUB_REPO", "").strip()
     if gh_repo:
-        out.setdefault("github_board", {})["repo"] = gh_repo
+        out.setdefault("github", {})["repo"] = gh_repo
 
     proj_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
     if proj_id:
@@ -423,6 +458,65 @@ def resolve_forbidden_patterns(
     return out
 
 
+def _coerce_bool(val: Any, default: bool) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    if isinstance(val, int):
+        return bool(val)
+    return default
+
+
+def resolve_github(
+    cwd: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return normalized first-class `github` config dict (merging legacy aliases cleanly)."""
+    loaded = cfg if cfg is not None else load_config(cwd)
+    base = copy.deepcopy(_FALLBACK_DEFAULTS["github"])
+    ov = loaded.get("github") if isinstance(loaded.get("github"), dict) else {}
+    legacy_board = loaded.get("github_board") if isinstance(loaded.get("github_board"), dict) else {}
+
+    repo_val = ov.get("repo") if "repo" in ov else legacy_board.get("repo", base["repo"])
+    base["repo"] = str(repo_val or "").strip()
+
+    if "enforce_issue_binding" in ov:
+        base["enforce_issue_binding"] = _coerce_bool(ov["enforce_issue_binding"], True)
+    elif "require_issue_binding" in legacy_board:
+        base["enforce_issue_binding"] = _coerce_bool(legacy_board["require_issue_binding"], True)
+
+    if "require_sub_issues_per_wave" in ov:
+        base["require_sub_issues_per_wave"] = _coerce_bool(ov["require_sub_issues_per_wave"], True)
+
+    raw_labels = ov.get("labels")
+    if isinstance(raw_labels, dict):
+        labels = copy.deepcopy(base["labels"])
+        for grp, items in raw_labels.items():
+            if isinstance(items, list):
+                labels[str(grp).strip()] = [str(x).strip() for x in items if str(x).strip()]
+        base["labels"] = labels
+
+    area_src = ov.get("area_labels") if isinstance(ov.get("area_labels"), list) else legacy_board.get("area_labels")
+    if isinstance(area_src, list):
+        base["area_labels"] = [copy.deepcopy(a) for a in area_src if isinstance(a, dict) and str(a.get("name") or "").strip()]
+    else:
+        base["area_labels"] = []
+
+    peers_src = ov.get("peer_swarms") if "peer_swarms" in ov else loaded.get("peer_swarms")
+    if isinstance(peers_src, list):
+        base["peer_swarms"] = [
+            copy.deepcopy(p) for p in peers_src if isinstance(p, dict) and str(p.get("owner_label") or "").strip()
+        ]
+    else:
+        base["peer_swarms"] = []
+    return base
+
+
 def resolve_github_repo(
     explicit: str = "",
     cwd: str | Path | None = None,
@@ -430,19 +524,65 @@ def resolve_github_repo(
 ) -> str:
     if explicit.strip():
         return explicit.strip()
-    loaded = cfg if cfg is not None else load_config(cwd)
-    return str((loaded.get("github_board") or {}).get("repo") or "").strip()
+    return resolve_github(cwd=cwd, cfg=cfg)["repo"]
 
 
 def resolve_peer_swarms(
     cwd: str | Path | None = None,
     cfg: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    return resolve_github(cwd=cwd, cfg=cfg)["peer_swarms"]
+
+
+def resolve_topology(
+    cwd: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     loaded = cfg if cfg is not None else load_config(cwd)
-    peers = loaded.get("peer_swarms")
-    if not isinstance(peers, list):
-        return []
-    return [p for p in peers if isinstance(p, dict) and str(p.get("owner_label") or "").strip()]
+    base = copy.deepcopy(_FALLBACK_DEFAULTS["topology"])
+    ov = loaded.get("topology")
+    if isinstance(ov, dict):
+        fanout_ov = ov.get("fanout_law")
+        if isinstance(fanout_ov, dict):
+            fanout = dict(base["fanout_law"])
+            for k, v in fanout_ov.items():
+                key = str(k).strip().upper()
+                if key in ("L0", "L1", "L2") and isinstance(v, str) and v.strip():
+                    fanout[key] = v.strip()
+            base["fanout_law"] = fanout
+        if "enforce_topology_hook" in ov:
+            val = ov["enforce_topology_hook"]
+            if isinstance(val, bool):
+                base["enforce_topology_hook"] = val
+            elif isinstance(val, str):
+                low = val.strip().lower()
+                if low in ("true", "1", "yes", "on"):
+                    base["enforce_topology_hook"] = True
+                elif low in ("false", "0", "no", "off"):
+                    base["enforce_topology_hook"] = False
+            elif isinstance(val, int):
+                base["enforce_topology_hook"] = bool(val)
+        forbid_ov = ov.get("forbid_direct_code_edits_at")
+        if isinstance(forbid_ov, list):
+            base["forbid_direct_code_edits_at"] = [
+                str(x).strip().upper() for x in forbid_ov if str(x).strip()
+            ]
+        globs_ov = ov.get("allowed_coordinator_edit_globs")
+        if isinstance(globs_ov, list):
+            base["allowed_coordinator_edit_globs"] = [
+                str(x).strip() for x in globs_ov if str(x).strip()
+            ]
+        for key in ("max_parallel_l1", "max_parallel_l2_per_l1", "max_workers_per_l2"):
+            if key in ov:
+                raw = ov[key]
+                if not isinstance(raw, bool):
+                    try:
+                        parsed = int(raw)
+                        if parsed >= 1:
+                            base[key] = parsed
+                    except (TypeError, ValueError):
+                        pass
+    return base
 
 
 def template_vars(
@@ -452,6 +592,7 @@ def template_vars(
     loaded = cfg if cfg is not None else load_config(cwd)
     models = loaded.get("models") or {}
     sb = resolve_shift_budgets(cwd=cwd, cfg=loaded)
+    topo = resolve_topology(cwd=cwd, cfg=loaded)
     bm = loaded.get("banned_models") or {}
     univ_banned = ", ".join(str(x) for x in (bm.get("universal_substrings") or [])) or "none"
     return {
@@ -468,6 +609,9 @@ def template_vars(
         "RED_COMPACTIONS": str(int(sb["red_compactions"])),
         "YELLOW_STEPS": str(int(sb["yellow_steps"])),
         "RED_STEPS": str(int(sb["red_steps"])),
+        "MAX_PARALLEL_L1": str(int(topo["max_parallel_l1"])),
+        "MAX_PARALLEL_L2_PER_L1": str(int(topo["max_parallel_l2_per_l1"])),
+        "MAX_WORKERS_PER_L2": str(int(topo["max_workers_per_l2"])),
     }
 
 

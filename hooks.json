@@ -43,5 +43,77 @@
         "timeout": 5
       }
     ]
+  },
+  "fractalpus-topology-guard": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python ./hooks/fractal_topology_guard.py || python3 ./hooks/fractal_topology_guard.py",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/fractal_topology_guard.py || python3 ./hooks/fractal_topology_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/fractal_topology_guard.py || python3 ./hooks/fractal_topology_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/fractal_topology_guard.py || python3 ./hooks/fractal_topology_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/fractal_topology_guard.py || python3 ./hooks/fractal_topology_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/fractal_topology_guard.py || python3 ./hooks/fractal_topology_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/fractal_topology_guard.py || python3 ./hooks/fractal_topology_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
   }
 }

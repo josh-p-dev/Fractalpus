@@ -19,6 +19,7 @@ for _p in (str(SCRIPTS_DIR), str(HOOKS_DIR)):
         sys.path.insert(0, _p)
 
 import config_loader  # noqa: E402
+import fractal_topology_guard  # noqa: E402
 import fractalpus_cli  # noqa: E402
 import pcp_engine  # noqa: E402
 import session_start  # noqa: E402
@@ -65,7 +66,14 @@ def test_default_config_loads_cleanly() -> None:
     assert sb["yellow_steps"] > 0
     assert sb["red_steps"] > sb["yellow_steps"]
     assert sb["pcp_rotation_compactions"] >= 1
-    assert cfg.get("peer_swarms") == []
+    assert cfg.get("github", {}).get("peer_swarms") == []
+    gh = config_loader.resolve_github(cwd=REPO_ROOT, cfg=cfg)
+    assert gh["repo"] == ""
+    assert gh["enforce_issue_binding"] is True
+    assert gh["require_sub_issues_per_wave"] is True
+    assert set(gh["labels"]) == {"status", "level", "priority", "type"}
+    assert "status:blocked" in gh["labels"]["status"]
+    assert config_loader.resolve_peer_swarms(cwd=REPO_ROOT, cfg=cfg) == []
 
 
 def test_single_source_config_propagates_to_runtime_modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -142,6 +150,8 @@ def test_single_source_config_propagates_to_runtime_modules(tmp_path: Path, monk
     assert "custom-l2-model" in text
     assert "custom-worker-model" in text
     assert "legacy-bad-model" in text
+    assert "Fractal Topology Mandate" in text
+    assert "org_bus.py launch-one" in text
 
     # 4. shift_staleness_guard thresholds
     thresholds = shift_staleness_guard._load_thresholds(str(repo))
@@ -268,8 +278,347 @@ def test_cli_doctor_json(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stdout + proc.stderr
     data = json.loads(proc.stdout)
     assert data["ok"] is True
-    names = {c["name"] for c in data["checks"]}
-    assert {"plugin_config", "repo_config", "git", "hooks_json"} <= names
+    by_name = {c["name"]: c for c in data["checks"]}
+    assert {"plugin_config", "repo_config", "git", "hooks_json", "topology_config", "topology_guard_hook", "github_board"} <= set(by_name)
+    assert by_name["topology_config"]["status"] == "PASS", by_name["topology_config"]
+    assert by_name["topology_guard_hook"]["status"] == "PASS", by_name["topology_guard_hook"]
+    assert by_name["github_board"]["status"] == "PASS", by_name["github_board"]
+
+
+def test_default_topology_config_presets_and_pcp_headers() -> None:
+    topo = config_loader.resolve_topology(cwd=REPO_ROOT)
+    assert topo["fanout_law"] == {"L0": "org_bus:L1", "L1": "org_bus:L2", "L2": "swarm:worker"}
+    assert topo["enforce_topology_hook"] is True
+    assert topo["forbid_direct_code_edits_at"] == ["L0", "L1"]
+    assert ".ops/**" in topo["allowed_coordinator_edit_globs"]
+    assert topo["max_parallel_l1"] == 8
+    assert topo["max_parallel_l2_per_l1"] == 6
+    assert topo["max_workers_per_l2"] == 5
+
+    for preset_name in ("preset-balanced.json", "preset-budget-fast.json", "preset-frontier-heavy.json"):
+        data = json.loads((REPO_ROOT / "examples" / preset_name).read_text(encoding="utf-8"))
+        assert data.get("topology") == topo, preset_name
+
+    tv = config_loader.template_vars(cwd=REPO_ROOT)
+    assert tv["MAX_PARALLEL_L1"] == "8"
+    assert tv["MAX_PARALLEL_L2_PER_L1"] == "6"
+    assert tv["MAX_WORKERS_PER_L2"] == "5"
+
+    for lvl, needle in (
+        ("l0.md", "org_bus.py launch-one --level L1"),
+        ("l1.md", "org_bus.py launch-one --level L2"),
+        ("l2.md", 'swarm{action:"add"'),
+    ):
+        raw = (REPO_ROOT / "pcp" / "levels" / lvl).read_text(encoding="utf-8")
+        rendered = config_loader.render_template_vars(raw, cwd=REPO_ROOT)
+        assert needle in rendered, lvl
+        assert "WHY Fractalpus Parallelism Works" in rendered, lvl
+        assert "{{MAX_PARALLEL_" not in rendered, lvl
+        assert "{{MAX_WORKERS_" not in rendered, lvl
+
+
+def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
+    repo = tmp_path / "topo_repo"
+    repo.mkdir(parents=True)
+    cwd = str(repo)
+
+    # 1. L0 and L1 direct code edits are blocked with exact org_bus.py command and WHY
+    for lvl, expected_target in (("L0", "L1"), ("L1", "L2")):
+        res = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": lvl,
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "app.py")}},
+        })
+        assert res["decision"] == "deny", res
+        reason = res["reason"]
+        assert "[FRACTAL-TOPOLOGY GUARD]" in reason
+        assert f"python -B scripts/org_bus.py launch-one --level {expected_target}" in reason
+        assert "isolated context windows" in reason
+        assert "max_parallel_l1=8" in reason
+        assert "max_parallel_l2_per_l1=6" in reason
+        assert "max_workers_per_l2=5" in reason
+
+        # Flat swarm add at L0/L1 is also blocked
+        sw = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": lvl,
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "flat-worker"}},
+        })
+        assert sw["decision"] == "deny", sw
+        assert f"org_bus.py launch-one --level {expected_target}" in sw["reason"]
+
+        # Coordinator metadata paths are allowed
+        for rel in (
+            ".ops/CURRENT.md",
+            ".ops/pcp/project.md",
+            "shifts/SHIFT_HANDOFF.md",
+            "shifts/SHIFT_HANDOFF.json",
+            "work/deliverable.md",
+            "work/DONE.json",
+            "work/task_brief.md",
+        ):
+            ok = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "write_file", "args": {"Path": str(repo / rel)}},
+            })
+            assert ok["decision"] == "allow", f"{lvl} {rel}: {ok}"
+
+        # Non-add swarm action is allowed
+        st = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": lvl,
+            "toolCall": {"name": "swarm", "args": {"action": "status"}},
+        })
+        assert st["decision"] == "allow", st
+
+    # 2. L2 and worker may edit code and use swarm add freely
+    for lvl in ("L2", "worker"):
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": lvl,
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "app.py")}},
+        })["decision"] == "allow"
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": lvl,
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
+        })["decision"] == "allow"
+
+    # 3. Shift-card level resolution (without explicit payload level key)
+    pcp_engine.mint_shift_card(
+        conversation_id="conv-l1-guard-test",
+        level="L1",
+        role="coordinator",
+        slot="l1_test",
+        workspace_root=repo,
+        strict_index=True,
+    )
+    sc_deny = fractal_topology_guard.handle_payload({
+        "cwd": cwd,
+        "conversationId": "conv-l1-guard-test",
+        "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "main.py")}},
+    })
+    assert sc_deny["decision"] == "deny" and "org_bus.py launch-one --level L2" in sc_deny["reason"]
+
+    # 4. PreInvocation turn-start reminder for L0/L1, silent on invocationNum > 0 and L2
+    rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L0", "invocationNum": 0})
+    rem_msg = rem["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "[FRACTAL-TOPOLOGY GUARD]" in rem_msg
+    assert "gh_board.py" in rem_msg
+    assert "Epics & Sub-Issues" in rem_msg
+    assert "--epic <N> --issue <M>" in rem_msg
+    assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L0", "invocationNum": 1}) == {}
+    assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L2", "invocationNum": 0}) == {}
+
+    # 5. Codex payload format returns hookSpecificOutput deny
+    cx = fractal_topology_guard.handle_payload({
+        "cwd": cwd,
+        "level": "L1",
+        "tool_name": "Write",
+        "tool_input": {"file_path": str(repo / "lib" / "core.py")},
+    })
+    assert cx["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "org_bus.py launch-one --level L2" in cx["hookSpecificOutput"]["permissionDecisionReason"]
+
+    # 6. enforce_topology_hook: false disables guard cleanly
+    ops = repo / ".ops"
+    ops.mkdir(parents=True, exist_ok=True)
+    (ops / "fractalpus.json").write_text(
+        json.dumps({"topology": {"enforce_topology_hook": False}}),
+        encoding="utf-8",
+    )
+    assert fractal_topology_guard.handle_payload({
+        "cwd": cwd,
+        "level": "L0",
+        "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "app.py")}},
+    })["decision"] == "allow"
+    assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L0", "invocationNum": 0}) == {}
+
+
+def test_resolve_github_overrides_and_legacy_compat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FRACTALPUS_GITHUB_REPO", raising=False)
+    default_gh = config_loader.resolve_github(cwd=REPO_ROOT)
+    assert default_gh["repo"] == ""
+    assert default_gh["enforce_issue_binding"] is True
+    assert default_gh["require_sub_issues_per_wave"] is True
+    assert default_gh["labels"] == {
+        "status": ["status:ready", "status:in-progress", "status:in-review", "status:blocked"],
+        "level": ["level:l0", "level:l1", "level:l2"],
+        "priority": ["priority:p0", "priority:p1", "priority:p2"],
+        "type": ["type:epic", "type:feature", "type:bug", "type:hygiene"],
+    }
+    assert default_gh["peer_swarms"] == []
+
+    # All 3 presets carry the exact github pillar config
+    for preset_name in ("preset-balanced.json", "preset-budget-fast.json", "preset-frontier-heavy.json"):
+        data = json.loads((REPO_ROOT / "examples" / preset_name).read_text(encoding="utf-8"))
+        assert data.get("github") == {
+            "repo": "",
+            "enforce_issue_binding": True,
+            "require_sub_issues_per_wave": True,
+            "labels": default_gh["labels"],
+            "peer_swarms": [],
+        }, preset_name
+
+    # Legacy .ops/ORG_CONFIG.json fallback maps cleanly into github.*
+    repo = tmp_path / "gh_cfg_repo"
+    ops = repo / ".ops"
+    ops.mkdir(parents=True)
+    (ops / "ORG_CONFIG.json").write_text(
+        json.dumps({
+            "github_repo": "legacy-org/legacy-repo",
+            "github_board": {"require_issue_binding": False},
+            "peer_swarms": [{"name": "Partner", "owner_label": "owner:partner", "min_ready_feature_tickets": 2}],
+        }),
+        encoding="utf-8",
+    )
+    leg_gh = config_loader.resolve_github(cwd=repo, cfg=config_loader.load_config(cwd=repo, plugin_root=REPO_ROOT))
+    assert leg_gh["repo"] == "legacy-org/legacy-repo"
+    assert leg_gh["enforce_issue_binding"] is False
+    assert leg_gh["peer_swarms"][0]["owner_label"] == "owner:partner"
+
+    # Per-repo .ops/fractalpus.json overrides legacy ORG_CONFIG.json
+    (ops / "fractalpus.json").write_text(
+        json.dumps({
+            "github": {
+                "repo": "acme/modern-repo",
+                "enforce_issue_binding": True,
+                "require_sub_issues_per_wave": False,
+                "labels": {"status": ["status:ready", "status:done"]},
+                "peer_swarms": [{"name": "Beta", "owner_label": "owner:beta", "min_ready_feature_tickets": 3}],
+            }
+        }),
+        encoding="utf-8",
+    )
+    mod_gh = config_loader.resolve_github(cwd=repo, cfg=config_loader.load_config(cwd=repo, plugin_root=REPO_ROOT))
+    assert mod_gh["repo"] == "acme/modern-repo"
+    assert mod_gh["enforce_issue_binding"] is True
+    assert mod_gh["require_sub_issues_per_wave"] is False
+    assert mod_gh["labels"]["status"] == ["status:ready", "status:done"]
+    assert mod_gh["labels"]["level"] == ["level:l0", "level:l1", "level:l2"]
+    assert mod_gh["peer_swarms"][0]["owner_label"] == "owner:beta"
+
+
+def test_org_bus_github_issue_and_done_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import org_bus  # noqa: E402
+
+    monkeypatch.delenv("FRACTALPUS_GITHUB_REPO", raising=False)
+    repo = tmp_path / "enforced_repo"
+    ops = repo / ".ops"
+    ops.mkdir(parents=True)
+    (ops / "fractalpus.json").write_text(
+        json.dumps({"github": {"repo": "acme/app", "enforce_issue_binding": True}}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="missing --epic and --issue"):
+        org_bus._enforce_gh_issue_binding(slot="l2_a", level="L2", epic_issue="", ticket_issue="", cwd=repo)
+    with pytest.raises(ValueError, match="missing --issue"):
+        org_bus._enforce_gh_issue_binding(slot="l2_b", level="L2", epic_issue="10", ticket_issue="", cwd=repo)
+    with pytest.raises(ValueError, match="missing --epic"):
+        org_bus._enforce_gh_issue_binding(slot="l1_a", level="L1", epic_issue="", ticket_issue="11", cwd=repo)
+
+    # Allowed cases
+    org_bus._enforce_gh_issue_binding(slot="l1_ok", level="L1", epic_issue="10", ticket_issue="10", cwd=repo)
+    org_bus._enforce_gh_issue_binding(slot="l2_ok", level="L2", epic_issue="10", ticket_issue="11", cwd=repo)
+    org_bus._enforce_gh_issue_binding(slot="l2_chore", level="L2", epic_issue="", ticket_issue="", no_gh_issue=True, cwd=repo)
+    org_bus._enforce_gh_issue_binding(slot="l0_ok", level="L0", epic_issue="", ticket_issue="", cwd=repo)
+
+    # DONE.json gate when bound via sibling pcp_card.json
+    out_dir = tmp_path / "shift_out"
+    out_dir.mkdir()
+    deliv = out_dir / "deliverable.md"
+    deliv.write_text("# Done\nEvidence.\n", encoding="utf-8")
+    done_path = out_dir / "DONE.json"
+    pcp_engine.mint_shift_card(
+        conversation_id="cid-pytest-gh",
+        level="L2",
+        role="builder",
+        slot="l2_pytest_gh",
+        workspace_root=repo,
+        epic_issue="10",
+        ticket_issue="11",
+        deliverable_path=str(deliv),
+        done_sentinel=str(done_path),
+        output_card=out_dir / "pcp_card.json",
+        strict_index=True,
+    )
+
+    done_path.write_text(json.dumps({
+        "slot": "l2_pytest_gh",
+        "status": "completed",
+        "conversation_id": "cid-pytest-gh",
+        "deliverable_path": str(deliv),
+        "completed_utc": "2026-12-18T00:00:00Z",
+    }), encoding="utf-8")
+    assert any(e.startswith("missing_gh_issue_sync:") for e in org_bus.validate_json_packet(done_path, "done"))
+
+    done_path.write_text(json.dumps({
+        "slot": "l2_pytest_gh",
+        "status": "completed",
+        "conversation_id": "cid-pytest-gh",
+        "deliverable_path": str(deliv),
+        "completed_utc": "2026-12-18T00:00:00Z",
+        "gh_issue_updated": True,
+        "pr_url": "https://github.com/acme/app/pull/42",
+    }), encoding="utf-8")
+    assert any(e.startswith("missing_pr_sha_citation:") for e in org_bus.validate_json_packet(done_path, "done"))
+
+    done_path.write_text(json.dumps({
+        "slot": "l2_pytest_gh",
+        "status": "completed",
+        "conversation_id": "cid-pytest-gh",
+        "deliverable_path": str(deliv),
+        "completed_utc": "2026-12-18T00:00:00Z",
+        "gh_issue_updated": True,
+        "pr_url": "https://github.com/acme/app/pull/42",
+        "head_sha": "deadbeef",
+    }), encoding="utf-8")
+    assert org_bus.validate_json_packet(done_path, "done") == []
+
+
+def test_cli_init_github_autodetect(tmp_path: Path) -> None:
+    plain = tmp_path / "plain_repo"
+    assert _run_cli("init", str(plain)).returncode == 0
+    plain_cfg = json.loads((plain / ".ops" / "fractalpus.json").read_text(encoding="utf-8"))
+    assert plain_cfg["github"]["repo"] == ""
+
+    gh_https = tmp_path / "gh_https_repo"
+    gh_https.mkdir()
+    subprocess.run(["git", "init", str(gh_https)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(gh_https), "remote", "add", "origin", "https://github.com/acme/widget.git"],
+        check=True,
+        capture_output=True,
+    )
+    assert _run_cli("init", str(gh_https)).returncode == 0
+    https_cfg = json.loads((gh_https / ".ops" / "fractalpus.json").read_text(encoding="utf-8"))
+    assert https_cfg["github"]["repo"] == "acme/widget"
+
+    gh_ssh = tmp_path / "gh_ssh_repo"
+    gh_ssh.mkdir()
+    subprocess.run(["git", "init", str(gh_ssh)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(gh_ssh), "remote", "add", "origin", "git@github.com:acme/gadget.git"],
+        check=True,
+        capture_output=True,
+    )
+    assert _run_cli("init", str(gh_ssh)).returncode == 0
+    ssh_cfg = json.loads((gh_ssh / ".ops" / "fractalpus.json").read_text(encoding="utf-8"))
+    assert ssh_cfg["github"]["repo"] == "acme/gadget"
+
+
+def test_gh_board_and_org_bus_self_tests() -> None:
+    for script in ("gh_board.py", "org_bus.py"):
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS_DIR / script), "--self-test"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{script} failed:\n{proc.stdout}\n{proc.stderr}"
+        assert "PASS:" in proc.stdout, proc.stdout
 
 
 def test_public_repo_hygiene_scanner() -> None:

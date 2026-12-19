@@ -4,6 +4,7 @@ Commands:
   fractalpus init <repo_dir>       Stamp .ops/fractalpus.json, MISSION.json, CURRENT.md, AGENTS.md, and optional .codex/ hooks.
   fractalpus install               Link (symlink/NTFS junction) or copy Fractalpus into the Antigravity plugins directory.
   fractalpus status                Report plugin version, install mode/target, repo schema version, and legacy plugin conflicts.
+  fractalpus upgrade               Refresh plugin install, migrate .ops/ config & AGENTS.md managed block, and report legacy plugins.
   fractalpus models show           Display effective model tiers and banned models.
   fractalpus models set [flags]    Atomically update model tiers and/or banned models in ONE command.
   fractalpus preset <name|--list>  List or apply a preset config from examples/.
@@ -228,6 +229,20 @@ def _resolve_target_config_path(
     return find_plugin_root() / "fractalpus.config.json"
 
 
+def _try_load_migrations_module() -> Any | None:
+    """Import scripts/migrations.py from the active plugin root when available."""
+    plugin_root = find_plugin_root()
+    scripts_dir = str(plugin_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import migrations  # type: ignore[import-not-found]
+
+        return migrations
+    except Exception:
+        return None
+
+
 def _load_effective_config(repo_dir: Path | None = None, config_path: Path | None = None) -> dict[str, Any]:
     plugin_root = find_plugin_root()
     loaded = _try_load_config_module(repo_dir=repo_dir, config_path=config_path)
@@ -238,7 +253,7 @@ def _load_effective_config(repo_dir: Path | None = None, config_path: Path | Non
     if user_cfg.is_file():
         cfg = _deep_merge(cfg, _read_json(user_cfg))
     if repo_dir is not None:
-        for name in (".ops/ORG_CONFIG.json", ".ops/fractalpus.json"):
+        for name in (".ops/ORG_CONFIG.json", ".ops/fractalpus.json", ".ops/fractalpus.local.json"):
             p = repo_dir / name
             if p.is_file():
                 cfg = _deep_merge(cfg, _read_json(p))
@@ -537,6 +552,73 @@ def _create_junction(src: Path, dst: Path) -> None:
         raise OSError(f"mklink /J failed: {detail}")
 
 
+def _prompt_with_default(label: str, default: str = "") -> str:
+    """Prompt interactively via input(), falling back cleanly on blank input or EOF."""
+    prompt = f"{label} [{default}]: " if default else f"{label}: "
+    try:
+        answer = input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        return default
+    cleaned = answer.strip()
+    return cleaned if cleaned else default
+
+
+def _install_plugin_target(
+    src: Path,
+    dst: Path,
+    mode: str,
+    *,
+    force: bool = False,
+) -> tuple[bool, str, str]:
+    """Install *src* into *dst* using *mode*. Returns `(ok, actual_mode, message)`."""
+    src_resolved = src.resolve()
+    dst_abs = _absolute_no_follow(dst)
+    dst_abs.parent.mkdir(parents=True, exist_ok=True)
+
+    if os.path.normcase(os.path.normpath(str(dst_abs))) == os.path.normcase(os.path.normpath(str(src_resolved))):
+        return False, "error", f"target path cannot be the plugin source root itself: {dst_abs}"
+
+    if dst_abs.exists() or dst_abs.is_symlink() or _is_junction(dst_abs):
+        if not force:
+            return False, "error", f"target already exists: {dst_abs} (use --force to replace)"
+        _remove_install_target(dst_abs)
+
+    chosen = mode
+    if chosen in ("link", "symlink"):
+        try:
+            os.symlink(str(src_resolved), str(dst_abs), target_is_directory=True)
+            return True, "symlink", f"symlinked {dst_abs} -> {src_resolved}"
+        except OSError as exc:
+            if os.name == "nt":
+                try:
+                    _create_junction(src_resolved, dst_abs)
+                    return True, "junction", f"junctioned {dst_abs} -> {src_resolved}"
+                except OSError as j_exc:
+                    print(
+                        f"warn: symlink failed ({exc}) and junction failed ({j_exc}); falling back to copy",
+                        file=sys.stderr,
+                    )
+            else:
+                print(f"warn: symlink failed ({exc}); falling back to copy", file=sys.stderr)
+            chosen = "copy"
+    elif chosen == "junction":
+        if os.name == "nt":
+            try:
+                _create_junction(src_resolved, dst_abs)
+                return True, "junction", f"junctioned {dst_abs} -> {src_resolved}"
+            except OSError as exc:
+                return False, "error", f"failed to create NTFS junction ({exc})"
+        try:
+            os.symlink(str(src_resolved), str(dst_abs), target_is_directory=True)
+            return True, "symlink", f"symlinked {dst_abs} -> {src_resolved} (POSIX fallback for --mode junction)"
+        except OSError as exc:
+            return False, "error", f"failed to create symlink fallback for junction ({exc})"
+
+    ignore = shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".pytest_cache", ".venv", "*.egg-info")
+    shutil.copytree(src_resolved, dst_abs, ignore=ignore)
+    return True, "copy", f"copied {src_resolved} -> {dst_abs}"
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     plugin_root = find_plugin_root()
     templates_dir = plugin_root / "templates"
@@ -545,10 +627,41 @@ def cmd_init(args: argparse.Namespace) -> int:
     ops_dir = repo_dir / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. .ops/fractalpus.json
+    detected_gh = _detect_github_repo(repo_dir)
+    project_name = args.project or repo_dir.name
+    mission_text = args.mission or f"Ship reliable, tested progress in {project_name} with Fractalpus."
+    preset_name = args.preset or ""
+    explicit_gh_repo = (args.github_repo or "").strip()
+    worktree_root = (args.worktree_root or "").strip()
+    ops_runtime_dir = (args.ops_runtime_dir or "").strip()
+
+    if args.interactive:
+        print(f"Fractalpus interactive setup for {repo_dir}")
+        project_name = _prompt_with_default("Project name", project_name)
+        mission_default = args.mission or f"Ship reliable, tested progress in {project_name} with Fractalpus."
+        mission_text = _prompt_with_default("Mission summary", mission_default)
+        gh_default = explicit_gh_repo or detected_gh
+        gh_answer = _prompt_with_default("GitHub repo (owner/repo, optional)", gh_default)
+        if gh_answer:
+            explicit_gh_repo = gh_answer
+        worktree_root = _prompt_with_default("Machine-local worktree_root (optional, stored in .ops/fractalpus.local.json)", worktree_root)
+        ops_runtime_dir = _prompt_with_default("Machine-local ops_runtime_dir (optional, stored in .ops/fractalpus.local.json)", ops_runtime_dir)
+        available_presets = [
+            p.stem[len("preset-") :] if p.stem.startswith("preset-") else p.stem
+            for p in _list_presets(plugin_root)
+        ]
+        preset_label = (
+            f"Preset ({', '.join(available_presets)}, optional)"
+            if available_presets
+            else "Preset (optional)"
+        )
+        preset_answer = _prompt_with_default(preset_label, preset_name)
+        preset_name = preset_answer
+
+    # 1. .ops/fractalpus.json (kept portable — never receives machine-local path overrides)
     cfg_target = ops_dir / "fractalpus.json"
-    if args.preset:
-        preset_path = _resolve_preset_path(plugin_root, args.preset)
+    if preset_name:
+        preset_path = _resolve_preset_path(plugin_root, preset_name)
         cfg = _deep_merge(_load_base_config(plugin_root), _read_json(preset_path))
     else:
         cfg = _load_base_config(plugin_root)
@@ -556,8 +669,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     gh_section = cfg.get("github")
     if not isinstance(gh_section, dict):
         gh_section = dict(_FALLBACK_DEFAULT_CONFIG["github"])
-    if not str(gh_section.get("repo") or "").strip():
-        gh_section["repo"] = _detect_github_repo(repo_dir)
+    if explicit_gh_repo:
+        gh_section["repo"] = explicit_gh_repo
+    elif not str(gh_section.get("repo") or "").strip():
+        gh_section["repo"] = detected_gh
     cfg["github"] = gh_section
 
     if args.force or not cfg_target.is_file():
@@ -567,11 +682,33 @@ def cmd_init(args: argparse.Namespace) -> int:
         cfg = _deep_merge(cfg, _read_json(cfg_target))
         print(f"kept  {cfg_target} (use --force to overwrite)")
 
+    # 1b. Machine-local .ops/fractalpus.local.json (gitignored via *.local.json)
+    local_paths: dict[str, str] = {}
+    if worktree_root:
+        local_paths["worktree_root"] = worktree_root
+    if ops_runtime_dir:
+        local_paths["ops_runtime_dir"] = ops_runtime_dir
+    if local_paths:
+        local_target = ops_dir / "fractalpus.local.json"
+        local_patch: dict[str, Any] = {"paths": local_paths}
+        if args.force or not local_target.is_file():
+            local_payload = local_patch
+        else:
+            try:
+                existing_local = _read_json(local_target)
+            except Exception as exc:
+                print(
+                    f"error: cannot merge into invalid JSON {local_target}: {exc} (fix file or pass --force)",
+                    file=sys.stderr,
+                )
+                return 1
+            local_payload = _deep_merge(existing_local, local_patch)
+        _atomic_write_json(local_target, local_payload)
+        print(f"wrote {local_target} (machine-local override; ensure *.local.json is gitignored)")
+
     models = _get_models_dict(cfg)
     now_iso = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    project_name = args.project or repo_dir.name
-    repo_slug = _detect_repo_slug(repo_dir)
-    mission_text = args.mission or f"Ship reliable, tested progress in {project_name} with Fractalpus."
+    repo_slug = explicit_gh_repo or _detect_repo_slug(repo_dir)
 
     tmpl_vars = {
         "PROJECT_NAME": project_name,
@@ -627,59 +764,12 @@ def cmd_init(args: argparse.Namespace) -> int:
 def cmd_install(args: argparse.Namespace) -> int:
     src = find_plugin_root().resolve()
     dst = _absolute_no_follow(Path(args.target)) if args.target else _default_plugins_dir()
-    dst.parent.mkdir(parents=True, exist_ok=True)
-
-    if os.path.normcase(os.path.normpath(str(dst))) == os.path.normcase(os.path.normpath(str(src))):
-        print(f"error: target path cannot be the plugin source root itself: {dst}", file=sys.stderr)
-        return 1
-
-    if dst.exists() or dst.is_symlink() or _is_junction(dst):
-        if not args.force:
-            print(f"error: target already exists: {dst} (use --force to replace)", file=sys.stderr)
-            return 1
-        _remove_install_target(dst)
-
-    mode = args.mode
-    if mode in ("link", "symlink"):
-        try:
-            os.symlink(str(src), str(dst), target_is_directory=True)
-            print(f"symlinked {dst} -> {src}")
-            return 0
-        except OSError as exc:
-            if os.name == "nt":
-                try:
-                    _create_junction(src, dst)
-                    print(f"junctioned {dst} -> {src}")
-                    return 0
-                except OSError as j_exc:
-                    print(
-                        f"warn: symlink failed ({exc}) and junction failed ({j_exc}); falling back to copy",
-                        file=sys.stderr,
-                    )
-            else:
-                print(f"warn: symlink failed ({exc}); falling back to copy", file=sys.stderr)
-            mode = "copy"
-    elif mode == "junction":
-        if os.name == "nt":
-            try:
-                _create_junction(src, dst)
-                print(f"junctioned {dst} -> {src}")
-                return 0
-            except OSError as exc:
-                print(f"error: failed to create NTFS junction ({exc})", file=sys.stderr)
-                return 1
-        try:
-            os.symlink(str(src), str(dst), target_is_directory=True)
-            print(f"symlinked {dst} -> {src} (POSIX fallback for --mode junction)")
-            return 0
-        except OSError as exc:
-            print(f"error: failed to create symlink fallback for junction ({exc})", file=sys.stderr)
-            return 1
-
-    ignore = shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".pytest_cache", ".venv", "*.egg-info")
-    shutil.copytree(src, dst, ignore=ignore)
-    print(f"copied {src} -> {dst}")
-    return 0
+    ok, _actual_mode, msg = _install_plugin_target(src, dst, args.mode, force=bool(args.force))
+    if ok:
+        print(msg)
+        return 0
+    print(f"error: {msg}", file=sys.stderr)
+    return 1
 
 
 def _detect_legacy_plugins(plugins_dir: Path) -> list[dict[str, Any]]:
@@ -811,6 +901,170 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _refresh_plugin_install(
+    *,
+    plugin_root: Path,
+    plugins_dir: Path,
+    mode: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Refresh `<plugins_dir>/fractalpus` unless already a live link pointing at `plugin_root`."""
+    installed_path = plugins_dir / "fractalpus"
+    mode_before = _detect_install_mode(installed_path)
+    target_before = _read_link_target(installed_path) if mode_before in ("junction", "symlink") else None
+    upstream_version = get_plugin_version(plugin_root)
+    version_before = _read_version_from_plugin_json(installed_path) if mode_before != "not_installed" else None
+
+    report: dict[str, Any] = {
+        "status": "up_to_date",
+        "changed": False,
+        "dry_run": bool(dry_run),
+        "plugin_root": str(plugin_root),
+        "installed_path": str(installed_path),
+        "requested_mode": mode,
+        "install_mode_before": mode_before,
+        "install_mode_after": mode_before,
+        "install_target_before": target_before,
+        "install_target_after": target_before,
+        "version_before": version_before,
+        "version_after": version_before,
+        "reason": "",
+    }
+
+    if mode_before in ("junction", "symlink") and target_before:
+        target_path = Path(target_before)
+        if not target_path.is_absolute():
+            target_path = installed_path.parent / target_path
+        if _same_path(target_path, plugin_root) and installed_path.exists():
+            report["status"] = "up_to_date"
+            report["changed"] = False
+            report["version_after"] = upstream_version
+            report["reason"] = f"live {mode_before} already points to {plugin_root}"
+            return report
+
+    is_missing = mode_before == "not_installed"
+    if mode_before == "copy":
+        plan_reason = f"refresh copy install at {installed_path} using mode={mode}"
+    elif is_missing:
+        plan_reason = f"install plugin into {installed_path} using mode={mode}"
+    else:
+        plan_reason = (
+            f"relink {mode_before} pointing to {target_before or '(unknown)'} "
+            f"-> {plugin_root} using mode={mode}"
+        )
+
+    if dry_run:
+        report["status"] = "planned_install" if is_missing else "planned_refresh"
+        report["changed"] = True
+        report["install_mode_after"] = mode
+        report["install_target_after"] = str(plugin_root) if mode in ("link", "symlink", "junction") else None
+        report["version_after"] = upstream_version
+        report["reason"] = plan_reason
+        return report
+
+    ok, actual_mode, msg = _install_plugin_target(plugin_root, installed_path, mode, force=True)
+    if not ok:
+        report["status"] = "error"
+        report["changed"] = False
+        report["reason"] = msg
+        return report
+
+    target_after = _read_link_target(installed_path) if actual_mode in ("junction", "symlink") else None
+    report["status"] = "installed" if is_missing else "refreshed"
+    report["changed"] = True
+    report["install_mode_after"] = actual_mode
+    report["install_target_after"] = target_after
+    report["version_after"] = _read_version_from_plugin_json(installed_path) or upstream_version
+    report["reason"] = msg
+    return report
+
+
+def cmd_upgrade(args: argparse.Namespace) -> int:
+    plugin_root = find_plugin_root().resolve()
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    plugins_dir = Path(args.plugins_dir).expanduser().resolve() if args.plugins_dir else _default_plugins_parent_dir()
+
+    migrations_mod = _try_load_migrations_module()
+    if migrations_mod is None or not callable(getattr(migrations_mod, "run_repo_upgrade", None)):
+        print("error: scripts/migrations.py is unavailable", file=sys.stderr)
+        return 1
+
+    plugin_report = _refresh_plugin_install(
+        plugin_root=plugin_root,
+        plugins_dir=plugins_dir,
+        mode=args.mode,
+        dry_run=bool(args.dry_run),
+    )
+    mig_report = migrations_mod.run_repo_upgrade(
+        repo_dir=repo_dir,
+        plugin_root=plugin_root,
+        dry_run=bool(args.dry_run),
+        migrate_legacy=bool(args.migrate_legacy),
+        plugins_dir=plugins_dir,
+    )
+
+    prefix = "[dry-run] " if args.dry_run else ""
+    actions: list[str] = []
+    if plugin_report.get("changed"):
+        actions.append(f"{prefix}plugin: {plugin_report['reason']}")
+    actions.extend(mig_report.get("actions") or [])
+
+    warnings: list[str] = []
+    if plugin_report.get("status") == "error":
+        warnings.append(f"plugin refresh failed: {plugin_report['reason']}")
+    warnings.extend(mig_report.get("warnings") or [])
+
+    payload: dict[str, Any] = {
+        "repo_dir": mig_report.get("repo_dir", str(repo_dir)),
+        "dry_run": bool(args.dry_run),
+        "changed": bool(plugin_report.get("changed") or mig_report.get("changed")),
+        "plugin_refresh": plugin_report,
+        "config": mig_report.get("config", {}),
+        "agents_md": mig_report.get("agents_md", {}),
+        "legacy_plugins": mig_report.get("legacy_plugins", []),
+        "actions": actions,
+        "warnings": warnings,
+    }
+
+    has_error = (
+        plugin_report.get("status") == "error"
+        or payload["config"].get("status") == "error"
+        or payload["agents_md"].get("status") == "error"
+    )
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 1 if has_error else 0
+
+    mode_label = "Fractalpus Upgrade (dry-run):" if args.dry_run else "Fractalpus Upgrade:"
+    print(mode_label)
+    print(f"  plugin        : [{plugin_report['status']}] {plugin_report['reason']}")
+    cfg = payload["config"]
+    print(
+        f"  config        : [{cfg.get('status', 'unknown')}] {cfg.get('config_path', '')}"
+        + (f" ({len(cfg.get('changes', []))} change(s))" if cfg.get("changes") else "")
+    )
+    agents = payload["agents_md"]
+    print(f"  AGENTS.md     : [{agents.get('status', 'unknown')}] {agents.get('reason', '')}")
+    if actions:
+        print("Actions:")
+        for act in actions:
+            print(f"  - {act}")
+    legacy = payload["legacy_plugins"]
+    if legacy:
+        print(f"Legacy / Conflicting Plugins ({len(legacy)}):")
+        for item in legacy:
+            print(f"  - {item.get('name')} ({item.get('kind', 'unknown')}) at {item.get('path')}: {item.get('reason')}")
+            for step in item.get("cutover_steps") or []:
+                print(f"      * {step}")
+    if warnings:
+        print("Warnings:")
+        for w in warnings:
+            print(f"  ! {w}")
+    print("Result:", "ERROR" if has_error else ("CHANGES PLANNED" if (args.dry_run and payload["changed"]) else "OK"))
+    return 1 if has_error else 0
+
+
 def cmd_models_show(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     cfg_path = Path(args.config).expanduser().resolve() if args.config else None
@@ -938,6 +1192,7 @@ def _run_tool_version(cmd: list[str]) -> tuple[bool, str]:
 def cmd_doctor(args: argparse.Namespace) -> int:
     plugin_root = find_plugin_root()
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    plugins_dir = Path(args.plugins_dir).expanduser().resolve() if args.plugins_dir else _default_plugins_parent_dir()
     checks: list[dict[str, str]] = []
 
     def add_check(name: str, status: str, detail: str) -> None:
@@ -975,6 +1230,34 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             add_check("repo_config", "FAIL", f"invalid JSON in {repo_cfg_path}: {exc}")
     else:
         add_check("repo_config", "WARN", f"no .ops/fractalpus.json in {repo_dir}")
+
+    # 2b. Machine-local override config (only check when present)
+    local_cfg_path = repo_dir / ".ops" / "fractalpus.local.json"
+    if local_cfg_path.is_file():
+        try:
+            _read_json(local_cfg_path)
+            add_check("local_config", "PASS", f"valid ({local_cfg_path})")
+        except Exception as exc:
+            add_check("local_config", "FAIL", f"invalid JSON in {local_cfg_path}: {exc}")
+
+    # 2c. Duplicate / legacy plugin detection (WARN only during cutover)
+    migrations_mod = _try_load_migrations_module()
+    if migrations_mod is not None and callable(getattr(migrations_mod, "detect_legacy_plugins", None)):
+        plugin_conflicts = migrations_mod.detect_legacy_plugins(plugins_dir=plugins_dir)
+    else:
+        plugin_conflicts = _detect_legacy_plugins(plugins_dir)
+    if plugin_conflicts:
+        listed = ", ".join(
+            f"{item.get('name')} ({item.get('path')})" for item in plugin_conflicts
+        )
+        add_check(
+            "plugin_conflicts",
+            "WARN",
+            f"conflicting/legacy plugin(s) detected: {listed}; "
+            "run 'fractalpus upgrade --migrate-legacy' or follow manual cutover steps",
+        )
+    else:
+        add_check("plugin_conflicts", "PASS", "no conflicting/legacy plugins detected")
 
     # 3. git
     ok_git, git_info = _run_tool_version(["git", "--version"])
@@ -1111,6 +1394,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("repo_dir", help="Target repository directory.")
     p_init.add_argument("--project", help="Human-readable project name (defaults to directory name).")
     p_init.add_argument("--mission", help="Initial mission summary.")
+    p_init.add_argument("--github-repo", dest="github_repo", help="Override github.repo (owner/repo) in .ops/fractalpus.json.")
+    p_init.add_argument("--worktree-root", dest="worktree_root", help="Write machine-local paths.worktree_root into .ops/fractalpus.local.json.")
+    p_init.add_argument("--ops-runtime-dir", dest="ops_runtime_dir", help="Write machine-local paths.ops_runtime_dir into .ops/fractalpus.local.json.")
+    p_init.add_argument("--interactive", action="store_true", help="Run interactive setup prompts (EOF falls back to defaults).")
     p_init.add_argument("--preset", help="Optional preset name from examples/ to apply to .ops/fractalpus.json.")
     p_init.add_argument("--codex-hooks", action="store_true", help="Also stamp .codex/hooks.json and .codex/run_hook.py.")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing stamped files.")
@@ -1134,6 +1421,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
     p_status.add_argument("--json", action="store_true", help="Output JSON.")
     p_status.set_defaults(func=cmd_status)
+
+    # upgrade
+    p_upgrade = sub.add_parser("upgrade", help="Refresh plugin install and run idempotent .ops/ and AGENTS.md migrations.")
+    p_upgrade.add_argument("--repo", help="Repository directory to upgrade (defaults to cwd).")
+    p_upgrade.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files or plugin install.")
+    p_upgrade.add_argument("--migrate-legacy", action="store_true", help="Merge missing keys from .ops/ORG_CONFIG.json and archive it.")
+    p_upgrade.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
+    p_upgrade.add_argument(
+        "--mode",
+        choices=("link", "junction", "symlink", "copy"),
+        default="link",
+        help="Plugin install mode when installing/refreshing (default: link).",
+    )
+    p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
+    p_upgrade.set_defaults(func=cmd_upgrade)
 
     # models
     p_models = sub.add_parser("models", help="Inspect or update model tiers in one command.")
@@ -1169,6 +1471,7 @@ def build_parser() -> argparse.ArgumentParser:
     # doctor
     p_doctor = sub.add_parser("doctor", help="Validate config, git, gh CLI, hooks, and repo state.")
     p_doctor.add_argument("--repo", help="Repository directory to check.")
+    p_doctor.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
     p_doctor.add_argument("--json", action="store_true", help="Output JSON.")
     p_doctor.set_defaults(func=cmd_doctor)
 

@@ -1054,13 +1054,156 @@ def _refresh_plugin_install(
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
     plugin_root = find_plugin_root().resolve()
-    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     plugins_dir = Path(args.plugins_dir).expanduser().resolve() if args.plugins_dir else _default_plugins_parent_dir()
 
     migrations_mod = _try_load_migrations_module()
     if migrations_mod is None or not callable(getattr(migrations_mod, "run_repo_upgrade", None)):
         print("error: scripts/migrations.py is unavailable", file=sys.stderr)
         return 1
+
+    if getattr(args, "all_repos", False):
+        plugin_report = _refresh_plugin_install(
+            plugin_root=plugin_root,
+            plugins_dir=plugins_dir,
+            mode=args.mode,
+            dry_run=bool(args.dry_run),
+        )
+        list_fn = getattr(migrations_mod, "list_fleet_repos", None)
+        if not callable(list_fn):
+            msg = "fleet registry helpers unavailable in scripts/migrations.py"
+            if args.json:
+                print(json.dumps({"all_repos": True, "dry_run": bool(args.dry_run), "error": msg}, indent=2))
+            else:
+                print(f"error: {msg}", file=sys.stderr)
+            return 1
+        try:
+            fleet = list_fn()
+        except ValueError as exc:
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "all_repos": True,
+                            "dry_run": bool(args.dry_run),
+                            "plugin_refresh": plugin_report,
+                            "error": str(exc),
+                            "repos": [],
+                            "summary": {
+                                "total": 0,
+                                "upgraded": 0,
+                                "unchanged": 0,
+                                "missing": 0,
+                                "errors": 1,
+                            },
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"error: {exc}", file=sys.stderr)
+            return 1
+
+        repo_results: list[dict[str, Any]] = []
+        upgraded_count = 0
+        unchanged_count = 0
+        missing_count = 0
+        error_count = 0
+
+        for entry in fleet.get("repos") or []:
+            entry_path_str = str(entry.get("path") or "")
+            entry_path = Path(entry_path_str)
+            entry_name = str(entry.get("name") or entry_path.name)
+            if not entry.get("exists", entry_path.is_dir()):
+                repo_results.append({
+                    "path": entry_path_str,
+                    "name": entry_name,
+                    "status": "missing",
+                    "changed": False,
+                })
+                missing_count += 1
+                continue
+            try:
+                rep = migrations_mod.run_repo_upgrade(
+                    repo_dir=entry_path,
+                    plugin_root=plugin_root,
+                    dry_run=bool(args.dry_run),
+                    migrate_legacy=bool(args.migrate_legacy),
+                    plugins_dir=plugins_dir,
+                )
+            except Exception as exc:
+                repo_results.append({
+                    "path": entry_path_str,
+                    "name": entry_name,
+                    "status": "error",
+                    "changed": False,
+                    "error": str(exc),
+                })
+                error_count += 1
+                continue
+
+            repo_has_error = (
+                rep.get("config", {}).get("status") == "error"
+                or rep.get("agents_md", {}).get("status") == "error"
+            )
+            repo_changed = bool(rep.get("changed"))
+            if repo_has_error:
+                status = "error"
+                error_count += 1
+            elif repo_changed:
+                status = "upgraded"
+                upgraded_count += 1
+            else:
+                status = "unchanged"
+                unchanged_count += 1
+
+            repo_results.append({
+                "path": entry_path_str,
+                "name": entry_name,
+                "status": status,
+                "changed": repo_changed,
+                "report": rep,
+            })
+
+        payload_all: dict[str, Any] = {
+            "all_repos": True,
+            "dry_run": bool(args.dry_run),
+            "registry_path": fleet.get("registry_path"),
+            "plugin_refresh": plugin_report,
+            "repos": repo_results,
+            "summary": {
+                "total": len(repo_results),
+                "upgraded": upgraded_count,
+                "unchanged": unchanged_count,
+                "missing": missing_count,
+                "errors": error_count,
+            },
+        }
+        has_all_error = error_count > 0 or plugin_report.get("status") == "error"
+        if args.json:
+            print(json.dumps(payload_all, indent=2))
+            return 1 if has_all_error else 0
+
+        mode_label = "Fractalpus Upgrade --all-repos (dry-run):" if args.dry_run else "Fractalpus Upgrade --all-repos:"
+        print(mode_label)
+        print(f"  plugin   : [{plugin_report['status']}] {plugin_report['reason']}")
+        print(f"  registry : {payload_all['registry_path']}")
+        print(f"Repos ({len(repo_results)}):")
+        if not repo_results:
+            print("  (no repositories registered)")
+        for item in repo_results:
+            print(f"  - [{item['status']}] {item['name']} ({item['path']})")
+            if item.get("error"):
+                print(f"      ! {item['error']}")
+        s = payload_all["summary"]
+        print(
+            f"Summary: total={s['total']}, upgraded={s['upgraded']}, "
+            f"unchanged={s['unchanged']}, missing={s['missing']}, errors={s['errors']}"
+        )
+        planned_changes = bool(plugin_report.get("changed") or upgraded_count > 0)
+        print("Result:", "ERROR" if has_all_error else ("CHANGES PLANNED" if (args.dry_run and planned_changes) else "OK"))
+        return 1 if has_all_error else 0
+
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
 
     plugin_report = _refresh_plugin_install(
         plugin_root=plugin_root,
@@ -1075,6 +1218,14 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         migrate_legacy=bool(args.migrate_legacy),
         plugins_dir=plugins_dir,
     )
+
+    if not args.dry_run and repo_dir.is_dir():
+        reg_fn = getattr(migrations_mod, "register_fleet_repo", None)
+        if callable(reg_fn):
+            try:
+                reg_fn(repo_dir, auto=True)
+            except Exception:
+                pass
 
     prefix = "[dry-run] " if args.dry_run else ""
     actions: list[str] = []
@@ -1136,6 +1287,102 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             print(f"  ! {w}")
     print("Result:", "ERROR" if has_error else ("CHANGES PLANNED" if (args.dry_run and payload["changed"]) else "OK"))
     return 1 if has_error else 0
+
+
+def cmd_fleet_list(args: argparse.Namespace) -> int:
+    migrations_mod = _try_load_migrations_module()
+    if migrations_mod is None or not callable(getattr(migrations_mod, "list_fleet_repos", None)):
+        msg = "scripts/migrations.py fleet helpers are unavailable"
+        if args.json:
+            print(json.dumps({"error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    try:
+        data = migrations_mod.list_fleet_repos()
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    repos = data.get("repos") or []
+    print(f"Fleet Registry ({data['registry_path']}): {len(repos)} repo(s)")
+    if not repos:
+        print("  (no repositories registered)")
+        return 0
+    for item in repos:
+        state = "ok" if item.get("exists") else "missing"
+        print(f"  - {item.get('name', '')}  {item.get('path', '')}  [{state}]")
+    return 0
+
+
+def cmd_fleet_add(args: argparse.Namespace) -> int:
+    migrations_mod = _try_load_migrations_module()
+    if migrations_mod is None or not callable(getattr(migrations_mod, "register_fleet_repo", None)):
+        msg = "scripts/migrations.py fleet helpers are unavailable"
+        if args.json:
+            print(json.dumps({"error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    repo_path = Path(args.repo_dir).expanduser().resolve()
+    if not repo_path.is_dir():
+        msg = f"directory does not exist: {repo_path}"
+        if args.json:
+            print(json.dumps({"error": msg, "path": str(repo_path)}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    try:
+        result = migrations_mod.register_fleet_repo(repo_path, name=args.name)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    entry = result.get("entry") or {}
+    print(f"{result.get('action', 'updated')}: {entry.get('name', '')} ({entry.get('path', '')}) -> {result.get('registry_path', '')}")
+    return 0
+
+
+def cmd_fleet_remove(args: argparse.Namespace) -> int:
+    migrations_mod = _try_load_migrations_module()
+    if migrations_mod is None or not callable(getattr(migrations_mod, "remove_fleet_repo", None)):
+        msg = "scripts/migrations.py fleet helpers are unavailable"
+        if args.json:
+            print(json.dumps({"error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    try:
+        result = migrations_mod.remove_fleet_repo(args.target)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not result.get("removed"):
+        msg = f"repository not found in fleet registry: {args.target}"
+        if args.json:
+            print(json.dumps({**result, "error": msg}, indent=2))
+        else:
+            print(f"error: {msg}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0
+    for entry in result.get("removed_entries") or []:
+        print(f"removed: {entry.get('name', '')} ({entry.get('path', '')})")
+    return 0
 
 
 def cmd_models_show(args: argparse.Namespace) -> int:
@@ -1499,6 +1746,7 @@ def build_parser() -> argparse.ArgumentParser:
     # upgrade
     p_upgrade = sub.add_parser("upgrade", help="Refresh plugin install and run idempotent .ops/ and AGENTS.md migrations.")
     p_upgrade.add_argument("--repo", help="Repository directory to upgrade (defaults to cwd).")
+    p_upgrade.add_argument("--all-repos", action="store_true", help="Upgrade all repositories registered in the fleet registry.")
     p_upgrade.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files or plugin install.")
     p_upgrade.add_argument("--migrate-legacy", action="store_true", help="Merge missing keys from .ops/ORG_CONFIG.json and archive it.")
     p_upgrade.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
@@ -1510,6 +1758,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)
+
+    # fleet
+    p_fleet = sub.add_parser("fleet", help="Manage the multi-repo fleet registry.")
+    fleet_sub = p_fleet.add_subparsers(dest="fleet_command", required=True)
+
+    p_f_list = fleet_sub.add_parser("list", help="List registered repositories.")
+    p_f_list.add_argument("--json", action="store_true", help="Output JSON.")
+    p_f_list.set_defaults(func=cmd_fleet_list)
+
+    p_f_add = fleet_sub.add_parser("add", help="Register a repository directory in the fleet registry.")
+    p_f_add.add_argument("repo_dir", help="Repository directory path.")
+    p_f_add.add_argument("--name", help="Optional custom display name (defaults to directory basename).")
+    p_f_add.add_argument("--json", action="store_true", help="Output JSON.")
+    p_f_add.set_defaults(func=cmd_fleet_add)
+
+    p_f_remove = fleet_sub.add_parser("remove", help="Remove a repository from the fleet registry by path or name.")
+    p_f_remove.add_argument("target", help="Repository path or registered name.")
+    p_f_remove.add_argument("--json", action="store_true", help="Output JSON.")
+    p_f_remove.set_defaults(func=cmd_fleet_remove)
 
     # models
     p_models = sub.add_parser("models", help="Inspect or update model tiers in one command.")

@@ -812,3 +812,197 @@ def run_repo_upgrade(
         "actions": actions,
         "warnings": warnings,
     }
+
+
+# === Fleet Registry ===
+
+FLEET_REGISTRY_VERSION: int = 1
+FLEET_REGISTRY_ENV_VAR: str = "FRACTALPUS_FLEET_REGISTRY"
+
+
+def _utc_now_iso() -> str:
+    """Return current UTC timestamp in ISO-8601 Z format."""
+    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _norm_repo_key(p: str | Path) -> str:
+    """Return a cross-OS normalized deduplication key for a repository path."""
+    return os.path.normcase(os.path.normpath(str(Path(p).expanduser().resolve())))
+
+
+def resolve_fleet_registry_path(registry_path: str | Path | None = None) -> Path:
+    """Resolve the active fleet registry JSON path.
+
+    Precedence: explicit `registry_path` arg > `FRACTALPUS_FLEET_REGISTRY` env var >
+    `~/.config/fractalpus/repos.json`.
+    """
+    if registry_path is not None and str(registry_path).strip():
+        return Path(registry_path).expanduser()
+    env_val = os.environ.get(FLEET_REGISTRY_ENV_VAR, "").strip()
+    if env_val:
+        return Path(env_val).expanduser()
+    return Path.home() / ".config" / "fractalpus" / "repos.json"
+
+
+def load_fleet_registry(registry_path: str | Path | None = None) -> dict[str, Any]:
+    """Load and validate the fleet registry JSON.
+
+    Returns `{"version": 1, "repos": []}` when the file does not exist yet.
+    Raises `ValueError` if an existing registry file is corrupt or has an invalid schema.
+    """
+    reg_path = resolve_fleet_registry_path(registry_path)
+    if not reg_path.exists():
+        return {"version": FLEET_REGISTRY_VERSION, "repos": []}
+    if not reg_path.is_file():
+        raise ValueError(f"fleet registry path is not a file: {reg_path}")
+    try:
+        raw = json.loads(reg_path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        raise ValueError(f"invalid JSON in fleet registry {reg_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"expected JSON object in fleet registry {reg_path}, got {type(raw).__name__}")
+    version = raw.get("version")
+    if version is not None and (isinstance(version, bool) or not isinstance(version, int) or version != FLEET_REGISTRY_VERSION):
+        raise ValueError(
+            f"unsupported fleet registry version {version!r} in {reg_path} (expected {FLEET_REGISTRY_VERSION})"
+        )
+    repos = raw.get("repos")
+    if not isinstance(repos, list):
+        raise ValueError(f"expected 'repos' list in fleet registry {reg_path}, got {type(repos).__name__}")
+    validated: list[dict[str, Any]] = []
+    for idx, entry in enumerate(repos):
+        if not isinstance(entry, dict):
+            raise ValueError(f"invalid entry at repos[{idx}] in fleet registry {reg_path}: expected object")
+        entry_path = entry.get("path")
+        if not isinstance(entry_path, str) or not entry_path.strip():
+            raise ValueError(f"invalid entry at repos[{idx}] in fleet registry {reg_path}: missing non-empty 'path'")
+        validated.append(dict(entry))
+    return {"version": FLEET_REGISTRY_VERSION, "repos": validated}
+
+
+def register_fleet_repo(
+    repo_dir: str | Path,
+    *,
+    name: str | None = None,
+    registry_path: str | Path | None = None,
+    auto: bool = False,
+) -> dict[str, Any]:
+    """Add or update a repository entry in the fleet registry atomically.
+
+    When `auto=True`, skips writing to the real default home registry during pytest runs
+    (unless `registry_path` or `FRACTALPUS_FLEET_REGISTRY` is explicitly set).
+    """
+    if (
+        auto
+        and registry_path is None
+        and not os.environ.get(FLEET_REGISTRY_ENV_VAR, "").strip()
+        and os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        return {"skipped": True, "reason": "pytest_default_registry_guard"}
+
+    reg_path = resolve_fleet_registry_path(registry_path)
+    repo_path = Path(repo_dir).expanduser().resolve()
+    key = _norm_repo_key(repo_path)
+
+    registry = load_fleet_registry(reg_path)
+    now_iso = _utc_now_iso()
+    explicit_name = name.strip() if (name is not None and name.strip()) else None
+
+    target_entry: dict[str, Any] | None = None
+    action = "added"
+    for entry in registry["repos"]:
+        if _norm_repo_key(entry["path"]) == key:
+            entry["path"] = str(repo_path)
+            entry["added_at"] = entry.get("added_at") or now_iso
+            entry["last_seen_at"] = now_iso
+            if explicit_name is not None:
+                entry["name"] = explicit_name
+            elif not (isinstance(entry.get("name"), str) and entry["name"].strip()):
+                entry["name"] = repo_path.name or str(repo_path)
+            target_entry = dict(entry)
+            action = "updated"
+            break
+
+    if target_entry is None:
+        entry_name = explicit_name if explicit_name is not None else (repo_path.name or str(repo_path))
+        new_entry: dict[str, Any] = {
+            "path": str(repo_path),
+            "name": entry_name,
+            "added_at": now_iso,
+            "last_seen_at": now_iso,
+        }
+        registry["repos"].append(new_entry)
+        target_entry = dict(new_entry)
+
+    _atomic_write_json(reg_path, registry)
+    return {
+        "action": action,
+        "entry": target_entry,
+        "registry_path": str(reg_path),
+    }
+
+
+def remove_fleet_repo(
+    target: str | Path,
+    *,
+    registry_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Remove repository entry matching normalized path, exact name, or unique case-insensitive name."""
+    reg_path = resolve_fleet_registry_path(registry_path)
+    registry = load_fleet_registry(reg_path)
+    if not reg_path.exists():
+        return {"removed": False, "removed_entries": [], "registry_path": str(reg_path)}
+
+    target_str = str(target).strip()
+    target_key: str | None
+    try:
+        target_key = _norm_repo_key(target)
+    except (OSError, ValueError):
+        target_key = None
+
+    repos = registry["repos"]
+    match_indices: list[int] = []
+    if target_key is not None:
+        match_indices = [
+            i for i, entry in enumerate(repos) if _norm_repo_key(entry["path"]) == target_key
+        ]
+    if not match_indices and target_str:
+        match_indices = [
+            i for i, entry in enumerate(repos) if str(entry.get("name") or "") == target_str
+        ]
+    if not match_indices and target_str:
+        lower_target = target_str.lower()
+        ci_indices = [
+            i for i, entry in enumerate(repos) if str(entry.get("name") or "").lower() == lower_target
+        ]
+        if len(ci_indices) == 1:
+            match_indices = ci_indices
+
+    if not match_indices:
+        return {"removed": False, "removed_entries": [], "registry_path": str(reg_path)}
+
+    idx_set = set(match_indices)
+    removed_entries = [dict(repos[i]) for i in match_indices]
+    registry["repos"] = [entry for i, entry in enumerate(repos) if i not in idx_set]
+    _atomic_write_json(reg_path, registry)
+    return {
+        "removed": True,
+        "removed_entries": removed_entries,
+        "registry_path": str(reg_path),
+    }
+
+
+def list_fleet_repos(*, registry_path: str | Path | None = None) -> dict[str, Any]:
+    """List all registered fleet repositories annotated with live `exists` directory status."""
+    reg_path = resolve_fleet_registry_path(registry_path)
+    registry = load_fleet_registry(reg_path)
+    items: list[dict[str, Any]] = []
+    for entry in registry["repos"]:
+        item = dict(entry)
+        item["exists"] = Path(entry["path"]).is_dir()
+        items.append(item)
+    return {
+        "version": registry["version"],
+        "registry_path": str(reg_path),
+        "repos": items,
+    }

@@ -1,0 +1,1633 @@
+"""Deterministic post-wave RSI forensics miner and disjoint wave-plan proposer.
+
+Pure Python 3.10+ standard library, zero external dependencies, zero LLM tokens, cross-OS.
+
+CLI usage:
+    python -B scripts/rsi_propose.py --ops-dir <dir> [--out-plan <path>] [--out-md <path>]
+        [--out-scars <path>] [--min-frequency 1] [--repo <owner/repo>] [--json]
+    python -B scripts/rsi_propose.py --self-test
+
+Exit codes:
+    0  Proposal generated (or --self-test passed).
+    2  Invalid CLI arguments or missing/unreadable --ops-dir.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime as _dt
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+# Canonical MAST failure taxonomy (FM-1.1 through FM-3.3).
+MAST_CODES: dict[str, str] = {
+    "FM-1.1": "Disobey Task Specification",
+    "FM-1.2": "Disobey Role Specification",
+    "FM-1.3": "Step Repetition",
+    "FM-1.4": "Loss of Conversation History",
+    "FM-1.5": "Unaware of Termination Conditions",
+    "FM-2.1": "Conversation Reset",
+    "FM-2.2": "Fail to Ask for Clarification",
+    "FM-2.3": "Task Derailment",
+    "FM-2.4": "Information Withholding",
+    "FM-2.5": "Ignored Other Agent's Input",
+    "FM-2.6": "Reasoning-Action Mismatch",
+    "FM-3.1": "Premature Termination",
+    "FM-3.2": "No or Incomplete Verification",
+    "FM-3.3": "Incorrect Verification",
+}
+
+DETECTOR_CATEGORIES: tuple[str, ...] = (
+    "INVALID_DONE",
+    "HOOK_FALSE_POSITIVE",
+    "STEP_BUDGET_BLOWUP",
+    "MISSING_METADATA",
+    "STALL_OR_REPEATED_ERROR",
+)
+
+REQUIRED_DONE_KEYS: tuple[str, ...] = (
+    "slot",
+    "status",
+    "conversation_id",
+    "deliverable_path",
+    "completed_utc",
+)
+
+_VALID_DONE_STATUSES: frozenset[str] = frozenset({
+    "completed",
+    "done",
+    "succeeded",
+    "success",
+    "ok",
+    "passed",
+})
+
+_STALL_OR_ERROR_STATUSES: frozenset[str] = frozenset({
+    "blocked",
+    "failed",
+    "error",
+    "timeout",
+    "handoff_requested",
+    "aborted",
+    "cancelled",
+    "canceled",
+})
+
+MAX_SCAR_LINE_CHARS: int = 800
+_SCAR_SAFE_TARGET_CHARS: int = 790
+
+_STEP_LIMIT_L0: int = 160
+_STEP_LIMIT_L1: int = 30
+_HIGH_TURN_LIMIT: int = 120
+
+_STEPS_REASON_RE = re.compile(r"\bsteps\s*=\s*(\d+)\b", re.IGNORECASE)
+_MAST_CODE_RE = re.compile(r"\b(FM-[1-3]\.[1-6])\b", re.IGNORECASE)
+_HOOK_BLOCK_RE = re.compile(
+    r"(?:false[-_ ]positive|guard[-_ ]block|impulse[-_ ]gate|hook[-_ ]block|policy[-_ ]block"
+    r"|blocked\s+by\s+(?:hook|guard)|decision[\"']?\s*[:=]\s*[\"']?(?:block|deny))",
+    re.IGNORECASE,
+)
+_STALL_TEXT_RE = re.compile(
+    r"\b(?:stall(?:ed)?|timed?\s*out|deadlock(?:ed)?|hung|unresponsive|idle\s+timeout|max\s+retries)\b",
+    re.IGNORECASE,
+)
+_ERROR_TEXT_RE = re.compile(
+    r"(?:\b(?:traceback|exception|error|failed|fatal|non[- ]zero\s+exit)\b[:\s-]*([^\n]{6,100}))",
+    re.IGNORECASE,
+)
+_RESET_TEXT_RE = re.compile(
+    r"\b(?:conversation\s+reset|context\s+lost|compaction\s+loss|lost\s+history|forgot\s+prior)\b",
+    re.IGNORECASE,
+)
+_WS_RE = re.compile(r"\s+")
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+# Default disjoint repository globs assigned per category/sub-issue domain.
+_CATEGORY_META: dict[str, dict[str, Any]] = {
+    "INVALID_DONE": {
+        "title": "Harden DONE.json schema validation and closeout contracts",
+        "priority": "P0",
+        "epic_globs": ["scripts/org_bus.py", "schemas/done.schema.json"],
+        "sub_glob_pool": [
+            "scripts/org_bus.py",
+            "schemas/done.schema.json",
+            "tests/test_done_schema_rsi.py",
+            "docs/contracts/done_closeout.md",
+        ],
+        "remediation": "Validate required DONE.json keys and gh_issue_updated=true before closeout.",
+    },
+    "HOOK_FALSE_POSITIVE": {
+        "title": "Calibrate guard hooks and eliminate false-positive blocks",
+        "priority": "P1",
+        "epic_globs": ["hooks/"],
+        "sub_glob_pool": [
+            "hooks/pcp_recovery_hook.py",
+            "hooks/impulse_gate.py",
+            "tests/test_hook_false_positives_rsi.py",
+            "docs/contracts/hook_guards.md",
+        ],
+        "remediation": "Add explicit allowlist fixtures and narrow regex scope on guard hooks.",
+    },
+    "STEP_BUDGET_BLOWUP": {
+        "title": "Enforce L0/L1 step budgets and early shift-handoff triggers",
+        "priority": "P1",
+        "epic_globs": ["pcp/", "config/"],
+        "sub_glob_pool": [
+            "pcp/base.md",
+            "pcp/roles/coordinator.md",
+            "config/shift_budgets.json",
+            "tests/test_step_budgets_rsi.py",
+        ],
+        "remediation": "Delegate bookkeeping to chief_of_staff and trigger handoff before budget breach.",
+    },
+    "MISSING_METADATA": {
+        "title": "Backfill and enforce model, role, and conversation metadata",
+        "priority": "P1",
+        "epic_globs": ["scripts/pcp_engine.py", "scripts/config_loader.py"],
+        "sub_glob_pool": [
+            "scripts/pcp_engine.py",
+            "scripts/config_loader.py",
+            "tests/test_metadata_completeness_rsi.py",
+            "docs/contracts/telemetry_metadata.md",
+        ],
+        "remediation": "Require explicit role, level, model, and conversation_id on launch and card write.",
+    },
+    "STALL_OR_REPEATED_ERROR": {
+        "title": "Eliminate repeated error loops, stalls, and handoff deadlocks",
+        "priority": "P0",
+        "epic_globs": ["scripts/rsi_propose.py", "scripts/rsi_metrics.py"],
+        "sub_glob_pool": [
+            "scripts/rsi_propose.py",
+            "scripts/rsi_metrics.py",
+            "tests/test_stall_detection_rsi.py",
+            "docs/contracts/error_recovery.md",
+        ],
+        "remediation": "Fail fast after 2 identical error signatures and escalate with primary receipt.",
+    },
+}
+
+
+def _utc_now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _slugify(text: str, max_len: int = 32) -> str:
+    slug = _SLUG_RE.sub("-", text.lower()).strip("-")
+    if not slug:
+        slug = "item"
+    return slug[:max_len].strip("-") or "item"
+
+
+def _stable_hash8(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:8]
+
+
+def _short_text(text: str, max_len: int) -> str:
+    clean = _WS_RE.sub(" ", str(text or "")).strip()
+    if max_len <= 0:
+        return ""
+    if len(clean) <= max_len:
+        return clean
+    if max_len <= 3:
+        return clean[:max_len]
+    return clean[: max_len - 3].rstrip() + "..."
+
+
+def _rel_posix(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via temp file in destination directory + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".rsi_propose_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        last_exc: Exception | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp_name, path)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.05 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _norm_level(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip().upper()
+
+
+def _is_registry_or_manifest_name(name: str) -> bool:
+    low = name.lower()
+    return (
+        fnmatch.fnmatchcase(low, "*registry*.json")
+        or fnmatch.fnmatchcase(low, "manifest*.json")
+    )
+
+
+def _is_hook_telemetry_name(name: str) -> bool:
+    low = name.lower()
+    if low.endswith(".json"):
+        return "hook" in low or ("telemetry" in low and not low.startswith("manifest_telemetry_"))
+    if low.endswith(".jsonl"):
+        return "hook" in low or "telemetry" in low
+    return False
+
+
+def _is_graveyard_name(path: Path) -> bool:
+    low = path.name.lower()
+    return low == "graveyard.jsonl"
+
+
+def _is_transcript_name(path: Path) -> bool:
+    low = path.name.lower()
+    if low == "graveyard.jsonl":
+        return False
+    if _is_hook_telemetry_name(path.name):
+        return False
+    return low.endswith(".jsonl")
+
+
+def _safe_load_json(path: Path, ops_dir: Path, malformed: list[str], warnings: list[str]) -> Any | None:
+    rel = _rel_posix(path, ops_dir)
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        malformed.append(rel)
+        warnings.append(f"unreadable_file: {rel} ({exc.__class__.__name__})")
+        return None
+    if not text.strip():
+        malformed.append(rel)
+        warnings.append(f"empty_json: {rel}")
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        malformed.append(rel)
+        warnings.append(f"malformed_json: {rel} (line {exc.lineno}, col {exc.colno})")
+        return None
+
+
+def _safe_load_jsonl(
+    path: Path,
+    ops_dir: Path,
+    malformed: list[str],
+    warnings: list[str],
+) -> tuple[list[dict[str, Any]], int]:
+    rel = _rel_posix(path, ops_dir)
+    rows: list[dict[str, Any]] = []
+    bad_lines = 0
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError as exc:
+        malformed.append(rel)
+        warnings.append(f"unreadable_file: {rel} ({exc.__class__.__name__})")
+        return rows, 1
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            bad_lines += 1
+            if bad_lines <= 3:
+                warnings.append(f"malformed_jsonl_line: {rel}:{line_no}")
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+        else:
+            bad_lines += 1
+    if bad_lines > 0:
+        malformed.append(rel)
+    return rows, bad_lines
+
+
+def _extract_mast_codes(obj: Any) -> list[str]:
+    """Extract canonical FM-1.1..FM-3.3 codes from an artifact field or text."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(code_raw: str) -> None:
+        code = code_raw.upper().strip()
+        if code in MAST_CODES and code not in seen:
+            seen.add(code)
+            found.append(code)
+
+    if isinstance(obj, str):
+        for match in _MAST_CODE_RE.finditer(obj):
+            _add(match.group(1))
+    elif isinstance(obj, list):
+        for item in obj:
+            for c in _extract_mast_codes(item):
+                _add(c)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            for c in _extract_mast_codes(str(k)):
+                _add(c)
+            if isinstance(v, (str, list)):
+                for c in _extract_mast_codes(v):
+                    _add(c)
+    return found
+
+
+def _new_event(
+    *,
+    category: str,
+    mast_code: str,
+    signature: str,
+    title: str,
+    receipt: str,
+    source_file: str,
+    severity: str = "P1",
+) -> dict[str, Any]:
+    mc = mast_code if mast_code in MAST_CODES else "FM-1.1"
+    return {
+        "category": category,
+        "mast_code": mc,
+        "signature": signature,
+        "title": _short_text(title, 120),
+        "receipt": _short_text(receipt, 220),
+        "source_file": source_file,
+        "severity": severity if severity in ("P0", "P1", "P2") else "P1",
+    }
+
+
+def _check_missing_metadata(
+    data: dict[str, Any],
+    rel: str,
+    kind: str,
+    events: list[dict[str, Any]],
+) -> None:
+    missing: list[str] = []
+    cid = str(data.get("conversation_id") or "").strip()
+    if not cid:
+        missing.append("conversation_id")
+    if kind in ("registry_entry", "pcp_card"):
+        model = str(data.get("effective_model_arg") or data.get("model") or data.get("requested_model") or "").strip()
+        if not model:
+            missing.append("model")
+        role = str(data.get("pcp_role") or data.get("role") or data.get("composable_role") or "").strip()
+        if not role:
+            missing.append("role")
+        level = str(data.get("pcp_level") or data.get("level") or "").strip()
+        if not level:
+            missing.append("level")
+    if missing:
+        for field in missing:
+            events.append(
+                _new_event(
+                    category="MISSING_METADATA",
+                    mast_code="FM-2.4",
+                    signature=f"missing_meta:{kind}:{field}",
+                    title=f"Missing '{field}' metadata in {kind}",
+                    receipt=f"{rel} missing {field}",
+                    source_file=rel,
+                    severity="P1",
+                )
+            )
+
+
+def _check_step_blowup(
+    data: dict[str, Any],
+    rel: str,
+    events: list[dict[str, Any]],
+) -> None:
+    level = _norm_level(data.get("pcp_level") or data.get("level") or data.get("role_level"))
+    steps_val: int | None = None
+    if _is_num(data.get("steps")):
+        steps_val = int(data["steps"])
+    turns_val: int | None = None
+    if _is_num(data.get("turns")):
+        turns_val = int(data["turns"])
+    elif _is_num(data.get("turn_count")):
+        turns_val = int(data["turn_count"])
+
+    reasons = data.get("trigger_reasons")
+    if isinstance(reasons, list):
+        for r in reasons:
+            r_text = str(r)
+            m = _STEPS_REASON_RE.search(r_text)
+            if m:
+                parsed = int(m.group(1))
+                if steps_val is None or parsed > steps_val:
+                    steps_val = parsed
+            if "step" in r_text.lower() or "budget" in r_text.lower() or "blowup" in r_text.lower():
+                events.append(
+                    _new_event(
+                        category="STEP_BUDGET_BLOWUP",
+                        mast_code="FM-1.3",
+                        signature=f"step_trigger:{level or 'UNKNOWN'}",
+                        title=f"Shift handoff triggered by step budget at {level or 'UNKNOWN'}",
+                        receipt=f"{rel}: {_short_text(r_text, 120)}",
+                        source_file=rel,
+                        severity="P1",
+                    )
+                )
+
+    if steps_val is not None:
+        if level == "L0" and steps_val > _STEP_LIMIT_L0:
+            events.append(
+                _new_event(
+                    category="STEP_BUDGET_BLOWUP",
+                    mast_code="FM-1.3",
+                    signature="step_blowup:L0",
+                    title=f"L0 step budget exceeded (>{_STEP_LIMIT_L0} steps)",
+                    receipt=f"{rel} steps={steps_val} > {_STEP_LIMIT_L0}",
+                    source_file=rel,
+                    severity="P1",
+                )
+            )
+        elif level == "L1" and steps_val > _STEP_LIMIT_L1:
+            events.append(
+                _new_event(
+                    category="STEP_BUDGET_BLOWUP",
+                    mast_code="FM-1.3",
+                    signature="step_blowup:L1",
+                    title=f"L1 step budget exceeded (>{_STEP_LIMIT_L1} steps)",
+                    receipt=f"{rel} steps={steps_val} > {_STEP_LIMIT_L1}",
+                    source_file=rel,
+                    severity="P1",
+                )
+            )
+        elif not level and steps_val > _STEP_LIMIT_L0:
+            events.append(
+                _new_event(
+                    category="STEP_BUDGET_BLOWUP",
+                    mast_code="FM-1.3",
+                    signature="step_blowup:UNKNOWN_HIGH",
+                    title=f"High step count exceeded (>{_STEP_LIMIT_L0} steps)",
+                    receipt=f"{rel} steps={steps_val} > {_STEP_LIMIT_L0}",
+                    source_file=rel,
+                    severity="P1",
+                )
+            )
+
+    if turns_val is not None and turns_val > _HIGH_TURN_LIMIT:
+        events.append(
+            _new_event(
+                category="STEP_BUDGET_BLOWUP",
+                mast_code="FM-1.3",
+                signature=f"turn_blowup:{level or 'UNKNOWN'}",
+                title=f"High turn count exceeded (>{_HIGH_TURN_LIMIT} turns)",
+                receipt=f"{rel} turns={turns_val} > {_HIGH_TURN_LIMIT}",
+                source_file=rel,
+                severity="P1",
+            )
+        )
+
+
+def _scan_text_signals(
+    text: str,
+    rel: str,
+    events: list[dict[str, Any]],
+    error_counts: collections.Counter[str],
+    error_receipts: dict[str, str],
+) -> None:
+    if not text:
+        return
+    if _HOOK_BLOCK_RE.search(text):
+        events.append(
+            _new_event(
+                category="HOOK_FALSE_POSITIVE",
+                mast_code="FM-1.2",
+                signature="hook_block:guard_or_false_positive",
+                title="Hook guard block or false-positive reported",
+                receipt=f"{rel}: {_short_text(text, 120)}",
+                source_file=rel,
+                severity="P1",
+            )
+        )
+    if _STALL_TEXT_RE.search(text):
+        events.append(
+            _new_event(
+                category="STALL_OR_REPEATED_ERROR",
+                mast_code="FM-3.1",
+                signature="stall:timeout_or_idle",
+                title="Stall, idle timeout, or unresponsive run detected",
+                receipt=f"{rel}: {_short_text(text, 120)}",
+                source_file=rel,
+                severity="P1",
+            )
+        )
+    if _RESET_TEXT_RE.search(text):
+        events.append(
+            _new_event(
+                category="STALL_OR_REPEATED_ERROR",
+                mast_code="FM-2.1",
+                signature="conversation_reset:history_loss",
+                title="Conversation reset or context history loss detected",
+                receipt=f"{rel}: {_short_text(text, 120)}",
+                source_file=rel,
+                severity="P1",
+            )
+        )
+    err_match = _ERROR_TEXT_RE.search(text)
+    if err_match:
+        sig_raw = _slugify(err_match.group(1), max_len=40)
+        sig = f"err:{sig_raw}"
+        error_counts[sig] += 1
+        error_receipts.setdefault(sig, f"{rel}: {_short_text(err_match.group(0), 120)}")
+
+
+def mine_ops_dir(ops_dir: Path | str) -> dict[str, Any]:
+    """Recursively mine an ops directory with zero LLM tokens and graceful malformed handling."""
+    root = Path(ops_dir).resolve()
+    warnings: list[str] = []
+    malformed_files: list[str] = []
+    events: list[dict[str, Any]] = []
+    existing_scars: list[dict[str, Any]] = []
+    error_counts: collections.Counter[str] = collections.Counter()
+    error_receipts: dict[str, str] = {}
+
+    artifact_stats: dict[str, Any] = {
+        "done_files": 0,
+        "pcp_cards": 0,
+        "transcript_files": 0,
+        "graveyard_files": 0,
+        "graveyard_entries": 0,
+        "manifest_telemetry_files": 0,
+        "registry_or_manifest_files": 0,
+        "shift_handoff_files": 0,
+        "hook_telemetry_files": 0,
+        "malformed_files": 0,
+        "malformed_paths": [],
+    }
+
+    all_json: list[Path] = []
+    all_jsonl: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in {".git", "__pycache__", "node_modules"})
+        base = Path(dirpath)
+        for name in sorted(filenames):
+            low = name.lower()
+            p = base / name
+            if low.endswith(".json"):
+                all_json.append(p)
+            elif low.endswith(".jsonl"):
+                all_jsonl.append(p)
+
+    # 1. Process JSON files.
+    for path in all_json:
+        name = path.name
+        low = name.lower()
+        rel = _rel_posix(path, root)
+
+        if low == "done.json":
+            artifact_stats["done_files"] += 1
+            data = _safe_load_json(path, root, malformed_files, warnings)
+            if not isinstance(data, dict):
+                events.append(
+                    _new_event(
+                        category="INVALID_DONE",
+                        mast_code="FM-3.2",
+                        signature="done:malformed_json",
+                        title="Malformed or non-object DONE.json",
+                        receipt=f"{rel} failed JSON parse",
+                        source_file=rel,
+                        severity="P0",
+                    )
+                )
+                continue
+
+            missing_keys = [k for k in REQUIRED_DONE_KEYS if not str(data.get(k) or "").strip()]
+            if missing_keys:
+                events.append(
+                    _new_event(
+                        category="INVALID_DONE",
+                        mast_code="FM-1.1",
+                        signature="done:missing_required_keys:" + ",".join(sorted(missing_keys)),
+                        title=f"DONE.json missing required keys: {', '.join(missing_keys)}",
+                        receipt=f"{rel} missing={','.join(missing_keys)}",
+                        source_file=rel,
+                        severity="P0",
+                    )
+                )
+
+            status_raw = str(data.get("status") or "").strip().lower()
+            if status_raw in _STALL_OR_ERROR_STATUSES:
+                events.append(
+                    _new_event(
+                        category="STALL_OR_REPEATED_ERROR",
+                        mast_code="FM-3.1",
+                        signature=f"done_status:{status_raw}",
+                        title=f"Run ended with non-complete status '{status_raw}'",
+                        receipt=f"{rel} status={status_raw}",
+                        source_file=rel,
+                        severity="P0" if status_raw in ("failed", "error") else "P1",
+                    )
+                )
+            elif status_raw and status_raw not in _VALID_DONE_STATUSES:
+                events.append(
+                    _new_event(
+                        category="INVALID_DONE",
+                        mast_code="FM-1.5",
+                        signature=f"done:invalid_status:{_slugify(status_raw, 20)}",
+                        title=f"DONE.json has unrecognized status '{status_raw}'",
+                        receipt=f"{rel} status={status_raw}",
+                        source_file=rel,
+                        severity="P1",
+                    )
+                )
+
+            if data.get("gh_issue_updated") is False:
+                events.append(
+                    _new_event(
+                        category="INVALID_DONE",
+                        mast_code="FM-1.1",
+                        signature="done:gh_issue_not_updated",
+                        title="DONE.json reports gh_issue_updated=false",
+                        receipt=f"{rel} gh_issue_updated=false",
+                        source_file=rel,
+                        severity="P1",
+                    )
+                )
+
+            for field in ("validation_warnings", "validation_errors", "warnings", "errors"):
+                vals = data.get(field)
+                if isinstance(vals, list) and vals:
+                    for item in vals[:5]:
+                        txt = str(item)
+                        if "done" in txt.lower() or "schema" in txt.lower() or "invalid" in txt.lower():
+                            events.append(
+                                _new_event(
+                                    category="INVALID_DONE",
+                                    mast_code="FM-3.3",
+                                    signature=f"done:validation_issue:{_slugify(field, 20)}",
+                                    title="DONE.json validation warning/error recorded",
+                                    receipt=f"{rel} {field}: {_short_text(txt, 100)}",
+                                    source_file=rel,
+                                    severity="P1",
+                                )
+                            )
+                        _scan_text_signals(txt, rel, events, error_counts, error_receipts)
+
+            for t_key in ("open_tensions", "unresolved_tensions"):
+                t_vals = data.get(t_key)
+                if isinstance(t_vals, list):
+                    for t_item in t_vals:
+                        _scan_text_signals(str(t_item), rel, events, error_counts, error_receipts)
+
+            for mc in _extract_mast_codes(
+                {k: data.get(k) for k in ("mast_failure_buckets", "mast_tags", "failure_buckets", "mast_tag")}
+            ):
+                events.append(
+                    _new_event(
+                        category="STALL_OR_REPEATED_ERROR",
+                        mast_code=mc,
+                        signature=f"explicit_mast:{mc}",
+                        title=f"Explicit MAST failure tag {mc} ({MAST_CODES[mc]})",
+                        receipt=f"{rel} tagged {mc}",
+                        source_file=rel,
+                        severity="P1",
+                    )
+                )
+
+            _check_step_blowup(data, rel, events)
+            _check_missing_metadata(data, rel, "done", events)
+
+        elif low == "pcp_card.json":
+            artifact_stats["pcp_cards"] += 1
+            data = _safe_load_json(path, root, malformed_files, warnings)
+            if not isinstance(data, dict):
+                continue
+            _check_missing_metadata(data, rel, "pcp_card", events)
+            _check_step_blowup(data, rel, events)
+
+        elif low == "shift_handoff.json":
+            artifact_stats["shift_handoff_files"] += 1
+            data = _safe_load_json(path, root, malformed_files, warnings)
+            if not isinstance(data, dict):
+                continue
+            _check_step_blowup(data, rel, events)
+            for t_key in ("unresolved_tensions", "trigger_reasons"):
+                vals = data.get(t_key)
+                if isinstance(vals, list):
+                    for item in vals:
+                        _scan_text_signals(str(item), rel, events, error_counts, error_receipts)
+
+        elif low.startswith("manifest_telemetry_") and low.endswith(".json"):
+            artifact_stats["manifest_telemetry_files"] += 1
+            data = _safe_load_json(path, root, malformed_files, warnings)
+            if not isinstance(data, dict):
+                continue
+            convs = data.get("conversations")
+            if isinstance(convs, list):
+                for entry in convs:
+                    if isinstance(entry, dict):
+                        _check_step_blowup(entry, rel, events)
+                        if entry.get("ci_failed") is True:
+                            error_counts["ci_failed"] += 1
+                            error_receipts.setdefault("ci_failed", f"{rel} ci_failed=true")
+            else:
+                _check_step_blowup(data, rel, events)
+
+        elif _is_registry_or_manifest_name(name):
+            artifact_stats["registry_or_manifest_files"] += 1
+            data = _safe_load_json(path, root, malformed_files, warnings)
+            if not isinstance(data, dict):
+                continue
+            convs = data.get("conversations")
+            if isinstance(convs, list):
+                for entry in convs:
+                    if isinstance(entry, dict):
+                        _check_missing_metadata(entry, rel, "registry_entry", events)
+                        _check_step_blowup(entry, rel, events)
+
+        elif _is_hook_telemetry_name(name):
+            artifact_stats["hook_telemetry_files"] += 1
+            data = _safe_load_json(path, root, malformed_files, warnings)
+            items: list[dict[str, Any]] = []
+            if isinstance(data, dict):
+                if isinstance(data.get("events"), list):
+                    items = [x for x in data["events"] if isinstance(x, dict)]
+                else:
+                    items = [data]
+            elif isinstance(data, list):
+                items = [x for x in data if isinstance(x, dict)]
+            for item in items:
+                dec = str(item.get("decision") or item.get("action") or item.get("outcome") or "").lower()
+                is_fp = bool(item.get("false_positive")) or dec in {"block", "deny", "blocked", "denied"}
+                if is_fp:
+                    hook_name = _slugify(str(item.get("hook") or item.get("guard") or "guard"), 24)
+                    events.append(
+                        _new_event(
+                            category="HOOK_FALSE_POSITIVE",
+                            mast_code="FM-1.2",
+                            signature=f"hook_block:{hook_name}",
+                            title=f"Hook '{hook_name}' blocked or flagged false positive",
+                            receipt=f"{rel} decision={dec or 'flagged'} hook={hook_name}",
+                            source_file=rel,
+                            severity="P1",
+                        )
+                    )
+                _scan_text_signals(json.dumps(item, ensure_ascii=False), rel, events, error_counts, error_receipts)
+
+    # 2. Process JSONL files.
+    for path in all_jsonl:
+        rel = _rel_posix(path, root)
+        if _is_graveyard_name(path):
+            artifact_stats["graveyard_files"] += 1
+            rows, _ = _safe_load_jsonl(path, root, malformed_files, warnings)
+            artifact_stats["graveyard_entries"] += len(rows)
+            for row in rows:
+                existing_scars.append(row)
+                for mc in _extract_mast_codes(row.get("mast_code") or row.get("mast_tags") or ""):
+                    events.append(
+                        _new_event(
+                            category="STALL_OR_REPEATED_ERROR",
+                            mast_code=mc,
+                            signature=f"graveyard_recurrence:{mc}",
+                            title=f"Graveyard scar pattern {mc} ({MAST_CODES[mc]})",
+                            receipt=f"{rel}: {_short_text(str(row.get('title') or row.get('id') or ''), 100)}",
+                            source_file=rel,
+                            severity="P1",
+                        )
+                    )
+        elif _is_hook_telemetry_name(path.name):
+            artifact_stats["hook_telemetry_files"] += 1
+            rows, _ = _safe_load_jsonl(path, root, malformed_files, warnings)
+            for row in rows:
+                dec = str(row.get("decision") or row.get("action") or row.get("outcome") or "").lower()
+                if bool(row.get("false_positive")) or dec in {"block", "deny", "blocked", "denied"}:
+                    hook_name = _slugify(str(row.get("hook") or row.get("guard") or "guard"), 24)
+                    events.append(
+                        _new_event(
+                            category="HOOK_FALSE_POSITIVE",
+                            mast_code="FM-1.2",
+                            signature=f"hook_block:{hook_name}",
+                            title=f"Hook '{hook_name}' blocked or flagged false positive",
+                            receipt=f"{rel} decision={dec or 'flagged'} hook={hook_name}",
+                            source_file=rel,
+                            severity="P1",
+                        )
+                    )
+                _scan_text_signals(json.dumps(row, ensure_ascii=False), rel, events, error_counts, error_receipts)
+        elif _is_transcript_name(path):
+            artifact_stats["transcript_files"] += 1
+            rows, _ = _safe_load_jsonl(path, root, malformed_files, warnings)
+            turn_count = len(rows)
+            if turn_count > _HIGH_TURN_LIMIT:
+                events.append(
+                    _new_event(
+                        category="STEP_BUDGET_BLOWUP",
+                        mast_code="FM-1.3",
+                        signature="turn_blowup:transcript",
+                        title=f"Transcript exceeded high turn threshold (>{_HIGH_TURN_LIMIT})",
+                        receipt=f"{rel} lines={turn_count}",
+                        source_file=rel,
+                        severity="P1",
+                    )
+                )
+            for row in rows:
+                row_text = " ".join(
+                    str(row.get(k) or "")
+                    for k in ("content", "message", "text", "error", "status", "event", "reason")
+                )
+                _scan_text_signals(row_text, rel, events, error_counts, error_receipts)
+                for mc in _extract_mast_codes(row.get("mast_code") or row.get("mast_tags") or ""):
+                    events.append(
+                        _new_event(
+                            category="STALL_OR_REPEATED_ERROR",
+                            mast_code=mc,
+                            signature=f"transcript_mast:{mc}",
+                            title=f"Transcript MAST tag {mc} ({MAST_CODES[mc]})",
+                            receipt=f"{rel} tagged {mc}",
+                            source_file=rel,
+                            severity="P1",
+                        )
+                    )
+
+    # Promote repeated identical error signatures (>= 2 occurrences) to explicit events.
+    for sig, cnt in sorted(error_counts.items()):
+        if cnt >= 2:
+            for _ in range(cnt):
+                events.append(
+                    _new_event(
+                        category="STALL_OR_REPEATED_ERROR",
+                        mast_code="FM-1.3",
+                        signature=f"repeated_error:{sig}",
+                        title=f"Repeated error signature '{sig}' ({cnt} occurrences)",
+                        receipt=error_receipts.get(sig, sig),
+                        source_file=error_receipts.get(sig, "").split(":")[0] or "ops",
+                        severity="P0",
+                    )
+                )
+
+    malformed_unique = sorted(set(malformed_files))
+    artifact_stats["malformed_files"] = len(malformed_unique)
+    artifact_stats["malformed_paths"] = malformed_unique[:25]
+
+    return {
+        "ops_dir": str(root),
+        "artifact_stats": artifact_stats,
+        "events": events,
+        "existing_scars": existing_scars,
+        "warnings": warnings,
+    }
+
+
+def classify_findings(mined: dict[str, Any], *, min_frequency: int = 1) -> dict[str, Any]:
+    """Group raw mined events by signature, compute MAST/category breakdowns, and filter."""
+    min_freq = max(1, int(min_frequency))
+    events: list[dict[str, Any]] = list(mined.get("events") or [])
+
+    grouped: dict[str, dict[str, Any]] = {}
+    raw_mast: dict[str, int] = {code: 0 for code in MAST_CODES}
+    raw_cat: dict[str, int] = {cat: 0 for cat in DETECTOR_CATEGORIES}
+
+    for ev in events:
+        cat = str(ev.get("category") or "STALL_OR_REPEATED_ERROR")
+        mc = str(ev.get("mast_code") or "FM-1.1")
+        if mc not in MAST_CODES:
+            mc = "FM-1.1"
+        raw_mast[mc] = raw_mast.get(mc, 0) + 1
+        raw_cat[cat] = raw_cat.get(cat, 0) + 1
+
+        sig = str(ev.get("signature") or f"{cat}:{mc}")
+        if sig not in grouped:
+            grouped[sig] = {
+                "signature": sig,
+                "category": cat,
+                "mast_code": mc,
+                "mast_label": MAST_CODES[mc],
+                "severity": str(ev.get("severity") or "P1"),
+                "title": str(ev.get("title") or sig),
+                "frequency": 0,
+                "receipts": [],
+                "sources": [],
+            }
+        g = grouped[sig]
+        g["frequency"] += 1
+        if str(ev.get("severity") or "P1") == "P0":
+            g["severity"] = "P0"
+        receipt = str(ev.get("receipt") or "").strip()
+        if receipt and receipt not in g["receipts"] and len(g["receipts"]) < 5:
+            g["receipts"].append(receipt)
+        src = str(ev.get("source_file") or "").strip()
+        if src and src not in g["sources"] and len(g["sources"]) < 5:
+            g["sources"].append(src)
+
+    all_findings = sorted(
+        grouped.values(),
+        key=lambda f: (0 if f["severity"] == "P0" else 1 if f["severity"] == "P1" else 2, -f["frequency"], f["signature"]),
+    )
+    filtered = [f for f in all_findings if int(f["frequency"]) >= min_freq]
+
+    filtered_mast: dict[str, int] = {code: 0 for code in MAST_CODES}
+    filtered_cat: dict[str, int] = {cat: 0 for cat in DETECTOR_CATEGORIES}
+    for f in filtered:
+        filtered_mast[f["mast_code"]] = filtered_mast.get(f["mast_code"], 0) + int(f["frequency"])
+        filtered_cat[f["category"]] = filtered_cat.get(f["category"], 0) + int(f["frequency"])
+
+    return {
+        "min_frequency": min_freq,
+        "total_raw_events": len(events),
+        "total_raw_findings": len(all_findings),
+        "total_filtered_findings": len(filtered),
+        "raw_mast_breakdown": raw_mast,
+        "raw_category_breakdown": raw_cat,
+        "mast_breakdown": filtered_mast,
+        "category_breakdown": filtered_cat,
+        "all_findings": all_findings,
+        "findings": filtered,
+    }
+
+
+def _scar_json_line(scar: dict[str, Any]) -> str:
+    return json.dumps(scar, ensure_ascii=False, separators=(",", ":"))
+
+
+def _bounded_scar(scar: dict[str, Any], limit: int = _SCAR_SAFE_TARGET_CHARS) -> dict[str, Any]:
+    """Ensure serialized JSONL scar line is strictly below MAX_SCAR_LINE_CHARS (800)."""
+    out = dict(scar)
+    out["owned_globs"] = list(out.get("owned_globs") or [])
+    while len(_scar_json_line(out)) >= limit or len(json.dumps(out, ensure_ascii=False)) >= MAX_SCAR_LINE_CHARS:
+        if len(out["remediation"]) > 40:
+            out["remediation"] = _short_text(out["remediation"], max(30, len(out["remediation"]) - 25))
+        elif len(out["falsifying_receipt"]) > 40:
+            out["falsifying_receipt"] = _short_text(out["falsifying_receipt"], max(30, len(out["falsifying_receipt"]) - 25))
+        elif len(out["title"]) > 30:
+            out["title"] = _short_text(out["title"], max(20, len(out["title"]) - 20))
+        elif len(out["owned_globs"]) > 1:
+            out["owned_globs"].pop()
+        else:
+            out["title"] = _short_text(out["title"], 20)
+            out["falsifying_receipt"] = _short_text(out["falsifying_receipt"], 20)
+            out["remediation"] = _short_text(out["remediation"], 20)
+            break
+    if len(_scar_json_line(out)) >= MAX_SCAR_LINE_CHARS:
+        raise ValueError(f"Unable to bound scar line below {MAX_SCAR_LINE_CHARS} chars: {out.get('id')}")
+    return out
+
+
+def build_scars(
+    findings: list[dict[str, Any]],
+    *,
+    generated_utc: str | None = None,
+) -> list[dict[str, Any]]:
+    """Convert classified findings into bounded (<800 char) bi-temporal graveyard scar entries."""
+    now_iso = generated_utc or _utc_now_iso()
+    scars: list[dict[str, Any]] = []
+    for f in findings:
+        sig = str(f.get("signature") or "finding")
+        cat = str(f.get("category") or "STALL_OR_REPEATED_ERROR")
+        mc = str(f.get("mast_code") or "FM-1.1")
+        if mc not in MAST_CODES:
+            mc = "FM-1.1"
+        meta = _CATEGORY_META.get(cat, _CATEGORY_META["STALL_OR_REPEATED_ERROR"])
+        receipts = list(f.get("receipts") or [])
+        first_receipt = receipts[0] if receipts else f"mined:{sig}"
+        scar_id = f"scar-{_slugify(sig, 24)}-{_stable_hash8(sig + '|' + mc)}"
+        scar = {
+            "id": scar_id,
+            "title": _short_text(str(f.get("title") or sig), 100),
+            "mast_code": mc,
+            "receipt_verified": bool(receipts),
+            "falsifying_receipt": _short_text(first_receipt, 160),
+            "valid_from": now_iso,
+            "valid_to": None,
+            "owned_globs": list(meta["epic_globs"])[:2],
+            "remediation": _short_text(str(meta["remediation"]), 160),
+            "frequency": int(f.get("frequency") or 1),
+        }
+        scars.append(_bounded_scar(scar))
+    return scars
+
+
+def normalize_glob(pattern: str) -> str:
+    """Normalize a repo-relative glob pattern to POSIX separators without leading './'."""
+    s = str(pattern or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    s = re.sub(r"/+", "/", s)
+    return s.strip()
+
+
+def _segment_matches(pat_seg: str, lit_seg: str) -> bool:
+    return fnmatch.fnmatchcase(lit_seg, pat_seg)
+
+
+def _has_magic(seg: str) -> bool:
+    return any(ch in seg for ch in ("*", "?", "["))
+
+
+def _segments_overlap(a_seg: str, b_seg: str) -> bool:
+    if a_seg == b_seg:
+        return True
+    if not _has_magic(a_seg) and not _has_magic(b_seg):
+        return False
+    if _has_magic(a_seg) and not _has_magic(b_seg):
+        return _segment_matches(a_seg, b_seg)
+    if _has_magic(b_seg) and not _has_magic(a_seg):
+        return _segment_matches(b_seg, a_seg)
+    # Both contain wildcards: conservative prefix/suffix intersection check.
+    if "*" in a_seg or "*" in b_seg:
+        a_pre = re.split(r"[*?\[\]]", a_seg, maxsplit=1)[0]
+        b_pre = re.split(r"[*?\[\]]", b_seg, maxsplit=1)[0]
+        a_suf = re.split(r"[*?\[\]]", a_seg[::-1], maxsplit=1)[0][::-1]
+        b_suf = re.split(r"[*?\[\]]", b_seg[::-1], maxsplit=1)[0][::-1]
+        pre_ok = a_pre.startswith(b_pre) or b_pre.startswith(a_pre)
+        suf_ok = a_suf.endswith(b_suf) or b_suf.endswith(a_suf)
+        return pre_ok and suf_ok
+    return True
+
+
+def _glob_to_segs(pattern: str) -> list[str]:
+    norm = normalize_glob(pattern)
+    if not norm:
+        return []
+    if norm.endswith("/"):
+        return [s for s in norm.rstrip("/").split("/") if s] + ["**"]
+    return [s for s in norm.split("/") if s]
+
+
+def globs_overlap(a: str, b: str) -> bool:
+    """Return True if two normalized glob patterns can match any common file path."""
+    sa = _glob_to_segs(a)
+    sb = _glob_to_segs(b)
+    if not sa or not sb:
+        return False
+
+    memo: dict[tuple[int, int], bool] = {}
+
+    def _dp(i: int, j: int) -> bool:
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if i == len(sa) and j == len(sb):
+            res = True
+        elif i < len(sa) and sa[i] == "**":
+            res = _dp(i + 1, j) or (j < len(sb) and _dp(i, j + 1))
+        elif j < len(sb) and sb[j] == "**":
+            res = _dp(i, j + 1) or (i < len(sa) and _dp(i + 1, j))
+        elif i == len(sa) or j == len(sb):
+            res = False
+        else:
+            res = _segments_overlap(sa[i], sb[j]) and _dp(i + 1, j + 1)
+        memo[key] = res
+        return res
+
+    return _dp(0, 0)
+
+
+def find_glob_overlaps(items: list[tuple[str, list[str]]]) -> list[dict[str, Any]]:
+    """Find all pairwise glob overlaps across named items [(key, [glob, ...]), ...]."""
+    overlaps: list[dict[str, Any]] = []
+    for idx in range(len(items)):
+        key_a, globs_a = items[idx]
+        for jdx in range(idx + 1, len(items)):
+            key_b, globs_b = items[jdx]
+            for ga in globs_a:
+                for gb in globs_b:
+                    if globs_overlap(ga, gb):
+                        overlaps.append({
+                            "item_a": key_a,
+                            "glob_a": normalize_glob(ga),
+                            "item_b": key_b,
+                            "glob_b": normalize_glob(gb),
+                        })
+    return overlaps
+
+
+def _claim_unique_glob(
+    candidate: str,
+    claimed: list[str],
+    fallback_prefix: str,
+    slug: str,
+) -> str:
+    norm = normalize_glob(candidate)
+    if norm and not any(globs_overlap(norm, c) for c in claimed):
+        claimed.append(norm)
+        return norm
+    base_slug = _slugify(slug, 28)
+    for idx in range(1, 500):
+        suffix = f"_{idx}" if idx > 1 else ""
+        alt = normalize_glob(f"{fallback_prefix}/{base_slug}{suffix}.md")
+        if not any(globs_overlap(alt, c) for c in claimed):
+            claimed.append(alt)
+            return alt
+    raise RuntimeError(f"Unable to allocate disjoint glob for {slug!r}")
+
+
+def enforce_disjoint_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    """Deterministically enforce 0% glob overlap across all epics and all sub-issues."""
+    epics = list(plan.get("epics") or [])
+    epic_claimed: list[str] = []
+    sub_claimed: list[str] = []
+
+    for ep in epics:
+        ep_key = str(ep.get("key") or "epic")
+        raw_ep_globs = [normalize_glob(g) for g in (ep.get("owned_globs") or []) if normalize_glob(g)]
+        unique_ep_globs: list[str] = []
+        for g in raw_ep_globs:
+            if not any(globs_overlap(g, c) for c in epic_claimed):
+                epic_claimed.append(g)
+                unique_ep_globs.append(g)
+        if not unique_ep_globs:
+            unique_ep_globs.append(
+                _claim_unique_glob("", epic_claimed, "docs/rsi_epics", ep_key)
+            )
+        ep["owned_globs"] = unique_ep_globs
+
+        for sub in ep.get("sub_issues") or []:
+            sub_key = str(sub.get("key") or "sub")
+            raw_sub_globs = [normalize_glob(g) for g in (sub.get("owned_globs") or []) if normalize_glob(g)]
+            unique_sub_globs: list[str] = []
+            for g in raw_sub_globs:
+                if not any(globs_overlap(g, c) for c in sub_claimed):
+                    sub_claimed.append(g)
+                    unique_sub_globs.append(g)
+            if not unique_sub_globs:
+                unique_sub_globs.append(
+                    _claim_unique_glob("", sub_claimed, "docs/rsi_tasks", sub_key)
+                )
+            sub["owned_globs"] = unique_sub_globs
+
+    epic_overlaps = find_glob_overlaps([(str(ep.get("key")), list(ep.get("owned_globs") or [])) for ep in epics])
+    sub_items = [
+        (str(sub.get("key")), list(sub.get("owned_globs") or []))
+        for ep in epics
+        for sub in (ep.get("sub_issues") or [])
+    ]
+    sub_overlaps = find_glob_overlaps(sub_items)
+    if epic_overlaps or sub_overlaps:
+        raise ValueError(
+            f"Disjointness invariant violated: epic_overlaps={len(epic_overlaps)} sub_overlaps={len(sub_overlaps)}"
+        )
+
+    plan["disjointness_verified"] = True
+    return plan
+
+
+def build_wave_plan(
+    findings: list[dict[str, Any]],
+    *,
+    repo: str = "",
+    source_ops_dir: str = "",
+    min_frequency: int = 1,
+    generated_utc: str | None = None,
+) -> dict[str, Any]:
+    """Synthesize a gh_board-compatible disjoint next-wave plan from classified findings."""
+    now_iso = generated_utc or _utc_now_iso()
+    by_cat: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for f in findings:
+        by_cat[str(f.get("category") or "STALL_OR_REPEATED_ERROR")].append(f)
+
+    epics: list[dict[str, Any]] = []
+    for cat in DETECTOR_CATEGORIES:
+        cat_findings = by_cat.get(cat) or []
+        if not cat_findings:
+            continue
+        meta = _CATEGORY_META[cat]
+        cat_slug = _slugify(cat, 24)
+        ep_key = f"rsi-epic-{cat_slug}"
+        total_freq = sum(int(f.get("frequency") or 1) for f in cat_findings)
+        ep_prio = "P0" if any(f.get("severity") == "P0" for f in cat_findings) else str(meta["priority"])
+
+        pool = list(meta["sub_glob_pool"])
+        sub_issues: list[dict[str, Any]] = []
+        for idx, f in enumerate(cat_findings):
+            sig = str(f.get("signature") or f"{cat}-{idx}")
+            mc = str(f.get("mast_code") or "FM-1.1")
+            prio = str(f.get("severity") or ep_prio)
+            if prio not in ("P0", "P1", "P2"):
+                prio = "P1"
+            sub_key = f"rsi-{cat_slug}-{_slugify(sig, 20)}-{_stable_hash8(sig)}"
+            sub_glob = pool[idx] if idx < len(pool) else f"docs/rsi_tasks/{_slugify(sub_key, 36)}.md"
+            receipts = list(f.get("receipts") or [])
+            receipt_lines = "\n".join(f"- `{r}`" for r in receipts[:3]) or "- *(none)*"
+            body = (
+                f"## RSI Finding (`{mc}` — {MAST_CODES.get(mc, '')})\n\n"
+                f"- **Category:** `{cat}`\n"
+                f"- **Signature:** `{sig}`\n"
+                f"- **Frequency:** `{int(f.get('frequency') or 1)}`\n"
+                f"- **Owned Globs:** `{sub_glob}`\n\n"
+                f"### Evidence Receipts\n{receipt_lines}\n\n"
+                f"### Proposed Remediation\n{meta['remediation']}\n"
+            )
+            sub_issues.append({
+                "key": sub_key,
+                "title": f"[{mc}] {_short_text(str(f.get('title') or sig), 84)}",
+                "priority": prio,
+                "labels": ["type:bug", f"priority:{prio}", "level:L2"],
+                "status": "ready",
+                "owned_globs": [sub_glob],
+                "mast_code": mc,
+                "category": cat,
+                "frequency": int(f.get("frequency") or 1),
+                "body": body,
+            })
+
+        ep_body = (
+            f"## RSI Next-Wave Epic — `{cat}`\n\n"
+            f"- **Total Occurrences:** `{total_freq}` across `{len(sub_issues)}` finding(s)\n"
+            f"- **Primary Remediation:** {meta['remediation']}\n"
+            f"- **Generated UTC:** `{now_iso}`\n"
+        )
+        epics.append({
+            "key": ep_key,
+            "title": f"[RSI] {meta['title']} ({total_freq}x)",
+            "priority": ep_prio,
+            "labels": ["type:epic", f"priority:{ep_prio}", "level:L1"],
+            "status": "ready",
+            "owned_globs": list(meta["epic_globs"]),
+            "body": ep_body,
+            "sub_issues": sub_issues,
+        })
+
+    plan: dict[str, Any] = {
+        "schema_version": "1.0",
+        "repo": repo,
+        "generated_utc": now_iso,
+        "source_ops_dir": source_ops_dir,
+        "min_frequency": max(1, int(min_frequency)),
+        "disjointness_verified": False,
+        "epics": epics,
+        "standalone_issues": [],
+    }
+    return enforce_disjoint_plan(plan)
+
+
+def render_markdown_brief(report: dict[str, Any]) -> str:
+    """Render a high-SNR Markdown executive RSI brief."""
+    summary = report.get("summary") or {}
+    stats = report.get("artifact_stats") or {}
+    mast = report.get("mast_breakdown") or {}
+    findings = report.get("findings") or []
+    scars = report.get("scars") or []
+    plan = report.get("plan") or {}
+    disjoint = report.get("disjointness") or {}
+    epics = plan.get("epics") or []
+
+    lines: list[str] = [
+        "# Post-Wave RSI Proposal Brief",
+        "",
+        f"- **Generated UTC:** `{summary.get('generated_utc', '')}`",
+        f"- **Min Frequency Filter:** `{summary.get('min_frequency', 1)}`",
+        f"- **Raw Events / Findings:** `{summary.get('total_raw_events', 0)}` events / `{summary.get('total_raw_findings', 0)}` distinct",
+        f"- **Filtered Findings:** `{summary.get('total_filtered_findings', 0)}`",
+        f"- **Disjointness Verified:** `{disjoint.get('verified', False)}` (`epic_overlaps={disjoint.get('epic_overlaps', 0)}`, `sub_issue_overlaps={disjoint.get('sub_issue_overlaps', 0)}`)",
+        "",
+        "## Mined Artifact Counts",
+        "",
+        "| Artifact Type | Count |",
+        "| --- | ---: |",
+        f"| `DONE.json` | {stats.get('done_files', 0)} |",
+        f"| `pcp_card.json` | {stats.get('pcp_cards', 0)} |",
+        f"| Transcript JSONL | {stats.get('transcript_files', 0)} |",
+        f"| Graveyard JSONL (entries) | {stats.get('graveyard_files', 0)} ({stats.get('graveyard_entries', 0)}) |",
+        f"| `manifest_telemetry_*.json` | {stats.get('manifest_telemetry_files', 0)} |",
+        f"| Registry / Manifest JSON | {stats.get('registry_or_manifest_files', 0)} |",
+        f"| `SHIFT_HANDOFF.json` | {stats.get('shift_handoff_files', 0)} |",
+        f"| Hook Telemetry Files | {stats.get('hook_telemetry_files', 0)} |",
+        f"| Malformed / Partial Files | {stats.get('malformed_files', 0)} |",
+        "",
+        "## MAST Failure Breakdown (`FM-1.1`..`FM-3.3`)",
+        "",
+        "| MAST Code | Description | Count |",
+        "| --- | --- | ---: |",
+    ]
+    for code, desc in MAST_CODES.items():
+        lines.append(f"| `{code}` | {desc} | {mast.get(code, 0)} |")
+
+    lines.extend(["", "## Top Recurring Friction Items", ""])
+    if not findings:
+        lines.append("- *(none above min_frequency threshold)*")
+    else:
+        for f in findings[:15]:
+            rec = (f.get("receipts") or [""])[0]
+            lines.append(
+                f"- **[{f.get('severity', 'P1')}] `{f.get('mast_code')}` / `{f.get('category')}` ({f.get('frequency')}x):** "
+                f"{f.get('title')} — receipt: `{rec}`"
+            )
+
+    lines.extend(["", f"## Candidate Bi-Temporal Graveyard Scars (`{len(scars)}`)", ""])
+    if not scars:
+        lines.append("- *(none)*")
+    else:
+        for s in scars[:15]:
+            lines.append(
+                f"- `{s.get('id')}` (`{s.get('mast_code')}`, `{s.get('frequency')}x`, verified=`{s.get('receipt_verified')}`): "
+                f"{s.get('title')} -> `{s.get('remediation')}`"
+            )
+
+    lines.extend(["", f"## Proposed Disjoint Next-Wave Plan (`{len(epics)}` Epics)", ""])
+    if not epics:
+        lines.append("- *(no epics proposed)*")
+    else:
+        for ep in epics:
+            globs = ", ".join(f"`{g}`" for g in (ep.get("owned_globs") or []))
+            lines.append(f"### {ep.get('title')} (`{ep.get('priority')}` · {globs})")
+            for sub in ep.get("sub_issues") or []:
+                s_globs = ", ".join(f"`{g}`" for g in (sub.get("owned_globs") or []))
+                lines.append(f"- `{sub.get('key')}` (`{sub.get('priority')}`, {s_globs}): {sub.get('title')}")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def generate_report(
+    ops_dir: Path | str,
+    *,
+    min_frequency: int = 1,
+    repo: str = "",
+) -> dict[str, Any]:
+    """Run full deterministic mining -> classification -> scars -> disjoint plan pipeline."""
+    now_iso = _utc_now_iso()
+    mined = mine_ops_dir(ops_dir)
+    classified = classify_findings(mined, min_frequency=min_frequency)
+    scars = build_scars(classified["findings"], generated_utc=now_iso)
+    ops_label = Path(ops_dir).name or "ops"
+    plan = build_wave_plan(
+        classified["findings"],
+        repo=repo,
+        source_ops_dir=ops_label,
+        min_frequency=min_frequency,
+        generated_utc=now_iso,
+    )
+    epic_overlaps = find_glob_overlaps(
+        [(str(ep.get("key")), list(ep.get("owned_globs") or [])) for ep in plan["epics"]]
+    )
+    sub_overlaps = find_glob_overlaps(
+        [
+            (str(sub.get("key")), list(sub.get("owned_globs") or []))
+            for ep in plan["epics"]
+            for sub in (ep.get("sub_issues") or [])
+        ]
+    )
+
+    return {
+        "summary": {
+            "generated_utc": now_iso,
+            "min_frequency": classified["min_frequency"],
+            "total_raw_events": classified["total_raw_events"],
+            "total_raw_findings": classified["total_raw_findings"],
+            "total_filtered_findings": classified["total_filtered_findings"],
+            "scar_count": len(scars),
+            "epic_count": len(plan["epics"]),
+            "sub_issue_count": sum(len(ep.get("sub_issues") or []) for ep in plan["epics"]),
+            "malformed_files": mined["artifact_stats"]["malformed_files"],
+        },
+        "artifact_stats": mined["artifact_stats"],
+        "mast_breakdown": classified["mast_breakdown"],
+        "raw_mast_breakdown": classified["raw_mast_breakdown"],
+        "category_breakdown": classified["category_breakdown"],
+        "raw_category_breakdown": classified["raw_category_breakdown"],
+        "findings": classified["findings"],
+        "scars": scars,
+        "plan": plan,
+        "disjointness": {
+            "verified": not epic_overlaps and not sub_overlaps,
+            "epic_overlaps": len(epic_overlaps),
+            "sub_issue_overlaps": len(sub_overlaps),
+        },
+        "warnings": mined["warnings"],
+    }
+
+
+def _import_gh_board() -> Any:
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import gh_board  # type: ignore[import-not-found]
+    return gh_board
+
+
+def run_self_test() -> dict[str, Any]:
+    """Run standalone synthetic self-test covering mining, scars, disjointness, and gh_board."""
+    with tempfile.TemporaryDirectory(prefix="rsi_propose_selftest_") as tmp:
+        root = Path(tmp)
+        (root / "wave1" / "slot_ok").mkdir(parents=True)
+        (root / "wave1" / "slot_bad").mkdir(parents=True)
+        (root / ".ops").mkdir(parents=True)
+
+        # Valid DONE.json
+        (root / "wave1" / "slot_ok" / "DONE.json").write_text(
+            json.dumps({
+                "slot": "slot_ok",
+                "status": "completed",
+                "conversation_id": "cid-ok-1",
+                "deliverable_path": "wave1/slot_ok/deliverable.md",
+                "completed_utc": "2026-01-01T00:00:00Z",
+                "gh_issue_updated": True,
+                "pcp_level": "L2",
+                "pcp_role": "builder",
+                "model": "test-model",
+            }),
+            encoding="utf-8",
+        )
+        # Invalid DONE.json (missing keys, bad status, gh_issue_updated=false)
+        (root / "wave1" / "slot_bad" / "DONE.json").write_text(
+            json.dumps({
+                "slot": "slot_bad",
+                "status": "mystery_state",
+                "gh_issue_updated": False,
+            }),
+            encoding="utf-8",
+        )
+        # Malformed DONE.json
+        (root / "wave1" / "DONE.json").write_text("{broken json", encoding="utf-8")
+
+        # PCP card missing metadata
+        (root / "wave1" / "slot_bad" / "pcp_card.json").write_text(
+            json.dumps({"conversation_id": "cid-bad-1"}),
+            encoding="utf-8",
+        )
+        # Registry with missing conversation_id & model
+        (root / "wave1" / "l2_registry.json").write_text(
+            json.dumps({"conversations": [{"slot": "orphan_slot"}]}),
+            encoding="utf-8",
+        )
+        # Telemetry with L1 and L0 step blowups
+        (root / "wave1" / "manifest_telemetry_demo.json").write_text(
+            json.dumps({
+                "conversations": [
+                    {"conversation_id": "cid-l1", "pcp_level": "L1", "steps": 45},
+                    {"conversation_id": "cid-l0", "pcp_level": "L0", "steps": 185},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        # SHIFT_HANDOFF.json
+        (root / "wave1" / "SHIFT_HANDOFF.json").write_text(
+            json.dumps({
+                "conversation_id": "cid-l0",
+                "role_level": "L0",
+                "trigger_reasons": ["steps=170 >= 160"],
+            }),
+            encoding="utf-8",
+        )
+        # Hook telemetry with block/false_positive
+        (root / "wave1" / "hook_telemetry.json").write_text(
+            json.dumps({
+                "events": [
+                    {"hook": "impulse_gate", "decision": "block", "false_positive": True},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        # Transcript with repeated error, stall, and malformed line
+        (root / "wave1" / "transcript.jsonl").write_text(
+            "\n".join([
+                json.dumps({"content": "Error: connection refused while fetching fixture"}),
+                json.dumps({"content": "Error: connection refused while fetching fixture"}),
+                json.dumps({"content": "Task stalled and timed out waiting for lock"}),
+                "{partial json line",
+            ])
+            + "\n",
+            encoding="utf-8",
+        )
+        # Existing graveyard scar
+        (root / ".ops" / "graveyard.jsonl").write_text(
+            json.dumps({"id": "scar-prev", "title": "Prior FM-3.2", "mast_code": "FM-3.2"}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Full run (min_frequency=1)
+        report1 = generate_report(root, min_frequency=1, repo="acme/demo")
+        cats1 = {f["category"] for f in report1["findings"]}
+        missing_cats = set(DETECTOR_CATEGORIES) - cats1
+        assert not missing_cats, f"Missing detector categories in self-test: {missing_cats}"
+        assert report1["artifact_stats"]["malformed_files"] >= 2, "Expected malformed file tracking"
+        assert report1["disjointness"]["verified"] is True, "Plan must be disjoint"
+
+        # Verify scar bounds (< 800 chars)
+        assert report1["scars"], "Expected candidate scars"
+        for s in report1["scars"]:
+            line = _scar_json_line(s)
+            assert len(line) < MAX_SCAR_LINE_CHARS, f"Scar line too long ({len(line)})"
+            assert s["valid_to"] is None
+            assert s["mast_code"] in MAST_CODES
+
+        # Verify min_frequency filtering drops singletons
+        report2 = generate_report(root, min_frequency=2, repo="acme/demo")
+        assert report2["summary"]["total_filtered_findings"] < report1["summary"]["total_filtered_findings"]
+        assert all(f["frequency"] >= 2 for f in report2["findings"])
+
+        # Negative test for glob overlap detector + enforce_disjoint_plan repair
+        overlaps = find_glob_overlaps([("a", ["scripts/*.py"]), ("b", ["scripts/rsi_*.py"])])
+        assert overlaps, "Expected glob overlap detector to catch scripts/*.py vs scripts/rsi_*.py"
+        dirty_plan = {
+            "epics": [
+                {"key": "e1", "owned_globs": ["scripts/"], "sub_issues": [
+                    {"key": "s1", "owned_globs": ["scripts/a.py"]},
+                    {"key": "s2", "owned_globs": ["scripts/*.py"]},
+                ]},
+                {"key": "e2", "owned_globs": ["scripts/foo.py"], "sub_issues": []},
+            ]
+        }
+        repaired = enforce_disjoint_plan(dirty_plan)
+        assert repaired["disjointness_verified"] is True
+
+        # Verify gh_board.py compatibility
+        gh_board = _import_gh_board()
+        errs = gh_board.validate_wave_plan(report1["plan"])
+        assert not errs, f"gh_board.validate_wave_plan failed: {errs}"
+        dry = gh_board.apply_wave_plan(report1["plan"], repo="acme/demo", dry_run=True)
+        assert dry["dry_run"] is True and dry["repo"] == "acme/demo"
+
+        # Verify markdown brief renders cleanly
+        md = render_markdown_brief(report1)
+        assert "MAST Failure Breakdown" in md and "Proposed Disjoint Next-Wave Plan" in md
+
+        return {
+            "self_test": "PASS",
+            "categories_detected": sorted(cats1),
+            "raw_events": report1["summary"]["total_raw_events"],
+            "filtered_min1": report1["summary"]["total_filtered_findings"],
+            "filtered_min2": report2["summary"]["total_filtered_findings"],
+            "scar_count": len(report1["scars"]),
+            "max_scar_line_len": max(len(_scar_json_line(s)) for s in report1["scars"]),
+            "epic_count": len(report1["plan"]["epics"]),
+            "gh_board_dry_run": True,
+        }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Deterministic post-wave RSI forensics miner and disjoint wave-plan proposer.",
+    )
+    p.add_argument("--ops-dir", default="", help="Path to ops directory to mine recursively.")
+    p.add_argument("--out-plan", default="", help="Optional output path for next_wave_plan.json.")
+    p.add_argument("--out-md", default="", help="Optional output path for Markdown executive brief.")
+    p.add_argument("--out-scars", default="", help="Optional output path for candidate scars JSONL.")
+    p.add_argument("--min-frequency", type=int, default=1, help="Minimum finding frequency (default: 1).")
+    p.add_argument("--repo", default="", help="Target owner/repo for generated wave plan.")
+    p.add_argument("--json", action="store_true", help="Print full structured JSON report to stdout.")
+    p.add_argument("--self-test", action="store_true", help="Run standalone synthetic self-test and exit 0.")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        result = run_self_test()
+        print(json.dumps(result, indent=2))
+        return 0
+
+    if not args.ops_dir:
+        sys.stderr.write("error: --ops-dir is required unless --self-test is specified.\n")
+        return 2
+    ops_path = Path(args.ops_dir)
+    if not ops_path.exists() or not ops_path.is_dir():
+        sys.stderr.write(f"error: --ops-dir does not exist or is not a directory: {ops_path}\n")
+        return 2
+    if args.min_frequency < 1:
+        sys.stderr.write("error: --min-frequency must be >= 1.\n")
+        return 2
+
+    report = generate_report(ops_path, min_frequency=args.min_frequency, repo=args.repo)
+
+    if args.out_plan:
+        _atomic_write_text(Path(args.out_plan), json.dumps(report["plan"], indent=2) + "\n")
+    if args.out_md:
+        _atomic_write_text(Path(args.out_md), render_markdown_brief(report))
+    if args.out_scars:
+        scar_lines = [_scar_json_line(s) for s in report["scars"]]
+        body = ("\n".join(scar_lines) + "\n") if scar_lines else ""
+        _atomic_write_text(Path(args.out_scars), body)
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    elif not (args.out_plan or args.out_md or args.out_scars):
+        print(render_markdown_brief(report), end="")
+    else:
+        print(json.dumps(report["summary"], indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -171,7 +171,7 @@ class TestFractalTopologyGuard:
         })
         assert res_ag["decision"] == "deny"
         assert "src/engine.py" in res_ag["reason"]
-        assert "org_bus.py launch-one --level L1" in res_ag["reason"]
+        assert "fractalpus bus launch-one --level L1" in res_ag["reason"]
 
         # Move to: destination pointing at code file must also be denied
         move_patch = "\n".join([
@@ -188,7 +188,7 @@ class TestFractalTopologyGuard:
         })
         assert res_mv["hookSpecificOutput"]["permissionDecision"] == "deny"
         assert "pkg/renamed.py" in res_mv["hookSpecificOutput"]["permissionDecisionReason"]
-        assert "org_bus.py launch-one --level L2" in res_mv["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "fractalpus bus launch-one --level L2" in res_mv["hookSpecificOutput"]["permissionDecisionReason"]
 
         # Empty or headerless apply_patch does not crash or falsely deny
         res_empty = fractal_topology_guard.handle_payload({
@@ -206,7 +206,7 @@ class TestFractalTopologyGuard:
         l0_roles = "<chief_of_staff|researcher|architect|builder|coordinator|verifier|integrator|skeptic>"
         l1_roles = "<chief_of_staff|researcher|architect|builder|verifier|integrator|skeptic>"
         for lvl, target, roles in (("L0", "L1", l0_roles), ("L1", "L2", l1_roles)):
-            expected_cmd = f"org_bus.py launch-one --level {target} --role {roles} --auto-role-layer"
+            expected_cmd = f"fractalpus bus launch-one --level {target} --role {roles} --auto-role-layer"
             for tool_name in ("swarm", "default_api:swarm", "tools/swarm", "mcp_swarm"):
                 deny = fractal_topology_guard.handle_payload({
                     "cwd": cwd,
@@ -279,7 +279,7 @@ class TestFractalTopologyGuard:
                 "toolCall": {"name": "swarm", "args": {"action": "add", "name": "bypass"}},
             })
             assert deny["decision"] == "deny", f"{lvl} unexpectedly allowed: {deny}"
-            assert f"org_bus.py launch-one --level {target} --role {roles} --auto-role-layer" in deny["reason"]
+            assert f"fractalpus bus launch-one --level {target} --role {roles} --auto-role-layer" in deny["reason"]
 
         # enforce_topology_hook: false kill-switch remains respected
         (ops / "fractalpus.json").write_text(
@@ -319,7 +319,7 @@ class TestFractalTopologyGuard:
                 "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
             })
             assert deny["decision"] == "deny", f"{raw_lvl!r} not denied: {deny}"
-            assert f"org_bus.py launch-one --level {expected_target}" in deny["reason"]
+            assert f"fractalpus bus launch-one --level {expected_target}" in deny["reason"]
 
         # Missing/unregistered conversationId resolves to L0 -> denied
         unreg = fractal_topology_guard.handle_payload({
@@ -328,14 +328,14 @@ class TestFractalTopologyGuard:
             "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
         })
         assert unreg["decision"] == "deny", unreg
-        assert "org_bus.py launch-one --level L1" in unreg["reason"]
+        assert "fractalpus bus launch-one --level L1" in unreg["reason"]
 
         missing_cid = fractal_topology_guard.handle_payload({
             "cwd": cwd,
             "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
         })
         assert missing_cid["decision"] == "deny", missing_cid
-        assert "org_bus.py launch-one --level L1" in missing_cid["reason"]
+        assert "fractalpus bus launch-one --level L1" in missing_cid["reason"]
 
         # Exception in resolve_shift_card fails closed to L0 -> denied
         def _boom(**_kwargs: Any) -> Any:
@@ -348,7 +348,7 @@ class TestFractalTopologyGuard:
             "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
         })
         assert exc_deny["decision"] == "deny", exc_deny
-        assert "org_bus.py launch-one --level L1" in exc_deny["reason"]
+        assert "fractalpus bus launch-one --level L1" in exc_deny["reason"]
 
     def test_codex_and_antigravity_payload_formats(self, tmp_path: Path) -> None:
         repo = tmp_path / "fmt_repo"
@@ -380,7 +380,7 @@ class TestFractalTopologyGuard:
         })
         assert cx_deny["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
         assert cx_deny["hookSpecificOutput"]["permissionDecision"] == "deny"
-        assert "org_bus.py launch-one --level L1" in cx_deny["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "fractalpus bus launch-one --level L1" in cx_deny["hookSpecificOutput"]["permissionDecisionReason"]
 
         cx_allow = fractal_topology_guard.handle_payload({
             "cwd": cwd,
@@ -536,7 +536,7 @@ class TestFractalTopologyGuard:
             msg = rem["injectSteps"][0]["systemMessage"]["systemMessage"]
             assert "[FRACTAL-TOPOLOGY GUARD]" in msg
             assert f"Active caller level is {lvl}" in msg
-            assert "gh_board.py" in msg
+            assert "fractalpus board" in msg
             assert rem["terminationBehavior"] == ""
             assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 1}) == {}
 
@@ -553,7 +553,7 @@ class TestFractalTopologyGuard:
         assert len(l2_msg.splitlines()) == 4
         assert "escape hatch" in l2_msg.lower()
         assert "invoke_subagent" in l2_msg and "swarm" in l2_msg
-        assert "org_bus.py launch-one --level L3" in l2_msg
+        assert "fractalpus bus launch-one --level L3" in l2_msg
         assert "verifier" in l2_msg.lower()
         assert l2_rem["terminationBehavior"] == ""
         assert fractal_topology_guard.handle_payload({
@@ -592,7 +592,7 @@ class TestFractalTopologyGuard:
             raw_bytes_prefix=b"\xef\xbb\xbf",
         )
         assert l1_swarm_deny["decision"] == "deny"
-        assert "org_bus.py launch-one --level L2 --role " in l1_swarm_deny["reason"]
+        assert "fractalpus bus launch-one --level L2 --role " in l1_swarm_deny["reason"]
         assert "--auto-role-layer" in l1_swarm_deny["reason"]
 
         _, empty_out = _run_hook_cli("fractal_topology_guard.py", "", cwd=repo)
@@ -653,7 +653,7 @@ class TestFractalTopologyGuard:
                 "toolCall": {"name": "write_file", "args": {"Path": str(evil_ops / "src" / "app.py")}},
             })
             assert deny_spoof["decision"] == "deny", f"{lvl} spoof allowed: {deny_spoof}"
-            assert "org_bus.py launch-one --level" in deny_spoof["reason"]
+            assert "fractalpus bus launch-one --level" in deny_spoof["reason"]
 
             # Traversal escaping ext_ops into ext_ops_evil must be DENIED
             deny_esc = fractal_topology_guard.handle_payload({
@@ -729,7 +729,7 @@ class TestFractalTopologyGuard:
                     "toolCall": {"name": "edit_file", "args": {"Path": bad}},
                 })
                 assert res["decision"] == "deny", f"{lvl} unexpectedly allowed {bad!r}: {res}"
-                assert f"org_bus.py launch-one --level {expected_next}" in res["reason"]
+                assert f"fractalpus bus launch-one --level {expected_next}" in res["reason"]
 
     def test_missing_target_path_fail_closed_for_direct_edit_tools(self, tmp_path: Path) -> None:
         repo = tmp_path / "missing_target_repo"
@@ -755,7 +755,7 @@ class TestFractalTopologyGuard:
                         "toolCall": {"name": tool_name, "args": bad_args},
                     })
                     assert res["decision"] == "deny", f"{lvl} {tool_name} {bad_args}: {res}"
-                    assert f"org_bus.py launch-one --level {expected_next}" in res["reason"]
+                    assert f"fractalpus bus launch-one --level {expected_next}" in res["reason"]
                     assert "--auto-role-layer" in res["reason"]
 
                 ok_l2 = fractal_topology_guard.handle_payload({
@@ -798,7 +798,7 @@ class TestFractalTopologyGuard:
                 "toolCall": {"name": "write_file", "args": {"Path": str(repo / "src" / "app.py")}},
             })
             assert deny_eq["decision"] == "deny", f"{lvl} artifact==ws_root allowed src/app.py: {deny_eq}"
-            assert "org_bus.py launch-one --level" in deny_eq["reason"]
+            assert "fractalpus bus launch-one --level" in deny_eq["reason"]
 
             # artifactDirectoryPath == parent(ws_root) must NOT allow writing src/app.py
             deny_parent = fractal_topology_guard.handle_payload({
@@ -931,7 +931,7 @@ class TestFractalTopologyGuard:
         })
         nudge_msg = nudge["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert "[FRACTAL-TOPOLOGY L2->L3 NUDGE]" in nudge_msg
-        assert "org_bus.py launch-one --level L3" in nudge_msg
+        assert "fractalpus bus launch-one --level L3" in nudge_msg
         assert "invoke_subagent" in nudge_msg
         assert "verifier" in nudge_msg.lower()
         assert json.loads(state_file.read_text(encoding="utf-8"))["pending_nudge"] is False
@@ -1126,6 +1126,134 @@ class TestFractalTopologyGuard:
                 "toolCall": {"name": "run_command", "args": {"CommandLine": ok_cmd}},
             })
             assert ok_res == {"decision": "allow"}, (ok_cmd, ok_res)
+
+    def test_hook_templates_use_fractalpus_cli_and_no_legacy_prefix(self, tmp_path: Path) -> None:
+        repo = tmp_path / "cli_tmpl_repo"
+        repo.mkdir()
+        cwd = str(repo)
+        topo = fractal_topology_guard._load_topology(repo)
+
+        # PreInvocation reminders for L0, L1, L2
+        for lvl in ("L0", "L1"):
+            rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0})
+            msg = rem["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert "fractalpus bus launch-one --level" in msg
+            assert "fractalpus board" in msg
+            assert "python -B scripts/org_bus.py" not in msg
+            assert "gh_board.py" not in msg
+
+        l2_art = tmp_path / "cli_tmpl_l2_art"
+        l2_rem = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(l2_art),
+            "invocationNum": 0,
+        })
+        l2_msg = l2_rem["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "fractalpus bus launch-one --level L3" in l2_msg
+        assert "python -B scripts/org_bus.py" not in l2_msg
+
+        # build_guard_message variants
+        for kind in ("reminder", "swarm_add", "direct_edit"):
+            built = fractal_topology_guard.build_guard_message("L0", kind, "src/app.py", topo)
+            assert "fractalpus bus launch-one --level L1" in built
+            assert "fractalpus board" in built
+            assert "python -B scripts/org_bus.py" not in built
+            assert "gh_board.py" not in built
+
+        # nudge & strict block messages
+        sample_state = {"edited_files": ["src/a.py", "tests/test_a.py"], "concern_buckets": ["code", "tests"]}
+        nudge_msg = fractal_topology_guard._build_l2_pending_nudge(sample_state, topo)
+        strict_msg = fractal_topology_guard._build_l2_strict_block_message(sample_state, topo)
+        for text in (nudge_msg, strict_msg):
+            assert "fractalpus bus launch-one --level L3" in text
+            assert "python -B scripts/org_bus.py" not in text
+
+    def test_legacy_org_bus_and_fractalpus_bus_both_detected_for_l3_and_l4(self, tmp_path: Path) -> None:
+        repo = tmp_path / "compat_det_repo"
+        repo.mkdir()
+        cwd = str(repo)
+
+        for cmd in (
+            "python -B scripts/org_bus.py launch-one --level L3 --role builder",
+            "fractalpus bus launch-one --level L3 --role builder",
+        ):
+            is_del, is_verif = fractal_topology_guard._is_l3_delegation_call(
+                "run_command", {"CommandLine": cmd}
+            )
+            assert is_del is True and is_verif is False, (cmd, is_del, is_verif)
+
+        for cmd in (
+            "python -B scripts/org_bus.py launch-one --level L3 --role verifier",
+            "fractalpus bus launch-one --level L3 --role verifier",
+        ):
+            is_del, is_verif = fractal_topology_guard._is_l3_delegation_call(
+                "run_command", {"CommandLine": cmd}
+            )
+            assert is_del is True and is_verif is True, (cmd, is_del, is_verif)
+
+        for cmd in (
+            "python -B scripts/org_bus.py launch-one --level L4 --role builder",
+            "fractalpus bus launch-one --level L4 --role builder",
+        ):
+            res = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": "L3",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            })
+            assert res["decision"] == "deny", (cmd, res)
+            assert "HARD BLOCK: Depth > L3 (L4+) is forbidden" in res["reason"]
+
+    def test_portfolio_pulse_excludes_retired_and_archived_shift_cards(self, tmp_path: Path) -> None:
+        repo = tmp_path / "pulse_repo"
+        repo.mkdir()
+        shifts_dir = tmp_path / "shifts"
+        shifts_dir.mkdir()
+        ops_rt = tmp_path / "ops_rt"
+        (ops_rt / "wave6").mkdir(parents=True)
+        (ops_rt / "archive").mkdir(parents=True)
+
+        # Only 1 truly active shift card
+        (shifts_dir / "active_1.json").write_text(
+            json.dumps({"conversation_id": "cid-active-1", "status": "active"}),
+            encoding="utf-8",
+        )
+        # Excluded shift cards
+        (shifts_dir / "retired_status.json").write_text(
+            json.dumps({"conversation_id": "cid-ret-status", "status": "retired"}),
+            encoding="utf-8",
+        )
+        (shifts_dir / "retired_utc.json").write_text(
+            json.dumps({"conversation_id": "cid-ret-utc", "status": "active", "retired_utc": "2026-12-18T12:00:00Z"}),
+            encoding="utf-8",
+        )
+        (shifts_dir / "archived_flag.json").write_text(
+            json.dumps({"conversation_id": "cid-archived", "status": "active", "archived": True}),
+            encoding="utf-8",
+        )
+        (shifts_dir / "archive").mkdir()
+        (shifts_dir / "archive" / "old_active.json").write_text(
+            json.dumps({"conversation_id": "cid-old-active", "status": "active"}),
+            encoding="utf-8",
+        )
+        # Excluded manifests (archived flag & archive dir)
+        (ops_rt / "wave6" / "manifest_archived.json").write_text(
+            json.dumps({"status": "active", "archived": True, "conversations": [{"conversation_id": "cid-m-arch", "slot": "a"}]}),
+            encoding="utf-8",
+        )
+        (ops_rt / "archive" / "manifest_old.json").write_text(
+            json.dumps({"status": "active", "conversations": [{"conversation_id": "cid-m-old", "slot": "o"}]}),
+            encoding="utf-8",
+        )
+
+        pulse = fractal_topology_guard.evaluate_portfolio_pulse(
+            repo,
+            cfg={"paths": {"shifts_dir": str(shifts_dir), "ops_runtime_dir": str(ops_rt)}},
+            commits=["fix(a): one (#1)", "fix(b): two (#2)", "fix(c): three (#3)"],
+        )
+        assert pulse["active_shifts"] == 1, pulse
+        assert pulse["state"] == "thrashing_warning", pulse
+        assert "active_shifts=1<2" in pulse["reason"], pulse
 
 
 # =============================================================================

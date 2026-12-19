@@ -39,6 +39,38 @@ _HYGIENE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_ambient_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent machine-local user configs and ambient env vars from leaking into tests."""
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "nonexistent_user_config.json"))
+    monkeypatch.setenv("PLUGIN_ROOT", str(REPO_ROOT))
+    for var in (
+        "FRACTALPUS_CONFIG",
+        "FRACTALPUS_GITHUB_REPO",
+        "FRACTALPUS_MODEL_L0",
+        "FRACTALPUS_MODEL_L1",
+        "FRACTALPUS_MODEL_L2",
+        "FRACTALPUS_MODEL_WORKER",
+        "FRACTALPUS_MODEL_SUBAGENT",
+        "FRACTALPUS_MODEL_PEER_SNIPER",
+        "FRACTALPUS_PEER_SNIPER_EFFORT",
+        "FRACTALPUS_BANNED_MODELS",
+        "FRACTALPUS_WORKTREE_ROOT",
+        "FRACTALPUS_OPS_RUNTIME_DIR",
+        "FRACTALPUS_CURRENT_STATE_PATH",
+        "FRACTALPUS_SHIFTS_DIR",
+        "FRACTALPUS_LEVEL",
+        "PCP_LEVEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+def _empty_workspace(tmp_path: Path) -> Path:
+    empty = tmp_path / "empty_workspace"
+    empty.mkdir(parents=True, exist_ok=True)
+    return empty
+
+
 def _run_cli(*args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["FRACTALPUS_ROOT"] = str(REPO_ROOT)
@@ -55,25 +87,26 @@ def _run_cli(*args: str, env_extra: dict[str, str] | None = None, cwd: Path | No
     )
 
 
-def test_default_config_loads_cleanly() -> None:
-    cfg = config_loader.load_config(cwd=REPO_ROOT, plugin_root=REPO_ROOT)
+def test_default_config_loads_cleanly(tmp_path: Path) -> None:
+    empty = _empty_workspace(tmp_path)
+    cfg = config_loader.load_config(cwd=empty, plugin_root=REPO_ROOT)
     assert isinstance(cfg, dict)
     models = cfg.get("models")
     assert isinstance(models, dict)
     for tier in ("l0", "l1", "l2", "worker", "subagent", "peer_sniper"):
         assert isinstance(models.get(tier), str) and models[tier].strip(), f"missing model tier: {tier}"
-    sb = config_loader.resolve_shift_budgets(cwd=REPO_ROOT, cfg=cfg)
+    sb = config_loader.resolve_shift_budgets(cwd=empty, cfg=cfg)
     assert sb["yellow_steps"] > 0
     assert sb["red_steps"] > sb["yellow_steps"]
     assert sb["pcp_rotation_compactions"] >= 1
     assert cfg.get("github", {}).get("peer_swarms") == []
-    gh = config_loader.resolve_github(cwd=REPO_ROOT, cfg=cfg)
+    gh = config_loader.resolve_github(cwd=empty, cfg=cfg)
     assert gh["repo"] == ""
     assert gh["enforce_issue_binding"] is True
     assert gh["require_sub_issues_per_wave"] is True
     assert set(gh["labels"]) == {"status", "level", "priority", "type"}
     assert "status:blocked" in gh["labels"]["status"]
-    assert config_loader.resolve_peer_swarms(cwd=REPO_ROOT, cfg=cfg) == []
+    assert config_loader.resolve_peer_swarms(cwd=empty, cfg=cfg) == []
 
 
 def test_single_source_config_propagates_to_runtime_modules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -244,7 +277,8 @@ def test_cli_models_set_updates_atomically(tmp_path: Path) -> None:
 
 
 def test_cli_preset_list_and_apply(tmp_path: Path) -> None:
-    list_proc = _run_cli("preset", "--list")
+    empty = _empty_workspace(tmp_path)
+    list_proc = _run_cli("preset", "--list", cwd=empty)
     assert list_proc.returncode == 0, list_proc.stderr
     assert "balanced" in list_proc.stdout
     assert "budget-fast" in list_proc.stdout
@@ -285,8 +319,9 @@ def test_cli_doctor_json(tmp_path: Path) -> None:
     assert by_name["github_board"]["status"] == "PASS", by_name["github_board"]
 
 
-def test_default_topology_config_presets_and_pcp_headers() -> None:
-    topo = config_loader.resolve_topology(cwd=REPO_ROOT)
+def test_default_topology_config_presets_and_pcp_headers(tmp_path: Path) -> None:
+    empty = _empty_workspace(tmp_path)
+    topo = config_loader.resolve_topology(cwd=empty)
     assert topo["fanout_law"] == {"L0": "org_bus:L1", "L1": "org_bus:L2", "L2": "swarm:worker"}
     assert topo["enforce_topology_hook"] is True
     assert topo["forbid_direct_code_edits_at"] == ["L0", "L1"]
@@ -299,7 +334,7 @@ def test_default_topology_config_presets_and_pcp_headers() -> None:
         data = json.loads((REPO_ROOT / "examples" / preset_name).read_text(encoding="utf-8"))
         assert data.get("topology") == topo, preset_name
 
-    tv = config_loader.template_vars(cwd=REPO_ROOT)
+    tv = config_loader.template_vars(cwd=empty)
     assert tv["MAX_PARALLEL_L1"] == "8"
     assert tv["MAX_PARALLEL_L2_PER_L1"] == "6"
     assert tv["MAX_WORKERS_PER_L2"] == "5"
@@ -310,7 +345,7 @@ def test_default_topology_config_presets_and_pcp_headers() -> None:
         ("l2.md", 'swarm{action:"add"'),
     ):
         raw = (REPO_ROOT / "pcp" / "levels" / lvl).read_text(encoding="utf-8")
-        rendered = config_loader.render_template_vars(raw, cwd=REPO_ROOT)
+        rendered = config_loader.render_template_vars(raw, cwd=empty)
         assert needle in rendered, lvl
         assert "WHY Fractalpus Parallelism Works" in rendered, lvl
         assert "{{MAX_PARALLEL_" not in rendered, lvl
@@ -438,7 +473,8 @@ def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
 
 def test_resolve_github_overrides_and_legacy_compat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FRACTALPUS_GITHUB_REPO", raising=False)
-    default_gh = config_loader.resolve_github(cwd=REPO_ROOT)
+    empty = _empty_workspace(tmp_path)
+    default_gh = config_loader.resolve_github(cwd=empty)
     assert default_gh["repo"] == ""
     assert default_gh["enforce_issue_binding"] is True
     assert default_gh["require_sub_issues_per_wave"] is True

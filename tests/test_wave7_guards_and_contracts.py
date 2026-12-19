@@ -1,7 +1,8 @@
-"""Wave 7 guard & contract test suite (Mode A L3 `l3_guard`, Epic #110 / Sub-Issue #112).
+"""Wave 7 guard & contract test suite (Mode A L3 `l3_guard`, Epic #110 / Sub-Issues #112, #113).
 
 Pure `tmp_path`, MIT-clean. Mixes real-subprocess stdin/stdout E2E checks with targeted in-process
-unit checks of `hooks/fractal_topology_guard.py` and `hooks/session_start.py`.
+unit checks of `hooks/fractal_topology_guard.py`, `hooks/session_start.py`, and
+`hooks/pcp_recovery_hook.py`.
 
 Covers:
   1. Immutable `contract.sha256` lock (+ L1/L0 unlock tokens with Reason + Expiry)
@@ -12,6 +13,7 @@ Covers:
   6. Astra P1-B6 cross-process RMW serialization + Windows `os.replace` retry
   7. Astra P2 hardening (L4 regex exclusions / bypasses, `\\\\?\\` prefixes, `hooks.json` portability)
   8. Wave 6F regression smoke (leaf-worker inheritance, fail-closed missing apply_patch target)
+  9. `pcp_recovery_hook` deterministic compaction sidecar flush, P1-B2/B4/B5/B6 & P2 edge cases (#113)
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -39,6 +42,7 @@ for _p in (str(SCRIPTS_DIR), str(HOOKS_DIR)):
 
 import fractal_topology_guard as guard  # noqa: E402
 import pcp_engine  # noqa: E402
+import pcp_recovery_hook as hook  # noqa: E402
 
 SHA = "a" * 64
 PULSE_L2 = "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | delegate via fractalpus bus launch-one --level L3 (L2->L3 Mode A/B)"
@@ -755,3 +759,660 @@ class TestWave6FRegressionSmoke:
             assert res["decision"] == "deny", (level, args, res)
         res = _call(repo, level, "edit_file", {})
         assert res["decision"] == "deny"
+
+
+# =========================================================================== 9. pcp_recovery_hook (#113)
+
+
+def _isolate_tempdir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    isolated = tmp_path / "_tmp"
+    isolated.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(isolated))
+    return isolated
+
+
+def _setup_linked_worktree(tmp_path: Path) -> tuple[Path, Path]:
+    """Create a primary repo root and a linked worktree layout under tmp_path."""
+    primary = tmp_path / "primary_repo"
+    wt_gitdir = primary / ".git" / "worktrees" / "wt1"
+    wt_gitdir.mkdir(parents=True, exist_ok=True)
+    (wt_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+
+    linked_wt = tmp_path / "linked_wt1"
+    linked_wt.mkdir(parents=True, exist_ok=True)
+    (linked_wt / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+    return primary, linked_wt
+
+
+def _write_jsonl(path: Path, records: list[dict[str, Any]], *, append: bool = False) -> None:
+    mode = "a" if append else "w"
+    with path.open(mode, encoding="utf-8", newline="\n") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec) + "\n")
+
+
+def _read_sidecar(done_sentinel: Path, conv_id: str) -> dict[str, Any]:
+    sidecar = done_sentinel.parent / f"manifest_telemetry_{hook._safe_cid(conv_id)}.json"
+    return json.loads(sidecar.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# 9.1. Deterministic compaction sidecar flush & linked worktree persistence
+# ---------------------------------------------------------------------------
+
+def test_compaction_sidecar_flush_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_tempdir(monkeypatch, tmp_path)
+    primary, linked_wt = _setup_linked_worktree(tmp_path)
+    resolved = pcp_engine.resolve_primary_repo_root(linked_wt)
+    assert resolved is not None and pcp_engine.paths_equal(resolved, primary)
+
+    ops_dir = tmp_path / "ops_shift"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    done_sentinel = ops_dir / "DONE.json"
+    sidecar_path = ops_dir / f"manifest_telemetry_{hook._safe_cid('conv-wt-flush')}.json"
+    art_dir = tmp_path / "art"
+    transcript = tmp_path / "transcript.jsonl"
+    cid = "conv-wt-flush"
+
+    pcp_engine.mint_shift_card(
+        conversation_id=cid,
+        level="L2",
+        role="builder",
+        slot="l2_wt_flush",
+        parent_conversation_id="conv-l1",
+        workspace_root=primary,
+        done_sentinel=str(done_sentinel),
+        custom_pins=["Flush sidecar on every checkpoint"],
+        strict_index=True,
+    )
+
+    payload = {
+        "conversationId": cid,
+        "transcriptPath": str(transcript),
+        "artifactDirectoryPath": str(art_dir),
+        "cwd": str(linked_wt),
+        "invocationNum": 1,
+        "initialNumSteps": 10,
+    }
+
+    # CP #1
+    _write_jsonl(
+        transcript,
+        [{"step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "cp1"}],
+    )
+    r1 = hook.handle_pre_invocation(payload)
+    assert len(r1.get("injectSteps", [])) == 1
+    assert sidecar_path.is_file()
+    sc1 = _read_sidecar(done_sentinel, cid)
+    assert sc1["conversations"][0]["compactions"] == 1
+
+    # Simulate stale telemetry_emitted_sig matching the upcoming CP #2 snapshot AND delete sidecar
+    # to prove a new checkpoint transition still deterministically flushes the sidecar.
+    state_paths = hook._primary_and_fallback_state_files(payload)
+    st = hook._load_state(state_paths, cid, str(transcript))
+    predicted = dict(st)
+    predicted["compactions"] = 2
+    predicted["steps"] = 25
+    pred_sig = json.dumps(
+        hook.build_telemetry_snapshot(predicted, cid), sort_keys=True, separators=(",", ":")
+    )
+    st["telemetry_emitted_sig"] = pred_sig
+    hook._save_state(state_paths, st)
+    sidecar_path.unlink()
+
+    # CP #2
+    _write_jsonl(
+        transcript,
+        [{"step_index": 25, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "cp2"}],
+        append=True,
+    )
+    r2 = hook.handle_pre_invocation(dict(payload, invocationNum=2, initialNumSteps=25))
+    assert len(r2.get("injectSteps", [])) == 1
+    assert sidecar_path.is_file(), "CP #2 must deterministically flush manifest_telemetry_<cid>.json"
+    sc2 = _read_sidecar(done_sentinel, cid)
+    assert sc2["conversations"][0]["compactions"] == 2
+
+
+# ---------------------------------------------------------------------------
+# 9.2. Astra P1-B2 — Fresher fallback state beats stale primary
+# ---------------------------------------------------------------------------
+
+def test_fresher_fallback_state_beats_stale_primary(tmp_path: Path) -> None:
+    cid = "conv-p1-b2"
+    transcript_path = str(tmp_path / "transcript.jsonl")
+    primary = tmp_path / "primary" / ".pcp_state.json"
+    fallback = tmp_path / "fallback" / ".pcp_state.json"
+
+    stale_primary = hook._default_state(cid, transcript_path)
+    stale_primary.update(
+        {
+            "last_offset": 100,
+            "checkpoint_count": 0,
+            "checkpoint_ids": [],
+            "injected_checkpoint_ids": [],
+            "steps": 2,
+            "fingerprint": "stale",
+        }
+    )
+    fresher_fallback = hook._default_state(cid, transcript_path)
+    fresher_fallback.update(
+        {
+            "last_offset": 500,
+            "checkpoint_count": 1,
+            "checkpoint_ids": ["step:10"],
+            "injected_checkpoint_ids": ["step:10"],
+            "steps": 12,
+            "fingerprint": "fresh",
+        }
+    )
+    hook._atomic_write_json(primary, stale_primary)
+    hook._atomic_write_json(fallback, fresher_fallback)
+
+    loaded = hook._load_state([primary, fallback], cid, transcript_path)
+    assert loaded["last_offset"] == 500
+    assert loaded["steps"] == 12
+    assert loaded["checkpoint_ids"] == ["step:10"]
+    assert loaded["injected_checkpoint_ids"] == ["step:10"]
+
+
+def test_state_load_tie_break_prefers_primary(tmp_path: Path) -> None:
+    cid = "conv-p1-b2-tie"
+    transcript_path = str(tmp_path / "transcript.jsonl")
+    primary = tmp_path / "primary.json"
+    fallback = tmp_path / "fallback.json"
+
+    base = hook._default_state(cid, transcript_path)
+    base.update(
+        {
+            "last_offset": 250,
+            "checkpoint_count": 1,
+            "checkpoint_ids": ["step:5"],
+            "injected_checkpoint_ids": ["step:5"],
+            "steps": 7,
+        }
+    )
+    prim_data = dict(base, fingerprint="from-primary")
+    fb_data = dict(base, fingerprint="from-fallback")
+    hook._atomic_write_json(primary, prim_data)
+    hook._atomic_write_json(fallback, fb_data)
+
+    loaded = hook._load_state([primary, fallback], cid, transcript_path)
+    assert loaded["fingerprint"] == "from-primary"
+
+
+def test_state_load_ignores_corrupt_fallback(tmp_path: Path) -> None:
+    cid = "conv-p1-b2-corrupt"
+    transcript_path = str(tmp_path / "transcript.jsonl")
+    primary = tmp_path / "primary.json"
+    fallback = tmp_path / "fallback.json"
+
+    prim_data = hook._default_state(cid, transcript_path)
+    prim_data.update({"last_offset": 120, "steps": 4, "checkpoint_count": 0})
+    hook._atomic_write_json(primary, prim_data)
+    fallback.write_text("{not valid json!!!", encoding="utf-8")
+
+    loaded = hook._load_state([primary, fallback], cid, transcript_path)
+    assert loaded["last_offset"] == 120
+    assert loaded["steps"] == 4
+
+
+# ---------------------------------------------------------------------------
+# 9.3. Astra P1-B4 — Windows path normalization
+# ---------------------------------------------------------------------------
+
+def test_windows_path_normalization_preserves_state_and_prevents_double_inject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_tempdir(monkeypatch, tmp_path)
+    cid = "conv-p1-b4"
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    art_dir = tmp_path / "art"
+    sub = tmp_path / "bar"
+    sub.mkdir(parents=True, exist_ok=True)
+    transcript = sub / "transcript.jsonl"
+    _write_jsonl(
+        transcript,
+        [{"step_index": 30, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "cp30"}],
+    )
+
+    pcp_engine.mint_shift_card(
+        conversation_id=cid,
+        level="L2",
+        role="builder",
+        slot="l2_p1_b4",
+        parent_conversation_id="conv-l1",
+        workspace_root=repo,
+        custom_pins=["Normalize Windows paths"],
+        strict_index=True,
+    )
+
+    # Build forward-slash lowercase-drive variant with redundant "foo/.." segment.
+    fwd = transcript.resolve().as_posix()
+    if len(fwd) >= 2 and fwd[1] == ":":
+        fwd_variant = fwd[0].lower() + fwd[1:]
+    else:
+        fwd_variant = fwd
+    parent_fwd, name = fwd_variant.rsplit("/", 1)
+    saved_path_str = f"{parent_fwd}/foo/../{name}"
+
+    # Build backslash uppercase-drive variant with redundant ".\".
+    win_variant = str(transcript.resolve())
+    if len(win_variant) >= 2 and win_variant[1] == ":":
+        win_variant = win_variant[0].upper() + win_variant[1:]
+    parent_win, win_name = win_variant.rsplit("\\", 1) if "\\" in win_variant else win_variant.rsplit("/", 1)
+    sep = "\\" if "\\" in win_variant else "/"
+    lookup_path_str = f"{parent_win}{sep}.{sep}{win_name}"
+
+    save_payload = {
+        "conversationId": cid,
+        "transcriptPath": saved_path_str,
+        "artifactDirectoryPath": str(art_dir),
+        "cwd": str(repo),
+        "invocationNum": 0,
+        "initialNumSteps": 30,
+    }
+    first_res = hook.handle_pre_invocation(save_payload)
+    assert len(first_res.get("injectSteps", [])) == 1
+
+    state_paths = hook._primary_and_fallback_state_files(save_payload)
+    loaded = hook._load_state(state_paths, cid, lookup_path_str)
+    assert loaded["last_offset"] > 0
+    assert "step:30" in loaded["injected_checkpoint_ids"]
+
+    lookup_payload = dict(save_payload, transcriptPath=lookup_path_str, invocationNum=1)
+    second_res = hook.handle_pre_invocation(lookup_payload)
+    assert second_res == {}, f"Expected debounce, got double-inject: {second_res}"
+
+
+# ---------------------------------------------------------------------------
+# 9.4. Astra P1-B5 — Preserve [SHIFT_ROTATION_TRIGGER] under tight budgets
+# ---------------------------------------------------------------------------
+
+def test_append_compaction_trail_preserves_rotation_trigger_tight_budget() -> None:
+    base_text = (
+        "Header context\n\n"
+        "## [SHIFT_ROTATION_TRIGGER]\n"
+        "Excellent work. Your shift is over. The mission continues."
+    )
+    trail = "## Anchored Compaction Trail\n" + ("- item " * 120)
+    assert len(trail) > 750
+
+    res = hook._append_compaction_trail(base_text, trail, max_chars=512)
+    assert len(res) <= 512
+    assert "[SHIFT_ROTATION_TRIGGER]" in res
+
+
+def test_append_compaction_trail_preserves_bare_rotation_trigger_and_tiny_budget() -> None:
+    base_text = "Header context\n\n[SHIFT_ROTATION_TRIGGER]\nRotate immediately."
+    trail = "## Anchored Compaction Trail\n" + ("- item " * 120)
+    assert len(trail) > 750
+
+    res_512 = hook._append_compaction_trail(base_text, trail, max_chars=512)
+    assert len(res_512) <= 512
+    assert "[SHIFT_ROTATION_TRIGGER]" in res_512
+
+    res_40 = hook._append_compaction_trail(base_text, trail, max_chars=40)
+    assert len(res_40) <= 40
+    assert "[SHIFT_ROTATION_TRIGGER]" in res_40
+
+
+# ---------------------------------------------------------------------------
+# 9.5. Astra P1-B6 — Cross-process RMW serialization
+# ---------------------------------------------------------------------------
+
+def test_cross_process_rmw_serialization_no_double_inject(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    art_dir = tmp_path / "art"
+    iso_tmp = tmp_path / "_tmp"
+    iso_tmp.mkdir(parents=True, exist_ok=True)
+    transcript = tmp_path / "transcript.jsonl"
+    cid = "conv-p1-b6-race"
+
+    pcp_engine.mint_shift_card(
+        conversation_id=cid,
+        level="L2",
+        role="builder",
+        slot="l2_race",
+        parent_conversation_id="conv-l1",
+        workspace_root=repo,
+        custom_pins=["Exactly-once checkpoint injection"],
+        strict_index=True,
+    )
+    _write_jsonl(
+        transcript,
+        [{"step_index": 42, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "race-cp"}],
+    )
+
+    payload_bytes = json.dumps(
+        {
+            "conversationId": cid,
+            "transcriptPath": str(transcript),
+            "artifactDirectoryPath": str(art_dir),
+            "cwd": str(repo),
+            "invocationNum": 0,
+            "initialNumSteps": 42,
+        }
+    ).encode("utf-8")
+
+    hook_script = str(HOOKS_DIR / "pcp_recovery_hook.py")
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(REPO_ROOT)
+    env["TMP"] = str(iso_tmp)
+    env["TEMP"] = str(iso_tmp)
+
+    procs = [
+        subprocess.Popen(
+            [sys.executable, hook_script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        for _ in range(4)
+    ]
+
+    results: list[dict[str, Any]] = []
+    for proc in procs:
+        out, err = proc.communicate(input=payload_bytes, timeout=20)
+        assert proc.returncode == 0, f"Hook subprocess failed ({proc.returncode}): {err.decode('utf-8', 'replace')}"
+        parsed = json.loads(out.decode("utf-8"))
+        assert isinstance(parsed, dict)
+        results.append(parsed)
+
+    injected = [r for r in results if len(r.get("injectSteps", [])) > 0]
+    debounced = [r for r in results if r == {}]
+    assert len(injected) == 1, f"Expected exactly 1 injection across 4 processes, got {len(injected)}: {results}"
+    assert len(debounced) == 3, f"Expected 3 debounced responses, got {len(debounced)}: {results}"
+
+
+# ---------------------------------------------------------------------------
+# 9.6. Astra P2 — Recovery hook edge cases
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad_value", ["abc", -5, True, 10**25])
+def test_load_state_sanitizes_corrupt_numeric_fields(tmp_path: Path, bad_value: Any) -> None:
+    cid = "conv-p2-nums"
+    transcript_path = str(tmp_path / "transcript.jsonl")
+    state_file = tmp_path / "state.json"
+
+    data = hook._default_state(cid, transcript_path)
+    for field in (
+        "last_offset",
+        "steps",
+        "ops_steps",
+        "strategy_steps",
+        "compactions",
+        "checkpoint_count",
+        "ci_commands_seen",
+        "ci_failed_count",
+    ):
+        data[field] = bad_value
+    state_file.write_text(json.dumps(data), encoding="utf-8")
+
+    loaded = hook._load_state([state_file], cid, transcript_path)
+    assert loaded["last_offset"] == 0
+    for field in (
+        "steps",
+        "ops_steps",
+        "strategy_steps",
+        "compactions",
+        "checkpoint_count",
+        "ci_commands_seen",
+        "ci_failed_count",
+    ):
+        val = loaded[field]
+        assert isinstance(val, int) and not isinstance(val, bool)
+        assert val >= 0
+
+
+def test_load_state_corrupt_json_fails_safe(tmp_path: Path) -> None:
+    cid = "conv-p2-badjson"
+    transcript_path = str(tmp_path / "transcript.jsonl")
+    state_file = tmp_path / "state.json"
+    state_file.write_text("{corrupt", encoding="utf-8")
+
+    loaded = hook._load_state([state_file], cid, transcript_path)
+    assert loaded["last_offset"] == 0
+    assert loaded["steps"] == 0
+    assert loaded["checkpoint_ids"] == []
+
+
+def test_scan_telemetry_delta_transient_oserror_does_not_advance_offset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_tempdir(monkeypatch, tmp_path)
+    cid = "conv-p2-oserror"
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    art_dir = tmp_path / "art"
+    transcript = tmp_path / "transcript.jsonl"
+
+    _write_jsonl(
+        transcript,
+        [
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "write_file", "args": {"Path": "src/recovered.py"}},
+                    {"name": "run_command", "args": {"CommandLine": "pytest tests/test_recovered.py"}},
+                ],
+            },
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "exit_code": 3},
+        ],
+    )
+
+    # Direct helper check: _scan_telemetry_delta returns False on OSError
+    orig_open = Path.open
+    fail_direct = True
+
+    def _flaky_direct_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal fail_direct
+        if fail_direct and self == transcript:
+            fail_direct = False
+            raise OSError("transient read error")
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _flaky_direct_open)
+    direct_state = hook._default_state(cid, str(transcript))
+    direct_ok = hook._scan_telemetry_delta(transcript, 0, transcript.stat().st_size, direct_state)
+    assert direct_ok is False
+
+    # End-to-end handle_pre_invocation check: transient OSError inside _scan_telemetry_delta
+    # must NOT advance last_offset past delta_start; retry recovers steps/touched_files/failures.
+    should_fail = True
+
+    def _flaky_hook_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal should_fail
+        if should_fail and self == transcript and sys._getframe(1).f_code.co_name == "_scan_telemetry_delta":
+            should_fail = False
+            raise OSError("transient delta read error")
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _flaky_hook_open)
+    payload = {
+        "conversationId": cid,
+        "transcriptPath": str(transcript),
+        "artifactDirectoryPath": str(art_dir),
+        "cwd": str(repo),
+        "invocationNum": 0,
+        "initialNumSteps": 0,
+    }
+    assert hook.handle_pre_invocation(payload) == {}
+    state_paths = hook._primary_and_fallback_state_files(payload)
+    st_after_err = hook._load_state(state_paths, cid, str(transcript))
+    assert st_after_err["last_offset"] == 0, "last_offset must not advance when _scan_telemetry_delta fails"
+    assert st_after_err["touched_files"] == []
+    assert st_after_err["recent_failures"] == []
+
+    # Second call succeeds without OSError and scans the previously unread bytes.
+    assert hook.handle_pre_invocation(dict(payload, invocationNum=1)) == {}
+    st_recovered = hook._load_state(state_paths, cid, str(transcript))
+    assert st_recovered["last_offset"] == transcript.stat().st_size
+    assert st_recovered["steps"] >= 2
+    assert "src/recovered.py" in st_recovered["touched_files"]
+    assert len(st_recovered["recent_failures"]) == 1
+    assert st_recovered["recent_failures"][0]["exit_code"] == 3
+    assert "pytest tests/test_recovered.py" in st_recovered["recent_failures"][0]["cmd"]
+
+
+def test_fifo_64_overflow_alignment_and_trailing_failure(tmp_path: Path) -> None:
+    transcript = tmp_path / "fifo.jsonl"
+    tool_calls = [
+        {"name": "run_command", "args": {"CommandLine": f"echo cmd_{i:02d}"}}
+        for i in range(71)
+    ]
+    tool_calls.append({"name": "run_command", "args": {"CommandLine": "pytest tests/final_72.py"}})
+
+    records: list[dict[str, Any]] = [
+        {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": tool_calls}
+    ]
+    for i in range(71):
+        records.append({"step_index": i + 2, "source": "MODEL", "type": "GENERIC", "exit_code": 0})
+    records.append({"step_index": 73, "source": "MODEL", "type": "GENERIC", "exit_code": 2})
+    _write_jsonl(transcript, records)
+
+    # First scan only the tool_calls line to inspect capped pending queues before exit codes drain them.
+    first_line_len = len(transcript.read_bytes().splitlines(keepends=True)[0])
+    state_mid = hook._default_state("conv-fifo", str(transcript))
+    hook._scan_telemetry_delta(transcript, 0, first_line_len, state_mid)
+    assert len(state_mid["pending_ci_checks"]) <= 64
+    assert len(state_mid["pending_commands"]) <= 64
+    assert len(state_mid["pending_ci_checks"]) == 64
+    assert len(state_mid["pending_commands"]) == 64
+    assert state_mid["pending_commands"][-1] == "pytest tests/final_72.py"
+    assert state_mid["pending_ci_checks"][-1] is True
+
+    # Direct _align_pending_queues check when both lists exceed 64.
+    long_ci = [i % 2 == 0 for i in range(75)]
+    long_cmds = [f"cmd_{i}" for i in range(75)]
+    aligned_ci, aligned_cmds = hook._align_pending_queues(long_ci, long_cmds)
+    assert len(aligned_ci) == 64
+    assert len(aligned_cmds) == 64
+    assert aligned_cmds[0] == "cmd_11"
+    assert aligned_cmds[-1] == "cmd_74"
+
+    # Full scan: bounded FIFO of 64 retains cmd_08..cmd_70 + pytest tests/final_72.py.
+    # Drain those 64 retained entries with 63 zero exits + trailing exit_code=2 on the 64th.
+    drain_records: list[dict[str, Any]] = [
+        {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": tool_calls}
+    ]
+    for i in range(63):
+        drain_records.append({"step_index": i + 2, "source": "MODEL", "type": "GENERIC", "exit_code": 0})
+    drain_records.append({"step_index": 65, "source": "MODEL", "type": "GENERIC", "exit_code": 2})
+    _write_jsonl(transcript, drain_records)
+    state_full = hook._default_state("conv-fifo", str(transcript))
+    hook._scan_telemetry_delta(transcript, 0, transcript.stat().st_size, state_full)
+    assert len(state_full["pending_ci_checks"]) <= 64
+    assert len(state_full["pending_commands"]) <= 64
+    assert state_full["recent_failures"] == [{"cmd": "pytest tests/final_72.py", "exit_code": 2}]
+
+
+def test_duplicate_checkpoint_banner_step_lines_inject_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_tempdir(monkeypatch, tmp_path)
+    cid = "conv-p2-dupcp"
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    art_dir = tmp_path / "art"
+    transcript = tmp_path / "transcript.jsonl"
+
+    pcp_engine.mint_shift_card(
+        conversation_id=cid,
+        level="L2",
+        role="builder",
+        slot="l2_dupcp",
+        parent_conversation_id="conv-l1",
+        workspace_root=repo,
+        custom_pins=["Deduplicate checkpoint steps"],
+        strict_index=True,
+    )
+    _write_jsonl(
+        transcript,
+        [
+            {"step_index": 50, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "dup-1"},
+            {"step_index": 50, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "dup-2"},
+        ],
+    )
+    payload = {
+        "conversationId": cid,
+        "transcriptPath": str(transcript),
+        "artifactDirectoryPath": str(art_dir),
+        "cwd": str(repo),
+        "invocationNum": 0,
+        "initialNumSteps": 50,
+    }
+    r1 = hook.handle_pre_invocation(payload)
+    assert len(r1.get("injectSteps", [])) == 1
+
+    r2 = hook.handle_pre_invocation(dict(payload, invocationNum=1))
+    assert r2 == {}
+
+    state_paths = hook._primary_and_fallback_state_files(payload)
+    st = hook._load_state(state_paths, cid, str(transcript))
+    assert len(st["checkpoint_ids"]) == len(set(st["checkpoint_ids"]))
+    assert len(st["injected_checkpoint_ids"]) == len(set(st["injected_checkpoint_ids"]))
+    assert st["checkpoint_ids"] == ["step:50"]
+    assert st["injected_checkpoint_ids"] == ["step:50"]
+
+
+def test_missing_shift_card_does_not_mark_telemetry_emitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_tempdir(monkeypatch, tmp_path)
+    cid = "conv-p2-noscard"
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    ops_dir = tmp_path / "ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    done_sentinel = ops_dir / "DONE.json"
+    sidecar_path = ops_dir / f"manifest_telemetry_{hook._safe_cid(cid)}.json"
+    art_dir = tmp_path / "art"
+    transcript = tmp_path / "transcript.jsonl"
+
+    _write_jsonl(
+        transcript,
+        [{"step_index": 12, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "cp12"}],
+    )
+    payload = {
+        "conversationId": cid,
+        "transcriptPath": str(transcript),
+        "artifactDirectoryPath": str(art_dir),
+        "cwd": str(repo),
+        "invocationNum": 0,
+        "initialNumSteps": 12,
+    }
+
+    # No shift card minted yet -> interactive_default with empty done_sentinel.
+    r1 = hook.handle_pre_invocation(payload)
+    assert len(r1.get("injectSteps", [])) == 1
+    assert not sidecar_path.exists()
+    state_paths = hook._primary_and_fallback_state_files(payload)
+    st_before = hook._load_state(state_paths, cid, str(transcript))
+    assert st_before["telemetry_emitted_sig"] == ""
+
+    # Now mint a shift card with done_sentinel and re-run -> sidecar IS written and sig IS set.
+    pcp_engine.mint_shift_card(
+        conversation_id=cid,
+        level="L2",
+        role="builder",
+        slot="l2_minted_later",
+        parent_conversation_id="conv-l1",
+        workspace_root=repo,
+        done_sentinel=str(done_sentinel),
+        custom_pins=["Emit telemetry once card exists"],
+        strict_index=True,
+    )
+    hook.handle_pre_invocation(dict(payload, invocationNum=1))
+    assert sidecar_path.is_file()
+    sc = _read_sidecar(done_sentinel, cid)
+    assert sc["conversations"][0]["compactions"] == 1
+    st_after = hook._load_state(state_paths, cid, str(transcript))
+    assert st_after["telemetry_emitted_sig"] != ""

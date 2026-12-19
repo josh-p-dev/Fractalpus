@@ -338,7 +338,17 @@ VALID_DONE_STATUSES = frozenset({"completed", "blocked", "handoff_requested"})
 VALID_TRIGGER_LEVELS = frozenset({"yellow", "red", "phase_boundary", "emergency_recovery"})
 VALID_VERIFICATION_TIERS = frozenset({"unit_verified", "live_verified"})
 
-REQUIRED_DONE_KEYS = ("slot", "status", "conversation_id", "deliverable_path", "completed_utc")
+REQUIRED_DONE_KEYS = (
+    "slot",
+    "role",
+    "level",
+    "model",
+    "status",
+    "conversation_id",
+    "deliverable_path",
+    "completed_utc",
+    "gh_issue_updated",
+)
 REQUIRED_HANDOFF_KEYS = (
     "schema_version",
     "shift_id",
@@ -492,7 +502,7 @@ def resolve_project_id(explicit: str = "", manifest: dict[str, Any] | None = Non
     )
 
 
-def call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+def call_cs(method: str, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
     if not addr or not csrf:
@@ -508,8 +518,9 @@ def call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
         },
         method="POST",
     )
+    eff_timeout = max(0.1, float(timeout))
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
@@ -1575,11 +1586,28 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     return 0
 
 
-def get_conv_state(cid: str) -> str:
+def _status_cs_timeout_s() -> float:
+    raw = os.environ.get("FRACTALPUS_CS_STATUS_TIMEOUT_S", "2.0").strip()
     try:
-        d = call_cs("GetConversation", {"conversationId": cid})
+        return max(0.1, float(raw))
+    except ValueError:
+        return 2.0
+
+
+def get_conv_state(cid: str, *, timeout: float | None = None) -> str:
+    eff_timeout = _status_cs_timeout_s() if timeout is None else max(0.1, float(timeout))
+    try:
+        d = call_cs("GetConversation", {"conversationId": cid}, timeout=eff_timeout)
         c = d.get("conversation", d)
         return str(c.get("state", {}).get("runState", "UNKNOWN")).replace("RUN_STATE_", "")
+    except TypeError:
+        # Backward compatibility for test monkeypatches that define call_cs(method, payload) without timeout kwarg.
+        try:
+            d = call_cs("GetConversation", {"conversationId": cid})
+            c = d.get("conversation", d)
+            return str(c.get("state", {}).get("runState", "UNKNOWN")).replace("RUN_STATE_", "")
+        except Exception as exc:
+            return f"ERR({type(exc).__name__})"
     except Exception as exc:
         return f"ERR({type(exc).__name__})"
 
@@ -2047,15 +2075,21 @@ def cmd_status(args: argparse.Namespace) -> int:
             if (dp and cid)
             else (False, "missing")
         )
-        run_state = get_conv_state(cid) if cid else "UNLAUNCHED"
         if done_ok:
             status = "DONE"
+            run_state = "DONE"
         elif e.get("status"):
             status = str(e["status"])
+            run_state = status
         elif card.get("status"):
             status = str(card["status"])
-        else:
+            run_state = status
+        elif cid:
+            run_state = get_conv_state(cid)
             status = run_state
+        else:
+            run_state = "UNLAUNCHED"
+            status = "UNLAUNCHED"
         parent_cid = str(
             e.get("parent_conversation_id")
             or e.get("parent_cid")
@@ -2606,9 +2640,11 @@ def validate_json_packet(
         if not isinstance(moves, list) or len(moves) < 3 or not all(_is_nonempty_str(m) for m in moves):
             errs.append("first_three_moves must be a list of at least 3 non-empty moves")
     else:
-        for k in ("slot", "conversation_id", "deliverable_path"):
+        for k in ("slot", "role", "level", "model", "conversation_id", "deliverable_path"):
             if not _is_nonempty_str(data.get(k)):
                 errs.append(f"invalid_or_empty_string:{k}")
+        if not isinstance(data.get("gh_issue_updated"), bool):
+            errs.append("invalid_or_non_bool:gh_issue_updated")
         if str(data.get("status") or "") not in VALID_DONE_STATUSES:
             errs.append(f"invalid_done_status:{data.get('status')!r}")
         if not _is_valid_iso_utc(data.get("completed_utc")):

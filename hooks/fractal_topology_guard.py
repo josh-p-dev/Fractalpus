@@ -19,6 +19,7 @@ import json
 import os
 import posixpath
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -84,6 +85,35 @@ _PATCH_FILE_RE = re.compile(
 _PATCH_MOVE_RE = re.compile(
     r"^\*\*\*\s+Move\s+to:\s*(.+?)\s*$",
     re.MULTILINE,
+)
+
+_RETIRED_SHIFT_STATUSES: frozenset[str] = frozenset({"retired", "completed", "done"})
+_FIX_COMMIT_RE = re.compile(r"^fix(?:\(([^)]+)\))?!?:")
+_PR_NUM_RE = re.compile(r"#(\d+)")
+_PULSE_GIT_TIMEOUT_S = 1.5
+_PULSE_LOG_LIMIT = 8
+_PULSE_MAX_MANIFEST_DEPTH = 2
+_PULSE_MAX_SCAN_ENTRIES = 200
+_PULSE_SKIP_DIRS: frozenset[str] = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv"})
+
+_IMPULSE_EDIT_TOOLS: frozenset[str] = frozenset({
+    "edit_file",
+    "write_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "write_to_file",
+})
+_IMPULSE_GH_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b", re.IGNORECASE)
+_IMPULSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("time.sleep()", re.compile(r"\btime\.sleep\s*\(")),
+    ("asyncio.sleep()", re.compile(r"\basyncio\.sleep\s*\(")),
+    ("retry logic", re.compile(r"\b(?:retry_count|max_retries)\b|@retry\b")),
+    ("fallback", re.compile(r"fallback", re.IGNORECASE)),
+    ("workaround", re.compile(r"workaround", re.IGNORECASE)),
+    ("band-aid", re.compile(r"band[-_\s]?aid", re.IGNORECASE)),
+    ("feature flag disabled", re.compile(r"FEATURE_FLAG[^\n]*False")),
+    ("enabled=False", re.compile(r"enabled\s*=\s*False\b")),
+    ("broad exception swallow", re.compile(r"except\s+Exception\s*:\s*pass\b")),
 )
 
 
@@ -453,6 +483,353 @@ def build_guard_message(
     )
 
 
+def _read_json_dict_quiet(path: Path) -> dict[str, Any] | None:
+    """Read a JSON object from `path` with UTF-8 BOM tolerance, returning None on failure."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _is_entry_retired(entry: dict[str, Any]) -> bool:
+    """Return True if a shift card or manifest entry is retired, completed, done, or has a done sentinel."""
+    status = str(entry.get("status") or "").strip().lower()
+    if status in _RETIRED_SHIFT_STATUSES or bool(entry.get("retired_utc")):
+        return True
+    raw_sentinel = entry.get("done_sentinel")
+    if isinstance(raw_sentinel, str) and raw_sentinel.strip():
+        try:
+            if Path(raw_sentinel.strip()).is_file():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _iter_bounded_manifests(root: Path, *, max_depth: int = _PULSE_MAX_MANIFEST_DEPTH) -> list[Path]:
+    """Scan `root` up to `max_depth` directory levels for `manifest*.json` files (bounded I/O)."""
+    if not root.is_dir():
+        return []
+    found: list[Path] = []
+    scanned = 0
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack and scanned < _PULSE_MAX_SCAN_ENTRIES:
+        cur_dir, depth = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for ent in it:
+                    scanned += 1
+                    if scanned > _PULSE_MAX_SCAN_ENTRIES:
+                        break
+                    name_low = ent.name.lower()
+                    try:
+                        if ent.is_file(follow_symlinks=False):
+                            if name_low.startswith("manifest") and name_low.endswith(".json"):
+                                found.append(Path(ent.path))
+                        elif depth < max_depth and ent.is_dir(follow_symlinks=False):
+                            if name_low not in _PULSE_SKIP_DIRS:
+                                stack.append((Path(ent.path), depth + 1))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return found
+
+
+def _count_active_shifts(
+    ws_root: Path,
+    *,
+    cfg: dict[str, Any] | None = None,
+    shifts_dir: Path | None = None,
+) -> int:
+    """Count distinct active shift cards and bounded active manifest entries (local FS only)."""
+    paths_cfg: dict[str, Any] = {}
+    resolver = getattr(config_loader, "resolve_paths", None)
+    if callable(resolver):
+        try:
+            resolved = resolver(cwd=str(ws_root), cfg=cfg)
+            if isinstance(resolved, dict):
+                paths_cfg = resolved
+        except Exception:
+            paths_cfg = {}
+
+    eff_shifts_dir: Path | None
+    if shifts_dir is not None:
+        eff_shifts_dir = Path(shifts_dir)
+    else:
+        raw_sd = paths_cfg.get("shifts_dir")
+        eff_shifts_dir = _resolve_target_path(str(raw_sd), ws_root) if isinstance(raw_sd, str) and raw_sd.strip() else None
+
+    eff_ops_dir: Path | None
+    if shifts_dir is not None and cfg is None:
+        eff_ops_dir = None
+    else:
+        raw_od = paths_cfg.get("ops_runtime_dir")
+        eff_ops_dir = _resolve_target_path(str(raw_od), ws_root) if isinstance(raw_od, str) and raw_od.strip() else None
+
+    active_ids: set[str] = set()
+
+    if eff_shifts_dir is not None and eff_shifts_dir.is_dir():
+        try:
+            card_paths = sorted(eff_shifts_dir.glob("*.json"))
+        except OSError:
+            card_paths = []
+        for card_path in card_paths[:_PULSE_MAX_SCAN_ENTRIES]:
+            if not card_path.is_file():
+                continue
+            card = _read_json_dict_quiet(card_path)
+            if card is None or _is_entry_retired(card):
+                continue
+            cid = str(card.get("conversation_id") or card_path.stem).strip()
+            if cid:
+                active_ids.add(cid)
+
+    if eff_ops_dir is not None and eff_ops_dir.is_dir():
+        for mpath in _iter_bounded_manifests(eff_ops_dir, max_depth=_PULSE_MAX_MANIFEST_DEPTH):
+            manifest = _read_json_dict_quiet(mpath)
+            if manifest is None:
+                continue
+            m_status = str(manifest.get("status") or "").strip().lower()
+            if m_status in _RETIRED_SHIFT_STATUSES or bool(manifest.get("retired_utc")):
+                continue
+            convs = manifest.get("conversations")
+            if not isinstance(convs, list):
+                continue
+            for item in convs:
+                if not isinstance(item, dict) or _is_entry_retired(item):
+                    continue
+                cid = str(item.get("conversation_id") or "").strip()
+                if cid:
+                    active_ids.add(cid)
+                else:
+                    slot = str(item.get("slot") or "").strip()
+                    if slot:
+                        active_ids.add(f"{mpath}:{slot}")
+
+    return len(active_ids)
+
+
+def _extract_commit_subject(raw_line: str) -> str:
+    line = str(raw_line or "").strip()
+    if "\x1f" in line:
+        parts = line.split("\x1f", 2)
+        if len(parts) >= 2:
+            return parts[1].strip()
+    return line
+
+
+def _fetch_recent_commit_lines(ws_root: Path) -> list[str] | None:
+    """Run at most one bounded local `git log` call (zero network / zero `gh`)."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ws_root), "log", "-n", str(_PULSE_LOG_LIMIT), "--format=%H%x1f%s%x1f%P"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_PULSE_GIT_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return [line for line in (proc.stdout or "").splitlines() if line.strip()]
+
+
+def evaluate_portfolio_pulse(
+    ws_root: Path,
+    *,
+    cfg: dict[str, Any] | None = None,
+    shifts_dir: Path | None = None,
+    commits: list[str] | None = None,
+    streak_threshold: int = 3,
+) -> dict[str, Any]:
+    """Classify consecutive leading `fix(...)` commits with merge-train awareness (offline-only)."""
+    root = Path(ws_root)
+    threshold = max(1, int(streak_threshold))
+    raw_lines = commits if commits is not None else _fetch_recent_commit_lines(root)
+    if not raw_lines:
+        return {
+            "state": "quiet",
+            "message": "",
+            "streak": 0,
+            "active_shifts": 0,
+            "distinct_scopes": 0,
+            "distinct_prs": 0,
+            "repeated_scopes": [],
+            "repeated_prs": [],
+            "reason": "no_commits" if commits is not None else "git_unavailable",
+        }
+
+    fix_commits: list[dict[str, Any]] = []
+    for raw_line in raw_lines:
+        subj = _extract_commit_subject(raw_line)
+        if not subj:
+            break
+        m = _FIX_COMMIT_RE.match(subj)
+        if not m:
+            break
+        scope = (m.group(1) or "").strip().lower()
+        prs = sorted(set(_PR_NUM_RE.findall(subj)))
+        fix_commits.append({"subject": subj, "scope": scope, "prs": prs})
+
+    streak = len(fix_commits)
+    if streak < threshold:
+        return {
+            "state": "quiet",
+            "message": "",
+            "streak": streak,
+            "active_shifts": 0,
+            "distinct_scopes": 0,
+            "distinct_prs": 0,
+            "repeated_scopes": [],
+            "repeated_prs": [],
+            "reason": "below_threshold",
+        }
+
+    active_shifts = _count_active_shifts(root, cfg=cfg, shifts_dir=shifts_dir)
+    scope_counts: dict[str, int] = {}
+    pr_commit_counts: dict[str, int] = {}
+    scoped_count = 0
+    pr_commit_total = 0
+
+    for fc in fix_commits:
+        scope = fc["scope"]
+        if scope:
+            scoped_count += 1
+            scope_counts[scope] = scope_counts.get(scope, 0) + 1
+        if fc["prs"]:
+            pr_commit_total += 1
+            for pr in fc["prs"]:
+                pr_commit_counts[pr] = pr_commit_counts.get(pr, 0) + 1
+
+    repeated_scopes = sorted(s for s, c in scope_counts.items() if c > 1)
+    repeated_prs = sorted(p for p, c in pr_commit_counts.items() if c > 1)
+    distinct_scopes = len(scope_counts)
+    distinct_prs = len(pr_commit_counts)
+
+    is_disambiguated = (not repeated_scopes) and (not repeated_prs) and (
+        (distinct_prs >= threshold and pr_commit_total == streak)
+        or (distinct_scopes >= threshold and scoped_count == streak)
+    )
+
+    if active_shifts >= 2 and is_disambiguated:
+        msg = (
+            f"[PORTFOLIO PULSE: merge-train active "
+            f"(active_shifts={active_shifts}, streak={streak} distinct fixes)]"
+        )
+        return {
+            "state": "merge_train_suppressed",
+            "message": msg,
+            "streak": streak,
+            "active_shifts": active_shifts,
+            "distinct_scopes": distinct_scopes,
+            "distinct_prs": distinct_prs,
+            "repeated_scopes": [],
+            "repeated_prs": [],
+            "reason": "merge_train_distinct_fixes",
+        }
+
+    reasons: list[str] = []
+    if repeated_scopes:
+        reasons.append(f"repeated_scope={','.join(repeated_scopes)}")
+    if repeated_prs:
+        reasons.append(f"repeated_pr={','.join('#' + p for p in repeated_prs)}")
+    if not is_disambiguated and not repeated_scopes and not repeated_prs:
+        reasons.append("unscoped_without_distinct_prs")
+    if active_shifts < 2:
+        reasons.append(f"active_shifts={active_shifts}<2")
+    reason_str = ";".join(reasons) if reasons else "consecutive_fixes"
+    msg = (
+        f"[PORTFOLIO PULSE WARNING] {streak} consecutive fix commits detected "
+        f"(active_shifts={active_shifts}, {reason_str}). "
+        "Stop and diagnose the root cause instead of stacking band-aid fixes."
+    )
+    return {
+        "state": "thrashing_warning",
+        "message": msg,
+        "streak": streak,
+        "active_shifts": active_shifts,
+        "distinct_scopes": distinct_scopes,
+        "distinct_prs": distinct_prs,
+        "repeated_scopes": repeated_scopes,
+        "repeated_prs": repeated_prs,
+        "reason": reason_str,
+    }
+
+
+def _extract_written_text(tool_name: str, tool_input: dict[str, Any]) -> str:
+    """Extract only newly written/replacement content from an edit tool call."""
+    parts: list[str] = []
+    if tool_name == "edit_file":
+        rep = tool_input.get("Replacement")
+        if isinstance(rep, str) and rep:
+            parts.append(rep)
+        edits = tool_input.get("Edits")
+        if isinstance(edits, list):
+            for item in edits:
+                if isinstance(item, dict):
+                    item_rep = item.get("Replacement")
+                    if isinstance(item_rep, str) and item_rep:
+                        parts.append(item_rep)
+    elif tool_name == "write_file":
+        val = tool_input.get("Content")
+        if isinstance(val, str) and val:
+            parts.append(val)
+    elif tool_name == "write_to_file":
+        for key in ("CodeContent", "Content"):
+            val = tool_input.get(key)
+            if isinstance(val, str) and val:
+                parts.append(val)
+    elif tool_name == "replace_file_content":
+        val = tool_input.get("ReplacementContent")
+        if isinstance(val, str) and val:
+            parts.append(val)
+    elif tool_name == "multi_replace_file_content":
+        chunks = tool_input.get("ReplacementChunks")
+        if isinstance(chunks, list):
+            for item in chunks:
+                if isinstance(item, dict):
+                    chunk_rep = item.get("ReplacementContent")
+                    if isinstance(chunk_rep, str) and chunk_rep:
+                        parts.append(chunk_rep)
+    return "\n".join(parts)
+
+
+def _format_impulse_gate(reason: str) -> str:
+    return (
+        f"[IMPULSE-GATE — CURE THE SOURCE] Trigger: {reason}\n"
+        "1) Original end-user outcome?\n"
+        "2) First upstream causal failure observed?\n"
+        "3) Does this diff cure the source or tape a band-aid / temporarily disable replaced code?"
+    )
+
+
+def evaluate_impulse_gate(tool_name: str, tool_input: dict[str, Any]) -> str:
+    """Return a non-deadlocking 3-line Cure-the-Source self-audit when an impulse pattern fires."""
+    if not isinstance(tool_input, dict):
+        return ""
+    norm = str(tool_name or "").strip()
+    if norm == "run_command":
+        for key in ("CommandLine", "command", "cmd"):
+            val = tool_input.get(key)
+            if isinstance(val, str) and val.strip():
+                if _IMPULSE_GH_PR_CREATE_RE.search(val):
+                    return _format_impulse_gate("gh pr create")
+                return ""
+        return ""
+    if norm in _IMPULSE_EDIT_TOOLS:
+        written = _extract_written_text(norm, tool_input)
+        if not written:
+            return ""
+        for label, pat in _IMPULSE_PATTERNS:
+            if pat.search(written):
+                return _format_impulse_gate(label)
+    return ""
+
+
 def _allow_response(harness: str) -> dict[str, Any]:
     return {"decision": "allow"} if harness == "antigravity" else {}
 
@@ -513,11 +890,23 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             msg = build_guard_message(level, "swarm_add", "swarm:add", topo)
             return _deny_response(msg, harness)
 
+        impulse_msg = evaluate_impulse_gate(tool_name, args)
+        if impulse_msg:
+            return {
+                "injectSteps": [{"systemMessage": {"systemMessage": impulse_msg}}],
+                "terminationBehavior": "",
+            }
+
         return _allow_response(harness)
 
     # PreInvocation mode
     if (level in forbid_edit_levels or law_val.startswith("org_bus:")) and int(payload.get("invocationNum") or 0) == 0:
         msg = build_guard_message(level, "reminder", level, topo)
+        if ws_root is not None:
+            pulse = evaluate_portfolio_pulse(ws_root)
+            pulse_msg = str(pulse.get("message") or "").strip()
+            if pulse_msg:
+                msg = f"{msg}\n{pulse_msg}"
         return {
             "injectSteps": [{"systemMessage": {"systemMessage": msg}}],
             "terminationBehavior": "",
@@ -657,7 +1046,139 @@ def _run_self_test() -> int:
             assert "--auto-role-layer" in r11["reason"], r11
         (ops_dir / "fractalpus.json").unlink()
 
-    print("PASS: all 11 fractal_topology_guard checks verified.")
+        # 12. Portfolio pulse (offline merge-train awareness & anti-neutering)
+        shifts_dir = Path(td) / "shifts"
+        shifts_dir.mkdir()
+        done_file = Path(td) / "sentinel.done"
+        done_file.write_text("{}", encoding="utf-8")
+        (shifts_dir / "a.json").write_text(json.dumps({"conversation_id": "cid-a", "status": "active"}), encoding="utf-8")
+        (shifts_dir / "b.json").write_text(json.dumps({"conversation_id": "cid-b", "status": "active"}), encoding="utf-8")
+        (shifts_dir / "retired.json").write_text(json.dumps({"conversation_id": "cid-r", "status": "retired"}), encoding="utf-8")
+        (shifts_dir / "done.json").write_text(json.dumps({"conversation_id": "cid-d", "status": "active", "done_sentinel": str(done_file)}), encoding="utf-8")
+        (shifts_dir / "bad.json").write_text("{corrupt", encoding="utf-8")
+
+        p_quiet = evaluate_portfolio_pulse(
+            repo,
+            shifts_dir=shifts_dir,
+            commits=["fix(a): one (#1)", "fix(b): two (#2)", "feat(c): break streak (#3)"],
+        )
+        assert p_quiet["state"] == "quiet" and p_quiet["message"] == "", p_quiet
+
+        p_train_pr = evaluate_portfolio_pulse(
+            repo,
+            shifts_dir=shifts_dir,
+            commits=["fix(a): one (#1)", "fix(b): two (#2)", "fix(c): three (#3)"],
+        )
+        assert p_train_pr["state"] == "merge_train_suppressed", p_train_pr
+        assert "merge-train active (active_shifts=2, streak=3 distinct fixes)" in p_train_pr["message"], p_train_pr
+
+        p_train_scope = evaluate_portfolio_pulse(
+            repo,
+            shifts_dir=shifts_dir,
+            commits=["fix(hooks): one", "fix(bus): two", "fix(cli): three"],
+        )
+        assert p_train_scope["state"] == "merge_train_suppressed", p_train_scope
+
+        p_rep_scope = evaluate_portfolio_pulse(
+            repo,
+            shifts_dir=shifts_dir,
+            commits=["fix(hooks): one (#1)", "fix(hooks): two (#2)", "fix(bus): three (#3)"],
+        )
+        assert p_rep_scope["state"] == "thrashing_warning" and "[PORTFOLIO PULSE WARNING]" in p_rep_scope["message"], p_rep_scope
+
+        p_rep_pr = evaluate_portfolio_pulse(
+            repo,
+            shifts_dir=shifts_dir,
+            commits=["fix(a): one (#7)", "fix(b): two (#7)", "fix(c): three (#9)"],
+        )
+        assert p_rep_pr["state"] == "thrashing_warning" and "repeated_pr=#7" in p_rep_pr["reason"], p_rep_pr
+
+        p_unscoped = evaluate_portfolio_pulse(
+            repo,
+            shifts_dir=shifts_dir,
+            commits=["fix: one", "fix: two", "fix: three"],
+        )
+        assert p_unscoped["state"] == "thrashing_warning", p_unscoped
+
+        solo_shifts = Path(td) / "solo_shifts"
+        solo_shifts.mkdir()
+        (solo_shifts / "only.json").write_text(json.dumps({"conversation_id": "cid-only", "status": "active"}), encoding="utf-8")
+        p_solo = evaluate_portfolio_pulse(
+            repo,
+            shifts_dir=solo_shifts,
+            commits=["fix(a): one (#1)", "fix(b): two (#2)", "fix(c): three (#3)"],
+        )
+        assert p_solo["state"] == "thrashing_warning" and "active_shifts=1<2" in p_solo["reason"], p_solo
+
+        # Bounded manifest scan (depth <= 2) with deduplication
+        ops_rt = Path(td) / "ops_rt"
+        (ops_rt / "wave1").mkdir(parents=True)
+        (ops_rt / "wave1" / "manifest_l1.json").write_text(
+            json.dumps({"status": "active", "conversations": [{"conversation_id": "cid-a", "slot": "a"}, {"conversation_id": "cid-m", "slot": "m"}]}),
+            encoding="utf-8",
+        )
+        assert _count_active_shifts(
+            repo,
+            cfg={"paths": {"shifts_dir": str(solo_shifts), "ops_runtime_dir": str(ops_rt)}},
+        ) == 3
+
+        # Fail-open on non-git repo
+        assert evaluate_portfolio_pulse(repo, shifts_dir=shifts_dir)["state"] == "quiet"
+
+        # 13. Impulse-Gate (advisory, non-deadlocking, hard-blocks take precedence)
+        for tname, targs in (
+            ("edit_file", {"Path": str(repo / "src" / "a.py"), "Target": "x = 1", "Replacement": "time.sleep(0.5)"}),
+            ("edit_file", {"Path": str(repo / "src" / "a.py"), "Edits": [{"Target": "a", "Replacement": "await asyncio.sleep(1)"}]}),
+            ("write_file", {"Path": str(repo / "src" / "a.py"), "Content": "max_retries = 3"}),
+            ("write_to_file", {"TargetFile": str(repo / "src" / "a.py"), "CodeContent": "# workaround"}),
+            ("replace_file_content", {"TargetFile": str(repo / "src" / "a.py"), "ReplacementContent": "use_fallback = True"}),
+            ("multi_replace_file_content", {"TargetFile": str(repo / "src" / "a.py"), "ReplacementChunks": [{"ReplacementContent": "except Exception:\n    pass"}]}),
+            ("write_file", {"Path": str(repo / "src" / "a.py"), "Content": "FEATURE_FLAG_V2 = False"}),
+            ("write_file", {"Path": str(repo / "src" / "a.py"), "Content": "enabled = False"}),
+            ("write_file", {"Path": str(repo / "src" / "a.py"), "Content": "# quick band-aid"}),
+            ("run_command", {"CommandLine": "gh pr create --title test"}),
+        ):
+            ig = evaluate_impulse_gate(tname, targs)
+            assert "[IMPULSE-GATE — CURE THE SOURCE]" in ig, (tname, targs, ig)
+            assert "1) Original end-user outcome?" in ig and "3) Does this diff cure the source" in ig, ig
+
+        # Removing a workaround in Target does NOT trigger
+        assert evaluate_impulse_gate(
+            "edit_file",
+            {"Path": str(repo / "src" / "a.py"), "Target": "time.sleep(5)  # workaround", "Replacement": "return real_result()"},
+        ) == ""
+
+        # L0 hard-block takes precedence over Impulse-Gate
+        r13_block = handle_payload({
+            "cwd": cwd,
+            "level": "L0",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "a.py"), "Replacement": "time.sleep(1)"}},
+        })
+        assert r13_block.get("decision") == "deny", r13_block
+
+        # L2 impulse edit -> advisory injectSteps with terminationBehavior == ""
+        r13_adv = handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "a.py"), "Replacement": "time.sleep(1)"}},
+        })
+        assert r13_adv.get("terminationBehavior") == "" and "injectSteps" in r13_adv, r13_adv
+        assert "[IMPULSE-GATE — CURE THE SOURCE]" in r13_adv["injectSteps"][0]["systemMessage"]["systemMessage"], r13_adv
+
+        # L2 healthy edit stays allow (Codex stays {})
+        assert handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "a.py"), "Replacement": "return 42"}},
+        }) == {"decision": "allow"}
+        assert handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "tool_name": "edit_file",
+            "tool_input": {"Path": str(repo / "src" / "a.py"), "Replacement": "return 42"},
+        }) == {}
+
+    print("PASS: all 13 fractal_topology_guard checks verified.")
     return 0
 
 

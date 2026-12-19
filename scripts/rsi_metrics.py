@@ -3,7 +3,8 @@
 Pure Python 3.10+ standard library, zero external dependencies, cross-OS.
 
 CLI usage:
-    python -B scripts/rsi_metrics.py [--ops-dir PATH] [--json | --markdown] [--out PATH]
+    python -B scripts/rsi_metrics.py [--ops-dir PATH] [--json | --markdown] [--out PATH] [--min-samples N]
+    python -B scripts/rsi_metrics.py --self-test
 
 Exit codes:
     0  Report generated successfully.
@@ -15,8 +16,10 @@ import argparse
 import datetime as _dt
 import fnmatch
 import json
+import math
 import os
 import re
+import statistics
 import sys
 import tempfile
 import time
@@ -76,6 +79,38 @@ _CI_FAIL_TEXT_RE = re.compile(
 _WINDOWS_CI_TEXT_RE = re.compile(r"\bwindows\b.{0,40}\b(?:ci|winerror|symlink|bom|fail|red)\b", re.IGNORECASE)
 _PACKAGING_TEXT_RE = re.compile(r"\b(?:pyproject\.toml|manifest\.in|wheel|sdist|packaging|setuptools)\b", re.IGNORECASE)
 
+_DEFAULT_MIN_SAMPLES: int = 3
+_COMPLETED_STATUSES: frozenset[str] = frozenset({"completed", "done", "succeeded", "success"})
+_FAILED_OR_BLOCKED_STATUSES: frozenset[str] = frozenset({
+    "failed",
+    "error",
+    "blocked",
+    "timeout",
+    "aborted",
+    "cancelled",
+    "canceled",
+})
+_LIGHTWEIGHT_ROLES: frozenset[str] = frozenset({
+    "chief_of_staff",
+    "researcher",
+    "research",
+    "recon",
+    "scout",
+    "verifier",
+    "skeptic",
+    "hygiene",
+    "docs",
+    "chore",
+    "qa",
+})
+_TIER_COST_RANK: dict[str, int] = {"worker": 0, "l2": 1, "l1": 2, "l0": 3}
+_SCORECARD_HIGH_SUCCESS: float = 0.85
+_SCORECARD_LOW_SUCCESS: float = 0.60
+_SCORECARD_HIGH_COMPACTION_RATE: float = 1.5
+_SCORECARD_HIGH_HANDOFF_RATE: float = 0.5
+_SCORECARD_LIGHT_STEPS_MAX: float = 60.0
+_SCORECARD_LIGHT_COST_MAX: float = 0.50
+
 
 def _utc_now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -100,6 +135,10 @@ def _parse_iso_utc(raw: Any) -> _dt.datetime | None:
 
 def _is_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _is_finite_nonneg_number(val: Any) -> bool:
+    return _is_number(val) and math.isfinite(float(val)) and float(val) >= 0.0
 
 
 def _norm_level(raw: Any) -> str:
@@ -221,14 +260,22 @@ def _infer_wave_from_output_dir(output_dir: str, ops_dir: Path) -> str:
     return ""
 
 
-def _resolve_default_ops_dir() -> Path | None:
-    """Resolve ops runtime dir via sibling config_loader if available."""
+def _load_config_loader() -> Any | None:
+    """Import sibling config_loader module if available."""
     scripts_dir = Path(__file__).resolve().parent
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
     try:
         import config_loader  # type: ignore[import-not-found]
+        return config_loader
     except Exception:
+        return None
+
+
+def _resolve_default_ops_dir() -> Path | None:
+    """Resolve ops runtime dir via sibling config_loader if available."""
+    config_loader = _load_config_loader()
+    if config_loader is None:
         return None
     try:
         cfg = config_loader.load_config(Path.cwd())
@@ -278,6 +325,8 @@ def _new_record(cid: str) -> dict[str, Any]:
         "ops_steps": None,
         "strategy_steps": None,
         "compactions": None,
+        "cost_usd": None,
+        "tokens": None,
         "ci_caught": None,
         "ci_failed": None,
         "ci_passed": None,
@@ -339,6 +388,23 @@ def _apply_optional_telemetry(rec: dict[str, Any], data: dict[str, Any]) -> None
         rec["strategy_steps"] = float(data["strategy_steps"])
     if _is_number(data.get("compactions")) and rec["compactions"] is None:
         rec["compactions"] = float(data["compactions"])
+    if _is_finite_nonneg_number(data.get("cost_usd")) and rec["cost_usd"] is None:
+        rec["cost_usd"] = float(data["cost_usd"])
+    if rec["tokens"] is None:
+        tok_val: float | None = None
+        if _is_finite_nonneg_number(data.get("total_tokens")):
+            tok_val = float(data["total_tokens"])
+        elif _is_finite_nonneg_number(data.get("tokens")):
+            tok_val = float(data["tokens"])
+        else:
+            has_in = _is_finite_nonneg_number(data.get("input_tokens"))
+            has_out = _is_finite_nonneg_number(data.get("output_tokens"))
+            if has_in or has_out:
+                tok_val = (float(data["input_tokens"]) if has_in else 0.0) + (
+                    float(data["output_tokens"]) if has_out else 0.0
+                )
+        if tok_val is not None:
+            rec["tokens"] = int(tok_val) if tok_val.is_integer() else tok_val
     if isinstance(data.get("ci_caught"), bool) and rec["ci_caught"] is None:
         rec["ci_caught"] = data["ci_caught"]
     if isinstance(data.get("ci_failed"), bool) and rec["ci_failed"] is None:
@@ -1013,12 +1079,377 @@ def _build_recommendations(
     return recs[:8]
 
 
+def _percentile(sorted_vals: list[float], pct: float) -> float | None:
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return round(sorted_vals[0], 2)
+    pos = (len(sorted_vals) - 1) * pct
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return round(sorted_vals[lo], 2)
+    frac = pos - lo
+    return round(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac, 2)
+
+
+def _dominant_tier(tiers_observed: dict[str, int]) -> str:
+    known = [(tier, count) for tier, count in tiers_observed.items() if tier in _TIER_COST_RANK and count > 0]
+    if not known:
+        return ""
+    known.sort(key=lambda item: (-item[1], _TIER_COST_RANK[item[0]]))
+    return known[0][0]
+
+
+def _evaluate_role_tier(
+    role_key: str,
+    *,
+    sample_size: int,
+    terminal_count: int,
+    success_rate: float | None,
+    compactions_mean: float | None,
+    handoff_count: int,
+    steps_mean: float | None,
+    cost_mean: float | None,
+    tiers_observed: dict[str, int],
+    min_samples: int,
+) -> tuple[str | None, str]:
+    if sample_size < min_samples:
+        return None, f"insufficient samples ({sample_size}/{min_samples})"
+    if terminal_count == 0 or success_rate is None:
+        return None, f"no terminal outcomes recorded (0/{sample_size})"
+
+    dom_tier = _dominant_tier(tiers_observed)
+    handoff_rate = handoff_count / sample_size if sample_size > 0 else 0.0
+    high_friction = (
+        (compactions_mean is not None and compactions_mean >= _SCORECARD_HIGH_COMPACTION_RATE)
+        or handoff_rate >= _SCORECARD_HIGH_HANDOFF_RATE
+    )
+    comp_txt = f"{compactions_mean:.2f}" if compactions_mean is not None else "N/A"
+    light_profile = (
+        role_key in _LIGHTWEIGHT_ROLES
+        or (
+            steps_mean is not None
+            and steps_mean <= _SCORECARD_LIGHT_STEPS_MAX
+            and (cost_mean is None or cost_mean <= _SCORECARD_LIGHT_COST_MAX)
+        )
+    )
+
+    if dom_tier in {"", "worker"}:
+        label = dom_tier or "unspecified"
+        if success_rate < _SCORECARD_LOW_SUCCESS:
+            return (
+                "l2",
+                f"escalate {label}->l2: success_rate={success_rate:.2f} (<{_SCORECARD_LOW_SUCCESS:.2f}) across {terminal_count}/{sample_size} terminal runs",
+            )
+        if high_friction:
+            return (
+                "l2",
+                f"escalate {label}->l2: high friction (compactions_mean={comp_txt}, handoff_rate={handoff_rate:.2f})",
+            )
+        if success_rate >= _SCORECARD_HIGH_SUCCESS:
+            return (
+                "worker",
+                f"success_rate={success_rate:.2f} across {terminal_count}/{sample_size} terminal runs on worker tier",
+            )
+        return (
+            "worker",
+            f"moderate success_rate={success_rate:.2f} across {terminal_count}/{sample_size} terminal runs; retain worker tier",
+        )
+
+    if dom_tier == "l2":
+        if success_rate < _SCORECARD_LOW_SUCCESS:
+            return (
+                "l1",
+                f"escalate l2->l1: success_rate={success_rate:.2f} (<{_SCORECARD_LOW_SUCCESS:.2f}) across {terminal_count}/{sample_size} terminal runs",
+            )
+        if high_friction and role_key not in _LIGHTWEIGHT_ROLES:
+            return (
+                "l1",
+                f"escalate l2->l1: high friction (compactions_mean={comp_txt}, handoff_rate={handoff_rate:.2f})",
+            )
+        if success_rate >= _SCORECARD_HIGH_SUCCESS and light_profile:
+            return (
+                "worker",
+                f"downgrade l2->worker: success_rate={success_rate:.2f} across {terminal_count}/{sample_size} terminal runs with lightweight profile",
+            )
+        return (
+            "l2",
+            f"success_rate={success_rate:.2f} across {terminal_count}/{sample_size} terminal runs on l2 tier",
+        )
+
+    if dom_tier == "l1":
+        if success_rate >= _SCORECARD_HIGH_SUCCESS and role_key in _LIGHTWEIGHT_ROLES:
+            return (
+                "worker",
+                f"downgrade l1->worker: success_rate={success_rate:.2f} on lightweight role",
+            )
+        if success_rate >= _SCORECARD_HIGH_SUCCESS and role_key != "coordinator":
+            if steps_mean is not None and steps_mean <= _SCORECARD_LIGHT_STEPS_MAX and (
+                cost_mean is None or cost_mean <= _SCORECARD_LIGHT_COST_MAX
+            ):
+                return (
+                    "worker",
+                    f"downgrade l1->worker: success_rate={success_rate:.2f} with low steps/cost",
+                )
+            return (
+                "l2",
+                f"downgrade l1->l2: success_rate={success_rate:.2f} across {terminal_count}/{sample_size} terminal runs",
+            )
+        return (
+            "l1",
+            f"success_rate={success_rate:.2f} across {terminal_count}/{sample_size} terminal runs on l1 tier",
+        )
+
+    if dom_tier == "l0":
+        return None, "observed on L0 tier only; excluded from child role_overrides"
+
+    return None, f"unmapped dominant tier {dom_tier!r}"
+
+
+def build_role_scorecards(
+    records: list[dict[str, Any]],
+    *,
+    min_samples: int = _DEFAULT_MIN_SAMPLES,
+) -> dict[str, dict[str, Any]]:
+    """Aggregate empirical per-role scorecards with strict null-vs-0 semantics."""
+    if min_samples < 1:
+        raise ValueError(f"min_samples must be >= 1, got {min_samples!r}")
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        role_key = _norm_role(rec.get("composable_role")) or _norm_role(rec.get("role")) or "unspecified"
+        grouped.setdefault(role_key, []).append(rec)
+
+    scorecards: dict[str, dict[str, Any]] = {}
+    for role_key in sorted(grouped):
+        recs = grouped[role_key]
+        sample_size = len(recs)
+        completed_count = 0
+        failed_or_blocked_count = 0
+        handoff_count = 0
+        durations: list[float] = []
+        steps_vals: list[float] = []
+        comp_vals: list[float] = []
+        cost_vals: list[float] = []
+        token_vals: list[float] = []
+        models_observed: dict[str, int] = {}
+        tiers_observed: dict[str, int] = {}
+
+        for rec in recs:
+            status = str(rec.get("status") or "").strip().lower()
+            has_handoff = bool(rec.get("has_handoff")) or status == "handed_off"
+            if has_handoff:
+                handoff_count += 1
+            if status in _COMPLETED_STATUSES:
+                completed_count += 1
+            elif status in _FAILED_OR_BLOCKED_STATUSES:
+                failed_or_blocked_count += 1
+
+            start_dt, _ = _record_start(rec)
+            end_dt, _ = _record_end(rec)
+            if start_dt is not None and end_dt is not None and end_dt >= start_dt:
+                durations.append((end_dt - start_dt).total_seconds())
+            elif _is_finite_nonneg_number(rec.get("duration_seconds")):
+                durations.append(float(rec["duration_seconds"]))
+
+            if _is_finite_nonneg_number(rec.get("steps")):
+                steps_vals.append(float(rec["steps"]))
+            if _is_finite_nonneg_number(rec.get("compactions")):
+                comp_vals.append(float(rec["compactions"]))
+            if _is_finite_nonneg_number(rec.get("cost_usd")):
+                cost_vals.append(float(rec["cost_usd"]))
+            if _is_finite_nonneg_number(rec.get("tokens")):
+                token_vals.append(float(rec["tokens"]))
+
+            model = str(rec.get("model") or "").strip()
+            if model:
+                models_observed[model] = models_observed.get(model, 0) + 1
+                tier = _classify_model_tier(model)
+                tiers_observed[tier] = tiers_observed.get(tier, 0) + 1
+
+        terminal_count = completed_count + failed_or_blocked_count
+        success_rate = round(completed_count / terminal_count, 4) if terminal_count > 0 else None
+
+        durations_sorted = sorted(durations)
+        dur_block = {
+            "recorded": len(durations_sorted),
+            "mean": round(statistics.fmean(durations_sorted), 2) if durations_sorted else None,
+            "median": round(statistics.median(durations_sorted), 2) if durations_sorted else None,
+            "p90": _percentile(durations_sorted, 0.90),
+        }
+
+        if steps_vals:
+            s_raw = sum(steps_vals)
+            steps_total: int | float | None = int(s_raw) if float(s_raw).is_integer() else round(s_raw, 2)
+            steps_mean: float | None = round(statistics.fmean(steps_vals), 2)
+        else:
+            steps_total = None
+            steps_mean = None
+
+        comp_mean = round(statistics.fmean(comp_vals), 2) if comp_vals else None
+
+        if cost_vals:
+            cost_total: float | None = round(sum(cost_vals), 6)
+            cost_mean: float | None = round(statistics.fmean(cost_vals), 6)
+        else:
+            cost_total = None
+            cost_mean = None
+
+        if token_vals:
+            t_raw = sum(token_vals)
+            tokens_total: int | float | None = int(t_raw) if float(t_raw).is_integer() else round(t_raw, 2)
+            tokens_mean: float | None = round(statistics.fmean(token_vals), 2)
+        else:
+            tokens_total = None
+            tokens_mean = None
+
+        if sample_size == 0:
+            confidence = "none"
+        elif sample_size < min_samples:
+            confidence = "low"
+        elif sample_size < 10:
+            confidence = "medium"
+        else:
+            confidence = "high"
+
+        rec_tier, rec_reason = _evaluate_role_tier(
+            role_key,
+            sample_size=sample_size,
+            terminal_count=terminal_count,
+            success_rate=success_rate,
+            compactions_mean=comp_mean,
+            handoff_count=handoff_count,
+            steps_mean=steps_mean,
+            cost_mean=cost_mean,
+            tiers_observed=tiers_observed,
+            min_samples=min_samples,
+        )
+
+        scorecards[role_key] = {
+            "role": role_key,
+            "sample_size": sample_size,
+            "terminal_count": terminal_count,
+            "completed_count": completed_count,
+            "failed_or_blocked_count": failed_or_blocked_count,
+            "handoff_count": handoff_count,
+            "success_rate": success_rate,
+            "duration_seconds": dur_block,
+            "steps": {"recorded": len(steps_vals), "mean": steps_mean, "total": steps_total},
+            "compactions": {"recorded": len(comp_vals), "mean": comp_mean},
+            "cost_usd": {"recorded": len(cost_vals), "total": cost_total, "mean": cost_mean},
+            "tokens": {"recorded": len(token_vals), "total": tokens_total, "mean": tokens_mean},
+            "models_observed": dict(sorted(models_observed.items())),
+            "tiers_observed": dict(sorted(tiers_observed.items())),
+            "confidence": confidence,
+            "recommended_tier": rec_tier,
+            "recommended_reason": rec_reason,
+        }
+
+    return scorecards
+
+
+def recommend_role_overrides(
+    scorecards: dict[str, dict[str, Any]],
+    *,
+    min_samples: int = _DEFAULT_MIN_SAMPLES,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Derive banned-model-safe `models.role_overrides` recommendations from scorecards."""
+    if min_samples < 1:
+        raise ValueError(f"min_samples must be >= 1, got {min_samples!r}")
+
+    config_loader = _load_config_loader()
+    default_cfg: dict[str, Any] | None = None
+    if config_loader is not None:
+        default_cfg = config_loader.load_config(Path.cwd())
+    loaded_cfg = cfg if cfg is not None else default_cfg
+
+    def _resolve_candidate(cand: str) -> str:
+        low = cand.strip().lower()
+        if config_loader is None:
+            return cand.strip()
+        if low in {"l0", "l1", "l2", "worker", "subagent", "peer_sniper"}:
+            return config_loader.resolve_model(low, cfg=loaded_cfg)
+        return config_loader.resolve_model_alias(cand.strip(), loaded_cfg)
+
+    def _is_banned_candidate(cand: str, resolved: str) -> bool:
+        if cand.strip().lower() == "l0":
+            return True
+        if config_loader is None:
+            return False
+        for target in (cand, resolved):
+            banned, _ = config_loader.is_model_banned(target, allow_l0=False, cfg=loaded_cfg)
+            if banned:
+                return True
+            if cfg is not None and not isinstance(cfg.get("banned_models"), dict) and default_cfg is not None:
+                banned_def, _ = config_loader.is_model_banned(target, allow_l0=False, cfg=default_cfg)
+                if banned_def:
+                    return True
+        return False
+
+    role_overrides: dict[str, str] = {}
+    skipped_low_confidence: list[str] = []
+
+    for role_key in sorted(scorecards):
+        card = scorecards[role_key]
+        if not isinstance(card, dict):
+            skipped_low_confidence.append(role_key)
+            continue
+        sample_size = int(card.get("sample_size") or 0)
+        if sample_size < min_samples:
+            skipped_low_confidence.append(role_key)
+            continue
+
+        cand = str(card.get("recommended_tier") or "").strip()
+        if not cand:
+            terminal_count = int(card.get("terminal_count") or 0)
+            sr = card.get("success_rate")
+            comp_mean = (card.get("compactions") or {}).get("mean") if isinstance(card.get("compactions"), dict) else None
+            steps_mean = (card.get("steps") or {}).get("mean") if isinstance(card.get("steps"), dict) else None
+            cost_mean = (card.get("cost_usd") or {}).get("mean") if isinstance(card.get("cost_usd"), dict) else None
+            tiers_obs = card.get("tiers_observed") if isinstance(card.get("tiers_observed"), dict) else {}
+            evaluated, _ = _evaluate_role_tier(
+                role_key,
+                sample_size=sample_size,
+                terminal_count=terminal_count,
+                success_rate=float(sr) if _is_number(sr) else None,
+                compactions_mean=float(comp_mean) if _is_number(comp_mean) else None,
+                handoff_count=int(card.get("handoff_count") or 0),
+                steps_mean=float(steps_mean) if _is_number(steps_mean) else None,
+                cost_mean=float(cost_mean) if _is_number(cost_mean) else None,
+                tiers_observed=tiers_obs,
+                min_samples=min_samples,
+            )
+            cand = evaluated or ""
+        if not cand:
+            continue
+
+        resolved = _resolve_candidate(cand)
+        if _is_banned_candidate(cand, resolved):
+            continue
+        role_overrides[role_key] = cand
+
+    return {
+        "min_samples": min_samples,
+        "role_overrides": role_overrides,
+        "skipped_low_confidence": skipped_low_confidence,
+    }
+
+
 def _strip_internal_fields(metrics: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in metrics.items() if not k.startswith("_")}
 
 
-def build_report(ops_dir: Path) -> dict[str, Any]:
+def build_report(
+    ops_dir: Path,
+    *,
+    min_samples: int = _DEFAULT_MIN_SAMPLES,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Scan ops_dir and produce the complete structured RSI telemetry report."""
+    if min_samples < 1:
+        raise ValueError(f"min_samples must be >= 1, got {min_samples!r}")
     records_map, stats = scan_ops_dir(ops_dir)
     all_recs = list(records_map.values())
 
@@ -1043,6 +1474,12 @@ def build_report(ops_dir: Path) -> dict[str, Any]:
     overall_metrics["window_note"] = "Computed per wave only (root/L0 shifts excluded from wave wall-clock and parallelism)."
 
     recommendations = _build_recommendations(waves_metrics, root_metrics, overall_metrics, all_recs)
+    role_scorecards = build_role_scorecards(all_recs, min_samples=min_samples)
+    recommended_role_overrides = recommend_role_overrides(
+        role_scorecards,
+        min_samples=min_samples,
+        cfg=cfg,
+    )
 
     # Compact per-shift list (zero secrets, no local drive paths).
     shifts_summary: list[dict[str, Any]] = []
@@ -1079,6 +1516,8 @@ def build_report(ops_dir: Path) -> dict[str, Any]:
         "root": _strip_internal_fields(root_metrics),
         "waves": {k: _strip_internal_fields(v) for k, v in waves_metrics.items()},
         "recommendations": recommendations,
+        "role_scorecards": role_scorecards,
+        "recommended_role_overrides": recommended_role_overrides,
         "shifts": shifts_summary,
     }
 
@@ -1215,6 +1654,54 @@ def render_markdown(report: dict[str, Any]) -> str:
     for model, info in sorted(ov["model_tier_mix"]["by_model"].items()):
         lines.append(f"| `{model}` | {info['count']} | {info['pct']:.1f}% |")
 
+    # Per-Role Scorecards.
+    scorecards = report.get("role_scorecards") or {}
+    rec_overrides = report.get("recommended_role_overrides") or {}
+    lines.extend([
+        "",
+        "## Per-Role Scorecards",
+        "",
+        "| Role | N (Term) | Success | Dur (Med / P90) | Steps (Mean) | Comp. (Mean) | Cost (Total / Mean) | Tokens (Total) | Conf. | Rec. Tier |",
+        "| --- | ---: | ---: | --- | ---: | ---: | --- | ---: | --- | --- |",
+    ])
+    if scorecards:
+        for rname, sc in sorted(scorecards.items()):
+            sr = f"{sc['success_rate'] * 100:.1f}%" if sc.get("success_rate") is not None else "N/A"
+            dur = sc.get("duration_seconds") or {}
+            if dur.get("recorded", 0) > 0:
+                dur_txt = f"{_fmt_duration(dur.get('median'))} / {_fmt_duration(dur.get('p90'))}"
+            else:
+                dur_txt = "N/A"
+            st = sc.get("steps") or {}
+            st_txt = f"{st['mean']:.1f}" if st.get("recorded", 0) > 0 and st.get("mean") is not None else "N/A"
+            cp = sc.get("compactions") or {}
+            cp_txt = f"{cp['mean']:.2f}" if cp.get("recorded", 0) > 0 and cp.get("mean") is not None else "N/A"
+            cu = sc.get("cost_usd") or {}
+            if cu.get("recorded", 0) > 0 and cu.get("total") is not None:
+                cu_txt = f"${cu['total']:.4f} / ${cu['mean']:.4f}"
+            else:
+                cu_txt = "N/A"
+            tk = sc.get("tokens") or {}
+            tk_txt = str(tk["total"]) if tk.get("recorded", 0) > 0 and tk.get("total") is not None else "N/A"
+            rec_tier = f"`{sc['recommended_tier']}`" if sc.get("recommended_tier") else "N/A"
+            lines.append(
+                f"| `{rname}` | {sc['sample_size']} ({sc['terminal_count']}) | {sr} | {dur_txt} | "
+                f"{st_txt} | {cp_txt} | {cu_txt} | {tk_txt} | `{sc['confidence']}` | {rec_tier} |"
+            )
+    else:
+        lines.append("| *(no role records)* | 0 (0) | N/A | N/A | N/A | N/A | N/A | N/A | `none` | N/A |")
+
+    if rec_overrides:
+        ov_map = rec_overrides.get("role_overrides") or {}
+        skipped = rec_overrides.get("skipped_low_confidence") or []
+        lines.append("")
+        lines.append(
+            f"- **Recommended `models.role_overrides`** (`min_samples={rec_overrides.get('min_samples', _DEFAULT_MIN_SAMPLES)}`): "
+            f"`{json.dumps(ov_map, sort_keys=True)}`"
+        )
+        if skipped:
+            lines.append(f"- **Skipped (low confidence):** {', '.join(f'`{r}`' for r in skipped)}")
+
     # Recommendations.
     lines.extend([
         "",
@@ -1246,12 +1733,98 @@ def _build_parser() -> argparse.ArgumentParser:
     fmt.add_argument("--json", action="store_true", help="Emit structured JSON report.")
     fmt.add_argument("--markdown", action="store_true", help="Emit Markdown summary report (default).")
     parser.add_argument("--out", default="", help="Optional output file path (written atomically).")
+    parser.add_argument(
+        "--min-samples",
+        type=int,
+        default=_DEFAULT_MIN_SAMPLES,
+        help="Minimum sample size per role for role_overrides recommendations (default: 3, must be >= 1).",
+    )
+    parser.add_argument("--self-test", action="store_true", help="Run built-in unit self-test and exit.")
     return parser
+
+
+def _run_self_test() -> int:
+    # 1. Null-vs-0 telemetry extraction.
+    r_null = _new_record("c-null")
+    _apply_optional_telemetry(r_null, {"steps": 10})
+    assert r_null["cost_usd"] is None and r_null["tokens"] is None
+
+    r_zero = _new_record("c-zero")
+    _apply_optional_telemetry(r_zero, {"cost_usd": 0.0, "tokens": 0})
+    assert r_zero["cost_usd"] == 0.0 and r_zero["tokens"] == 0
+
+    r_io = _new_record("c-io")
+    _apply_optional_telemetry(r_io, {"input_tokens": 120, "output_tokens": 80, "cost_usd": 0.05})
+    assert r_io["tokens"] == 200 and r_io["cost_usd"] == 0.05
+
+    # 2. Scorecards + confidence + strict null-vs-0.
+    sample_records: list[dict[str, Any]] = []
+    for i in range(4):
+        rec = _new_record(f"res-{i}")
+        rec.update({
+            "role": "researcher",
+            "model": "gemini-helium-medium",
+            "status": "completed",
+            "launch_utc": f"2026-12-19T0{i}:00:00Z",
+            "completed_utc": f"2026-12-19T0{i}:02:00Z",
+            "steps": 20,
+            "compactions": 0.0,
+        })
+        sample_records.append(rec)
+    low_rec = _new_record("arc-0")
+    low_rec.update({"role": "architect", "model": "gemini-4-neon-medium", "status": "completed"})
+    sample_records.append(low_rec)
+
+    scs = build_role_scorecards(sample_records, min_samples=3)
+    assert scs["researcher"]["success_rate"] == 1.0
+    assert scs["researcher"]["cost_usd"] == {"recorded": 0, "total": None, "mean": None}
+    assert scs["researcher"]["tokens"] == {"recorded": 0, "total": None, "mean": None}
+    assert scs["researcher"]["confidence"] == "medium"
+    assert scs["researcher"]["recommended_tier"] == "worker"
+    assert scs["architect"]["confidence"] == "low"
+
+    # 3. Recommendation + banned-model enforcement.
+    ro = recommend_role_overrides(scs, min_samples=3)
+    assert ro["role_overrides"] == {"researcher": "worker"}
+    assert ro["skipped_low_confidence"] == ["architect"]
+
+    banned_card = {
+        "builder": {
+            "role": "builder",
+            "sample_size": 5,
+            "terminal_count": 5,
+            "success_rate": 1.0,
+            "recommended_tier": "gemini-4-carbon-high",
+        },
+        "verifier": {
+            "role": "verifier",
+            "sample_size": 5,
+            "terminal_count": 5,
+            "success_rate": 1.0,
+            "recommended_tier": "worker",
+        },
+    }
+    ro_ban = recommend_role_overrides(
+        banned_card,
+        min_samples=3,
+        cfg={"models": {"worker": "gemini-4-neon-high"}},
+    )
+    assert ro_ban["role_overrides"] == {}, ro_ban
+
+    # 4. --min-samples validation rejects < 1 with exit 2.
+    assert main(["--min-samples", "0"]) == 2
+    print("PASS: rsi_metrics self-test verified (null-vs-0 cost/tokens, scorecards, role_overrides, banned-model guard, --min-samples).")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.self_test:
+        return _run_self_test()
+    if args.min_samples < 1:
+        print(f"Error: --min-samples must be >= 1, got {args.min_samples}", file=sys.stderr)
+        return 2
 
     ops_raw = str(args.ops_dir or "").strip()
     ops_dir = Path(ops_raw) if ops_raw else _resolve_default_ops_dir()
@@ -1262,7 +1835,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: --ops-dir does not exist or is not a directory: {ops_dir}", file=sys.stderr)
         return 2
 
-    report = build_report(ops_dir)
+    report = build_report(ops_dir, min_samples=args.min_samples)
     if args.json:
         output = json.dumps(report, indent=2) + "\n"
     else:

@@ -246,6 +246,326 @@ def validate_child_model(
         )
 
 
+# --- Region A (Issue #24): owned_globs overlap guards, composable role routing, sniper scope ---
+
+INACTIVE_ENTRY_STATUSES = frozenset({"completed", "retired", "closed", "failed"})
+COMPOSABLE_ROLES: tuple[str, ...] = (
+    "coordinator",
+    "chief_of_staff",
+    "researcher",
+    "architect",
+    "builder",
+    "verifier",
+    "integrator",
+    "skeptic",
+)
+CHEAP_WORKER_ROLES = frozenset({
+    "chief_of_staff",
+    "researcher",
+    "recon",
+    "research",
+    "hygiene",
+    "docs",
+    "chore",
+    "triage",
+    "scout",
+    "verifier",
+})
+_PCP_ENGINE_ROLE_FALLBACKS: dict[str, str] = {
+    "chief_of_staff": "coordinator",
+    "integrator": "coordinator",
+    "architect": "researcher",
+    "verifier": "skeptic",
+}
+MAX_SNIPER_FILES = 2  # strictly < 3 files
+
+
+def normalize_owned_glob(pattern: str) -> str:
+    """Convert backslashes to '/', strip leading './', collapse duplicate '/', reject absolute paths & '..'."""
+    import re
+
+    raw = str(pattern or "").strip()
+    if not raw:
+        raise ValueError("owned_glob pattern cannot be empty.")
+    posix = raw.replace("\\", "/")
+    if posix.startswith("/") or re.match(r"^[a-zA-Z]:(/|$)", posix):
+        raise ValueError(f"owned_glob {pattern!r} must be relative (absolute paths are not allowed).")
+    parts: list[str] = []
+    for seg in posix.split("/"):
+        if not seg or (seg == "." and not parts):
+            continue
+        if seg == ".":
+            continue
+        if seg == "..":
+            raise ValueError(f"owned_glob {pattern!r} must not contain path traversal '..'.")
+        parts.append(seg)
+    if not parts:
+        raise ValueError(f"owned_glob {pattern!r} normalized to an empty path.")
+    return "/".join(parts)
+
+
+def _is_glob_segment(seg: str) -> bool:
+    return any(ch in seg for ch in "*?[]")
+
+
+def _literal_extension(seg: str) -> str | None:
+    if "." not in seg:
+        return None
+    ext = seg.rsplit(".", 1)[1]
+    if not ext or _is_glob_segment(ext):
+        return None
+    return ext
+
+
+def globs_may_overlap(pat_a: str, pat_b: str) -> bool:
+    """Conservative case-insensitive POSIX glob overlap check (fail-closed when unsure)."""
+    import fnmatch
+
+    a = normalize_owned_glob(pat_a).lower()
+    b = normalize_owned_glob(pat_b).lower()
+    if a == b:
+        return True
+    if fnmatch.fnmatchcase(a, b) or fnmatch.fnmatchcase(b, a):
+        return True
+    sa = a.split("/")
+    sb = b.split("/")
+    min_len = min(len(sa), len(sb))
+    for i in range(min_len):
+        pa, pb = sa[i], sb[i]
+        if pa == "**" or pb == "**":
+            return True
+        ga, gb = _is_glob_segment(pa), _is_glob_segment(pb)
+        if not ga and not gb:
+            if pa != pb:
+                return False
+        elif ga and not gb:
+            if not fnmatch.fnmatchcase(pb, pa):
+                return False
+        elif gb and not ga:
+            if not fnmatch.fnmatchcase(pa, pb):
+                return False
+        else:
+            # Both segments contain wildcards: only reject if both are final segments with distinct literal extensions.
+            if i == len(sa) - 1 and i == len(sb) - 1:
+                ea, eb = _literal_extension(pa), _literal_extension(pb)
+                if ea is not None and eb is not None and ea != eb:
+                    return False
+    return True
+
+
+def find_owned_glob_overlaps(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compare all active entries declaring non-empty `owned_globs`. Returns conflicting pairs."""
+    active: list[tuple[str, list[str]]] = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        status = str(e.get("status") or "").strip().lower()
+        if status in INACTIVE_ENTRY_STATUSES:
+            continue
+        raw_globs = e.get("owned_globs")
+        if not isinstance(raw_globs, list) or not raw_globs:
+            continue
+        norm_globs = [normalize_owned_glob(str(g)) for g in raw_globs if str(g).strip()]
+        if not norm_globs:
+            continue
+        active.append((str(e.get("slot") or "<unnamed>"), norm_globs))
+
+    overlaps: list[dict[str, Any]] = []
+    for i in range(len(active)):
+        slot_a, globs_a = active[i]
+        for j in range(i + 1, len(active)):
+            slot_b, globs_b = active[j]
+            if slot_a == slot_b:
+                continue
+            for ga in globs_a:
+                for gb in globs_b:
+                    if globs_may_overlap(ga, gb):
+                        overlaps.append({
+                            "slot_a": slot_a,
+                            "slot_b": slot_b,
+                            "glob_a": ga,
+                            "glob_b": gb,
+                        })
+    return overlaps
+
+
+def assert_no_owned_glob_overlaps(
+    entries: list[dict[str, Any]],
+    *,
+    allow_overlap: bool = False,
+) -> None:
+    """Raise ValueError naming conflicting slots and globs unless allow_overlap=True."""
+    if allow_overlap:
+        return
+    overlaps = find_owned_glob_overlaps(entries)
+    if overlaps:
+        details = "; ".join(
+            f"{ov['slot_a']}:{ov['glob_a']} <-> {ov['slot_b']}:{ov['glob_b']}"
+            for ov in overlaps
+        )
+        raise ValueError(
+            f"Refusing to launch overlapping owned_globs ({details}). "
+            "Partition disjoint files or pass `--allow-glob-overlap` explicitly."
+        )
+
+
+def normalize_composable_role(role: str) -> str:
+    """Normalize role slug (lowercase, '-'/' ' -> '_', collapse duplicate '_')."""
+    import re
+
+    val = str(role or "").strip().lower().replace("-", "_").replace(" ", "_")
+    val = re.sub(r"_+", "_", val).strip("_")
+    return val or "coordinator"
+
+
+def _map_role_for_pcp_engine(role: str) -> str:
+    norm = normalize_composable_role(role)
+    valid_roles = set(getattr(pcp_engine, "VALID_ROLES", ("coordinator", "researcher", "builder", "skeptic")))
+    if norm in valid_roles:
+        return norm
+    return _PCP_ENGINE_ROLE_FALLBACKS.get(norm, "coordinator")
+
+
+def route_model_for_role(
+    level: str,
+    role: str,
+    *,
+    explicit: str = "",
+    tags: list[str] | None = None,
+    cwd: pathlib.Path | None = None,
+) -> str:
+    """Select the cheapest policy-compliant model for (level, role, tags).
+
+    Reads `models.role_overrides` defensively from `config_loader.load_config(cwd)` without
+    requiring changes to `config_loader.py`, routes `chief_of_staff` to cheap worker tier even
+    at L1 when unconfigured, and always enforces banned-model and child-only rules via
+    `validate_child_model`.
+    """
+    norm_lvl = pcp_engine.normalize_level(level)
+    norm_role = normalize_composable_role(role)
+    allow_l0 = norm_lvl == "l0"
+    cfg = config_loader.load_config(cwd)
+    models_cfg = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
+    role_overrides = models_cfg.get("role_overrides") if isinstance(models_cfg.get("role_overrides"), dict) else {}
+    norm_overrides = {normalize_composable_role(k): str(v or "").strip() for k, v in role_overrides.items() if str(v or "").strip()}
+
+    if explicit.strip():
+        model = config_loader.resolve_model(norm_lvl, explicit=explicit, cfg=cfg)
+    elif norm_role in norm_overrides:
+        raw_ov = norm_overrides[norm_role]
+        if raw_ov.lower() in ("l0", "l1", "l2", "worker", "subagent"):
+            model = config_loader.resolve_model(raw_ov, cfg=cfg)
+        else:
+            model = config_loader.resolve_model_alias(raw_ov, cfg)
+    elif norm_lvl == "l0":
+        model = config_loader.resolve_model("l0", cfg=cfg)
+    elif norm_role == "chief_of_staff":
+        model = config_loader.resolve_model("worker", cfg=cfg)
+    elif norm_lvl == "l1":
+        model = config_loader.resolve_model("l1", cfg=cfg)
+    elif norm_lvl in ("l2", "worker"):
+        norm_tags = {normalize_composable_role(t) for t in (tags or []) if str(t).strip()}
+        if norm_role in CHEAP_WORKER_ROLES or bool(norm_tags & CHEAP_WORKER_ROLES):
+            model = config_loader.resolve_model("worker", cfg=cfg)
+        else:
+            model = resolve_default_model(norm_lvl, cwd=cwd)
+    else:
+        model = resolve_default_model(norm_lvl, cwd=cwd)
+
+    validate_child_model(model, allow_l0=allow_l0, cwd=cwd)
+    return model
+
+
+def build_dry_role_prompt(
+    brief_text: str,
+    *,
+    level: str,
+    role: str,
+    plugin_root: pathlib.Path | None = None,
+) -> str:
+    """Zero-boilerplate DRY spawning helper (strictly read-only on `pcp/**`).
+
+    Dynamically loads `<plugin_root>/pcp/levels/<norm_level>.md` and
+    `<plugin_root>/pcp/roles/<norm_role>.md` if present on disk; falls back to a concise
+    built-in header when a role file is missing. Preserves `/swarm` on line 1.
+    """
+    norm_lvl = pcp_engine.normalize_level(level)
+    norm_role = normalize_composable_role(role)
+    root = pathlib.Path(plugin_root) if plugin_root else pcp_engine.resolve_plugin_root()
+    parts: list[str] = []
+
+    level_path = root / "pcp" / "levels" / f"{norm_lvl}.md"
+    if level_path.is_file():
+        lvl_txt = level_path.read_text(encoding="utf-8-sig").strip()
+        if lvl_txt:
+            parts.append(lvl_txt)
+    else:
+        parts.append(
+            f"## Level Contract: {norm_lvl.upper()}\n"
+            f"Operate strictly within {norm_lvl.upper()} scope, routing, and reporting rules."
+        )
+
+    role_path = root / "pcp" / "roles" / f"{norm_role}.md"
+    if role_path.is_file():
+        role_txt = role_path.read_text(encoding="utf-8-sig").strip()
+        if role_txt:
+            parts.append(role_txt)
+    else:
+        parts.append(
+            f"## Role Contract: {norm_role}\n"
+            f"Execute this shift in the `{norm_role}` role with evidence-first precision."
+        )
+
+    header = "\n\n".join(parts).strip()
+    if not header:
+        return brief_text
+    body = brief_text.strip()
+    if body.startswith("/swarm"):
+        first_nl = body.find("\n")
+        if first_nl == -1:
+            return f"{body}\n\n{header}\n"
+        rest = body[first_nl + 1 :].lstrip()
+        return f"{body[:first_nl]}\n\n{header}\n\n{rest}\n" if rest else f"{body[:first_nl]}\n\n{header}\n"
+    return f"{header}\n\n{brief_text}"
+
+
+def validate_sniper_scope(files: list[str], *, max_files: int = MAX_SNIPER_FILES) -> list[str]:
+    """Normalize and deduplicate sniper target files. Reject empty or >= 3 files."""
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in files or []:
+        norm = normalize_owned_glob(str(raw))
+        key = norm.lower()
+        if key not in seen:
+            seen.add(key)
+            normalized.append(norm)
+    if not normalized:
+        raise ValueError("Sniper mode requires at least 1 target file via `--sniper-file`.")
+    if len(normalized) > max_files:
+        raise ValueError(
+            f"Sniper mode is restricted to <{max_files + 1} files (got {len(normalized)}: {normalized}). "
+            "Use a standard L2 shift for broader changes."
+        )
+    return normalized
+
+
+def _patch_written_shift_cards(written_cards: list[pathlib.Path], extra: dict[str, Any]) -> None:
+    updates = {k: v for k, v in extra.items() if v is not None and v != ""}
+    if not updates:
+        return
+    for cp in written_cards:
+        try:
+            if not cp.is_file():
+                continue
+            data = json.loads(cp.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                continue
+            data.update(updates)
+            _atomic_write_json(cp, data)
+        except Exception:
+            pass
+
+
 def _verify_returned_model(
     conv: dict[str, Any],
     requested: str,
@@ -299,7 +619,14 @@ def _atomic_write_json(path: pathlib.Path, obj: Any) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(obj, indent=2) + "\n")
-        os.replace(tmp, str(path))
+        for attempt in range(5):
+            try:
+                os.replace(tmp, str(path))
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
     except BaseException:
         try:
             os.unlink(tmp)
@@ -315,6 +642,20 @@ def cmd_launch(args: argparse.Namespace) -> int:
     proj_id = resolve_project_id(args.project_id, manifest=manifest, cwd=resolved_cwd)
     manifest["project_id"] = proj_id
 
+    # Pre-flight owned_globs overlap check across active + candidate entries before launching any conversation.
+    allow_overlap = bool(getattr(args, "allow_glob_overlap", False))
+    concurrent_entries: list[dict[str, Any]] = []
+    for entry in manifest["conversations"]:
+        is_target = not args.slot or entry["slot"] == args.slot
+        is_active = bool(entry.get("conversation_id")) and str(entry.get("status") or "").strip().lower() not in INACTIVE_ENTRY_STATUSES
+        if is_active or is_target:
+            cand_entry = dict(entry)
+            if cand_entry.get("sniper") and cand_entry.get("sniper_files"):
+                sfiles = validate_sniper_scope(list(cand_entry["sniper_files"]))
+                cand_entry["owned_globs"] = list(dict.fromkeys(list(cand_entry.get("owned_globs") or []) + sfiles))
+            concurrent_entries.append(cand_entry)
+    assert_no_owned_glob_overlaps(concurrent_entries, allow_overlap=allow_overlap)
+
     launched = 0
     for entry in manifest["conversations"]:
         if args.slot and entry["slot"] != args.slot:
@@ -325,22 +666,55 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
         out_dir = pathlib.Path(entry["output_dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
+        entry["done_sentinel"] = str(entry.get("done_sentinel") or (out_dir / "DONE.json"))
+        entry["deliverable_path"] = str(entry.get("deliverable_path") or (out_dir / "deliverable.md"))
         brief_text = pathlib.Path(entry["brief_path"]).read_text(encoding="utf-8")
 
+        tags = list(entry.get("tags") or [])
         inferred_lvl, inferred_role = pcp_engine.infer_level_and_role(
-            slot=entry["slot"], tags=entry.get("tags", []), title=entry.get("title", ""),
+            slot=entry["slot"], tags=tags, title=entry.get("title", ""),
         )
         pcp_level = str(entry.get("level") or inferred_lvl)
-        pcp_role = str(entry.get("role") or inferred_role)
-        epic_val = str(entry.get("epic_issue") or manifest.get("epic_issue") or "")
-        ticket_val = str(entry.get("ticket_issue") or "")
-        resolved_model = resolve_default_model(
+        pcp_role = normalize_composable_role(str(entry.get("role") or inferred_role))
+        if entry.get("sniper"):
+            sfiles = validate_sniper_scope(list(entry.get("sniper_files") or []))
+            entry["sniper_files"] = sfiles
+            entry["owned_globs"] = list(dict.fromkeys(list(entry.get("owned_globs") or []) + sfiles))
+            if not entry.get("level"):
+                pcp_level = "L2"
+            if not entry.get("role"):
+                pcp_role = "builder"
+        elif entry.get("owned_globs"):
+            entry["owned_globs"] = [normalize_owned_glob(str(g)) for g in entry["owned_globs"] if str(g).strip()]
+
+        pcp_engine_role = _map_role_for_pcp_engine(pcp_role)
+        valid_pcp_roles = set(getattr(pcp_engine, "VALID_ROLES", ("coordinator", "researcher", "builder", "skeptic")))
+        if pcp_role not in valid_pcp_roles and pcp_role not in {normalize_composable_role(t) for t in tags}:
+            tags.append(pcp_role)
+            entry["tags"] = tags
+
+        parent_issue_val = str(entry.get("parent_issue") or manifest.get("parent_issue") or "").strip()
+        raw_epic = str(entry.get("epic_issue") or manifest.get("epic_issue") or "").strip()
+        ticket_val = str(entry.get("ticket_issue") or "").strip()
+        epic_val = raw_epic or parent_issue_val
+        no_gh = bool(
+            args.no_gh_issue
+            or entry.get("no_gh_issue")
+            or manifest.get("no_gh_issue")
+            or (parent_issue_val and not ticket_val)
+        )
+
+        if bool(entry.get("auto_role_layer") or manifest.get("auto_role_layer")):
+            brief_text = build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
+
+        resolved_model = route_model_for_role(
             pcp_level,
+            pcp_role,
             explicit=str(entry.get("model") or ""),
+            tags=tags,
             cwd=resolved_cwd,
         )
         entry["model"] = resolved_model
-        no_gh = bool(args.no_gh_issue or entry.get("no_gh_issue") or manifest.get("no_gh_issue"))
         _enforce_gh_issue_binding(
             slot=entry["slot"],
             level=pcp_level,
@@ -362,7 +736,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             project_id=proj_id,
             title=entry["title"],
             model=resolved_model,
-            tags=entry.get("tags", []),
+            tags=tags,
             prompt_text=brief_text,
             cwd=resolved_cwd,
         )
@@ -375,6 +749,10 @@ def cmd_launch(args: argparse.Namespace) -> int:
         entry["effective_model_arg"] = used_model
         entry["launch_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         entry["status"] = "launched"
+        if parent_issue_val:
+            entry["parent_issue"] = parent_issue_val
+        if no_gh:
+            entry["no_gh_issue"] = True
         _atomic_write_json(spec_path, manifest)
 
         # Auto-hand per-shift DRY PCP card bound to this exact conversation_id
@@ -387,15 +765,15 @@ def cmd_launch(args: argparse.Namespace) -> int:
         _, written_cards = pcp_engine.mint_shift_card(
             conversation_id=cid,
             level=pcp_level,
-            role=pcp_role,
+            role=pcp_engine_role,
             slot=entry["slot"],
             title=entry["title"],
             parent_conversation_id=pcp_parent,
             workspace_root=args.repo_root or None,
             brief_file=str(pathlib.Path(entry["brief_path"]).resolve()),
             child_manifest=str(entry.get("child_manifest") or ""),
-            deliverable_path=str(entry.get("deliverable_path") or (out_dir / "deliverable.md")),
-            done_sentinel=str(entry.get("done_sentinel") or (out_dir / "DONE.json")),
+            deliverable_path=entry["deliverable_path"],
+            done_sentinel=entry["done_sentinel"],
             handoff_file=str(entry.get("handoff_file") or ""),
             epic_issue=epic_val,
             ticket_issue=ticket_val,
@@ -405,8 +783,19 @@ def cmd_launch(args: argparse.Namespace) -> int:
             shifts_dir=args.shifts_dir or None,
             strict_index=True,
         )
+        card_extra: dict[str, Any] = {}
+        if pcp_role != pcp_engine_role:
+            card_extra["composable_role"] = pcp_role
+        if parent_issue_val:
+            card_extra["parent_issue"] = parent_issue_val
+        if no_gh:
+            card_extra["no_gh_issue"] = True
+        _patch_written_shift_cards(written_cards, card_extra)
+
         entry["pcp_level"] = pcp_level
         entry["pcp_role"] = pcp_role
+        if pcp_role != pcp_engine_role:
+            entry["composable_role"] = pcp_role
         entry["pcp_card_path"] = str(card_out)
         entry["pcp_card_indices"] = [str(p) for p in written_cards]
 
@@ -428,23 +817,70 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     tags = [t.strip() for t in args.tags.split(",") if t.strip()]
 
     inferred_lvl, inferred_role = pcp_engine.infer_level_and_role(slot=args.slot, tags=tags, title=args.title)
-    pcp_level = args.level or inferred_lvl
+    is_sniper = bool(getattr(args, "sniper", False))
+    sniper_files: list[str] = []
+    raw_owned_globs = [str(g) for g in (getattr(args, "owned_glob", None) or []) if str(g).strip()]
+    owned_globs = [normalize_owned_glob(g) for g in raw_owned_globs]
+
+    if is_sniper:
+        sniper_files = validate_sniper_scope(list(getattr(args, "sniper_file", None) or []))
+        for sf in sniper_files:
+            if sf.lower() not in {g.lower() for g in owned_globs}:
+                owned_globs.append(sf)
+
+    pcp_level = args.level or ("L2" if is_sniper else inferred_lvl)
+    pcp_role = normalize_composable_role(args.role or ("builder" if is_sniper else inferred_role))
+    pcp_engine_role = _map_role_for_pcp_engine(pcp_role)
+    valid_pcp_roles = set(getattr(pcp_engine, "VALID_ROLES", ("coordinator", "researcher", "builder", "skeptic")))
+    if pcp_role not in valid_pcp_roles and pcp_role not in {normalize_composable_role(t) for t in tags}:
+        tags.append(pcp_role)
+
     if args.allow_l0_model and pcp_engine.normalize_level(pcp_level) != "l0":
         raise ValueError("--allow-l0-model is strictly restricted to L0 shift rotations (--level L0).")
-    resolved_model = resolve_default_model(pcp_level, explicit=args.model, cwd=resolved_cwd)
+
+    # Pre-flight owned_globs overlap check against existing registry entries before creating conversation.
+    if owned_globs and args.registry_json:
+        reg_path_check = pathlib.Path(args.registry_json).resolve()
+        if reg_path_check.is_file():
+            reg_existing = json.loads(reg_path_check.read_text(encoding="utf-8-sig"))
+            existing_entries = [
+                c for c in reg_existing.get("conversations", []) if c.get("slot") != args.slot
+            ]
+            candidate_entry = {"slot": args.slot, "owned_globs": owned_globs, "status": "launching"}
+            assert_no_owned_glob_overlaps(
+                existing_entries + [candidate_entry],
+                allow_overlap=bool(getattr(args, "allow_glob_overlap", False)),
+            )
+
+    if bool(getattr(args, "auto_role_layer", False)):
+        brief_text = build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
+
+    parent_issue_val = str(getattr(args, "parent_issue", "") or "").strip()
+    raw_epic = str(args.epic or "").strip()
+    raw_issue = str(args.issue or "").strip()
+    epic_val = raw_epic or parent_issue_val
+    is_no_gh = bool(args.no_gh_issue or (parent_issue_val and not raw_issue))
+
+    resolved_model = route_model_for_role(
+        pcp_level,
+        pcp_role,
+        explicit=args.model,
+        tags=tags,
+        cwd=resolved_cwd,
+    )
     _enforce_gh_issue_binding(
         slot=args.slot,
         level=pcp_level,
-        epic_issue=args.epic,
-        ticket_issue=args.issue,
-        no_gh_issue=bool(args.no_gh_issue),
+        epic_issue=epic_val,
+        ticket_issue=raw_issue,
+        no_gh_issue=is_no_gh,
         cwd=resolved_cwd,
     )
     _enforce_peer_swarm_fairness(
         slot=args.slot,
         level=pcp_level,
-        ticket_issue=args.issue,
-        no_gh_issue=bool(args.no_gh_issue),
+        ticket_issue=raw_issue,
+        no_gh_issue=is_no_gh,
         allow_peer_takeover=bool(args.allow_peer_takeover),
         cwd=resolved_cwd,
     )
@@ -463,7 +899,7 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         raise RuntimeError(f"CreateConversation returned no id: {conv}")
 
     # Persist conversation_id into registry_json IMMEDIATELY before shift-card minting (Astra P1 #11!)
-    rec = {
+    rec: dict[str, Any] = {
         "slot": args.slot,
         "title": args.title,
         "requested_model": resolved_model,
@@ -475,19 +911,27 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         "deliverable_path": str(out_dir / "deliverable.md"),
         "launch_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if owned_globs:
+        rec["owned_globs"] = owned_globs
+    if is_sniper:
+        rec["sniper"] = True
+        rec["sniper_files"] = sniper_files
+    if parent_issue_val:
+        rec["parent_issue"] = parent_issue_val
+    if is_no_gh:
+        rec["no_gh_issue"] = True
     if args.registry_json:
         reg_path = pathlib.Path(args.registry_json).resolve()
         reg = json.loads(reg_path.read_text(encoding="utf-8-sig")) if reg_path.is_file() else {"project_id": proj_id, "conversations": []}
         reg["conversations"] = [c for c in reg["conversations"] if c.get("slot") != args.slot] + [rec]
         _atomic_write_json(reg_path, reg)
 
-    pcp_role = args.role or inferred_role
     pcp_parent = args.parent_cid or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
     card_out = out_dir / "pcp_card.json"
     _, written_cards = pcp_engine.mint_shift_card(
         conversation_id=cid,
         level=pcp_level,
-        role=pcp_role,
+        role=pcp_engine_role,
         slot=args.slot,
         title=args.title,
         parent_conversation_id=pcp_parent,
@@ -497,16 +941,27 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         deliverable_path=str(out_dir / "deliverable.md"),
         done_sentinel=str(out_dir / "DONE.json"),
         handoff_file=args.handoff_file,
-        epic_issue=args.epic,
-        ticket_issue=args.issue,
+        epic_issue=epic_val,
+        ticket_issue=raw_issue,
         custom_layers=list(args.custom_layer or []),
         custom_pins=list(args.pcp_pin or []),
         output_card=card_out,
         shifts_dir=args.shifts_dir or None,
         strict_index=True,
     )
+    card_extra: dict[str, Any] = {}
+    if pcp_role != pcp_engine_role:
+        card_extra["composable_role"] = pcp_role
+    if parent_issue_val:
+        card_extra["parent_issue"] = parent_issue_val
+    if is_no_gh:
+        card_extra["no_gh_issue"] = True
+    _patch_written_shift_cards(written_cards, card_extra)
+
     rec["pcp_level"] = pcp_level
     rec["pcp_role"] = pcp_role
+    if pcp_role != pcp_engine_role:
+        rec["composable_role"] = pcp_role
     rec["pcp_card_path"] = str(card_out)
     rec["pcp_card_indices"] = [str(p) for p in written_cards]
     if args.registry_json:
@@ -625,8 +1080,15 @@ def cmd_watch(args: argparse.Namespace) -> int:
             elif st == "IDLE" and (seen_running[slot] or elapsed >= 20.0):
                 idle_streaks[slot] += 1
 
-            dp = pathlib.Path(e["done_sentinel"])
-            done_ok, done_state = _check_matching_done_sentinel(dp, expected_cid=cid, expected_slot=slot)
+            raw_dp = str(e.get("done_sentinel") or "").strip()
+            if not raw_dp and e.get("output_dir"):
+                raw_dp = str(pathlib.Path(e["output_dir"]) / "DONE.json")
+            dp = pathlib.Path(raw_dp) if raw_dp else None
+            done_ok, done_state = (
+                _check_matching_done_sentinel(dp, expected_cid=cid, expected_slot=slot)
+                if dp is not None
+                else (False, "missing")
+            )
 
             if done_ok:
                 finished_count += 1
@@ -757,7 +1219,10 @@ def validate_json_packet(
                 card_data = json.loads(sibling_card.read_text(encoding="utf-8-sig"))
             except Exception:
                 card_data = {}
-            bound_ticket = str(card_data.get("ticket_issue") or card_data.get("epic_issue") or "").strip()
+            if card_data.get("no_gh_issue") is True:
+                bound_ticket = ""
+            else:
+                bound_ticket = str(card_data.get("ticket_issue") or card_data.get("epic_issue") or "").strip()
             if bound_ticket and data.get("gh_issue_updated") is not True:
                 errs.append(
                     f"missing_gh_issue_sync:run `gh_board.py transition --issue {bound_ticket} ...` "
@@ -786,6 +1251,944 @@ def cmd_validate(args: argparse.Namespace) -> int:
         return 1
     print(json.dumps({"valid": True, "file": args.file, "kind": args.kind}), flush=True)
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Region B (Issue #25): Blackboard, Safe Worktree Audit & Lifecycle CLIs
+# ---------------------------------------------------------------------------
+
+VALID_BLACKBOARD_KINDS = frozenset({"contract", "discovery", "unblock", "warning", "note"})
+
+
+def _atomic_write_text(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, str(path))
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _sanitize_scope_segment(scope: str, *, label: str = "scope") -> str:
+    import re
+
+    cleaned = str(scope or "").strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", cleaned)
+    ):
+        raise ValueError(
+            f"Invalid {label} {scope!r}: must match [A-Za-z0-9._-]+ with no path separators or '..'."
+        )
+    return cleaned
+
+
+def _strip_win_extended_prefix(path_str: str) -> str:
+    if path_str.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path_str[len("\\\\?\\UNC\\"):]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[len("\\\\?\\"):]
+    return path_str
+
+
+def _canonical_path(path: str | pathlib.Path) -> pathlib.Path:
+    return pathlib.Path(_strip_win_extended_prefix(str(pathlib.Path(path).resolve())))
+
+
+def _assert_within_dir(target: pathlib.Path, root: pathlib.Path, *, label: str = "path") -> pathlib.Path:
+    resolved_root = _canonical_path(root)
+    resolved_target = _canonical_path(target)
+    if not resolved_target.is_relative_to(resolved_root):
+        raise ValueError(
+            f"Refusing {label} outside root boundary: {resolved_target} is not within {resolved_root}"
+        )
+    return resolved_target
+
+
+def resolve_blackboard_dir(
+    *,
+    ops_dir: str = "",
+    blackboard_dir: str = "",
+    cwd: pathlib.Path | None = None,
+) -> pathlib.Path:
+    """Order: --blackboard-dir -> <ops_dir>/blackboard -> config ops_runtime_dir/blackboard -> <cwd>/.ops/blackboard."""
+    if str(blackboard_dir or "").strip():
+        return pathlib.Path(blackboard_dir).resolve()
+    if str(ops_dir or "").strip():
+        return pathlib.Path(ops_dir).resolve() / "blackboard"
+    base_cwd = pathlib.Path(cwd).resolve() if cwd is not None else pathlib.Path.cwd().resolve()
+    paths = config_loader.resolve_paths(base_cwd)
+    runtime_dir = str(paths.get("ops_runtime_dir") or "").strip()
+    if runtime_dir:
+        return pathlib.Path(runtime_dir).resolve() / "blackboard"
+    return base_cwd / ".ops" / "blackboard"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_utc(val: str) -> datetime | None:
+    if not _is_nonempty_str(val):
+        return None
+    try:
+        dt = datetime.fromisoformat(str(val).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def blackboard_post(
+    *,
+    scope: str,
+    kind: str,
+    message: str,
+    author: str = "",
+    key: str = "",
+    tags: list[str] | None = None,
+    ops_dir: str = "",
+    blackboard_dir: str = "",
+    cwd: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    import secrets
+
+    safe_scope = _sanitize_scope_segment(scope, label="blackboard scope")
+    norm_kind = str(kind or "").strip().lower()
+    if norm_kind not in VALID_BLACKBOARD_KINDS:
+        raise ValueError(
+            f"Invalid blackboard kind {kind!r}; expected one of {sorted(VALID_BLACKBOARD_KINDS)}."
+        )
+    if not _is_nonempty_str(message):
+        raise ValueError("Blackboard message must be a non-empty string.")
+    bb_dir = resolve_blackboard_dir(ops_dir=ops_dir, blackboard_dir=blackboard_dir, cwd=cwd)
+    scope_dir = _assert_within_dir(bb_dir / safe_scope, bb_dir, label="blackboard scope dir")
+    now = datetime.now(timezone.utc)
+    ts_compact = now.strftime("%Y%m%dT%H%M%SZ")
+    created_utc = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    token = secrets.token_hex(4)
+    entry_id = f"bb-{ts_compact}-{token}"
+    filename = f"{ts_compact}_{time.time_ns()}_{os.getpid()}_{token}.json"
+    target = _assert_within_dir(scope_dir / filename, bb_dir, label="blackboard entry")
+    clean_tags = [t.strip() for t in (tags or []) if isinstance(t, str) and t.strip()]
+    entry: dict[str, Any] = {
+        "id": entry_id,
+        "scope": safe_scope,
+        "kind": norm_kind,
+        "author": str(author or "").strip(),
+        "key": str(key or "").strip(),
+        "message": str(message),
+        "created_utc": created_utc,
+        "tags": clean_tags,
+    }
+    _atomic_write_json(target, entry)
+    return entry
+
+
+def blackboard_read(
+    *,
+    scope: str = "",
+    kind: str = "",
+    key: str = "",
+    since_utc: str = "",
+    limit: int = 0,
+    ops_dir: str = "",
+    blackboard_dir: str = "",
+    cwd: pathlib.Path | None = None,
+) -> list[dict[str, Any]]:
+    bb_dir = resolve_blackboard_dir(ops_dir=ops_dir, blackboard_dir=blackboard_dir, cwd=cwd)
+    since_dt: datetime | None = None
+    if str(since_utc or "").strip():
+        since_dt = _parse_iso_utc(since_utc)
+        if since_dt is None:
+            raise ValueError(f"Invalid --since-utc timestamp: {since_utc!r}")
+    norm_kind = str(kind or "").strip().lower()
+    if norm_kind and norm_kind not in VALID_BLACKBOARD_KINDS:
+        raise ValueError(
+            f"Invalid blackboard kind {kind!r}; expected one of {sorted(VALID_BLACKBOARD_KINDS)}."
+        )
+    filter_key = str(key or "").strip()
+
+    safe_scope = _sanitize_scope_segment(scope, label="blackboard scope") if str(scope or "").strip() else ""
+    if not bb_dir.exists():
+        return []
+    if safe_scope:
+        scope_dirs = [_assert_within_dir(bb_dir / safe_scope, bb_dir, label="blackboard scope dir")]
+    else:
+        canon_bb = _canonical_path(bb_dir)
+        scope_dirs = sorted(
+            p for p in bb_dir.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and _canonical_path(p).is_relative_to(canon_bb)
+        )
+
+    items: list[tuple[str, str, dict[str, Any]]] = []
+    for sd in scope_dirs:
+        if not sd.exists() or not sd.is_dir():
+            continue
+        for fp in sorted(sd.glob("*.json")):
+            if fp.name.startswith("."):
+                continue
+            try:
+                resolved_fp = _assert_within_dir(fp, bb_dir, label="blackboard entry")
+                if not resolved_fp.is_file():
+                    continue
+                data = json.loads(resolved_fp.read_text(encoding="utf-8-sig"))
+                if not isinstance(data, dict):
+                    raise ValueError("entry root is not a JSON object")
+            except Exception as exc:
+                print(f"[blackboard] warning: skipping invalid entry {fp}: {exc}", file=sys.stderr)
+                continue
+            if norm_kind and str(data.get("kind") or "").strip().lower() != norm_kind:
+                continue
+            if filter_key and str(data.get("key") or "").strip() != filter_key:
+                continue
+            if since_dt is not None:
+                entry_dt = _parse_iso_utc(str(data.get("created_utc") or ""))
+                if entry_dt is None or entry_dt < since_dt:
+                    continue
+            items.append((str(data.get("created_utc") or ""), fp.name, data))
+
+    items.sort(key=lambda t: (t[0], t[1]))
+    entries = [t[2] for t in items]
+    if limit and limit > 0:
+        entries = entries[-limit:]
+    return entries
+
+
+def blackboard_clear(
+    *,
+    scope: str,
+    key: str = "",
+    dry_run: bool = False,
+    ops_dir: str = "",
+    blackboard_dir: str = "",
+    cwd: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    safe_scope = _sanitize_scope_segment(scope, label="blackboard scope")
+    bb_dir = resolve_blackboard_dir(ops_dir=ops_dir, blackboard_dir=blackboard_dir, cwd=cwd)
+    scope_dir = _assert_within_dir(bb_dir / safe_scope, bb_dir, label="blackboard scope dir")
+    if scope_dir == _canonical_path(bb_dir):
+        raise ValueError("Refusing to clear the blackboard root directory directly.")
+    if not scope_dir.exists() or not scope_dir.is_dir():
+        return {"cleared": 0, "dry_run": bool(dry_run), "scope": safe_scope}
+    filter_key = str(key or "").strip()
+    cleared = 0
+    for fp in sorted(scope_dir.glob("*.json")):
+        if fp.name.startswith("."):
+            continue
+        if fp.is_symlink():
+            continue
+        resolved_fp = _assert_within_dir(fp, bb_dir, label="blackboard entry")
+        if not resolved_fp.is_file():
+            continue
+        if filter_key:
+            try:
+                data = json.loads(resolved_fp.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if not isinstance(data, dict) or str(data.get("key") or "").strip() != filter_key:
+                continue
+        if not dry_run:
+            resolved_fp.unlink()
+        cleared += 1
+    return {"cleared": cleared, "dry_run": bool(dry_run), "scope": safe_scope}
+
+
+def cmd_board_post(args: argparse.Namespace) -> int:
+    tags = [t.strip() for t in str(args.tags or "").split(",") if t.strip()]
+    entry = blackboard_post(
+        scope=args.scope,
+        kind=args.kind,
+        message=args.message,
+        author=args.author,
+        key=args.key,
+        tags=tags,
+        ops_dir=args.ops_dir,
+        blackboard_dir=args.blackboard_dir,
+    )
+    print(json.dumps(entry, indent=2), flush=True)
+    return 0
+
+
+def cmd_board_read(args: argparse.Namespace) -> int:
+    entries = blackboard_read(
+        scope=args.scope,
+        kind=args.kind,
+        key=args.key,
+        since_utc=args.since_utc,
+        limit=args.limit,
+        ops_dir=args.ops_dir,
+        blackboard_dir=args.blackboard_dir,
+    )
+    print(json.dumps(entries, indent=2), flush=True)
+    return 0
+
+
+def cmd_board_clear(args: argparse.Namespace) -> int:
+    res = blackboard_clear(
+        scope=args.scope,
+        key=args.key,
+        dry_run=bool(args.dry_run),
+        ops_dir=args.ops_dir,
+        blackboard_dir=args.blackboard_dir,
+    )
+    print(json.dumps(res, indent=2), flush=True)
+    return 0
+
+
+def parse_git_worktree_porcelain(text: str) -> list[dict[str, Any]]:
+    """Parse `git worktree list --porcelain` output into structured dicts."""
+    worktrees: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+
+    def _flush() -> None:
+        nonlocal cur
+        if cur is not None and cur.get("path"):
+            worktrees.append(cur)
+        cur = None
+
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            _flush()
+            continue
+        if line.startswith("worktree "):
+            _flush()
+            cur = {
+                "path": line[len("worktree "):].strip(),
+                "head": "",
+                "branch": "",
+                "detached": False,
+                "bare": False,
+                "prunable": False,
+            }
+        elif cur is None:
+            continue
+        elif line.startswith("HEAD "):
+            cur["head"] = line[len("HEAD "):].strip()
+        elif line.startswith("branch "):
+            b = line[len("branch "):].strip()
+            if b.startswith("refs/heads/"):
+                b = b[len("refs/heads/"):]
+            cur["branch"] = b
+        elif line == "detached":
+            cur["detached"] = True
+        elif line == "bare":
+            cur["bare"] = True
+        elif line == "prunable" or line.startswith("prunable "):
+            cur["prunable"] = True
+    _flush()
+    return worktrees
+
+
+def _norm_resolved_path(path: str | pathlib.Path) -> str:
+    return os.path.normcase(str(_canonical_path(path)))
+
+
+def classify_worktrees(
+    worktrees: list[dict[str, Any]],
+    *,
+    main_repo_root: pathlib.Path,
+    active_branches: set[str] | None = None,
+    active_paths: set[str] | None = None,
+) -> dict[str, Any]:
+    """Classify worktrees into `protected`, `active`, and `stale` using Path.resolve() normalization."""
+    main_norm = _norm_resolved_path(main_repo_root)
+    branches_set = {str(b).strip() for b in (active_branches or set()) if str(b).strip()}
+    paths_norm = {_norm_resolved_path(p) for p in (active_paths or set()) if str(p).strip()}
+    protected: list[dict[str, Any]] = []
+    active: list[dict[str, Any]] = []
+    stale: list[dict[str, Any]] = []
+
+    for wt in worktrees:
+        item = dict(wt)
+        raw_path = str(wt.get("path") or "").strip()
+        if not raw_path:
+            continue
+        wt_path = pathlib.Path(raw_path)
+        wt_norm = _norm_resolved_path(wt_path)
+        exists = wt_path.exists()
+        item["resolved_path"] = str(wt_path.resolve())
+        item["exists"] = exists
+        branch = str(wt.get("branch") or "").strip()
+
+        if wt_norm == main_norm:
+            item["reason"] = "main_repo_root"
+            protected.append(item)
+        elif wt.get("bare"):
+            item["reason"] = "bare"
+            protected.append(item)
+        elif wt.get("prunable"):
+            item["reason"] = "prunable"
+            stale.append(item)
+        elif not exists:
+            item["reason"] = "missing_path"
+            stale.append(item)
+        elif branch and branch in branches_set:
+            item["reason"] = "active_branch"
+            active.append(item)
+        elif wt_norm in paths_norm:
+            item["reason"] = "active_path"
+            active.append(item)
+        else:
+            item["reason"] = "untracked_branch_and_path"
+            stale.append(item)
+
+    return {
+        "main_repo_root": str(pathlib.Path(main_repo_root).resolve()),
+        "protected": protected,
+        "active": active,
+        "stale": stale,
+    }
+
+
+def _run_cmd_capture(cmd: list[str], *, cwd: pathlib.Path | None = None) -> tuple[int, str, str]:
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except OSError as exc:
+        return 127, "", str(exc)
+
+
+def _extract_active_from_manifest(manifest_path: str) -> tuple[set[str], set[str]]:
+    active_branches: set[str] = set()
+    active_paths: set[str] = set()
+    if not str(manifest_path or "").strip():
+        return active_branches, active_paths
+    mp = pathlib.Path(manifest_path)
+    if not mp.is_file():
+        return active_branches, active_paths
+    data = json.loads(mp.read_text(encoding="utf-8-sig"))
+    for entry in data.get("conversations", []):
+        if not isinstance(entry, dict):
+            continue
+        status = str(entry.get("status") or "").strip().lower()
+        if status in ("completed", "retired", "closed", "failed"):
+            continue
+        for bk in ("branch", "git_branch"):
+            bv = str(entry.get(bk) or "").strip()
+            if bv:
+                active_branches.add(bv)
+        for pk in ("worktree_path", "worktree"):
+            pv = str(entry.get(pk) or "").strip()
+            if pv:
+                active_paths.add(pv)
+    return active_branches, active_paths
+
+
+def audit_worktrees(
+    *,
+    repo_root: pathlib.Path,
+    apply: bool = False,
+    prune: bool = False,
+    manifest: str = "",
+    run_cmd: Any = None,
+) -> tuple[dict[str, Any], int]:
+    runner = run_cmd or _run_cmd_capture
+    resolved_root = pathlib.Path(repo_root).resolve()
+    rc, out, err = runner(["git", "-C", str(resolved_root), "worktree", "list", "--porcelain"])
+    if rc != 0:
+        return {"error": f"git worktree list failed (rc={rc}): {err.strip()}"}, 1
+    worktrees = parse_git_worktree_porcelain(out)
+    active_branches, active_paths = _extract_active_from_manifest(manifest)
+    report = classify_worktrees(
+        worktrees,
+        main_repo_root=resolved_root,
+        active_branches=active_branches,
+        active_paths=active_paths,
+    )
+    report["mode"] = "apply" if apply else ("prune" if prune else "audit")
+    report["removed"] = []
+    report["errors"] = []
+    report["pruned"] = False
+    exit_code = 0
+
+    if apply:
+        main_norm = _norm_resolved_path(resolved_root)
+        for wt in report["stale"]:
+            if not wt.get("exists") or wt.get("prunable"):
+                continue
+            wt_path = pathlib.Path(str(wt["path"]))
+            if _norm_resolved_path(wt_path) == main_norm:
+                continue
+            # Strictly `git worktree remove` without `--force` (never rm -rf / shutil.rmtree).
+            r_rc, r_out, r_err = runner(["git", "-C", str(resolved_root), "worktree", "remove", str(wt_path)])
+            if r_rc == 0:
+                report["removed"].append(str(wt.get("resolved_path") or wt_path))
+            else:
+                report["errors"].append({
+                    "path": str(wt.get("resolved_path") or wt_path),
+                    "returncode": r_rc,
+                    "stderr": (r_err or r_out).strip(),
+                })
+                exit_code = 1
+
+    if prune:
+        p_rc, p_out, p_err = runner(["git", "-C", str(resolved_root), "worktree", "prune"])
+        report["pruned"] = p_rc == 0
+        if p_rc != 0:
+            report["errors"].append({
+                "action": "prune",
+                "returncode": p_rc,
+                "stderr": (p_err or p_out).strip(),
+            })
+            exit_code = 1
+
+    return report, exit_code
+
+
+def cmd_audit_worktrees(args: argparse.Namespace) -> int:
+    repo_root = pathlib.Path(args.repo_root).resolve() if args.repo_root else pathlib.Path.cwd().resolve()
+    report, rc = audit_worktrees(
+        repo_root=repo_root,
+        apply=bool(args.apply),
+        prune=bool(args.prune),
+        manifest=args.manifest,
+    )
+    print(json.dumps(report, indent=2), flush=True)
+    return rc
+
+
+def collect_live_shift_snapshot(
+    *,
+    repo_root: pathlib.Path,
+    ops_dir: pathlib.Path | None = None,
+    gh_repo: str = "",
+    manifest_path: pathlib.Path | None = None,
+    run_cmd: Any = None,
+) -> dict[str, Any]:
+    runner = run_cmd or _run_cmd_capture
+    resolved_root = pathlib.Path(repo_root).resolve()
+    rc_head, out_head, _ = runner(["git", "-C", str(resolved_root), "rev-parse", "--short", "HEAD"])
+    git_head = out_head.strip() if rc_head == 0 else "unknown"
+    rc_stat, out_stat, _ = runner(["git", "-C", str(resolved_root), "status", "-sb"])
+    git_status = out_stat.strip() if rc_stat == 0 else ""
+    rc_wt, out_wt, _ = runner(["git", "-C", str(resolved_root), "worktree", "list", "--porcelain"])
+    worktrees = parse_git_worktree_porcelain(out_wt) if rc_wt == 0 else []
+
+    pr_cmd = ["gh", "pr", "list", "--state", "open", "--json", "number,title,headRefName,url"]
+    if gh_repo:
+        pr_cmd.extend(["--repo", gh_repo])
+    rc_pr, out_pr, _ = runner(pr_cmd)
+    open_prs: list[dict[str, Any]] = []
+    if rc_pr == 0 and out_pr.strip():
+        try:
+            parsed = json.loads(out_pr)
+            if isinstance(parsed, list):
+                open_prs = parsed
+        except ValueError:
+            open_prs = []
+
+    issue_cmd = ["gh", "issue", "list", "--state", "open", "--limit", "50", "--json", "number,title,labels"]
+    if gh_repo:
+        issue_cmd.extend(["--repo", gh_repo])
+    rc_iss, out_iss, _ = runner(issue_cmd)
+    open_issues: list[dict[str, Any]] = []
+    if rc_iss == 0 and out_iss.strip():
+        try:
+            parsed = json.loads(out_iss)
+            if isinstance(parsed, list):
+                open_issues = parsed
+        except ValueError:
+            open_issues = []
+
+    children: list[dict[str, Any]] = []
+    if manifest_path is not None and manifest_path.is_file():
+        try:
+            mdata = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            mdata = {}
+        for entry in mdata.get("conversations", []):
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("conversation_id") or "").strip()
+            slot = str(entry.get("slot") or "").strip()
+            raw_dp = str(entry.get("done_sentinel") or "").strip()
+            if not raw_dp and entry.get("output_dir"):
+                raw_dp = str(pathlib.Path(entry["output_dir"]) / "DONE.json")
+            done_ok = False
+            done_state = "missing"
+            if raw_dp:
+                done_ok, done_state = _check_matching_done_sentinel(
+                    pathlib.Path(raw_dp),
+                    expected_cid=cid,
+                    expected_slot=slot,
+                )
+            children.append({
+                "slot": slot,
+                "conversation_id": cid,
+                "done_sentinel": raw_dp,
+                "done_ok": done_ok,
+                "done_state": done_state,
+            })
+
+    return {
+        "collected_utc": _utc_now_iso(),
+        "repo_root": str(resolved_root),
+        "ops_dir": str(ops_dir.resolve()) if ops_dir is not None else "",
+        "git_head": git_head,
+        "git_status": git_status,
+        "worktrees": worktrees,
+        "open_prs": open_prs,
+        "open_issues": open_issues,
+        "children": children,
+    }
+
+
+def render_shift_handoff_md(handoff: dict[str, Any]) -> str:
+    """Render a validated SHIFT_HANDOFF dict into readable Markdown."""
+    lines: list[str] = [
+        f"# Shift Handoff — {handoff.get('shift_id', '')}",
+        "",
+        f"- **Schema Version:** `{handoff.get('schema_version', '')}`",
+        f"- **Role / Level:** `{handoff.get('role_level', '')}`",
+        f"- **Conversation ID:** `{handoff.get('conversation_id', '')}`",
+        f"- **Parent Conversation ID:** `{handoff.get('parent_conversation_id', '')}`",
+        f"- **Handoff UTC:** `{handoff.get('handoff_utc', '')}`",
+        f"- **Trigger Level:** `{handoff.get('trigger_level', '')}`",
+        "",
+        "## Trigger Reasons",
+    ]
+    for r in handoff.get("trigger_reasons") or []:
+        lines.append(f"- {r}")
+    lines.extend([
+        "",
+        "## Original Intent (Verbatim)",
+        str(handoff.get("original_intent_verbatim") or ""),
+        "",
+        "## Verified Receipts",
+    ])
+    receipts = handoff.get("verified_receipts") or []
+    if receipts:
+        for r in receipts:
+            lines.append(f"- {r}")
+    else:
+        lines.append("- (none recorded)")
+    lines.extend([
+        "",
+        "## Active State",
+        "```json",
+        json.dumps(handoff.get("active_state") or {}, indent=2),
+        "```",
+        "",
+        "## Rejected Paths",
+    ])
+    rejected = handoff.get("rejected_paths") or []
+    if rejected:
+        for r in rejected:
+            lines.append(f"- {r}")
+    else:
+        lines.append("- (none)")
+    lines.extend(["", "## Unresolved Tensions"])
+    tensions = handoff.get("unresolved_tensions") or []
+    if tensions:
+        for t in tensions:
+            lines.append(f"- {t}")
+    else:
+        lines.append("- (none)")
+    lines.extend(["", "## First Three Moves"])
+    for idx, move in enumerate(handoff.get("first_three_moves") or [], start=1):
+        lines.append(f"{idx}. {move}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def update_current_md(
+    current_path: pathlib.Path,
+    *,
+    summary_lines: list[str],
+    max_chars: int = 4096,
+) -> dict[str, Any]:
+    """Atomically write `.ops/CURRENT.md`, respecting `max_chars`."""
+    budget = max(64, int(max_chars))
+    marker = "...(truncated to fit max_chars)\n"
+    text = "\n".join(summary_lines).rstrip("\n") + "\n"
+    truncated = False
+    if len(text) > budget:
+        truncated = True
+        keep = max(0, budget - len(marker))
+        clipped = text[:keep]
+        nl_idx = clipped.rfind("\n")
+        if nl_idx > 0:
+            clipped = clipped[: nl_idx + 1]
+        text = clipped + marker
+        if len(text) > budget:
+            text = text[:budget]
+    _atomic_write_text(current_path, text)
+    return {"path": str(current_path), "chars": len(text), "truncated": truncated}
+
+
+def _retire_conversation_quiet(cid: str, *, archive: bool = False, prefix: str = "[SHIFT-ENDED]") -> dict[str, Any]:
+    d = call_cs("GetConversation", {"conversationId": cid})
+    c = d.get("conversation", d)
+    old_title = c.get("annotations", {}).get("title") or c.get("state", {}).get("summary") or cid
+    new_title = old_title if old_title.startswith(prefix) else f"{prefix} {old_title}"
+    old_tags = list(c.get("annotations", {}).get("tags") or c.get("metadata", {}).get("tags") or [])
+    if "shift-ended" not in old_tags:
+        old_tags.append("shift-ended")
+    call_cs(
+        "UpdateConversation",
+        {
+            "conversationId": cid,
+            "annotations": {
+                "title": new_title,
+                "pinned": False,
+                "archived": bool(archive),
+                "tags": old_tags,
+            },
+        },
+    )
+    return {"retired": cid, "new_title": new_title, "archived": bool(archive)}
+
+
+def _run_lifecycle_action(
+    *,
+    action: str,
+    shift_id: str,
+    role_level: str,
+    conversation_id: str,
+    parent_cid: str,
+    trigger_level: str,
+    trigger_reasons: list[str],
+    intent: str,
+    next_moves: list[str],
+    manifest: str,
+    repo_root_arg: str,
+    ops_dir_arg: str,
+    current_md_arg: str,
+    handoff_out_arg: str,
+    no_retire: bool,
+    dry_run: bool,
+    archive: bool,
+) -> int:
+    safe_id = _sanitize_scope_segment(shift_id, label="shift_id")
+    repo_root = pathlib.Path(repo_root_arg).resolve() if repo_root_arg else pathlib.Path.cwd().resolve()
+    cfg = config_loader.load_config(repo_root)
+    paths = config_loader.resolve_paths(repo_root, cfg=cfg)
+    ops_dir = (
+        pathlib.Path(ops_dir_arg).resolve()
+        if str(ops_dir_arg or "").strip()
+        else pathlib.Path(paths["ops_runtime_dir"]).resolve()
+        if str(paths.get("ops_runtime_dir") or "").strip()
+        else repo_root / ".ops"
+    )
+    if str(current_md_arg or "").strip():
+        current_md_path = pathlib.Path(current_md_arg)
+    else:
+        raw_cur = str(paths.get("current_state_path") or ".ops/CURRENT.md").strip()
+        cur_p = pathlib.Path(raw_cur)
+        current_md_path = cur_p if cur_p.is_absolute() else (repo_root / cur_p)
+
+    if str(handoff_out_arg or "").strip():
+        ho_p = pathlib.Path(handoff_out_arg)
+        if ho_p.suffix.lower() == ".json":
+            handoff_json_path = ho_p
+            handoff_md_path = ho_p.with_suffix(".md")
+        else:
+            handoff_json_path = ho_p / "SHIFT_HANDOFF.json"
+            handoff_md_path = ho_p / "SHIFT_HANDOFF.md"
+    else:
+        handoff_json_path = ops_dir / "shifts" / safe_id / "SHIFT_HANDOFF.json"
+        handoff_md_path = handoff_json_path.with_suffix(".md")
+
+    gh_repo = str((cfg.get("github") or {}).get("repo") or cfg.get("github_repo") or "").strip()
+    manifest_path = pathlib.Path(manifest).resolve() if str(manifest or "").strip() else None
+    snapshot = collect_live_shift_snapshot(
+        repo_root=repo_root,
+        ops_dir=ops_dir,
+        gh_repo=gh_repo,
+        manifest_path=manifest_path,
+    )
+
+    now_utc = snapshot["collected_utc"]
+    effective_cid = str(conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or f"{safe_id}-local").strip()
+    clean_reasons = [str(r).strip() for r in trigger_reasons if str(r).strip()]
+    if not clean_reasons:
+        clean_reasons = [f"{action}:{safe_id}"]
+    clean_moves = [str(m).strip() for m in next_moves if str(m).strip()]
+    default_moves = [
+        f"Review git HEAD `{snapshot['git_head']}` and live status before editing.",
+        "Inspect open PRs/issues and remaining unresolved tensions.",
+        "Launch next wave or shift from this validated SHIFT_HANDOFF.json.",
+    ]
+    for dm in default_moves:
+        if len(clean_moves) >= 3:
+            break
+        clean_moves.append(dm)
+
+    done_children = [c for c in snapshot["children"] if c.get("done_ok") and c.get("conversation_id")]
+    pending_children = [c for c in snapshot["children"] if not c.get("done_ok")]
+    tensions = [
+        f"child {c.get('slot') or c.get('conversation_id')} not DONE (state={c.get('done_state')})"
+        for c in pending_children
+    ]
+    receipts = [
+        f"git_head={snapshot['git_head']}",
+        f"worktrees={len(snapshot['worktrees'])}",
+        f"open_prs={len(snapshot['open_prs'])}",
+        f"open_issues={len(snapshot['open_issues'])}",
+        f"children_done={len(done_children)}/{len(snapshot['children'])}",
+    ]
+
+    handoff: dict[str, Any] = {
+        "schema_version": "1.0",
+        "shift_id": safe_id,
+        "role_level": role_level,
+        "conversation_id": effective_cid,
+        "parent_conversation_id": str(parent_cid or "").strip(),
+        "handoff_utc": now_utc,
+        "trigger_level": trigger_level,
+        "trigger_reasons": clean_reasons,
+        "original_intent_verbatim": str(intent or f"{action} {safe_id}").strip(),
+        "verified_receipts": receipts,
+        "active_state": {
+            "git_head": snapshot["git_head"],
+            "git_status": snapshot["git_status"],
+            "worktrees_count": len(snapshot["worktrees"]),
+            "open_prs": [pr.get("number") for pr in snapshot["open_prs"] if isinstance(pr, dict)],
+            "open_issues_count": len(snapshot["open_issues"]),
+            "children_done": [c.get("slot") for c in done_children],
+            "children_pending": [c.get("slot") for c in pending_children],
+        },
+        "rejected_paths": [],
+        "unresolved_tensions": tensions,
+        "first_three_moves": clean_moves,
+    }
+
+    if dry_run:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_hf = pathlib.Path(td) / "SHIFT_HANDOFF.json"
+            _atomic_write_json(tmp_hf, handoff)
+            handoff_errors = validate_json_packet(tmp_hf, "handoff")
+    else:
+        _atomic_write_json(handoff_json_path, handoff)
+        _atomic_write_text(handoff_md_path, render_shift_handoff_md(handoff))
+        handoff_errors = validate_json_packet(handoff_json_path, "handoff")
+
+    retired: list[dict[str, Any]] = []
+    would_retire: list[str] = []
+    retire_errors: list[dict[str, Any]] = []
+    for c in done_children:
+        cid = str(c["conversation_id"])
+        if dry_run or no_retire:
+            would_retire.append(cid)
+            continue
+        try:
+            retired.append(_retire_conversation_quiet(cid, archive=archive))
+        except Exception as exc:
+            retire_errors.append({"conversation_id": cid, "error": str(exc)})
+
+    current_md_info: dict[str, Any] = {"path": str(current_md_path), "updated": False}
+    if not dry_run:
+        max_chars = int(config_loader.resolve_shift_budgets(repo_root, cfg=cfg).get("max_current_chars", 4096))
+        summary_lines = [
+            "# Live Ops Board (`.ops/CURRENT.md`)",
+            "",
+            f"- **Last Action:** `{action}` (`{safe_id}`)",
+            f"- **Updated UTC:** `{now_utc}`",
+            f"- **Main HEAD:** `{snapshot['git_head']}`",
+            f"- **Worktrees:** `{len(snapshot['worktrees'])}`",
+            f"- **Open PRs:** `{len(snapshot['open_prs'])}` | **Open Issues:** `{len(snapshot['open_issues'])}`",
+            f"- **Children DONE:** `{len(done_children)}/{len(snapshot['children'])}` | **Retired:** `{len(retired)}`",
+            f"- **Handoff JSON:** `{handoff_json_path}`",
+            f"- **Handoff MD:** `{handoff_md_path}`",
+            "",
+            "## First Three Moves",
+            *[f"{i}. {m}" for i, m in enumerate(clean_moves[:3], start=1)],
+        ]
+        meta = update_current_md(current_md_path, summary_lines=summary_lines, max_chars=max_chars)
+        current_md_info = {**meta, "updated": True}
+
+    receipt = {
+        "action": action,
+        "shift_id": safe_id,
+        "dry_run": bool(dry_run),
+        "no_retire": bool(no_retire),
+        "handoff_valid": len(handoff_errors) == 0,
+        "handoff_errors": handoff_errors,
+        "handoff_json": str(handoff_json_path),
+        "handoff_md": str(handoff_md_path),
+        "current_md": current_md_info,
+        "retired": retired,
+        "would_retire": would_retire,
+        "retire_errors": retire_errors,
+        "snapshot": snapshot,
+    }
+    print(json.dumps(receipt, indent=2), flush=True)
+    return 0 if (receipt["handoff_valid"] and not retire_errors) else 1
+
+
+def cmd_close_wave(args: argparse.Namespace) -> int:
+    return _run_lifecycle_action(
+        action="close-wave",
+        shift_id=args.wave,
+        role_level="L0",
+        conversation_id="",
+        parent_cid="",
+        trigger_level="phase_boundary",
+        trigger_reasons=[f"close-wave:{args.wave}"],
+        intent=args.intent,
+        next_moves=args.next_move,
+        manifest=args.manifest,
+        repo_root_arg=args.repo_root,
+        ops_dir_arg=args.ops_dir,
+        current_md_arg=args.current_md,
+        handoff_out_arg=args.handoff_out,
+        no_retire=bool(args.no_retire),
+        dry_run=bool(args.dry_run),
+        archive=bool(args.archive),
+    )
+
+
+def cmd_rotate_shift(args: argparse.Namespace) -> int:
+    return _run_lifecycle_action(
+        action="rotate-shift",
+        shift_id=args.shift_id,
+        role_level=args.role_level,
+        conversation_id=args.conversation_id,
+        parent_cid=args.parent_cid,
+        trigger_level=args.trigger_level,
+        trigger_reasons=args.trigger_reason,
+        intent=args.intent,
+        next_moves=args.next_move,
+        manifest=args.manifest,
+        repo_root_arg=args.repo_root,
+        ops_dir_arg=args.ops_dir,
+        current_md_arg=args.current_md,
+        handoff_out_arg=args.handoff_out,
+        no_retire=bool(args.no_retire),
+        dry_run=bool(args.dry_run),
+        archive=bool(args.archive),
+    )
 
 
 def _run_self_test() -> int:
@@ -966,6 +2369,7 @@ def main() -> int:
     p_launch.add_argument("--force-relaunch", action="store_true")
     p_launch.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
     p_launch.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after Founder reassignment")
+    p_launch.add_argument("--allow-glob-overlap", action="store_true", help="Bypass pre-flight owned_globs overlap rejection")
     p_launch.set_defaults(func=cmd_launch)
 
     p_one = sub.add_parser("launch-one")
@@ -978,20 +2382,55 @@ def main() -> int:
     p_one.add_argument("--registry-json", default="")
     p_one.add_argument("--project-id", default="")
     p_one.add_argument("--level", default="", help="PCP level (L0|L1|L2|worker); inferred from slot/tags if omitted")
-    p_one.add_argument("--role", default="", help="PCP role (coordinator|researcher|builder|skeptic); inferred if omitted")
+    p_one.add_argument("--role", default="", help=f"PCP role ({'|'.join(COMPOSABLE_ROLES)}); inferred if omitted")
     p_one.add_argument("--parent-cid", default="", help="Parent conversation ID for shift card")
     p_one.add_argument("--child-manifest", default="", help="Child manifest path recorded in PCP shift card")
     p_one.add_argument("--handoff-file", default="", help="Incoming shift handoff path recorded in PCP shift card")
     p_one.add_argument("--epic", default="", help="GitHub Epic number recorded in PCP shift card")
     p_one.add_argument("--issue", default="", help="GitHub Ticket number recorded in PCP shift card")
+    p_one.add_argument("--parent-issue", default="", help="Parent GitHub Epic number for read-only recon / chief_of_staff fast-path launches without a dedicated --issue")
     p_one.add_argument("--pcp-pin", action="append", default=[], help="Initial PCP pin breadcrumb (repeatable)")
     p_one.add_argument("--custom-layer", action="append", default=[], help="Extra PCP layer path or inline note (repeatable)")
     p_one.add_argument("--repo-root", default="", help="Workspace root for shift card index lookup")
     p_one.add_argument("--shifts-dir", default="", help="Override shifts index directory")
+    p_one.add_argument("--owned-glob", action="append", default=[], help="Repo-relative glob owned by this slot (repeatable; checked against registry for overlaps)")
+    p_one.add_argument("--allow-glob-overlap", action="store_true", help="Bypass pre-flight owned_globs overlap rejection")
+    p_one.add_argument("--auto-role-layer", action="store_true", help="Auto-prepend DRY pcp/levels/<level>.md + pcp/roles/<role>.md layers ahead of brief")
+    p_one.add_argument("--sniper", action="store_true", help=f"Direct sniper mode for <{MAX_SNIPER_FILES + 1}-file hotfixes (defaults to L2/builder)")
+    p_one.add_argument("--sniper-file", action="append", default=[], help=f"Target file for sniper mode (1..{MAX_SNIPER_FILES} files; repeatable)")
     p_one.add_argument("--allow-l0-model", action="store_true", help="Allow L0 model (gemini-4-neon-high) strictly for L0 shift rotation (--level L0 required)")
     p_one.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
     p_one.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after Founder reassignment")
     p_one.set_defaults(func=cmd_launch_one)
+
+    p_sniper = sub.add_parser("launch-sniper", help=f"Launch a direct <{MAX_SNIPER_FILES + 1}-file L2 sniper hotfix conversation (delegates to launch-one)")
+    p_sniper.add_argument("--slot", required=True)
+    p_sniper.add_argument("--title", required=True)
+    p_sniper.add_argument("--model", default="", help="Model slug; defaults from .ops/fractalpus.json (L2=helium-high)")
+    p_sniper.add_argument("--tags", default="l2,sniper")
+    p_sniper.add_argument("--brief-file", required=True)
+    p_sniper.add_argument("--output-dir", required=True)
+    p_sniper.add_argument("--registry-json", default="")
+    p_sniper.add_argument("--project-id", default="")
+    p_sniper.add_argument("--level", default="L2")
+    p_sniper.add_argument("--role", default="builder")
+    p_sniper.add_argument("--parent-cid", default="")
+    p_sniper.add_argument("--child-manifest", default="")
+    p_sniper.add_argument("--handoff-file", default="")
+    p_sniper.add_argument("--epic", default="")
+    p_sniper.add_argument("--issue", default="")
+    p_sniper.add_argument("--parent-issue", default="")
+    p_sniper.add_argument("--pcp-pin", action="append", default=[])
+    p_sniper.add_argument("--custom-layer", action="append", default=[])
+    p_sniper.add_argument("--repo-root", default="")
+    p_sniper.add_argument("--shifts-dir", default="")
+    p_sniper.add_argument("--owned-glob", action="append", default=[])
+    p_sniper.add_argument("--allow-glob-overlap", action="store_true")
+    p_sniper.add_argument("--auto-role-layer", action="store_true")
+    p_sniper.add_argument("--sniper-file", action="append", default=[], required=True, help=f"Target file for sniper hotfix (1..{MAX_SNIPER_FILES} files; repeatable)")
+    p_sniper.add_argument("--no-gh-issue", action="store_true")
+    p_sniper.add_argument("--allow-peer-takeover", action="store_true")
+    p_sniper.set_defaults(func=cmd_launch_one, sniper=True, allow_l0_model=False)
 
     p_status = sub.add_parser("status")
     p_status.add_argument("--manifest", required=True)
@@ -1016,6 +2455,77 @@ def main() -> int:
     p_val.add_argument("--kind", choices=["done", "handoff"], required=True)
     p_val.add_argument("--file", required=True)
     p_val.set_defaults(func=cmd_validate)
+
+    # Region B (Issue #25): Blackboard, Safe Worktree Audit & Lifecycle CLIs
+    p_bpost = sub.add_parser("board-post")
+    p_bpost.add_argument("--scope", required=True)
+    p_bpost.add_argument("--kind", choices=sorted(VALID_BLACKBOARD_KINDS), required=True)
+    p_bpost.add_argument("--message", required=True)
+    p_bpost.add_argument("--author", default="")
+    p_bpost.add_argument("--key", default="")
+    p_bpost.add_argument("--tags", default="")
+    p_bpost.add_argument("--ops-dir", default="")
+    p_bpost.add_argument("--blackboard-dir", default="")
+    p_bpost.set_defaults(func=cmd_board_post)
+
+    p_bread = sub.add_parser("board-read")
+    p_bread.add_argument("--scope", default="")
+    p_bread.add_argument("--kind", default="")
+    p_bread.add_argument("--key", default="")
+    p_bread.add_argument("--since-utc", default="")
+    p_bread.add_argument("--limit", type=int, default=0, help="Max most-recent entries to return (sorted oldest-first)")
+    p_bread.add_argument("--ops-dir", default="")
+    p_bread.add_argument("--blackboard-dir", default="")
+    p_bread.set_defaults(func=cmd_board_read)
+
+    p_bclear = sub.add_parser("board-clear")
+    p_bclear.add_argument("--scope", required=True)
+    p_bclear.add_argument("--key", default="")
+    p_bclear.add_argument("--dry-run", action="store_true")
+    p_bclear.add_argument("--ops-dir", default="")
+    p_bclear.add_argument("--blackboard-dir", default="")
+    p_bclear.set_defaults(func=cmd_board_clear)
+
+    p_awt = sub.add_parser("audit-worktrees")
+    p_awt.add_argument("--repo-root", default="")
+    p_awt.add_argument("--apply", action="store_true", help="Remove stale existing worktrees via `git worktree remove` (never --force or rm -rf)")
+    p_awt.add_argument("--prune", action="store_true", help="Run `git worktree prune` after audit/apply")
+    p_awt.add_argument("--manifest", default="")
+    p_awt.add_argument("--json", action="store_true")
+    p_awt.set_defaults(func=cmd_audit_worktrees)
+
+    p_cw = sub.add_parser("close-wave")
+    p_cw.add_argument("--wave", required=True)
+    p_cw.add_argument("--manifest", default="")
+    p_cw.add_argument("--repo-root", default="")
+    p_cw.add_argument("--ops-dir", default="")
+    p_cw.add_argument("--current-md", default="")
+    p_cw.add_argument("--handoff-out", default="")
+    p_cw.add_argument("--intent", default="")
+    p_cw.add_argument("--next-move", action="append", default=[])
+    p_cw.add_argument("--no-retire", action="store_true")
+    p_cw.add_argument("--dry-run", action="store_true")
+    p_cw.add_argument("--archive", action="store_true")
+    p_cw.set_defaults(func=cmd_close_wave)
+
+    p_rs = sub.add_parser("rotate-shift")
+    p_rs.add_argument("--shift-id", required=True)
+    p_rs.add_argument("--role-level", choices=["L0", "L1", "L2"], default="L0")
+    p_rs.add_argument("--conversation-id", default="")
+    p_rs.add_argument("--parent-cid", default="")
+    p_rs.add_argument("--trigger-level", choices=sorted(VALID_TRIGGER_LEVELS), default="yellow")
+    p_rs.add_argument("--trigger-reason", action="append", default=[])
+    p_rs.add_argument("--intent", default="")
+    p_rs.add_argument("--next-move", action="append", default=[])
+    p_rs.add_argument("--manifest", default="")
+    p_rs.add_argument("--repo-root", default="")
+    p_rs.add_argument("--ops-dir", default="")
+    p_rs.add_argument("--current-md", default="")
+    p_rs.add_argument("--handoff-out", default="")
+    p_rs.add_argument("--no-retire", action="store_true")
+    p_rs.add_argument("--dry-run", action="store_true")
+    p_rs.add_argument("--archive", action="store_true")
+    p_rs.set_defaults(func=cmd_rotate_shift)
 
     args = ap.parse_args()
     if args.self_test:

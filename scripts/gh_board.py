@@ -279,6 +279,253 @@ def evaluate_peer_swarm_lanes(
     return reports
 
 
+def _normalize_plan_labels(raw_labels: Any) -> list[str]:
+    if not raw_labels:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for lb in raw_labels:
+        for part in str(lb).split(","):
+            s = part.strip()
+            if s and s.lower() not in seen:
+                seen.add(s.lower())
+                out.append(s)
+    return out
+
+
+def validate_wave_plan(plan: Any) -> list[str]:
+    """Validate declarative wave plan structure before executing any GitHub mutations."""
+    errs: list[str] = []
+    if not isinstance(plan, dict):
+        return ["plan root must be a JSON object"]
+
+    seen_keys: set[str] = set()
+
+    def _check_entry(item: Any, ctx: str) -> None:
+        if not isinstance(item, dict):
+            errs.append(f"{ctx}: must be a JSON object")
+            return
+        key = str(item.get("key") or "").strip()
+        if not key:
+            errs.append(f"{ctx}: missing non-empty 'key'")
+        elif key in seen_keys:
+            errs.append(f"{ctx}: duplicate key {key!r}")
+        else:
+            seen_keys.add(key)
+
+        ex = item.get("existing_issue", 0)
+        has_existing = False
+        if ex not in (None, 0, ""):
+            if isinstance(ex, bool) or not isinstance(ex, int) or ex < 1:
+                errs.append(f"{ctx} ({key or '?'}): invalid existing_issue {ex!r}")
+            else:
+                has_existing = True
+        if not has_existing and not str(item.get("title") or "").strip():
+            errs.append(f"{ctx} ({key or '?'}): missing non-empty 'title'")
+
+        status = str(item.get("status") or "").strip()
+        if status:
+            norm_st = status.removeprefix("status:")
+            if norm_st not in VALID_STATUSES:
+                errs.append(f"{ctx} ({key or '?'}): invalid status {status!r}")
+
+        labels = item.get("labels")
+        if labels is not None and (not isinstance(labels, list) or not all(isinstance(x, str) for x in labels)):
+            errs.append(f"{ctx} ({key or '?'}): 'labels' must be a list of strings")
+
+    epics = plan.get("epics")
+    if epics is not None:
+        if not isinstance(epics, list):
+            errs.append("'epics' must be a list")
+        else:
+            for idx, ep in enumerate(epics):
+                _check_entry(ep, f"epics[{idx}]")
+                if isinstance(ep, dict) and ep.get("sub_issues") is not None:
+                    subs = ep.get("sub_issues")
+                    if not isinstance(subs, list):
+                        errs.append(f"epics[{idx}].sub_issues must be a list")
+                    else:
+                        for sidx, sub in enumerate(subs):
+                            _check_entry(sub, f"epics[{idx}].sub_issues[{sidx}]")
+
+    standalone = plan.get("standalone_issues")
+    if standalone is not None:
+        if not isinstance(standalone, list):
+            errs.append("'standalone_issues' must be a list")
+        else:
+            for idx, it in enumerate(standalone):
+                _check_entry(it, f"standalone_issues[{idx}]")
+
+    return errs
+
+
+def apply_wave_plan(
+    plan: dict[str, Any],
+    *,
+    repo: str,
+    dry_run: bool = False,
+    runner=None,
+    gql=None,
+) -> dict[str, Any]:
+    """Declaratively create/reuse Epics, native Sub-Issues, labels & status transitions."""
+    errs = validate_wave_plan(plan)
+    if errs:
+        raise ValueError("Invalid wave plan: " + "; ".join(errs))
+
+    run = runner or run_gh
+    run_gql = gql or graphql
+    epics_spec = plan.get("epics") or []
+    standalone_spec = plan.get("standalone_issues") or []
+
+    id_map: dict[str, int | None] = {}
+    planned_ops: list[dict[str, Any]] = []
+    epics_out: list[dict[str, Any]] = []
+    standalone_out: list[dict[str, Any]] = []
+
+    def _get_node(num: int) -> dict[str, Any]:
+        return json.loads(run(["issue", "view", str(num), "-R", repo, "--json", "id,number,title,labels,url"]))
+
+    def _create_or_reuse(spec: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        ex = spec.get("existing_issue", 0)
+        if isinstance(ex, int) and ex > 0:
+            info = _get_node(ex)
+            return ex, info
+        title = str(spec["title"]).strip()
+        body = str(spec.get("body") or "")
+        labels = _normalize_plan_labels(spec.get("labels"))
+        milestone = str(spec.get("milestone") or "").strip()
+        cmd = ["issue", "create", "-R", repo, "--title", title, "--body-file", "-"]
+        if milestone:
+            cmd.extend(["--milestone", milestone])
+        for lb in labels:
+            cmd.extend(["--label", lb])
+        url = run(cmd, stdin_text=body)
+        num = int(url.rstrip("/").split("/")[-1])
+        info = _get_node(num)
+        return num, info
+
+    def _maybe_transition(num: int, info: dict[str, Any], status_val: str) -> None:
+        st = status_val.strip()
+        if not st:
+            return
+        cur_labels = [lb["name"] for lb in info.get("labels", []) if isinstance(lb, dict) and "name" in lb]
+        add_lb, rem_lbs = compute_status_label_delta(cur_labels, st)
+        if add_lb in cur_labels and not rem_lbs:
+            return
+        edit_cmd = ["issue", "edit", str(num), "-R", repo, "--add-label", add_lb]
+        for rlb in rem_lbs:
+            edit_cmd.extend(["--remove-label", rlb])
+        run(edit_cmd)
+
+    if dry_run:
+        for ep in epics_spec:
+            ek = str(ep["key"]).strip()
+            ex = ep.get("existing_issue", 0)
+            id_map[ek] = ex if isinstance(ex, int) and ex > 0 else None
+            planned_ops.append({
+                "op": "reuse_epic" if id_map[ek] else "create_epic",
+                "key": ek,
+                "existing_issue": id_map[ek],
+                "title": str(ep.get("title") or ""),
+                "labels": _normalize_plan_labels(ep.get("labels")),
+                "status": str(ep.get("status") or "").strip() or None,
+            })
+            subs_out: list[dict[str, Any]] = []
+            for sub in ep.get("sub_issues") or []:
+                sk = str(sub["key"]).strip()
+                sex = sub.get("existing_issue", 0)
+                id_map[sk] = sex if isinstance(sex, int) and sex > 0 else None
+                planned_ops.append({
+                    "op": "reuse_sub_issue" if id_map[sk] else "create_sub_issue",
+                    "key": sk,
+                    "epic_key": ek,
+                    "existing_issue": id_map[sk],
+                    "title": str(sub.get("title") or ""),
+                    "labels": _normalize_plan_labels(sub.get("labels")),
+                    "status": str(sub.get("status") or "").strip() or None,
+                })
+                planned_ops.append({"op": "link_sub_issue", "epic_key": ek, "issue_key": sk})
+                subs_out.append({"key": sk, "number": id_map[sk], "linked": False})
+            epics_out.append({"key": ek, "number": id_map[ek], "sub_issues": subs_out})
+        for it in standalone_spec:
+            ik = str(it["key"]).strip()
+            iex = it.get("existing_issue", 0)
+            id_map[ik] = iex if isinstance(iex, int) and iex > 0 else None
+            planned_ops.append({
+                "op": "reuse_issue" if id_map[ik] else "create_issue",
+                "key": ik,
+                "existing_issue": id_map[ik],
+                "title": str(it.get("title") or ""),
+                "labels": _normalize_plan_labels(it.get("labels")),
+                "status": str(it.get("status") or "").strip() or None,
+            })
+            standalone_out.append({"key": ik, "number": id_map[ik]})
+        return {
+            "repo": repo,
+            "dry_run": True,
+            "id_map": id_map,
+            "planned_ops": planned_ops,
+            "epics": epics_out,
+            "standalone_issues": standalone_out,
+        }
+
+    for ep in epics_spec:
+        ek = str(ep["key"]).strip()
+        ep_num, ep_info = _create_or_reuse(ep)
+        _maybe_transition(ep_num, ep_info, str(ep.get("status") or ""))
+        id_map[ek] = ep_num
+        subs_out = []
+        for sub in ep.get("sub_issues") or []:
+            sk = str(sub["key"]).strip()
+            s_num, s_info = _create_or_reuse(sub)
+            mut = build_add_subissue_mutation(ep_info["id"], s_info["id"])
+            run_gql(mut["query"], mut["variables"])
+            _maybe_transition(s_num, s_info, str(sub.get("status") or ""))
+            id_map[sk] = s_num
+            subs_out.append({"key": sk, "number": s_num, "linked": True})
+        epics_out.append({"key": ek, "number": ep_num, "sub_issues": subs_out})
+
+    for it in standalone_spec:
+        ik = str(it["key"]).strip()
+        i_num, i_info = _create_or_reuse(it)
+        _maybe_transition(i_num, i_info, str(it.get("status") or ""))
+        id_map[ik] = i_num
+        standalone_out.append({"key": ik, "number": i_num})
+
+    return {
+        "repo": repo,
+        "dry_run": False,
+        "id_map": id_map,
+        "epics": epics_out,
+        "standalone_issues": standalone_out,
+    }
+
+
+def cmd_apply_plan(args: argparse.Namespace) -> int:
+    if args.file == "-":
+        if hasattr(sys.stdin, "reconfigure"):
+            try:
+                sys.stdin.reconfigure(encoding="utf-8-sig")
+            except Exception:
+                pass
+        raw = sys.stdin.read().lstrip("\ufeff")
+    else:
+        raw = pathlib.Path(args.file).read_text(encoding="utf-8-sig")
+    plan = json.loads(raw)
+    if not isinstance(plan, dict):
+        raise ValueError("Wave plan root must be a JSON object.")
+
+    explicit_repo = str(args.repo or plan.get("repo") or "").strip()
+    if args.dry_run:
+        repo = config_loader.resolve_github_repo(explicit=explicit_repo) or explicit_repo or "<unspecified>"
+    else:
+        repo = resolve_repo(explicit_repo)
+
+    result = apply_wave_plan(plan, repo=repo, dry_run=bool(args.dry_run))
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def cmd_board(args: argparse.Namespace) -> int:
     repo = resolve_repo(args.repo)
     peer_cfg = config_loader.resolve_peer_swarms(cfg=_load_org_config())
@@ -392,6 +639,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bd.add_argument("--repo", default="")
     p_bd.add_argument("--format", choices=["markdown", "json"], default="markdown")
     p_bd.set_defaults(func=cmd_board)
+
+    p_ap = sub.add_parser("apply-plan", help="Declaratively batch-create Epics, native Sub-Issues, labels, and status transitions")
+    p_ap.add_argument("--file", required=True, help="Path to wave plan JSON file, or '-' for stdin (UTF-8-sig / BOM safe)")
+    p_ap.add_argument("--repo", default="", help="Override GitHub repo (owner/name)")
+    p_ap.add_argument("--dry-run", action="store_true", help="Validate plan and print planned ops + placeholder id_map with zero gh mutations")
+    p_ap.set_defaults(func=cmd_apply_plan)
     return ap
 
 

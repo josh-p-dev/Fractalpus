@@ -1,0 +1,226 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional SemVer tag to verify and publish (e.g., v1.0.0). Defaults to current ref name."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Verify & Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout tag ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches pyproject.toml, plugin.json, and SemVer
+        id: version
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python -B - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import tomllib
+
+          raw_tag = os.environ["RAW_TAG"].strip()
+          if not raw_tag.startswith("v"):
+              raise SystemExit(f"Release tag must start with 'v', got: {raw_tag!r}")
+          version = raw_tag[1:]
+          semver_re = re.compile(
+              r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+              r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)"
+              r"(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
+              r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$"
+          )
+          if not semver_re.match(version):
+              raise SystemExit(f"Tag version is not valid SemVer: {version!r}")
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          pyproject_version = str(pyproject["project"]["version"]).strip()
+          plugin = json.loads(pathlib.Path("plugin.json").read_text(encoding="utf-8"))
+          plugin_version = str(plugin["version"]).strip()
+
+          if version != pyproject_version:
+              raise SystemExit(
+                  f"Tag version {version!r} does not match pyproject.toml [project].version {pyproject_version!r}"
+              )
+          if version != plugin_version:
+              raise SystemExit(
+                  f"Tag version {version!r} does not match plugin.json version {plugin_version!r}"
+              )
+
+          gh_output = os.environ.get("GITHUB_OUTPUT")
+          if gh_output:
+              with open(gh_output, "a", encoding="utf-8") as fh:
+                  fh.write(f"tag={raw_tag}\n")
+                  fh.write(f"version={version}\n")
+          print(f"OK: tag={raw_tag} matches pyproject.toml and plugin.json ({version})")
+          PY
+
+      - name: Install package, test, and build tooling
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" build
+
+      - name: Run pytest suite
+        run: pytest -v
+
+      - name: Run public hygiene check
+        run: python -B scripts/check_public_hygiene.py
+
+      - name: Build sdist and wheel
+        run: python -m build --sdist --wheel --outdir dist
+
+      - name: Inspect zero-dependency wheel and sdist
+        run: |
+          python -B - <<'PY'
+          import pathlib
+          import tarfile
+          import zipfile
+
+          dist = pathlib.Path("dist")
+          wheels = sorted(dist.glob("*.whl"))
+          sdists = sorted(dist.glob("*.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found: {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, found: {sdists}"
+
+          forbidden_markers = ("/.ops/", "__pycache__/", ".pyc")
+          expected_code = (
+              "scripts/fractalpus_cli.py",
+              "scripts/config_loader.py",
+              "scripts/org_bus.py",
+              "scripts/gh_board.py",
+              "hooks/guard_universal_safety.py",
+              "hooks/fractal_topology_guard.py",
+          )
+          expected_data = (
+              "plugin.json",
+              "fractalpus.config.json",
+              "fractalpus.config.schema.json",
+          )
+
+          # Wheel inspection
+          whl_path = wheels[0]
+          with zipfile.ZipFile(whl_path, "r") as zf:
+              whl_names = zf.namelist()
+              leaked = [
+                  n for n in whl_names
+                  if n.startswith(".ops/") or any(m in n for m in forbidden_markers)
+              ]
+              assert not leaked, f"Leaked forbidden entries in wheel {whl_path.name}: {leaked}"
+
+              for rel in expected_code:
+                  assert rel in whl_names, f"Missing expected module in wheel: {rel}"
+
+              meta_files = [n for n in whl_names if n.endswith(".dist-info/METADATA")]
+              assert len(meta_files) == 1, f"Expected 1 METADATA in wheel, found: {meta_files}"
+              meta_text = zf.read(meta_files[0]).decode("utf-8")
+              headers = meta_text.split("\n\n", 1)[0].splitlines()
+              runtime_reqs = [
+                  line for line in headers
+                  if line.startswith("Requires-Dist:") and "; extra ==" not in line
+              ]
+              assert not runtime_reqs, f"Wheel declares runtime dependencies: {runtime_reqs}"
+
+              ep_files = [n for n in whl_names if n.endswith(".dist-info/entry_points.txt")]
+              assert len(ep_files) == 1, f"Expected 1 entry_points.txt in wheel, found: {ep_files}"
+              ep_text = zf.read(ep_files[0]).decode("utf-8")
+              assert "fractalpus = scripts.fractalpus_cli:main" in ep_text, (
+                  f"Missing expected console_script entry point in {ep_files[0]}:\n{ep_text}"
+              )
+
+              missing_whl_data = [rel for rel in expected_data if not any(n.endswith(rel) for n in whl_names)]
+              if missing_whl_data:
+                  print(
+                      f"::warning::Wheel {whl_path.name} is missing root plugin data files "
+                      f"(consider adding package/data config in pyproject.toml/MANIFEST.in): {missing_whl_data}"
+                  )
+
+          # Sdist inspection
+          sdist_path = sdists[0]
+          with tarfile.open(sdist_path, "r:gz") as tf:
+              sdist_names = tf.getnames()
+              leaked_sdist = [
+                  n for n in sdist_names
+                  if any(m in n for m in forbidden_markers)
+              ]
+              assert not leaked_sdist, f"Leaked forbidden entries in sdist {sdist_path.name}: {leaked_sdist}"
+
+              for rel in expected_code:
+                  assert any(n.endswith(f"/{rel}") for n in sdist_names), f"Missing expected module in sdist: {rel}"
+
+              missing_sdist_data = [
+                  rel for rel in expected_data if not any(n.endswith(f"/{rel}") for n in sdist_names)
+              ]
+              if missing_sdist_data:
+                  print(
+                      f"::warning::Sdist {sdist_path.name} is missing root plugin data files "
+                      f"(consider adding MANIFEST.in): {missing_sdist_data}"
+                  )
+
+          print(f"OK: verified zero-dep wheel ({whl_path.name}) and sdist ({sdist_path.name})")
+          PY
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python -B - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          version = os.environ["VERSION"]
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes_path = pathlib.Path("release_notes.md")
+          found = False
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              match = pattern.search(text)
+              if match and match.group(1).strip():
+                  notes_path.write_text(match.group(1).strip() + "\n", encoding="utf-8")
+                  found = True
+          gh_output = os.environ.get("GITHUB_OUTPUT")
+          if gh_output:
+              with open(gh_output, "a", encoding="utf-8") as fh:
+                  fh.write(f"has_notes={'true' if found else 'false'}\n")
+          print(f"CHANGELOG notes extracted: {found}")
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          HAS_NOTES: ${{ steps.notes.outputs.has_notes }}
+        run: |
+          if [ "$HAS_NOTES" = "true" ]; then
+            gh release create "$RELEASE_TAG" dist/* --title "Fractalpus $RELEASE_TAG" --notes-file release_notes.md
+          else
+            gh release create "$RELEASE_TAG" dist/* --title "Fractalpus $RELEASE_TAG" --generate-notes
+          fi

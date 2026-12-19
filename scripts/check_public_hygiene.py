@@ -1,0 +1,746 @@
+"""Standalone zero-leak public hygiene scanner and version/schema parity checker.
+
+Pure Python 3.10+ standard library, zero external dependencies, cross-OS.
+
+CLI usage:
+    python -B scripts/check_public_hygiene.py [--repo PATH] [--json]
+
+Exit codes:
+    0  All hygiene and version/schema parity checks passed.
+    1  One or more hygiene violations or parity mismatches detected.
+    2  Invalid CLI arguments or repository path error.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib as _tomllib  # Python 3.11+
+except ModuleNotFoundError:  # Python 3.10 fallback
+    _tomllib = None
+
+# Known binary file extensions skipped before UTF-8 decoding.
+_BINARY_EXTENSIONS: frozenset[str] = frozenset({
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".ico",
+    ".webp",
+    ".bmp",
+    ".tiff",
+    ".pdf",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".eot",
+    ".zip",
+    ".whl",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".bz2",
+    ".xz",
+    ".7z",
+    ".pyc",
+    ".pyo",
+    ".pyd",
+    ".so",
+    ".dll",
+    ".dylib",
+    ".exe",
+    ".bin",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".mp3",
+    ".mp4",
+    ".mov",
+    ".wav",
+})
+
+# Directories excluded only in the non-git directory-walk fallback.
+_FALLBACK_EXCLUDE_DIRS: frozenset[str] = frozenset({
+    ".git",
+    ".ops",
+    "__pycache__",
+    ".pytest_cache",
+    "dist",
+    "build",
+    ".venv",
+    "node_modules",
+})
+
+# Generic doc placeholder usernames allowed in example paths.
+_PLACEHOLDER_USERS: frozenset[str] = frozenset({
+    "user",
+    "username",
+    "name",
+    "you",
+    "your-user",
+    "your_user",
+    "yourname",
+    "runner",
+    "runneradmin",
+})
+
+# Strict SemVer 2.0.0 pattern.
+_SEMVER_RE = re.compile(
+    r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+# Hygiene patterns: constructed without embedding literal secret headers or sample leaks.
+_WINDOWS_USER_PATH_RE = re.compile(
+    r"[A-Za-z]:\\{1,2}Users\\{1,2}([A-Za-z0-9._<>-]+)",
+    re.IGNORECASE,
+)
+_MACOS_USER_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])/Users/([A-Za-z0-9._<>-]+)",
+)
+_LINUX_HOME_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])/home/([A-Za-z0-9._<>-]+)",
+)
+_RFC1918_IP_RE = re.compile(
+    r"(?<![0-9.])("
+    r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+    r"|192\.168\.\d{1,3}\.\d{1,3}"
+    r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
+    r")(?![0-9.])"
+)
+_PRIVATE_KEY_HEADER_RE = re.compile(
+    "-----" + "BEGIN " + r"(?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PGP) )?" + "PRIVATE " + "KEY" + "-----"
+)
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "openai_api_key",
+        re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
+        "Possible OpenAI-style API key detected.",
+    ),
+    (
+        "github_pat",
+        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+        "Possible GitHub personal/OAuth token detected.",
+    ),
+    (
+        "github_fine_grained_pat",
+        re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
+        "Possible GitHub fine-grained PAT detected.",
+    ),
+    (
+        "google_api_key",
+        re.compile(r"\bAIzaSy[A-Za-z0-9_-]{30,}\b"),
+        "Possible Google API key detected.",
+    ),
+    (
+        "huggingface_token",
+        re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"),
+        "Possible HuggingFace token detected.",
+    ),
+    (
+        "aws_access_key",
+        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        "Possible AWS access key ID detected.",
+    ),
+    (
+        "slack_token",
+        re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+        "Possible Slack token detected.",
+    ),
+    (
+        "private_key_header",
+        _PRIVATE_KEY_HEADER_RE,
+        "PEM private key header detected.",
+    ),
+)
+
+_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    ("windows_user_path", _WINDOWS_USER_PATH_RE, "Machine-local Windows user path detected."),
+    ("macos_user_path", _MACOS_USER_PATH_RE, "Machine-local macOS user path detected."),
+    ("linux_home_path", _LINUX_HOME_PATH_RE, "Machine-local Linux home path detected."),
+)
+
+
+def _is_placeholder_user(username: str) -> bool:
+    """Return True only for unmistakable generic documentation placeholders."""
+    if username.startswith("<") and username.endswith(">") and len(username) > 2:
+        return True
+    stripped = username.strip("<>").lower()
+    return stripped in _PLACEHOLDER_USERS
+
+
+def _is_valid_ipv4_octets(ip_text: str) -> bool:
+    parts = ip_text.split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        try:
+            octet = int(part)
+        except ValueError:
+            return False
+        if not (0 <= octet <= 255):
+            return False
+    return True
+
+
+def _redact_secret(value: str) -> str:
+    """Redact credential-like matches so CI logs never echo secret material."""
+    if len(value) <= 10:
+        return "<redacted>"
+    return f"{value[:6]}...{value[-4:]}"
+
+
+def _is_known_binary_path(rel_path: str) -> bool:
+    lower = rel_path.lower()
+    if lower.endswith(".tar.gz"):
+        return True
+    return Path(lower).suffix in _BINARY_EXTENSIONS
+
+
+def scan_file_text(rel_path: str, text: str) -> list[dict[str, Any]]:
+    """Scan decoded UTF-8 file text line-by-line for public hygiene leaks."""
+    findings: list[dict[str, Any]] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        # 1. Machine-local personal user paths
+        for rule, pattern, message in _PATH_PATTERNS:
+            for match in pattern.finditer(line):
+                user_part = match.group(1)
+                if _is_placeholder_user(user_part):
+                    continue
+                findings.append({
+                    "kind": "hygiene",
+                    "rule": rule,
+                    "path": rel_path,
+                    "line": line_no,
+                    "column": match.start() + 1,
+                    "match": match.group(0),
+                    "message": message,
+                })
+
+        # 2. Credentials, tokens, and PEM private key headers
+        for rule, pattern, message in _SECRET_PATTERNS:
+            for match in pattern.finditer(line):
+                findings.append({
+                    "kind": "hygiene",
+                    "rule": rule,
+                    "path": rel_path,
+                    "line": line_no,
+                    "column": match.start() + 1,
+                    "match": _redact_secret(match.group(0)),
+                    "message": message,
+                })
+
+        # 3. RFC1918 private IPv4 addresses (validated 0-255 octets)
+        for match in _RFC1918_IP_RE.finditer(line):
+            ip_text = match.group(1)
+            if not _is_valid_ipv4_octets(ip_text):
+                continue
+            findings.append({
+                "kind": "hygiene",
+                "rule": "rfc1918_ip",
+                "path": rel_path,
+                "line": line_no,
+                "column": match.start() + 1,
+                "match": ip_text,
+                "message": "RFC1918 private IPv4 address detected.",
+            })
+
+    return findings
+
+
+def _discover_repo_files(repo_root: Path) -> list[str]:
+    """Return sorted repo-relative POSIX paths using git ls-files with safe fallback."""
+    if (repo_root / ".git").exists():
+        try:
+            raw = subprocess.check_output(
+                ["git", "-C", str(repo_root), "ls-files", "-z"],
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+            paths = [
+                entry.decode("utf-8", errors="surrogateescape")
+                for entry in raw.split(b"\x00")
+                if entry
+            ]
+            return sorted(p.replace("\\", "/") for p in paths)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    discovered: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in _FALLBACK_EXCLUDE_DIRS and not d.endswith(".egg-info")
+        )
+        base = Path(dirpath)
+        for name in sorted(filenames):
+            file_path = base / name
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(repo_root).as_posix()
+            discovered.append(rel)
+    return sorted(discovered)
+
+
+def _read_text_if_utf8(file_path: Path) -> str | None:
+    """Return UTF-8 text if file appears non-binary, otherwise None."""
+    try:
+        raw = file_path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _parse_pyproject_version_fallback(text: str) -> str | None:
+    """Stdlib Python 3.10 fallback to extract [project].version from pyproject.toml."""
+    section_re = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+    version_re = re.compile(r'^\s*version\s*=\s*(?:"([^"]+)"|\'([^\']+)\')\s*(?:#.*)?$')
+    in_project = False
+    for line in text.splitlines():
+        sec_match = section_re.match(line)
+        if sec_match:
+            in_project = sec_match.group(1).strip() == "project"
+            continue
+        if in_project:
+            ver_match = version_re.match(line)
+            if ver_match:
+                return ver_match.group(1) if ver_match.group(1) is not None else ver_match.group(2)
+    return None
+
+
+def _read_pyproject_version(path: Path) -> tuple[str | None, str | None]:
+    """Return (version, error_message) from pyproject.toml."""
+    if not path.is_file():
+        return None, "Missing pyproject.toml."
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return None, f"Failed to read pyproject.toml: {exc}"
+
+    if _tomllib is not None:
+        try:
+            data = _tomllib.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            return None, f"Invalid TOML in pyproject.toml: {exc}"
+        project = data.get("project")
+        if not isinstance(project, dict):
+            return None, "Missing [project] table in pyproject.toml."
+        version = project.get("version")
+        if not isinstance(version, str) or not version.strip():
+            return None, "Missing or invalid [project].version in pyproject.toml."
+        return version.strip(), None
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return None, f"Invalid UTF-8 in pyproject.toml: {exc}"
+    version = _parse_pyproject_version_fallback(text)
+    if not version or not version.strip():
+        return None, "Missing or invalid [project].version in pyproject.toml."
+    return version.strip(), None
+
+
+def _read_json_object(path: Path, rel_path: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Read and validate that a JSON file exists and parses to a JSON object."""
+    if not path.is_file():
+        return None, f"Missing {rel_path}."
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"Invalid JSON in {rel_path}: {exc}"
+    if not isinstance(data, dict):
+        return None, f"{rel_path} must be a JSON object."
+    return data, None
+
+
+def _matches_json_type(value: Any, expected: str) -> bool:
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "null":
+        return value is None
+    return True
+
+
+def _json_equal(a: Any, b: Any) -> bool:
+    """Compare JSON values without treating bool as equal to int (True != 1)."""
+    if type(a) is not type(b):
+        return False
+    return bool(a == b)
+
+
+def _parity_finding(rule: str, rel_path: str, message: str) -> dict[str, Any]:
+    return {
+        "kind": "parity",
+        "rule": rule,
+        "path": rel_path,
+        "line": None,
+        "column": None,
+        "match": None,
+        "message": message,
+    }
+
+
+def _validate_against_schema(
+    value: Any,
+    schema: dict[str, Any],
+    json_path: str,
+    rel_path: str,
+    findings: list[dict[str, Any]],
+) -> None:
+    """Validate a decoded JSON value against a subset of JSON Schema Draft 2020-12."""
+    expected_type = schema.get("type")
+    if expected_type is not None:
+        allowed_types = expected_type if isinstance(expected_type, list) else [expected_type]
+        if not any(_matches_json_type(value, t) for t in allowed_types):
+            findings.append(_parity_finding(
+                "schema_type_mismatch",
+                rel_path,
+                f"{json_path}: expected type {expected_type}, got {type(value).__name__}.",
+            ))
+            return
+
+    if "enum" in schema:
+        enum_values = schema["enum"]
+        if isinstance(enum_values, list) and not any(_json_equal(value, item) for item in enum_values):
+            findings.append(_parity_finding(
+                "schema_enum_mismatch",
+                rel_path,
+                f"{json_path}: value {value!r} not in enum {enum_values!r}.",
+            ))
+
+    if "minimum" in schema and isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = schema["minimum"]
+        if value < minimum:
+            findings.append(_parity_finding(
+                "schema_minimum_violation",
+                rel_path,
+                f"{json_path}: value {value!r} is below minimum {minimum!r}.",
+            ))
+
+    if isinstance(value, dict):
+        required = schema.get("required")
+        if isinstance(required, list):
+            for key in required:
+                if key not in value:
+                    findings.append(_parity_finding(
+                        "schema_missing_required",
+                        rel_path,
+                        f"{json_path}: missing required key {key!r}.",
+                    ))
+
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        additional = schema.get("additionalProperties", True)
+
+        for key, child_val in value.items():
+            child_path = f"{json_path}.{key}"
+            if key in props:
+                if isinstance(props[key], dict):
+                    _validate_against_schema(child_val, props[key], child_path, rel_path, findings)
+            elif additional is False:
+                findings.append(_parity_finding(
+                    "schema_additional_property",
+                    rel_path,
+                    f"{json_path}: unexpected key {key!r} (additionalProperties is false).",
+                ))
+            elif isinstance(additional, dict):
+                _validate_against_schema(child_val, additional, child_path, rel_path, findings)
+
+    if isinstance(value, list):
+        items_schema = schema.get("items")
+        if isinstance(items_schema, dict):
+            for idx, item in enumerate(value):
+                _validate_against_schema(item, items_schema, f"{json_path}[{idx}]", rel_path, findings)
+
+
+def _evaluate_parity(repo_root: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Evaluate version parity and config/preset schema parity; return (summary, findings)."""
+    findings: list[dict[str, Any]] = []
+
+    # 1. plugin.json <-> pyproject.toml version parity & SemVer
+    plugin_data, plugin_err = _read_json_object(repo_root / "plugin.json", "plugin.json")
+    plugin_version: str | None = None
+    if plugin_err:
+        findings.append(_parity_finding("missing_or_invalid_plugin_json", "plugin.json", plugin_err))
+    else:
+        assert plugin_data is not None
+        raw_pv = plugin_data.get("version")
+        if not isinstance(raw_pv, str) or not raw_pv.strip():
+            findings.append(_parity_finding(
+                "missing_plugin_version",
+                "plugin.json",
+                "Missing or invalid 'version' string in plugin.json.",
+            ))
+        else:
+            plugin_version = raw_pv.strip()
+            if not _SEMVER_RE.match(plugin_version):
+                findings.append(_parity_finding(
+                    "invalid_semver",
+                    "plugin.json",
+                    f"plugin.json version {plugin_version!r} is not valid SemVer.",
+                ))
+
+    pyproject_version, pyproject_err = _read_pyproject_version(repo_root / "pyproject.toml")
+    if pyproject_err:
+        findings.append(_parity_finding("missing_or_invalid_pyproject", "pyproject.toml", pyproject_err))
+    elif pyproject_version is not None and not _SEMVER_RE.match(pyproject_version):
+        findings.append(_parity_finding(
+            "invalid_semver",
+            "pyproject.toml",
+            f"pyproject.toml version {pyproject_version!r} is not valid SemVer.",
+        ))
+
+    version_match = bool(
+        plugin_version is not None
+        and pyproject_version is not None
+        and plugin_version == pyproject_version
+    )
+    if plugin_version is not None and pyproject_version is not None and not version_match:
+        findings.append(_parity_finding(
+            "version_mismatch",
+            "plugin.json",
+            f"Version mismatch: plugin.json has {plugin_version!r}, pyproject.toml has {pyproject_version!r}.",
+        ))
+
+    # 2. Schema, default config, and presets parity
+    schema_data, schema_err = _read_json_object(
+        repo_root / "fractalpus.config.schema.json",
+        "fractalpus.config.schema.json",
+    )
+    schema_version: str | None = None
+    if schema_err:
+        findings.append(_parity_finding(
+            "missing_or_invalid_schema",
+            "fractalpus.config.schema.json",
+            schema_err,
+        ))
+    else:
+        assert schema_data is not None
+        props = schema_data.get("properties")
+        sv_prop = props.get("schema_version") if isinstance(props, dict) else None
+        raw_sv = sv_prop.get("default") if isinstance(sv_prop, dict) else None
+        if not isinstance(raw_sv, str) or not raw_sv.strip():
+            findings.append(_parity_finding(
+                "missing_schema_version",
+                "fractalpus.config.schema.json",
+                "Missing properties.schema_version.default string in fractalpus.config.schema.json.",
+            ))
+        else:
+            schema_version = raw_sv.strip()
+
+    config_data, config_err = _read_json_object(
+        repo_root / "fractalpus.config.json",
+        "fractalpus.config.json",
+    )
+    config_schema_version: str | None = None
+    schema_version_match = schema_version is not None
+    if config_err:
+        schema_version_match = False
+        findings.append(_parity_finding(
+            "missing_or_invalid_config",
+            "fractalpus.config.json",
+            config_err,
+        ))
+    else:
+        assert config_data is not None
+        raw_csv = config_data.get("schema_version")
+        if not isinstance(raw_csv, str) or not raw_csv.strip():
+            schema_version_match = False
+            findings.append(_parity_finding(
+                "missing_config_schema_version",
+                "fractalpus.config.json",
+                "Missing or invalid 'schema_version' in fractalpus.config.json.",
+            ))
+        else:
+            config_schema_version = raw_csv.strip()
+            if schema_version is not None and config_schema_version != schema_version:
+                schema_version_match = False
+                findings.append(_parity_finding(
+                    "schema_version_mismatch",
+                    "fractalpus.config.json",
+                    f"schema_version mismatch: fractalpus.config.json has {config_schema_version!r}, "
+                    f"schema default is {schema_version!r}.",
+                ))
+        if schema_data is not None:
+            _validate_against_schema(config_data, schema_data, "$", "fractalpus.config.json", findings)
+
+    examples_dir = repo_root / "examples"
+    preset_paths = sorted(examples_dir.glob("preset-*.json")) if examples_dir.is_dir() else []
+    presets_checked: list[str] = []
+    if not preset_paths:
+        schema_version_match = False
+        findings.append(_parity_finding(
+            "missing_presets",
+            "examples",
+            "No examples/preset-*.json files found.",
+        ))
+
+    for preset_path in preset_paths:
+        rel_preset = f"examples/{preset_path.name}"
+        presets_checked.append(rel_preset)
+        preset_data, preset_err = _read_json_object(preset_path, rel_preset)
+        if preset_err:
+            schema_version_match = False
+            findings.append(_parity_finding("missing_or_invalid_preset", rel_preset, preset_err))
+            continue
+        assert preset_data is not None
+        raw_psv = preset_data.get("schema_version")
+        if not isinstance(raw_psv, str) or not raw_psv.strip():
+            schema_version_match = False
+            findings.append(_parity_finding(
+                "missing_preset_schema_version",
+                rel_preset,
+                f"Missing or invalid 'schema_version' in {rel_preset}.",
+            ))
+        elif schema_version is not None and raw_psv.strip() != schema_version:
+            schema_version_match = False
+            findings.append(_parity_finding(
+                "schema_version_mismatch",
+                rel_preset,
+                f"schema_version mismatch: {rel_preset} has {raw_psv.strip()!r}, "
+                f"schema default is {schema_version!r}.",
+            ))
+        if schema_data is not None:
+            _validate_against_schema(preset_data, schema_data, "$", rel_preset, findings)
+
+    parity_summary = {
+        "plugin_version": plugin_version,
+        "pyproject_version": pyproject_version,
+        "schema_version": schema_version,
+        "config_schema_version": config_schema_version,
+        "presets_checked": presets_checked,
+        "version_match": version_match,
+        "schema_version_match": schema_version_match,
+        "ok": len(findings) == 0,
+    }
+    return parity_summary, findings
+
+
+def check_version_and_schema_parity(repo_root: Path) -> list[dict[str, Any]]:
+    """Validate version and JSON schema parity across package manifests, config, and presets."""
+    _, findings = _evaluate_parity(Path(repo_root))
+    return findings
+
+
+def scan_repo(repo_root: Path) -> dict[str, Any]:
+    """Run both tracked-file hygiene scanning and version/schema parity checks on repo_root."""
+    root = Path(repo_root).resolve()
+    findings: list[dict[str, Any]] = []
+    files_scanned = 0
+
+    for rel_path in _discover_repo_files(root):
+        if _is_known_binary_path(rel_path):
+            continue
+        file_path = root / rel_path
+        if not file_path.is_file():
+            continue
+        text = _read_text_if_utf8(file_path)
+        if text is None:
+            continue
+        files_scanned += 1
+        findings.extend(scan_file_text(rel_path, text))
+
+    parity_summary, parity_findings = _evaluate_parity(root)
+    findings.extend(parity_findings)
+
+    return {
+        "ok": len(findings) == 0,
+        "repo": str(root),
+        "files_scanned": files_scanned,
+        "findings": findings,
+        "parity": parity_summary,
+    }
+
+
+def _format_human_report(report: dict[str, Any]) -> str:
+    parity = report["parity"]
+    status = "PASS" if report["ok"] else "FAIL"
+    lines = [
+        f"Public Hygiene & Parity Check: {status}",
+        f"  repo: {report['repo']}",
+        f"  files_scanned: {report['files_scanned']}",
+        f"  version: plugin.json={parity['plugin_version']} pyproject.toml={parity['pyproject_version']}",
+        f"  schema_version: schema={parity['schema_version']} config={parity['config_schema_version']} "
+        f"presets={len(parity['presets_checked'])}",
+    ]
+    findings = report["findings"]
+    if findings:
+        lines.append(f"  findings ({len(findings)}):")
+        for item in findings:
+            loc = item["path"]
+            if item.get("line") is not None:
+                loc = f"{loc}:{item['line']}"
+                if item.get("column") is not None:
+                    loc = f"{loc}:{item['column']}"
+            detail = f" [{item['match']}]" if item.get("match") else ""
+            lines.append(f"    - [{item['kind']}:{item['rule']}] {loc}: {item['message']}{detail}")
+    return "\n".join(lines)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    default_repo = Path(__file__).resolve().parent.parent
+    parser = argparse.ArgumentParser(
+        description="Scan tracked repository files for leaks and validate version/schema parity.",
+    )
+    parser.add_argument(
+        "--repo",
+        type=Path,
+        default=default_repo,
+        help="Path to the repository root (default: parent of scripts/).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON report to stdout.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 2
+        return code
+
+    repo_root = args.repo.resolve()
+    if not repo_root.exists() or not repo_root.is_dir():
+        print(f"error: repository path does not exist or is not a directory: {repo_root}", file=sys.stderr)
+        return 2
+
+    report = scan_repo(repo_root)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(_format_human_report(report))
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

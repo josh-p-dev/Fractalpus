@@ -33,6 +33,10 @@ REPO_CONFIG_FILENAMES: tuple[str, ...] = (
 )
 _TEMPLATE_TOKEN_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
 
+
+class ConfigError(ValueError):
+    """Raised when a Fractalpus configuration file or value is invalid."""
+
 # Minimal fallback ONLY if plugin fractalpus.config.json is deleted/unreadable.
 _FALLBACK_DEFAULTS: dict[str, Any] = {
     "schema_version": "1.0",
@@ -117,7 +121,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "fanout_law": {
             "L0": "org_bus:L1",
             "L1": "org_bus:L2",
-            "L2": "swarm:worker|org_bus:L3",
+            "L2": "org_bus:L3",
             "L3": "swarm:subagent",
         },
         "enforce_topology_hook": True,
@@ -134,8 +138,8 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "max_workers_per_l2": 5,
         "max_parallel_l3_per_l2": 4,
         "max_subagents_per_l3": 4,
-        "l2_direct_edit_soft_limit": 2,
-        "l2_enforce_mode": "nudge",
+        "l2_direct_edit_soft_limit": 0,
+        "l2_enforce_mode": "strict",
     },
     "antigravity_project_id": "",
     "planning": {
@@ -154,6 +158,36 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "role": "chief_of_staff",
         "default_model_tier": "worker",
         "allow_at_levels": ["L0", "L1", "L2", "L3"],
+    },
+    "supervisor": {
+        "enabled": True,
+        "stall_seconds": 420,
+        "loop_threshold": 3,
+        "max_restarts": 1,
+        "restart_policy": "one_for_one",
+        "auto_escalate_model": True,
+    },
+    "graveyard": {
+        "enabled": True,
+        "path": ".ops/graveyard.jsonl",
+        "inject_max_scars": 3,
+        "inject_max_chars": 800,
+        "require_receipt_verified": True,
+    },
+    "contract_lock": {
+        "enabled": True,
+        "lockfile": ".ops/contract.sha256",
+    },
+    "merge_train": {
+        "enabled": True,
+        "ast_interface_check": True,
+        "default_test_cmd": "python -B -m pytest -q",
+    },
+    "adaptive_routing": {
+        "mode": "shadow",
+        "ledger_path": ".ops/routing_ledger.jsonl",
+        "high_risk_threshold": 0.7,
+        "min_samples_for_rec": 5,
     },
 }
 
@@ -193,16 +227,90 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+        raw_text = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise ConfigError(f"Failed to read config file '{path}': {exc}") from exc
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"Malformed JSON in config file '{path}': {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"Config file '{path}' must contain a JSON object, got {type(data).__name__}.")
+    return data
+
+
+def _extract_ban_list(raw: Any, field_name: str = "banned_models") -> list[str]:
+    """Validate and normalize a ban substring list; never iterate characters of a string."""
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ConfigError(
+            f"{field_name} must be a list of non-empty strings, got {type(raw).__name__}."
+        )
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ConfigError(
+                f"{field_name} entries must be strings, got {type(item).__name__}."
+            )
+        cleaned = item.strip().lower()
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
+def _normalize_banned_models(raw: Any) -> dict[str, list[str]]:
+    """Normalize canonical dict or legacy list `banned_models` into canonical dict."""
+    if raw is None:
+        return {"universal_substrings": [], "child_only_substrings": []}
+    if isinstance(raw, (list, tuple)):
+        return {
+            "universal_substrings": _extract_ban_list(raw, "banned_models"),
+            "child_only_substrings": [],
+        }
+    if not isinstance(raw, dict):
+        raise ConfigError(
+            f"banned_models must be an object or list of strings, got {type(raw).__name__}."
+        )
+    univ = _extract_ban_list(raw.get("universal_substrings"), "banned_models.universal_substrings")
+    child = _extract_ban_list(raw.get("child_only_substrings"), "banned_models.child_only_substrings")
+    return {
+        "universal_substrings": univ,
+        "child_only_substrings": child,
+    }
+
+
+def _union_str_list(base: Any, extra: Any, field_name: str) -> list[str]:
+    merged: list[str] = []
+    for src in (base, extra):
+        for item in _extract_ban_list(src, field_name):
+            if item not in merged:
+                merged.append(item)
+    return merged
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     out = copy.deepcopy(base)
     for k, v in override.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
+        if k == "banned_models":
+            if v is None:
+                # Never allow null higher-precedence layer to wipe inherited bans.
+                continue
+            norm_base = _normalize_banned_models(out.get("banned_models"))
+            norm_ov = _normalize_banned_models(v)
+            out["banned_models"] = {
+                "universal_substrings": _union_str_list(
+                    norm_base["universal_substrings"],
+                    norm_ov["universal_substrings"],
+                    "banned_models.universal_substrings",
+                ),
+                "child_only_substrings": _union_str_list(
+                    norm_base["child_only_substrings"],
+                    norm_ov["child_only_substrings"],
+                    "banned_models.child_only_substrings",
+                ),
+            }
+        elif isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _deep_merge(out[k], v)
         else:
             out[k] = copy.deepcopy(v)
@@ -279,6 +387,12 @@ def _normalize_legacy_keys(raw: dict[str, Any]) -> dict[str, Any]:
     if sr:
         data["safety_rails"] = sr
 
+    if "banned_models" in data:
+        if data["banned_models"] is None:
+            data.pop("banned_models", None)
+        else:
+            data["banned_models"] = _normalize_banned_models(data["banned_models"])
+
     return data
 
 
@@ -334,12 +448,13 @@ def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
     banned_env = os.environ.get("FRACTALPUS_BANNED_MODELS", "").strip()
     if banned_env:
         extra = [s.strip().lower() for s in banned_env.split(",") if s.strip()]
-        bm = out.setdefault("banned_models", {})
-        cur = [str(s).lower() for s in (bm.get("universal_substrings") or [])]
-        for item in extra:
-            if item not in cur:
-                cur.append(item)
-        bm["universal_substrings"] = cur
+        bm = _normalize_banned_models(out.get("banned_models"))
+        bm["universal_substrings"] = _union_str_list(
+            bm["universal_substrings"],
+            extra,
+            "banned_models.universal_substrings",
+        )
+        out["banned_models"] = bm
 
     paths = out.setdefault("paths", {})
     for pk, env_key in (
@@ -405,10 +520,32 @@ def load_config(
 
 
 def resolve_model_alias(model: str, cfg: dict[str, Any]) -> str:
+    """Resolve model alias case-insensitively across multiple hops with cycle guard."""
+    raw = str(model or "").strip()
+    if not raw:
+        return model
     aliases = cfg.get("models", {}).get("aliases")
-    if isinstance(aliases, dict) and model in aliases and str(aliases[model]).strip():
-        return str(aliases[model]).strip()
-    return model
+    if not isinstance(aliases, dict) or not aliases:
+        return raw
+    ci_map: dict[str, str] = {}
+    for k, v in aliases.items():
+        if isinstance(k, str) and isinstance(v, str):
+            ks = k.strip().lower()
+            vs = v.strip()
+            if ks and vs:
+                ci_map[ks] = vs
+    cur = raw
+    visited: set[str] = set()
+    while True:
+        low = cur.lower()
+        if low in visited:
+            # Cycle detected; return original input safely.
+            return raw
+        visited.add(low)
+        nxt = ci_map.get(low)
+        if not nxt:
+            return cur
+        cur = nxt
 
 
 def _normalize_tier_key(tier: str) -> str:
@@ -485,18 +622,31 @@ def resolve_model(
     cfg: dict[str, Any] | None = None,
 ) -> str:
     loaded = cfg if cfg is not None else load_config(cwd)
-    if explicit.strip():
-        return resolve_model_alias(explicit.strip(), loaded)
     key = _normalize_tier_key(tier)
+    allow_l0 = key == "l0"
+    if explicit.strip():
+        resolved = resolve_model_alias(explicit.strip(), loaded)
+        banned, sub = is_model_banned(resolved, allow_l0=allow_l0, cfg=loaded)
+        if banned:
+            raise ValueError(
+                f"Model '{resolved}' (explicit='{explicit.strip()}') is banned by policy substring '{sub}'."
+            )
+        return resolved
     routing = loaded.get("routing") if isinstance(loaded.get("routing"), dict) else {}
     respect_overrides = _coerce_bool(routing.get("respect_role_overrides", True), True)
     if role and respect_overrides:
-        override = resolve_role_model_override(role, allow_l0=(key == "l0"), cfg=loaded)
+        override = resolve_role_model_override(role, allow_l0=allow_l0, cfg=loaded)
         if override:
             return override
     models = loaded.get("models") or {}
     val = str(models.get(key) or models.get("l2") or "").strip()
-    return resolve_model_alias(val, loaded)
+    resolved = resolve_model_alias(val, loaded)
+    banned, sub = is_model_banned(resolved, allow_l0=allow_l0, cfg=loaded)
+    if banned:
+        raise ValueError(
+            f"Model '{resolved}' for tier '{key}' is banned by policy substring '{sub}'."
+        )
+    return resolved
 
 
 def resolve_banned_substrings(
@@ -506,11 +656,11 @@ def resolve_banned_substrings(
     cfg: dict[str, Any] | None = None,
 ) -> tuple[str, ...]:
     loaded = cfg if cfg is not None else load_config(cwd)
-    bm = loaded.get("banned_models") or {}
-    univ = [str(s).strip().lower() for s in (bm.get("universal_substrings") or []) if str(s).strip()]
+    bm = _normalize_banned_models(loaded.get("banned_models"))
+    univ = bm["universal_substrings"]
     if allow_l0:
         return tuple(dict.fromkeys(univ))
-    child_only = [str(s).strip().lower() for s in (bm.get("child_only_substrings") or []) if str(s).strip()]
+    child_only = bm["child_only_substrings"]
     return tuple(dict.fromkeys(univ + child_only))
 
 
@@ -521,12 +671,19 @@ def is_model_banned(
     cwd: str | Path | None = None,
     cfg: dict[str, Any] | None = None,
 ) -> tuple[bool, str | None]:
-    low = str(model or "").strip().lower()
-    if not low:
+    raw = str(model or "").strip()
+    if not raw:
         return False, None
-    for sub in resolve_banned_substrings(allow_l0=allow_l0, cwd=cwd, cfg=cfg):
-        if sub in low:
-            return True, sub
+    loaded = cfg if cfg is not None else load_config(cwd)
+    canonical = resolve_model_alias(raw, loaded)
+    candidates = [raw.lower()]
+    if canonical.lower() != raw.lower():
+        candidates.append(canonical.lower())
+    subs = resolve_banned_substrings(allow_l0=allow_l0, cfg=loaded)
+    for cand in candidates:
+        for sub in subs:
+            if sub in cand:
+                return True, sub
     return False, None
 
 
@@ -539,13 +696,21 @@ def resolve_allowed_models(
     loaded = cfg if cfg is not None else load_config(cwd)
     models = loaded.get("models") or {}
     if allow_l0:
-        base = [str(m).strip() for m in (models.get("allowed_l0_models") or []) if str(m).strip()]
+        base = [
+            resolve_model_alias(str(m).strip(), loaded)
+            for m in (models.get("allowed_l0_models") or [])
+            if str(m).strip()
+        ]
         configured = str(models.get("l0") or "").strip()
         if configured:
             base.append(resolve_model_alias(configured, loaded))
         return frozenset(m for m in base if not is_model_banned(m, allow_l0=True, cfg=loaded)[0])
 
-    base = [str(m).strip() for m in (models.get("allowed_child_models") or []) if str(m).strip()]
+    base = [
+        resolve_model_alias(str(m).strip(), loaded)
+        for m in (models.get("allowed_child_models") or [])
+        if str(m).strip()
+    ]
     for tier in ("l1", "l2", "l3", "l3_subagent", "worker", "subagent"):
         configured = str(models.get(tier) or "").strip()
         if configured:
@@ -560,11 +725,15 @@ def resolve_allowed_peer_sniper_models(
 ) -> frozenset[str]:
     loaded = cfg if cfg is not None else load_config(cwd)
     models = loaded.get("models") or {}
-    base = [str(m).strip() for m in (models.get("allowed_peer_sniper_models") or []) if str(m).strip()]
+    base = [
+        resolve_model_alias(str(m).strip(), loaded)
+        for m in (models.get("allowed_peer_sniper_models") or [])
+        if str(m).strip()
+    ]
     configured = str(models.get("peer_sniper") or "").strip()
     if configured:
         base.append(resolve_model_alias(configured, loaded))
-    return frozenset(base)
+    return frozenset(m for m in base if not is_model_banned(m, allow_l0=True, cfg=loaded)[0])
 
 
 def resolve_paths(
@@ -739,7 +908,8 @@ def resolve_topology(
                 if not isinstance(raw, bool):
                     try:
                         parsed = int(raw)
-                        if parsed >= 1:
+                        min_val = 0 if key == "l2_direct_edit_soft_limit" else 1
+                        if parsed >= min_val:
                             base[key] = parsed
                     except (TypeError, ValueError):
                         pass
@@ -747,6 +917,154 @@ def resolve_topology(
             mode = ov["l2_enforce_mode"].strip().lower()
             if mode in ("off", "nudge", "strict"):
                 base["l2_enforce_mode"] = mode
+    return base
+
+
+def _coerce_int_min(val: Any, default: int, minimum: int) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= minimum else default
+
+
+def _coerce_float_range(val: Any, default: float, minimum: float, maximum: float) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return default
+    if parsed < minimum or parsed > maximum:
+        return default
+    return parsed
+
+
+def resolve_supervisor(
+    cwd: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return normalized optional v1.4.0 `supervisor` config dict."""
+    loaded = cfg if cfg is not None else load_config(cwd)
+    base = copy.deepcopy(_FALLBACK_DEFAULTS["supervisor"])
+    ov = loaded.get("supervisor")
+    if isinstance(ov, dict):
+        if "enabled" in ov:
+            base["enabled"] = _coerce_bool(ov["enabled"], base["enabled"])
+        if "stall_seconds" in ov:
+            base["stall_seconds"] = _coerce_int_min(ov["stall_seconds"], base["stall_seconds"], 1)
+        if "loop_threshold" in ov:
+            base["loop_threshold"] = _coerce_int_min(ov["loop_threshold"], base["loop_threshold"], 1)
+        if "max_restarts" in ov:
+            base["max_restarts"] = _coerce_int_min(ov["max_restarts"], base["max_restarts"], 0)
+        if "restart_policy" in ov and isinstance(ov["restart_policy"], str):
+            pol = ov["restart_policy"].strip().lower()
+            if pol in ("one_for_one", "one_for_all", "rest_for_one"):
+                base["restart_policy"] = pol
+        if "auto_escalate_model" in ov:
+            base["auto_escalate_model"] = _coerce_bool(
+                ov["auto_escalate_model"], base["auto_escalate_model"]
+            )
+    return base
+
+
+def resolve_graveyard(
+    cwd: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return normalized optional v1.4.0 `graveyard` config dict."""
+    loaded = cfg if cfg is not None else load_config(cwd)
+    base = copy.deepcopy(_FALLBACK_DEFAULTS["graveyard"])
+    ov = loaded.get("graveyard")
+    if isinstance(ov, dict):
+        if "enabled" in ov:
+            base["enabled"] = _coerce_bool(ov["enabled"], base["enabled"])
+        if "path" in ov and isinstance(ov["path"], str) and ov["path"].strip():
+            base["path"] = ov["path"].strip()
+        if "inject_max_scars" in ov:
+            base["inject_max_scars"] = _coerce_int_min(
+                ov["inject_max_scars"], base["inject_max_scars"], 0
+            )
+        if "inject_max_chars" in ov:
+            base["inject_max_chars"] = _coerce_int_min(
+                ov["inject_max_chars"], base["inject_max_chars"], 0
+            )
+        if "require_receipt_verified" in ov:
+            base["require_receipt_verified"] = _coerce_bool(
+                ov["require_receipt_verified"], base["require_receipt_verified"]
+            )
+    return base
+
+
+def resolve_contract_lock(
+    cwd: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return normalized optional v1.4.0 `contract_lock` config dict."""
+    loaded = cfg if cfg is not None else load_config(cwd)
+    base = copy.deepcopy(_FALLBACK_DEFAULTS["contract_lock"])
+    ov = loaded.get("contract_lock")
+    if isinstance(ov, dict):
+        if "enabled" in ov:
+            base["enabled"] = _coerce_bool(ov["enabled"], base["enabled"])
+        if "lockfile" in ov and isinstance(ov["lockfile"], str) and ov["lockfile"].strip():
+            base["lockfile"] = ov["lockfile"].strip()
+    return base
+
+
+def resolve_merge_train(
+    cwd: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return normalized optional v1.4.0 `merge_train` config dict."""
+    loaded = cfg if cfg is not None else load_config(cwd)
+    base = copy.deepcopy(_FALLBACK_DEFAULTS["merge_train"])
+    ov = loaded.get("merge_train")
+    if isinstance(ov, dict):
+        if "enabled" in ov:
+            base["enabled"] = _coerce_bool(ov["enabled"], base["enabled"])
+        if "ast_interface_check" in ov:
+            base["ast_interface_check"] = _coerce_bool(
+                ov["ast_interface_check"], base["ast_interface_check"]
+            )
+        if (
+            "default_test_cmd" in ov
+            and isinstance(ov["default_test_cmd"], str)
+            and ov["default_test_cmd"].strip()
+        ):
+            base["default_test_cmd"] = ov["default_test_cmd"].strip()
+    return base
+
+
+def resolve_adaptive_routing(
+    cwd: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return normalized optional v1.4.0 `adaptive_routing` config dict."""
+    loaded = cfg if cfg is not None else load_config(cwd)
+    base = copy.deepcopy(_FALLBACK_DEFAULTS["adaptive_routing"])
+    ov = loaded.get("adaptive_routing")
+    if isinstance(ov, dict):
+        if "mode" in ov and isinstance(ov["mode"], str):
+            mode = ov["mode"].strip().lower()
+            if mode in ("off", "shadow", "active"):
+                base["mode"] = mode
+        if (
+            "ledger_path" in ov
+            and isinstance(ov["ledger_path"], str)
+            and ov["ledger_path"].strip()
+        ):
+            base["ledger_path"] = ov["ledger_path"].strip()
+        if "high_risk_threshold" in ov:
+            base["high_risk_threshold"] = _coerce_float_range(
+                ov["high_risk_threshold"], base["high_risk_threshold"], 0.0, 1.0
+            )
+        if "min_samples_for_rec" in ov:
+            base["min_samples_for_rec"] = _coerce_int_min(
+                ov["min_samples_for_rec"], base["min_samples_for_rec"], 1
+            )
     return base
 
 

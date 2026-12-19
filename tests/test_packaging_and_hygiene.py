@@ -357,24 +357,35 @@ def test_level_registry_parity_live_and_drift_detection(tmp_path: Path) -> None:
     assert any(f["rule"] == "missing_or_empty_pcp_levels" for f in empty_findings)
 
 
-def test_v130_version_and_docs_sync_consistency() -> None:
+def test_v140_version_and_docs_sync_consistency() -> None:
     plugin = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
     meta = _parse_pyproject_metadata(REPO_ROOT / "pyproject.toml")
-    assert plugin["version"] == "1.3.0"
-    assert meta["version"] == "1.3.0"
+    assert plugin["version"] == "1.4.0"
+    assert meta["version"] == "1.4.0"
 
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "## [1.3.0]" in changelog
+    assert "## [1.4.0]" in changelog
     assert "pcp/levels/l3.md" in changelog
     assert "max_tree_depth" in changelog
 
-    for rel_doc in ("README.md", "llms.txt", "docs/AGENT-SETUP.md"):
+    for rel_doc in ("README.md", "llms.txt"):
         text = (REPO_ROOT / rel_doc).read_text(encoding="utf-8")
-        assert "1.3.0" in text, f"{rel_doc} missing 1.3.0"
+        assert "1.4.0" in text, f"{rel_doc} missing 1.4.0"
         assert "level:L3" in text, f"{rel_doc} missing level:L3"
         assert "--l3" in text and "--l3-subagent" in text, f"{rel_doc} missing --l3/--l3-subagent"
         assert "--tree" in text, f"{rel_doc} missing --tree"
         assert re.search(r"5[x×]8|40", text), f"{rel_doc} missing 5x8/40 PCP matrix mention"
+
+    # docs/AGENT-SETUP.md is owned by sibling #128; keep structural assertions only.
+    agent_setup = (REPO_ROOT / "docs" / "AGENT-SETUP.md").read_text(encoding="utf-8")
+    assert "level:L3" in agent_setup, "docs/AGENT-SETUP.md missing level:L3"
+    assert "--l3" in agent_setup and "--l3-subagent" in agent_setup, (
+        "docs/AGENT-SETUP.md missing --l3/--l3-subagent"
+    )
+    assert "--tree" in agent_setup, "docs/AGENT-SETUP.md missing --tree"
+    assert re.search(r"5[x×]8|40", agent_setup), (
+        "docs/AGENT-SETUP.md missing 5x8/40 PCP matrix mention"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -457,6 +468,17 @@ def test_packaging_metadata_zero_deps_and_version_parity() -> None:
     assert meta["version"] == plugin["version"]
 
 
+def test_wheel_data_files_include_hooks_and_scripts() -> None:
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    if _tomllib is not None:
+        data_files = _tomllib.loads(pyproject_text)["tool"]["setuptools"]["data-files"]
+        assert data_files.get("share/fractalpus/hooks") == ["hooks/*.py"]
+        assert data_files.get("share/fractalpus/scripts") == ["scripts/*.py"]
+    else:
+        assert '"share/fractalpus/hooks" = ["hooks/*.py"]' in pyproject_text
+        assert '"share/fractalpus/scripts" = ["scripts/*.py"]' in pyproject_text
+
+
 def test_live_sdist_and_wheel_build_smoke(tmp_path: Path) -> None:
     if importlib.util.find_spec("build") is None:
         pytest.skip("build package not installed")
@@ -478,15 +500,30 @@ def test_live_sdist_and_wheel_build_smoke(tmp_path: Path) -> None:
     assert len(sdists) == 1, sdists
 
     forbidden = ("/.ops/", "__pycache__/", ".pyc")
+    expected_hooks = sorted(p.name for p in (REPO_ROOT / "hooks").glob("*.py"))
+    expected_scripts = sorted(p.name for p in (REPO_ROOT / "scripts").glob("*.py"))
+    assert expected_hooks, "expected hooks/*.py files"
+    assert expected_scripts, "expected scripts/*.py files"
 
-    # Note: pyproject.toml does not yet bundle root plugin data files (plugin.json,
-    # fractalpus.config*.json); tracked as a follow-up outside Epic #3's scope.
     with zipfile.ZipFile(wheels[0], "r") as zf:
         names = [n.replace("\\", "/") for n in zf.namelist()]
+        assert len(names) == len(set(names)), "Wheel contains duplicate zip entries"
         leaked = [n for n in names if n.startswith(".ops/") or any(m in n for m in forbidden)]
         assert leaked == [], leaked
         assert "fractalpus/cli.py" in names
         assert "fractalpus/_plugin_root/scripts/fractalpus_cli.py" in names
+        for hook_name in expected_hooks:
+            assert f"fractalpus/_plugin_root/hooks/{hook_name}" in names
+            assert any(
+                ".data/data/share/fractalpus/hooks/" in n and n.endswith(f"/{hook_name}")
+                for n in names
+            ), f"Missing share/fractalpus/hooks/{hook_name} in wheel"
+        for script_name in expected_scripts:
+            assert f"fractalpus/_plugin_root/scripts/{script_name}" in names
+            assert any(
+                ".data/data/share/fractalpus/scripts/" in n and n.endswith(f"/{script_name}")
+                for n in names
+            ), f"Missing share/fractalpus/scripts/{script_name} in wheel"
         colliding = [n for n in names if n.startswith(("scripts/", "hooks/"))]
         assert colliding == [], f"Wheel leaks top-level colliding packages: {colliding}"
 

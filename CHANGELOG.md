@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-18
+
+Wave 7 (`v1.4.0`) release: native `fractalpus` CLI skills overhaul, first-class `/l3` skill, Swarm RSI Cockpit, self-healing board audit, strict 4-tier config defaults, staged Wave 7 config schema sections, Astra `P1-A9` wheel packaging fix, and ground-up animated SVG & docs overhaul.
+
+### Added
+- **Wave 7a (`#99`) — Native CLI Skills Overhaul & First-Class `/l3` Skill:**
+  - Standardized skills on native `fractalpus` CLI commands (`fractalpus bus`, `fractalpus board`, `fractalpus metrics`, `fractalpus doctor`).
+  - Added first-class `/l3` skill (`skills/l3/SKILL.md`) and parity gate checks.
+- **Wave 7b (`#102`) — Swarm RSI Cockpit, ASCII 4-Tier Tree & Self-Healing Board Audit:**
+  - Added Swarm RSI Cockpit HTML/Markdown reporting support (`fractalpus metrics`, `scripts/rsi_metrics.py --format {text,json,md,html}`).
+  - Added ASCII 4-tier tree visualization (`fractalpus bus status --tree`) and self-healing `fractalpus board audit`.
+- **Wave 7g (`#126` / `#127` / `#128` / `#129`) — Staged Wave 7 Config Schema, Animated SVGs & Docs Overhaul:**
+  - Staged Wave 7 configuration sections in `fractalpus.config.json` and `fractalpus.config.schema.json`: `supervisor`, `graveyard`, `contract_lock`, `merge_train`, and `adaptive_routing`.
+  - Overhauled `README.md`, `CONTRIBUTING.md`, `docs/AGENT-SETUP.md`, `CHANGELOG.md`, and `llms.txt` for `v1.4.0` using native `fractalpus` CLI examples and exact schema ground truth, alongside ground-up animated SVG updates.
+- **Wave 7 Companion Modules / Roadmap (NOT Yet Bundled on This Branch):**
+  - Tracked in sibling Wave 7 Epics — the following companion modules and proposed CLI commands are **not yet present as files on this branch** (only their config schema sections are staged in `fractalpus.config.json` `v1.4.0`):
+    - `scripts/merge_train.py` (`fractalpus train`)
+    - `scripts/org_bus_supervisor.py`
+    - `scripts/graveyard_graph.py`
+    - `scripts/routing_bandit.py`
+    - `scripts/rsi_propose.py`
+    - `benchmarks/canary_harness.py`
+    - `fractalpus top`
+
+### Changed
+- **Strict 4-Tier Topology Defaults (`v1.4.0`):** Tightened `fractalpus.config.json` defaults to `l2_enforce_mode: "strict"` and `l2_direct_edit_soft_limit: 0`, enforcing `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents` (`fanout_law`: `L0: "org_bus:L1"`, `L1: "org_bus:L2"`, `L2: "org_bus:L3"`, `L3: "swarm:subagent"`).
+
+### Fixed
+- **Astra `P1-A9` Packaging Fix (`#129`):** Added `share/fractalpus/hooks` and `share/fractalpus/scripts` to `[tool.setuptools.data-files]` in `pyproject.toml`, restoring wheel `data-files` parity with `fractalpus/_build_backend.py` (`fractalpus/_plugin_root/{hooks,scripts}/`) and adding wheel regression tests.
+
 ## [1.3.0] - 2026-12-18
 
 True 4-tier `L0 -> L1 -> L2 -> L3 -> Atomic Subagents` architecture, 5×8 DRY PCP matrix, mechanical L2->L3 guard physics, and depth/verifier RSI telemetry release (`v1.3.0`).
@@ -116,7 +146,8 @@ Initial public MIT release of **Fractalpus** (*Octopus fractalis agenticus*), a 
   - Zero-dependency `pyproject.toml` packaging and MIT `LICENSE`.
   - Unit test suite in `tests/test_fractalpus_config_and_cli.py`.
 
-[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.0.0...v1.1.0

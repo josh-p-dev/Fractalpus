@@ -129,5 +129,35 @@
     "default_model_tier": "worker",
     "allow_at_levels": ["L0", "L1", "L2", "L3"]
   },
+  "supervisor": {
+    "enabled": true,
+    "stall_seconds": 420,
+    "loop_threshold": 3,
+    "max_restarts": 1,
+    "restart_policy": "one_for_one",
+    "auto_escalate_model": true
+  },
+  "graveyard": {
+    "enabled": true,
+    "path": ".ops/graveyard.jsonl",
+    "inject_max_scars": 3,
+    "inject_max_chars": 800,
+    "require_receipt_verified": true
+  },
+  "contract_lock": {
+    "enabled": true,
+    "lockfile": ".ops/contract.sha256"
+  },
+  "merge_train": {
+    "enabled": true,
+    "ast_interface_check": true,
+    "default_test_cmd": "python -B -m pytest -q"
+  },
+  "adaptive_routing": {
+    "mode": "shadow",
+    "ledger_path": ".ops/routing_ledger.jsonl",
+    "high_risk_threshold": 0.7,
+    "min_samples_for_rec": 5
+  },
   "antigravity_project_id": ""
 }

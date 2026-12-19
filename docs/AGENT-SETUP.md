@@ -51,23 +51,45 @@ fractalpus install --target /path/to/your-repo/.agents/plugins/fractalpus --mode
 ## 3. Bootstrap Any Repository
 
 ```bash
-fractalpus init /path/to/your-repo
+fractalpus init --auto /path/to/your-repo
 ```
 
 Useful flags:
 
 | Flag | Purpose |
 | :--- | :--- |
+| `--auto` | Profile repository layout automatically and populate sensible defaults |
+| `--interactive` | Run guided interactive setup prompts |
+| `--github-repo <owner/name>` | Bind the repository's GitHub Issues board (`github.repo`) |
+| `--worktree-root <dir>` | Write machine-local worktree root into gitignored `.ops/fractalpus.local.json` |
+| `--ops-runtime-dir <dir>` | Write machine-local runtime ops directory into gitignored `.ops/fractalpus.local.json` |
 | `--project <name>` | Override the project name stamped into `AGENTS.md` and `.ops/` |
 | `--mission <text>` | Seed the initial mission statement in `.ops/MISSION.json` |
 | `--preset <name>` | Apply a preset (`balanced`, `frontier-heavy`, `budget-fast`) to `.ops/fractalpus.json` immediately |
 | `--codex-hooks` | Stamp portable `.codex/hooks.json` + `.codex/run_hook.py` (zero hardcoded machine paths) |
 | `--force` | Overwrite existing generated files |
 
+### Fleet Lifecycle Commands (`status`, `upgrade`, `fleet`)
+
+```bash
+# Inspect plugin version, install mode/target, repo schema, and legacy conflicts
+fractalpus status --repo /path/to/your-repo
+
+# Register/inspect repositories for fleet-wide operations
+fractalpus fleet add /path/to/your-repo
+fractalpus fleet list
+fractalpus fleet remove /path/to/your-repo
+
+# Upgrade one repo OR the entire fleet (supports dry-run & JSON)
+fractalpus upgrade --repo /path/to/your-repo
+fractalpus upgrade --all-repos --dry-run --json
+```
+
 Files stamped by `init`:
 
 - `AGENTS.md` — Lean `< 1,000`-token Layer-2 project cartridge (with Cross-Harness Org Kernel)
-- `.ops/fractalpus.json` — Per-repo override config (inherits all unset keys from plugin defaults)
+- `.ops/fractalpus.json` — Portable per-repo override config (inherits all unset keys from plugin defaults)
+- `.ops/fractalpus.local.json` — Optional gitignored machine-local overrides (`paths.worktree_root`, `paths.ops_runtime_dir`, etc.)
 - `.ops/MISSION.json` — Mechanical mission authority gate (`status`, `scope_repo`, `superseded_by`)
 - `.ops/CURRENT.md` — Compact live status board auto-injected on `SessionStart`
 - `.ops/pcp/project.md` — Project-specific overlay composed automatically by `/pcp`
@@ -93,16 +115,18 @@ fractalpus doctor --repo /path/to/your-repo --json
 
 ---
 
-## 5. Configuration Merge Order (4 Layers)
+## 5. Configuration Merge Order (6-Layer Precedence)
 
 `scripts/config_loader.py` deep-merges configuration from lowest to highest priority:
 
-1. **Plugin defaults:** `<PLUGIN_ROOT>/fractalpus.config.json`
-2. **User overrides:** User config file (optional, outside the repo)
-3. **Repo overrides:** `<repo>/.ops/fractalpus.json` *(legacy `.ops/ORG_CONFIG.json` also recognized)*
-4. **Environment overrides:** `FRACTALPUS_*` environment variables
+1. **Plugin defaults:** `<PLUGIN_ROOT>/fractalpus.config.json` *(or wheel fallback `<sys.prefix>/share/fractalpus/fractalpus.config.json`)*
+2. **User overrides:** `~/.config/fractalpus/config.json` *(or `$FRACTALPUS_USER_CONFIG`)*
+3. **Committed repo overrides:** `<repo>/.ops/ORG_CONFIG.json` *(legacy compat)* then `<repo>/.ops/fractalpus.json`
+4. **Machine-local gitignored repo override:** `<repo>/.ops/fractalpus.local.json` *(for local drive-specific `paths.*` and `antigravity_project_id`)*
+5. **Explicit config file:** `$FRACTALPUS_CONFIG` *(or `explicit_config_path` argument)*
+6. **Environment overrides:** `FRACTALPUS_*` environment variables *(and `ANTIGRAVITY_PROJECT_ID`)*
 
-Rule of thumb: **edit only the keys you want to override** in `.ops/fractalpus.json`. Everything else inherits cleanly from the plugin defaults.
+Rule of thumb: **edit only the keys you want to override** in `.ops/fractalpus.json` (portable) or `.ops/fractalpus.local.json` (machine-local). Everything else inherits cleanly from plugin defaults.
 
 ---
 
@@ -125,6 +149,16 @@ All fields are validated by [`../fractalpus.config.schema.json`](../fractalpus.c
 | `allowed_child_models` | `string[]` | *(see default config)* | Explicit allowlist for `L1`/`L2`/`worker`/`subagent` |
 | `allowed_peer_sniper_models` | `string[]` | `["gpt-6.3-astra"]` | Explicit allowlist for peer sniper |
 | `aliases` | `object` | `{}` | Optional shorthand alias -> canonical model slug map |
+| `role_overrides` | `object` | `{"chief_of_staff": "worker", "researcher": "worker", "skeptic": "worker", "verifier": "worker"}` | Optional DRY level-agnostic role -> model slug or tier alias map (respecting `banned_models` and `routing.respect_role_overrides`) |
+
+#### DRY Level-Agnostic Roles
+
+The same DRY role definitions work across `L0`, `L1`, and `L2`: **`chief_of_staff`**, **`researcher`**, **`architect`**, **`skeptic`**, **`verifier`**, **`integrator`**, and **`builder`**. Use `models.role_overrides` to pin economical tiers for roles such as `chief_of_staff`, e.g.:
+
+```bash
+# Launch an independent L1 Chief of Staff via org_bus.py (zero ad-hoc native workers at L0)
+python -B scripts/org_bus.py launch-one --level L1 --role chief_of_staff --brief <brief.md>
+```
 
 ### `banned_models`
 
@@ -189,8 +223,9 @@ python -B scripts/gh_board.py bootstrap --repo owner/name
 # Wake-up & wave orientation: render Epics, queues, and active tickets
 python -B scripts/gh_board.py board --repo owner/name
 
-# Create a Sub-Issue linked natively under Epic <N>
+# Create a Sub-Issue linked natively under Epic <N> (or apply a full wave plan)
 python -B scripts/gh_board.py create --repo owner/name --title "Implement X" --epic <N>
+python -B scripts/gh_board.py apply-plan --repo owner/name --plan wave_plan.json
 
 # Transition atomically on claim & PR open
 python -B scripts/gh_board.py transition --repo owner/name --issue <M> --status in-progress
@@ -199,6 +234,14 @@ python -B scripts/gh_board.py transition --repo owner/name --issue <M> --status 
 # Close with exact merged SHA receipt
 python -B scripts/gh_board.py close --repo owner/name --issue <M> --comment "Merged in #<PR> (<main-SHA>)"
 ```
+
+### `planning`, `routing`, `chief_of_staff` (Optional Wave 2 Defaults)
+
+| Section | Key Fields |
+| :--- | :--- |
+| `planning` | `enabled` (`true`), `auto_research_before_plan` (`true`), `require_issue_plan` (`false`), `default_max_l2_per_l1` (`6`) |
+| `routing` | `mode` (`"balanced"` \| `"budget-fast"` \| `"frontier-heavy"`), `allow_fallback` (`true`), `respect_role_overrides` (`true`) |
+| `chief_of_staff` | `enabled` (`true`), `role` (`"chief_of_staff"`), `default_model_tier` (`"worker"`), `allow_at_levels` (`["L0", "L1", "L2"]`) |
 
 ### `paths`, `interactive_defaults`, `safety_rails`
 
@@ -218,10 +261,11 @@ Registered in [`../hooks.json`](../hooks.json) under `PreInvocation` and `PreToo
 
 1. **Tool Coverage:** Guards direct edit/write tools (`edit_file`, `write_file`, `replace_file_content`, `multi_replace_file_content`, `write_to_file`, plus cross-harness aliases `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `apply_patch`) and `swarm`.
 2. **Coordinator Edit Protection:** When the active level is in `topology.forbid_direct_code_edits_at` (default `["L0", "L1"]`), editing any file **outside** `allowed_coordinator_edit_globs` is blocked with an explicit instruction to fan out via `org_bus.py`.
-3. **Fan-Out Enforcement:** Reminds and guards coordinators on `PreInvocation` and `swarm add` so:
-   - `L0` spawns `L1` via `scripts/org_bus.py launch-one --level L1 ...`
-   - `L1` spawns `L2` via `scripts/org_bus.py launch-one --level L2 ...`
-   - `L2` spawns intra-L2 workers via `swarm add` (`workspace:"inherit"`)
+3. **Strict 3-Tier Fan-Out Lock:** Reminds and guards coordinators on `PreInvocation` and `swarm add` so:
+   - `L0` spawns `L1` via `scripts/org_bus.py launch-one --level L1 ...` (**zero native `/swarm` workers at L0**)
+   - `L1` spawns `L2` via `scripts/org_bus.py launch-one --level L2 ...` (**zero native `/swarm` workers at L1**)
+   - `L2` spawns intra-L2 workers via `swarm{action:"add"}` (`workspace:"inherit"`) — **strictly at L2 ONLY**
+   - Bounded operational work at `L0` uses `/ops-delegate` (`org_bus.py --level L1 --role chief_of_staff`).
 4. **Non-`add` Swarm Actions Allowed:** Coordinators can always call `swarm` `status`, `kill`, `model`, `title`, etc.
 5. **Per-Repo Opt-Out / Customization:** Override `topology.forbid_direct_code_edits_at` or set `"enforce_topology_hook": false` in `.ops/fractalpus.json` for single-agent micro-repos.
 
@@ -275,6 +319,14 @@ fractalpus models show --repo /path/to/your-repo --json
      ```bash
      python -X utf8 scripts/org_bus.py retire --conversation-id <SHIFT_N_CID> --archive
      ```
+
+### Wave 2 RSI & Ops Automation
+
+- **`/ops-delegate`:** Delegate bounded operational work to `L1-Chief-of-Staff` (`org_bus.py --level L1 --role chief_of_staff`).
+- **`scripts/org_bus.py` wave commands:** Supports batch spawning, shared blackboard updates, `close-wave`, and `rotate-shift`.
+- **`scripts/gh_board.py apply-plan`:** Declaratively create/link Epics and Sub-Issues from a wave plan JSON.
+- **`scripts/rsi_metrics.py`:** Measure `L0`/`L1` step counts, delegation ratios, and shift health metrics for recursive self-improvement.
+- **RSI Ethos:** See the verbatim Fractalpus RSI creed in [`../README.md#rsi-ethos`](../README.md#rsi-ethos) ("Friction is a gift. / Hone autonomic reflex. / Improve through the work.").
 
 ---
 

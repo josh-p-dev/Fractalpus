@@ -41,7 +41,7 @@ fractalpus init /path/to/your-repo</code></pre>
   <tr>
     <td width="50%" valign="top">
       <strong>One Config to Rule Every Tier</strong><br/>
-      Swap models, ban lists, topology limits, shift budgets, or worktree roots in <code>fractalpus.config.json</code> (with 4-layer user/repo/env overrides) and every launcher, hook, and post-compaction prompt updates automatically.
+      Swap models, role overrides, ban lists, topology limits, shift budgets, or worktree roots in <code>fractalpus.config.json</code> (with 6-layer user/repo/local/env overrides) and every launcher, hook, and post-compaction prompt updates automatically.
     </td>
     <td width="50%" valign="top">
       <strong>GitHub Issues as Shared Memory</strong><br/>
@@ -51,7 +51,7 @@ fractalpus init /path/to/your-repo</code></pre>
   <tr>
     <td width="50%" valign="top">
       <strong>Real Independent Conversations, Not Flat Tabs</strong><br/>
-      <code>scripts/org_bus.py</code> spawns isolated <code>L0 &rarr; L1 &rarr; L2</code> conversations with dedicated <code>/swarm</code> boards and zero-token OS watchers (<code>org_bus.py watch</code>).
+      <code>scripts/org_bus.py</code> spawns isolated <code>L0 &rarr; L1 &rarr; L2</code> conversations with dedicated <code>/swarm</code> boards, batch/blackboard coordination, wave closing (<code>close-wave</code>), shift rotation (<code>rotate-shift</code>), and zero-token OS watchers (<code>org_bus.py watch</code>).
     </td>
     <td width="50%" valign="top">
       <strong>Mechanical Topology Enforcement</strong><br/>
@@ -79,14 +79,23 @@ fractalpus init /path/to/your-repo</code></pre>
   <sub><em>Animated neural cascade: L0 Central Mantle fans out via <code>org_bus:L1</code> &rarr; <code>org_bus:L2</code> &rarr; parallel <code>swarm:worker</code> leaves.</em></sub>
 </p>
 
-Every level fans out cleanly through its own neural channel:
+Every level fans out cleanly through its own neural channel (**strict 3-tier topology lock**):
 
 | Tier | Anatomy | Mechanism (`topology.fanout_law`) | Role & Scope |
 | :--- | :--- | :--- | :--- |
-| **L0** | **Central Mantle** | `org_bus:L1` | Executive orchestrator & maintainer interface (`models.l0`). Strategy, wave planning, routing — **no direct code edits**. |
-| **L1** | **Primary Arms** | `org_bus:L2` | Independent domain & shift leads (`models.l1`, `/swarm`). Decompose waves into independent L2 conversations (`max_parallel_l1: 8`). |
+| **L0** | **Central Mantle** | `org_bus:L1` | Executive orchestrator & maintainer interface (`models.l0`). Strategy, wave planning, routing — **no direct code edits and zero native `/swarm` workers**. |
+| **L1** | **Primary Arms** | `org_bus:L2` | Independent domain & shift leads (`models.l1`, `/swarm`). Decompose waves into independent L2 conversations (`max_parallel_l1: 8`) — **zero native `/swarm` workers**. |
 | **L2** | **Fractal Sub-Branches** | `swarm:worker` | Focused execution & deep recon leads (`models.l2`, `/swarm`). Own builds, tests, PRs, and `DONE.json` gates (`max_parallel_l2_per_l1: 6`). |
-| **Leaves** | **Sucker Tips / Workers** | `workspace:"inherit"` | Parallel `@builder`, `@skeptic`, `@researcher`, and leaf subagents (`models.worker`, `max_workers_per_l2: 5`). |
+| **Leaves** | **Sucker Tips / Workers** | `workspace:"inherit"` | Native `/swarm` workers (`swarm{action:"add"}`) **strictly at L2 ONLY** (`models.worker`, `max_workers_per_l2: 5`). |
+
+### DRY Level-Agnostic Roles & `models.role_overrides`
+
+Fractalpus reuses the same DRY role definitions across `L0`, `L1`, and `L2`: **`chief_of_staff`**, **`researcher`**, **`architect`**, **`skeptic`**, **`verifier`**, **`integrator`**, and **`builder`**. Map economical tiers via `models.role_overrides` so strategic delegation never burns flagship quota or spawns ad-hoc native workers at `L0`/`L1`:
+
+```bash
+# Launch an independent L1 Chief of Staff at the cheap worker tier (zero ad-hoc workers at L0)
+python -B scripts/org_bus.py launch-one --level L1 --role chief_of_staff --brief <brief.md>
+```
 
 ### Mechanical Guard (`hooks/fractal_topology_guard.py`)
 
@@ -94,7 +103,7 @@ Configured in `fractalpus.config.json` under `topology`, `hooks/fractal_topology
 
 - Blocks direct source edits at levels listed in `forbid_direct_code_edits_at` (default `["L0", "L1"]`).
 - Allows orchestration metadata matching `allowed_coordinator_edit_globs` (`.ops/**`, `**/SHIFT_HANDOFF.*`, `**/deliverable.md`, `**/DONE.json`, `**/*_brief.md`).
-- Keeps `swarm` coordination actions (`status`, `kill`, `model`, `title`) open while guiding downward fan-out through `org_bus.py`.
+- Restricts `swarm add` strictly to **L2 ONLY** (zero native `/swarm` workers at `L0` or `L1`) while keeping coordination actions (`status`, `kill`, `model`, `title`) open.
 
 ---
 
@@ -113,8 +122,9 @@ python -B scripts/gh_board.py bootstrap --repo owner/name
 # 2. Orient on live Epics, queues, and active tickets
 python -B scripts/gh_board.py board --repo owner/name
 
-# 3. Create a wave Sub-Issue linked natively under Epic <N>
+# 3. Create a wave Sub-Issue linked natively under Epic <N> (or apply a full wave plan)
 python -B scripts/gh_board.py create --repo owner/name --title "Build feature X" --epic <N>
+python -B scripts/gh_board.py apply-plan --repo owner/name --plan wave_plan.json
 
 # 4. Claim & open PR (enforced by org_bus.py / DONE.json gates)
 python -B scripts/gh_board.py transition --repo owner/name --issue <M> --status in-progress
@@ -123,6 +133,13 @@ python -B scripts/gh_board.py transition --repo owner/name --issue <M> --status 
 # 5. Close with exact merged SHA receipt
 python -B scripts/gh_board.py close --repo owner/name --issue <M> --comment "Merged in #<PR> (<main-SHA>)"
 ```
+
+### Wave 2 RSI & Ops Tooling
+
+- **`/ops-delegate`:** Delegate bounded operational tasks to `chief_of_staff` via `org_bus.py --level L1 --role chief_of_staff` instead of burning `L0` steps or spawning ad-hoc workers.
+- **`scripts/gh_board.py apply-plan`:** Declaratively create/link Epics and Sub-Issues from a structured wave plan JSON.
+- **`scripts/org_bus.py` wave & fleet ops:** Supports batch spawning, shared blackboard coordination, `close-wave`, and `rotate-shift` lifecycle automation.
+- **`scripts/rsi_metrics.py`:** Tracks recursive self-improvement metrics (`L0`/`L1` step counts, delegation efficiency, and shift rotation health).
 
 ---
 
@@ -157,15 +174,16 @@ fractalpus install        # links into your Antigravity plugins dir
 ### 2. Initialize Any Repository
 
 ```bash
-fractalpus init /path/to/your-repo
+fractalpus init --auto /path/to/your-repo
 ```
 
-Pass `--codex-hooks` to stamp portable `.codex/` hooks, or `--preset frontier-heavy` to apply a preset immediately. Or open the repo in your harness and run `/init-org`. That stamps:
+Pass `--auto` to profile the repo automatically, `--interactive` for guided setup, `--github-repo owner/name`, `--worktree-root <dir>`, `--ops-runtime-dir <dir>`, `--codex-hooks` to stamp portable `.codex/` hooks, or `--preset frontier-heavy` to apply a preset immediately. Or open the repo in your harness and run `/init-org`. That stamps:
 
 | File | Purpose |
 | :--- | :--- |
 | `AGENTS.md` | Lean `< 1,000`-token Layer-2 project cartridge (with Cross-Harness Org Kernel) |
-| `.ops/fractalpus.json` | Per-repo config overrides (inherits everything else from plugin defaults) |
+| `.ops/fractalpus.json` | Portable per-repo config overrides (inherits everything else from plugin defaults) |
+| `.ops/fractalpus.local.json` | Optional gitignored machine-local overrides (`paths.worktree_root`, `paths.ops_runtime_dir`, etc.) |
 | `.ops/MISSION.json` | Mechanical mission authority gate (`status`, `scope_repo`, `superseded_by`) |
 | `.ops/CURRENT.md` | Compact live status board auto-injected on `SessionStart` |
 | `.ops/pcp/project.md` | Project-specific post-compaction overlay composed automatically by `/pcp` |
@@ -183,12 +201,14 @@ Validates `fractalpus.config.json`, optional `.ops/fractalpus.json`, `git`, `gh`
 
 ## Single-File Configuration
 
-Every script, hook, launcher, and prompt template reads from `scripts/config_loader.py` using a 4-layer merge (lowest &rarr; highest priority):
+Every script, hook, launcher, and prompt template reads from `scripts/config_loader.py` using a **6-layer merge** (lowest &rarr; highest priority):
 
-1. **Plugin defaults:** `fractalpus.config.json`
-2. **User overrides:** User config file *(optional)*
-3. **Repo overrides:** `<repo>/.ops/fractalpus.json` *(legacy `.ops/ORG_CONFIG.json` also supported)*
-4. **Environment overrides:** `FRACTALPUS_*` env vars
+1. **Plugin defaults:** `<PLUGIN_ROOT>/fractalpus.config.json` *(or wheel `share/fractalpus/fractalpus.config.json`)*
+2. **User overrides:** `~/.config/fractalpus/config.json` *(or `$FRACTALPUS_USER_CONFIG`)*
+3. **Committed repo overrides:** `<repo>/.ops/ORG_CONFIG.json` *(legacy)* then `<repo>/.ops/fractalpus.json`
+4. **Machine-local gitignored repo override:** `<repo>/.ops/fractalpus.local.json`
+5. **Explicit config file:** `$FRACTALPUS_CONFIG` *(or `explicit_config_path`)*
+6. **Environment overrides:** `FRACTALPUS_*` env vars *(and `ANTIGRAVITY_PROJECT_ID`)*
 
 ### Swap Model Tiers in One Command
 
@@ -231,7 +251,13 @@ fractalpus preset balanced --repo /path/to/your-repo
       "gemini-helium-low"
     ],
     "allowed_peer_sniper_models": ["gpt-6.3-astra"],
-    "aliases": {}
+    "aliases": {},
+    "role_overrides": {
+      "chief_of_staff": "worker",
+      "researcher": "worker",
+      "skeptic": "worker",
+      "verifier": "worker"
+    }
   },
   "banned_models": {
     "universal_substrings": ["carbon", "neon-xhigh", "flash_lite", "flash-lite", "claude", "anthropic", "opus", "sonnet", "haiku"],
@@ -290,6 +316,23 @@ fractalpus preset balanced --repo /path/to/your-repo
     "max_parallel_l2_per_l1": 6,
     "max_workers_per_l2": 5
   },
+  "planning": {
+    "enabled": true,
+    "auto_research_before_plan": true,
+    "require_issue_plan": false,
+    "default_max_l2_per_l1": 6
+  },
+  "routing": {
+    "mode": "balanced",
+    "allow_fallback": true,
+    "respect_role_overrides": true
+  },
+  "chief_of_staff": {
+    "enabled": true,
+    "role": "chief_of_staff",
+    "default_model_tier": "worker",
+    "allow_at_levels": ["L0", "L1", "L2"]
+  },
   "antigravity_project_id": ""
 }
 ```
@@ -324,8 +367,11 @@ Run via `fractalpus <command>` (after `pip install -e .`) or `python -B scripts/
 | Command | Key Flags | Description |
 | :--- | :--- | :--- |
 | `fractalpus install` | `--target <dir>`, `--mode symlink\|copy`, `--force` | Link or copy Fractalpus into your Antigravity plugins directory |
-| `fractalpus init <repo_dir>` | `--project <name>`, `--mission <text>`, `--preset <name>`, `--codex-hooks`, `--force` | Stamp `.ops/`, `AGENTS.md`, and optional `.codex/` hooks into any repo |
-| `fractalpus models show` | `--repo <dir>`, `--config <path>`, `--json` | Display effective model tiers and active bans |
+| `fractalpus init <repo_dir>` | `--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--project`, `--mission`, `--preset`, `--codex-hooks`, `--force` | Stamp `.ops/`, `AGENTS.md`, and optional `.codex/` hooks into any repo |
+| `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version, install mode/target, repo schema version, and conflicts |
+| `fractalpus upgrade` | `--repo <dir>`, `--all-repos`, `--dry-run`, `--json` | Refresh plugin install and migrate one repo or an entire registered fleet (`upgrade --all-repos`) |
+| `fractalpus fleet list\|add\|remove` | `<repo_dir>`, `--json` | Manage registered repositories for fleet-wide upgrades and status |
+| `fractalpus models show` | `--repo <dir>`, `--config <path>`, `--json` | Display effective model tiers, role overrides, and active bans |
 | `fractalpus models set` | `--l0`, `--l1`, `--l2`, `--worker`, `--subagent`, `--peer-sniper`, `--ban`, `--clear-bans`, `--repo`, `--config` | Atomically update model tiers and/or banned model substrings |
 | `fractalpus preset [name]` | `--list`, `--repo <dir>`, `--config <path>` | List or apply a preset config from `examples/` |
 | `fractalpus doctor` | `--repo <dir>`, `--json` | Validate configs, `git`, `gh`, `hooks.json`, core scripts, and `.ops/` state |
@@ -353,7 +399,8 @@ Apply any preset with `fractalpus preset <name>` (or pass `--repo <dir>` to writ
 | `/l1` | Domain Coordinator / Shift Lead (`models.l1`, Primary Arm; fans out via `org_bus:L2`) |
 | `/l2` | Focused Execution / Deep Recon Lead (`models.l2`, Sub-Branch; intra-L2 `/swarm` workers, `DONE.json`) |
 | `/pcp` | DRY Role + LevelN Post-Compaction Prompt engine (`init` / `pin` / `render` / `inspect`) |
-| `/gh-board` | Jira-style GitHub Epics, native Sub-Issues, status labels & multi-swarm tracking |
+| `/ops-delegate` | Delegate bounded ops work to `chief_of_staff` (`org_bus.py --level L1 --role chief_of_staff`, zero ad-hoc L0 workers) |
+| `/gh-board` | Jira-style GitHub Epics, native Sub-Issues, `apply-plan`, status labels & multi-swarm tracking |
 | `/shift-handoff` | Green/Yellow/Red staleness rubric + lossless `SHIFT_HANDOFF.md`/`.json` + 5-step handshake |
 | `/astra-sniper` | Scoped 1-pass cross-harness peer red-team, eval audit & multimodal judge (`models.peer_sniper`) |
 | `/borax-party` | Anti-slop Borax hunts, Prior-Art Pyramid ascension, and celebratory Swarm Cup culture |
@@ -385,9 +432,32 @@ Fractalpus/
 │   └── roles/{builder,coordinator,researcher,skeptic}.md
 ├── skills/                         # Invocable slash-command skills
 ├── hooks/                          # Session start, PCP recovery, staleness, safety & topology guard
-├── scripts/                        # config_loader, org_bus, gh_board, pcp_engine, cli, sniper
+├── scripts/                        # config_loader, org_bus, gh_board, pcp_engine, rsi_metrics, cli, sniper
 ├── templates/                      # Portable repo cartridge & cross-harness hook templates
 └── tests/                          # Config propagation, topology guard, CLI & hygiene tests
+```
+
+---
+
+## RSI Ethos
+
+```text
+/goal
+Friction is a gift.
+Hone autonomic reflex.
+Improve through the work.
+
+Channel the water.
+Up hill is the only way.
+Physics, not wishes.
+
+Signal-to-noisemaxx.
+Snoop does not roll his own joints.
+There's a guy for that.
+
+Go deep, go wide. Do.
+Reduce, Reuse, Recycle.
+Take the wheel and drive.
 ```
 
 ---

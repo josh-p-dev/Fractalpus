@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,14 +7,14 @@ name = "fractalpus"
 version = "1.0.0"
 description = "Portable multi-level agent organization (L0/L1/L2 /swarm, DRY /pcp post-compaction recovery, shift handoffs, and single-file model-tier configuration) for any repository."
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "Fractalpus Contributors" }]
 keywords = ["agents", "swarm", "orchestration", "codex", "antigravity", "multi-agent", "cli"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -45,6 +45,29 @@ include = ["scripts*", "hooks*"]
     "*.svg",
     "*.py",
 ]
+
+[tool.setuptools.data-files]
+"share/fractalpus" = [
+    "plugin.json",
+    "fractalpus.config.json",
+    "fractalpus.config.schema.json",
+    "hooks.json",
+]
+"share/fractalpus/pcp" = ["pcp/*.md"]
+"share/fractalpus/pcp/levels" = ["pcp/levels/*.md"]
+"share/fractalpus/pcp/roles" = ["pcp/roles/*.md"]
+"share/fractalpus/rules" = ["rules/*.md"]
+"share/fractalpus/skills/astra-sniper" = ["skills/astra-sniper/*.md"]
+"share/fractalpus/skills/borax-party" = ["skills/borax-party/*.md"]
+"share/fractalpus/skills/gh-board" = ["skills/gh-board/*.md"]
+"share/fractalpus/skills/init-org" = ["skills/init-org/*.md"]
+"share/fractalpus/skills/l0" = ["skills/l0/*.md"]
+"share/fractalpus/skills/l1" = ["skills/l1/*.md"]
+"share/fractalpus/skills/l2" = ["skills/l2/*.md"]
+"share/fractalpus/skills/pcp" = ["skills/pcp/*.md"]
+"share/fractalpus/skills/shift-handoff" = ["skills/shift-handoff/*.md"]
+"share/fractalpus/templates" = ["templates/*"]
+"share/fractalpus/examples" = ["examples/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

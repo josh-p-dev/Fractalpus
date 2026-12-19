@@ -546,7 +546,11 @@ def main() -> None:
     if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
         raise SystemExit(_run_self_test())
     try:
-        raw = sys.stdin.read().lstrip("\ufeff")
+        stdin_buf = getattr(sys.stdin, "buffer", None)
+        if stdin_buf is not None:
+            raw = stdin_buf.read().decode("utf-8-sig", errors="replace")
+        else:
+            raw = sys.stdin.read().lstrip("\ufeff")
         if not raw.strip():
             sys.stdout.write("{}")
             return

@@ -1,0 +1,1280 @@
+"""Empirical cross-wave RSI telemetry aggregator for Fractalpus.
+
+Pure Python 3.10+ standard library, zero external dependencies, cross-OS.
+
+CLI usage:
+    python -B scripts/rsi_metrics.py [--ops-dir PATH] [--json | --markdown] [--out PATH]
+
+Exit codes:
+    0  Report generated successfully.
+    2  Invalid CLI arguments or missing/unreadable ops directory.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import fnmatch
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+# Step count pattern found in SHIFT_HANDOFF.json trigger_reasons (e.g. "steps=163 >= 160").
+_STEPS_REASON_RE = re.compile(r"\bsteps\s*=\s*(\d+)\b", re.IGNORECASE)
+_WAVE_DIR_RE = re.compile(r"^wave[-_]?\d+.*$", re.IGNORECASE)
+_NON_WAVE_TOP_DIRS: frozenset[str] = frozenset({"shifts", "briefs", "blackboard", "logs", "tmp"})
+
+# Role/slot keywords used ONLY for the explicitly labeled ops-to-strategy conversation proxy.
+_OPS_ROLES: frozenset[str] = frozenset({
+    "chief_of_staff",
+    "hygiene",
+    "ci",
+    "release",
+    "packaging",
+    "docs",
+    "chore",
+    "triage",
+    "integrator",
+    "qa",
+    "ops",
+    "verifier",
+})
+_STRATEGY_ROLES: frozenset[str] = frozenset({
+    "coordinator",
+    "architect",
+    "researcher",
+    "research",
+    "recon",
+    "planner",
+    "scout",
+})
+_OPS_HINT_TOKENS: tuple[str, ...] = (
+    "hygiene",
+    "ci_release",
+    "ci-",
+    "packaging",
+    "runtime_qa",
+    "docs",
+    "chore",
+    "triage",
+    "hotfix",
+    "chief_of_staff",
+    "integrator",
+    "verifier",
+    "release",
+    "install",
+    "upgrade",
+)
+_CI_FAIL_TEXT_RE = re.compile(
+    r"(?:\bci\b.{0,40}\b(?:fail|failed|red|error|broken|bug)\b|\b(?:fail|failed|red|broken)\b.{0,40}\bci\b)",
+    re.IGNORECASE,
+)
+_WINDOWS_CI_TEXT_RE = re.compile(r"\bwindows\b.{0,40}\b(?:ci|winerror|symlink|bom|fail|red)\b", re.IGNORECASE)
+_PACKAGING_TEXT_RE = re.compile(r"\b(?:pyproject\.toml|manifest\.in|wheel|sdist|packaging|setuptools)\b", re.IGNORECASE)
+
+
+def _utc_now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_utc(raw: Any) -> _dt.datetime | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = _dt.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    return dt.astimezone(_dt.timezone.utc)
+
+
+def _is_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _norm_level(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip().upper()
+    if s in {"L0", "L1", "L2"}:
+        return s
+    if s == "WORKER":
+        return "WORKER"
+    return s
+
+
+def _norm_role(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def _classify_model_tier(model: str) -> str:
+    """Map an explicit model slug to a tier without fabricating missing values."""
+    if not model:
+        return "unknown"
+    m = model.strip().lower()
+    if "neon-high" in m or "neon_high" in m or "neon-xhigh" in m:
+        return "l0"
+    if "neon-medium" in m or "neon-low" in m or "neon_medium" in m or "neon_low" in m:
+        return "l1"
+    if "helium-high" in m or "helium_high" in m:
+        return "l2"
+    if "helium-medium" in m or "helium-low" in m or "helium_medium" in m or "helium_low" in m:
+        return "worker"
+    if "astra" in m:
+        return "peer_sniper"
+    return "other"
+
+
+def _load_json_file(path: Path, warnings: list[str], ops_dir: Path) -> Any | None:
+    try:
+        rel = _rel_label(path, ops_dir)
+    except ValueError:
+        rel = path.name
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        warnings.append(f"unreadable_file: {rel} ({exc.__class__.__name__})")
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        warnings.append(f"malformed_json: {rel} (line {exc.lineno}, col {exc.colno})")
+        return None
+
+
+def _rel_label(path: Path, ops_dir: Path) -> str:
+    return path.resolve().relative_to(ops_dir.resolve()).as_posix()
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".rsi_metrics_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        last_exc: Exception | None = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp_name, path)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.05 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _infer_wave_from_path(path: Path, ops_dir: Path) -> str:
+    try:
+        rel_parts = path.resolve().relative_to(ops_dir.resolve()).parts
+    except ValueError:
+        return "root"
+    if len(rel_parts) >= 2:
+        top = rel_parts[0]
+        if top.lower() in _NON_WAVE_TOP_DIRS:
+            return "root"
+        return top
+    return "root"
+
+
+def _infer_wave_from_output_dir(output_dir: str, ops_dir: Path) -> str:
+    if not output_dir:
+        return ""
+    norm = output_dir.replace("\\", "/").strip("/")
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return ""
+
+    ops_name = ops_dir.name.lower()
+    for idx, part in enumerate(parts):
+        if part.lower() == ops_name and idx + 1 < len(parts):
+            nxt = parts[idx + 1]
+            if nxt.lower() in _NON_WAVE_TOP_DIRS:
+                return "root"
+            if idx + 2 < len(parts) or _WAVE_DIR_RE.match(nxt):
+                return nxt
+            return "root"
+
+    for part in parts:
+        if _WAVE_DIR_RE.match(part):
+            return part
+        if part.lower() == "shifts":
+            return "root"
+    return ""
+
+
+def _resolve_default_ops_dir() -> Path | None:
+    """Resolve ops runtime dir via sibling config_loader if available."""
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        import config_loader  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    try:
+        cfg = config_loader.load_config(Path.cwd())
+        paths = config_loader.resolve_paths(Path.cwd(), cfg)
+        raw = str(paths.get("ops_runtime_dir") or "").strip()
+        return Path(raw) if raw else None
+    except Exception:
+        return None
+
+
+def _is_registry_or_manifest_name(name: str) -> bool:
+    low = name.lower()
+    return fnmatch.fnmatchcase(low, "*registry*.json") or fnmatch.fnmatchcase(low, "manifest*.json")
+
+
+def _new_record(cid: str) -> dict[str, Any]:
+    return {
+        "conversation_id": cid,
+        "slot": "",
+        "title": "",
+        "wave": "",
+        "wave_explicit": False,
+        "level": "",
+        "role": "",
+        "composable_role": "",
+        "model": "",
+        "model_source": "none",
+        "launch_utc": "",
+        "created_utc": "",
+        "completed_utc": "",
+        "handoff_utc": "",
+        "status": "",
+        "parent_conversation_id": "",
+        "epic_issue": "",
+        "ticket_issue": "",
+        "issues": [],
+        "has_done": False,
+        "has_handoff": False,
+        "has_pcp_card": False,
+        "has_registry": False,
+        "gh_issue_updated": None,
+        "pr_url": "",
+        "trigger_level": "",
+        "trigger_reasons": [],
+        "steps": None,
+        "step_source": "none",
+        "ops_steps": None,
+        "strategy_steps": None,
+        "compactions": None,
+        "ci_caught": None,
+        "ci_failed": None,
+        "ci_passed": None,
+        "open_tensions": [],
+        "unresolved_tensions": [],
+        "verified_receipts": [],
+        "tags": [],
+    }
+
+
+def _set_wave(rec: dict[str, Any], wave: str, *, explicit: bool = False) -> None:
+    if not wave:
+        return
+    if wave != "root":
+        rec["wave"] = wave
+        rec["wave_explicit"] = True
+    elif not rec["wave"]:
+        rec["wave"] = "root"
+        rec["wave_explicit"] = explicit
+
+
+def _merge_unique_str_list(target: list[str], values: Any) -> None:
+    if not isinstance(values, list):
+        return
+    seen = set(target)
+    for item in values:
+        if isinstance(item, str):
+            s = item.strip()
+            if s and s not in seen:
+                target.append(s)
+                seen.add(s)
+
+
+def _merge_unique_int_list(target: list[int], values: Any) -> None:
+    if not isinstance(values, list):
+        return
+    seen = set(target)
+    for item in values:
+        if isinstance(item, int) and not isinstance(item, bool) and item not in seen:
+            target.append(item)
+            seen.add(item)
+
+
+def _extract_steps_from_reasons(reasons: list[str]) -> int | None:
+    for text in reasons:
+        m = _STEPS_REASON_RE.search(text)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _apply_optional_telemetry(rec: dict[str, Any], data: dict[str, Any]) -> None:
+    if _is_number(data.get("steps")) and rec["step_source"] != "explicit":
+        rec["steps"] = int(data["steps"]) if float(data["steps"]).is_integer() else float(data["steps"])
+        rec["step_source"] = "explicit"
+    if _is_number(data.get("ops_steps")) and rec["ops_steps"] is None:
+        rec["ops_steps"] = float(data["ops_steps"])
+    if _is_number(data.get("strategy_steps")) and rec["strategy_steps"] is None:
+        rec["strategy_steps"] = float(data["strategy_steps"])
+    if _is_number(data.get("compactions")) and rec["compactions"] is None:
+        rec["compactions"] = float(data["compactions"])
+    if isinstance(data.get("ci_caught"), bool) and rec["ci_caught"] is None:
+        rec["ci_caught"] = data["ci_caught"]
+    if isinstance(data.get("ci_failed"), bool) and rec["ci_failed"] is None:
+        rec["ci_failed"] = data["ci_failed"]
+    if isinstance(data.get("ci_passed"), bool) and rec["ci_passed"] is None:
+        rec["ci_passed"] = data["ci_passed"]
+
+
+def scan_ops_dir(ops_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Scan ops_dir recursively and return (records_by_cid, discovery_stats)."""
+    ops_dir = ops_dir.resolve()
+    warnings: list[str] = []
+    records: dict[str, dict[str, Any]] = {}
+
+    registry_files: list[Path] = []
+    done_files: list[Path] = []
+    handoff_files: list[Path] = []
+    pcp_dir_cards: list[Path] = []
+    pcp_flat_cards: list[Path] = []
+
+    shifts_dir = ops_dir / "shifts"
+    for path in sorted(ops_dir.rglob("*.json")):
+        if not path.is_file():
+            continue
+        name = path.name
+        low = name.lower()
+        if low == "done.json":
+            done_files.append(path)
+        elif low == "shift_handoff.json":
+            handoff_files.append(path)
+        elif low == "pcp_card.json":
+            pcp_dir_cards.append(path)
+        elif _is_registry_or_manifest_name(name):
+            registry_files.append(path)
+        elif path.parent == shifts_dir:
+            pcp_flat_cards.append(path)
+
+    def _get(cid: str) -> dict[str, Any]:
+        if cid not in records:
+            records[cid] = _new_record(cid)
+        return records[cid]
+
+    registries_parsed = 0
+    registry_entries_seen = 0
+    for path in registry_files:
+        data = _load_json_file(path, warnings, ops_dir)
+        if not isinstance(data, dict):
+            continue
+        convs = data.get("conversations")
+        if not isinstance(convs, list):
+            warnings.append(f"skipped_non_manifest: {_rel_label(path, ops_dir)} (missing conversations list)")
+            continue
+        registries_parsed += 1
+        file_wave = _infer_wave_from_path(path, ops_dir)
+        for entry in convs:
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("conversation_id") or "").strip()
+            if not cid:
+                slot_fb = str(entry.get("slot") or "unknown").strip() or "unknown"
+                cid = f"unlinked:{file_wave}:{slot_fb}"
+                warnings.append(f"missing_conversation_id: {_rel_label(path, ops_dir)} slot={slot_fb}")
+            registry_entries_seen += 1
+            rec = _get(cid)
+            rec["has_registry"] = True
+            if not rec["slot"] and isinstance(entry.get("slot"), str):
+                rec["slot"] = entry["slot"].strip()
+            if not rec["title"] and isinstance(entry.get("title"), str):
+                rec["title"] = entry["title"].strip()
+
+            lvl = _norm_level(entry.get("pcp_level") or entry.get("level"))
+            if lvl and not rec["level"]:
+                rec["level"] = lvl
+            role = _norm_role(entry.get("pcp_role") or entry.get("role"))
+            if role and not rec["role"]:
+                rec["role"] = role
+            crole = _norm_role(entry.get("composable_role"))
+            if crole and not rec["composable_role"]:
+                rec["composable_role"] = crole
+
+            eff = str(entry.get("effective_model_arg") or "").strip()
+            req = str(entry.get("requested_model") or "").strip()
+            mod = str(entry.get("model") or "").strip()
+            if eff and rec["model_source"] != "effective_model_arg":
+                rec["model"] = eff
+                rec["model_source"] = "effective_model_arg"
+            elif req and rec["model_source"] == "none":
+                rec["model"] = req
+                rec["model_source"] = "requested_model"
+            elif mod and rec["model_source"] == "none":
+                rec["model"] = mod
+                rec["model_source"] = "model"
+
+            launch = str(entry.get("launch_utc") or "").strip()
+            if launch and _parse_iso_utc(launch) is not None:
+                if not rec["launch_utc"] or _parse_iso_utc(launch) < _parse_iso_utc(rec["launch_utc"]):  # type: ignore[operator]
+                    rec["launch_utc"] = launch
+
+            parent = str(entry.get("parent_conversation_id") or data.get("parent_conversation_id") or "").strip()
+            if parent and not rec["parent_conversation_id"]:
+                rec["parent_conversation_id"] = parent
+            if not rec["epic_issue"] and entry.get("epic_issue") is not None:
+                rec["epic_issue"] = str(entry.get("epic_issue")).strip()
+            if not rec["ticket_issue"] and entry.get("ticket_issue") is not None:
+                rec["ticket_issue"] = str(entry.get("ticket_issue")).strip()
+            _merge_unique_str_list(rec["tags"], entry.get("tags"))
+
+            out_dir = str(entry.get("output_dir") or "").strip()
+            inferred_wave = _infer_wave_from_output_dir(out_dir, ops_dir) or file_wave
+            _set_wave(rec, inferred_wave, explicit=bool(inferred_wave and inferred_wave != "root"))
+            _apply_optional_telemetry(rec, entry)
+
+    # PCP cards: process per-dir pcp_card.json first, then deduplicate flat shifts/<cid>.json.
+    pcp_raw_files = 0
+    pcp_duplicates_removed = 0
+    seen_pcp_cids: set[str] = set()
+    for is_flat, path_list in ((False, pcp_dir_cards), (True, pcp_flat_cards)):
+        for path in path_list:
+            data = _load_json_file(path, warnings, ops_dir)
+            if not isinstance(data, dict):
+                continue
+            cid = str(data.get("conversation_id") or "").strip()
+            if not cid:
+                continue
+            if not (data.get("level") or data.get("role") or data.get("schema_version")):
+                continue
+            pcp_raw_files += 1
+            if cid in seen_pcp_cids:
+                pcp_duplicates_removed += 1
+            else:
+                seen_pcp_cids.add(cid)
+            rec = _get(cid)
+            rec["has_pcp_card"] = True
+            if not rec["slot"] and isinstance(data.get("slot"), str):
+                rec["slot"] = data["slot"].strip()
+            if not rec["title"] and isinstance(data.get("title"), str):
+                rec["title"] = data["title"].strip()
+            lvl = _norm_level(data.get("level"))
+            if lvl and not rec["level"]:
+                rec["level"] = lvl
+            role = _norm_role(data.get("role"))
+            if role and not rec["role"]:
+                rec["role"] = role
+            created = str(data.get("created_utc") or "").strip()
+            if created and _parse_iso_utc(created) is not None and not rec["created_utc"]:
+                rec["created_utc"] = created
+            parent = str(data.get("parent_conversation_id") or "").strip()
+            if parent and not rec["parent_conversation_id"]:
+                rec["parent_conversation_id"] = parent
+            if not rec["epic_issue"] and data.get("epic_issue") is not None:
+                rec["epic_issue"] = str(data.get("epic_issue")).strip()
+            if not rec["ticket_issue"] and data.get("ticket_issue") is not None:
+                rec["ticket_issue"] = str(data.get("ticket_issue")).strip()
+
+            file_wave = _infer_wave_from_path(path, ops_dir)
+            if not is_flat:
+                _set_wave(rec, file_wave, explicit=file_wave != "root")
+            elif not rec["wave"]:
+                _set_wave(rec, "root", explicit=False)
+
+    done_parsed = 0
+    for path in done_files:
+        data = _load_json_file(path, warnings, ops_dir)
+        if not isinstance(data, dict):
+            continue
+        done_parsed += 1
+        file_wave = _infer_wave_from_path(path, ops_dir)
+        cid = str(data.get("conversation_id") or "").strip()
+        if not cid:
+            slot_fb = str(data.get("slot") or path.parent.name).strip() or path.parent.name
+            cid = f"unlinked:{file_wave}:{slot_fb}"
+            warnings.append(f"missing_conversation_id: {_rel_label(path, ops_dir)} slot={slot_fb}")
+        rec = _get(cid)
+        rec["has_done"] = True
+        if not rec["slot"] and isinstance(data.get("slot"), str):
+            rec["slot"] = data["slot"].strip()
+        if isinstance(data.get("status"), str) and data["status"].strip():
+            rec["status"] = data["status"].strip().lower()
+        comp = str(data.get("completed_utc") or "").strip()
+        if comp and _parse_iso_utc(comp) is not None:
+            rec["completed_utc"] = comp
+        launch = str(data.get("launch_utc") or "").strip()
+        if launch and _parse_iso_utc(launch) is not None and not rec["launch_utc"]:
+            rec["launch_utc"] = launch
+
+        eff = str(data.get("effective_model_arg") or "").strip()
+        mod = str(data.get("model") or "").strip()
+        if eff and rec["model_source"] != "effective_model_arg":
+            rec["model"] = eff
+            rec["model_source"] = "effective_model_arg"
+        elif mod and rec["model_source"] == "none":
+            rec["model"] = mod
+            rec["model_source"] = "done_model"
+
+        if isinstance(data.get("gh_issue_updated"), bool):
+            rec["gh_issue_updated"] = data["gh_issue_updated"]
+        if isinstance(data.get("pr_url"), str) and data["pr_url"].strip():
+            rec["pr_url"] = data["pr_url"].strip()
+        if data.get("epic") is not None and not rec["epic_issue"]:
+            rec["epic_issue"] = str(data["epic"]).strip()
+        _merge_unique_int_list(rec["issues"], data.get("issues"))
+        if isinstance(data.get("ticket_issue"), int) and not isinstance(data.get("ticket_issue"), bool):
+            _merge_unique_int_list(rec["issues"], [data["ticket_issue"]])
+        _merge_unique_str_list(rec["open_tensions"], data.get("open_tensions"))
+        _set_wave(rec, file_wave, explicit=file_wave != "root")
+        _apply_optional_telemetry(rec, data)
+
+    handoffs_parsed = 0
+    for path in handoff_files:
+        data = _load_json_file(path, warnings, ops_dir)
+        if not isinstance(data, dict):
+            continue
+        handoffs_parsed += 1
+        file_wave = _infer_wave_from_path(path, ops_dir)
+        cid = str(data.get("conversation_id") or "").strip()
+        if not cid:
+            shift_fb = str(data.get("shift_id") or path.parent.name).strip() or path.parent.name
+            cid = f"unlinked:{file_wave}:{shift_fb}"
+            warnings.append(f"missing_conversation_id: {_rel_label(path, ops_dir)} shift={shift_fb}")
+        rec = _get(cid)
+        rec["has_handoff"] = True
+        if not rec["slot"] and isinstance(data.get("shift_id"), str):
+            rec["slot"] = data["shift_id"].strip()
+        lvl = _norm_level(data.get("role_level"))
+        if lvl and not rec["level"]:
+            rec["level"] = lvl
+        parent = str(data.get("parent_conversation_id") or "").strip()
+        if parent and not rec["parent_conversation_id"]:
+            rec["parent_conversation_id"] = parent
+        hoff_utc = str(data.get("handoff_utc") or "").strip()
+        if hoff_utc and _parse_iso_utc(hoff_utc) is not None:
+            rec["handoff_utc"] = hoff_utc
+        t_lvl = str(data.get("trigger_level") or "").strip().lower()
+        if t_lvl:
+            rec["trigger_level"] = t_lvl
+        _merge_unique_str_list(rec["trigger_reasons"], data.get("trigger_reasons"))
+        _merge_unique_str_list(rec["unresolved_tensions"], data.get("unresolved_tensions"))
+        _merge_unique_str_list(rec["verified_receipts"], data.get("verified_receipts"))
+
+        _apply_optional_telemetry(rec, data)
+        if rec["steps"] is None:
+            parsed_steps = _extract_steps_from_reasons(rec["trigger_reasons"])
+            if parsed_steps is not None:
+                rec["steps"] = parsed_steps
+                rec["step_source"] = "trigger_reason"
+
+        _set_wave(rec, file_wave, explicit=file_wave != "root")
+
+    # Separate L0 shifts cleanly into "root" unless they explicitly belong to a non-root wave dir.
+    for rec in records.values():
+        if not rec["wave"]:
+            rec["wave"] = "root"
+        if rec["level"] == "L0" and not rec["wave_explicit"]:
+            rec["wave"] = "root"
+
+    stats: dict[str, Any] = {
+        "registries_scanned": registries_parsed,
+        "registry_entries_seen": registry_entries_seen,
+        "pcp_cards_raw_files": pcp_raw_files,
+        "pcp_cards_deduped_count": len(seen_pcp_cids),
+        "pcp_duplicates_removed": pcp_duplicates_removed,
+        "done_files_scanned": done_parsed,
+        "handoff_files_scanned": handoffs_parsed,
+        "unique_conversations": len(records),
+        "warnings": warnings,
+    }
+    return records, stats
+
+
+def _record_start(rec: dict[str, Any]) -> tuple[_dt.datetime | None, str]:
+    dt = _parse_iso_utc(rec.get("launch_utc"))
+    if dt is not None:
+        return dt, "launch_utc"
+    dt = _parse_iso_utc(rec.get("created_utc"))
+    if dt is not None:
+        return dt, "created_utc"
+    return None, "none"
+
+
+def _record_end(rec: dict[str, Any]) -> tuple[_dt.datetime | None, str]:
+    dt = _parse_iso_utc(rec.get("completed_utc"))
+    if dt is not None:
+        return dt, "completed_utc"
+    dt = _parse_iso_utc(rec.get("handoff_utc"))
+    if dt is not None:
+        return dt, "handoff_utc"
+    return None, "none"
+
+
+def _max_concurrency(intervals: list[tuple[_dt.datetime, _dt.datetime]]) -> int | None:
+    if not intervals:
+        return None
+    events: list[tuple[_dt.datetime, int]] = []
+    for start, end in intervals:
+        events.append((start, 1))
+        events.append((end, -1))
+    # Process end (-1) before start (+1) at identical timestamps.
+    events.sort(key=lambda item: (item[0], item[1]))
+    cur = 0
+    peak = 0
+    for _, delta in events:
+        cur += delta
+        if cur > peak:
+            peak = cur
+    return peak
+
+
+def _classify_ops_or_strategy(rec: dict[str, Any]) -> str:
+    role = rec.get("composable_role") or rec.get("role") or ""
+    if role in _OPS_ROLES:
+        return "ops"
+    if role in _STRATEGY_ROLES:
+        # Refine generic builder/coordinator slots only when slot clearly denotes ops domain.
+        slot_low = (rec.get("slot") or "").lower()
+        if any(tok in slot_low for tok in _OPS_HINT_TOKENS):
+            return "ops"
+        return "strategy"
+    slot_low = (rec.get("slot") or "").lower()
+    if any(tok in slot_low for tok in _OPS_HINT_TOKENS):
+        return "ops"
+    tags_low = " ".join(rec.get("tags") or []).lower()
+    if any(tok in tags_low for tok in _OPS_HINT_TOKENS):
+        return "ops"
+    return "unclassified"
+
+
+def _compute_group_metrics(recs: list[dict[str, Any]], *, scope: str) -> dict[str, Any]:
+    total = len(recs)
+    starts: list[_dt.datetime] = []
+    ends: list[_dt.datetime] = []
+    paired_durations: list[float] = []
+    intervals: list[tuple[_dt.datetime, _dt.datetime]] = []
+
+    by_level: dict[str, int] = {}
+    by_status: dict[str, int] = {}
+    by_model_counts: dict[str, int] = {}
+    by_tier_counts: dict[str, int] = {}
+    model_recorded = 0
+
+    handoffs_count = 0
+    trigger_levels: dict[str, int] = {}
+    compaction_vals: list[float] = []
+
+    ci_reported = 0
+    ci_caught = 0
+    ci_text_mentions = 0
+    windows_ci_mentions = 0
+    packaging_mentions = 0
+
+    l0_l1_total = 0
+    l0_l1_steps_vals: list[float] = []
+    step_sources: dict[str, int] = {}
+    all_steps_reported = 0
+
+    completed_done = 0
+    completed_issue_ids: set[int] = set()
+    ops_steps_vals: list[float] = []
+    strategy_steps_vals: list[float] = []
+    ops_convs = 0
+    strategy_convs = 0
+    unclassified_convs = 0
+
+    for rec in recs:
+        lvl = rec.get("level") or "UNKNOWN"
+        by_level[lvl] = by_level.get(lvl, 0) + 1
+
+        if rec.get("has_done") and rec.get("status"):
+            st = rec["status"]
+        elif rec.get("has_handoff"):
+            st = "handed_off"
+        else:
+            st = "in_progress"
+        by_status[st] = by_status.get(st, 0) + 1
+
+        if rec.get("has_done") and rec.get("status") == "completed":
+            completed_done += 1
+            for num in rec.get("issues") or []:
+                completed_issue_ids.add(num)
+
+        start_dt, _ = _record_start(rec)
+        end_dt, _ = _record_end(rec)
+        if start_dt is not None:
+            starts.append(start_dt)
+        if end_dt is not None:
+            ends.append(end_dt)
+        if start_dt is not None and end_dt is not None and end_dt >= start_dt:
+            paired_durations.append((end_dt - start_dt).total_seconds())
+            intervals.append((start_dt, end_dt))
+
+        model = rec.get("model") or ""
+        if model:
+            model_recorded += 1
+            model_key = model
+            tier_key = _classify_model_tier(model)
+        else:
+            model_key = "unrecorded"
+            tier_key = "unknown"
+        by_model_counts[model_key] = by_model_counts.get(model_key, 0) + 1
+        by_tier_counts[tier_key] = by_tier_counts.get(tier_key, 0) + 1
+
+        if rec.get("has_handoff"):
+            handoffs_count += 1
+            tl = rec.get("trigger_level") or "unspecified"
+            trigger_levels[tl] = trigger_levels.get(tl, 0) + 1
+
+        if _is_number(rec.get("compactions")):
+            compaction_vals.append(float(rec["compactions"]))
+
+        has_ci_bool = any(isinstance(rec.get(k), bool) for k in ("ci_caught", "ci_failed", "ci_passed"))
+        if has_ci_bool:
+            ci_reported += 1
+            if bool(rec.get("ci_caught")) or bool(rec.get("ci_failed")):
+                ci_caught += 1
+
+        text_blob = "\n".join(
+            (rec.get("open_tensions") or [])
+            + (rec.get("unresolved_tensions") or [])
+            + (rec.get("verified_receipts") or [])
+        )
+        if text_blob:
+            if _CI_FAIL_TEXT_RE.search(text_blob):
+                ci_text_mentions += 1
+            if _WINDOWS_CI_TEXT_RE.search(text_blob):
+                windows_ci_mentions += 1
+            if _PACKAGING_TEXT_RE.search(text_blob):
+                packaging_mentions += 1
+
+        if _is_number(rec.get("steps")):
+            all_steps_reported += 1
+            src = rec.get("step_source") or "explicit"
+            step_sources[src] = step_sources.get(src, 0) + 1
+
+        if lvl in {"L0", "L1"}:
+            l0_l1_total += 1
+            if _is_number(rec.get("steps")):
+                l0_l1_steps_vals.append(float(rec["steps"]))
+
+        if _is_number(rec.get("ops_steps")):
+            ops_steps_vals.append(float(rec["ops_steps"]))
+        if _is_number(rec.get("strategy_steps")):
+            strategy_steps_vals.append(float(rec["strategy_steps"]))
+
+        cls = _classify_ops_or_strategy(rec)
+        if cls == "ops":
+            ops_convs += 1
+        elif cls == "strategy":
+            strategy_convs += 1
+        else:
+            unclassified_convs += 1
+
+    wall_clock_seconds: float | None = None
+    window_start_utc: str | None = None
+    window_end_utc: str | None = None
+    if starts and ends:
+        min_start = min(starts)
+        max_end = max(ends)
+        if max_end >= min_start:
+            wall_clock_seconds = round((max_end - min_start).total_seconds(), 2)
+            window_start_utc = min_start.strftime("%Y-%m-%dT%H:%M:%SZ")
+            window_end_utc = max_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    sum_child_seconds = round(sum(paired_durations), 2) if paired_durations else None
+    parallelism_factor: float | None = None
+    if wall_clock_seconds is not None and wall_clock_seconds > 0 and sum_child_seconds is not None:
+        parallelism_factor = round(sum_child_seconds / wall_clock_seconds, 2)
+
+    def _pct_map(counts: dict[str, int], denom: int) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for k in sorted(counts):
+            c = counts[k]
+            out[k] = {
+                "count": c,
+                "pct": round((c / denom) * 100.0, 1) if denom > 0 else 0.0,
+            }
+        return out
+
+    l0_l1_steps_total: int | float | None = None
+    if l0_l1_steps_vals:
+        raw_sum = sum(l0_l1_steps_vals)
+        l0_l1_steps_total = int(raw_sum) if float(raw_sum).is_integer() else round(raw_sum, 2)
+    l0_l1_step_efficiency: float | None = None
+    if l0_l1_steps_total is not None and l0_l1_steps_total > 0:
+        l0_l1_step_efficiency = round(completed_done / l0_l1_steps_total, 4)
+
+    explicit_ops_strat = bool(ops_steps_vals and strategy_steps_vals)
+    if explicit_ops_strat:
+        strat_sum = sum(strategy_steps_vals)
+        ops_sum = sum(ops_steps_vals)
+        ops_to_strategy_ratio: dict[str, Any] = {
+            "value": round(ops_sum / strat_sum, 4) if strat_sum > 0 else None,
+            "method": "explicit_steps",
+            "ops_value": ops_sum,
+            "strategy_value": strat_sum,
+            "recorded_count": min(len(ops_steps_vals), len(strategy_steps_vals)),
+            "total_count": total,
+        }
+    else:
+        ops_to_strategy_ratio = {
+            "value": round(ops_convs / strategy_convs, 4) if strategy_convs > 0 else None,
+            "method": "conversation_proxy",
+            "ops_conversations": ops_convs,
+            "strategy_conversations": strategy_convs,
+            "unclassified_conversations": unclassified_convs,
+            "explicit_steps_recorded_count": 0,
+            "total_count": total,
+        }
+
+    return {
+        "scope": scope,
+        "conversations_total": total,
+        "by_level": dict(sorted(by_level.items())),
+        "by_status": dict(sorted(by_status.items())),
+        "completed_done_count": completed_done,
+        "completed_issue_ids_count": len(completed_issue_ids),
+        "window_start_utc": window_start_utc,
+        "window_end_utc": window_end_utc,
+        "wall_clock_seconds": wall_clock_seconds,
+        "sum_child_duration_seconds": sum_child_seconds,
+        "paired_duration_coverage": {"recorded": len(paired_durations), "total": total},
+        "parallelism_factor": parallelism_factor,
+        "max_concurrent_shifts": _max_concurrency(intervals),
+        "model_tier_mix": {
+            "coverage": {"recorded": model_recorded, "total": total},
+            "by_model": _pct_map(by_model_counts, total),
+            "by_tier": _pct_map(by_tier_counts, total),
+        },
+        "rotation": {
+            "shift_handoffs_count": handoffs_count,
+            "rotation_rate": round(handoffs_count / total, 4) if total > 0 else None,
+            "trigger_levels": dict(sorted(trigger_levels.items())),
+        },
+        "compactions": {
+            "avg_per_shift": round(sum(compaction_vals) / len(compaction_vals), 2) if compaction_vals else None,
+            "total": sum(compaction_vals) if compaction_vals else None,
+            "recorded_count": len(compaction_vals),
+            "total_count": total,
+        },
+        "ci_catch_rate": {
+            "value": round(ci_caught / ci_reported, 4) if ci_reported > 0 else None,
+            "caught_count": ci_caught,
+            "reported_count": ci_reported,
+            "total_count": total,
+            "source": "explicit" if ci_reported > 0 else "none",
+            "text_failure_mentions": ci_text_mentions,
+        },
+        "l0_l1_step_efficiency": {
+            "value": l0_l1_step_efficiency,
+            "completed_done_count": completed_done,
+            "l0_l1_steps_total": l0_l1_steps_total,
+            "l0_l1_steps_recorded_count": len(l0_l1_steps_vals),
+            "l0_l1_total_count": l0_l1_total,
+            "all_steps_recorded_count": all_steps_reported,
+            "step_sources": dict(sorted(step_sources.items())),
+        },
+        "ops_to_strategy_ratio": ops_to_strategy_ratio,
+        "_text_signals": {
+            "windows_ci_mentions": windows_ci_mentions,
+            "packaging_mentions": packaging_mentions,
+        },
+    }
+
+
+def _build_recommendations(
+    waves: dict[str, dict[str, Any]],
+    root: dict[str, Any],
+    overall: dict[str, Any],
+    records: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    recs: list[dict[str, str]] = []
+
+    comp = overall["compactions"]
+    if comp["recorded_count"] == 0 and comp["total_count"] > 0:
+        recs.append({
+            "priority": "P1",
+            "category": "telemetry_gap",
+            "finding": f"Compaction count is not recorded on 0/{comp['total_count']} conversations.",
+            "action": "Emit numeric `compactions` in DONE.json and SHIFT_HANDOFF.json so rotation thresholds can be tuned empirically.",
+        })
+
+    ci = overall["ci_catch_rate"]
+    if ci["reported_count"] == 0 and ci["total_count"] > 0:
+        extra = ""
+        if ci["text_failure_mentions"] > 0:
+            extra = f" ({ci['text_failure_mentions']} record(s) mention CI failures in prose)"
+        recs.append({
+            "priority": "P1",
+            "category": "telemetry_gap",
+            "finding": f"Structured CI catch booleans are not recorded on 0/{ci['total_count']} conversations{extra}.",
+            "action": "Add explicit `ci_caught`/`ci_failed` booleans to DONE.json when PR/CI checks complete.",
+        })
+
+    o2s = overall["ops_to_strategy_ratio"]
+    if o2s["method"] == "conversation_proxy":
+        recs.append({
+            "priority": "P1",
+            "category": "telemetry_gap",
+            "finding": f"ops_to_strategy_ratio uses conversation_proxy because explicit ops_steps/strategy_steps are missing (0/{o2s['total_count']}).",
+            "action": "Record `steps`, `ops_steps`, and `strategy_steps` per shift to separate coordinator strategy cost from bookkeeping.",
+        })
+
+    # Yellow/red step-budget rotations.
+    for r in records:
+        if r.get("has_handoff") and r.get("trigger_level") in {"yellow", "red"}:
+            step_txt = f"steps={r['steps']} ({r['step_source']})" if _is_number(r.get("steps")) else "steps=N/A"
+            recs.append({
+                "priority": "P0" if r["trigger_level"] == "red" else "P1",
+                "category": "shift_rotation",
+                "finding": f"{r['slot'] or r['conversation_id'][:8]} triggered {r['trigger_level'].upper()} rotation ({step_txt}).",
+                "action": "Offload mechanical ops (board seeding, wave closeout, hygiene checks) to single-shot CLIs and cheap worker roles (`chief_of_staff`).",
+            })
+
+    # Wave-specific checks.
+    for wave_name, wm in sorted(waves.items()):
+        pf = wm["parallelism_factor"]
+        if wm["completed_done_count"] >= 2 and pf is not None and pf < 1.5:
+            recs.append({
+                "priority": "P1",
+                "category": "parallelism",
+                "finding": f"{wave_name} parallelism_factor is {pf:.2f}x (<1.50x target) across {wm['conversations_total']} conversations.",
+                "action": "Partition `owned_globs` disjointly pre-flight and launch independent L2 slots in parallel.",
+            })
+        elif wm["completed_done_count"] == 0 and wm["conversations_total"] > 0:
+            recs.append({
+                "priority": "P2",
+                "category": "in_progress",
+                "finding": f"{wave_name} has {wm['conversations_total']} active conversation(s) with 0 completed DONE.json files yet.",
+                "action": "Re-run rsi_metrics.py after wave closeout to compare wall-clock and parallelism deltas.",
+            })
+
+    # Cheap-role routing opportunity (check non-L0 Neon Medium share vs ops/worker tasks).
+    ops_on_l1 = [
+        r for r in records
+        if r.get("level") == "L1" and _classify_model_tier(r.get("model") or "") == "l1"
+        and _classify_ops_or_strategy(r) == "ops"
+    ]
+    if ops_on_l1:
+        slots = ", ".join(sorted({r["slot"] or r["conversation_id"][:8] for r in ops_on_l1})[:4])
+        recs.append({
+            "priority": "P1",
+            "category": "cost_routing",
+            "finding": f"{len(ops_on_l1)} ops-heavy L1 shift(s) ran on L1 Neon Medium ({slots}).",
+            "action": "Route ops/bookkeeping coordinators (`chief_of_staff`, `hygiene`, `verifier`) to the `worker` tier via role-aware routing.",
+        })
+
+    # Text signals for recurring friction themes.
+    sig = overall.get("_text_signals") or {}
+    if sig.get("windows_ci_mentions", 0) > 0:
+        recs.append({
+            "priority": "P0",
+            "category": "cross_os_ci",
+            "finding": f"{sig['windows_ci_mentions']} record(s) mention Windows CI/BOM/symlink friction.",
+            "action": "Keep UTF-8-sig decoding and NTFS junction/symlink tests enforced in cross-OS CI before tagging releases.",
+        })
+    if sig.get("packaging_mentions", 0) > 0:
+        recs.append({
+            "priority": "P2",
+            "category": "packaging",
+            "finding": f"{sig['packaging_mentions']} record(s) note wheel/sdist/pyproject.toml packaging warnings.",
+            "action": "Bundle plugin data files in pyproject.toml/MANIFEST.in and promote release.yml warnings to hard assertions.",
+        })
+
+    # Cap to top 8, sorted by priority.
+    prio_rank = {"P0": 0, "P1": 1, "P2": 2}
+    recs.sort(key=lambda item: (prio_rank.get(item["priority"], 9), item["category"]))
+    if not recs:
+        recs.append({
+            "priority": "P2",
+            "category": "healthy",
+            "finding": "All tracked telemetry fields are populated and no bottleneck threshold tripped.",
+            "action": "Continue monitoring wave-over-wave deltas after the next RSI cycle.",
+        })
+    return recs[:8]
+
+
+def _strip_internal_fields(metrics: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in metrics.items() if not k.startswith("_")}
+
+
+def build_report(ops_dir: Path) -> dict[str, Any]:
+    """Scan ops_dir and produce the complete structured RSI telemetry report."""
+    records_map, stats = scan_ops_dir(ops_dir)
+    all_recs = list(records_map.values())
+
+    root_recs = [r for r in all_recs if r.get("wave") == "root"]
+    wave_groups: dict[str, list[dict[str, Any]]] = {}
+    for r in all_recs:
+        w = r.get("wave") or "root"
+        if w != "root":
+            wave_groups.setdefault(w, []).append(r)
+
+    waves_metrics: dict[str, dict[str, Any]] = {}
+    for w in sorted(wave_groups):
+        waves_metrics[w] = _compute_group_metrics(wave_groups[w], scope=f"wave:{w}")
+
+    root_metrics = _compute_group_metrics(root_recs, scope="root_l0")
+    overall_metrics = _compute_group_metrics(all_recs, scope="overall")
+    # Overall wall-clock is intentionally NOT mixed across root L0 + waves; report sum of wave windows separately.
+    wave_wall_clocks = [wm["wall_clock_seconds"] for wm in waves_metrics.values() if wm["wall_clock_seconds"] is not None]
+    overall_metrics["sum_wave_wall_clock_seconds"] = round(sum(wave_wall_clocks), 2) if wave_wall_clocks else None
+    overall_metrics["wall_clock_seconds"] = None
+    overall_metrics["parallelism_factor"] = None
+    overall_metrics["window_note"] = "Computed per wave only (root/L0 shifts excluded from wave wall-clock and parallelism)."
+
+    recommendations = _build_recommendations(waves_metrics, root_metrics, overall_metrics, all_recs)
+
+    # Compact per-shift list (zero secrets, no local drive paths).
+    shifts_summary: list[dict[str, Any]] = []
+    for r in sorted(all_recs, key=lambda item: (item.get("wave") or "", item.get("launch_utc") or item.get("created_utc") or "", item.get("slot") or "")):
+        start_dt, start_src = _record_start(r)
+        end_dt, end_src = _record_end(r)
+        dur = round((end_dt - start_dt).total_seconds(), 2) if (start_dt and end_dt and end_dt >= start_dt) else None
+        shifts_summary.append({
+            "conversation_id": r["conversation_id"],
+            "wave": r["wave"],
+            "slot": r["slot"] or None,
+            "level": r["level"] or None,
+            "role": r["composable_role"] or r["role"] or None,
+            "model": r["model"] or None,
+            "model_tier": _classify_model_tier(r["model"]) if r["model"] else "unknown",
+            "status": r["status"] or ("handed_off" if r["has_handoff"] else "in_progress"),
+            "duration_seconds": dur,
+            "start_source": start_src,
+            "end_source": end_src,
+            "steps": r["steps"],
+            "step_source": r["step_source"],
+            "compactions": r["compactions"],
+            "trigger_level": r["trigger_level"] or None,
+            "has_done": r["has_done"],
+            "has_handoff": r["has_handoff"],
+        })
+
+    return {
+        "schema_version": "1.0",
+        "generated_utc": _utc_now_iso(),
+        "ops_dir_name": ops_dir.resolve().name,
+        "discovery": stats,
+        "overall": _strip_internal_fields(overall_metrics),
+        "root": _strip_internal_fields(root_metrics),
+        "waves": {k: _strip_internal_fields(v) for k, v in waves_metrics.items()},
+        "recommendations": recommendations,
+        "shifts": shifts_summary,
+    }
+
+
+def _fmt_duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "N/A"
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    mins, rem = divmod(seconds, 60)
+    if mins < 60:
+        return f"{int(mins)}m {int(rem)}s ({seconds:.0f}s)"
+    hrs, mins = divmod(mins, 60)
+    return f"{int(hrs)}h {int(mins)}m ({seconds:.0f}s)"
+
+
+def _fmt_optional_metric(val: Any, recorded: int, total: int, suffix: str = "") -> str:
+    if recorded == 0 or val is None:
+        return f"N/A (not recorded, {recorded}/{total})"
+    return f"{val}{suffix} ({recorded}/{total})"
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    """Render structured RSI telemetry report as readable Markdown."""
+    disc = report["discovery"]
+    ov = report["overall"]
+    root = report["root"]
+    waves = report["waves"]
+
+    ci_info = ov["ci_catch_rate"]
+    ci_val_str = f"{ci_info['value'] * 100:.1f}%" if ci_info["value"] is not None else None
+    st_info = ov["l0_l1_step_efficiency"]
+    st_total_str = str(st_info["l0_l1_steps_total"]) if st_info["l0_l1_steps_total"] is not None else None
+
+    lines: list[str] = [
+        f"# Fractalpus RSI Telemetry Report (`{report['ops_dir_name']}`)",
+        "",
+        f"- **Generated (UTC):** `{report['generated_utc']}`",
+        (
+            f"- **Artifacts Scanned:** `{disc['registries_scanned']}` registries/manifests, "
+            f"`{disc['done_files_scanned']}` DONE files, `{disc['handoff_files_scanned']}` handoffs, "
+            f"`{disc['pcp_cards_deduped_count']}` unique PCP cards "
+            f"(`{disc['pcp_cards_raw_files']}` raw files, `{disc['pcp_duplicates_removed']}` duplicates removed)"
+        ),
+        f"- **Unique Conversations:** `{disc['unique_conversations']}` | **Warnings:** `{len(disc['warnings'])}`",
+        "",
+        "## Overall Summary (All Unique Conversations)",
+        "",
+        "| Metric | Value |",
+        "| --- | --- |",
+        f"| Unique conversations | {ov['conversations_total']} |",
+        f"| Completed DONE sentinels | {ov['completed_done_count']} (explicit issue IDs: {ov['completed_issue_ids_count']}) |",
+        f"| Sum of wave wall-clock windows | {_fmt_duration(ov.get('sum_wave_wall_clock_seconds'))} *(L0/root excluded)* |",
+        f"| Model recorded coverage | {ov['model_tier_mix']['coverage']['recorded']}/{ov['model_tier_mix']['coverage']['total']} |",
+        f"| Shift handoffs / rotation rate | {ov['rotation']['shift_handoffs_count']} / {ov['rotation']['rotation_rate'] if ov['rotation']['rotation_rate'] is not None else 'N/A'} |",
+        f"| Avg compactions / shift | {_fmt_optional_metric(ov['compactions']['avg_per_shift'], ov['compactions']['recorded_count'], ov['compactions']['total_count'])} |",
+        (
+            f"| CI catch rate | "
+            f"{_fmt_optional_metric(ci_val_str, ci_info['reported_count'], ci_info['total_count'])}"
+            f" *(text CI-failure mentions: {ci_info['text_failure_mentions']})* |"
+        ),
+        (
+            f"| L0/L1 step efficiency (done/step) | "
+            f"{_fmt_optional_metric(st_info['value'], st_info['l0_l1_steps_recorded_count'], st_info['l0_l1_total_count'])}"
+            f" *(total L0/L1 steps: {st_total_str if st_total_str is not None else 'N/A'})* |"
+        ),
+    ]
+
+    o2s = ov["ops_to_strategy_ratio"]
+    if o2s["method"] == "explicit_steps":
+        o2s_txt = _fmt_optional_metric(o2s["value"], o2s["recorded_count"], o2s["total_count"], " [explicit_steps]")
+    else:
+        val_txt = f"{o2s['value']:.2f}" if o2s["value"] is not None else "N/A"
+        o2s_txt = (
+            f"{val_txt} [conversation_proxy: {o2s['ops_conversations']} ops / "
+            f"{o2s['strategy_conversations']} strategy, {o2s['unclassified_conversations']} unclassified; "
+            f"explicit steps 0/{o2s['total_count']}]"
+        )
+    lines.append(f"| Ops-to-strategy ratio | {o2s_txt} |")
+
+    lines.extend([
+        "",
+        "## Per-Wave Breakdown *(Root/L0 Excluded from Wave Timing)*",
+        "",
+        "| Wave | Convs | Done | Wall-Clock | Parallelism | Peak Conc. | Paired Dur. Coverage | Steps (L0/L1) |",
+        "| --- | ---: | ---: | --- | ---: | ---: | ---: | --- |",
+    ])
+    if waves:
+        for wname, wm in sorted(waves.items()):
+            pf = f"{wm['parallelism_factor']:.2f}x" if wm["parallelism_factor"] is not None else "N/A"
+            pk = str(wm["max_concurrent_shifts"]) if wm["max_concurrent_shifts"] is not None else "N/A"
+            cov = f"{wm['paired_duration_coverage']['recorded']}/{wm['paired_duration_coverage']['total']}"
+            st_eff = wm["l0_l1_step_efficiency"]
+            st_txt = _fmt_optional_metric(
+                st_eff["l0_l1_steps_total"],
+                st_eff["l0_l1_steps_recorded_count"],
+                st_eff["l0_l1_total_count"],
+            )
+            lines.append(
+                f"| `{wname}` | {wm['conversations_total']} | {wm['completed_done_count']} | "
+                f"{_fmt_duration(wm['wall_clock_seconds'])} | {pf} | {pk} | {cov} | {st_txt} |"
+            )
+    else:
+        lines.append("| *(no wave directories detected)* | 0 | 0 | N/A | N/A | N/A | 0/0 | N/A |")
+
+    # Root / L0 section.
+    root_st = root["l0_l1_step_efficiency"]
+    root_src = ", ".join(f"{k}:{v}" for k, v in root_st["step_sources"].items()) or "none"
+    lines.extend([
+        "",
+        "## Root / L0 Shifts",
+        "",
+        f"- **Conversations:** `{root['conversations_total']}` | **Handoffs:** `{root['rotation']['shift_handoffs_count']}` | **Trigger Levels:** `{root['rotation']['trigger_levels'] or {}}`",
+        f"- **L0/L1 Steps Recorded:** {_fmt_optional_metric(root_st['l0_l1_steps_total'], root_st['l0_l1_steps_recorded_count'], root_st['l0_l1_total_count'])} *(sources: {root_src})*",
+        f"- **Wall-Clock (root-only):** {_fmt_duration(root['wall_clock_seconds'])} *(paired: {root['paired_duration_coverage']['recorded']}/{root['paired_duration_coverage']['total']})*",
+    ])
+
+    # Model-tier cost mix.
+    lines.extend([
+        "",
+        "## Model-Tier Cost Mix (Overall)",
+        "",
+        "| Tier | Count | Share |",
+        "| --- | ---: | ---: |",
+    ])
+    for tier, info in sorted(ov["model_tier_mix"]["by_tier"].items()):
+        lines.append(f"| `{tier}` | {info['count']} | {info['pct']:.1f}% |")
+
+    lines.extend([
+        "",
+        "| Model | Count | Share |",
+        "| --- | ---: | ---: |",
+    ])
+    for model, info in sorted(ov["model_tier_mix"]["by_model"].items()):
+        lines.append(f"| `{model}` | {info['count']} | {info['pct']:.1f}% |")
+
+    # Recommendations.
+    lines.extend([
+        "",
+        "## Top RSI Bottleneck Recommendations",
+        "",
+    ])
+    for idx, rec in enumerate(report["recommendations"], start=1):
+        lines.append(f"{idx}. **[{rec['priority']}] ({rec['category']})** {rec['finding']} — *Action:* {rec['action']}")
+
+    if disc["warnings"]:
+        lines.extend(["", "## Warnings", ""])
+        for w in disc["warnings"]:
+            lines.append(f"- `{w}`")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Aggregate empirical cross-wave RSI telemetry from Fractalpus ops artifacts."
+    )
+    parser.add_argument(
+        "--ops-dir",
+        default="",
+        help="Path to the ops runtime directory (defaults to config_loader paths.ops_runtime_dir if configured).",
+    )
+    fmt = parser.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="Emit structured JSON report.")
+    fmt.add_argument("--markdown", action="store_true", help="Emit Markdown summary report (default).")
+    parser.add_argument("--out", default="", help="Optional output file path (written atomically).")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    ops_raw = str(args.ops_dir or "").strip()
+    ops_dir = Path(ops_raw) if ops_raw else _resolve_default_ops_dir()
+    if ops_dir is None:
+        print("Error: --ops-dir is required (no ops_runtime_dir resolved from config).", file=sys.stderr)
+        return 2
+    if not ops_dir.exists() or not ops_dir.is_dir():
+        print(f"Error: --ops-dir does not exist or is not a directory: {ops_dir}", file=sys.stderr)
+        return 2
+
+    report = build_report(ops_dir)
+    if args.json:
+        output = json.dumps(report, indent=2) + "\n"
+    else:
+        output = render_markdown(report)
+
+    out_path = str(args.out or "").strip()
+    if out_path:
+        _atomic_write_text(Path(out_path), output)
+    else:
+        sys.stdout.write(output)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

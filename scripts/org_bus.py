@@ -246,6 +246,326 @@ def validate_child_model(
         )
 
 
+# --- Region A (Issue #24): owned_globs overlap guards, composable role routing, sniper scope ---
+
+INACTIVE_ENTRY_STATUSES = frozenset({"completed", "retired", "closed", "failed"})
+COMPOSABLE_ROLES: tuple[str, ...] = (
+    "coordinator",
+    "chief_of_staff",
+    "researcher",
+    "architect",
+    "builder",
+    "verifier",
+    "integrator",
+    "skeptic",
+)
+CHEAP_WORKER_ROLES = frozenset({
+    "chief_of_staff",
+    "researcher",
+    "recon",
+    "research",
+    "hygiene",
+    "docs",
+    "chore",
+    "triage",
+    "scout",
+    "verifier",
+})
+_PCP_ENGINE_ROLE_FALLBACKS: dict[str, str] = {
+    "chief_of_staff": "coordinator",
+    "integrator": "coordinator",
+    "architect": "researcher",
+    "verifier": "skeptic",
+}
+MAX_SNIPER_FILES = 2  # strictly < 3 files
+
+
+def normalize_owned_glob(pattern: str) -> str:
+    """Convert backslashes to '/', strip leading './', collapse duplicate '/', reject absolute paths & '..'."""
+    import re
+
+    raw = str(pattern or "").strip()
+    if not raw:
+        raise ValueError("owned_glob pattern cannot be empty.")
+    posix = raw.replace("\\", "/")
+    if posix.startswith("/") or re.match(r"^[a-zA-Z]:(/|$)", posix):
+        raise ValueError(f"owned_glob {pattern!r} must be relative (absolute paths are not allowed).")
+    parts: list[str] = []
+    for seg in posix.split("/"):
+        if not seg or (seg == "." and not parts):
+            continue
+        if seg == ".":
+            continue
+        if seg == "..":
+            raise ValueError(f"owned_glob {pattern!r} must not contain path traversal '..'.")
+        parts.append(seg)
+    if not parts:
+        raise ValueError(f"owned_glob {pattern!r} normalized to an empty path.")
+    return "/".join(parts)
+
+
+def _is_glob_segment(seg: str) -> bool:
+    return any(ch in seg for ch in "*?[]")
+
+
+def _literal_extension(seg: str) -> str | None:
+    if "." not in seg:
+        return None
+    ext = seg.rsplit(".", 1)[1]
+    if not ext or _is_glob_segment(ext):
+        return None
+    return ext
+
+
+def globs_may_overlap(pat_a: str, pat_b: str) -> bool:
+    """Conservative case-insensitive POSIX glob overlap check (fail-closed when unsure)."""
+    import fnmatch
+
+    a = normalize_owned_glob(pat_a).lower()
+    b = normalize_owned_glob(pat_b).lower()
+    if a == b:
+        return True
+    if fnmatch.fnmatchcase(a, b) or fnmatch.fnmatchcase(b, a):
+        return True
+    sa = a.split("/")
+    sb = b.split("/")
+    min_len = min(len(sa), len(sb))
+    for i in range(min_len):
+        pa, pb = sa[i], sb[i]
+        if pa == "**" or pb == "**":
+            return True
+        ga, gb = _is_glob_segment(pa), _is_glob_segment(pb)
+        if not ga and not gb:
+            if pa != pb:
+                return False
+        elif ga and not gb:
+            if not fnmatch.fnmatchcase(pb, pa):
+                return False
+        elif gb and not ga:
+            if not fnmatch.fnmatchcase(pa, pb):
+                return False
+        else:
+            # Both segments contain wildcards: only reject if both are final segments with distinct literal extensions.
+            if i == len(sa) - 1 and i == len(sb) - 1:
+                ea, eb = _literal_extension(pa), _literal_extension(pb)
+                if ea is not None and eb is not None and ea != eb:
+                    return False
+    return True
+
+
+def find_owned_glob_overlaps(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compare all active entries declaring non-empty `owned_globs`. Returns conflicting pairs."""
+    active: list[tuple[str, list[str]]] = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        status = str(e.get("status") or "").strip().lower()
+        if status in INACTIVE_ENTRY_STATUSES:
+            continue
+        raw_globs = e.get("owned_globs")
+        if not isinstance(raw_globs, list) or not raw_globs:
+            continue
+        norm_globs = [normalize_owned_glob(str(g)) for g in raw_globs if str(g).strip()]
+        if not norm_globs:
+            continue
+        active.append((str(e.get("slot") or "<unnamed>"), norm_globs))
+
+    overlaps: list[dict[str, Any]] = []
+    for i in range(len(active)):
+        slot_a, globs_a = active[i]
+        for j in range(i + 1, len(active)):
+            slot_b, globs_b = active[j]
+            if slot_a == slot_b:
+                continue
+            for ga in globs_a:
+                for gb in globs_b:
+                    if globs_may_overlap(ga, gb):
+                        overlaps.append({
+                            "slot_a": slot_a,
+                            "slot_b": slot_b,
+                            "glob_a": ga,
+                            "glob_b": gb,
+                        })
+    return overlaps
+
+
+def assert_no_owned_glob_overlaps(
+    entries: list[dict[str, Any]],
+    *,
+    allow_overlap: bool = False,
+) -> None:
+    """Raise ValueError naming conflicting slots and globs unless allow_overlap=True."""
+    if allow_overlap:
+        return
+    overlaps = find_owned_glob_overlaps(entries)
+    if overlaps:
+        details = "; ".join(
+            f"{ov['slot_a']}:{ov['glob_a']} <-> {ov['slot_b']}:{ov['glob_b']}"
+            for ov in overlaps
+        )
+        raise ValueError(
+            f"Refusing to launch overlapping owned_globs ({details}). "
+            "Partition disjoint files or pass `--allow-glob-overlap` explicitly."
+        )
+
+
+def normalize_composable_role(role: str) -> str:
+    """Normalize role slug (lowercase, '-'/' ' -> '_', collapse duplicate '_')."""
+    import re
+
+    val = str(role or "").strip().lower().replace("-", "_").replace(" ", "_")
+    val = re.sub(r"_+", "_", val).strip("_")
+    return val or "coordinator"
+
+
+def _map_role_for_pcp_engine(role: str) -> str:
+    norm = normalize_composable_role(role)
+    valid_roles = set(getattr(pcp_engine, "VALID_ROLES", ("coordinator", "researcher", "builder", "skeptic")))
+    if norm in valid_roles:
+        return norm
+    return _PCP_ENGINE_ROLE_FALLBACKS.get(norm, "coordinator")
+
+
+def route_model_for_role(
+    level: str,
+    role: str,
+    *,
+    explicit: str = "",
+    tags: list[str] | None = None,
+    cwd: pathlib.Path | None = None,
+) -> str:
+    """Select the cheapest policy-compliant model for (level, role, tags).
+
+    Reads `models.role_overrides` defensively from `config_loader.load_config(cwd)` without
+    requiring changes to `config_loader.py`, routes `chief_of_staff` to cheap worker tier even
+    at L1 when unconfigured, and always enforces banned-model and child-only rules via
+    `validate_child_model`.
+    """
+    norm_lvl = pcp_engine.normalize_level(level)
+    norm_role = normalize_composable_role(role)
+    allow_l0 = norm_lvl == "l0"
+    cfg = config_loader.load_config(cwd)
+    models_cfg = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
+    role_overrides = models_cfg.get("role_overrides") if isinstance(models_cfg.get("role_overrides"), dict) else {}
+    norm_overrides = {normalize_composable_role(k): str(v or "").strip() for k, v in role_overrides.items() if str(v or "").strip()}
+
+    if explicit.strip():
+        model = config_loader.resolve_model(norm_lvl, explicit=explicit, cfg=cfg)
+    elif norm_role in norm_overrides:
+        raw_ov = norm_overrides[norm_role]
+        if raw_ov.lower() in ("l0", "l1", "l2", "worker", "subagent"):
+            model = config_loader.resolve_model(raw_ov, cfg=cfg)
+        else:
+            model = config_loader.resolve_model_alias(raw_ov, cfg)
+    elif norm_lvl == "l0":
+        model = config_loader.resolve_model("l0", cfg=cfg)
+    elif norm_role == "chief_of_staff":
+        model = config_loader.resolve_model("worker", cfg=cfg)
+    elif norm_lvl == "l1":
+        model = config_loader.resolve_model("l1", cfg=cfg)
+    elif norm_lvl in ("l2", "worker"):
+        norm_tags = {normalize_composable_role(t) for t in (tags or []) if str(t).strip()}
+        if norm_role in CHEAP_WORKER_ROLES or bool(norm_tags & CHEAP_WORKER_ROLES):
+            model = config_loader.resolve_model("worker", cfg=cfg)
+        else:
+            model = resolve_default_model(norm_lvl, cwd=cwd)
+    else:
+        model = resolve_default_model(norm_lvl, cwd=cwd)
+
+    validate_child_model(model, allow_l0=allow_l0, cwd=cwd)
+    return model
+
+
+def build_dry_role_prompt(
+    brief_text: str,
+    *,
+    level: str,
+    role: str,
+    plugin_root: pathlib.Path | None = None,
+) -> str:
+    """Zero-boilerplate DRY spawning helper (strictly read-only on `pcp/**`).
+
+    Dynamically loads `<plugin_root>/pcp/levels/<norm_level>.md` and
+    `<plugin_root>/pcp/roles/<norm_role>.md` if present on disk; falls back to a concise
+    built-in header when a role file is missing. Preserves `/swarm` on line 1.
+    """
+    norm_lvl = pcp_engine.normalize_level(level)
+    norm_role = normalize_composable_role(role)
+    root = pathlib.Path(plugin_root) if plugin_root else pcp_engine.resolve_plugin_root()
+    parts: list[str] = []
+
+    level_path = root / "pcp" / "levels" / f"{norm_lvl}.md"
+    if level_path.is_file():
+        lvl_txt = level_path.read_text(encoding="utf-8-sig").strip()
+        if lvl_txt:
+            parts.append(lvl_txt)
+    else:
+        parts.append(
+            f"## Level Contract: {norm_lvl.upper()}\n"
+            f"Operate strictly within {norm_lvl.upper()} scope, routing, and reporting rules."
+        )
+
+    role_path = root / "pcp" / "roles" / f"{norm_role}.md"
+    if role_path.is_file():
+        role_txt = role_path.read_text(encoding="utf-8-sig").strip()
+        if role_txt:
+            parts.append(role_txt)
+    else:
+        parts.append(
+            f"## Role Contract: {norm_role}\n"
+            f"Execute this shift in the `{norm_role}` role with evidence-first precision."
+        )
+
+    header = "\n\n".join(parts).strip()
+    if not header:
+        return brief_text
+    body = brief_text.strip()
+    if body.startswith("/swarm"):
+        first_nl = body.find("\n")
+        if first_nl == -1:
+            return f"{body}\n\n{header}\n"
+        rest = body[first_nl + 1 :].lstrip()
+        return f"{body[:first_nl]}\n\n{header}\n\n{rest}\n" if rest else f"{body[:first_nl]}\n\n{header}\n"
+    return f"{header}\n\n{brief_text}"
+
+
+def validate_sniper_scope(files: list[str], *, max_files: int = MAX_SNIPER_FILES) -> list[str]:
+    """Normalize and deduplicate sniper target files. Reject empty or >= 3 files."""
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in files or []:
+        norm = normalize_owned_glob(str(raw))
+        key = norm.lower()
+        if key not in seen:
+            seen.add(key)
+            normalized.append(norm)
+    if not normalized:
+        raise ValueError("Sniper mode requires at least 1 target file via `--sniper-file`.")
+    if len(normalized) > max_files:
+        raise ValueError(
+            f"Sniper mode is restricted to <{max_files + 1} files (got {len(normalized)}: {normalized}). "
+            "Use a standard L2 shift for broader changes."
+        )
+    return normalized
+
+
+def _patch_written_shift_cards(written_cards: list[pathlib.Path], extra: dict[str, Any]) -> None:
+    updates = {k: v for k, v in extra.items() if v is not None and v != ""}
+    if not updates:
+        return
+    for cp in written_cards:
+        try:
+            if not cp.is_file():
+                continue
+            data = json.loads(cp.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                continue
+            data.update(updates)
+            _atomic_write_json(cp, data)
+        except Exception:
+            pass
+
+
 def _verify_returned_model(
     conv: dict[str, Any],
     requested: str,
@@ -315,6 +635,20 @@ def cmd_launch(args: argparse.Namespace) -> int:
     proj_id = resolve_project_id(args.project_id, manifest=manifest, cwd=resolved_cwd)
     manifest["project_id"] = proj_id
 
+    # Pre-flight owned_globs overlap check across active + candidate entries before launching any conversation.
+    allow_overlap = bool(getattr(args, "allow_glob_overlap", False))
+    concurrent_entries: list[dict[str, Any]] = []
+    for entry in manifest["conversations"]:
+        is_target = not args.slot or entry["slot"] == args.slot
+        is_active = bool(entry.get("conversation_id")) and str(entry.get("status") or "").strip().lower() not in INACTIVE_ENTRY_STATUSES
+        if is_active or is_target:
+            cand_entry = dict(entry)
+            if cand_entry.get("sniper") and cand_entry.get("sniper_files"):
+                sfiles = validate_sniper_scope(list(cand_entry["sniper_files"]))
+                cand_entry["owned_globs"] = list(dict.fromkeys(list(cand_entry.get("owned_globs") or []) + sfiles))
+            concurrent_entries.append(cand_entry)
+    assert_no_owned_glob_overlaps(concurrent_entries, allow_overlap=allow_overlap)
+
     launched = 0
     for entry in manifest["conversations"]:
         if args.slot and entry["slot"] != args.slot:
@@ -325,22 +659,55 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
         out_dir = pathlib.Path(entry["output_dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
+        entry["done_sentinel"] = str(entry.get("done_sentinel") or (out_dir / "DONE.json"))
+        entry["deliverable_path"] = str(entry.get("deliverable_path") or (out_dir / "deliverable.md"))
         brief_text = pathlib.Path(entry["brief_path"]).read_text(encoding="utf-8")
 
+        tags = list(entry.get("tags") or [])
         inferred_lvl, inferred_role = pcp_engine.infer_level_and_role(
-            slot=entry["slot"], tags=entry.get("tags", []), title=entry.get("title", ""),
+            slot=entry["slot"], tags=tags, title=entry.get("title", ""),
         )
         pcp_level = str(entry.get("level") or inferred_lvl)
-        pcp_role = str(entry.get("role") or inferred_role)
-        epic_val = str(entry.get("epic_issue") or manifest.get("epic_issue") or "")
-        ticket_val = str(entry.get("ticket_issue") or "")
-        resolved_model = resolve_default_model(
+        pcp_role = normalize_composable_role(str(entry.get("role") or inferred_role))
+        if entry.get("sniper"):
+            sfiles = validate_sniper_scope(list(entry.get("sniper_files") or []))
+            entry["sniper_files"] = sfiles
+            entry["owned_globs"] = list(dict.fromkeys(list(entry.get("owned_globs") or []) + sfiles))
+            if not entry.get("level"):
+                pcp_level = "L2"
+            if not entry.get("role"):
+                pcp_role = "builder"
+        elif entry.get("owned_globs"):
+            entry["owned_globs"] = [normalize_owned_glob(str(g)) for g in entry["owned_globs"] if str(g).strip()]
+
+        pcp_engine_role = _map_role_for_pcp_engine(pcp_role)
+        valid_pcp_roles = set(getattr(pcp_engine, "VALID_ROLES", ("coordinator", "researcher", "builder", "skeptic")))
+        if pcp_role not in valid_pcp_roles and pcp_role not in {normalize_composable_role(t) for t in tags}:
+            tags.append(pcp_role)
+            entry["tags"] = tags
+
+        parent_issue_val = str(entry.get("parent_issue") or manifest.get("parent_issue") or "").strip()
+        raw_epic = str(entry.get("epic_issue") or manifest.get("epic_issue") or "").strip()
+        ticket_val = str(entry.get("ticket_issue") or "").strip()
+        epic_val = raw_epic or parent_issue_val
+        no_gh = bool(
+            args.no_gh_issue
+            or entry.get("no_gh_issue")
+            or manifest.get("no_gh_issue")
+            or (parent_issue_val and not ticket_val)
+        )
+
+        if bool(entry.get("auto_role_layer") or manifest.get("auto_role_layer")):
+            brief_text = build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
+
+        resolved_model = route_model_for_role(
             pcp_level,
+            pcp_role,
             explicit=str(entry.get("model") or ""),
+            tags=tags,
             cwd=resolved_cwd,
         )
         entry["model"] = resolved_model
-        no_gh = bool(args.no_gh_issue or entry.get("no_gh_issue") or manifest.get("no_gh_issue"))
         _enforce_gh_issue_binding(
             slot=entry["slot"],
             level=pcp_level,
@@ -362,7 +729,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             project_id=proj_id,
             title=entry["title"],
             model=resolved_model,
-            tags=entry.get("tags", []),
+            tags=tags,
             prompt_text=brief_text,
             cwd=resolved_cwd,
         )
@@ -375,6 +742,10 @@ def cmd_launch(args: argparse.Namespace) -> int:
         entry["effective_model_arg"] = used_model
         entry["launch_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         entry["status"] = "launched"
+        if parent_issue_val:
+            entry["parent_issue"] = parent_issue_val
+        if no_gh:
+            entry["no_gh_issue"] = True
         _atomic_write_json(spec_path, manifest)
 
         # Auto-hand per-shift DRY PCP card bound to this exact conversation_id
@@ -387,15 +758,15 @@ def cmd_launch(args: argparse.Namespace) -> int:
         _, written_cards = pcp_engine.mint_shift_card(
             conversation_id=cid,
             level=pcp_level,
-            role=pcp_role,
+            role=pcp_engine_role,
             slot=entry["slot"],
             title=entry["title"],
             parent_conversation_id=pcp_parent,
             workspace_root=args.repo_root or None,
             brief_file=str(pathlib.Path(entry["brief_path"]).resolve()),
             child_manifest=str(entry.get("child_manifest") or ""),
-            deliverable_path=str(entry.get("deliverable_path") or (out_dir / "deliverable.md")),
-            done_sentinel=str(entry.get("done_sentinel") or (out_dir / "DONE.json")),
+            deliverable_path=entry["deliverable_path"],
+            done_sentinel=entry["done_sentinel"],
             handoff_file=str(entry.get("handoff_file") or ""),
             epic_issue=epic_val,
             ticket_issue=ticket_val,
@@ -405,8 +776,19 @@ def cmd_launch(args: argparse.Namespace) -> int:
             shifts_dir=args.shifts_dir or None,
             strict_index=True,
         )
+        card_extra: dict[str, Any] = {}
+        if pcp_role != pcp_engine_role:
+            card_extra["composable_role"] = pcp_role
+        if parent_issue_val:
+            card_extra["parent_issue"] = parent_issue_val
+        if no_gh:
+            card_extra["no_gh_issue"] = True
+        _patch_written_shift_cards(written_cards, card_extra)
+
         entry["pcp_level"] = pcp_level
         entry["pcp_role"] = pcp_role
+        if pcp_role != pcp_engine_role:
+            entry["composable_role"] = pcp_role
         entry["pcp_card_path"] = str(card_out)
         entry["pcp_card_indices"] = [str(p) for p in written_cards]
 
@@ -428,23 +810,70 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     tags = [t.strip() for t in args.tags.split(",") if t.strip()]
 
     inferred_lvl, inferred_role = pcp_engine.infer_level_and_role(slot=args.slot, tags=tags, title=args.title)
-    pcp_level = args.level or inferred_lvl
+    is_sniper = bool(getattr(args, "sniper", False))
+    sniper_files: list[str] = []
+    raw_owned_globs = [str(g) for g in (getattr(args, "owned_glob", None) or []) if str(g).strip()]
+    owned_globs = [normalize_owned_glob(g) for g in raw_owned_globs]
+
+    if is_sniper:
+        sniper_files = validate_sniper_scope(list(getattr(args, "sniper_file", None) or []))
+        for sf in sniper_files:
+            if sf.lower() not in {g.lower() for g in owned_globs}:
+                owned_globs.append(sf)
+
+    pcp_level = args.level or ("L2" if is_sniper else inferred_lvl)
+    pcp_role = normalize_composable_role(args.role or ("builder" if is_sniper else inferred_role))
+    pcp_engine_role = _map_role_for_pcp_engine(pcp_role)
+    valid_pcp_roles = set(getattr(pcp_engine, "VALID_ROLES", ("coordinator", "researcher", "builder", "skeptic")))
+    if pcp_role not in valid_pcp_roles and pcp_role not in {normalize_composable_role(t) for t in tags}:
+        tags.append(pcp_role)
+
     if args.allow_l0_model and pcp_engine.normalize_level(pcp_level) != "l0":
         raise ValueError("--allow-l0-model is strictly restricted to L0 shift rotations (--level L0).")
-    resolved_model = resolve_default_model(pcp_level, explicit=args.model, cwd=resolved_cwd)
+
+    # Pre-flight owned_globs overlap check against existing registry entries before creating conversation.
+    if owned_globs and args.registry_json:
+        reg_path_check = pathlib.Path(args.registry_json).resolve()
+        if reg_path_check.is_file():
+            reg_existing = json.loads(reg_path_check.read_text(encoding="utf-8-sig"))
+            existing_entries = [
+                c for c in reg_existing.get("conversations", []) if c.get("slot") != args.slot
+            ]
+            candidate_entry = {"slot": args.slot, "owned_globs": owned_globs, "status": "launching"}
+            assert_no_owned_glob_overlaps(
+                existing_entries + [candidate_entry],
+                allow_overlap=bool(getattr(args, "allow_glob_overlap", False)),
+            )
+
+    if bool(getattr(args, "auto_role_layer", False)):
+        brief_text = build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
+
+    parent_issue_val = str(getattr(args, "parent_issue", "") or "").strip()
+    raw_epic = str(args.epic or "").strip()
+    raw_issue = str(args.issue or "").strip()
+    epic_val = raw_epic or parent_issue_val
+    is_no_gh = bool(args.no_gh_issue or (parent_issue_val and not raw_issue))
+
+    resolved_model = route_model_for_role(
+        pcp_level,
+        pcp_role,
+        explicit=args.model,
+        tags=tags,
+        cwd=resolved_cwd,
+    )
     _enforce_gh_issue_binding(
         slot=args.slot,
         level=pcp_level,
-        epic_issue=args.epic,
-        ticket_issue=args.issue,
-        no_gh_issue=bool(args.no_gh_issue),
+        epic_issue=epic_val,
+        ticket_issue=raw_issue,
+        no_gh_issue=is_no_gh,
         cwd=resolved_cwd,
     )
     _enforce_peer_swarm_fairness(
         slot=args.slot,
         level=pcp_level,
-        ticket_issue=args.issue,
-        no_gh_issue=bool(args.no_gh_issue),
+        ticket_issue=raw_issue,
+        no_gh_issue=is_no_gh,
         allow_peer_takeover=bool(args.allow_peer_takeover),
         cwd=resolved_cwd,
     )
@@ -463,7 +892,7 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         raise RuntimeError(f"CreateConversation returned no id: {conv}")
 
     # Persist conversation_id into registry_json IMMEDIATELY before shift-card minting (Astra P1 #11!)
-    rec = {
+    rec: dict[str, Any] = {
         "slot": args.slot,
         "title": args.title,
         "requested_model": resolved_model,
@@ -475,19 +904,27 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         "deliverable_path": str(out_dir / "deliverable.md"),
         "launch_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    if owned_globs:
+        rec["owned_globs"] = owned_globs
+    if is_sniper:
+        rec["sniper"] = True
+        rec["sniper_files"] = sniper_files
+    if parent_issue_val:
+        rec["parent_issue"] = parent_issue_val
+    if is_no_gh:
+        rec["no_gh_issue"] = True
     if args.registry_json:
         reg_path = pathlib.Path(args.registry_json).resolve()
         reg = json.loads(reg_path.read_text(encoding="utf-8-sig")) if reg_path.is_file() else {"project_id": proj_id, "conversations": []}
         reg["conversations"] = [c for c in reg["conversations"] if c.get("slot") != args.slot] + [rec]
         _atomic_write_json(reg_path, reg)
 
-    pcp_role = args.role or inferred_role
     pcp_parent = args.parent_cid or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
     card_out = out_dir / "pcp_card.json"
     _, written_cards = pcp_engine.mint_shift_card(
         conversation_id=cid,
         level=pcp_level,
-        role=pcp_role,
+        role=pcp_engine_role,
         slot=args.slot,
         title=args.title,
         parent_conversation_id=pcp_parent,
@@ -497,16 +934,27 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         deliverable_path=str(out_dir / "deliverable.md"),
         done_sentinel=str(out_dir / "DONE.json"),
         handoff_file=args.handoff_file,
-        epic_issue=args.epic,
-        ticket_issue=args.issue,
+        epic_issue=epic_val,
+        ticket_issue=raw_issue,
         custom_layers=list(args.custom_layer or []),
         custom_pins=list(args.pcp_pin or []),
         output_card=card_out,
         shifts_dir=args.shifts_dir or None,
         strict_index=True,
     )
+    card_extra: dict[str, Any] = {}
+    if pcp_role != pcp_engine_role:
+        card_extra["composable_role"] = pcp_role
+    if parent_issue_val:
+        card_extra["parent_issue"] = parent_issue_val
+    if is_no_gh:
+        card_extra["no_gh_issue"] = True
+    _patch_written_shift_cards(written_cards, card_extra)
+
     rec["pcp_level"] = pcp_level
     rec["pcp_role"] = pcp_role
+    if pcp_role != pcp_engine_role:
+        rec["composable_role"] = pcp_role
     rec["pcp_card_path"] = str(card_out)
     rec["pcp_card_indices"] = [str(p) for p in written_cards]
     if args.registry_json:
@@ -625,8 +1073,15 @@ def cmd_watch(args: argparse.Namespace) -> int:
             elif st == "IDLE" and (seen_running[slot] or elapsed >= 20.0):
                 idle_streaks[slot] += 1
 
-            dp = pathlib.Path(e["done_sentinel"])
-            done_ok, done_state = _check_matching_done_sentinel(dp, expected_cid=cid, expected_slot=slot)
+            raw_dp = str(e.get("done_sentinel") or "").strip()
+            if not raw_dp and e.get("output_dir"):
+                raw_dp = str(pathlib.Path(e["output_dir"]) / "DONE.json")
+            dp = pathlib.Path(raw_dp) if raw_dp else None
+            done_ok, done_state = (
+                _check_matching_done_sentinel(dp, expected_cid=cid, expected_slot=slot)
+                if dp is not None
+                else (False, "missing")
+            )
 
             if done_ok:
                 finished_count += 1
@@ -757,7 +1212,10 @@ def validate_json_packet(
                 card_data = json.loads(sibling_card.read_text(encoding="utf-8-sig"))
             except Exception:
                 card_data = {}
-            bound_ticket = str(card_data.get("ticket_issue") or card_data.get("epic_issue") or "").strip()
+            if card_data.get("no_gh_issue") is True:
+                bound_ticket = ""
+            else:
+                bound_ticket = str(card_data.get("ticket_issue") or card_data.get("epic_issue") or "").strip()
             if bound_ticket and data.get("gh_issue_updated") is not True:
                 errs.append(
                     f"missing_gh_issue_sync:run `gh_board.py transition --issue {bound_ticket} ...` "
@@ -966,6 +1424,7 @@ def main() -> int:
     p_launch.add_argument("--force-relaunch", action="store_true")
     p_launch.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
     p_launch.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after Founder reassignment")
+    p_launch.add_argument("--allow-glob-overlap", action="store_true", help="Bypass pre-flight owned_globs overlap rejection")
     p_launch.set_defaults(func=cmd_launch)
 
     p_one = sub.add_parser("launch-one")
@@ -978,20 +1437,55 @@ def main() -> int:
     p_one.add_argument("--registry-json", default="")
     p_one.add_argument("--project-id", default="")
     p_one.add_argument("--level", default="", help="PCP level (L0|L1|L2|worker); inferred from slot/tags if omitted")
-    p_one.add_argument("--role", default="", help="PCP role (coordinator|researcher|builder|skeptic); inferred if omitted")
+    p_one.add_argument("--role", default="", help=f"PCP role ({'|'.join(COMPOSABLE_ROLES)}); inferred if omitted")
     p_one.add_argument("--parent-cid", default="", help="Parent conversation ID for shift card")
     p_one.add_argument("--child-manifest", default="", help="Child manifest path recorded in PCP shift card")
     p_one.add_argument("--handoff-file", default="", help="Incoming shift handoff path recorded in PCP shift card")
     p_one.add_argument("--epic", default="", help="GitHub Epic number recorded in PCP shift card")
     p_one.add_argument("--issue", default="", help="GitHub Ticket number recorded in PCP shift card")
+    p_one.add_argument("--parent-issue", default="", help="Parent GitHub Epic number for read-only recon / chief_of_staff fast-path launches without a dedicated --issue")
     p_one.add_argument("--pcp-pin", action="append", default=[], help="Initial PCP pin breadcrumb (repeatable)")
     p_one.add_argument("--custom-layer", action="append", default=[], help="Extra PCP layer path or inline note (repeatable)")
     p_one.add_argument("--repo-root", default="", help="Workspace root for shift card index lookup")
     p_one.add_argument("--shifts-dir", default="", help="Override shifts index directory")
+    p_one.add_argument("--owned-glob", action="append", default=[], help="Repo-relative glob owned by this slot (repeatable; checked against registry for overlaps)")
+    p_one.add_argument("--allow-glob-overlap", action="store_true", help="Bypass pre-flight owned_globs overlap rejection")
+    p_one.add_argument("--auto-role-layer", action="store_true", help="Auto-prepend DRY pcp/levels/<level>.md + pcp/roles/<role>.md layers ahead of brief")
+    p_one.add_argument("--sniper", action="store_true", help=f"Direct sniper mode for <{MAX_SNIPER_FILES + 1}-file hotfixes (defaults to L2/builder)")
+    p_one.add_argument("--sniper-file", action="append", default=[], help=f"Target file for sniper mode (1..{MAX_SNIPER_FILES} files; repeatable)")
     p_one.add_argument("--allow-l0-model", action="store_true", help="Allow L0 model (gemini-4-neon-high) strictly for L0 shift rotation (--level L0 required)")
     p_one.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
     p_one.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after Founder reassignment")
     p_one.set_defaults(func=cmd_launch_one)
+
+    p_sniper = sub.add_parser("launch-sniper", help=f"Launch a direct <{MAX_SNIPER_FILES + 1}-file L2 sniper hotfix conversation (delegates to launch-one)")
+    p_sniper.add_argument("--slot", required=True)
+    p_sniper.add_argument("--title", required=True)
+    p_sniper.add_argument("--model", default="", help="Model slug; defaults from .ops/fractalpus.json (L2=helium-high)")
+    p_sniper.add_argument("--tags", default="l2,sniper")
+    p_sniper.add_argument("--brief-file", required=True)
+    p_sniper.add_argument("--output-dir", required=True)
+    p_sniper.add_argument("--registry-json", default="")
+    p_sniper.add_argument("--project-id", default="")
+    p_sniper.add_argument("--level", default="L2")
+    p_sniper.add_argument("--role", default="builder")
+    p_sniper.add_argument("--parent-cid", default="")
+    p_sniper.add_argument("--child-manifest", default="")
+    p_sniper.add_argument("--handoff-file", default="")
+    p_sniper.add_argument("--epic", default="")
+    p_sniper.add_argument("--issue", default="")
+    p_sniper.add_argument("--parent-issue", default="")
+    p_sniper.add_argument("--pcp-pin", action="append", default=[])
+    p_sniper.add_argument("--custom-layer", action="append", default=[])
+    p_sniper.add_argument("--repo-root", default="")
+    p_sniper.add_argument("--shifts-dir", default="")
+    p_sniper.add_argument("--owned-glob", action="append", default=[])
+    p_sniper.add_argument("--allow-glob-overlap", action="store_true")
+    p_sniper.add_argument("--auto-role-layer", action="store_true")
+    p_sniper.add_argument("--sniper-file", action="append", default=[], required=True, help=f"Target file for sniper hotfix (1..{MAX_SNIPER_FILES} files; repeatable)")
+    p_sniper.add_argument("--no-gh-issue", action="store_true")
+    p_sniper.add_argument("--allow-peer-takeover", action="store_true")
+    p_sniper.set_defaults(func=cmd_launch_one, sniper=True, allow_l0_model=False)
 
     p_status = sub.add_parser("status")
     p_status.add_argument("--manifest", required=True)

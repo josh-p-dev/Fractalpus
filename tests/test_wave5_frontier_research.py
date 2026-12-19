@@ -39,6 +39,7 @@ EXPECTED_SKILLS: tuple[str, ...] = (
     "l0",
     "l1",
     "l2",
+    "l3",
     "ops-delegate",
     "pcp",
     "research-plan",

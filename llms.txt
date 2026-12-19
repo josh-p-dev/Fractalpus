@@ -1,6 +1,6 @@
 # Fractalpus (`v1.3.0`)
 
-> Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*) for any repository. Enforces 4-tier `L0 -> L1 -> L2 -> L3 -> Atomic Subagents` fractal `/swarm` topology (with `L4+` rejected/hard-blocked), single-file model-tier routing, compaction-proof **5×8 (40-pair)** DRY `/pcp` prompts (`pcp/levels/{l0,l1,l2,l3,worker}.md` × 8 roles), GitHub Epics & Sub-Issues (`level:L3`), structured depth & verifier RSI telemetry (`fractalpus metrics`), collision-free `fractalpus/` wheel namespace (introduced in `v1.2.0`: `fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`), first-class `fractalpus bus` / `fractalpus board` passthrough, and lossless shift handoffs. All **13 bundled skills**, **8 PCP roles**, and `assets/logo.svg` (`fractalpus/_plugin_root/assets/logo.svg` and `share/fractalpus/assets/logo.svg`) ship in a 100% self-contained wheel (`setuptools>=77.0.3` and `wheel` required for `--no-isolation` smoke tests).
+> Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*) for any repository. Enforces 4-tier `L0 -> L1 -> L2 -> L3 -> Atomic Subagents` fractal `/swarm` topology (with `L4+` rejected/hard-blocked), single-file model-tier routing, compaction-proof **5×8 (40-pair)** DRY `/pcp` prompts (`pcp/levels/{l0,l1,l2,l3,worker}.md` × 8 roles), GitHub Epics & Sub-Issues (`level:L3`), structured depth & verifier RSI telemetry (`fractalpus metrics`), collision-free `fractalpus/` wheel namespace (introduced in `v1.2.0`: `fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`), first-class `fractalpus bus` / `fractalpus board` passthrough, and lossless shift handoffs. All **14 bundled skills**, **8 PCP roles**, and `assets/logo.svg` (`fractalpus/_plugin_root/assets/logo.svg` and `share/fractalpus/assets/logo.svg`) ship in a 100% self-contained wheel (`setuptools>=77.0.3` and `wheel` required for `--no-isolation` smoke tests).
 
 ## Quick Start (Install, Configure, Init, Verify)
 
@@ -128,7 +128,7 @@ python -B scripts/gh_board.py close --issue <M> --comment "Merged in #<PR> (<SHA
 
 ## Key Documentation & Entrypoints
 
-- [README.md](README.md): Visual overview, animated architecture diagrams, Quick Start, CLI & 13-skill reference, and the **RSI Ethos** creed.
+- [README.md](README.md): Visual overview, animated architecture diagrams, Quick Start, CLI & 14-skill reference, and the **RSI Ethos** creed.
 - [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md): Complete agent-native setup, full config schema (including `topology` & L3 keys), `v1.3.0` workflow & `v1.2.0` self-contained wheel notes, cross-OS install notes, presets, and troubleshooting.
 - [fractalpus/](fractalpus/): Collision-free Python package namespace (`cli`, `org_bus`, `gh_board`, `config_loader`, `migrations`, `hooks`) with in-tree PEP 517 backend (`_build_backend.py`) bundling `_plugin_root/`.
 - [fractalpus.config.json](fractalpus.config.json): Single-source default configuration.
@@ -142,4 +142,4 @@ python -B scripts/gh_board.py close --issue <M> --comment "Merged in #<PR> (<SHA
 - [scripts/pcp_engine.py](scripts/pcp_engine.py): Composable **5×8 (40-pair)** DRY Post-Compaction Prompt compiler (`l0`, `l1`, `l2`, `l3`, `worker` × `coordinator`, `chief_of_staff`, `researcher`, `architect`, `builder`, `verifier`, `integrator`, `skeptic`).
 - [scripts/invoke_astra_portable.py](scripts/invoke_astra_portable.py): Scoped 1-pass read-only cross-harness peer sniper.
 - [examples/](examples/): `preset-balanced.json`, `preset-frontier-heavy.json`, `preset-budget-fast.json`.
-- [skills/](skills/) (13 bundled skills, `v1.3.0` self-contained wheel parity): `astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`.
+- [skills/](skills/) (14 bundled skills, `v1.3.0` self-contained wheel parity): `astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `l3`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`.

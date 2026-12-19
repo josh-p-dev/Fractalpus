@@ -105,7 +105,7 @@ Configured in `fractalpus.config.json` under `topology`, `hooks/fractal_topology
 
 - Blocks direct source edits at levels listed in `forbid_direct_code_edits_at` (default `["L0", "L1"]`).
 - Allows orchestration metadata matching `allowed_coordinator_edit_globs` (`.ops/**`, `**/SHIFT_HANDOFF.*`, `**/deliverable.md`, `**/DONE.json`, `**/*_brief.md`).
-- **Hard-blocks `swarm{action:"add"}` at `L0` and `L1`** while keeping coordination actions (`status`, `kill`, `model`, `title`) open.
+- **Hard-blocks `swarm{action:"add"}` at `L0` and `L1`** (native `/swarm` worker fan-out at `L2 ONLY`, plus Mode B atomic subagents under `L3`) while keeping coordination actions (`status`, `kill`, `model`, `title`) open.
 - **Normalizes `L3` and enforces `L2 -> L3` sidecar nudge/strict physics** (`l2_direct_edit_soft_limit: 2`, `l2_enforce_mode: "nudge"`) and **hard-blocks `L4+`** launches.
 
 ---

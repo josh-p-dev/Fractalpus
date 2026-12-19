@@ -222,7 +222,7 @@ Controls the mechanical fractal fan-out contract enforced by `hooks/fractal_topo
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `fanout_law` | `object` | `{"L0": "org_bus:L1", "L1": "org_bus:L2", "L2": "swarm:worker\|org_bus:L3", "L3": "swarm:subagent"}` | Required delegation mechanism for each tier |
+| `fanout_law` | `object` | `{"L0": "org_bus:L1", "L1": "org_bus:L2", "L2": "swarm:worker\|org_bus:L3", "L3": "swarm:subagent"}` | Required delegation mechanism for each tier (native `/swarm` worker fan-out at `L2 ONLY`, plus Mode B atomic subagents under `L3`, zero native `/swarm` workers at `L0`/`L1`) |
 | `enforce_topology_hook` | `boolean` | `true` | Master toggle for `hooks/fractal_topology_guard.py` |
 | `forbid_direct_code_edits_at` | `string[]` | `["L0", "L1"]` | Levels prohibited from editing source code directly (must delegate downward) |
 | `allowed_coordinator_edit_globs` | `string[]` | `[".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md"]` | Orchestration metadata globs coordinators (`L0`/`L1`) are still allowed to write |

@@ -1,6 +1,6 @@
-# Fractalpus (`v1.2.0`)
+# Fractalpus (`v1.3.0`)
 
-> Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*) for any repository. Enforces `L0 -> L1 -> L2 -> Leaf Workers` fractal `/swarm` topology, single-file model-tier routing, compaction-proof 8-role `/pcp` prompts, GitHub Epics & Sub-Issues, structured RSI telemetry (`fractalpus metrics`), collision-free `fractalpus/` wheel namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`), first-class `fractalpus bus` / `fractalpus board` passthrough, and lossless shift handoffs. All **13 bundled skills**, **8 PCP roles**, and `assets/logo.svg` (`fractalpus/_plugin_root/assets/logo.svg` and `share/fractalpus/assets/logo.svg`) ship in a 100% self-contained wheel (`setuptools>=77.0.3` and `wheel` required for `--no-isolation` smoke tests).
+> Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*) for any repository. Enforces 4-tier `L0 -> L1 -> L2 -> L3 -> Atomic Subagents` fractal `/swarm` topology (with `L4+` rejected/hard-blocked), single-file model-tier routing, compaction-proof **5×8 (40-pair)** DRY `/pcp` prompts (`pcp/levels/{l0,l1,l2,l3,worker}.md` × 8 roles), GitHub Epics & Sub-Issues (`level:L3`), structured depth & verifier RSI telemetry (`fractalpus metrics`), collision-free `fractalpus/` wheel namespace (introduced in `v1.2.0`: `fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`), first-class `fractalpus bus` / `fractalpus board` passthrough, and lossless shift handoffs. All **13 bundled skills**, **8 PCP roles**, and `assets/logo.svg` (`fractalpus/_plugin_root/assets/logo.svg` and `share/fractalpus/assets/logo.svg`) ship in a 100% self-contained wheel (`setuptools>=77.0.3` and `wheel` required for `--no-isolation` smoke tests).
 
 ## Quick Start (Install, Configure, Init, Verify)
 
@@ -28,10 +28,11 @@ fractalpus upgrade --all-repos --dry-run --json
 fractalpus doctor --repo /path/to/your-repo
 
 # 5. First-class CLI passthrough for org_bus & gh_board
-fractalpus bus --help
+fractalpus bus status --tree
+fractalpus bus launch-one --level L3 --parent-cid <cid> --role builder --brief <brief.md>
 fractalpus board --help
 
-# 6. Aggregate empirical cross-wave RSI telemetry (Wave 3+ / v1.2.0)
+# 6. Aggregate empirical cross-wave RSI & depth telemetry (v1.3.0)
 fractalpus metrics --ops-dir /path/to/ops --markdown   # also: --json, --out <path>
 ```
 
@@ -54,6 +55,8 @@ fractalpus models set \
   --l0 gemini-4-neon-high \
   --l1 gemini-4-neon-medium \
   --l2 gemini-helium-high \
+  --l3 gemini-helium-medium \
+  --l3-subagent gemini-helium-medium \
   --worker gemini-helium-medium
 
 # Inspect effective tiers and active bans
@@ -63,15 +66,16 @@ fractalpus models show --repo /path/to/your-repo
 fractalpus preset balanced --repo /path/to/your-repo
 ```
 
-## Mandatory Fractal Fan-Out Law (Strict 3-Tier Topology Lock)
+## Mandatory Fractal Fan-Out Law (4-Tier Topology Lock)
 
-Fractalpus enforces a strict 3-tier topology: **`L0 -> L1 via org_bus.py`**, **`L1 -> L2 via org_bus.py`**, and native `/swarm` workers (`swarm{action:"add"}`) **strictly at L2 ONLY** (zero native `/swarm` workers at `L0` or `L1`!):
+Fractalpus enforces a 4-tier topology: **`L0 -> L1 via org_bus.py`**, **`L1 -> L2 via org_bus.py`**, **`L2 -> Mode A L3 via org_bus.py` or Mode B atomic subagents via `swarm:worker` / `invoke_subagent`**, and **`L4+` rejected/hard-blocked**:
 
 - **L0 (Central Mantle):** Spawns independent **L1** conversations via `scripts/org_bus.py launch-one --level L1 ...` (`fanout_law.L0 = "org_bus:L1"`). Default `max_parallel_l1: 8`. Zero direct code edits and zero native `/swarm` workers.
 - **L1 (Primary Arms):** Spawns independent **L2** conversations via `scripts/org_bus.py launch-one --level L2 ...` (`fanout_law.L1 = "org_bus:L2"`). Default `max_parallel_l2_per_l1: 6`. Zero direct code edits and zero native `/swarm` workers.
-- **L2 (Fractal Sub-Branches):** Owns an intra-L2 `/swarm` board and spawns leaf workers (`fanout_law.L2 = "swarm:worker"`, `workspace:"inherit"`). Default `max_workers_per_l2: 5`.
-- **Leaf Workers / Subagents:** Execute disjoint file edits and focused checks under L2 ownership.
-- **DRY 8-Role Native PCP Engine (`scripts/pcp_engine.py`):** `coordinator`, `chief_of_staff`, `researcher`, `architect`, `builder`, `verifier`, `integrator`, `skeptic` — reused across `L0`/`L1`/`L2` via `models.role_overrides` (e.g., launch `L1-Chief-of-Staff` with `org_bus.py --level L1 --role chief_of_staff` instead of spawning ad-hoc native workers at `L0`).
+- **L2 (Fractal Sub-Branches):** Coordinates via `fanout_law.L2 = "swarm:worker|org_bus:L3"` (`max_parallel_l2_per_l1: 6`): **Mode A** (`org_bus.py launch-one --level L3 --parent-cid <cid> ...` for `>= 5` files / deep slices), **Mode B** (`swarm{action:"add"}` / `invoke_subagent` atomic scoped subagents for `2–4` files or `>= 2` concerns), or the **Brooks's Law sniper escape hatch** (`1` file / `< 50` LoC single concern).
+- **L3 (Execution & Verification Leads):** Scoped Mode A execution leads (`models.l3`, `max_parallel_l3_per_l2: 4`, `level:L3` label) dispatching atomic subagents (`fanout_law.L3 = "swarm:subagent"`, `models.l3_subagent`, `max_subagents_per_l3: 4`) with mandatory read-only verifier separation (`l3-verifier` / `l3-skeptic`).
+- **L4+:** Rejected by `org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`.
+- **DRY 5×8 (40-Pair) Native PCP Engine (`scripts/pcp_engine.py`):** 5 level overlays (`pcp/levels/{l0,l1,l2,l3,worker}.md`) × 8 roles (`coordinator`, `chief_of_staff`, `researcher`, `architect`, `builder`, `verifier`, `integrator`, `skeptic`) reused via `models.role_overrides`.
 
 ### Mechanical Enforcement (`hooks/fractal_topology_guard.py`)
 
@@ -79,19 +83,23 @@ Configured via the `topology` block in `fractalpus.config.json` (or `.ops/fracta
 
 ```json
 "topology": {
-  "fanout_law": { "L0": "org_bus:L1", "L1": "org_bus:L2", "L2": "swarm:worker" },
+  "fanout_law": { "L0": "org_bus:L1", "L1": "org_bus:L2", "L2": "swarm:worker|org_bus:L3", "L3": "swarm:subagent" },
   "enforce_topology_hook": true,
   "forbid_direct_code_edits_at": ["L0", "L1"],
   "allowed_coordinator_edit_globs": [".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md"],
   "max_parallel_l1": 8,
   "max_parallel_l2_per_l1": 6,
-  "max_workers_per_l2": 5
+  "max_workers_per_l2": 5,
+  "max_parallel_l3_per_l2": 4,
+  "max_subagents_per_l3": 4,
+  "l2_direct_edit_soft_limit": 2,
+  "l2_enforce_mode": "nudge"
 }
 ```
 
 - Blocks direct source edits at `L0` and `L1` (`PreToolUse` on edit/write tools), while permitting orchestration files matching `allowed_coordinator_edit_globs`.
-- **Hard-blocks `swarm{action:"add"}` at `L0` and `L1`**, allowing native `/swarm` workers **strictly at `L2` ONLY** (coordinators delegate downward via `/ops-delegate` and `org_bus.py`).
-- Fires on `PreInvocation` to remind active levels of their exact fan-out contract.
+- **Hard-blocks `swarm{action:"add"}` at `L0` and `L1`**, normalizes `L3`, enforces `L2 -> L3` sidecar nudge/strict physics, and **hard-blocks `L4+`**.
+- Hooks `run_command` and `invoke_subagent` in `hooks.json` and fires on `PreInvocation` to remind active levels of their exact fan-out contract.
 
 ## GitHub Issues Coordination Backbone (Core Pillar)
 
@@ -114,24 +122,24 @@ python -B scripts/gh_board.py close --issue <M> --comment "Merged in #<PR> (<SHA
 
 ## Compaction Recovery, Structured RSI Telemetry & Lossless Shift Relay
 
-- **`hooks/pcp_recovery_hook.py`:** Detects `SYSTEM` `CHECKPOINT` compactions and records structured compaction/rotation telemetry. On `CHECKPOINT #1`, restores compiled 8-role DRY PCP (`Base + Level + Role + Project + Pins`). On `CHECKPOINT #2+` (`pcp_rotation_compactions`), emits `[SHIFT_ROTATION_TRIGGER]`.
-- **`scripts/rsi_metrics.py` + `fractalpus metrics`:** Aggregates empirical cross-wave RSI telemetry (`--ops-dir`, `--json`, `--markdown`, `--out`) across registries, `DONE.json`, `SHIFT_HANDOFF.json`, and deduplicated `pcp_card.json` files (wall-clock, parallelism, step efficiency, compactions, rotation rate, CI catch rate, and ops-to-strategy ratio).
+- **`hooks/pcp_recovery_hook.py`:** Detects `SYSTEM` `CHECKPOINT` compactions and maintains an anchored compaction trail / ring buffer recovery state. On `CHECKPOINT #1`, restores compiled **5×8 DRY PCP** (`Base + Level + Role + Project + Pins`). On `CHECKPOINT #2+` (`pcp_rotation_compactions`), emits `[SHIFT_ROTATION_TRIGGER]`.
+- **`scripts/rsi_metrics.py` + `fractalpus metrics`:** Aggregates empirical cross-wave RSI & depth telemetry (`--ops-dir`, `--json`, `--markdown`, `--out`) across registries, `DONE.json`, `SHIFT_HANDOFF.json`, and deduplicated `pcp_card.json` files — including `max_tree_depth`, `l3_utilization_pct`, `verifier_separation_rate`, `cost_per_verified_slice`, and PILOT/MAST routing metrics alongside wall-clock, parallelism, step efficiency, compactions, rotation rate, CI catch rate, and ops-to-strategy ratio.
 - **5-Step Shift Handshake:** `1.` Shift N writes `SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` and runs `org_bus.py validate --kind handoff` -> `2.` Parent audits -> `3.` Parent spawns Shift N+1 (`org_bus.py launch-one`) -> `4.` Shift N+1 performs cold-start audit and sends `[HANDOFF_ACK]` -> `5.` Parent runs `org_bus.py retire --conversation-id <ID> --archive`.
 
 ## Key Documentation & Entrypoints
 
 - [README.md](README.md): Visual overview, animated architecture diagrams, Quick Start, CLI & 13-skill reference, and the **RSI Ethos** creed.
-- [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md): Complete agent-native setup, full config schema (including `topology`), `v1.2.0` self-contained wheel & upgrade workflow, cross-OS install notes, presets, and troubleshooting.
+- [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md): Complete agent-native setup, full config schema (including `topology` & L3 keys), `v1.3.0` workflow & `v1.2.0` self-contained wheel notes, cross-OS install notes, presets, and troubleshooting.
 - [fractalpus/](fractalpus/): Collision-free Python package namespace (`cli`, `org_bus`, `gh_board`, `config_loader`, `migrations`, `hooks`) with in-tree PEP 517 backend (`_build_backend.py`) bundling `_plugin_root/`.
 - [fractalpus.config.json](fractalpus.config.json): Single-source default configuration.
 - [fractalpus.config.schema.json](fractalpus.config.schema.json): JSON Schema (Draft 2020-12) for validation.
 - [hooks.json](hooks.json): Lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`).
-- [scripts/fractalpus_cli.py](scripts/fractalpus_cli.py): `init` (`--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`), `install`, `status`, `upgrade` (`--from-github`, `--ref main`, `--auto-upgrade`, `--all-repos`, `--dry-run`, `--json`), `fleet list|add|remove`, `models`, `preset`, `doctor`, `metrics` (`--ops-dir`, `--json`, `--markdown`, `--out`), `bus`, `board`.
-- [scripts/org_bus.py](scripts/org_bus.py): Conversation launcher (`--level L1 --role chief_of_staff`), batch/blackboard ops, `close-wave`, `rotate-shift`, zero-token `watch`, packet validator, `retire --archive`.
-- [scripts/gh_board.py](scripts/gh_board.py): GitHub Epics, native Sub-Issues, `apply-plan`, status/level labels.
-- [scripts/rsi_metrics.py](scripts/rsi_metrics.py): Structured cross-wave RSI telemetry aggregator backing `fractalpus metrics`.
-- [scripts/check_public_hygiene.py](scripts/check_public_hygiene.py): CI gate enforcing public leak scanning plus schema/version and CLI/role/skill/version doc-sync parity.
-- [scripts/pcp_engine.py](scripts/pcp_engine.py): Composable 8-role DRY Post-Compaction Prompt compiler (`coordinator`, `chief_of_staff`, `researcher`, `architect`, `builder`, `verifier`, `integrator`, `skeptic`).
+- [scripts/fractalpus_cli.py](scripts/fractalpus_cli.py): `init` (`--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`), `install`, `status`, `upgrade` (`--from-github`, `--ref main`, `--auto-upgrade`, `--all-repos`, `--dry-run`, `--json`), `fleet list|add|remove`, `models` (`--l3`, `--l3-subagent`), `preset`, `doctor`, `metrics` (`--ops-dir`, `--json`, `--markdown`, `--out`), `bus`, `board`.
+- [scripts/org_bus.py](scripts/org_bus.py): Conversation launcher (`--level L1|L2|L3`, `--parent-cid`), `status --tree`, `L4+` rejection, bi-temporal graveyard, worktree shift indexing, batch/blackboard ops, `close-wave`, `rotate-shift`, zero-token `watch`, packet validator, `retire --archive`.
+- [scripts/gh_board.py](scripts/gh_board.py): GitHub Epics, native Sub-Issues, `apply-plan`, status/level labels (including `level:L3`).
+- [scripts/rsi_metrics.py](scripts/rsi_metrics.py): Structured cross-wave RSI & depth telemetry aggregator backing `fractalpus metrics`.
+- [scripts/check_public_hygiene.py](scripts/check_public_hygiene.py): CI gate enforcing public leak scanning, `_LEVEL_REGISTRY_SOURCES` parity (`pcp/levels/*.md <-> VALID_LEVELS`), plus schema/version and CLI/role/skill/version doc-sync parity.
+- [scripts/pcp_engine.py](scripts/pcp_engine.py): Composable **5×8 (40-pair)** DRY Post-Compaction Prompt compiler (`l0`, `l1`, `l2`, `l3`, `worker` × `coordinator`, `chief_of_staff`, `researcher`, `architect`, `builder`, `verifier`, `integrator`, `skeptic`).
 - [scripts/invoke_astra_portable.py](scripts/invoke_astra_portable.py): Scoped 1-pass read-only cross-harness peer sniper.
 - [examples/](examples/): `preset-balanced.json`, `preset-frontier-heavy.json`, `preset-budget-fast.json`.
-- [skills/](skills/) (13 bundled skills, `v1.2.0` self-contained wheel parity): `astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`.
+- [skills/](skills/) (13 bundled skills, `v1.3.0` self-contained wheel parity): `astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`.

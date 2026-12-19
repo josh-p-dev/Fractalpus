@@ -19,7 +19,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import check_public_hygiene  # noqa: E402
 import pcp_engine  # noqa: E402
 
-ALL_LEVELS: tuple[str, ...] = ("l0", "l1", "l2", "worker")
+ALL_LEVELS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "worker")
 EXPECTED_ROLES: tuple[str, ...] = (
     "architect",
     "builder",
@@ -57,6 +57,7 @@ EPIC71_FILES: tuple[str, ...] = (
     "pcp/levels/l0.md",
     "pcp/levels/l1.md",
     "pcp/levels/l2.md",
+    "pcp/levels/l3.md",
     "pcp/levels/worker.md",
     *(f"pcp/roles/{role}.md" for role in EXPECTED_ROLES),
     "skills/research-plan/SKILL.md",
@@ -98,13 +99,13 @@ def _read(rel_path: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 1. 32/32 PCP Render Budget Gate
+# 1. 40/40 (5x8) PCP Render Budget Gate
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("level", ALL_LEVELS)
 @pytest.mark.parametrize("role", EXPECTED_ROLES)
-def test_pcp_32_of_32_renders_within_budget_and_clean(tmp_path: Path, level: str, role: str) -> None:
+def test_pcp_40_of_40_renders_within_budget_and_clean(tmp_path: Path, level: str, role: str) -> None:
     res = pcp_engine.render_pcp(
         card={
             "conversation_id": f"wave5c-{level}-{role}",
@@ -311,6 +312,7 @@ def test_zero_downstream_domain_leakage_in_policy_and_skills() -> None:
         "pcp/levels/l0.md",
         "pcp/levels/l1.md",
         "pcp/levels/l2.md",
+        "pcp/levels/l3.md",
         "pcp/levels/worker.md",
         *(f"pcp/roles/{role}.md" for role in EXPECTED_ROLES),
         "skills/research-plan/SKILL.md",

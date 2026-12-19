@@ -451,7 +451,7 @@ def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
     })
     assert sc_deny["decision"] == "deny" and "org_bus.py launch-one --level L2" in sc_deny["reason"]
 
-    # 4. PreInvocation turn-start reminder for L0/L1, silent on invocationNum > 0 and L2
+    # 4. PreInvocation turn-start reminder for L0/L1 and L2->L3 contract, silent on invocationNum > 0
     rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L0", "invocationNum": 0})
     rem_msg = rem["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[FRACTAL-TOPOLOGY GUARD]" in rem_msg
@@ -459,7 +459,11 @@ def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
     assert "Epics & Sub-Issues" in rem_msg
     assert "--epic <N> --issue <M>" in rem_msg
     assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L0", "invocationNum": 1}) == {}
-    assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L2", "invocationNum": 0}) == {}
+    l2_rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L2", "invocationNum": 0})
+    l2_rem_msg = l2_rem["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "[FRACTAL-TOPOLOGY GUARD]" in l2_rem_msg
+    assert "L2->L3 Decomposition Contract" in l2_rem_msg
+    assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L2", "invocationNum": 1}) == {}
 
     # 5. Codex payload format returns hookSpecificOutput deny
     cx = fractal_topology_guard.handle_payload({

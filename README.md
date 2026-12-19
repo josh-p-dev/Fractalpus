@@ -14,6 +14,7 @@
       </p>
       <p>
         <a href="#license"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-8b5cf6.svg" /></a>
+        <img alt="Version: v1.1.0" src="https://img.shields.io/badge/version-v1.1.0-a855f7.svg" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-22d3ee.svg" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-34d399.svg" />
         <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-c084fc.svg" /></a>
@@ -88,22 +89,22 @@ Every level fans out cleanly through its own neural channel (**strict 3-tier top
 | **L2** | **Fractal Sub-Branches** | `swarm:worker` | Focused execution & deep recon leads (`models.l2`, `/swarm`). Own builds, tests, PRs, and `DONE.json` gates (`max_parallel_l2_per_l1: 6`). |
 | **Leaves** | **Sucker Tips / Workers** | `workspace:"inherit"` | Native `/swarm` workers (`swarm{action:"add"}`) **strictly at L2 ONLY** (`models.worker`, `max_workers_per_l2: 5`). |
 
-### DRY Level-Agnostic Roles & `models.role_overrides`
+### DRY 8-Role Native PCP Engine & `models.role_overrides`
 
-Fractalpus reuses the same DRY role definitions across `L0`, `L1`, and `L2`: **`chief_of_staff`**, **`researcher`**, **`architect`**, **`skeptic`**, **`verifier`**, **`integrator`**, and **`builder`**. Map economical tiers via `models.role_overrides` so strategic delegation never burns flagship quota or spawns ad-hoc native workers at `L0`/`L1`:
+Fractalpus v1.1.0 ships an **8-role native PCP engine** (`scripts/pcp_engine.py`) with reusable DRY role definitions in `pcp/roles/*.md` across `L0`, `L1`, and `L2`: **`coordinator`**, **`chief_of_staff`**, **`researcher`**, **`architect`**, **`builder`**, **`verifier`**, **`integrator`**, and **`skeptic`**. Map economical tiers via `models.role_overrides` so strategic delegation never burns flagship quota or spawns ad-hoc native workers at `L0`/`L1`:
 
 ```bash
 # Launch an independent L1 Chief of Staff at the cheap worker tier (zero ad-hoc workers at L0)
 python -B scripts/org_bus.py launch-one --level L1 --role chief_of_staff --brief <brief.md>
 ```
 
-### Mechanical Guard (`hooks/fractal_topology_guard.py`)
+### Hard-Enforced Mechanical Topology Guard (`hooks/fractal_topology_guard.py`)
 
 Configured in `fractalpus.config.json` under `topology`, `hooks/fractal_topology_guard.py` hooks both `PreInvocation` and `PreToolUse` (`edit_file`, `write_file`, `replace_file_content`, `multi_replace_file_content`, `write_to_file`, `swarm`, plus cross-harness aliases):
 
 - Blocks direct source edits at levels listed in `forbid_direct_code_edits_at` (default `["L0", "L1"]`).
 - Allows orchestration metadata matching `allowed_coordinator_edit_globs` (`.ops/**`, `**/SHIFT_HANDOFF.*`, `**/deliverable.md`, `**/DONE.json`, `**/*_brief.md`).
-- Restricts `swarm add` strictly to **L2 ONLY** (zero native `/swarm` workers at `L0` or `L1`) while keeping coordination actions (`status`, `kill`, `model`, `title`) open.
+- **Hard-blocks `swarm{action:"add"}` at `L0` and `L1`**, allowing native `/swarm` workers **strictly at `L2` ONLY** while keeping coordination actions (`status`, `kill`, `model`, `title`) open.
 
 ---
 
@@ -134,12 +135,13 @@ python -B scripts/gh_board.py transition --repo owner/name --issue <M> --status 
 python -B scripts/gh_board.py close --repo owner/name --issue <M> --comment "Merged in #<PR> (<main-SHA>)"
 ```
 
-### Wave 2 RSI & Ops Tooling
+### Wave 2 & Wave 3 (`v1.1.0`) RSI, Telemetry & Ops Tooling
 
-- **`/ops-delegate`:** Delegate bounded operational tasks to `chief_of_staff` via `org_bus.py --level L1 --role chief_of_staff` instead of burning `L0` steps or spawning ad-hoc workers.
+- **Structured RSI Telemetry (`fractalpus metrics`):** `hooks/pcp_recovery_hook.py` emits compaction and shift-rotation telemetry signals, `scripts/rsi_metrics.py` aggregates cross-wave ops artifacts (`registries`, `DONE.json`, `SHIFT_HANDOFF.json`, deduplicated `pcp_card.json`), and `fractalpus metrics [--ops-dir <dir>] [--json] [--markdown]` exposes empirical RSI health reports directly from the CLI.
+- **Wave-3 Mechanical Topology Physics:** `hooks/fractal_topology_guard.py` hard-blocks `swarm{action:"add"}` at `L0`/`L1` and restricts native `/swarm` workers strictly to `L2`, paired with the 8-role native PCP engine (`scripts/pcp_engine.py`).
+- **2-Phase Planning & Closed-Loop RSI Skills:** `/chief-of-staff`, `/ops-delegate`, `/research-plan`, and `/rsi-loop` round out all **13 bundled skills** with `v1.1.0` wheel bundling parity.
 - **`scripts/gh_board.py apply-plan`:** Declaratively create/link Epics and Sub-Issues from a structured wave plan JSON.
 - **`scripts/org_bus.py` wave & fleet ops:** Supports batch spawning, shared blackboard coordination, `close-wave`, and `rotate-shift` lifecycle automation.
-- **`scripts/rsi_metrics.py`:** Tracks recursive self-improvement metrics (`L0`/`L1` step counts, delegation efficiency, and shift rotation health).
 
 ---
 
@@ -375,6 +377,7 @@ Run via `fractalpus <command>` (after `pip install -e .`) or `python -B scripts/
 | `fractalpus models set` | `--l0`, `--l1`, `--l2`, `--worker`, `--subagent`, `--peer-sniper`, `--ban`, `--clear-bans`, `--repo`, `--config` | Atomically update model tiers and/or banned model substrings |
 | `fractalpus preset [name]` | `--list`, `--repo <dir>`, `--config <path>` | List or apply a preset config from `examples/` |
 | `fractalpus doctor` | `--repo <dir>`, `--json` | Validate configs, `git`, `gh`, `hooks.json`, core scripts, and `.ops/` state |
+| `fractalpus metrics` | `--ops-dir <dir>`, `--json`, `--markdown`, `--out <path>` | Aggregate empirical cross-wave RSI telemetry (wall-clock, step efficiency, compactions, rotation & CI catch rate) |
 
 ---
 
@@ -390,7 +393,7 @@ Apply any preset with `fractalpus preset <name>` (or pass `--repo <dir>` to writ
 
 ---
 
-## Slash Commands
+## Slash Commands (13 Bundled Skills — `v1.1.0` Wheel Parity)
 
 | Command | Role / Purpose |
 | :--- | :--- |
@@ -398,8 +401,11 @@ Apply any preset with `fractalpus preset <name>` (or pass `--repo <dir>` to writ
 | `/l0` | Executive Orchestrator & maintainer interface (`models.l0`, Central Mantle) |
 | `/l1` | Domain Coordinator / Shift Lead (`models.l1`, Primary Arm; fans out via `org_bus:L2`) |
 | `/l2` | Focused Execution / Deep Recon Lead (`models.l2`, Sub-Branch; intra-L2 `/swarm` workers, `DONE.json`) |
-| `/pcp` | DRY Role + LevelN Post-Compaction Prompt engine (`init` / `pin` / `render` / `inspect`) |
+| `/pcp` | DRY 8-Role + LevelN Post-Compaction Prompt engine (`init` / `pin` / `render` / `inspect`) |
+| `/chief-of-staff` | Standing DRY ops charter reusable across `L0`/`L1`/`L2` (board sync, verbatim issue dumps, PR prep) |
 | `/ops-delegate` | Delegate bounded ops work to `chief_of_staff` (`org_bus.py --level L1 --role chief_of_staff`, zero ad-hoc L0 workers) |
+| `/research-plan` | 2-Phase cheap-scout to falsifiable disjoint `plan.md` protocol (`@researcher`, `@architect`, `@skeptic`, `@chief-of-staff`) |
+| `/rsi-loop` | Closed-loop operational RSI workflow (`Observe -> Diagnose -> Patch -> Verify`) across waves and shifts |
 | `/gh-board` | Jira-style GitHub Epics, native Sub-Issues, `apply-plan`, status labels & multi-swarm tracking |
 | `/shift-handoff` | Green/Yellow/Red staleness rubric + lossless `SHIFT_HANDOFF.md`/`.json` + 5-step handshake |
 | `/astra-sniper` | Scoped 1-pass cross-harness peer red-team, eval audit & multimodal judge (`models.peer_sniper`) |
@@ -429,8 +435,8 @@ Fractalpus/
 ├── pcp/                            # Composable DRY Post-Compaction Prompt layers
 │   ├── base.md
 │   ├── levels/{l0,l1,l2,worker}.md
-│   └── roles/{builder,coordinator,researcher,skeptic}.md
-├── skills/                         # Invocable slash-command skills
+│   └── roles/{architect,builder,chief_of_staff,coordinator,integrator,researcher,skeptic,verifier}.md
+├── skills/                         # All 13 invocable slash-command skills (v1.1.0 wheel parity)
 ├── hooks/                          # Session start, PCP recovery, staleness, safety & topology guard
 ├── scripts/                        # config_loader, org_bus, gh_board, pcp_engine, rsi_metrics, cli, sniper
 ├── templates/                      # Portable repo cartridge & cross-harness hook templates

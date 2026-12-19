@@ -281,7 +281,7 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
             self.assertEqual(rec["pcp_role"], "chief_of_staff")
             self.assertEqual(rec["parent_issue"], "19")
             self.assertTrue(rec["no_gh_issue"])
-            self.assertIn("chief_of_staff", rec["tags"])
+            self.assertNotIn("chief_of_staff", rec["tags"])
             self.assertTrue(captured[0]["prompt"][0]["text"].startswith("/swarm\n"))
             self.assertIn("# CoS Role", captured[0]["prompt"][0]["text"])
 
@@ -290,7 +290,7 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
             self.assertTrue(card["no_gh_issue"])
             self.assertEqual(card["parent_issue"], "19")
             self.assertEqual(card["epic_issue"], "19")
-            self.assertEqual(card["composable_role"], "chief_of_staff")
+            self.assertEqual(card["role"], "chief_of_staff")
 
             # validate --kind done passes without gh_issue_updated when card has no_gh_issue=True
             deliv = out_dir / "deliverable.md"

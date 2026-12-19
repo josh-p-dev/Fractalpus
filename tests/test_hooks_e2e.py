@@ -190,13 +190,14 @@ class TestFractalTopologyGuard:
         assert "pkg/renamed.py" in res_mv["hookSpecificOutput"]["permissionDecisionReason"]
         assert "fractalpus bus launch-one --level L2" in res_mv["hookSpecificOutput"]["permissionDecisionReason"]
 
-        # Empty or headerless apply_patch does not crash or falsely deny
+        # Empty or headerless apply_patch fails closed (deny) at L0/L1 (P1-B1)
         res_empty = fractal_topology_guard.handle_payload({
             "cwd": cwd,
             "level": "L0",
             "toolCall": {"name": "apply_patch", "args": {"patch": "*** Begin Patch\n*** End Patch"}},
         })
-        assert res_empty == {"decision": "allow"}
+        assert res_empty["decision"] == "deny"
+        assert "missing target path" in res_empty["reason"]
 
     def test_swarm_actions_across_levels(self, tmp_path: Path) -> None:
         repo = tmp_path / "swarm_repo"

@@ -101,6 +101,8 @@ _DIRECT_EDIT_TOOLS = {
     "apply_patch",
 }
 
+_DIRECT_EDIT_TOOLS_LOWER: frozenset[str] = frozenset(t.lower() for t in _DIRECT_EDIT_TOOLS)
+
 _PATH_ARG_KEYS = (
     "Path",
     "path",
@@ -111,15 +113,29 @@ _PATH_ARG_KEYS = (
     "notebook_path",
 )
 
+_PATCH_ARG_KEYS: tuple[str, ...] = ("patch", "input", "content", "text")
+
 _PATCH_FILE_RE = re.compile(
     r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$",
-    re.MULTILINE,
+    re.MULTILINE | re.IGNORECASE,
 )
 
 _PATCH_MOVE_RE = re.compile(
     r"^\*\*\*\s+Move\s+to:\s*(.+?)\s*$",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+_PATCH_UNIFIED_HEADER_RE = re.compile(
+    r"^(?:---|\+\+\+)[ \t]+(.+?)\s*$",
     re.MULTILINE,
 )
+
+_PATCH_DIFF_GIT_RE = re.compile(
+    r'^diff\s+--git\s+("(?:\\.|[^"])+"|\S+)\s+("(?:\\.|[^"])+"|\S+)\s*$',
+    re.MULTILINE | re.IGNORECASE,
+)
+
+_PATCH_HUNK_RE = re.compile(r"^@@(?:\s|$)")
 
 _RETIRED_SHIFT_STATUSES: frozenset[str] = frozenset({"retired", "completed", "done"})
 _FIX_COMMIT_RE = re.compile(r"^fix(?:\(([^)]+)\))?!?:")
@@ -247,6 +263,18 @@ def _resolve_workspace_root(payload: dict[str, Any]) -> Path | None:
     return None
 
 
+def _is_explicit_subagent_payload(payload: dict[str, Any]) -> bool:
+    """Return True only when payload explicitly identifies a Mode B leaf subagent/worker."""
+    for flag in ("isSubagent", "is_subagent", "isWorker", "is_worker", "subagent"):
+        if payload.get(flag) is True:
+            return True
+    for key in ("callerType", "caller_type", "agentType", "agent_type"):
+        val = str(payload.get(key) or "").strip().lower()
+        if val in ("subagent", "worker", "swarm_worker"):
+            return True
+    return False
+
+
 def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
     """Resolve caller level from payload keys, environment, or PCP shift card."""
     for key in ("level", "pcpLevel", "shiftLevel"):
@@ -272,11 +300,46 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
             cwd=cwd,
             workspace_paths=ws_paths,
         )
-        card = result[0] if isinstance(result, tuple) and result else result
-        if isinstance(card, dict) and card.get("level"):
+        if isinstance(result, tuple):
+            card = result[0] if len(result) > 0 else None
+            source = str(result[1]) if len(result) > 1 else ""
+        else:
+            card = result
+            source = ""
+        if source != "interactive_default" and isinstance(card, dict) and card.get("level"):
             return _normalize_level(card.get("level"))
     except Exception:
         return "L0"
+
+    # Mode B leaf subagent handling (ONLY when caller has no shift card of its own).
+    # Fail closed to L0 for unknown top-level conversations and L0/L1/unknown parents.
+    parent_cid = str(
+        payload.get("parentConversationId") or payload.get("parent_conversation_id") or ""
+    ).strip()
+    if parent_cid:
+        try:
+            p_result = pcp_engine.resolve_shift_card(
+                conversation_id=parent_cid,
+                artifact_dir=None,
+                cwd=cwd,
+                workspace_paths=ws_paths,
+            )
+            if isinstance(p_result, tuple):
+                p_card = p_result[0] if len(p_result) > 0 else None
+                p_source = str(p_result[1]) if len(p_result) > 1 else ""
+            else:
+                p_card = p_result
+                p_source = ""
+            if p_source != "interactive_default" and isinstance(p_card, dict) and p_card.get("level"):
+                parent_lvl = _normalize_level(p_card.get("level"))
+                if parent_lvl in ("L2", "L3"):
+                    return "worker"
+        except Exception:
+            return "L0"
+        return "L0"
+
+    if _is_explicit_subagent_payload(payload):
+        return "worker"
 
     return "L0"
 
@@ -439,20 +502,81 @@ def _extract_tool_info(payload: dict[str, Any]) -> tuple[str | None, dict[str, A
     return (None, {}, "antigravity")
 
 
+def _extract_patch_texts(args: dict[str, Any], _depth: int = 0) -> list[str]:
+    """Collect patch text strings across patch/input/content/text keys (incl. nested dicts)."""
+    texts: list[str] = []
+    if not isinstance(args, dict):
+        return texts
+    for key, val in args.items():
+        if not isinstance(key, str) or key.lower() not in _PATCH_ARG_KEYS:
+            continue
+        if isinstance(val, str) and val:
+            if val not in texts:
+                texts.append(val)
+        elif isinstance(val, dict) and _depth < 2:
+            for nested in _extract_patch_texts(val, _depth + 1):
+                if nested not in texts:
+                    texts.append(nested)
+    return texts
+
+
+def _normalize_unified_diff_path(raw: str) -> str:
+    """Normalize unified diff header paths (strips timestamps, quotes, and `a/`/`b/` prefixes)."""
+    path = raw.split("\t", 1)[0].strip()
+    if len(path) >= 2 and path[0] == path[-1] and path[0] in ('"', "'"):
+        path = path[1:-1].strip()
+    if not path or path.lower() == "/dev/null":
+        return ""
+    if (path.startswith("a/") or path.startswith("b/")) and len(path) > 2:
+        path = path[2:].strip()
+    if not path or path.lower() == "/dev/null":
+        return ""
+    return path
+
+
 def _extract_target_paths(tool_name: str, args: dict[str, Any]) -> list[str]:
     """Extract target file path(s) from a direct edit tool call."""
-    if tool_name == "apply_patch":
-        patch_text = ""
-        for key in ("patch", "content", "input", "Patch"):
-            val = args.get(key)
-            if isinstance(val, str):
-                patch_text = val
-                break
-        if not patch_text:
+    if tool_name.strip().lower() == "apply_patch":
+        patch_texts = _extract_patch_texts(args)
+        if not patch_texts:
             return []
-        paths = [m.group(1).strip() for m in _PATCH_FILE_RE.finditer(patch_text)]
-        paths.extend(m.group(1).strip() for m in _PATCH_MOVE_RE.finditer(patch_text))
-        return [p for p in paths if p]
+        paths: list[str] = []
+
+        def _add_path(raw: str) -> None:
+            cleaned = raw.strip()
+            if cleaned and cleaned.lower() != "/dev/null" and cleaned not in paths:
+                paths.append(cleaned)
+
+        for patch_text in patch_texts:
+            in_hunk = False
+            for line in patch_text.splitlines():
+                m_file = _PATCH_FILE_RE.match(line)
+                if m_file:
+                    in_hunk = False
+                    _add_path(_normalize_unified_diff_path(m_file.group(1)))
+                    continue
+                m_move = _PATCH_MOVE_RE.match(line)
+                if m_move:
+                    in_hunk = False
+                    _add_path(_normalize_unified_diff_path(m_move.group(1)))
+                    continue
+                if line.lstrip().startswith("***"):
+                    in_hunk = False
+                    continue
+                m_git = _PATCH_DIFF_GIT_RE.match(line)
+                if m_git:
+                    in_hunk = False
+                    _add_path(_normalize_unified_diff_path(m_git.group(1)))
+                    _add_path(_normalize_unified_diff_path(m_git.group(2)))
+                    continue
+                if _PATCH_HUNK_RE.match(line):
+                    in_hunk = True
+                    continue
+                if not in_hunk:
+                    m_uni = _PATCH_UNIFIED_HEADER_RE.match(line)
+                    if m_uni:
+                        _add_path(_normalize_unified_diff_path(m_uni.group(1)))
+        return paths
 
     for key in _PATH_ARG_KEYS:
         val = args.get(key)
@@ -631,21 +755,43 @@ def _normalize_l2_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     return state
 
 
+def _l2_state_freshness_key(state: dict[str, Any], mtime_ns: int) -> tuple[int, int, int, int, int]:
+    """Rank L2 sidecar candidates so a fresher fallback beats a stale primary."""
+    return (
+        len(state.get("edited_files") or []),
+        int(state.get("l3_delegations") or 0),
+        1 if state.get("verifier_spawned") else 0,
+        int(mtime_ns),
+        1 if state.get("pending_nudge") else 0,
+    )
+
+
 def _load_l2_state(payload: dict[str, Any]) -> dict[str, Any]:
     primary = _l2_state_path(payload)
-    try:
-        if primary.is_file():
-            return _normalize_l2_state(_read_json_dict_quiet(primary))
-    except OSError:
-        pass
+    candidates: list[Path] = [primary]
     temp_path = _l2_temp_state_path(payload)
     if temp_path != primary and str(payload.get("conversationId") or "").strip():
+        candidates.append(temp_path)
+
+    best_state: dict[str, Any] | None = None
+    best_key: tuple[int, int, int, int, int] | None = None
+    for cand in candidates:
         try:
-            if temp_path.is_file():
-                return _normalize_l2_state(_read_json_dict_quiet(temp_path))
+            if not cand.is_file():
+                continue
+            raw = _read_json_dict_quiet(cand)
+            if raw is None:
+                continue
+            mtime_ns = cand.stat().st_mtime_ns
         except OSError:
-            pass
-    return _default_l2_state()
+            continue
+        norm = _normalize_l2_state(raw)
+        key = _l2_state_freshness_key(norm, mtime_ns)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_state = norm
+
+    return best_state if best_state is not None else _default_l2_state()
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -1213,11 +1359,11 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             if blocked_lvl is not None:
                 return _deny_response(_build_l4_block_message(blocked_lvl), harness)
 
-        if tool_name in _DIRECT_EDIT_TOOLS and level in forbid_edit_levels:
+        if tool_name.strip().lower() in _DIRECT_EDIT_TOOLS_LOWER and level in forbid_edit_levels:
             allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
             allowed_dirs = _resolve_allowed_coordinator_dirs(payload, ws_root)
             targets = _extract_target_paths(tool_name, args)
-            if not targets and tool_name != "apply_patch":
+            if not targets:
                 msg = build_guard_message(
                     level,
                     "direct_edit",
@@ -1251,7 +1397,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 if is_verif:
                     state["verifier_spawned"] = True
                 _save_l2_state(payload, state)
-            elif tool_name in _DIRECT_EDIT_TOOLS:
+            elif tool_name.strip().lower() in _DIRECT_EDIT_TOOLS_LOWER:
                 targets = _extract_target_paths(tool_name, args)
                 if targets:
                     allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])

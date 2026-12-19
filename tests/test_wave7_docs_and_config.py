@@ -51,22 +51,22 @@ def test_strict_4_tier_defaults_lockstep() -> None:
         "L3": "swarm:subagent",
     }
 
-    # Default fractalpus.config.json preserves backward-compatible defaults until Waves 7C/7F merge.
-    assert cfg["topology"]["fanout_law"] == expected_default_fanout
-    assert cfg["topology"]["l2_enforce_mode"] == "nudge"
-    assert cfg["topology"]["l2_direct_edit_soft_limit"] == 2
+    # Default fractalpus.config.json uses strict 4-tier defaults (Wave 8D release).
+    assert cfg["topology"]["fanout_law"] == expected_strict_fanout
+    assert cfg["topology"]["l2_enforce_mode"] == "strict"
+    assert cfg["topology"]["l2_direct_edit_soft_limit"] == 0
 
     topo_default = config_loader.resolve_topology(cfg=cfg)
-    assert topo_default["fanout_law"] == expected_default_fanout
-    assert topo_default["l2_enforce_mode"] == "nudge"
-    assert topo_default["l2_direct_edit_soft_limit"] == 2
+    assert topo_default["fanout_law"] == expected_strict_fanout
+    assert topo_default["l2_enforce_mode"] == "strict"
+    assert topo_default["l2_direct_edit_soft_limit"] == 0
 
-    # Fallback defaults stay in lockstep with fractalpus.config.json (pre-7F parity).
+    # Fallback defaults stay in lockstep with fractalpus.config.json.
     fb = config_loader._FALLBACK_DEFAULTS["topology"]
     assert fb == cfg["topology"]
-    assert fb["fanout_law"] == expected_default_fanout
-    assert fb["l2_enforce_mode"] == "nudge"
-    assert fb["l2_direct_edit_soft_limit"] == 2
+    assert fb["fanout_law"] == expected_strict_fanout
+    assert fb["l2_enforce_mode"] == "strict"
+    assert fb["l2_direct_edit_soft_limit"] == 0
 
     # resolve_topology(...) accepts strict 4-tier overrides.
     strict_override_cfg = {
@@ -81,9 +81,9 @@ def test_strict_4_tier_defaults_lockstep() -> None:
     assert topo_strict["l2_enforce_mode"] == "strict"
     assert topo_strict["l2_direct_edit_soft_limit"] == 0
 
-    # Schema keeps pre-7F minimum: 1 for parity with test_fractalpus_config_and_cli.py.
+    # Schema allows soft_limit: 0 for strict 4-tier L2 enforcement (Wave 8D release).
     topo_props = schema["properties"]["topology"]["properties"]
-    assert topo_props["l2_direct_edit_soft_limit"]["minimum"] == 1
+    assert topo_props["l2_direct_edit_soft_limit"]["minimum"] == 0
     assert topo_props["l2_direct_edit_soft_limit"]["default"] == 0
     assert topo_props["l2_enforce_mode"]["default"] == "strict"
     assert "strict" in topo_props["l2_enforce_mode"]["enum"]

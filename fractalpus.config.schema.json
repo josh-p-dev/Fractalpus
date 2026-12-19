@@ -265,7 +265,7 @@
         "max_workers_per_l2": { "type": "integer", "minimum": 1 },
         "max_parallel_l3_per_l2": { "type": "integer", "minimum": 1 },
         "max_subagents_per_l3": { "type": "integer", "minimum": 1 },
-        "l2_direct_edit_soft_limit": { "type": "integer", "minimum": 1, "default": 0 },
+        "l2_direct_edit_soft_limit": { "type": "integer", "minimum": 0, "default": 0 },
         "l2_enforce_mode": {
           "type": "string",
           "enum": ["off", "nudge", "strict"],

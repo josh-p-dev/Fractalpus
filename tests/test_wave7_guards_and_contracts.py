@@ -354,7 +354,19 @@ class TestStrictL2Tiers:
             assert _edit(repo, lvl, "src/b.py") == {"decision": "allow"}
 
     def test_nudge_mode_backwards_compatible(self, tmp_path: Path) -> None:
-        repo = _mk_repo(tmp_path, topology={"l2_enforce_mode": "nudge"})
+        repo = _mk_repo(
+            tmp_path,
+            topology={
+                "l2_enforce_mode": "nudge",
+                "l2_direct_edit_soft_limit": 2,
+                "fanout_law": {
+                    "L0": "org_bus:L1",
+                    "L1": "org_bus:L2",
+                    "L2": "swarm:worker|org_bus:L3",
+                    "L3": "swarm:subagent",
+                },
+            },
+        )
         art = tmp_path / "art_nudge"
         assert _call(repo, "L2", "swarm", {"action": "add", "name": "w"}, artifactDirectoryPath=str(art)) == {
             "decision": "allow"
@@ -404,7 +416,19 @@ class TestPreInvocationPulse:
 
     @pytest.mark.parametrize("level", ["L0", "L1", "L2"])
     def test_post_compaction_is_expanded(self, tmp_path: Path, level: str) -> None:
-        repo = _mk_repo(tmp_path)
+        repo = _mk_repo(
+            tmp_path,
+            topology={
+                "l2_enforce_mode": "nudge",
+                "l2_direct_edit_soft_limit": 2,
+                "fanout_law": {
+                    "L0": "org_bus:L1",
+                    "L1": "org_bus:L2",
+                    "L2": "swarm:worker|org_bus:L3",
+                    "L3": "swarm:subagent",
+                },
+            },
+        )
         res = guard.handle_payload(
             {"cwd": str(repo), "level": level, "invocationNum": 0, "postCompaction": True,
              "artifactDirectoryPath": str(tmp_path / "pc_art")}
@@ -418,17 +442,29 @@ class TestPreInvocationPulse:
             assert f"Active caller level is {level}" in m and "fractalpus board" in m
 
     def test_pending_nudge_is_expanded(self, tmp_path: Path) -> None:
-        repo = _mk_repo(tmp_path)
+        repo = _mk_repo(
+            tmp_path,
+            topology={
+                "l2_enforce_mode": "nudge",
+                "l2_direct_edit_soft_limit": 2,
+                "fanout_law": {
+                    "L0": "org_bus:L1",
+                    "L1": "org_bus:L2",
+                    "L2": "swarm:worker|org_bus:L3",
+                    "L3": "swarm:subagent",
+                },
+            },
+        )
         art = str(tmp_path / "pn_art")
         _edit(repo, "L2", "src/a.py", artifactDirectoryPath=art)
         _edit(repo, "L2", "tests/test_a.py", artifactDirectoryPath=art)
         assert _state(Path(art))["pending_nudge"] is True
         m = _msg(guard.handle_payload(
-            {"cwd": str(repo), "level": "L2", "artifactDirectoryPath": art, "invocationNum": 0}
+            {"cwd": str(repo), "level": "L2", "artifactDirectoryPath": art, "invocationNum": 1}
         ))
         assert "\n" in m
         assert "[FRACTAL-TOPOLOGY L2->L3 NUDGE]" in m
-        assert "L2->L3 Decomposition Contract" in m
+        assert "Mode A" in m and "Mode B" in m
 
     def test_pulse_subprocess_e2e(self, tmp_path: Path) -> None:
         repo = _mk_repo(tmp_path)

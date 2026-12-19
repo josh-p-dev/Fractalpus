@@ -474,7 +474,7 @@ class TestHooksPortfolioPulseAndImpulseGate(unittest.TestCase):
             msg_l2 = data_l2["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("[FRACTAL-TOPOLOGY GUARD]", msg_l2)
             self.assertIn("L2->L3", msg_l2)
-            self.assertNotIn("[PORTFOLIO PULSE", msg_l2)
+            self.assertIn("[PORTFOLIO PULSE WARNING]", msg_l2)
             proc_l2_next, data_l2_next = _run_hook(
                 _TOPOLOGY_HOOK_PY,
                 {"cwd": str(repo_thrash), "level": "L2", "invocationNum": 1},
@@ -486,6 +486,10 @@ class TestHooksPortfolioPulseAndImpulseGate(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td) / "ws"
             repo.mkdir()
+            _write_json(
+                repo / ".ops" / "fractalpus.json",
+                {"topology": {"l2_enforce_mode": "nudge", "l2_direct_edit_soft_limit": 2}},
+            )
             target = str(repo / "src" / "mod.py")
 
             for pattern_code in (

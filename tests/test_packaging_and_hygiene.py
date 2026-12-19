@@ -280,11 +280,101 @@ def test_parity_schema_version_and_validation_errors(tmp_path: Path) -> None:
     assert any(f["rule"] == "schema_type_mismatch" for f in json.loads(proc_type.stdout)["findings"])
 
 
+def _copy_doc_sync_full_repo(dest: Path) -> Path:
+    """Copy manifests plus full doc-sync surface (including pcp/levels) into a temp repo."""
+    _copy_manifest_repo(dest)
+    for rel in (
+        "README.md",
+        "llms.txt",
+        "docs/AGENT-SETUP.md",
+        "CHANGELOG.md",
+        "scripts/fractalpus_cli.py",
+        "scripts/pcp_engine.py",
+        "scripts/org_bus.py",
+    ):
+        src = REPO_ROOT / rel
+        dst = dest / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+    for sub in ("roles", "levels"):
+        sub_dest = dest / "pcp" / sub
+        sub_dest.mkdir(parents=True, exist_ok=True)
+        for md_file in sorted((REPO_ROOT / "pcp" / sub).glob("*.md")):
+            shutil.copy2(md_file, sub_dest / md_file.name)
+
+    for skill_md in sorted((REPO_ROOT / "skills").glob("*/SKILL.md")):
+        dst = dest / "skills" / skill_md.parent.name / "SKILL.md"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(skill_md, dst)
+
+    return dest
+
+
 def test_hygiene_cli_exit_2_on_missing_repo(tmp_path: Path) -> None:
     missing = tmp_path / "does-not-exist"
     proc = _run_hygiene_cli("--repo", str(missing))
     assert proc.returncode == 2
     assert "does not exist" in proc.stderr
+
+
+def test_level_registry_parity_live_and_drift_detection(tmp_path: Path) -> None:
+    # Live repo passes with all 5 levels synced to VALID_LEVELS.
+    report = check_public_hygiene.scan_repo(REPO_ROOT)
+    assert report["doc_sync"]["pcp_levels"] == ["l0", "l1", "l2", "l3", "worker"]
+    assert not [f for f in report["findings"] if f["rule"] in ("level_registry_mismatch", "missing_or_empty_pcp_levels")]
+
+    # Extra level file not in VALID_LEVELS -> level_registry_mismatch.
+    extra_file_repo = _copy_doc_sync_full_repo(tmp_path / "extra_level_file")
+    (extra_file_repo / "pcp" / "levels" / "l4.md").write_text("# L4\n", encoding="utf-8")
+    extra_findings = check_public_hygiene.check_doc_sync_parity(extra_file_repo)
+    mismatches = [f for f in extra_findings if f["rule"] == "level_registry_mismatch"]
+    assert len(mismatches) == 1
+    assert "missing=['l4']" in mismatches[0]["message"]
+
+    # Mutated VALID_LEVELS missing "l3" and adding "l9" -> level_registry_mismatch.
+    mutated_const_repo = _copy_doc_sync_full_repo(tmp_path / "mutated_valid_levels")
+    pcp_py = mutated_const_repo / "scripts" / "pcp_engine.py"
+    pcp_src = pcp_py.read_text(encoding="utf-8")
+    replaced = pcp_src.replace(
+        'VALID_LEVELS = ("l0", "l1", "l2", "l3", "worker")',
+        'VALID_LEVELS = ("l0", "l1", "l2", "l9", "worker")',
+        1,
+    )
+    assert replaced != pcp_src
+    pcp_py.write_text(replaced, encoding="utf-8")
+    const_findings = check_public_hygiene.check_doc_sync_parity(mutated_const_repo)
+    const_mismatches = [f for f in const_findings if f["rule"] == "level_registry_mismatch"]
+    assert len(const_mismatches) == 1
+    assert "missing=['l3']" in const_mismatches[0]["message"]
+    assert "extra=['l9']" in const_mismatches[0]["message"]
+
+    # Empty pcp/levels directory -> missing_or_empty_pcp_levels.
+    empty_levels_repo = _copy_doc_sync_full_repo(tmp_path / "empty_levels")
+    for md_file in (empty_levels_repo / "pcp" / "levels").glob("*.md"):
+        md_file.unlink()
+    empty_findings = check_public_hygiene.check_doc_sync_parity(empty_levels_repo)
+    assert any(f["rule"] == "missing_or_empty_pcp_levels" for f in empty_findings)
+
+
+def test_v130_version_and_docs_sync_consistency() -> None:
+    plugin = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+    meta = _parse_pyproject_metadata(REPO_ROOT / "pyproject.toml")
+    assert plugin["version"] == "1.3.0"
+    assert meta["version"] == "1.3.0"
+
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [1.3.0]" in changelog
+    assert "pcp/levels/l3.md" in changelog
+    assert "max_tree_depth" in changelog
+
+    for rel_doc in ("README.md", "llms.txt", "docs/AGENT-SETUP.md"):
+        text = (REPO_ROOT / rel_doc).read_text(encoding="utf-8")
+        assert "1.3.0" in text, f"{rel_doc} missing 1.3.0"
+        assert "level:L3" in text, f"{rel_doc} missing level:L3"
+        assert "--l3" in text and "--l3-subagent" in text, f"{rel_doc} missing --l3/--l3-subagent"
+        assert "--tree" in text, f"{rel_doc} missing --tree"
+        assert re.search(r"5[x×]8|40", text), f"{rel_doc} missing 5x8/40 PCP matrix mention"
 
 
 # ---------------------------------------------------------------------------

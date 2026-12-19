@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-18
+
+True 4-tier `L0 -> L1 -> L2 -> L3 -> Atomic Subagents` architecture, 5×8 DRY PCP matrix, mechanical L2->L3 guard physics, and depth/verifier RSI telemetry release (`v1.3.0`).
+
+### Added
+- **True 4-Tier `L0 -> L1 -> L2 -> L3 -> Atomic Subagents` Architecture:**
+  - Introduced Mode A top-level `L3` independent conversations (`org_bus:L3`) and Mode B atomic scoped subagents (`swarm:worker` / `invoke_subagent`) with mandatory read-only verifier separation (`l3-verifier` / `l3-skeptic`).
+  - Added the Brooks's Law 1-file sniper escape hatch (`1` file / `< 50` LoC single concern) while keeping `L0`/`L1` free of direct code edits and native `/swarm` workers, and hard-blocking `L4+`.
+- **5×8 (40-Pair) DRY PCP Matrix (`#80` / `#82`):**
+  - Added `pcp/levels/l3.md`, flipped `pcp/levels/l2.md` to default atomic `L3` decomposition, updated `scripts/pcp_engine.py` `VALID_LEVELS = ("l0", "l1", "l2", "l3", "worker")`, and trimmed `pcp/roles/skeptic.md` within the non-regressing policy byte budget.
+- **L3 Config Schema, Model Routing & Presets (`#80` / `#81`):**
+  - Added `models.l3`, `models.l3_subagent`, and L3 topology budgets (`max_parallel_l3_per_l2`, `max_subagents_per_l3`, `l2_direct_edit_soft_limit`, `l2_enforce_mode`) across `fractalpus.config.json`, `fractalpus.config.schema.json`, `scripts/config_loader.py`, and `examples/preset-*.json`.
+- **First-Class Mode A L3 Bus, Depth Tree, Bi-Temporal Graveyard & CLI/Board (`#83` / `#84` / `#85`):**
+  - Added `org_bus --level L3`, `L4+` rejection, `status --tree` hierarchical depth tree, bi-temporal graveyard, worktree shift indexing, `launch --parent-cid`, and `DONE.json` depth telemetry fields.
+  - Added `gh_board` `level:L3` label support, `fractalpus models set --l3 --l3-subagent`, and L3 `doctor` checks.
+- **Mechanical L2->L3 Guard & Compaction Trail (`#86` / `#87` / `#88`):**
+  - Added `L3` normalization, `L2 -> L3` sidecar nudge/strict physics, and `L4+` hard-block in `hooks/fractal_topology_guard.py`.
+  - Activated `run_command` / `invoke_subagent` hook coverage in `hooks.json` and added anchored compaction trail / ring buffer recovery in `hooks/pcp_recovery_hook.py`.
+- **Depth & Verifier Telemetry in `rsi_metrics.py` (`#90`):**
+  - Extended `scripts/rsi_metrics.py` with `max_tree_depth`, `l3_utilization_pct`, `verifier_separation_rate`, `cost_per_verified_slice`, and PILOT/MAST routing metrics.
+- **Hygiene Level-Parity Gate (`#91`):**
+  - Added `_LEVEL_REGISTRY_SOURCES` parity check (`pcp/levels/*.md <-> VALID_LEVELS`) in `scripts/check_public_hygiene.py`, expanded `tests/test_wave5_frontier_research.py` to 40/40 (5×8) PCP renders, and added drift tests in `tests/test_packaging_and_hygiene.py`.
+
 ## [1.2.0] - 2026-12-18
 
 Packaging, namespace-isolation, and zero-friction downstream upgrade release (`v1.2.0`).
@@ -91,7 +114,8 @@ Initial public MIT release of **Fractalpus** (*Octopus fractalis agenticus*), a 
   - Zero-dependency `pyproject.toml` packaging and MIT `LICENSE`.
   - Unit test suite in `tests/test_fractalpus_config_and_cli.py`.
 
-[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/josh-p-dev/Fractalpus/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/josh-p-dev/Fractalpus/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/josh-p-dev/Fractalpus/releases/tag/v1.0.0

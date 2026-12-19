@@ -1,8 +1,8 @@
 {
   "name": "fractalpus",
   "displayName": "Fractalpus Org OS",
-  "version": "1.2.0",
-  "description": "Portable multi-level agent organization (L0/L1/L2 /swarm conversations, single-source-of-truth config, DRY Role+LevelN /pcp post-compaction recovery, Jira-style GitHub Epics/Sub-Issues via /gh-board, shift-handoff continuity, and cross-harness peer sniper red-teaming) for any repository.",
+  "version": "1.3.0",
+  "description": "Portable multi-level agent organization (4-tier L0/L1/L2/L3 /swarm conversations + atomic subagents, single-source-of-truth config, DRY 5x8 Role+LevelN /pcp post-compaction recovery, Jira-style GitHub Epics/Sub-Issues via /gh-board, shift-handoff continuity, depth/verifier RSI telemetry, and cross-harness peer sniper red-teaming) for any repository.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "/init-org Bootstrap Fractalpus in this repository",

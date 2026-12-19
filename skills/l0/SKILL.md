@@ -24,7 +24,9 @@ Before proposing plans or dispatching leads:
 ---
 
 ## 2. Decomposing Into Full Independent L1 `/swarm` Conversations
-When work splits across 2+ independent domains (architecture, infra, runtime, QA, org/docs):
+**Founder Hard Topology Lock:** **ZERO native `/swarm` workers (`swarm{action:"add"}`) at L0 — EVER!** L0 spawns **ONLY** independent top-level `L1` conversations via `org_bus.py` (including `L1-Chief-of-Staff`, `L1-Researcher`, and domain L1s). Stay razor-thin (**`< 30` steps/wave target**):
+- **Delegate ops bookkeeping via `/ops-delegate` + `/chief-of-staff`:** Launch `L1-Chief-of-Staff` with `org_bus.py launch-one --level L1 --role chief_of_staff` for `gh_board.py` sync, verbatim issue dumps, worktree checks, brief drafting, and PR prep (DRY role — zero 100-line one-off inline briefs).
+- **Auto Phase 1 `/research-plan`:** For non-trivial multi-L1/L2 epics, run Phase 1 read-only scouts (`researcher`, `architect`, `skeptic`, `chief_of_staff` -> disjoint `plan.md`) BEFORE launching builders.
 - **ALWAYS use `org_bus.py` (`ConversationService/CreateConversation`) — NEVER `invoke_subagent`** for L1 leads! (`invoke_subagent` creates subagent tabs that cannot host `/swarm` boards.)
 - **Prompt Line 1 MUST be `/swarm`** (or invoke `/l1` right after `/swarm`) so each L1 boots as an active `/swarm` coordinator with its own visual board.
 - **Config-Driven Model Routing (Hard):** All tiers resolve from `fractalpus.config.json` (override anytime with `fractalpus models set ...` or `fractalpus preset <name>`):
@@ -61,6 +63,7 @@ When work splits across 2+ independent domains (architecture, infra, runtime, QA
 - **Vertical User-Visible Slices Over Unmounted Cathedrals:** Never run >1 wave of standalone unmounted backend modules. Reserve an active **Vertical Integrator lane** (`server + UI`) so features ship end-to-end immediately, and keep modules lean (`<= 400-600` LOC).
 - **Right-Sized Flat Execution:** For `< 4` tightly coupled files, launch a **single direct L2 sniper** (`0` sub-workers, targeted `< 10s` tests) instead of 3-tier `L0 -> L1 -> Worker` ceremony.
 - Audit every deliverable against the **Honesty Ladder** and **Anti-Monkey-Paw** bar: verify raw receipts, never smooth over unresolved contradictions, and surface open founder decisions in plain English.
+- **Closed-Loop `/rsi-loop`:** Fold recurring wave friction (step bloat, conflicts, missed checks) into minimal follow-up PRs upgrading roles, skills, or guards; delete superseded rules.
 
 ---
 

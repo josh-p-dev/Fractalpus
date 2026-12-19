@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import time
@@ -1049,6 +1051,248 @@ def _has_recent_brain_or_swarm_activity(cid: str, *, grace_seconds: float = 900.
     return False
 
 
+def _safe_cid(conversation_id: str) -> str:
+    """Sanitize conversation_id for safe state/sidecar filenames (matches pcp_recovery_hook.py)."""
+    cid = str(conversation_id or "default").strip() or "default"
+    return "".join(ch for ch in cid if ch.isalnum() or ch in ("-", "_"))[:64] or "default"
+
+
+_TELEMETRY_INT_KEYS = ("compactions", "steps", "ops_steps", "strategy_steps")
+_TELEMETRY_BOOL_KEYS = ("ci_caught", "ci_failed", "ci_passed")
+_STEPS_REASON_RE = re.compile(r"\bsteps\s*=\s*(\d+)\b", re.IGNORECASE)
+
+
+def _is_finite_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _parse_optional_bool(raw: str) -> bool:
+    low = str(raw or "").strip().lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    raise argparse.ArgumentTypeError(f"Expected 'true' or 'false', got {raw!r}.")
+
+
+def _add_telemetry_cli_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--artifact-dir", default="", help="Optional artifact directory for locating scratch/.pcp_state.json")
+    parser.add_argument("--steps", type=int, default=None, help="Explicit total steps telemetry override")
+    parser.add_argument("--ops-steps", type=int, default=None, help="Explicit ops steps telemetry override")
+    parser.add_argument("--strategy-steps", type=int, default=None, help="Explicit strategy steps telemetry override")
+    parser.add_argument("--compactions", type=int, default=None, help="Explicit compactions telemetry override")
+    parser.add_argument("--ci-caught", type=_parse_optional_bool, default=None, metavar="{true,false}", help="Explicit ci_caught telemetry override")
+    parser.add_argument("--ci-failed", type=_parse_optional_bool, default=None, metavar="{true,false}", help="Explicit ci_failed telemetry override")
+    parser.add_argument("--ci-passed", type=_parse_optional_bool, default=None, metavar="{true,false}", help="Explicit ci_passed telemetry override")
+
+
+def _extract_telemetry_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in _TELEMETRY_INT_KEYS:
+        val = getattr(args, key, None)
+        if _is_finite_num(val):
+            out[key] = int(val)
+    for key in _TELEMETRY_BOOL_KEYS:
+        val = getattr(args, key, None)
+        if isinstance(val, bool):
+            out[key] = val
+    return out
+
+
+def _read_json_dict_quiet(path: pathlib.Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _extract_valid_telemetry(data: dict[str, Any]) -> dict[str, Any]:
+    """Extract only real observed telemetry fields (strict anti-fabrication)."""
+    out: dict[str, Any] = {}
+    for key in ("compactions", "steps"):
+        val = data.get(key)
+        if _is_finite_num(val):
+            out[key] = int(val)
+    ops_val = data.get("ops_steps")
+    strat_val = data.get("strategy_steps")
+    if _is_finite_num(ops_val) and _is_finite_num(strat_val):
+        ops_int = int(ops_val)
+        strat_int = int(strat_val)
+        if ops_int + strat_int > 0:
+            out["ops_steps"] = ops_int
+            out["strategy_steps"] = strat_int
+    for key in _TELEMETRY_BOOL_KEYS:
+        val = data.get(key)
+        if isinstance(val, bool):
+            out[key] = val
+    return out
+
+
+def load_pcp_telemetry(
+    conversation_id: str,
+    *,
+    search_dirs: list[pathlib.Path] | None = None,
+    artifact_dir: str = "",
+) -> dict[str, Any]:
+    """Load real observed PCP recovery telemetry for `conversation_id` (first matching JSON wins)."""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return {}
+    safe_cid = _safe_cid(cid)
+    candidates: list[pathlib.Path] = []
+    if str(artifact_dir or "").strip():
+        candidates.append(pathlib.Path(artifact_dir) / "scratch" / ".pcp_state.json")
+    app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    brain_roots: list[pathlib.Path] = [pathlib.Path(app_data)] if app_data else []
+    brain_roots.append(pathlib.Path.home() / ".gemini" / "antigravity")
+    for root in brain_roots:
+        p = root / "brain" / safe_cid / "scratch" / ".pcp_state.json"
+        if p.is_file():
+            candidates.append(p)
+    candidates.append(pathlib.Path(tempfile.gettempdir()) / f"fractalpus_pcp_state_{safe_cid}.json")
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        data = _read_json_dict_quiet(path)
+        if data is None:
+            continue
+        file_cid = str(data.get("conversation_id") or "").strip()
+        if file_cid != cid:
+            continue
+        return _extract_valid_telemetry(data)
+
+    for d in (search_dirs or []):
+        if d is None:
+            continue
+        sidecar = pathlib.Path(d) / f"manifest_telemetry_{safe_cid}.json"
+        if not sidecar.is_file():
+            continue
+        data = _read_json_dict_quiet(sidecar)
+        if data is None:
+            continue
+        convs = data.get("conversations")
+        if not isinstance(convs, list):
+            continue
+        for entry in convs:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("conversation_id") or "").strip() == cid:
+                return _extract_valid_telemetry(entry)
+    return {}
+
+
+def _merge_telemetry(
+    target: dict[str, Any],
+    source: dict[str, Any],
+    overrides: dict[str, Any] | None = None,
+) -> list[str]:
+    """Fill missing keys from `source` without clobbering, then apply explicit `overrides`."""
+    changed: list[str] = []
+    for key, val in source.items():
+        if val is None:
+            continue
+        if key not in target or target[key] is None:
+            target[key] = val
+            if key not in changed:
+                changed.append(key)
+    for key, val in (overrides or {}).items():
+        if val is None:
+            continue
+        if key not in target or target[key] != val or type(target[key]) is not type(val):
+            target[key] = val
+            if key not in changed:
+                changed.append(key)
+    return changed
+
+
+def _aggregate_child_telemetry(
+    children: list[dict[str, Any]],
+    *,
+    artifact_dir: str = "",
+) -> tuple[dict[str, Any], int]:
+    """Aggregate child telemetry across DONE.json + PCP state without fabricating missing metrics."""
+    num_buckets: dict[str, list[int]] = {k: [] for k in _TELEMETRY_INT_KEYS}
+    bool_buckets: dict[str, list[bool]] = {k: [] for k in _TELEMETRY_BOOL_KEYS}
+    children_reported = 0
+
+    for child in children:
+        cid = str(child.get("conversation_id") or "").strip()
+        raw_dp = str(child.get("done_sentinel") or "").strip()
+        done_path = pathlib.Path(raw_dp) if raw_dp else None
+        child_tel: dict[str, Any] = {}
+        if done_path is not None and done_path.is_file():
+            done_data = _read_json_dict_quiet(done_path)
+            if done_data is not None:
+                done_cid = str(done_data.get("conversation_id") or "").strip()
+                if not cid or done_cid == cid:
+                    child_tel = _extract_valid_telemetry(done_data)
+        search_dirs = [done_path.parent] if done_path is not None else []
+        if cid:
+            pcp_tel = load_pcp_telemetry(cid, search_dirs=search_dirs, artifact_dir=artifact_dir)
+            _merge_telemetry(child_tel, pcp_tel)
+        if not child_tel:
+            continue
+        children_reported += 1
+        for key in _TELEMETRY_INT_KEYS:
+            if key in child_tel and _is_finite_num(child_tel[key]):
+                num_buckets[key].append(int(child_tel[key]))
+        for key in _TELEMETRY_BOOL_KEYS:
+            if key in child_tel and isinstance(child_tel[key], bool):
+                bool_buckets[key].append(child_tel[key])
+
+    agg: dict[str, Any] = {}
+    for key in _TELEMETRY_INT_KEYS:
+        if num_buckets[key]:
+            agg[key] = sum(num_buckets[key])
+    if bool_buckets["ci_failed"]:
+        agg["ci_failed"] = any(bool_buckets["ci_failed"])
+    if bool_buckets["ci_caught"]:
+        agg["ci_caught"] = any(bool_buckets["ci_caught"])
+    if bool_buckets["ci_passed"]:
+        agg["ci_passed"] = all(bool_buckets["ci_passed"])
+    return agg, children_reported
+
+
+def _active_child_conversations(parent_cid: str, shifts_dir: pathlib.Path | None) -> list[str]:
+    """Return active child conversation IDs whose shift card names `parent_cid` as parent."""
+    pcid = str(parent_cid or "").strip()
+    if not pcid or shifts_dir is None or not shifts_dir.is_dir():
+        return []
+    retired_statuses = {"retired", "completed", "done"}
+    active: list[str] = []
+    try:
+        card_paths = sorted(shifts_dir.glob("*.json"))
+    except OSError:
+        return []
+    for card_path in card_paths:
+        card = _read_json_dict_quiet(card_path)
+        if card is None:
+            continue
+        if str(card.get("parent_conversation_id") or "").strip() != pcid:
+            continue
+        status = str(card.get("status") or "").strip().lower()
+        if status in retired_statuses or bool(card.get("retired_utc")):
+            continue
+        child_cid = str(card.get("conversation_id") or card_path.stem).strip()
+        child_slot = str(card.get("slot") or "").strip()
+        raw_dp = str(card.get("done_sentinel") or "").strip()
+        if raw_dp:
+            dp = pathlib.Path(raw_dp)
+            if dp.is_file():
+                done_ok, _ = _check_matching_done_sentinel(
+                    dp,
+                    expected_cid=child_cid,
+                    expected_slot=child_slot,
+                )
+                if done_ok:
+                    continue
+        if child_cid:
+            active.append(child_cid)
+    return active
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     spec_path = pathlib.Path(args.manifest).resolve()
     manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
@@ -1059,6 +1303,20 @@ def cmd_watch(args: argparse.Namespace) -> int:
     if not entries:
         print("[watch] No launched conversations found in manifest.", flush=True)
         return 1
+
+    raw_shifts_dir = str(getattr(args, "shifts_dir", "") or manifest.get("shifts_dir") or "").strip()
+    repo_root_hint = str(manifest.get("repo_root") or "").strip()
+    ws_hint = pathlib.Path(repo_root_hint) if repo_root_hint else None
+    if raw_shifts_dir:
+        shifts_dir: pathlib.Path | None = pathlib.Path(raw_shifts_dir).resolve()
+    else:
+        try:
+            paths_cfg = config_loader.resolve_paths(ws_hint)
+            sdir_cfg = str(paths_cfg.get("shifts_dir") or "").strip()
+            shifts_dir = pathlib.Path(sdir_cfg).resolve() if sdir_cfg else pcp_engine.resolve_shifts_dir(ws_hint)
+        except Exception:
+            shifts_dir = pcp_engine.resolve_shifts_dir(ws_hint)
+    only_done = bool(getattr(args, "only_done", False))
 
     seen_running = {e["slot"]: False for e in entries}
     idle_streaks = {e["slot"]: 0 for e in entries}
@@ -1073,7 +1331,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
             slot, cid = e["slot"], e["conversation_id"]
             st = get_conv_state(cid)
             swarm_busy = (st == "IDLE") and _has_recent_brain_or_swarm_activity(cid, grace_seconds=swarm_grace)
-            if st == "RUNNING" or swarm_busy:
+            children_busy = (st == "IDLE") and (not swarm_busy) and bool(_active_child_conversations(cid, shifts_dir))
+            if st == "RUNNING" or swarm_busy or children_busy:
                 if st == "RUNNING":
                     seen_running[slot] = True
                 idle_streaks[slot] = 0
@@ -1094,13 +1353,20 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 finished_count += 1
                 tag = "DONE"
                 newly_settled.append((slot, cid, tag))
-            elif idle_streaks[slot] >= 3:
+            elif (not only_done) and idle_streaks[slot] >= 3:
                 finished_count += 1
                 tag = "IDLE_NO_DONE"
                 newly_settled.append((slot, cid, tag))
                 idle_no_done.append((slot, cid, done_state))
             else:
-                tag = done_state if done_state in ("STALE_DONE", "INVALID_DONE") else ("swarm_active" if swarm_busy else "working")
+                if done_state in ("STALE_DONE", "INVALID_DONE"):
+                    tag = done_state
+                elif swarm_busy:
+                    tag = "swarm_active"
+                elif children_busy:
+                    tag = "children_active"
+                else:
+                    tag = "working"
             parts.append(f"{slot}:{st}/{tag}")
 
         line = " | ".join(parts)
@@ -1245,11 +1511,24 @@ def validate_json_packet(
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
-    errs = validate_json_packet(pathlib.Path(args.file), args.kind)
+    path = pathlib.Path(args.file)
+    errs = validate_json_packet(path, args.kind)
     if errs:
         print(json.dumps({"valid": False, "errors": errs}, indent=2), flush=True)
         return 1
-    print(json.dumps({"valid": True, "file": args.file, "kind": args.kind}), flush=True)
+    out: dict[str, Any] = {"valid": True, "file": args.file, "kind": args.kind}
+    if args.kind == "done":
+        data = _read_json_dict_quiet(path)
+        if data is not None:
+            cid = str(data.get("conversation_id") or "").strip()
+            artifact_dir = str(getattr(args, "artifact_dir", "") or "").strip()
+            pcp_tel = load_pcp_telemetry(cid, search_dirs=[path.parent], artifact_dir=artifact_dir)
+            overrides = _extract_telemetry_overrides(args)
+            changed = _merge_telemetry(data, pcp_tel, overrides)
+            if changed:
+                _atomic_write_json(path, data)
+                out["telemetry_recorded"] = changed
+    print(json.dumps(out), flush=True)
     return 0
 
 
@@ -1989,6 +2268,8 @@ def _run_lifecycle_action(
     no_retire: bool,
     dry_run: bool,
     archive: bool,
+    artifact_dir: str = "",
+    telemetry_overrides: dict[str, Any] | None = None,
 ) -> int:
     safe_id = _sanitize_scope_segment(shift_id, label="shift_id")
     repo_root = pathlib.Path(repo_root_arg).resolve() if repo_root_arg else pathlib.Path.cwd().resolve()
@@ -2084,6 +2365,35 @@ def _run_lifecycle_action(
         "first_three_moves": clean_moves,
     }
 
+    tel_out: dict[str, Any] = {}
+    children_tel_reported = 0
+    if action == "close-wave":
+        agg_tel, children_tel_reported = _aggregate_child_telemetry(
+            snapshot["children"],
+            artifact_dir=artifact_dir,
+        )
+        _merge_telemetry(tel_out, agg_tel, telemetry_overrides)
+        if children_tel_reported > 0:
+            handoff["active_state"]["telemetry_children_reported"] = children_tel_reported
+    else:
+        pcp_tel = load_pcp_telemetry(
+            effective_cid,
+            search_dirs=[handoff_json_path.parent],
+            artifact_dir=artifact_dir,
+        )
+        _merge_telemetry(tel_out, pcp_tel)
+        if "steps" not in tel_out and "steps" not in (telemetry_overrides or {}):
+            for reason in clean_reasons:
+                m = _STEPS_REASON_RE.search(reason)
+                if m:
+                    tel_out["steps"] = int(m.group(1))
+                    break
+        _merge_telemetry(tel_out, {}, telemetry_overrides)
+
+    for k, v in tel_out.items():
+        if v is not None:
+            handoff[k] = v
+
     if dry_run:
         with tempfile.TemporaryDirectory() as td:
             tmp_hf = pathlib.Path(td) / "SHIFT_HANDOFF.json"
@@ -2141,6 +2451,7 @@ def _run_lifecycle_action(
         "retired": retired,
         "would_retire": would_retire,
         "retire_errors": retire_errors,
+        "telemetry": tel_out,
         "snapshot": snapshot,
     }
     print(json.dumps(receipt, indent=2), flush=True)
@@ -2166,6 +2477,8 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
         no_retire=bool(args.no_retire),
         dry_run=bool(args.dry_run),
         archive=bool(args.archive),
+        artifact_dir=str(getattr(args, "artifact_dir", "") or ""),
+        telemetry_overrides=_extract_telemetry_overrides(args),
     )
 
 
@@ -2188,6 +2501,8 @@ def cmd_rotate_shift(args: argparse.Namespace) -> int:
         no_retire=bool(args.no_retire),
         dry_run=bool(args.dry_run),
         archive=bool(args.archive),
+        artifact_dir=str(getattr(args, "artifact_dir", "") or ""),
+        telemetry_overrides=_extract_telemetry_overrides(args),
     )
 
 
@@ -2443,6 +2758,8 @@ def main() -> int:
     p_watch.add_argument("--interval", type=float, default=15.0)
     p_watch.add_argument("--max-wait", type=float, default=1800.0)
     p_watch.add_argument("--swarm-idle-grace", type=float, default=900.0, help="Grace window (s) while /swarm workers or background tasks under brain/<cid> remain active")
+    p_watch.add_argument("--shifts-dir", default="", help="Override shifts index directory used to detect active child conversations")
+    p_watch.add_argument("--only-done", action="store_true", help="Suppress IDLE_NO_DONE early exits and wait until valid DONE.json or --max-wait")
     p_watch.set_defaults(func=cmd_watch)
 
     p_retire = sub.add_parser("retire")
@@ -2454,6 +2771,8 @@ def main() -> int:
     p_val = sub.add_parser("validate")
     p_val.add_argument("--kind", choices=["done", "handoff"], required=True)
     p_val.add_argument("--file", required=True)
+    p_val.add_argument("--record-telemetry", action="store_true", help="Record observed PCP telemetry into valid DONE.json (auto-enabled when telemetry exists)")
+    _add_telemetry_cli_args(p_val)
     p_val.set_defaults(func=cmd_validate)
 
     # Region B (Issue #25): Blackboard, Safe Worktree Audit & Lifecycle CLIs
@@ -2506,6 +2825,7 @@ def main() -> int:
     p_cw.add_argument("--no-retire", action="store_true")
     p_cw.add_argument("--dry-run", action="store_true")
     p_cw.add_argument("--archive", action="store_true")
+    _add_telemetry_cli_args(p_cw)
     p_cw.set_defaults(func=cmd_close_wave)
 
     p_rs = sub.add_parser("rotate-shift")
@@ -2525,6 +2845,7 @@ def main() -> int:
     p_rs.add_argument("--no-retire", action="store_true")
     p_rs.add_argument("--dry-run", action="store_true")
     p_rs.add_argument("--archive", action="store_true")
+    _add_telemetry_cli_args(p_rs)
     p_rs.set_defaults(func=cmd_rotate_shift)
 
     args = ap.parse_args()

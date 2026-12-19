@@ -46,6 +46,8 @@ def _isolate_hook_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "FRACTALPUS_CONFIG",
         "FRACTALPUS_GITHUB_REPO",
         "FRACTALPUS_LEVEL",
+        "FRACTALPUS_OPS_RUNTIME_DIR",
+        "FRACTALPUS_SHIFTS_DIR",
         "PCP_LEVEL",
         "PLUGIN_DATA",
     ):
@@ -582,6 +584,207 @@ class TestFractalTopologyGuard:
             check=False,
         )
         assert self_test.returncode == 0 and "PASS:" in self_test.stdout
+
+    def test_runtime_ops_and_shifts_dirs_allow_and_spoof_deny(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        repo = tmp_path / "runtime_repo"
+        ops = repo / ".ops"
+        ops.mkdir(parents=True)
+        cwd = str(repo)
+        ext_ops = tmp_path / "ext_ops"
+        ext_shifts = tmp_path / "ext_shifts"
+        evil_ops = tmp_path / "ext_ops_evil"
+
+        # Configure via .ops/fractalpus.json
+        (ops / "fractalpus.json").write_text(
+            json.dumps({
+                "paths": {
+                    "ops_runtime_dir": str(ext_ops),
+                    "shifts_dir": str(ext_shifts),
+                },
+            }),
+            encoding="utf-8",
+        )
+        for lvl in ("L0", "L1"):
+            ok_ops = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "write_file", "args": {"Path": str(ext_ops / "wave4" / "plan.md")}},
+            })
+            assert ok_ops == {"decision": "allow"}, f"{lvl} ext_ops denied: {ok_ops}"
+
+            ok_shifts = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "edit_file", "args": {"Path": str(ext_shifts / "index.json")}},
+            })
+            assert ok_shifts == {"decision": "allow"}, f"{lvl} ext_shifts denied: {ok_shifts}"
+
+            # Sibling-prefix spoof must be DENIED
+            deny_spoof = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "write_file", "args": {"Path": str(evil_ops / "src" / "app.py")}},
+            })
+            assert deny_spoof["decision"] == "deny", f"{lvl} spoof allowed: {deny_spoof}"
+            assert "org_bus.py launch-one --level" in deny_spoof["reason"]
+
+            # Traversal escaping ext_ops into ext_ops_evil must be DENIED
+            deny_esc = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "edit_file", "args": {"Path": str(ext_ops / ".." / "ext_ops_evil" / "src" / "app.py")}},
+            })
+            assert deny_esc["decision"] == "deny", f"{lvl} traversal allowed: {deny_esc}"
+
+            # Repo product source remains DENIED
+            deny_repo = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "app.py")}},
+            })
+            assert deny_repo["decision"] == "deny", f"{lvl} repo src allowed: {deny_repo}"
+
+        # Also verify env-var override FRACTALPUS_OPS_RUNTIME_DIR / FRACTALPUS_SHIFTS_DIR
+        (ops / "fractalpus.json").unlink()
+        env_ops = tmp_path / "env_ops"
+        env_shifts = tmp_path / "env_shifts"
+        monkeypatch.setenv("FRACTALPUS_OPS_RUNTIME_DIR", str(env_ops))
+        monkeypatch.setenv("FRACTALPUS_SHIFTS_DIR", str(env_shifts))
+        for lvl in ("L0", "L1"):
+            assert fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "write_file", "args": {"Path": str(env_ops / "manifest.json")}},
+            }) == {"decision": "allow"}
+            assert fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "write_file", "args": {"Path": str(env_shifts / "card.json")}},
+            }) == {"decision": "allow"}
+            assert fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "write_file", "args": {"Path": str(tmp_path / "env_ops_evil" / "a.py")}},
+            })["decision"] == "deny"
+
+        # Misconfigured ops_runtime_dir equal to ws_root or parent must NOT unlock repo source edits
+        monkeypatch.setenv("FRACTALPUS_OPS_RUNTIME_DIR", str(repo))
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L0",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "app.py")}},
+        })["decision"] == "deny"
+
+        monkeypatch.setenv("FRACTALPUS_OPS_RUNTIME_DIR", str(tmp_path))
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L1",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "app.py")}},
+        })["decision"] == "deny"
+
+    def test_traversal_and_backslash_product_paths_denied(self, tmp_path: Path) -> None:
+        repo = tmp_path / "trav_repo"
+        repo.mkdir()
+        cwd = str(repo)
+        bad_paths = [
+            ".ops/../src/app.py",
+            ".ops\\..\\src\\app.py",
+            "src\\app.py",
+            "hooks\\session_start.py",
+            "scripts\\org_bus.py",
+            str(repo / ".ops" / ".." / "src" / "app.py"),
+        ]
+        for lvl, expected_next in (("L0", "L1"), ("L1", "L2")):
+            for bad in bad_paths:
+                res = fractal_topology_guard.handle_payload({
+                    "cwd": cwd,
+                    "level": lvl,
+                    "toolCall": {"name": "edit_file", "args": {"Path": bad}},
+                })
+                assert res["decision"] == "deny", f"{lvl} unexpectedly allowed {bad!r}: {res}"
+                assert f"org_bus.py launch-one --level {expected_next}" in res["reason"]
+
+    def test_missing_target_path_fail_closed_for_direct_edit_tools(self, tmp_path: Path) -> None:
+        repo = tmp_path / "missing_target_repo"
+        repo.mkdir()
+        cwd = str(repo)
+        non_patch_tools = (
+            "write_file",
+            "edit_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "write_to_file",
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit",
+        )
+        for tool_name in non_patch_tools:
+            for bad_args in ({}, {"Path": ""}, {"Path": "   "}, {"Path": None}):
+                for lvl, expected_next in (("L0", "L1"), ("L1", "L2")):
+                    res = fractal_topology_guard.handle_payload({
+                        "cwd": cwd,
+                        "level": lvl,
+                        "toolCall": {"name": tool_name, "args": bad_args},
+                    })
+                    assert res["decision"] == "deny", f"{lvl} {tool_name} {bad_args}: {res}"
+                    assert f"org_bus.py launch-one --level {expected_next}" in res["reason"]
+                    assert "--auto-role-layer" in res["reason"]
+
+                ok_l2 = fractal_topology_guard.handle_payload({
+                    "cwd": cwd,
+                    "level": "L2",
+                    "toolCall": {"name": tool_name, "args": bad_args},
+                })
+                assert ok_l2 == {"decision": "allow"}, f"L2 {tool_name} {bad_args}: {ok_l2}"
+
+    def test_artifact_directory_allow_and_ws_root_guard(self, tmp_path: Path) -> None:
+        repo = tmp_path / "art_guard_repo"
+        repo.mkdir()
+        cwd = str(repo)
+        art = tmp_path / "conv_artifact"
+        art_evil = tmp_path / "conv_artifact_evil"
+
+        for lvl in ("L0", "L1"):
+            ok_art = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "artifactDirectoryPath": str(art),
+                "toolCall": {"name": "write_file", "args": {"Path": str(art / "scratch" / "plan.md")}},
+            })
+            assert ok_art == {"decision": "allow"}, f"{lvl} artifact child denied: {ok_art}"
+
+            # Sibling-prefix spoof of artifactDirectoryPath must be DENIED
+            deny_art_spoof = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "artifactDirectoryPath": str(art),
+                "toolCall": {"name": "write_file", "args": {"Path": str(art_evil / "src" / "app.py")}},
+            })
+            assert deny_art_spoof["decision"] == "deny"
+
+            # artifactDirectoryPath == ws_root must NOT allow writing src/app.py
+            deny_eq = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "artifactDirectoryPath": cwd,
+                "toolCall": {"name": "write_file", "args": {"Path": str(repo / "src" / "app.py")}},
+            })
+            assert deny_eq["decision"] == "deny", f"{lvl} artifact==ws_root allowed src/app.py: {deny_eq}"
+            assert "org_bus.py launch-one --level" in deny_eq["reason"]
+
+            # artifactDirectoryPath == parent(ws_root) must NOT allow writing src/app.py
+            deny_parent = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "artifactDirectoryPath": str(tmp_path),
+                "toolCall": {"name": "write_file", "args": {"Path": str(repo / "src" / "app.py")}},
+            })
+            assert deny_parent["decision"] == "deny", f"{lvl} artifact==parent allowed src/app.py: {deny_parent}"
 
 
 # =============================================================================

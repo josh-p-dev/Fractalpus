@@ -52,13 +52,20 @@ def test_required_done_keys_match_schema() -> None:
         "completed_utc",
         "gh_issue_updated",
     }
-    assert set(org_bus.REQUIRED_DONE_KEYS) == expected
+    assert set(org_bus.STRICT_REQUIRED_DONE_KEYS) == expected
     assert set(schema["required"]) == expected
+    assert set(org_bus.REQUIRED_DONE_KEYS) == {
+        "slot",
+        "status",
+        "conversation_id",
+        "deliverable_path",
+        "completed_utc",
+    }
 
 
 def test_validate_done_accepts_complete_packet(tmp_path: pathlib.Path) -> None:
     done_path, _ = _write_valid_done(tmp_path)
-    errs = org_bus.validate_json_packet(done_path, "done")
+    errs = org_bus.validate_json_packet(done_path, "done", strict=True)
     assert errs == []
 
 
@@ -71,14 +78,28 @@ def test_validate_done_rejects_missing_required_key(tmp_path: pathlib.Path, miss
     data = json.loads(done_path.read_text(encoding="utf-8"))
     data.pop(missing_key)
     done_path.write_text(json.dumps(data), encoding="utf-8")
-    errs = org_bus.validate_json_packet(done_path, "done")
+    errs = org_bus.validate_json_packet(done_path, "done", strict=True)
     assert f"missing_required_key:{missing_key}" in errs
 
 
 def test_validate_done_rejects_non_bool_gh_issue_updated(tmp_path: pathlib.Path) -> None:
     done_path, _ = _write_valid_done(tmp_path, gh_issue_updated="true")
-    errs = org_bus.validate_json_packet(done_path, "done")
+    errs = org_bus.validate_json_packet(done_path, "done", strict=True)
     assert "invalid_or_non_bool:gh_issue_updated" in errs
+
+
+def test_validate_done_legacy_compat(tmp_path: pathlib.Path) -> None:
+    done_path, _ = _write_valid_done(tmp_path)
+    data = json.loads(done_path.read_text(encoding="utf-8"))
+    for k in ("role", "level", "model", "gh_issue_updated"):
+        data.pop(k, None)
+    done_path.write_text(json.dumps(data), encoding="utf-8")
+    assert org_bus.validate_json_packet(done_path, "done") == []
+    strict_errs = org_bus.validate_json_packet(done_path, "done", strict=True)
+    assert "missing_required_key:role" in strict_errs
+    data["schema_version"] = 2
+    done_path.write_text(json.dumps(data), encoding="utf-8")
+    assert "missing_required_key:role" in org_bus.validate_json_packet(done_path, "done")
 
 
 def test_get_conv_state_uses_bounded_timeout(monkeypatch: pytest.MonkeyPatch) -> None:

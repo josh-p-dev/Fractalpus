@@ -338,7 +338,8 @@ VALID_DONE_STATUSES = frozenset({"completed", "blocked", "handoff_requested"})
 VALID_TRIGGER_LEVELS = frozenset({"yellow", "red", "phase_boundary", "emergency_recovery"})
 VALID_VERIFICATION_TIERS = frozenset({"unit_verified", "live_verified"})
 
-REQUIRED_DONE_KEYS = (
+REQUIRED_DONE_KEYS = ("slot", "status", "conversation_id", "deliverable_path", "completed_utc")
+STRICT_REQUIRED_DONE_KEYS = (
     "slot",
     "role",
     "level",
@@ -2573,14 +2574,35 @@ def assess_done_honesty(path: pathlib.Path, data: dict[str, Any]) -> dict[str, A
     }
 
 
+def _is_strict_done_schema_version(val: Any) -> bool:
+    if isinstance(val, bool) or val is None:
+        return False
+    if isinstance(val, (int, float)):
+        return val >= 2
+    s = str(val).strip()
+    if not s:
+        return False
+    try:
+        return float(s.split(".", 1)[0]) >= 2
+    except ValueError:
+        return False
+
+
 def validate_done_sentinel(
     path: pathlib.Path,
     *,
     expected_cid: str = "",
     expected_slot: str = "",
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Full DONE.json validation returning errors, non-fatal honesty warnings, and signal_first score."""
-    errs = validate_json_packet(path, "done", expected_cid=expected_cid, expected_slot=expected_slot)
+    errs = validate_json_packet(
+        path,
+        "done",
+        expected_cid=expected_cid,
+        expected_slot=expected_slot,
+        strict=strict,
+    )
     data = _read_json_dict_quiet(path) if path.is_file() else None
     honesty = assess_done_honesty(path, data) if data is not None else {
         "warnings": [],
@@ -2612,6 +2634,7 @@ def validate_json_packet(
     *,
     expected_cid: str = "",
     expected_slot: str = "",
+    strict: bool = False,
 ) -> list[str]:
     errs: list[str] = []
     try:
@@ -2620,7 +2643,13 @@ def validate_json_packet(
         return [f"invalid_json: {exc}"]
     if not isinstance(data, dict):
         return ["root must be a JSON object"]
-    req = REQUIRED_HANDOFF_KEYS if kind == "handoff" else REQUIRED_DONE_KEYS
+    enforce_strict = kind != "handoff" and (
+        strict or _is_strict_done_schema_version(data.get("schema_version"))
+    )
+    if kind == "handoff":
+        req = REQUIRED_HANDOFF_KEYS
+    else:
+        req = STRICT_REQUIRED_DONE_KEYS if enforce_strict else REQUIRED_DONE_KEYS
     for k in req:
         if k not in data:
             errs.append(f"missing_required_key:{k}")
@@ -2640,10 +2669,15 @@ def validate_json_packet(
         if not isinstance(moves, list) or len(moves) < 3 or not all(_is_nonempty_str(m) for m in moves):
             errs.append("first_three_moves must be a list of at least 3 non-empty moves")
     else:
-        for k in ("slot", "role", "level", "model", "conversation_id", "deliverable_path"):
+        str_keys = (
+            ("slot", "role", "level", "model", "conversation_id", "deliverable_path")
+            if enforce_strict
+            else ("slot", "conversation_id", "deliverable_path")
+        )
+        for k in str_keys:
             if not _is_nonempty_str(data.get(k)):
                 errs.append(f"invalid_or_empty_string:{k}")
-        if not isinstance(data.get("gh_issue_updated"), bool):
+        if enforce_strict and not isinstance(data.get("gh_issue_updated"), bool):
             errs.append("invalid_or_non_bool:gh_issue_updated")
         if str(data.get("status") or "") not in VALID_DONE_STATUSES:
             errs.append(f"invalid_done_status:{data.get('status')!r}")
@@ -2706,7 +2740,7 @@ def validate_json_packet(
 def cmd_validate(args: argparse.Namespace) -> int:
     path = pathlib.Path(args.file)
     if args.kind == "done":
-        report = validate_done_sentinel(path)
+        report = validate_done_sentinel(path, strict=bool(getattr(args, "strict", False)))
         if not report["valid"]:
             print(json.dumps(report, indent=2), flush=True)
             return 1
@@ -3376,6 +3410,7 @@ def main() -> int:
     p_val = sub.add_parser("validate", allow_abbrev=False)
     p_val.add_argument("--kind", choices=["done", "handoff"], required=True)
     p_val.add_argument("--file", required=True)
+    p_val.add_argument("--strict", action="store_true", help="Enforce strict 9-key DONE.json schema (role, level, model, gh_issue_updated)")
     p_val.add_argument("--record-telemetry", action="store_true", help="Record observed PCP telemetry into valid DONE.json (auto-enabled when telemetry exists)")
     _add_telemetry_cli_args(p_val)
     p_val.set_defaults(func=cmd_validate)

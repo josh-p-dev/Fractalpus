@@ -5,7 +5,7 @@ Enforcer: [`scripts/org_bus.py`](../../scripts/org_bus.py) (`validate_json_packe
 
 ## Required Keys
 
-Every `DONE.json` closeout packet MUST contain all 9 required keys:
+Every strict v2 `DONE.json` closeout packet (`validate --kind done --strict` or `schema_version >= 2`) MUST contain all 9 required keys. Legacy callers without `--strict` remain backward-compatible with the 5-key subset (`slot`, `status`, `conversation_id`, `deliverable_path`, `completed_utc`).
 
 | Key | Type | Constraint |
 | --- | --- | --- |

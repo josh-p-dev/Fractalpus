@@ -546,11 +546,38 @@ def _sanitize_pins(
     return out
 
 
+def _resolve_card_model(
+    level_key: str,
+    role_key: str,
+    *,
+    explicit_model: str = "",
+    ws: Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> str:
+    """Resolve an explicit non-empty model string for a PCP shift card."""
+    explicit = str(explicit_model or "").strip()
+    if explicit:
+        return config_loader.resolve_model(
+            level_key, explicit=explicit, role=role_key, cwd=ws, cfg=cfg
+        )
+    try:
+        resolved = config_loader.resolve_model(
+            level_key, role=role_key, cwd=ws, cfg=cfg
+        )
+    except ValueError:
+        resolved = ""
+    if resolved:
+        return resolved
+    fb_models = config_loader._FALLBACK_DEFAULTS["models"]
+    return str(fb_models.get(level_key) or fb_models.get("l2") or "").strip()
+
+
 def mint_shift_card(
     *,
     conversation_id: str = "",
     level: str = "l1",
     role: str = "coordinator",
+    model: str = "",
     slot: str = "",
     title: str = "",
     parent_conversation_id: str = "",
@@ -573,12 +600,15 @@ def mint_shift_card(
     ws = resolve_workspace_root(workspace_root)
     now = _utc_now()
     lvl_norm = normalize_level(level, strict=True) if str(level or "").strip() else "l1"
+    role_norm = normalize_role(role)
+    model_val = _resolve_card_model(lvl_norm, role_norm, explicit_model=model, ws=ws)
     budgets = _resolve_shift_budgets(ws)
     card: dict[str, Any] = {
         "schema_version": "1.0",
         "conversation_id": str(conversation_id or "").strip(),
         "level": lvl_norm.upper() if lvl_norm != "worker" else "worker",
-        "role": normalize_role(role),
+        "role": role_norm,
+        "model": model_val,
         "slot": str(slot or "").strip(),
         "title": str(title or "").strip(),
         "parent_conversation_id": str(parent_conversation_id or "").strip(),
@@ -620,6 +650,7 @@ def mint_shift_card(
             "workspace_root": card["workspace_root"],
             "level": card["level"],
             "role": card["role"],
+            "model": card["model"],
             "slot": card["slot"],
             "epic_issue": card["epic_issue"],
             "ticket_issue": card["ticket_issue"],
@@ -731,6 +762,12 @@ def resolve_shift_card(
             continue
         if ws is not None and not resolved_data.get("workspace_root"):
             resolved_data["workspace_root"] = str(ws)
+        if not str(resolved_data.get("model") or "").strip():
+            eff_lvl = normalize_level(resolved_data.get("level"), default="l1") or "l1"
+            eff_role = normalize_role(resolved_data.get("role"), default="coordinator")
+            resolved_data["model"] = _resolve_card_model(
+                eff_lvl, eff_role, ws=ws, cfg=org_cfg
+            )
         return resolved_data, source, resolved_path
 
     # Interactive fallback (zero manual setup for manually opened sessions)
@@ -742,6 +779,7 @@ def resolve_shift_card(
         "conversation_id": cid,
         "level": def_lvl.upper() if def_lvl != "worker" else "worker",
         "role": def_role,
+        "model": _resolve_card_model(def_lvl, def_role, ws=ws, cfg=org_cfg),
         "slot": "interactive_session",
         "title": "",
         "parent_conversation_id": "",
@@ -1216,6 +1254,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         conversation_id=cid,
         level=args.level,
         role=args.role,
+        model=args.model,
         slot=args.slot,
         title=args.title,
         parent_conversation_id=parent,
@@ -1454,6 +1493,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init = sub.add_parser("init", help="Mint or update a per-shift PCP card")
     p_init.add_argument("--level", default="L1")
     p_init.add_argument("--role", default="coordinator")
+    p_init.add_argument("--model", default="", help="Explicit model id for this shift card")
     p_init.add_argument("--slot", default="")
     p_init.add_argument("--title", default="")
     p_init.add_argument("--conversation-id", default="")

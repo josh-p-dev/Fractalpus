@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fractalpus.dev/schemas/done.schema.json",
+  "title": "Fractalpus DONE.json Closeout Schema",
+  "description": "Strict closeout metadata contract enforced by scripts/org_bus.py validate --kind done.",
+  "type": "object",
+  "required": [
+    "slot",
+    "role",
+    "level",
+    "model",
+    "status",
+    "conversation_id",
+    "deliverable_path",
+    "completed_utc",
+    "gh_issue_updated"
+  ],
+  "properties": {
+    "slot": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique slot identifier for the executed shift or task."
+    },
+    "role": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Role lens assigned to the conversation (e.g., builder, verifier, chief_of_staff)."
+    },
+    "level": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Org tier level (L0, L1, L2, L3)."
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Model identifier used by this conversation."
+    },
+    "status": {
+      "type": "string",
+      "enum": ["completed", "blocked", "handoff_requested"],
+      "description": "Terminal status of the shift."
+    },
+    "conversation_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Exact conversation ID matching pcp_card.json / manifest entry."
+    },
+    "deliverable_path": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Path to the non-empty deliverable artifact (e.g., deliverable.md)."
+    },
+    "completed_utc": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601 UTC timestamp of closeout."
+    },
+    "gh_issue_updated": {
+      "type": "boolean",
+      "description": "Whether the bound GitHub Issue was transitioned/updated."
+    },
+    "summary": {
+      "type": "string"
+    },
+    "l3_subagents_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "independent_verifier_used": {
+      "type": "boolean"
+    },
+    "delegation_mode": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}

@@ -286,7 +286,7 @@ Registered in [`../hooks.json`](../hooks.json) under `PreInvocation` and `PreToo
 3. **Strict 3-Tier Hard-Enforced Fan-Out Lock (Wave 3 / `v1.1.0`):** `hooks/fractal_topology_guard.py` reminds coordinators on `PreInvocation` and **hard-blocks `swarm{action:"add"}` at `L0` and `L1`**:
    - `L0` spawns `L1` via `scripts/org_bus.py launch-one --level L1 ...` (**hard-blocked from flat `swarm{action:"add"}`**)
    - `L1` spawns `L2` via `scripts/org_bus.py launch-one --level L2 ...` (**hard-blocked from flat `swarm{action:"add"}`**)
-   - `L2` spawns intra-L2 workers via `swarm{action:"add"}` (`workspace:"inherit"`) — **strictly at `L2` ONLY**
+   - `L2` spawns intra-L2 workers via `swarm{action:"add"}` (`workspace:"inherit"`) — **strictly at L2 ONLY**
    - Bounded operational work at `L0` uses `/ops-delegate` (`org_bus.py --level L1 --role chief_of_staff`).
 4. **Non-`add` Swarm Actions Allowed:** Coordinators can always call `swarm` `status`, `kill`, `model`, `title`, etc.
 5. **Per-Repo Opt-Out / Customization:** Override `topology.forbid_direct_code_edits_at` or set `"enforce_topology_hook": false` in `.ops/fractalpus.json` for single-agent micro-repos.

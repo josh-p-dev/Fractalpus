@@ -1,0 +1,1098 @@
+"""DRY Role + LevelN Post-Compaction Prompt (PCP) Engine (pure Python stdlib).
+
+Composes minimal, zero-duplication post-compaction recovery prompts from reusable
+base layers + per-shift cards + dynamic mid-shift pins:
+
+  Layer Stack:
+    1. `<PLUGIN_ROOT>/pcp/base.md`              (universal org invariants)
+    2. `<PLUGIN_ROOT>/pcp/levels/<level>.md`    (l0 | l1 | l2 | worker)
+    3. `<PLUGIN_ROOT>/pcp/roles/<role>.md`      (coordinator | researcher | builder | skeptic)
+    4. `<repo>/.ops/pcp/project.md`             (optional project overlay from /init-org)
+    5. Card `custom_layers`                     (optional per-shift extra files or inline notes)
+    6. Live Shift Card bindings                 (slot, parent_cid, brief, manifests, deliverables)
+    7. Dynamic `custom_pins`                    (mid-shift breadcrumbs via `pcp_engine.py pin`)
+    8. `[SHIFT_ROTATION_TRIGGER]`               (auto-appended on Checkpoint #2+ / threshold)
+
+Also provides:
+  - The canonical O(1)-stat / incremental-byte-offset Antigravity `transcript.jsonl`
+    `CHECKPOINT` scanner (with transcript-generation fingerprinting, UTF-8 BOM handling,
+    strict `status == "DONE"`, and decoupled event identity — zero false positives on prose!).
+  - The canonical `.ops/MISSION.json` authority & live-board path resolver shared by
+    `session_start.py` and `pcp_engine.py` (enforcing canonical repo equality & containment).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+import config_loader  # noqa: E402
+
+VALID_LEVELS = ("l0", "l1", "l2", "worker")
+VALID_ROLES = ("coordinator", "researcher", "builder", "skeptic")
+MAX_PCP_CHARS = int(config_loader.resolve_shift_budgets().get("max_pcp_chars", 8192))
+MAX_SINGLE_PIN_CHARS = int(config_loader.resolve_shift_budgets().get("max_single_pin_chars", 400))
+MAX_PINS_BLOCK_CHARS = int(config_loader.resolve_shift_budgets().get("max_pins_block_chars", 1600))
+DEFAULT_ROTATION_COMPACTIONS = int(config_loader.resolve_shift_budgets().get("pcp_rotation_compactions", 2))
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def resolve_plugin_root() -> Path:
+    env_root = os.environ.get("PLUGIN_ROOT", "").strip()
+    if env_root:
+        p = Path(env_root)
+        if (p / "pcp").is_dir():
+            return p
+    return Path(__file__).resolve().parent.parent
+
+
+def path_is_within(child: Path, parent: Path) -> bool:
+    try:
+        c = os.path.normcase(str(child.resolve()))
+        p = os.path.normcase(str(parent.resolve()))
+        return c == p or c.startswith(p + os.sep)
+    except OSError:
+        return False
+
+
+def paths_equal(a: Path, b: Path) -> bool:
+    try:
+        return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
+    except OSError:
+        return False
+
+
+def resolve_workspace_root(
+    cwd: str | Path | None = None,
+    workspace_paths: list[str] | None = None,
+) -> Path | None:
+    candidates: list[Path] = []
+    if cwd:
+        candidates.append(Path(cwd))
+    if isinstance(workspace_paths, list):
+        for item in workspace_paths:
+            if isinstance(item, str) and item.strip():
+                candidates.append(Path(item))
+    if not candidates:
+        candidates.append(Path.cwd())
+
+    for start in candidates:
+        try:
+            cur = start.resolve()
+        except OSError:
+            continue
+        if cur.is_file():
+            cur = cur.parent
+        for anc in (cur, *cur.parents):
+            if (anc / ".ops").is_dir() or (anc / ".git").exists():
+                return anc
+    try:
+        return candidates[0].resolve()
+    except OSError:
+        return None
+
+
+def load_org_config(ws_root: Path | None) -> dict[str, Any]:
+    return config_loader.load_config(ws_root)
+
+
+def validate_mission_authority(mission: Any, workspace_root: Path) -> tuple[bool, str]:
+    """Strict lifecycle + exact canonical repo scope + typed supersession check."""
+    if not isinstance(mission, dict):
+        return False, "invalid_mission_object"
+
+    status_raw = mission.get("status")
+    if not isinstance(status_raw, str):
+        return False, "invalid_status_type"
+    status = status_raw.strip().lower()
+    if status != "active":
+        return False, f"inactive_status:{status or 'missing'}"
+
+    if "superseded_by" in mission:
+        sup = mission["superseded_by"]
+        if sup is not None:
+            if isinstance(sup, str):
+                if sup.strip():
+                    return False, f"superseded_by:{sup.strip()}"
+            else:
+                return False, f"invalid_superseded_by_type:{type(sup).__name__}"
+
+    rev = mission.get("revision")
+    if rev is not None and (isinstance(rev, bool) or not isinstance(rev, int) or rev < 1):
+        return False, f"invalid_revision:{rev!r}"
+
+    scope_raw = mission.get("scope_repo")
+    if not isinstance(scope_raw, str) or not scope_raw.strip():
+        return False, "missing_scope_repo"
+    scope_path = Path(scope_raw.strip())
+    if not scope_path.is_absolute():
+        scope_path = (workspace_root / scope_path).resolve()
+    else:
+        try:
+            scope_path = scope_path.resolve()
+        except OSError:
+            return False, f"unresolvable_scope_repo:{scope_raw}"
+
+    # Require exact canonical repository equality (never allow parent or child repo spoofing!)
+    if not paths_equal(workspace_root, scope_path):
+        return False, f"scope_mismatch:{scope_raw}"
+
+    return True, "ok"
+
+
+def resolve_validated_board_path(ws_root: Path) -> tuple[Path | None, str]:
+    """Single canonical `.ops/CURRENT.md` / `current_state_path` resolver with containment check."""
+    ops_dir = ws_root / ".ops"
+    if not ops_dir.is_dir():
+        return None, "missing_ops_dir"
+
+    cfg = load_org_config(ws_root)
+    raw = (cfg.get("paths") or {}).get("current_state_path") or cfg.get("current_state_path")
+    if isinstance(raw, str) and raw.strip():
+        cand = Path(raw.strip())
+        resolved = cand if cand.is_absolute() else (ws_root / cand)
+    else:
+        resolved = ops_dir / "CURRENT.md"
+
+    try:
+        real = resolved.resolve()
+    except OSError:
+        return None, "unresolvable_board_path"
+    if not path_is_within(real, ws_root):
+        return None, "board_path_escapes_workspace"
+    if not real.is_file():
+        return None, "missing_board_file"
+    return real, "ok"
+
+
+def normalize_level(raw: str | None, default: str = "l0") -> str:
+    val = str(raw or "").strip().lower()
+    if val in VALID_LEVELS:
+        return val
+    if val in ("0", "level0", "level-0"):
+        return "l0"
+    if val in ("1", "level1", "level-1"):
+        return "l1"
+    if val in ("2", "level2", "level-2"):
+        return "l2"
+    if val in ("swarm", "swarm_worker", "specialist"):
+        return "worker"
+    return default
+
+
+def normalize_role(raw: str | None, default: str = "coordinator") -> str:
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    cleaned = "".join(ch for ch in val if ch.isalnum() or ch in ("-", "_"))
+    return cleaned or default
+
+
+def infer_level_and_role(slot: str = "", tags: list[str] | None = None, title: str = "") -> tuple[str, str]:
+    blob = f"{slot} {' '.join(tags or [])} {title}".lower()
+    if any(tok in blob for tok in ("l2", "level2", "level-2")):
+        level = "l2"
+    elif any(tok in blob for tok in ("l1", "level1", "level-1")):
+        level = "l1"
+    elif any(tok in blob for tok in ("l0", "level0", "level-0")):
+        level = "l0"
+    elif "worker" in blob or "swarm-worker" in blob:
+        level = "worker"
+    else:
+        level = "l1"
+
+    if any(tok in blob for tok in ("skeptic", "audit", "redteam", "red-team", "qa")):
+        role = "skeptic"
+    elif any(tok in blob for tok in ("recon", "research", "forensic", "archaeolog", "investigat")):
+        role = "researcher"
+    elif any(tok in blob for tok in ("build", "impl", "prototype", "code", "fix", "patch")):
+        role = "builder"
+    else:
+        role = "coordinator"
+    return level, role
+
+
+def resolve_shifts_dir(
+    ws_root: Path | None,
+    explicit_shifts_dir: str | Path | None = None,
+    org_cfg: dict[str, Any] | None = None,
+) -> Path:
+    if explicit_shifts_dir:
+        return Path(explicit_shifts_dir).resolve()
+    cfg = org_cfg if org_cfg is not None else load_org_config(ws_root)
+    paths_cfg = cfg.get("paths") or {}
+    sdir_cfg = str(paths_cfg.get("shifts_dir") or "").strip()
+    if sdir_cfg:
+        return Path(sdir_cfg)
+    rt = str(paths_cfg.get("ops_runtime_dir") or cfg.get("ops_runtime_dir") or "").strip()
+    if rt:
+        return Path(rt) / "shifts"
+    if ws_root is not None:
+        return ws_root / ".ops" / "shifts"
+    pdata = os.environ.get("PLUGIN_DATA", "").strip()
+    if pdata:
+        return Path(pdata) / "shifts"
+    return Path(tempfile.gettempdir()) / "fractalpus_shifts"
+
+
+def _atomic_write_json(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(obj, indent=2) + "\n")
+        os.replace(tmp, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_json_safe(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _sanitize_pins(pins: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for raw in pins or []:
+        s = str(raw).strip()
+        if not s:
+            continue
+        if len(s) > MAX_SINGLE_PIN_CHARS:
+            s = s[: MAX_SINGLE_PIN_CHARS - 3].rstrip() + "..."
+        if s not in out:
+            out.append(s)
+    return out
+
+
+def mint_shift_card(
+    *,
+    conversation_id: str = "",
+    level: str = "l1",
+    role: str = "coordinator",
+    slot: str = "",
+    title: str = "",
+    parent_conversation_id: str = "",
+    workspace_root: str | Path | None = None,
+    brief_file: str = "",
+    child_manifest: str = "",
+    deliverable_path: str = "",
+    done_sentinel: str = "",
+    handoff_file: str = "",
+    epic_issue: str | int = "",
+    ticket_issue: str | int = "",
+    custom_layers: list[str] | None = None,
+    custom_pins: list[str] | None = None,
+    output_card: str | Path | None = None,
+    shifts_dir: str | Path | None = None,
+    artifact_dir: str | Path | None = None,
+    strict_index: bool = False,
+) -> tuple[dict[str, Any], list[Path]]:
+    """Mint and persist a per-shift PCP card. Raises on index write failure if strict_index=True."""
+    ws = resolve_workspace_root(workspace_root)
+    now = _utc_now()
+    lvl_norm = normalize_level(level)
+    card: dict[str, Any] = {
+        "schema_version": "1.0",
+        "conversation_id": str(conversation_id or "").strip(),
+        "level": lvl_norm.upper() if lvl_norm != "worker" else "worker",
+        "role": normalize_role(role),
+        "slot": str(slot or "").strip(),
+        "title": str(title or "").strip(),
+        "parent_conversation_id": str(parent_conversation_id or "").strip(),
+        "workspace_root": str(ws) if ws else "",
+        "brief_file": str(brief_file or "").strip(),
+        "child_manifest": str(child_manifest or "").strip(),
+        "deliverable_path": str(deliverable_path or "").strip(),
+        "done_sentinel": str(done_sentinel or "").strip(),
+        "handoff_file": str(handoff_file or "").strip(),
+        "epic_issue": str(epic_issue or "").strip(),
+        "ticket_issue": str(ticket_issue or "").strip(),
+        "custom_layers": [str(x).strip() for x in (custom_layers or []) if str(x).strip()],
+        "custom_pins": _sanitize_pins(custom_pins),
+        "created_utc": now,
+        "updated_utc": now,
+    }
+
+    written: list[Path] = []
+    if output_card:
+        p = Path(output_card).resolve()
+        _atomic_write_json(p, card)
+        written.append(p)
+    if artifact_dir:
+        p = Path(artifact_dir).resolve() / "scratch" / "pcp_card.json"
+        _atomic_write_json(p, card)
+        written.append(p)
+    if card["conversation_id"]:
+        sdir = resolve_shifts_dir(ws, explicit_shifts_dir=shifts_dir)
+        idx_path = sdir / f"{card['conversation_id']}.json"
+        try:
+            _atomic_write_json(idx_path, card)
+            written.append(idx_path)
+        except OSError as exc:
+            if strict_index:
+                raise RuntimeError(f"Failed to persist shift card index at {idx_path}: {exc}") from exc
+            sys.stderr.write(f"[pcp_engine] warning: failed to write shift index {idx_path}: {exc}\n")
+    return card, written
+
+
+def _card_matches_identity(card: dict[str, Any], cid: str, ws: Path | None) -> bool:
+    card_cid = str(card.get("conversation_id") or "").strip()
+    if cid and card_cid and card_cid != cid:
+        return False
+    card_ws = str(card.get("workspace_root") or "").strip()
+    if ws is not None and card_ws:
+        try:
+            if not paths_equal(Path(card_ws), ws):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def resolve_shift_card(
+    *,
+    conversation_id: str = "",
+    artifact_dir: str | Path | None = None,
+    cwd: str | Path | None = None,
+    workspace_paths: list[str] | None = None,
+    explicit_card: str | Path | None = None,
+) -> tuple[dict[str, Any], str, Path | None]:
+    ws = resolve_workspace_root(cwd, workspace_paths)
+    org_cfg = load_org_config(ws)
+    cid = str(conversation_id or "").strip()
+
+    candidates: list[tuple[str, Path, bool]] = []
+    if explicit_card:
+        candidates.append(("explicit_card", Path(explicit_card), False))
+    if artifact_dir:
+        candidates.append(("artifact_scratch_card", Path(artifact_dir) / "scratch" / "pcp_card.json", True))
+    if cid:
+        rt = str((org_cfg.get("paths") or {}).get("ops_runtime_dir") or org_cfg.get("ops_runtime_dir") or "").strip()
+        if rt:
+            candidates.append(("ops_runtime_shift_index", Path(rt) / "shifts" / f"{cid}.json", True))
+        if ws is not None:
+            candidates.append(("repo_ops_shift_index", ws / ".ops" / "shifts" / f"{cid}.json", True))
+        pdata = os.environ.get("PLUGIN_DATA", "").strip()
+        if pdata:
+            candidates.append(("plugin_data_shift_index", Path(pdata) / "shifts" / f"{cid}.json", True))
+
+    for source, path, enforce_identity in candidates:
+        data = _read_json_safe(path)
+        if data is None:
+            continue
+        if enforce_identity and not _card_matches_identity(data, cid, ws):
+            continue
+        if ws is not None and not data.get("workspace_root"):
+            data["workspace_root"] = str(ws)
+        return data, source, path
+
+    # Interactive fallback (zero manual setup for manually opened sessions)
+    idef = org_cfg.get("interactive_defaults") or {}
+    def_lvl = normalize_level(idef.get("level") or org_cfg.get("default_interactive_level"), default="l0")
+    def_role = normalize_role(idef.get("role") or org_cfg.get("default_interactive_role"), default="coordinator")
+    fallback: dict[str, Any] = {
+        "schema_version": "1.0",
+        "conversation_id": cid,
+        "level": def_lvl.upper() if def_lvl != "worker" else "worker",
+        "role": def_role,
+        "slot": "interactive_session",
+        "title": "",
+        "parent_conversation_id": "",
+        "workspace_root": str(ws) if ws else "",
+        "brief_file": "",
+        "child_manifest": "",
+        "deliverable_path": "",
+        "done_sentinel": "",
+        "handoff_file": "",
+        "custom_layers": [],
+        "custom_pins": [],
+    }
+    return fallback, "interactive_default", None
+
+
+def get_rotation_compaction_threshold(ws_root: Path | None) -> int:
+    sb = config_loader.resolve_shift_budgets(ws_root)
+    val = sb.get("pcp_rotation_compactions")
+    if isinstance(val, (int, float)) and int(val) >= 1:
+        return int(val)
+    return DEFAULT_ROTATION_COMPACTIONS
+
+
+def _compute_prefix_fingerprint(path: Path, prefix_len: int) -> str:
+    """Hash an exact `prefix_len`-byte prefix (<= 4096 B) to detect truncation/regrowth at any file size."""
+    n = max(0, min(int(prefix_len), 4096))
+    if n == 0:
+        return ""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(n)
+        if len(head) < n:
+            return ""
+        return f"{n}:{hashlib.sha256(head).hexdigest()[:16]}"
+    except OSError:
+        return ""
+
+
+def _prefix_fingerprint_matches(path: Path, prev_fingerprint: str) -> bool:
+    if not prev_fingerprint or ":" not in prev_fingerprint:
+        return True
+    len_s, expected_hex = prev_fingerprint.split(":", 1)
+    if not len_s.isdigit():
+        return True
+    n = int(len_s)
+    if n <= 0:
+        return True
+    cur = _compute_prefix_fingerprint(path, n)
+    return cur == f"{n}:{expected_hex}"
+
+
+def scan_transcript_checkpoints(
+    transcript_path: str | Path | None,
+    *,
+    last_offset: int = 0,
+    known_ids: list[str] | None = None,
+    prev_fingerprint: str = "",
+) -> dict[str, Any]:
+    """O(1)-stat / incremental-byte-offset scan for exact Antigravity CHECKPOINT records.
+
+    Hardened against:
+      - Ordinary chat prose mentioning "compaction" / "CHECKPOINT" (zero false positives)
+      - Transcript truncation & regrowth to equal/greater byte length (exact prefix fingerprint reset)
+      - UTF-8 BOM-prefixed lines
+      - Unfinished `status == "RUNNING"` checkpoints (requires strict `status == "DONE"`)
+      - Missing `step_index` (uses decoupled string event IDs `step:<N>` or `off:<pos>:<hash>`)
+    """
+    existing_ids = list(dict.fromkeys(str(x) for x in (known_ids or []) if str(x)))
+    result: dict[str, Any] = {
+        "exists": False,
+        "size_bytes": 0,
+        "fingerprint": prev_fingerprint,
+        "replaced": False,
+        "new_offset": int(last_offset),
+        "checkpoint_ids": list(existing_ids),
+        "new_checkpoint_ids": [],
+        "latest_step_index": None,
+        "checkpoint_count": len(existing_ids),
+        "bytes_scanned": 0,
+    }
+    if not transcript_path:
+        return result
+    p = Path(transcript_path)
+    try:
+        st = p.stat()
+    except OSError:
+        return result
+
+    result["exists"] = True
+    result["size_bytes"] = st.st_size
+
+    start_offset = int(last_offset)
+    replaced = False
+    if start_offset < 0 or st.st_size < start_offset or not _prefix_fingerprint_matches(p, prev_fingerprint):
+        # Transcript was truncated, replaced, or rewritten: reset offset AND known IDs together!
+        start_offset = 0
+        existing_ids = []
+        replaced = True
+    result["replaced"] = replaced
+
+    if st.st_size == start_offset and not replaced:
+        return result
+
+    try:
+        with p.open("rb") as fh:
+            fh.seek(start_offset)
+            chunk = fh.read()
+    except OSError:
+        return result
+
+    if not chunk:
+        result["new_offset"] = start_offset
+        result["checkpoint_ids"] = existing_ids
+        result["checkpoint_count"] = len(existing_ids)
+        result["fingerprint"] = _compute_prefix_fingerprint(p, start_offset)
+        return result
+
+    last_nl = chunk.rfind(b"\n")
+    if last_nl == -1:
+        result["new_offset"] = start_offset
+        result["checkpoint_ids"] = existing_ids
+        result["checkpoint_count"] = len(existing_ids)
+        return result
+
+    complete = chunk[: last_nl + 1]
+    result["bytes_scanned"] = len(complete)
+    new_offset = start_offset + len(complete)
+    result["new_offset"] = new_offset
+    # Anchor fingerprint to the exact complete prefix (up to 4096 B) so future appends never mismatch!
+    if replaced or not prev_fingerprint:
+        result["fingerprint"] = _compute_prefix_fingerprint(p, min(new_offset, 4096))
+    else:
+        result["fingerprint"] = prev_fingerprint
+
+    known_set = set(existing_ids)
+    discovered: list[str] = []
+    latest_step: int | None = None
+    line_pos = start_offset
+
+    for raw_line in complete.splitlines(keepends=True):
+        line_len = len(raw_line)
+        if b"CHECKPOINT" in raw_line:
+            cleaned = raw_line.lstrip(b"\xef\xbb\xbf")
+            try:
+                obj = json.loads(cleaned.decode("utf-8", errors="replace"))
+            except Exception:
+                obj = None
+            if (
+                isinstance(obj, dict)
+                and obj.get("source") == "SYSTEM"
+                and obj.get("type") == "CHECKPOINT"
+                and str(obj.get("status") or "").upper() == "DONE"
+            ):
+                raw_idx = obj.get("step_index")
+                if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+                    cp_id = f"step:{raw_idx}"
+                    latest_step = raw_idx
+                else:
+                    lh = hashlib.sha256(cleaned).hexdigest()[:10]
+                    cp_id = f"off:{line_pos}:{lh}"
+                if cp_id not in known_set:
+                    known_set.add(cp_id)
+                    existing_ids.append(cp_id)
+                    discovered.append(cp_id)
+        line_pos += line_len
+
+    result["checkpoint_ids"] = existing_ids
+    result["new_checkpoint_ids"] = discovered
+    result["latest_step_index"] = latest_step
+    result["checkpoint_count"] = len(existing_ids)
+    return result
+
+
+def count_transcript_checkpoints(transcript_path: str | Path | None) -> int:
+    return int(scan_transcript_checkpoints(transcript_path, last_offset=0, known_ids=[])["checkpoint_count"])
+
+
+def _read_text_layer(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        txt = path.read_text(encoding="utf-8-sig", errors="replace").strip()
+        return txt or None
+    except OSError:
+        return None
+
+
+def _discover_active_current_md(ws_root: Path | None) -> str | None:
+    if ws_root is None:
+        return None
+    mission_path = ws_root / ".ops" / "MISSION.json"
+    if not mission_path.is_file():
+        return None
+    mission = _read_json_safe(mission_path)
+    ok, _ = validate_mission_authority(mission, ws_root)
+    if not ok:
+        return None
+    board, status = resolve_validated_board_path(ws_root)
+    return str(board) if status == "ok" and board is not None else None
+
+
+def render_pcp(
+    *,
+    card: dict[str, Any],
+    card_source: str = "card",
+    plugin_root: Path | None = None,
+    workspace_root: Path | None = None,
+    checkpoint_count: int = 1,
+    checkpoint_step: int | None = None,
+    rotation_threshold: int | None = None,
+    output_format: str = "markdown",
+) -> dict[str, Any]:
+    proot = plugin_root or resolve_plugin_root()
+    ws = workspace_root or resolve_workspace_root(card.get("workspace_root") or None)
+    level_key = normalize_level(card.get("level"), default="l0")
+    role_key = normalize_role(card.get("role"), default="coordinator")
+    rot_thresh = rotation_threshold if rotation_threshold is not None else get_rotation_compaction_threshold(ws)
+
+    # Ordered (label, text, priority) tuples: priority=1 core layers, priority=2 custom extra layers
+    layer_blocks: list[tuple[str, str, int]] = []
+
+    if txt := _read_text_layer(proot / "pcp" / "base.md"):
+        layer_blocks.append(("plugin:pcp/base.md", txt, 1))
+    if txt := _read_text_layer(proot / "pcp" / "levels" / f"{level_key}.md"):
+        layer_blocks.append((f"plugin:pcp/levels/{level_key}.md", txt, 1))
+    if ws is not None:
+        if txt := _read_text_layer(ws / ".ops" / "pcp" / "levels" / f"{level_key}.md"):
+            layer_blocks.append((f"repo:.ops/pcp/levels/{level_key}.md", txt, 1))
+    if txt := _read_text_layer(proot / "pcp" / "roles" / f"{role_key}.md"):
+        layer_blocks.append((f"plugin:pcp/roles/{role_key}.md", txt, 1))
+    if ws is not None:
+        if txt := _read_text_layer(ws / ".ops" / "pcp" / "roles" / f"{role_key}.md"):
+            layer_blocks.append((f"repo:.ops/pcp/roles/{role_key}.md", txt, 1))
+        if txt := _read_text_layer(ws / ".ops" / "pcp" / "project.md"):
+            layer_blocks.append(("repo:.ops/pcp/project.md", txt, 1))
+
+    active_cfg = config_loader.load_config(ws, plugin_root=proot)
+    layer_blocks = [
+        (lbl, config_loader.render_template_vars(txt, cwd=ws, cfg=active_cfg), pri)
+        for lbl, txt, pri in layer_blocks
+    ]
+
+    for idx, entry in enumerate(card.get("custom_layers") or []):
+        s = str(entry).strip()
+        if not s:
+            continue
+        ep = Path(s)
+        if not ep.is_absolute() and ws is not None:
+            cand = ws / ep
+            if cand.is_file():
+                ep = cand
+        if ep.is_file():
+            if txt := _read_text_layer(ep):
+                layer_blocks.append((f"custom_file:{ep.name}", txt, 2))
+        else:
+            layer_blocks.append((f"custom_inline:{idx + 1}", f"## Custom Shift Layer #{idx + 1}\n{s}", 2))
+
+    # Build strictly bounded priority tail: Active Shift Context + Clamped Pins + Rotation Trigger
+    tail_sections: list[str] = []
+    ctx_lines = ["## Active Shift Context (Verify On Disk Before Acting)"]
+    field_map = (
+        ("Conversation ID", card.get("conversation_id")),
+        ("Level / Role", f"{level_key.upper() if level_key != 'worker' else 'worker'} / {role_key}"),
+        ("Slot", card.get("slot")),
+        ("Title", card.get("title")),
+        ("GitHub Epic", f"#{card['epic_issue']}" if str(card.get("epic_issue") or "").strip().lstrip("#") else ""),
+        ("GitHub Ticket", f"#{card['ticket_issue']}" if str(card.get("ticket_issue") or "").strip().lstrip("#") else ""),
+        ("Parent Conversation", card.get("parent_conversation_id")),
+        ("Workspace Root", str(ws) if ws else card.get("workspace_root")),
+        ("Brief File", card.get("brief_file")),
+        ("Child Manifest", card.get("child_manifest")),
+        ("Deliverable Path", card.get("deliverable_path")),
+        ("DONE Sentinel", card.get("done_sentinel")),
+        ("Shift Handoff Packet", card.get("handoff_file")),
+        ("Live Mission Board", _discover_active_current_md(ws)),
+    )
+    for label, val in field_map:
+        if val:
+            ctx_lines.append(f"- **{label}:** `{val}`")
+    tail_sections.append("\n".join(ctx_lines))
+
+    raw_pins = _sanitize_pins(card.get("custom_pins"))
+    if raw_pins:
+        pin_lines = ["## Dynamic Mid-Shift Pins (Highest-Priority Breadcrumbs)"]
+        used = len(pin_lines[0])
+        dropped_pins = 0
+        for i, pin in enumerate(raw_pins, 1):
+            line = f"{i}. {pin}"
+            if used + len(line) + 1 > MAX_PINS_BLOCK_CHARS:
+                dropped_pins = len(raw_pins) - (i - 1)
+                break
+            pin_lines.append(line)
+            used += len(line) + 1
+        if dropped_pins:
+            pin_lines.append(f"...[{dropped_pins} additional pin(s) omitted to stay within {MAX_PINS_BLOCK_CHARS}B pin budget]")
+        tail_sections.append("\n".join(pin_lines))
+
+    rotation_triggered = checkpoint_count >= rot_thresh
+    if rotation_triggered:
+        tail_sections.append(
+            f"## [SHIFT_ROTATION_TRIGGER] — Compaction #{checkpoint_count} (Threshold >= {rot_thresh})\n"
+            "**Excellent work. Your shift is over. The mission continues.**\n"
+            f"This conversation has crossed `{checkpoint_count}` compaction cycles. Do NOT launch brand-new multi-hour workstreams here:\n"
+            "1. Finish or cleanly stabilize your current atomic step and re-verify live git/file/child state on disk.\n"
+            "2. Retire any intra-conversation `/swarm` workers (`swarm{action:\"kill\"}`).\n"
+            "3. Run `/shift-handoff` to seal a lossless `SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` "
+            "(verbatim intent, Honesty Ladder receipts, active PIDs/children, rejected-path mini-graveyard, unsanitized unresolved tensions, cold-start Move #1).\n"
+            "4. Notify your parent coordinator (or Founder at L0) so Shift N+1 can take the baton cleanly before retiring this shift."
+        )
+
+    level_disp = level_key.upper() if level_key != "worker" else "worker"
+    slot_disp = card.get("slot") or "interactive"
+    step_bit = f" | checkpoint_step={checkpoint_step}" if checkpoint_step is not None else ""
+    org_name = str(active_cfg.get("org_name") or "Fractalpus").upper()
+    if output_format == "codex":
+        header = f"# [{org_name} CROSS-HARNESS PCP | level={level_disp} | role={role_key} | slot={slot_disp}]"
+    else:
+        header = (
+            f"[{org_name} POST-COMPACTION PROMPT (PCP) | level={level_disp} | role={role_key} | "
+            f"slot={slot_disp} | compaction=#{checkpoint_count}{step_bit} | source={card_source}]"
+        )
+
+    tail_text = "\n\n".join(tail_sections)
+    # Reserve space strictly for header + tail first so output NEVER exceeds MAX_PCP_CHARS!
+    overhead = len(header) + len(tail_text) + 4
+    mid_budget = max(0, MAX_PCP_CHARS - overhead)
+
+    layers_requested = [lbl for lbl, _, _ in layer_blocks]
+    layers_retained: list[str] = []
+    retained_texts: list[str] = []
+    used_mid = 0
+    truncated = False
+
+    # Include core priority-1 layers first, then priority-2 custom layers within exact budget
+    for lbl, txt, _ in sorted(layer_blocks, key=lambda x: x[2]):
+        sep = 2 if retained_texts else 0
+        if used_mid + sep + len(txt) <= mid_budget:
+            retained_texts.append(txt)
+            layers_retained.append(lbl)
+            used_mid += sep + len(txt)
+        else:
+            rem = mid_budget - used_mid - sep
+            if rem > 120:
+                snippet = txt[: rem - 32].rstrip() + "\n...[layer truncated for budget]"
+                retained_texts.append(snippet)
+                layers_retained.append(f"{lbl}(truncated)")
+                used_mid += sep + len(snippet)
+            truncated = True
+
+    middle_text = "\n\n".join(retained_texts)
+    full_text = f"{header}\n\n{middle_text}\n\n{tail_text}" if middle_text else f"{header}\n\n{tail_text}"
+    if len(full_text) > MAX_PCP_CHARS:
+        full_text = full_text[:MAX_PCP_CHARS]
+        truncated = True
+
+    return {
+        "text": full_text,
+        "level": level_disp,
+        "role": role_key,
+        "slot": slot_disp,
+        "card_source": card_source,
+        "layers_requested": layers_requested,
+        "layers_loaded": layers_retained,
+        "checkpoint_count": checkpoint_count,
+        "rotation_threshold": rot_thresh,
+        "rotation_triggered": rotation_triggered,
+        "chars": len(full_text),
+        "approx_tokens": max(1, len(full_text) // 4),
+        "truncated": truncated,
+    }
+
+
+def _save_updated_card(
+    card: dict[str, Any],
+    *,
+    existing_path: Path | None,
+    explicit_card: str | Path | None,
+    artifact_dir: str | Path | None,
+    ws_root: Path | None,
+) -> Path:
+    card["updated_utc"] = _utc_now()
+    if explicit_card:
+        target = Path(explicit_card).resolve()
+    elif artifact_dir:
+        target = Path(artifact_dir).resolve() / "scratch" / "pcp_card.json"
+    elif existing_path is not None:
+        target = existing_path
+    else:
+        cid = str(card.get("conversation_id") or "").strip()
+        if cid:
+            target = resolve_shifts_dir(ws_root) / f"{cid}.json"
+        else:
+            target = resolve_shifts_dir(ws_root) / "interactive_card.json"
+    _atomic_write_json(target, card)
+    return target
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    cid = args.conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    parent = args.parent_cid or ""
+    card, written = mint_shift_card(
+        conversation_id=cid,
+        level=args.level,
+        role=args.role,
+        slot=args.slot,
+        title=args.title,
+        parent_conversation_id=parent,
+        workspace_root=args.cwd,
+        brief_file=args.brief_file,
+        child_manifest=args.child_manifest,
+        deliverable_path=args.deliverable_path,
+        done_sentinel=args.done_sentinel,
+        handoff_file=args.handoff_file,
+        epic_issue=args.epic,
+        ticket_issue=args.issue,
+        custom_layers=args.custom_layer,
+        custom_pins=args.pin,
+        output_card=args.output_card,
+        shifts_dir=args.shifts_dir,
+        artifact_dir=args.artifact_dir,
+        strict_index=True,
+    )
+    print(json.dumps({"card": card, "written_paths": [str(p) for p in written]}, indent=2))
+    return 0
+
+
+def cmd_pin(args: argparse.Namespace) -> int:
+    cid = args.conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    ws = resolve_workspace_root(args.cwd)
+    card, source, existing_path = resolve_shift_card(
+        conversation_id=cid,
+        artifact_dir=args.artifact_dir,
+        cwd=args.cwd,
+        explicit_card=args.card,
+    )
+    pins = list(card.get("custom_pins") or [])
+    if args.clear:
+        pins = []
+    if args.remove is not None:
+        idx = args.remove - 1
+        if 0 <= idx < len(pins):
+            pins.pop(idx)
+        else:
+            print(json.dumps({"error": f"Pin index {args.remove} out of range (1..{len(pins)})"}), file=sys.stderr)
+            return 1
+    for note in args.note:
+        cleaned = note.strip()
+        if len(cleaned) > MAX_SINGLE_PIN_CHARS:
+            print(
+                json.dumps({"error": f"Pin exceeds {MAX_SINGLE_PIN_CHARS} chars ({len(cleaned)}). Keep pins crisp."}),
+                file=sys.stderr,
+            )
+            return 1
+        if cleaned and cleaned not in pins:
+            pins.append(cleaned)
+    card["custom_pins"] = pins
+    saved = _save_updated_card(
+        card,
+        existing_path=existing_path,
+        explicit_card=args.card,
+        artifact_dir=args.artifact_dir,
+        ws_root=ws,
+    )
+    print(json.dumps({"saved_to": str(saved), "previous_source": source, "custom_pins": pins}, indent=2))
+    return 0
+
+
+def cmd_render(args: argparse.Namespace) -> int:
+    cid = args.conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    ws = resolve_workspace_root(args.cwd)
+    card, source, _ = resolve_shift_card(
+        conversation_id=cid,
+        artifact_dir=args.artifact_dir,
+        cwd=args.cwd,
+        explicit_card=args.card,
+    )
+    if args.level:
+        lvl = normalize_level(args.level)
+        card["level"] = lvl.upper() if lvl != "worker" else "worker"
+    if args.role:
+        card["role"] = normalize_role(args.role)
+    if args.slot:
+        card["slot"] = args.slot
+    res = render_pcp(
+        card=card,
+        card_source=source,
+        workspace_root=ws,
+        checkpoint_count=args.checkpoint_count,
+        rotation_threshold=args.rotation_threshold,
+        output_format="codex" if args.format == "codex" else "markdown",
+    )
+    if args.format == "json":
+        print(json.dumps(res, indent=2))
+    else:
+        print(res["text"])
+    return 0
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    cid = args.conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    ws = resolve_workspace_root(args.cwd)
+    card, source, path = resolve_shift_card(
+        conversation_id=cid,
+        artifact_dir=args.artifact_dir,
+        cwd=args.cwd,
+        explicit_card=args.card,
+    )
+    res = render_pcp(card=card, card_source=source, workspace_root=ws, checkpoint_count=args.checkpoint_count)
+    out = {
+        "card_source": source,
+        "card_path": str(path) if path else None,
+        "workspace_root": str(ws) if ws else None,
+        "plugin_root": str(resolve_plugin_root()),
+        "level": res["level"],
+        "role": res["role"],
+        "slot": res["slot"],
+        "layers_requested": res["layers_requested"],
+        "layers_loaded": res["layers_loaded"],
+        "chars": res["chars"],
+        "approx_tokens": res["approx_tokens"],
+        "truncated": res["truncated"],
+        "rotation_threshold": res["rotation_threshold"],
+        "custom_pins": card.get("custom_pins", []),
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def _run_self_test() -> int:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "demo_repo"
+        (root / ".ops" / "pcp").mkdir(parents=True)
+        (root / ".ops" / "MISSION.json").write_text(
+            json.dumps({"status": "active", "scope_repo": ".", "revision": 1, "superseded_by": None}),
+            encoding="utf-8",
+        )
+        (root / ".ops" / "CURRENT.md").write_text("# Live Board\nShip cleanly.", encoding="utf-8")
+        (root / ".ops" / "pcp" / "project.md").write_text(
+            "## Project Overlay — Demo\n- Locked language: Rust.\n", encoding="utf-8"
+        )
+        art = Path(td) / "artifact_dir"
+
+        # 1. Interactive fallback + project overlay + validated mission board
+        card0, src0, _ = resolve_shift_card(conversation_id="conv-interactive", cwd=root)
+        assert src0 == "interactive_default" and card0["level"] == "L0"
+        r0 = render_pcp(card=card0, card_source=src0, workspace_root=root, checkpoint_count=1)
+        assert "Locked language: Rust." in r0["text"] and r0["chars"] <= MAX_PCP_CHARS
+
+        # 2. Mint shift card + identity check rejects mismatched artifact card
+        mint_shift_card(
+            conversation_id="conv-l1-shift2", level="L1", role="builder", slot="l1_core_shift2",
+            parent_conversation_id="conv-l0-boss", workspace_root=root,
+            custom_pins=["Keep tracked repo read-only"], output_card=root / "out" / "pcp_card.json",
+            strict_index=True,
+        )
+        # Write a mismatched conversation's card into artifact scratch -> MUST be ignored!
+        (art / "scratch").mkdir(parents=True, exist_ok=True)
+        (art / "scratch" / "pcp_card.json").write_text(
+            json.dumps({"conversation_id": "other-conv", "level": "L2", "role": "skeptic", "workspace_root": str(root)}),
+            encoding="utf-8",
+        )
+        card1, src1, _ = resolve_shift_card(conversation_id="conv-l1-shift2", artifact_dir=art, cwd=root)
+        assert src1 == "repo_ops_shift_index" and card1["level"] == "L1", (src1, card1)
+
+        # 3. Strict MAX_PCP_CHARS invariant even with huge pins (regression for Astra P1 #8!)
+        big_card = dict(card1, custom_pins=[f"pin-{i}-" + ("x" * 900) for i in range(15)])
+        r_big = render_pcp(card=big_card, card_source="test", workspace_root=root, checkpoint_count=2)
+        assert r_big["chars"] <= MAX_PCP_CHARS, f"Exceeded cap: {r_big['chars']}"
+        assert "[SHIFT_ROTATION_TRIGGER]" in r_big["text"]
+        assert "Locked language: Rust." in r_big["text"]
+
+        # 4. Exact JSONL CHECKPOINT scanner regressions (Astra P1 #5 & #6!):
+        #    - ignores prose, ignores status=RUNNING, decodes UTF-8 BOM, handles missing step_index
+        #      without suppressing subsequent step 99, AND resets on truncate+regrow to equal length!
+        tr = Path(td) / "transcript.jsonl"
+        tr.write_bytes(
+            b"\xef\xbb\xbf"
+            + (json.dumps({"step_index": 1, "source": "USER", "type": "USER_INPUT", "content": "CHECKPOINT compaction"}) + "\n").encode()
+            + (json.dumps({"step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT", "status": "RUNNING", "content": "in progress"}) + "\n").encode()
+            + (json.dumps({"source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "missing step idx"}) + "\n").encode()
+        )
+        s1 = scan_transcript_checkpoints(tr, last_offset=0, known_ids=[])
+        assert s1["checkpoint_count"] == 1 and len(s1["new_checkpoint_ids"]) == 1, s1
+        with tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 99, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "real step 99"}) + "\n")
+        s2 = scan_transcript_checkpoints(tr, last_offset=s1["new_offset"], known_ids=s1["checkpoint_ids"], prev_fingerprint=s1["fingerprint"])
+        assert s2["checkpoint_count"] == 2 and s2["new_checkpoint_ids"] == ["step:99"], s2
+
+        # Truncate and regrow to EXACT SAME byte length with a brand-new checkpoint!
+        orig_len = tr.stat().st_size
+        base_new = json.dumps({"step_index": 19, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "new transcript"}) + "\n"
+        pad_len = max(0, orig_len - len(base_new.encode()) - 60)
+        filler = json.dumps({"step_index": 0, "source": "USER", "type": "USER_INPUT", "content": "p" * pad_len}) + "\n"
+        new_bytes = (filler + base_new).encode()
+        if len(new_bytes) < orig_len:
+            filler = json.dumps({"step_index": 0, "source": "USER", "type": "USER_INPUT", "content": "p" * (pad_len + orig_len - len(new_bytes))}) + "\n"
+            new_bytes = (filler + base_new).encode()
+        tr.write_bytes(new_bytes)
+        s3 = scan_transcript_checkpoints(tr, last_offset=s2["new_offset"], known_ids=s2["checkpoint_ids"], prev_fingerprint=s2["fingerprint"])
+        assert s3["replaced"] is True and s3["new_checkpoint_ids"] == ["step:19"], s3
+
+        # 5. Mission authority rejects parent/child spoofing & non-string superseded_by (Astra P1 #3!)
+        assert validate_mission_authority({"status": "active", "scope_repo": "..", "superseded_by": None}, root)[0] is False
+        assert validate_mission_authority({"status": "active", "scope_repo": ".", "superseded_by": 123}, root)[0] is False
+        assert validate_mission_authority({"status": "active", "scope_repo": ".", "superseded_by": None}, root)[0] is True
+
+    print("PASS: all hardened pcp_engine checks verified (DRY layers, identity lock, <=8192B cap, BOM/RUNNING/missing-step/regrow scanner, exact scope authority).")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Fractalpus DRY Role + LevelN Post-Compaction Prompt (PCP) Engine")
+    ap.add_argument("--self-test", action="store_true")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_init = sub.add_parser("init", help="Mint or update a per-shift PCP card")
+    p_init.add_argument("--level", default="L1")
+    p_init.add_argument("--role", default="coordinator")
+    p_init.add_argument("--slot", default="")
+    p_init.add_argument("--title", default="")
+    p_init.add_argument("--conversation-id", default="")
+    p_init.add_argument("--parent-cid", default="")
+    p_init.add_argument("--cwd", default="")
+    p_init.add_argument("--brief-file", default="")
+    p_init.add_argument("--child-manifest", default="")
+    p_init.add_argument("--deliverable-path", default="")
+    p_init.add_argument("--done-sentinel", default="")
+    p_init.add_argument("--handoff-file", default="")
+    p_init.add_argument("--epic", default="", help="GitHub Epic issue number owned by or parenting this shift")
+    p_init.add_argument("--issue", default="", help="GitHub Ticket issue number owned by this shift")
+    p_init.add_argument("--custom-layer", action="append", default=[])
+    p_init.add_argument("--pin", action="append", default=[])
+    p_init.add_argument("--output-card", default="")
+    p_init.add_argument("--shifts-dir", default="")
+    p_init.add_argument("--artifact-dir", default="")
+    p_init.set_defaults(func=cmd_init)
+
+    p_pin = sub.add_parser("pin", help="Pin or edit dynamic post-compaction breadcrumbs on the active shift card")
+    p_pin.add_argument("note", nargs="*", help="Pin note(s) to append")
+    p_pin.add_argument("--remove", type=int, default=None, help="1-based index of pin to remove")
+    p_pin.add_argument("--clear", action="store_true", help="Clear all existing pins first")
+    p_pin.add_argument("--conversation-id", default="")
+    p_pin.add_argument("--artifact-dir", default="")
+    p_pin.add_argument("--cwd", default="")
+    p_pin.add_argument("--card", default="")
+    p_pin.set_defaults(func=cmd_pin)
+
+    p_render = sub.add_parser("render", help="Compile and print the DRY PCP prompt stack")
+    p_render.add_argument("--format", choices=["markdown", "codex", "json"], default="markdown")
+    p_render.add_argument("--level", default="")
+    p_render.add_argument("--role", default="")
+    p_render.add_argument("--slot", default="")
+    p_render.add_argument("--checkpoint-count", type=int, default=1)
+    p_render.add_argument("--rotation-threshold", type=int, default=None)
+    p_render.add_argument("--conversation-id", default="")
+    p_render.add_argument("--artifact-dir", default="")
+    p_render.add_argument("--cwd", default="")
+    p_render.add_argument("--card", default="")
+    p_render.set_defaults(func=cmd_render)
+
+    p_insp = sub.add_parser("inspect", help="Inspect resolved shift card, layers, and token budget")
+    p_insp.add_argument("--checkpoint-count", type=int, default=1)
+    p_insp.add_argument("--conversation-id", default="")
+    p_insp.add_argument("--artifact-dir", default="")
+    p_insp.add_argument("--cwd", default="")
+    p_insp.add_argument("--card", default="")
+    p_insp.set_defaults(func=cmd_inspect)
+
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return _run_self_test()
+    if not getattr(args, "func", None):
+        ap.print_help()
+        return 2
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

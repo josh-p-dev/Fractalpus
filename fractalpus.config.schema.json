@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/josh-p-dev/Fractalpus/fractalpus.config.schema.json",
+  "title": "Fractalpus Configuration",
+  "description": "Single-source-of-truth configuration for Fractalpus multi-level agent orchestration (L0/L1/L2/worker), model routing, bans, shift budgets, GitHub board integration, opt-in peer swarms, and safety rails.",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "$schema": { "type": "string" },
+    "schema_version": { "type": "string", "default": "1.0" },
+    "org_name": { "type": "string", "default": "Fractalpus" },
+    "antigravity_project_id": { "type": "string", "default": "" },
+    "models": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "l0": { "type": "string", "description": "Default executive coordinator model (L0)." },
+        "l1": { "type": "string", "description": "Default mission coordinator model (L1)." },
+        "l2": { "type": "string", "description": "Default scoped execution lead model (L2)." },
+        "worker": { "type": "string", "description": "Default swarm worker model." },
+        "subagent": { "type": "string", "description": "Default leaf subagent model." },
+        "peer_sniper": { "type": "string", "description": "Default cross-harness peer sniper/reviewer model." },
+        "peer_sniper_effort": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "xhigh", "max"],
+          "default": "high"
+        },
+        "allowed_l0_models": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "allowed_child_models": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "allowed_peer_sniper_models": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "aliases": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Optional shorthand alias -> canonical model slug map."
+        }
+      }
+    },
+    "banned_models": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "universal_substrings": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Case-insensitive substrings banned across all levels including L0."
+        },
+        "child_only_substrings": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Case-insensitive substrings banned strictly below L0."
+        }
+      }
+    },
+    "shift_budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "yellow_steps": { "type": "integer", "minimum": 1 },
+        "red_steps": { "type": "integer", "minimum": 1 },
+        "yellow_age_hours": { "type": "number", "minimum": 0 },
+        "red_age_hours": { "type": "number", "minimum": 0 },
+        "yellow_transcript_mb": { "type": "number", "minimum": 0 },
+        "red_transcript_mb": { "type": "number", "minimum": 0 },
+        "pcp_rotation_compactions": { "type": "integer", "minimum": 1 },
+        "red_compactions": { "type": "integer", "minimum": 1 },
+        "max_pcp_chars": { "type": "integer", "minimum": 512 },
+        "max_single_pin_chars": { "type": "integer", "minimum": 40 },
+        "max_pins_block_chars": { "type": "integer", "minimum": 120 },
+        "max_current_chars": { "type": "integer", "minimum": 256 }
+      }
+    },
+    "paths": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree_root": { "type": "string" },
+        "ops_runtime_dir": { "type": "string" },
+        "current_state_path": { "type": "string", "default": ".ops/CURRENT.md" },
+        "shifts_dir": { "type": "string" }
+      }
+    },
+    "interactive_defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "level": { "type": "string", "enum": ["l0", "l1", "l2", "worker"] },
+        "role": { "type": "string" }
+      }
+    },
+    "github_board": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repo": { "type": "string" },
+        "area_labels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string" },
+              "color": { "type": "string" },
+              "description": { "type": "string" }
+            }
+          }
+        },
+        "require_issue_binding": { "type": "boolean", "default": true }
+      }
+    },
+    "peer_swarms": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "required": ["owner_label"],
+        "properties": {
+          "name": { "type": "string" },
+          "roles": { "type": "array", "items": { "type": "string" } },
+          "owner_label": { "type": "string" },
+          "min_ready_feature_tickets": { "type": "integer", "minimum": 1 },
+          "relay_issue": { "type": ["integer", "string", "null"] }
+        }
+      }
+    },
+    "safety_rails": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "forbidden_path_patterns": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "max_staged_blob_mb": { "type": "number", "minimum": 1, "default": 50 },
+        "block_force_push": { "type": "boolean", "default": true },
+        "block_no_verify": { "type": "boolean", "default": true },
+        "block_direct_main_push": { "type": "boolean", "default": true },
+        "block_rm_rf_worktree": { "type": "boolean", "default": true },
+        "block_kill_by_name": { "type": "boolean", "default": true }
+      }
+    }
+  }
+}

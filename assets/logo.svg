@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <!-- Clean 128x128 transparent-background high-contrast L0->L1->L2 fractal swarm emblem (~12% margin) -->
+  <g stroke="#38BDF8" stroke-width="4" stroke-linecap="round" opacity="0.9">
+    <line x1="64" y1="24" x2="34" y2="62"/>
+    <line x1="64" y1="24" x2="94" y2="62"/>
+    <line x1="34" y1="62" x2="22" y2="100"/>
+    <line x1="34" y1="62" x2="48" y2="100"/>
+    <line x1="94" y1="62" x2="80" y2="100"/>
+    <line x1="94" y1="62" x2="106" y2="100"/>
+    <line x1="34" y1="62" x2="94" y2="62" stroke-dasharray="5 5" opacity="0.65"/>
+  </g>
+  <!-- L0 Apex -->
+  <circle cx="64" cy="24" r="11" fill="#F59E0B" stroke="#0F172A" stroke-width="3"/>
+  <!-- L1 Domain Leads -->
+  <circle cx="34" cy="62" r="9.5" fill="#38BDF8" stroke="#0F172A" stroke-width="3"/>
+  <circle cx="94" cy="62" r="9.5" fill="#38BDF8" stroke="#0F172A" stroke-width="3"/>
+  <!-- L2 Execution / Recon Leads -->
+  <circle cx="22" cy="100" r="7" fill="#34D399" stroke="#0F172A" stroke-width="2.5"/>
+  <circle cx="48" cy="100" r="7" fill="#34D399" stroke="#0F172A" stroke-width="2.5"/>
+  <circle cx="80" cy="100" r="7" fill="#34D399" stroke="#0F172A" stroke-width="2.5"/>
+  <circle cx="106" cy="100" r="7" fill="#34D399" stroke="#0F172A" stroke-width="2.5"/>
+</svg>

@@ -1,0 +1,74 @@
+{
+  "$schema": "../fractalpus.config.schema.json",
+  "schema_version": "1.0",
+  "org_name": "Fractalpus",
+  "preset_name": "frontier-heavy",
+  "description": "Maximum reasoning depth across L0, L1, and L2 for gnarly architecture redesigns, formal/math proofs, security audits, or complex root-cause investigations. Higher token cost, tighter shift rotations.",
+  "models": {
+    "l0": "gemini-4-neon-high",
+    "l1": "gemini-4-neon-high",
+    "l2": "gemini-4-neon-medium",
+    "worker": "gemini-helium-high",
+    "subagent": "gemini-helium-medium",
+    "peer_sniper": "gpt-6.3-astra",
+    "peer_sniper_effort": "xhigh",
+    "allowed_l0_models": [
+      "gemini-4-neon-high"
+    ],
+    "allowed_child_models": [
+      "gemini-4-neon-high",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-low",
+      "gemini-helium-high",
+      "gemini-helium-medium",
+      "gemini-helium-low"
+    ],
+    "allowed_peer_sniper_models": [
+      "gpt-6.3-astra"
+    ],
+    "aliases": {}
+  },
+  "banned_models": {
+    "universal_substrings": [
+      "carbon",
+      "flash_lite",
+      "flash-lite"
+    ],
+    "child_only_substrings": []
+  },
+  "shift_budgets": {
+    "yellow_steps": 120,
+    "red_steps": 220,
+    "yellow_age_hours": 3.0,
+    "red_age_hours": 6.0,
+    "yellow_transcript_mb": 3.5,
+    "red_transcript_mb": 8.0,
+    "pcp_rotation_compactions": 2,
+    "red_compactions": 3,
+    "max_pcp_chars": 8192,
+    "max_single_pin_chars": 400,
+    "max_pins_block_chars": 1600,
+    "max_current_chars": 4096
+  },
+  "paths": {
+    "worktree_root": ".ops/worktrees",
+    "ops_runtime_dir": "",
+    "current_state_path": ".ops/CURRENT.md",
+    "shifts_dir": ""
+  },
+  "github_board": {
+    "repo": "",
+    "area_labels": [],
+    "require_issue_binding": true
+  },
+  "peer_swarms": [],
+  "safety_rails": {
+    "forbidden_path_patterns": [],
+    "max_staged_blob_mb": 50,
+    "block_force_push": true,
+    "block_no_verify": true,
+    "block_direct_main_push": true,
+    "block_rm_rf_worktree": true,
+    "block_kill_by_name": true
+  }
+}

@@ -1,0 +1,81 @@
+{
+  "$schema": "../fractalpus.config.schema.json",
+  "schema_version": "1.0",
+  "org_name": "Fractalpus",
+  "preset_name": "balanced",
+  "description": "Default balanced L0 -> L1 -> L2 topology: strong executive orchestrator at L0, mid-tier domain leads at L1, fast high-reasoning deep workers at L2, and economical specialist workers.",
+  "models": {
+    "l0": "gemini-4-neon-high",
+    "l1": "gemini-4-neon-medium",
+    "l2": "gemini-helium-high",
+    "worker": "gemini-helium-medium",
+    "subagent": "gemini-helium-medium",
+    "peer_sniper": "gpt-6.3-astra",
+    "peer_sniper_effort": "high",
+    "allowed_l0_models": [
+      "gemini-4-neon-high"
+    ],
+    "allowed_child_models": [
+      "gemini-4-neon-medium",
+      "gemini-4-neon-low",
+      "gemini-helium-high",
+      "gemini-helium-medium",
+      "gemini-helium-low"
+    ],
+    "allowed_peer_sniper_models": [
+      "gpt-6.3-astra"
+    ],
+    "aliases": {}
+  },
+  "banned_models": {
+    "universal_substrings": [
+      "carbon",
+      "neon-xhigh",
+      "flash_lite",
+      "flash-lite",
+      "claude",
+      "anthropic",
+      "opus",
+      "sonnet",
+      "haiku"
+    ],
+    "child_only_substrings": [
+      "neon-high"
+    ]
+  },
+  "shift_budgets": {
+    "yellow_steps": 160,
+    "red_steps": 280,
+    "yellow_age_hours": 4.0,
+    "red_age_hours": 8.0,
+    "yellow_transcript_mb": 4.0,
+    "red_transcript_mb": 10.0,
+    "pcp_rotation_compactions": 2,
+    "red_compactions": 4,
+    "max_pcp_chars": 8192,
+    "max_single_pin_chars": 400,
+    "max_pins_block_chars": 1600,
+    "max_current_chars": 4096
+  },
+  "paths": {
+    "worktree_root": ".ops/worktrees",
+    "ops_runtime_dir": "",
+    "current_state_path": ".ops/CURRENT.md",
+    "shifts_dir": ""
+  },
+  "github_board": {
+    "repo": "",
+    "area_labels": [],
+    "require_issue_binding": true
+  },
+  "peer_swarms": [],
+  "safety_rails": {
+    "forbidden_path_patterns": [],
+    "max_staged_blob_mb": 50,
+    "block_force_push": true,
+    "block_no_verify": true,
+    "block_direct_main_push": true,
+    "block_rm_rf_worktree": true,
+    "block_kill_by_name": true
+  }
+}

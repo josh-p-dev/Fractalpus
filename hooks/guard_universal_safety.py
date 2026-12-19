@@ -1,0 +1,278 @@
+"""Universal cross-project PreToolUse safety hook (< 25 ms pure Python stdlib).
+
+Project-agnostic: zero hardcoded repo paths or domain names. Enforces universal
+Fractalpus hard safety rails across Antigravity (`toolCall.args.CommandLine`)
+and Codex/external hook payloads (`tool_input.command` / `input.command`):
+  1. No force-pushing / history-rewriting, `--no-verify`, or `core.hooksPath` bypass.
+  2. No direct push to `origin main` / `origin master` or onto an already-merged PR branch.
+  3. No `rm -rf` / `Remove-Item -Recurse` on git worktrees.
+  4. No blanket kill-by-process-name (`pkill`/`killall`/`taskkill /im`/`Stop-Process -Name`).
+  5. No staging files > configured `max_staged_blob_mb` (default 50 MB) or secret/private-key patterns on `git commit`.
+  6. Optional project-specific forbidden path regexes loaded via `config_loader.py`.
+
+Enforcement boundary note: inspects direct CLI command strings sent to shell tools;
+not a kernel sandbox against indirect subprocess scripts.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import config_loader  # noqa: E402
+
+_CMD_BOUNDARY = r"(?:^|[;&|\r\n]\s*)"
+
+_FORCE_PUSH_RE = re.compile(
+    _CMD_BOUNDARY + r"git(?:\.exe)?(?:\s+[^\r\n;&|]*?)?\s+push\b[^\r\n;&|]*(?:--force\b|--force-with-lease\b|\s-f\b)",
+    re.IGNORECASE,
+)
+_NO_VERIFY_RE = re.compile(
+    _CMD_BOUNDARY + r"git(?:\.exe)?(?:\s+[^\r\n;&|]*?)?\s+(?:(?:push|commit)\b[^\r\n;&|]*--no-verify\b|commit\b[^\r\n;&|]*\s-n\b)",
+    re.IGNORECASE,
+)
+_HOOKS_PATH_BYPASS_RE = re.compile(
+    _CMD_BOUNDARY + r"git(?:\.exe)?(?:\s+[^\r\n;&|]*?)?-c\s+['\"]?core\.hooksPath\s*=",
+    re.IGNORECASE,
+)
+_DIRECT_MAIN_PUSH_RE = re.compile(
+    _CMD_BOUNDARY + r"git(?:\.exe)?(?:\s+[^\r\n;&|]*?)?\s+push\b(?:\s+-[^\s]+)*\s+origin\s+(?:main|master|HEAD:main|HEAD:master)(?=$|\s|[;&|])",
+    re.IGNORECASE,
+)
+_GIT_PUSH_RE = re.compile(
+    _CMD_BOUNDARY + r"git(?:\.exe)?(?:\s+-C\s+['\"]?([^'\"\s]+)['\"]?)?\s+push\b([^\r\n;&|]*)",
+    re.IGNORECASE,
+)
+_RM_RF_WORKTREE_RE = re.compile(
+    _CMD_BOUNDARY + r"(?:rm\s+-[rRfF]*r[rRfF]*|Remove-Item\b[^\r\n;&|]*-Recurse)[^\r\n;&|]*(?:worktree|_wt\b)",
+    re.IGNORECASE,
+)
+_KILL_BY_NAME_RE = re.compile(
+    _CMD_BOUNDARY + r"(?:pkill|killall|taskkill\s+[^\r\n;&|]*/im\b|Stop-Process\s+[^\r\n;&|]*-Name\b)",
+    re.IGNORECASE,
+)
+_GIT_COMMIT_RE = re.compile(
+    _CMD_BOUNDARY + r"git(?:\.exe)?(?:\s+-C\s+['\"]?([^'\"\s]+)['\"]?)?\s+commit\b",
+    re.IGNORECASE,
+)
+_SECRET_RE = re.compile(
+    r"(?:sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{20,}|AIzaSy[a-zA-Z0-9_-]{30,}|"
+    r"hf_[a-zA-Z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY)",
+)
+_SELF_TEST_RE = re.compile(
+    r"^['\"]?[^\s'\";|&]*python3?(?:\.exe)?['\"]?\s+['\"]?[^\s'\";|&]*guard_universal_safety\.py['\"]?\s+--self-test\s*$",
+    re.IGNORECASE,
+)
+_MAX_BLOB_BYTES = 50 * 1024 * 1024
+
+
+def _load_safety_rails(cwd: str | None) -> dict[str, Any]:
+    cfg = config_loader.load_config(cwd)
+    sr = cfg.get("safety_rails")
+    return sr if isinstance(sr, dict) else {}
+
+
+def _load_project_forbidden_patterns(cwd: str | None) -> list[re.Pattern[str]]:
+    return config_loader.resolve_forbidden_patterns(cwd)
+
+
+def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_BYTES) -> str | None:
+    try:
+        # Measure ACTUAL staged Git index blobs via `ls-files -s` + `cat-file -s` (not working-tree files!)
+        names = subprocess.run(
+            ["git", "-C", repo_dir, "diff", "--cached", "--name-only", "--diff-filter=ACM"],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        if names.returncode != 0:
+            return None
+        staged_paths = [line.strip() for line in names.stdout.splitlines() if line.strip()]
+        if staged_paths:
+            ls_proc = subprocess.run(
+                ["git", "-C", repo_dir, "ls-files", "-s", "--", *staged_paths],
+                capture_output=True, text=True, timeout=2, check=False,
+            )
+            if ls_proc.returncode == 0:
+                for row in ls_proc.stdout.splitlines():
+                    parts = row.split(None, 3)
+                    if len(parts) < 4:
+                        continue
+                    blob_sha, rel = parts[1], parts[3]
+                    sz_proc = subprocess.run(
+                        ["git", "-C", repo_dir, "cat-file", "-s", blob_sha],
+                        capture_output=True, text=True, timeout=2, check=False,
+                    )
+                    if sz_proc.returncode == 0 and sz_proc.stdout.strip().isdigit():
+                        sz = int(sz_proc.stdout.strip())
+                        if sz > max_blob_bytes:
+                            mb = sz / (1024 * 1024)
+                            limit_mb = max_blob_bytes / (1024 * 1024)
+                            return f"Staged Git blob '{rel}' is {mb:.1f} MB (> {limit_mb:.0f} MB limit). Store large artifacts outside git."
+        diff = subprocess.run(
+            ["git", "-C", repo_dir, "diff", "--cached", "-U0"],
+            capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=2, check=False,
+        )
+        if diff.returncode == 0:
+            for line in diff.stdout.splitlines():
+                if line.startswith("+") and not line.startswith("+++") and _SECRET_RE.search(line):
+                    return "Staged diff matches a secret/private-key pattern. Remove credentials before committing."
+    except Exception:
+        return None
+    return None
+
+
+def _check_merged_branch_push(repo_dir: str, push_args: str) -> str | None:
+    try:
+        tokens = [t.strip("'\"") for t in push_args.split() if t and not t.startswith("-")]
+        branch: str | None = None
+        if len(tokens) >= 2 and tokens[0] == "origin":
+            branch = tokens[1].split(":")[-1]
+        else:
+            cur = subprocess.run(
+                ["git", "-C", repo_dir, "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True, text=True, timeout=2, check=False,
+            )
+            if cur.returncode == 0:
+                branch = cur.stdout.strip()
+        if not branch or branch in ("main", "master", "HEAD"):
+            return None
+        remote_ref = f"refs/remotes/origin/{branch}"
+        exists = subprocess.run(
+            ["git", "-C", repo_dir, "rev-parse", "--verify", "--quiet", remote_ref],
+            capture_output=True, timeout=2, check=False,
+        )
+        if exists.returncode != 0:
+            return None
+        for base_ref in ("refs/remotes/origin/main", "refs/remotes/origin/master"):
+            anc = subprocess.run(
+                ["git", "-C", repo_dir, "merge-base", "--is-ancestor", remote_ref, base_ref],
+                capture_output=True, timeout=2, check=False,
+            )
+            if anc.returncode == 0:
+                return f"Branch '{branch}' is already merged into {base_ref}. Cut a fresh branch instead."
+    except Exception:
+        return None
+    return None
+
+
+def evaluate_command(cmd: str, cwd: str | None = None) -> dict[str, str]:
+    text = cmd.strip()
+    if not text or _SELF_TEST_RE.match(text):
+        return {"decision": "allow"}
+
+    rails = _load_safety_rails(cwd)
+    for pat in _load_project_forbidden_patterns(cwd):
+        if pat.search(text):
+            return {
+                "decision": "deny",
+                "reason": f"Blocked by Fractalpus safety hook: command matches project forbidden_path_pattern `{pat.pattern}`.",
+            }
+
+    if rails.get("block_force_push", True) and _FORCE_PUSH_RE.search(text):
+        return {"decision": "deny", "reason": "Blocked: never force-push or rewrite shared git history."}
+    if rails.get("block_no_verify", True) and (_NO_VERIFY_RE.search(text) or _HOOKS_PATH_BYPASS_RE.search(text)):
+        return {"decision": "deny", "reason": "Blocked: never pass `--no-verify` or override `core.hooksPath`."}
+    if rails.get("block_direct_main_push", True) and _DIRECT_MAIN_PUSH_RE.search(text):
+        return {"decision": "deny", "reason": "Blocked: direct push to `origin main/master` bypasses PR review. Push a feature branch."}
+    if rails.get("block_rm_rf_worktree", True) and _RM_RF_WORKTREE_RE.search(text):
+        return {"decision": "deny", "reason": "Blocked: never `rm -rf` a git worktree; use `git worktree remove`."}
+    if rails.get("block_kill_by_name", True) and _KILL_BY_NAME_RE.search(text):
+        return {"decision": "deny", "reason": "Blocked: never kill processes by process name. Stop strictly by exact numeric PID."}
+
+    push_match = _GIT_PUSH_RE.search(text)
+    if push_match:
+        repo_dir = push_match.group(1) or cwd or os.getcwd()
+        err = _check_merged_branch_push(repo_dir, push_match.group(2) or "")
+        if err:
+            return {"decision": "deny", "reason": f"Blocked: {err}"}
+
+    commit_match = _GIT_COMMIT_RE.search(text)
+    if commit_match:
+        repo_dir = commit_match.group(1) or cwd or os.getcwd()
+        max_mb = rails.get("max_staged_blob_mb", 50)
+        max_bytes = int(float(max_mb) * 1024 * 1024) if isinstance(max_mb, (int, float)) else _MAX_BLOB_BYTES
+        err = _check_staged_commit_hygiene(repo_dir, max_blob_bytes=max_bytes)
+        if err:
+            return {"decision": "deny", "reason": f"Blocked: {err}"}
+
+    return {"decision": "allow"}
+
+
+def extract_command_and_harness(payload: dict[str, Any]) -> tuple[str, str, str | None]:
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    if isinstance(payload.get("toolCall"), dict):
+        cmd = payload["toolCall"].get("args", {}).get("CommandLine", "")
+        return str(cmd or ""), "antigravity", cwd
+    if isinstance(payload.get("tool_input"), dict):
+        ti = payload["tool_input"]
+        cmd = ti.get("command") or ti.get("cmd") or ti.get("script") or ""
+        return str(cmd), "codex_or_generic", cwd
+    if isinstance(payload.get("input"), dict):
+        inp = payload["input"]
+        cmd = inp.get("command") or inp.get("cmd") or ""
+        return str(cmd), "codex_or_generic", cwd
+    return "", "antigravity", cwd
+
+
+def format_response(res: dict[str, str], harness: str) -> dict[str, Any]:
+    if harness == "antigravity":
+        return res
+    # Codex / snake_case hook contract (`hookSpecificOutput.permissionDecision: "deny"`, neutral `{}` on allow)
+    if res.get("decision") in ("deny", "force_ask"):
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": res.get("reason", "Blocked by universal safety guard"),
+            }
+        }
+    return {}
+
+
+def _run_self_test() -> int:
+    cases = [
+        ("git push --force origin feat/x", "deny"),
+        ("git push --no-verify origin feat/x", "deny"),
+        ("git commit -n -m 'skip hooks'", "deny"),
+        ("git push -n origin feat/x", "allow"),  # -n is --dry-run on git push (Astra P2 #14!)
+        ("git push origin main-docs", "allow"),  # feature branch starting with main- (Astra P2 #14!)
+        ("git -c core.hooksPath=/dev/null push origin feat/x", "deny"),
+        ("git push origin main", "deny"),
+        ("rm -rf /tmp/my_worktree", "deny"),
+        ("Stop-Process -Name python -Force", "deny"),
+        ("pkill -9 uvicorn", "deny"),
+        ("Stop-Process -Id 12345 -Force", "allow"),
+        ("git status --short", "allow"),
+    ]
+    for cmd, exp in cases:
+        got = evaluate_command(cmd).get("decision")
+        assert got == exp, f"FAIL: {cmd!r} -> {got} (expected {exp})"
+    print(f"PASS: all {len(cases)} universal safety cases verified.")
+    return 0
+
+
+def main() -> None:
+    if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
+        raise SystemExit(_run_self_test())
+    try:
+        raw = sys.stdin.read().lstrip("\ufeff")
+        if not raw.strip():
+            sys.stdout.write("{}")
+            return
+        payload = json.loads(raw)
+        cmd, harness, cwd = extract_command_and_harness(payload)
+        res = evaluate_command(cmd, cwd=cwd)
+        sys.stdout.write(json.dumps(format_response(res, harness)))
+    except Exception:
+        sys.stdout.write("{}")
+
+
+if __name__ == "__main__":
+    main()

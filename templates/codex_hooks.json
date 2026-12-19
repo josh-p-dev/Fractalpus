@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'guard_universal_safety.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\" || python3 -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'guard_universal_safety.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fractalpus"
+version = "1.0.0"
+description = "Portable multi-level agent organization (L0/L1/L2 /swarm, DRY /pcp post-compaction recovery, shift handoffs, and single-file model-tier configuration) for any repository."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "Fractalpus Contributors" }]
+keywords = ["agents", "swarm", "orchestration", "codex", "antigravity", "multi-agent", "cli"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+fractalpus = "scripts.fractalpus_cli:main"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["scripts*", "hooks*"]
+
+[tool.setuptools.package-data]
+"*" = [
+    "*.json",
+    "*.md",
+    "*.tmpl",
+    "*.svg",
+    "*.py",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

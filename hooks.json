@@ -1,0 +1,47 @@
+{
+  "fractalpus-session-mission": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python ./hooks/session_start.py || python3 ./hooks/session_start.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "fractalpus-universal-safety": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/guard_universal_safety.py || python3 ./hooks/guard_universal_safety.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "fractalpus-pcp-recovery": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python ./hooks/pcp_recovery_hook.py || python3 ./hooks/pcp_recovery_hook.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "fractalpus-shift-staleness": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python ./hooks/shift_staleness_guard.py || python3 ./hooks/shift_staleness_guard.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

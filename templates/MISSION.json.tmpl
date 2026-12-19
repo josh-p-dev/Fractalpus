@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "project": "{{PROJECT_NAME}}",
+  "repo": "{{REPO_SLUG}}",
+  "status": "active",
+  "revision": 1,
+  "scope_repo": "{{SCOPE_REPO}}",
+  "superseded_by": null,
+  "authorized_by": "repo-owner",
+  "mission": "{{MISSION_TEXT}}",
+  "created_at": "{{CREATED_AT}}",
+  "updated_at": "{{CREATED_AT}}",
+  "updated_utc": "{{CREATED_AT}}",
+  "org": {
+    "l0": "{{MODEL_L0}}",
+    "l1": "{{MODEL_L1}}",
+    "l2": "{{MODEL_L2}}",
+    "worker": "{{MODEL_WORKER}}"
+  },
+  "active_fronts": [],
+  "constraints": [
+    "Respect model bans and tier routing in .ops/fractalpus.json",
+    "Keep PRs small, tested, and independently reviewed before merge",
+    "Never commit secrets or machine-local paths"
+  ]
+}

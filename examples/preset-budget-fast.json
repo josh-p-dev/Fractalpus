@@ -1,0 +1,76 @@
+{
+  "$schema": "../fractalpus.config.schema.json",
+  "schema_version": "1.0",
+  "org_name": "Fractalpus",
+  "preset_name": "budget-fast",
+  "description": "High-throughput, low-cost tiering: capable L0 coordinator paired with fast economical models across L1, L2, and workers. Ideal for refactors, boilerplate sweeps, migrations, and rapid prototyping.",
+  "models": {
+    "l0": "gemini-4-neon-medium",
+    "l1": "gemini-helium-high",
+    "l2": "gemini-helium-medium",
+    "worker": "gemini-helium-medium",
+    "subagent": "gemini-helium-medium",
+    "peer_sniper": "gpt-6.3-astra",
+    "peer_sniper_effort": "medium",
+    "allowed_l0_models": [
+      "gemini-4-neon-medium",
+      "gemini-4-neon-high"
+    ],
+    "allowed_child_models": [
+      "gemini-4-neon-medium",
+      "gemini-4-neon-low",
+      "gemini-helium-high",
+      "gemini-helium-medium",
+      "gemini-helium-low"
+    ],
+    "allowed_peer_sniper_models": [
+      "gpt-6.3-astra"
+    ],
+    "aliases": {}
+  },
+  "banned_models": {
+    "universal_substrings": [
+      "carbon",
+      "flash_lite",
+      "flash-lite"
+    ],
+    "child_only_substrings": [
+      "neon-high"
+    ]
+  },
+  "shift_budgets": {
+    "yellow_steps": 200,
+    "red_steps": 340,
+    "yellow_age_hours": 5.0,
+    "red_age_hours": 10.0,
+    "yellow_transcript_mb": 5.0,
+    "red_transcript_mb": 12.0,
+    "pcp_rotation_compactions": 3,
+    "red_compactions": 5,
+    "max_pcp_chars": 8192,
+    "max_single_pin_chars": 400,
+    "max_pins_block_chars": 1600,
+    "max_current_chars": 4096
+  },
+  "paths": {
+    "worktree_root": ".ops/worktrees",
+    "ops_runtime_dir": "",
+    "current_state_path": ".ops/CURRENT.md",
+    "shifts_dir": ""
+  },
+  "github_board": {
+    "repo": "",
+    "area_labels": [],
+    "require_issue_binding": true
+  },
+  "peer_swarms": [],
+  "safety_rails": {
+    "forbidden_path_patterns": [],
+    "max_staged_blob_mb": 50,
+    "block_force_push": true,
+    "block_no_verify": true,
+    "block_direct_main_push": true,
+    "block_rm_rf_worktree": true,
+    "block_kill_by_name": true
+  }
+}

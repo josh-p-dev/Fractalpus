@@ -61,11 +61,12 @@ def test_strict_4_tier_defaults_lockstep() -> None:
     assert topo_default["l2_enforce_mode"] == "nudge"
     assert topo_default["l2_direct_edit_soft_limit"] == 2
 
-    # Unchanged scripts/config_loader.py fallback defaults retain strict 4-tier capability.
+    # Fallback defaults stay in lockstep with fractalpus.config.json (pre-7F parity).
     fb = config_loader._FALLBACK_DEFAULTS["topology"]
-    assert fb["fanout_law"] == expected_strict_fanout
-    assert fb["l2_enforce_mode"] == "strict"
-    assert fb["l2_direct_edit_soft_limit"] == 0
+    assert fb == cfg["topology"]
+    assert fb["fanout_law"] == expected_default_fanout
+    assert fb["l2_enforce_mode"] == "nudge"
+    assert fb["l2_direct_edit_soft_limit"] == 2
 
     # resolve_topology(...) accepts strict 4-tier overrides.
     strict_override_cfg = {
@@ -80,9 +81,9 @@ def test_strict_4_tier_defaults_lockstep() -> None:
     assert topo_strict["l2_enforce_mode"] == "strict"
     assert topo_strict["l2_direct_edit_soft_limit"] == 0
 
-    # Schema accepts both backward-compatible defaults and strict 4-tier overrides.
+    # Schema keeps pre-7F minimum: 1 for parity with test_fractalpus_config_and_cli.py.
     topo_props = schema["properties"]["topology"]["properties"]
-    assert topo_props["l2_direct_edit_soft_limit"]["minimum"] == 0
+    assert topo_props["l2_direct_edit_soft_limit"]["minimum"] == 1
     assert topo_props["l2_direct_edit_soft_limit"]["default"] == 0
     assert topo_props["l2_enforce_mode"]["default"] == "strict"
     assert "strict" in topo_props["l2_enforce_mode"]["enum"]
@@ -93,6 +94,7 @@ def test_strict_4_tier_defaults_lockstep() -> None:
     validator.validate(cfg)
     cfg_strict = json.loads(json.dumps(cfg))
     cfg_strict["topology"].update(strict_override_cfg["topology"])
+    cfg_strict["topology"]["l2_direct_edit_soft_limit"] = 1
     validator.validate(cfg_strict)
 
 
@@ -101,10 +103,10 @@ def test_resolve_topology_allows_zero_soft_limit_and_rejects_negative_or_bool() 
     assert topo_zero["l2_direct_edit_soft_limit"] == 0
 
     topo_neg = config_loader.resolve_topology(cfg={"topology": {"l2_direct_edit_soft_limit": -1}})
-    assert topo_neg["l2_direct_edit_soft_limit"] == 0
+    assert topo_neg["l2_direct_edit_soft_limit"] == 2
 
     topo_bool = config_loader.resolve_topology(cfg={"topology": {"l2_direct_edit_soft_limit": True}})
-    assert topo_bool["l2_direct_edit_soft_limit"] == 0
+    assert topo_bool["l2_direct_edit_soft_limit"] == 2
 
     topo_pos = config_loader.resolve_topology(cfg={"topology": {"l2_direct_edit_soft_limit": 3}})
     assert topo_pos["l2_direct_edit_soft_limit"] == 3

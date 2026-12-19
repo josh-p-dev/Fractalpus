@@ -121,7 +121,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "fanout_law": {
             "L0": "org_bus:L1",
             "L1": "org_bus:L2",
-            "L2": "org_bus:L3",
+            "L2": "swarm:worker|org_bus:L3",
             "L3": "swarm:subagent",
         },
         "enforce_topology_hook": True,
@@ -138,8 +138,8 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "max_workers_per_l2": 5,
         "max_parallel_l3_per_l2": 4,
         "max_subagents_per_l3": 4,
-        "l2_direct_edit_soft_limit": 0,
-        "l2_enforce_mode": "strict",
+        "l2_direct_edit_soft_limit": 2,
+        "l2_enforce_mode": "nudge",
     },
     "antigravity_project_id": "",
     "planning": {

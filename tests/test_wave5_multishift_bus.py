@@ -465,13 +465,22 @@ class TestHooksPortfolioPulseAndImpulseGate(unittest.TestCase):
             self.assertIn("[PORTFOLIO PULSE WARNING]", msg_thrash)
             self.assertIn("repeated_scope=org_bus", msg_thrash)
 
-            # 3. L2 invocationNum=0 -> {}
+            # 3. L2 invocationNum=0 -> L2->L3 guard reminder WITHOUT [PORTFOLIO PULSE; invocationNum=1 -> {}
             proc_l2, data_l2 = _run_hook(
                 _TOPOLOGY_HOOK_PY,
                 {"cwd": str(repo_thrash), "level": "L2", "invocationNum": 0},
             )
             self.assertEqual(proc_l2.returncode, 0, proc_l2.stderr)
-            self.assertEqual(data_l2, {})
+            msg_l2 = data_l2["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("[FRACTAL-TOPOLOGY GUARD]", msg_l2)
+            self.assertIn("L2->L3", msg_l2)
+            self.assertNotIn("[PORTFOLIO PULSE", msg_l2)
+            proc_l2_next, data_l2_next = _run_hook(
+                _TOPOLOGY_HOOK_PY,
+                {"cwd": str(repo_thrash), "level": "L2", "invocationNum": 1},
+            )
+            self.assertEqual(proc_l2_next.returncode, 0, proc_l2_next.stderr)
+            self.assertEqual(data_l2_next, {})
 
     def test_impulse_gate_subprocess_advisory_and_healthy(self) -> None:
         with tempfile.TemporaryDirectory() as td:

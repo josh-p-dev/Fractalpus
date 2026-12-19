@@ -1,12 +1,14 @@
 """Cross-harness fractal topology guard (pure Python 3.10+ stdlib).
 
-Enforces the Fractalpus `L0 -> L1 -> L2 -> worker` delegation law across
+Enforces the Fractalpus `L0 -> L1 -> L2 -> L3 -> atomic subagents` delegation law across
 Antigravity (`PreToolUse` and `PreInvocation`) and Codex/external hook payloads
 (`tool_name`/`tool_input` and `tool`/`input`):
   - `L0` fans out to `L1` via `scripts/org_bus.py launch-one --level L1 ...`
   - `L1` fans out to `L2` via `scripts/org_bus.py launch-one --level L2 ...`
-  - `L2` owns an intra-L2 `/swarm` board and delegates to workers
-  - `L2` and `worker` may edit source files directly and use `swarm add`
+  - `L2` delegates multi-file/multi-concern work to `L3` (`org_bus.py launch-one --level L3`)
+    or atomic subagents (`invoke_subagent` / `swarm add`), keeping a 1-file sniper escape hatch
+  - `L3` and `worker` may edit source files directly and use Mode B (`swarm add` / `invoke_subagent`)
+  - Launches at depth > `L3` (`L4+`) are hard-blocked at all levels
 
 Coordinators (`L0`/`L1`) may still edit orchestration metadata matching
 `allowed_coordinator_edit_globs` (default `.ops/**`, `**/SHIFT_HANDOFF.*`,
@@ -36,7 +38,8 @@ _DEFAULT_TOPOLOGY: dict[str, Any] = {
     "fanout_law": {
         "L0": "org_bus:L1",
         "L1": "org_bus:L2",
-        "L2": "swarm:worker",
+        "L2": "org_bus:L3|swarm:worker",
+        "L3": "swarm:subagent",
     },
     "enforce_topology_hook": True,
     "forbid_direct_code_edits_at": ["L0", "L1"],
@@ -50,9 +53,40 @@ _DEFAULT_TOPOLOGY: dict[str, Any] = {
     "max_parallel_l1": 8,
     "max_parallel_l2_per_l1": 6,
     "max_workers_per_l2": 5,
+    "max_parallel_l3_per_l2": 4,
+    "max_subagents_per_l3": 4,
+    "l2_direct_edit_soft_limit": 2,
+    "l2_enforce_mode": "nudge",
 }
 
+_VALID_L2_ENFORCE_MODES: frozenset[str] = frozenset({"off", "nudge", "strict"})
+
 _HARD_BLOCK_SWARM_ADD_LEVELS: frozenset[str] = frozenset({"L0", "L1"})
+
+_COMMAND_TOOLS: frozenset[str] = frozenset({
+    "run_command",
+    "bash",
+    "shell",
+    "exec_command",
+    "terminal",
+    "powershell",
+    "cmd",
+})
+_COMMAND_ARG_KEYS: tuple[str, ...] = ("CommandLine", "command", "cmd", "command_line", "script")
+_CMD_SEGMENT_SPLIT_RE = re.compile(r"[;\r\n|&]+")
+_NON_EXEC_PREFIXES: tuple[str, ...] = ("git ", "echo ", "write-output ", "printf ")
+_ORG_BUS_CMD_RE = re.compile(r"(?:org_bus\.py\b|\bfractalpus\s+bus\b)", re.IGNORECASE)
+_BUS_LAUNCH_SUBCMD_RE = re.compile(r"\blaunch(?:-[a-z0-9]+)?\b", re.IGNORECASE)
+_LEVEL_FLAG_RE = re.compile(r"--level(?:=|\s+)(?P<val>[\"']?[A-Za-z0-9_-]+[\"']?)", re.IGNORECASE)
+_DEPTH_LEVEL_RE = re.compile(r"^(?:l|level[-_\s]?)?(?P<num>\d+)$", re.IGNORECASE)
+
+_DOC_BASENAMES: frozenset[str] = frozenset({"readme.md", "llms.txt", "changelog.md"})
+_CODE_EXTENSIONS: frozenset[str] = frozenset({".py", ".ts", ".js", ".rs", ".go"})
+_CONFIG_EXTENSIONS: frozenset[str] = frozenset({".json", ".toml", ".yaml", ".yml"})
+_CODE_PREFIXES: tuple[str, ...] = ("scripts/", "hooks/", "src/", "crates/", "packages/", "lib/")
+_TEST_PREFIXES: tuple[str, ...] = ("tests/", "test/")
+_DOC_PREFIXES: tuple[str, ...] = ("docs/", "pcp/")
+_SAFE_CID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 _DIRECT_EDIT_TOOLS = {
     "edit_file",
@@ -122,6 +156,15 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
     cwd_arg = str(ws_root) if ws_root is not None else None
     resolver = getattr(config_loader, "resolve_topology", None)
     raw: dict[str, Any] = {}
+    raw_cfg_topo: dict[str, Any] = {}
+    try:
+        cfg = config_loader.load_config(cwd_arg)
+        topo = cfg.get("topology") if isinstance(cfg, dict) else None
+        if isinstance(topo, dict):
+            raw_cfg_topo = topo
+    except Exception:
+        raw_cfg_topo = {}
+
     if callable(resolver):
         try:
             loaded = resolver(cwd=cwd_arg)
@@ -130,19 +173,18 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
         except Exception:
             raw = {}
     else:
-        try:
-            cfg = config_loader.load_config(cwd_arg)
-            topo = cfg.get("topology") if isinstance(cfg, dict) else None
-            if isinstance(topo, dict):
-                raw = topo
-        except Exception:
-            raw = {}
+        raw = dict(raw_cfg_topo)
 
     merged = dict(_DEFAULT_TOPOLOGY)
     merged["fanout_law"] = dict(_DEFAULT_TOPOLOGY["fanout_law"])
     merged["forbid_direct_code_edits_at"] = list(_DEFAULT_TOPOLOGY["forbid_direct_code_edits_at"])
     merged["allowed_coordinator_edit_globs"] = list(_DEFAULT_TOPOLOGY["allowed_coordinator_edit_globs"])
 
+    if isinstance(raw_cfg_topo.get("fanout_law"), dict):
+        for k, v in raw_cfg_topo["fanout_law"].items():
+            key = str(k).strip().upper()
+            if key == "L3" and isinstance(v, str) and v.strip():
+                merged["fanout_law"][key] = v.strip()
     if isinstance(raw.get("fanout_law"), dict):
         for k, v in raw["fanout_law"].items():
             merged["fanout_law"][str(k).upper()] = str(v)
@@ -156,15 +198,27 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
         merged["allowed_coordinator_edit_globs"] = [
             str(g) for g in raw["allowed_coordinator_edit_globs"] if isinstance(g, str) and g.strip()
         ]
-    for int_key in ("max_parallel_l1", "max_parallel_l2_per_l1", "max_workers_per_l2"):
-        val = raw.get(int_key)
-        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+    for int_key in (
+        "max_parallel_l1",
+        "max_parallel_l2_per_l1",
+        "max_workers_per_l2",
+        "max_parallel_l3_per_l2",
+        "max_subagents_per_l3",
+        "l2_direct_edit_soft_limit",
+    ):
+        val = raw.get(int_key) if int_key in raw else raw_cfg_topo.get(int_key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
             merged[int_key] = val
+    mode_val = raw.get("l2_enforce_mode") if "l2_enforce_mode" in raw else raw_cfg_topo.get("l2_enforce_mode")
+    if isinstance(mode_val, str):
+        norm_mode = mode_val.strip().lower()
+        if norm_mode in _VALID_L2_ENFORCE_MODES:
+            merged["l2_enforce_mode"] = norm_mode
     return merged
 
 
 def _normalize_level(raw: Any) -> str:
-    """Normalize arbitrary level string to `L0`, `L1`, `L2`, or `worker` (fail-closed to `L0`)."""
+    """Normalize arbitrary level string to `L0`, `L1`, `L2`, `L3`, or `worker` (fail-closed to `L0`)."""
     text = str(raw or "").strip().lower()
     if text in ("l0", "level-0", "level_0", "level0", "level 0", "0"):
         return "L0"
@@ -172,6 +226,8 @@ def _normalize_level(raw: Any) -> str:
         return "L1"
     if text in ("l2", "level-2", "level_2", "level2", "level 2", "2"):
         return "L2"
+    if text in ("l3", "level-3", "level_3", "level3", "level 3", "3"):
+        return "L3"
     if text in ("worker", "swarm", "swarm_worker"):
         return "worker"
     return "L0"
@@ -412,14 +468,304 @@ def _is_swarm_add(tool_name: str, args: dict[str, Any]) -> bool:
     return False
 
 
+def _is_invoke_subagent(tool_name: str) -> bool:
+    norm = str(tool_name or "").strip().lower()
+    base = norm.rsplit(":", 1)[-1].rsplit("/", 1)[-1]
+    return base == "invoke_subagent"
+
+
+def _is_command_tool(tool_name: str) -> bool:
+    norm = str(tool_name or "").strip().lower()
+    base = norm.rsplit(":", 1)[-1].rsplit("/", 1)[-1]
+    return base in _COMMAND_TOOLS
+
+
+def _extract_command_text(args: dict[str, Any]) -> str:
+    if not isinstance(args, dict):
+        return ""
+    for key in _COMMAND_ARG_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+        if isinstance(val, list) and val:
+            return " ".join(str(x) for x in val if isinstance(x, (str, int, float)))
+    return ""
+
+
+def _iter_bus_launch_level_values(cmd_text: str) -> list[str]:
+    """Extract `--level` argument values from `org_bus.py` / `fractalpus bus` launch segments."""
+    if not cmd_text:
+        return []
+    values: list[str] = []
+    for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
+        stripped = seg.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith(_NON_EXEC_PREFIXES):
+            continue
+        if not _ORG_BUS_CMD_RE.search(stripped):
+            continue
+        if not _BUS_LAUNCH_SUBCMD_RE.search(stripped):
+            continue
+        for match in _LEVEL_FLAG_RE.finditer(stripped):
+            val = match.group("val").strip().strip("\"'")
+            if val:
+                values.append(val)
+    return values
+
+
+def _detect_forbidden_depth_launch(cmd_text: str) -> str | None:
+    """Return offending level token when a command attempts to launch depth > L3 (L4+)."""
+    for val in _iter_bus_launch_level_values(cmd_text):
+        m = _DEPTH_LEVEL_RE.match(val)
+        if m and int(m.group("num")) > 3:
+            return val
+    return None
+
+
+def _detect_l3_launch(cmd_text: str) -> bool:
+    """Return True when a command launches an L3 conversation via org_bus."""
+    for val in _iter_bus_launch_level_values(cmd_text):
+        m = _DEPTH_LEVEL_RE.match(val)
+        if m and int(m.group("num")) == 3:
+            return True
+    return False
+
+
+def _is_l3_delegation_call(tool_name: str, args: dict[str, Any]) -> tuple[bool, bool]:
+    """Return `(is_delegation, is_verifier)` for an L2 tool call."""
+    if _is_swarm_add(tool_name, args):
+        label = " ".join(str(args.get(k) or "") for k in ("name", "Role", "role")).lower()
+        return (True, "verif" in label or "skeptic" in label)
+    if _is_invoke_subagent(tool_name):
+        label = " ".join(str(args.get(k) or "") for k in ("Role", "role", "name")).lower()
+        return (True, "verif" in label or "skeptic" in label)
+    if _is_command_tool(tool_name):
+        cmd_text = _extract_command_text(args)
+        if _detect_l3_launch(cmd_text):
+            low = cmd_text.lower()
+            return (True, "verif" in low or "skeptic" in low)
+    return (False, False)
+
+
+def _is_strict_org_bus_law(law_val: str) -> bool:
+    """Return True when `law_val` mandates `org_bus:` exclusively (no `swarm:` option)."""
+    parts = [p.strip().lower() for p in str(law_val or "").split("|") if p.strip()]
+    if not parts:
+        return False
+    return any(p.startswith("org_bus:") for p in parts) and not any(p.startswith("swarm:") for p in parts)
+
+
+def _classify_concern_bucket(norm_path: str) -> str | None:
+    """Deterministically map a normalized file path to `tests`, `docs`, `config`, or `code`."""
+    p = norm_path.replace("\\", "/").strip().lstrip("./").lower()
+    if not p:
+        return None
+    parts = [seg for seg in p.split("/") if seg]
+    basename = parts[-1] if parts else p
+    ext = posixpath.splitext(basename)[1]
+
+    if (
+        p.startswith(_TEST_PREFIXES)
+        or any(seg in ("tests", "test") for seg in parts[:-1])
+        or (basename.startswith("test_") and ext == ".py")
+        or basename.endswith("_test.py")
+    ):
+        return "tests"
+    if (
+        p.startswith(_DOC_PREFIXES)
+        or any(seg in ("docs", "pcp") for seg in parts[:-1])
+        or basename in _DOC_BASENAMES
+        or ext == ".md"
+    ):
+        return "docs"
+    if ext in _CONFIG_EXTENSIONS:
+        return "config"
+    if (
+        p.startswith(_CODE_PREFIXES)
+        or any(seg in ("scripts", "hooks", "src", "crates", "packages", "lib") for seg in parts[:-1])
+        or ext in _CODE_EXTENSIONS
+    ):
+        return "code"
+    return None
+
+
+def _default_l2_state() -> dict[str, Any]:
+    return {
+        "edited_files": [],
+        "concern_buckets": [],
+        "l3_delegations": 0,
+        "verifier_spawned": False,
+        "pending_nudge": False,
+    }
+
+
+def _l2_temp_state_path(payload: dict[str, Any]) -> Path:
+    raw_cid = str(payload.get("conversationId") or "default").strip() or "default"
+    safe_cid = _SAFE_CID_RE.sub("_", raw_cid)[:64] or "default"
+    return Path(tempfile.gettempdir()) / f"fractalpus_topology_l2_{safe_cid}.json"
+
+
+def _l2_state_path(payload: dict[str, Any]) -> Path:
+    art_dir = payload.get("artifactDirectoryPath")
+    if isinstance(art_dir, str) and art_dir.strip():
+        return Path(art_dir.strip()) / "scratch" / ".topology_l2_state.json"
+    return _l2_temp_state_path(payload)
+
+
+def _normalize_l2_state(raw: dict[str, Any] | None) -> dict[str, Any]:
+    state = _default_l2_state()
+    if not isinstance(raw, dict):
+        return state
+    if isinstance(raw.get("edited_files"), list):
+        state["edited_files"] = [str(x) for x in raw["edited_files"] if isinstance(x, str) and x]
+    if isinstance(raw.get("concern_buckets"), list):
+        state["concern_buckets"] = [str(x) for x in raw["concern_buckets"] if isinstance(x, str) and x]
+    l3_del = raw.get("l3_delegations")
+    if isinstance(l3_del, int) and not isinstance(l3_del, bool) and l3_del >= 0:
+        state["l3_delegations"] = l3_del
+    if isinstance(raw.get("verifier_spawned"), bool):
+        state["verifier_spawned"] = raw["verifier_spawned"]
+    if isinstance(raw.get("pending_nudge"), bool):
+        state["pending_nudge"] = raw["pending_nudge"]
+    return state
+
+
+def _load_l2_state(payload: dict[str, Any]) -> dict[str, Any]:
+    primary = _l2_state_path(payload)
+    try:
+        if primary.is_file():
+            return _normalize_l2_state(_read_json_dict_quiet(primary))
+    except OSError:
+        pass
+    temp_path = _l2_temp_state_path(payload)
+    if temp_path != primary and str(payload.get("conversationId") or "").strip():
+        try:
+            if temp_path.is_file():
+                return _normalize_l2_state(_read_json_dict_quiet(temp_path))
+        except OSError:
+            pass
+    return _default_l2_state()
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".topo_l2_", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _save_l2_state(payload: dict[str, Any], state: dict[str, Any]) -> None:
+    primary = _l2_state_path(payload)
+    try:
+        _atomic_write_json(primary, state)
+        return
+    except OSError:
+        temp_path = _l2_temp_state_path(payload)
+        if temp_path != primary:
+            try:
+                _atomic_write_json(temp_path, state)
+            except OSError:
+                pass
+
+
+def _resolve_is_sniper(payload: dict[str, Any], ws_root: Path | None) -> bool:
+    """Return True if payload or caller's shift card sets `\"sniper\": true`."""
+    if payload.get("sniper") is True:
+        return True
+    if payload.get("sniper") is False:
+        return False
+    conv_id = str(payload.get("conversationId") or "").strip()
+    art_dir = payload.get("artifactDirectoryPath")
+    art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else (str(ws_root) if ws_root else None)
+    ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
+    try:
+        result = pcp_engine.resolve_shift_card(
+            conversation_id=conv_id,
+            artifact_dir=art_path,
+            cwd=cwd,
+            workspace_paths=ws_paths,
+        )
+        card = result[0] if isinstance(result, tuple) and result else result
+        return isinstance(card, dict) and card.get("sniper") is True
+    except Exception:
+        return False
+
+
+def _build_l4_block_message(bad_level: str) -> str:
+    return (
+        f"[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: Depth > L3 (L4+) is forbidden "
+        f"(attempted `--level {bad_level}`). Maximum conversation depth is L3; "
+        'use Mode B atomic subagents via `invoke_subagent` or `swarm{action:"add"}` inside L3.'
+    )
+
+
+def _build_l2_pre_invocation_reminder(topo: dict[str, Any]) -> str:
+    max_l3 = topo.get("max_parallel_l3_per_l2", 4)
+    max_sub = topo.get("max_subagents_per_l3", 4)
+    soft = topo.get("l2_direct_edit_soft_limit", 2)
+    return (
+        "[FRACTAL-TOPOLOGY GUARD] L2->L3 Decomposition Contract:\n"
+        f"- Sniper escape hatch: 1-file single-concern edit (< {soft} files) may stay direct at L2.\n"
+        f'- Mode B (atomic subagents): >= {soft} files or >= 2 concerns -> `invoke_subagent` / `swarm{{action:"add"}}` (max {max_sub} per L3).\n'
+        f"- Mode A (independent L3): >= 5 files or deep slices -> `python -B scripts/org_bus.py launch-one --level L3 ...` (max {max_l3} per L2). "
+        "Mandatory read-only verifier separation (builder never grades own homework)."
+    )
+
+
+def _build_l2_pending_nudge(state: dict[str, Any], topo: dict[str, Any]) -> str:
+    files = list(state.get("edited_files") or [])
+    buckets = list(state.get("concern_buckets") or [])
+    max_l3 = topo.get("max_parallel_l3_per_l2", 4)
+    return (
+        f"[FRACTAL-TOPOLOGY L2->L3 NUDGE] Direct L2 edits crossed threshold "
+        f"(files={len(files)}: {', '.join(files[:5])}; concerns={', '.join(buckets) or 'none'}; l3_delegations=0).\n"
+        f"Mode A (deep / >=5-file slice): python -B scripts/org_bus.py launch-one --level L3 "
+        f"--role builder --auto-role-layer --slot <slot> --title \"<title>\" --epic <N> --issue <M> "
+        f"--brief-file <brief.md> --output-dir <dir> (max {max_l3})\n"
+        'Mode B (2-4 files / orthogonal concerns): `invoke_subagent` or `swarm{action:"add", '
+        'workspace:"inherit", name:"l3-impl|l3-test|l3-docs|l3-verifier", ...}`\n'
+        "Independent verifier rule: spawn a read-only `verifier` / `skeptic` subagent — the builder never grades its own homework."
+    )
+
+
+def _build_l2_strict_block_message(state: dict[str, Any], topo: dict[str, Any]) -> str:
+    files = list(state.get("edited_files") or [])
+    buckets = list(state.get("concern_buckets") or [])
+    return (
+        f"[FRACTAL-TOPOLOGY GUARD] STRICT L2->L3 BLOCK: Direct L2 edits crossed threshold "
+        f"(files={len(files)}: {', '.join(files[:5])}; concerns={', '.join(buckets) or 'none'}; l3_delegations=0).\n"
+        "Delegate at least one L3 / atomic subagent before continuing:\n"
+        "  Mode A: python -B scripts/org_bus.py launch-one --level L3 --role builder --auto-role-layer ...\n"
+        '  Mode B: `invoke_subagent` or `swarm{action:"add", workspace:"inherit", name:"l3-impl|l3-test|l3-verifier", ...}`\n'
+        "Independent verifier rule: spawn a read-only `verifier` / `skeptic` subagent — the builder never grades its own homework."
+    )
+
+
 def _target_level_for(level: str, topo: dict[str, Any]) -> str:
     law = str(topo.get("fanout_law", {}).get(level, "")).strip()
-    if ":" in law:
-        _, target = law.split(":", 1)
-        target = target.strip().upper()
-        if target in ("L1", "L2"):
-            return target
-    return "L1" if level == "L0" else "L2"
+    for part in law.split("|"):
+        part = part.strip()
+        if part.lower().startswith("org_bus:") and ":" in part:
+            _, target = part.split(":", 1)
+            target = target.strip().upper()
+            if target in ("L1", "L2", "L3"):
+                return target
+    if level == "L0":
+        return "L1"
+    if level == "L1":
+        return "L2"
+    return "L3"
 
 
 def build_guard_message(
@@ -861,6 +1207,12 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     law_val = str(fanout_law.get(level, "")).strip().lower()
 
     if tool_name is not None:
+        if _is_command_tool(tool_name):
+            cmd_text = _extract_command_text(args)
+            blocked_lvl = _detect_forbidden_depth_launch(cmd_text)
+            if blocked_lvl is not None:
+                return _deny_response(_build_l4_block_message(blocked_lvl), harness)
+
         if tool_name in _DIRECT_EDIT_TOOLS and level in forbid_edit_levels:
             allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
             allowed_dirs = _resolve_allowed_coordinator_dirs(payload, ws_root)
@@ -885,10 +1237,64 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             return _allow_response(harness)
 
         if _is_swarm_add(tool_name, args) and (
-            level in _HARD_BLOCK_SWARM_ADD_LEVELS or law_val.startswith("org_bus:")
+            level in _HARD_BLOCK_SWARM_ADD_LEVELS or _is_strict_org_bus_law(law_val)
         ):
             msg = build_guard_message(level, "swarm_add", "swarm:add", topo)
             return _deny_response(msg, harness)
+
+        if level == "L2" and topo.get("l2_enforce_mode", "nudge") != "off":
+            is_del, is_verif = _is_l3_delegation_call(tool_name, args)
+            if is_del:
+                state = _load_l2_state(payload)
+                state["l3_delegations"] = int(state.get("l3_delegations") or 0) + 1
+                state["pending_nudge"] = False
+                if is_verif:
+                    state["verifier_spawned"] = True
+                _save_l2_state(payload, state)
+            elif tool_name in _DIRECT_EDIT_TOOLS:
+                targets = _extract_target_paths(tool_name, args)
+                if targets:
+                    allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
+                    allowed_dirs = _resolve_allowed_coordinator_dirs(payload, ws_root)
+                    tracked_any = False
+                    state = _load_l2_state(payload)
+                    edited_files = list(state.get("edited_files") or [])
+                    concern_buckets = list(state.get("concern_buckets") or [])
+                    for target in targets:
+                        if is_allowed_coordinator_path(
+                            target,
+                            allowed_globs,
+                            ws_root,
+                            allowed_dirs=allowed_dirs,
+                        ):
+                            continue
+                        cands = _candidate_paths(target, ws_root)
+                        norm_target = cands[0] if cands else target.replace("\\", "/").strip()
+                        if not norm_target:
+                            continue
+                        tracked_any = True
+                        if norm_target not in edited_files:
+                            edited_files.append(norm_target)
+                        bucket = _classify_concern_bucket(norm_target)
+                        if bucket and bucket not in concern_buckets:
+                            concern_buckets.append(bucket)
+                    if tracked_any:
+                        state["edited_files"] = edited_files
+                        state["concern_buckets"] = concern_buckets
+                        soft_limit = int(topo.get("l2_direct_edit_soft_limit", 2))
+                        l2_mode = str(topo.get("l2_enforce_mode", "nudge")).lower()
+                        crossed = (
+                            len(edited_files) >= soft_limit or len(concern_buckets) >= 2
+                        ) and int(state.get("l3_delegations") or 0) == 0
+                        if crossed:
+                            is_sniper = len(edited_files) <= 2 and _resolve_is_sniper(payload, ws_root)
+                            if not is_sniper:
+                                if l2_mode == "strict":
+                                    _save_l2_state(payload, state)
+                                    return _deny_response(_build_l2_strict_block_message(state, topo), harness)
+                                if l2_mode == "nudge":
+                                    state["pending_nudge"] = True
+                        _save_l2_state(payload, state)
 
         impulse_msg = evaluate_impulse_gate(tool_name, args)
         if impulse_msg:
@@ -900,7 +1306,8 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
         return _allow_response(harness)
 
     # PreInvocation mode
-    if (level in forbid_edit_levels or law_val.startswith("org_bus:")) and int(payload.get("invocationNum") or 0) == 0:
+    inv_num = int(payload.get("invocationNum") or 0)
+    if (level in forbid_edit_levels or _is_strict_org_bus_law(law_val)) and inv_num == 0:
         msg = build_guard_message(level, "reminder", level, topo)
         if ws_root is not None:
             pulse = evaluate_portfolio_pulse(ws_root)
@@ -911,6 +1318,25 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             "injectSteps": [{"systemMessage": {"systemMessage": msg}}],
             "terminationBehavior": "",
         }
+
+    if level == "L2" and topo.get("l2_enforce_mode", "nudge") != "off":
+        state = _load_l2_state(payload)
+        if state.get("pending_nudge"):
+            nudge_msg = _build_l2_pending_nudge(state, topo)
+            state["pending_nudge"] = False
+            _save_l2_state(payload, state)
+            if inv_num == 0:
+                nudge_msg = f"{_build_l2_pre_invocation_reminder(topo)}\n{nudge_msg}"
+            return {
+                "injectSteps": [{"systemMessage": {"systemMessage": nudge_msg}}],
+                "terminationBehavior": "",
+            }
+        if inv_num == 0:
+            return {
+                "injectSteps": [{"systemMessage": {"systemMessage": _build_l2_pre_invocation_reminder(topo)}}],
+                "terminationBehavior": "",
+            }
+
     return {}
 
 
@@ -1011,14 +1437,31 @@ def _run_self_test() -> int:
         assert r8.get("decision") == "allow", r8
         (ops_dir / "fractalpus.json").unlink()
 
-        # 9. PreInvocation turn start (invocationNum=0) for L0/L1 injects; invocationNum=1 or L2 -> {}
+        # 9. PreInvocation turn start (invocationNum=0) for L0/L1/L2 injects; invocationNum=1 or L3/worker -> {}
         for lvl in ("L0", "L1"):
             r9 = handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0})
             msg9 = r9["injectSteps"][0]["systemMessage"]["systemMessage"]
             assert "[FRACTAL-TOPOLOGY GUARD]" in msg9, r9
             assert "gh_board.py" in msg9 and "Epics & Sub-Issues" in msg9, msg9
             assert handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 1}) == {}
-        assert handle_payload({"cwd": cwd, "level": "L2", "invocationNum": 0}) == {}
+        l2_rem_art = Path(td) / "art_l2_rem"
+        r9_l2 = handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(l2_rem_art),
+            "invocationNum": 0,
+        })
+        msg9_l2 = r9_l2["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "[FRACTAL-TOPOLOGY GUARD]" in msg9_l2 and "L2->L3" in msg9_l2, r9_l2
+        assert "Mode A" in msg9_l2 and "Mode B" in msg9_l2 and "verifier" in msg9_l2.lower(), msg9_l2
+        assert handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(l2_rem_art),
+            "invocationNum": 1,
+        }) == {}
+        for lvl in ("L3", "worker"):
+            assert handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0}) == {}
 
         # 10. Codex tool_name / tool_input payload format -> hookSpecificOutput.permissionDecision == "deny"
         r10 = handle_payload({
@@ -1157,9 +1600,11 @@ def _run_self_test() -> int:
         assert r13_block.get("decision") == "deny", r13_block
 
         # L2 impulse edit -> advisory injectSteps with terminationBehavior == ""
+        imp_art = Path(td) / "art_l2_imp"
         r13_adv = handle_payload({
             "cwd": cwd,
             "level": "L2",
+            "artifactDirectoryPath": str(imp_art),
             "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "a.py"), "Replacement": "time.sleep(1)"}},
         })
         assert r13_adv.get("terminationBehavior") == "" and "injectSteps" in r13_adv, r13_adv
@@ -1169,16 +1614,149 @@ def _run_self_test() -> int:
         assert handle_payload({
             "cwd": cwd,
             "level": "L2",
+            "artifactDirectoryPath": str(imp_art),
             "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "a.py"), "Replacement": "return 42"}},
         }) == {"decision": "allow"}
         assert handle_payload({
             "cwd": cwd,
             "level": "L2",
+            "artifactDirectoryPath": str(imp_art),
             "tool_name": "edit_file",
             "tool_input": {"Path": str(repo / "src" / "a.py"), "Replacement": "return 42"},
         }) == {}
 
-    print("PASS: all 13 fractal_topology_guard checks verified.")
+        # 14. L3 normalization & permissions
+        for raw_l3 in ("L3", "l3", "level-3", "level_3", "level3", "level 3", "3"):
+            assert _normalize_level(raw_l3) == "L3", raw_l3
+            assert handle_payload({
+                "cwd": cwd,
+                "level": raw_l3,
+                "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "x.py")}},
+            }) == {"decision": "allow"}
+            assert handle_payload({
+                "cwd": cwd,
+                "level": raw_l3,
+                "toolCall": {"name": "swarm", "args": {"action": "add", "name": "sub-1"}},
+            }) == {"decision": "allow"}
+            assert handle_payload({
+                "cwd": cwd,
+                "level": raw_l3,
+                "toolCall": {"name": "invoke_subagent", "args": {"Role": "Verifier"}},
+            }) == {"decision": "allow"}
+
+        # 15. L2->L3 sidecar tracker (nudge, delegation unlock, sniper hatch, strict mode)
+        nudge_art = Path(td) / "art_l2_nudge"
+        assert handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(nudge_art),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "a.py")}},
+        }) == {"decision": "allow"}
+        assert handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(nudge_art),
+            "invocationNum": 1,
+        }) == {}
+        # Second file crosses soft_limit=2 -> allowed in nudge mode, sets pending_nudge
+        assert handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(nudge_art),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "tests" / "test_a.py")}},
+        }) == {"decision": "allow"}
+        nudge_state = _load_l2_state({"artifactDirectoryPath": str(nudge_art)})
+        assert nudge_state["pending_nudge"] is True
+        assert sorted(nudge_state["concern_buckets"]) == ["code", "tests"], nudge_state
+        nudge_out = handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(nudge_art),
+            "invocationNum": 2,
+        })
+        nudge_msg = nudge_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "[FRACTAL-TOPOLOGY L2->L3 NUDGE]" in nudge_msg, nudge_msg
+        assert "launch-one --level L3" in nudge_msg and "invoke_subagent" in nudge_msg, nudge_msg
+        assert _load_l2_state({"artifactDirectoryPath": str(nudge_art)})["pending_nudge"] is False
+        assert handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(nudge_art),
+            "invocationNum": 3,
+        }) == {}
+
+        # Delegation via org_bus launch-one --level L3 unlocks & verifier flag recorded
+        handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(nudge_art),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "python -B scripts/org_bus.py launch-one --level L3 --role verifier"}},
+        })
+        post_del = _load_l2_state({"artifactDirectoryPath": str(nudge_art)})
+        assert post_del["l3_delegations"] == 1 and post_del["verifier_spawned"] is True, post_del
+
+        # Sniper escape hatch allows 2 files without nudge
+        sniper_art = Path(td) / "art_l2_sniper"
+        for fname in ("scripts/s1.py", "scripts/s2.py"):
+            assert handle_payload({
+                "cwd": cwd,
+                "level": "L2",
+                "sniper": True,
+                "artifactDirectoryPath": str(sniper_art),
+                "toolCall": {"name": "edit_file", "args": {"Path": str(repo / fname)}},
+            }) == {"decision": "allow"}
+        assert _load_l2_state({"artifactDirectoryPath": str(sniper_art)})["pending_nudge"] is False
+
+        # Strict mode blocks crossing edit until delegation
+        strict_art = Path(td) / "art_l2_strict"
+        ops_dir.mkdir(parents=True, exist_ok=True)
+        (ops_dir / "fractalpus.json").write_text(
+            json.dumps({"topology": {"l2_enforce_mode": "strict"}}),
+            encoding="utf-8",
+        )
+        assert handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(strict_art),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "x.py")}},
+        }) == {"decision": "allow"}
+        strict_deny = handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(strict_art),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "y.py")}},
+        })
+        assert strict_deny.get("decision") == "deny", strict_deny
+        assert "[FRACTAL-TOPOLOGY GUARD] STRICT L2->L3 BLOCK" in strict_deny["reason"], strict_deny
+        assert handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(strict_art),
+            "toolCall": {"name": "invoke_subagent", "args": {"Role": "l3-impl"}},
+        }) == {"decision": "allow"}
+        assert handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(strict_art),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "y.py")}},
+        }) == {"decision": "allow"}
+        (ops_dir / "fractalpus.json").unlink()
+
+        # 16. Hard-block L4+ launches at ANY level
+        for lvl in ("L0", "L1", "L2", "L3", "worker"):
+            for bad_cmd in (
+                "python -B scripts/org_bus.py launch-one --level L4 --role builder",
+                "fractalpus bus launch --level level-5",
+            ):
+                blk = handle_payload({
+                    "cwd": cwd,
+                    "level": lvl,
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": bad_cmd}},
+                })
+                assert blk.get("decision") == "deny", (lvl, bad_cmd, blk)
+                assert "HARD BLOCK: Depth > L3 (L4+) is forbidden" in blk["reason"], blk
+
+    print("PASS: all 16 fractal_topology_guard checks verified.")
     return 0
 
 

@@ -1,0 +1,1010 @@
+"""End-to-end test suite for all four Fractalpus runtime hooks.
+
+Covers both in-process module APIs and real subprocess stdin/stdout JSON hook
+invocation across:
+  1. hooks/fractal_topology_guard.py
+  2. hooks/guard_universal_safety.py
+  3. hooks/pcp_recovery_hook.py
+  4. hooks/shift_staleness_guard.py
+
+Public repo hygiene: all synthetic secrets and OS-specific path samples are
+constructed dynamically at runtime so static scanners never flag this file.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+HOOKS_DIR = REPO_ROOT / "hooks"
+
+for _p in (str(SCRIPTS_DIR), str(HOOKS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import fractal_topology_guard  # noqa: E402
+import guard_universal_safety  # noqa: E402
+import pcp_engine  # noqa: E402
+import pcp_recovery_hook  # noqa: E402
+import shift_staleness_guard  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolate_hook_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate tests from machine-local user configs and ambient env overrides."""
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "nonexistent_user_config.json"))
+    monkeypatch.setenv("PLUGIN_ROOT", str(REPO_ROOT))
+    for var in (
+        "FRACTALPUS_CONFIG",
+        "FRACTALPUS_GITHUB_REPO",
+        "FRACTALPUS_LEVEL",
+        "PCP_LEVEL",
+        "PLUGIN_DATA",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+def _run_hook_cli(
+    hook_script: str,
+    payload: dict[str, Any] | str,
+    *,
+    cwd: Path | None = None,
+    env_extra: dict[str, str] | None = None,
+    raw_bytes_prefix: bytes = b"",
+) -> tuple[subprocess.CompletedProcess[bytes], dict[str, Any]]:
+    """Invoke a hook script via subprocess stdin/stdout JSON contract."""
+    env = dict(os.environ)
+    env["PLUGIN_ROOT"] = str(REPO_ROOT)
+    if env_extra:
+        env.update(env_extra)
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    inp = raw_bytes_prefix + raw.encode("utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-B", str(HOOKS_DIR / hook_script)],
+        input=inp,
+        cwd=str(cwd or REPO_ROOT),
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"{hook_script} failed: stderr={proc.stderr.decode(errors='replace')}"
+    out_text = proc.stdout.decode("utf-8", errors="replace").strip()
+    assert out_text, f"{hook_script} emitted empty stdout"
+    return proc, json.loads(out_text)
+
+
+def _run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env.setdefault("GIT_AUTHOR_NAME", "Test User")
+    env.setdefault("GIT_AUTHOR_EMAIL", "test@example.invalid")
+    env.setdefault("GIT_COMMITTER_NAME", "Test User")
+    env.setdefault("GIT_COMMITTER_EMAIL", "test@example.invalid")
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def _init_git_repo(repo: Path) -> Path:
+    repo.mkdir(parents=True, exist_ok=True)
+    _run_git(repo, "init", "-b", "main")
+    _run_git(repo, "config", "user.name", "Test User")
+    _run_git(repo, "config", "user.email", "test@example.invalid")
+    return repo
+
+
+def _synthetic_secret(kind: str) -> str:
+    """Dynamically construct synthetic secret-like strings for scanner tests."""
+    if kind == "openai":
+        return "sk" + "-" + ("A1b2" * 6)
+    if kind == "github":
+        return "ghp" + "_" + ("a" * 36)
+    if kind == "google":
+        return "AIza" + "Sy" + ("B1c2d3e4f5g" * 3)
+    if kind == "hf":
+        return "hf" + "_" + ("z" * 24)
+    if kind == "private_key":
+        return "-----" + "BEGIN RSA " + "PRIVATE KEY" + "-----"
+    raise ValueError(f"Unknown synthetic secret kind: {kind}")
+
+
+# =============================================================================
+# 1. hooks/fractal_topology_guard.py
+# =============================================================================
+
+
+class TestFractalTopologyGuard:
+    def test_apply_patch_multifile_allow_and_deny(self, tmp_path: Path) -> None:
+        repo = tmp_path / "patch_repo"
+        repo.mkdir()
+        cwd = str(repo)
+
+        allow_patch = "\n".join([
+            "*** Begin Patch",
+            "*** Add File: .ops/CURRENT.md",
+            "+# Board",
+            "*** Update File: work/deliverable.md",
+            "+summary",
+            "*** Update File: shifts/SHIFT_HANDOFF.json",
+            "+{}",
+            "*** Delete File: work/DONE.json",
+            "*** Add File: briefs/l2_task_brief.md",
+            "+# Brief",
+            "*** End Patch",
+        ])
+        for lvl in ("L0", "L1"):
+            res = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "apply_patch", "args": {"patch": allow_patch}},
+            })
+            assert res == {"decision": "allow"}, f"{lvl} metadata patch rejected: {res}"
+
+        # Even 1 code file mixed with allowed coordinator metadata paths triggers deny
+        mixed_patch = "\n".join([
+            "*** Begin Patch",
+            "*** Update File: .ops/CURRENT.md",
+            "+ok",
+            "*** Update File: src/engine.py",
+            "+x = 1",
+            "*** Add File: work/deliverable.md",
+            "+done",
+            "*** End Patch",
+        ])
+        res_ag = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L0",
+            "toolCall": {"name": "apply_patch", "args": {"content": mixed_patch}},
+        })
+        assert res_ag["decision"] == "deny"
+        assert "src/engine.py" in res_ag["reason"]
+        assert "org_bus.py launch-one --level L1" in res_ag["reason"]
+
+        # Move to: destination pointing at code file must also be denied
+        move_patch = "\n".join([
+            "*** Begin Patch",
+            "*** Update File: .ops/draft.md",
+            "*** Move to: pkg/renamed.py",
+            "*** End Patch",
+        ])
+        res_mv = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L1",
+            "tool_name": "apply_patch",
+            "tool_input": {"input": move_patch},
+        })
+        assert res_mv["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "pkg/renamed.py" in res_mv["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "org_bus.py launch-one --level L2" in res_mv["hookSpecificOutput"]["permissionDecisionReason"]
+
+        # Empty or headerless apply_patch does not crash or falsely deny
+        res_empty = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L0",
+            "toolCall": {"name": "apply_patch", "args": {"patch": "*** Begin Patch\n*** End Patch"}},
+        })
+        assert res_empty == {"decision": "allow"}
+
+    def test_swarm_actions_across_levels(self, tmp_path: Path) -> None:
+        repo = tmp_path / "swarm_repo"
+        repo.mkdir()
+        cwd = str(repo)
+
+        for lvl, target in (("L0", "L1"), ("L1", "L2")):
+            for tool_name in ("swarm", "default_api:swarm"):
+                deny = fractal_topology_guard.handle_payload({
+                    "cwd": cwd,
+                    "level": lvl,
+                    "toolCall": {"name": tool_name, "args": {"action": "add", "name": "worker-1"}},
+                })
+                assert deny["decision"] == "deny"
+                assert f"org_bus.py launch-one --level {target}" in deny["reason"]
+
+            for action in ("status", "kill", "model", "title", "models"):
+                ok = fractal_topology_guard.handle_payload({
+                    "cwd": cwd,
+                    "level": lvl,
+                    "toolCall": {"name": "swarm", "args": {"action": action}},
+                })
+                assert ok == {"decision": "allow"}, f"{lvl} swarm {action}: {ok}"
+
+        for lvl in ("L2", "worker"):
+            ok = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "swarm", "args": {"action": "add", "name": "worker-1"}},
+            })
+            assert ok == {"decision": "allow"}, f"{lvl} swarm add: {ok}"
+
+    def test_codex_and_antigravity_payload_formats(self, tmp_path: Path) -> None:
+        repo = tmp_path / "fmt_repo"
+        repo.mkdir()
+        cwd = str(repo)
+
+        # Antigravity deny & allow
+        ag_deny = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L1",
+            "toolCall": {"name": "write_file", "args": {"Path": str(repo / "app" / "main.py")}},
+        })
+        assert ag_deny["decision"] == "deny"
+        assert "[FRACTAL-TOPOLOGY GUARD]" in ag_deny["reason"]
+
+        ag_allow = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L1",
+            "toolCall": {"name": "write_file", "args": {"Path": str(repo / ".ops" / "CURRENT.md")}},
+        })
+        assert ag_allow == {"decision": "allow"}
+
+        # Codex tool_name/tool_input deny & allow
+        cx_deny = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L0",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(repo / "lib" / "core.py")},
+        })
+        assert cx_deny["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+        assert cx_deny["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "org_bus.py launch-one --level L1" in cx_deny["hookSpecificOutput"]["permissionDecisionReason"]
+
+        cx_allow = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L0",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(repo / ".ops" / "plan.md")},
+        })
+        assert cx_allow == {}
+
+        # Generic tool/input format deny & allow
+        gen_deny = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L1",
+            "tool": "swarm",
+            "input": {"action": "add", "name": "flat"},
+        })
+        assert gen_deny["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+        gen_allow = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L1",
+            "tool": "swarm",
+            "input": {"action": "status"},
+        })
+        assert gen_allow == {}
+
+    def test_custom_forbid_direct_code_edits_at_override(self, tmp_path: Path) -> None:
+        repo = tmp_path / "override_repo"
+        ops = repo / ".ops"
+        ops.mkdir(parents=True)
+        cwd = str(repo)
+
+        # Case 1: Only L0 forbidden -> L1 may edit code, L0 cannot
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"topology": {"forbid_direct_code_edits_at": ["L0"]}}),
+            encoding="utf-8",
+        )
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L0",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "a.py")}},
+        })["decision"] == "deny"
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L1",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "a.py")}},
+        })["decision"] == "allow"
+        # L1 swarm add still governed by fanout_law (org_bus:L2)
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L1",
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
+        })["decision"] == "deny"
+
+        # Case 2: L0, L1, L2 forbidden -> L2 code edits are ALSO denied (regression test for short-circuit bug!)
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"topology": {"forbid_direct_code_edits_at": ["L0", "L1", "L2"]}}),
+            encoding="utf-8",
+        )
+        l2_deny = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "a.py")}},
+        })
+        assert l2_deny["decision"] == "deny", l2_deny
+        assert "[FRACTAL-TOPOLOGY GUARD]" in l2_deny["reason"]
+        # L2 metadata edit and swarm add remain allowed
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "toolCall": {"name": "write_file", "args": {"Path": str(repo / "work" / "deliverable.md")}},
+        })["decision"] == "allow"
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
+        })["decision"] == "allow"
+
+        # Case 3: enforce_topology_hook=false disables guard completely
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"topology": {"enforce_topology_hook": False}}),
+            encoding="utf-8",
+        )
+        assert fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L0",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "a.py")}},
+        }) == {"decision": "allow"}
+        assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L0", "invocationNum": 0}) == {}
+
+    def test_shift_card_resolution_index_and_artifact(self, tmp_path: Path) -> None:
+        repo = tmp_path / "card_repo"
+        repo.mkdir()
+        cwd = str(repo)
+
+        # Repo shifts index resolution
+        pcp_engine.mint_shift_card(
+            conversation_id="cid-idx-l0",
+            level="L0",
+            role="coordinator",
+            slot="l0_exec",
+            workspace_root=repo,
+            strict_index=True,
+        )
+        pcp_engine.mint_shift_card(
+            conversation_id="cid-idx-l2",
+            level="L2",
+            role="builder",
+            slot="l2_build",
+            workspace_root=repo,
+            strict_index=True,
+        )
+        r_l0 = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "conversationId": "cid-idx-l0",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "x.py")}},
+        })
+        assert r_l0["decision"] == "deny" and "launch-one --level L1" in r_l0["reason"]
+
+        r_l2 = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "conversationId": "cid-idx-l2",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "x.py")}},
+        })
+        assert r_l2 == {"decision": "allow"}
+
+        # Artifact directory pcp_card.json resolution
+        art = tmp_path / "art_l1"
+        pcp_engine.mint_shift_card(
+            conversation_id="cid-art-l1",
+            level="L1",
+            role="coordinator",
+            slot="l1_domain",
+            workspace_root=repo,
+            artifact_dir=art,
+            strict_index=True,
+        )
+        r_l1 = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "conversationId": "cid-art-l1",
+            "artifactDirectoryPath": str(art),
+            "toolCall": {"name": "write_file", "args": {"Path": str(repo / "src" / "y.py")}},
+        })
+        assert r_l1["decision"] == "deny" and "launch-one --level L2" in r_l1["reason"]
+
+    def test_pre_invocation_reminders(self, tmp_path: Path) -> None:
+        repo = tmp_path / "rem_repo"
+        repo.mkdir()
+        cwd = str(repo)
+
+        for lvl in ("L0", "L1"):
+            rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0})
+            msg = rem["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert "[FRACTAL-TOPOLOGY GUARD]" in msg
+            assert f"Active caller level is {lvl}" in msg
+            assert "gh_board.py" in msg
+            assert rem["terminationBehavior"] == ""
+            assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 1}) == {}
+
+        for lvl in ("L2", "worker"):
+            assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0}) == {}
+
+    def test_subprocess_cli_and_self_test(self, tmp_path: Path) -> None:
+        repo = tmp_path / "cli_topo_repo"
+        repo.mkdir()
+        _, deny = _run_hook_cli(
+            "fractal_topology_guard.py",
+            {
+                "cwd": str(repo),
+                "level": "L0",
+                "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "main.py")}},
+            },
+            cwd=repo,
+            raw_bytes_prefix=b"\xef\xbb\xbf",
+        )
+        assert deny["decision"] == "deny"
+
+        _, empty_out = _run_hook_cli("fractal_topology_guard.py", "", cwd=repo)
+        assert empty_out == {}
+        _, bad_out = _run_hook_cli("fractal_topology_guard.py", "{not-json", cwd=repo)
+        assert bad_out == {}
+
+        self_test = subprocess.run(
+            [sys.executable, "-B", str(HOOKS_DIR / "fractal_topology_guard.py"), "--self-test"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert self_test.returncode == 0 and "PASS:" in self_test.stdout
+
+
+# =============================================================================
+# 2. hooks/guard_universal_safety.py
+# =============================================================================
+
+
+class TestGuardUniversalSafety:
+    @pytest.mark.parametrize("cmd", [
+        "git push --force origin feat/x",
+        "git push -f origin feat/x",
+        "git push --force-with-lease origin feat/x",
+        "git -C some_repo push --force origin feat/x",
+        "echo ready; git push --force origin feat/x",
+        "git push --no-verify origin feat/x",
+        "git commit --no-verify -m 'bypass'",
+        "git commit -n -m 'skip'",
+        "git -c core.hooksPath=/dev/null push origin feat/x",
+        "git push origin main",
+        "git push -u origin main",
+        "git push origin master",
+        "git push origin HEAD:main",
+        "git push origin HEAD:master",
+        "rm -rf /tmp/my_worktree",
+        "rm -rf D:/repos/project-worktrees/feat-1",
+        "Remove-Item -Recurse -Force C:/repos/project_wt",
+        "taskkill /F /IM python.exe",
+        "Stop-Process -Name python -Force",
+        "pkill -9 uvicorn",
+        "killall node",
+    ])
+    def test_dangerous_commands_denied(self, tmp_path: Path, cmd: str) -> None:
+        res = guard_universal_safety.evaluate_command(cmd, cwd=str(tmp_path))
+        assert res["decision"] == "deny", f"Expected deny for {cmd!r}, got {res}"
+        assert res.get("reason"), f"Missing deny reason for {cmd!r}"
+
+    @pytest.mark.parametrize("cmd", [
+        "git status --short",
+        "git push -n origin feat/dry-run",
+        "git push origin main-docs",
+        "git push origin feat/issue-11",
+        "git worktree remove D:/repos/project-worktrees/feat-1",
+        "Stop-Process -Id 12345 -Force",
+        "taskkill /PID 12345 /F",
+        "rm -rf /tmp/build_cache",
+        "pytest tests -v",
+    ])
+    def test_safe_commands_allowed(self, tmp_path: Path, cmd: str) -> None:
+        res = guard_universal_safety.evaluate_command(cmd, cwd=str(tmp_path))
+        assert res == {"decision": "allow"}, f"False positive deny for {cmd!r}: {res}"
+
+    @pytest.mark.parametrize("secret_kind", ["openai", "github", "google", "hf", "private_key"])
+    def test_staged_secret_detection_blocks_commit(self, tmp_path: Path, secret_kind: str) -> None:
+        repo = _init_git_repo(tmp_path / f"sec_{secret_kind}")
+        (repo / "config.txt").write_text(f"token={_synthetic_secret(secret_kind)}\n", encoding="utf-8")
+        _run_git(repo, "add", "config.txt")
+
+        res = guard_universal_safety.evaluate_command(f'git -C "{repo}" commit -m "oops"', cwd=str(repo))
+        assert res["decision"] == "deny", f"{secret_kind} not caught: {res}"
+        assert "secret" in res["reason"].lower() or "private-key" in res["reason"].lower()
+
+    def test_clean_staged_commit_allowed(self, tmp_path: Path) -> None:
+        repo = _init_git_repo(tmp_path / "clean_repo")
+        (repo / "notes.md").write_text("clean content with no credentials\n", encoding="utf-8")
+        _run_git(repo, "add", "notes.md")
+
+        res = guard_universal_safety.evaluate_command(f'git -C "{repo}" commit -m "docs: add notes"', cwd=str(repo))
+        assert res == {"decision": "allow"}, res
+
+    def test_oversized_staged_blob_blocked_using_index_size(self, tmp_path: Path) -> None:
+        repo = _init_git_repo(tmp_path / "blob_repo")
+        ops = repo / ".ops"
+        ops.mkdir(parents=True)
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"safety_rails": {"max_staged_blob_mb": 0.05}}),
+            encoding="utf-8",
+        )
+        big = repo / "asset.bin"
+        big.write_bytes(b"x" * (100 * 1024))  # ~0.10 MB > 0.05 MB configured limit
+        _run_git(repo, "add", "asset.bin")
+
+        res = guard_universal_safety.evaluate_command(f'git -C "{repo}" commit -m "add blob"', cwd=str(repo))
+        assert res["decision"] == "deny", res
+        assert "Staged Git blob" in res["reason"]
+
+        # Unstage oversized file, stage small version, then bloat working tree only -> must ALLOW
+        _run_git(repo, "rm", "--cached", "asset.bin")
+        big.write_bytes(b"small")
+        _run_git(repo, "add", "asset.bin")
+        big.write_bytes(b"y" * (200 * 1024))  # unstaged working-tree growth only
+        res_ok = guard_universal_safety.evaluate_command(f'git -C "{repo}" commit -m "small staged"', cwd=str(repo))
+        assert res_ok == {"decision": "allow"}, res_ok
+
+        # Direct check of default 50 MB threshold parameter via helper boundary
+        assert guard_universal_safety._MAX_BLOB_BYTES == 50 * 1024 * 1024
+
+    def test_project_forbidden_path_patterns_and_merged_branch_push(self, tmp_path: Path) -> None:
+        repo = _init_git_repo(tmp_path / "pat_repo")
+        ops = repo / ".ops"
+        ops.mkdir(parents=True)
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"safety_rails": {"forbidden_path_patterns": [r"private_vault/", r"\.prod\.env$"]}}),
+            encoding="utf-8",
+        )
+        d1 = guard_universal_safety.evaluate_command("cat private_vault/keys.txt", cwd=str(repo))
+        assert d1["decision"] == "deny" and "forbidden_path_pattern" in d1["reason"]
+
+        d2 = guard_universal_safety.evaluate_command("Get-Content app.prod.env", cwd=str(repo))
+        assert d2["decision"] == "deny" and "forbidden_path_pattern" in d2["reason"]
+
+        ok = guard_universal_safety.evaluate_command("cat README.md", cwd=str(repo))
+        assert ok == {"decision": "allow"}
+
+        # Merged-branch push check against a real local bare origin remote
+        bare = tmp_path / "origin.git"
+        bare.mkdir()
+        _run_git(bare, "init", "--bare", "-b", "main")
+        _run_git(repo, "remote", "add", "origin", str(bare))
+        (repo / "README.md").write_text("init\n", encoding="utf-8")
+        _run_git(repo, "add", "README.md")
+        _run_git(repo, "commit", "-m", "init")
+        _run_git(repo, "push", "-u", "origin", "main")
+
+        _run_git(repo, "checkout", "-b", "feat/old-merged")
+        (repo / "feat.txt").write_text("done\n", encoding="utf-8")
+        _run_git(repo, "add", "feat.txt")
+        _run_git(repo, "commit", "-m", "feat")
+        _run_git(repo, "push", "-u", "origin", "feat/old-merged")
+
+        _run_git(repo, "checkout", "main")
+        _run_git(repo, "merge", "--ff-only", "feat/old-merged")
+        _run_git(repo, "push", "origin", "main")
+
+        blocked = guard_universal_safety.evaluate_command(
+            f'git -C "{repo}" push origin feat/old-merged',
+            cwd=str(repo),
+        )
+        assert blocked["decision"] == "deny" and "already merged" in blocked["reason"]
+
+    def test_safety_rail_override_and_subprocess_formats(self, tmp_path: Path) -> None:
+        repo = tmp_path / "toggle_repo"
+        ops = repo / ".ops"
+        ops.mkdir(parents=True)
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"safety_rails": {"block_force_push": False}}),
+            encoding="utf-8",
+        )
+        assert guard_universal_safety.evaluate_command("git push --force origin feat/x", cwd=str(repo)) == {
+            "decision": "allow"
+        }
+
+        # Subprocess Antigravity deny
+        _, ag_deny = _run_hook_cli(
+            "guard_universal_safety.py",
+            {"cwd": str(tmp_path), "toolCall": {"args": {"CommandLine": "git push origin main"}}},
+        )
+        assert ag_deny["decision"] == "deny"
+
+        # Subprocess Codex deny & allow ({})
+        _, cx_deny = _run_hook_cli(
+            "guard_universal_safety.py",
+            {"cwd": str(tmp_path), "tool_input": {"command": "pkill -9 python"}},
+        )
+        assert cx_deny["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+        _, cx_allow = _run_hook_cli(
+            "guard_universal_safety.py",
+            {"cwd": str(tmp_path), "input": {"command": "git status"}},
+        )
+        assert cx_allow == {}
+
+        _, bad_out = _run_hook_cli("guard_universal_safety.py", "{broken")
+        assert bad_out == {}
+
+        self_test = subprocess.run(
+            [sys.executable, "-B", str(HOOKS_DIR / "guard_universal_safety.py"), "--self-test"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert self_test.returncode == 0 and "PASS:" in self_test.stdout
+
+
+# =============================================================================
+# 3. hooks/pcp_recovery_hook.py
+# =============================================================================
+
+
+class TestPcpRecoveryHook:
+    def test_idle_checkpoint_escalation_debounce_and_replacement(self, tmp_path: Path) -> None:
+        repo = tmp_path / "pcp_repo"
+        (repo / ".ops" / "pcp").mkdir(parents=True)
+        (repo / ".ops" / "pcp" / "project.md").write_text(
+            "## Project Overlay\n- Strict evidence first.\n",
+            encoding="utf-8",
+        )
+        art = tmp_path / "art"
+        tr = tmp_path / "transcript.jsonl"
+        cid = "cid-e2e-pcp"
+
+        pcp_engine.mint_shift_card(
+            conversation_id=cid,
+            level="L1",
+            role="coordinator",
+            slot="l1_e2e_slot",
+            parent_conversation_id="cid-parent",
+            workspace_root=repo,
+            custom_pins=["Keep pin breadcrumb alive"],
+            strict_index=True,
+        )
+
+        # Missing transcriptPath or nonexistent file -> {}
+        assert pcp_recovery_hook.handle_pre_invocation({"conversationId": cid}) == {}
+        assert pcp_recovery_hook.handle_pre_invocation({
+            "conversationId": cid,
+            "transcriptPath": str(tmp_path / "missing.jsonl"),
+        }) == {}
+
+        # Prose mentioning compaction + RUNNING checkpoint -> O(1) idle {}
+        tr.write_text(
+            json.dumps({"step_index": 1, "source": "USER", "type": "USER_INPUT", "content": "CHECKPOINT compaction"}) + "\n"
+            + json.dumps({"step_index": 2, "source": "SYSTEM", "type": "CHECKPOINT", "status": "RUNNING", "content": "..."}) + "\n",
+            encoding="utf-8",
+        )
+        payload = {
+            "conversationId": cid,
+            "transcriptPath": str(tr),
+            "artifactDirectoryPath": str(art),
+            "cwd": str(repo),
+            "invocationNum": 0,
+            "initialNumSteps": 2,
+        }
+        assert pcp_recovery_hook.handle_pre_invocation(payload) == {}
+        # Second identical idle scan stays {}
+        assert pcp_recovery_hook.handle_pre_invocation(payload) == {}
+
+        # CHECKPOINT #1 (mid-turn invocationNum > 0) -> injects DRY PCP without rotation trigger
+        with tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 100,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "content": "# Resuming",
+            }) + "\n")
+        r1 = pcp_recovery_hook.handle_pre_invocation(dict(payload, invocationNum=3, initialNumSteps=101))
+        assert r1["terminationBehavior"] == ""
+        msg1 = r1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "level=L1 | role=coordinator" in msg1
+        assert "Keep pin breadcrumb alive" in msg1
+        assert "Strict evidence first." in msg1
+        assert "[SHIFT_ROTATION_TRIGGER]" not in msg1
+
+        # Subsequent turns debounce to {}
+        assert pcp_recovery_hook.handle_pre_invocation(dict(payload, invocationNum=4, initialNumSteps=102)) == {}
+        assert pcp_recovery_hook.handle_pre_invocation(dict(payload, invocationNum=0, initialNumSteps=103)) == {}
+
+        # CHECKPOINT #2 -> injects DRY PCP + [SHIFT_ROTATION_TRIGGER]
+        with tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "step_index": 220,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "content": "# Resuming 2",
+            }) + "\n")
+        r2 = pcp_recovery_hook.handle_pre_invocation(dict(payload, invocationNum=0, initialNumSteps=221))
+        msg2 = r2["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "[SHIFT_ROTATION_TRIGGER]" in msg2
+        assert "Excellent work. Your shift is over. The mission continues." in msg2
+
+        # Debounce after CHECKPOINT #2
+        assert pcp_recovery_hook.handle_pre_invocation(dict(payload, invocationNum=1, initialNumSteps=222)) == {}
+
+        # Transcript truncation & replacement with lower step_index re-fires cleanly
+        tr.write_text(
+            json.dumps({"step_index": 15, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "fresh"}) + "\n",
+            encoding="utf-8",
+        )
+        r3 = pcp_recovery_hook.handle_pre_invocation(dict(payload, invocationNum=0, initialNumSteps=16))
+        msg3 = r3["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "checkpoint_step=15" in msg3
+
+    def test_custom_rotation_threshold_and_subprocess_cli(self, tmp_path: Path) -> None:
+        repo = tmp_path / "rot_repo"
+        ops = repo / ".ops"
+        ops.mkdir(parents=True)
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"shift_budgets": {"pcp_rotation_compactions": 3}}),
+            encoding="utf-8",
+        )
+        art = tmp_path / "art_rot"
+        tr = tmp_path / "tr_rot.jsonl"
+        cid = "cid-e2e-rot3"
+        pcp_engine.mint_shift_card(
+            conversation_id=cid,
+            level="L2",
+            role="builder",
+            slot="l2_rot",
+            workspace_root=repo,
+            strict_index=True,
+        )
+        base = {
+            "conversationId": cid,
+            "transcriptPath": str(tr),
+            "artifactDirectoryPath": str(art),
+            "cwd": str(repo),
+            "invocationNum": 0,
+            "initialNumSteps": 10,
+        }
+
+        # CP#1 via subprocess
+        tr.write_text(
+            json.dumps({"step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE"}) + "\n",
+            encoding="utf-8",
+        )
+        _, r1 = _run_hook_cli("pcp_recovery_hook.py", base, cwd=repo)
+        assert "[SHIFT_ROTATION_TRIGGER]" not in r1["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        # Debounce via subprocess
+        _, d1 = _run_hook_cli("pcp_recovery_hook.py", base, cwd=repo)
+        assert d1 == {}
+
+        # CP#2 does NOT escalate because threshold is 3
+        with tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 20, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE"}) + "\n")
+        _, r2 = _run_hook_cli("pcp_recovery_hook.py", base, cwd=repo)
+        assert "[SHIFT_ROTATION_TRIGGER]" not in r2["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        # CP#3 DOES escalate
+        with tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 30, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE"}) + "\n")
+        _, r3 = _run_hook_cli("pcp_recovery_hook.py", base, cwd=repo)
+        assert "[SHIFT_ROTATION_TRIGGER]" in r3["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        _, empty_out = _run_hook_cli("pcp_recovery_hook.py", "", cwd=repo)
+        assert empty_out == {}
+        _, bad_out = _run_hook_cli("pcp_recovery_hook.py", "not-json", cwd=repo)
+        assert bad_out == {}
+
+        self_test = subprocess.run(
+            [sys.executable, "-B", str(HOOKS_DIR / "pcp_recovery_hook.py"), "--self-test"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert self_test.returncode == 0 and "PASS:" in self_test.stdout
+
+
+# =============================================================================
+# 4. hooks/shift_staleness_guard.py
+# =============================================================================
+
+
+class TestShiftStalenessGuard:
+    def test_evaluate_staleness_matrix(self) -> None:
+        th = {
+            "yellow_steps": 160.0,
+            "red_steps": 280.0,
+            "yellow_transcript_mb": 4.0,
+            "red_transcript_mb": 10.0,
+            "red_compactions": 4.0,
+        }
+        # Green baseline (including huge wall-clock age)
+        lvl, reasons = shift_staleness_guard.evaluate_staleness(
+            initial_num_steps=50,
+            transcript_stats={"size_mb": 1.0, "age_hours": 72.0, "compactions": 2.0},
+            thresholds=th,
+        )
+        assert lvl == "green" and reasons == []
+
+        # Step Yellow / Red
+        lvl_sy, r_sy = shift_staleness_guard.evaluate_staleness(
+            initial_num_steps=160,
+            transcript_stats={"size_mb": 0.5, "age_hours": 0.1, "compactions": 0.0},
+            thresholds=th,
+        )
+        assert lvl_sy == "yellow" and any("steps=160" in r for r in r_sy)
+
+        lvl_sr, r_sr = shift_staleness_guard.evaluate_staleness(
+            initial_num_steps=280,
+            transcript_stats={"size_mb": 0.5, "age_hours": 0.1, "compactions": 0.0},
+            thresholds=th,
+        )
+        assert lvl_sr == "red" and any("steps=280" in r for r in r_sr)
+
+        # Transcript byte-size Yellow / Red
+        lvl_ty, r_ty = shift_staleness_guard.evaluate_staleness(
+            initial_num_steps=10,
+            transcript_stats={"size_mb": 4.0, "age_hours": 0.1, "compactions": 0.0},
+            thresholds=th,
+        )
+        assert lvl_ty == "yellow" and any("transcript=4.0MB" in r for r in r_ty)
+
+        lvl_tr, r_tr = shift_staleness_guard.evaluate_staleness(
+            initial_num_steps=10,
+            transcript_stats={"size_mb": 10.0, "age_hours": 0.1, "compactions": 0.0},
+            thresholds=th,
+        )
+        assert lvl_tr == "red" and any("transcript=10.0MB" in r for r in r_tr)
+
+        # Compaction ceiling: 3 stays green (owned by pcp_recovery_hook), 4 triggers hard Red
+        lvl_c3, _ = shift_staleness_guard.evaluate_staleness(
+            initial_num_steps=10,
+            transcript_stats={"size_mb": 0.5, "age_hours": 0.1, "compactions": 3.0},
+            thresholds=th,
+        )
+        assert lvl_c3 == "green"
+
+        lvl_c4, r_c4 = shift_staleness_guard.evaluate_staleness(
+            initial_num_steps=10,
+            transcript_stats={"size_mb": 0.5, "age_hours": 0.1, "compactions": 4.0},
+            thresholds=th,
+        )
+        assert lvl_c4 == "red" and any("compactions=4" in r for r in r_c4)
+
+    def test_transitions_age_immunity_debounce_and_custom_budgets(self, tmp_path: Path) -> None:
+        art = tmp_path / "art_stale"
+        tr = tmp_path / "tr_stale.jsonl"
+        tr.write_text(
+            "".join(
+                json.dumps({"step_index": i * 10, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE"}) + "\n"
+                for i in range(1, 3)
+            ),
+            encoding="utf-8",
+        )
+        t0 = time.time()
+
+        # Green even with 2 checkpoints & 48h wall-clock elapsed time
+        assert shift_staleness_guard.handle_pre_invocation({
+            "invocationNum": 0,
+            "initialNumSteps": 20,
+            "conversationId": "c-stale",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "cwd": str(tmp_path),
+        }, now=t0) == {}
+        assert shift_staleness_guard.handle_pre_invocation({
+            "invocationNum": 0,
+            "initialNumSteps": 25,
+            "conversationId": "c-stale",
+            "artifactDirectoryPath": str(art),
+            "transcriptPath": str(tr),
+            "cwd": str(tmp_path),
+        }, now=t0 + 48.0 * 3600) == {}
+
+        # Mid-turn invocationNum > 0 is ignored even above red_steps
+        assert shift_staleness_guard.handle_pre_invocation({
+            "invocationNum": 2,
+            "initialNumSteps": 500,
+            "conversationId": "c-stale",
+            "artifactDirectoryPath": str(art),
+            "cwd": str(tmp_path),
+        }, now=t0 + 48.1 * 3600) == {}
+
+        # Yellow via steps, then debounced
+        ry = shift_staleness_guard.handle_pre_invocation({
+            "invocationNum": 0,
+            "initialNumSteps": 165,
+            "conversationId": "c-stale",
+            "artifactDirectoryPath": str(art),
+            "cwd": str(tmp_path),
+        }, now=t0 + 48.2 * 3600)
+        assert "YELLOW" in ry["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert shift_staleness_guard.handle_pre_invocation({
+            "invocationNum": 0,
+            "initialNumSteps": 180,
+            "conversationId": "c-stale",
+            "artifactDirectoryPath": str(art),
+            "cwd": str(tmp_path),
+        }, now=t0 + 48.3 * 3600) == {}
+
+        # Red escalation via steps, then debounced (and stays silent even if steps drop)
+        rr = shift_staleness_guard.handle_pre_invocation({
+            "invocationNum": 0,
+            "initialNumSteps": 290,
+            "conversationId": "c-stale",
+            "artifactDirectoryPath": str(art),
+            "cwd": str(tmp_path),
+        }, now=t0 + 48.4 * 3600)
+        assert "RED" in rr["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert shift_staleness_guard.handle_pre_invocation({
+            "invocationNum": 0,
+            "initialNumSteps": 310,
+            "conversationId": "c-stale",
+            "artifactDirectoryPath": str(art),
+            "cwd": str(tmp_path),
+        }, now=t0 + 48.5 * 3600) == {}
+        assert shift_staleness_guard.handle_pre_invocation({
+            "invocationNum": 0,
+            "initialNumSteps": 100,
+            "conversationId": "c-stale",
+            "artifactDirectoryPath": str(art),
+            "cwd": str(tmp_path),
+        }, now=t0 + 48.6 * 3600) == {}
+
+        # Custom transcript size & compaction budgets via .ops/fractalpus.json
+        repo = tmp_path / "custom_stale_repo"
+        ops = repo / ".ops"
+        ops.mkdir(parents=True)
+        (ops / "fractalpus.json").write_text(
+            json.dumps({
+                "shift_budgets": {
+                    "yellow_transcript_mb": 0.01,
+                    "red_transcript_mb": 0.02,
+                    "red_compactions": 2,
+                }
+            }),
+            encoding="utf-8",
+        )
+        big_tr = tmp_path / "big_tr.jsonl"
+        big_tr.write_text("x" * 25_000 + "\n", encoding="utf-8")  # ~0.024 MB >= 0.02 MB
+        _, sub_red = _run_hook_cli(
+            "shift_staleness_guard.py",
+            {
+                "invocationNum": 0,
+                "initialNumSteps": 5,
+                "conversationId": "c-size-red",
+                "artifactDirectoryPath": str(tmp_path / "art_size"),
+                "transcriptPath": str(big_tr),
+                "cwd": str(repo),
+            },
+            cwd=repo,
+        )
+        assert "RED" in sub_red["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "transcript=" in sub_red["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        # Subprocess custom red_compactions=2 trigger
+        cp_tr = tmp_path / "cp2_tr.jsonl"
+        cp_tr.write_text(
+            json.dumps({"step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE"}) + "\n"
+            + json.dumps({"step_index": 20, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE"}) + "\n",
+            encoding="utf-8",
+        )
+        _, cp_red = _run_hook_cli(
+            "shift_staleness_guard.py",
+            {
+                "invocationNum": 0,
+                "initialNumSteps": 5,
+                "conversationId": "c-cp-red",
+                "artifactDirectoryPath": str(tmp_path / "art_cp"),
+                "transcriptPath": str(cp_tr),
+                "cwd": str(repo),
+            },
+            cwd=repo,
+        )
+        assert "compactions=2 >= 2" in cp_red["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        # Empty/invalid stdin fails open to {}
+        _, empty_out = _run_hook_cli("shift_staleness_guard.py", "", cwd=repo)
+        assert empty_out == {}
+        _, bad_out = _run_hook_cli("shift_staleness_guard.py", "{bad", cwd=repo)
+        assert bad_out == {}
+
+        self_test = subprocess.run(
+            [sys.executable, "-B", str(HOOKS_DIR / "shift_staleness_guard.py"), "--self-test"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert self_test.returncode == 0 and "PASS:" in self_test.stdout

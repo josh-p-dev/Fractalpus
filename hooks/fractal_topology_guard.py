@@ -398,9 +398,6 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     law_val = str(fanout_law.get(level, "")).strip().lower()
 
     if tool_name is not None:
-        if level in ("L2", "worker"):
-            return _allow_response(harness)
-
         if tool_name in _DIRECT_EDIT_TOOLS and level in forbid_edit_levels:
             allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
             targets = _extract_target_paths(tool_name, args)

@@ -89,7 +89,7 @@ def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_
         # Measure ACTUAL staged Git index blobs via `ls-files -s` + `cat-file -s` (not working-tree files!)
         names = subprocess.run(
             ["git", "-C", repo_dir, "diff", "--cached", "--name-only", "--diff-filter=ACM"],
-            capture_output=True, text=True, timeout=2, check=False,
+            capture_output=True, text=True, timeout=5, check=False,
         )
         if names.returncode != 0:
             return None
@@ -97,7 +97,7 @@ def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_
         if staged_paths:
             ls_proc = subprocess.run(
                 ["git", "-C", repo_dir, "ls-files", "-s", "--", *staged_paths],
-                capture_output=True, text=True, timeout=2, check=False,
+                capture_output=True, text=True, timeout=5, check=False,
             )
             if ls_proc.returncode == 0:
                 for row in ls_proc.stdout.splitlines():
@@ -107,7 +107,7 @@ def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_
                     blob_sha, rel = parts[1], parts[3]
                     sz_proc = subprocess.run(
                         ["git", "-C", repo_dir, "cat-file", "-s", blob_sha],
-                        capture_output=True, text=True, timeout=2, check=False,
+                        capture_output=True, text=True, timeout=5, check=False,
                     )
                     if sz_proc.returncode == 0 and sz_proc.stdout.strip().isdigit():
                         sz = int(sz_proc.stdout.strip())
@@ -117,7 +117,7 @@ def _check_staged_commit_hygiene(repo_dir: str, max_blob_bytes: int = _MAX_BLOB_
                             return f"Staged Git blob '{rel}' is {mb:.1f} MB (> {limit_mb:.0f} MB limit). Store large artifacts outside git."
         diff = subprocess.run(
             ["git", "-C", repo_dir, "diff", "--cached", "-U0"],
-            capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=2, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=5, check=False,
         )
         if diff.returncode == 0:
             for line in diff.stdout.splitlines():

@@ -131,10 +131,14 @@ _MODEL_KEY_MAP = {
     "l0": "l0",
     "l1": "l1",
     "l2": "l2",
+    "l3": "l3",
+    "l3_subagent": "l3_subagent",
     "worker": "worker",
     "subagent": "subagent",
     "peer_sniper": "peer_sniper",
 }
+
+_VALID_L2_ENFORCE_MODES: tuple[str, ...] = ("off", "nudge", "strict")
 
 
 def find_plugin_root() -> Path:
@@ -407,6 +411,45 @@ def _get_banned_list(cfg: dict[str, Any]) -> list[str]:
     if isinstance(bm, list):
         return [str(s) for s in bm if str(s).strip()]
     return []
+
+
+def _find_banned_substring(
+    model: str,
+    cfg: dict[str, Any],
+    *,
+    allow_l0: bool = False,
+) -> str | None:
+    """Return the first matching banned substring (case-insensitive) for *model*, or None."""
+    low = str(model or "").strip().lower()
+    if not low:
+        return None
+    bm = cfg.get("banned_models")
+    univ: list[str] = []
+    child_only: list[str] = []
+    if isinstance(bm, dict):
+        univ = [str(s).strip().lower() for s in (bm.get("universal_substrings") or []) if str(s).strip()]
+        if not allow_l0:
+            child_only = [str(s).strip().lower() for s in (bm.get("child_only_substrings") or []) if str(s).strip()]
+    elif isinstance(bm, list):
+        univ = [str(s).strip().lower() for s in bm if str(s).strip()]
+    for sub in (*univ, *child_only):
+        if sub in low:
+            return sub
+    return None
+
+
+def _with_l3_model_defaults(models: dict[str, str]) -> dict[str, str]:
+    """Ensure L3 model tiers resolve safely via fallback on pre-6A configs."""
+    out = dict(models)
+    if not out.get("l3", "").strip():
+        fallback_l3 = (out.get("worker") or out.get("l2") or "").strip()
+        if fallback_l3:
+            out["l3"] = fallback_l3
+    if not out.get("l3_subagent", "").strip():
+        fallback_l3_sub = (out.get("subagent") or out.get("worker") or out.get("l3") or "").strip()
+        if fallback_l3_sub:
+            out["l3_subagent"] = fallback_l3_sub
+    return out
 
 
 def _render_template(template_text: str, values: dict[str, str]) -> str:
@@ -1889,7 +1932,7 @@ def cmd_models_show(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     cfg_path = Path(args.config).expanduser().resolve() if args.config else None
     cfg = _load_effective_config(repo_dir=repo_dir, config_path=cfg_path)
-    models = _get_models_dict(cfg)
+    models = _with_l3_model_defaults(_get_models_dict(cfg))
     banned = _get_banned_list(cfg)
     if args.json:
         print(json.dumps({"models": models, "banned_models": cfg.get("banned_models", {})}, indent=2))
@@ -1917,13 +1960,6 @@ def cmd_models_set(args: argparse.Namespace) -> int:
     models = dict(cfg.get(models_key) or {})
 
     changed = False
-    for cli_attr, cfg_key in _MODEL_KEY_MAP.items():
-        val = getattr(args, cli_attr, None)
-        if val is not None:
-            models[cfg_key] = val.strip()
-            changed = True
-    cfg[models_key] = models
-
     bm_raw = cfg.get("banned_models")
     if args.clear_bans:
         if isinstance(bm_raw, dict):
@@ -1948,9 +1984,41 @@ def cmd_models_set(args: argparse.Namespace) -> int:
             cfg["banned_models"] = {"universal_substrings": new_bans, "child_only_substrings": []}
         changed = True
 
+    # Validate model tier updates against the effective banned_models policy.
+    if args.clear_bans or args.ban or isinstance(cfg.get("banned_models"), (dict, list)):
+        ban_check_cfg = cfg
+    else:
+        inferred_repo = target.parent.parent if target.parent.name == ".ops" else target.parent
+        ban_check_cfg = _load_effective_config(
+            repo_dir=inferred_repo,
+            config_path=target if target.is_file() else None,
+        )
+
+    for cli_attr, cfg_key in _MODEL_KEY_MAP.items():
+        val = getattr(args, cli_attr, None)
+        if val is not None:
+            cleaned = val.strip()
+            if not cleaned:
+                print(
+                    f"error: --{cli_attr.replace('_', '-')} must be a non-empty model string",
+                    file=sys.stderr,
+                )
+                return 2
+            allow_l0 = cfg_key in ("l0", "peer_sniper")
+            hit = _find_banned_substring(cleaned, ban_check_cfg, allow_l0=allow_l0)
+            if hit is not None:
+                print(
+                    f"error: model {cleaned!r} for tier '{cfg_key}' matches banned substring {hit!r}",
+                    file=sys.stderr,
+                )
+                return 1
+            models[cfg_key] = cleaned
+            changed = True
+    cfg[models_key] = models
+
     if not changed:
         print(
-            "error: specify at least one tier flag (--l0/--l1/--l2/--worker/--subagent/--peer-sniper) or --ban/--clear-bans",
+            "error: specify at least one tier flag (--l0/--l1/--l2/--l3/--l3-subagent/--worker/--subagent/--peer-sniper) or --ban/--clear-bans",
             file=sys.stderr,
         )
         return 2
@@ -2099,11 +2167,14 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
     else:
         add_check("hooks_json", "WARN", f"not found at {hooks_json}")
 
-    # 5b. Topology config
+    # 5b. Topology config (including optional Wave 6 L3 budgets & L2 enforcement mode)
+    eff_cfg_for_checks: dict[str, Any] | None = None
     try:
         eff_cfg = _load_effective_config(repo_dir=repo_dir)
+        eff_cfg_for_checks = eff_cfg
         topo = eff_cfg.get("topology")
         topo_errors: list[str] = []
+        l3_topo_summary: list[str] = []
         if not isinstance(topo, dict):
             topo_errors.append("missing or non-object 'topology'")
         else:
@@ -2119,12 +2190,71 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
                 v = topo.get(k)
                 if not (isinstance(v, int) and not isinstance(v, bool) and v >= 1):
                     topo_errors.append(f"{k} must be a positive integer")
+            for k in ("max_parallel_l3_per_l2", "max_subagents_per_l3", "l2_direct_edit_soft_limit"):
+                if k in topo:
+                    v = topo[k]
+                    if not (isinstance(v, int) and not isinstance(v, bool) and v >= 1):
+                        topo_errors.append(f"{k} must be a positive integer (>= 1)")
+                    else:
+                        l3_topo_summary.append(f"{k}={v}")
+                else:
+                    l3_topo_summary.append(f"{k}=unset")
+            if "l2_enforce_mode" in topo:
+                mode_val = topo["l2_enforce_mode"]
+                if not (isinstance(mode_val, str) and mode_val.strip().lower() in _VALID_L2_ENFORCE_MODES):
+                    topo_errors.append(
+                        f"l2_enforce_mode must be one of {'|'.join(_VALID_L2_ENFORCE_MODES)}"
+                    )
+                else:
+                    l3_topo_summary.append(f"l2_enforce_mode={mode_val.strip().lower()}")
+            else:
+                l3_topo_summary.append("l2_enforce_mode=unset")
         if topo_errors:
             add_check("topology_config", "FAIL", "; ".join(topo_errors))
         else:
-            add_check("topology_config", "PASS", "effective topology config valid")
+            add_check(
+                "topology_config",
+                "PASS",
+                f"effective topology config valid ({', '.join(l3_topo_summary)})",
+            )
     except Exception as exc:
         add_check("topology_config", "FAIL", f"error loading topology config: {exc}")
+
+    # 5b2. L3 models & readiness (safe fallback on pre-6A configs; fail if explicitly invalid or banned)
+    try:
+        if eff_cfg_for_checks is None:
+            eff_cfg_for_checks = _load_effective_config(repo_dir=repo_dir)
+        raw_models = eff_cfg_for_checks.get("models")
+        l3_errors: list[str] = []
+        l3_summary: list[str] = []
+        if not isinstance(raw_models, dict):
+            l3_errors.append("missing or non-object 'models'")
+        else:
+            str_models = _get_models_dict(eff_cfg_for_checks)
+            fallback_map = _with_l3_model_defaults(str_models)
+            for tier in ("l3", "l3_subagent"):
+                if tier in raw_models:
+                    val = raw_models[tier]
+                    if not isinstance(val, str) or not val.strip():
+                        l3_errors.append(f"models.{tier} must be a non-empty string")
+                    else:
+                        cleaned = val.strip()
+                        hit = _find_banned_substring(cleaned, eff_cfg_for_checks, allow_l0=False)
+                        if hit is not None:
+                            l3_errors.append(
+                                f"models.{tier}={cleaned!r} matches banned substring {hit!r}"
+                            )
+                        else:
+                            l3_summary.append(f"{tier}={cleaned}")
+                else:
+                    fb = fallback_map.get(tier, "")
+                    l3_summary.append(f"{tier}={fb} (fallback)" if fb else f"{tier}=unset")
+        if l3_errors:
+            add_check("l3_models", "FAIL", "; ".join(l3_errors))
+        else:
+            add_check("l3_models", "PASS", f"effective L3 models valid ({', '.join(l3_summary)})")
+    except Exception as exc:
+        add_check("l3_models", "FAIL", f"error validating L3 models: {exc}")
 
     # 5c. Topology guard hook
     guard_hook = plugin_root / "hooks" / "fractal_topology_guard.py"
@@ -2384,6 +2514,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_m_set.add_argument("--l0", help="Model ID for L0.")
     p_m_set.add_argument("--l1", help="Model ID for L1.")
     p_m_set.add_argument("--l2", help="Model ID for L2.")
+    p_m_set.add_argument("--l3", help="Model ID for L3.")
+    p_m_set.add_argument("--l3-subagent", dest="l3_subagent", help="Model ID for L3 leaf subagents.")
     p_m_set.add_argument("--worker", help="Model ID for workers.")
     p_m_set.add_argument("--subagent", help="Model ID for subagents.")
     p_m_set.add_argument("--peer-sniper", dest="peer_sniper", help="Model ID for peer sniper / second-opinion reviewer.")

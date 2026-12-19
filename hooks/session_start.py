@@ -29,6 +29,11 @@ import config_loader  # noqa: E402
 import pcp_engine  # noqa: E402
 
 MAX_CURRENT_CHARS = 4096
+_AUTONOMIC_REFLEX = (
+    "Autonomic Fractalpus Reflex: (1) L0->L1->L2->worker via `org_bus.py` — zero native `/swarm` or direct code edits at L0/L1; "
+    "(2) offload ops/bookkeeping to `chief_of_staff`; (3) run `/research-plan` before non-trivial builds; "
+    "(4) live-sync GitHub Issues (`gh_board.py`); (5) update docs in every code PR."
+)
 
 
 def validate_mission_authority(mission: Any, workspace_root: Path) -> tuple[bool, str]:
@@ -56,14 +61,19 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
         msg = (
             f"{header_bits[0]}\n"
             "Notice: `.ops/MISSION.json` is missing — live board NOT auto-injected (fail-closed authority). "
-            "Run `/init-org` or create a valid `.ops/MISSION.json` before relying on `.ops/CURRENT.md`."
+            "Run `/init-org` or create a valid `.ops/MISSION.json` before relying on `.ops/CURRENT.md`.\n"
+            f"{_AUTONOMIC_REFLEX}"
         )
         return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
     try:
         mission = json.loads(mission_path.read_text(encoding="utf-8-sig"))
     except Exception:
-        msg = f"{header_bits[0]}\nNotice: `.ops/MISSION.json` is invalid JSON — live board NOT injected."
+        msg = (
+            f"{header_bits[0]}\n"
+            "Notice: `.ops/MISSION.json` is invalid JSON — live board NOT injected.\n"
+            f"{_AUTONOMIC_REFLEX}"
+        )
         return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
     ok, reason = validate_mission_authority(mission, ws_root)
@@ -71,7 +81,8 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
         msg = (
             f"{header_bits[0]}\n"
             f"Notice: `.ops/MISSION.json` does NOT govern this session ({reason}). "
-            "Verify live git/PR state and run `/init-org` or update `.ops/MISSION.json` if starting a new campaign."
+            "Verify live git/PR state and run `/init-org` or update `.ops/MISSION.json` if starting a new campaign.\n"
+            f"{_AUTONOMIC_REFLEX}"
         )
         return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
@@ -151,6 +162,7 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
         "keep coordinators razor-thin (<30 steps/wave) via `chief_of_staff` (`/ops-delegate`); "
         "capture wave lessons in `/rsi-loop`."
     )
+    header_bits.append(_AUTONOMIC_REFLEX)
 
     current_path, board_status = pcp_engine.resolve_validated_board_path(ws_root)
     if board_status != "ok" or current_path is None:
@@ -174,10 +186,18 @@ def _run_self_test() -> int:
         ops.mkdir(parents=True)
         (ops / "CURRENT.md").write_text("# Current Mission\nShip v1 cleanly.", encoding="utf-8")
 
-        # 1. Missing MISSION.json -> fails closed (NEVER injects CURRENT.md!)
+        # 1. Missing MISSION.json -> fails closed (NEVER injects CURRENT.md!), still injects reflex
         r_nomiss = build_session_injection({"cwd": str(root)})
         txt_nm = r_nomiss["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert "missing" in txt_nm.lower() and "Ship v1 cleanly." not in txt_nm, r_nomiss
+        assert _AUTONOMIC_REFLEX in txt_nm and "Research-First & RSI Mandate" not in txt_nm, r_nomiss
+
+        # 1b. Invalid JSON MISSION.json -> fails closed, still injects reflex
+        (ops / "MISSION.json").write_text("{not valid json", encoding="utf-8")
+        r_badjson = build_session_injection({"cwd": str(root)})
+        txt_bj = r_badjson["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "invalid json" in txt_bj.lower() and "Ship v1 cleanly." not in txt_bj, r_badjson
+        assert _AUTONOMIC_REFLEX in txt_bj and "Research-First & RSI Mandate" not in txt_bj, r_badjson
 
         # 2. Active exact matching scope -> injects .ops/CURRENT.md
         (ops / "MISSION.json").write_text(
@@ -210,6 +230,7 @@ def _run_self_test() -> int:
             r_sup = build_session_injection({"cwd": str(root)})
             txt_sup = r_sup["injectSteps"][0]["systemMessage"]["systemMessage"]
             assert "Ship v1 cleanly." not in txt_sup, (bad_sup, r_sup)
+            assert _AUTONOMIC_REFLEX in txt_sup and "Research-First & RSI Mandate" not in txt_sup, (bad_sup, r_sup)
 
         # 5. Parent or child scope_repo spoofing -> fails closed (exact equality!)
         for bad_scope in (str(Path(td)), str(root / "subdir")):
@@ -242,6 +263,8 @@ def _run_self_test() -> int:
         assert "Fractal Topology Mandate" in msg_gh, r_gh
         assert "org_bus.py launch-one" in msg_gh, r_gh
         assert "Peer-Swarm Co-Ownership Mandate (Partner Swarm" in msg_gh, r_gh
+        assert _AUTONOMIC_REFLEX in msg_gh, r_gh
+        assert "Research-First & RSI Mandate" in msg_gh, r_gh
 
         # 7. Uninitialized repo -> silent {}
         plain = Path(td) / "plain_repo"

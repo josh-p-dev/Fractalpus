@@ -17,12 +17,16 @@ Capabilities:
   - `comment`: Post a receipt or status comment on an issue (`--body` or `--body-file`).
   - `close`: Strip stale `status:*` labels, post merged PR/SHA receipt comment, and close a finished issue.
   - `board`: Render a high-SNR JSON or Markdown roll-up of active Epics, child tickets, and Board gates.
+  - `audit`: Detect board drift & orphans (stale in-progress, merged-PR unclosed issues, missing level
+    labels, orphan L2 sub-issues, status conflicts) with exact remediation commands and `--strict` gate.
 """
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import json
 import pathlib
+import re
 import subprocess
 import sys
 from typing import Any
@@ -678,6 +682,446 @@ def cmd_board(args: argparse.Namespace) -> int:
     return 0
 
 
+SEVERITY_ORDER: dict[str, int] = {"P0": 0, "P1": 1, "P2": 2}
+FINDING_KINDS: tuple[str, ...] = (
+    "merged_pr_unclosed_issue",
+    "status_conflict",
+    "stale_in_progress",
+    "orphan_sub_issue",
+    "missing_level_label",
+)
+_TERMINAL_CARD_STATUSES: frozenset[str] = frozenset({
+    "retired",
+    "completed",
+    "done",
+    "closed",
+    "failed",
+})
+_CLOSING_CLAUSE_RE = re.compile(
+    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+"
+    r"((?:(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+)"
+    r"(?:\s*(?:,|;|/|&|\band\b)\s*(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+)*)"
+)
+_ISSUE_REF_NUM_RE = re.compile(r"#(\d+)\b")
+_PARENT_EPIC_REF_RE = re.compile(
+    r"(?i)(?:\b(?:epic|parent(?:\s+epic)?)\s*[:#-]?\s*#(\d+)|\bpart\s+of\s+#(\d+))\b"
+)
+
+
+def _label_names(issue: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    for lb in issue.get("labels") or []:
+        if isinstance(lb, dict) and lb.get("name"):
+            val = str(lb["name"]).strip()
+            if val:
+                names.append(val)
+        elif isinstance(lb, str) and lb.strip():
+            names.append(lb.strip())
+    return names
+
+
+def _parse_positive_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    text = str(raw).strip().lstrip("#")
+    if text.isdigit():
+        val = int(text)
+        return val if val > 0 else None
+    return None
+
+
+def _parse_iso_dt(raw: Any) -> _dt.datetime | None:
+    if raw is None:
+        return None
+    if isinstance(raw, _dt.datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=_dt.timezone.utc)
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = _dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=_dt.timezone.utc)
+
+
+def extract_closing_issue_refs(text: str) -> set[int]:
+    """Extract issue numbers from closing keywords (Closes/Fixes/Resolves #N, multi-ref safe)."""
+    if not text:
+        return set()
+    refs: set[int] = set()
+    for match in _CLOSING_CLAUSE_RE.finditer(text):
+        clause = match.group(1)
+        for num_match in _ISSUE_REF_NUM_RE.finditer(clause):
+            num = int(num_match.group(1))
+            if num > 0:
+                refs.add(num)
+    return refs
+
+
+def _pr_closing_refs(pr: dict[str, Any]) -> set[int]:
+    refs = extract_closing_issue_refs(f"{pr.get('title') or ''}\n{pr.get('body') or ''}")
+    for item in pr.get("closingIssuesReferences") or []:
+        if isinstance(item, dict):
+            num = _parse_positive_int(item.get("number"))
+        else:
+            num = _parse_positive_int(item)
+        if num is not None:
+            refs.add(num)
+    return refs
+
+
+def _pr_mentions_issue(pr: dict[str, Any], issue_num: int) -> bool:
+    if issue_num in _pr_closing_refs(pr):
+        return True
+    title = str(pr.get("title") or "")
+    return bool(re.search(rf"(?<!\w)#{issue_num}\b", title))
+
+
+def _issue_has_parent_epic(issue: dict[str, Any]) -> bool:
+    for key in ("parent_issue", "parent", "parentIssue"):
+        val = issue.get(key)
+        if isinstance(val, dict):
+            if _parse_positive_int(val.get("number")) is not None:
+                return True
+        elif _parse_positive_int(val) is not None:
+            return True
+    combined = f"{issue.get('title') or ''}\n{issue.get('body') or ''}"
+    return bool(_PARENT_EPIC_REF_RE.search(combined))
+
+
+def load_ops_shift_cards(ops_dir: str | pathlib.Path) -> list[dict[str, Any]]:
+    """Walk an ops directory for pcp_card.json shift cards, tolerating malformed or missing files."""
+    root = pathlib.Path(ops_dir)
+    if not root.exists() or not root.is_dir():
+        return []
+    cards: list[dict[str, Any]] = []
+    for card_path in sorted(root.rglob("pcp_card.json")):
+        try:
+            raw = json.loads(card_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        retired_utc = str(raw.get("retired_utc") or "").strip()
+        status = str(raw.get("status") or "").strip().lower()
+        done_path = card_path.parent / "DONE.json"
+        done_present = False
+        done_status = ""
+        if done_path.is_file():
+            done_present = True
+            try:
+                done_raw = json.loads(done_path.read_text(encoding="utf-8-sig"))
+                if isinstance(done_raw, dict):
+                    done_status = str(done_raw.get("status") or "").strip().lower()
+            except (OSError, ValueError, TypeError):
+                pass
+        if retired_utc and not status:
+            status = "retired"
+        elif not status and done_status:
+            status = done_status
+        elif not status and done_present:
+            status = "completed"
+        elif not status:
+            status = "active"
+        is_terminal = bool(retired_utc) or done_present or status in _TERMINAL_CARD_STATUSES
+        cards.append({
+            "path": str(card_path),
+            "conversation_id": str(raw.get("conversation_id") or "").strip(),
+            "slot": str(raw.get("slot") or "").strip(),
+            "ticket_issue": _parse_positive_int(raw.get("ticket_issue")),
+            "epic_issue": _parse_positive_int(raw.get("epic_issue")),
+            "status": status,
+            "retired_utc": retired_utc,
+            "done_present": done_present,
+            "is_terminal": is_terminal,
+        })
+    return cards
+
+
+def analyze_board_drift(
+    issues: list[dict[str, Any]],
+    *,
+    open_prs: list[dict[str, Any]] | None = None,
+    merged_prs: list[dict[str, Any]] | None = None,
+    shift_cards: list[dict[str, Any]] | None = None,
+    ops_dir_provided: bool = False,
+    stale_hours: float = 24.0,
+    now: _dt.datetime | None = None,
+    repo: str = "",
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Pure offline drift analysis across open issues, PRs, and optional ops shift cards."""
+    if stale_hours < 0:
+        raise ValueError(f"stale_hours must be >= 0, got {stale_hours!r}")
+    ref_now = _parse_iso_dt(now) or _dt.datetime.now(_dt.timezone.utc)
+    open_pr_list = [p for p in (open_prs or []) if isinstance(p, dict)]
+    merged_pr_list = [p for p in (merged_prs or []) if isinstance(p, dict)]
+    card_list = [c for c in (shift_cards or []) if isinstance(c, dict)]
+
+    # Index merged PRs by closing issue references.
+    merged_by_issue: dict[int, list[int]] = {}
+    for pr in merged_pr_list:
+        pr_num = _parse_positive_int(pr.get("number"))
+        if pr_num is None:
+            continue
+        for ref_num in _pr_closing_refs(pr):
+            merged_by_issue.setdefault(ref_num, [])
+            if pr_num not in merged_by_issue[ref_num]:
+                merged_by_issue[ref_num].append(pr_num)
+
+    # Index shift cards by ticket_issue.
+    cards_by_issue: dict[int, list[dict[str, Any]]] = {}
+    for card in card_list:
+        t_num = _parse_positive_int(card.get("ticket_issue"))
+        if t_num is not None:
+            cards_by_issue.setdefault(t_num, []).append(card)
+
+    repo_flag = f" -R {repo}" if repo else ""
+    findings: list[dict[str, Any]] = []
+    open_issues_checked = 0
+
+    for issue in issues:
+        if not isinstance(issue, dict):
+            continue
+        state = str(issue.get("state") or "OPEN").strip().upper()
+        if state != "OPEN":
+            continue
+        num = _parse_positive_int(issue.get("number"))
+        if num is None:
+            continue
+        open_issues_checked += 1
+        title = str(issue.get("title") or "").strip()
+        labels = _label_names(issue)
+        lower_labels = [lb.lower() for lb in labels]
+        lower_set = set(lower_labels)
+        is_epic = "type:epic" in lower_set
+
+        # 1. status_conflict (P0)
+        status_labels = sorted({lb for lb in lower_labels if lb.startswith("status:")})
+        if len(status_labels) > 1:
+            joined = ", ".join(status_labels)
+            target = status_labels[0].removeprefix("status:")
+            findings.append({
+                "severity": "P0",
+                "kind": "status_conflict",
+                "issue_number": num,
+                "title": title,
+                "reason": f"Issue carries multiple status labels simultaneously: {joined}.",
+                "remediation": f"fractalpus board transition{repo_flag} --issue {num} --status {target}",
+            })
+
+        # 2. merged_pr_unclosed_issue (P0)
+        merged_refs = sorted(merged_by_issue.get(num, []))
+        if merged_refs:
+            pr_list_str = ", ".join(f"#{p}" for p in merged_refs)
+            findings.append({
+                "severity": "P0",
+                "kind": "merged_pr_unclosed_issue",
+                "issue_number": num,
+                "title": title,
+                "reason": f"Issue remained open after merged PR closing ref(s): {pr_list_str}.",
+                "remediation": f'gh issue close {num}{repo_flag} --comment "Closed by merged PR {pr_list_str}"',
+            })
+
+        # 3. stale_in_progress (P0 if linked shift card(s) retired/completed; else P1)
+        if "status:in-progress" in lower_set:
+            has_open_pr = any(_pr_mentions_issue(pr, num) for pr in open_pr_list)
+            ts = _parse_iso_dt(issue.get("updatedAt")) or _parse_iso_dt(issue.get("createdAt"))
+            age_hours = (ref_now - ts).total_seconds() / 3600.0 if ts is not None else None
+            if ops_dir_provided:
+                linked = cards_by_issue.get(num, [])
+                if linked and all(bool(c.get("is_terminal")) for c in linked):
+                    statuses = sorted({str(c.get("status") or "retired") for c in linked})
+                    findings.append({
+                        "severity": "P0",
+                        "kind": "stale_in_progress",
+                        "issue_number": num,
+                        "title": title,
+                        "reason": (
+                            f"Issue is status:in-progress but linked shift card(s) are already "
+                            f"terminal ({', '.join(statuses)})."
+                        ),
+                        "remediation": f"fractalpus board transition{repo_flag} --issue {num} --status {'in-review' if has_open_pr else 'ready'}",
+                    })
+                elif not linked:
+                    findings.append({
+                        "severity": "P1",
+                        "kind": "stale_in_progress",
+                        "issue_number": num,
+                        "title": title,
+                        "reason": "Issue is status:in-progress with no linked shift card found in --ops-dir.",
+                        "remediation": f"fractalpus board transition{repo_flag} --issue {num} --status {'in-review' if has_open_pr else 'ready'}",
+                    })
+                elif not has_open_pr and age_hours is not None and age_hours > stale_hours:
+                    findings.append({
+                        "severity": "P1",
+                        "kind": "stale_in_progress",
+                        "issue_number": num,
+                        "title": title,
+                        "reason": (
+                            f"Issue is status:in-progress with no open PR and last updated "
+                            f"{age_hours:.1f}h ago (> {stale_hours:g}h threshold)."
+                        ),
+                        "remediation": f"fractalpus board transition{repo_flag} --issue {num} --status ready",
+                    })
+            elif not has_open_pr and age_hours is not None and age_hours > stale_hours:
+                findings.append({
+                    "severity": "P1",
+                    "kind": "stale_in_progress",
+                    "issue_number": num,
+                    "title": title,
+                    "reason": (
+                        f"Issue is status:in-progress with no open PR and last updated "
+                        f"{age_hours:.1f}h ago (> {stale_hours:g}h threshold)."
+                    ),
+                    "remediation": f"fractalpus board transition{repo_flag} --issue {num} --status ready",
+                })
+
+        # 4. orphan_sub_issue (P1)
+        if "level:l2" in lower_set and not is_epic and not _issue_has_parent_epic(issue):
+            findings.append({
+                "severity": "P1",
+                "kind": "orphan_sub_issue",
+                "issue_number": num,
+                "title": title,
+                "reason": "Issue is labeled level:L2 with no parent Epic metadata or Epic #N reference.",
+                "remediation": f"fractalpus board link{repo_flag} --epic <EPIC_NUM> --issue {num}",
+            })
+
+        # 5. missing_level_label (P2)
+        has_level = any(lb.startswith("level:l") for lb in lower_labels)
+        if not is_epic and not has_level:
+            findings.append({
+                "severity": "P2",
+                "kind": "missing_level_label",
+                "issue_number": num,
+                "title": title,
+                "reason": "Open non-epic issue is missing a level:L* label.",
+                "remediation": f"gh issue edit {num}{repo_flag} --add-label level:L2",
+            })
+
+    findings.sort(key=lambda f: (SEVERITY_ORDER.get(f["severity"], 99), f["kind"], f["issue_number"]))
+
+    by_severity = {"P0": 0, "P1": 0, "P2": 0}
+    by_kind = {kind: 0 for kind in FINDING_KINDS}
+    for f in findings:
+        sev = f["severity"]
+        by_severity[sev] = by_severity.get(sev, 0) + 1
+        by_kind[f["kind"]] = by_kind.get(f["kind"], 0) + 1
+
+    strict_failed = bool(strict and by_severity["P0"] > 0)
+    return {
+        "repo": repo,
+        "checked_utc": ref_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "stale_hours": float(stale_hours),
+        "ops_dir_provided": bool(ops_dir_provided),
+        "summary": {
+            "open_issues_checked": open_issues_checked,
+            "open_prs_checked": len(open_pr_list),
+            "merged_prs_checked": len(merged_pr_list),
+            "shift_cards_checked": len(card_list),
+            "total_findings": len(findings),
+            "by_severity": by_severity,
+            "by_kind": by_kind,
+        },
+        "findings": findings,
+        "strict_failed": strict_failed,
+    }
+
+
+def render_board_audit_markdown(report: dict[str, Any]) -> str:
+    """Render a crisp Markdown drift-audit action report grouped by severity."""
+    repo = str(report.get("repo") or "<unspecified>")
+    summary = report.get("summary") or {}
+    by_sev = summary.get("by_severity") or {}
+    findings = list(report.get("findings") or [])
+    lines = [
+        f"# Board Drift Audit — `{repo}`",
+        "",
+        (
+            f"Checked `{summary.get('open_issues_checked', 0)}` open issues, "
+            f"`{summary.get('open_prs_checked', 0)}` open PRs, "
+            f"`{summary.get('merged_prs_checked', 0)}` merged PRs, "
+            f"`{summary.get('shift_cards_checked', 0)}` shift cards | "
+            f"Findings: **{summary.get('total_findings', len(findings))}** "
+            f"(P0: `{by_sev.get('P0', 0)}`, P1: `{by_sev.get('P1', 0)}`, P2: `{by_sev.get('P2', 0)}`)"
+        ),
+    ]
+    if not findings:
+        lines.extend(["", "No board drift detected."])
+        return "\n".join(lines)
+
+    for sev in ("P0", "P1", "P2"):
+        group = [f for f in findings if f.get("severity") == sev]
+        if not group:
+            continue
+        lines.extend(["", f"## {sev} ({len(group)})"])
+        for f in group:
+            lines.append(
+                f"- **#{f['issue_number']} {f['title']}** (`{f['kind']}`): {f['reason']}\n"
+                f"  - Fix: `{f['remediation']}`"
+            )
+    if report.get("strict_failed"):
+        lines.extend(["", "**STRICT GATE FAILED:** One or more P0 findings require remediation."])
+    return "\n".join(lines)
+
+
+def _fetch_audit_data(
+    repo: str,
+    *,
+    merged_limit: int = 100,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    issues = json.loads(
+        run_gh([
+            "issue", "list", "-R", repo, "--state", "open", "--limit", "200",
+            "--json", "number,title,body,labels,state,createdAt,updatedAt,url",
+        ]) or "[]"
+    )
+    open_prs = json.loads(
+        run_gh([
+            "pr", "list", "-R", repo, "--state", "open", "--limit", "100",
+            "--json", "number,title,body,headRefName,url,closingIssuesReferences",
+        ]) or "[]"
+    )
+    merged_prs = json.loads(
+        run_gh([
+            "pr", "list", "-R", repo, "--state", "merged", "--limit", str(merged_limit),
+            "--json", "number,title,body,mergedAt,url,closingIssuesReferences",
+        ]) or "[]"
+    )
+    return issues, open_prs, merged_prs
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    if args.stale_hours < 0:
+        raise ValueError(f"--stale-hours must be >= 0, got {args.stale_hours!r}")
+    repo = resolve_repo(args.repo)
+    issues, open_prs, merged_prs = _fetch_audit_data(repo)
+    ops_dir = str(args.ops_dir or "").strip()
+    ops_dir_provided = bool(ops_dir)
+    shift_cards = load_ops_shift_cards(ops_dir) if ops_dir_provided else []
+    report = analyze_board_drift(
+        issues,
+        open_prs=open_prs,
+        merged_prs=merged_prs,
+        shift_cards=shift_cards,
+        ops_dir_provided=ops_dir_provided,
+        stale_hours=float(args.stale_hours),
+        repo=repo,
+        strict=bool(args.strict),
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_board_audit_markdown(report))
+    return 1 if report["strict_failed"] else 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Fractalpus Jira-Grade GitHub Epic & Ticket CLI")
     ap.add_argument("--self-test", action="store_true")
@@ -731,6 +1175,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bd.add_argument("--repo", default="")
     p_bd.add_argument("--format", choices=["markdown", "json"], default="markdown")
     p_bd.set_defaults(func=cmd_board)
+
+    p_au = sub.add_parser("audit", help="Audit board drift & orphans with actionable remediation")
+    p_au.add_argument("--repo", default="", help="Override GitHub repo (owner/name)")
+    p_au.add_argument("--ops-dir", default="", help="Optional ops directory containing pcp_card.json shift cards")
+    p_au.add_argument("--stale-hours", type=int, default=24, help="Age threshold in hours for stale status:in-progress issues")
+    p_au.add_argument("--json", action="store_true", help="Emit structured JSON report instead of Markdown")
+    p_au.add_argument("--strict", action="store_true", help="Exit 1 when any P0/critical drift finding exists")
+    p_au.set_defaults(func=cmd_audit)
 
     p_ap = sub.add_parser("apply-plan", help="Declaratively batch-create Epics, native Sub-Issues, labels, and status transitions")
     p_ap.add_argument("--file", required=True, help="Path to wave plan JSON file, or '-' for stdin (UTF-8-sig / BOM safe)")
@@ -810,7 +1262,54 @@ def _run_self_test() -> int:
         raise AssertionError("Expected ValueError on missing labels with auto_create=False")
     except ValueError as exc:
         assert "type:research" in str(exc)
-    print("PASS: portable gh_board self-test verified (Jira label taxonomy including level:L3, bootstrap-labels alias, comment, atomic status transitions including blocked, close cleanup, native addSubIssue mutation, peer-swarm anti-hogging gate, apply-plan label pre-flight).")
+
+    # Self-test offline board drift audit (all 5 classes + Markdown/JSON + strict gate).
+    au_args = parser.parse_args(["audit", "--repo", "acme/demo", "--stale-hours", "12", "--json", "--strict"])
+    assert au_args.func is cmd_audit and au_args.stale_hours == 12 and au_args.json is True and au_args.strict is True
+    assert extract_closing_issue_refs("Closes #10, fixes #11, and RESOLVES: acme/demo#12. See #99.") == {10, 11, 12}
+    assert extract_closing_issue_refs("Part of Epic #102; unfixes #7; not fixing #8") == set()
+    ref_now = _dt.datetime(2026, 12, 19, 12, 0, 0, tzinfo=_dt.timezone.utc)
+    drift_issues = [
+        {"number": 1, "title": "Merged unclosed", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": "Epic #90"},
+        {"number": 2, "title": "Conflict", "state": "OPEN", "labels": [{"name": "status:ready"}, {"name": "status:in-progress"}, {"name": "level:L2"}], "body": "Epic #90", "updatedAt": "2026-12-19T11:00:00Z"},
+        {"number": 3, "title": "Stale retired", "state": "OPEN", "labels": [{"name": "status:in-progress"}, {"name": "level:L2"}], "body": "Epic #90", "updatedAt": "2026-12-19T11:00:00Z"},
+        {"number": 4, "title": "Orphan L2", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": "No parent link"},
+        {"number": 5, "title": "Missing level", "state": "OPEN", "labels": [{"name": "type:bug"}], "body": ""},
+        {"number": 90, "title": "Wave Epic", "state": "OPEN", "labels": [{"name": "type:epic"}, {"name": "level:L1"}], "body": ""},
+    ]
+    drift_report = analyze_board_drift(
+        drift_issues,
+        open_prs=[],
+        merged_prs=[{"number": 50, "title": "fix: ship #1", "body": "Closes #1"}],
+        shift_cards=[{"ticket_issue": 2, "status": "active", "is_terminal": False}, {"ticket_issue": 3, "status": "retired", "is_terminal": True}],
+        ops_dir_provided=True,
+        stale_hours=24,
+        now=ref_now,
+        repo="acme/demo",
+        strict=True,
+    )
+    found_kinds = {f["kind"] for f in drift_report["findings"]}
+    assert found_kinds == set(FINDING_KINDS), found_kinds
+    assert drift_report["summary"]["by_severity"] == {"P0": 3, "P1": 1, "P2": 1}, drift_report["summary"]
+    assert drift_report["strict_failed"] is True
+    md = render_board_audit_markdown(drift_report)
+    assert "## P0 (3)" in md and "gh issue close 1" in md and "fractalpus board transition" in md
+    clean_report = analyze_board_drift(
+        [{"number": 90, "title": "Wave Epic", "state": "OPEN", "labels": [{"name": "type:epic"}, {"name": "level:L1"}]}],
+        now=ref_now,
+        repo="acme/demo",
+        strict=True,
+    )
+    assert clean_report["strict_failed"] is False and clean_report["summary"]["total_findings"] == 0
+    assert "No board drift detected." in render_board_audit_markdown(clean_report)
+    p1_only = analyze_board_drift(
+        [{"number": 4, "title": "Orphan", "state": "OPEN", "labels": [{"name": "level:L2"}], "body": ""}],
+        now=ref_now,
+        repo="acme/demo",
+        strict=True,
+    )
+    assert p1_only["strict_failed"] is False and p1_only["summary"]["by_severity"]["P1"] == 1
+    print("PASS: portable gh_board self-test verified (Jira label taxonomy including level:L3, bootstrap-labels alias, comment, atomic status transitions including blocked, close cleanup, native addSubIssue mutation, peer-swarm anti-hogging gate, apply-plan label pre-flight, offline board drift audit).")
     return 0
 
 

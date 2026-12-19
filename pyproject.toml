@@ -53,6 +53,7 @@ include = ["scripts*", "hooks*"]
     "fractalpus.config.schema.json",
     "hooks.json",
 ]
+"share/fractalpus/assets" = ["assets/logo.svg"]
 "share/fractalpus/pcp" = ["pcp/*.md"]
 "share/fractalpus/pcp/levels" = ["pcp/levels/*.md"]
 "share/fractalpus/pcp/roles" = ["pcp/roles/*.md"]

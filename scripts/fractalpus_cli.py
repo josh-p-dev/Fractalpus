@@ -189,17 +189,90 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return out
 
 
+def _load_script_module(module_name: str, *, plugin_root: Path | None = None) -> Any | None:
+    """Import a sibling runtime module safely in repo checkouts and installed wheels.
+
+    Precedence:
+    1. Explicit FRACTALPUS_ROOT/scripts/<module_name>.py override (when env var is set and file exists).
+    2. Package import (`importlib.import_module(f"scripts.{module_name}")`) — works in
+       installed wheels, editable installs, and `python -m scripts.fractalpus_cli`.
+    3. Active `plugin_root / "scripts"` (only if directory exists on disk).
+    4. Sibling directory (`Path(__file__).resolve().parent`) for direct script execution.
+    """
+    import importlib
+    import importlib.util
+
+    env_root = os.environ.get("FRACTALPUS_ROOT", "").strip()
+    if env_root:
+        override_path = (
+            Path(env_root).expanduser().resolve() / "scripts" / f"{module_name}.py"
+        )
+        if override_path.is_file():
+            override_name = f"_fractalpus_override_{module_name}"
+            for candidate_mod in (
+                sys.modules.get(override_name),
+                sys.modules.get(f"scripts.{module_name}"),
+                sys.modules.get(module_name),
+            ):
+                candidate_file = (
+                    getattr(candidate_mod, "__file__", None) if candidate_mod is not None else None
+                )
+                if candidate_file:
+                    try:
+                        if Path(candidate_file).resolve() == override_path:
+                            return candidate_mod
+                    except OSError:
+                        pass
+            spec = importlib.util.spec_from_file_location(override_name, override_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[override_name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop(override_name, None)
+                    return None
+                return mod
+
+    try:
+        return importlib.import_module(f"scripts.{module_name}")
+    except ImportError:
+        pass
+
+    candidate_dirs: list[Path] = []
+    resolved_root = plugin_root if plugin_root is not None else find_plugin_root()
+    if resolved_root is not None:
+        candidate_dirs.append(resolved_root / "scripts")
+    candidate_dirs.append(Path(__file__).resolve().parent)
+
+    seen_dirs: set[Path] = set()
+    for scripts_dir in candidate_dirs:
+        if not scripts_dir.is_dir():
+            continue
+        try:
+            resolved_dir = scripts_dir.resolve()
+        except OSError:
+            resolved_dir = scripts_dir
+        if resolved_dir in seen_dirs:
+            continue
+        seen_dirs.add(resolved_dir)
+        dir_str = str(scripts_dir)
+        if dir_str not in sys.path:
+            sys.path.insert(0, dir_str)
+        try:
+            return importlib.import_module(module_name)
+        except ImportError:
+            continue
+    return None
+
+
 def _try_load_config_module(
     repo_dir: Path | None = None, config_path: Path | None = None
 ) -> dict[str, Any] | None:
     """Use scripts/config_loader.py when available so CLI stays 100% in sync with runtime."""
     plugin_root = find_plugin_root()
-    scripts_dir = str(plugin_root / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    try:
-        import config_loader  # type: ignore[import-not-found]
-    except Exception:
+    config_loader = _load_script_module("config_loader", plugin_root=plugin_root)
+    if config_loader is None:
         return None
     fn = getattr(config_loader, "load_config", None)
     if not callable(fn):
@@ -237,50 +310,18 @@ def _resolve_target_config_path(
 
 
 def _try_load_migrations_module() -> Any | None:
-    """Import scripts/migrations.py from the active plugin root when available."""
-    plugin_root = find_plugin_root()
-    scripts_dir = str(plugin_root / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    try:
-        import migrations  # type: ignore[import-not-found]
-
-        return migrations
-    except Exception:
-        return None
+    """Import scripts/migrations.py safely across repo checkouts and installed wheels."""
+    return _load_script_module("migrations")
 
 
 def _try_load_profiler_module() -> Any | None:
-    """Import scripts/repo_profiler.py from the active plugin root when available."""
-    plugin_root = find_plugin_root()
-    scripts_dir = str(plugin_root / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    try:
-        import repo_profiler  # type: ignore[import-not-found]
-
-        return repo_profiler
-    except Exception:
-        return None
+    """Import scripts/repo_profiler.py safely across repo checkouts and installed wheels."""
+    return _load_script_module("repo_profiler")
 
 
 def _try_load_rsi_metrics_module() -> Any | None:
-    """Import scripts/rsi_metrics.py via package import first, then sibling path fallback."""
-    try:
-        from scripts import rsi_metrics  # type: ignore[import-not-found]
-
-        return rsi_metrics
-    except ImportError:
-        pass
-    scripts_dir = str(Path(__file__).resolve().parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    try:
-        import rsi_metrics  # type: ignore[import-not-found]
-
-        return rsi_metrics
-    except ImportError:
-        return None
+    """Import scripts/rsi_metrics.py safely across repo checkouts and installed wheels."""
+    return _load_script_module("rsi_metrics")
 
 
 def _load_effective_config(repo_dir: Path | None = None, config_path: Path | None = None) -> dict[str, Any]:

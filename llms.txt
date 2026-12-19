@@ -1,6 +1,6 @@
 # Fractalpus (`v1.1.0`)
 
-> Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*) for any repository. Enforces `L0 -> L1 -> L2 -> Leaf Workers` fractal `/swarm` topology, single-file model-tier routing, compaction-proof 8-role `/pcp` prompts, GitHub Epics & Sub-Issues, structured RSI telemetry (`fractalpus metrics`), and lossless shift handoffs. All **13 bundled skills** and **8 PCP roles** ship with `v1.1.0` wheel bundling parity.
+> Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*) for any repository. Enforces `L0 -> L1 -> L2 -> Leaf Workers` fractal `/swarm` topology, single-file model-tier routing, compaction-proof 8-role `/pcp` prompts, GitHub Epics & Sub-Issues, structured RSI telemetry (`fractalpus metrics`), and lossless shift handoffs. All **13 bundled skills**, **8 PCP roles**, and `assets/logo.svg` (`share/fractalpus/assets/logo.svg`) ship with `v1.1.0` wheel bundling parity (`setuptools>=77.0.3` and `wheel` required for `--no-isolation` smoke tests).
 
 ## Quick Start (Install, Configure, Init, Verify)
 
@@ -12,6 +12,8 @@ pip install -e .
 fractalpus install                # links into Antigravity plugins dir (use --mode copy if symlinks fail)
 
 # 2. Initialize any target repository (stamps AGENTS.md, .ops/, optional .codex/)
+# --auto auto-detects github.repo (owner/repo) from git remote origin (SSH/HTTPS) and sets
+# github.enforce_issue_binding: true and require_sub_issues_per_wave: true in .ops/fractalpus.json
 fractalpus init --auto /path/to/your-repo   # also: --interactive, --github-repo, --worktree-root, --ops-runtime-dir
 
 # 3. Fleet management, status & upgrades
@@ -120,6 +122,7 @@ python -B scripts/gh_board.py close --issue <M> --comment "Merged in #<PR> (<SHA
 - [scripts/org_bus.py](scripts/org_bus.py): Conversation launcher (`--level L1 --role chief_of_staff`), batch/blackboard ops, `close-wave`, `rotate-shift`, zero-token `watch`, packet validator, `retire --archive`.
 - [scripts/gh_board.py](scripts/gh_board.py): GitHub Epics, native Sub-Issues, `apply-plan`, status/level labels.
 - [scripts/rsi_metrics.py](scripts/rsi_metrics.py): Structured cross-wave RSI telemetry aggregator backing `fractalpus metrics`.
+- [scripts/check_public_hygiene.py](scripts/check_public_hygiene.py): CI gate enforcing public leak scanning plus schema/version and CLI/role/skill/version doc-sync parity.
 - [scripts/pcp_engine.py](scripts/pcp_engine.py): Composable 8-role DRY Post-Compaction Prompt compiler (`coordinator`, `chief_of_staff`, `researcher`, `architect`, `builder`, `verifier`, `integrator`, `skeptic`).
 - [scripts/invoke_astra_portable.py](scripts/invoke_astra_portable.py): Scoped 1-pass read-only cross-harness peer sniper.
 - [examples/](examples/): `preset-balanced.json`, `preset-frontier-heavy.json`, `preset-budget-fast.json`.

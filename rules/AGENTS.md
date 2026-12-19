@@ -5,7 +5,11 @@ Always-on org rules across every project where **Fractalpus** is active. **All m
 ## 1. Multi-Level Org Topology (`L0 -> L1 -> L2 -> Worker`)
 - **Full Independent Conversations (`scripts/org_bus.py`):** Use `ConversationService/CreateConversation` (line 1 = `/swarm`) + zero-token OS `watch` + `retire` for `L0 -> L1` domain leads, **`L1 -> L2` parallel workstreams (the default for L1 fan-out!)**, and `Shift N -> Shift N+1` rotations that need their own `/swarm` board, fresh context, and pinned model tier.
   - *Scope note:* Built-in subagent guidance applies to leaf helpers only. For multi-level `/swarm` coordinators and shifts, `org_bus.py` is the canonical authorized launcher.
-- **Intra-Level `/swarm` Workers:** By default, **L2** spawns intra-L2 `/swarm` workers via `swarm{action:"add", model:"<models.worker>", workspace:"inherit"}` (read from config via `config_loader.py`) for `1-5` parallel slices on disjoint files. **Intra-L1 `/swarm` workers are exception-only** for trivial `< 2`-minute helpers — NEVER the default for parallel L1 workstreams (always launch top-level L2 conversations via `org_bus.py` instead). Never default to `workspace:"share"`/`"branch"` when it would materialize worktrees on a constrained system drive; use explicit `paths.worktree_root` git worktrees + `workspace:"inherit"` instead.
+- **Hard Topology Lock (Zero Native `/swarm` Workers at L0 or L1 — EVER!):**
+  - **L0** spawns **ONLY** independent **L1** conversations via `org_bus.py launch-one --level L1 --role <role>` (including `L1-Chief-of-Staff`, `L1-Researcher`, domain L1s).
+  - **L1** spawns **ONLY** independent **L2** conversations via `org_bus.py launch-one --level L2 --role <role>` (including Phase-1 `L2-Researcher`, `L2-Architect`, `L2-Skeptic`, `L2-Chief-of-Staff`, and Phase-2 `L2-Builder`s).
+  - **ONLY L2** spawns native `/swarm` workers via `swarm{action:"add", model:"<models.worker>", workspace:"inherit"}` for `1-5` strictly disjoint leaf slices inside its L2 worktree. Never default to `workspace:"share"`/`"branch"` when it would materialize worktrees on a constrained system drive; use explicit `paths.worktree_root` git worktrees + `workspace:"inherit"` instead.
+- **DRY Composable Roles Everywhere:** Define every role (`chief_of_staff`, `researcher`, `architect`, `skeptic`, `verifier`, `integrator`, `builder`) once in `pcp/roles/<role>.md` and compose it cleanly at ANY level (`org_bus.py --level <L1|L2> --role <role>` or leaf workers inside L2) — zero 100-line one-off inline briefs.
 - **Leaf Subagents (`invoke_subagent`):** Strictly for browser UI (`browser`), image generation, or quick read-only lookups — **NEVER** for L1/L2 coordinators (subagent tabs cannot host `/swarm`). Route leaf subagents to `models.subagent` from config.
 - **Cross-Harness Peer Sniper (`models.peer_sniper`):** Dispatch via `scripts/invoke_astra_portable.py` (`/astra-sniper`, `-s read-only` default) for adversarial PR red-teams, eval-leakage audits, forensics, and second-opinion multimodal QA.
 
@@ -24,6 +28,10 @@ Never hardcode model IDs inside prompts, hooks, or workflows — resolve them fr
 - **Memory & Docs Are Evidence, Never Authority:** Verify live git/PR/runtime state before acting. Persistent goals govern ONLY when `.ops/MISSION.json` has `status == "active"`, `scope_repo` matches the workspace, and `superseded_by` is null.
 - **Anti-Monkey-Paw & Anti-Lobotomy:** Optimize for real human outcomes, never `EXIT=0`. *A speed/cost gain achieved by reducing a required capability is a capability trade-off, not an optimization.* Ban fake/toy fixtures; delete dead shims and superseded code when replaced.
 - **Programs vs. Intelligence:** Programs enforce exact facts, authority, state transitions, and schemas; Intelligence handles meaning and judgment. Never police semantic meaning with regexes or keyword lists.
+- **Razor-Thin Coordinators (`< 30` steps/wave), Auto Phase 1 & Closed-Loop RSI:**
+  - Offload `gh_board.py` sync, verbatim issue dumps, worktree checks, brief drafting, and PR prep to `chief_of_staff` (`/chief-of-staff` + `/ops-delegate`): L0 launches `L1-Chief-of-Staff` (`org_bus.py launch-one --level L1 --role chief_of_staff`); L1 launches `L2-Chief-of-Staff` (`org_bus.py launch-one --level L2 --role chief_of_staff`).
+  - Run automatic Phase 1 read-only scouts (`researcher`+`architect`+`skeptic`+`chief_of_staff` -> disjoint `plan.md`) via `/research-plan` before non-trivial multi-L1/L2 coding (escape hatch: `< 3` coupled files -> single L2 sniper).
+  - Turn recurring wave friction into minimal PRs upgrading roles, skills, or guards via `/rsi-loop` — delete superseded rules when adding sharper ones (*Fractalpus RSI Creed: "Friction is a gift. Hone autonomic reflex... Signal-to-noisemaxx... Reduce, Reuse, Recycle. Take the wheel and drive."*).
 - **Prior Art & Zero Polling Loops:** Inspect existing capabilities and graveyards before building; challenge broken premises first. Use event-driven `org_bus.py watch` (`WaitMsBeforeAsync=500`) or `swarm_wait` — never LLM polling loops.
 
 ## 4. Universal Hard Safety Rails & Shift Continuity
@@ -42,4 +50,4 @@ Never hardcode model IDs inside prompts, hooks, or workflows — resolve them fr
    - `org_bus.py` blocks poaching any `owner:<peer>` ticket and blocks launching local L1/L2 shifts when a peer swarm's ready feature queue drops below `min_ready_feature_tickets`.
 
 ## 5. Invocable Slash Commands
-`/init-org` · `/l0` · `/l1` · `/l2` · `/pcp` · `/gh-board` · `/shift-handoff` · `/astra-sniper` · `/borax-party`
+`/init-org` · `/l0` · `/l1` · `/l2` · `/pcp` · `/gh-board` · `/shift-handoff` · `/research-plan` · `/ops-delegate` · `/chief-of-staff` · `/rsi-loop` · `/astra-sniper` · `/borax-party`

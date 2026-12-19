@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import io
 import os
+import shutil
 import tarfile
 import tempfile
 import zipfile
@@ -31,7 +32,6 @@ get_requires_for_build_sdist = _setuptools_backend.get_requires_for_build_sdist
 get_requires_for_build_editable = _setuptools_backend.get_requires_for_build_editable
 prepare_metadata_for_build_wheel = _setuptools_backend.prepare_metadata_for_build_wheel
 prepare_metadata_for_build_editable = _setuptools_backend.prepare_metadata_for_build_editable
-build_editable = _setuptools_backend.build_editable
 
 # Canonical plugin payload bundled into `fractalpus/_plugin_root/` and sdists.
 ROOT_FILES: tuple[str, ...] = (
@@ -67,6 +67,9 @@ EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
 EXCLUDED_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo", ".pyd", ".tmp")
 
 _BUNDLE_PREFIX = "fractalpus/_plugin_root/"
+_STALE_TOP_LEVEL_DIRS: tuple[str, ...] = ("scripts", "hooks")
+_ALLOWED_TOP_LEVEL_EXACT: frozenset[str] = frozenset({"fractalpus"})
+_ALLOWED_TOP_LEVEL_SUFFIXES: tuple[str, ...] = (".dist-info", ".data")
 _ZIP_DATE_TIME = (2020, 1, 1, 0, 0, 0)
 _TAR_MTIME = 1577836800  # 2020-01-01T00:00:00Z
 _REGULAR_FILE_MODE = 0o644
@@ -107,6 +110,30 @@ def _should_exclude_wheel_member(arcname: str) -> bool:
         if _is_excluded_dir(part):
             return True
     return _is_excluded_file(parts[-1])
+
+
+def _is_allowed_wheel_member(norm_name: str) -> bool:
+    """Allow only `fractalpus/...`, `*.dist-info/...`, and `*.data/...` entries."""
+    parts = [p for p in norm_name.split("/") if p]
+    if not parts:
+        return False
+    top = parts[0]
+    if top in _ALLOWED_TOP_LEVEL_EXACT:
+        return True
+    return top.endswith(_ALLOWED_TOP_LEVEL_SUFFIXES)
+
+
+def _clean_stale_build_lib(repo_root: Path) -> None:
+    """Remove stale legacy top-level dirs left in `build/lib/` by older setuptools builds."""
+    build_lib = repo_root / "build" / "lib"
+    if not build_lib.is_dir():
+        return
+    for name in _STALE_TOP_LEVEL_DIRS:
+        candidate = build_lib / name
+        if candidate.is_symlink() or candidate.is_file():
+            _cleanup_quietly(candidate)
+        elif candidate.is_dir():
+            shutil.rmtree(candidate)
 
 
 def _iter_plugin_files(repo_root: Path) -> list[tuple[str, Path]]:
@@ -164,19 +191,34 @@ def _cleanup_quietly(path: Path) -> None:
         pass
 
 
+def build_editable(
+    wheel_directory: str | os.PathLike[str],
+    config_settings: dict[str, Any] | None = None,
+    metadata_directory: str | os.PathLike[str] | None = None,
+) -> str:
+    """Clean stale `build/lib/` legacy dirs before delegating editable build."""
+    _clean_stale_build_lib(_repo_root())
+    return _setuptools_backend.build_editable(
+        wheel_directory,
+        config_settings=config_settings,
+        metadata_directory=metadata_directory,
+    )
+
+
 def build_wheel(
     wheel_directory: str | os.PathLike[str],
     config_settings: dict[str, Any] | None = None,
     metadata_directory: str | os.PathLike[str] | None = None,
 ) -> str:
     """Build wheel via setuptools, then repack with `fractalpus/_plugin_root/*`."""
+    repo_root = _repo_root()
+    _clean_stale_build_lib(repo_root)
     whl_name = _setuptools_backend.build_wheel(
         wheel_directory,
         config_settings=config_settings,
         metadata_directory=metadata_directory,
     )
     whl_path = Path(wheel_directory) / whl_name
-    repo_root = _repo_root()
     plugin_files = _iter_plugin_files(repo_root)
 
     fd, tmp_name = tempfile.mkstemp(
@@ -189,6 +231,8 @@ def build_wheel(
 
     try:
         record_path: str | None = None
+        dist_info_dir: str | None = None
+        top_level_written = False
         recorded_entries: list[tuple[str, bytes]] = []
         written_names: set[str] = set()
 
@@ -199,17 +243,24 @@ def build_wheel(
                 norm_name = item.filename.replace("\\", "/")
                 if norm_name.endswith(".dist-info/RECORD") and norm_name.count("/") == 1:
                     record_path = norm_name
+                    dist_info_dir = norm_name.rsplit("/", 1)[0]
                     continue
                 if norm_name.startswith(_BUNDLE_PREFIX):
                     continue
                 if item.is_dir():
+                    continue
+                if not _is_allowed_wheel_member(norm_name):
                     continue
                 if _should_exclude_wheel_member(norm_name):
                     continue
                 if norm_name in written_names:
                     continue
 
-                payload = src_zf.read(item.filename)
+                if norm_name.endswith(".dist-info/top_level.txt") and norm_name.count("/") == 1:
+                    payload = b"fractalpus\n"
+                    top_level_written = True
+                else:
+                    payload = src_zf.read(item.filename)
                 out_info = zipfile.ZipInfo(filename=norm_name, date_time=_ZIP_DATE_TIME)
                 out_info.compress_type = zipfile.ZIP_DEFLATED
                 out_info.create_system = item.create_system
@@ -220,6 +271,13 @@ def build_wheel(
 
             if record_path is None:
                 raise RuntimeError(f"Could not locate *.dist-info/RECORD inside {whl_path}")
+
+            if not top_level_written and dist_info_dir is not None:
+                tl_name = f"{dist_info_dir}/top_level.txt"
+                tl_payload = b"fractalpus\n"
+                dst_zf.writestr(_make_zip_info(tl_name), tl_payload)
+                written_names.add(tl_name)
+                recorded_entries.append((tl_name, tl_payload))
 
             for rel_posix, abs_path in plugin_files:
                 arcname = f"{_BUNDLE_PREFIX}{rel_posix}"

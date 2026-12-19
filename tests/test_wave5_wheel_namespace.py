@@ -108,6 +108,11 @@ def test_wheel_archive_has_zero_colliding_top_level_packages(isolated_wheel_env:
     colliding = [n for n in names if n.startswith(("scripts/", "hooks/"))]
     assert colliding == [], f"Wheel leaks colliding top-level packages: {colliding}"
 
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        top_level_files = [n for n in names if n.endswith(".dist-info/top_level.txt")]
+        assert len(top_level_files) == 1, f"Expected 1 top_level.txt, found: {top_level_files}"
+        assert zf.read(top_level_files[0]).decode("utf-8").strip() == "fractalpus"
+
     for req in (
         "fractalpus/__init__.py",
         "fractalpus/_paths.py",
@@ -590,3 +595,138 @@ def test_release_workflow_has_isolated_venv_and_anti_collision_gates() -> None:
     assert '"doctor", "--repo"' in text
     assert '"bus", "--help"' in text
     assert '"board", "--help"' in text
+
+
+def test_build_wheel_cleans_stale_build_lib_and_strips_poisoned_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    import csv
+    import hashlib
+    import io
+
+    from fractalpus import _build_backend
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "build" / "lib" / "scripts").mkdir(parents=True)
+    (fake_repo / "build" / "lib" / "hooks").mkdir(parents=True)
+    (fake_repo / "build" / "lib" / "scripts" / "stale_leak.py").write_text("x = 1\n", encoding="utf-8")
+    (fake_repo / "build" / "lib" / "hooks" / "stale_leak.py").write_text("y = 2\n", encoding="utf-8")
+    (fake_repo / "scripts").mkdir(parents=True)
+    (fake_repo / "scripts" / "keep_me.py").write_text("ok = True\n", encoding="utf-8")
+    (fake_repo / "hooks").mkdir(parents=True)
+    (fake_repo / "hooks" / "keep_hook.py").write_text("ok = True\n", encoding="utf-8")
+    (fake_repo / "plugin.json").write_text('{"name":"fractalpus"}\n', encoding="utf-8")
+
+    out_dir = tmp_path / "dist"
+    out_dir.mkdir()
+    observed: dict[str, bool] = {}
+
+    def _poisoned_build_wheel(
+        wheel_directory: str | os.PathLike[str],
+        config_settings: dict[str, Any] | None = None,
+        metadata_directory: str | os.PathLike[str] | None = None,
+    ) -> str:
+        observed["scripts_cleaned_before_setuptools"] = not (
+            fake_repo / "build" / "lib" / "scripts"
+        ).exists()
+        observed["hooks_cleaned_before_setuptools"] = not (
+            fake_repo / "build" / "lib" / "hooks"
+        ).exists()
+        whl_name = "fractalpus-1.2.0-py3-none-any.whl"
+        whl_path = Path(wheel_directory) / whl_name
+        with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("fractalpus/__init__.py", b"__version__ = '1.2.0'\n")
+            zf.writestr("scripts/stale_leak.py", b"LEAK = 1\n")
+            zf.writestr("hooks/stale_leak.py", b"LEAK = 2\n")
+            zf.writestr("stray_pkg/leak.py", b"LEAK = 3\n")
+            zf.writestr("fractalpus-1.2.0.data/scripts/noop", b"#!/bin/sh\n")
+            zf.writestr("fractalpus-1.2.0.dist-info/METADATA", b"Name: fractalpus\nVersion: 1.2.0\n")
+            zf.writestr("fractalpus-1.2.0.dist-info/top_level.txt", b"fractalpus\nhooks\nscripts\n")
+            zf.writestr("fractalpus-1.2.0.dist-info/RECORD", b"")
+        return whl_name
+
+    monkeypatch.setattr(_build_backend, "_repo_root", lambda: fake_repo)
+    monkeypatch.setattr(_build_backend._setuptools_backend, "build_wheel", _poisoned_build_wheel)
+
+    whl_name = _build_backend.build_wheel(out_dir)
+    assert observed == {
+        "scripts_cleaned_before_setuptools": True,
+        "hooks_cleaned_before_setuptools": True,
+    }
+    # Canonical repo source dirs must never be touched.
+    assert (fake_repo / "scripts" / "keep_me.py").is_file()
+    assert (fake_repo / "hooks" / "keep_hook.py").is_file()
+
+    whl_path = out_dir / whl_name
+    with zipfile.ZipFile(whl_path, "r") as zf:
+        names = [n.replace("\\", "/") for n in zf.namelist()]
+        assert not [n for n in names if n.startswith(("scripts/", "hooks/", "stray_pkg/"))]
+        assert "fractalpus/__init__.py" in names
+        assert "fractalpus-1.2.0.data/scripts/noop" in names
+        assert "fractalpus/_plugin_root/plugin.json" in names
+        assert "fractalpus/_plugin_root/scripts/keep_me.py" in names
+        assert "fractalpus/_plugin_root/hooks/keep_hook.py" in names
+        assert zf.read("fractalpus-1.2.0.dist-info/top_level.txt").decode("utf-8").strip() == "fractalpus"
+
+        record_text = zf.read("fractalpus-1.2.0.dist-info/RECORD").decode("utf-8")
+        record_rows = {row[0]: (row[1], row[2]) for row in csv.reader(io.StringIO(record_text)) if row}
+        assert set(record_rows) == set(names)
+        for member_name in names:
+            if member_name == "fractalpus-1.2.0.dist-info/RECORD":
+                assert record_rows[member_name] == ("", "")
+                continue
+            data = zf.read(member_name)
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+            assert record_rows[member_name] == (f"sha256={digest}", str(len(data)))
+
+
+def test_build_wheel_creates_clean_top_level_txt_when_missing_and_editable_cleans_build_lib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fractalpus import _build_backend
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "build" / "lib" / "scripts").mkdir(parents=True)
+    (fake_repo / "build" / "lib" / "hooks").mkdir(parents=True)
+    (fake_repo / "build" / "lib" / "scripts" / "stale_leak.py").write_text("x = 1\n", encoding="utf-8")
+    (fake_repo / "build" / "lib" / "hooks" / "stale_leak.py").write_text("y = 2\n", encoding="utf-8")
+    out_dir = tmp_path / "dist"
+    out_dir.mkdir()
+
+    def _no_top_level_build_wheel(
+        wheel_directory: str | os.PathLike[str],
+        config_settings: dict[str, Any] | None = None,
+        metadata_directory: str | os.PathLike[str] | None = None,
+    ) -> str:
+        whl_name = "fractalpus-1.2.0-py3-none-any.whl"
+        with zipfile.ZipFile(Path(wheel_directory) / whl_name, "w") as zf:
+            zf.writestr("fractalpus/__init__.py", b"__version__ = '1.2.0'\n")
+            zf.writestr("fractalpus-1.2.0.dist-info/METADATA", b"Name: fractalpus\nVersion: 1.2.0\n")
+            zf.writestr("fractalpus-1.2.0.dist-info/RECORD", b"")
+        return whl_name
+
+    monkeypatch.setattr(_build_backend, "_repo_root", lambda: fake_repo)
+    monkeypatch.setattr(_build_backend._setuptools_backend, "build_wheel", _no_top_level_build_wheel)
+    whl_name = _build_backend.build_wheel(out_dir)
+
+    with zipfile.ZipFile(out_dir / whl_name, "r") as zf:
+        assert zf.read("fractalpus-1.2.0.dist-info/top_level.txt").decode("utf-8").strip() == "fractalpus"
+
+    # Re-seed stale dirs and verify build_editable cleans them before delegating.
+    (fake_repo / "build" / "lib" / "scripts").mkdir(parents=True)
+    (fake_repo / "build" / "lib" / "hooks").mkdir(parents=True)
+    editable_checked: dict[str, bool] = {}
+
+    def _fake_build_editable(
+        wheel_directory: str | os.PathLike[str],
+        config_settings: dict[str, Any] | None = None,
+        metadata_directory: str | os.PathLike[str] | None = None,
+    ) -> str:
+        editable_checked["scripts_gone"] = not (fake_repo / "build" / "lib" / "scripts").exists()
+        editable_checked["hooks_gone"] = not (fake_repo / "build" / "lib" / "hooks").exists()
+        return "fractalpus-1.2.0-0.editable-py3-none-any.whl"
+
+    monkeypatch.setattr(_build_backend._setuptools_backend, "build_editable", _fake_build_editable)
+    assert _build_backend.build_editable(out_dir) == "fractalpus-1.2.0-0.editable-py3-none-any.whl"
+    assert editable_checked == {"scripts_gone": True, "hooks_gone": True}

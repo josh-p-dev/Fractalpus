@@ -46,6 +46,7 @@ STANDARD_LABELS: tuple[tuple[str, str, str], ...] = (
     ("level:L0", "000000", "L0 Executive Coordinator / Board scope"),
     ("level:L1", "1D76DB", "L1 Mission Coordinator conversation (/swarm)"),
     ("level:L2", "0052CC", "L2 Scoped Execution / Investigation conversation (/swarm)"),
+    ("level:L3", "0E8A16", "L3 Scoped Execution Conversation (Mode A)"),
     ("harness:gemini", "4285F4", "Executed or verified by Antigravity Gemini"),
     ("harness:astra", "10A37F", "Executed or red-teamed by OpenAI Codex GPT-6.3 Astra"),
     ("status:ready", "0E8A16", "Unblocked, scoped, and ready for swarm pickup"),
@@ -745,7 +746,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _run_self_test() -> int:
-    assert len(STANDARD_LABELS) >= 19
+    assert len(STANDARD_LABELS) >= 20
+    std_by_name = {name: (color, desc) for name, color, desc in STANDARD_LABELS}
+    assert "level:L3" in std_by_name, "Missing level:L3 in STANDARD_LABELS"
+    assert std_by_name["level:L3"][0] == "0E8A16" and std_by_name["level:L3"][1].strip()
     add_lb, rem_lbs = compute_status_label_delta(["type:bug", "status:ready", "status:blocked-decision"], "in-progress")
     assert add_lb == "status:in-progress" and sorted(rem_lbs) == ["status:blocked-decision", "status:ready"]
     blk_lb, blk_rem = compute_status_label_delta(["status:in-progress"], "blocked")
@@ -758,6 +762,7 @@ def _run_self_test() -> int:
     mut = build_add_subissue_mutation("I_parent123", "I_child456")
     assert "addSubIssue" in mut["query"] and mut["variables"]["parentId"] == "I_parent123"
     assert compute_close_label_removals(["feature", "status:in-review", "level:L2"]) == ["status:in-review"]
+    assert compute_close_label_removals(["feature", "status:in-review", "level:L3"]) == ["status:in-review"]
     sample_issues = [
         {"number": 11, "title": "API Pagination", "labels": [{"name": "owner:partner-swarm"}, {"name": "feature"}]},
         {"number": 99, "title": "Typo cleanup", "labels": [{"name": "owner:partner-swarm"}, {"name": "type:hygiene"}, {"name": "feature"}]},
@@ -783,10 +788,10 @@ def _run_self_test() -> int:
                 "sub_issues": [{"key": "s1", "title": "Sub", "labels": ["type:research"], "status": "ready"}],
             }
         ],
-        "standalone_issues": [{"key": "i1", "title": "One", "labels": ["type:bug,level:L2"]}],
+        "standalone_issues": [{"key": "i1", "title": "One", "labels": ["type:bug,level:L2,level:L3"]}],
     }
     req_lbs = collect_plan_labels(sample_plan)
-    assert req_lbs == ["level:L2", "priority:P1", "status:in-progress", "status:ready", "type:bug", "type:epic", "type:research"], req_lbs
+    assert req_lbs == ["level:L2", "level:L3", "priority:P1", "status:in-progress", "status:ready", "type:bug", "type:epic", "type:research"], req_lbs
     created_calls: list[list[str]] = []
 
     def _mock_preflight(args: list[str], stdin_text: str | None = None) -> str:
@@ -805,7 +810,7 @@ def _run_self_test() -> int:
         raise AssertionError("Expected ValueError on missing labels with auto_create=False")
     except ValueError as exc:
         assert "type:research" in str(exc)
-    print("PASS: portable gh_board self-test verified (Jira label taxonomy, bootstrap-labels alias, comment, atomic status transitions including blocked, close cleanup, native addSubIssue mutation, peer-swarm anti-hogging gate, apply-plan label pre-flight).")
+    print("PASS: portable gh_board self-test verified (Jira label taxonomy including level:L3, bootstrap-labels alias, comment, atomic status transitions including blocked, close cleanup, native addSubIssue mutation, peer-swarm anti-hogging gate, apply-plan label pre-flight).")
     return 0
 
 

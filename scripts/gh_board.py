@@ -293,6 +293,70 @@ def _normalize_plan_labels(raw_labels: Any) -> list[str]:
     return out
 
 
+def collect_plan_labels(plan: dict[str, Any]) -> list[str]:
+    """Collect every unique label referenced by a wave plan in deterministic sorted order."""
+    dedup: dict[str, str] = {}
+
+    def _add_entry(spec: Any) -> None:
+        if not isinstance(spec, dict):
+            return
+        for lb in _normalize_plan_labels(spec.get("labels")):
+            dedup.setdefault(lb.lower(), lb)
+        status = str(spec.get("status") or "").strip()
+        if status:
+            st_lb = f"status:{status.removeprefix('status:')}"
+            dedup.setdefault(st_lb.lower(), st_lb)
+
+    for ep in plan.get("epics") or []:
+        _add_entry(ep)
+        if isinstance(ep, dict):
+            for sub in ep.get("sub_issues") or []:
+                _add_entry(sub)
+    for it in plan.get("standalone_issues") or []:
+        _add_entry(it)
+
+    return sorted(dedup.values())
+
+
+def ensure_plan_labels(
+    repo: str,
+    required_labels: list[str],
+    *,
+    auto_create: bool = True,
+    runner=None,
+) -> dict[str, Any]:
+    """Verify (and optionally idempotently create) every label required by a wave plan."""
+    run = runner or run_gh
+    req = _normalize_plan_labels(required_labels)
+    raw = run(["label", "list", "-R", repo, "--limit", "500", "--json", "name"])
+    existing_items = json.loads(raw) if raw else []
+    existing_names: set[str] = set()
+    for item in existing_items:
+        if isinstance(item, dict) and item.get("name"):
+            existing_names.add(str(item["name"]).strip())
+    existing_lower = {name.lower() for name in existing_names}
+
+    missing = [lb for lb in req if lb.lower() not in existing_lower]
+    if missing and not auto_create:
+        raise ValueError(
+            f"Missing required label(s) in {repo}: {', '.join(missing)}. "
+            "Create them (or run `gh_board.py bootstrap`) before applying the plan, or omit --no-auto-create-labels."
+        )
+
+    std_meta = {name.lower(): (color, desc) for name, color, desc in STANDARD_LABELS}
+    created: list[str] = []
+    for lb in missing:
+        color, desc = std_meta.get(lb.lower(), ("5319E7", "Fractalpus wave-plan label"))
+        run(["label", "create", lb, "-R", repo, "--color", color, "--description", desc, "--force"])
+        created.append(lb)
+
+    return {
+        "required": req,
+        "created": created,
+        "existing_count": len(existing_names),
+    }
+
+
 def validate_wave_plan(plan: Any) -> list[str]:
     """Validate declarative wave plan structure before executing any GitHub mutations."""
     errs: list[str] = []
@@ -364,6 +428,7 @@ def apply_wave_plan(
     *,
     repo: str,
     dry_run: bool = False,
+    auto_create_labels: bool = True,
     runner=None,
     gql=None,
 ) -> dict[str, Any]:
@@ -376,6 +441,7 @@ def apply_wave_plan(
     run_gql = gql or graphql
     epics_spec = plan.get("epics") or []
     standalone_spec = plan.get("standalone_issues") or []
+    required_labels = collect_plan_labels(plan)
 
     id_map: dict[str, int | None] = {}
     planned_ops: list[dict[str, Any]] = []
@@ -463,11 +529,19 @@ def apply_wave_plan(
         return {
             "repo": repo,
             "dry_run": True,
+            "required_labels": required_labels,
             "id_map": id_map,
             "planned_ops": planned_ops,
             "epics": epics_out,
             "standalone_issues": standalone_out,
         }
+
+    preflight_labels = ensure_plan_labels(
+        repo,
+        required_labels,
+        auto_create=auto_create_labels,
+        runner=run,
+    )
 
     for ep in epics_spec:
         ek = str(ep["key"]).strip()
@@ -495,6 +569,7 @@ def apply_wave_plan(
     return {
         "repo": repo,
         "dry_run": False,
+        "preflight_labels": preflight_labels,
         "id_map": id_map,
         "epics": epics_out,
         "standalone_issues": standalone_out,
@@ -521,7 +596,12 @@ def cmd_apply_plan(args: argparse.Namespace) -> int:
     else:
         repo = resolve_repo(explicit_repo)
 
-    result = apply_wave_plan(plan, repo=repo, dry_run=bool(args.dry_run))
+    result = apply_wave_plan(
+        plan,
+        repo=repo,
+        dry_run=bool(args.dry_run),
+        auto_create_labels=not bool(getattr(args, "no_auto_create_labels", False)),
+    )
     print(json.dumps(result, indent=2))
     return 0
 
@@ -644,6 +724,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ap.add_argument("--file", required=True, help="Path to wave plan JSON file, or '-' for stdin (UTF-8-sig / BOM safe)")
     p_ap.add_argument("--repo", default="", help="Override GitHub repo (owner/name)")
     p_ap.add_argument("--dry-run", action="store_true", help="Validate plan and print planned ops + placeholder id_map with zero gh mutations")
+    p_ap.add_argument(
+        "--no-auto-create-labels",
+        action="store_true",
+        help="Fail before creating any issue if any required plan label is missing instead of auto-creating it",
+    )
     p_ap.set_defaults(func=cmd_apply_plan)
     return ap
 
@@ -675,7 +760,41 @@ def _run_self_test() -> int:
     assert parser.parse_args(["bootstrap-labels"]).func is cmd_bootstrap
     cm_args = parser.parse_args(["comment", "--issue", "12", "--body", "receipt"])
     assert cm_args.func is cmd_comment and cm_args.issue == 12 and cm_args.body == "receipt"
-    print("PASS: portable gh_board self-test verified (Jira label taxonomy, bootstrap-labels alias, comment, atomic status transitions including blocked, close cleanup, native addSubIssue mutation, peer-swarm anti-hogging gate).")
+    ap_args = parser.parse_args(["apply-plan", "--file", "plan.json", "--no-auto-create-labels"])
+    assert ap_args.func is cmd_apply_plan and ap_args.no_auto_create_labels is True
+    sample_plan = {
+        "epics": [
+            {
+                "key": "ep1",
+                "title": "Epic",
+                "labels": ["type:epic", "priority:P1"],
+                "status": "in-progress",
+                "sub_issues": [{"key": "s1", "title": "Sub", "labels": ["type:research"], "status": "ready"}],
+            }
+        ],
+        "standalone_issues": [{"key": "i1", "title": "One", "labels": ["type:bug,level:L2"]}],
+    }
+    req_lbs = collect_plan_labels(sample_plan)
+    assert req_lbs == ["level:L2", "priority:P1", "status:in-progress", "status:ready", "type:bug", "type:epic", "type:research"], req_lbs
+    created_calls: list[list[str]] = []
+
+    def _mock_preflight(args: list[str], stdin_text: str | None = None) -> str:
+        if args[:2] == ["label", "list"]:
+            return json.dumps([{"name": "type:epic"}, {"name": "status:ready"}])
+        if args[:2] == ["label", "create"]:
+            created_calls.append(args)
+            return ""
+        raise AssertionError(f"Unexpected call: {args}")
+
+    pf = ensure_plan_labels("acme/demo", req_lbs, auto_create=True, runner=_mock_preflight)
+    assert pf["existing_count"] == 2 and "type:research" in pf["created"] and "type:epic" not in pf["created"]
+    assert any("--color" in c and "5319E7" in c for c in created_calls if c[2] == "type:research")
+    try:
+        ensure_plan_labels("acme/demo", req_lbs, auto_create=False, runner=_mock_preflight)
+        raise AssertionError("Expected ValueError on missing labels with auto_create=False")
+    except ValueError as exc:
+        assert "type:research" in str(exc)
+    print("PASS: portable gh_board self-test verified (Jira label taxonomy, bootstrap-labels alias, comment, atomic status transitions including blocked, close cleanup, native addSubIssue mutation, peer-swarm anti-hogging gate, apply-plan label pre-flight).")
     return 0
 
 

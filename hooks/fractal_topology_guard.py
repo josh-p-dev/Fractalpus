@@ -1821,22 +1821,23 @@ def _format_impulse_gate(reason: str, *, escalation_level: str = "whisper", coun
     )
     if escalation_level == "block":
         return (
-            f"[IMPULSE-GATE BLOCK ({count}x)] Repeated '{reason}' bypass detected. "
-            f"Failure family: band-aid/silent-swallow masking real defects. "
-            f"Why it matters: repeated stubs hide upstream failures and compound rework. "
-            f"Next action: {next_action}"
+            f"[IMPULSE-GATE — CURE THE SOURCE] [BLOCK ({count}x)] Trigger: {reason}\n"
+            f"1) Original end-user outcome? Failure family: band-aid/silent-swallow masking real defects.\n"
+            f"2) Why it matters: repeated stubs hide upstream failures and compound rework.\n"
+            f"3) Does this diff cure the source or mask it? Next action: {next_action}"
         )
     if escalation_level == "yell":
         return (
-            f"[IMPULSE-GATE YELL ({count}x)] '{reason}' fired again in this session. "
-            f"Failure family: band-aid/workaround instead of root cure. "
-            f"Why it matters: a third hit triggers a hard block. "
-            f"Next action: {next_action}"
+            f"[IMPULSE-GATE — CURE THE SOURCE] [YELL ({count}x)] Trigger: {reason}\n"
+            f"1) Original end-user outcome? Failure family: band-aid/workaround instead of root cure.\n"
+            f"2) Why it matters: a third hit triggers a hard block.\n"
+            f"3) Does this diff cure the source or mask it? Next action: {next_action}"
         )
     return (
-        f"[IMPULSE-GATE WHISPER ({count}x)] Spotted '{reason}'. "
-        f"Prevents band-aid/silent-failure regressions; fix the upstream cause or confirm why this is intentional. "
-        f"Next action: {next_action}"
+        f"[IMPULSE-GATE — CURE THE SOURCE] [WHISPER ({count}x)] Trigger: {reason}\n"
+        f"1) Original end-user outcome? Prevents band-aid/silent-failure regressions.\n"
+        f"2) Why it matters: fix the upstream cause or confirm why this is intentional.\n"
+        f"3) Does this diff cure the source or mask it? Next action: {next_action}"
     )
 
 

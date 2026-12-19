@@ -105,7 +105,7 @@ def test_impulse_gate_stateful_escalation_and_session_isolation(tmp_path: Path) 
 
     # Wrapper returns non-empty coaching string
     msg = topology_guard.evaluate_impulse_gate("write_file", bad_edit, session_id="s3", state_path=state_file)
-    assert "IMPULSE-GATE WHISPER" in msg
+    assert "[IMPULSE-GATE — CURE THE SOURCE]" in msg and "[WHISPER (1x)]" in msg
 
 
 def test_compact_preinvocation_reminder_footprint() -> None:

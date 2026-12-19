@@ -8,7 +8,7 @@ name = "fractalpus"
 version = "1.4.0"
 description = "Portable multi-level agent organization (4-tier L0/L1/L2/L3 /swarm + atomic subagents, DRY 5x8 /pcp post-compaction recovery, shift handoffs, depth/verifier RSI telemetry, and single-file model-tier configuration) for any repository."
 readme = "README.md"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "Fractalpus Contributors" }]
@@ -40,6 +40,7 @@ include = ["fractalpus*"]
 
 [tool.setuptools.data-files]
 "share/fractalpus" = [
+    "LICENSE",
     "plugin.json",
     "fractalpus.config.json",
     "fractalpus.config.schema.json",

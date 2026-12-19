@@ -1,6 +1,6 @@
 # Contributing to Fractalpus
 
-Thank you for contributing to **Fractalpus** (*Octopus fractalis agenticus*), an MIT-licensed, zero-dependency multi-level agent organization OS (`v1.4.0`).
+Thank you for contributing to **Fractalpus** (*Octopus fractalis agenticus*), a [MITNC-1.0](LICENSE)-licensed, zero-dependency multi-level agent organization OS (`v1.4.0`).
 
 For full installation, CLI reference, 4-tier topology, configuration schema, and Wave 7 details, see [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md).
 
@@ -118,4 +118,4 @@ Releases follow [Semantic Versioning](https://semver.org/) and are documented in
 
 ## License
 
-By contributing to Fractalpus, you agree that your contributions will be licensed under the [MIT License](LICENSE).
+By contributing to Fractalpus, you agree that your contributions will be licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).

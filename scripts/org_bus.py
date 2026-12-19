@@ -188,7 +188,7 @@ def resolve_project_id(explicit: str = "", manifest: dict[str, Any] | None = Non
             return cand
     raise RuntimeError(
         "Could not resolve Antigravity project_id. Pass `--project-id`, ensure `ANTIGRAVITY_PROJECT_ID` is set, "
-        "or record `antigravity_project_id` in `<repo>/.ops/ORG_CONFIG.json`."
+        "or record `antigravity_project_id` in `<repo>/.ops/fractalpus.json` (or legacy `.ops/ORG_CONFIG.json`)."
     )
 
 
@@ -311,7 +311,8 @@ def _atomic_write_json(path: pathlib.Path, obj: Any) -> None:
 def cmd_launch(args: argparse.Namespace) -> int:
     spec_path = pathlib.Path(args.manifest).resolve()
     manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
-    proj_id = resolve_project_id(args.project_id, manifest=manifest)
+    resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
+    proj_id = resolve_project_id(args.project_id, manifest=manifest, cwd=resolved_cwd)
     manifest["project_id"] = proj_id
 
     launched = 0
@@ -333,7 +334,6 @@ def cmd_launch(args: argparse.Namespace) -> int:
         pcp_role = str(entry.get("role") or inferred_role)
         epic_val = str(entry.get("epic_issue") or manifest.get("epic_issue") or "")
         ticket_val = str(entry.get("ticket_issue") or "")
-        resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
         resolved_model = resolve_default_model(
             pcp_level,
             explicit=str(entry.get("model") or ""),
@@ -420,7 +420,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
 
 def cmd_launch_one(args: argparse.Namespace) -> int:
-    proj_id = resolve_project_id(args.project_id)
+    resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
+    proj_id = resolve_project_id(args.project_id, cwd=resolved_cwd)
     out_dir = pathlib.Path(args.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     brief_text = pathlib.Path(args.brief_file).read_text(encoding="utf-8")
@@ -430,7 +431,6 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     pcp_level = args.level or inferred_lvl
     if args.allow_l0_model and pcp_engine.normalize_level(pcp_level) != "l0":
         raise ValueError("--allow-l0-model is strictly restricted to L0 shift rotations (--level L0).")
-    resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
     resolved_model = resolve_default_model(pcp_level, explicit=args.model, cwd=resolved_cwd)
     _enforce_gh_issue_binding(
         slot=args.slot,
@@ -806,7 +806,7 @@ def _run_self_test() -> int:
             raise AssertionError(f"Expected L0 rejection for {bad_l0}")
         except ValueError:
             pass
-    # 2. Project ID & default model resolution from .ops/ORG_CONFIG.json + peer-swarm anti-hogging gate
+    # 2. Project ID & default model resolution from legacy .ops/ORG_CONFIG.json + peer-swarm anti-hogging gate
     with tempfile.TemporaryDirectory() as td:
         empty_dir = pathlib.Path(td) / "empty"
         empty_dir.mkdir(parents=True)
@@ -971,7 +971,7 @@ def main() -> int:
     p_one = sub.add_parser("launch-one")
     p_one.add_argument("--slot", required=True)
     p_one.add_argument("--title", required=True)
-    p_one.add_argument("--model", default="", help="Model slug; defaults from ORG_CONFIG.json / level tier (L0=neon-high, L1=neon-medium, L2=helium-high, worker=helium-medium)")
+    p_one.add_argument("--model", default="", help="Model slug; defaults from .ops/fractalpus.json / level tier (L0=neon-high, L1=neon-medium, L2=helium-high, worker=helium-medium)")
     p_one.add_argument("--tags", default="")
     p_one.add_argument("--brief-file", required=True)
     p_one.add_argument("--output-dir", required=True)

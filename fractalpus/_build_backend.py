@@ -24,14 +24,50 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from setuptools import build_meta as _setuptools_backend
+_setuptools_backend: Any | None = None
 
-# Delegate standard PEP 517 hooks directly to setuptools.
-get_requires_for_build_wheel = _setuptools_backend.get_requires_for_build_wheel
-get_requires_for_build_sdist = _setuptools_backend.get_requires_for_build_sdist
-get_requires_for_build_editable = _setuptools_backend.get_requires_for_build_editable
-prepare_metadata_for_build_wheel = _setuptools_backend.prepare_metadata_for_build_wheel
-prepare_metadata_for_build_editable = _setuptools_backend.prepare_metadata_for_build_editable
+
+def _get_setuptools_backend() -> Any:
+    """Lazily import `setuptools.build_meta` so module import stays stdlib-only."""
+    global _setuptools_backend
+    if _setuptools_backend is None:
+        from setuptools import build_meta
+
+        _setuptools_backend = build_meta
+    return _setuptools_backend
+
+
+# Delegate standard PEP 517 hooks lazily to setuptools.
+def get_requires_for_build_wheel(config_settings: dict[str, Any] | None = None) -> list[str]:
+    return _get_setuptools_backend().get_requires_for_build_wheel(config_settings=config_settings)
+
+
+def get_requires_for_build_sdist(config_settings: dict[str, Any] | None = None) -> list[str]:
+    return _get_setuptools_backend().get_requires_for_build_sdist(config_settings=config_settings)
+
+
+def get_requires_for_build_editable(config_settings: dict[str, Any] | None = None) -> list[str]:
+    return _get_setuptools_backend().get_requires_for_build_editable(config_settings=config_settings)
+
+
+def prepare_metadata_for_build_wheel(
+    metadata_directory: str | os.PathLike[str],
+    config_settings: dict[str, Any] | None = None,
+) -> str:
+    return _get_setuptools_backend().prepare_metadata_for_build_wheel(
+        metadata_directory,
+        config_settings=config_settings,
+    )
+
+
+def prepare_metadata_for_build_editable(
+    metadata_directory: str | os.PathLike[str],
+    config_settings: dict[str, Any] | None = None,
+) -> str:
+    return _get_setuptools_backend().prepare_metadata_for_build_editable(
+        metadata_directory,
+        config_settings=config_settings,
+    )
 
 # Canonical plugin payload bundled into `fractalpus/_plugin_root/` and sdists.
 ROOT_FILES: tuple[str, ...] = (
@@ -198,7 +234,7 @@ def build_editable(
 ) -> str:
     """Clean stale `build/lib/` legacy dirs before delegating editable build."""
     _clean_stale_build_lib(_repo_root())
-    return _setuptools_backend.build_editable(
+    return _get_setuptools_backend().build_editable(
         wheel_directory,
         config_settings=config_settings,
         metadata_directory=metadata_directory,
@@ -213,7 +249,7 @@ def build_wheel(
     """Build wheel via setuptools, then repack with `fractalpus/_plugin_root/*`."""
     repo_root = _repo_root()
     _clean_stale_build_lib(repo_root)
-    whl_name = _setuptools_backend.build_wheel(
+    whl_name = _get_setuptools_backend().build_wheel(
         wheel_directory,
         config_settings=config_settings,
         metadata_directory=metadata_directory,
@@ -312,7 +348,7 @@ def build_sdist(
     config_settings: dict[str, Any] | None = None,
 ) -> str:
     """Build sdist via setuptools, then repack cleanly with canonical plugin files."""
-    sdist_name = _setuptools_backend.build_sdist(
+    sdist_name = _get_setuptools_backend().build_sdist(
         sdist_directory,
         config_settings=config_settings,
     )

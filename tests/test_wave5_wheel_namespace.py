@@ -646,8 +646,14 @@ def test_build_wheel_cleans_stale_build_lib_and_strips_poisoned_entries(
             zf.writestr("fractalpus-1.2.0.dist-info/RECORD", b"")
         return whl_name
 
+    monkeypatch.setitem(sys.modules, "setuptools", None)
+    monkeypatch.setitem(sys.modules, "setuptools.build_meta", None)
     monkeypatch.setattr(_build_backend, "_repo_root", lambda: fake_repo)
-    monkeypatch.setattr(_build_backend._setuptools_backend, "build_wheel", _poisoned_build_wheel)
+    monkeypatch.setattr(
+        _build_backend,
+        "_setuptools_backend",
+        types.SimpleNamespace(build_wheel=_poisoned_build_wheel),
+    )
 
     whl_name = _build_backend.build_wheel(out_dir)
     assert observed == {
@@ -706,8 +712,14 @@ def test_build_wheel_creates_clean_top_level_txt_when_missing_and_editable_clean
             zf.writestr("fractalpus-1.2.0.dist-info/RECORD", b"")
         return whl_name
 
+    monkeypatch.setitem(sys.modules, "setuptools", None)
+    monkeypatch.setitem(sys.modules, "setuptools.build_meta", None)
     monkeypatch.setattr(_build_backend, "_repo_root", lambda: fake_repo)
-    monkeypatch.setattr(_build_backend._setuptools_backend, "build_wheel", _no_top_level_build_wheel)
+    monkeypatch.setattr(
+        _build_backend,
+        "_setuptools_backend",
+        types.SimpleNamespace(build_wheel=_no_top_level_build_wheel),
+    )
     whl_name = _build_backend.build_wheel(out_dir)
 
     with zipfile.ZipFile(out_dir / whl_name, "r") as zf:
@@ -727,6 +739,10 @@ def test_build_wheel_creates_clean_top_level_txt_when_missing_and_editable_clean
         editable_checked["hooks_gone"] = not (fake_repo / "build" / "lib" / "hooks").exists()
         return "fractalpus-1.2.0-0.editable-py3-none-any.whl"
 
-    monkeypatch.setattr(_build_backend._setuptools_backend, "build_editable", _fake_build_editable)
+    monkeypatch.setattr(
+        _build_backend,
+        "_setuptools_backend",
+        types.SimpleNamespace(build_editable=_fake_build_editable),
+    )
     assert _build_backend.build_editable(out_dir) == "fractalpus-1.2.0-0.editable-py3-none-any.whl"
     assert editable_checked == {"scripts_gone": True, "hooks_gone": True}

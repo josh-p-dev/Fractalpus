@@ -29,6 +29,8 @@ True 4-tier `L0 -> L1 -> L2 -> L3 -> Atomic Subagents` architecture, 5×8 DRY PC
   - Extended `scripts/rsi_metrics.py` with `max_tree_depth`, `l3_utilization_pct`, `verifier_separation_rate`, `cost_per_verified_slice`, and PILOT/MAST routing metrics.
 - **Hygiene Level-Parity Gate (`#91`):**
   - Added `_LEVEL_REGISTRY_SOURCES` parity check (`pcp/levels/*.md <-> VALID_LEVELS`) in `scripts/check_public_hygiene.py`, expanded `tests/test_wave5_frontier_research.py` to 40/40 (5×8) PCP renders, and added drift tests in `tests/test_packaging_and_hygiene.py`.
+- **Wave 6E Downstream Field Fixes (`#95` / `#96` / `#97`):**
+  - Switched hook/PCP templates to native `fractalpus bus`/`board`, excluded retired shifts from Portfolio Pulse and stamped shift/PCP cards in `bus retire`, added one-command `bus rebind --from-parent --to-parent --out-manifest` and zero-arg `bus status` / `--tree` with watchdog zones, added same-SemVer SHA force-reinstall + copy-mode preservation/refresh + `v1.1 -> v1.2+` migration note on `upgrade`, and displayed resolved `models.role_overrides` in `status` & `models show`.
 
 ## [1.2.0] - 2026-12-18
 

@@ -337,7 +337,8 @@ class TestL2SidecarTrackerAndModes:
         msg = _extract_system_message(rem)
         assert "[FRACTAL-TOPOLOGY GUARD]" in msg
         assert "L2->L3" in msg
-        assert "Mode A" in msg and "org_bus.py launch-one --level L3" in msg
+        assert "Mode A" in msg and "fractalpus bus launch-one --level L3" in msg
+        assert "python -B scripts/org_bus.py" not in msg
         assert "Mode B" in msg and "invoke_subagent" in msg and "swarm" in msg
         assert "verifier" in msg.lower()
 

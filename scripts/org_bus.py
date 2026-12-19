@@ -1356,12 +1356,16 @@ def _check_matching_done_sentinel(dp: pathlib.Path, *, expected_cid: str, expect
     return False, "INVALID_DONE"
 
 
-def _build_status_tree(
-    manifest: dict[str, Any],
-    *,
-    shifts_dir: pathlib.Path | None = None,
-) -> dict[str, Any]:
-    """Build a hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3) from manifest + shift cards."""
+def _is_retired_card(card: dict[str, Any]) -> bool:
+    """Return True if a shift card or manifest entry represents a retired/archived conversation."""
+    if not isinstance(card, dict):
+        return False
+    status = str(card.get("status") or "").strip().lower()
+    return status == "retired" or bool(card.get("retired_utc")) or bool(card.get("archived"))
+
+
+def _load_shift_cards_map(shifts_dir: pathlib.Path | None) -> dict[str, dict[str, Any]]:
+    """Read all valid JSON shift cards in `shifts_dir` into a `{conversation_id: card}` dict."""
     cards_by_cid: dict[str, dict[str, Any]] = {}
     if shifts_dir is not None and shifts_dir.is_dir():
         try:
@@ -1375,6 +1379,68 @@ def _build_status_tree(
             card_cid = str(card.get("conversation_id") or cp.stem).strip()
             if card_cid:
                 cards_by_cid[card_cid] = card
+    return cards_by_cid
+
+
+def _resolve_entry_model(entry: dict[str, Any], card: dict[str, Any]) -> str:
+    """Resolve the best available model identifier from a manifest entry or shift card."""
+    for src in (entry, card):
+        if not isinstance(src, dict):
+            continue
+        for key in ("effective_model_arg", "requested_model", "model"):
+            val = str(src.get(key) or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def _compute_watchdog_zone(steps: int | None, cfg: dict[str, Any] | None = None) -> str:
+    """Classify a step count against configured shift budgets (`GREEN`/`YELLOW`/`RED`/`UNKNOWN`)."""
+    if steps is None:
+        return "UNKNOWN"
+    try:
+        budgets = config_loader.resolve_shift_budgets(cfg=cfg)
+        yellow = float(budgets.get("yellow_steps", 160))
+        red = float(budgets.get("red_steps", 280))
+    except Exception:
+        yellow = 160.0
+        red = 280.0
+    if steps >= red:
+        return "RED"
+    if steps >= yellow:
+        return "YELLOW"
+    return "GREEN"
+
+
+def _resolve_live_steps(
+    cid: str,
+    *,
+    card: dict[str, Any] | None = None,
+    entry: dict[str, Any] | None = None,
+) -> int | None:
+    """Return observed step count from entry/card or PCP telemetry, or None if unavailable."""
+    for src in (entry, card):
+        if isinstance(src, dict) and _is_finite_num(src.get("steps")):
+            return int(src["steps"])
+    if not cid:
+        return None
+    try:
+        telem = load_pcp_telemetry(cid, search_dirs=None)
+        if isinstance(telem, dict) and _is_finite_num(telem.get("steps")):
+            return int(telem["steps"])
+    except Exception:
+        return None
+    return None
+
+
+def _build_status_tree(
+    manifest: dict[str, Any],
+    *,
+    shifts_dir: pathlib.Path | None = None,
+    include_retired: bool = False,
+) -> dict[str, Any]:
+    """Build a hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3) from manifest + shift cards."""
+    cards_by_cid = _load_shift_cards_map(shifts_dir)
 
     manifest_parent = str(
         manifest.get("parent_conversation_id") or manifest.get("parent_cid") or ""
@@ -1383,9 +1449,12 @@ def _build_status_tree(
     nodes: dict[str, dict[str, Any]] = {}
     anon_nodes: list[dict[str, Any]] = []
 
-    def _node_from_entry(e: dict[str, Any]) -> dict[str, Any]:
+    def _node_from_entry(e: dict[str, Any]) -> dict[str, Any] | None:
         cid = str(e.get("conversation_id") or "").strip()
         card = cards_by_cid.get(cid, {}) if cid else {}
+        is_retired = _is_retired_card(e) or _is_retired_card(card)
+        if is_retired and not include_retired:
+            return None
         slot = str(e.get("slot") or card.get("slot") or "").strip()
         tags = list(e.get("tags") or [])
         title = str(e.get("title") or card.get("title") or "")
@@ -1430,13 +1499,21 @@ def _build_status_tree(
         ).strip()
         if parent_cid == cid:
             parent_cid = ""
+        steps = _resolve_live_steps(cid, card=card, entry=e)
+        watchdog_zone = _compute_watchdog_zone(steps)
+        model = _resolve_entry_model(e, card)
         return {
             "conversation_id": cid,
             "slot": slot,
             "level": lvl_disp,
             "role": role,
+            "model": model,
             "status": status,
             "parent_conversation_id": parent_cid,
+            "parent_cid": parent_cid,
+            "steps": steps,
+            "watchdog_zone": watchdog_zone,
+            "retired": is_retired,
             "depth": 0,
             "children": [],
         }
@@ -1445,6 +1522,8 @@ def _build_status_tree(
         if not isinstance(e, dict):
             continue
         node = _node_from_entry(e)
+        if node is None:
+            continue
         if node["conversation_id"]:
             nodes[node["conversation_id"]] = node
         else:
@@ -1456,6 +1535,9 @@ def _build_status_tree(
         added = False
         for card_cid, card in cards_by_cid.items():
             if card_cid in nodes:
+                continue
+            is_retired = _is_retired_card(card)
+            if is_retired and not include_retired:
                 continue
             parent_cid = str(card.get("parent_conversation_id") or "").strip()
             if parent_cid and parent_cid in nodes:
@@ -1475,13 +1557,22 @@ def _build_status_tree(
                     else (False, "missing")
                 )
                 status = "DONE" if done_ok else str(card.get("status") or get_conv_state(card_cid))
+                eff_parent = parent_cid if parent_cid != card_cid else ""
+                steps = _resolve_live_steps(card_cid, card=card, entry=None)
+                watchdog_zone = _compute_watchdog_zone(steps)
+                model = _resolve_entry_model({}, card)
                 nodes[card_cid] = {
                     "conversation_id": card_cid,
                     "slot": slot,
                     "level": lvl_disp,
                     "role": role,
+                    "model": model,
                     "status": status,
-                    "parent_conversation_id": parent_cid if parent_cid != card_cid else "",
+                    "parent_conversation_id": eff_parent,
+                    "parent_cid": eff_parent,
+                    "steps": steps,
+                    "watchdog_zone": watchdog_zone,
+                    "retired": is_retired,
                     "depth": 0,
                     "children": [],
                 }
@@ -1541,32 +1632,101 @@ def _build_status_tree(
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    manifest = json.loads(pathlib.Path(args.manifest).resolve().read_text(encoding="utf-8-sig"))
+    raw_manifest = str(getattr(args, "manifest", "") or "").strip()
+    include_retired = bool(getattr(args, "include_retired", False))
+    if raw_manifest:
+        manifest = json.loads(pathlib.Path(raw_manifest).resolve().read_text(encoding="utf-8-sig"))
+    else:
+        manifest = {"conversations": []}
+    shifts_dir = _resolve_shifts_dir_for_manifest(
+        manifest,
+        shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+        repo_root=str(getattr(args, "repo_root", "") or ""),
+    )
+    cards_by_cid = _load_shift_cards_map(shifts_dir)
+    if not raw_manifest:
+        entries = [
+            card for card in sorted(
+                cards_by_cid.values(),
+                key=lambda c: (str(c.get("slot") or ""), str(c.get("conversation_id") or "")),
+            )
+            if include_retired or not _is_retired_card(card)
+        ]
+        manifest["conversations"] = entries
     if bool(getattr(args, "tree", False)):
-        shifts_dir = _resolve_shifts_dir_for_manifest(
-            manifest,
-            shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
-            repo_root=str(getattr(args, "repo_root", "") or ""),
-        )
-        tree = _build_status_tree(manifest, shifts_dir=shifts_dir)
+        tree = _build_status_tree(manifest, shifts_dir=shifts_dir, include_retired=include_retired)
         print(json.dumps(tree, indent=2), flush=True)
         return 0
+    manifest_parent = str(
+        manifest.get("parent_conversation_id") or manifest.get("parent_cid") or ""
+    ).strip()
     rows = []
     for e in manifest.get("conversations", []):
-        cid = str(e.get("conversation_id") or "")
-        slot = str(e.get("slot") or "")
-        dp = pathlib.Path(e["done_sentinel"]) if e.get("done_sentinel") else None
+        if not isinstance(e, dict):
+            continue
+        cid = str(e.get("conversation_id") or "").strip()
+        card = cards_by_cid.get(cid, {}) if cid else {}
+        is_retired = _is_retired_card(e) or _is_retired_card(card)
+        if is_retired and not include_retired:
+            continue
+        slot = str(e.get("slot") or card.get("slot") or "").strip()
+        tags = list(e.get("tags") or [])
+        title = str(e.get("title") or card.get("title") or "")
+        inf_lvl, inf_role = _infer_level_and_role(slot=slot, tags=tags, title=title)
+        raw_lvl = str(e.get("pcp_level") or e.get("level") or card.get("level") or inf_lvl).strip()
+        try:
+            lvl_disp = _format_level_display(normalize_bus_level(raw_lvl))
+        except ValueError:
+            lvl_disp = raw_lvl
+        role = str(
+            e.get("composable_role")
+            or e.get("pcp_role")
+            or e.get("role")
+            or card.get("composable_role")
+            or card.get("role")
+            or inf_role
+        ).strip()
+        dp = pathlib.Path(e["done_sentinel"]) if e.get("done_sentinel") else (
+            pathlib.Path(card["done_sentinel"]) if card.get("done_sentinel") else None
+        )
         done_ok, done_state = (
             _check_matching_done_sentinel(dp, expected_cid=cid, expected_slot=slot)
             if (dp and cid)
             else (False, "missing")
         )
+        run_state = get_conv_state(cid) if cid else "UNLAUNCHED"
+        if done_ok:
+            status = "DONE"
+        elif e.get("status"):
+            status = str(e["status"])
+        elif card.get("status"):
+            status = str(card["status"])
+        else:
+            status = run_state
+        parent_cid = str(
+            e.get("parent_conversation_id")
+            or e.get("parent_cid")
+            or card.get("parent_conversation_id")
+            or manifest_parent
+            or ""
+        ).strip()
+        if parent_cid == cid:
+            parent_cid = ""
+        steps = _resolve_live_steps(cid, card=card, entry=e)
         rows.append({
             "slot": slot,
             "conversation_id": cid,
-            "run_state": get_conv_state(cid) if cid else "UNLAUNCHED",
+            "run_state": run_state,
             "has_done": done_ok,
             "done_state": done_state,
+            "model": _resolve_entry_model(e, card),
+            "parent_cid": parent_cid,
+            "level": lvl_disp,
+            "role": role,
+            "steps": steps,
+            "watchdog_zone": _compute_watchdog_zone(steps),
+            "status": status,
+            "retired": is_retired,
         })
     print(json.dumps(rows, indent=2), flush=True)
     return 0
@@ -1940,6 +2100,115 @@ def cmd_watch(args: argparse.Namespace) -> int:
         time.sleep(args.interval)
 
 
+def _stamp_retired_shift_cards(
+    cid: str,
+    *,
+    archived: bool,
+    shifts_dir: str = "",
+    repo_root: str = "",
+    manifest_path: str = "",
+    now_utc: str = "",
+) -> list[str]:
+    """Locate and atomically stamp all shift cards associated with `cid` as retired."""
+    clean_cid = str(cid or "").strip()
+    if not clean_cid:
+        return []
+    ts = now_utc or _utc_now_iso()
+    manifest: dict[str, Any] = {}
+    if str(manifest_path or "").strip():
+        mp = pathlib.Path(str(manifest_path)).resolve()
+        if mp.is_file():
+            loaded = _read_json_dict_quiet(mp)
+            if isinstance(loaded, dict):
+                manifest = loaded
+
+    resolved_shifts_dir = _resolve_shifts_dir_for_manifest(
+        manifest,
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
+    )
+
+    queue: list[pathlib.Path] = []
+    seen_keys: set[str] = set()
+
+    def _enqueue(raw_path: pathlib.Path | str) -> None:
+        if isinstance(raw_path, str):
+            if not raw_path.strip():
+                return
+            p = pathlib.Path(raw_path)
+        else:
+            p = raw_path
+        try:
+            resolved = p.resolve()
+        except OSError:
+            resolved = p
+        key = _norm_dedup_path_key(resolved)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            queue.append(resolved)
+
+    def _enqueue_derived_from_record(rec: dict[str, Any]) -> None:
+        if _is_nonempty_str(rec.get("pcp_card_path")):
+            _enqueue(str(rec["pcp_card_path"]))
+        indices = rec.get("pcp_card_indices")
+        if isinstance(indices, list):
+            for idx_path in indices:
+                if _is_nonempty_str(idx_path):
+                    _enqueue(str(idx_path))
+        if _is_nonempty_str(rec.get("output_dir")):
+            _enqueue(pathlib.Path(str(rec["output_dir"])) / "pcp_card.json")
+        if _is_nonempty_str(rec.get("done_sentinel")):
+            _enqueue(pathlib.Path(str(rec["done_sentinel"])).parent / "pcp_card.json")
+        if _is_nonempty_str(rec.get("deliverable_path")):
+            _enqueue(pathlib.Path(str(rec["deliverable_path"])).parent / "pcp_card.json")
+
+    if resolved_shifts_dir is not None and resolved_shifts_dir.is_dir():
+        _enqueue(resolved_shifts_dir / f"{clean_cid}.json")
+        try:
+            card_files = sorted(resolved_shifts_dir.glob("*.json"))
+        except OSError:
+            card_files = []
+        for cp in card_files:
+            card = _read_json_dict_quiet(cp)
+            if card is None:
+                continue
+            if str(card.get("conversation_id") or "").strip() == clean_cid:
+                _enqueue(cp)
+
+    for entry in manifest.get("conversations", []):
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("conversation_id") or "").strip() != clean_cid:
+            continue
+        for cand, _ in _collect_deduped_card_paths(entry, clean_cid, resolved_shifts_dir):
+            _enqueue(cand)
+        _enqueue_derived_from_record(entry)
+
+    updated_paths: list[str] = []
+    idx = 0
+    while idx < len(queue):
+        cp = queue[idx]
+        idx += 1
+        if not cp.is_file():
+            continue
+        card = _read_json_dict_quiet(cp)
+        if card is None:
+            continue
+        card_cid = str(card.get("conversation_id") or "").strip()
+        if card_cid and card_cid != clean_cid:
+            continue
+        _enqueue_derived_from_record(card)
+        updated_card = dict(card)
+        updated_card["status"] = "retired"
+        updated_card["retired_utc"] = ts
+        updated_card["archived"] = bool(archived)
+        updated_card["updated_utc"] = ts
+        _atomic_write_json(cp, updated_card)
+        updated_paths.append(str(cp))
+
+    return updated_paths
+
+
 def cmd_retire(args: argparse.Namespace) -> int:
     d = call_cs("GetConversation", {"conversationId": args.conversation_id})
     c = d.get("conversation", d)
@@ -1961,7 +2230,27 @@ def cmd_retire(args: argparse.Namespace) -> int:
             },
         },
     )
-    print(json.dumps({"retired": args.conversation_id, "new_title": new_title, "archived": bool(args.archive)}), flush=True)
+    now_utc = _utc_now_iso()
+    cards_updated = _stamp_retired_shift_cards(
+        args.conversation_id,
+        archived=bool(args.archive),
+        shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+        repo_root=str(getattr(args, "repo_root", "") or ""),
+        manifest_path=str(getattr(args, "manifest", "") or ""),
+        now_utc=now_utc,
+    )
+    print(
+        json.dumps(
+            {
+                "retired": args.conversation_id,
+                "new_title": new_title,
+                "archived": bool(args.archive),
+                "cards_updated": cards_updated,
+                "retired_utc": now_utc,
+            }
+        ),
+        flush=True,
+    )
     return 0
 
 
@@ -2039,14 +2328,15 @@ def _format_rebind_notice(
     slot: str,
     old_parent_cid: str,
     new_parent_cid: str,
-    manifest_path: pathlib.Path,
+    manifest_path: pathlib.Path | None,
 ) -> str:
     old_part = f"`{old_parent_cid}`" if old_parent_cid else "(unset)"
     slot_part = f" for slot `{slot}`" if slot else ""
+    manifest_part = f"manifest: `{manifest_path}`" if manifest_path is not None else "auto-discovered"
     return (
         f"[L0 REBIND — DO NOT REPLY]\n"
         f"Your parent conversation{slot_part} has rotated from {old_part} to `{new_parent_cid}` "
-        f"(manifest: `{manifest_path}`).\n"
+        f"({manifest_part}).\n"
         f"Update your reply target to `{new_parent_cid}` for all future `send_message` handoffs and closeout reports. "
         f"Do NOT reply to this notice."
     )
@@ -2057,7 +2347,7 @@ def _notify_child_rebind(
     old_parent_cid: str,
     new_parent_cid: str,
     slot: str,
-    manifest_path: pathlib.Path,
+    manifest_path: pathlib.Path | None,
 ) -> dict[str, Any]:
     text = _format_rebind_notice(
         slot=slot,
@@ -2068,10 +2358,50 @@ def _notify_child_rebind(
     return send_conversation_message(cid, text)
 
 
+def _build_manifest_entry_from_card(card: dict[str, Any], cid: str, card_path: pathlib.Path | None = None) -> dict[str, Any]:
+    """Extract a clean manifest conversation entry from a shift card."""
+    keep_keys = (
+        "slot",
+        "title",
+        "conversation_id",
+        "parent_conversation_id",
+        "output_dir",
+        "done_sentinel",
+        "deliverable_path",
+        "pcp_level",
+        "pcp_role",
+        "level",
+        "role",
+        "composable_role",
+        "pcp_card_path",
+        "pcp_card_indices",
+        "requested_model",
+        "effective_model_arg",
+        "model",
+        "status",
+        "tags",
+        "gh_epic",
+        "gh_issue",
+        "owned_globs",
+        "archived",
+        "retired_utc",
+    )
+    entry: dict[str, Any] = {}
+    for k in keep_keys:
+        if k in card and card[k] is not None:
+            entry[k] = card[k]
+    entry["conversation_id"] = cid
+    if card_path is not None and not _is_nonempty_str(entry.get("pcp_card_path")):
+        entry["pcp_card_path"] = str(card_path)
+    return entry
+
+
 def rebind_children(
     *,
-    manifest_path: str | pathlib.Path,
-    new_parent_cid: str,
+    manifest_path: str | pathlib.Path = "",
+    new_parent_cid: str = "",
+    from_parent_cid: str = "",
+    out_manifest_path: str | pathlib.Path = "",
     dry_run: bool = False,
     no_notify: bool = False,
     shifts_dir: str = "",
@@ -2081,30 +2411,26 @@ def rebind_children(
     """Atomically rebind active child conversations and shift cards to a new parent CID."""
     clean_new_parent = str(new_parent_cid or "").strip()
     if not clean_new_parent:
-        return {"action": "rebind", "error": "--parent-cid must be a non-empty string."}, 2
+        return {"action": "rebind", "error": "--parent-cid (or --to-parent) must be a non-empty string."}, 2
 
+    clean_from_parent = str(from_parent_cid or "").strip()
     raw_manifest = str(manifest_path or "").strip()
-    if not raw_manifest:
-        return {"action": "rebind", "error": "--manifest must be a non-empty path."}, 2
+    if not raw_manifest and not clean_from_parent:
+        return {"action": "rebind", "error": "Provide --manifest and/or --from-parent."}, 2
 
-    mp = pathlib.Path(raw_manifest).resolve()
-    if not mp.is_file():
-        return {"action": "rebind", "error": f"Manifest not found: {mp}"}, 2
-    try:
-        manifest = json.loads(mp.read_text(encoding="utf-8-sig"))
-    except Exception as exc:
-        return {"action": "rebind", "error": f"Failed to read manifest {mp}: {exc}"}, 2
-    if not isinstance(manifest, dict) or not isinstance(manifest.get("conversations"), list):
-        return {"action": "rebind", "error": f"Manifest must be a JSON object with a 'conversations' list: {mp}"}, 2
-
-    slot_filter = str(slot or "").strip()
-    all_entries = manifest["conversations"]
-    if slot_filter:
-        targets = [e for e in all_entries if isinstance(e, dict) and str(e.get("slot") or "").strip() == slot_filter]
-        if not targets:
-            return {"action": "rebind", "error": f"Slot {slot_filter!r} not found in manifest {mp}"}, 2
-    else:
-        targets = [e for e in all_entries if isinstance(e, dict)]
+    mp: pathlib.Path | None = None
+    manifest: dict[str, Any] = {"conversations": []}
+    discovered_count = 0
+    if raw_manifest:
+        mp = pathlib.Path(raw_manifest).resolve()
+        if not mp.is_file():
+            return {"action": "rebind", "error": f"Manifest not found: {mp}"}, 2
+        try:
+            manifest = json.loads(mp.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            return {"action": "rebind", "error": f"Failed to read manifest {mp}: {exc}"}, 2
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("conversations"), list):
+            return {"action": "rebind", "error": f"Manifest must be a JSON object with a 'conversations' list: {mp}"}, 2
 
     resolved_shifts_dir = _resolve_shifts_dir_for_manifest(
         manifest,
@@ -2112,15 +2438,63 @@ def rebind_children(
         repo_root=repo_root,
     )
     old_manifest_parent = str(manifest.get("parent_conversation_id") or "").strip()
-    if slot_filter and len(targets) == 1:
+    slot_filter = str(slot or "").strip()
+
+    if mp is not None:
+        all_entries = [e for e in manifest["conversations"] if isinstance(e, dict)]
+        if clean_from_parent:
+            all_entries = [
+                e for e in all_entries
+                if (str(e.get("parent_conversation_id") or "").strip() or old_manifest_parent) == clean_from_parent
+            ]
+        if slot_filter:
+            targets = [e for e in all_entries if str(e.get("slot") or "").strip() == slot_filter]
+            if not targets:
+                return {"action": "rebind", "error": f"Slot {slot_filter!r} not found in manifest {mp}"}, 2
+        else:
+            targets = all_entries
+        discovered_count = len(targets)
+    else:
+        targets = []
+        if resolved_shifts_dir is not None and resolved_shifts_dir.is_dir():
+            try:
+                card_paths = sorted(resolved_shifts_dir.glob("*.json"))
+            except OSError:
+                card_paths = []
+            seen_cids: set[str] = set()
+            for cp in card_paths:
+                card = _read_json_dict_quiet(cp)
+                if card is None:
+                    continue
+                if str(card.get("parent_conversation_id") or "").strip() != clean_from_parent:
+                    continue
+                card_cid = str(card.get("conversation_id") or cp.stem).strip()
+                if not card_cid or card_cid in seen_cids:
+                    continue
+                seen_cids.add(card_cid)
+                targets.append(_build_manifest_entry_from_card(card, card_cid, cp))
+        if slot_filter:
+            targets = [e for e in targets if str(e.get("slot") or "").strip() == slot_filter]
+            if not targets:
+                return {"action": "rebind", "error": f"Slot {slot_filter!r} not found under parent {clean_from_parent!r}"}, 2
+        discovered_count = len(targets)
+
+    if clean_from_parent:
+        old_parent_summary = clean_from_parent
+    elif slot_filter and len(targets) == 1:
         old_parent_summary = str(targets[0].get("parent_conversation_id") or old_manifest_parent).strip()
     else:
         old_parent_summary = old_manifest_parent
+
+    raw_out_manifest = str(out_manifest_path or "").strip()
+    out_mp: pathlib.Path | None = pathlib.Path(raw_out_manifest).resolve() if raw_out_manifest else None
+    out_manifest_written = False
 
     now_utc = _utc_now_iso()
     rebound: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     unchanged: list[dict[str, Any]] = []
+    surviving_entries: list[dict[str, Any]] = []
     would_notify: list[str] = []
     notify_errors: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -2137,7 +2511,7 @@ def rebind_children(
             continue
 
         e_status = str(entry.get("status") or "").strip().lower()
-        if e_status in TERMINAL_SHIFT_STATUSES:
+        if e_status in TERMINAL_SHIFT_STATUSES or bool(entry.get("retired_utc")) or bool(entry.get("archived")):
             skipped.append({"slot": e_slot, "conversation_id": cid, "reason": "inactive_status"})
             continue
 
@@ -2172,7 +2546,7 @@ def rebind_children(
                 )
                 continue
             card_status = str(card.get("status") or "").strip().lower()
-            if card_status in TERMINAL_SHIFT_STATUSES or bool(card.get("retired_utc")):
+            if card_status in TERMINAL_SHIFT_STATUSES or bool(card.get("retired_utc")) or bool(card.get("archived")):
                 card_skip_reason = "card_retired"
                 break
             card_dp = str(card.get("done_sentinel") or "").strip()
@@ -2190,8 +2564,15 @@ def rebind_children(
             continue
         warnings.extend(entry_warnings)
 
+        # Preserve linked card metadata on surviving entries for --out-manifest.
+        surv_entry = dict(entry)
+        for _, c_rec in card_records:
+            for k in ("pcp_card_path", "pcp_card_indices", "output_dir", "done_sentinel", "deliverable_path", "requested_model", "effective_model_arg", "pcp_level", "pcp_role"):
+                if k not in surv_entry and k in c_rec and c_rec[k] is not None:
+                    surv_entry[k] = c_rec[k]
+
         entry_old_parent = str(entry.get("parent_conversation_id") or "").strip()
-        entry_effective_old = entry_old_parent or old_manifest_parent
+        entry_effective_old = entry_old_parent or old_manifest_parent or clean_from_parent
         entry_needs_update = entry_old_parent != clean_new_parent
         cards_to_update = [
             (cp, card)
@@ -2201,6 +2582,7 @@ def rebind_children(
 
         if not entry_needs_update and not cards_to_update:
             unchanged.append({"slot": e_slot, "conversation_id": cid, "reason": "already_bound"})
+            surviving_entries.append(surv_entry)
             continue
 
         if dry_run:
@@ -2211,6 +2593,8 @@ def rebind_children(
                 "notified": False,
             }
             rebound.append(rec)
+            surv_entry["parent_conversation_id"] = clean_new_parent
+            surviving_entries.append(surv_entry)
             if not no_notify:
                 would_notify.append(cid)
             continue
@@ -2218,11 +2602,12 @@ def rebind_children(
         if entry_needs_update:
             if entry_old_parent:
                 entry["previous_parent_conversation_id"] = entry_old_parent
-            elif old_manifest_parent and old_manifest_parent != clean_new_parent:
-                entry["previous_parent_conversation_id"] = old_manifest_parent
+            elif entry_effective_old and entry_effective_old != clean_new_parent:
+                entry["previous_parent_conversation_id"] = entry_effective_old
             entry["parent_conversation_id"] = clean_new_parent
             entry["rebind_utc"] = now_utc
-            manifest_dirty = True
+            if mp is not None:
+                manifest_dirty = True
 
         updated_cards: list[str] = []
         for cp, card in cards_to_update:
@@ -2240,6 +2625,12 @@ def rebind_children(
                 had_card_write_error = True
                 warnings.append(f"Failed to update shift card {cp} for {e_slot or cid}: {exc}")
 
+        surv_entry["parent_conversation_id"] = clean_new_parent
+        surv_entry["rebind_utc"] = now_utc
+        if entry_effective_old and entry_effective_old != clean_new_parent:
+            surv_entry["previous_parent_conversation_id"] = entry_effective_old
+        surviving_entries.append(surv_entry)
+
         rec = {
             "slot": e_slot,
             "conversation_id": cid,
@@ -2251,18 +2642,48 @@ def rebind_children(
             pending_notifications.append((rec, cid, entry_effective_old, e_slot))
 
     if not dry_run:
-        if not slot_filter and old_manifest_parent != clean_new_parent:
-            if old_manifest_parent:
-                manifest["previous_parent_conversation_id"] = old_manifest_parent
-            manifest["parent_conversation_id"] = clean_new_parent
-            manifest["rebind_utc"] = now_utc
-            manifest_dirty = True
-        if manifest_dirty:
-            _atomic_write_json(mp, manifest)
+        if mp is not None:
+            should_update_top = (
+                not slot_filter
+                and old_manifest_parent != clean_new_parent
+                and (not clean_from_parent or old_manifest_parent == clean_from_parent)
+            )
+            if should_update_top:
+                if old_manifest_parent:
+                    manifest["previous_parent_conversation_id"] = old_manifest_parent
+                manifest["parent_conversation_id"] = clean_new_parent
+                manifest["rebind_utc"] = now_utc
+                manifest_dirty = True
+            if manifest_dirty:
+                _atomic_write_json(mp, manifest)
 
+        if out_mp is not None:
+            proj_id = str(manifest.get("project_id") or "").strip()
+            if not proj_id:
+                for se in surviving_entries:
+                    cand_pid = str(se.get("project_id") or "").strip()
+                    if cand_pid:
+                        proj_id = cand_pid
+                        break
+            if not proj_id:
+                try:
+                    cwd_hint = pathlib.Path(repo_root) if str(repo_root or "").strip() else None
+                    proj_id = resolve_project_id(manifest=manifest, cwd=cwd_hint)
+                except Exception:
+                    proj_id = ""
+            out_obj = {
+                "project_id": proj_id,
+                "parent_conversation_id": clean_new_parent,
+                "rebind_utc": now_utc,
+                "conversations": surviving_entries,
+            }
+            _atomic_write_json(out_mp, out_obj)
+            out_manifest_written = True
+
+        notify_manifest = mp if mp is not None else out_mp
         for rec, cid, eff_old, e_slot in pending_notifications:
             try:
-                _notify_child_rebind(cid, eff_old, clean_new_parent, e_slot, mp)
+                _notify_child_rebind(cid, eff_old, clean_new_parent, e_slot, notify_manifest)
                 rec["notified"] = True
             except Exception as exc:
                 notify_errors.append({
@@ -2273,9 +2694,12 @@ def rebind_children(
 
     result = {
         "action": "rebind",
-        "manifest": str(mp),
+        "manifest": str(mp) if mp is not None else "",
         "old_parent_cid": old_parent_summary,
         "new_parent_cid": clean_new_parent,
+        "out_manifest": str(out_mp) if out_mp is not None else "",
+        "out_manifest_written": out_manifest_written,
+        "discovered_count": discovered_count,
         "dry_run": bool(dry_run),
         "no_notify": bool(no_notify),
         "rebound": rebound,
@@ -2290,9 +2714,15 @@ def rebind_children(
 
 
 def cmd_rebind(args: argparse.Namespace) -> int:
+    to_parent = (
+        str(getattr(args, "to_parent", "") or "").strip()
+        or str(getattr(args, "parent_cid", "") or "").strip()
+    )
     result, rc = rebind_children(
-        manifest_path=args.manifest,
-        new_parent_cid=args.parent_cid,
+        manifest_path=str(getattr(args, "manifest", "") or ""),
+        new_parent_cid=to_parent,
+        from_parent_cid=str(getattr(args, "from_parent", "") or ""),
+        out_manifest_path=str(getattr(args, "out_manifest", "") or ""),
         dry_run=bool(args.dry_run),
         no_notify=bool(args.no_notify),
         shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
@@ -4221,10 +4651,11 @@ def main() -> int:
     p_sniper.set_defaults(func=cmd_launch_one, sniper=True, allow_l0_model=False)
 
     p_status = sub.add_parser("status")
-    p_status.add_argument("--manifest", required=True)
+    p_status.add_argument("--manifest", default="", help="Optional manifest JSON path (omit to scan shifts_dir)")
     p_status.add_argument("--tree", action="store_true", help="Emit hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3) JSON instead of flat array")
-    p_status.add_argument("--shifts-dir", default="", help="Override shifts index directory for --tree lookup")
-    p_status.add_argument("--repo-root", default="", help="Workspace root hint for --tree shift card lookup")
+    p_status.add_argument("--shifts-dir", default="", help="Override shifts index directory for --tree / bare status lookup")
+    p_status.add_argument("--repo-root", default="", help="Workspace root hint for --tree / bare status shift card lookup")
+    p_status.add_argument("--include-retired", action="store_true", help="Include retired/archived shift cards in output")
     p_status.set_defaults(func=cmd_status)
 
     p_watch = sub.add_parser("watch")
@@ -4242,11 +4673,17 @@ def main() -> int:
     p_retire.add_argument("--conversation-id", required=True)
     p_retire.add_argument("--archive", action="store_true")
     p_retire.add_argument("--prefix", default="[SHIFT-ENDED]")
+    p_retire.add_argument("--repo-root", default="", help="Optional repository root hint for locating shift cards")
+    p_retire.add_argument("--shifts-dir", default="", help="Optional override shifts index directory")
+    p_retire.add_argument("--manifest", default="", help="Optional manifest JSON path for locating linked shift cards")
     p_retire.set_defaults(func=cmd_retire)
 
     p_rebind = sub.add_parser("rebind", help="Atomically rebind active child conversations and shift cards to a new parent CID")
-    p_rebind.add_argument("--manifest", required=True)
-    p_rebind.add_argument("--parent-cid", required=True)
+    p_rebind.add_argument("--manifest", default="")
+    p_rebind.add_argument("--parent-cid", default="")
+    p_rebind.add_argument("--from-parent", default="", help="Old parent CID whose live active children should be discovered and rebound")
+    p_rebind.add_argument("--to-parent", default="", help="New parent CID (takes precedence over --parent-cid)")
+    p_rebind.add_argument("--out-manifest", default="", help="Write a clean ready-to-watch manifest JSON containing surviving live children")
     p_rebind.add_argument("--dry-run", action="store_true")
     p_rebind.add_argument("--no-notify", action="store_true")
     p_rebind.add_argument("--shifts-dir", default="")

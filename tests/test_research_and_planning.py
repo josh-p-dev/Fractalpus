@@ -172,7 +172,7 @@ def test_pcp_role_specific_content_contracts() -> None:
             r"board|github|issue",
         ),
         "chief_of_staff": (
-            r"org_bus\.py",
+            r"fractalpus\s+bus",
             r"dry|composable|reusable",
             r"bookkeeping|offload|ops",
             r"verbatim",
@@ -293,8 +293,8 @@ def test_founder_hard_topology_lock(tmp_path: Path) -> None:
         re.IGNORECASE,
     )
     locked_files: tuple[tuple[str, tuple[str, ...]], ...] = (
-        ("pcp/levels/l0.md", ("org_bus.py launch-one --level L1", "chief_of_staff")),
-        ("pcp/levels/l1.md", ("org_bus.py launch-one --level L2", "chief_of_staff")),
+        ("pcp/levels/l0.md", ("fractalpus bus launch-one --level L1", "chief_of_staff")),
+        ("pcp/levels/l1.md", ("fractalpus bus launch-one --level L2", "chief_of_staff")),
         ("skills/l0/SKILL.md", ("fractalpus bus launch-one --level L1", "chief_of_staff")),
         ("skills/l1/SKILL.md", ("fractalpus bus launch-one --level L2", "chief_of_staff")),
         (
@@ -345,12 +345,12 @@ def test_pcp_levels_contracts_and_template_safety(tmp_path: Path) -> None:
     for label, txt in (("l0.md", l0), ("l1.md", l1)):
         assert re.search(r"razor-thin", txt, re.IGNORECASE), f"{label}: missing razor-thin coordinator mandate"
         assert re.search(r"<\s*30", txt), f"{label}: missing <30 steps target"
-        assert "chief_of_staff" in txt and "org_bus.py" in txt, f"{label}: missing chief_of_staff via org_bus.py"
+        assert "chief_of_staff" in txt and "fractalpus bus" in txt, f"{label}: missing chief_of_staff via fractalpus bus"
         for cmd in ("/chief-of-staff", "/research-plan", "/ops-delegate", "/rsi-loop"):
             assert cmd in txt, f"{label}: missing {cmd}"
 
     # L0 explicitly forbids ad-hoc native /swarm workers
-    assert "org_bus.py launch-one --level L1 --role chief_of_staff" in l0
+    assert "fractalpus bus launch-one --level L1 --role chief_of_staff" in l0
     assert re.search(r"(?:no|never|zero|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", l0, re.IGNORECASE)
 
     # L2 enforces recon-first, disjoint plan.md boundaries, verifier check, and RSI friction
@@ -370,7 +370,7 @@ def test_rules_agents_md_mandates_and_slash_commands() -> None:
     agents_md = (REPO_ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
     assert re.search(r"razor-thin", agents_md, re.IGNORECASE)
     assert re.search(r"<\s*30", agents_md)
-    assert "org_bus.py launch-one --level L1 --role chief_of_staff" in agents_md
+    assert "fractalpus bus launch-one --level L1 --role chief_of_staff" in agents_md
     assert re.search(r"(?:no|never|zero|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", agents_md, re.IGNORECASE)
     for cmd in ("/chief-of-staff", "/research-plan", "/ops-delegate", "/rsi-loop"):
         assert cmd in agents_md, f"rules/AGENTS.md missing {cmd}"

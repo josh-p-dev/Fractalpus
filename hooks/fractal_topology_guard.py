@@ -3,9 +3,9 @@
 Enforces the Fractalpus `L0 -> L1 -> L2 -> L3 -> atomic subagents` delegation law across
 Antigravity (`PreToolUse` and `PreInvocation`) and Codex/external hook payloads
 (`tool_name`/`tool_input` and `tool`/`input`):
-  - `L0` fans out to `L1` via `scripts/org_bus.py launch-one --level L1 ...`
-  - `L1` fans out to `L2` via `scripts/org_bus.py launch-one --level L2 ...`
-  - `L2` delegates multi-file/multi-concern work to `L3` (`org_bus.py launch-one --level L3`)
+  - `L0` fans out to `L1` via `fractalpus bus launch-one --level L1 ...`
+  - `L1` fans out to `L2` via `fractalpus bus launch-one --level L2 ...`
+  - `L2` delegates multi-file/multi-concern work to `L3` (`fractalpus bus launch-one --level L3`)
     or atomic subagents (`invoke_subagent` / `swarm add`), keeping a 1-file sniper escape hatch
   - `L3` and `worker` may edit source files directly and use Mode B (`swarm add` / `invoke_subagent`)
   - Launches at depth > `L3` (`L4+`) are hard-blocked at all levels
@@ -128,7 +128,7 @@ _PULSE_GIT_TIMEOUT_S = 1.5
 _PULSE_LOG_LIMIT = 8
 _PULSE_MAX_MANIFEST_DEPTH = 2
 _PULSE_MAX_SCAN_ENTRIES = 200
-_PULSE_SKIP_DIRS: frozenset[str] = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv"})
+_PULSE_SKIP_DIRS: frozenset[str] = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv", "archive"})
 
 _IMPULSE_EDIT_TOOLS: frozenset[str] = frozenset({
     "edit_file",
@@ -718,7 +718,7 @@ def _build_l2_pre_invocation_reminder(topo: dict[str, Any]) -> str:
         "[FRACTAL-TOPOLOGY GUARD] L2->L3 Decomposition Contract:\n"
         f"- Sniper escape hatch: 1-file single-concern edit (< {soft} files) may stay direct at L2.\n"
         f'- Mode B (atomic subagents): >= {soft} files or >= 2 concerns -> `invoke_subagent` / `swarm{{action:"add"}}` (max {max_sub} per L3).\n'
-        f"- Mode A (independent L3): >= 5 files or deep slices -> `python -B scripts/org_bus.py launch-one --level L3 ...` (max {max_l3} per L2). "
+        f"- Mode A (independent L3): >= 5 files or deep slices -> `fractalpus bus launch-one --level L3 ...` (max {max_l3} per L2). "
         "Mandatory read-only verifier separation (builder never grades own homework)."
     )
 
@@ -730,7 +730,7 @@ def _build_l2_pending_nudge(state: dict[str, Any], topo: dict[str, Any]) -> str:
     return (
         f"[FRACTAL-TOPOLOGY L2->L3 NUDGE] Direct L2 edits crossed threshold "
         f"(files={len(files)}: {', '.join(files[:5])}; concerns={', '.join(buckets) or 'none'}; l3_delegations=0).\n"
-        f"Mode A (deep / >=5-file slice): python -B scripts/org_bus.py launch-one --level L3 "
+        f"Mode A (deep / >=5-file slice): fractalpus bus launch-one --level L3 "
         f"--role builder --auto-role-layer --slot <slot> --title \"<title>\" --epic <N> --issue <M> "
         f"--brief-file <brief.md> --output-dir <dir> (max {max_l3})\n"
         'Mode B (2-4 files / orthogonal concerns): `invoke_subagent` or `swarm{action:"add", '
@@ -746,7 +746,7 @@ def _build_l2_strict_block_message(state: dict[str, Any], topo: dict[str, Any]) 
         f"[FRACTAL-TOPOLOGY GUARD] STRICT L2->L3 BLOCK: Direct L2 edits crossed threshold "
         f"(files={len(files)}: {', '.join(files[:5])}; concerns={', '.join(buckets) or 'none'}; l3_delegations=0).\n"
         "Delegate at least one L3 / atomic subagent before continuing:\n"
-        "  Mode A: python -B scripts/org_bus.py launch-one --level L3 --role builder --auto-role-layer ...\n"
+        "  Mode A: fractalpus bus launch-one --level L3 --role builder --auto-role-layer ...\n"
         '  Mode B: `invoke_subagent` or `swarm{action:"add", workspace:"inherit", name:"l3-impl|l3-test|l3-verifier", ...}`\n'
         "Independent verifier rule: spawn a read-only `verifier` / `skeptic` subagent — the builder never grades its own homework."
     )
@@ -786,12 +786,12 @@ def build_guard_message(
         else "chief_of_staff|researcher|architect|builder|verifier|integrator|skeptic"
     )
     cmd = (
-        f"python -B scripts/org_bus.py launch-one --level {next_level} "
+        f"fractalpus bus launch-one --level {next_level} "
         f"--role <{role_choices}> --auto-role-layer "
         f'--slot <slot> --title "<title>" --epic <N> --issue <M> --brief-file <brief.md> --output-dir <dir>'
     )
     gh_plan = (
-        "GitHub Issues Law: Plan on GitHub Epics & Sub-Issues (`gh_board.py`) BEFORE spawning waves; "
+        "GitHub Issues Law: Plan on GitHub Epics & Sub-Issues (`fractalpus board`) BEFORE spawning waves; "
         "bind every L1/L2 to a distinct `--epic <N> --issue <M>` + disjoint file boundary; "
         "sync status & receipts on claim (`in-progress`), PR open (`in-review`), and merge (`close`/SHA)."
     )
@@ -841,7 +841,7 @@ def _read_json_dict_quiet(path: Path) -> dict[str, Any] | None:
 def _is_entry_retired(entry: dict[str, Any]) -> bool:
     """Return True if a shift card or manifest entry is retired, completed, done, or has a done sentinel."""
     status = str(entry.get("status") or "").strip().lower()
-    if status in _RETIRED_SHIFT_STATUSES or bool(entry.get("retired_utc")):
+    if status in _RETIRED_SHIFT_STATUSES or bool(entry.get("retired_utc")) or entry.get("archived") is True:
         return True
     raw_sentinel = entry.get("done_sentinel")
     if isinstance(raw_sentinel, str) and raw_sentinel.strip():
@@ -937,7 +937,7 @@ def _count_active_shifts(
             if manifest is None:
                 continue
             m_status = str(manifest.get("status") or "").strip().lower()
-            if m_status in _RETIRED_SHIFT_STATUSES or bool(manifest.get("retired_utc")):
+            if m_status in _RETIRED_SHIFT_STATUSES or bool(manifest.get("retired_utc")) or manifest.get("archived") is True:
                 continue
             convs = manifest.get("conversations")
             if not isinstance(convs, list):
@@ -1354,7 +1354,8 @@ def _run_self_test() -> int:
         })
         assert r1.get("decision") == "deny", r1
         assert "[FRACTAL-TOPOLOGY GUARD]" in r1["reason"], r1
-        assert "org_bus.py launch-one --level L1" in r1["reason"], r1
+        assert "fractalpus bus launch-one --level L1" in r1["reason"], r1
+        assert "python -B scripts/org_bus.py" not in r1["reason"], r1
 
         # 2. L1 direct edit crates/core/lib.rs -> deny + launch-one --level L2
         r2 = handle_payload({
@@ -1363,7 +1364,8 @@ def _run_self_test() -> int:
             "toolCall": {"name": "write_file", "args": {"Path": str(repo / "crates" / "core" / "lib.rs")}},
         })
         assert r2.get("decision") == "deny", r2
-        assert "org_bus.py launch-one --level L2" in r2["reason"], r2
+        assert "fractalpus bus launch-one --level L2" in r2["reason"], r2
+        assert "python -B scripts/org_bus.py" not in r2["reason"], r2
 
         # 3. L0 flat swarm add -> deny + launch-one --level L1
         r3 = handle_payload({
@@ -1372,7 +1374,8 @@ def _run_self_test() -> int:
             "toolCall": {"name": "swarm", "args": {"action": "add", "name": "helper"}},
         })
         assert r3.get("decision") == "deny", r3
-        assert "org_bus.py launch-one --level L1" in r3["reason"], r3
+        assert "fractalpus bus launch-one --level L1" in r3["reason"], r3
+        assert "python -B scripts/org_bus.py" not in r3["reason"], r3
 
         # 4. L1 flat swarm add -> deny + launch-one --level L2
         r4 = handle_payload({
@@ -1381,7 +1384,8 @@ def _run_self_test() -> int:
             "toolCall": {"name": "swarm", "args": {"action": "add", "name": "helper"}},
         })
         assert r4.get("decision") == "deny", r4
-        assert "org_bus.py launch-one --level L2" in r4["reason"], r4
+        assert "fractalpus bus launch-one --level L2" in r4["reason"], r4
+        assert "python -B scripts/org_bus.py" not in r4["reason"], r4
 
         # 5. L0/L1 allowed metadata paths -> allow
         for rel in (
@@ -1442,7 +1446,8 @@ def _run_self_test() -> int:
             r9 = handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0})
             msg9 = r9["injectSteps"][0]["systemMessage"]["systemMessage"]
             assert "[FRACTAL-TOPOLOGY GUARD]" in msg9, r9
-            assert "gh_board.py" in msg9 and "Epics & Sub-Issues" in msg9, msg9
+            assert "fractalpus board" in msg9 and "Epics & Sub-Issues" in msg9, msg9
+            assert "python -B scripts/org_bus.py" not in msg9, msg9
             assert handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 1}) == {}
         l2_rem_art = Path(td) / "art_l2_rem"
         r9_l2 = handle_payload({
@@ -1454,6 +1459,8 @@ def _run_self_test() -> int:
         msg9_l2 = r9_l2["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert "[FRACTAL-TOPOLOGY GUARD]" in msg9_l2 and "L2->L3" in msg9_l2, r9_l2
         assert "Mode A" in msg9_l2 and "Mode B" in msg9_l2 and "verifier" in msg9_l2.lower(), msg9_l2
+        assert "fractalpus bus launch-one --level L3" in msg9_l2, msg9_l2
+        assert "python -B scripts/org_bus.py" not in msg9_l2, msg9_l2
         assert handle_payload({
             "cwd": cwd,
             "level": "L2",
@@ -1485,8 +1492,9 @@ def _run_self_test() -> int:
                 "toolCall": {"name": "swarm", "args": {"action": "add", "name": "bypass-attempt"}},
             })
             assert r11.get("decision") == "deny", f"{lvl} override bypass: {r11}"
-            assert f"org_bus.py launch-one --level {expected} --role <" in r11["reason"], r11
+            assert f"fractalpus bus launch-one --level {expected} --role <" in r11["reason"], r11
             assert "--auto-role-layer" in r11["reason"], r11
+            assert "python -B scripts/org_bus.py" not in r11["reason"], r11
         (ops_dir / "fractalpus.json").unlink()
 
         # 12. Portfolio pulse (offline merge-train awareness & anti-neutering)
@@ -1497,6 +1505,10 @@ def _run_self_test() -> int:
         (shifts_dir / "a.json").write_text(json.dumps({"conversation_id": "cid-a", "status": "active"}), encoding="utf-8")
         (shifts_dir / "b.json").write_text(json.dumps({"conversation_id": "cid-b", "status": "active"}), encoding="utf-8")
         (shifts_dir / "retired.json").write_text(json.dumps({"conversation_id": "cid-r", "status": "retired"}), encoding="utf-8")
+        (shifts_dir / "retired_utc.json").write_text(json.dumps({"conversation_id": "cid-ru", "status": "active", "retired_utc": "2026-12-18T00:00:00Z"}), encoding="utf-8")
+        (shifts_dir / "archived.json").write_text(json.dumps({"conversation_id": "cid-arch", "status": "active", "archived": True}), encoding="utf-8")
+        (shifts_dir / "archive").mkdir()
+        (shifts_dir / "archive" / "nested.json").write_text(json.dumps({"conversation_id": "cid-nested", "status": "active"}), encoding="utf-8")
         (shifts_dir / "done.json").write_text(json.dumps({"conversation_id": "cid-d", "status": "active", "done_sentinel": str(done_file)}), encoding="utf-8")
         (shifts_dir / "bad.json").write_text("{corrupt", encoding="utf-8")
 
@@ -1553,11 +1565,20 @@ def _run_self_test() -> int:
         )
         assert p_solo["state"] == "thrashing_warning" and "active_shifts=1<2" in p_solo["reason"], p_solo
 
-        # Bounded manifest scan (depth <= 2) with deduplication
+        # Bounded manifest scan (depth <= 2) with deduplication & archive exclusion
         ops_rt = Path(td) / "ops_rt"
         (ops_rt / "wave1").mkdir(parents=True)
         (ops_rt / "wave1" / "manifest_l1.json").write_text(
             json.dumps({"status": "active", "conversations": [{"conversation_id": "cid-a", "slot": "a"}, {"conversation_id": "cid-m", "slot": "m"}]}),
+            encoding="utf-8",
+        )
+        (ops_rt / "wave1" / "manifest_archived.json").write_text(
+            json.dumps({"status": "active", "archived": True, "conversations": [{"conversation_id": "cid-m-arch", "slot": "ma"}]}),
+            encoding="utf-8",
+        )
+        (ops_rt / "archive").mkdir()
+        (ops_rt / "archive" / "manifest_old.json").write_text(
+            json.dumps({"status": "active", "conversations": [{"conversation_id": "cid-m-old", "slot": "mo"}]}),
             encoding="utf-8",
         )
         assert _count_active_shifts(
@@ -1676,7 +1697,8 @@ def _run_self_test() -> int:
         })
         nudge_msg = nudge_out["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert "[FRACTAL-TOPOLOGY L2->L3 NUDGE]" in nudge_msg, nudge_msg
-        assert "launch-one --level L3" in nudge_msg and "invoke_subagent" in nudge_msg, nudge_msg
+        assert "fractalpus bus launch-one --level L3" in nudge_msg and "invoke_subagent" in nudge_msg, nudge_msg
+        assert "python -B scripts/org_bus.py" not in nudge_msg, nudge_msg
         assert _load_l2_state({"artifactDirectoryPath": str(nudge_art)})["pending_nudge"] is False
         assert handle_payload({
             "cwd": cwd,
@@ -1728,6 +1750,8 @@ def _run_self_test() -> int:
         })
         assert strict_deny.get("decision") == "deny", strict_deny
         assert "[FRACTAL-TOPOLOGY GUARD] STRICT L2->L3 BLOCK" in strict_deny["reason"], strict_deny
+        assert "fractalpus bus launch-one --level L3" in strict_deny["reason"], strict_deny
+        assert "python -B scripts/org_bus.py" not in strict_deny["reason"], strict_deny
         assert handle_payload({
             "cwd": cwd,
             "level": "L2",

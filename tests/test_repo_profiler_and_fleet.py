@@ -747,6 +747,7 @@ class TestUpgradeAllRepos:
             "config",
             "agents_md",
             "legacy_plugins",
+            "migration_note",
             "actions",
             "warnings",
         }
@@ -1117,6 +1118,7 @@ class TestPackagingAndConfig:
         (wheel_share / "pcp").mkdir(parents=True)
 
         monkeypatch.setattr(config_loader, "__file__", str(fake_site))
+        monkeypatch.setattr(config_loader.importlib.util, "find_spec", lambda _name: None)
         monkeypatch.setattr(sys, "prefix", str(fake_prefix))
         assert config_loader.resolve_plugin_root() == wheel_share
 

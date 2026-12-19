@@ -137,7 +137,13 @@ def find_plugin_root() -> Path:
         if cand.is_dir():
             return cand
     # scripts/fractalpus_cli.py -> plugin root is parent of scripts/
-    return Path(__file__).resolve().parent.parent
+    source_root = Path(__file__).resolve().parent.parent
+    if (source_root / "fractalpus.config.json").is_file():
+        return source_root
+    wheel_share = Path(sys.prefix) / "share" / "fractalpus"
+    if (wheel_share / "fractalpus.config.json").is_file():
+        return wheel_share
+    return source_root
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -826,7 +832,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     _mig = _try_load_migrations_module()
     if _mig is not None and callable(getattr(_mig, "register_fleet_repo", None)):
         try:
-            _mig.register_fleet_repo(repo_dir, name=project_name)
+            _mig.register_fleet_repo(repo_dir, name=project_name, auto=True)
         except Exception:
             pass
 

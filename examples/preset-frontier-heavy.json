@@ -8,6 +8,8 @@
     "l0": "gemini-4-neon-high",
     "l1": "gemini-4-neon-high",
     "l2": "gemini-4-neon-medium",
+    "l3": "gemini-helium-high",
+    "l3_subagent": "gemini-helium-medium",
     "worker": "gemini-helium-high",
     "subagent": "gemini-helium-medium",
     "peer_sniper": "gpt-6.3-astra",
@@ -68,7 +70,7 @@
     "require_sub_issues_per_wave": true,
     "labels": {
       "status": ["status:ready", "status:in-progress", "status:in-review", "status:blocked"],
-      "level": ["level:l0", "level:l1", "level:l2"],
+      "level": ["level:l0", "level:l1", "level:l2", "level:l3"],
       "priority": ["priority:p0", "priority:p1", "priority:p2"],
       "type": ["type:epic", "type:feature", "type:bug", "type:hygiene"]
     },
@@ -87,14 +89,19 @@
     "fanout_law": {
       "L0": "org_bus:L1",
       "L1": "org_bus:L2",
-      "L2": "swarm:worker"
+      "L2": "swarm:worker|org_bus:L3",
+      "L3": "swarm:subagent"
     },
     "enforce_topology_hook": true,
     "forbid_direct_code_edits_at": ["L0", "L1"],
     "allowed_coordinator_edit_globs": [".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md"],
     "max_parallel_l1": 8,
     "max_parallel_l2_per_l1": 6,
-    "max_workers_per_l2": 5
+    "max_workers_per_l2": 5,
+    "max_parallel_l3_per_l2": 4,
+    "max_subagents_per_l3": 4,
+    "l2_direct_edit_soft_limit": 2,
+    "l2_enforce_mode": "nudge"
   },
   "planning": {
     "enabled": true,
@@ -111,6 +118,6 @@
     "enabled": true,
     "role": "chief_of_staff",
     "default_model_tier": "subagent",
-    "allow_at_levels": ["L0", "L1", "L2"]
+    "allow_at_levels": ["L0", "L1", "L2", "L3"]
   }
 }

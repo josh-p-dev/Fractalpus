@@ -50,6 +50,8 @@ def _isolate_ambient_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         "FRACTALPUS_MODEL_L0",
         "FRACTALPUS_MODEL_L1",
         "FRACTALPUS_MODEL_L2",
+        "FRACTALPUS_MODEL_L3",
+        "FRACTALPUS_MODEL_L3_SUBAGENT",
         "FRACTALPUS_MODEL_WORKER",
         "FRACTALPUS_MODEL_SUBAGENT",
         "FRACTALPUS_MODEL_PEER_SNIPER",
@@ -93,7 +95,7 @@ def test_default_config_loads_cleanly(tmp_path: Path) -> None:
     assert isinstance(cfg, dict)
     models = cfg.get("models")
     assert isinstance(models, dict)
-    for tier in ("l0", "l1", "l2", "worker", "subagent", "peer_sniper"):
+    for tier in ("l0", "l1", "l2", "l3", "l3_subagent", "worker", "subagent", "peer_sniper"):
         assert isinstance(models.get(tier), str) and models[tier].strip(), f"missing model tier: {tier}"
     sb = config_loader.resolve_shift_budgets(cwd=empty, cfg=cfg)
     assert sb["yellow_steps"] > 0
@@ -322,13 +324,22 @@ def test_cli_doctor_json(tmp_path: Path) -> None:
 def test_default_topology_config_presets_and_pcp_headers(tmp_path: Path) -> None:
     empty = _empty_workspace(tmp_path)
     topo = config_loader.resolve_topology(cwd=empty)
-    assert topo["fanout_law"] == {"L0": "org_bus:L1", "L1": "org_bus:L2", "L2": "swarm:worker"}
+    assert topo["fanout_law"] == {
+        "L0": "org_bus:L1",
+        "L1": "org_bus:L2",
+        "L2": "swarm:worker|org_bus:L3",
+        "L3": "swarm:subagent",
+    }
     assert topo["enforce_topology_hook"] is True
     assert topo["forbid_direct_code_edits_at"] == ["L0", "L1"]
     assert ".ops/**" in topo["allowed_coordinator_edit_globs"]
     assert topo["max_parallel_l1"] == 8
     assert topo["max_parallel_l2_per_l1"] == 6
     assert topo["max_workers_per_l2"] == 5
+    assert topo["max_parallel_l3_per_l2"] == 4
+    assert topo["max_subagents_per_l3"] == 4
+    assert topo["l2_direct_edit_soft_limit"] == 2
+    assert topo["l2_enforce_mode"] == "nudge"
 
     for preset_name in ("preset-balanced.json", "preset-budget-fast.json", "preset-frontier-heavy.json"):
         data = json.loads((REPO_ROOT / "examples" / preset_name).read_text(encoding="utf-8"))
@@ -338,6 +349,10 @@ def test_default_topology_config_presets_and_pcp_headers(tmp_path: Path) -> None
     assert tv["MAX_PARALLEL_L1"] == "8"
     assert tv["MAX_PARALLEL_L2_PER_L1"] == "6"
     assert tv["MAX_WORKERS_PER_L2"] == "5"
+    assert tv["MAX_PARALLEL_L3_PER_L2"] == "4"
+    assert tv["MAX_SUBAGENTS_PER_L3"] == "4"
+    assert tv["MODEL_L3"] == "gemini-helium-medium"
+    assert tv["MODEL_L3_SUBAGENT"] == "gemini-helium-medium"
 
     for lvl, needle in (
         ("l0.md", "org_bus.py launch-one --level L1"),
@@ -480,7 +495,7 @@ def test_resolve_github_overrides_and_legacy_compat(tmp_path: Path, monkeypatch:
     assert default_gh["require_sub_issues_per_wave"] is True
     assert default_gh["labels"] == {
         "status": ["status:ready", "status:in-progress", "status:in-review", "status:blocked"],
-        "level": ["level:l0", "level:l1", "level:l2"],
+        "level": ["level:l0", "level:l1", "level:l2", "level:l3"],
         "priority": ["priority:p0", "priority:p1", "priority:p2"],
         "type": ["type:epic", "type:feature", "type:bug", "type:hygiene"],
     }
@@ -532,7 +547,7 @@ def test_resolve_github_overrides_and_legacy_compat(tmp_path: Path, monkeypatch:
     assert mod_gh["enforce_issue_binding"] is True
     assert mod_gh["require_sub_issues_per_wave"] is False
     assert mod_gh["labels"]["status"] == ["status:ready", "status:done"]
-    assert mod_gh["labels"]["level"] == ["level:l0", "level:l1", "level:l2"]
+    assert mod_gh["labels"]["level"] == ["level:l0", "level:l1", "level:l2", "level:l3"]
     assert mod_gh["peer_swarms"][0]["owner_label"] == "owner:beta"
 
 
@@ -655,6 +670,128 @@ def test_gh_board_and_org_bus_self_tests() -> None:
         )
         assert proc.returncode == 0, f"{script} failed:\n{proc.stdout}\n{proc.stderr}"
         assert "PASS:" in proc.stdout, proc.stdout
+
+
+def test_l3_config_schema_presets_and_loader_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    empty = _empty_workspace(tmp_path)
+
+    # 1. _FALLBACK_DEFAULTS stays in lockstep with fractalpus.config.json for L3 keys
+    plugin_cfg = json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
+    fb = config_loader._FALLBACK_DEFAULTS
+    assert fb["models"]["l3"] == plugin_cfg["models"]["l3"] == "gemini-helium-medium"
+    assert fb["models"]["l3_subagent"] == plugin_cfg["models"]["l3_subagent"] == "gemini-helium-medium"
+    assert fb["github"]["labels"]["level"] == plugin_cfg["github"]["labels"]["level"] == [
+        "level:l0",
+        "level:l1",
+        "level:l2",
+        "level:l3",
+    ]
+    assert fb["topology"] == plugin_cfg["topology"]
+    assert fb["chief_of_staff"]["allow_at_levels"] == plugin_cfg["chief_of_staff"]["allow_at_levels"] == [
+        "L0",
+        "L1",
+        "L2",
+        "L3",
+    ]
+
+    # 2. Schema covers all L3 keys and preserves additionalProperties: false
+    schema = json.loads((REPO_ROOT / "fractalpus.config.schema.json").read_text(encoding="utf-8"))
+    props = schema["properties"]
+    assert props["models"]["additionalProperties"] is False
+    assert "l3" in props["models"]["properties"]
+    assert "l3_subagent" in props["models"]["properties"]
+    assert "l3" in props["interactive_defaults"]["properties"]["level"]["enum"]
+    assert props["chief_of_staff"]["additionalProperties"] is False
+    assert "L3" in props["chief_of_staff"]["properties"]["allow_at_levels"]["items"]["enum"]
+    topo_schema = props["topology"]
+    assert topo_schema["additionalProperties"] is False
+    assert topo_schema["properties"]["fanout_law"]["additionalProperties"] is False
+    assert "L3" in topo_schema["properties"]["fanout_law"]["properties"]
+    assert topo_schema["properties"]["max_parallel_l3_per_l2"]["minimum"] == 1
+    assert topo_schema["properties"]["max_subagents_per_l3"]["minimum"] == 1
+    assert topo_schema["properties"]["l2_direct_edit_soft_limit"]["minimum"] == 1
+    assert topo_schema["properties"]["l2_enforce_mode"]["enum"] == ["off", "nudge", "strict"]
+
+    # 3. All 3 presets carry valid, allowed, unbanned L3 models & chief_of_staff levels
+    expected_preset_models = {
+        "preset-balanced.json": ("gemini-helium-medium", "gemini-helium-medium"),
+        "preset-budget-fast.json": ("gemini-helium-medium", "gemini-helium-medium"),
+        "preset-frontier-heavy.json": ("gemini-helium-high", "gemini-helium-medium"),
+    }
+    for preset_name, (exp_l3, exp_l3_sub) in expected_preset_models.items():
+        pdata = json.loads((REPO_ROOT / "examples" / preset_name).read_text(encoding="utf-8"))
+        assert pdata["models"]["l3"] == exp_l3, preset_name
+        assert pdata["models"]["l3_subagent"] == exp_l3_sub, preset_name
+        allowed_child = set(pdata["models"]["allowed_child_models"])
+        assert exp_l3 in allowed_child, preset_name
+        assert exp_l3_sub in allowed_child, preset_name
+        assert config_loader.is_model_banned(exp_l3, allow_l0=False, cfg=pdata)[0] is False, preset_name
+        assert config_loader.is_model_banned(exp_l3_sub, allow_l0=False, cfg=pdata)[0] is False, preset_name
+        assert pdata["chief_of_staff"]["allow_at_levels"] == ["L0", "L1", "L2", "L3"], preset_name
+
+    # 4. Tier normalization maps L3 & L3 subagent aliases
+    for raw_key in ("3", "level3", "level-3", "level_3", "L3", " LEVEL-3 "):
+        assert config_loader._normalize_tier_key(raw_key) == "l3", raw_key
+    for raw_key in ("l3_subagent", "l3-subagent", "L3_SUBAGENT", " L3-subagent "):
+        assert config_loader._normalize_tier_key(raw_key) == "l3_subagent", raw_key
+
+    # 5. Env overrides for FRACTALPUS_MODEL_L3 and FRACTALPUS_MODEL_L3_SUBAGENT
+    monkeypatch.setenv("FRACTALPUS_MODEL_L3", "gemini-helium-low")
+    monkeypatch.setenv("FRACTALPUS_MODEL_L3_SUBAGENT", "gemini-4-neon-low")
+    loaded = config_loader.load_config(cwd=empty, plugin_root=REPO_ROOT)
+    assert loaded["models"]["l3"] == "gemini-helium-low"
+    assert loaded["models"]["l3_subagent"] == "gemini-4-neon-low"
+    assert config_loader.resolve_model("level-3", cfg=loaded) == "gemini-helium-low"
+    assert config_loader.resolve_model("l3-subagent", cfg=loaded) == "gemini-4-neon-low"
+
+    tv = config_loader.template_vars(cwd=empty, cfg=loaded)
+    assert tv["MODEL_L3"] == "gemini-helium-low"
+    assert tv["MODEL_L3_SUBAGENT"] == "gemini-4-neon-low"
+    assert tv["MAX_PARALLEL_L3_PER_L2"] == "4"
+    assert tv["MAX_SUBAGENTS_PER_L3"] == "4"
+
+    # 6. resolve_role_model_override and resolve_allowed_models include l3 & l3_subagent
+    role_cfg = json.loads(json.dumps(plugin_cfg))
+    role_cfg["models"]["l3"] = "custom-l3-tier"
+    role_cfg["models"]["l3_subagent"] = "custom-l3-sub-tier"
+    role_cfg["models"]["role_overrides"]["builder"] = "level-3"
+    role_cfg["models"]["role_overrides"]["verifier"] = "l3-subagent"
+    assert config_loader.resolve_role_model_override("builder", cfg=role_cfg) == "custom-l3-tier"
+    assert config_loader.resolve_role_model_override("verifier", cfg=role_cfg) == "custom-l3-sub-tier"
+    allowed = config_loader.resolve_allowed_models(allow_l0=False, cfg=role_cfg)
+    assert "custom-l3-tier" in allowed
+    assert "custom-l3-sub-tier" in allowed
+
+    # 7. resolve_topology parses L3 keys and validates l2_enforce_mode / int bounds
+    topo_cfg = {
+        "topology": {
+            "fanout_law": {"L3": "swarm:custom_sub"},
+            "max_parallel_l3_per_l2": 7,
+            "max_subagents_per_l3": 9,
+            "l2_direct_edit_soft_limit": 3,
+            "l2_enforce_mode": "STRICT",
+        }
+    }
+    topo = config_loader.resolve_topology(cwd=empty, cfg=topo_cfg)
+    assert topo["fanout_law"]["L3"] == "swarm:custom_sub"
+    assert topo["max_parallel_l3_per_l2"] == 7
+    assert topo["max_subagents_per_l3"] == 9
+    assert topo["l2_direct_edit_soft_limit"] == 3
+    assert topo["l2_enforce_mode"] == "strict"
+
+    bad_topo_cfg = {
+        "topology": {
+            "max_parallel_l3_per_l2": 0,
+            "max_subagents_per_l3": True,
+            "l2_direct_edit_soft_limit": -2,
+            "l2_enforce_mode": "invalid-mode",
+        }
+    }
+    bad_topo = config_loader.resolve_topology(cwd=empty, cfg=bad_topo_cfg)
+    assert bad_topo["max_parallel_l3_per_l2"] == 4
+    assert bad_topo["max_subagents_per_l3"] == 4
+    assert bad_topo["l2_direct_edit_soft_limit"] == 2
+    assert bad_topo["l2_enforce_mode"] == "nudge"
 
 
 def test_public_repo_hygiene_scanner() -> None:

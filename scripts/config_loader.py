@@ -41,6 +41,8 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "l0": "gemini-4-neon-high",
         "l1": "gemini-4-neon-medium",
         "l2": "gemini-helium-high",
+        "l3": "gemini-helium-medium",
+        "l3_subagent": "gemini-helium-medium",
         "worker": "gemini-helium-medium",
         "subagent": "gemini-helium-medium",
         "peer_sniper": "gpt-6.3-astra",
@@ -96,7 +98,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "require_sub_issues_per_wave": True,
         "labels": {
             "status": ["status:ready", "status:in-progress", "status:in-review", "status:blocked"],
-            "level": ["level:l0", "level:l1", "level:l2"],
+            "level": ["level:l0", "level:l1", "level:l2", "level:l3"],
             "priority": ["priority:p0", "priority:p1", "priority:p2"],
             "type": ["type:epic", "type:feature", "type:bug", "type:hygiene"],
         },
@@ -115,7 +117,8 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "fanout_law": {
             "L0": "org_bus:L1",
             "L1": "org_bus:L2",
-            "L2": "swarm:worker",
+            "L2": "swarm:worker|org_bus:L3",
+            "L3": "swarm:subagent",
         },
         "enforce_topology_hook": True,
         "forbid_direct_code_edits_at": ["L0", "L1"],
@@ -129,6 +132,10 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "max_parallel_l1": 8,
         "max_parallel_l2_per_l1": 6,
         "max_workers_per_l2": 5,
+        "max_parallel_l3_per_l2": 4,
+        "max_subagents_per_l3": 4,
+        "l2_direct_edit_soft_limit": 2,
+        "l2_enforce_mode": "nudge",
     },
     "antigravity_project_id": "",
     "planning": {
@@ -146,7 +153,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "enabled": True,
         "role": "chief_of_staff",
         "default_model_tier": "worker",
-        "allow_at_levels": ["L0", "L1", "L2"],
+        "allow_at_levels": ["L0", "L1", "L2", "L3"],
     },
 }
 
@@ -313,6 +320,8 @@ def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
         ("l0", "FRACTALPUS_MODEL_L0"),
         ("l1", "FRACTALPUS_MODEL_L1"),
         ("l2", "FRACTALPUS_MODEL_L2"),
+        ("l3", "FRACTALPUS_MODEL_L3"),
+        ("l3_subagent", "FRACTALPUS_MODEL_L3_SUBAGENT"),
         ("worker", "FRACTALPUS_MODEL_WORKER"),
         ("subagent", "FRACTALPUS_MODEL_SUBAGENT"),
         ("peer_sniper", "FRACTALPUS_MODEL_PEER_SNIPER"),
@@ -410,6 +419,10 @@ def _normalize_tier_key(tier: str) -> str:
         return "l1"
     if key in ("2", "level2", "level-2"):
         return "l2"
+    if key in ("3", "level3", "level-3", "level_3"):
+        return "l3"
+    if key in ("l3_subagent", "l3-subagent"):
+        return "l3_subagent"
     if key in ("swarm", "swarm_worker", "specialist"):
         return "worker"
     return key
@@ -449,7 +462,7 @@ def resolve_role_model_override(
         return None
 
     tier_key = _normalize_tier_key(target)
-    if tier_key in ("l0", "l1", "l2", "worker", "subagent", "peer_sniper"):
+    if tier_key in ("l0", "l1", "l2", "l3", "l3_subagent", "worker", "subagent", "peer_sniper"):
         tier_val = str(models.get(tier_key) or "").strip()
         resolved = resolve_model_alias(tier_val, loaded) if tier_val else ""
     else:
@@ -533,7 +546,7 @@ def resolve_allowed_models(
         return frozenset(m for m in base if not is_model_banned(m, allow_l0=True, cfg=loaded)[0])
 
     base = [str(m).strip() for m in (models.get("allowed_child_models") or []) if str(m).strip()]
-    for tier in ("l1", "l2", "worker", "subagent"):
+    for tier in ("l1", "l2", "l3", "l3_subagent", "worker", "subagent"):
         configured = str(models.get(tier) or "").strip()
         if configured:
             base.append(resolve_model_alias(configured, loaded))
@@ -688,7 +701,7 @@ def resolve_topology(
             fanout = dict(base["fanout_law"])
             for k, v in fanout_ov.items():
                 key = str(k).strip().upper()
-                if key in ("L0", "L1", "L2") and isinstance(v, str) and v.strip():
+                if key in ("L0", "L1", "L2", "L3") and isinstance(v, str) and v.strip():
                     fanout[key] = v.strip()
             base["fanout_law"] = fanout
         if "enforce_topology_hook" in ov:
@@ -713,7 +726,14 @@ def resolve_topology(
             base["allowed_coordinator_edit_globs"] = [
                 str(x).strip() for x in globs_ov if str(x).strip()
             ]
-        for key in ("max_parallel_l1", "max_parallel_l2_per_l1", "max_workers_per_l2"):
+        for key in (
+            "max_parallel_l1",
+            "max_parallel_l2_per_l1",
+            "max_workers_per_l2",
+            "max_parallel_l3_per_l2",
+            "max_subagents_per_l3",
+            "l2_direct_edit_soft_limit",
+        ):
             if key in ov:
                 raw = ov[key]
                 if not isinstance(raw, bool):
@@ -723,6 +743,10 @@ def resolve_topology(
                             base[key] = parsed
                     except (TypeError, ValueError):
                         pass
+        if "l2_enforce_mode" in ov and isinstance(ov["l2_enforce_mode"], str):
+            mode = ov["l2_enforce_mode"].strip().lower()
+            if mode in ("off", "nudge", "strict"):
+                base["l2_enforce_mode"] = mode
     return base
 
 
@@ -741,6 +765,8 @@ def template_vars(
         "MODEL_L0": resolve_model("l0", cfg=loaded),
         "MODEL_L1": resolve_model("l1", cfg=loaded),
         "MODEL_L2": resolve_model("l2", cfg=loaded),
+        "MODEL_L3": resolve_model("l3", cfg=loaded),
+        "MODEL_L3_SUBAGENT": resolve_model("l3_subagent", cfg=loaded),
         "MODEL_WORKER": resolve_model("worker", cfg=loaded),
         "MODEL_SUBAGENT": resolve_model("subagent", cfg=loaded),
         "MODEL_PEER_SNIPER": resolve_model("peer_sniper", cfg=loaded),
@@ -753,6 +779,8 @@ def template_vars(
         "MAX_PARALLEL_L1": str(int(topo["max_parallel_l1"])),
         "MAX_PARALLEL_L2_PER_L1": str(int(topo["max_parallel_l2_per_l1"])),
         "MAX_WORKERS_PER_L2": str(int(topo["max_workers_per_l2"])),
+        "MAX_PARALLEL_L3_PER_L2": str(int(topo["max_parallel_l3_per_l2"])),
+        "MAX_SUBAGENTS_PER_L3": str(int(topo["max_subagents_per_l3"])),
     }
 
 

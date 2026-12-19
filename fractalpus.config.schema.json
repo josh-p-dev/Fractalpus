@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/josh-p-dev/Fractalpus/fractalpus.config.schema.json",
   "title": "Fractalpus Configuration",
-  "description": "Single-source-of-truth configuration for Fractalpus multi-level agent orchestration (L0/L1/L2/worker), model routing, bans, shift budgets, GitHub board integration, opt-in peer swarms, and safety rails. Machine-local overrides (such as local drive paths and antigravity_project_id) may be placed in gitignored .ops/fractalpus.local.json (covered by *.local.json in .gitignore) so .ops/fractalpus.json remains portable across machines and safe for public repos.",
+  "description": "Single-source-of-truth configuration for Fractalpus multi-level agent orchestration (L0/L1/L2/L3/worker), model routing, bans, shift budgets, GitHub board integration, opt-in peer swarms, and safety rails. Machine-local overrides (such as local drive paths and antigravity_project_id) may be placed in gitignored .ops/fractalpus.local.json (covered by *.local.json in .gitignore) so .ops/fractalpus.json remains portable across machines and safe for public repos.",
   "type": "object",
   "additionalProperties": true,
   "properties": {
@@ -21,6 +21,8 @@
         "l0": { "type": "string", "description": "Default executive coordinator model (L0)." },
         "l1": { "type": "string", "description": "Default mission coordinator model (L1)." },
         "l2": { "type": "string", "description": "Default scoped execution lead model (L2)." },
+        "l3": { "type": "string", "description": "Default independent scoped execution conversation model (L3, Mode A)." },
+        "l3_subagent": { "type": "string", "description": "Default atomic scoped L3 subagent model (Mode B)." },
         "worker": { "type": "string", "description": "Default swarm worker model." },
         "subagent": { "type": "string", "description": "Default leaf subagent model." },
         "peer_sniper": { "type": "string", "description": "Default cross-harness peer sniper/reviewer model." },
@@ -115,7 +117,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "level": { "type": "string", "enum": ["l0", "l1", "l2", "worker"] },
+        "level": { "type": "string", "enum": ["l0", "l1", "l2", "l3", "worker"] },
         "role": { "type": "string" }
       }
     },
@@ -227,7 +229,7 @@
     "topology": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Strict 3-tier topology lock: L0 -> org_bus:L1, L1 -> org_bus:L2, native /swarm workers (swarm add) strictly at L2 ONLY (zero native /swarm workers at L0 or L1).",
+      "description": "Strict 4-tier topology lock: L0 -> org_bus:L1, L1 -> org_bus:L2, L2 -> swarm:worker|org_bus:L3, L3 -> swarm:subagent (zero native /swarm workers at L0 or L1).",
       "properties": {
         "fanout_law": {
           "type": "object",
@@ -235,7 +237,8 @@
           "properties": {
             "L0": { "type": "string" },
             "L1": { "type": "string" },
-            "L2": { "type": "string" }
+            "L2": { "type": "string" },
+            "L3": { "type": "string" }
           }
         },
         "enforce_topology_hook": { "type": "boolean", "default": true },
@@ -249,7 +252,15 @@
         },
         "max_parallel_l1": { "type": "integer", "minimum": 1 },
         "max_parallel_l2_per_l1": { "type": "integer", "minimum": 1 },
-        "max_workers_per_l2": { "type": "integer", "minimum": 1 }
+        "max_workers_per_l2": { "type": "integer", "minimum": 1 },
+        "max_parallel_l3_per_l2": { "type": "integer", "minimum": 1 },
+        "max_subagents_per_l3": { "type": "integer", "minimum": 1 },
+        "l2_direct_edit_soft_limit": { "type": "integer", "minimum": 1 },
+        "l2_enforce_mode": {
+          "type": "string",
+          "enum": ["off", "nudge", "strict"],
+          "default": "nudge"
+        }
       }
     },
     "planning": {
@@ -283,8 +294,8 @@
         "default_model_tier": { "type": "string", "minLength": 1, "default": "worker" },
         "allow_at_levels": {
           "type": "array",
-          "items": { "type": "string", "enum": ["L0", "L1", "L2"] },
-          "default": ["L0", "L1", "L2"]
+          "items": { "type": "string", "enum": ["L0", "L1", "L2", "L3"] },
+          "default": ["L0", "L1", "L2", "L3"]
         }
       }
     }

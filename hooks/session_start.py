@@ -145,6 +145,12 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
             "sync status & receipts on claim (`in-progress`), PR open (`in-review`), and merge (`close`/SHA). "
             "(Set `github.repo` in `.ops/fractalpus.json` to enable hard pre-launch enforcement.)"
         )
+    header_bits.append(
+        "Research-First & RSI Mandate: For non-trivial epics, run Phase 1 read-only scouts "
+        "(researcher+architect+skeptic -> disjoint plan.md) via `/research-plan` BEFORE editing code; "
+        "keep coordinators razor-thin (<30 steps/wave) via `chief_of_staff` (`/ops-delegate`); "
+        "capture wave lessons in `/rsi-loop`."
+    )
 
     current_path, board_status = pcp_engine.resolve_validated_board_path(ws_root)
     if board_status != "ok" or current_path is None:

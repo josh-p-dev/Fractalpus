@@ -246,7 +246,15 @@ class TestFractalTopologyGuard:
                 })
                 assert ok == {"decision": "allow"}, f"{lvl} swarm {action}: {ok}"
 
-        for lvl in ("L2", "level-2", "level_2", "level2", "worker", "swarm", "swarm_worker"):
+        for lvl in ("L2", "level-2", "level_2", "level2"):
+            blocked = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": lvl,
+                "toolCall": {"name": "swarm", "args": {"action": "add", "name": "worker-1"}},
+            })
+            assert blocked["decision"] == "deny", f"{lvl} swarm add: {blocked}"
+
+        for lvl in ("worker", "swarm", "swarm_worker"):
             ok = fractal_topology_guard.handle_payload({
                 "cwd": cwd,
                 "level": lvl,
@@ -448,7 +456,7 @@ class TestFractalTopologyGuard:
         })
         assert l2_deny["decision"] == "deny", l2_deny
         assert "[FRACTAL-TOPOLOGY GUARD]" in l2_deny["reason"]
-        # L2 metadata edit and swarm add remain allowed
+        # L2 metadata edit remains allowed; strict L2 default denies native swarm add
         assert fractal_topology_guard.handle_payload({
             "cwd": cwd,
             "level": "L2",
@@ -458,7 +466,7 @@ class TestFractalTopologyGuard:
             "cwd": cwd,
             "level": "L2",
             "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
-        })["decision"] == "allow"
+        })["decision"] == "deny"
 
         # Case 3: enforce_topology_hook=false disables guard completely
         (ops / "fractalpus.json").write_text(
@@ -506,7 +514,7 @@ class TestFractalTopologyGuard:
             "conversationId": "cid-idx-l2",
             "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "x.py")}},
         })
-        assert r_l2 == {"decision": "allow"}
+        assert r_l2["decision"] == "deny" and "launch-one --level L3" in r_l2["reason"]
 
         # Artifact directory pcp_card.json resolution
         art = tmp_path / "art_l1"
@@ -569,10 +577,7 @@ class TestFractalTopologyGuard:
         })
         l2_msg = l2_pc["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert "[FRACTAL-TOPOLOGY GUARD]" in l2_msg
-        assert "L2->L3" in l2_msg
-        assert len(l2_msg.splitlines()) == 4
-        assert "escape hatch" in l2_msg.lower()
-        assert "invoke_subagent" in l2_msg and "swarm" in l2_msg
+        assert "Active caller level is L2 (`org_bus:L3`)" in l2_msg
         assert "fractalpus bus launch-one --level L3" in l2_msg
         assert "verifier" in l2_msg.lower()
         assert l2_rem["terminationBehavior"] == ""
@@ -853,9 +858,14 @@ class TestFractalTopologyGuard:
                 "toolCall": {"name": "invoke_subagent", "args": {"Role": "Verifier"}},
             }) == {"decision": "allow"}
 
-        # L2 dual-mode law "org_bus:L3|swarm:worker" must NOT block swarm add or trigger L0/L1 reminder
+        # L2 dual-mode law "org_bus:L3|swarm:worker" in nudge mode must NOT block swarm add or trigger L0/L1 reminder
         (ops / "fractalpus.json").write_text(
-            json.dumps({"topology": {"fanout_law": {"L2": "org_bus:L3|swarm:worker", "L3": "swarm:subagent"}}}),
+            json.dumps({
+                "topology": {
+                    "l2_enforce_mode": "nudge",
+                    "fanout_law": {"L2": "org_bus:L3|swarm:worker", "L3": "swarm:subagent"},
+                }
+            }),
             encoding="utf-8",
         )
         l2_art = tmp_path / "l2_dual_art"
@@ -915,7 +925,11 @@ class TestFractalTopologyGuard:
         assert fractal_topology_guard._classify_concern_bucket("fractalpus.config.json") == "config"
         assert fractal_topology_guard._classify_concern_bucket("pyproject.toml") == "config"
 
-        # Default nudge mode: 1 file + metadata edits stay silent; 2nd concern via apply_patch queues nudge
+        # Explicit nudge mode: 1 file + metadata edits stay silent; 2nd concern via apply_patch queues nudge
+        (ops / "fractalpus.json").write_text(
+            json.dumps({"topology": {"l2_enforce_mode": "nudge", "l2_direct_edit_soft_limit": 2}}),
+            encoding="utf-8",
+        )
         art = tmp_path / "nudge_art"
         assert fractal_topology_guard.handle_payload({
             "cwd": cwd,
@@ -966,9 +980,9 @@ class TestFractalTopologyGuard:
         assert "verifier" in nudge_msg.lower()
         assert json.loads(state_file.read_text(encoding="utf-8"))["pending_nudge"] is False
 
-        # Concern-only threshold crossing when soft_limit is raised to 5
+        # Concern-only threshold crossing when soft_limit is raised to 5 (in nudge mode)
         (ops / "fractalpus.json").write_text(
-            json.dumps({"topology": {"l2_direct_edit_soft_limit": 5}}),
+            json.dumps({"topology": {"l2_enforce_mode": "nudge", "l2_direct_edit_soft_limit": 5}}),
             encoding="utf-8",
         )
         art_c = tmp_path / "concern_art"
@@ -988,7 +1002,7 @@ class TestFractalTopologyGuard:
 
         # Strict mode blocks crossing edit until L3/subagent delegation; verifier_spawned tracks role/name
         (ops / "fractalpus.json").write_text(
-            json.dumps({"topology": {"l2_enforce_mode": "strict"}}),
+            json.dumps({"topology": {"l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 2}}),
             encoding="utf-8",
         )
         art_s = tmp_path / "strict_art"
@@ -1070,9 +1084,14 @@ class TestFractalTopologyGuard:
             "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "sn3.py")}},
         })["decision"] == "deny"
 
-        # Off mode disables L2 PreInvocation reminder and sidecar enforcement
+        # Off mode disables L2 PreInvocation reminder and sidecar enforcement (when dual-mode fanout_law is set)
         (ops / "fractalpus.json").write_text(
-            json.dumps({"topology": {"l2_enforce_mode": "off"}}),
+            json.dumps({
+                "topology": {
+                    "l2_enforce_mode": "off",
+                    "fanout_law": {"L2": "org_bus:L3|swarm:worker", "L3": "swarm:subagent"},
+                }
+            }),
             encoding="utf-8",
         )
         art_off = tmp_path / "off_art"

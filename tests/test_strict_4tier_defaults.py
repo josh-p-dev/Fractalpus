@@ -9,7 +9,23 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = REPO_ROOT / "fractalpus.config.json"
 CANARY_HARNESS = REPO_ROOT / "benchmarks" / "canary_harness.py"
-BASELINE_SCORECARD = Path(r"D:\Fractalpus-ops\canary_v140\scorecard_v1.4.0.json")
+
+
+def _sample_v140_baseline() -> dict:
+    return {
+        "version_label": "v1.4.0",
+        "scenarios": [
+            {"id": "s1", "name": "scenario_1", "passed": True, "wall_clock_ms": 120.5},
+            {"id": "s2", "name": "scenario_2", "passed": True, "wall_clock_ms": 85.0},
+        ],
+        "summary": {
+            "total": 2,
+            "passed": 2,
+            "failed": 0,
+            "pass_rate": 1.0,
+            "total_wall_clock_ms": 205.5,
+        },
+    }
 
 
 def test_strict_4tier_config_defaults() -> None:
@@ -23,8 +39,9 @@ def test_strict_4tier_config_defaults() -> None:
 
 
 def test_canary_compare_against_v140_baseline(tmp_path: Path) -> None:
-    assert BASELINE_SCORECARD.is_file(), f"Missing baseline scorecard: {BASELINE_SCORECARD}"
-    baseline = json.loads(BASELINE_SCORECARD.read_text(encoding="utf-8"))
+    baseline = _sample_v140_baseline()
+    baseline_path = tmp_path / "scorecard_v1.4.0.json"
+    baseline_path.write_text(json.dumps(baseline, indent=2), encoding="utf-8")
 
     # Synthetic v1.5.0 candidate scorecard matching baseline pass/fail with slightly lower latency.
     candidate = json.loads(json.dumps(baseline))
@@ -49,7 +66,7 @@ def test_canary_compare_against_v140_baseline(tmp_path: Path) -> None:
             str(CANARY_HARNESS),
             "compare",
             "--baseline",
-            str(BASELINE_SCORECARD),
+            str(baseline_path),
             "--candidate",
             str(candidate_path),
             "--out-json",

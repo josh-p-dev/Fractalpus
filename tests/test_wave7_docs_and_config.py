@@ -103,10 +103,10 @@ def test_resolve_topology_allows_zero_soft_limit_and_rejects_negative_or_bool() 
     assert topo_zero["l2_direct_edit_soft_limit"] == 0
 
     topo_neg = config_loader.resolve_topology(cfg={"topology": {"l2_direct_edit_soft_limit": -1}})
-    assert topo_neg["l2_direct_edit_soft_limit"] == 2
+    assert topo_neg["l2_direct_edit_soft_limit"] == 0
 
     topo_bool = config_loader.resolve_topology(cfg={"topology": {"l2_direct_edit_soft_limit": True}})
-    assert topo_bool["l2_direct_edit_soft_limit"] == 2
+    assert topo_bool["l2_direct_edit_soft_limit"] == 0
 
     topo_pos = config_loader.resolve_topology(cfg={"topology": {"l2_direct_edit_soft_limit": 3}})
     assert topo_pos["l2_direct_edit_soft_limit"] == 3

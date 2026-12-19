@@ -1,6 +1,6 @@
-# Fractalpus (`v1.3.0`) — Agent-Native Setup & Configuration Reference
+# Fractalpus (`v1.4.0`) — Agent-Native Setup & Configuration Reference
 
-This guide is designed for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v1.3.0`** (*Octopus fractalis agenticus*).
+This guide is designed for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v1.4.0`** (*Octopus fractalis agenticus*).
 
 > Looking for the ultra-compact machine manifest? Read [`../llms.txt`](../llms.txt).
 
@@ -10,7 +10,7 @@ This guide is designed for both human maintainers and autonomous AI agents (Anti
 
 - **Python 3.10+** (pure stdlib — zero third-party packages required)
 - **Git** (for feature-branch/PR workflow and `worktree` hygiene)
-- **GitHub CLI (`gh`)** *(optional, recommended)* — enables `scripts/gh_board.py` Epics, Sub-Issues, and `fractalpus doctor` board checks
+- **GitHub CLI (`gh`)** *(optional, recommended)* — enables `fractalpus board` Epics, Sub-Issues, `audit`, and `fractalpus doctor` board checks
 - **Antigravity / Codex / compatible harness** supporting `hooks.json` lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`)
 
 ---
@@ -19,7 +19,7 @@ This guide is designed for both human maintainers and autonomous AI agents (Anti
 
 ### Self-Contained Wheel Install (Recommended — Zero Clone)
 
-Introduced in `v1.2.0` and carried forward in `v1.3.0`, Fractalpus packages a collision-free `fractalpus/` Python namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin tree bundled inside `fractalpus/_plugin_root/` via the in-tree PEP 517 backend (`fractalpus/_build_backend.py`). Top-level `scripts/` and `hooks/` packages are never installed into downstream `site-packages/`.
+Fractalpus packages a collision-free `fractalpus/` Python namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin tree bundled inside `fractalpus/_plugin_root/` via the in-tree PEP 517 backend (`fractalpus/_build_backend.py`) and wheel data files including `share/fractalpus/assets/logo.svg` (sourced from `assets/logo.svg`). Top-level `scripts/` and `hooks/` packages are never installed into downstream `site-packages/`.
 
 ```bash
 pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
@@ -29,7 +29,7 @@ fractalpus doctor --repo /path/to/your-repo
 
 ### Editable Local Clone (For Contributors)
 
-Clone the repository and optionally install the `fractalpus` console entry point (zero dependencies):
+Clone the repository and install the `fractalpus` console entry point (zero runtime dependencies):
 
 ```bash
 git clone https://github.com/josh-p-dev/Fractalpus.git
@@ -37,7 +37,7 @@ cd Fractalpus
 pip install -e .
 ```
 
-*(If you skip `pip install -e .`, invoke any command directly via `python -B scripts/fractalpus_cli.py <command>`.)*
+*(If you skip `pip install -e .`, invoke any command directly via `python -m fractalpus.cli <command>`.)*
 
 ### Link or Copy Into Your Plugins Directory
 
@@ -54,13 +54,13 @@ fractalpus install --target /path/to/your-repo/.agents/plugins/fractalpus --mode
 
 | OS | Notes |
 | :--- | :--- |
-| **Windows (PowerShell 5.1+)** | If `fractalpus install` cannot create a symlink due to OS permissions, rerun with `--mode copy`. Avoid `;` vs `&&` mismatches in PowerShell 5.1; keep worktrees/caches off system drives via `paths.worktree_root`. |
+| **Windows (PowerShell 5.1+)** | If `fractalpus install` cannot create a symlink due to OS permissions, rerun with `--mode copy`. Separate commands with `;` rather than `&&` in PowerShell 5.1; keep worktrees/caches off system drives via `paths.worktree_root`. |
 | **macOS** | Symlink mode works out of the box. Ensure `python3` or `python` points to Python 3.10+. |
 | **Linux** | Symlink mode works out of the box. `hooks.json` automatically falls back from `python` to `python3` (`python ... \|\| python3 ...`). |
 
 ---
 
-## 3. Bootstrap Any Repository
+## 3. Bootstrap Any Repository (`fractalpus init`)
 
 ```bash
 fractalpus init --auto /path/to/your-repo
@@ -81,58 +81,7 @@ Useful flags:
 | `--codex-hooks` | Stamp portable `.codex/hooks.json` + `.codex/run_hook.py` (zero hardcoded machine paths) |
 | `--force` | Overwrite existing generated files |
 
-### Fleet Lifecycle Commands (`status`, `upgrade`, `fleet`)
-
-```bash
-# Inspect plugin version, install mode/target, repo schema, and legacy conflicts
-fractalpus status --repo /path/to/your-repo
-
-# Register/inspect repositories for fleet-wide operations
-fractalpus fleet add /path/to/your-repo
-fractalpus fleet list
-fractalpus fleet remove /path/to/your-repo
-
-# Upgrade one repo from GitHub (updates .ops/fractalpus.lock.json, refreshes plugin copy, runs doctor)
-fractalpus upgrade --from-github --ref main --auto-upgrade --dry-run --json
-fractalpus upgrade --from-github --ref main --repo /path/to/your-repo
-
-# Upgrade one repo OR the entire fleet (supports dry-run & JSON)
-fractalpus upgrade --repo /path/to/your-repo
-fractalpus upgrade --all-repos --dry-run --json
-
-# First-class CLI passthrough for org_bus and gh_board
-fractalpus bus status --tree
-fractalpus bus launch-one --level L3 --parent-cid <cid> --role builder --brief <brief.md>
-fractalpus board --help
-```
-
-### Upgrade & `v1.3.0` Release Workflow
-
-Fractalpus `v1.3.0` introduces the **4-tier `L0 -> L1 -> L2 -> L3 -> Atomic Subagents` architecture** (Mode A `org_bus:L3`, Mode B atomic subagents, Brooks's Law 1-file sniper escape hatch, and `L4+` hard-blocking), the **5×8 (40-pair) DRY PCP matrix** (`pcp/levels/{l0,l1,l2,l3,worker}.md` × 8 roles), `models.l3` / `models.l3_subagent`, `fractalpus bus status --tree`, `gh_board` `level:L3`, anchored compaction trail recovery, Wave 6 depth/verifier RSI telemetry (`max_tree_depth`, `l3_utilization_pct`, `verifier_separation_rate`, `cost_per_verified_slice`, PILOT/MAST routing), and the `_LEVEL_REGISTRY_SOURCES` hygiene parity gate. It builds on the `v1.2.0` collision-free `fractalpus/` Python package namespace, self-contained wheel plugin root (`fractalpus/_plugin_root/`), first-class `fractalpus bus` / `fractalpus board` passthrough subcommands, and `fractalpus upgrade --from-github` (with atomic `.ops/fractalpus.lock.json` tracking), preserving full bundling parity across all **14 bundled skills** (`astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `l3`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`) and `assets/logo.svg` (`fractalpus/_plugin_root/assets/logo.svg` and `share/fractalpus/assets/logo.svg`). Building `--no-isolation` wheel/sdist smoke tests requires `setuptools>=77.0.3` and `wheel`.
-
-To upgrade an existing installation or fleet to `v1.3.0`:
-
-```bash
-# Option A: Zero-clone downstream pull from GitHub (atomic .ops/fractalpus.lock.json + doctor)
-fractalpus upgrade --from-github --ref main --auto-upgrade --dry-run --json
-fractalpus upgrade --from-github --ref main --repo /path/to/your-repo
-
-# Option B: Editable clone pull
-git pull --ff-only
-pip install -e .
-fractalpus upgrade --repo /path/to/your-repo
-fractalpus upgrade --all-repos --dry-run --json   # preview fleet migration
-fractalpus upgrade --all-repos                    # apply fleet migration
-
-# Verify health and baseline RSI telemetry
-fractalpus status --repo /path/to/your-repo
-fractalpus doctor --repo /path/to/your-repo
-fractalpus metrics --ops-dir /path/to/ops --markdown
-fractalpus top [--ops-dir <dir>] [--watch <s>] [--all] [--json]
-fractalpus train --help
-```
-
-Files stamped by `init`:
+Files stamped by `fractalpus init`:
 
 - `AGENTS.md` — Lean `< 1,000`-token Layer-2 project cartridge (with Cross-Harness Org Kernel)
 - `.ops/fractalpus.json` — Portable per-repo override config (inherits all unset keys from plugin defaults)
@@ -144,27 +93,130 @@ Files stamped by `init`:
 
 ---
 
-## 4. Verify Installation (`fractalpus doctor`)
+## 4. Native CLI Reference (All 11 Top-Level Commands)
+
+Fractalpus `v1.4.0` exposes **11 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+
+| Command | Subcommands / Flags | Purpose |
+| :--- | :--- | :--- |
+| `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | Jira-grade GitHub Epics, native Sub-Issues, status transitions, self-healing drift audit, and wave plan application |
+| `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Multi-level conversation bus, ASCII 4-tier tree (`status --tree`), zero-token `watch`, blackboard, worktree audit, and shift lifecycle |
+| `fractalpus doctor` | `[--repo <dir>] [--json]` | Verify config, schema, hooks, `git`/`gh` CLIs, core runtime scripts, and `.ops/` health |
+| `fractalpus fleet` | `add`, `list`, `remove` | Manage the multi-repo fleet registry for batch upgrades |
+| `fractalpus init` | `[--auto] [--interactive] [--preset <name>] ...` | Bootstrap a repository with `AGENTS.md`, `.ops/`, and optional `.codex/` bridge |
+| `fractalpus install` | `[--mode symlink\|copy] [--target <dir>] [--force]` | Install the bundled plugin tree into your harness plugins directory |
+| `fractalpus metrics` | `[--ops-dir <dir>] [--json \| --markdown] [--out <path>]` | Aggregate empirical cross-wave RSI & depth telemetry (Swarm RSI Cockpit reporting) |
+| `fractalpus models` | `set`, `show` | View merged effective model config/overrides or atomically update tier slugs and bans |
+| `fractalpus preset` | `[--list] <balanced\|frontier-heavy\|budget-fast> [--repo <dir>]` | List or apply curated model and shift-budget presets |
+| `fractalpus status` | `[--repo <dir>]` | Inspect plugin version, install mode/target, repo schema, overrides, and legacy conflicts |
+| `fractalpus upgrade` | `[--from-github] [--ref <ref>] [--repo <dir> \| --all-repos] [--dry-run] [--json]` | Pull updates from GitHub (pinning `.ops/fractalpus.lock.json`), run idempotent migrations, and verify with `doctor` |
+
+### Fleet Lifecycle & Upgrade (`v1.4.0`)
 
 ```bash
-# Human-readable report
-fractalpus doctor --repo /path/to/your-repo
+# Inspect plugin version, install mode/target, repo schema, and legacy conflicts
+fractalpus status --repo /path/to/your-repo
 
-# Machine-readable JSON for agents & CI
-fractalpus doctor --repo /path/to/your-repo --json
+# Register/inspect repositories for fleet-wide operations
+fractalpus fleet add /path/to/your-repo
+fractalpus fleet list
+fractalpus fleet remove /path/to/your-repo
+
+# Option A: Zero-clone downstream pull from GitHub (updates .ops/fractalpus.lock.json + doctor)
+fractalpus upgrade --from-github --ref main --auto-upgrade --dry-run --json
+fractalpus upgrade --from-github --ref main --repo /path/to/your-repo
+
+# Option B: Editable clone pull or fleet-wide upgrade
+git pull --ff-only
+pip install -e .
+fractalpus upgrade --repo /path/to/your-repo
+fractalpus upgrade --all-repos --dry-run --json
+fractalpus upgrade --all-repos
+
+# Verify health and baseline RSI telemetry
+fractalpus doctor --repo /path/to/your-repo
+fractalpus metrics --ops-dir /path/to/ops --markdown
+fractalpus metrics --ops-dir /path/to/ops --json --out rsi_report.json
 ```
 
-`doctor` checks:
-- Plugin `fractalpus.config.json` and optional repo `.ops/fractalpus.json` syntax & validity
-- `git` and `gh` CLI availability
-- `hooks.json` integrity and core runtime scripts (`config_loader.py`, `org_bus.py`, `gh_board.py`, `pcp_engine.py`, `fractal_topology_guard.py`, etc.)
-- Repository `.ops/` state (`MISSION.json`, `CURRENT.md`, `fractalpus.json`)
+### Multi-Level Bus (`fractalpus bus`)
 
-For CI parity verification, run `python -B scripts/check_public_hygiene.py` (enforces leak scanning plus schema/version and CLI/role/skill/version doc-sync parity).
+```bash
+# Inspect the live 4-tier ASCII tree and watchdog zones
+fractalpus bus status --tree
+
+# Launch an independent top-level conversation (L1, L2, or Mode A L3)
+fractalpus bus launch-one --level L1 --role chief_of_staff --brief <brief.md>
+fractalpus bus launch-one --level L3 --parent-cid <L2_CID> --role builder --brief <brief.md>
+
+# Wait reactively with zero LLM polling overhead
+fractalpus bus watch
+
+# Validate handoff or DONE receipts, rebind children, audit worktrees, and retire cleanly
+fractalpus bus validate --kind handoff --file <shift_dir>/SHIFT_HANDOFF.json
+fractalpus bus validate --kind done --file <shift_dir>/DONE.json
+fractalpus bus rebind --from-parent <OLD_CID> --to-parent <NEW_CID> --out-manifest <manifest.json>
+fractalpus bus audit-worktrees
+fractalpus bus retire --conversation-id <SHIFT_N_CID> --archive
+```
+
+### GitHub Issues Board (`fractalpus board`)
+
+```bash
+# Stamp Jira-style status, priority, type, and level labels once per repo
+fractalpus board bootstrap --repo owner/name
+
+# Render high-SNR Epics, queues, and active tickets
+fractalpus board board --repo owner/name
+
+# Audit board drift, stale statuses, and orphaned issues
+fractalpus board audit --repo owner/name
+
+# Create a Sub-Issue linked natively under Epic <N> (or apply a full wave plan)
+fractalpus board create --repo owner/name --title "Implement X" --epic <N>
+fractalpus board apply-plan --repo owner/name --plan wave_plan.json
+
+# Transition atomically on claim & PR open
+fractalpus board transition --repo owner/name --issue <M> --status in-progress
+fractalpus board transition --repo owner/name --issue <M> --status in-review --comment "PR #<PR> (<head-SHA>)"
+
+# Close with exact merged SHA receipt
+fractalpus board close --repo owner/name --issue <M> --comment "Merged in #<PR> (<main-SHA>)"
+```
 
 ---
 
-## 5. Configuration Merge Order (6-Layer Precedence)
+## 5. Strict 4-Tier Topology, 5×8 PCP Matrix & 14 Bundled Skills
+
+Fractalpus `v1.4.0` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
+
+```text
+L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents
+```
+
+- **`L0`, `L1`, and `L2`** do NOT spawn native `/swarm` workers for product code edits; under strict mode, **L2 only** delegates downward to Top-Level Mode A **L3** (`level:L3`) through `fractalpus bus launch-one`.
+- **Only `L3`** spawns native `/swarm` atomic subagents (`l3-impl`, `l3-test`, `l3-docs`, and read-only `l3-verifier`/`l3-skeptic`) and records `l3_subagents_count >= 1` in `DONE.json`. **`L4+` is hard-blocked.**
+
+### DRY 5×8 (40-Pair) Native PCP Engine
+
+`scripts/pcp_engine.py` compiles **5 PCP levels** (`pcp/levels/*.md`) × **8 PCP roles** (`pcp/roles/*.md`):
+
+- **5 PCP Levels:** `l0`, `l1`, `l2`, `l3`, `worker`
+- **8 PCP Roles:** `architect`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `researcher`, `skeptic`, `verifier`
+
+### 14 Bundled Skills (`skills/*/SKILL.md`)
+
+- **Core Orchestration & Tiers:** `init-org`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `/ops-delegate`
+- **Planning, Board & Recovery:** `research-plan`, `gh-board`, `pcp`, `shift-handoff`, `rsi-loop`
+- **Adversarial QA & Culture:** `astra-sniper`, `borax-party`
+
+### RSI Ethos
+
+> **Friction is a gift.** **Hone autonomic reflex.** **Improve through the work.** **Channel the water.**
+
+---
+
+## 6. Configuration Merge Order (6-Layer Precedence)
 
 `scripts/config_loader.py` deep-merges configuration from lowest to highest priority:
 
@@ -179,7 +231,7 @@ Rule of thumb: **edit only the keys you want to override** in `.ops/fractalpus.j
 
 ---
 
-## 6. Full Config Schema Reference
+## 7. Full Config Schema Reference (`schema_version: "1.0"`)
 
 All fields are validated by [`../fractalpus.config.schema.json`](../fractalpus.config.schema.json).
 
@@ -192,49 +244,40 @@ All fields are validated by [`../fractalpus.config.schema.json`](../fractalpus.c
 | `l2` | `string` | `"gemini-helium-high"` | Coordination & execution lead model (**Sub-Branches**) |
 | `l3` | `string` | `"gemini-helium-medium"` | Mode A scoped `L3` execution & verification lead model |
 | `l3_subagent` | `string` | `"gemini-helium-medium"` | Default atomic subagent model spawned by `L3` |
-| `worker` | `string` | `"gemini-helium-medium"` | Default intra-L2 `/swarm` worker model (**Leaf Workers**) |
+| `worker` | `string` | `"gemini-helium-medium"` | Default leaf `/swarm` worker model |
 | `subagent` | `string` | `"gemini-helium-medium"` | Default leaf subagent model |
 | `peer_sniper` | `string` | `"gpt-6.3-astra"` | Cross-harness read-only red-team / audit peer model |
 | `peer_sniper_effort` | `enum` | `"high"` | One of `low`, `medium`, `high`, `xhigh`, `max` |
 | `allowed_l0_models` | `string[]` | `["gemini-4-neon-high"]` | Explicit allowlist for `L0` |
-| `allowed_child_models` | `string[]` | *(see default config)* | Explicit allowlist for `L1`/`L2`/`worker`/`subagent` |
+| `allowed_child_models` | `string[]` | `["gemini-4-neon-medium", "gemini-4-neon-low", "gemini-helium-high", "gemini-helium-medium", "gemini-helium-low"]` | Explicit allowlist for `L1`/`L2`/`L3`/`l3_subagent`/`worker`/`subagent` |
 | `allowed_peer_sniper_models` | `string[]` | `["gpt-6.3-astra"]` | Explicit allowlist for peer sniper |
 | `aliases` | `object` | `{}` | Optional shorthand alias -> canonical model slug map |
-| `role_overrides` | `object` | `{"chief_of_staff": "worker", "researcher": "worker", "skeptic": "worker", "verifier": "worker"}` | Optional DRY level-agnostic role -> model slug or tier alias map (respecting `banned_models` and `routing.respect_role_overrides`) |
-
-#### DRY 5×8 (40-Pair) Native PCP Engine (`scripts/pcp_engine.py`)
-
-The `v1.3.0` native PCP engine compiles **5 level overlays** (`pcp/levels/{l0,l1,l2,l3,worker}.md`) × **8 DRY roles** (`pcp/roles/*.md`): **`coordinator`**, **`chief_of_staff`**, **`researcher`**, **`architect`**, **`builder`**, **`verifier`**, **`integrator`**, and **`skeptic`**. Use `models.role_overrides` to pin economical tiers for roles such as `chief_of_staff`, e.g.:
-
-```bash
-# Launch an independent L1 Chief of Staff via org_bus.py (zero ad-hoc native workers at L0)
-python -B scripts/org_bus.py launch-one --level L1 --role chief_of_staff --brief <brief.md>
-```
+| `role_overrides` | `object` | `{"chief_of_staff": "worker", "researcher": "worker", "skeptic": "worker", "verifier": "worker"}` | Level-agnostic role -> model slug or tier alias map (respecting `banned_models` and `routing.respect_role_overrides`) |
 
 ### `banned_models`
 
 | Key | Type | Description |
 | :--- | :--- | :--- |
 | `universal_substrings` | `string[]` | Case-insensitive substrings blocked across **every** tier including `L0` |
-| `child_only_substrings` | `string[]` | Case-insensitive substrings blocked strictly **below** `L0` (e.g., preventing L0-only heavy models from leaking into children) |
+| `child_only_substrings` | `string[]` | Case-insensitive substrings blocked strictly **below** `L0` (e.g., `"neon-high"`) |
 
 ### `topology`
 
-Controls the mechanical fractal fan-out contract enforced by `hooks/fractal_topology_guard.py`:
+Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_guard.py`:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `fanout_law` | `object` | `{"L0": "org_bus:L1", "L1": "org_bus:L2", "L2": "swarm:worker\|org_bus:L3", "L3": "swarm:subagent"}` | Required delegation mechanism for each tier (native `/swarm` worker fan-out at `L2 ONLY`, plus Mode B atomic subagents under `L3`, zero native `/swarm` workers at `L0`/`L1`) |
+| `fanout_law` | `object` | `{"L0": "org_bus:L1", "L1": "org_bus:L2", "L2": "org_bus:L3", "L3": "swarm:subagent"}` | Strict 4-tier delegation law; `L4+` is hard-blocked |
 | `enforce_topology_hook` | `boolean` | `true` | Master toggle for `hooks/fractal_topology_guard.py` |
-| `forbid_direct_code_edits_at` | `string[]` | `["L0", "L1"]` | Levels prohibited from editing source code directly (must delegate downward) |
-| `allowed_coordinator_edit_globs` | `string[]` | `[".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md"]` | Orchestration metadata globs coordinators (`L0`/`L1`) are still allowed to write |
+| `forbid_direct_code_edits_at` | `string[]` | `["L0", "L1"]` | Levels prohibited from editing source code directly |
+| `allowed_coordinator_edit_globs` | `string[]` | `[".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md"]` | Orchestration metadata globs coordinators may write |
 | `max_parallel_l1` | `integer` | `8` | Soft/guard ceiling on concurrent L1 primary arms |
 | `max_parallel_l2_per_l1` | `integer` | `6` | Ceiling on concurrent L2 sub-branches per L1 arm |
-| `max_workers_per_l2` | `integer` | `5` | Ceiling on concurrent intra-L2 `/swarm` leaf workers per L2 branch |
+| `max_workers_per_l2` | `integer` | `5` | Ceiling on concurrent worker slices per L2 branch |
 | `max_parallel_l3_per_l2` | `integer` | `4` | Ceiling on concurrent Mode A `L3` conversations per `L2` |
 | `max_subagents_per_l3` | `integer` | `4` | Ceiling on concurrent Mode B atomic subagents per `L3` |
-| `l2_direct_edit_soft_limit` | `integer` | `2` | Direct-edit soft threshold before `L2 -> L3` nudge/strict enforcement |
-| `l2_enforce_mode` | `string` | `"nudge"` | `L2 -> L3` enforcement mode (`"nudge"` or `"strict"`) |
+| `l2_direct_edit_soft_limit` | `integer` | `0` | Direct-edit threshold before `L2 -> L3` strict enforcement triggers |
+| `l2_enforce_mode` | `string` | `"strict"` | `L2 -> L3` enforcement mode (`"strict"` default in `v1.4.0`; `"nudge"` supported as override) |
 
 ### `shift_budgets`
 
@@ -249,85 +292,98 @@ Controls the mechanical fractal fan-out contract enforced by `hooks/fractal_topo
 | `max_single_pin_chars` / `max_pins_block_chars` | `400` / `1600` | Caps for pinned breadcrumbs |
 | `max_current_chars` | `4096` | Cap for `.ops/CURRENT.md` injected on `SessionStart` |
 
-### `github` (Core Pillar — Shared Memory & Async Coordination)
-
-GitHub Issues are a **first-class coordination pillar** in Fractalpus. Epics, native Sub-Issues, status labels, and PR-to-Issue gates act as shared persistent memory so **10–50 parallel agents** can self-direct without file collisions, duplicate tickets, or silent drift.
-
-The enforced wave lifecycle is:
-
-```text
-Epic (#E)  ->  Native Sub-Issue (#T)  ->  L1 Shift  ->  L2 Shift  ->  PR  ->  Merged-SHA Close
-```
+### `github`
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `repo` | `string` | `""` | Target GitHub repository (`owner/name`) |
-| `enforce_issue_binding` | `boolean` | `true` | Require L1/L2 shifts to bind to an Epic/Sub-Issue before launch |
+| `enforce_issue_binding` | `boolean` | `true` | Require L1/L2/L3 shifts to bind to an Epic/Sub-Issue before launch |
 | `require_sub_issues_per_wave` | `boolean` | `true` | Require native Sub-Issues under an Epic for each wave |
-| `labels` | `object/array` | *(see config)* | Status, level, priority, and area label definitions |
+| `labels` | `object` | `status`, `level`, `priority`, `type` | Jira-style status (`status:ready`, `status:in-progress`, `status:in-review`, `status:blocked`), level (`level:l0`..`level:l3`), priority (`priority:p0`..`priority:p2`), and type (`type:epic`, `type:feature`, `type:bug`, `type:hygiene`) labels |
 | `peer_swarms` | `array` | `[]` | Optional peer swarm queues (`owner_label`, `min_ready_feature_tickets`, `relay_issue`) |
 
-*(Backward note: existing v1.0 configs using top-level `github_board` + `peer_swarms` remain compatible during migration.)*
+### `planning`, `routing`, `chief_of_staff`
 
-Quickstart `gh_board.py` workflow:
-
-```bash
-# Stamp Jira-style status, priority, and level labels once per repo
-python -B scripts/gh_board.py bootstrap --repo owner/name
-
-# Wake-up & wave orientation: render Epics, queues, and active tickets
-python -B scripts/gh_board.py board --repo owner/name
-
-# Create a Sub-Issue linked natively under Epic <N> (or apply a full wave plan)
-python -B scripts/gh_board.py create --repo owner/name --title "Implement X" --epic <N>
-python -B scripts/gh_board.py apply-plan --repo owner/name --plan wave_plan.json
-
-# Transition atomically on claim & PR open
-python -B scripts/gh_board.py transition --repo owner/name --issue <M> --status in-progress
-python -B scripts/gh_board.py transition --repo owner/name --issue <M> --status in-review --comment "PR #<PR> (<head-SHA>)"
-
-# Close with exact merged SHA receipt
-python -B scripts/gh_board.py close --repo owner/name --issue <M> --comment "Merged in #<PR> (<main-SHA>)"
-```
-
-### `planning`, `routing`, `chief_of_staff` (Optional Wave 2 Defaults)
-
-| Section | Key Fields |
+| Section | Key Fields & Defaults |
 | :--- | :--- |
 | `planning` | `enabled` (`true`), `auto_research_before_plan` (`true`), `require_issue_plan` (`false`), `default_max_l2_per_l1` (`6`) |
 | `routing` | `mode` (`"balanced"` \| `"budget-fast"` \| `"frontier-heavy"`), `allow_fallback` (`true`), `respect_role_overrides` (`true`) |
 | `chief_of_staff` | `enabled` (`true`), `role` (`"chief_of_staff"`), `default_model_tier` (`"worker"`), `allow_at_levels` (`["L0", "L1", "L2", "L3"]`) |
 
+### Wave 7 Config Sections (Staged Schema in `fractalpus.config.json` `v1.4.0`)
+
+> **Honesty Note:** The five configuration sections below are staged and schema-validated in `fractalpus.config.json` and `fractalpus.config.schema.json` in `v1.4.0`. Their companion runtime modules (`org_bus_supervisor.py`, `graveyard_graph.py`, `merge_train.py`, `routing_bandit.py`, `rsi_propose.py`, `benchmarks/canary_harness.py`) and proposed CLI entry points (`fractalpus top`, `fractalpus train`) are **Wave 7 roadmap / companion Epics** and are **NOT yet bundled as files on this branch**.
+
+#### `supervisor`
+
+| Key | Type | Default |
+| :--- | :--- | :--- |
+| `enabled` | `boolean` | `true` |
+| `stall_seconds` | `integer` | `420` |
+| `loop_threshold` | `integer` | `3` |
+| `max_restarts` | `integer` | `1` |
+| `restart_policy` | `string` | `"one_for_one"` |
+| `auto_escalate_model` | `boolean` | `true` |
+
+#### `graveyard`
+
+| Key | Type | Default |
+| :--- | :--- | :--- |
+| `enabled` | `boolean` | `true` |
+| `path` | `string` | `".ops/graveyard.jsonl"` |
+| `inject_max_scars` | `integer` | `3` |
+| `inject_max_chars` | `integer` | `800` |
+| `require_receipt_verified` | `boolean` | `true` |
+
+#### `contract_lock`
+
+| Key | Type | Default |
+| :--- | :--- | :--- |
+| `enabled` | `boolean` | `true` |
+| `lockfile` | `string` | `".ops/contract.sha256"` |
+
+#### `merge_train`
+
+| Key | Type | Default |
+| :--- | :--- | :--- |
+| `enabled` | `boolean` | `true` |
+| `ast_interface_check` | `boolean` | `true` |
+| `default_test_cmd` | `string` | `"python -B -m pytest -q"` |
+
+#### `adaptive_routing`
+
+| Key | Type | Default |
+| :--- | :--- | :--- |
+| `mode` | `string` | `"shadow"` |
+| `ledger_path` | `string` | `".ops/routing_ledger.jsonl"` |
+| `high_risk_threshold` | `number` | `0.7` |
+| `min_samples_for_rec` | `integer` | `5` |
+
 ### `paths`, `interactive_defaults`, `safety_rails`
 
-| Section | Key Fields |
+| Section | Key Fields & Defaults |
 | :--- | :--- |
-| `paths` | `worktree_root`, `ops_runtime_dir`, `current_state_path` (`.ops/CURRENT.md`), `shifts_dir` |
-| `interactive_defaults` | `level` (`l0` \| `l1` \| `l2` \| `l3` \| `worker`), `role` (`coordinator`, etc.) |
-| `safety_rails` | `forbidden_path_patterns`, `max_staged_blob_mb` (`50`), `block_force_push`, `block_no_verify`, `block_direct_main_push`, `block_rm_rf_worktree`, `block_kill_by_name` |
+| `paths` | `worktree_root` (`""`), `ops_runtime_dir` (`""`), `current_state_path` (`".ops/CURRENT.md"`), `shifts_dir` (`""`) |
+| `interactive_defaults` | `level` (`"l0"`), `role` (`"coordinator"`) |
+| `safety_rails` | `forbidden_path_patterns` (`[]`), `max_staged_blob_mb` (`50`), `block_force_push` (`true`), `block_no_verify` (`true`), `block_direct_main_push` (`true`), `block_rm_rf_worktree` (`true`), `block_kill_by_name` (`true`) |
 
-Top-level metadata keys: `$schema`, `schema_version` (`"1.0"`), `org_name` (`"Fractalpus"`), `antigravity_project_id`.
+Top-level metadata keys: `$schema`, `schema_version` (`"1.0"`), `org_name` (`"Fractalpus"`), `antigravity_project_id` (`""`).
 
 ---
 
-## 7. How `hooks/fractal_topology_guard.py` Works
+## 8. How `hooks/fractal_topology_guard.py` Works
 
 Registered in [`../hooks.json`](../hooks.json) under `PreInvocation` and `PreToolUse`:
 
 1. **Tool Coverage:** Guards direct edit/write tools (`edit_file`, `write_file`, `replace_file_content`, `multi_replace_file_content`, `write_to_file`, plus cross-harness aliases `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `apply_patch`), `swarm`, `run_command`, and `invoke_subagent`.
-2. **Coordinator Edit Protection:** When the active level is in `topology.forbid_direct_code_edits_at` (default `["L0", "L1"]`), editing any file **outside** `allowed_coordinator_edit_globs` is blocked with an explicit instruction to fan out via `org_bus.py`.
-3. **4-Tier Hard-Enforced Fan-Out Lock (`v1.3.0`):** `hooks/fractal_topology_guard.py` reminds coordinators on `PreInvocation`, **hard-blocks `swarm{action:"add"}` at `L0` and `L1`**, normalizes `L3`, enforces `L2 -> L3` sidecar nudge/strict physics, and **hard-blocks `L4+`**:
-   - `L0` spawns `L1` via `scripts/org_bus.py launch-one --level L1 ...` (**hard-blocked from flat `swarm{action:"add"}`**)
-   - `L1` spawns `L2` via `scripts/org_bus.py launch-one --level L2 ...` (**hard-blocked from flat `swarm{action:"add"}`**)
-   - `L2` dispatches **Mode A** (`org_bus.py launch-one --level L3 --parent-cid <cid> ...`), **Mode B** atomic subagents (`swarm{action:"add"}` / `invoke_subagent`), or the Brooks's Law 1-file sniper escape hatch
-   - `L3` spawns atomic subagents (`swarm:subagent`, mandatory read-only verifier separation `l3-verifier`/`l3-skeptic`) — **`L4+` is rejected/hard-blocked**
-   - Bounded operational work at `L0` uses `/ops-delegate` (`org_bus.py --level L1 --role chief_of_staff`).
+2. **Coordinator Edit Protection:** When the active level is in `topology.forbid_direct_code_edits_at` (default `["L0", "L1"]`), editing any file **outside** `allowed_coordinator_edit_globs` is blocked with an explicit instruction to fan out via `fractalpus bus`.
+3. **Strict 4-Tier Fan-Out Lock:** Enforces `L0 -> org_bus:L1`, `L1 -> org_bus:L2`, `L2 -> org_bus:L3` (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`), `L3 -> swarm:subagent`, and hard-blocks `L4+`.
 4. **Non-`add` Swarm Actions Allowed:** Coordinators can always call `swarm` `status`, `kill`, `model`, `title`, etc.
-5. **Per-Repo Opt-Out / Customization:** Override `topology.forbid_direct_code_edits_at` or set `"enforce_topology_hook": false` in `.ops/fractalpus.json` for single-agent micro-repos.
+5. **Per-Repo Opt-Out / Customization:** Override `topology.l2_enforce_mode`, `topology.forbid_direct_code_edits_at`, or set `"enforce_topology_hook": false` in `.ops/fractalpus.json` for single-agent micro-repos.
 
 ---
 
-## 8. Presets & One-Command Model Switching
+## 9. Presets & One-Command Model Switching
 
 ```bash
 # List bundled presets
@@ -360,49 +416,38 @@ fractalpus models show --repo /path/to/your-repo --json
 
 ---
 
-## 9. Compaction Recovery & Shift Relay
+## 10. Compaction Recovery, Shift Relay & RSI Telemetry
 
-1. **During a shift:** `hooks/pcp_recovery_hook.py` watches `transcript.jsonl` incrementally (`O(1)` stat when idle — zero token overhead on normal turns).
+1. **During a shift:** `hooks/pcp_recovery_hook.py` watches `transcript.jsonl` incrementally (`O(1)` stat when idle — zero token overhead on normal turns) and maintains an anchored compaction trail / ring buffer.
 2. **`CHECKPOINT #1`:** Automatically injects the compiled DRY PCP (`pcp/base.md` + `pcp/levels/<level>.md` + `pcp/roles/<role>.md` + `.ops/pcp/project.md` + live pins).
 3. **`CHECKPOINT #2+` (`pcp_rotation_compactions`):** Injects PCP plus `[SHIFT_ROTATION_TRIGGER]`.
 4. **5-Step Shift Handshake:**
    - Shift N writes `SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json`, retires its intra-shift workers, and validates via:
      ```bash
-     python -X utf8 scripts/org_bus.py validate --kind handoff --file <shift_dir>/SHIFT_HANDOFF.json
+     fractalpus bus validate --kind handoff --file <shift_dir>/SHIFT_HANDOFF.json
      ```
    - Parent audits completeness (verbatim intent, Honesty-Ladder receipts, active PIDs, dead ends, unsanitized tensions, Move 1–3).
-   - Parent launches Shift N+1 via `org_bus.py launch-one`.
+   - Parent launches Shift N+1 via `fractalpus bus launch-one`.
    - Shift N+1 performs Move 1 cold-start verification and replies `[HANDOFF_ACK]` (or `[HANDOFF_DISCREPANCY]`).
    - Parent archives Shift N cleanly:
      ```bash
-     python -X utf8 scripts/org_bus.py retire --conversation-id <SHIFT_N_CID> --archive
+     fractalpus bus retire --conversation-id <SHIFT_N_CID> --archive
      ```
-
-### Wave 6 (`v1.3.0`) RSI Depth Telemetry, Compaction Trail & Ops Automation
-
-- **Structured RSI & Depth Telemetry (`fractalpus metrics`):** `hooks/pcp_recovery_hook.py` records anchored compaction trail / ring buffer recovery events, `scripts/rsi_metrics.py` aggregates cross-wave ops artifacts (`registries`, `DONE.json`, `SHIFT_HANDOFF.json`, deduplicated `pcp_card.json`) with Wave 6 depth metrics (`max_tree_depth`, `l3_utilization_pct`, `verifier_separation_rate`, `cost_per_verified_slice`, and PILOT/MAST routing), and the CLI exposes `fractalpus metrics [--ops-dir <dir>] [--json] [--markdown] [--out <path>]`.
-  ```bash
-  # Markdown summary report (default)
-  fractalpus metrics --ops-dir /path/to/ops --markdown
-
-  # Machine-readable JSON written atomically
-  fractalpus metrics --ops-dir /path/to/ops --json --out rsi_report.json
-  ```
-- **14 Bundled Skills (`v1.3.0` Self-Contained Wheel Parity):** `astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `l3`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`.
-- **`scripts/org_bus.py` L3 & wave commands:** Supports `--level L3 --parent-cid <cid>`, `status --tree`, `L4+` rejection, bi-temporal graveyard, worktree shift indexing, batch spawning, shared blackboard updates, `close-wave`, and `rotate-shift`.
-- **`scripts/gh_board.py apply-plan` & `level:L3`:** Declaratively create/link Epics and Sub-Issues from a wave plan JSON, with `level:L3` label support.
-- **RSI Ethos:** See the verbatim Fractalpus RSI creed in [`../README.md#rsi-ethos`](../README.md#rsi-ethos) ("Friction is a gift. / Hone autonomic reflex. / Improve through the work.").
+5. **Swarm RSI Cockpit & Telemetry (`fractalpus metrics`):**
+   - Aggregates cross-wave ops artifacts (`registries`, `DONE.json`, `SHIFT_HANDOFF.json`, deduplicated `pcp_card.json`) with depth metrics (`max_tree_depth`, `l3_utilization_pct`, `verifier_separation_rate`, `cost_per_verified_slice`, and PILOT/MAST routing).
+   - Run `fractalpus metrics --ops-dir /path/to/ops --markdown` (or `--json --out rsi_report.json`) to emit reports (HTML cockpit available via `scripts/rsi_metrics.py --format html`).
+   - See `python -B scripts/check_public_hygiene.py` for automated leak, version/schema parity, and CLI/level/role/skill/version doc-sync checks.
 
 ---
 
-## 10. Troubleshooting
+## 11. Troubleshooting
 
 | Symptom | Likely Cause | Fix |
 | :--- | :--- | :--- |
-| `fractalpus: command not found` | Editable install skipped or `Scripts/` not on `PATH` | Run `pip install -e .` or use `python -B scripts/fractalpus_cli.py <cmd>` |
+| `fractalpus: command not found` | Editable install skipped or `Scripts/` not on `PATH` | Run `pip install -e .` or use `python -m fractalpus.cli <cmd>` |
 | Symlink permission error on Windows | Developer Mode / admin symlink privilege disabled | Run `fractalpus install --mode copy --force` |
-| Topology hook blocks `edit_file` / `write_file` | You are operating at `L0` or `L1` and editing outside `allowed_coordinator_edit_globs` | Fan out to an `L2` via `org_bus.py launch-one --level L2 ...`, or adjust `topology.forbid_direct_code_edits_at` in `.ops/fractalpus.json` |
+| Topology hook blocks `edit_file` / `write_file` | You are operating at `L0`/`L1` (or `L2` under `strict` mode) outside `allowed_coordinator_edit_globs` | Fan out downward via `fractalpus bus launch-one --level <L1\|L2\|L3> ...`, or override `topology.*` in `.ops/fractalpus.json` |
 | `models set` rejects a model slug | Matches `banned_models.universal_substrings` or `child_only_substrings` | Run `fractalpus models show` to inspect active bans and allowlists |
 | Repo override seems ignored | Wrong file name or JSON syntax error | Confirm path is `<repo>/.ops/fractalpus.json` and run `fractalpus doctor --repo <repo>` |
-| `gh` CLI warning in `doctor` | GitHub CLI missing or unauthenticated | Install `gh` and run `gh auth login`, or set `github.enforce_issue_binding: false` (or legacy `github_board.require_issue_binding: false`) if offline |
+| `gh` CLI warning in `doctor` | GitHub CLI missing or unauthenticated | Install `gh` and run `gh auth login`, or set `github.enforce_issue_binding: false` if offline |
 | Hook timeout or `python` missing | macOS/Linux environment only has `python3` | Default `hooks.json` falls back to `python3` automatically; ensure `python3 >= 3.10` is in `PATH` |

@@ -1,269 +1,433 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 460" width="1040" height="460" role="img" aria-label="Fractalpus Lossless Shift Relay and PCP Compaction Recovery">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 580" width="1280" height="580" role="img" aria-label="Fractalpus Lossless Shift Relay and RSI Flywheel">
   <defs>
-    <radialGradient id="srBg" cx="50%" cy="35%" r="75%">
-      <stop offset="0%" stop-color="#1a123d"/>
-      <stop offset="52%" stop-color="#080b1d"/>
-      <stop offset="100%" stop-color="#02030a"/>
-    </radialGradient>
-    <radialGradient id="srCyanGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#02030a" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="srAmberGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.20"/>
-      <stop offset="100%" stop-color="#02030a" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="srVioletGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#c084fc" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#02030a" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="srCard" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#121735" stop-opacity="0.95"/>
-      <stop offset="100%" stop-color="#090c1f" stop-opacity="0.97"/>
+    <!-- Outer slate canvas & ambient glows -->
+    <linearGradient id="bgSlate" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="52%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#060914"/>
     </linearGradient>
-    <linearGradient id="relayTrack" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#c084fc"/>
-      <stop offset="50%" stop-color="#fbbf24"/>
-      <stop offset="100%" stop-color="#22d3ee"/>
+    <linearGradient id="outerBorder" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.55"/>
+      <stop offset="48%" stop-color="#8b5cf6" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.55"/>
     </linearGradient>
-    <radialGradient id="srEye" cx="45%" cy="40%" r="55%">
-      <stop offset="0%" stop-color="#fde68a"/>
-      <stop offset="60%" stop-color="#f59e0b"/>
-      <stop offset="100%" stop-color="#92400e"/>
+    <radialGradient id="glowCyan" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#060914" stop-opacity="0"/>
     </radialGradient>
-    <filter id="srGlow" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="4" result="blur"/>
+    <radialGradient id="glowViolet" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#060914" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowEmerald" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#060914" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowAmber" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#060914" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Card surfaces -->
+    <linearGradient id="cardSurface" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#131c36" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#0a1022" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="heroCardSurface" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f2537" stop-opacity="0.97"/>
+      <stop offset="55%" stop-color="#0d1b31" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#0b2422" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="heroBorder" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="55%" stop-color="#67e8f9"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+
+    <!-- Conduit gradients -->
+    <linearGradient id="serpentineGrad" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="flywheelGrad" x1="100%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="45%" stop-color="#22d3ee"/>
+      <stop offset="78%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+
+    <!-- Subtle background dot pattern -->
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.8" fill="#64748b" opacity="0.18"/>
+    </pattern>
+
+    <!-- Crisp glow filters -->
+    <filter id="softGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="3.2" result="blur"/>
       <feMerge>
         <feMergeNode in="blur"/>
         <feMergeNode in="SourceGraphic"/>
       </feMerge>
     </filter>
-    <filter id="srGlowTight" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur stdDeviation="2.2" result="blur"/>
+    <filter id="tightGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="1.8" result="blur"/>
       <feMerge>
         <feMergeNode in="blur"/>
         <feMergeNode in="SourceGraphic"/>
       </feMerge>
     </filter>
+
+    <!-- Reusable animated paths -->
+    <path id="serpentinePath" d="M 1103.5 288 L 1103.5 304 Q 1103.5 318 1089.5 318 L 269 318 Q 255 318 255 332 L 255 344"/>
+    <path id="flywheelPath" d="M 1025 470 L 1025 480 Q 1025 494 1011 494 L 36 494 Q 22 494 22 480 L 22 241 Q 22 227 36 227 L 38 227"/>
 
     <style><![CDATA[
-      .sr-title { font: 700 20px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.13em; fill: #d6d1c6; }
-      .sr-sub { font: italic 400 13px ui-serif, Georgia, 'Times New Roman', serif; fill: #a7b0cc; letter-spacing: 0.03em; }
-      .sr-h { font: 700 14px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.06em; fill: #f1f5f9; }
-      .sr-h-sm { font: 700 11.5px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.05em; fill: #f8fafc; }
-      .sr-mono { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #67e8f9; }
-      .sr-violet { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #d8b4fe; }
-      .sr-amber { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #fcd34d; }
-      .sr-dim { font: 500 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #94a3b8; }
-      .sr-body { font: 400 10.5px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #cbd5e1; }
+      .title { font: 700 21px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.08em; fill: #f8fafc; }
+      .subtitle { font: 400 12px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.02em; fill: #94a3b8; }
+      .strip-label { font: 700 10px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.09em; fill: #94a3b8; }
+      .stage-num { font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.05em; }
+      .stage-tag { font: 700 9.2px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; letter-spacing: 0.07em; }
+      .card-title-sans { font: 700 14.5px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #f8fafc; }
+      .card-title-mono { font: 700 12.2px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .card-title-mono-sm { font: 700 11.4px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .card-sub-mono { font: 600 10.2px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .card-body { font: 400 11px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #cbd5e1; }
+      .card-note { font: 400 10.2px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #94a3b8; }
+      .mono-xs { font: 600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .pill-text { font: 600 11px ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill: #e2e8f0; }
 
-      .relay-flow {
-        stroke-dasharray: 12 18;
-        animation: relayMove 2.4s linear infinite;
-      }
-      .relay-flow-delay {
-        stroke-dasharray: 12 18;
-        animation: relayMove 2.4s linear infinite;
-        animation-delay: -1.1s;
-      }
-      .archive-flow {
-        stroke-dasharray: 6 8;
-        animation: relayMove 3.2s linear infinite;
-      }
-      .pcp-flow {
+      .flow-short {
         stroke-dasharray: 7 11;
-        animation: relayMove 2.8s linear infinite;
+        animation: dashMove 1.8s linear infinite;
       }
-      .fresh-halo {
-        animation: haloPulse 3.2s ease-in-out infinite;
-        transform-origin: 860px 232px;
+      .flow-long {
+        stroke-dasharray: 14 22;
+        animation: dashMove 2.6s linear infinite;
       }
-      .trigger-pulse {
-        animation: triggerGlow 2.1s ease-in-out infinite;
+      .flow-flywheel {
+        stroke-dasharray: 10 14;
+        animation: dashMove 3.2s linear infinite;
       }
-      .baton-shimmer {
-        animation: batonBeat 2.6s ease-in-out infinite;
+      .pulse-dot {
+        animation: breathe 2.4s ease-in-out infinite;
       }
-      .st-a { animation: srTwinkle 4.1s ease-in-out infinite; }
-      .st-b { animation: srTwinkle 5.0s ease-in-out infinite; animation-delay: -2.0s; }
+      .hero-aura {
+        animation: auraPulse 3.6s ease-in-out infinite;
+      }
+      .twinkle-a {
+        animation: twinkle 4.2s ease-in-out infinite;
+      }
+      .twinkle-b {
+        animation: twinkle 5.4s ease-in-out infinite;
+        animation-delay: -2.1s;
+      }
 
-      @keyframes relayMove {
-        from { stroke-dashoffset: 60; }
+      @keyframes dashMove {
+        from { stroke-dashoffset: 72; }
         to { stroke-dashoffset: 0; }
       }
-      @keyframes haloPulse {
-        0%, 100% { opacity: 0.45; transform: scale(1); }
-        50% { opacity: 0.92; transform: scale(1.06); }
-      }
-      @keyframes triggerGlow {
-        0%, 100% { opacity: 0.82; }
+      @keyframes breathe {
+        0%, 100% { opacity: 0.72; }
         50% { opacity: 1; }
       }
-      @keyframes batonBeat {
-        0%, 100% { opacity: 0.86; }
-        50% { opacity: 1; }
+      @keyframes auraPulse {
+        0%, 100% { opacity: 0.35; }
+        50% { opacity: 0.78; }
       }
-      @keyframes srTwinkle {
-        0%, 100% { opacity: 0.25; }
-        50% { opacity: 0.88; }
+      @keyframes twinkle {
+        0%, 100% { opacity: 0.22; }
+        50% { opacity: 0.85; }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .flow-short, .flow-long, .flow-flywheel, .pulse-dot, .hero-aura, .twinkle-a, .twinkle-b {
+          animation: none !important;
+        }
+        .motion-orb {
+          display: none;
+        }
       }
     ]]></style>
   </defs>
 
-  <!-- Cosmos backdrop -->
-  <rect x="0" y="0" width="1040" height="460" rx="18" fill="url(#srBg)" stroke="#262c52" stroke-width="1.5"/>
-  <ellipse cx="180" cy="235" rx="175" ry="125" fill="url(#srVioletGlow)"/>
-  <ellipse cx="520" cy="195" rx="175" ry="110" fill="url(#srAmberGlow)"/>
-  <ellipse cx="860" cy="235" rx="185" ry="130" fill="url(#srCyanGlow)"/>
+  <!-- Outer Card Shell -->
+  <rect x="1" y="1" width="1278" height="578" rx="20" fill="url(#bgSlate)" stroke="url(#outerBorder)" stroke-width="1.6"/>
+  <rect x="2" y="2" width="1276" height="576" rx="19" fill="url(#dotGrid)"/>
 
-  <!-- Stars -->
+  <!-- Ambient cosmic radial glows -->
+  <ellipse cx="176" cy="226" rx="210" ry="118" fill="url(#glowAmber)"/>
+  <ellipse cx="490" cy="226" rx="200" ry="110" fill="url(#glowViolet)"/>
+  <ellipse cx="1090" cy="220" rx="200" ry="115" fill="url(#glowCyan)"/>
+  <ellipse cx="640" cy="408" rx="210" ry="100" fill="url(#glowViolet)"/>
+  <ellipse cx="1025" cy="409" rx="215" ry="108" fill="url(#glowEmerald)"/>
+
+  <!-- Restrained starfield dots -->
   <g fill="#cffafe">
-    <circle class="st-a" cx="62" cy="48" r="1.2"/>
-    <circle class="st-b" cx="164" cy="64" r="0.9" fill="#c084fc"/>
-    <circle class="st-a" cx="952" cy="58" r="1.3"/>
-    <circle class="st-b" cx="984" cy="168" r="1.0" fill="#e879f9"/>
-    <circle class="st-a" cx="56" cy="364" r="1.1" fill="#c084fc"/>
-    <circle class="st-b" cx="964" cy="378" r="1.2"/>
-    <circle class="st-a" cx="356" cy="396" r="1.0"/>
-    <circle class="st-b" cx="696" cy="392" r="1.0" fill="#e879f9"/>
+    <circle class="twinkle-a" cx="62" cy="24" r="1.0"/>
+    <circle class="twinkle-b" cx="422" cy="22" r="0.85" fill="#c084fc"/>
+    <circle class="twinkle-a" cx="890" cy="26" r="0.95"/>
+    <circle class="twinkle-b" cx="1226" cy="84" r="1.0" fill="#e879f9"/>
+    <circle class="twinkle-a" cx="56" cy="542" r="0.9" fill="#c084fc"/>
+    <circle class="twinkle-b" cx="1228" cy="542" r="1.1"/>
+    <circle class="twinkle-a" cx="1248" cy="316" r="0.9" fill="#67e8f9"/>
+    <circle class="twinkle-b" cx="348" cy="336" r="0.85" fill="#a78bfa"/>
   </g>
 
-  <!-- Title -->
-  <text x="520" y="38" text-anchor="middle" class="sr-title">LOSSLESS SHIFT RELAY &amp; /pcp RECOVERY</text>
-  <text x="520" y="57" text-anchor="middle" class="sr-sub">Shift N  →  Parent Audit  →  Shift N+1  ·  Compaction-Proof Continuity &amp; Forensic Archive</text>
+  <!-- ==================== HEADER ==================== -->
+  <g>
+    <!-- Small brand diamond accent -->
+    <rect x="42" y="34" width="6" height="36" rx="3" fill="url(#heroBorder)"/>
+    <text x="60" y="51" class="title">LOSSLESS SHIFT RELAY &amp; RSI FLYWHEEL</text>
+    <text x="60" y="71" class="subtitle">v1.3.0 / v1.4.0  ·  Atomic Handoff  ·  Self-Loop-Safe Cutover  ·  Dual-Stamped Archive</text>
 
-  <!-- Top Lane: /pcp Compaction Recovery Bar -->
-  <rect x="64" y="76" width="912" height="54" rx="12" fill="#0b0f26" stroke="#31396e" stroke-width="1"/>
-  <text x="86" y="100" class="sr-h-sm">/pcp COMPACTION</text>
-  <text x="86" y="116" class="sr-dim">pcp_recovery_hook.py</text>
-
-  <!-- CHECKPOINT #1 pill -->
-  <rect x="242" y="86" width="230" height="34" rx="9" fill="#0d1b36" stroke="#22d3ee" stroke-width="1.2"/>
-  <text x="256" y="101" class="sr-mono">CHECKPOINT #1  ·  AUTO-RESTORE</text>
-  <text x="256" y="114" class="sr-dim">Base + Level + Role + Project + Pins</text>
-
-  <!-- Arrow CK1 -> CK2 -->
-  <path d="M474 103 L526 103" fill="none" stroke="#475569" stroke-width="1.6"/>
-  <path class="pcp-flow" d="M474 103 L526 103" fill="none" stroke="#fbbf24" stroke-width="2.2"/>
-  <polygon points="526,98 536,103 526,108" fill="#fbbf24"/>
-
-  <!-- CHECKPOINT #2+ pill -->
-  <g class="trigger-pulse">
-    <rect x="538" y="86" width="246" height="34" rx="9" fill="#23132e" stroke="#f59e0b" stroke-width="1.4" filter="url(#srGlowTight)"/>
-    <text x="552" y="101" class="sr-amber">CHECKPOINT #2+  ·  ROTATE</text>
-    <text x="552" y="114" class="sr-violet">[SHIFT_ROTATION_TRIGGER]</text>
+    <!-- Right status badge -->
+    <rect x="1082" y="36" width="158" height="32" rx="16" fill="#06241f" stroke="#34d399" stroke-width="1.2"/>
+    <circle class="pulse-dot" cx="1102" cy="52" r="4.2" fill="#34d399" filter="url(#tightGlow)"/>
+    <text x="1115" y="56" class="mono-xs" fill="#6ee7b7" font-size="11">0 Dropped Work</text>
   </g>
 
-  <!-- Staleness rubric compact indicator -->
-  <g transform="translate(804, 86)">
-    <rect x="0" y="0" width="154" height="34" rx="9" fill="#0e122b" stroke="#334173" stroke-width="1"/>
-    <circle cx="14" cy="17" r="4" fill="#34d399"/>
-    <text x="24" y="20" class="sr-dim">&lt;160</text>
-    <circle cx="62" cy="17" r="4" fill="#fbbf24"/>
-    <text x="72" y="20" class="sr-dim">160+</text>
-    <circle cx="110" cy="17" r="4" fill="#f472b6"/>
-    <text x="120" y="20" class="sr-dim">280+</text>
+  <!-- ==================== TOP MINI-STRIP: PCP & STALENESS ==================== -->
+  <g>
+    <rect x="40" y="92" width="1200" height="42" rx="11" fill="#0b1224" stroke="#253252" stroke-width="1"/>
+    <text x="58" y="117" class="strip-label">PCP TRIGGERS</text>
+
+    <!-- Checkpoint #1 -->
+    <rect x="166" y="100" width="292" height="26" rx="13" fill="#0a2034" stroke="#22d3ee" stroke-width="1.1"/>
+    <circle cx="182" cy="113" r="3.6" fill="#22d3ee"/>
+    <text x="193" y="117" class="mono-xs">
+      <tspan fill="#67e8f9">CHECKPOINT #1</tspan>
+      <tspan fill="#64748b"> → </tspan>
+      <tspan fill="#e2e8f0">Auto-Restore 5x8 DRY PCP</tspan>
+    </text>
+
+    <!-- Mini connector -->
+    <line x1="464" y1="113" x2="492" y2="113" stroke="#334155" stroke-width="1.6"/>
+    <line class="flow-short" x1="464" y1="113" x2="492" y2="113" stroke="#fbbf24" stroke-width="1.8"/>
+    <polygon points="490,109 498,113 490,117" fill="#fbbf24"/>
+
+    <!-- Checkpoint #2+ -->
+    <rect x="504" y="100" width="318" height="26" rx="13" fill="#25180d" stroke="#fbbf24" stroke-width="1.1"/>
+    <circle class="pulse-dot" cx="520" cy="113" r="3.6" fill="#fbbf24"/>
+    <text x="531" y="117" class="mono-xs">
+      <tspan fill="#fcd34d">CHECKPOINT #2+</tspan>
+      <tspan fill="#94a3b8"> → </tspan>
+      <tspan fill="#fde68a">[SHIFT_ROTATION_TRIGGER]</tspan>
+    </text>
+
+    <!-- Divider -->
+    <line x1="842" y1="101" x2="842" y2="125" stroke="#253252" stroke-width="1"/>
+
+    <!-- Rubric dots -->
+    <text x="860" y="117" class="strip-label">RUBRIC</text>
+    <circle cx="928" cy="113" r="4" fill="#34d399"/>
+    <text x="938" y="117" class="mono-xs" fill="#6ee7b7">GREEN &lt;160</text>
+    <circle cx="1032" cy="113" r="4" fill="#fbbf24"/>
+    <text x="1042" y="117" class="mono-xs" fill="#fcd34d">YELLOW 160+</text>
+    <circle cx="1142" cy="113" r="4" fill="#f43f5e"/>
+    <text x="1152" y="117" class="mono-xs" fill="#fda4af">RED 280+</text>
   </g>
 
-  <!-- Connector from CHECKPOINT #2+ down to Shift N -->
-  <path class="pcp-flow" d="M661 120 C661 142 180 128 180 166" fill="none" stroke="#f59e0b" stroke-width="1.4" opacity="0.65"/>
-
-  <!-- Main Relay Arcs -->
+  <!-- ==================== ROW 1 CONDUITS (01 -> 02 -> 03 -> 04) ==================== -->
   <g fill="none" stroke-linecap="round">
-    <!-- Shift N -> Parent -->
-    <path d="M294 226 C340 206 362 200 400 200" stroke="#312456" stroke-width="7" opacity="0.7"/>
-    <path d="M294 226 C340 206 362 200 400 200" stroke="url(#relayTrack)" stroke-width="2.4" opacity="0.65"/>
-    <path class="relay-flow" d="M294 226 C340 206 362 200 400 200" stroke="#e879f9" stroke-width="3" filter="url(#srGlowTight)"/>
-
-    <!-- Parent -> Shift N+1 -->
-    <path d="M640 200 C678 200 700 206 746 226" stroke="#1b3455" stroke-width="7" opacity="0.7"/>
-    <path d="M640 200 C678 200 700 206 746 226" stroke="url(#relayTrack)" stroke-width="2.4" opacity="0.65"/>
-    <path class="relay-flow-delay" d="M640 200 C678 200 700 206 746 226" stroke="#67e8f9" stroke-width="3" filter="url(#srGlowTight)"/>
-
-    <!-- Cold-start ACK return arc (Shift N+1 -> Parent) -->
-    <path class="pcp-flow" d="M746 250 C698 272 668 270 636 246" fill="none" stroke="#22d3ee" stroke-width="1.6" opacity="0.78"/>
-
-    <!-- Archive drop line from Shift N to retire archive dock -->
-    <path class="archive-flow" d="M180 302 L180 364" stroke="#a78bfa" stroke-width="2.2" opacity="0.8"/>
+    <!-- 01 -> 02 -->
+    <line x1="313" y1="227" x2="343" y2="227" stroke="#1e293b" stroke-width="5"/>
+    <line x1="313" y1="227" x2="343" y2="227" stroke="#fbbf24" stroke-width="1.6" opacity="0.5"/>
+    <line class="flow-short" x1="313" y1="227" x2="343" y2="227" stroke="#fcd34d" stroke-width="2.4"/>
+    <!-- 02 -> 03 -->
+    <line x1="622" y1="227" x2="652" y2="227" stroke="#1e293b" stroke-width="5"/>
+    <line x1="622" y1="227" x2="652" y2="227" stroke="#a78bfa" stroke-width="1.6" opacity="0.5"/>
+    <line class="flow-short" x1="622" y1="227" x2="652" y2="227" stroke="#c084fc" stroke-width="2.4"/>
+    <!-- 03 -> 04 -->
+    <line x1="931" y1="227" x2="961" y2="227" stroke="#1e293b" stroke-width="5"/>
+    <line x1="931" y1="227" x2="961" y2="227" stroke="#22d3ee" stroke-width="1.6" opacity="0.5"/>
+    <line class="flow-short" x1="931" y1="227" x2="961" y2="227" stroke="#67e8f9" stroke-width="2.4"/>
   </g>
-  <!-- Directional arrowheads -->
-  <polygon points="400,194 412,200 400,206" fill="#fbbf24"/>
-  <polygon points="742,219 752,228 738,230" fill="#67e8f9"/>
-  <polygon points="174,362 180,373 186,362" fill="#a78bfa"/>
+  <polygon points="341,222 349,227 341,232" fill="#fcd34d"/>
+  <polygon points="650,222 658,227 650,232" fill="#c084fc"/>
+  <polygon points="959,222 967,227 959,232" fill="#67e8f9"/>
 
-  <!-- SHIFT N CARD -->
+  <!-- ==================== SERPENTINE S-TURN (04 -> 05) ==================== -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <use href="#serpentinePath" stroke="#1e293b" stroke-width="6.5"/>
+    <use href="#serpentinePath" stroke="url(#serpentineGrad)" stroke-width="1.8" opacity="0.65"/>
+    <use href="#serpentinePath" class="flow-long" stroke="#67e8f9" stroke-width="2.5" filter="url(#tightGlow)"/>
+  </g>
+  <polygon points="250,340 255,348 260,340" fill="#34d399"/>
+
+  <!-- Animated orb riding S-turn -->
+  <circle class="motion-orb" r="4.2" fill="#67e8f9" filter="url(#softGlow)">
+    <animateMotion dur="3.4s" repeatCount="indefinite" rotate="auto">
+      <mpath href="#serpentinePath"/>
+    </animateMotion>
+  </circle>
+
+  <!-- S-turn label pill -->
+  <rect x="526" y="306" width="290" height="24" rx="12" fill="#0b1328" stroke="#38bdf8" stroke-width="1"/>
+  <text x="671" y="322" text-anchor="middle" class="mono-xs" fill="#bae6fd">Atomic Parent Cutover  →  Fresh Shift N+1</text>
+
+  <!-- ==================== ROW 2 CONDUITS (05 -> 06 -> 07) ==================== -->
+  <g fill="none" stroke-linecap="round">
+    <!-- 05 -> 06 -->
+    <line x1="414" y1="409" x2="475" y2="409" stroke="#1e293b" stroke-width="5"/>
+    <line x1="414" y1="409" x2="475" y2="409" stroke="#34d399" stroke-width="1.6" opacity="0.5"/>
+    <line class="flow-short" x1="414" y1="409" x2="475" y2="409" stroke="#6ee7b7" stroke-width="2.4"/>
+    <!-- 06 -> 07 -->
+    <line x1="799" y1="409" x2="860" y2="409" stroke="#1e293b" stroke-width="5"/>
+    <line x1="799" y1="409" x2="860" y2="409" stroke="#e879f9" stroke-width="1.6" opacity="0.5"/>
+    <line class="flow-short" x1="799" y1="409" x2="860" y2="409" stroke="#f0abfc" stroke-width="2.4"/>
+  </g>
+  <polygon points="472,404 481,409 472,414" fill="#6ee7b7"/>
+  <polygon points="857,404 866,409 857,414" fill="#f0abfc"/>
+
+  <!-- ==================== RSI RETURN FLYWHEEL ARC (07 -> 01) ==================== -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <use href="#flywheelPath" stroke="#172038" stroke-width="5"/>
+    <use href="#flywheelPath" stroke="url(#flywheelGrad)" stroke-width="1.5" opacity="0.55"/>
+    <use href="#flywheelPath" class="flow-flywheel" stroke="url(#flywheelGrad)" stroke-width="2.2"/>
+  </g>
+  <polygon points="32,222 40,227 32,232" fill="#fbbf24"/>
+
+  <!-- Animated orb riding RSI flywheel -->
+  <circle class="motion-orb" r="4" fill="#34d399" filter="url(#softGlow)">
+    <animateMotion dur="6.8s" repeatCount="indefinite" rotate="auto">
+      <mpath href="#flywheelPath"/>
+    </animateMotion>
+  </circle>
+
+  <!-- Flywheel label pill -->
+  <rect x="444" y="482" width="392" height="24" rx="12" fill="#0c1528" stroke="#34d399" stroke-width="1.1"/>
+  <circle class="pulse-dot" cx="461" cy="494" r="3.4" fill="#34d399"/>
+  <text x="647" y="498" text-anchor="middle" class="mono-xs" fill="#a7f3d0">RSI Flywheel · Friction → Better Rules → Next Wave</text>
+
+  <!-- ==================== ROW 1 CARDS (01 .. 04) ==================== -->
+
+  <!-- Stage 01: Shift N -->
+  <g transform="translate(40, 166)">
+    <rect width="273" height="122" rx="14" fill="url(#cardSurface)" stroke="#f59e0b" stroke-width="1.5"/>
+    <rect x="0" y="0" width="273" height="4" rx="2" fill="#fbbf24" opacity="0.85"/>
+    <rect x="16" y="16" width="30" height="20" rx="6" fill="#2a1c0c" stroke="#fbbf24" stroke-width="1"/>
+    <text x="31" y="30" text-anchor="middle" class="stage-num" fill="#fcd34d">01</text>
+    <rect x="195" y="16" width="62" height="20" rx="10" fill="#2a1c0c" stroke="#f59e0b" stroke-width="0.9"/>
+    <text x="226" y="29" text-anchor="middle" class="stage-tag" fill="#fcd34d">TRIGGER</text>
+    <text x="16" y="59" class="card-title-sans">Shift N</text>
+    <text x="16" y="79" class="card-sub-mono" fill="#fcd34d">YELLOW/RED watchdog</text>
+    <text x="16" y="96" class="card-body">or Compaction #2 · freeze writes</text>
+    <text x="16" y="112" class="card-note">Retire leaf workers before snapshot</text>
+  </g>
+
+  <!-- Stage 02: SHIFT_HANDOFF.json -->
+  <g transform="translate(349, 166)">
+    <rect width="273" height="122" rx="14" fill="url(#cardSurface)" stroke="#8b5cf6" stroke-width="1.5"/>
+    <rect x="0" y="0" width="273" height="4" rx="2" fill="#a78bfa" opacity="0.85"/>
+    <rect x="16" y="16" width="30" height="20" rx="6" fill="#1e1438" stroke="#a78bfa" stroke-width="1"/>
+    <text x="31" y="30" text-anchor="middle" class="stage-num" fill="#d8b4fe">02</text>
+    <rect x="187" y="16" width="70" height="20" rx="10" fill="#1e1438" stroke="#8b5cf6" stroke-width="0.9"/>
+    <text x="222" y="29" text-anchor="middle" class="stage-tag" fill="#d8b4fe">SNAPSHOT</text>
+    <text x="16" y="59" class="card-title-mono" fill="#e9d5ff">SHIFT_HANDOFF.json</text>
+    <text x="16" y="79" class="card-body">Atomic state snapshot</text>
+    <text x="16" y="96" class="card-body">+ pinned receipts &amp; active PIDs</text>
+    <text x="16" y="112" class="card-note">Schema-validated before relay</text>
+  </g>
+
+  <!-- Stage 03: fractalpus bus launch-one -->
+  <g transform="translate(658, 166)">
+    <rect width="273" height="122" rx="14" fill="url(#cardSurface)" stroke="#22d3ee" stroke-width="1.5"/>
+    <rect x="0" y="0" width="273" height="4" rx="2" fill="#67e8f9" opacity="0.85"/>
+    <rect x="16" y="16" width="30" height="20" rx="6" fill="#0b2436" stroke="#22d3ee" stroke-width="1"/>
+    <text x="31" y="30" text-anchor="middle" class="stage-num" fill="#67e8f9">03</text>
+    <rect x="199" y="16" width="58" height="20" rx="10" fill="#0b2436" stroke="#22d3ee" stroke-width="0.9"/>
+    <text x="228" y="29" text-anchor="middle" class="stage-tag" fill="#67e8f9">LAUNCH</text>
+    <text x="16" y="59" class="card-title-mono-sm" fill="#67e8f9">fractalpus bus launch-one</text>
+    <text x="16" y="79" class="card-body">Shift N+1 · isolated conversation</text>
+    <text x="16" y="96" class="card-body">Fresh context window &amp; full vigor</text>
+    <text x="16" y="112" class="card-note">Inherits role, level &amp; epic binding</text>
+  </g>
+
+  <!-- Stage 04: fractalpus bus rebind -->
+  <g transform="translate(967, 166)">
+    <rect width="273" height="122" rx="14" fill="url(#cardSurface)" stroke="#38bdf8" stroke-width="1.5"/>
+    <rect x="0" y="0" width="273" height="4" rx="2" fill="#818cf8" opacity="0.85"/>
+    <rect x="16" y="16" width="30" height="20" rx="6" fill="#131f3f" stroke="#818cf8" stroke-width="1"/>
+    <text x="31" y="30" text-anchor="middle" class="stage-num" fill="#a5b4fc">04</text>
+    <rect x="191" y="16" width="66" height="20" rx="10" fill="#131f3f" stroke="#38bdf8" stroke-width="0.9"/>
+    <text x="224" y="29" text-anchor="middle" class="stage-tag" fill="#bae6fd">CUTOVER</text>
+    <text x="16" y="58" class="card-title-mono" fill="#bae6fd">fractalpus bus rebind</text>
+    <text x="16" y="76" class="card-sub-mono" fill="#a5b4fc">--from-parent</text>
+    <text x="16" y="95" class="card-body">Self-loop-safe CID cutover</text>
+    <text x="16" y="112" class="card-note">Atomic parent bus route swap</text>
+  </g>
+
+  <!-- ==================== ROW 2 CARDS (05 .. 07) ==================== -->
+
+  <!-- Stage 05: [HANDOFF_ACK] -->
+  <g transform="translate(96, 348)">
+    <rect width="318" height="122" rx="14" fill="url(#cardSurface)" stroke="#34d399" stroke-width="1.5"/>
+    <rect x="0" y="0" width="318" height="4" rx="2" fill="#34d399" opacity="0.85"/>
+    <rect x="18" y="16" width="30" height="20" rx="6" fill="#072721" stroke="#34d399" stroke-width="1"/>
+    <text x="33" y="30" text-anchor="middle" class="stage-num" fill="#6ee7b7">05</text>
+    <rect x="220" y="16" width="80" height="20" rx="10" fill="#072721" stroke="#34d399" stroke-width="0.9"/>
+    <text x="260" y="29" text-anchor="middle" class="stage-tag" fill="#6ee7b7">HANDSHAKE</text>
+    <text x="18" y="59" class="card-title-mono" fill="#6ee7b7">[HANDOFF_ACK]</text>
+    <text x="18" y="79" class="card-body">Handshake confirmed · zero dropped work</text>
+    <text x="18" y="96" class="card-body">Cold-start audit verifies diffs &amp; receipts</text>
+    <text x="18" y="112" class="card-note">Flags [DISCREPANCY] immediately on drift</text>
+  </g>
+
+  <!-- Stage 06: fractalpus bus retire (archive) -->
+  <g transform="translate(481, 348)">
+    <rect width="318" height="122" rx="14" fill="url(#cardSurface)" stroke="#c084fc" stroke-width="1.5"/>
+    <rect x="0" y="0" width="318" height="4" rx="2" fill="#e879f9" opacity="0.85"/>
+    <rect x="18" y="16" width="30" height="20" rx="6" fill="#251335" stroke="#e879f9" stroke-width="1"/>
+    <text x="33" y="30" text-anchor="middle" class="stage-num" fill="#f0abfc">06</text>
+    <rect x="234" y="16" width="66" height="20" rx="10" fill="#251335" stroke="#c084fc" stroke-width="0.9"/>
+    <text x="267" y="29" text-anchor="middle" class="stage-tag" fill="#e9d5ff">ARCHIVE</text>
+    <text x="18" y="59" class="card-title-mono-sm" fill="#f0abfc">fractalpus bus retire --archive</text>
+    <text x="18" y="79" class="card-body">Dual-stamped archive · 0 zombies</text>
+    <text x="18" y="96" class="card-body">Transcript + JSON sealed for forensics</text>
+    <text x="18" y="112" class="card-note">Clean PID teardown · zero orphan tasks</text>
+  </g>
+
+  <!-- Stage 07: Self-Upgrade & Next Wave (Hero) -->
+  <g transform="translate(866, 348)">
+    <rect class="hero-aura" x="-5" y="-5" width="328" height="132" rx="18" fill="none" stroke="url(#heroBorder)" stroke-width="2" filter="url(#softGlow)"/>
+    <rect width="318" height="122" rx="14" fill="url(#heroCardSurface)" stroke="url(#heroBorder)" stroke-width="1.9"/>
+    <rect x="0" y="0" width="318" height="4" rx="2" fill="url(#heroBorder)"/>
+    <rect x="18" y="16" width="30" height="20" rx="6" fill="#092a32" stroke="#22d3ee" stroke-width="1"/>
+    <text x="33" y="30" text-anchor="middle" class="stage-num" fill="#67e8f9">07</text>
+    <rect x="224" y="16" width="76" height="20" rx="10" fill="#072826" stroke="#34d399" stroke-width="0.9"/>
+    <text x="262" y="29" text-anchor="middle" class="stage-tag" fill="#6ee7b7">FLYWHEEL</text>
+    <text x="18" y="59" class="card-title-sans">Self-Upgrade &amp; Next Wave</text>
+    <text x="18" y="79" class="card-sub-mono" fill="#67e8f9">RSI Loop → v1.4.0</text>
+    <text x="18" y="96" class="card-body">Fold wave friction into sharper rules</text>
+    <text x="18" y="112" class="card-note">Compounding reliability each shift</text>
+  </g>
+
+  <!-- ==================== BOTTOM BAND: GUARANTEE PILLS ==================== -->
   <g>
-    <rect x="64" y="168" width="230" height="134" rx="14" fill="url(#srCard)" stroke="#c084fc" stroke-width="1.8"/>
-    <circle cx="88" cy="193" r="6" fill="#c084fc" filter="url(#srGlowTight)"/>
-    <text x="103" y="198" class="sr-h">SHIFT N</text>
-    <rect x="208" y="182" width="70" height="20" rx="10" fill="#2a163d" stroke="#f59e0b" stroke-width="0.9"/>
-    <text x="243" y="195" text-anchor="middle" class="sr-amber">ROTATING</text>
+    <!-- Pill 1: Zero-Drop State -->
+    <rect x="129" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#34d399" stroke-width="1" stroke-opacity="0.75"/>
+    <circle cx="151" cy="541" r="4" fill="#34d399" filter="url(#tightGlow)"/>
+    <text x="165" y="545" class="pill-text">Zero-Drop State</text>
 
-    <line x1="82" y1="212" x2="276" y2="212" stroke="#2e2854" stroke-width="1"/>
-    <text x="82" y="232" class="sr-body">1. Stabilize &amp; pause atomic writes</text>
-    <text x="82" y="250" class="sr-body">2. Retire intra-shift /swarm workers</text>
-    <text x="82" y="268" class="sr-body">3. Write handoff packet + validate</text>
-    <text x="82" y="288" class="sr-violet" font-size="9.5">send_message → Parent (risks)</text>
+    <!-- Pill 2: Self-Loop Safe -->
+    <rect x="337" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#22d3ee" stroke-width="1" stroke-opacity="0.75"/>
+    <circle cx="359" cy="541" r="4" fill="#22d3ee" filter="url(#tightGlow)"/>
+    <text x="373" y="545" class="pill-text">Self-Loop Safe</text>
+
+    <!-- Pill 3: Dual-Stamped Audit -->
+    <rect x="545" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#a78bfa" stroke-width="1" stroke-opacity="0.75"/>
+    <circle cx="567" cy="541" r="4" fill="#a78bfa" filter="url(#tightGlow)"/>
+    <text x="581" y="545" class="pill-text">Dual-Stamped Audit</text>
+
+    <!-- Pill 4: Bi-Temporal Scars -->
+    <rect x="753" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#fbbf24" stroke-width="1" stroke-opacity="0.75"/>
+    <circle cx="775" cy="541" r="4" fill="#fbbf24" filter="url(#tightGlow)"/>
+    <text x="789" y="545" class="pill-text">Bi-Temporal Scars</text>
+
+    <!-- Pill 5: 5x8 PCP Recovery -->
+    <rect x="961" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#38bdf8" stroke-width="1" stroke-opacity="0.75"/>
+    <circle cx="983" cy="541" r="4" fill="#38bdf8" filter="url(#tightGlow)"/>
+    <text x="997" y="545" class="pill-text">5x8 PCP Recovery</text>
   </g>
-
-  <!-- PARENT AUDIT CARD (L0 / L1) -->
-  <g>
-    <rect x="404" y="156" width="232" height="104" rx="14" fill="url(#srCard)" stroke="#fbbf24" stroke-width="1.8"/>
-    <!-- Twin mini amber eyes icon -->
-    <circle cx="426" cy="180" r="5" fill="#09071a" stroke="#fbbf24" stroke-width="0.9"/>
-    <circle cx="426" cy="180" r="3.2" fill="url(#srEye)"/>
-    <circle cx="440" cy="180" r="5" fill="#09071a" stroke="#fbbf24" stroke-width="0.9"/>
-    <circle cx="440" cy="180" r="3.2" fill="url(#srEye)"/>
-
-    <text x="455" y="185" class="sr-h">PARENT AUDIT</text>
-    <line x1="422" y1="198" x2="618" y2="198" stroke="#3c3147" stroke-width="1"/>
-    <text x="422" y="216" class="sr-body">Audit verbatim intent &amp; receipts</text>
-    <text x="422" y="233" class="sr-body">Spawn Shift N+1 via org_bus.py</text>
-    <text x="422" y="249" class="sr-amber">Zero sanitized tensions allowed</text>
-  </g>
-
-  <!-- HANDOFF BATON PACKET (centered below Parent) -->
-  <g class="baton-shimmer">
-    <rect x="334" y="288" width="372" height="66" rx="11" fill="#0f1533" stroke="#67e8f9" stroke-width="1.4" filter="url(#srGlowTight)"/>
-    <text x="520" y="309" text-anchor="middle" class="sr-mono">BATON: SHIFT_HANDOFF.md + .json</text>
-    <text x="520" y="326" text-anchor="middle" class="sr-dim">org_bus.py validate --kind handoff</text>
-    <text x="520" y="343" text-anchor="middle" class="sr-violet" font-size="9.8">Intent · Receipts · PIDs · Dead Ends · Tensions · Move 1–3</text>
-  </g>
-  <!-- Subtle connector from baton to main relay -->
-  <line x1="520" y1="260" x2="520" y2="288" stroke="#67e8f9" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.7"/>
-
-  <!-- SHIFT N+1 CARD -->
-  <g>
-    <ellipse class="fresh-halo" cx="860" cy="232" rx="126" ry="74" fill="#22d3ee" opacity="0.12" filter="url(#srGlow)"/>
-    <rect x="746" y="168" width="230" height="134" rx="14" fill="url(#srCard)" stroke="#22d3ee" stroke-width="1.9"/>
-    <circle cx="770" cy="193" r="6" fill="#22d3ee" filter="url(#srGlowTight)"/>
-    <text x="785" y="198" class="sr-h">SHIFT N+1</text>
-    <rect x="896" y="182" width="64" height="20" rx="10" fill="#0b2838" stroke="#22d3ee" stroke-width="0.9"/>
-    <text x="928" y="195" text-anchor="middle" class="sr-mono">FRESH</text>
-
-    <line x1="764" y1="212" x2="958" y2="212" stroke="#1e3554" stroke-width="1"/>
-    <text x="764" y="232" class="sr-body">1. Clean context window · full vigor</text>
-    <text x="764" y="250" class="sr-body">2. Move 1: Cold-start audit of diffs</text>
-    <text x="764" y="268" class="sr-body">3. Send [HANDOFF_ACK] to Parent</text>
-    <text x="764" y="288" class="sr-mono">[DISCREPANCY] if state drifted</text>
-  </g>
-
-  <!-- ACK label on return arc -->
-  <rect x="641" y="253" width="98" height="17" rx="8.5" fill="#0b1830" stroke="#22d3ee" stroke-width="0.9"/>
-  <text x="690" y="265" text-anchor="middle" class="sr-mono" font-size="9.5">[HANDOFF_ACK]</text>
-
-  <!-- ARCHIVE DOCK -->
-  <g>
-    <rect x="64" y="376" width="296" height="58" rx="11" fill="#120e28" stroke="#a78bfa" stroke-width="1.3"/>
-    <text x="212" y="399" text-anchor="middle" class="sr-violet">org_bus.py retire --archive</text>
-    <text x="212" y="418" text-anchor="middle" class="sr-dim" font-size="9.5">Transcript archived · 0 zombies · forensic record</text>
-  </g>
-
-  <!-- Right summary strip -->
-  <rect x="382" y="376" width="594" height="58" rx="11" fill="#090d22" stroke="#2b3460" stroke-width="1"/>
-  <text x="679" y="399" text-anchor="middle" class="sr-mono" font-size="10">
-    <tspan fill="#67e8f9">5-STEP HANDSHAKE:</tspan>
-    <tspan fill="#e2e8f0">  1. Packet  →  2. Audit  →  3. Spawn N+1  →  4. Cold-Start ACK  →  5. Retire N</tspan>
-  </text>
-  <text x="679" y="419" text-anchor="middle" class="sr-dim" font-size="9.5">Anti-premature-stop: NEVER rotate in GREEN to "save quota" — rotate cleanly to preserve momentum &amp; truth.</text>
 </svg>

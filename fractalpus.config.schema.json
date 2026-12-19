@@ -56,20 +56,30 @@
       }
     },
     "banned_models": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "universal_substrings": {
-          "type": "array",
-          "items": { "type": "string" },
-          "description": "Case-insensitive substrings banned across all levels including L0."
+      "description": "Model ban policy. Canonical form is an object with universal_substrings and child_only_substrings arrays; legacy list form is normalized into universal_substrings and unioned with inherited defaults.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "universal_substrings": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Case-insensitive substrings banned across all levels including L0."
+            },
+            "child_only_substrings": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Case-insensitive substrings banned strictly below L0."
+            }
+          }
         },
-        "child_only_substrings": {
+        {
           "type": "array",
-          "items": { "type": "string" },
-          "description": "Case-insensitive substrings banned strictly below L0."
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Legacy list form normalized into universal_substrings."
         }
-      }
+      ]
     },
     "shift_budgets": {
       "type": "object",
@@ -229,7 +239,7 @@
     "topology": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Strict 4-tier topology lock: L0 -> org_bus:L1, L1 -> org_bus:L2, L2 -> swarm:worker|org_bus:L3, L3 -> swarm:subagent (zero native /swarm workers at L0 or L1).",
+      "description": "Strict 4-tier topology lock: L0 -> org_bus:L1, L1 -> org_bus:L2, L2 -> org_bus:L3, L3 -> swarm:subagent (zero native /swarm workers at L0 or L1; L2 defaults to strict Mode A L3 delegation).",
       "properties": {
         "fanout_law": {
           "type": "object",
@@ -255,11 +265,11 @@
         "max_workers_per_l2": { "type": "integer", "minimum": 1 },
         "max_parallel_l3_per_l2": { "type": "integer", "minimum": 1 },
         "max_subagents_per_l3": { "type": "integer", "minimum": 1 },
-        "l2_direct_edit_soft_limit": { "type": "integer", "minimum": 1 },
+        "l2_direct_edit_soft_limit": { "type": "integer", "minimum": 1, "default": 0 },
         "l2_enforce_mode": {
           "type": "string",
           "enum": ["off", "nudge", "strict"],
-          "default": "nudge"
+          "default": "strict"
         }
       }
     },
@@ -297,6 +307,69 @@
           "items": { "type": "string", "enum": ["L0", "L1", "L2", "L3"] },
           "default": ["L0", "L1", "L2", "L3"]
         }
+      }
+    },
+    "supervisor": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional v1.4.0 OTP supervisor defaults for stall/loop detection and budgeted restarts.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "stall_seconds": { "type": "integer", "minimum": 1, "default": 420 },
+        "loop_threshold": { "type": "integer", "minimum": 1, "default": 3 },
+        "max_restarts": { "type": "integer", "minimum": 0, "default": 1 },
+        "restart_policy": {
+          "type": "string",
+          "enum": ["one_for_one", "one_for_all", "rest_for_one"],
+          "default": "one_for_one"
+        },
+        "auto_escalate_model": { "type": "boolean", "default": true }
+      }
+    },
+    "graveyard": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional v1.4.0 bi-temporal graveyard scar-injection defaults.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "path": { "type": "string", "minLength": 1, "default": ".ops/graveyard.jsonl" },
+        "inject_max_scars": { "type": "integer", "minimum": 0, "default": 3 },
+        "inject_max_chars": { "type": "integer", "minimum": 0, "default": 800 },
+        "require_receipt_verified": { "type": "boolean", "default": true }
+      }
+    },
+    "contract_lock": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional v1.4.0 immutable contract lock defaults.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "lockfile": { "type": "string", "minLength": 1, "default": ".ops/contract.sha256" }
+      }
+    },
+    "merge_train": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional v1.4.0 optimistic merge train validation defaults.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "ast_interface_check": { "type": "boolean", "default": true },
+        "default_test_cmd": { "type": "string", "minLength": 1, "default": "python -B -m pytest -q" }
+      }
+    },
+    "adaptive_routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional v1.4.0 adaptive model routing bandit defaults.",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["off", "shadow", "active"],
+          "default": "shadow"
+        },
+        "ledger_path": { "type": "string", "minLength": 1, "default": ".ops/routing_ledger.jsonl" },
+        "high_risk_threshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.7 },
+        "min_samples_for_rec": { "type": "integer", "minimum": 1, "default": 5 }
       }
     }
   }

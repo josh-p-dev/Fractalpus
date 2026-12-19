@@ -15,6 +15,7 @@ Project ID resolution order (fail-closed if none found):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -36,13 +37,225 @@ if str(_THIS_DIR) not in sys.path:
 import config_loader  # noqa: E402
 import pcp_engine  # noqa: E402
 import gh_board  # noqa: E402
+import graveyard_graph  # noqa: E402
+from graveyard_graph import (  # noqa: E402
+    BLACKBOARD_TYPED_SCHEMAS,
+    LEGACY_BLACKBOARD_KINDS,
+    TYPED_BLACKBOARD_KINDS,
+    VALID_BLACKBOARD_KINDS,
+    VALID_BLACKBOARD_STATUSES,
+    VALID_GRAVEYARD_TRUST_TIERS,
+    _BLACKBOARD_SEQ_LOCK,
+    _assert_within_dir,
+    _atomic_write_text,
+    _blackboard_sort_key,
+    _canonical_path,
+    _find_blackboard_entry_file,
+    _has_graveyard_receipt,
+    _next_blackboard_stamp,
+    _parse_iso_utc,
+    _sanitize_scope_segment,
+    _strip_win_extended_prefix,
+    _utc_now_iso,
+    _validate_blackboard_payload,
+    _validate_blackboard_primitive,
+    blackboard_clear,
+    blackboard_read,
+    blackboard_supersede,
+    cmd_board_clear,
+    cmd_board_post,
+    cmd_board_read,
+    format_scars_for_launch,
+    query_active_scars,
+    record_graveyard_scar,
+    resolve_blackboard_dir,
+    resolve_graveyard_path,
+    supersede_graveyard_scar,
+)
+import org_bus_supervisor  # noqa: E402
+from org_bus_supervisor import (  # noqa: E402
+    _DEAD_CONV_STATES,
+    _STEPS_REASON_RE,
+    _TELEMETRY_BOOL_KEYS,
+    _TELEMETRY_INT_KEYS,
+    _add_telemetry_cli_args,
+    _aggregate_child_telemetry,
+    _build_manifest_entry_from_card,
+    _collect_deduped_card_paths,
+    _extract_telemetry_overrides,
+    _extract_valid_telemetry,
+    _format_rebind_notice,
+    _has_recent_brain_or_swarm_activity,
+    _is_finite_num,
+    _is_live_conv_state,
+    _merge_telemetry,
+    _norm_dedup_path_key,
+    _parse_optional_bool,
+    _read_json_dict_quiet,
+    _safe_cid,
+    load_pcp_telemetry,
+    render_shift_handoff_md,
+    update_current_md,
+)
+
+# Zero-edit compat mirrors for tests monkeypatching org_bus._BLACKBOARD_* / blackboard_supersede
+_BLACKBOARD_LAST_NS = graveyard_graph._BLACKBOARD_LAST_NS
+_BLACKBOARD_SEQ = graveyard_graph._BLACKBOARD_SEQ
+_BB_COMPAT_LOCK = threading.Lock()
+
+
+def blackboard_post(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    global _BLACKBOARD_LAST_NS, _BLACKBOARD_SEQ
+    with _BB_COMPAT_LOCK:
+        graveyard_graph._BLACKBOARD_LAST_NS = _BLACKBOARD_LAST_NS
+        graveyard_graph._BLACKBOARD_SEQ = _BLACKBOARD_SEQ
+        orig_sup = graveyard_graph.blackboard_supersede
+        patched = blackboard_supersede is not orig_sup
+        if patched:
+            graveyard_graph.blackboard_supersede = blackboard_supersede
+        try:
+            return graveyard_graph.blackboard_post(*args, **kwargs)
+        finally:
+            if patched:
+                graveyard_graph.blackboard_supersede = orig_sup
+            _BLACKBOARD_LAST_NS = graveyard_graph._BLACKBOARD_LAST_NS
+            _BLACKBOARD_SEQ = graveyard_graph._BLACKBOARD_SEQ
 
 _DEFAULT_L3_MODEL = "gemini-helium-medium"
 _DEFAULT_L3_SUBAGENT_MODEL = "gemini-helium-medium"
 _DEPTH_EXCEEDED_RE = re.compile(r"^(?:l|level[-_\s]?)?([4-9]|\d{2,})$", re.IGNORECASE)
+_MANIFEST_THREAD_LOCKS_GUARD = threading.Lock()
+_MANIFEST_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _safe_dict(val: Any) -> dict[str, Any]:
+    """Return `val` if it is a dict, otherwise an empty dict."""
+    return val if isinstance(val, dict) else {}
+
+
+def _safe_list(val: Any) -> list[Any]:
+    """Return `val` if it is a list, otherwise an empty list."""
+    return val if isinstance(val, list) else []
+
+
+def _norm_branch_ref(raw: Any) -> str:
+    """Strip whitespace and normalize leading `refs/heads/` from a git branch ref."""
+    branch = str(raw or "").strip()
+    if branch.startswith("refs/heads/"):
+        branch = branch[len("refs/heads/"):]
+    return branch
+
+
+def _is_shift_ended_title(title: Any) -> bool:
+    """Return True if a conversation or card title carries the `[SHIFT-ENDED]` marker."""
+    return "[SHIFT-ENDED]" in str(title or "").upper()
+
+
+def _get_manifest_thread_lock(lock_path: pathlib.Path) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(str(lock_path)))
+    with _MANIFEST_THREAD_LOCKS_GUARD:
+        lk = _MANIFEST_THREAD_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _MANIFEST_THREAD_LOCKS[key] = lk
+        return lk
+
+
+@contextlib.contextmanager
+def _manifest_file_lock(
+    manifest_path: pathlib.Path,
+    *,
+    timeout: float = 15.0,
+    poll_interval: float = 0.02,
+):
+    """Cross-process + intra-process exclusive advisory lock for manifest RMW writes."""
+    resolved = pathlib.Path(manifest_path).resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = resolved.parent / f".{resolved.name}.lock"
+    tlock = _get_manifest_thread_lock(lock_path)
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    with tlock:
+        fh = open(lock_path, "a+b")
+        locked = False
+        try:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\0")
+                fh.flush()
+            while True:
+                try:
+                    fh.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except (OSError, BlockingIOError):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out acquiring manifest lock for {resolved} after {timeout:.1f}s"
+                        )
+                    time.sleep(poll_interval)
+            yield
+        finally:
+            if locked:
+                try:
+                    fh.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+def _update_manifest_record_locked(
+    reg_path: pathlib.Path,
+    *,
+    proj_id: str,
+    slot: str,
+    rec: dict[str, Any],
+) -> None:
+    """Atomically upsert `rec` by `slot` in `reg_path` under cross-process lock."""
+    with _manifest_file_lock(reg_path):
+        if reg_path.is_file():
+            loaded = json.loads(reg_path.read_text(encoding="utf-8-sig"))
+            reg = loaded if isinstance(loaded, dict) else {"project_id": proj_id, "conversations": []}
+        else:
+            reg = {"project_id": proj_id, "conversations": []}
+        if not reg.get("project_id") and proj_id:
+            reg["project_id"] = proj_id
+        convs = _safe_list(reg.get("conversations"))
+        updated_convs: list[dict[str, Any]] = []
+        replaced = False
+        for c in convs:
+            if not isinstance(c, dict):
+                continue
+            if c.get("slot") == slot:
+                if not replaced:
+                    updated_convs.append(rec)
+                    replaced = True
+                continue
+            updated_convs.append(c)
+        if not replaced:
+            updated_convs.append(rec)
+        reg["conversations"] = updated_convs
+        _atomic_write_json(reg_path, reg)
 VALID_BUS_LEVELS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "worker")
 VALID_DELEGATION_MODES: frozenset[str] = frozenset({"direct_sniper", "mode_a", "mode_b", "hybrid", "none"})
-VALID_GRAVEYARD_TRUST_TIERS: frozenset[str] = frozenset({"receipt_verified", "unverified_note"})
 
 
 def normalize_bus_level(raw: str | None, default: str = "l0") -> str:
@@ -187,7 +400,7 @@ def _enforce_gh_issue_binding(
         raise ValueError(
             f"Refusing to launch {norm_lvl.upper()} slot {slot!r} without GitHub Issue binding "
             f"(missing {' and '.join(missing)}; `github.repo={gh_repo!r}`). "
-            "Plan on GitHub Epics & Sub-Issues via `gh_board.py` first and pass `--epic <N> --issue <M>` "
+            "Plan on GitHub Epics & Sub-Issues via `fractalpus board` first and pass `--epic <N> --issue <M>` "
             "(`epic_issue`/`ticket_issue` in manifest; for an L1 Epic owner you may pass `--epic <N> --issue <N>`), "
             "or pass `--no-gh-issue` strictly for repo-meta chores."
         )
@@ -225,7 +438,7 @@ def check_peer_swarm_fairness_from_issues(
                 f"Anti-hogging gate blocked launching {norm_lvl.upper()} slot {slot!r}: peer swarm {rep['name']!r} "
                 f"(`{rep['owner_label']}`) has only {rep['feature_count']}/{rep['min_ready_feature_tickets']} open first-class "
                 f"feature tickets (hygiene/docs grunt work excluded!). Curate & label `>={rep['min_ready_feature_tickets']}` "
-                f"high-agency `{rep['owner_label']}` feature tickets via `gh_board.py`{relay_note} BEFORE spawning more local shifts."
+                f"high-agency `{rep['owner_label']}` feature tickets via `fractalpus board`{relay_note} BEFORE spawning more local shifts."
             )
 
 
@@ -835,10 +1048,11 @@ def _verify_returned_model(
     allow_l0: bool = False,
     cwd: pathlib.Path | None = None,
 ) -> None:
+    conv_d = _safe_dict(conv)
     returned = str(
-        conv.get("model")
-        or conv.get("metadata", {}).get("model")
-        or conv.get("state", {}).get("model")
+        conv_d.get("model")
+        or _safe_dict(conv_d.get("metadata")).get("model")
+        or _safe_dict(conv_d.get("state")).get("model")
         or ""
     ).strip().lower()
     if not returned:
@@ -870,7 +1084,7 @@ def create_full_conversation(
     }
     # Never silently downgrade or retry on HTTP 5xx (risks duplicate children or unverified alias routing!)
     resp = call_cs("CreateConversation", payload)
-    conv = resp.get("conversation", resp)
+    conv = _safe_dict(resp.get("conversation")) if isinstance(resp, dict) and "conversation" in resp else _safe_dict(resp)
     _verify_returned_model(conv, model, allow_l0=allow_l0, cwd=cwd)
     return conv, model
 
@@ -934,7 +1148,7 @@ def _index_shift_card_to_central_dir(
     cid = str(card.get("conversation_id") or "").strip()
     if not cid or str(explicit_shifts_dir or "").strip():
         return written_cards
-    primary_root = _resolve_primary_repo_root(ws_root)
+    primary_root = _resolve_primary_repo_root(ws_root if ws_root is not None else pathlib.Path.cwd())
     if primary_root is None:
         return written_cards
     try:
@@ -969,9 +1183,12 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
     # Pre-flight owned_globs overlap check across active + candidate entries before launching any conversation.
     allow_overlap = bool(getattr(args, "allow_glob_overlap", False))
+    manifest_convs = _safe_list(manifest.get("conversations"))
     concurrent_entries: list[dict[str, Any]] = []
-    for entry in manifest["conversations"]:
-        is_target = not args.slot or entry["slot"] == args.slot
+    for entry in manifest_convs:
+        if not isinstance(entry, dict):
+            continue
+        is_target = not args.slot or entry.get("slot") == args.slot
         is_active = bool(entry.get("conversation_id")) and str(entry.get("status") or "").strip().lower() not in TERMINAL_SHIFT_STATUSES
         if is_active or is_target:
             cand_entry = dict(entry)
@@ -992,7 +1209,9 @@ def cmd_launch(args: argparse.Namespace) -> int:
             return 2
 
     launched = 0
-    for entry in manifest["conversations"]:
+    for entry in manifest_convs:
+        if not isinstance(entry, dict):
+            continue
         if args.slot and entry["slot"] != args.slot:
             continue
         if entry.get("conversation_id") and not args.force_relaunch:
@@ -1099,7 +1318,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             entry["parent_issue"] = parent_issue_val
         if no_gh:
             entry["no_gh_issue"] = True
-        _atomic_write_json(spec_path, manifest)
+        _update_manifest_record_locked(spec_path, proj_id=proj_id, slot=entry["slot"], rec=entry)
 
         # Auto-hand per-shift DRY PCP card bound to this exact conversation_id
         card_out = out_dir / "pcp_card.json"
@@ -1130,7 +1349,12 @@ def cmd_launch(args: argparse.Namespace) -> int:
             ws_root=resolved_cwd,
             explicit_shifts_dir=str(args.shifts_dir or ""),
         )
-        card_extra: dict[str, Any] = {}
+        card_extra: dict[str, Any] = {
+            "model": used_model or resolved_model,
+            "requested_model": resolved_model,
+            "effective_model_arg": used_model,
+            "launch_utc": entry["launch_utc"],
+        }
         if pcp_engine.normalize_level(pcp_level) != norm_bus_lvl:
             card_extra["level"] = pcp_level
         if pcp_role != pcp_engine_role:
@@ -1149,8 +1373,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
         entry["pcp_card_indices"] = [str(p) for p in written_cards]
 
         launched += 1
-        _atomic_write_json(spec_path, manifest)
-        run_state = conv.get("state", {}).get("runState", "UNKNOWN")
+        _update_manifest_record_locked(spec_path, proj_id=proj_id, slot=entry["slot"], rec=entry)
+        run_state = _safe_dict(conv.get("state")).get("runState", "UNKNOWN")
         print(f"[launched] {entry['slot']} | id={cid} | model={used_model} | pcp={pcp_level}/{pcp_role} | runState={run_state}", flush=True)
 
     print(f"[done] launched={launched} manifest={spec_path}", flush=True)
@@ -1193,9 +1417,11 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     if owned_globs and args.registry_json:
         reg_path_check = pathlib.Path(args.registry_json).resolve()
         if reg_path_check.is_file():
-            reg_existing = json.loads(reg_path_check.read_text(encoding="utf-8-sig"))
+            with _manifest_file_lock(reg_path_check):
+                reg_existing = _safe_dict(json.loads(reg_path_check.read_text(encoding="utf-8-sig")))
             existing_entries = [
-                c for c in reg_existing.get("conversations", []) if c.get("slot") != args.slot
+                c for c in _safe_list(reg_existing.get("conversations"))
+                if isinstance(c, dict) and c.get("slot") != args.slot
             ]
             candidate_entry = {"slot": args.slot, "owned_globs": owned_globs, "status": "launching"}
             assert_no_owned_glob_overlaps(
@@ -1205,6 +1431,13 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
 
     if bool(getattr(args, "auto_role_layer", False)):
         brief_text = build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
+    scar_block = format_scars_for_launch(
+        resolved_cwd or pathlib.Path.cwd(),
+        owned_globs=owned_globs,
+        tags=tags,
+    )
+    if scar_block:
+        brief_text = f"{brief_text}\n\n{scar_block}\n"
 
     parent_issue_val = str(getattr(args, "parent_issue", "") or "").strip()
     raw_epic = str(args.epic or "").strip()
@@ -1252,9 +1485,12 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         raise RuntimeError(f"CreateConversation returned no id: {conv}")
 
     # Persist conversation_id into registry_json IMMEDIATELY before shift-card minting (Astra P1 #11!)
+    pcp_parent = str(args.parent_cid or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
+    launch_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     rec: dict[str, Any] = {
         "slot": args.slot,
         "title": args.title,
+        "model": used_model or resolved_model,
         "requested_model": resolved_model,
         "effective_model_arg": used_model,
         "tags": tags,
@@ -1262,8 +1498,10 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         "output_dir": str(out_dir),
         "done_sentinel": str(out_dir / "DONE.json"),
         "deliverable_path": str(out_dir / "deliverable.md"),
-        "launch_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "launch_utc": launch_utc,
     }
+    if pcp_parent:
+        rec["parent_conversation_id"] = pcp_parent
     if owned_globs:
         rec["owned_globs"] = owned_globs
     if is_sniper:
@@ -1275,11 +1513,8 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         rec["no_gh_issue"] = True
     if args.registry_json:
         reg_path = pathlib.Path(args.registry_json).resolve()
-        reg = json.loads(reg_path.read_text(encoding="utf-8-sig")) if reg_path.is_file() else {"project_id": proj_id, "conversations": []}
-        reg["conversations"] = [c for c in reg["conversations"] if c.get("slot") != args.slot] + [rec]
-        _atomic_write_json(reg_path, reg)
+        _update_manifest_record_locked(reg_path, proj_id=proj_id, slot=args.slot, rec=rec)
 
-    pcp_parent = args.parent_cid or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
     card_out = out_dir / "pcp_card.json"
     card_obj, written_cards = pcp_engine.mint_shift_card(
         conversation_id=cid,
@@ -1308,7 +1543,14 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         ws_root=resolved_cwd,
         explicit_shifts_dir=str(args.shifts_dir or ""),
     )
-    card_extra: dict[str, Any] = {}
+    card_extra: dict[str, Any] = {
+        "model": used_model or resolved_model,
+        "requested_model": resolved_model,
+        "effective_model_arg": used_model,
+        "launch_utc": launch_utc,
+    }
+    if pcp_parent:
+        card_extra["parent_conversation_id"] = pcp_parent
     if pcp_engine.normalize_level(pcp_level) != norm_bus_lvl:
         card_extra["level"] = pcp_level
     if pcp_role != pcp_engine_role:
@@ -1327,9 +1569,7 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     rec["pcp_card_indices"] = [str(p) for p in written_cards]
     if args.registry_json:
         reg_path = pathlib.Path(args.registry_json).resolve()
-        reg = json.loads(reg_path.read_text(encoding="utf-8-sig")) if reg_path.is_file() else {"project_id": proj_id, "conversations": []}
-        reg["conversations"] = [c for c in reg["conversations"] if c.get("slot") != args.slot] + [rec]
-        _atomic_write_json(reg_path, reg)
+        _update_manifest_record_locked(reg_path, proj_id=proj_id, slot=args.slot, rec=rec)
 
     print(json.dumps(rec), flush=True)
     return 0
@@ -1361,7 +1601,44 @@ def _is_retired_card(card: dict[str, Any]) -> bool:
     if not isinstance(card, dict):
         return False
     status = str(card.get("status") or "").strip().lower()
-    return status == "retired" or bool(card.get("retired_utc")) or bool(card.get("archived"))
+    return (
+        status == "retired"
+        or bool(card.get("retired"))
+        or bool(card.get("retired_utc"))
+        or bool(card.get("archived"))
+        or _is_shift_ended_title(card.get("title"))
+    )
+
+
+def _is_stale_age_card(
+    card: dict[str, Any],
+    *,
+    max_age_hours: float | None,
+    now_dt: datetime | None = None,
+) -> bool:
+    """Return True if a card has a parseable timestamp strictly older than `max_age_hours`."""
+    if max_age_hours is None or max_age_hours <= 0 or not isinstance(card, dict):
+        return False
+    ref_dt = now_dt or datetime.now(timezone.utc)
+    for key in ("updated_utc", "launch_utc", "created_utc"):
+        raw = card.get(key)
+        if not _is_nonempty_str(raw):
+            continue
+        parsed = _parse_iso_utc(str(raw))
+        if parsed is not None:
+            return (ref_dt - parsed).total_seconds() > (float(max_age_hours) * 3600.0)
+    return False
+
+
+def _extract_issue_label(entry: dict[str, Any], card: dict[str, Any]) -> str:
+    for src in (entry, card):
+        if not isinstance(src, dict):
+            continue
+        for key in ("ticket_issue", "gh_issue", "issue", "epic_issue", "gh_epic"):
+            val = str(src.get(key) or "").strip().lstrip("#")
+            if val:
+                return val
+    return ""
 
 
 def _load_shift_cards_map(shifts_dir: pathlib.Path | None) -> dict[str, dict[str, Any]]:
@@ -1438,25 +1715,34 @@ def _build_status_tree(
     *,
     shifts_dir: pathlib.Path | None = None,
     include_retired: bool = False,
+    max_age_hours: float | None = None,
 ) -> dict[str, Any]:
-    """Build a hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3) from manifest + shift cards."""
+    """Build a hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3) iteratively from manifest + shift cards."""
     cards_by_cid = _load_shift_cards_map(shifts_dir)
+    manifest_d = _safe_dict(manifest)
+    now_dt = datetime.now(timezone.utc)
 
     manifest_parent = str(
-        manifest.get("parent_conversation_id") or manifest.get("parent_cid") or ""
+        manifest_d.get("parent_conversation_id") or manifest_d.get("parent_cid") or ""
     ).strip()
 
     nodes: dict[str, dict[str, Any]] = {}
-    anon_nodes: list[dict[str, Any]] = []
+    extra_nodes: list[dict[str, Any]] = []
 
     def _node_from_entry(e: dict[str, Any]) -> dict[str, Any] | None:
         cid = str(e.get("conversation_id") or "").strip()
-        card = cards_by_cid.get(cid, {}) if cid else {}
+        card = _safe_dict(cards_by_cid.get(cid)) if cid else {}
         is_retired = _is_retired_card(e) or _is_retired_card(card)
         if is_retired and not include_retired:
             return None
+        if not include_retired and max_age_hours is not None and max_age_hours > 0:
+            # Prefer entry timestamp when present, otherwise fall back to card timestamp.
+            has_entry_ts = any(_is_nonempty_str(e.get(k)) for k in ("updated_utc", "launch_utc", "created_utc"))
+            age_src = e if has_entry_ts else card
+            if _is_stale_age_card(age_src, max_age_hours=max_age_hours, now_dt=now_dt):
+                return None
         slot = str(e.get("slot") or card.get("slot") or "").strip()
-        tags = list(e.get("tags") or [])
+        tags = list(_safe_list(e.get("tags")))
         title = str(e.get("title") or card.get("title") or "")
         inf_lvl, inf_role = _infer_level_and_role(slot=slot, tags=tags, title=title)
         raw_lvl = str(e.get("pcp_level") or e.get("level") or card.get("level") or inf_lvl).strip()
@@ -1475,7 +1761,7 @@ def _build_status_tree(
         dp = pathlib.Path(e["done_sentinel"]) if e.get("done_sentinel") else (
             pathlib.Path(card["done_sentinel"]) if card.get("done_sentinel") else None
         )
-        done_ok, done_state = (
+        done_ok, _ = (
             _check_matching_done_sentinel(dp, expected_cid=cid, expected_slot=slot)
             if (dp and cid)
             else (False, "missing")
@@ -1502,12 +1788,14 @@ def _build_status_tree(
         steps = _resolve_live_steps(cid, card=card, entry=e)
         watchdog_zone = _compute_watchdog_zone(steps)
         model = _resolve_entry_model(e, card)
+        issue = _extract_issue_label(e, card)
         return {
             "conversation_id": cid,
             "slot": slot,
             "level": lvl_disp,
             "role": role,
             "model": model,
+            "issue": issue,
             "status": status,
             "parent_conversation_id": parent_cid,
             "parent_cid": parent_cid,
@@ -1518,26 +1806,30 @@ def _build_status_tree(
             "children": [],
         }
 
-    for e in manifest.get("conversations", []):
+    for e in _safe_list(manifest_d.get("conversations")):
         if not isinstance(e, dict):
             continue
         node = _node_from_entry(e)
         if node is None:
             continue
-        if node["conversation_id"]:
-            nodes[node["conversation_id"]] = node
+        cid = node["conversation_id"]
+        if cid and cid not in nodes:
+            nodes[cid] = node
         else:
-            anon_nodes.append(node)
+            # Keep duplicate CIDs and anonymous entries instead of silently dropping them.
+            extra_nodes.append(node)
 
     # Pull in descendant shift cards from shifts_dir (supports discovering L2/L3 cards under manifest L1/L2s).
     added = True
     while added:
         added = False
         for card_cid, card in cards_by_cid.items():
-            if card_cid in nodes:
+            if card_cid in nodes or not isinstance(card, dict):
                 continue
             is_retired = _is_retired_card(card)
             if is_retired and not include_retired:
+                continue
+            if not include_retired and _is_stale_age_card(card, max_age_hours=max_age_hours, now_dt=now_dt):
                 continue
             parent_cid = str(card.get("parent_conversation_id") or "").strip()
             if parent_cid and parent_cid in nodes:
@@ -1567,6 +1859,7 @@ def _build_status_tree(
                     "level": lvl_disp,
                     "role": role,
                     "model": model,
+                    "issue": _extract_issue_label({}, card),
                     "status": status,
                     "parent_conversation_id": eff_parent,
                     "parent_cid": eff_parent,
@@ -1578,7 +1871,7 @@ def _build_status_tree(
                 }
                 added = True
 
-    all_nodes = list(nodes.values()) + anon_nodes
+    all_nodes = list(nodes.values()) + extra_nodes
     children_map: dict[str, list[dict[str, Any]]] = {}
     roots: list[dict[str, Any]] = []
     for node in all_nodes:
@@ -1594,35 +1887,45 @@ def _build_status_tree(
     roots.sort(key=_sort_key)
     max_depth = 0
     total_nodes = 0
-    visited: set[str] = set()
+    visited_obj_ids: set[int] = set()
+    expanded_parent_cids: set[str] = set()
 
-    def _assign(node: dict[str, Any], depth: int) -> None:
+    def _assign_iterative(start_node: dict[str, Any], start_depth: int) -> None:
         nonlocal max_depth, total_nodes
-        cid = node["conversation_id"]
-        if cid:
-            if cid in visited:
-                return
-            visited.add(cid)
-        node["depth"] = depth
-        if depth > max_depth:
-            max_depth = depth
-        total_nodes += 1
-        kids = [
-            k for k in sorted(children_map.get(cid, []), key=_sort_key)
-            if not k["conversation_id"] or k["conversation_id"] not in visited
-        ] if cid else []
-        node["children"] = kids
-        for kid in kids:
-            _assign(kid, depth + 1)
+        stack: list[tuple[dict[str, Any], int]] = [(start_node, start_depth)]
+        queued_obj_ids: set[int] = {id(start_node)}
+        while stack:
+            node, depth = stack.pop()
+            nid = id(node)
+            if nid in visited_obj_ids:
+                continue
+            visited_obj_ids.add(nid)
+            node["depth"] = depth
+            if depth > max_depth:
+                max_depth = depth
+            total_nodes += 1
+            cid = node["conversation_id"]
+            if cid and cid not in expanded_parent_cids:
+                expanded_parent_cids.add(cid)
+                kids = [
+                    k for k in sorted(children_map.get(cid, []), key=_sort_key)
+                    if id(k) not in visited_obj_ids and id(k) not in queued_obj_ids
+                ]
+            else:
+                kids = []
+            node["children"] = kids
+            for kid in reversed(kids):
+                queued_obj_ids.add(id(kid))
+                stack.append((kid, depth + 1))
 
     for root in roots:
-        _assign(root, 0)
+        _assign_iterative(root, 0)
 
     # Guard against pure parent cycles with no root: break any unvisited nodes into roots.
-    for node in sorted(nodes.values(), key=_sort_key):
-        if node["conversation_id"] not in visited:
+    for node in sorted(all_nodes, key=_sort_key):
+        if id(node) not in visited_obj_ids:
             roots.append(node)
-            _assign(node, 0)
+            _assign_iterative(node, 0)
 
     return {
         "roots": roots,
@@ -1631,11 +1934,48 @@ def _build_status_tree(
     }
 
 
+def _render_status_tree_ascii(tree: dict[str, Any]) -> str:
+    """Render a compact 1-line-per-node ASCII status tree iteratively."""
+    roots = _safe_list(_safe_dict(tree).get("roots"))
+    if not roots:
+        return "(no active shifts)"
+    lines: list[str] = []
+    # Stack items: (node, prefix, is_last, is_root)
+    stack: list[tuple[dict[str, Any], str, bool, bool]] = []
+    for i in range(len(roots) - 1, -1, -1):
+        if isinstance(roots[i], dict):
+            stack.append((roots[i], "", i == len(roots) - 1, True))
+    seen: set[int] = set()
+    while stack:
+        node, prefix, is_last, is_root = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        slot = str(node.get("slot") or node.get("conversation_id") or "<unnamed>")
+        lvl = str(node.get("level") or "?")
+        role = str(node.get("role") or "?")
+        zone = str(node.get("watchdog_zone") or "UNKNOWN")
+        steps = node.get("steps")
+        steps_str = str(int(steps)) if _is_finite_num(steps) else "-"
+        issue_raw = str(node.get("issue") or "").strip().lstrip("#")
+        issue_str = f"#{issue_raw}" if issue_raw else "#-"
+        connector = "" if is_root else ("`-- " if is_last else "|-- ")
+        lines.append(f"{prefix}{connector}{slot} | {lvl}/{role} | {zone} {steps_str} | {issue_str}")
+        child_prefix = "" if is_root else (prefix + ("    " if is_last else "|   "))
+        kids = [k for k in _safe_list(node.get("children")) if isinstance(k, dict)]
+        for i in range(len(kids) - 1, -1, -1):
+            stack.append((kids[i], child_prefix, i == len(kids) - 1, False))
+    return "\n".join(lines)
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     raw_manifest = str(getattr(args, "manifest", "") or "").strip()
-    include_retired = bool(getattr(args, "include_retired", False))
+    include_retired = bool(getattr(args, "include_retired", False) or getattr(args, "all", False))
+    max_age_arg = getattr(args, "max_age_hours", 24.0)
+    max_age_hours: float | None = None if include_retired else (float(max_age_arg) if max_age_arg is not None else 24.0)
     if raw_manifest:
-        manifest = json.loads(pathlib.Path(raw_manifest).resolve().read_text(encoding="utf-8-sig"))
+        loaded = json.loads(pathlib.Path(raw_manifest).resolve().read_text(encoding="utf-8-sig"))
+        manifest = loaded if isinstance(loaded, dict) else {"conversations": []}
     else:
         manifest = {"conversations": []}
     shifts_dir = _resolve_shifts_dir_for_manifest(
@@ -1645,32 +1985,45 @@ def cmd_status(args: argparse.Namespace) -> int:
     )
     cards_by_cid = _load_shift_cards_map(shifts_dir)
     if not raw_manifest:
+        now_dt = datetime.now(timezone.utc)
+        is_tree = bool(getattr(args, "tree", False))
         entries = [
             card for card in sorted(
                 cards_by_cid.values(),
                 key=lambda c: (str(c.get("slot") or ""), str(c.get("conversation_id") or "")),
             )
-            if include_retired or not _is_retired_card(card)
+            if include_retired or (
+                not _is_retired_card(card)
+                and (not is_tree or not _is_stale_age_card(card, max_age_hours=max_age_hours, now_dt=now_dt))
+            )
         ]
         manifest["conversations"] = entries
     if bool(getattr(args, "tree", False)):
-        tree = _build_status_tree(manifest, shifts_dir=shifts_dir, include_retired=include_retired)
-        print(json.dumps(tree, indent=2), flush=True)
+        tree = _build_status_tree(
+            manifest,
+            shifts_dir=shifts_dir,
+            include_retired=include_retired,
+            max_age_hours=max_age_hours,
+        )
+        if bool(getattr(args, "json", False)) and not bool(getattr(args, "ascii", False)):
+            print(json.dumps(tree, indent=2), flush=True)
+        else:
+            print(_render_status_tree_ascii(tree), flush=True)
         return 0
     manifest_parent = str(
         manifest.get("parent_conversation_id") or manifest.get("parent_cid") or ""
     ).strip()
     rows = []
-    for e in manifest.get("conversations", []):
+    for e in _safe_list(manifest.get("conversations")):
         if not isinstance(e, dict):
             continue
         cid = str(e.get("conversation_id") or "").strip()
-        card = cards_by_cid.get(cid, {}) if cid else {}
+        card = _safe_dict(cards_by_cid.get(cid)) if cid else {}
         is_retired = _is_retired_card(e) or _is_retired_card(card)
         if is_retired and not include_retired:
             continue
         slot = str(e.get("slot") or card.get("slot") or "").strip()
-        tags = list(e.get("tags") or [])
+        tags = list(_safe_list(e.get("tags")))
         title = str(e.get("title") or card.get("title") or "")
         inf_lvl, inf_role = _infer_level_and_role(slot=slot, tags=tags, title=title)
         raw_lvl = str(e.get("pcp_level") or e.get("level") or card.get("level") or inf_lvl).strip()
@@ -1732,372 +2085,26 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def _has_recent_brain_or_swarm_activity(cid: str, *, grace_seconds: float = 900.0) -> bool:
-    """Detect active `/swarm` workers or background tasks under `brain/<cid>` while coordinator is IDLE."""
-    if not cid:
-        return False
-    app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
-    roots = [pathlib.Path(app_data)] if app_data else []
-    roots.append(pathlib.Path.home() / ".gemini" / "antigravity")
-    now = time.time()
-    for root in roots:
-        brain_dir = root / "brain" / cid / ".system_generated"
-        swarm_dir = brain_dir / "swarm"
-        if not swarm_dir.is_dir():
-            continue
-        newest = 0.0
-        for sub in (swarm_dir, brain_dir / "logs", brain_dir / "tasks"):
-            if not sub.is_dir():
-                continue
-            try:
-                newest = max(newest, sub.stat().st_mtime)
-                for child in sub.iterdir():
-                    try:
-                        newest = max(newest, child.stat().st_mtime)
-                    except OSError:
-                        pass
-            except OSError:
-                pass
-        if newest > 0 and (now - newest) <= grace_seconds:
-            return True
-    return False
-
-
-def _safe_cid(conversation_id: str) -> str:
-    """Sanitize conversation_id for safe state/sidecar filenames (matches pcp_recovery_hook.py)."""
-    cid = str(conversation_id or "default").strip() or "default"
-    return "".join(ch for ch in cid if ch.isalnum() or ch in ("-", "_"))[:64] or "default"
-
-
-_TELEMETRY_INT_KEYS = ("compactions", "steps", "ops_steps", "strategy_steps")
-_TELEMETRY_BOOL_KEYS = ("ci_caught", "ci_failed", "ci_passed")
-_STEPS_REASON_RE = re.compile(r"\bsteps\s*=\s*(\d+)\b", re.IGNORECASE)
-
-
-def _is_finite_num(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
-
-
-def _parse_optional_bool(raw: str) -> bool:
-    low = str(raw or "").strip().lower()
-    if low == "true":
-        return True
-    if low == "false":
-        return False
-    raise argparse.ArgumentTypeError(f"Expected 'true' or 'false', got {raw!r}.")
-
-
-def _add_telemetry_cli_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--artifact-dir", default="", help="Optional artifact directory for locating scratch/.pcp_state.json")
-    parser.add_argument("--steps", type=int, default=None, help="Explicit total steps telemetry override")
-    parser.add_argument("--ops-steps", type=int, default=None, help="Explicit ops steps telemetry override")
-    parser.add_argument("--strategy-steps", type=int, default=None, help="Explicit strategy steps telemetry override")
-    parser.add_argument("--compactions", type=int, default=None, help="Explicit compactions telemetry override")
-    parser.add_argument("--ci-caught", type=_parse_optional_bool, default=None, metavar="{true,false}", help="Explicit ci_caught telemetry override")
-    parser.add_argument("--ci-failed", type=_parse_optional_bool, default=None, metavar="{true,false}", help="Explicit ci_failed telemetry override")
-    parser.add_argument("--ci-passed", type=_parse_optional_bool, default=None, metavar="{true,false}", help="Explicit ci_passed telemetry override")
-
-
-def _extract_telemetry_overrides(args: argparse.Namespace) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for key in _TELEMETRY_INT_KEYS:
-        val = getattr(args, key, None)
-        if _is_finite_num(val):
-            out[key] = int(val)
-    for key in _TELEMETRY_BOOL_KEYS:
-        val = getattr(args, key, None)
-        if isinstance(val, bool):
-            out[key] = val
-    return out
-
-
-def _read_json_dict_quiet(path: pathlib.Path) -> dict[str, Any] | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, TypeError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _extract_valid_telemetry(data: dict[str, Any]) -> dict[str, Any]:
-    """Extract only real observed telemetry fields (strict anti-fabrication)."""
-    out: dict[str, Any] = {}
-    for key in ("compactions", "steps"):
-        val = data.get(key)
-        if _is_finite_num(val):
-            out[key] = int(val)
-    ops_val = data.get("ops_steps")
-    strat_val = data.get("strategy_steps")
-    if _is_finite_num(ops_val) and _is_finite_num(strat_val):
-        ops_int = int(ops_val)
-        strat_int = int(strat_val)
-        if ops_int + strat_int > 0:
-            out["ops_steps"] = ops_int
-            out["strategy_steps"] = strat_int
-    for key in _TELEMETRY_BOOL_KEYS:
-        val = data.get(key)
-        if isinstance(val, bool):
-            out[key] = val
-    return out
-
-
-def load_pcp_telemetry(
-    conversation_id: str,
-    *,
-    search_dirs: list[pathlib.Path] | None = None,
-    artifact_dir: str = "",
-) -> dict[str, Any]:
-    """Load real observed PCP recovery telemetry for `conversation_id` (first matching JSON wins)."""
-    cid = str(conversation_id or "").strip()
-    if not cid:
-        return {}
-    safe_cid = _safe_cid(cid)
-    candidates: list[pathlib.Path] = []
-    if str(artifact_dir or "").strip():
-        candidates.append(pathlib.Path(artifact_dir) / "scratch" / ".pcp_state.json")
-    app_data = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
-    brain_roots: list[pathlib.Path] = [pathlib.Path(app_data)] if app_data else []
-    brain_roots.append(pathlib.Path.home() / ".gemini" / "antigravity")
-    for root in brain_roots:
-        p = root / "brain" / safe_cid / "scratch" / ".pcp_state.json"
-        if p.is_file():
-            candidates.append(p)
-    candidates.append(pathlib.Path(tempfile.gettempdir()) / f"fractalpus_pcp_state_{safe_cid}.json")
-
-    for path in candidates:
-        if not path.is_file():
-            continue
-        data = _read_json_dict_quiet(path)
-        if data is None:
-            continue
-        file_cid = str(data.get("conversation_id") or "").strip()
-        if file_cid != cid:
-            continue
-        return _extract_valid_telemetry(data)
-
-    for d in (search_dirs or []):
-        if d is None:
-            continue
-        sidecar = pathlib.Path(d) / f"manifest_telemetry_{safe_cid}.json"
-        if not sidecar.is_file():
-            continue
-        data = _read_json_dict_quiet(sidecar)
-        if data is None:
-            continue
-        convs = data.get("conversations")
-        if not isinstance(convs, list):
-            continue
-        for entry in convs:
-            if not isinstance(entry, dict):
-                continue
-            if str(entry.get("conversation_id") or "").strip() == cid:
-                return _extract_valid_telemetry(entry)
-    return {}
-
-
-def _merge_telemetry(
-    target: dict[str, Any],
-    source: dict[str, Any],
-    overrides: dict[str, Any] | None = None,
-) -> list[str]:
-    """Fill missing keys from `source` without clobbering, then apply explicit `overrides`."""
-    changed: list[str] = []
-    for key, val in source.items():
-        if val is None:
-            continue
-        if key not in target or target[key] is None:
-            target[key] = val
-            if key not in changed:
-                changed.append(key)
-    for key, val in (overrides or {}).items():
-        if val is None:
-            continue
-        if key not in target or target[key] != val or type(target[key]) is not type(val):
-            target[key] = val
-            if key not in changed:
-                changed.append(key)
-    return changed
-
-
-def _aggregate_child_telemetry(
-    children: list[dict[str, Any]],
-    *,
-    artifact_dir: str = "",
-) -> tuple[dict[str, Any], int]:
-    """Aggregate child telemetry across DONE.json + PCP state without fabricating missing metrics."""
-    num_buckets: dict[str, list[int]] = {k: [] for k in _TELEMETRY_INT_KEYS}
-    bool_buckets: dict[str, list[bool]] = {k: [] for k in _TELEMETRY_BOOL_KEYS}
-    children_reported = 0
-
-    for child in children:
-        cid = str(child.get("conversation_id") or "").strip()
-        raw_dp = str(child.get("done_sentinel") or "").strip()
-        done_path = pathlib.Path(raw_dp) if raw_dp else None
-        child_tel: dict[str, Any] = {}
-        if done_path is not None and done_path.is_file():
-            done_data = _read_json_dict_quiet(done_path)
-            if done_data is not None:
-                done_cid = str(done_data.get("conversation_id") or "").strip()
-                if not cid or done_cid == cid:
-                    child_tel = _extract_valid_telemetry(done_data)
-        search_dirs = [done_path.parent] if done_path is not None else []
-        if cid:
-            pcp_tel = load_pcp_telemetry(cid, search_dirs=search_dirs, artifact_dir=artifact_dir)
-            _merge_telemetry(child_tel, pcp_tel)
-        if not child_tel:
-            continue
-        children_reported += 1
-        for key in _TELEMETRY_INT_KEYS:
-            if key in child_tel and _is_finite_num(child_tel[key]):
-                num_buckets[key].append(int(child_tel[key]))
-        for key in _TELEMETRY_BOOL_KEYS:
-            if key in child_tel and isinstance(child_tel[key], bool):
-                bool_buckets[key].append(child_tel[key])
-
-    agg: dict[str, Any] = {}
-    for key in _TELEMETRY_INT_KEYS:
-        if num_buckets[key]:
-            agg[key] = sum(num_buckets[key])
-    if bool_buckets["ci_failed"]:
-        agg["ci_failed"] = any(bool_buckets["ci_failed"])
-    if bool_buckets["ci_caught"]:
-        agg["ci_caught"] = any(bool_buckets["ci_caught"])
-    if bool_buckets["ci_passed"]:
-        agg["ci_passed"] = all(bool_buckets["ci_passed"])
-    return agg, children_reported
-
-
 def _active_child_conversations(parent_cid: str, shifts_dir: pathlib.Path | None) -> list[str]:
-    """Return active child conversation IDs whose shift card names `parent_cid` as parent."""
-    pcid = str(parent_cid or "").strip()
-    if not pcid or shifts_dir is None or not shifts_dir.is_dir():
-        return []
-    active: list[str] = []
-    try:
-        card_paths = sorted(shifts_dir.glob("*.json"))
-    except OSError:
-        return []
-    for card_path in card_paths:
-        card = _read_json_dict_quiet(card_path)
-        if card is None:
-            continue
-        if str(card.get("parent_conversation_id") or "").strip() != pcid:
-            continue
-        status = str(card.get("status") or "").strip().lower()
-        if status in TERMINAL_SHIFT_STATUSES or bool(card.get("retired_utc")):
-            continue
-        child_cid = str(card.get("conversation_id") or card_path.stem).strip()
-        child_slot = str(card.get("slot") or "").strip()
-        raw_dp = str(card.get("done_sentinel") or "").strip()
-        if raw_dp:
-            dp = pathlib.Path(raw_dp)
-            if dp.is_file():
-                done_ok, _ = _check_matching_done_sentinel(
-                    dp,
-                    expected_cid=child_cid,
-                    expected_slot=child_slot,
-                )
-                if done_ok:
-                    continue
-        if child_cid:
-            active.append(child_cid)
-    return active
+    return org_bus_supervisor._active_child_conversations(
+        parent_cid,
+        shifts_dir,
+        check_done_fn=_check_matching_done_sentinel,
+    )
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
-    spec_path = pathlib.Path(args.manifest).resolve()
-    manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
-    entries = [e for e in manifest["conversations"] if e.get("conversation_id")]
-    if args.slots:
-        wanted = {s.strip() for s in args.slots.split(",") if s.strip()}
-        entries = [e for e in entries if e["slot"] in wanted]
-    if not entries:
-        print("[watch] No launched conversations found in manifest.", flush=True)
-        return 1
-
-    raw_shifts_dir = str(getattr(args, "shifts_dir", "") or manifest.get("shifts_dir") or "").strip()
-    repo_root_hint = str(manifest.get("repo_root") or "").strip()
-    ws_hint = pathlib.Path(repo_root_hint) if repo_root_hint else None
-    if raw_shifts_dir:
-        shifts_dir: pathlib.Path | None = pathlib.Path(raw_shifts_dir).resolve()
-    else:
-        try:
-            paths_cfg = config_loader.resolve_paths(ws_hint)
-            sdir_cfg = str(paths_cfg.get("shifts_dir") or "").strip()
-            shifts_dir = pathlib.Path(sdir_cfg).resolve() if sdir_cfg else pcp_engine.resolve_shifts_dir(ws_hint)
-        except Exception:
-            shifts_dir = pcp_engine.resolve_shifts_dir(ws_hint)
-    only_done = bool(getattr(args, "only_done", False))
-
-    seen_running = {e["slot"]: False for e in entries}
-    idle_streaks = {e["slot"]: 0 for e in entries}
-    t0 = time.monotonic()
-    last_line = None
-    swarm_grace = getattr(args, "swarm_idle_grace", 900.0)
-
-    while True:
-        elapsed = time.monotonic() - t0
-        parts, newly_settled, finished_count, idle_no_done = [], [], 0, []
-        for e in entries:
-            slot, cid = e["slot"], e["conversation_id"]
-            st = get_conv_state(cid)
-            swarm_busy = (st == "IDLE") and _has_recent_brain_or_swarm_activity(cid, grace_seconds=swarm_grace)
-            children_busy = (st == "IDLE") and (not swarm_busy) and bool(_active_child_conversations(cid, shifts_dir))
-            if st == "RUNNING" or swarm_busy or children_busy:
-                if st == "RUNNING":
-                    seen_running[slot] = True
-                idle_streaks[slot] = 0
-            elif st == "IDLE" and (seen_running[slot] or elapsed >= 20.0):
-                idle_streaks[slot] += 1
-
-            raw_dp = str(e.get("done_sentinel") or "").strip()
-            if not raw_dp and e.get("output_dir"):
-                raw_dp = str(pathlib.Path(e["output_dir"]) / "DONE.json")
-            dp = pathlib.Path(raw_dp) if raw_dp else None
-            done_ok, done_state = (
-                _check_matching_done_sentinel(dp, expected_cid=cid, expected_slot=slot)
-                if dp is not None
-                else (False, "missing")
-            )
-
-            if done_ok:
-                finished_count += 1
-                tag = "DONE"
-                newly_settled.append((slot, cid, tag))
-            elif (not only_done) and idle_streaks[slot] >= 3:
-                finished_count += 1
-                tag = "IDLE_NO_DONE"
-                newly_settled.append((slot, cid, tag))
-                idle_no_done.append((slot, cid, done_state))
-            else:
-                if done_state in ("STALE_DONE", "INVALID_DONE"):
-                    tag = done_state
-                elif swarm_busy:
-                    tag = "swarm_active"
-                elif children_busy:
-                    tag = "children_active"
-                else:
-                    tag = "working"
-            parts.append(f"{slot}:{st}/{tag}")
-
-        line = " | ".join(parts)
-        if line != last_line:
-            print(f"[{elapsed:6.1f}s] {line}", flush=True)
-            last_line = line
-
-        if args.wake_mode == "all" and finished_count == len(entries):
-            if idle_no_done:
-                print(f"[WAKE_ALL_INCOMPLETE] Settled with idle_no_done={idle_no_done} all={newly_settled}", flush=True)
-                return 3
-            print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {newly_settled}", flush=True)
-            return 0
-        if args.wake_mode == "any" and newly_settled:
-            print(f"[WAKE_ANY] Settled: {newly_settled}", flush=True)
-            return 0
-        if elapsed >= args.max_wait:
-            print(f"[TIMEOUT] Reached max_wait={args.max_wait}s ({finished_count}/{len(entries)} settled)", flush=True)
-            return 2
-        time.sleep(args.interval)
+    return org_bus_supervisor.cmd_watch(
+        args,
+        get_conv_state_fn=get_conv_state,
+        has_recent_activity_fn=_has_recent_brain_or_swarm_activity,
+        active_children_fn=_active_child_conversations,
+        check_done_fn=_check_matching_done_sentinel,
+        sleep_fn=time.sleep,
+        monotonic_fn=time.monotonic,
+        normalize_glob_fn=normalize_owned_glob,
+        globs_overlap_fn=globs_may_overlap,
+    )
 
 
 def _stamp_retired_shift_cards(
@@ -2109,115 +2116,58 @@ def _stamp_retired_shift_cards(
     manifest_path: str = "",
     now_utc: str = "",
 ) -> list[str]:
-    """Locate and atomically stamp all shift cards associated with `cid` as retired."""
-    clean_cid = str(cid or "").strip()
-    if not clean_cid:
-        return []
-    ts = now_utc or _utc_now_iso()
-    manifest: dict[str, Any] = {}
-    if str(manifest_path or "").strip():
-        mp = pathlib.Path(str(manifest_path)).resolve()
-        if mp.is_file():
-            loaded = _read_json_dict_quiet(mp)
-            if isinstance(loaded, dict):
-                manifest = loaded
-
-    resolved_shifts_dir = _resolve_shifts_dir_for_manifest(
-        manifest,
+    return org_bus_supervisor._stamp_retired_shift_cards(
+        cid,
+        archived=archived,
         shifts_dir=shifts_dir,
         repo_root=repo_root,
+        manifest_path=manifest_path,
+        now_utc=now_utc,
+        resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
+        atomic_write_json_fn=_atomic_write_json,
     )
 
-    queue: list[pathlib.Path] = []
-    seen_keys: set[str] = set()
 
-    def _enqueue(raw_path: pathlib.Path | str) -> None:
-        if isinstance(raw_path, str):
-            if not raw_path.strip():
-                return
-            p = pathlib.Path(raw_path)
-        else:
-            p = raw_path
-        try:
-            resolved = p.resolve()
-        except OSError:
-            resolved = p
-        key = _norm_dedup_path_key(resolved)
-        if key not in seen_keys:
-            seen_keys.add(key)
-            queue.append(resolved)
+def prune_shift_cards(
+    *,
+    shifts_dir: str = "",
+    repo_root: str = "",
+    dry_run: bool = False,
+    now_utc: str = "",
+) -> dict[str, Any]:
+    return org_bus_supervisor.prune_shift_cards(
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
+        dry_run=dry_run,
+        now_utc=now_utc,
+        resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
+        is_retired_card_fn=_is_retired_card,
+        atomic_write_json_fn=_atomic_write_json,
+    )
 
-    def _enqueue_derived_from_record(rec: dict[str, Any]) -> None:
-        if _is_nonempty_str(rec.get("pcp_card_path")):
-            _enqueue(str(rec["pcp_card_path"]))
-        indices = rec.get("pcp_card_indices")
-        if isinstance(indices, list):
-            for idx_path in indices:
-                if _is_nonempty_str(idx_path):
-                    _enqueue(str(idx_path))
-        if _is_nonempty_str(rec.get("output_dir")):
-            _enqueue(pathlib.Path(str(rec["output_dir"])) / "pcp_card.json")
-        if _is_nonempty_str(rec.get("done_sentinel")):
-            _enqueue(pathlib.Path(str(rec["done_sentinel"])).parent / "pcp_card.json")
-        if _is_nonempty_str(rec.get("deliverable_path")):
-            _enqueue(pathlib.Path(str(rec["deliverable_path"])).parent / "pcp_card.json")
 
-    if resolved_shifts_dir is not None and resolved_shifts_dir.is_dir():
-        _enqueue(resolved_shifts_dir / f"{clean_cid}.json")
-        try:
-            card_files = sorted(resolved_shifts_dir.glob("*.json"))
-        except OSError:
-            card_files = []
-        for cp in card_files:
-            card = _read_json_dict_quiet(cp)
-            if card is None:
-                continue
-            if str(card.get("conversation_id") or "").strip() == clean_cid:
-                _enqueue(cp)
-
-    for entry in manifest.get("conversations", []):
-        if not isinstance(entry, dict):
-            continue
-        if str(entry.get("conversation_id") or "").strip() != clean_cid:
-            continue
-        for cand, _ in _collect_deduped_card_paths(entry, clean_cid, resolved_shifts_dir):
-            _enqueue(cand)
-        _enqueue_derived_from_record(entry)
-
-    updated_paths: list[str] = []
-    idx = 0
-    while idx < len(queue):
-        cp = queue[idx]
-        idx += 1
-        if not cp.is_file():
-            continue
-        card = _read_json_dict_quiet(cp)
-        if card is None:
-            continue
-        card_cid = str(card.get("conversation_id") or "").strip()
-        if card_cid and card_cid != clean_cid:
-            continue
-        _enqueue_derived_from_record(card)
-        updated_card = dict(card)
-        updated_card["status"] = "retired"
-        updated_card["retired_utc"] = ts
-        updated_card["archived"] = bool(archived)
-        updated_card["updated_utc"] = ts
-        _atomic_write_json(cp, updated_card)
-        updated_paths.append(str(cp))
-
-    return updated_paths
+def cmd_prune_cards(args: argparse.Namespace) -> int:
+    return org_bus_supervisor.cmd_prune_cards(
+        args,
+        resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
+        is_retired_card_fn=_is_retired_card,
+        atomic_write_json_fn=_atomic_write_json,
+    )
 
 
 def cmd_retire(args: argparse.Namespace) -> int:
-    d = call_cs("GetConversation", {"conversationId": args.conversation_id})
-    c = d.get("conversation", d)
-    old_title = c.get("annotations", {}).get("title") or c.get("state", {}).get("summary") or args.conversation_id
+    d = _safe_dict(call_cs("GetConversation", {"conversationId": args.conversation_id}))
+    c = _safe_dict(d.get("conversation")) if "conversation" in d else d
+    annotations = _safe_dict(c.get("annotations"))
+    state = _safe_dict(c.get("state"))
+    metadata = _safe_dict(c.get("metadata"))
+    old_title = str(annotations.get("title") or state.get("summary") or args.conversation_id)
     prefix = args.prefix or "[SHIFT-ENDED]"
     new_title = old_title if old_title.startswith(prefix) else f"{prefix} {old_title}"
-    old_tags = list(c.get("annotations", {}).get("tags") or c.get("metadata", {}).get("tags") or [])
+    old_tags = list(_safe_list(annotations.get("tags")) or _safe_list(metadata.get("tags")))
     if "shift-ended" not in old_tags:
         old_tags.append("shift-ended")
+    effective_archived = bool(args.archive) or bool(annotations.get("archived"))
     call_cs(
         "UpdateConversation",
         {
@@ -2225,7 +2175,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
             "annotations": {
                 "title": new_title,
                 "pinned": False,
-                "archived": bool(args.archive),
+                "archived": effective_archived,
                 "tags": old_tags,
             },
         },
@@ -2233,7 +2183,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
     now_utc = _utc_now_iso()
     cards_updated = _stamp_retired_shift_cards(
         args.conversation_id,
-        archived=bool(args.archive),
+        archived=effective_archived,
         shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
         repo_root=str(getattr(args, "repo_root", "") or ""),
         manifest_path=str(getattr(args, "manifest", "") or ""),
@@ -2244,7 +2194,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
             {
                 "retired": args.conversation_id,
                 "new_title": new_title,
-                "archived": bool(args.archive),
+                "archived": effective_archived,
                 "cards_updated": cards_updated,
                 "retired_utc": now_utc,
             }
@@ -2260,85 +2210,12 @@ def _resolve_shifts_dir_for_manifest(
     shifts_dir: str = "",
     repo_root: str = "",
 ) -> pathlib.Path | None:
-    raw_shifts_dir = str(shifts_dir or manifest.get("shifts_dir") or "").strip()
-    repo_root_hint = str(repo_root or manifest.get("repo_root") or "").strip()
-    ws_hint = pathlib.Path(repo_root_hint) if repo_root_hint else None
-    if raw_shifts_dir:
-        return pathlib.Path(raw_shifts_dir).resolve()
-    primary_root = _resolve_primary_repo_root(ws_hint)
-    effective_hint = primary_root if primary_root is not None else ws_hint
-    try:
-        paths_cfg = config_loader.resolve_paths(effective_hint)
-        sdir_cfg = str(paths_cfg.get("shifts_dir") or "").strip()
-        if sdir_cfg:
-            return pathlib.Path(sdir_cfg).resolve()
-        raw_ops = str(paths_cfg.get("ops_runtime_dir") or "").strip()
-        if raw_ops:
-            return (pathlib.Path(raw_ops) / "shifts").resolve()
-        return pcp_engine.resolve_shifts_dir(effective_hint)
-    except Exception:
-        return pcp_engine.resolve_shifts_dir(effective_hint)
-
-
-def _norm_dedup_path_key(path: pathlib.Path) -> str:
-    try:
-        return os.path.normcase(str(path.resolve()))
-    except OSError:
-        return os.path.normcase(os.path.abspath(str(path)))
-
-
-def _collect_deduped_card_paths(
-    entry: dict[str, Any],
-    cid: str,
-    shifts_dir: pathlib.Path | None,
-) -> list[tuple[pathlib.Path, bool]]:
-    """Return deduplicated (resolved_path, explicit) candidate shift card paths for an entry."""
-    raw_candidates: list[tuple[pathlib.Path, bool]] = []
-    if _is_nonempty_str(entry.get("pcp_card_path")):
-        raw_candidates.append((pathlib.Path(str(entry["pcp_card_path"])), True))
-    if _is_nonempty_str(entry.get("output_dir")):
-        raw_candidates.append((pathlib.Path(str(entry["output_dir"])) / "pcp_card.json", False))
-    indices = entry.get("pcp_card_indices")
-    if isinstance(indices, list):
-        for idx_path in indices:
-            if _is_nonempty_str(idx_path):
-                raw_candidates.append((pathlib.Path(str(idx_path)), True))
-    if shifts_dir is not None and cid:
-        raw_candidates.append((shifts_dir / f"{cid}.json", False))
-
-    deduped: list[tuple[pathlib.Path, bool]] = []
-    seen_idx: dict[str, int] = {}
-    for cand, explicit in raw_candidates:
-        try:
-            resolved = cand.resolve()
-        except OSError:
-            resolved = cand
-        key = _norm_dedup_path_key(resolved)
-        if key in seen_idx:
-            if explicit and not deduped[seen_idx[key]][1]:
-                deduped[seen_idx[key]] = (resolved, True)
-            continue
-        seen_idx[key] = len(deduped)
-        deduped.append((resolved, explicit))
-    return deduped
-
-
-def _format_rebind_notice(
-    *,
-    slot: str,
-    old_parent_cid: str,
-    new_parent_cid: str,
-    manifest_path: pathlib.Path | None,
-) -> str:
-    old_part = f"`{old_parent_cid}`" if old_parent_cid else "(unset)"
-    slot_part = f" for slot `{slot}`" if slot else ""
-    manifest_part = f"manifest: `{manifest_path}`" if manifest_path is not None else "auto-discovered"
-    return (
-        f"[L0 REBIND — DO NOT REPLY]\n"
-        f"Your parent conversation{slot_part} has rotated from {old_part} to `{new_parent_cid}` "
-        f"({manifest_part}).\n"
-        f"Update your reply target to `{new_parent_cid}` for all future `send_message` handoffs and closeout reports. "
-        f"Do NOT reply to this notice."
+    return org_bus_supervisor._resolve_shifts_dir_for_manifest(
+        manifest,
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
+        resolve_primary_repo_root_fn=_resolve_primary_repo_root,
+        resolve_shifts_dir_fn=pcp_engine.resolve_shifts_dir,
     )
 
 
@@ -2349,51 +2226,22 @@ def _notify_child_rebind(
     slot: str,
     manifest_path: pathlib.Path | None,
 ) -> dict[str, Any]:
-    text = _format_rebind_notice(
-        slot=slot,
-        old_parent_cid=old_parent_cid,
-        new_parent_cid=new_parent_cid,
-        manifest_path=manifest_path,
+    return org_bus_supervisor._notify_child_rebind(
+        cid,
+        old_parent_cid,
+        new_parent_cid,
+        slot,
+        manifest_path,
+        send_msg_fn=send_conversation_message,
     )
-    return send_conversation_message(cid, text)
 
 
-def _build_manifest_entry_from_card(card: dict[str, Any], cid: str, card_path: pathlib.Path | None = None) -> dict[str, Any]:
-    """Extract a clean manifest conversation entry from a shift card."""
-    keep_keys = (
-        "slot",
-        "title",
-        "conversation_id",
-        "parent_conversation_id",
-        "output_dir",
-        "done_sentinel",
-        "deliverable_path",
-        "pcp_level",
-        "pcp_role",
-        "level",
-        "role",
-        "composable_role",
-        "pcp_card_path",
-        "pcp_card_indices",
-        "requested_model",
-        "effective_model_arg",
-        "model",
-        "status",
-        "tags",
-        "gh_epic",
-        "gh_issue",
-        "owned_globs",
-        "archived",
-        "retired_utc",
+def _is_l0_record(entry: dict[str, Any], card: dict[str, Any] | None = None) -> bool:
+    return org_bus_supervisor._is_l0_record(
+        entry,
+        card,
+        normalize_bus_level_fn=normalize_bus_level,
     )
-    entry: dict[str, Any] = {}
-    for k in keep_keys:
-        if k in card and card[k] is not None:
-            entry[k] = card[k]
-    entry["conversation_id"] = cid
-    if card_path is not None and not _is_nonempty_str(entry.get("pcp_card_path")):
-        entry["pcp_card_path"] = str(card_path)
-    return entry
 
 
 def rebind_children(
@@ -2404,334 +2252,98 @@ def rebind_children(
     out_manifest_path: str | pathlib.Path = "",
     dry_run: bool = False,
     no_notify: bool = False,
+    only_live: bool = False,
+    exclude_cids: list[str] | set[str] | None = None,
     shifts_dir: str = "",
     repo_root: str = "",
     slot: str = "",
 ) -> tuple[dict[str, Any], int]:
-    """Atomically rebind active child conversations and shift cards to a new parent CID."""
-    clean_new_parent = str(new_parent_cid or "").strip()
-    if not clean_new_parent:
-        return {"action": "rebind", "error": "--parent-cid (or --to-parent) must be a non-empty string."}, 2
-
-    clean_from_parent = str(from_parent_cid or "").strip()
-    raw_manifest = str(manifest_path or "").strip()
-    if not raw_manifest and not clean_from_parent:
-        return {"action": "rebind", "error": "Provide --manifest and/or --from-parent."}, 2
-
-    mp: pathlib.Path | None = None
-    manifest: dict[str, Any] = {"conversations": []}
-    discovered_count = 0
-    if raw_manifest:
-        mp = pathlib.Path(raw_manifest).resolve()
-        if not mp.is_file():
-            return {"action": "rebind", "error": f"Manifest not found: {mp}"}, 2
-        try:
-            manifest = json.loads(mp.read_text(encoding="utf-8-sig"))
-        except Exception as exc:
-            return {"action": "rebind", "error": f"Failed to read manifest {mp}: {exc}"}, 2
-        if not isinstance(manifest, dict) or not isinstance(manifest.get("conversations"), list):
-            return {"action": "rebind", "error": f"Manifest must be a JSON object with a 'conversations' list: {mp}"}, 2
-
-    resolved_shifts_dir = _resolve_shifts_dir_for_manifest(
-        manifest,
+    return org_bus_supervisor.rebind_children(
+        manifest_path=manifest_path,
+        new_parent_cid=new_parent_cid,
+        from_parent_cid=from_parent_cid,
+        out_manifest_path=out_manifest_path,
+        dry_run=dry_run,
+        no_notify=no_notify,
+        only_live=only_live,
+        exclude_cids=exclude_cids,
         shifts_dir=shifts_dir,
         repo_root=repo_root,
+        slot=slot,
+        resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
+        is_retired_card_fn=_is_retired_card,
+        check_done_fn=_check_matching_done_sentinel,
+        get_conv_state_fn=get_conv_state,
+        send_msg_fn=send_conversation_message,
+        normalize_bus_level_fn=normalize_bus_level,
+        resolve_project_id_fn=resolve_project_id,
+        atomic_write_json_fn=_atomic_write_json,
     )
-    old_manifest_parent = str(manifest.get("parent_conversation_id") or "").strip()
-    slot_filter = str(slot or "").strip()
-
-    if mp is not None:
-        all_entries = [e for e in manifest["conversations"] if isinstance(e, dict)]
-        if clean_from_parent:
-            all_entries = [
-                e for e in all_entries
-                if (str(e.get("parent_conversation_id") or "").strip() or old_manifest_parent) == clean_from_parent
-            ]
-        if slot_filter:
-            targets = [e for e in all_entries if str(e.get("slot") or "").strip() == slot_filter]
-            if not targets:
-                return {"action": "rebind", "error": f"Slot {slot_filter!r} not found in manifest {mp}"}, 2
-        else:
-            targets = all_entries
-        discovered_count = len(targets)
-    else:
-        targets = []
-        if resolved_shifts_dir is not None and resolved_shifts_dir.is_dir():
-            try:
-                card_paths = sorted(resolved_shifts_dir.glob("*.json"))
-            except OSError:
-                card_paths = []
-            seen_cids: set[str] = set()
-            for cp in card_paths:
-                card = _read_json_dict_quiet(cp)
-                if card is None:
-                    continue
-                if str(card.get("parent_conversation_id") or "").strip() != clean_from_parent:
-                    continue
-                card_cid = str(card.get("conversation_id") or cp.stem).strip()
-                if not card_cid or card_cid in seen_cids:
-                    continue
-                seen_cids.add(card_cid)
-                targets.append(_build_manifest_entry_from_card(card, card_cid, cp))
-        if slot_filter:
-            targets = [e for e in targets if str(e.get("slot") or "").strip() == slot_filter]
-            if not targets:
-                return {"action": "rebind", "error": f"Slot {slot_filter!r} not found under parent {clean_from_parent!r}"}, 2
-        discovered_count = len(targets)
-
-    if clean_from_parent:
-        old_parent_summary = clean_from_parent
-    elif slot_filter and len(targets) == 1:
-        old_parent_summary = str(targets[0].get("parent_conversation_id") or old_manifest_parent).strip()
-    else:
-        old_parent_summary = old_manifest_parent
-
-    raw_out_manifest = str(out_manifest_path or "").strip()
-    out_mp: pathlib.Path | None = pathlib.Path(raw_out_manifest).resolve() if raw_out_manifest else None
-    out_manifest_written = False
-
-    now_utc = _utc_now_iso()
-    rebound: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
-    unchanged: list[dict[str, Any]] = []
-    surviving_entries: list[dict[str, Any]] = []
-    would_notify: list[str] = []
-    notify_errors: list[dict[str, Any]] = []
-    warnings: list[str] = []
-
-    manifest_dirty = False
-    had_card_write_error = False
-    pending_notifications: list[tuple[dict[str, Any], str, str, str]] = []
-
-    for entry in targets:
-        e_slot = str(entry.get("slot") or "").strip()
-        cid = str(entry.get("conversation_id") or "").strip()
-        if not cid:
-            skipped.append({"slot": e_slot, "conversation_id": "", "reason": "unlaunched"})
-            continue
-
-        e_status = str(entry.get("status") or "").strip().lower()
-        if e_status in TERMINAL_SHIFT_STATUSES or bool(entry.get("retired_utc")) or bool(entry.get("archived")):
-            skipped.append({"slot": e_slot, "conversation_id": cid, "reason": "inactive_status"})
-            continue
-
-        raw_dp = str(entry.get("done_sentinel") or "").strip()
-        if not raw_dp and entry.get("output_dir"):
-            raw_dp = str(pathlib.Path(str(entry["output_dir"])) / "DONE.json")
-        if raw_dp:
-            dp = pathlib.Path(raw_dp)
-            if dp.is_file():
-                done_ok, _ = _check_matching_done_sentinel(dp, expected_cid=cid, expected_slot=e_slot)
-                if done_ok:
-                    skipped.append({"slot": e_slot, "conversation_id": cid, "reason": "done_sentinel"})
-                    continue
-
-        card_candidates = _collect_deduped_card_paths(entry, cid, resolved_shifts_dir)
-        card_records: list[tuple[pathlib.Path, dict[str, Any]]] = []
-        card_skip_reason = ""
-        entry_warnings: list[str] = []
-        for cp, explicit in card_candidates:
-            if not cp.is_file():
-                if explicit:
-                    entry_warnings.append(f"Missing shift card for {e_slot or cid}: {cp}")
-                continue
-            card = _read_json_dict_quiet(cp)
-            if card is None:
-                entry_warnings.append(f"Unreadable or non-object shift card for {e_slot or cid}: {cp}")
-                continue
-            card_cid = str(card.get("conversation_id") or "").strip()
-            if card_cid and card_cid != cid:
-                entry_warnings.append(
-                    f"Skipping shift card with mismatched conversation_id ({card_cid!r} != {cid!r}): {cp}"
-                )
-                continue
-            card_status = str(card.get("status") or "").strip().lower()
-            if card_status in TERMINAL_SHIFT_STATUSES or bool(card.get("retired_utc")) or bool(card.get("archived")):
-                card_skip_reason = "card_retired"
-                break
-            card_dp = str(card.get("done_sentinel") or "").strip()
-            if card_dp and card_dp != raw_dp:
-                cdp = pathlib.Path(card_dp)
-                if cdp.is_file():
-                    c_done_ok, _ = _check_matching_done_sentinel(cdp, expected_cid=cid, expected_slot=e_slot)
-                    if c_done_ok:
-                        card_skip_reason = "done_sentinel"
-                        break
-            card_records.append((cp, card))
-
-        if card_skip_reason:
-            skipped.append({"slot": e_slot, "conversation_id": cid, "reason": card_skip_reason})
-            continue
-        warnings.extend(entry_warnings)
-
-        # Preserve linked card metadata on surviving entries for --out-manifest.
-        surv_entry = dict(entry)
-        for _, c_rec in card_records:
-            for k in ("pcp_card_path", "pcp_card_indices", "output_dir", "done_sentinel", "deliverable_path", "requested_model", "effective_model_arg", "pcp_level", "pcp_role"):
-                if k not in surv_entry and k in c_rec and c_rec[k] is not None:
-                    surv_entry[k] = c_rec[k]
-
-        entry_old_parent = str(entry.get("parent_conversation_id") or "").strip()
-        entry_effective_old = entry_old_parent or old_manifest_parent or clean_from_parent
-        entry_needs_update = entry_old_parent != clean_new_parent
-        cards_to_update = [
-            (cp, card)
-            for cp, card in card_records
-            if str(card.get("parent_conversation_id") or "").strip() != clean_new_parent
-        ]
-
-        if not entry_needs_update and not cards_to_update:
-            unchanged.append({"slot": e_slot, "conversation_id": cid, "reason": "already_bound"})
-            surviving_entries.append(surv_entry)
-            continue
-
-        if dry_run:
-            rec = {
-                "slot": e_slot,
-                "conversation_id": cid,
-                "cards_updated": [str(cp) for cp, _ in cards_to_update],
-                "notified": False,
-            }
-            rebound.append(rec)
-            surv_entry["parent_conversation_id"] = clean_new_parent
-            surviving_entries.append(surv_entry)
-            if not no_notify:
-                would_notify.append(cid)
-            continue
-
-        if entry_needs_update:
-            if entry_old_parent:
-                entry["previous_parent_conversation_id"] = entry_old_parent
-            elif entry_effective_old and entry_effective_old != clean_new_parent:
-                entry["previous_parent_conversation_id"] = entry_effective_old
-            entry["parent_conversation_id"] = clean_new_parent
-            entry["rebind_utc"] = now_utc
-            if mp is not None:
-                manifest_dirty = True
-
-        updated_cards: list[str] = []
-        for cp, card in cards_to_update:
-            updated_card = dict(card)
-            card_old_parent = str(updated_card.get("parent_conversation_id") or "").strip()
-            if card_old_parent:
-                updated_card["previous_parent_conversation_id"] = card_old_parent
-            updated_card["parent_conversation_id"] = clean_new_parent
-            updated_card["rebind_utc"] = now_utc
-            updated_card["updated_utc"] = now_utc
-            try:
-                _atomic_write_json(cp, updated_card)
-                updated_cards.append(str(cp))
-            except Exception as exc:
-                had_card_write_error = True
-                warnings.append(f"Failed to update shift card {cp} for {e_slot or cid}: {exc}")
-
-        surv_entry["parent_conversation_id"] = clean_new_parent
-        surv_entry["rebind_utc"] = now_utc
-        if entry_effective_old and entry_effective_old != clean_new_parent:
-            surv_entry["previous_parent_conversation_id"] = entry_effective_old
-        surviving_entries.append(surv_entry)
-
-        rec = {
-            "slot": e_slot,
-            "conversation_id": cid,
-            "cards_updated": updated_cards,
-            "notified": False,
-        }
-        rebound.append(rec)
-        if not no_notify:
-            pending_notifications.append((rec, cid, entry_effective_old, e_slot))
-
-    if not dry_run:
-        if mp is not None:
-            should_update_top = (
-                not slot_filter
-                and old_manifest_parent != clean_new_parent
-                and (not clean_from_parent or old_manifest_parent == clean_from_parent)
-            )
-            if should_update_top:
-                if old_manifest_parent:
-                    manifest["previous_parent_conversation_id"] = old_manifest_parent
-                manifest["parent_conversation_id"] = clean_new_parent
-                manifest["rebind_utc"] = now_utc
-                manifest_dirty = True
-            if manifest_dirty:
-                _atomic_write_json(mp, manifest)
-
-        if out_mp is not None:
-            proj_id = str(manifest.get("project_id") or "").strip()
-            if not proj_id:
-                for se in surviving_entries:
-                    cand_pid = str(se.get("project_id") or "").strip()
-                    if cand_pid:
-                        proj_id = cand_pid
-                        break
-            if not proj_id:
-                try:
-                    cwd_hint = pathlib.Path(repo_root) if str(repo_root or "").strip() else None
-                    proj_id = resolve_project_id(manifest=manifest, cwd=cwd_hint)
-                except Exception:
-                    proj_id = ""
-            out_obj = {
-                "project_id": proj_id,
-                "parent_conversation_id": clean_new_parent,
-                "rebind_utc": now_utc,
-                "conversations": surviving_entries,
-            }
-            _atomic_write_json(out_mp, out_obj)
-            out_manifest_written = True
-
-        notify_manifest = mp if mp is not None else out_mp
-        for rec, cid, eff_old, e_slot in pending_notifications:
-            try:
-                _notify_child_rebind(cid, eff_old, clean_new_parent, e_slot, notify_manifest)
-                rec["notified"] = True
-            except Exception as exc:
-                notify_errors.append({
-                    "slot": e_slot,
-                    "conversation_id": cid,
-                    "error": str(exc),
-                })
-
-    result = {
-        "action": "rebind",
-        "manifest": str(mp) if mp is not None else "",
-        "old_parent_cid": old_parent_summary,
-        "new_parent_cid": clean_new_parent,
-        "out_manifest": str(out_mp) if out_mp is not None else "",
-        "out_manifest_written": out_manifest_written,
-        "discovered_count": discovered_count,
-        "dry_run": bool(dry_run),
-        "no_notify": bool(no_notify),
-        "rebound": rebound,
-        "skipped": skipped,
-        "unchanged": unchanged,
-        "would_notify": would_notify,
-        "notify_errors": notify_errors,
-        "warnings": warnings,
-    }
-    exit_code = 1 if (notify_errors or had_card_write_error) else 0
-    return result, exit_code
 
 
 def cmd_rebind(args: argparse.Namespace) -> int:
-    to_parent = (
-        str(getattr(args, "to_parent", "") or "").strip()
-        or str(getattr(args, "parent_cid", "") or "").strip()
+    return org_bus_supervisor.cmd_rebind(
+        args,
+        resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
+        is_retired_card_fn=_is_retired_card,
+        check_done_fn=_check_matching_done_sentinel,
+        get_conv_state_fn=get_conv_state,
+        send_msg_fn=send_conversation_message,
+        normalize_bus_level_fn=normalize_bus_level,
+        resolve_project_id_fn=resolve_project_id,
+        atomic_write_json_fn=_atomic_write_json,
     )
-    result, rc = rebind_children(
-        manifest_path=str(getattr(args, "manifest", "") or ""),
-        new_parent_cid=to_parent,
-        from_parent_cid=str(getattr(args, "from_parent", "") or ""),
-        out_manifest_path=str(getattr(args, "out_manifest", "") or ""),
-        dry_run=bool(args.dry_run),
-        no_notify=bool(args.no_notify),
-        shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
-        repo_root=str(getattr(args, "repo_root", "") or ""),
-        slot=str(getattr(args, "slot", "") or ""),
-    )
-    stream = sys.stderr if rc == 2 else sys.stdout
-    print(json.dumps(result, indent=2), file=stream, flush=True)
-    return rc
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    """Direct CLI companion to send a message to an active conversation."""
+    pos_cid = str(getattr(args, "cid_pos", "") or "").strip()
+    opt_cid = str(getattr(args, "conversation_id", "") or "").strip()
+    if pos_cid and opt_cid and pos_cid != opt_cid:
+        print(
+            json.dumps({"error": f"Conflicting conversation IDs: {pos_cid!r} vs {opt_cid!r}"}),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    cid = opt_cid or pos_cid
+    if not cid:
+        print(
+            json.dumps({"error": "Provide a conversation ID via positional <cid> or --conversation-id."}),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    msg = str(getattr(args, "msg", "") or "")
+    alt_msg = str(getattr(args, "message", "") or "")
+    if msg and alt_msg and msg != alt_msg:
+        print(
+            json.dumps({"error": "Conflicting message arguments: pass either --msg or --message."}),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    text = msg or alt_msg
+    if not _is_nonempty_str(text):
+        print(
+            json.dumps({"error": "Provide a non-empty message via --msg or --message."}),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    if bool(getattr(args, "dry_run", False)):
+        print(
+            json.dumps({"conversation_id": cid, "message": text, "dry_run": True, "sent": False}),
+            flush=True,
+        )
+        return 0
+    try:
+        resp = send_conversation_message(cid, text)
+    except Exception as exc:
+        print(json.dumps({"conversation_id": cid, "sent": False, "error": str(exc)}), file=sys.stderr, flush=True)
+        return 1
+    print(json.dumps({"conversation_id": cid, "sent": True, "response": resp}), flush=True)
+    return 0
 
 
 def _is_nonempty_str(val: Any) -> bool:
@@ -3012,20 +2624,31 @@ def validate_json_packet(
                 errs.append(f"deliverable_missing_or_empty:{deliv}")
         errs.extend(_validate_honesty_fields(data))
         errs.extend(_validate_l3_telemetry_fields(data))
-        # Mechanical GitHub Board closeout gate when sibling pcp_card.json binds a GitHub issue/epic
+        # Mechanical GitHub Board closeout gate & card identity guard when sibling pcp_card.json exists
         sibling_card = path.parent / "pcp_card.json"
         if sibling_card.is_file():
             try:
-                card_data = json.loads(sibling_card.read_text(encoding="utf-8-sig"))
+                loaded_card = json.loads(sibling_card.read_text(encoding="utf-8-sig"))
+                card_data = loaded_card if isinstance(loaded_card, dict) else {}
             except Exception:
                 card_data = {}
+            card_cid = str(card_data.get("conversation_id") or "").strip()
+            if card_cid and not expected_cid and str(data.get("conversation_id") or "") != card_cid:
+                errs.append(
+                    f"conversation_id_mismatch:got={data.get('conversation_id')!r},expected={card_cid!r},source=pcp_card"
+                )
+            card_slot = str(card_data.get("slot") or "").strip()
+            if card_slot and not expected_slot and str(data.get("slot") or "") != card_slot:
+                errs.append(
+                    f"slot_mismatch:got={data.get('slot')!r},expected={card_slot!r},source=pcp_card"
+                )
             if card_data.get("no_gh_issue") is True:
                 bound_ticket = ""
             else:
                 bound_ticket = str(card_data.get("ticket_issue") or card_data.get("epic_issue") or "").strip()
             if bound_ticket and data.get("gh_issue_updated") is not True:
                 errs.append(
-                    f"missing_gh_issue_sync:run `gh_board.py transition --issue {bound_ticket} ...` "
+                    f"missing_gh_issue_sync:run `fractalpus board transition --issue {bound_ticket} ...` "
                     "and set `\"gh_issue_updated\": true` in DONE.json"
                 )
             pr_opened = any(
@@ -3086,654 +2709,6 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
-# ---------------------------------------------------------------------------
-# Region B (Issue #25): Blackboard, Safe Worktree Audit & Lifecycle CLIs
-# ---------------------------------------------------------------------------
-
-TYPED_BLACKBOARD_KINDS = frozenset({"contract", "blocker", "discovery", "graveyard"})
-LEGACY_BLACKBOARD_KINDS = frozenset({"unblock", "warning", "note"})
-VALID_BLACKBOARD_KINDS = TYPED_BLACKBOARD_KINDS | LEGACY_BLACKBOARD_KINDS
-VALID_BLACKBOARD_STATUSES = frozenset({"open", "resolved", "superseded", "active"})
-BLACKBOARD_TYPED_SCHEMAS: dict[str, frozenset[str]] = {
-    "contract": frozenset({"boundary", "interface", "owner", "frozen"}),
-    "blocker": frozenset({"blocked_slot", "owner", "issue", "workaround"}),
-    "discovery": frozenset({"evidence", "file_line", "confidence"}),
-    "graveyard": frozenset({
-        "hypothesis",
-        "hypothesis_tested",
-        "falsified_by",
-        "falsifying_receipt",
-        "boundary_conditions",
-        "do_instead",
-        "signature",
-        "files_touched",
-    }),
-}
-
-
-def _has_graveyard_receipt(payload: dict[str, Any] | None) -> bool:
-    if not isinstance(payload, dict):
-        return False
-    for k in ("falsifying_receipt", "falsified_by"):
-        v = payload.get(k)
-        if isinstance(v, str) and v.strip():
-            return True
-        if isinstance(v, list) and len(v) > 0:
-            return True
-    return False
-
-
-def _validate_blackboard_primitive(val: Any, *, label: str) -> Any:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, int):
-        return val
-    if isinstance(val, float):
-        if not math.isfinite(val):
-            raise ValueError(f"Blackboard payload {label} must be a finite number.")
-        return val
-    if isinstance(val, str):
-        if not val.strip():
-            raise ValueError(f"Blackboard payload {label} must be a non-empty string.")
-        return val
-    raise ValueError(
-        f"Blackboard payload {label} must be a non-empty string, finite number, or boolean (got {type(val).__name__})."
-    )
-
-
-def _validate_blackboard_payload(payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict):
-        raise ValueError(f"Blackboard payload must be a JSON object dict (got {type(payload).__name__}).")
-    cleaned: dict[str, Any] = {}
-    for raw_k, raw_v in payload.items():
-        if not _is_nonempty_str(raw_k):
-            raise ValueError("Blackboard payload keys must be non-empty strings.")
-        key = str(raw_k).strip()
-        if isinstance(raw_v, list):
-            if not raw_v:
-                raise ValueError(f"Blackboard payload {key!r} list must not be empty.")
-            cleaned[key] = [
-                _validate_blackboard_primitive(item, label=f"{key}[{idx}]")
-                for idx, item in enumerate(raw_v)
-            ]
-        else:
-            cleaned[key] = _validate_blackboard_primitive(raw_v, label=repr(key))
-    return cleaned
-
-
-def _atomic_write_text(path: pathlib.Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content)
-        for attempt in range(5):
-            try:
-                os.replace(tmp, str(path))
-                break
-            except PermissionError:
-                if attempt >= 4:
-                    raise
-                time.sleep(0.02 * (attempt + 1))
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def _sanitize_scope_segment(scope: str, *, label: str = "scope") -> str:
-    import re
-
-    cleaned = str(scope or "").strip()
-    if (
-        not cleaned
-        or cleaned in (".", "..")
-        or ".." in cleaned
-        or "/" in cleaned
-        or "\\" in cleaned
-        or "\x00" in cleaned
-        or not re.fullmatch(r"[A-Za-z0-9._-]+", cleaned)
-    ):
-        raise ValueError(
-            f"Invalid {label} {scope!r}: must match [A-Za-z0-9._-]+ with no path separators or '..'."
-        )
-    return cleaned
-
-
-def _strip_win_extended_prefix(path_str: str) -> str:
-    if path_str.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + path_str[len("\\\\?\\UNC\\"):]
-    if path_str.startswith("\\\\?\\"):
-        return path_str[len("\\\\?\\"):]
-    return path_str
-
-
-def _canonical_path(path: str | pathlib.Path) -> pathlib.Path:
-    return pathlib.Path(_strip_win_extended_prefix(str(pathlib.Path(path).resolve())))
-
-
-def _assert_within_dir(target: pathlib.Path, root: pathlib.Path, *, label: str = "path") -> pathlib.Path:
-    resolved_root = _canonical_path(root)
-    resolved_target = _canonical_path(target)
-    if not resolved_target.is_relative_to(resolved_root):
-        raise ValueError(
-            f"Refusing {label} outside root boundary: {resolved_target} is not within {resolved_root}"
-        )
-    return resolved_target
-
-
-def resolve_blackboard_dir(
-    *,
-    ops_dir: str = "",
-    blackboard_dir: str = "",
-    cwd: pathlib.Path | None = None,
-) -> pathlib.Path:
-    """Order: --blackboard-dir -> <ops_dir>/blackboard -> config ops_runtime_dir/blackboard -> <cwd>/.ops/blackboard."""
-    if str(blackboard_dir or "").strip():
-        return pathlib.Path(blackboard_dir).resolve()
-    if str(ops_dir or "").strip():
-        return pathlib.Path(ops_dir).resolve() / "blackboard"
-    base_cwd = pathlib.Path(cwd).resolve() if cwd is not None else pathlib.Path.cwd().resolve()
-    paths = config_loader.resolve_paths(base_cwd)
-    runtime_dir = str(paths.get("ops_runtime_dir") or "").strip()
-    if runtime_dir:
-        return pathlib.Path(runtime_dir).resolve() / "blackboard"
-    return base_cwd / ".ops" / "blackboard"
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_iso_utc(val: str) -> datetime | None:
-    if not _is_nonempty_str(val):
-        return None
-    try:
-        dt = datetime.fromisoformat(str(val).strip().replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt
-    except ValueError:
-        return None
-
-
-_BLACKBOARD_SEQ_LOCK = threading.Lock()
-_BLACKBOARD_LAST_NS = 0
-_BLACKBOARD_SEQ = 0
-
-
-def _next_blackboard_stamp() -> tuple[int, int]:
-    """Return a process-wide strictly increasing (epoch_ns, seq) pair."""
-    global _BLACKBOARD_LAST_NS, _BLACKBOARD_SEQ
-    now_ns = time.time_ns()
-    with _BLACKBOARD_SEQ_LOCK:
-        if now_ns <= _BLACKBOARD_LAST_NS:
-            now_ns = _BLACKBOARD_LAST_NS
-            _BLACKBOARD_SEQ += 1
-        else:
-            _BLACKBOARD_LAST_NS = now_ns
-            _BLACKBOARD_SEQ = 0
-        return now_ns, _BLACKBOARD_SEQ
-
-
-def _blackboard_sort_key(data: dict[str, Any], filename: str) -> tuple[str, int, int, int, str]:
-    raw_ns = data.get("created_ns")
-    has_ns = isinstance(raw_ns, int) and not isinstance(raw_ns, bool)
-    raw_seq = data.get("created_seq")
-    has_seq = isinstance(raw_seq, int) and not isinstance(raw_seq, bool)
-    return (
-        str(data.get("created_utc") or ""),
-        1 if has_ns else 0,
-        raw_ns if has_ns else 0,
-        raw_seq if has_seq else 0,
-        filename,
-    )
-
-
-def _find_blackboard_entry_file(
-    scope_dir: pathlib.Path,
-    bb_dir: pathlib.Path,
-    entry_id: str,
-) -> tuple[pathlib.Path, dict[str, Any]] | None:
-    target_id = str(entry_id or "").strip()
-    if not target_id or not scope_dir.exists() or not scope_dir.is_dir():
-        return None
-    for fp in sorted(scope_dir.glob("*.json")):
-        if fp.name.startswith("."):
-            continue
-        try:
-            resolved_fp = _assert_within_dir(fp, bb_dir, label="blackboard entry")
-            if not resolved_fp.is_file():
-                continue
-            data = json.loads(resolved_fp.read_text(encoding="utf-8-sig"))
-        except Exception:
-            continue
-        if isinstance(data, dict) and str(data.get("id") or "").strip() == target_id:
-            return resolved_fp, data
-    return None
-
-
-def blackboard_supersede(
-    *,
-    scope: str,
-    old_id: str,
-    superseded_by: str,
-    invalid_at: str = "",
-    ops_dir: str = "",
-    blackboard_dir: str = "",
-    cwd: pathlib.Path | None = None,
-) -> dict[str, Any]:
-    """Close an existing blackboard entry in-place (bi-temporal: never delete)."""
-    safe_scope = _sanitize_scope_segment(scope, label="blackboard scope")
-    clean_old = str(old_id or "").strip()
-    clean_new = str(superseded_by or "").strip()
-    if not clean_old:
-        raise ValueError("Superseded entry id (`old_id`) must be a non-empty string.")
-    if not clean_new:
-        raise ValueError("`superseded_by` must be a non-empty entry id string.")
-    if str(invalid_at or "").strip():
-        if _parse_iso_utc(invalid_at) is None:
-            raise ValueError(f"Invalid `invalid_at` timestamp: {invalid_at!r}")
-        eff_invalid_at = str(invalid_at).strip()
-    else:
-        eff_invalid_at = _utc_now_iso()
-
-    bb_dir = resolve_blackboard_dir(ops_dir=ops_dir, blackboard_dir=blackboard_dir, cwd=cwd)
-    scope_dir = _assert_within_dir(bb_dir / safe_scope, bb_dir, label="blackboard scope dir")
-    found = _find_blackboard_entry_file(scope_dir, bb_dir, clean_old)
-    if found is None:
-        raise ValueError(f"Blackboard entry {clean_old!r} not found in scope {safe_scope!r}.")
-    fp, data = found
-    data["invalid_at"] = eff_invalid_at
-    data["superseded_by"] = clean_new
-    data["status"] = "superseded"
-    _atomic_write_json(fp, data)
-    return data
-
-
-def blackboard_post(
-    *,
-    scope: str,
-    kind: str,
-    message: str,
-    author: str = "",
-    key: str = "",
-    tags: list[str] | None = None,
-    status: str = "",
-    payload: dict[str, Any] | None = None,
-    strict_schema: bool = False,
-    valid_from: str = "",
-    invalid_at: str = "",
-    superseded_by: str = "",
-    trust_tier: str = "",
-    receipt_verified: bool | None = None,
-    supersedes: str = "",
-    ops_dir: str = "",
-    blackboard_dir: str = "",
-    cwd: pathlib.Path | None = None,
-) -> dict[str, Any]:
-    import secrets
-
-    safe_scope = _sanitize_scope_segment(scope, label="blackboard scope")
-    norm_kind = str(kind or "").strip().lower()
-    if norm_kind not in VALID_BLACKBOARD_KINDS:
-        raise ValueError(
-            f"Invalid blackboard kind {kind!r}; expected one of {sorted(VALID_BLACKBOARD_KINDS)}."
-        )
-    if not _is_nonempty_str(message):
-        raise ValueError("Blackboard message must be a non-empty string.")
-
-    raw_status = str(status or "").strip().lower()
-    if raw_status:
-        if raw_status not in VALID_BLACKBOARD_STATUSES:
-            raise ValueError(
-                f"Invalid blackboard status {status!r}; expected one of {sorted(VALID_BLACKBOARD_STATUSES)}."
-            )
-        norm_status = raw_status
-    elif norm_kind == "blocker":
-        norm_status = "open"
-    else:
-        norm_status = ""
-
-    clean_payload: dict[str, Any] | None = None
-    if payload is not None:
-        clean_payload = _validate_blackboard_payload(payload)
-
-    if strict_schema and norm_kind in BLACKBOARD_TYPED_SCHEMAS:
-        expected_keys = BLACKBOARD_TYPED_SCHEMAS[norm_kind]
-        if not clean_payload or not (set(clean_payload.keys()) & expected_keys):
-            raise ValueError(
-                f"Blackboard kind {norm_kind!r} with --strict-schema requires payload containing at least one of "
-                f"{sorted(expected_keys)}."
-            )
-
-    clean_supersedes = str(supersedes or "").strip()
-    graveyard_meta: dict[str, Any] = {}
-    if norm_kind == "graveyard":
-        has_receipt = _has_graveyard_receipt(clean_payload)
-        raw_tier = str(trust_tier or "").strip().lower()
-        if not raw_tier and clean_payload and isinstance(clean_payload.get("trust_tier"), str):
-            raw_tier = str(clean_payload["trust_tier"]).strip().lower()
-        if raw_tier:
-            if raw_tier not in VALID_GRAVEYARD_TRUST_TIERS:
-                raise ValueError(
-                    f"Invalid graveyard trust_tier {raw_tier!r}; expected one of {sorted(VALID_GRAVEYARD_TRUST_TIERS)}."
-                )
-            eff_tier = raw_tier
-        elif receipt_verified is True:
-            eff_tier = "receipt_verified"
-        elif receipt_verified is False:
-            eff_tier = "unverified_note"
-        else:
-            eff_tier = "receipt_verified" if has_receipt else "unverified_note"
-
-        if (eff_tier == "receipt_verified" or receipt_verified is True or strict_schema) and not has_receipt:
-            raise ValueError(
-                "Graveyard entry requires non-empty receipt evidence (`falsifying_receipt` or `falsified_by`) "
-                "when trust_tier='receipt_verified' or --strict-schema is set."
-            )
-        if receipt_verified is False and eff_tier == "receipt_verified":
-            raise ValueError(
-                "Conflicting graveyard provenance: trust_tier='receipt_verified' cannot have receipt_verified=False."
-            )
-        eff_verified = bool(eff_tier == "receipt_verified" and has_receipt)
-
-        raw_vf = str(valid_from or "").strip()
-        if not raw_vf and clean_payload and isinstance(clean_payload.get("valid_from"), str):
-            raw_vf = str(clean_payload["valid_from"]).strip()
-        if raw_vf and _parse_iso_utc(raw_vf) is None:
-            raise ValueError(f"Invalid graveyard valid_from timestamp: {raw_vf!r}")
-
-        raw_ia = str(invalid_at or "").strip()
-        if not raw_ia and clean_payload and isinstance(clean_payload.get("invalid_at"), str):
-            raw_ia = str(clean_payload["invalid_at"]).strip()
-        if raw_ia and _parse_iso_utc(raw_ia) is None:
-            raise ValueError(f"Invalid graveyard invalid_at timestamp: {raw_ia!r}")
-
-        raw_sb = str(superseded_by or "").strip()
-        if not raw_sb and clean_payload and isinstance(clean_payload.get("superseded_by"), str):
-            raw_sb = str(clean_payload["superseded_by"]).strip()
-
-        graveyard_meta = {
-            "valid_from": raw_vf,  # filled with created_utc below if empty
-            "invalid_at": raw_ia or None,
-            "superseded_by": raw_sb or None,
-            "trust_tier": eff_tier,
-            "receipt_verified": eff_verified,
-        }
-
-    bb_dir = resolve_blackboard_dir(ops_dir=ops_dir, blackboard_dir=blackboard_dir, cwd=cwd)
-    scope_dir = _assert_within_dir(bb_dir / safe_scope, bb_dir, label="blackboard scope dir")
-    if clean_supersedes:
-        if _find_blackboard_entry_file(scope_dir, bb_dir, clean_supersedes) is None:
-            raise ValueError(
-                f"Cannot supersede missing blackboard entry {clean_supersedes!r} in scope {safe_scope!r}."
-            )
-
-    created_ns, created_seq = _next_blackboard_stamp()
-    now = datetime.fromtimestamp(created_ns // 1_000_000_000, tz=timezone.utc)
-    ts_compact = now.strftime("%Y%m%dT%H%M%SZ")
-    created_utc = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    token = secrets.token_hex(4)
-    entry_id = f"bb-{ts_compact}-{token}"
-    filename = f"{ts_compact}_{created_ns:020d}_{created_seq:06d}_{os.getpid()}_{token}.json"
-    target = _assert_within_dir(scope_dir / filename, bb_dir, label="blackboard entry")
-    clean_tags = [t.strip() for t in (tags or []) if isinstance(t, str) and t.strip()]
-    entry: dict[str, Any] = {
-        "id": entry_id,
-        "scope": safe_scope,
-        "kind": norm_kind,
-        "author": str(author or "").strip(),
-        "key": str(key or "").strip(),
-        "message": str(message),
-        "created_utc": created_utc,
-        "created_ns": created_ns,
-        "created_seq": created_seq,
-        "tags": clean_tags,
-    }
-    if norm_status:
-        entry["status"] = norm_status
-    if clean_payload is not None:
-        entry["payload"] = clean_payload
-    if graveyard_meta:
-        graveyard_meta["valid_from"] = graveyard_meta["valid_from"] or created_utc
-        entry.update(graveyard_meta)
-    if clean_supersedes:
-        entry["supersedes"] = clean_supersedes
-    _atomic_write_json(target, entry)
-    if clean_supersedes:
-        blackboard_supersede(
-            scope=safe_scope,
-            old_id=clean_supersedes,
-            superseded_by=entry_id,
-            invalid_at=created_utc,
-            ops_dir=ops_dir,
-            blackboard_dir=blackboard_dir,
-            cwd=cwd,
-        )
-    return entry
-
-
-def blackboard_read(
-    *,
-    scope: str = "",
-    kind: str = "",
-    entry_type: str = "",
-    status: str = "",
-    key: str = "",
-    since_utc: str = "",
-    limit: int = 0,
-    for_injection: bool = False,
-    include_superseded: bool = False,
-    ops_dir: str = "",
-    blackboard_dir: str = "",
-    cwd: pathlib.Path | None = None,
-) -> list[dict[str, Any]]:
-    bb_dir = resolve_blackboard_dir(ops_dir=ops_dir, blackboard_dir=blackboard_dir, cwd=cwd)
-    since_dt: datetime | None = None
-    if str(since_utc or "").strip():
-        since_dt = _parse_iso_utc(since_utc)
-        if since_dt is None:
-            raise ValueError(f"Invalid --since-utc timestamp: {since_utc!r}")
-    norm_kind_arg = str(kind or "").strip().lower()
-    norm_type_arg = str(entry_type or "").strip().lower()
-    if norm_kind_arg and norm_type_arg and norm_kind_arg != norm_type_arg:
-        raise ValueError(
-            f"Conflicting blackboard filters: --kind={kind!r} vs --type={entry_type!r}."
-        )
-    norm_kind = norm_kind_arg or norm_type_arg
-    if norm_kind and norm_kind not in VALID_BLACKBOARD_KINDS:
-        raise ValueError(
-            f"Invalid blackboard kind {kind or entry_type!r}; expected one of {sorted(VALID_BLACKBOARD_KINDS)}."
-        )
-    norm_status = str(status or "").strip().lower()
-    if norm_status and norm_status not in VALID_BLACKBOARD_STATUSES:
-        raise ValueError(
-            f"Invalid blackboard status {status!r}; expected one of {sorted(VALID_BLACKBOARD_STATUSES)}."
-        )
-    filter_key = str(key or "").strip()
-
-    safe_scope = _sanitize_scope_segment(scope, label="blackboard scope") if str(scope or "").strip() else ""
-    if not bb_dir.exists():
-        return []
-    if safe_scope:
-        scope_dirs = [_assert_within_dir(bb_dir / safe_scope, bb_dir, label="blackboard scope dir")]
-    else:
-        canon_bb = _canonical_path(bb_dir)
-        scope_dirs = sorted(
-            p for p in bb_dir.iterdir()
-            if p.is_dir() and not p.name.startswith(".") and _canonical_path(p).is_relative_to(canon_bb)
-        )
-
-    items: list[tuple[tuple[str, int, int, int, str], dict[str, Any]]] = []
-    for sd in scope_dirs:
-        if not sd.exists() or not sd.is_dir():
-            continue
-        for fp in sorted(sd.glob("*.json")):
-            if fp.name.startswith("."):
-                continue
-            try:
-                resolved_fp = _assert_within_dir(fp, bb_dir, label="blackboard entry")
-                if not resolved_fp.is_file():
-                    continue
-                data = json.loads(resolved_fp.read_text(encoding="utf-8-sig"))
-                if not isinstance(data, dict):
-                    raise ValueError("entry root is not a JSON object")
-            except Exception as exc:
-                print(f"[blackboard] warning: skipping invalid entry {fp}: {exc}", file=sys.stderr)
-                continue
-            data_kind = str(data.get("kind") or "").strip().lower()
-            data_status = str(data.get("status") or "").strip().lower()
-            has_invalid_at = _is_nonempty_str(data.get("invalid_at"))
-            has_superseded_by = _is_nonempty_str(data.get("superseded_by"))
-            if for_injection:
-                if data_kind == "graveyard":
-                    if (
-                        data.get("receipt_verified") is not True
-                        or str(data.get("trust_tier") or "").strip().lower() != "receipt_verified"
-                        or has_invalid_at
-                        or has_superseded_by
-                        or data_status == "superseded"
-                    ):
-                        continue
-            elif not include_superseded and norm_status != "superseded":
-                if has_invalid_at or has_superseded_by:
-                    continue
-            if norm_kind and data_kind != norm_kind:
-                continue
-            if norm_status and data_status != norm_status:
-                continue
-            if filter_key and str(data.get("key") or "").strip() != filter_key:
-                continue
-            if since_dt is not None:
-                entry_dt = _parse_iso_utc(str(data.get("created_utc") or ""))
-                if entry_dt is None or entry_dt < since_dt:
-                    continue
-            items.append((_blackboard_sort_key(data, fp.name), data))
-
-    items.sort(key=lambda t: t[0])
-    entries = [t[1] for t in items]
-    if limit and limit > 0:
-        entries = entries[-limit:]
-    return entries
-
-
-def blackboard_clear(
-    *,
-    scope: str,
-    key: str = "",
-    dry_run: bool = False,
-    ops_dir: str = "",
-    blackboard_dir: str = "",
-    cwd: pathlib.Path | None = None,
-) -> dict[str, Any]:
-    safe_scope = _sanitize_scope_segment(scope, label="blackboard scope")
-    bb_dir = resolve_blackboard_dir(ops_dir=ops_dir, blackboard_dir=blackboard_dir, cwd=cwd)
-    scope_dir = _assert_within_dir(bb_dir / safe_scope, bb_dir, label="blackboard scope dir")
-    if scope_dir == _canonical_path(bb_dir):
-        raise ValueError("Refusing to clear the blackboard root directory directly.")
-    if not scope_dir.exists() or not scope_dir.is_dir():
-        return {"cleared": 0, "dry_run": bool(dry_run), "scope": safe_scope}
-    filter_key = str(key or "").strip()
-    cleared = 0
-    for fp in sorted(scope_dir.glob("*.json")):
-        if fp.name.startswith("."):
-            continue
-        if fp.is_symlink():
-            continue
-        resolved_fp = _assert_within_dir(fp, bb_dir, label="blackboard entry")
-        if not resolved_fp.is_file():
-            continue
-        if filter_key:
-            try:
-                data = json.loads(resolved_fp.read_text(encoding="utf-8-sig"))
-            except Exception:
-                continue
-            if not isinstance(data, dict) or str(data.get("key") or "").strip() != filter_key:
-                continue
-        if not dry_run:
-            resolved_fp.unlink()
-        cleared += 1
-    return {"cleared": cleared, "dry_run": bool(dry_run), "scope": safe_scope}
-
-
-def cmd_board_post(args: argparse.Namespace) -> int:
-    tags = [t.strip() for t in str(args.tags or "").split(",") if t.strip()]
-    raw_payload = str(getattr(args, "payload_json", "") or "").strip()
-    payload: dict[str, Any] | None = None
-    if raw_payload:
-        try:
-            parsed = json.loads(raw_payload)
-        except Exception as exc:
-            print(json.dumps({"error": f"Invalid --payload-json: {exc}"}), file=sys.stderr, flush=True)
-            return 2
-        if not isinstance(parsed, dict):
-            print(json.dumps({"error": "--payload-json must decode to a JSON object dict."}), file=sys.stderr, flush=True)
-            return 2
-        payload = parsed
-    try:
-        entry = blackboard_post(
-            scope=args.scope,
-            kind=args.kind,
-            message=args.message,
-            author=args.author,
-            key=args.key,
-            tags=tags,
-            status=str(getattr(args, "status", "") or ""),
-            payload=payload,
-            strict_schema=bool(getattr(args, "strict_schema", False)),
-            valid_from=str(getattr(args, "valid_from", "") or ""),
-            invalid_at=str(getattr(args, "invalid_at", "") or ""),
-            superseded_by=str(getattr(args, "superseded_by", "") or ""),
-            trust_tier=str(getattr(args, "trust_tier", "") or ""),
-            receipt_verified=getattr(args, "receipt_verified", None),
-            supersedes=str(getattr(args, "supersedes", "") or ""),
-            ops_dir=args.ops_dir,
-            blackboard_dir=args.blackboard_dir,
-        )
-    except ValueError as exc:
-        print(json.dumps({"error": str(exc)}), file=sys.stderr, flush=True)
-        return 2
-    print(json.dumps(entry, indent=2), flush=True)
-    return 0
-
-
-def cmd_board_read(args: argparse.Namespace) -> int:
-    try:
-        entries = blackboard_read(
-            scope=args.scope,
-            kind=args.kind,
-            entry_type=str(getattr(args, "entry_type", "") or ""),
-            status=str(getattr(args, "status", "") or ""),
-            key=args.key,
-            since_utc=args.since_utc,
-            limit=args.limit,
-            for_injection=bool(getattr(args, "for_injection", False)),
-            include_superseded=bool(getattr(args, "include_superseded", False)),
-            ops_dir=args.ops_dir,
-            blackboard_dir=args.blackboard_dir,
-        )
-    except ValueError as exc:
-        print(json.dumps({"error": str(exc)}), file=sys.stderr, flush=True)
-        return 2
-    print(json.dumps(entries, indent=2), flush=True)
-    return 0
-
-
-def cmd_board_clear(args: argparse.Namespace) -> int:
-    res = blackboard_clear(
-        scope=args.scope,
-        key=args.key,
-        dry_run=bool(args.dry_run),
-        ops_dir=args.ops_dir,
-        blackboard_dir=args.blackboard_dir,
-    )
-    print(json.dumps(res, indent=2), flush=True)
-    return 0
-
-
 def parse_git_worktree_porcelain(text: str) -> list[dict[str, Any]]:
     """Parse `git worktree list --porcelain` output into structured dicts."""
     worktrees: list[dict[str, Any]] = []
@@ -3789,14 +2764,21 @@ def classify_worktrees(
     main_repo_root: pathlib.Path,
     active_branches: set[str] | None = None,
     active_paths: set[str] | None = None,
+    has_manifest: bool | None = None,
 ) -> dict[str, Any]:
-    """Classify worktrees into `protected`, `active`, and `stale` using Path.resolve() normalization."""
+    """Classify worktrees into `protected`, `active`, `stale`, and `untracked` using Path.resolve() normalization."""
     main_norm = _norm_resolved_path(main_repo_root)
-    branches_set = {str(b).strip() for b in (active_branches or set()) if str(b).strip()}
+    eff_has_manifest = (
+        bool(has_manifest)
+        if has_manifest is not None
+        else (active_branches is not None or active_paths is not None)
+    )
+    branches_set = {_norm_branch_ref(b) for b in (active_branches or set()) if _norm_branch_ref(b)}
     paths_norm = {_norm_resolved_path(p) for p in (active_paths or set()) if str(p).strip()}
     protected: list[dict[str, Any]] = []
     active: list[dict[str, Any]] = []
     stale: list[dict[str, Any]] = []
+    untracked: list[dict[str, Any]] = []
 
     for wt in worktrees:
         item = dict(wt)
@@ -3808,7 +2790,7 @@ def classify_worktrees(
         exists = wt_path.exists()
         item["resolved_path"] = str(wt_path.resolve())
         item["exists"] = exists
-        branch = str(wt.get("branch") or "").strip()
+        branch = _norm_branch_ref(wt.get("branch"))
 
         if wt_norm == main_norm:
             item["reason"] = "main_repo_root"
@@ -3828,6 +2810,9 @@ def classify_worktrees(
         elif wt_norm in paths_norm:
             item["reason"] = "active_path"
             active.append(item)
+        elif not eff_has_manifest:
+            item["reason"] = "no_manifest"
+            untracked.append(item)
         else:
             item["reason"] = "untracked_branch_and_path"
             stale.append(item)
@@ -3837,6 +2822,7 @@ def classify_worktrees(
         "protected": protected,
         "active": active,
         "stale": stale,
+        "untracked": untracked,
     }
 
 
@@ -3858,23 +2844,38 @@ def _run_cmd_capture(cmd: list[str], *, cwd: pathlib.Path | None = None) -> tupl
         return 127, "", str(exc)
 
 
-def _extract_active_from_manifest(manifest_path: str) -> tuple[set[str], set[str]]:
+def _extract_active_from_manifest(
+    manifest_path: str,
+    *,
+    strict: bool = False,
+) -> tuple[set[str], set[str]]:
     active_branches: set[str] = set()
     active_paths: set[str] = set()
-    if not str(manifest_path or "").strip():
+    raw = str(manifest_path or "").strip()
+    if not raw:
         return active_branches, active_paths
-    mp = pathlib.Path(manifest_path)
+    mp = pathlib.Path(raw)
     if not mp.is_file():
-        return active_branches, active_paths
-    data = json.loads(mp.read_text(encoding="utf-8-sig"))
-    for entry in data.get("conversations", []):
+        raise ValueError(f"Explicit --manifest not found: {mp}")
+    try:
+        data = json.loads(mp.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        if strict:
+            raise ValueError(f"Explicit --manifest contains invalid JSON ({mp}): {exc}") from exc
+        raise ValueError(f"Manifest contains invalid JSON ({mp}): {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Manifest root must be a JSON object: {mp}")
+    convs = data.get("conversations")
+    if convs is not None and not isinstance(convs, list):
+        raise ValueError(f"Manifest 'conversations' must be a list: {mp}")
+    for entry in _safe_list(convs):
         if not isinstance(entry, dict):
             continue
         status = str(entry.get("status") or "").strip().lower()
         if status in TERMINAL_SHIFT_STATUSES:
             continue
         for bk in ("branch", "git_branch"):
-            bv = str(entry.get(bk) or "").strip()
+            bv = _norm_branch_ref(entry.get(bk))
             if bv:
                 active_branches.add(bv)
         for pk in ("worktree_path", "worktree"):
@@ -3894,16 +2895,24 @@ def audit_worktrees(
 ) -> tuple[dict[str, Any], int]:
     runner = run_cmd or _run_cmd_capture
     resolved_root = pathlib.Path(repo_root).resolve()
+    has_manifest = bool(str(manifest or "").strip())
+    if has_manifest:
+        try:
+            active_branches, active_paths = _extract_active_from_manifest(manifest, strict=bool(apply))
+        except ValueError as exc:
+            return {"error": str(exc), "manifest": str(manifest), "mode": "apply" if apply else ("prune" if prune else "audit")}, 2
+    else:
+        active_branches, active_paths = set(), set()
     rc, out, err = runner(["git", "-C", str(resolved_root), "worktree", "list", "--porcelain"])
     if rc != 0:
         return {"error": f"git worktree list failed (rc={rc}): {err.strip()}"}, 1
     worktrees = parse_git_worktree_porcelain(out)
-    active_branches, active_paths = _extract_active_from_manifest(manifest)
     report = classify_worktrees(
         worktrees,
         main_repo_root=resolved_root,
         active_branches=active_branches,
         active_paths=active_paths,
+        has_manifest=has_manifest,
     )
     report["mode"] = "apply" if apply else ("prune" if prune else "audit")
     report["removed"] = []
@@ -3965,445 +2974,64 @@ def collect_live_shift_snapshot(
     manifest_path: pathlib.Path | None = None,
     run_cmd: Any = None,
 ) -> dict[str, Any]:
-    runner = run_cmd or _run_cmd_capture
-    resolved_root = pathlib.Path(repo_root).resolve()
-    rc_head, out_head, _ = runner(["git", "-C", str(resolved_root), "rev-parse", "--short", "HEAD"])
-    git_head = out_head.strip() if rc_head == 0 else "unknown"
-    rc_stat, out_stat, _ = runner(["git", "-C", str(resolved_root), "status", "-sb"])
-    git_status = out_stat.strip() if rc_stat == 0 else ""
-    rc_wt, out_wt, _ = runner(["git", "-C", str(resolved_root), "worktree", "list", "--porcelain"])
-    worktrees = parse_git_worktree_porcelain(out_wt) if rc_wt == 0 else []
-
-    pr_cmd = ["gh", "pr", "list", "--state", "open", "--json", "number,title,headRefName,url"]
-    if gh_repo:
-        pr_cmd.extend(["--repo", gh_repo])
-    rc_pr, out_pr, _ = runner(pr_cmd)
-    open_prs: list[dict[str, Any]] = []
-    if rc_pr == 0 and out_pr.strip():
-        try:
-            parsed = json.loads(out_pr)
-            if isinstance(parsed, list):
-                open_prs = parsed
-        except ValueError:
-            open_prs = []
-
-    issue_cmd = ["gh", "issue", "list", "--state", "open", "--limit", "50", "--json", "number,title,labels"]
-    if gh_repo:
-        issue_cmd.extend(["--repo", gh_repo])
-    rc_iss, out_iss, _ = runner(issue_cmd)
-    open_issues: list[dict[str, Any]] = []
-    if rc_iss == 0 and out_iss.strip():
-        try:
-            parsed = json.loads(out_iss)
-            if isinstance(parsed, list):
-                open_issues = parsed
-        except ValueError:
-            open_issues = []
-
-    children: list[dict[str, Any]] = []
-    if manifest_path is not None and manifest_path.is_file():
-        try:
-            mdata = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            mdata = {}
-        for entry in mdata.get("conversations", []):
-            if not isinstance(entry, dict):
-                continue
-            cid = str(entry.get("conversation_id") or "").strip()
-            slot = str(entry.get("slot") or "").strip()
-            raw_dp = str(entry.get("done_sentinel") or "").strip()
-            if not raw_dp and entry.get("output_dir"):
-                raw_dp = str(pathlib.Path(entry["output_dir"]) / "DONE.json")
-            done_ok = False
-            done_state = "missing"
-            if raw_dp:
-                done_ok, done_state = _check_matching_done_sentinel(
-                    pathlib.Path(raw_dp),
-                    expected_cid=cid,
-                    expected_slot=slot,
-                )
-            children.append({
-                "slot": slot,
-                "conversation_id": cid,
-                "done_sentinel": raw_dp,
-                "done_ok": done_ok,
-                "done_state": done_state,
-            })
-
-    return {
-        "collected_utc": _utc_now_iso(),
-        "repo_root": str(resolved_root),
-        "ops_dir": str(ops_dir.resolve()) if ops_dir is not None else "",
-        "git_head": git_head,
-        "git_status": git_status,
-        "worktrees": worktrees,
-        "open_prs": open_prs,
-        "open_issues": open_issues,
-        "children": children,
-    }
-
-
-def render_shift_handoff_md(handoff: dict[str, Any]) -> str:
-    """Render a validated SHIFT_HANDOFF dict into readable Markdown."""
-    lines: list[str] = [
-        f"# Shift Handoff — {handoff.get('shift_id', '')}",
-        "",
-        f"- **Schema Version:** `{handoff.get('schema_version', '')}`",
-        f"- **Role / Level:** `{handoff.get('role_level', '')}`",
-        f"- **Conversation ID:** `{handoff.get('conversation_id', '')}`",
-        f"- **Parent Conversation ID:** `{handoff.get('parent_conversation_id', '')}`",
-        f"- **Handoff UTC:** `{handoff.get('handoff_utc', '')}`",
-        f"- **Trigger Level:** `{handoff.get('trigger_level', '')}`",
-        "",
-        "## Trigger Reasons",
-    ]
-    for r in handoff.get("trigger_reasons") or []:
-        lines.append(f"- {r}")
-    lines.extend([
-        "",
-        "## Original Intent (Verbatim)",
-        str(handoff.get("original_intent_verbatim") or ""),
-        "",
-        "## Verified Receipts",
-    ])
-    receipts = handoff.get("verified_receipts") or []
-    if receipts:
-        for r in receipts:
-            lines.append(f"- {r}")
-    else:
-        lines.append("- (none recorded)")
-    lines.extend([
-        "",
-        "## Active State",
-        "```json",
-        json.dumps(handoff.get("active_state") or {}, indent=2),
-        "```",
-        "",
-        "## Rejected Paths",
-    ])
-    rejected = handoff.get("rejected_paths") or []
-    if rejected:
-        for r in rejected:
-            lines.append(f"- {r}")
-    else:
-        lines.append("- (none)")
-    lines.extend(["", "## Unresolved Tensions"])
-    tensions = handoff.get("unresolved_tensions") or []
-    if tensions:
-        for t in tensions:
-            lines.append(f"- {t}")
-    else:
-        lines.append("- (none)")
-    lines.extend(["", "## First Three Moves"])
-    for idx, move in enumerate(handoff.get("first_three_moves") or [], start=1):
-        lines.append(f"{idx}. {move}")
-    lines.append("")
-    return "\n".join(lines)
-
-
-def update_current_md(
-    current_path: pathlib.Path,
-    *,
-    summary_lines: list[str],
-    max_chars: int = 4096,
-) -> dict[str, Any]:
-    """Atomically write `.ops/CURRENT.md`, respecting `max_chars`."""
-    budget = max(64, int(max_chars))
-    marker = "...(truncated to fit max_chars)\n"
-    text = "\n".join(summary_lines).rstrip("\n") + "\n"
-    truncated = False
-    if len(text) > budget:
-        truncated = True
-        keep = max(0, budget - len(marker))
-        clipped = text[:keep]
-        nl_idx = clipped.rfind("\n")
-        if nl_idx > 0:
-            clipped = clipped[: nl_idx + 1]
-        text = clipped + marker
-        if len(text) > budget:
-            text = text[:budget]
-    _atomic_write_text(current_path, text)
-    return {"path": str(current_path), "chars": len(text), "truncated": truncated}
-
-
-def _retire_conversation_quiet(cid: str, *, archive: bool = False, prefix: str = "[SHIFT-ENDED]") -> dict[str, Any]:
-    d = call_cs("GetConversation", {"conversationId": cid})
-    c = d.get("conversation", d)
-    old_title = c.get("annotations", {}).get("title") or c.get("state", {}).get("summary") or cid
-    new_title = old_title if old_title.startswith(prefix) else f"{prefix} {old_title}"
-    old_tags = list(c.get("annotations", {}).get("tags") or c.get("metadata", {}).get("tags") or [])
-    if "shift-ended" not in old_tags:
-        old_tags.append("shift-ended")
-    call_cs(
-        "UpdateConversation",
-        {
-            "conversationId": cid,
-            "annotations": {
-                "title": new_title,
-                "pinned": False,
-                "archived": bool(archive),
-                "tags": old_tags,
-            },
-        },
-    )
-    return {"retired": cid, "new_title": new_title, "archived": bool(archive)}
-
-
-def _run_lifecycle_action(
-    *,
-    action: str,
-    shift_id: str,
-    role_level: str,
-    conversation_id: str,
-    parent_cid: str,
-    trigger_level: str,
-    trigger_reasons: list[str],
-    intent: str,
-    next_moves: list[str],
-    manifest: str,
-    repo_root_arg: str,
-    ops_dir_arg: str,
-    current_md_arg: str,
-    handoff_out_arg: str,
-    no_retire: bool,
-    dry_run: bool,
-    archive: bool,
-    artifact_dir: str = "",
-    telemetry_overrides: dict[str, Any] | None = None,
-) -> int:
-    safe_id = _sanitize_scope_segment(shift_id, label="shift_id")
-    repo_root = pathlib.Path(repo_root_arg).resolve() if repo_root_arg else pathlib.Path.cwd().resolve()
-    cfg = config_loader.load_config(repo_root)
-    paths = config_loader.resolve_paths(repo_root, cfg=cfg)
-    ops_dir = (
-        pathlib.Path(ops_dir_arg).resolve()
-        if str(ops_dir_arg or "").strip()
-        else pathlib.Path(paths["ops_runtime_dir"]).resolve()
-        if str(paths.get("ops_runtime_dir") or "").strip()
-        else repo_root / ".ops"
-    )
-    if str(current_md_arg or "").strip():
-        current_md_path = pathlib.Path(current_md_arg)
-    else:
-        raw_cur = str(paths.get("current_state_path") or ".ops/CURRENT.md").strip()
-        cur_p = pathlib.Path(raw_cur)
-        current_md_path = cur_p if cur_p.is_absolute() else (repo_root / cur_p)
-
-    if str(handoff_out_arg or "").strip():
-        ho_p = pathlib.Path(handoff_out_arg)
-        if ho_p.suffix.lower() == ".json":
-            handoff_json_path = ho_p
-            handoff_md_path = ho_p.with_suffix(".md")
-        else:
-            handoff_json_path = ho_p / "SHIFT_HANDOFF.json"
-            handoff_md_path = ho_p / "SHIFT_HANDOFF.md"
-    else:
-        handoff_json_path = ops_dir / "shifts" / safe_id / "SHIFT_HANDOFF.json"
-        handoff_md_path = handoff_json_path.with_suffix(".md")
-
-    gh_repo = str((cfg.get("github") or {}).get("repo") or cfg.get("github_repo") or "").strip()
-    manifest_path = pathlib.Path(manifest).resolve() if str(manifest or "").strip() else None
-    snapshot = collect_live_shift_snapshot(
+    return org_bus_supervisor.collect_live_shift_snapshot(
         repo_root=repo_root,
         ops_dir=ops_dir,
         gh_repo=gh_repo,
         manifest_path=manifest_path,
+        run_cmd=run_cmd or _run_cmd_capture,
+        check_done_fn=_check_matching_done_sentinel,
+        parse_worktree_fn=parse_git_worktree_porcelain,
     )
 
-    now_utc = snapshot["collected_utc"]
-    effective_cid = str(conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or f"{safe_id}-local").strip()
-    clean_reasons = [str(r).strip() for r in trigger_reasons if str(r).strip()]
-    if not clean_reasons:
-        clean_reasons = [f"{action}:{safe_id}"]
-    clean_moves = [str(m).strip() for m in next_moves if str(m).strip()]
-    default_moves = [
-        f"Review git HEAD `{snapshot['git_head']}` and live status before editing.",
-        "Inspect open PRs/issues and remaining unresolved tensions.",
-        "Launch next wave or shift from this validated SHIFT_HANDOFF.json.",
-    ]
-    for dm in default_moves:
-        if len(clean_moves) >= 3:
-            break
-        clean_moves.append(dm)
 
-    done_children = [c for c in snapshot["children"] if c.get("done_ok") and c.get("conversation_id")]
-    pending_children = [c for c in snapshot["children"] if not c.get("done_ok")]
-    tensions = [
-        f"child {c.get('slot') or c.get('conversation_id')} not DONE (state={c.get('done_state')})"
-        for c in pending_children
-    ]
-    receipts = [
-        f"git_head={snapshot['git_head']}",
-        f"worktrees={len(snapshot['worktrees'])}",
-        f"open_prs={len(snapshot['open_prs'])}",
-        f"open_issues={len(snapshot['open_issues'])}",
-        f"children_done={len(done_children)}/{len(snapshot['children'])}",
-    ]
+def _retire_conversation_quiet(cid: str, *, archive: bool = False, prefix: str = "[SHIFT-ENDED]") -> dict[str, Any]:
+    return org_bus_supervisor._retire_conversation_quiet(
+        cid,
+        archive=archive,
+        prefix=prefix,
+        call_cs_fn=call_cs,
+    )
 
-    handoff: dict[str, Any] = {
-        "schema_version": "1.0",
-        "shift_id": safe_id,
-        "role_level": role_level,
-        "conversation_id": effective_cid,
-        "parent_conversation_id": str(parent_cid or "").strip(),
-        "handoff_utc": now_utc,
-        "trigger_level": trigger_level,
-        "trigger_reasons": clean_reasons,
-        "original_intent_verbatim": str(intent or f"{action} {safe_id}").strip(),
-        "verified_receipts": receipts,
-        "active_state": {
-            "git_head": snapshot["git_head"],
-            "git_status": snapshot["git_status"],
-            "worktrees_count": len(snapshot["worktrees"]),
-            "open_prs": [pr.get("number") for pr in snapshot["open_prs"] if isinstance(pr, dict)],
-            "open_issues_count": len(snapshot["open_issues"]),
-            "children_done": [c.get("slot") for c in done_children],
-            "children_pending": [c.get("slot") for c in pending_children],
-        },
-        "rejected_paths": [],
-        "unresolved_tensions": tensions,
-        "first_three_moves": clean_moves,
-    }
 
-    tel_out: dict[str, Any] = {}
-    children_tel_reported = 0
-    if action == "close-wave":
-        agg_tel, children_tel_reported = _aggregate_child_telemetry(
-            snapshot["children"],
-            artifact_dir=artifact_dir,
-        )
-        _merge_telemetry(tel_out, agg_tel, telemetry_overrides)
-        if children_tel_reported > 0:
-            handoff["active_state"]["telemetry_children_reported"] = children_tel_reported
-    else:
-        pcp_tel = load_pcp_telemetry(
-            effective_cid,
-            search_dirs=[handoff_json_path.parent],
-            artifact_dir=artifact_dir,
-        )
-        _merge_telemetry(tel_out, pcp_tel)
-        if "steps" not in tel_out and "steps" not in (telemetry_overrides or {}):
-            for reason in clean_reasons:
-                m = _STEPS_REASON_RE.search(reason)
-                if m:
-                    tel_out["steps"] = int(m.group(1))
-                    break
-        _merge_telemetry(tel_out, {}, telemetry_overrides)
-
-    for k, v in tel_out.items():
-        if v is not None:
-            handoff[k] = v
-
-    if dry_run:
-        with tempfile.TemporaryDirectory() as td:
-            tmp_hf = pathlib.Path(td) / "SHIFT_HANDOFF.json"
-            _atomic_write_json(tmp_hf, handoff)
-            handoff_errors = validate_json_packet(tmp_hf, "handoff")
-    else:
-        _atomic_write_json(handoff_json_path, handoff)
-        _atomic_write_text(handoff_md_path, render_shift_handoff_md(handoff))
-        handoff_errors = validate_json_packet(handoff_json_path, "handoff")
-
-    retired: list[dict[str, Any]] = []
-    would_retire: list[str] = []
-    retire_errors: list[dict[str, Any]] = []
-    for c in done_children:
-        cid = str(c["conversation_id"])
-        if dry_run or no_retire:
-            would_retire.append(cid)
-            continue
-        try:
-            retired.append(_retire_conversation_quiet(cid, archive=archive))
-        except Exception as exc:
-            retire_errors.append({"conversation_id": cid, "error": str(exc)})
-
-    current_md_info: dict[str, Any] = {"path": str(current_md_path), "updated": False}
-    if not dry_run:
-        max_chars = int(config_loader.resolve_shift_budgets(repo_root, cfg=cfg).get("max_current_chars", 4096))
-        summary_lines = [
-            "# Live Ops Board (`.ops/CURRENT.md`)",
-            "",
-            f"- **Last Action:** `{action}` (`{safe_id}`)",
-            f"- **Updated UTC:** `{now_utc}`",
-            f"- **Main HEAD:** `{snapshot['git_head']}`",
-            f"- **Worktrees:** `{len(snapshot['worktrees'])}`",
-            f"- **Open PRs:** `{len(snapshot['open_prs'])}` | **Open Issues:** `{len(snapshot['open_issues'])}`",
-            f"- **Children DONE:** `{len(done_children)}/{len(snapshot['children'])}` | **Retired:** `{len(retired)}`",
-            f"- **Handoff JSON:** `{handoff_json_path}`",
-            f"- **Handoff MD:** `{handoff_md_path}`",
-            "",
-            "## First Three Moves",
-            *[f"{i}. {m}" for i, m in enumerate(clean_moves[:3], start=1)],
-        ]
-        meta = update_current_md(current_md_path, summary_lines=summary_lines, max_chars=max_chars)
-        current_md_info = {**meta, "updated": True}
-
-    receipt = {
-        "action": action,
-        "shift_id": safe_id,
-        "dry_run": bool(dry_run),
-        "no_retire": bool(no_retire),
-        "handoff_valid": len(handoff_errors) == 0,
-        "handoff_errors": handoff_errors,
-        "handoff_json": str(handoff_json_path),
-        "handoff_md": str(handoff_md_path),
-        "current_md": current_md_info,
-        "retired": retired,
-        "would_retire": would_retire,
-        "retire_errors": retire_errors,
-        "telemetry": tel_out,
-        "snapshot": snapshot,
-    }
-    print(json.dumps(receipt, indent=2), flush=True)
-    return 0 if (receipt["handoff_valid"] and not retire_errors) else 1
+def _run_lifecycle_action(**kwargs: Any) -> int:
+    return org_bus_supervisor._run_lifecycle_action(
+        snapshot_fn=collect_live_shift_snapshot,
+        validate_packet_fn=validate_json_packet,
+        retire_fn=_retire_conversation_quiet,
+        call_cs_fn=call_cs,
+        load_config_fn=config_loader.load_config,
+        resolve_paths_fn=config_loader.resolve_paths,
+        resolve_shift_budgets_fn=config_loader.resolve_shift_budgets,
+        **kwargs,
+    )
 
 
 def cmd_close_wave(args: argparse.Namespace) -> int:
-    return _run_lifecycle_action(
-        action="close-wave",
-        shift_id=args.wave,
-        role_level="L0",
-        conversation_id="",
-        parent_cid="",
-        trigger_level="phase_boundary",
-        trigger_reasons=[f"close-wave:{args.wave}"],
-        intent=args.intent,
-        next_moves=args.next_move,
-        manifest=args.manifest,
-        repo_root_arg=args.repo_root,
-        ops_dir_arg=args.ops_dir,
-        current_md_arg=args.current_md,
-        handoff_out_arg=args.handoff_out,
-        no_retire=bool(args.no_retire),
-        dry_run=bool(args.dry_run),
-        archive=bool(args.archive),
-        artifact_dir=str(getattr(args, "artifact_dir", "") or ""),
-        telemetry_overrides=_extract_telemetry_overrides(args),
+    return org_bus_supervisor.cmd_close_wave(
+        args,
+        snapshot_fn=collect_live_shift_snapshot,
+        validate_packet_fn=validate_json_packet,
+        retire_fn=_retire_conversation_quiet,
+        call_cs_fn=call_cs,
+        load_config_fn=config_loader.load_config,
+        resolve_paths_fn=config_loader.resolve_paths,
+        resolve_shift_budgets_fn=config_loader.resolve_shift_budgets,
     )
 
 
 def cmd_rotate_shift(args: argparse.Namespace) -> int:
-    norm_role_level = normalize_bus_level(args.role_level)
-    return _run_lifecycle_action(
-        action="rotate-shift",
-        shift_id=args.shift_id,
-        role_level=_format_level_display(norm_role_level),
-        conversation_id=args.conversation_id,
-        parent_cid=args.parent_cid,
-        trigger_level=args.trigger_level,
-        trigger_reasons=args.trigger_reason,
-        intent=args.intent,
-        next_moves=args.next_move,
-        manifest=args.manifest,
-        repo_root_arg=args.repo_root,
-        ops_dir_arg=args.ops_dir,
-        current_md_arg=args.current_md,
-        handoff_out_arg=args.handoff_out,
-        no_retire=bool(args.no_retire),
-        dry_run=bool(args.dry_run),
-        archive=bool(args.archive),
-        artifact_dir=str(getattr(args, "artifact_dir", "") or ""),
-        telemetry_overrides=_extract_telemetry_overrides(args),
+    return org_bus_supervisor.cmd_rotate_shift(
+        args,
+        normalize_bus_level_fn=normalize_bus_level,
+        format_level_display_fn=_format_level_display,
+        snapshot_fn=collect_live_shift_snapshot,
+        validate_packet_fn=validate_json_packet,
+        retire_fn=_retire_conversation_quiet,
+        call_cs_fn=call_cs,
+        load_config_fn=config_loader.load_config,
+        resolve_paths_fn=config_loader.resolve_paths,
+        resolve_shift_budgets_fn=config_loader.resolve_shift_budgets,
     )
 
 
@@ -4572,11 +3200,14 @@ def _run_self_test() -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Portable Fractalpus Multi-Level Full-Conversation Bus")
+    ap = argparse.ArgumentParser(
+        description="Portable Fractalpus Multi-Level Full-Conversation Bus",
+        allow_abbrev=False,
+    )
     ap.add_argument("--self-test", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
 
-    p_launch = sub.add_parser("launch")
+    p_launch = sub.add_parser("launch", allow_abbrev=False)
     p_launch.add_argument("--manifest", required=True)
     p_launch.add_argument("--slot", default="")
     p_launch.add_argument("--project-id", default="")
@@ -4590,7 +3221,7 @@ def main() -> int:
     p_launch.add_argument("--strict-topology", action="store_true", help="Fail closed (exit 2) when Brooks's Law topology warnings are detected")
     p_launch.set_defaults(func=cmd_launch)
 
-    p_one = sub.add_parser("launch-one")
+    p_one = sub.add_parser("launch-one", allow_abbrev=False)
     p_one.add_argument("--slot", required=True)
     p_one.add_argument("--title", required=True)
     p_one.add_argument("--model", default="", help="Model slug; defaults from .ops/fractalpus.json / level tier (L0=neon-high, L1=neon-medium, L2=helium-high, L3=helium-medium, worker=helium-medium)")
@@ -4621,7 +3252,7 @@ def main() -> int:
     p_one.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after Founder reassignment")
     p_one.set_defaults(func=cmd_launch_one)
 
-    p_sniper = sub.add_parser("launch-sniper", help=f"Launch a direct <{MAX_SNIPER_FILES + 1}-file L2 sniper hotfix conversation (delegates to launch-one)")
+    p_sniper = sub.add_parser("launch-sniper", allow_abbrev=False, help=f"Launch a direct <{MAX_SNIPER_FILES + 1}-file L2 sniper hotfix conversation (delegates to launch-one)")
     p_sniper.add_argument("--slot", required=True)
     p_sniper.add_argument("--title", required=True)
     p_sniper.add_argument("--model", default="", help="Model slug; defaults from .ops/fractalpus.json (L2=helium-high)")
@@ -4650,26 +3281,30 @@ def main() -> int:
     p_sniper.add_argument("--allow-peer-takeover", action="store_true")
     p_sniper.set_defaults(func=cmd_launch_one, sniper=True, allow_l0_model=False)
 
-    p_status = sub.add_parser("status")
+    p_status = sub.add_parser("status", allow_abbrev=False)
     p_status.add_argument("--manifest", default="", help="Optional manifest JSON path (omit to scan shifts_dir)")
-    p_status.add_argument("--tree", action="store_true", help="Emit hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3) JSON instead of flat array")
+    p_status.add_argument("--tree", action="store_true", help="Render hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3); compact ASCII by default, JSON with --json")
+    p_status.add_argument("--ascii", action="store_true", help="Force compact 1-line-per-node ASCII tree output when used with --tree")
+    p_status.add_argument("--json", action="store_true", help="Emit full JSON tree when used with --tree (default flat status is always JSON)")
     p_status.add_argument("--shifts-dir", default="", help="Override shifts index directory for --tree / bare status lookup")
     p_status.add_argument("--repo-root", default="", help="Workspace root hint for --tree / bare status shift card lookup")
+    p_status.add_argument("--max-age-hours", type=float, default=24.0, help="Skip cards older than this many hours in active-only --tree mode (0 disables age filtering)")
     p_status.add_argument("--include-retired", action="store_true", help="Include retired/archived shift cards in output")
+    p_status.add_argument("--all", action="store_true", help="Show full history (retired, [SHIFT-ENDED], and stale-age cards)")
     p_status.set_defaults(func=cmd_status)
 
-    p_watch = sub.add_parser("watch")
-    p_watch.add_argument("--manifest", required=True)
-    p_watch.add_argument("--slots", default="")
-    p_watch.add_argument("--wake-mode", choices=["all", "any"], default="all")
-    p_watch.add_argument("--interval", type=float, default=15.0)
-    p_watch.add_argument("--max-wait", type=float, default=1800.0)
-    p_watch.add_argument("--swarm-idle-grace", type=float, default=900.0, help="Grace window (s) while /swarm workers or background tasks under brain/<cid> remain active")
-    p_watch.add_argument("--shifts-dir", default="", help="Override shifts index directory used to detect active child conversations")
-    p_watch.add_argument("--only-done", action="store_true", help="Suppress IDLE_NO_DONE early exits and wait until valid DONE.json or --max-wait")
+    p_prune = sub.add_parser("prune-cards", allow_abbrev=False, help="Backfill retired=true and active=false on archived or [SHIFT-ENDED] shift cards")
+    p_prune.add_argument("--shifts-dir", default="", help="Override shifts index directory")
+    p_prune.add_argument("--repo-root", default="", help="Workspace root hint for shift card lookup")
+    p_prune.add_argument("--dry-run", action="store_true", help="Report cards that would be updated without modifying them")
+    p_prune.add_argument("--json", action="store_true", help="No-op compat flag; stdout is always JSON")
+    p_prune.set_defaults(func=cmd_prune_cards)
+
+    p_watch = sub.add_parser("watch", allow_abbrev=False)
+    org_bus_supervisor.add_watch_cli_args(p_watch)
     p_watch.set_defaults(func=cmd_watch)
 
-    p_retire = sub.add_parser("retire")
+    p_retire = sub.add_parser("retire", allow_abbrev=False)
     p_retire.add_argument("--conversation-id", required=True)
     p_retire.add_argument("--archive", action="store_true")
     p_retire.add_argument("--prefix", default="[SHIFT-ENDED]")
@@ -4678,7 +3313,7 @@ def main() -> int:
     p_retire.add_argument("--manifest", default="", help="Optional manifest JSON path for locating linked shift cards")
     p_retire.set_defaults(func=cmd_retire)
 
-    p_rebind = sub.add_parser("rebind", help="Atomically rebind active child conversations and shift cards to a new parent CID")
+    p_rebind = sub.add_parser("rebind", allow_abbrev=False, help="Atomically rebind active child conversations and shift cards to a new parent CID")
     p_rebind.add_argument("--manifest", default="")
     p_rebind.add_argument("--parent-cid", default="")
     p_rebind.add_argument("--from-parent", default="", help="Old parent CID whose live active children should be discovered and rebound")
@@ -4686,13 +3321,23 @@ def main() -> int:
     p_rebind.add_argument("--out-manifest", default="", help="Write a clean ready-to-watch manifest JSON containing surviving live children")
     p_rebind.add_argument("--dry-run", action="store_true")
     p_rebind.add_argument("--no-notify", action="store_true")
+    p_rebind.add_argument("--only-live", action="store_true", help="Query ConversationService and exclude non-live conversations")
+    p_rebind.add_argument("--exclude", action="append", default=[], help="Conversation ID to exclude from rebind (repeatable)")
     p_rebind.add_argument("--shifts-dir", default="")
     p_rebind.add_argument("--repo-root", default="")
     p_rebind.add_argument("--slot", default="")
     p_rebind.add_argument("--json", action="store_true", help="No-op compat flag; stdout is always JSON")
     p_rebind.set_defaults(func=cmd_rebind)
 
-    p_val = sub.add_parser("validate")
+    p_send = sub.add_parser("send", allow_abbrev=False, help="Send a direct message to an active conversation")
+    p_send.add_argument("cid_pos", nargs="?", default="", help="Target conversation ID")
+    p_send.add_argument("--conversation-id", default="", help="Target conversation ID")
+    p_send.add_argument("--msg", default="", help="Message text to send")
+    p_send.add_argument("--message", default="", help="Alias for --msg")
+    p_send.add_argument("--dry-run", action="store_true", help="Validate arguments and print payload without sending")
+    p_send.set_defaults(func=cmd_send)
+
+    p_val = sub.add_parser("validate", allow_abbrev=False)
     p_val.add_argument("--kind", choices=["done", "handoff"], required=True)
     p_val.add_argument("--file", required=True)
     p_val.add_argument("--record-telemetry", action="store_true", help="Record observed PCP telemetry into valid DONE.json (auto-enabled when telemetry exists)")
@@ -4700,7 +3345,7 @@ def main() -> int:
     p_val.set_defaults(func=cmd_validate)
 
     # Region B (Issue #25): Blackboard, Safe Worktree Audit & Lifecycle CLIs
-    p_bpost = sub.add_parser("board-post")
+    p_bpost = sub.add_parser("board-post", allow_abbrev=False)
     p_bpost.add_argument("--scope", required=True)
     p_bpost.add_argument("--kind", choices=sorted(VALID_BLACKBOARD_KINDS), required=True)
     p_bpost.add_argument("--message", required=True)
@@ -4720,7 +3365,7 @@ def main() -> int:
     p_bpost.add_argument("--blackboard-dir", default="")
     p_bpost.set_defaults(func=cmd_board_post)
 
-    p_bread = sub.add_parser("board-read")
+    p_bread = sub.add_parser("board-read", allow_abbrev=False)
     p_bread.add_argument("--scope", default="")
     p_bread.add_argument("--kind", default="")
     p_bread.add_argument("--type", dest="entry_type", default="", help="Alias for --kind")
@@ -4735,7 +3380,7 @@ def main() -> int:
     p_bread.add_argument("--json", action="store_true", help="No-op compat flag; stdout is always JSON")
     p_bread.set_defaults(func=cmd_board_read)
 
-    p_bclear = sub.add_parser("board-clear")
+    p_bclear = sub.add_parser("board-clear", allow_abbrev=False)
     p_bclear.add_argument("--scope", required=True)
     p_bclear.add_argument("--key", default="")
     p_bclear.add_argument("--dry-run", action="store_true")
@@ -4743,7 +3388,7 @@ def main() -> int:
     p_bclear.add_argument("--blackboard-dir", default="")
     p_bclear.set_defaults(func=cmd_board_clear)
 
-    p_awt = sub.add_parser("audit-worktrees")
+    p_awt = sub.add_parser("audit-worktrees", allow_abbrev=False)
     p_awt.add_argument("--repo-root", default="")
     p_awt.add_argument("--apply", action="store_true", help="Remove stale existing worktrees via `git worktree remove` (never --force or rm -rf)")
     p_awt.add_argument("--prune", action="store_true", help="Run `git worktree prune` after audit/apply")
@@ -4751,7 +3396,7 @@ def main() -> int:
     p_awt.add_argument("--json", action="store_true")
     p_awt.set_defaults(func=cmd_audit_worktrees)
 
-    p_cw = sub.add_parser("close-wave")
+    p_cw = sub.add_parser("close-wave", allow_abbrev=False)
     p_cw.add_argument("--wave", required=True)
     p_cw.add_argument("--manifest", default="")
     p_cw.add_argument("--repo-root", default="")
@@ -4766,7 +3411,7 @@ def main() -> int:
     _add_telemetry_cli_args(p_cw)
     p_cw.set_defaults(func=cmd_close_wave)
 
-    p_rs = sub.add_parser("rotate-shift")
+    p_rs = sub.add_parser("rotate-shift", allow_abbrev=False)
     p_rs.add_argument("--shift-id", required=True)
     p_rs.add_argument("--role-level", choices=["L0", "L1", "L2", "L3"], default="L0")
     p_rs.add_argument("--conversation-id", default="")

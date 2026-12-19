@@ -142,7 +142,7 @@ python -B scripts/gh_board.py close --repo owner/name --issue <M> --comment "Mer
 - **Depth & Verifier Telemetry (`fractalpus metrics`):** `hooks/pcp_recovery_hook.py` records anchored compaction trail / ring buffer recovery signals, `scripts/rsi_metrics.py` aggregates cross-wave ops artifacts (`registries`, `DONE.json`, `SHIFT_HANDOFF.json`, deduplicated `pcp_card.json`) with Wave 6 depth metrics (`max_tree_depth`, `l3_utilization_pct`, `verifier_separation_rate`, `cost_per_verified_slice`, and PILOT/MAST routing), and `fractalpus metrics [--ops-dir <dir>] [--json] [--markdown]` exposes empirical RSI health reports directly from the CLI.
 - **Mode A `L3` Bus & Depth Tree:** `fractalpus bus launch-one --level L3 --parent-cid <cid> ...`, `fractalpus bus status --tree`, bi-temporal graveyard, worktree shift indexing, `L4+` rejection, and `gh_board.py` `level:L3` label support.
 - **Mechanical `L2 -> L3` Guard & Hygiene Parity:** `hooks/fractal_topology_guard.py` enforces `L2 -> L3` nudge/strict physics and `L4+` hard-blocks; `scripts/check_public_hygiene.py` checks `_LEVEL_REGISTRY_SOURCES` parity (`pcp/levels/*.md <-> VALID_LEVELS`).
-- **2-Phase Planning & Closed-Loop RSI Skills:** `/chief-of-staff`, `/ops-delegate`, `/research-plan`, and `/rsi-loop` round out all **13 bundled skills** with full self-contained wheel parity.
+- **2-Phase Planning & Closed-Loop RSI Skills:** `/l3`, `/chief-of-staff`, `/ops-delegate`, `/research-plan`, and `/rsi-loop` round out all **14 bundled skills** with full self-contained wheel parity.
 - **`scripts/gh_board.py apply-plan`:** Declaratively create/link Epics and Sub-Issues from a structured wave plan JSON.
 - **`scripts/org_bus.py` wave & fleet ops:** Supports batch spawning, shared blackboard coordination, `close-wave`, and `rotate-shift` lifecycle automation.
 
@@ -422,7 +422,7 @@ Apply any preset with `fractalpus preset <name>` (or pass `--repo <dir>` to writ
 
 ---
 
-## Slash Commands (13 Bundled Skills — `v1.3.0` Self-Contained Wheel Parity)
+## Slash Commands (14 Bundled Skills — `v1.3.0` Self-Contained Wheel Parity)
 
 | Command | Role / Purpose |
 | :--- | :--- |
@@ -430,6 +430,7 @@ Apply any preset with `fractalpus preset <name>` (or pass `--repo <dir>` to writ
 | `/l0` | Executive Orchestrator & maintainer interface (`models.l0`, Central Mantle) |
 | `/l1` | Domain Coordinator / Shift Lead (`models.l1`, Primary Arm; fans out via `org_bus:L2`) |
 | `/l2` | Focused Execution / Deep Recon Lead (`models.l2`, Sub-Branch; intra-L2 `/swarm` workers, `DONE.json`) |
+| `/l3` | Scoped Mode A execution & verification lead (`models.l3`; atomic subagents, `L4+` hard-blocked) |
 | `/pcp` | DRY 8-Role + LevelN Post-Compaction Prompt engine (`init` / `pin` / `render` / `inspect`) |
 | `/chief-of-staff` | Standing DRY ops charter reusable across `L0`/`L1`/`L2` (board sync, verbatim issue dumps, PR prep) |
 | `/ops-delegate` | Delegate bounded ops work to `chief_of_staff` (`org_bus.py --level L1 --role chief_of_staff`, zero ad-hoc L0 workers) |
@@ -469,7 +470,7 @@ Fractalpus/
 │   ├── base.md
 │   ├── levels/{l0,l1,l2,l3,worker}.md
 │   └── roles/{architect,builder,chief_of_staff,coordinator,integrator,researcher,skeptic,verifier}.md
-├── skills/                         # All 13 invocable slash-command skills (self-contained wheel parity)
+├── skills/                         # All 14 invocable slash-command skills (self-contained wheel parity)
 ├── hooks/                          # Session start, PCP recovery, staleness, safety & topology guard
 ├── scripts/                        # config_loader, org_bus, gh_board, pcp_engine, rsi_metrics, cli, sniper
 ├── templates/                      # Portable repo cartridge & cross-harness hook templates

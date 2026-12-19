@@ -131,7 +131,7 @@ def _extract_inspection_step(workflow_text: str) -> str:
 
 def test_pyproject_data_files_cover_all_disk_skills() -> None:
     skill_names = _discover_skill_names()
-    assert len(skill_names) == 13, f"Expected 13 skills on disk, got {len(skill_names)}: {skill_names}"
+    assert len(skill_names) == 14, f"Expected 14 skills on disk, got {len(skill_names)}: {skill_names}"
     for wave2 in WAVE2_SKILLS:
         assert wave2 in skill_names, f"Missing Wave-2 skill on disk: {wave2}"
 
@@ -156,7 +156,7 @@ def test_release_workflow_uses_hard_assertions_and_full_manifest() -> None:
     assert 'replace("\\\\", "/")' in step_text
 
     skill_names = _discover_skill_names()
-    assert len(skill_names) == 13
+    assert len(skill_names) == 14
     for required in (
         "fractalpus/_plugin_root/scripts/rsi_metrics.py",
         "hooks.json",
@@ -189,7 +189,7 @@ def test_live_build_wheel_and_sdist_bundling_parity(tmp_path: Path) -> None:
     assert len(sdists) == 1, sdists
 
     skill_names = _discover_skill_names()
-    assert len(skill_names) == 13
+    assert len(skill_names) == 14
     expected_data = [
         "plugin.json",
         "fractalpus.config.json",
@@ -535,7 +535,7 @@ def test_version_and_changelog_parity() -> None:
 def test_all_skills_documented_in_core_docs() -> None:
     """Every bundled skill under skills/*/SKILL.md must be listed in llms.txt and core docs."""
     skill_names = sorted(p.parent.name for p in (REPO_ROOT / "skills").glob("*/SKILL.md"))
-    assert len(skill_names) == 13, f"Expected 13 bundled skills, found {len(skill_names)}: {skill_names}"
+    assert len(skill_names) == 14, f"Expected 14 bundled skills, found {len(skill_names)}: {skill_names}"
 
     docs = _read_docs()
     for doc_name in ("llms.txt", "README.md", "docs/AGENT-SETUP.md"):

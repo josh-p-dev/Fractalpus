@@ -44,7 +44,7 @@ Every post-compaction prompt is compiled on the fly by `<PLUGIN_ROOT>/scripts/pc
 
 ## 3. Agent & Founder CLI Commands (`scripts/pcp_engine.py`)
 
-> **Note:** No top-level `fractalpus pcp` CLI subcommand exists yet. Use the verified `python -X utf8 "<PLUGIN_ROOT>/scripts/pcp_engine.py"` entrypoint below.
+> **Note:** No dedicated top-level PCP subcommand exists on the `fractalpus` CLI yet. Use the verified `python -X utf8 "<PLUGIN_ROOT>/scripts/pcp_engine.py"` entrypoint below.
 
 ### Inspect Active Shift Card & Token Budget
 ```bash

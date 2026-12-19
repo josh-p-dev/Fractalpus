@@ -263,16 +263,16 @@ def test_new_skill_workflow_contracts() -> None:
     od = (REPO_ROOT / "skills" / "ops-delegate" / "SKILL.md").read_text(encoding="utf-8")
     assert re.search(r"<\s*30", od), "ops-delegate/SKILL.md must reference <30 steps target"
     assert re.search(
-        r'org_bus\.py"?\s+launch-one\s+(?:`\s*)?--level\s+L1\s+--role\s+chief_of_staff',
+        r'fractalpus\s+bus\s+launch-one[\s\S]{0,160}?--level\s+L1\s+--role\s+chief_of_staff',
         od,
     )
     assert re.search(r"(?:no|never|zero|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", od, re.IGNORECASE)
 
     cos = (REPO_ROOT / "skills" / "chief-of-staff" / "SKILL.md").read_text(encoding="utf-8")
-    assert "org_bus.py launch-one --level L1 --role chief_of_staff" in cos
+    assert "fractalpus bus launch-one --level L1 --role chief_of_staff" in cos
     assert "--level L2 --role chief_of_staff" in cos
     assert re.search(r"(?:no|never|zero|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", cos, re.IGNORECASE)
-    assert "gh_board.py" in cos
+    assert "fractalpus board" in cos
 
 
 @pytest.mark.parametrize("skill_name", UPGRADED_LEVEL_SKILLS)
@@ -282,7 +282,7 @@ def test_upgraded_level_skills_reference_new_workflows(skill_name: str) -> None:
     for cmd in ("/chief-of-staff", "/research-plan", "/ops-delegate", "/rsi-loop"):
         assert cmd in text, f"skills/{skill_name}/SKILL.md missing reference to {cmd}"
     if skill_name == "l0":
-        assert "org_bus.py launch-one --level L1 --role chief_of_staff" in text
+        assert "fractalpus bus launch-one --level L1 --role chief_of_staff" in text
         assert re.search(r"(?:no|never|zero|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", text, re.IGNORECASE)
 
 
@@ -295,11 +295,11 @@ def test_founder_hard_topology_lock(tmp_path: Path) -> None:
     locked_files: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("pcp/levels/l0.md", ("org_bus.py launch-one --level L1", "chief_of_staff")),
         ("pcp/levels/l1.md", ("org_bus.py launch-one --level L2", "chief_of_staff")),
-        ("skills/l0/SKILL.md", ("org_bus.py launch-one --level L1", "chief_of_staff")),
-        ("skills/l1/SKILL.md", ("org_bus.py launch-one --level L2", "chief_of_staff")),
+        ("skills/l0/SKILL.md", ("fractalpus bus launch-one --level L1", "chief_of_staff")),
+        ("skills/l1/SKILL.md", ("fractalpus bus launch-one --level L2", "chief_of_staff")),
         (
             "skills/chief-of-staff/SKILL.md",
-            ("org_bus.py launch-one --level L1 --role chief_of_staff", "--level L2 --role chief_of_staff"),
+            ("fractalpus bus launch-one --level L1 --role chief_of_staff", "--level L2 --role chief_of_staff"),
         ),
     )
     for rel_path, required_needles in locked_files:

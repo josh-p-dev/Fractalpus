@@ -81,7 +81,7 @@ Configured via the `topology` block in `fractalpus.config.json` (or `.ops/fracta
 ```
 
 - Blocks direct source edits at `L0` and `L1` (`PreToolUse` on edit/write tools), while permitting orchestration files matching `allowed_coordinator_edit_globs`.
-- **Hard-blocks `swarm{action:"add"}` at `L0` and `L1`**, allowing native `/swarm` workers **strictly at `L2` ONLY** (coordinators delegate downward via `org_bus.py`).
+- **Hard-blocks `swarm{action:"add"}` at `L0` and `L1`**, allowing native `/swarm` workers **strictly at `L2` ONLY** (coordinators delegate downward via `/ops-delegate` and `org_bus.py`).
 - Fires on `PreInvocation` to remind active levels of their exact fan-out contract.
 
 ## GitHub Issues Coordination Backbone (Core Pillar)

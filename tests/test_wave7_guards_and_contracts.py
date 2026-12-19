@@ -996,6 +996,7 @@ def test_windows_path_normalization_preserves_state_and_prevents_double_inject(
     else:
         fwd_variant = fwd
     parent_fwd, name = fwd_variant.rsplit("/", 1)
+    (transcript.parent / "foo").mkdir(parents=True, exist_ok=True)
     saved_path_str = f"{parent_fwd}/foo/../{name}"
 
     # Build backslash uppercase-drive variant with redundant ".\".

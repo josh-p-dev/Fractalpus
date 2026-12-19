@@ -13,9 +13,11 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 try:
     import tomllib as _tomllib  # Python 3.11+
@@ -43,6 +45,11 @@ _DOCKER_COMPOSE_RE = re.compile(
 _REQ_FILE_RE = re.compile(r"^requirements(?:[.-][A-Za-z0-9_-]+)?\.txt$", re.IGNORECASE)
 _DEP_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _PY_TEST_FILE_RE = re.compile(r"^(?:test_.+\.py|.+_test\.py)$")
+_GITHUB_SCP_RE = re.compile(
+    r"^[^/@\s:]+@(?P<host>github\.com):(?P<path>[^?\s#]+)$",
+    re.IGNORECASE,
+)
+_GITHUB_URL_SCHEMES: frozenset[str] = frozenset({"https", "http", "ssh", "git"})
 
 _PYTHON_FRAMEWORK_MAP: dict[str, str] = {
     "django": "django",
@@ -409,6 +416,61 @@ def _is_dockerfile(filename: str) -> bool:
     if filename.lower().endswith(".dockerfile"):
         return True
     return False
+
+
+def parse_github_remote(url: str) -> str | None:
+    """Parse a GitHub remote URL strictly into canonical `owner/repo`, or None."""
+    if not isinstance(url, str):
+        return None
+    raw = url.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+
+    scp_match = _GITHUB_SCP_RE.match(raw)
+    if scp_match:
+        rel_path = scp_match.group("path")
+    else:
+        parsed = urlsplit(raw)
+        if parsed.scheme.lower() not in _GITHUB_URL_SCHEMES:
+            return None
+        try:
+            _ = parsed.port
+        except ValueError:
+            return None
+        if (parsed.hostname or "").lower() != "github.com":
+            return None
+        rel_path = parsed.path
+
+    cleaned = rel_path.strip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    parts = [p for p in cleaned.split("/") if p]
+    if len(parts) < 2:
+        return None
+    owner, repo = parts[0], parts[1]
+    if owner in {".", ".."} or repo in {".", ".."}:
+        return None
+    if ":" in owner or ":" in repo or any(ch.isspace() for ch in owner) or any(ch.isspace() for ch in repo):
+        return None
+    return f"{owner}/{repo}"
+
+
+def detect_github_repo(repo_dir: str | Path) -> str | None:
+    """Detect `owner/repo` from `git remote get-url origin` if it points at GitHub."""
+    root = Path(repo_dir)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_github_remote(proc.stdout.strip())
 
 
 def _detect_ci(root: Path) -> dict[str, list[str]]:
@@ -943,6 +1005,7 @@ def profile_repo(repo_root: str | Path, *, max_depth: int = 3) -> dict[str, Any]
     return {
         "repo_root": root.as_posix(),
         "repo_name": root.name,
+        "github_repo": detect_github_repo(root),
         "languages": sorted_languages,
         "frameworks": sorted_frameworks,
         "package_managers": sorted_pms,

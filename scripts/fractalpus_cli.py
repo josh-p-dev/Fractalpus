@@ -371,6 +371,15 @@ def _render_template(template_text: str, values: dict[str, str]) -> str:
 
 def _detect_github_repo(repo_dir: Path) -> str:
     """Return `owner/repo` strictly if `origin` points at GitHub, else empty string."""
+    profiler_mod = _try_load_profiler_module()
+    detector = getattr(profiler_mod, "detect_github_repo", None) if profiler_mod is not None else None
+    if callable(detector):
+        detected = detector(repo_dir)
+        return str(detected) if detected else ""
+
+    # Standalone fallback matching scripts/repo_profiler.py strict parsing rules.
+    from urllib.parse import urlsplit
+
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
@@ -379,24 +388,37 @@ def _detect_github_repo(repo_dir: Path) -> str:
             timeout=5,
             check=False,
         )
-        url = proc.stdout.strip()
-        if not url or "github.com" not in url.lower():
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    raw = proc.stdout.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return ""
+    scp_match = re.match(r"^[^/@\s:]+@(?P<host>github\.com):(?P<path>[^?\s#]+)$", raw, re.IGNORECASE)
+    if scp_match:
+        rel_path = scp_match.group("path")
+    else:
+        parsed = urlsplit(raw)
+        if parsed.scheme.lower() not in {"https", "http", "ssh", "git"}:
             return ""
-        if url.endswith(".git"):
-            url = url[:-4]
-        if url.startswith("git@") and ":" in url:
-            slug = url.split(":", 1)[1].strip("/")
-        elif "github.com/" in url.lower():
-            idx = url.lower().index("github.com/") + len("github.com/")
-            slug = url[idx:].strip("/")
-        else:
+        try:
+            _ = parsed.port
+        except ValueError:
             return ""
-        parts = [p for p in slug.split("/") if p]
-        if len(parts) >= 2:
-            return f"{parts[0]}/{parts[1]}"
-    except Exception:
-        pass
-    return ""
+        if (parsed.hostname or "").lower() != "github.com":
+            return ""
+        rel_path = parsed.path
+    cleaned = rel_path.strip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    parts = [p for p in cleaned.split("/") if p]
+    if len(parts) < 2:
+        return ""
+    owner, repo = parts[0], parts[1]
+    if owner in {".", ".."} or repo in {".", ".."} or ":" in owner or ":" in repo:
+        return ""
+    return f"{owner}/{repo}"
 
 
 def _detect_repo_slug(repo_dir: Path) -> str:
@@ -777,25 +799,42 @@ def cmd_init(args: argparse.Namespace) -> int:
     else:
         cfg = _load_base_config(plugin_root)
 
-    gh_section = cfg.get("github")
-    if not isinstance(gh_section, dict):
-        gh_section = dict(_FALLBACK_DEFAULT_CONFIG["github"])
-    if explicit_gh_repo:
-        gh_section["repo"] = explicit_gh_repo
-    elif not str(gh_section.get("repo") or "").strip():
-        gh_section["repo"] = detected_gh
-    cfg["github"] = gh_section
+    existing_cfg: dict[str, Any] | None = None
+    existing_gh: dict[str, Any] = {}
+    auto_detected_applied = False
 
     if args.force or not cfg_target.is_file():
         if auto_summary is not None:
             if args.force and cfg_target.is_file() and not preset_name:
                 try:
-                    existing_cfg = _read_json(cfg_target)
+                    loaded_existing = _read_json(cfg_target)
                 except Exception:
-                    existing_cfg = None
-                if isinstance(existing_cfg, dict):
+                    loaded_existing = None
+                if isinstance(loaded_existing, dict):
+                    existing_cfg = loaded_existing
+                    if isinstance(existing_cfg.get("github"), dict):
+                        existing_gh = existing_cfg["github"]
                     cfg = _deep_merge(cfg, existing_cfg)
             cfg["repo_profile"] = auto_summary
+
+        gh_section = cfg.get("github")
+        if not isinstance(gh_section, dict):
+            gh_section = dict(_FALLBACK_DEFAULT_CONFIG["github"])
+        if explicit_gh_repo:
+            gh_section["repo"] = explicit_gh_repo
+        elif not str(gh_section.get("repo") or "").strip() and detected_gh:
+            gh_section["repo"] = detected_gh
+            auto_detected_applied = True
+        elif "repo" not in gh_section:
+            gh_section["repo"] = ""
+        if auto_detected_applied:
+            for gh_flag in ("enforce_issue_binding", "require_sub_issues_per_wave"):
+                if preset_name:
+                    gh_section.setdefault(gh_flag, True)
+                elif gh_flag not in existing_gh:
+                    gh_section[gh_flag] = True
+        cfg["github"] = gh_section
+
         _atomic_write_json(cfg_target, cfg)
         print(f"wrote {cfg_target}")
     else:

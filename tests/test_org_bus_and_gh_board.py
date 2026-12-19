@@ -844,11 +844,12 @@ def test_org_bus_retire_archives_and_is_idempotent(
     assert org_bus.main() == 0
 
     receipt = json.loads(capsys.readouterr().out)
-    assert receipt == {
-        "retired": "cid-ret-1",
-        "new_title": "[SHIFT-ENDED] L2-QA: Tests",
-        "archived": True,
-    }
+    assert receipt["retired"] == "cid-ret-1"
+    assert receipt["new_title"] == "[SHIFT-ENDED] L2-QA: Tests"
+    assert receipt["archived"] is True
+    assert receipt["cards_updated"] == []
+    assert isinstance(receipt["retired_utc"], str) and receipt["retired_utc"].endswith("Z")
+    assert set(receipt.keys()) == {"retired", "new_title", "archived", "cards_updated", "retired_utc"}
     assert calls[1][0] == "UpdateConversation"
     ann = calls[1][1]["annotations"]
     assert ann["title"] == "[SHIFT-ENDED] L2-QA: Tests"

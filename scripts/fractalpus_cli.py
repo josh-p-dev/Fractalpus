@@ -452,6 +452,41 @@ def _with_l3_model_defaults(models: dict[str, str]) -> dict[str, str]:
     return out
 
 
+def _get_resolved_role_overrides(cfg: dict[str, Any]) -> dict[str, str]:
+    """Resolve `models.role_overrides` against effective model tiers and aliases."""
+    raw_models = cfg.get("models")
+    if not isinstance(raw_models, dict):
+        return {}
+    raw_overrides = raw_models.get("role_overrides")
+    if not isinstance(raw_overrides, dict):
+        return {}
+    aliases = raw_models.get("aliases") if isinstance(raw_models.get("aliases"), dict) else {}
+    effective_models = _with_l3_model_defaults(_get_models_dict(cfg))
+
+    def _apply_alias(model_id: str) -> str:
+        val = aliases.get(model_id)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        return model_id
+
+    tier_keys = ("l0", "l1", "l2", "l3", "l3_subagent", "worker", "subagent", "peer_sniper")
+    resolved: dict[str, str] = {}
+    for role, target in raw_overrides.items():
+        if not isinstance(role, str) or not isinstance(target, str):
+            continue
+        role_clean = role.strip()
+        target_clean = target.strip()
+        if not role_clean or not target_clean:
+            continue
+        target_lower = target_clean.lower()
+        if target_lower in tier_keys:
+            tier_val = effective_models.get(target_lower, "").strip()
+            resolved[role_clean] = _apply_alias(tier_val) if tier_val else target_clean
+        else:
+            resolved[role_clean] = _apply_alias(target_clean)
+    return resolved
+
+
 def _render_template(template_text: str, values: dict[str, str]) -> str:
     out = template_text
     for key, val in values.items():
@@ -1116,6 +1151,8 @@ def _collect_status(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
     has_legacy_org_config = (repo_dir / ".ops" / "ORG_CONFIG.json").is_file()
     has_local_override = (repo_dir / ".ops" / "fractalpus.local.json").is_file()
     legacy_plugins = _detect_legacy_plugins(plugins_dir)
+    effective_cfg = _load_effective_config(repo_dir=repo_dir)
+    role_overrides = _get_resolved_role_overrides(effective_cfg)
 
     return {
         "plugin_root": str(plugin_root),
@@ -1125,6 +1162,7 @@ def _collect_status(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
         "install_target": install_target,
         "installed_version": installed_version,
         "up_to_date": up_to_date,
+        "role_overrides": role_overrides,
         "repo": {
             "path": str(repo_dir),
             "repo_config_path": str(repo_cfg_path) if repo_cfg_path else None,
@@ -1167,7 +1205,20 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(f"  - {item['name']} ({item['install_mode']}) - {item['reason']}")
     else:
         print("Legacy / Conflicting Plugins: (none)")
+    role_overrides = info.get("role_overrides") or {}
+    if role_overrides:
+        print("Role overrides:")
+        for role, model in role_overrides.items():
+            print(f"  {role:18s}-> {model}")
+    else:
+        print("Role overrides: (none)")
     return 0
+
+
+MIGRATION_NOTE_V1_2 = (
+    "Note (v1.1 -> v1.2+): legacy scripts/org_bus.py & scripts/gh_board.py "
+    "were replaced by native 'fractalpus bus' & 'fractalpus board'."
+)
 
 
 def _refresh_plugin_install(
@@ -1244,7 +1295,10 @@ def _refresh_plugin_install(
     report["install_mode_after"] = actual_mode
     report["install_target_after"] = target_after
     report["version_after"] = _read_version_from_plugin_json(installed_path) or upstream_version
-    report["reason"] = msg
+    if mode_before == "copy" and actual_mode == "copy":
+        report["reason"] = f"refreshed copy install from {plugin_root}"
+    else:
+        report["reason"] = msg
     return report
 
 
@@ -1350,11 +1404,19 @@ def _resolve_github_ref(repo_slug: str, ref: str, *, timeout: int = 10) -> dict[
     }
 
 
-def _pip_install_from_github(package_spec: str) -> tuple[bool, str]:
+def _pip_install_from_github(
+    package_spec: str,
+    *,
+    force_reinstall: bool = False,
+) -> tuple[bool, str]:
     """Install/upgrade Fractalpus from a GitHub VCS spec using the active Python interpreter."""
+    cmd = [sys.executable, "-m", "pip", "install", "--upgrade"]
+    if force_reinstall:
+        cmd.extend(["--force-reinstall", "--no-deps"])
+    cmd.append(package_spec)
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--upgrade", package_spec],
+            cmd,
             capture_output=True,
             text=True,
             check=False,
@@ -1365,9 +1427,17 @@ def _pip_install_from_github(package_spec: str) -> tuple[bool, str]:
     return proc.returncode == 0, detail
 
 
-def _resolve_upgrade_mode(requested_mode: str | None, *, plugin_root: Path, from_github: bool) -> str:
+def _resolve_upgrade_mode(
+    requested_mode: str | None,
+    *,
+    plugin_root: Path,
+    from_github: bool,
+    existing_mode: str | None = None,
+) -> str:
     if requested_mode is not None:
         return requested_mode
+    if existing_mode == "copy":
+        return "copy"
     if from_github and plugin_root.name == "_plugin_root":
         return "copy"
     return "link"
@@ -1417,11 +1487,19 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
     prev_ref = str(prev_lock.get("ref") or "").strip() or None
     previous_version = get_plugin_version()
     package_spec = f"fractalpus @ git+https://github.com/{repo_slug}.git@{ref}"
+    force_flag = bool(getattr(args, "force", False))
     changed = (not lock_path.is_file()) or (prev_sha != commit_sha) or (prev_ref != ref)
+    need_force_reinstall = bool(changed or force_flag)
+    existing_mode = _detect_install_mode(plugins_dir / "fractalpus")
 
     if dry_run:
         plugin_root = find_plugin_root().resolve()
-        effective_mode = _resolve_upgrade_mode(args.mode, plugin_root=plugin_root, from_github=True)
+        effective_mode = _resolve_upgrade_mode(
+            args.mode,
+            plugin_root=plugin_root,
+            from_github=True,
+            existing_mode=existing_mode,
+        )
         plugin_report = _refresh_plugin_install(
             plugin_root=plugin_root,
             plugins_dir=plugins_dir,
@@ -1444,8 +1522,14 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             "package_spec": package_spec,
             "lockfile_path": str(lock_path),
             "lockfile_written": False,
-            "pip": {"ok": True, "skipped": True, "detail": "dry-run"},
+            "pip": {
+                "ok": True,
+                "skipped": True,
+                "force_reinstall": need_force_reinstall,
+                "detail": "dry-run",
+            },
             "plugin_refresh": plugin_report,
+            "migration_note": MIGRATION_NOTE_V1_2,
             "doctor": {"ok": True, "skipped": True, "checks": []},
         }
         if args.json:
@@ -1457,9 +1541,16 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             print(f"  spec     : {package_spec}")
             print(f"  plugin   : [{plugin_report['status']}] {plugin_report['reason']}")
             print(f"  lockfile : {lock_path} (not written in dry-run)")
+            print(f"  {MIGRATION_NOTE_V1_2}")
         return 0
 
-    pip_ok, pip_detail = _pip_install_from_github(package_spec)
+    if need_force_reinstall:
+        try:
+            pip_ok, pip_detail = _pip_install_from_github(package_spec, force_reinstall=True)
+        except TypeError:
+            pip_ok, pip_detail = _pip_install_from_github(package_spec)
+    else:
+        pip_ok, pip_detail = _pip_install_from_github(package_spec)
     if not pip_ok:
         payload_pip_err: dict[str, Any] = {
             "repo_dir": str(repo_dir),
@@ -1477,7 +1568,12 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             "package_spec": package_spec,
             "lockfile_path": str(lock_path),
             "lockfile_written": False,
-            "pip": {"ok": False, "skipped": False, "detail": pip_detail},
+            "pip": {
+                "ok": False,
+                "skipped": False,
+                "force_reinstall": need_force_reinstall,
+                "detail": pip_detail,
+            },
             "doctor": {"ok": False, "skipped": True, "checks": []},
             "error": f"pip install failed: {pip_detail}",
         }
@@ -1487,8 +1583,14 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             print(f"error: pip install failed for {package_spec}: {pip_detail}", file=sys.stderr)
         return 1
 
+    importlib.invalidate_caches()
     plugin_root = find_plugin_root().resolve()
-    effective_mode = _resolve_upgrade_mode(args.mode, plugin_root=plugin_root, from_github=True)
+    effective_mode = _resolve_upgrade_mode(
+        args.mode,
+        plugin_root=plugin_root,
+        from_github=True,
+        existing_mode=existing_mode,
+    )
     plugin_report = _refresh_plugin_install(
         plugin_root=plugin_root,
         plugins_dir=plugins_dir,
@@ -1512,7 +1614,12 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             "package_spec": package_spec,
             "lockfile_path": str(lock_path),
             "lockfile_written": False,
-            "pip": {"ok": True, "skipped": False, "detail": pip_detail},
+            "pip": {
+                "ok": True,
+                "skipped": False,
+                "force_reinstall": need_force_reinstall,
+                "detail": pip_detail,
+            },
             "plugin_refresh": plugin_report,
             "doctor": {"ok": False, "skipped": True, "checks": []},
             "error": f"plugin refresh failed: {plugin_report.get('reason', '')}",
@@ -1569,9 +1676,15 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         "package_spec": package_spec,
         "lockfile_path": str(lock_path),
         "lockfile_written": True,
-        "pip": {"ok": True, "skipped": False, "detail": pip_detail},
+        "pip": {
+            "ok": True,
+            "skipped": False,
+            "force_reinstall": need_force_reinstall,
+            "detail": pip_detail,
+        },
         "plugin_refresh": plugin_report,
         "migrations": mig_report,
+        "migration_note": MIGRATION_NOTE_V1_2,
         "doctor": {
             "ok": doctor_ok,
             "skipped": False,
@@ -1588,6 +1701,7 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         print(f"  plugin   : [{plugin_report['status']}] {plugin_report['reason']}")
         print(f"  lockfile : wrote {lock_path}")
         print(f"  doctor   : {'OK' if doctor_ok else 'FAIL'}")
+        print(f"  {MIGRATION_NOTE_V1_2}")
     return 0 if doctor_ok else 1
 
 
@@ -1597,7 +1711,13 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         return _cmd_upgrade_from_github(args, plugins_dir=plugins_dir)
 
     plugin_root = find_plugin_root().resolve()
-    effective_mode = _resolve_upgrade_mode(args.mode, plugin_root=plugin_root, from_github=False)
+    existing_mode = _detect_install_mode(plugins_dir / "fractalpus")
+    effective_mode = _resolve_upgrade_mode(
+        args.mode,
+        plugin_root=plugin_root,
+        from_github=False,
+        existing_mode=existing_mode,
+    )
 
     migrations_mod = _try_load_migrations_module()
     if migrations_mod is None or not callable(getattr(migrations_mod, "run_repo_upgrade", None)):
@@ -1712,6 +1832,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             "dry_run": bool(args.dry_run),
             "registry_path": fleet.get("registry_path"),
             "plugin_refresh": plugin_report,
+            "migration_note": MIGRATION_NOTE_V1_2,
             "repos": repo_results,
             "summary": {
                 "total": len(repo_results),
@@ -1742,6 +1863,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             f"Summary: total={s['total']}, upgraded={s['upgraded']}, "
             f"unchanged={s['unchanged']}, missing={s['missing']}, errors={s['errors']}"
         )
+        print(f"  {MIGRATION_NOTE_V1_2}")
         planned_changes = bool(plugin_report.get("changed") or upgraded_count > 0)
         print("Result:", "ERROR" if has_all_error else ("CHANGES PLANNED" if (args.dry_run and planned_changes) else "OK"))
         return 1 if has_all_error else 0
@@ -1789,6 +1911,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         "config": mig_report.get("config", {}),
         "agents_md": mig_report.get("agents_md", {}),
         "legacy_plugins": mig_report.get("legacy_plugins", []),
+        "migration_note": MIGRATION_NOTE_V1_2,
         "actions": actions,
         "warnings": warnings,
     }
@@ -1828,6 +1951,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         print("Warnings:")
         for w in warnings:
             print(f"  ! {w}")
+    print(f"  {MIGRATION_NOTE_V1_2}")
     print("Result:", "ERROR" if has_error else ("CHANGES PLANNED" if (args.dry_run and payload["changed"]) else "OK"))
     return 1 if has_error else 0
 
@@ -1933,14 +2057,30 @@ def cmd_models_show(args: argparse.Namespace) -> int:
     cfg_path = Path(args.config).expanduser().resolve() if args.config else None
     cfg = _load_effective_config(repo_dir=repo_dir, config_path=cfg_path)
     models = _with_l3_model_defaults(_get_models_dict(cfg))
+    role_overrides = _get_resolved_role_overrides(cfg)
     banned = _get_banned_list(cfg)
     if args.json:
-        print(json.dumps({"models": models, "banned_models": cfg.get("banned_models", {})}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "models": models,
+                    "role_overrides": role_overrides,
+                    "banned_models": cfg.get("banned_models", {}),
+                },
+                indent=2,
+            )
+        )
         return 0
     print("Effective Fractalpus model tiers:")
     for tier, model in models.items():
         print(f"  {tier:18s}: {model}")
     print(f"  {'banned':18s}: {', '.join(banned) if banned else '(none)'}")
+    if role_overrides:
+        print("Role overrides:")
+        for role, model in role_overrides.items():
+            print(f"  {role:18s}-> {model}")
+    else:
+        print("Role overrides: (none)")
     return 0
 
 
@@ -2477,6 +2617,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("link", "junction", "symlink", "copy"),
         default=None,
         help="Plugin install mode when installing/refreshing (default: link, or copy for wheel _plugin_root).",
+    )
+    p_upgrade.add_argument(
+        "--force",
+        action="store_true",
+        help="Force pip reinstall (--force-reinstall --no-deps) during --from-github even if commit SHA is unchanged.",
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)

@@ -92,8 +92,9 @@ def _remove_worktree_force(repo_dir: Path, worktree_dir: Path) -> None:
 def safe_rmtree(path: Path) -> None:
     """Remove a directory tree safely on Windows, Linux, and macOS.
 
-    Handles read-only files (such as Windows .git object files) across
-    Python 3.10-3.13 using onexc (3.12+) or onerror (3.10-3.11).
+    Handles read-only files and directories (such as Windows .git object files
+    and POSIX 0o500 subdirectories) across Python 3.10-3.13 using onexc (3.12+)
+    or onerror (3.10-3.11).
     """
     target = Path(path)
     if not target.exists() and not target.is_symlink():
@@ -106,11 +107,41 @@ def safe_rmtree(path: Path) -> None:
         target.unlink(missing_ok=True)
         return
 
+    target_abs = os.path.abspath(target)
+    try:
+        os.chmod(target, stat.S_IRWXU)
+    except OSError:
+        pass
+    for root, dirnames, filenames in os.walk(target, topdown=True):
+        for dname in dirnames:
+            dpath = os.path.join(root, dname)
+            if not os.path.islink(dpath):
+                try:
+                    os.chmod(dpath, stat.S_IRWXU)
+                except OSError:
+                    pass
+        for fname in filenames:
+            fpath = os.path.join(root, fname)
+            if not os.path.islink(fpath):
+                try:
+                    os.chmod(fpath, stat.S_IRUSR | stat.S_IWUSR)
+                except OSError:
+                    pass
+
     def _force_writable(func: Any, fpath: str, _exc: Any) -> None:
-        try:
-            os.chmod(fpath, stat.S_IWRITE | stat.S_IREAD)
-        except OSError:
-            pass
+        if os.path.abspath(fpath) != target_abs:
+            parent = os.path.dirname(fpath)
+            if parent and not os.path.islink(parent):
+                try:
+                    os.chmod(parent, stat.S_IRWXU)
+                except OSError:
+                    pass
+        if not os.path.islink(fpath):
+            mode = stat.S_IRWXU if os.path.isdir(fpath) else (stat.S_IRUSR | stat.S_IWUSR)
+            try:
+                os.chmod(fpath, mode)
+            except OSError:
+                pass
         func(fpath)
 
     if sys.version_info >= (3, 12):

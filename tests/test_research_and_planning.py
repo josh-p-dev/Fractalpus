@@ -252,6 +252,13 @@ def test_new_skill_workflow_contracts() -> None:
     rsi = (REPO_ROOT / "skills" / "rsi-loop" / "SKILL.md").read_text(encoding="utf-8")
     for pat in (r"observe", r"diagnose", r"patch", r"verify"):
         assert re.search(pat, rsi, re.IGNORECASE), f"rsi-loop/SKILL.md missing stage /{pat}/i"
+    for creed_line in (
+        "Friction is a gift.",
+        "Physics, not wishes.",
+        "There's a guy for that.",
+        "Reduce, Reuse, Recycle.",
+    ):
+        assert creed_line in rsi, f"rsi-loop/SKILL.md missing verbatim RSI Creed line: {creed_line!r}"
 
     od = (REPO_ROOT / "skills" / "ops-delegate" / "SKILL.md").read_text(encoding="utf-8")
     assert re.search(r"<\s*30", od), "ops-delegate/SKILL.md must reference <30 steps target"

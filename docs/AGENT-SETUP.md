@@ -1,6 +1,6 @@
-# Fractalpus — Agent-Native Setup & Configuration Reference
+# Fractalpus (`v1.1.0`) — Agent-Native Setup & Configuration Reference
 
-This guide is designed for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus** (*Octopus fractalis agenticus*).
+This guide is designed for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v1.1.0`** (*Octopus fractalis agenticus*).
 
 > Looking for the ultra-compact machine manifest? Read [`../llms.txt`](../llms.txt).
 
@@ -85,6 +85,28 @@ fractalpus upgrade --repo /path/to/your-repo
 fractalpus upgrade --all-repos --dry-run --json
 ```
 
+### Upgrade & `v1.1.0` Release Workflow
+
+Fractalpus `v1.1.0` ships **wheel bundling parity** across all **13 bundled skills** (`astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`) and the **8-role native PCP engine** (`scripts/pcp_engine.py`), plus hard-enforced `L0`/`L1` topology blocking and structured RSI telemetry (`fractalpus metrics`).
+
+To upgrade an existing `v1.0.0` installation or fleet to `v1.1.0`:
+
+```bash
+# 1. Pull latest release / tag (e.g. v1.1.0) and reinstall package
+git pull --ff-only
+pip install -e .
+
+# 2. Refresh plugin install (symlink or copy mode) and migrate repo(s)
+fractalpus upgrade --repo /path/to/your-repo
+fractalpus upgrade --all-repos --dry-run --json   # preview fleet migration
+fractalpus upgrade --all-repos                    # apply fleet migration
+
+# 3. Verify health and baseline RSI telemetry
+fractalpus status --repo /path/to/your-repo
+fractalpus doctor --repo /path/to/your-repo
+fractalpus metrics --ops-dir /path/to/ops --markdown
+```
+
 Files stamped by `init`:
 
 - `AGENTS.md` — Lean `< 1,000`-token Layer-2 project cartridge (with Cross-Harness Org Kernel)
@@ -151,9 +173,9 @@ All fields are validated by [`../fractalpus.config.schema.json`](../fractalpus.c
 | `aliases` | `object` | `{}` | Optional shorthand alias -> canonical model slug map |
 | `role_overrides` | `object` | `{"chief_of_staff": "worker", "researcher": "worker", "skeptic": "worker", "verifier": "worker"}` | Optional DRY level-agnostic role -> model slug or tier alias map (respecting `banned_models` and `routing.respect_role_overrides`) |
 
-#### DRY Level-Agnostic Roles
+#### DRY 8-Role Native PCP Engine (`scripts/pcp_engine.py`)
 
-The same DRY role definitions work across `L0`, `L1`, and `L2`: **`chief_of_staff`**, **`researcher`**, **`architect`**, **`skeptic`**, **`verifier`**, **`integrator`**, and **`builder`**. Use `models.role_overrides` to pin economical tiers for roles such as `chief_of_staff`, e.g.:
+The `v1.1.0` native PCP engine compiles all **8 DRY level-agnostic roles** (`pcp/roles/*.md`) identically across `L0`, `L1`, and `L2`: **`coordinator`**, **`chief_of_staff`**, **`researcher`**, **`architect`**, **`builder`**, **`verifier`**, **`integrator`**, and **`skeptic`**. Use `models.role_overrides` to pin economical tiers for roles such as `chief_of_staff`, e.g.:
 
 ```bash
 # Launch an independent L1 Chief of Staff via org_bus.py (zero ad-hoc native workers at L0)
@@ -261,10 +283,10 @@ Registered in [`../hooks.json`](../hooks.json) under `PreInvocation` and `PreToo
 
 1. **Tool Coverage:** Guards direct edit/write tools (`edit_file`, `write_file`, `replace_file_content`, `multi_replace_file_content`, `write_to_file`, plus cross-harness aliases `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `apply_patch`) and `swarm`.
 2. **Coordinator Edit Protection:** When the active level is in `topology.forbid_direct_code_edits_at` (default `["L0", "L1"]`), editing any file **outside** `allowed_coordinator_edit_globs` is blocked with an explicit instruction to fan out via `org_bus.py`.
-3. **Strict 3-Tier Fan-Out Lock:** Reminds and guards coordinators on `PreInvocation` and `swarm add` so:
-   - `L0` spawns `L1` via `scripts/org_bus.py launch-one --level L1 ...` (**zero native `/swarm` workers at L0**)
-   - `L1` spawns `L2` via `scripts/org_bus.py launch-one --level L2 ...` (**zero native `/swarm` workers at L1**)
-   - `L2` spawns intra-L2 workers via `swarm{action:"add"}` (`workspace:"inherit"`) — **strictly at L2 ONLY**
+3. **Strict 3-Tier Hard-Enforced Fan-Out Lock (Wave 3 / `v1.1.0`):** `hooks/fractal_topology_guard.py` reminds coordinators on `PreInvocation` and **hard-blocks `swarm{action:"add"}` at `L0` and `L1`**:
+   - `L0` spawns `L1` via `scripts/org_bus.py launch-one --level L1 ...` (**hard-blocked from flat `swarm{action:"add"}`**)
+   - `L1` spawns `L2` via `scripts/org_bus.py launch-one --level L2 ...` (**hard-blocked from flat `swarm{action:"add"}`**)
+   - `L2` spawns intra-L2 workers via `swarm{action:"add"}` (`workspace:"inherit"`) — **strictly at `L2` ONLY**
    - Bounded operational work at `L0` uses `/ops-delegate` (`org_bus.py --level L1 --role chief_of_staff`).
 4. **Non-`add` Swarm Actions Allowed:** Coordinators can always call `swarm` `status`, `kill`, `model`, `title`, etc.
 5. **Per-Repo Opt-Out / Customization:** Override `topology.forbid_direct_code_edits_at` or set `"enforce_topology_hook": false` in `.ops/fractalpus.json` for single-agent micro-repos.
@@ -320,12 +342,19 @@ fractalpus models show --repo /path/to/your-repo --json
      python -X utf8 scripts/org_bus.py retire --conversation-id <SHIFT_N_CID> --archive
      ```
 
-### Wave 2 RSI & Ops Automation
+### Wave 2 & Wave 3 (`v1.1.0`) RSI, Telemetry & Ops Automation
 
-- **`/ops-delegate`:** Delegate bounded operational work to `L1-Chief-of-Staff` (`org_bus.py --level L1 --role chief_of_staff`).
+- **Structured RSI Telemetry (`fractalpus metrics`):** `hooks/pcp_recovery_hook.py` records compaction and shift-rotation events, `scripts/rsi_metrics.py` aggregates cross-wave ops artifacts (`registries`, `DONE.json`, `SHIFT_HANDOFF.json`, deduplicated `pcp_card.json`), and the CLI exposes `fractalpus metrics [--ops-dir <dir>] [--json] [--markdown] [--out <path>]`.
+  ```bash
+  # Markdown summary report (default)
+  fractalpus metrics --ops-dir /path/to/ops --markdown
+
+  # Machine-readable JSON written atomically
+  fractalpus metrics --ops-dir /path/to/ops --json --out rsi_report.json
+  ```
+- **13 Bundled Skills (`v1.1.0` Wheel Parity):** `astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`.
 - **`scripts/org_bus.py` wave commands:** Supports batch spawning, shared blackboard updates, `close-wave`, and `rotate-shift`.
 - **`scripts/gh_board.py apply-plan`:** Declaratively create/link Epics and Sub-Issues from a wave plan JSON.
-- **`scripts/rsi_metrics.py`:** Measure `L0`/`L1` step counts, delegation ratios, and shift health metrics for recursive self-improvement.
 - **RSI Ethos:** See the verbatim Fractalpus RSI creed in [`../README.md#rsi-ethos`](../README.md#rsi-ethos) ("Friction is a gift. / Hone autonomic reflex. / Improve through the work.").
 
 ---

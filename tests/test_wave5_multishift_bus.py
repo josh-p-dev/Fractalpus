@@ -935,6 +935,86 @@ class TestTypedBlackboardCli(unittest.TestCase):
                 p_err = _run_py(_ORG_BUS_PY, argv)
                 self.assertEqual(p_err.returncode, 2, f"Expected exit 2 for {argv}, got {p_err.returncode}: {p_err.stderr}")
 
+    def test_blackboard_same_second_monotonic_ordering(self) -> None:
+        """Rapid-fire posts in the same second/clock tick preserve strict insertion order."""
+        import secrets
+
+        with tempfile.TemporaryDirectory() as td:
+            bb_dir = str(pathlib.Path(td) / "bb")
+            frozen_ns = 1_797_649_913_123_456_789  # 2026-12-19T03:11:53Z
+            # Deliberately emit descending hex tokens so filename token tie-breaking would reverse order.
+            tokens = [f"{0xFFFF0000 - i:08x}" for i in range(20)]
+
+            posted_ids: list[str] = []
+            with mock.patch.object(org_bus, "_BLACKBOARD_LAST_NS", 0), mock.patch.object(
+                org_bus, "_BLACKBOARD_SEQ", 0
+            ):
+                with mock.patch.object(org_bus.time, "time_ns", return_value=frozen_ns), mock.patch.object(
+                    secrets, "token_hex", side_effect=tokens
+                ):
+                    for i in range(20):
+                        entry = org_bus.blackboard_post(
+                            scope="same-tick",
+                            kind="note",
+                            message=f"entry-{i}",
+                            author="sniper",
+                            blackboard_dir=bb_dir,
+                        )
+                        self.assertTrue(entry["id"].startswith("bb-20261219T031153Z-"))
+                        self.assertEqual(entry["created_utc"], "2026-12-19T03:11:53Z")
+                        self.assertIsInstance(entry["created_ns"], int)
+                        self.assertIsInstance(entry["created_seq"], int)
+                        posted_ids.append(entry["id"])
+
+                entries = org_bus.blackboard_read(scope="same-tick", blackboard_dir=bb_dir)
+                self.assertEqual([e["id"] for e in entries], posted_ids)
+
+                # Backward clock step (NTP rollback) must still append strictly after prior entries.
+                with mock.patch.object(org_bus.time, "time_ns", return_value=frozen_ns - 5_000_000_000), mock.patch.object(
+                    secrets, "token_hex", return_value="00000001"
+                ):
+                    rolled = org_bus.blackboard_post(
+                        scope="same-tick",
+                        kind="note",
+                        message="after-ntp-rollback",
+                        author="sniper",
+                        blackboard_dir=bb_dir,
+                    )
+                posted_ids.append(rolled["id"])
+                entries_after = org_bus.blackboard_read(scope="same-tick", blackboard_dir=bb_dir)
+                self.assertEqual([e["id"] for e in entries_after], posted_ids)
+
+            # Legacy entries without created_ns/created_seq remain readable and sort cleanly by (created_utc, filename).
+            legacy_dir = pathlib.Path(bb_dir) / "legacy"
+            legacy_dir.mkdir(parents=True, exist_ok=True)
+            _write_json(
+                legacy_dir / "20261219T031153Z_100_1_aaaa1111.json",
+                {
+                    "id": "bb-20261219T031153Z-aaaa1111",
+                    "scope": "legacy",
+                    "kind": "note",
+                    "message": "legacy-first",
+                    "created_utc": "2026-12-19T03:11:53Z",
+                    "tags": [],
+                },
+            )
+            _write_json(
+                legacy_dir / "20261219T031153Z_200_1_00001111.json",
+                {
+                    "id": "bb-20261219T031153Z-00001111",
+                    "scope": "legacy",
+                    "kind": "note",
+                    "message": "legacy-second",
+                    "created_utc": "2026-12-19T03:11:53Z",
+                    "tags": [],
+                },
+            )
+            legacy_entries = org_bus.blackboard_read(scope="legacy", blackboard_dir=bb_dir)
+            self.assertEqual(
+                [e["id"] for e in legacy_entries],
+                ["bb-20261219T031153Z-aaaa1111", "bb-20261219T031153Z-00001111"],
+            )
+
 
 class TestHonestyLadderAndBrooksTopology(unittest.TestCase):
     """Founder v1.2.0: `DONE.json` honesty ladder + Brooks's Law topology checks."""

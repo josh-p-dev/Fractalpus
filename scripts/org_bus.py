@@ -22,6 +22,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -2410,6 +2411,39 @@ def _parse_iso_utc(val: str) -> datetime | None:
         return None
 
 
+_BLACKBOARD_SEQ_LOCK = threading.Lock()
+_BLACKBOARD_LAST_NS = 0
+_BLACKBOARD_SEQ = 0
+
+
+def _next_blackboard_stamp() -> tuple[int, int]:
+    """Return a process-wide strictly increasing (epoch_ns, seq) pair."""
+    global _BLACKBOARD_LAST_NS, _BLACKBOARD_SEQ
+    now_ns = time.time_ns()
+    with _BLACKBOARD_SEQ_LOCK:
+        if now_ns <= _BLACKBOARD_LAST_NS:
+            now_ns = _BLACKBOARD_LAST_NS
+            _BLACKBOARD_SEQ += 1
+        else:
+            _BLACKBOARD_LAST_NS = now_ns
+            _BLACKBOARD_SEQ = 0
+        return now_ns, _BLACKBOARD_SEQ
+
+
+def _blackboard_sort_key(data: dict[str, Any], filename: str) -> tuple[str, int, int, int, str]:
+    raw_ns = data.get("created_ns")
+    has_ns = isinstance(raw_ns, int) and not isinstance(raw_ns, bool)
+    raw_seq = data.get("created_seq")
+    has_seq = isinstance(raw_seq, int) and not isinstance(raw_seq, bool)
+    return (
+        str(data.get("created_utc") or ""),
+        1 if has_ns else 0,
+        raw_ns if has_ns else 0,
+        raw_seq if has_seq else 0,
+        filename,
+    )
+
+
 def blackboard_post(
     *,
     scope: str,
@@ -2462,12 +2496,13 @@ def blackboard_post(
 
     bb_dir = resolve_blackboard_dir(ops_dir=ops_dir, blackboard_dir=blackboard_dir, cwd=cwd)
     scope_dir = _assert_within_dir(bb_dir / safe_scope, bb_dir, label="blackboard scope dir")
-    now = datetime.now(timezone.utc)
+    created_ns, created_seq = _next_blackboard_stamp()
+    now = datetime.fromtimestamp(created_ns // 1_000_000_000, tz=timezone.utc)
     ts_compact = now.strftime("%Y%m%dT%H%M%SZ")
     created_utc = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     token = secrets.token_hex(4)
     entry_id = f"bb-{ts_compact}-{token}"
-    filename = f"{ts_compact}_{time.time_ns()}_{os.getpid()}_{token}.json"
+    filename = f"{ts_compact}_{created_ns:020d}_{created_seq:06d}_{os.getpid()}_{token}.json"
     target = _assert_within_dir(scope_dir / filename, bb_dir, label="blackboard entry")
     clean_tags = [t.strip() for t in (tags or []) if isinstance(t, str) and t.strip()]
     entry: dict[str, Any] = {
@@ -2478,6 +2513,8 @@ def blackboard_post(
         "key": str(key or "").strip(),
         "message": str(message),
         "created_utc": created_utc,
+        "created_ns": created_ns,
+        "created_seq": created_seq,
         "tags": clean_tags,
     }
     if norm_status:
@@ -2537,7 +2574,7 @@ def blackboard_read(
             if p.is_dir() and not p.name.startswith(".") and _canonical_path(p).is_relative_to(canon_bb)
         )
 
-    items: list[tuple[str, str, dict[str, Any]]] = []
+    items: list[tuple[tuple[str, int, int, int, str], dict[str, Any]]] = []
     for sd in scope_dirs:
         if not sd.exists() or not sd.is_dir():
             continue
@@ -2564,10 +2601,10 @@ def blackboard_read(
                 entry_dt = _parse_iso_utc(str(data.get("created_utc") or ""))
                 if entry_dt is None or entry_dt < since_dt:
                     continue
-            items.append((str(data.get("created_utc") or ""), fp.name, data))
+            items.append((_blackboard_sort_key(data, fp.name), data))
 
-    items.sort(key=lambda t: (t[0], t[1]))
-    entries = [t[2] for t in items]
+    items.sort(key=lambda t: t[0])
+    entries = [t[1] for t in items]
     if limit and limit > 0:
         entries = entries[-limit:]
     return entries

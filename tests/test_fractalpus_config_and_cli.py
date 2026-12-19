@@ -798,6 +798,274 @@ def test_l3_config_schema_presets_and_loader_parity(tmp_path: Path, monkeypatch:
     assert bad_topo["l2_enforce_mode"] == "nudge"
 
 
+def test_cli_upgrade_migration_note_local_and_from_github(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "mig_note_repo"
+    plugins_dir = tmp_path / "plugins"
+    plugins_dir.mkdir(parents=True)
+    assert _run_cli("init", str(repo)).returncode == 0
+    capsys.readouterr()
+
+    # Local upgrade --dry-run (JSON)
+    rc_local_json = fractalpus_cli.main([
+        "upgrade",
+        "--repo",
+        str(repo),
+        "--plugins-dir",
+        str(plugins_dir),
+        "--dry-run",
+        "--json",
+    ])
+    assert rc_local_json == 0
+    data_local = json.loads(capsys.readouterr().out)
+    assert data_local["migration_note"] == fractalpus_cli.MIGRATION_NOTE_V1_2
+
+    # Local upgrade --dry-run (human)
+    rc_local_txt = fractalpus_cli.main([
+        "upgrade",
+        "--repo",
+        str(repo),
+        "--plugins-dir",
+        str(plugins_dir),
+        "--dry-run",
+    ])
+    assert rc_local_txt == 0
+    assert fractalpus_cli.MIGRATION_NOTE_V1_2 in capsys.readouterr().out
+
+    # --from-github --dry-run (JSON + human)
+    monkeypatch.setattr(
+        fractalpus_cli,
+        "_resolve_github_ref",
+        lambda repo_slug, ref, timeout=10: {"ok": True, "commit_sha": "1" * 40},
+    )
+    rc_gh_json = fractalpus_cli.main([
+        "upgrade",
+        "--from-github",
+        "--repo",
+        str(repo),
+        "--plugins-dir",
+        str(plugins_dir),
+        "--dry-run",
+        "--json",
+    ])
+    assert rc_gh_json == 0
+    data_gh = json.loads(capsys.readouterr().out)
+    assert data_gh["migration_note"] == fractalpus_cli.MIGRATION_NOTE_V1_2
+
+    rc_gh_txt = fractalpus_cli.main([
+        "upgrade",
+        "--from-github",
+        "--repo",
+        str(repo),
+        "--plugins-dir",
+        str(plugins_dir),
+        "--dry-run",
+    ])
+    assert rc_gh_txt == 0
+    assert fractalpus_cli.MIGRATION_NOTE_V1_2 in capsys.readouterr().out
+
+
+def test_cli_upgrade_from_github_force_reinstall_and_copy_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. Verify _pip_install_from_github CLI args with and without force_reinstall
+    captured_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "ok"
+        stderr = ""
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> _FakeProc:
+        captured_cmds.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr(fractalpus_cli.subprocess, "run", _fake_run)
+    ok_normal, _ = fractalpus_cli._pip_install_from_github("fractalpus @ git+https://example.invalid/repo.git@main")
+    assert ok_normal is True
+    assert "--force-reinstall" not in captured_cmds[-1]
+    assert "--no-deps" not in captured_cmds[-1]
+
+    ok_force, _ = fractalpus_cli._pip_install_from_github(
+        "fractalpus @ git+https://example.invalid/repo.git@main",
+        force_reinstall=True,
+    )
+    assert ok_force is True
+    assert "--force-reinstall" in captured_cmds[-1]
+    assert "--no-deps" in captured_cmds[-1]
+
+    # 2. Verify SHA change at same SemVer and --force trigger force_reinstall=True
+    repo = tmp_path / "force_repo"
+    plugins_dir = tmp_path / "plugins"
+    plugins_dir.mkdir(parents=True)
+    assert _run_cli("init", str(repo)).returncode == 0
+    # Seed an existing real copy directory install
+    installed_copy = plugins_dir / "fractalpus"
+    installed_copy.mkdir(parents=True)
+    (installed_copy / "plugin.json").write_text(
+        json.dumps({"name": "fractalpus", "version": fractalpus_cli.get_plugin_version(REPO_ROOT)}),
+        encoding="utf-8",
+    )
+    (installed_copy / "stale_marker.txt").write_text("stale", encoding="utf-8")
+    capsys.readouterr()
+
+    pip_calls: list[tuple[str, bool]] = []
+
+    def _fake_pip(spec: str, *, force_reinstall: bool = False) -> tuple[bool, str]:
+        pip_calls.append((spec, force_reinstall))
+        return True, "installed"
+
+    monkeypatch.setattr(fractalpus_cli, "_pip_install_from_github", _fake_pip)
+    monkeypatch.setattr(
+        fractalpus_cli,
+        "_resolve_github_ref",
+        lambda repo_slug, ref, timeout=10: {"ok": True, "commit_sha": "a" * 40},
+    )
+
+    rc1 = fractalpus_cli.main([
+        "upgrade",
+        "--from-github",
+        "--repo",
+        str(repo),
+        "--plugins-dir",
+        str(plugins_dir),
+        "--json",
+    ])
+    assert rc1 == 0
+    p1 = json.loads(capsys.readouterr().out)
+    assert p1["pip"]["force_reinstall"] is True
+    assert pip_calls[-1][1] is True
+    assert p1["migration_note"] == fractalpus_cli.MIGRATION_NOTE_V1_2
+    # Existing copy install stayed in copy mode and was refreshed
+    assert p1["plugin_refresh"]["status"] == "refreshed"
+    assert p1["plugin_refresh"]["install_mode_after"] == "copy"
+    assert "refreshed copy install from" in p1["plugin_refresh"]["reason"]
+
+    # Same SHA, no --force -> force_reinstall is False
+    rc2 = fractalpus_cli.main([
+        "upgrade",
+        "--from-github",
+        "--repo",
+        str(repo),
+        "--plugins-dir",
+        str(plugins_dir),
+        "--json",
+    ])
+    assert rc2 == 0
+    p2 = json.loads(capsys.readouterr().out)
+    assert p2["pip"]["force_reinstall"] is False
+    assert pip_calls[-1][1] is False
+
+    # Same SHA, WITH --force -> force_reinstall is True
+    rc3 = fractalpus_cli.main([
+        "upgrade",
+        "--from-github",
+        "--force",
+        "--repo",
+        str(repo),
+        "--plugins-dir",
+        str(plugins_dir),
+        "--json",
+    ])
+    assert rc3 == 0
+    p3 = json.loads(capsys.readouterr().out)
+    assert p3["pip"]["force_reinstall"] is True
+    assert pip_calls[-1][1] is True
+
+    # New SHA at same SemVer -> force_reinstall is True
+    monkeypatch.setattr(
+        fractalpus_cli,
+        "_resolve_github_ref",
+        lambda repo_slug, ref, timeout=10: {"ok": True, "commit_sha": "b" * 40},
+    )
+    rc4 = fractalpus_cli.main([
+        "upgrade",
+        "--from-github",
+        "--repo",
+        str(repo),
+        "--plugins-dir",
+        str(plugins_dir),
+        "--json",
+    ])
+    assert rc4 == 0
+    p4 = json.loads(capsys.readouterr().out)
+    assert p4["pip"]["force_reinstall"] is True
+    assert pip_calls[-1][1] is True
+
+
+def test_cli_models_show_and_status_display_role_overrides(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = tmp_path / "overrides_repo"
+    plugins_dir = tmp_path / "plugins"
+    plugins_dir.mkdir(parents=True)
+    ops = repo / ".ops"
+    ops.mkdir(parents=True)
+    cfg = {
+        "models": {
+            "l0": "tier-l0-model",
+            "l1": "tier-l1-model",
+            "l2": "tier-l2-model",
+            "worker": "tier-worker-model",
+            "subagent": "tier-sub-model",
+            "peer_sniper": "tier-sniper-model",
+            "aliases": {
+                "tier-worker-model": "aliased-worker-model",
+                "short-alias": "expanded-model",
+            },
+            "role_overrides": {
+                "chief_of_staff": "worker",
+                "researcher": "short-alias",
+                "verifier": "literal-verifier-model",
+            },
+        }
+    }
+    (ops / "fractalpus.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    # models show --json
+    rc_m_json = fractalpus_cli.main(["models", "show", "--repo", str(repo), "--json"])
+    assert rc_m_json == 0
+    m_data = json.loads(capsys.readouterr().out)
+    assert m_data["role_overrides"]["chief_of_staff"] == "aliased-worker-model"
+    assert m_data["role_overrides"]["researcher"] == "expanded-model"
+    assert m_data["role_overrides"]["verifier"] == "literal-verifier-model"
+
+    # models show (human)
+    rc_m_txt = fractalpus_cli.main(["models", "show", "--repo", str(repo)])
+    assert rc_m_txt == 0
+    m_out = capsys.readouterr().out
+    assert "Role overrides:" in m_out
+    assert "chief_of_staff" in m_out and "-> aliased-worker-model" in m_out
+    assert "researcher" in m_out and "-> expanded-model" in m_out
+
+    # status --json
+    rc_s_json = fractalpus_cli.main([
+        "status",
+        "--repo",
+        str(repo),
+        "--plugins-dir",
+        str(plugins_dir),
+        "--json",
+    ])
+    assert rc_s_json == 0
+    s_data = json.loads(capsys.readouterr().out)
+    assert s_data["role_overrides"] == m_data["role_overrides"]
+
+    # status (human)
+    rc_s_txt = fractalpus_cli.main([
+        "status",
+        "--repo",
+        str(repo),
+        "--plugins-dir",
+        str(plugins_dir),
+    ])
+    assert rc_s_txt == 0
+    s_out = capsys.readouterr().out
+    assert "Role overrides:" in s_out
+    assert "chief_of_staff" in s_out and "-> aliased-worker-model" in s_out
+
+
 def test_public_repo_hygiene_scanner() -> None:
     skip_dirs = {".git", "__pycache__", ".pytest_cache", ".venv"}
     text_exts = {

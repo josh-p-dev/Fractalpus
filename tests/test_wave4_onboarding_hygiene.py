@@ -179,7 +179,7 @@ def test_live_repo_doc_sync_parity_passes() -> None:
     doc_sync = report["doc_sync"]
     assert doc_sync["checked"] is True
     assert doc_sync["ok"] is True
-    assert len(doc_sync["cli_commands"]) == 9, doc_sync["cli_commands"]
+    assert len(doc_sync["cli_commands"]) == 11, doc_sync["cli_commands"]
     assert len(doc_sync["pcp_roles"]) == 8, doc_sync["pcp_roles"]
     assert len(doc_sync["skills"]) == 13, doc_sync["skills"]
     assert len(doc_sync["docs_checked"]) == 4, doc_sync["docs_checked"]
@@ -194,7 +194,7 @@ def test_cli_json_and_human_outputs_include_doc_sync() -> None:
     assert "doc_sync" in payload
     assert payload["doc_sync"]["checked"] is True
     assert payload["doc_sync"]["ok"] is True
-    assert len(payload["doc_sync"]["cli_commands"]) == 9
+    assert len(payload["doc_sync"]["cli_commands"]) == 11
     assert len(payload["doc_sync"]["pcp_roles"]) == 8
     assert len(payload["doc_sync"]["skills"]) == 13
     assert len(payload["doc_sync"]["docs_checked"]) == 4
@@ -202,7 +202,7 @@ def test_cli_json_and_human_outputs_include_doc_sync() -> None:
     human_proc = _run_hygiene_cli("--repo", str(REPO_ROOT))
     assert human_proc.returncode == 0, human_proc.stdout + human_proc.stderr
     assert "doc_sync:" in human_proc.stdout
-    assert "cli=9 roles=8 skills=13 docs=4" in human_proc.stdout
+    assert "cli=11 roles=8 skills=13 docs=4" in human_proc.stdout
 
 
 def test_doc_sync_detects_undocumented_cli_subcommand(tmp_path: Path) -> None:
@@ -267,12 +267,12 @@ def test_doc_sync_detects_undocumented_skill(tmp_path: Path) -> None:
 def test_doc_sync_detects_version_drift_in_docs_and_changelog(tmp_path: Path) -> None:
     repo = _copy_doc_sync_repo(tmp_path / "repo_version_drift")
 
-    # Bump both manifests in lockstep to 1.2.0 without updating docs or CHANGELOG.md
+    # Bump both manifests in lockstep to 9.9.9 without updating docs or CHANGELOG.md
     pyproject_path = repo / "pyproject.toml"
     pyproject_text = pyproject_path.read_text(encoding="utf-8")
     new_pyproject, n = re.subn(
         r'(?m)^(version\s*=\s*")[^"]+(")',
-        r"\g<1>1.2.0\2",
+        r"\g<1>9.9.9\2",
         pyproject_text,
         count=1,
     )
@@ -281,7 +281,7 @@ def test_doc_sync_detects_version_drift_in_docs_and_changelog(tmp_path: Path) ->
 
     plugin_path = repo / "plugin.json"
     plugin_data = json.loads(plugin_path.read_text(encoding="utf-8"))
-    plugin_data["version"] = "1.2.0"
+    plugin_data["version"] = "9.9.9"
     plugin_path.write_text(json.dumps(plugin_data, indent=2) + "\n", encoding="utf-8")
 
     report = check_public_hygiene.scan_repo(repo)
@@ -292,11 +292,11 @@ def test_doc_sync_detects_version_drift_in_docs_and_changelog(tmp_path: Path) ->
 
     ver_findings = [f for f in report["findings"] if f["rule"] == "doc_missing_version"]
     assert {f["path"] for f in ver_findings} == set(CORE_DOCS)
-    assert all("1.2.0" in f["message"] for f in ver_findings)
+    assert all("9.9.9" in f["message"] for f in ver_findings)
 
     cl_findings = [f for f in report["findings"] if f["rule"] == "changelog_missing_version"]
     assert [f["path"] for f in cl_findings] == [CHANGELOG_DOC]
-    assert "1.2.0" in cl_findings[0]["message"]
+    assert "9.9.9" in cl_findings[0]["message"]
 
 
 def test_doc_sync_detects_missing_required_doc(tmp_path: Path) -> None:

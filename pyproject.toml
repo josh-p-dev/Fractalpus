@@ -1,10 +1,11 @@
 [build-system]
 requires = ["setuptools>=77.0.3", "wheel"]
-build-backend = "setuptools.build_meta"
+build-backend = "_build_backend"
+backend-path = ["fractalpus"]
 
 [project]
 name = "fractalpus"
-version = "1.1.0"
+version = "1.2.0"
 description = "Portable multi-level agent organization (L0/L1/L2 /swarm, DRY /pcp post-compaction recovery, shift handoffs, and single-file model-tier configuration) for any repository."
 readme = "README.md"
 license = "MIT"
@@ -28,23 +29,14 @@ dependencies = []
 dev = ["pytest>=7.0"]
 
 [project.scripts]
-fractalpus = "scripts.fractalpus_cli:main"
+fractalpus = "fractalpus.cli:main"
 
 [tool.setuptools]
-include-package-data = true
+include-package-data = false
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["scripts*", "hooks*"]
-
-[tool.setuptools.package-data]
-"*" = [
-    "*.json",
-    "*.md",
-    "*.tmpl",
-    "*.svg",
-    "*.py",
-]
+include = ["fractalpus*"]
 
 [tool.setuptools.data-files]
 "share/fractalpus" = [

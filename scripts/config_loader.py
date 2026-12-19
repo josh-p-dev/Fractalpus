@@ -17,6 +17,7 @@ Merge precedence (lowest -> highest):
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import os
 import re
@@ -166,6 +167,15 @@ def resolve_plugin_root(plugin_root: Path | None = None) -> Path:
     source_root = Path(__file__).resolve().parent.parent
     if _has_plugin_markers(source_root):
         return source_root
+    try:
+        pkg_spec = importlib.util.find_spec("fractalpus")
+    except (ImportError, ValueError):
+        pkg_spec = None
+    if pkg_spec is not None and pkg_spec.submodule_search_locations:
+        for loc in pkg_spec.submodule_search_locations:
+            bundled_root = Path(loc) / "_plugin_root"
+            if _has_plugin_markers(bundled_root):
+                return bundled_root
     wheel_share = Path(sys.prefix) / "share" / "fractalpus"
     if _has_plugin_markers(wheel_share):
         return wheel_share

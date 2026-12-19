@@ -189,17 +189,90 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return out
 
 
+def _load_script_module(module_name: str, *, plugin_root: Path | None = None) -> Any | None:
+    """Import a sibling runtime module safely in repo checkouts and installed wheels.
+
+    Precedence:
+    1. Explicit FRACTALPUS_ROOT/scripts/<module_name>.py override (when env var is set and file exists).
+    2. Package import (`importlib.import_module(f"scripts.{module_name}")`) — works in
+       installed wheels, editable installs, and `python -m scripts.fractalpus_cli`.
+    3. Active `plugin_root / "scripts"` (only if directory exists on disk).
+    4. Sibling directory (`Path(__file__).resolve().parent`) for direct script execution.
+    """
+    import importlib
+    import importlib.util
+
+    env_root = os.environ.get("FRACTALPUS_ROOT", "").strip()
+    if env_root:
+        override_path = (
+            Path(env_root).expanduser().resolve() / "scripts" / f"{module_name}.py"
+        )
+        if override_path.is_file():
+            override_name = f"_fractalpus_override_{module_name}"
+            for candidate_mod in (
+                sys.modules.get(override_name),
+                sys.modules.get(f"scripts.{module_name}"),
+                sys.modules.get(module_name),
+            ):
+                candidate_file = (
+                    getattr(candidate_mod, "__file__", None) if candidate_mod is not None else None
+                )
+                if candidate_file:
+                    try:
+                        if Path(candidate_file).resolve() == override_path:
+                            return candidate_mod
+                    except OSError:
+                        pass
+            spec = importlib.util.spec_from_file_location(override_name, override_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[override_name] = mod
+                try:
+                    spec.loader.exec_module(mod)
+                except Exception:
+                    sys.modules.pop(override_name, None)
+                    return None
+                return mod
+
+    try:
+        return importlib.import_module(f"scripts.{module_name}")
+    except ImportError:
+        pass
+
+    candidate_dirs: list[Path] = []
+    resolved_root = plugin_root if plugin_root is not None else find_plugin_root()
+    if resolved_root is not None:
+        candidate_dirs.append(resolved_root / "scripts")
+    candidate_dirs.append(Path(__file__).resolve().parent)
+
+    seen_dirs: set[Path] = set()
+    for scripts_dir in candidate_dirs:
+        if not scripts_dir.is_dir():
+            continue
+        try:
+            resolved_dir = scripts_dir.resolve()
+        except OSError:
+            resolved_dir = scripts_dir
+        if resolved_dir in seen_dirs:
+            continue
+        seen_dirs.add(resolved_dir)
+        dir_str = str(scripts_dir)
+        if dir_str not in sys.path:
+            sys.path.insert(0, dir_str)
+        try:
+            return importlib.import_module(module_name)
+        except ImportError:
+            continue
+    return None
+
+
 def _try_load_config_module(
     repo_dir: Path | None = None, config_path: Path | None = None
 ) -> dict[str, Any] | None:
     """Use scripts/config_loader.py when available so CLI stays 100% in sync with runtime."""
     plugin_root = find_plugin_root()
-    scripts_dir = str(plugin_root / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    try:
-        import config_loader  # type: ignore[import-not-found]
-    except Exception:
+    config_loader = _load_script_module("config_loader", plugin_root=plugin_root)
+    if config_loader is None:
         return None
     fn = getattr(config_loader, "load_config", None)
     if not callable(fn):
@@ -237,50 +310,18 @@ def _resolve_target_config_path(
 
 
 def _try_load_migrations_module() -> Any | None:
-    """Import scripts/migrations.py from the active plugin root when available."""
-    plugin_root = find_plugin_root()
-    scripts_dir = str(plugin_root / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    try:
-        import migrations  # type: ignore[import-not-found]
-
-        return migrations
-    except Exception:
-        return None
+    """Import scripts/migrations.py safely across repo checkouts and installed wheels."""
+    return _load_script_module("migrations")
 
 
 def _try_load_profiler_module() -> Any | None:
-    """Import scripts/repo_profiler.py from the active plugin root when available."""
-    plugin_root = find_plugin_root()
-    scripts_dir = str(plugin_root / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    try:
-        import repo_profiler  # type: ignore[import-not-found]
-
-        return repo_profiler
-    except Exception:
-        return None
+    """Import scripts/repo_profiler.py safely across repo checkouts and installed wheels."""
+    return _load_script_module("repo_profiler")
 
 
 def _try_load_rsi_metrics_module() -> Any | None:
-    """Import scripts/rsi_metrics.py via package import first, then sibling path fallback."""
-    try:
-        from scripts import rsi_metrics  # type: ignore[import-not-found]
-
-        return rsi_metrics
-    except ImportError:
-        pass
-    scripts_dir = str(Path(__file__).resolve().parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    try:
-        import rsi_metrics  # type: ignore[import-not-found]
-
-        return rsi_metrics
-    except ImportError:
-        return None
+    """Import scripts/rsi_metrics.py safely across repo checkouts and installed wheels."""
+    return _load_script_module("rsi_metrics")
 
 
 def _load_effective_config(repo_dir: Path | None = None, config_path: Path | None = None) -> dict[str, Any]:
@@ -330,6 +371,15 @@ def _render_template(template_text: str, values: dict[str, str]) -> str:
 
 def _detect_github_repo(repo_dir: Path) -> str:
     """Return `owner/repo` strictly if `origin` points at GitHub, else empty string."""
+    profiler_mod = _try_load_profiler_module()
+    detector = getattr(profiler_mod, "detect_github_repo", None) if profiler_mod is not None else None
+    if callable(detector):
+        detected = detector(repo_dir)
+        return str(detected) if detected else ""
+
+    # Standalone fallback matching scripts/repo_profiler.py strict parsing rules.
+    from urllib.parse import urlsplit
+
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
@@ -338,24 +388,37 @@ def _detect_github_repo(repo_dir: Path) -> str:
             timeout=5,
             check=False,
         )
-        url = proc.stdout.strip()
-        if not url or "github.com" not in url.lower():
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    raw = proc.stdout.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return ""
+    scp_match = re.match(r"^[^/@\s:]+@(?P<host>github\.com):(?P<path>[^?\s#]+)$", raw, re.IGNORECASE)
+    if scp_match:
+        rel_path = scp_match.group("path")
+    else:
+        parsed = urlsplit(raw)
+        if parsed.scheme.lower() not in {"https", "http", "ssh", "git"}:
             return ""
-        if url.endswith(".git"):
-            url = url[:-4]
-        if url.startswith("git@") and ":" in url:
-            slug = url.split(":", 1)[1].strip("/")
-        elif "github.com/" in url.lower():
-            idx = url.lower().index("github.com/") + len("github.com/")
-            slug = url[idx:].strip("/")
-        else:
+        try:
+            _ = parsed.port
+        except ValueError:
             return ""
-        parts = [p for p in slug.split("/") if p]
-        if len(parts) >= 2:
-            return f"{parts[0]}/{parts[1]}"
-    except Exception:
-        pass
-    return ""
+        if (parsed.hostname or "").lower() != "github.com":
+            return ""
+        rel_path = parsed.path
+    cleaned = rel_path.strip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    parts = [p for p in cleaned.split("/") if p]
+    if len(parts) < 2:
+        return ""
+    owner, repo = parts[0], parts[1]
+    if owner in {".", ".."} or repo in {".", ".."} or ":" in owner or ":" in repo:
+        return ""
+    return f"{owner}/{repo}"
 
 
 def _detect_repo_slug(repo_dir: Path) -> str:
@@ -736,25 +799,42 @@ def cmd_init(args: argparse.Namespace) -> int:
     else:
         cfg = _load_base_config(plugin_root)
 
-    gh_section = cfg.get("github")
-    if not isinstance(gh_section, dict):
-        gh_section = dict(_FALLBACK_DEFAULT_CONFIG["github"])
-    if explicit_gh_repo:
-        gh_section["repo"] = explicit_gh_repo
-    elif not str(gh_section.get("repo") or "").strip():
-        gh_section["repo"] = detected_gh
-    cfg["github"] = gh_section
+    existing_cfg: dict[str, Any] | None = None
+    existing_gh: dict[str, Any] = {}
+    auto_detected_applied = False
 
     if args.force or not cfg_target.is_file():
         if auto_summary is not None:
             if args.force and cfg_target.is_file() and not preset_name:
                 try:
-                    existing_cfg = _read_json(cfg_target)
+                    loaded_existing = _read_json(cfg_target)
                 except Exception:
-                    existing_cfg = None
-                if isinstance(existing_cfg, dict):
+                    loaded_existing = None
+                if isinstance(loaded_existing, dict):
+                    existing_cfg = loaded_existing
+                    if isinstance(existing_cfg.get("github"), dict):
+                        existing_gh = existing_cfg["github"]
                     cfg = _deep_merge(cfg, existing_cfg)
             cfg["repo_profile"] = auto_summary
+
+        gh_section = cfg.get("github")
+        if not isinstance(gh_section, dict):
+            gh_section = dict(_FALLBACK_DEFAULT_CONFIG["github"])
+        if explicit_gh_repo:
+            gh_section["repo"] = explicit_gh_repo
+        elif not str(gh_section.get("repo") or "").strip() and detected_gh:
+            gh_section["repo"] = detected_gh
+            auto_detected_applied = True
+        elif "repo" not in gh_section:
+            gh_section["repo"] = ""
+        if auto_detected_applied:
+            for gh_flag in ("enforce_issue_binding", "require_sub_issues_per_wave"):
+                if preset_name:
+                    gh_section.setdefault(gh_flag, True)
+                elif gh_flag not in existing_gh:
+                    gh_section[gh_flag] = True
+        cfg["github"] = gh_section
+
         _atomic_write_json(cfg_target, cfg)
         print(f"wrote {cfg_target}")
     else:

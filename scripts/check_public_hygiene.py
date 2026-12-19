@@ -1,4 +1,4 @@
-"""Standalone zero-leak public hygiene scanner and version/schema parity checker.
+"""Standalone zero-leak public hygiene scanner, version/schema parity, and doc-sync gate.
 
 Pure Python 3.10+ standard library, zero external dependencies, cross-OS.
 
@@ -6,13 +6,14 @@ CLI usage:
     python -B scripts/check_public_hygiene.py [--repo PATH] [--json]
 
 Exit codes:
-    0  All hygiene and version/schema parity checks passed.
-    1  One or more hygiene violations or parity mismatches detected.
+    0  All hygiene, version/schema parity, and doc-sync checks passed.
+    1  One or more hygiene violations, parity mismatches, or doc-sync errors detected.
     2  Invalid CLI arguments or repository path error.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -641,6 +642,332 @@ def _evaluate_parity(repo_root: Path) -> tuple[dict[str, Any], list[dict[str, An
     return parity_summary, findings
 
 
+_CORE_DOCS: tuple[str, ...] = ("README.md", "llms.txt", "docs/AGENT-SETUP.md")
+_CHANGELOG_DOC = "CHANGELOG.md"
+_DOC_SYNC_SURFACE_PATHS: tuple[str, ...] = (
+    *_CORE_DOCS,
+    _CHANGELOG_DOC,
+    "scripts/fractalpus_cli.py",
+    "pcp/roles",
+    "skills",
+)
+_ROLE_REGISTRY_SOURCES: tuple[tuple[str, str], ...] = (
+    ("scripts/pcp_engine.py", "VALID_ROLES"),
+    ("scripts/org_bus.py", "COMPOSABLE_ROLES"),
+)
+
+
+def _doc_sync_finding(rule: str, rel_path: str, message: str) -> dict[str, Any]:
+    return {
+        "kind": "doc_sync",
+        "rule": rule,
+        "path": rel_path,
+        "line": None,
+        "column": None,
+        "match": None,
+        "message": message,
+    }
+
+
+def _extract_cli_subcommands_ast(cli_path: Path) -> tuple[list[str], str | None]:
+    """Extract top-level CLI subcommand names from build_parser() using stdlib AST."""
+    if not cli_path.is_file():
+        return [], f"Missing {cli_path.name}."
+    try:
+        source = cli_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(cli_path))
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        return [], f"Failed to parse {cli_path.name}: {exc}"
+
+    build_fn: ast.FunctionDef | None = None
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "build_parser":
+            build_fn = node
+            break
+    if build_fn is None:
+        return [], f"Missing build_parser() in {cli_path.name}."
+
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = list(build_fn.body)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        nodes.append(cur)
+        stack.extend(ast.iter_child_nodes(cur))
+
+    parser_vars: set[str] = set()
+    nested_parser_vars: set[str] = set()
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            val = node.value
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            val = node.value
+            targets = [node.target]
+        else:
+            continue
+        if not isinstance(val, ast.Call):
+            continue
+        func = val.func
+        is_arg_parser = (
+            (isinstance(func, ast.Name) and func.id == "ArgumentParser")
+            or (isinstance(func, ast.Attribute) and func.attr == "ArgumentParser")
+        )
+        is_add_parser = isinstance(func, ast.Attribute) and func.attr == "add_parser"
+        for target in targets:
+            if isinstance(target, ast.Name):
+                if is_arg_parser:
+                    parser_vars.add(target.id)
+                elif is_add_parser:
+                    nested_parser_vars.add(target.id)
+
+    subparsers_vars: set[str] = set()
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            val = node.value
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            val = node.value
+            targets = [node.target]
+        else:
+            continue
+        if (
+            isinstance(val, ast.Call)
+            and isinstance(val.func, ast.Attribute)
+            and val.func.attr == "add_subparsers"
+            and isinstance(val.func.value, ast.Name)
+        ):
+            caller_name = val.func.value.id
+            if parser_vars:
+                if caller_name not in parser_vars:
+                    continue
+            elif caller_name in nested_parser_vars:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    subparsers_vars.add(target.id)
+
+    commands: set[str] = set()
+    for node in nodes:
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_parser"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in subparsers_vars
+            and node.args
+        ):
+            first_arg = node.args[0]
+            if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                cmd = first_arg.value
+                if cmd and not cmd.startswith("_"):
+                    commands.add(cmd)
+
+    if not commands:
+        return [], f"No CLI subcommands found in build_parser() of {cli_path.name}."
+    return sorted(commands), None
+
+
+def _extract_tuple_constant_ast(py_path: Path, name: str) -> tuple[list[str] | None, str | None]:
+    """Extract a module-level string tuple/list/set constant using stdlib AST."""
+    if not py_path.is_file():
+        return None, None
+    try:
+        source = py_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(py_path))
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        return None, f"Failed to parse {py_path.name}: {exc}"
+
+    for node in tree.body:
+        val: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+                val = node.value
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == name and node.value is not None:
+                val = node.value
+        if val is None:
+            continue
+        if isinstance(val, (ast.Tuple, ast.List, ast.Set)):
+            items: list[str] = []
+            for elt in val.elts:
+                if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                    return None, f"{name} in {py_path.name} contains non-string literals."
+                items.append(elt.value)
+            return sorted(set(items)), None
+        return None, f"{name} in {py_path.name} is not a literal tuple/list/set."
+
+    return None, None
+
+
+def _discover_pcp_roles(repo_root: Path) -> tuple[list[str], str | None]:
+    """Return sorted role stems from pcp/roles/*.md."""
+    roles_dir = repo_root / "pcp" / "roles"
+    if not roles_dir.is_dir():
+        return [], "Missing pcp/roles directory."
+    roles = sorted({p.stem for p in roles_dir.glob("*.md") if p.is_file()})
+    if not roles:
+        return [], "No pcp/roles/*.md files found."
+    return roles, None
+
+
+def _discover_skills(repo_root: Path) -> tuple[list[str], str | None]:
+    """Return sorted skill directory names from skills/*/SKILL.md."""
+    skills_dir = repo_root / "skills"
+    if not skills_dir.is_dir():
+        return [], "Missing skills directory."
+    skills = sorted({p.parent.name for p in skills_dir.glob("*/SKILL.md") if p.is_file()})
+    if not skills:
+        return [], "No skills/*/SKILL.md files found."
+    return skills, None
+
+
+def _has_doc_sync_surface(repo_root: Path) -> bool:
+    """Return True when any doc-sync surface path exists in repo_root."""
+    return any((repo_root / rel).exists() for rel in _DOC_SYNC_SURFACE_PATHS)
+
+
+def _evaluate_doc_sync(repo_root: Path, version: str | None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Evaluate CLI/role/skill/version parity across core docs and CHANGELOG.md."""
+    findings: list[dict[str, Any]] = []
+    docs_checked: list[str] = []
+
+    cli_rel = "scripts/fractalpus_cli.py"
+    cli_commands, cli_err = _extract_cli_subcommands_ast(repo_root / cli_rel)
+    if cli_err:
+        findings.append(_doc_sync_finding("missing_or_invalid_cli_source", cli_rel, cli_err))
+
+    pcp_roles, roles_err = _discover_pcp_roles(repo_root)
+    if roles_err:
+        findings.append(_doc_sync_finding("missing_or_empty_pcp_roles", "pcp/roles", roles_err))
+    else:
+        roles_set = set(pcp_roles)
+        for rel_src, const_name in _ROLE_REGISTRY_SOURCES:
+            src_path = repo_root / rel_src
+            if not src_path.is_file():
+                continue
+            const_roles, const_err = _extract_tuple_constant_ast(src_path, const_name)
+            if const_err:
+                findings.append(_doc_sync_finding("role_registry_mismatch", rel_src, const_err))
+                continue
+            if const_roles is not None and set(const_roles) != roles_set:
+                missing_in_code = sorted(roles_set - set(const_roles))
+                extra_in_code = sorted(set(const_roles) - roles_set)
+                details: list[str] = []
+                if missing_in_code:
+                    details.append(f"missing={missing_in_code}")
+                if extra_in_code:
+                    details.append(f"extra={extra_in_code}")
+                findings.append(_doc_sync_finding(
+                    "role_registry_mismatch",
+                    rel_src,
+                    f"{const_name} in {rel_src} does not match pcp/roles/*.md ({', '.join(details)}).",
+                ))
+
+    skills, skills_err = _discover_skills(repo_root)
+    if skills_err:
+        findings.append(_doc_sync_finding("missing_or_empty_skills", "skills", skills_err))
+
+    for rel_doc in _CORE_DOCS:
+        doc_path = repo_root / rel_doc
+        if not doc_path.is_file():
+            findings.append(_doc_sync_finding(
+                "missing_doc_file",
+                rel_doc,
+                f"Missing required documentation file {rel_doc}.",
+            ))
+            continue
+        try:
+            text = doc_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            findings.append(_doc_sync_finding(
+                "missing_doc_file",
+                rel_doc,
+                f"Failed to read documentation file {rel_doc}: {exc}",
+            ))
+            continue
+        docs_checked.append(rel_doc)
+
+        for cmd in cli_commands:
+            if not re.search(rf"fractalpus\s+{re.escape(cmd)}\b", text):
+                findings.append(_doc_sync_finding(
+                    "doc_missing_cli_command",
+                    rel_doc,
+                    f"{rel_doc} is missing CLI subcommand 'fractalpus {cmd}'.",
+                ))
+        for role in pcp_roles:
+            if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(role)}(?![A-Za-z0-9_-])", text):
+                findings.append(_doc_sync_finding(
+                    "doc_missing_pcp_role",
+                    rel_doc,
+                    f"{rel_doc} is missing PCP role '{role}'.",
+                ))
+        for skill in skills:
+            if not re.search(rf"(?<![A-Za-z0-9_-]){re.escape(skill)}(?![A-Za-z0-9_-])", text):
+                findings.append(_doc_sync_finding(
+                    "doc_missing_skill",
+                    rel_doc,
+                    f"{rel_doc} is missing skill '{skill}'.",
+                ))
+        if version and version not in text:
+            findings.append(_doc_sync_finding(
+                "doc_missing_version",
+                rel_doc,
+                f"{rel_doc} is missing live SemVer version '{version}'.",
+            ))
+
+    changelog_path = repo_root / _CHANGELOG_DOC
+    if not changelog_path.is_file():
+        findings.append(_doc_sync_finding(
+            "missing_doc_file",
+            _CHANGELOG_DOC,
+            f"Missing required documentation file {_CHANGELOG_DOC}.",
+        ))
+    else:
+        try:
+            changelog_text = changelog_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            findings.append(_doc_sync_finding(
+                "missing_doc_file",
+                _CHANGELOG_DOC,
+                f"Failed to read documentation file {_CHANGELOG_DOC}: {exc}",
+            ))
+        else:
+            docs_checked.append(_CHANGELOG_DOC)
+            if version and f"## [{version}]" not in changelog_text:
+                findings.append(_doc_sync_finding(
+                    "changelog_missing_version",
+                    _CHANGELOG_DOC,
+                    f"CHANGELOG.md is missing release heading '## [{version}]' for live version '{version}'.",
+                ))
+
+    doc_sync_summary = {
+        "checked": True,
+        "ok": len(findings) == 0,
+        "cli_commands": cli_commands,
+        "pcp_roles": pcp_roles,
+        "skills": skills,
+        "version": version,
+        "docs_checked": docs_checked,
+    }
+    return doc_sync_summary, findings
+
+
+def check_doc_sync_parity(repo_root: Path) -> list[dict[str, Any]]:
+    """Validate CLI/role/skill/version doc-sync parity across core docs and CHANGELOG.md."""
+    root = Path(repo_root)
+    version, _ = _read_pyproject_version(root / "pyproject.toml")
+    if version is None:
+        plugin_data, plugin_err = _read_json_object(root / "plugin.json", "plugin.json")
+        if not plugin_err and plugin_data is not None:
+            raw_pv = plugin_data.get("version")
+            if isinstance(raw_pv, str) and raw_pv.strip():
+                version = raw_pv.strip()
+    _, findings = _evaluate_doc_sync(root, version)
+    return findings
+
+
 def check_version_and_schema_parity(repo_root: Path) -> list[dict[str, Any]]:
     """Validate version and JSON schema parity across package manifests, config, and presets."""
     _, findings = _evaluate_parity(Path(repo_root))
@@ -648,7 +975,7 @@ def check_version_and_schema_parity(repo_root: Path) -> list[dict[str, Any]]:
 
 
 def scan_repo(repo_root: Path) -> dict[str, Any]:
-    """Run both tracked-file hygiene scanning and version/schema parity checks on repo_root."""
+    """Run tracked-file hygiene scanning, version/schema parity, and doc-sync checks on repo_root."""
     root = Path(repo_root).resolve()
     findings: list[dict[str, Any]] = []
     files_scanned = 0
@@ -668,12 +995,28 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
     parity_summary, parity_findings = _evaluate_parity(root)
     findings.extend(parity_findings)
 
+    version = parity_summary.get("pyproject_version") or parity_summary.get("plugin_version")
+    if _has_doc_sync_surface(root):
+        doc_sync_summary, doc_sync_findings = _evaluate_doc_sync(root, version)
+        findings.extend(doc_sync_findings)
+    else:
+        doc_sync_summary = {
+            "checked": False,
+            "ok": True,
+            "cli_commands": [],
+            "pcp_roles": [],
+            "skills": [],
+            "version": version,
+            "docs_checked": [],
+        }
+
     return {
         "ok": len(findings) == 0,
         "repo": str(root),
         "files_scanned": files_scanned,
         "findings": findings,
         "parity": parity_summary,
+        "doc_sync": doc_sync_summary,
     }
 
 
@@ -688,6 +1031,12 @@ def _format_human_report(report: dict[str, Any]) -> str:
         f"  schema_version: schema={parity['schema_version']} config={parity['config_schema_version']} "
         f"presets={len(parity['presets_checked'])}",
     ]
+    doc_sync = report.get("doc_sync")
+    if isinstance(doc_sync, dict) and doc_sync.get("checked"):
+        lines.append(
+            f"  doc_sync: cli={len(doc_sync['cli_commands'])} roles={len(doc_sync['pcp_roles'])} "
+            f"skills={len(doc_sync['skills'])} docs={len(doc_sync['docs_checked'])}"
+        )
     findings = report["findings"]
     if findings:
         lines.append(f"  findings ({len(findings)}):")

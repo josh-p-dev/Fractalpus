@@ -2,7 +2,8 @@
 
 Commands:
   fractalpus init <repo_dir>       Stamp .ops/fractalpus.json, MISSION.json, CURRENT.md, AGENTS.md, and optional .codex/ hooks.
-  fractalpus install               Link or copy Fractalpus into the Antigravity plugins directory (Windows/macOS/Linux).
+  fractalpus install               Link (symlink/NTFS junction) or copy Fractalpus into the Antigravity plugins directory.
+  fractalpus status                Report plugin version, install mode/target, repo schema version, and legacy plugin conflicts.
   fractalpus models show           Display effective model tiers and banned models.
   fractalpus models set [flags]    Atomically update model tiers and/or banned models in ONE command.
   fractalpus preset <name|--list>  List or apply a preset config from examples/.
@@ -14,7 +15,9 @@ import argparse
 import datetime as _dt
 import json
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -361,8 +364,177 @@ def _apply_preset_to_path(preset_path: Path, target_path: Path) -> dict[str, Any
     return merged
 
 
+def _read_plugin_meta(path: Path) -> dict[str, Any] | None:
+    meta_path = path / "plugin.json"
+    if not meta_path.is_file():
+        return None
+    try:
+        return _read_json(meta_path)
+    except Exception:
+        return None
+
+
+def _read_version_from_plugin_json(plugin_root: Path) -> str | None:
+    meta = _read_plugin_meta(plugin_root)
+    if not meta:
+        return None
+    ver = meta.get("version")
+    if isinstance(ver, str) and ver.strip():
+        return ver.strip()
+    return None
+
+
+def _read_version_from_pyproject(plugin_root: Path) -> str | None:
+    pyproject = plugin_root / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    try:
+        raw = pyproject.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        import tomllib  # type: ignore[import-not-found]
+
+        data = tomllib.loads(raw)
+        project = data.get("project")
+        if isinstance(project, dict):
+            ver = project.get("version")
+            if isinstance(ver, str) and ver.strip():
+                return ver.strip()
+    except Exception:
+        pass
+    in_project = False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_project = stripped == "[project]"
+            continue
+        if in_project:
+            m = re.match(r'^version\s*=\s*["\']([^"\']+)["\']\s*$', stripped)
+            if m:
+                return m.group(1).strip()
+    return None
+
+
+def get_plugin_version(plugin_root: Path | None = None) -> str:
+    """Return the canonical plugin SemVer from plugin.json (with pyproject.toml fallback)."""
+    root = plugin_root.resolve() if plugin_root is not None else find_plugin_root()
+    ver = _read_version_from_plugin_json(root)
+    if ver:
+        return ver
+    ver = _read_version_from_pyproject(root)
+    if ver:
+        return ver
+    return "0.0.0"
+
+
+def _default_plugins_parent_dir() -> Path:
+    return Path.home() / ".gemini" / "config" / "plugins"
+
+
 def _default_plugins_dir() -> Path:
-    return Path.home() / ".gemini" / "config" / "plugins" / "fractalpus"
+    return _default_plugins_parent_dir() / "fractalpus"
+
+
+def _absolute_no_follow(raw: Path) -> Path:
+    """Return an absolute path without resolving a final symlink/junction component."""
+    expanded = raw.expanduser()
+    if expanded.name:
+        return expanded.parent.resolve() / expanded.name
+    return expanded.resolve()
+
+
+def _is_junction(path: Path) -> bool:
+    """Return True if *path* is a Windows NTFS directory junction."""
+    if hasattr(os.path, "isjunction"):
+        try:
+            if os.path.isjunction(path):
+                return True
+        except OSError:
+            pass
+    if os.name != "nt":
+        return False
+    # Python 3.10-3.11 fallback: inspect reparse point attribute without following links.
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if not (file_attrs & reparse_flag):
+        return False
+    reparse_tag = getattr(st, "st_reparse_tag", None)
+    mount_point_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    if reparse_tag is not None:
+        return reparse_tag == mount_point_tag
+    if stat.S_ISLNK(st.st_mode):
+        return False
+    try:
+        os.readlink(path)
+        return True
+    except OSError:
+        return False
+
+
+def _strip_win_extended_prefix(raw: str) -> str:
+    if os.name == "nt":
+        if raw.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + raw[len("\\\\?\\UNC\\") :]
+        if raw.startswith("\\\\?\\"):
+            return raw[len("\\\\?\\") :]
+    return raw
+
+
+def _read_link_target(path: Path) -> str | None:
+    try:
+        target = os.readlink(path)
+    except OSError:
+        return None
+    return _strip_win_extended_prefix(target)
+
+
+def _detect_install_mode(path: Path) -> str:
+    if _is_junction(path):
+        return "junction"
+    if path.is_symlink():
+        return "symlink"
+    if path.exists():
+        return "copy"
+    return "not_installed"
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    try:
+        ra = os.path.normcase(os.path.normpath(str(a.resolve())))
+        rb = os.path.normcase(os.path.normpath(str(b.resolve())))
+        return ra == rb
+    except OSError:
+        return os.path.normcase(os.path.normpath(str(a))) == os.path.normcase(os.path.normpath(str(b)))
+
+
+def _remove_install_target(dst: Path) -> None:
+    """Safely remove an existing install target without traversing junctions or symlinks."""
+    if _is_junction(dst):
+        os.rmdir(dst)
+    elif dst.is_symlink() or dst.is_file():
+        dst.unlink()
+    else:
+        shutil.rmtree(dst)
+
+
+def _create_junction(src: Path, dst: Path) -> None:
+    """Create a native Windows NTFS directory junction pointing dst -> src."""
+    if os.name != "nt":
+        raise OSError("NTFS directory junctions are only supported on Windows")
+    proc = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(dst), str(src)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not _is_junction(dst):
+        detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        raise OSError(f"mklink /J failed: {detail}")
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -454,31 +626,188 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 def cmd_install(args: argparse.Namespace) -> int:
     src = find_plugin_root().resolve()
-    dst = Path(args.target).expanduser().resolve() if args.target else _default_plugins_dir()
+    dst = _absolute_no_follow(Path(args.target)) if args.target else _default_plugins_dir()
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    if dst.exists() or dst.is_symlink():
+    if os.path.normcase(os.path.normpath(str(dst))) == os.path.normcase(os.path.normpath(str(src))):
+        print(f"error: target path cannot be the plugin source root itself: {dst}", file=sys.stderr)
+        return 1
+
+    if dst.exists() or dst.is_symlink() or _is_junction(dst):
         if not args.force:
             print(f"error: target already exists: {dst} (use --force to replace)", file=sys.stderr)
             return 1
-        if dst.is_symlink() or dst.is_file():
-            dst.unlink()
-        else:
-            shutil.rmtree(dst)
+        _remove_install_target(dst)
 
     mode = args.mode
-    if mode == "symlink":
+    if mode in ("link", "symlink"):
         try:
             os.symlink(str(src), str(dst), target_is_directory=True)
             print(f"symlinked {dst} -> {src}")
             return 0
         except OSError as exc:
-            print(f"warn: symlink failed ({exc}); falling back to copy", file=sys.stderr)
+            if os.name == "nt":
+                try:
+                    _create_junction(src, dst)
+                    print(f"junctioned {dst} -> {src}")
+                    return 0
+                except OSError as j_exc:
+                    print(
+                        f"warn: symlink failed ({exc}) and junction failed ({j_exc}); falling back to copy",
+                        file=sys.stderr,
+                    )
+            else:
+                print(f"warn: symlink failed ({exc}); falling back to copy", file=sys.stderr)
             mode = "copy"
+    elif mode == "junction":
+        if os.name == "nt":
+            try:
+                _create_junction(src, dst)
+                print(f"junctioned {dst} -> {src}")
+                return 0
+            except OSError as exc:
+                print(f"error: failed to create NTFS junction ({exc})", file=sys.stderr)
+                return 1
+        try:
+            os.symlink(str(src), str(dst), target_is_directory=True)
+            print(f"symlinked {dst} -> {src} (POSIX fallback for --mode junction)")
+            return 0
+        except OSError as exc:
+            print(f"error: failed to create symlink fallback for junction ({exc})", file=sys.stderr)
+            return 1
 
     ignore = shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".pytest_cache", ".venv", "*.egg-info")
     shutil.copytree(src, dst, ignore=ignore)
     print(f"copied {src} -> {dst}")
+    return 0
+
+
+def _detect_legacy_plugins(plugins_dir: Path) -> list[dict[str, Any]]:
+    """Detect conflicting or legacy sibling plugins (e.g. megaultraswarm or duplicate fractalpus)."""
+    found: list[dict[str, Any]] = []
+    if not plugins_dir.is_dir():
+        return found
+    for entry in sorted(plugins_dir.iterdir(), key=lambda p: p.name.lower()):
+        if entry.name.lower() == "fractalpus":
+            continue
+        if not (entry.is_dir() or entry.is_symlink() or _is_junction(entry)):
+            continue
+        meta = _read_plugin_meta(entry)
+        plugin_name = str(meta.get("name") or "").strip() if meta else ""
+        display_name = str(meta.get("displayName") or "").strip() if meta else ""
+        plugin_version = str(meta.get("version") or "").strip() if meta and meta.get("version") is not None else None
+        reasons: list[str] = []
+        if "megaultraswarm" in entry.name.lower():
+            reasons.append("legacy directory name matches 'megaultraswarm'")
+        if "megaultraswarm" in plugin_name.lower():
+            reasons.append("plugin.json name mentions 'megaultraswarm'")
+        if "megaultraswarm" in display_name.lower():
+            reasons.append("plugin.json displayName mentions 'megaultraswarm'")
+        if plugin_name.lower() == "fractalpus":
+            reasons.append("duplicates plugin.json name 'fractalpus'")
+        if reasons:
+            found.append({
+                "name": entry.name,
+                "path": str(entry),
+                "plugin_name": plugin_name or None,
+                "version": plugin_version,
+                "install_mode": _detect_install_mode(entry),
+                "reason": "; ".join(reasons),
+            })
+    return found
+
+
+def _collect_status(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
+    plugin_root = find_plugin_root().resolve()
+    upstream_version = get_plugin_version(plugin_root)
+    installed_path = plugins_dir / "fractalpus"
+    install_mode = _detect_install_mode(installed_path)
+    install_target = _read_link_target(installed_path) if install_mode in ("junction", "symlink") else None
+    installed_version = _read_version_from_plugin_json(installed_path) if install_mode != "not_installed" else None
+
+    up_to_date = False
+    if install_mode in ("junction", "symlink") and install_target:
+        target_path = Path(install_target)
+        if not target_path.is_absolute():
+            target_path = installed_path.parent / target_path
+        if _same_path(target_path, plugin_root):
+            up_to_date = True
+        else:
+            up_to_date = installed_version is not None and installed_version == upstream_version
+    elif install_mode == "copy":
+        up_to_date = installed_version is not None and installed_version == upstream_version
+
+    # Repo status
+    repo_cfg_path: Path | None = None
+    for rel in (".ops/fractalpus.json", ".ops/ORG_CONFIG.json"):
+        cand = repo_dir / rel
+        if cand.is_file():
+            repo_cfg_path = cand
+            break
+    repo_schema_version: str | None = None
+    if repo_cfg_path is not None:
+        try:
+            rcfg = _read_json(repo_cfg_path)
+            raw_sv = rcfg.get("schema_version")
+            if raw_sv is not None and str(raw_sv).strip():
+                repo_schema_version = str(raw_sv).strip()
+        except Exception:
+            repo_schema_version = None
+
+    has_legacy_org_config = (repo_dir / ".ops" / "ORG_CONFIG.json").is_file()
+    has_local_override = (repo_dir / ".ops" / "fractalpus.local.json").is_file()
+    legacy_plugins = _detect_legacy_plugins(plugins_dir)
+
+    return {
+        "plugin_root": str(plugin_root),
+        "upstream_version": upstream_version,
+        "installed_path": str(installed_path),
+        "install_mode": install_mode,
+        "install_target": install_target,
+        "installed_version": installed_version,
+        "up_to_date": up_to_date,
+        "repo": {
+            "path": str(repo_dir),
+            "repo_config_path": str(repo_cfg_path) if repo_cfg_path else None,
+            "repo_schema_version": repo_schema_version,
+            "has_legacy_org_config": has_legacy_org_config,
+            "has_local_override": has_local_override,
+        },
+        "legacy_plugins": legacy_plugins,
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    plugins_dir = Path(args.plugins_dir).expanduser().resolve() if args.plugins_dir else _default_plugins_parent_dir()
+    info = _collect_status(repo_dir=repo_dir, plugins_dir=plugins_dir)
+    if args.json:
+        print(json.dumps(info, indent=2))
+        return 0
+
+    print("Fractalpus Status:")
+    print(f"  plugin_root       : {info['plugin_root']}")
+    print(f"  upstream_version  : {info['upstream_version']}")
+    print(f"  installed_path    : {info['installed_path']}")
+    print(f"  install_mode      : {info['install_mode']}")
+    if info["install_target"]:
+        print(f"  install_target    : {info['install_target']}")
+    print(f"  installed_version : {info['installed_version'] or '(none)'}")
+    print(f"  up_to_date        : {'yes' if info['up_to_date'] else 'no'}")
+    repo = info["repo"]
+    print("Repo:")
+    print(f"  path              : {repo['path']}")
+    print(f"  config_path       : {repo['repo_config_path'] or '(none)'}")
+    print(f"  schema_version    : {repo['repo_schema_version'] or '(unspecified)'}")
+    print(f"  legacy_org_config : {'yes' if repo['has_legacy_org_config'] else 'no'}")
+    print(f"  local_override    : {'yes' if repo['has_local_override'] else 'no'}")
+    legacy = info["legacy_plugins"]
+    if legacy:
+        print(f"Legacy / Conflicting Plugins ({len(legacy)}):")
+        for item in legacy:
+            print(f"  - {item['name']} ({item['install_mode']}) - {item['reason']}")
+    else:
+        print("Legacy / Conflicting Plugins: (none)")
     return 0
 
 
@@ -769,6 +1098,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="fractalpus",
         description="Universal multi-level agent org OS & single-file model-tier CLI.",
     )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {get_plugin_version()}",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     # init
@@ -782,11 +1117,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     # install
-    p_install = sub.add_parser("install", help="Link or copy Fractalpus into the Antigravity plugins directory.")
+    p_install = sub.add_parser("install", help="Link (symlink/NTFS junction) or copy Fractalpus into the Antigravity plugins directory.")
     p_install.add_argument("--target", help="Override target plugin directory.")
-    p_install.add_argument("--mode", choices=("symlink", "copy"), default="symlink", help="Install mode.")
+    p_install.add_argument(
+        "--mode",
+        choices=("link", "junction", "symlink", "copy"),
+        default="link",
+        help="Install mode: link (default; symlink -> Windows junction -> copy), junction, symlink, or copy.",
+    )
     p_install.add_argument("--force", action="store_true", help="Replace existing target directory/link.")
     p_install.set_defaults(func=cmd_install)
+
+    # status
+    p_status = sub.add_parser("status", help="Inspect plugin version, install mode/target, repo schema, and legacy conflicts.")
+    p_status.add_argument("--repo", help="Repository directory to inspect (defaults to cwd).")
+    p_status.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
+    p_status.add_argument("--json", action="store_true", help="Output JSON.")
+    p_status.set_defaults(func=cmd_status)
 
     # models
     p_models = sub.add_parser("models", help="Inspect or update model tiers in one command.")

@@ -1,51 +1,82 @@
-<p align="center">
-  <img src="assets/fractalpus-hero.jpg" alt="FRACTALPUS — Octopus fractalis agenticus" width="440" />
-</p>
-
-<p align="center">
-  <img src="assets/logo.svg" alt="Fractalpus Logo" width="84" height="84" />
-</p>
-
-<h1 align="center">FRACTALPUS</h1>
-
-<p align="center">
-  <em>Octopus fractalis agenticus</em><br/>
-  <strong>Portable, config-driven multi-level agent organization OS for any repository.</strong><br/>
-  <strong>L0 Central Mantle</strong> &rarr; <strong>L1 Primary Arms</strong> &rarr; <strong>L2 Fractal Sub-Branches</strong> &rarr; <strong>Leaf Workers</strong><br/>
-  DRY Post-Compaction Prompts &middot; GitHub Epics &amp; Sub-Issues &middot; Lossless Shift Handoffs &middot; Cross-Harness Peer Red-Teaming
-</p>
-
-<p align="center">
-  <a href="#license"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-8b5cf6.svg" /></a>
-  <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-22d3ee.svg" />
-  <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-34d399.svg" />
-  <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-c084fc.svg" /></a>
-</p>
-
-> **For AI Agents:** Start by reading [`llms.txt`](llms.txt) for a compact, machine-friendly install, configuration, and topology contract — or [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) for the complete schema and cross-OS reference.
-
----
+<table>
+  <tr>
+    <td width="320" align="center" valign="middle">
+      <img src="assets/fractalpus-hero.jpg" alt="FRACTALPUS — Octopus fractalis agenticus" width="300" />
+    </td>
+    <td valign="middle">
+      <h2>Portable Multi-Level Agent OS</h2>
+      <p>
+        Single-chat AI coding sessions rot silently as context compacts and intent drifts.
+        <strong>Fractalpus</strong> routes work down recursive neural arms from one sovereign Mantle — keeping every level isolated and compaction-proof with <strong>one config file</strong>.
+      </p>
+      <p>
+        <strong>L0</strong> Central Mantle &rarr; <strong>L1</strong> Primary Arms &rarr; <strong>L2</strong> Sub-Branches &rarr; <strong>Leaf Workers</strong>
+      </p>
+      <p>
+        <a href="#license"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-8b5cf6.svg" /></a>
+        <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-22d3ee.svg" />
+        <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-34d399.svg" />
+        <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-c084fc.svg" /></a>
+      </p>
+      <p>
+        <a href="#30-second-quick-start"><strong>Quickstart</strong></a> &middot;
+        <a href="#fractal-architecture">Architecture</a> &middot;
+        <a href="#github-issues-shared-memory--coordination-backbone">GitHub Issues</a> &middot;
+        <a href="#single-file-configuration">One-File Config</a> &middot;
+        <a href="docs/AGENT-SETUP.md">Agent Setup</a>
+      </p>
+      <pre><code>git clone https://github.com/josh-p-dev/Fractalpus.git
+pip install -e ./Fractalpus &amp;&amp; fractalpus install
+fractalpus init /path/to/your-repo</code></pre>
+      <blockquote>
+        <strong>For AI Agents:</strong> Read <a href="llms.txt"><code>llms.txt</code></a> for the compact contract, or <a href="docs/AGENT-SETUP.md"><code>docs/AGENT-SETUP.md</code></a> for the full schema &amp; cross-OS setup.
+      </blockquote>
+    </td>
+  </tr>
+</table>
 
 ## Why Fractalpus?
 
-Single-chat AI coding sessions rot silently: context compacts, original intent drifts, strategic thinking collapses into micro-edits, and everything tangles inside one crowded window.
-
-**Fractalpus** evolves your agent workflow like an *Octopus fractalis agenticus* — distributed intelligence flowing down recursive neural arms from one sovereign **L0 Central Mantle**, keeping every level crisp, isolated, and compaction-proof with **one single config file**:
-
-- **One Config to Rule Every Tier:** Swap models, ban lists, topology limits, shift budgets, or worktree roots in `fractalpus.config.json` (or override per user/repo) and every launcher, hook, and post-compaction prompt updates automatically.
-- **GitHub Issues as Shared Memory:** Epics, native Sub-Issues, status labels, and PR-to-Issue gates (`scripts/gh_board.py`) let **10–50 parallel agents** self-direct cleanly without stepping on each other.
-- **Real Independent Conversations, Not Flat Tabs:** `scripts/org_bus.py` spawns isolated `L0 -> L1 -> L2` conversations with dedicated `/swarm` boards and zero-token OS watchers (`org_bus.py watch`).
-- **Mechanical Topology Enforcement:** `hooks/fractal_topology_guard.py` guarantees coordinators orchestrate instead of micromanaging source files, and that every level knows *how* and *why* to fan out.
-- **Compaction-Proof Roles (`/pcp`):** Composable Base + Level + Role + Project overlays re-inject automatically after `CHECKPOINT` compactions and trigger lossless shift rotations before context rot degrades quality.
-- **Cross-Harness Peer Verification:** Pair your primary orchestrator with an independent read-only peer sniper (`scripts/invoke_astra_portable.py`) for 1-pass adversarial PR red-teams and eval audits.
-- **Zero Dependencies:** Pure Python 3.10+ stdlib across scripts, hooks, and CLI. Works on Windows, macOS, and Linux.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>One Config to Rule Every Tier</strong><br/>
+      Swap models, ban lists, topology limits, shift budgets, or worktree roots in <code>fractalpus.config.json</code> (with 4-layer user/repo/env overrides) and every launcher, hook, and post-compaction prompt updates automatically.
+    </td>
+    <td width="50%" valign="top">
+      <strong>GitHub Issues as Shared Memory</strong><br/>
+      Epics, native Sub-Issues, status labels, and PR-to-Issue gates (<code>scripts/gh_board.py</code>) let <strong>10–50 parallel agents</strong> self-direct cleanly without stepping on each other or losing context across shifts.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Real Independent Conversations, Not Flat Tabs</strong><br/>
+      <code>scripts/org_bus.py</code> spawns isolated <code>L0 &rarr; L1 &rarr; L2</code> conversations with dedicated <code>/swarm</code> boards and zero-token OS watchers (<code>org_bus.py watch</code>).
+    </td>
+    <td width="50%" valign="top">
+      <strong>Mechanical Topology Enforcement</strong><br/>
+      <code>hooks/fractal_topology_guard.py</code> ensures coordinators orchestrate instead of micromanaging source files, and that every tier knows <em>how</em> and <em>why</em> to fan out.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Compaction-Proof Roles (<code>/pcp</code>)</strong><br/>
+      Composable Base + Level + Role + Project overlays re-inject automatically after <code>CHECKPOINT</code> compactions and trigger lossless shift rotations before context rot degrades quality.
+    </td>
+    <td width="50%" valign="top">
+      <strong>Cross-Harness Red-Teaming &amp; Zero Deps</strong><br/>
+      Pair your primary orchestrator with an independent read-only peer sniper (<code>scripts/invoke_astra_portable.py</code>). Pure Python 3.10+ stdlib on Windows, macOS, and Linux.
+    </td>
+  </tr>
+</table>
 
 ---
 
 ## Fractal Architecture
 
 <p align="center">
-  <img src="assets/fractal-topology-animated.svg" alt="Fractalpus Animated Fractal Fan-Out Topology" width="100%" />
+  <img src="assets/fractal-topology-animated.svg" alt="Fractalpus Animated Fractal Fan-Out Topology" width="100%" /><br/>
+  <sub><em>Animated neural cascade: L0 Central Mantle fans out via <code>org_bus:L1</code> &rarr; <code>org_bus:L2</code> &rarr; parallel <code>swarm:worker</code> leaves.</em></sub>
 </p>
 
 Every level fans out cleanly through its own neural channel:
@@ -98,7 +129,8 @@ python -B scripts/gh_board.py close --repo owner/name --issue <M> --comment "Mer
 ## Lossless Shift Relay & `/pcp` Compaction Recovery
 
 <p align="center">
-  <img src="assets/shift-relay-animated.svg" alt="Fractalpus Animated Lossless Shift Relay and PCP Compaction Recovery" width="100%" />
+  <img src="assets/shift-relay-animated.svg" alt="Fractalpus Animated Lossless Shift Relay and PCP Compaction Recovery" width="100%" /><br/>
+  <sub><em>Compaction recovery &amp; baton relay: <code>CHECKPOINT #1</code> restores <code>/pcp</code>; <code>CHECKPOINT #2+</code> rotates cleanly from Shift N &rarr; Parent &rarr; Shift N+1.</em></sub>
 </p>
 
 Long missions never die to context rot — they **pass the baton**:
@@ -373,3 +405,10 @@ Fractalpus/
 ## License
 
 MIT — see [`LICENSE`](LICENSE).
+
+---
+
+<p align="center">
+  <img src="assets/logo.svg" alt="Fractalpus Emblem" width="28" height="28" /><br/>
+  <sub><strong>Fractalpus</strong> &middot; <em>Octopus fractalis agenticus</em> &middot; Distributed intelligence, one config file.</sub>
+</p>

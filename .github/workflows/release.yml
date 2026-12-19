@@ -111,6 +111,7 @@ jobs:
               "scripts/config_loader.py",
               "scripts/org_bus.py",
               "scripts/gh_board.py",
+              "scripts/rsi_metrics.py",
               "hooks/guard_universal_safety.py",
               "hooks/fractal_topology_guard.py",
           )
@@ -118,6 +119,42 @@ jobs:
               "plugin.json",
               "fractalpus.config.json",
               "fractalpus.config.schema.json",
+              "hooks.json",
+              "rules/AGENTS.md",
+              "pcp/base.md",
+              "pcp/levels/l0.md",
+              "pcp/levels/l1.md",
+              "pcp/levels/l2.md",
+              "pcp/levels/worker.md",
+              "pcp/roles/architect.md",
+              "pcp/roles/builder.md",
+              "pcp/roles/chief_of_staff.md",
+              "pcp/roles/coordinator.md",
+              "pcp/roles/integrator.md",
+              "pcp/roles/researcher.md",
+              "pcp/roles/skeptic.md",
+              "pcp/roles/verifier.md",
+              "skills/astra-sniper/SKILL.md",
+              "skills/borax-party/SKILL.md",
+              "skills/chief-of-staff/SKILL.md",
+              "skills/gh-board/SKILL.md",
+              "skills/init-org/SKILL.md",
+              "skills/l0/SKILL.md",
+              "skills/l1/SKILL.md",
+              "skills/l2/SKILL.md",
+              "skills/ops-delegate/SKILL.md",
+              "skills/pcp/SKILL.md",
+              "skills/research-plan/SKILL.md",
+              "skills/rsi-loop/SKILL.md",
+              "skills/shift-handoff/SKILL.md",
+              "templates/AGENTS.project.md.tmpl",
+              "templates/CURRENT.md.tmpl",
+              "templates/MISSION.json.tmpl",
+              "templates/codex_hooks.json",
+              "templates/codex_run_hook.py",
+              "examples/preset-balanced.json",
+              "examples/preset-budget-fast.json",
+              "examples/preset-frontier-heavy.json",
           )
 
           # Wheel inspection
@@ -150,12 +187,17 @@ jobs:
                   f"Missing expected console_script entry point in {ep_files[0]}:\n{ep_text}"
               )
 
-              missing_whl_data = [rel for rel in expected_data if not any(n.endswith(rel) for n in whl_names)]
-              if missing_whl_data:
-                  print(
-                      f"::warning::Wheel {whl_path.name} is missing root plugin data files "
-                      f"(consider adding package/data config in pyproject.toml/MANIFEST.in): {missing_whl_data}"
+              missing_whl_data = [
+                  rel
+                  for rel in expected_data
+                  if not any(
+                      n.replace("\\", "/").endswith(f".data/data/share/fractalpus/{rel}")
+                      for n in whl_names
                   )
+              ]
+              assert not missing_whl_data, (
+                  f"Wheel {whl_path.name} is missing bundled data files: {missing_whl_data}"
+              )
 
           # Sdist inspection
           sdist_path = sdists[0]
@@ -171,13 +213,13 @@ jobs:
                   assert any(n.endswith(f"/{rel}") for n in sdist_names), f"Missing expected module in sdist: {rel}"
 
               missing_sdist_data = [
-                  rel for rel in expected_data if not any(n.endswith(f"/{rel}") for n in sdist_names)
+                  rel
+                  for rel in expected_data
+                  if not any(n.replace("\\", "/").endswith(f"/{rel}") for n in sdist_names)
               ]
-              if missing_sdist_data:
-                  print(
-                      f"::warning::Sdist {sdist_path.name} is missing root plugin data files "
-                      f"(consider adding MANIFEST.in): {missing_sdist_data}"
-                  )
+              assert not missing_sdist_data, (
+                  f"Sdist {sdist_path.name} is missing bundled data files: {missing_sdist_data}"
+              )
 
           print(f"OK: verified zero-dep wheel ({whl_path.name}) and sdist ({sdist_path.name})")
           PY

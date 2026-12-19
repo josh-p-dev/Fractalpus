@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import sys
 import tempfile
@@ -223,34 +224,97 @@ def _compile_glob(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(out), flags)
 
 
-def _candidate_paths(path_str: str, ws_root: Path | None) -> list[str]:
-    """Build normalized POSIX candidate strings for glob matching."""
+def _resolve_target_path(path_str: str, ws_root: Path | None) -> Path | None:
+    """Normalize separators and resolve `path_str` against `ws_root` when relative."""
     raw = path_str.replace("\\", "/").strip()
-    candidates: list[str] = []
-    if raw:
-        candidates.append(raw)
-        if raw.startswith("./"):
-            candidates.append(raw[2:])
-    if ws_root is not None and raw:
+    if not raw:
+        return None
+    try:
+        p = Path(raw)
+        if p.is_absolute() or ws_root is None:
+            return p.resolve(strict=False)
+        return (ws_root / p).resolve(strict=False)
+    except (OSError, ValueError):
+        return None
+
+
+def _path_is_within(child: Path, parent: Path) -> bool:
+    """Return True if `child` equals or lies inside `parent` (separator-safe)."""
+    try:
+        c = os.path.normcase(os.path.normpath(str(child.resolve(strict=False))))
+        p = os.path.normcase(os.path.normpath(str(parent.resolve(strict=False))))
+    except (OSError, ValueError):
+        return False
+    p_prefix = p.rstrip("\\/") + os.sep
+    return c == p or c.startswith(p_prefix)
+
+
+def _resolve_allowed_coordinator_dirs(payload: dict[str, Any], ws_root: Path | None) -> list[Path]:
+    """Dynamically resolve allowed coordinator runtime dirs (excluding `ws_root` and its ancestors)."""
+    raw_dirs: list[str] = []
+    cwd_arg = str(ws_root) if ws_root is not None else None
+    resolver = getattr(config_loader, "resolve_paths", None)
+    if callable(resolver):
         try:
-            p = Path(path_str)
-            abs_p = p.resolve(strict=False) if p.is_absolute() else (ws_root / p).resolve(strict=False)
-            abs_root = ws_root.resolve(strict=False)
-            rel = abs_p.relative_to(abs_root)
-            rel_posix = rel.as_posix()
-            if rel_posix not in candidates:
-                candidates.append(rel_posix)
+            paths_cfg = resolver(cwd=cwd_arg)
+            if isinstance(paths_cfg, dict):
+                for key in ("ops_runtime_dir", "shifts_dir"):
+                    val = paths_cfg.get(key)
+                    if isinstance(val, str) and val.strip():
+                        raw_dirs.append(val.strip())
         except Exception:
             pass
-    return candidates
+
+    art_dir = payload.get("artifactDirectoryPath")
+    if isinstance(art_dir, str) and art_dir.strip():
+        raw_dirs.append(art_dir.strip())
+
+    allowed: list[Path] = []
+    for raw in raw_dirs:
+        resolved = _resolve_target_path(raw, ws_root)
+        if resolved is None:
+            continue
+        if ws_root is not None and _path_is_within(ws_root, resolved):
+            continue
+        allowed.append(resolved)
+    return allowed
+
+
+def _candidate_paths(path_str: str, ws_root: Path | None) -> list[str]:
+    """Build normalized POSIX candidate strings for glob matching (traversal-safe)."""
+    raw = path_str.replace("\\", "/").strip()
+    if not raw:
+        return []
+    abs_p = _resolve_target_path(raw, ws_root)
+    if ws_root is not None and abs_p is not None:
+        try:
+            abs_root = ws_root.resolve(strict=False)
+            rel = abs_p.relative_to(abs_root)
+            return [rel.as_posix()]
+        except ValueError:
+            return [abs_p.as_posix()]
+        except OSError:
+            pass
+    norm = posixpath.normpath(raw)
+    if norm.startswith("./"):
+        norm = norm[2:]
+    return [norm] if norm and norm != "." else []
 
 
 def is_allowed_coordinator_path(
     path_str: str,
     allowed_globs: list[str],
     ws_root: Path | None,
+    *,
+    allowed_dirs: list[Path] | None = None,
 ) -> bool:
-    """Return True if `path_str` matches any allowed coordinator edit glob."""
+    """Return True if `path_str` matches an allowed glob or runtime coordinator directory."""
+    if allowed_dirs:
+        target_path = _resolve_target_path(path_str, ws_root)
+        if target_path is not None:
+            for d in allowed_dirs:
+                if _path_is_within(target_path, d):
+                    return True
     candidates = _candidate_paths(path_str, ws_root)
     if not candidates:
         return False
@@ -422,9 +486,23 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if tool_name is not None:
         if tool_name in _DIRECT_EDIT_TOOLS and level in forbid_edit_levels:
             allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
+            allowed_dirs = _resolve_allowed_coordinator_dirs(payload, ws_root)
             targets = _extract_target_paths(tool_name, args)
+            if not targets and tool_name != "apply_patch":
+                msg = build_guard_message(
+                    level,
+                    "direct_edit",
+                    f"{tool_name} (missing target path)",
+                    topo,
+                )
+                return _deny_response(msg, harness)
             for target in targets:
-                if not is_allowed_coordinator_path(target, allowed_globs, ws_root):
+                if not is_allowed_coordinator_path(
+                    target,
+                    allowed_globs,
+                    ws_root,
+                    allowed_dirs=allowed_dirs,
+                ):
                     msg = build_guard_message(level, "direct_edit", target, topo)
                     return _deny_response(msg, harness)
             return _allow_response(harness)

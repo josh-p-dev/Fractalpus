@@ -5,7 +5,7 @@ base layers + per-shift cards + dynamic mid-shift pins:
 
   Layer Stack:
     1. `<PLUGIN_ROOT>/pcp/base.md`              (universal org invariants)
-    2. `<PLUGIN_ROOT>/pcp/levels/<level>.md`    (l0 | l1 | l2 | worker)
+    2. `<PLUGIN_ROOT>/pcp/levels/<level>.md`    (l0 | l1 | l2 | l3 | worker)
     3. `<PLUGIN_ROOT>/pcp/roles/<role>.md`      (coordinator | chief_of_staff | researcher | architect | builder | verifier | integrator | skeptic)
     4. `<repo>/.ops/pcp/project.md`             (optional project overlay from /init-org)
     5. Card `custom_layers`                     (optional per-shift extra files or inline notes)
@@ -39,7 +39,7 @@ if str(_THIS_DIR) not in sys.path:
 
 import config_loader  # noqa: E402
 
-VALID_LEVELS = ("l0", "l1", "l2", "worker")
+VALID_LEVELS = ("l0", "l1", "l2", "l3", "worker")
 VALID_ROLES: tuple[str, ...] = (
     "coordinator",
     "chief_of_staff",
@@ -198,6 +198,8 @@ def normalize_level(raw: str | None, default: str = "l0") -> str:
         return "l1"
     if val in ("2", "level2", "level-2"):
         return "l2"
+    if val in ("3", "level3", "level-3", "level_3"):
+        return "l3"
     if val in ("swarm", "swarm_worker", "specialist"):
         return "worker"
     return default
@@ -221,6 +223,7 @@ def _has_tok(text: str, *tokens: str) -> bool:
 
 
 _LEVEL_TOKEN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("l3", ("l3", "level3", "level-3", "level_3")),
     ("l2", ("l2", "level2", "level-2", "level_2")),
     ("l1", ("l1", "level1", "level-1", "level_1")),
     ("l0", ("l0", "level0", "level-0", "level_0")),
@@ -1096,7 +1099,21 @@ def _run_self_test() -> int:
         assert validate_mission_authority({"status": "active", "scope_repo": ".", "superseded_by": 123}, root)[0] is False
         assert validate_mission_authority({"status": "active", "scope_repo": ".", "superseded_by": None}, root)[0] is True
 
-    print("PASS: all hardened pcp_engine checks verified (DRY layers, identity lock, <=8192B cap, BOM/RUNNING/missing-step/regrow scanner, exact scope authority).")
+        # 6. L3 level normalization, token inference, and 5x8 layer rendering
+        for raw_l3 in ("L3", "l3", "3", "level3", "level-3", "level_3"):
+            assert normalize_level(raw_l3) == "l3", f"normalize_level({raw_l3!r}) != 'l3'"
+        assert infer_level_and_role(slot="l3_impl_slice") == ("l3", "builder")
+        assert infer_level_and_role(title="Level-3 verifier audit") == ("l3", "verifier")
+        card_l3, _ = mint_shift_card(
+            conversation_id="conv-l3-test", level="L3", role="builder", slot="l3_test_slice",
+            parent_conversation_id="conv-l2-parent", workspace_root=root, strict_index=True,
+        )
+        assert card_l3["level"] == "L3"
+        r_l3 = render_pcp(card=card_l3, card_source="test", workspace_root=root, checkpoint_count=1)
+        assert "plugin:pcp/levels/l3.md" in r_l3["layers_loaded"], r_l3["layers_loaded"]
+        assert r_l3["chars"] <= MAX_PCP_CHARS and r_l3["truncated"] is False
+
+    print("PASS: all hardened pcp_engine checks verified (5x8 DRY layers incl. L3, identity lock, <=8192B cap, BOM/RUNNING/missing-step/regrow scanner, exact scope authority).")
     return 0
 
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -29,11 +30,116 @@ import config_loader  # noqa: E402
 import pcp_engine  # noqa: E402
 
 MAX_CURRENT_CHARS = 4096
+_SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
 _AUTONOMIC_REFLEX = (
     "Autonomic Fractalpus Reflex: (1) L0->L1->L2->worker via `org_bus.py` — zero native `/swarm` or direct code edits at L0/L1; "
     "(2) offload ops/bookkeeping to `chief_of_staff`; (3) run `/research-plan` before non-trivial builds; "
     "(4) live-sync GitHub Issues (`gh_board.py`); (5) update docs in every code PR."
 )
+
+
+def _parse_semver(raw: Any) -> tuple[int, int, int, tuple[str, ...]] | None:
+    """Parse strict SemVer 2.0.0 `MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`; ignore build metadata."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    m = _SEMVER_RE.match(text)
+    if m is None:
+        return None
+    major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    pre_raw = m.group(4)
+    prerelease = tuple(pre_raw.split(".")) if pre_raw is not None else ()
+    return (major, minor, patch, prerelease)
+
+
+def _compare_semver(
+    a: tuple[int, int, int, tuple[str, ...]],
+    b: tuple[int, int, int, tuple[str, ...]],
+) -> int:
+    """Compare two parsed SemVer 2.0.0 tuples; return -1, 0, or 1."""
+    core_a = (a[0], a[1], a[2])
+    core_b = (b[0], b[1], b[2])
+    if core_a < core_b:
+        return -1
+    if core_a > core_b:
+        return 1
+    pre_a, pre_b = a[3], b[3]
+    if not pre_a and not pre_b:
+        return 0
+    if not pre_a:
+        return 1
+    if not pre_b:
+        return -1
+    for id_a, id_b in zip(pre_a, pre_b):
+        if id_a == id_b:
+            continue
+        a_num = id_a.isascii() and id_a.isdigit()
+        b_num = id_b.isascii() and id_b.isdigit()
+        if a_num and b_num:
+            ia, ib = int(id_a), int(id_b)
+            return -1 if ia < ib else 1
+        if a_num != b_num:
+            return -1 if a_num else 1
+        return -1 if id_a < id_b else 1
+    if len(pre_a) < len(pre_b):
+        return -1
+    if len(pre_a) > len(pre_b):
+        return 1
+    return 0
+
+
+def _format_semver(parsed: tuple[int, int, int, tuple[str, ...]]) -> str:
+    base = f"{parsed[0]}.{parsed[1]}.{parsed[2]}"
+    if parsed[3]:
+        return f"{base}-{'.'.join(parsed[3])}"
+    return base
+
+
+def read_cached_update_banner(ws_root: Path, *, plugin_root: Path | None = None) -> str:
+    """Read `<ws_root>/.ops/fractalpus.lock.json` offline and return update banner or empty string."""
+    lock_path = Path(ws_root) / ".ops" / "fractalpus.lock.json"
+    try:
+        if not lock_path.is_file():
+            return ""
+        data = json.loads(lock_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+
+    latest_parsed = _parse_semver(data.get("latest_version"))
+    if latest_parsed is None:
+        return ""
+
+    if "installed_version" in data and data.get("installed_version") not in (None, ""):
+        installed_raw = data.get("installed_version")
+    elif "version" in data and data.get("version") not in (None, ""):
+        installed_raw = data.get("version")
+    elif plugin_root is not None:
+        plugin_json = Path(plugin_root) / "plugin.json"
+        try:
+            if not plugin_json.is_file():
+                return ""
+            p_data = json.loads(plugin_json.read_text(encoding="utf-8-sig"))
+            installed_raw = p_data.get("version") if isinstance(p_data, dict) else None
+        except Exception:
+            return ""
+    else:
+        return ""
+
+    installed_parsed = _parse_semver(installed_raw)
+    if installed_parsed is None:
+        return ""
+    if _compare_semver(latest_parsed, installed_parsed) > 0:
+        return f"[FRACTALPUS UPDATE AVAILABLE: {_format_semver(installed_parsed)} -> {_format_semver(latest_parsed)}]"
+    return ""
 
 
 def validate_mission_authority(mission: Any, workspace_root: Path) -> tuple[bool, str]:
@@ -54,12 +160,16 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     cfg = config_loader.load_config(ws_root)
     org_name = str(cfg.get("org_name") or "Fractalpus").upper()
     header_bits = [f"[{org_name} LIVE MISSION BRIEF | workspace={ws_root} | plugin={plugin_root}]"]
+    update_banner = read_cached_update_banner(ws_root, plugin_root=Path(plugin_root))
+    if update_banner:
+        header_bits.append(update_banner)
+    header_prefix = "\n".join(header_bits)
 
     # Fail closed if `.ops/MISSION.json` is missing or unreadable!
     mission_path = ops_dir / "MISSION.json"
     if not mission_path.is_file():
         msg = (
-            f"{header_bits[0]}\n"
+            f"{header_prefix}\n"
             "Notice: `.ops/MISSION.json` is missing — live board NOT auto-injected (fail-closed authority). "
             "Run `/init-org` or create a valid `.ops/MISSION.json` before relying on `.ops/CURRENT.md`.\n"
             f"{_AUTONOMIC_REFLEX}"
@@ -70,7 +180,7 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
         mission = json.loads(mission_path.read_text(encoding="utf-8-sig"))
     except Exception:
         msg = (
-            f"{header_bits[0]}\n"
+            f"{header_prefix}\n"
             "Notice: `.ops/MISSION.json` is invalid JSON — live board NOT injected.\n"
             f"{_AUTONOMIC_REFLEX}"
         )
@@ -79,7 +189,7 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     ok, reason = validate_mission_authority(mission, ws_root)
     if not ok:
         msg = (
-            f"{header_bits[0]}\n"
+            f"{header_prefix}\n"
             f"Notice: `.ops/MISSION.json` does NOT govern this session ({reason}). "
             "Verify live git/PR state and run `/init-org` or update `.ops/MISSION.json` if starting a new campaign.\n"
             f"{_AUTONOMIC_REFLEX}"
@@ -271,7 +381,68 @@ def _run_self_test() -> int:
         plain.mkdir()
         assert build_session_injection({"cwd": str(plain)}) == {}
 
-    print("PASS: all 8 hardened session_start checks verified (missing-mission fail-closed, exact scope equality, typed supersession, containment, GitHub board mandate).")
+        # 8. Offline SemVer 2.0.0 update banner (.ops/fractalpus.lock.json)
+        p_chain = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ]
+        for idx in range(len(p_chain) - 1):
+            a_sv = _parse_semver(p_chain[idx])
+            b_sv = _parse_semver(p_chain[idx + 1])
+            assert a_sv is not None and b_sv is not None
+            assert _compare_semver(a_sv, b_sv) == -1, (p_chain[idx], p_chain[idx + 1])
+            assert _compare_semver(b_sv, a_sv) == 1, (p_chain[idx + 1], p_chain[idx])
+        assert _compare_semver(_parse_semver("1.2.0+build.1"), _parse_semver("1.2.0+build.2")) == 0  # type: ignore[arg-type]
+
+        lock_path = ops / "fractalpus.lock.json"
+        lock_path.write_text(
+            "\ufeff" + json.dumps({"installed_version": "1.1.0", "latest_version": "1.2.0"}),
+            encoding="utf-8",
+        )
+        assert read_cached_update_banner(root) == "[FRACTALPUS UPDATE AVAILABLE: 1.1.0 -> 1.2.0]"
+
+        # Prerelease < release shows banner; release > prerelease suppresses
+        lock_path.write_text(json.dumps({"installed_version": "1.2.0-rc.1", "latest_version": "1.2.0"}), encoding="utf-8")
+        assert read_cached_update_banner(root) == "[FRACTALPUS UPDATE AVAILABLE: 1.2.0-rc.1 -> 1.2.0]"
+        lock_path.write_text(json.dumps({"installed_version": "1.2.0", "latest_version": "1.2.0-rc.1"}), encoding="utf-8")
+        assert read_cached_update_banner(root) == ""
+
+        # Equal, downgrade, stale update_available flag, build metadata only, invalid, non-dict -> silent
+        for bad_lock in (
+            json.dumps({"installed_version": "1.2.0", "latest_version": "1.2.0", "update_available": True}),
+            json.dumps({"installed_version": "1.3.0", "latest_version": "1.2.0", "update_available": True}),
+            json.dumps({"installed_version": "1.2.0+b1", "latest_version": "1.2.0+b2"}),
+            json.dumps({"installed_version": "dev", "latest_version": "1.2.0"}),
+            json.dumps({"installed_version": "1.1.0", "latest_version": "latest"}),
+            json.dumps({"installed_version": "1.1.0", "latest_version": 200}),
+            json.dumps(["not", "a", "dict"]),
+            "{corrupt",
+        ):
+            lock_path.write_text(bad_lock, encoding="utf-8")
+            assert read_cached_update_banner(root) == "", bad_lock
+
+        # Fallback to plugin.json version when installed_version/version absent
+        fake_plugin = Path(td) / "fake_plugin"
+        fake_plugin.mkdir()
+        (fake_plugin / "plugin.json").write_text(json.dumps({"version": "1.0.5"}), encoding="utf-8")
+        lock_path.write_text(json.dumps({"latest_version": "1.2.0"}), encoding="utf-8")
+        assert read_cached_update_banner(root, plugin_root=fake_plugin) == "[FRACTALPUS UPDATE AVAILABLE: 1.0.5 -> 1.2.0]"
+
+        # Banner placed before body so max_current_chars truncation NEVER clips it
+        (ops / "CURRENT.md").write_text("X" * 6000, encoding="utf-8")
+        lock_path.write_text(json.dumps({"installed_version": "1.1.0", "latest_version": "1.2.0"}), encoding="utf-8")
+        r_upd = build_session_injection({"cwd": str(root)})
+        msg_upd = r_upd["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert msg_upd.splitlines()[1] == "[FRACTALPUS UPDATE AVAILABLE: 1.1.0 -> 1.2.0]", msg_upd[:300]
+        assert "truncated at" in msg_upd, msg_upd[-200:]
+
+    print("PASS: all 9 hardened session_start checks verified (missing-mission fail-closed, exact scope equality, typed supersession, containment, GitHub board mandate, offline SemVer update banner).")
     return 0
 
 
@@ -279,7 +450,11 @@ def main() -> None:
     if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
         raise SystemExit(_run_self_test())
     try:
-        raw = sys.stdin.read().lstrip("\ufeff")
+        stdin_buf = getattr(sys.stdin, "buffer", None)
+        if stdin_buf is not None:
+            raw = stdin_buf.read().decode("utf-8-sig", errors="replace")
+        else:
+            raw = sys.stdin.read().lstrip("\ufeff")
         if not raw.strip():
             sys.stdout.write("{}")
             return

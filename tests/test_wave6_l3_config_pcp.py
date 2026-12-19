@@ -284,3 +284,382 @@ def test_wave6a_l3_config_schema_presets_and_loader_lockstep(tmp_path: Path) -> 
         "MAX_SUBAGENTS_PER_L3",
     ):
         assert key in tv and tv[key].strip(), f"template_vars missing or empty: {key}"
+
+
+# ---------------------------------------------------------------------------
+# 5. Wave 7C S1 — Single-Index $ref Dedup & Astra Audit Regressions
+# ---------------------------------------------------------------------------
+
+_DUPLICATED_FORBIDDEN_KEYS = (
+    "custom_layers",
+    "title",
+    "brief_file",
+    "child_manifest",
+    "deliverable_path",
+    "done_sentinel",
+    "handoff_file",
+    "created_utc",
+    "updated_utc",
+)
+_POINTER_IDENTITY_KEYS = (
+    "conversation_id",
+    "workspace_root",
+    "level",
+    "role",
+    "slot",
+    "epic_issue",
+    "ticket_issue",
+    "parent_conversation_id",
+    "custom_pins",
+)
+
+
+def test_single_index_ref_dedup_across_n_shifts(tmp_path: Path) -> None:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    shifts_dir = tmp_path / "shifts"
+    n_shifts = 5
+    secondary_count = 0
+    duplicate_full_count = 0
+
+    for i in range(n_shifts):
+        cid = f"shift-cid-{i}"
+        out_card = tmp_path / f"out_{i}" / "card.json"
+        art_dir = tmp_path / f"art_{i}"
+        canonical = shifts_dir / f"{cid}.json"
+
+        card, _ = pcp_engine.mint_shift_card(
+            conversation_id=cid,
+            level="L3",
+            role="builder",
+            slot=f"l3_slice_{i}",
+            title=f"Slice {i} title",
+            parent_conversation_id=f"parent-{i}",
+            workspace_root=ws,
+            brief_file=f"brief_{i}.md",
+            child_manifest=f"manifest_{i}.json",
+            deliverable_path=f"out_{i}.md",
+            done_sentinel=f"DONE_{i}",
+            handoff_file=f"handoff_{i}.md",
+            epic_issue=110,
+            ticket_issue=111 + i,
+            custom_layers=[f"inline layer {i}"],
+            custom_pins=[f"pin-{i}"],
+            output_card=out_card,
+            shifts_dir=shifts_dir,
+            artifact_dir=art_dir,
+            strict_index=True,
+        )
+        assert card["conversation_id"] == cid
+
+        full_data = json.loads(canonical.read_text(encoding="utf-8"))
+        assert "$ref" not in full_data
+        for key in ("custom_layers", "custom_pins", "title", "brief_file"):
+            assert key in full_data and full_data[key]
+
+        for sec_path in (out_card, art_dir / "scratch" / "pcp_card.json"):
+            secondary_count += 1
+            sec_data = json.loads(sec_path.read_text(encoding="utf-8"))
+            assert sec_data.get("$ref") == str(canonical.resolve())
+            for key in _POINTER_IDENTITY_KEYS:
+                assert key in sec_data, f"Missing identity key {key} in pointer {sec_path}"
+            assert sec_data["parent_conversation_id"] == f"parent-{i}"
+            assert sec_data["custom_pins"] == [f"pin-{i}"]
+            for key in _DUPLICATED_FORBIDDEN_KEYS:
+                if key in sec_data:
+                    duplicate_full_count += 1
+                assert key not in sec_data, f"Pointer {sec_path} duplicated full key {key}"
+
+    ratio = duplicate_full_count / secondary_count
+    assert ratio == 0.0 and ratio <= 0.05
+
+
+def test_ref_dereference_and_pin_update_preserves_pointers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    shifts_dir = tmp_path / "shifts"
+    out_card = tmp_path / "out" / "card.json"
+    art_dir = tmp_path / "art"
+    cid = "cid-ref-pin"
+    canonical = (shifts_dir / f"{cid}.json").resolve()
+    monkeypatch.setenv("FRACTALPUS_SHIFTS_DIR", str(shifts_dir))
+
+    pcp_engine.mint_shift_card(
+        conversation_id=cid,
+        level="L3",
+        role="builder",
+        slot="l3_pin_test",
+        title="Pin test title",
+        workspace_root=ws,
+        brief_file="brief.md",
+        epic_issue=110,
+        ticket_issue=111,
+        custom_layers=["custom layer text"],
+        custom_pins=["INITIAL_PIN"],
+        output_card=out_card,
+        shifts_dir=shifts_dir,
+        artifact_dir=art_dir,
+        strict_index=True,
+    )
+
+    # resolve_shift_card dereferences $ref transparently and returns canonical path
+    resolved, source, existing_path = pcp_engine.resolve_shift_card(
+        conversation_id=cid,
+        cwd=ws,
+        explicit_card=out_card,
+    )
+    assert source == "explicit_card"
+    assert existing_path is not None and existing_path.resolve() == canonical
+    assert resolved["custom_pins"] == ["INITIAL_PIN"]
+    assert resolved["title"] == "Pin test title"
+
+    # cmd_pin via artifact_dir updates canonical target and keeps secondary pointers intact
+    rc = pcp_engine.main(["pin", "ADDED_PIN", "--conversation-id", cid, "--artifact-dir", str(art_dir), "--cwd", str(ws)])
+    assert rc == 0
+
+    canonical_after = json.loads(canonical.read_text(encoding="utf-8"))
+    assert canonical_after["custom_pins"] == ["INITIAL_PIN", "ADDED_PIN"]
+
+    for sec_path in (out_card, art_dir / "scratch" / "pcp_card.json"):
+        sec_data = json.loads(sec_path.read_text(encoding="utf-8"))
+        assert sec_data.get("$ref") == str(canonical)
+        for key in _DUPLICATED_FORBIDDEN_KEYS:
+            assert key not in sec_data
+
+    # Local pointer override (sniper/level) is preserved while canonical custom_pins wins
+    art_card = art_dir / "scratch" / "pcp_card.json"
+    ptr_data = json.loads(art_card.read_text(encoding="utf-8"))
+    ptr_data["sniper"] = True
+    ptr_data["level"] = "level-3"
+    art_card.write_text(json.dumps(ptr_data), encoding="utf-8")
+
+    overlaid, _, overlaid_path = pcp_engine.resolve_shift_card(
+        conversation_id=cid,
+        cwd=ws,
+        explicit_card=art_card,
+    )
+    assert overlaid_path is not None and overlaid_path.resolve() == canonical
+    assert overlaid["sniper"] is True
+    assert overlaid["level"] == "level-3"
+    assert overlaid["custom_pins"] == ["INITIAL_PIN", "ADDED_PIN"]
+
+
+def test_ref_missing_and_cyclic_degrade_safely(tmp_path: Path) -> None:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+
+    # Missing target skips broken candidate and falls through to interactive_default
+    dangling = tmp_path / "dangling.json"
+    missing_target = tmp_path / "does_not_exist.json"
+    dangling.write_text(
+        json.dumps({"$ref": str(missing_target), "conversation_id": "c1", "workspace_root": str(ws), "level": "L3"}),
+        encoding="utf-8",
+    )
+    card_m, src_m, path_m = pcp_engine.resolve_shift_card(conversation_id="c1", cwd=ws, explicit_card=dangling)
+    assert src_m == "interactive_default"
+    assert path_m is None
+    assert card_m["conversation_id"] == "c1"
+
+    # Cyclic target: a -> b -> a skips broken candidate and _follow_ref_for_write raises ValueError
+    card_a = tmp_path / "a.json"
+    card_b = tmp_path / "b.json"
+    card_a.write_text(
+        json.dumps({"$ref": str(card_b), "conversation_id": "cyc", "workspace_root": str(ws), "level": "L3"}),
+        encoding="utf-8",
+    )
+    card_b.write_text(
+        json.dumps({"$ref": str(card_a), "conversation_id": "cyc", "workspace_root": str(ws), "level": "L3"}),
+        encoding="utf-8",
+    )
+    card_c, src_c, path_c = pcp_engine.resolve_shift_card(conversation_id="cyc", cwd=ws, explicit_card=card_a)
+    assert src_c == "interactive_default"
+    assert path_c is None
+    assert card_c["conversation_id"] == "cyc"
+
+    with pytest.raises(ValueError):
+        pcp_engine._follow_ref_for_write(card_a)
+
+
+def test_no_cid_mint_writes_full_card_without_ref(tmp_path: Path) -> None:
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    out_card = tmp_path / "standalone_card.json"
+    pcp_engine.mint_shift_card(
+        conversation_id="",
+        level="L3",
+        role="builder",
+        slot="standalone",
+        title="No CID shift",
+        workspace_root=ws,
+        brief_file="brief.md",
+        custom_layers=["layer-a"],
+        custom_pins=["pin-a"],
+        output_card=out_card,
+    )
+    data = json.loads(out_card.read_text(encoding="utf-8"))
+    assert "$ref" not in data
+    assert data["title"] == "No CID shift"
+    assert data["custom_pins"] == ["pin-a"]
+    assert data["custom_layers"] == ["layer-a"]
+
+
+def test_astra_p1_d5_dynamic_runtime_shift_budgets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fake_load_config(*args, **kwargs):
+        return {
+            "shift_budgets": {
+                "max_pcp_chars": 1024,
+                "max_single_pin_chars": 20,
+                "pcp_rotation_compactions": 5,
+            }
+        }
+
+    monkeypatch.setattr(config_loader, "load_config", _fake_load_config)
+
+    res = pcp_engine.render_pcp(
+        card={"level": "l3", "custom_pins": ["A" * 50]},
+        workspace_root=tmp_path,
+        checkpoint_count=4,
+    )
+    assert res["chars"] <= 1024
+    assert pcp_engine.get_rotation_compaction_threshold(tmp_path) == 5
+    assert res["rotation_threshold"] == 5
+    assert res["rotation_triggered"] is False
+    assert "A" * 25 not in res["text"]
+
+
+def test_astra_p1_d6_cap_oversized_card_title(tmp_path: Path) -> None:
+    res = pcp_engine.render_pcp(
+        card={"level": "l3", "title": "x" * 8192, "custom_pins": ["KEEP"]},
+        workspace_root=tmp_path,
+        checkpoint_count=2,
+    )
+    assert res["rotation_triggered"] is True
+    assert "[SHIFT_ROTATION_TRIGGER]" in res["text"]
+    assert "KEEP" in res["text"]
+    assert res["chars"] <= 8192
+    assert len(res["layers_loaded"]) > 0
+    assert "x" * 300 not in res["text"]
+
+
+def test_astra_p1_d7_resolve_shift_card_reads_interactive_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    shifts_dir = tmp_path / "isolated_shifts"
+    monkeypatch.setenv("FRACTALPUS_SHIFTS_DIR", str(shifts_dir))
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
+
+    rc = pcp_engine.main(["pin", "KEEP", "--cwd", str(repo)])
+    assert rc == 0
+
+    card, source, path = pcp_engine.resolve_shift_card(cwd=repo)
+    assert card["custom_pins"] == ["KEEP"]
+    assert path is not None and path.name == "interactive_card.json"
+    assert source != "interactive_default"
+
+    other_card, other_source, _ = pcp_engine.resolve_shift_card(conversation_id="other-cid", cwd=repo)
+    assert other_source == "interactive_default"
+    assert other_card["custom_pins"] == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    (
+        ("level_0", "l0"),
+        ("level_1", "l1"),
+        ("level_2", "l2"),
+        ("level_3", "l3"),
+        ("L0", "l0"),
+        ("L1", "l1"),
+        ("L2", "l2"),
+        ("L3", "l3"),
+        ("worker", "worker"),
+    ),
+)
+def test_astra_p1_d8_normalize_level_valid_variants(raw: str, expected: str) -> None:
+    assert pcp_engine.normalize_level(raw) == expected
+    assert pcp_engine.normalize_level(raw, strict=True) == expected
+
+
+@pytest.mark.parametrize("bad", ("L4", "typo", "", "level9"))
+def test_astra_p1_d8_normalize_level_fail_closed(bad: str) -> None:
+    assert pcp_engine.normalize_level(bad) is None
+    with pytest.raises(ValueError):
+        pcp_engine.normalize_level(bad, strict=True)
+
+
+def test_astra_p1_d9_transcript_fingerprint_past_4096_bytes(tmp_path: Path) -> None:
+    tr = tmp_path / "transcript.jsonl"
+    prefix = b"{}\n" * 1400  # 4200 bytes (> 4096)
+    cp1 = json.dumps({"step_index": 1, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "cp1"}).encode() + b"\n"
+    cp2 = json.dumps({"step_index": 2, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "cp2"}).encode() + b"\n"
+
+    orig_bytes = prefix + cp1
+    assert len(orig_bytes) > 4200
+    tr.write_bytes(orig_bytes)
+    old_size = tr.stat().st_size
+
+    s1 = pcp_engine.scan_transcript_checkpoints(tr, last_offset=0, known_ids=[])
+    assert s1["checkpoint_ids"] == ["step:1"]
+
+    # Rewrite at EXACT same byte length replacing step_index: 1 with step_index: 2
+    new_bytes = prefix + cp2
+    assert len(new_bytes) == old_size
+    tr.write_bytes(new_bytes)
+    assert tr.stat().st_size == old_size
+
+    s2 = pcp_engine.scan_transcript_checkpoints(
+        tr,
+        last_offset=s1["new_offset"],
+        known_ids=s1["checkpoint_ids"],
+        prev_fingerprint=s1["fingerprint"],
+    )
+    assert s2["replaced"] is True
+    assert s2["checkpoint_ids"] == ["step:2"]
+
+    # Normal append past byte 4096 preserves replaced=False and detects step:3
+    cp3 = json.dumps({"step_index": 3, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE", "content": "cp3"}).encode() + b"\n"
+    tr.write_bytes(new_bytes + cp3)
+    s3 = pcp_engine.scan_transcript_checkpoints(
+        tr,
+        last_offset=s2["new_offset"],
+        known_ids=s2["checkpoint_ids"],
+        prev_fingerprint=s2["fingerprint"],
+    )
+    assert s3["replaced"] is False
+    assert s3["checkpoint_ids"] == ["step:2", "step:3"]
+
+
+def test_astra_p2_custom_layers_render_template_vars(tmp_path: Path) -> None:
+    layer_file = tmp_path / "custom_layer.md"
+    layer_file.write_text("File layer model: {{MODEL_L3}}", encoding="utf-8")
+
+    res = pcp_engine.render_pcp(
+        card={
+            "level": "l3",
+            "custom_layers": [str(layer_file), "Inline layer model: {{MODEL_L3}}"],
+        },
+        workspace_root=tmp_path,
+    )
+    text = res["text"]
+    assert "{{MODEL_L3}}" not in text
+    expected_model = config_loader.template_vars(cwd=tmp_path)["MODEL_L3"]
+    assert f"File layer model: {expected_model}" in text
+    assert f"Inline layer model: {expected_model}" in text
+
+
+def test_astra_p2_pins_block_cap_and_chars_units(tmp_path: Path) -> None:
+    long_pins = [f"pin-{i}-" + ("z" * 300) for i in range(15)]
+    res = pcp_engine.render_pcp(
+        card={"level": "l3", "custom_pins": long_pins},
+        workspace_root=tmp_path,
+    )
+    text = res["text"]
+    assert res["dropped_pins"] > 0
+
+    match = re.search(r"(## Dynamic Mid-Shift Pins[^\n]*\n.*?)(?:\n\n## |\Z)", text, re.DOTALL)
+    assert match is not None, "Pins section not found in rendered PCP"
+    section = match.group(1)
+    assert len(section) <= 1600, f"Pins section exceeded 1600 chars: {len(section)}"
+    assert "chars" in section
+    assert re.search(r"\b\d+B\b", section) is None, f"Unexpected byte unit in pins section: {section}"
+    assert re.search(r"pin budget[^.\n]*\b\d+B\b", text, re.IGNORECASE) is None

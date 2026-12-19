@@ -55,6 +55,39 @@ MAX_PCP_CHARS = int(config_loader.resolve_shift_budgets().get("max_pcp_chars", 8
 MAX_SINGLE_PIN_CHARS = int(config_loader.resolve_shift_budgets().get("max_single_pin_chars", 400))
 MAX_PINS_BLOCK_CHARS = int(config_loader.resolve_shift_budgets().get("max_pins_block_chars", 1600))
 DEFAULT_ROTATION_COMPACTIONS = int(config_loader.resolve_shift_budgets().get("pcp_rotation_compactions", 2))
+MAX_TITLE_CHARS = 200
+MAX_SLOT_CHARS = 120
+MAX_PATH_FIELD_CHARS = 260
+MAX_FINGERPRINT_BYTES = 64 * 1024 * 1024
+
+
+def _resolve_shift_budgets(
+    ws_root: Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, int]:
+    sb = config_loader.resolve_shift_budgets(cwd=ws_root, cfg=cfg)
+    def _pos_int(key: str, default: int) -> int:
+        val = sb.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) >= 1:
+            return int(val)
+        return default
+    return {
+        "max_pcp_chars": _pos_int("max_pcp_chars", 8192),
+        "max_single_pin_chars": _pos_int("max_single_pin_chars", 400),
+        "max_pins_block_chars": _pos_int("max_pins_block_chars", 1600),
+        "pcp_rotation_compactions": _pos_int("pcp_rotation_compactions", 2),
+    }
+
+
+def _truncate_field(val: Any, max_chars: int) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if max_chars <= 0 or len(s) <= max_chars:
+        return s
+    if max_chars <= 3:
+        return s[:max_chars]
+    return s[: max_chars - 3].rstrip() + "..."
 
 
 def _utc_now() -> str:
@@ -414,14 +447,100 @@ def _read_json_safe(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _sanitize_pins(pins: list[str] | None) -> list[str]:
+def _normalize_path_key(path: Path) -> str:
+    try:
+        return os.path.normcase(str(path.resolve()))
+    except OSError:
+        return os.path.normcase(str(path))
+
+
+def _resolve_ref_target(ref: str, base_dir: Path) -> Path:
+    ref_path = Path(ref)
+    if not ref_path.is_absolute():
+        return base_dir / ref_path
+    return ref_path
+
+
+_REF_CANONICAL_ONLY_KEYS = frozenset({
+    "$ref",
+    "custom_pins",
+    "updated_utc",
+    "created_utc",
+    "conversation_id",
+    "workspace_root",
+})
+
+
+def _dereference_card_ref(
+    data: dict[str, Any],
+    path: Path,
+    *,
+    max_depth: int = 2,
+) -> tuple[dict[str, Any], Path, bool]:
+    """Follow `$ref` pointers up to `max_depth` hops, guarding against cycles and bad targets.
+
+    Overlays local non-canonical keys from pointer dicts onto the canonical target dict so direct
+    mutations on a secondary card (e.g. `level`, `sniper`) remain visible while canonical-mutable
+    fields (`custom_pins`, `updated_utc`, `created_utc`) and identity keys stay authoritative.
+    """
+    if not isinstance(data, dict):
+        return data, path, False
+    raw_ref = data.get("$ref")
+    if not isinstance(raw_ref, str) or not raw_ref.strip():
+        return data, path, False
+
+    seen: set[str] = {_normalize_path_key(path)}
+    pointer_chain: list[dict[str, Any]] = []
+    cur_data = data
+    cur_path = path
+
+    for _ in range(max_depth):
+        ref = cur_data.get("$ref")
+        if not isinstance(ref, str) or not ref.strip():
+            merged = dict(cur_data)
+            for ptr in reversed(pointer_chain):
+                for k, v in ptr.items():
+                    if k not in _REF_CANONICAL_ONLY_KEYS:
+                        merged[k] = v
+            return merged, cur_path, True
+        pointer_chain.append(cur_data)
+        target = _resolve_ref_target(ref.strip(), cur_path.parent)
+        key = _normalize_path_key(target)
+        if key in seen:
+            return data, path, False
+        seen.add(key)
+        next_data = _read_json_safe(target)
+        if next_data is None:
+            return data, path, False
+        cur_data = next_data
+        cur_path = target
+
+    if isinstance(cur_data.get("$ref"), str) and cur_data["$ref"].strip():
+        return data, path, False
+    merged = dict(cur_data)
+    for ptr in reversed(pointer_chain):
+        for k, v in ptr.items():
+            if k not in _REF_CANONICAL_ONLY_KEYS:
+                merged[k] = v
+    return merged, cur_path, True
+
+
+def _sanitize_pins(
+    pins: list[str] | None,
+    max_single_pin_chars: int | None = None,
+) -> list[str]:
+    cap = (
+        max(1, int(max_single_pin_chars))
+        if max_single_pin_chars is not None
+        else MAX_SINGLE_PIN_CHARS
+    )
     out: list[str] = []
     for raw in pins or []:
         s = str(raw).strip()
         if not s:
             continue
-        if len(s) > MAX_SINGLE_PIN_CHARS:
-            s = s[: MAX_SINGLE_PIN_CHARS - 3].rstrip() + "..."
+        if len(s) > cap:
+            s = _truncate_field(s, cap)
         if s not in out:
             out.append(s)
     return out
@@ -454,6 +573,7 @@ def mint_shift_card(
     ws = resolve_workspace_root(workspace_root)
     now = _utc_now()
     lvl_norm = normalize_level(level, strict=True) if str(level or "").strip() else "l1"
+    budgets = _resolve_shift_budgets(ws)
     card: dict[str, Any] = {
         "schema_version": "1.0",
         "conversation_id": str(conversation_id or "").strip(),
@@ -471,30 +591,57 @@ def mint_shift_card(
         "epic_issue": str(epic_issue or "").strip(),
         "ticket_issue": str(ticket_issue or "").strip(),
         "custom_layers": [str(x).strip() for x in (custom_layers or []) if str(x).strip()],
-        "custom_pins": _sanitize_pins(custom_pins),
+        "custom_pins": _sanitize_pins(custom_pins, max_single_pin_chars=budgets["max_single_pin_chars"]),
         "created_utc": now,
         "updated_utc": now,
     }
 
     written: list[Path] = []
-    if output_card:
-        p = Path(output_card).resolve()
-        _atomic_write_json(p, card)
-        written.append(p)
-    if artifact_dir:
-        p = Path(artifact_dir).resolve() / "scratch" / "pcp_card.json"
-        _atomic_write_json(p, card)
-        written.append(p)
+    idx_path: Path | None = None
+    idx_written = False
     if card["conversation_id"]:
         sdir = resolve_shifts_dir(ws, explicit_shifts_dir=shifts_dir)
         idx_path = sdir / f"{card['conversation_id']}.json"
         try:
             _atomic_write_json(idx_path, card)
-            written.append(idx_path)
+            idx_written = True
         except OSError as exc:
             if strict_index:
                 raise RuntimeError(f"Failed to persist shift card index at {idx_path}: {exc}") from exc
             sys.stderr.write(f"[pcp_engine] warning: failed to write shift index {idx_path}: {exc}\n")
+
+    pointer: dict[str, Any] | None = None
+    if idx_written and idx_path is not None:
+        pointer = {
+            "$ref": str(idx_path),
+            "schema_version": card["schema_version"],
+            "conversation_id": card["conversation_id"],
+            "parent_conversation_id": card["parent_conversation_id"],
+            "workspace_root": card["workspace_root"],
+            "level": card["level"],
+            "role": card["role"],
+            "slot": card["slot"],
+            "epic_issue": card["epic_issue"],
+            "ticket_issue": card["ticket_issue"],
+            "custom_pins": list(card["custom_pins"]),
+        }
+
+    secondary_paths: list[Path] = []
+    if output_card:
+        secondary_paths.append(Path(output_card).resolve())
+    if artifact_dir:
+        secondary_paths.append(Path(artifact_dir).resolve() / "scratch" / "pcp_card.json")
+
+    for p in secondary_paths:
+        if idx_written and idx_path is not None and paths_equal(p, idx_path):
+            written.append(p)
+            continue
+        payload = pointer if (pointer is not None) else card
+        _atomic_write_json(p, payload)
+        written.append(p)
+
+    if idx_written and idx_path is not None:
+        written.append(idx_path)
     return card, written
 
 
@@ -529,18 +676,16 @@ def resolve_shift_card(
         candidates.append(("explicit_card", Path(explicit_card), False))
     if artifact_dir:
         candidates.append(("artifact_scratch_card", Path(artifact_dir) / "scratch" / "pcp_card.json", True))
-    if cid:
-        seen_paths: set[str] = set()
 
-        def _add_shift_cand(source: str, path: Path) -> None:
-            try:
-                key = os.path.normcase(str(path.resolve()))
-            except OSError:
-                key = os.path.normcase(str(path))
-            if key not in seen_paths:
-                seen_paths.add(key)
-                candidates.append((source, path, True))
+    seen_paths: set[str] = set()
 
+    def _add_shift_cand(source: str, path: Path) -> None:
+        key = _normalize_path_key(path)
+        if key not in seen_paths:
+            seen_paths.add(key)
+            candidates.append((source, path, True))
+
+    def _add_index_candidates(filename: str) -> None:
         paths_cfg = org_cfg.get("paths") or {}
         sdir_cfg = str(paths_cfg.get("shifts_dir") or "").strip()
         resolved_sdir = resolve_shifts_dir(ws, org_cfg=org_cfg)
@@ -548,11 +693,11 @@ def resolve_shift_card(
         pdata = os.environ.get("PLUGIN_DATA", "").strip()
 
         if sdir_cfg:
-            _add_shift_cand("configured_shifts_index", resolved_sdir / f"{cid}.json")
+            _add_shift_cand("configured_shifts_index", resolved_sdir / filename)
         if rt:
-            _add_shift_cand("ops_runtime_shift_index", Path(rt) / "shifts" / f"{cid}.json")
+            _add_shift_cand("ops_runtime_shift_index", Path(rt) / "shifts" / filename)
         if ws is not None:
-            _add_shift_cand("repo_ops_shift_index", ws / ".ops" / "shifts" / f"{cid}.json")
+            _add_shift_cand("repo_ops_shift_index", ws / ".ops" / "shifts" / filename)
         primary_ws = resolve_primary_repo_root(ws)
         if primary_ws is not None:
             primary_cfg = load_org_config(primary_ws)
@@ -561,23 +706,32 @@ def resolve_shift_card(
             p_resolved_sdir = resolve_shifts_dir(primary_ws, org_cfg=primary_cfg)
             p_rt = str(p_paths_cfg.get("ops_runtime_dir") or primary_cfg.get("ops_runtime_dir") or "").strip()
             if p_sdir_cfg:
-                _add_shift_cand("configured_shifts_index", p_resolved_sdir / f"{cid}.json")
+                _add_shift_cand("configured_shifts_index", p_resolved_sdir / filename)
             if p_rt:
-                _add_shift_cand("ops_runtime_shift_index", Path(p_rt) / "shifts" / f"{cid}.json")
-            _add_shift_cand("repo_ops_shift_index", primary_ws / ".ops" / "shifts" / f"{cid}.json")
+                _add_shift_cand("ops_runtime_shift_index", Path(p_rt) / "shifts" / filename)
+            _add_shift_cand("repo_ops_shift_index", primary_ws / ".ops" / "shifts" / filename)
         if pdata:
-            _add_shift_cand("plugin_data_shift_index", Path(pdata) / "shifts" / f"{cid}.json")
-        _add_shift_cand("resolved_shifts_index", resolved_sdir / f"{cid}.json")
+            _add_shift_cand("plugin_data_shift_index", Path(pdata) / "shifts" / filename)
+        _add_shift_cand("resolved_shifts_index", resolved_sdir / filename)
+
+    if cid:
+        _add_index_candidates(f"{cid}.json")
+    else:
+        _add_index_candidates("interactive_card.json")
 
     for source, path, enforce_identity in candidates:
         data = _read_json_safe(path)
         if data is None:
             continue
-        if enforce_identity and not _card_matches_identity(data, cid, ws):
+        has_ref = isinstance(data.get("$ref"), str) and bool(data["$ref"].strip())
+        resolved_data, resolved_path, derefed_ok = _dereference_card_ref(data, path)
+        if has_ref and not derefed_ok:
             continue
-        if ws is not None and not data.get("workspace_root"):
-            data["workspace_root"] = str(ws)
-        return data, source, path
+        if enforce_identity and not _card_matches_identity(resolved_data, cid, ws):
+            continue
+        if ws is not None and not resolved_data.get("workspace_root"):
+            resolved_data["workspace_root"] = str(ws)
+        return resolved_data, source, resolved_path
 
     # Interactive fallback (zero manual setup for manually opened sessions)
     idef = org_cfg.get("interactive_defaults") or {}
@@ -604,24 +758,37 @@ def resolve_shift_card(
 
 
 def get_rotation_compaction_threshold(ws_root: Path | None) -> int:
-    sb = config_loader.resolve_shift_budgets(ws_root)
-    val = sb.get("pcp_rotation_compactions")
-    if isinstance(val, (int, float)) and int(val) >= 1:
-        return int(val)
-    return DEFAULT_ROTATION_COMPACTIONS
+    return _resolve_shift_budgets(ws_root)["pcp_rotation_compactions"]
 
 
 def _compute_prefix_fingerprint(path: Path, prefix_len: int) -> str:
-    """Hash an exact `prefix_len`-byte prefix (<= 4096 B) to detect truncation/regrowth at any file size."""
-    n = max(0, min(int(prefix_len), 4096))
+    """Hash the full `prefix_len`-byte prefix (streaming SHA-256) to detect rewrites at any offset."""
+    n = max(0, int(prefix_len))
     if n == 0:
         return ""
     try:
+        h = hashlib.sha256()
         with path.open("rb") as fh:
-            head = fh.read(n)
-        if len(head) < n:
-            return ""
-        return f"{n}:{hashlib.sha256(head).hexdigest()[:16]}"
+            if n <= MAX_FINGERPRINT_BYTES:
+                remaining = n
+                while remaining > 0:
+                    chunk = fh.read(min(65536, remaining))
+                    if not chunk:
+                        return ""
+                    h.update(chunk)
+                    remaining -= len(chunk)
+            else:
+                # For very large transcripts (>64 MiB), hash head, mid, and tail 64 KiB windows.
+                win = 65536
+                offsets = (0, max(0, n // 2 - win // 2), max(0, n - win))
+                for off in offsets:
+                    fh.seek(off)
+                    chunk = fh.read(min(win, n - off))
+                    if len(chunk) < min(win, n - off):
+                        return ""
+                    h.update(f"{off}:".encode("ascii"))
+                    h.update(chunk)
+        return f"{n}:{h.hexdigest()[:16]}"
     except OSError:
         return ""
 
@@ -716,11 +883,9 @@ def scan_transcript_checkpoints(
     result["bytes_scanned"] = len(complete)
     new_offset = start_offset + len(complete)
     result["new_offset"] = new_offset
-    # Anchor fingerprint to the exact complete prefix (up to 4096 B) so future appends never mismatch!
-    if replaced or not prev_fingerprint:
-        result["fingerprint"] = _compute_prefix_fingerprint(p, min(new_offset, 4096))
-    else:
-        result["fingerprint"] = prev_fingerprint
+    # Always advance the prefix fingerprint to cover the full scanned prefix [0 : new_offset]
+    # so equal-size rewrites anywhere before new_offset (including past byte 4096) are detected.
+    result["fingerprint"] = _compute_prefix_fingerprint(p, new_offset)
 
     known_set = set(existing_ids)
     discovered: list[str] = []
@@ -804,7 +969,12 @@ def render_pcp(
     ws = workspace_root or resolve_workspace_root(card.get("workspace_root") or None)
     level_key = normalize_level(card.get("level"), default="l0") or "l0"
     role_key = normalize_role(card.get("role"), default="coordinator")
-    rot_thresh = rotation_threshold if rotation_threshold is not None else get_rotation_compaction_threshold(ws)
+    active_cfg = config_loader.load_config(ws, plugin_root=proot)
+    budgets = _resolve_shift_budgets(ws, cfg=active_cfg)
+    max_pcp_chars = budgets["max_pcp_chars"]
+    max_single_pin_chars = budgets["max_single_pin_chars"]
+    max_pins_block_chars = budgets["max_pins_block_chars"]
+    rot_thresh = rotation_threshold if rotation_threshold is not None else budgets["pcp_rotation_compactions"]
 
     # Ordered (label, text, priority) tuples: priority=1 core layers, priority=2 custom extra layers
     layer_blocks: list[tuple[str, str, int]] = []
@@ -824,12 +994,6 @@ def render_pcp(
         if txt := _read_text_layer(ws / ".ops" / "pcp" / "project.md"):
             layer_blocks.append(("repo:.ops/pcp/project.md", txt, 1))
 
-    active_cfg = config_loader.load_config(ws, plugin_root=proot)
-    layer_blocks = [
-        (lbl, config_loader.render_template_vars(txt, cwd=ws, cfg=active_cfg), pri)
-        for lbl, txt, pri in layer_blocks
-    ]
-
     for idx, entry in enumerate(card.get("custom_layers") or []):
         s = str(entry).strip()
         if not s:
@@ -845,49 +1009,65 @@ def render_pcp(
         else:
             layer_blocks.append((f"custom_inline:{idx + 1}", f"## Custom Shift Layer #{idx + 1}\n{s}", 2))
 
+    # Render template variables across ALL layers (core and custom).
+    layer_blocks = [
+        (lbl, config_loader.render_template_vars(txt, cwd=ws, cfg=active_cfg), pri)
+        for lbl, txt, pri in layer_blocks
+    ]
+
     # Build strictly bounded priority tail: Active Shift Context + Clamped Pins + Rotation Trigger
-    tail_sections: list[str] = []
     ctx_lines = ["## Active Shift Context (Verify On Disk Before Acting)"]
+    slot_capped = _truncate_field(card.get("slot"), MAX_SLOT_CHARS)
+    title_capped = _truncate_field(card.get("title"), MAX_TITLE_CHARS)
     field_map = (
         ("Conversation ID", card.get("conversation_id")),
         ("Level / Role", f"{level_key.upper() if level_key != 'worker' else 'worker'} / {role_key}"),
-        ("Slot", card.get("slot")),
-        ("Title", card.get("title")),
+        ("Slot", slot_capped),
+        ("Title", title_capped),
         ("GitHub Epic", f"#{card['epic_issue']}" if str(card.get("epic_issue") or "").strip().lstrip("#") else ""),
         ("GitHub Ticket", f"#{card['ticket_issue']}" if str(card.get("ticket_issue") or "").strip().lstrip("#") else ""),
         ("Parent Conversation", card.get("parent_conversation_id")),
-        ("Workspace Root", str(ws) if ws else card.get("workspace_root")),
-        ("Brief File", card.get("brief_file")),
-        ("Child Manifest", card.get("child_manifest")),
-        ("Deliverable Path", card.get("deliverable_path")),
-        ("DONE Sentinel", card.get("done_sentinel")),
-        ("Shift Handoff Packet", card.get("handoff_file")),
-        ("Live Mission Board", _discover_active_current_md(ws)),
+        ("Workspace Root", _truncate_field(str(ws) if ws else card.get("workspace_root"), MAX_PATH_FIELD_CHARS)),
+        ("Brief File", _truncate_field(card.get("brief_file"), MAX_PATH_FIELD_CHARS)),
+        ("Child Manifest", _truncate_field(card.get("child_manifest"), MAX_PATH_FIELD_CHARS)),
+        ("Deliverable Path", _truncate_field(card.get("deliverable_path"), MAX_PATH_FIELD_CHARS)),
+        ("DONE Sentinel", _truncate_field(card.get("done_sentinel"), MAX_PATH_FIELD_CHARS)),
+        ("Shift Handoff Packet", _truncate_field(card.get("handoff_file"), MAX_PATH_FIELD_CHARS)),
+        ("Live Mission Board", _truncate_field(_discover_active_current_md(ws), MAX_PATH_FIELD_CHARS)),
     )
     for label, val in field_map:
         if val:
             ctx_lines.append(f"- **{label}:** `{val}`")
-    tail_sections.append("\n".join(ctx_lines))
+    ctx_section = "\n".join(ctx_lines)
 
-    raw_pins = _sanitize_pins(card.get("custom_pins"))
+    pins_section = ""
+    dropped_pins = 0
+    raw_pins = _sanitize_pins(card.get("custom_pins"), max_single_pin_chars=max_single_pin_chars)
     if raw_pins:
-        pin_lines = ["## Dynamic Mid-Shift Pins (Highest-Priority Breadcrumbs)"]
-        used = len(pin_lines[0])
-        dropped_pins = 0
+        pin_header = "## Dynamic Mid-Shift Pins (Highest-Priority Breadcrumbs)"
+        pin_lines = [pin_header]
+        used = len(pin_header)
+        notice_reserve = len(f"...[{len(raw_pins)} pin(s) omitted; max {max_pins_block_chars} chars]") + 1
         for i, pin in enumerate(raw_pins, 1):
             line = f"{i}. {pin}"
-            if used + len(line) + 1 > MAX_PINS_BLOCK_CHARS:
+            is_last = i == len(raw_pins)
+            needed = len(line) + 1 + (0 if is_last else notice_reserve)
+            if used + needed > max_pins_block_chars:
                 dropped_pins = len(raw_pins) - (i - 1)
                 break
             pin_lines.append(line)
             used += len(line) + 1
         if dropped_pins:
-            pin_lines.append(f"...[{dropped_pins} additional pin(s) omitted to stay within {MAX_PINS_BLOCK_CHARS}B pin budget]")
-        tail_sections.append("\n".join(pin_lines))
+            notice = f"...[{dropped_pins} pin(s) omitted; max {max_pins_block_chars} chars]"
+            avail = max_pins_block_chars - used - 1
+            if avail > 0:
+                pin_lines.append(notice if len(notice) <= avail else _truncate_field(notice, avail))
+        pins_section = "\n".join(pin_lines)
 
     rotation_triggered = checkpoint_count >= rot_thresh
+    rotation_section = ""
     if rotation_triggered:
-        tail_sections.append(
+        rotation_section = (
             f"## [SHIFT_ROTATION_TRIGGER] — Compaction #{checkpoint_count} (Threshold >= {rot_thresh})\n"
             "**Excellent work. Your shift is over. The mission continues.**\n"
             f"This conversation has crossed `{checkpoint_count}` compaction cycles. Do NOT launch brand-new multi-hour workstreams here:\n"
@@ -898,8 +1078,10 @@ def render_pcp(
             "4. Notify your parent coordinator (or Founder at L0) so Shift N+1 can take the baton cleanly before retiring this shift."
         )
 
+    tail_sections = [s for s in (ctx_section, pins_section, rotation_section) if s]
+
     level_disp = level_key.upper() if level_key != "worker" else "worker"
-    slot_disp = card.get("slot") or "interactive"
+    slot_disp = slot_capped or "interactive"
     step_bit = f" | checkpoint_step={checkpoint_step}" if checkpoint_step is not None else ""
     org_name = str(active_cfg.get("org_name") or "Fractalpus").upper()
     if output_format == "codex":
@@ -911,9 +1093,9 @@ def render_pcp(
         )
 
     tail_text = "\n\n".join(tail_sections)
-    # Reserve space strictly for header + tail first so output NEVER exceeds MAX_PCP_CHARS!
+    # Reserve space strictly for header + tail first so output NEVER exceeds max_pcp_chars!
     overhead = len(header) + len(tail_text) + 4
-    mid_budget = max(0, MAX_PCP_CHARS - overhead)
+    mid_budget = max(0, max_pcp_chars - overhead)
 
     layers_requested = [lbl for lbl, _, _ in layer_blocks]
     layers_retained: list[str] = []
@@ -939,9 +1121,24 @@ def render_pcp(
 
     middle_text = "\n\n".join(retained_texts)
     full_text = f"{header}\n\n{middle_text}\n\n{tail_text}" if middle_text else f"{header}\n\n{tail_text}"
-    if len(full_text) > MAX_PCP_CHARS:
-        full_text = full_text[:MAX_PCP_CHARS]
+    if len(full_text) > max_pcp_chars:
         truncated = True
+        # Preserve priority tail (pins + rotation trigger) before slicing context or header.
+        priority_tail = "\n\n".join(s for s in (pins_section, rotation_section) if s)
+        if priority_tail:
+            # Drop/trim lower-priority context lines first so pins & rotation trigger survive.
+            budget_for_ctx = max_pcp_chars - len(header) - len(priority_tail) - 4
+            if budget_for_ctx > 0:
+                trimmed_ctx = _truncate_field(ctx_section, budget_for_ctx)
+                full_text = f"{header}\n\n{trimmed_ctx}\n\n{priority_tail}"
+            else:
+                avail_header = max_pcp_chars - len(priority_tail) - 2
+                if avail_header > 0:
+                    full_text = f"{_truncate_field(header, avail_header)}\n\n{priority_tail}"
+                else:
+                    full_text = priority_tail[:max_pcp_chars]
+        else:
+            full_text = full_text[:max_pcp_chars]
 
     return {
         "text": full_text,
@@ -954,10 +1151,36 @@ def render_pcp(
         "checkpoint_count": checkpoint_count,
         "rotation_threshold": rot_thresh,
         "rotation_triggered": rotation_triggered,
+        "dropped_pins": dropped_pins,
         "chars": len(full_text),
         "approx_tokens": max(1, len(full_text) // 4),
         "truncated": truncated,
     }
+
+
+def _follow_ref_for_write(target: Path, *, max_depth: int = 2) -> Path:
+    """If `target` is a `$ref` pointer card, follow it (cycle/depth safe) so updates hit the canonical card."""
+    seen: set[str] = {_normalize_path_key(target)}
+    cur = target
+    for _ in range(max_depth):
+        data = _read_json_safe(cur)
+        if not isinstance(data, dict):
+            return cur
+        ref = data.get("$ref")
+        if not isinstance(ref, str) or not ref.strip():
+            return cur
+        nxt = _resolve_ref_target(ref.strip(), cur.parent)
+        key = _normalize_path_key(nxt)
+        if key in seen:
+            raise ValueError(f"Cyclic $ref detected while resolving write target: {target}")
+        seen.add(key)
+        cur = nxt
+    tail_data = _read_json_safe(cur)
+    if isinstance(tail_data, dict):
+        tail_ref = tail_data.get("$ref")
+        if isinstance(tail_ref, str) and tail_ref.strip():
+            raise ValueError(f"$ref chain exceeds max_depth={max_depth}: {target}")
+    return cur
 
 
 def _save_updated_card(
@@ -981,6 +1204,7 @@ def _save_updated_card(
             target = resolve_shifts_dir(ws_root) / f"{cid}.json"
         else:
             target = resolve_shifts_dir(ws_root) / "interactive_card.json"
+    target = _follow_ref_for_write(target)
     _atomic_write_json(target, card)
     return target
 
@@ -1033,11 +1257,12 @@ def cmd_pin(args: argparse.Namespace) -> int:
         else:
             print(json.dumps({"error": f"Pin index {args.remove} out of range (1..{len(pins)})"}), file=sys.stderr)
             return 1
+    max_single_pin = _resolve_shift_budgets(ws)["max_single_pin_chars"]
     for note in args.note:
         cleaned = note.strip()
-        if len(cleaned) > MAX_SINGLE_PIN_CHARS:
+        if len(cleaned) > max_single_pin:
             print(
-                json.dumps({"error": f"Pin exceeds {MAX_SINGLE_PIN_CHARS} chars ({len(cleaned)}). Keep pins crisp."}),
+                json.dumps({"error": f"Pin exceeds {max_single_pin} chars ({len(cleaned)}). Keep pins crisp."}),
                 file=sys.stderr,
             )
             return 1
@@ -1197,9 +1422,15 @@ def _run_self_test() -> int:
         assert validate_mission_authority({"status": "active", "scope_repo": ".", "superseded_by": 123}, root)[0] is False
         assert validate_mission_authority({"status": "active", "scope_repo": ".", "superseded_by": None}, root)[0] is True
 
-        # 6. L3 level normalization, token inference, and 5x8 layer rendering
+        # 6. L3 level normalization (fail-closed), token inference, and 5x8 layer rendering
         for raw_l3 in ("L3", "l3", "3", "level3", "level-3", "level_3"):
             assert normalize_level(raw_l3) == "l3", f"normalize_level({raw_l3!r}) != 'l3'"
+        assert normalize_level("bogus-level") is None
+        try:
+            normalize_level("bogus-level", strict=True)
+            raise AssertionError("Expected ValueError for invalid strict level")
+        except ValueError:
+            pass
         assert infer_level_and_role(slot="l3_impl_slice") == ("l3", "builder")
         assert infer_level_and_role(title="Level-3 verifier audit") == ("l3", "verifier")
         card_l3, _ = mint_shift_card(
@@ -1211,7 +1442,7 @@ def _run_self_test() -> int:
         assert "plugin:pcp/levels/l3.md" in r_l3["layers_loaded"], r_l3["layers_loaded"]
         assert r_l3["chars"] <= MAX_PCP_CHARS and r_l3["truncated"] is False
 
-    print("PASS: all hardened pcp_engine checks verified (5x8 DRY layers incl. L3, identity lock, <=8192B cap, BOM/RUNNING/missing-step/regrow scanner, exact scope authority).")
+    print("PASS: all hardened pcp_engine checks verified (5x8 DRY layers incl. L3, identity lock, <=8192 chars cap, BOM/RUNNING/missing-step/regrow scanner, exact scope authority).")
     return 0
 
 

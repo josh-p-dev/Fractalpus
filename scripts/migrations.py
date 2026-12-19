@@ -1,0 +1,814 @@
+"""Idempotent repository & config migration utilities for Fractalpus (pure Python stdlib).
+
+Provides reusable building blocks consumed by `fractalpus upgrade`:
+  - `migrate_repo_config(...)`: Non-destructive `.ops/ORG_CONFIG.json` -> `.ops/fractalpus.json`
+    normalization, additive-only default backfill, and schema version updates.
+  - `migrate_agents_md(...)`: Safe managed-block upgrade for `AGENTS.md` wrapped in
+    `AGENTS_MANAGED_START` / `AGENTS_MANAGED_END` markers while preserving 100% of custom rules.
+  - `detect_legacy_plugins(...)`: Cross-OS detection of conflicting sibling plugins
+    (e.g., `megaultraswarm`) with safe, manual cutover instructions.
+  - `run_repo_upgrade(...)`: High-level JSON-serializable orchestrator combining all steps.
+"""
+from __future__ import annotations
+
+import copy
+import datetime as _dt
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+import config_loader  # noqa: E402
+
+CURRENT_SCHEMA_VERSION: str = "1.0"
+
+AGENTS_MANAGED_START: str = "<!-- FRACTALPUS:MANAGED:START -->"
+AGENTS_MANAGED_END: str = "<!-- FRACTALPUS:MANAGED:END -->"
+
+MODERN_CONFIG_NAME: str = "fractalpus.json"
+LEGACY_CONFIG_NAME: str = "ORG_CONFIG.json"
+LEGACY_ARCHIVE_NAME: str = "ORG_CONFIG.json.migrated.bak"
+
+LEGACY_PLUGIN_NAMES: frozenset[str] = frozenset({"megaultraswarm"})
+CONFLICTING_PLUGIN_NAMES: frozenset[str] = frozenset({"megaultraswarm", "fractalpus"})
+
+# Top-level sections eligible for additive default backfill into `.ops/fractalpus.json`.
+# Deliberately omits relative `$schema` because `.ops/` lives one level below the repo root.
+CANONICAL_CONFIG_SECTIONS: tuple[str, ...] = (
+    "schema_version",
+    "org_name",
+    "models",
+    "banned_models",
+    "shift_budgets",
+    "paths",
+    "interactive_defaults",
+    "github",
+    "safety_rails",
+    "topology",
+    "antigravity_project_id",
+)
+
+# Flat v1.0 legacy keys mapped into nested sections by `config_loader._normalize_legacy_keys()`.
+_LEGACY_FLAT_KEY_MAP: dict[str, str] = {
+    "default_l0_model": "models.l0",
+    "default_l1_model": "models.l1",
+    "default_l2_model": "models.l2",
+    "default_worker_model": "models.worker",
+    "default_subagent_model": "models.subagent",
+    "default_peer_sniper_model": "models.peer_sniper",
+    "shift_thresholds": "shift_budgets",
+    "worktree_root": "paths.worktree_root",
+    "ops_runtime_dir": "paths.ops_runtime_dir",
+    "current_state_path": "paths.current_state_path",
+    "shifts_dir": "paths.shifts_dir",
+    "default_interactive_level": "interactive_defaults.level",
+    "default_interactive_role": "interactive_defaults.role",
+    "github_board": "github",
+    "github_repo": "github.repo",
+    "github_area_labels": "github.area_labels",
+    "peer_swarms": "github.peer_swarms",
+    "forbidden_path_patterns": "safety_rails.forbidden_path_patterns",
+}
+
+_VERSION_NUM_RE = re.compile(r"\d+")
+_V1_AGENTS_HEADER_RE = re.compile(
+    r"^(?P<title># [^\n]+ — Project Cartridge \(`AGENTS\.md`\)\n\n)"
+    r"> \*\*Layer 1 Org OS:\*\* Powered by \*\*Fractalpus\*\* \(`fractalpus\.config\.json` \+ `\.ops/fractalpus\.json`\)\.\n"
+    r"> \*\*Live State:\*\* Read `\.ops/CURRENT\.md` and `\.ops/MISSION\.json` at session start before editing or dispatching work\.\n\n"
+    r"## 1\. Model Tiers & Org Routing\n"
+    r"Model tiers and banned models are configured in \*\*one place\*\*: `\.ops/fractalpus\.json` \(overriding the plugin default `fractalpus\.config\.json`\)\.\n"
+    r"Update tiers in one command:\n"
+    r"```bash\n"
+    r"fractalpus models set --l0 <model> --l1 <model> --l2 <model> --worker <model>\n"
+    r"```\n"
+    r"- \*\*L0 \(`[^`\n]*`\):\*\* Portfolio strategy, ground-truth checks, and cross-shift coordination\.\n"
+    r"- \*\*L1 \(`[^`\n]*`\):\*\* Domain lead owning a coherent workstream and dispatching L2/worker lanes\.\n"
+    r"- \*\*L2 \(`[^`\n]*`\):\*\* Feature coordinator / reviewer driving scoped branches to merged PRs\.\n"
+    r"- \*\*Workers \(`[^`\n]*`\):\*\* Disjoint file authors, investigators, and verifiers\.\n\n"
+    r"## 2\. Core Engineering Laws\n"
+    r"- \*\*Honesty Ladder:\*\* Never conflate \*Intended\*, \*Implemented\*, \*Tested\*, \*Merged\*, and \*Verified Live\*\. Attach command receipts to every claim\.\n"
+    r"- \*\*Small Real PRs:\*\* Land changes on feature branches -> open PR -> independent review -> merge -> fast-forward `main`\. Never force-push or bypass hooks\.\n"
+    r"- \*\*Disjoint Ownership:\*\* One writer per file\. Parallel workers share a workspace only on strictly disjoint file sets\.\n"
+    r"- \*\*Zero Secrets:\*\* Never commit API keys, tokens, private credentials, or machine-local usernames/paths\.\n\n"
+    r"(?=## 3\. Project-Specific Rules(?:\n|$))"
+)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically using a sibling temp file + `os.replace()`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write a JSON object atomically with deterministic formatting."""
+    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def _read_json_dict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Read a JSON object from `path`, returning `(data, error)`."""
+    if not path.is_file():
+        return None, None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        return None, f"invalid JSON in {path}: {exc}"
+    if not isinstance(raw, dict):
+        return None, f"expected JSON object in {path}, got {type(raw).__name__}"
+    return raw, None
+
+
+def _load_plugin_defaults(plugin_root: Path) -> dict[str, Any]:
+    """Load canonical plugin defaults from `plugin_root/fractalpus.config.json`."""
+    raw, _err = _read_json_dict(plugin_root / "fractalpus.config.json")
+    base = copy.deepcopy(config_loader._FALLBACK_DEFAULTS)
+    if raw:
+        normalized = config_loader._normalize_legacy_keys(raw)
+        return config_loader._deep_merge(base, normalized)
+    return base
+
+
+def _target_schema_version(defaults: dict[str, Any]) -> str:
+    """Return the active target schema version aligned with plugin defaults."""
+    val = defaults.get("schema_version")
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return CURRENT_SCHEMA_VERSION
+
+
+def _parse_version_tuple(raw: Any) -> tuple[int, ...] | None:
+    """Parse a numeric schema version like `'1.0'` or `'1.2.3'` into an int tuple."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    parts = [int(p) for p in _VERSION_NUM_RE.findall(text)]
+    if not parts:
+        return None
+    while len(parts) < 2:
+        parts.append(0)
+    return tuple(parts)
+
+
+def _normalize_legacy_config(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Normalize flat legacy `ORG_CONFIG.json` keys into nested canonical Fractalpus schema."""
+    normalized = config_loader._normalize_legacy_keys(raw)
+    changes: list[str] = []
+    for old_key, target_path in _LEGACY_FLAT_KEY_MAP.items():
+        if old_key in normalized:
+            normalized.pop(old_key, None)
+            changes.append(f"migrated_legacy_key:{old_key}->{target_path}")
+    return normalized, changes
+
+
+def _additive_deep_merge(
+    target: dict[str, Any],
+    source: dict[str, Any],
+    *,
+    prefix: str = "",
+    tag: str = "added",
+) -> tuple[dict[str, Any], list[str]]:
+    """Recursively add ONLY missing keys from `source` into `target` without overwriting values."""
+    out = copy.deepcopy(target)
+    changes: list[str] = []
+    for key, src_val in source.items():
+        dotted = f"{prefix}.{key}" if prefix else key
+        if key not in out:
+            out[key] = copy.deepcopy(src_val)
+            changes.append(f"{tag}:{dotted}")
+        elif isinstance(src_val, dict) and isinstance(out[key], dict):
+            merged_sub, sub_changes = _additive_deep_merge(
+                out[key], src_val, prefix=dotted, tag=tag
+            )
+            out[key] = merged_sub
+            changes.extend(sub_changes)
+    return out, changes
+
+
+def _choose_archive_path(ops_dir: Path) -> Path:
+    """Return a non-clobbering archive path for migrated `ORG_CONFIG.json`."""
+    primary = ops_dir / LEGACY_ARCHIVE_NAME
+    if not primary.exists():
+        return primary
+    stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    candidate = ops_dir / f"{LEGACY_CONFIG_NAME}.migrated.{stamp}.bak"
+    counter = 1
+    while candidate.exists():
+        candidate = ops_dir / f"{LEGACY_CONFIG_NAME}.migrated.{stamp}.{counter}.bak"
+        counter += 1
+    return candidate
+
+
+def _extract_backfill_defaults(defaults: dict[str, Any]) -> dict[str, Any]:
+    """Select canonical top-level sections from plugin defaults for repo backfill."""
+    return {
+        key: copy.deepcopy(defaults[key])
+        for key in CANONICAL_CONFIG_SECTIONS
+        if key in defaults
+    }
+
+
+def _migrate_repo_config_impl(
+    repo_dir: Path,
+    plugin_root: Path,
+    dry_run: bool = False,
+    migrate_legacy: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Internal config migrator returning `(report, effective_config)`."""
+    ops_dir = repo_dir / ".ops"
+    modern_path = ops_dir / MODERN_CONFIG_NAME
+    legacy_path = ops_dir / LEGACY_CONFIG_NAME
+
+    defaults = _load_plugin_defaults(plugin_root)
+    target_version = _target_schema_version(defaults)
+    backfill_defaults = _extract_backfill_defaults(defaults)
+
+    modern_exists = modern_path.is_file()
+    legacy_exists = legacy_path.is_file()
+
+    report: dict[str, Any] = {
+        "status": "unchanged",
+        "changed": False,
+        "dry_run": bool(dry_run),
+        "config_path": str(modern_path),
+        "legacy_config_path": str(legacy_path) if legacy_exists else None,
+        "legacy_archived_to": None,
+        "legacy_preserved": bool(legacy_exists),
+        "schema_version_before": None,
+        "schema_version_after": None,
+        "changes": [],
+        "warnings": [],
+    }
+
+    if not modern_exists and not legacy_exists:
+        report["status"] = "skipped"
+        report["warnings"].append(
+            "no .ops/fractalpus.json or .ops/ORG_CONFIG.json found (run `fractalpus init` for new repos)"
+        )
+        return report, copy.deepcopy(defaults)
+
+    changes: list[str] = []
+    warnings: list[str] = []
+    working: dict[str, Any] = {}
+    config_needs_write = False
+    should_archive_legacy = False
+
+    if modern_exists:
+        modern_raw, modern_err = _read_json_dict(modern_path)
+        if modern_err or modern_raw is None:
+            report["status"] = "error"
+            report["warnings"].append(modern_err or f"failed reading {modern_path}")
+            return report, copy.deepcopy(defaults)
+        working = copy.deepcopy(modern_raw)
+        report["schema_version_before"] = (
+            str(working.get("schema_version")).strip()
+            if working.get("schema_version") is not None
+            else None
+        )
+
+        if legacy_exists:
+            if migrate_legacy:
+                legacy_raw, legacy_err = _read_json_dict(legacy_path)
+                if legacy_err or legacy_raw is None:
+                    report["status"] = "error"
+                    report["warnings"].append(legacy_err or f"failed reading {legacy_path}")
+                    return report, config_loader._deep_merge(defaults, working)
+                legacy_norm, legacy_map_changes = _normalize_legacy_config(legacy_raw)
+                # Preserve existing fractalpus.json values; only add missing keys from legacy.
+                working, legacy_add_changes = _additive_deep_merge(
+                    working, legacy_norm, tag="merged_legacy"
+                )
+                if legacy_add_changes:
+                    changes.extend(legacy_map_changes)
+                    changes.extend(legacy_add_changes)
+                    config_needs_write = True
+                should_archive_legacy = True
+            else:
+                warnings.append(
+                    f"legacy {LEGACY_CONFIG_NAME} still present alongside {MODERN_CONFIG_NAME}; "
+                    "re-run with --migrate-legacy to merge missing keys and archive it"
+                )
+    else:
+        # Only legacy ORG_CONFIG.json exists: create .ops/fractalpus.json non-destructively.
+        legacy_raw, legacy_err = _read_json_dict(legacy_path)
+        if legacy_err or legacy_raw is None:
+            report["status"] = "error"
+            report["warnings"].append(legacy_err or f"failed reading {legacy_path}")
+            return report, copy.deepcopy(defaults)
+        report["schema_version_before"] = (
+            str(legacy_raw.get("schema_version")).strip()
+            if legacy_raw.get("schema_version") is not None
+            else None
+        )
+        legacy_norm, legacy_map_changes = _normalize_legacy_config(legacy_raw)
+        working = legacy_norm
+        changes.append(f"created:{MODERN_CONFIG_NAME}")
+        changes.extend(legacy_map_changes)
+        config_needs_write = True
+        if migrate_legacy:
+            should_archive_legacy = True
+
+    # Ensure schema_version is present / upgraded without downgrading newer versions.
+    raw_ver_before = working.get("schema_version")
+    ver_before_str = str(raw_ver_before).strip() if raw_ver_before is not None else ""
+    parsed_before = _parse_version_tuple(ver_before_str)
+    parsed_target = _parse_version_tuple(target_version)
+
+    if not ver_before_str:
+        working["schema_version"] = target_version
+        changes.append(f"added:schema_version={target_version}")
+        config_needs_write = True
+    elif ver_before_str != target_version:
+        if parsed_before is not None and parsed_target is not None and parsed_before > parsed_target:
+            warnings.append(
+                f"repo schema_version {ver_before_str!r} is newer than plugin {target_version!r}; "
+                "leaving schema_version unchanged"
+            )
+        else:
+            working["schema_version"] = target_version
+            changes.append(f"updated:schema_version:{ver_before_str}->{target_version}")
+            config_needs_write = True
+
+    # Additive-only backfill of missing sections/keys from plugin defaults.
+    working, backfill_changes = _additive_deep_merge(working, backfill_defaults, tag="added")
+    if backfill_changes:
+        changes.extend(backfill_changes)
+        config_needs_write = True
+
+    # Double-check against original modern file text for exact idempotency.
+    if modern_exists and config_needs_write:
+        orig_raw, _ = _read_json_dict(modern_path)
+        if orig_raw == working:
+            config_needs_write = False
+            changes = [c for c in changes if not c.startswith(("added:", "updated:", "merged_legacy:"))]
+
+    archive_path: Path | None = None
+    if should_archive_legacy and legacy_exists:
+        archive_path = _choose_archive_path(ops_dir)
+        changes.append(f"archived:{LEGACY_CONFIG_NAME}->{archive_path.name}")
+
+    any_changed = bool(config_needs_write or (should_archive_legacy and legacy_exists))
+
+    if any_changed and not dry_run:
+        if config_needs_write:
+            _atomic_write_json(modern_path, working)
+        if should_archive_legacy and legacy_exists and archive_path is not None:
+            archive_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(legacy_path), str(archive_path))
+
+    report["changed"] = any_changed
+    report["changes"] = changes
+    report["warnings"] = warnings
+    report["schema_version_after"] = (
+        str(working.get("schema_version")).strip()
+        if working.get("schema_version") is not None
+        else None
+    )
+    if archive_path is not None:
+        report["legacy_archived_to"] = str(archive_path)
+        report["legacy_preserved"] = False if not dry_run else True
+    else:
+        report["legacy_preserved"] = bool(legacy_exists)
+
+    if not any_changed:
+        report["status"] = "unchanged"
+    elif not modern_exists:
+        report["status"] = "migrated"
+    else:
+        report["status"] = "updated"
+
+    effective_cfg = config_loader._deep_merge(defaults, config_loader._normalize_legacy_keys(working))
+    return report, effective_cfg
+
+
+def migrate_repo_config(
+    repo_dir: str | Path,
+    plugin_root: str | Path,
+    dry_run: bool = False,
+    migrate_legacy: bool = False,
+) -> dict[str, Any]:
+    """Run idempotent, non-destructive `.ops/` schema migration on `repo_dir`.
+
+    Never overwrites existing custom values in `.ops/fractalpus.json`.
+    When `.ops/ORG_CONFIG.json` exists without `.ops/fractalpus.json`, normalizes
+    flat legacy keys into the canonical nested schema. Keeps `.ops/ORG_CONFIG.json`
+    intact unless `migrate_legacy=True`, in which case it is archived to
+    `.ops/ORG_CONFIG.json.migrated.bak` (skipped when `dry_run=True`).
+    """
+    report, _effective = _migrate_repo_config_impl(
+        repo_dir=Path(repo_dir).expanduser().resolve(),
+        plugin_root=Path(plugin_root).expanduser().resolve(),
+        dry_run=dry_run,
+        migrate_legacy=migrate_legacy,
+    )
+    return report
+
+
+def render_managed_agents_block(
+    cfg: dict[str, Any],
+    plugin_root: str | Path | None = None,
+) -> str:
+    """Render the managed Fractalpus `AGENTS.md` section wrapped in sentinel markers."""
+    loaded = cfg
+    if plugin_root is not None:
+        defaults = _load_plugin_defaults(Path(plugin_root).expanduser().resolve())
+        loaded = config_loader._deep_merge(defaults, config_loader._normalize_legacy_keys(cfg))
+    else:
+        loaded = config_loader._deep_merge(
+            config_loader._FALLBACK_DEFAULTS,
+            config_loader._normalize_legacy_keys(cfg),
+        )
+
+    org_name = str(loaded.get("org_name") or "Fractalpus").strip() or "Fractalpus"
+    model_l0 = config_loader.resolve_model("l0", cfg=loaded)
+    model_l1 = config_loader.resolve_model("l1", cfg=loaded)
+    model_l2 = config_loader.resolve_model("l2", cfg=loaded)
+    model_worker = config_loader.resolve_model("worker", cfg=loaded)
+    topo = config_loader.resolve_topology(cfg=loaded)
+    bm = loaded.get("banned_models") if isinstance(loaded.get("banned_models"), dict) else {}
+    univ_banned = ", ".join(str(x) for x in (bm.get("universal_substrings") or []) if str(x).strip()) or "none"
+    gh_repo = config_loader.resolve_github_repo(cfg=loaded)
+
+    lines = [
+        AGENTS_MANAGED_START,
+        f"> **Layer 1 Org OS:** Powered by **{org_name}** (`fractalpus.config.json` + `.ops/fractalpus.json`).",
+        "> **Live State:** Read `.ops/CURRENT.md` and `.ops/MISSION.json` at session start before editing or dispatching work.",
+        "",
+        "### Model Tiers & Org Routing",
+        "Model tiers and banned models are configured in **one place**: `.ops/fractalpus.json` (overriding the plugin default `fractalpus.config.json`).",
+        "Update tiers in one command:",
+        "```bash",
+        "fractalpus models set --l0 <model> --l1 <model> --l2 <model> --worker <model>",
+        "```",
+        f"- **L0 (`{model_l0}`):** Portfolio strategy, ground-truth checks, and cross-shift coordination.",
+        f"- **L1 (`{model_l1}`):** Domain lead owning a coherent workstream and dispatching L2/worker lanes.",
+        f"- **L2 (`{model_l2}`):** Feature coordinator / reviewer driving scoped branches to merged PRs.",
+        f"- **Workers (`{model_worker}`):** Disjoint file authors, investigators, and verifiers.",
+        f"- **Banned (universal):** `{univ_banned}`",
+        (
+            "- **Topology Caps:** "
+            f"`max_parallel_l1={int(topo['max_parallel_l1'])}`, "
+            f"`max_parallel_l2_per_l1={int(topo['max_parallel_l2_per_l1'])}`, "
+            f"`max_workers_per_l2={int(topo['max_workers_per_l2'])}`"
+        ),
+    ]
+    if gh_repo:
+        lines.append(f"- **GitHub Board:** `{gh_repo}`")
+    lines.extend([
+        "",
+        "### Core Engineering Laws",
+        "- **Honesty Ladder:** Never conflate *Intended*, *Implemented*, *Tested*, *Merged*, and *Verified Live*. Attach command receipts to every claim.",
+        "- **Small Real PRs:** Land changes on feature branches -> open PR -> independent review -> merge -> fast-forward `main`. Never force-push or bypass hooks.",
+        "- **Disjoint Ownership:** One writer per file. Parallel workers share a workspace only on strictly disjoint file sets.",
+        "- **Zero Secrets:** Never commit API keys, tokens, private credentials, or machine-local usernames/paths.",
+        AGENTS_MANAGED_END,
+    ])
+    return "\n".join(lines)
+
+
+def migrate_agents_md(
+    repo_dir: str | Path,
+    plugin_root: str | Path,
+    cfg: dict[str, Any],
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Safely upgrade the managed Fractalpus block in `repo_dir/AGENTS.md`.
+
+    Cases:
+      - Missing `AGENTS.md`: skip cleanly without error or file creation.
+      - Markers already present: replace ONLY the managed block (inclusive),
+        preserving 100% of surrounding custom content. Zero writes if unchanged.
+      - Markers absent: if the file matches the exact unmodified v1.0 `fractalpus init`
+        header, replace only that boilerplate span while keeping the title and
+        everything from `## 3. Project-Specific Rules` onward verbatim; otherwise
+        prepend the managed block above the entire existing file verbatim.
+    """
+    repo_path = Path(repo_dir).expanduser().resolve()
+    plugin_path = Path(plugin_root).expanduser().resolve()
+    agents_path = repo_path / "AGENTS.md"
+
+    report: dict[str, Any] = {
+        "status": "skipped",
+        "mode": "missing",
+        "changed": False,
+        "dry_run": bool(dry_run),
+        "path": str(agents_path),
+        "reason": "",
+        "warnings": [],
+    }
+
+    if not agents_path.is_file():
+        report["reason"] = "skipped (no AGENTS.md)"
+        return report
+
+    try:
+        raw_text = agents_path.read_text(encoding="utf-8-sig")
+    except Exception as exc:
+        report["status"] = "error"
+        report["mode"] = "read_error"
+        report["reason"] = f"failed reading AGENTS.md: {exc}"
+        report["warnings"].append(report["reason"])
+        return report
+
+    normalized_existing = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    managed_block = render_managed_agents_block(cfg, plugin_root=plugin_path)
+
+    start_count = normalized_existing.count(AGENTS_MANAGED_START)
+    end_count = normalized_existing.count(AGENTS_MANAGED_END)
+
+    if start_count > 0 or end_count > 0:
+        if start_count != 1 or end_count != 1:
+            msg = (
+                f"malformed managed markers in AGENTS.md "
+                f"(start={start_count}, end={end_count}); leaving file untouched"
+            )
+            report["status"] = "error"
+            report["mode"] = "malformed_markers"
+            report["reason"] = msg
+            report["warnings"].append(msg)
+            return report
+        start_idx = normalized_existing.index(AGENTS_MANAGED_START)
+        end_idx = normalized_existing.index(AGENTS_MANAGED_END)
+        if end_idx < start_idx:
+            msg = "malformed managed markers in AGENTS.md (END appears before START); leaving file untouched"
+            report["status"] = "error"
+            report["mode"] = "malformed_markers"
+            report["reason"] = msg
+            report["warnings"].append(msg)
+            return report
+
+        end_after = end_idx + len(AGENTS_MANAGED_END)
+        updated_text = (
+            normalized_existing[:start_idx]
+            + managed_block
+            + normalized_existing[end_after:]
+        )
+        report["mode"] = "markers_present"
+        if updated_text == normalized_existing:
+            report["status"] = "unchanged"
+            report["changed"] = False
+            report["reason"] = "managed block already up to date"
+            return report
+        if not dry_run:
+            _atomic_write_text(agents_path, updated_text)
+        report["status"] = "updated"
+        report["changed"] = True
+        report["reason"] = "updated managed block between markers"
+        return report
+
+    # Case C: No managed markers present yet.
+    if not normalized_existing.strip():
+        updated_text = managed_block + "\n"
+        report["mode"] = "prepended_empty"
+    else:
+        v1_match = _V1_AGENTS_HEADER_RE.match(normalized_existing)
+        if v1_match is not None:
+            title_part = v1_match.group("title")
+            tail = normalized_existing[v1_match.end() :]
+            updated_text = f"{title_part}{managed_block}\n\n{tail}"
+            report["mode"] = "wrapped_v1_header"
+        else:
+            updated_text = f"{managed_block}\n\n{normalized_existing}"
+            report["mode"] = "prepended_existing"
+
+    if not dry_run:
+        _atomic_write_text(agents_path, updated_text)
+    report["status"] = "updated"
+    report["changed"] = True
+    report["reason"] = (
+        "wrapped v1.0 Fractalpus header in managed markers (preserved project rules)"
+        if report["mode"] == "wrapped_v1_header"
+        else "prepended managed block above existing AGENTS.md verbatim"
+    )
+    return report
+
+
+def _detect_path_kind(path: Path) -> str:
+    """Classify a filesystem entry as `'junction'`, `'symlink'`, or `'directory'`."""
+    # Check junction first on Windows (Python 3.12+ exposes os.path.isjunction).
+    is_junc_fn = getattr(os.path, "isjunction", None)
+    if callable(is_junc_fn):
+        try:
+            if is_junc_fn(path):
+                return "junction"
+        except OSError:
+            pass
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            if getattr(st, "st_file_attributes", 0) & reparse_flag:
+                if not path.is_symlink():
+                    return "junction"
+        except OSError:
+            pass
+    try:
+        if path.is_symlink():
+            return "symlink"
+    except OSError:
+        pass
+    return "directory"
+
+
+def _resolve_link_target(path: Path, kind: str) -> str | None:
+    """Best-effort target resolution for junctions/symlinks."""
+    if kind not in ("junction", "symlink"):
+        return None
+    try:
+        return str(os.readlink(path))
+    except OSError:
+        try:
+            return str(path.resolve())
+        except OSError:
+            return None
+
+
+def _build_cutover_steps(path: Path, name: str, kind: str, target: str | None) -> list[str]:
+    """Generate concrete, safe, cross-OS manual removal/cutover instructions."""
+    p_str = str(path)
+    steps: list[str] = []
+    if kind == "junction":
+        target_note = f" (points to {target})" if target else ""
+        steps.append(f"Verify `{name}` is a Windows NTFS junction{target_note} before removing.")
+        steps.append(f'Remove only the junction link on Windows CMD: rmdir "{p_str}"')
+        steps.append(f'Or on PowerShell: (Get-Item -LiteralPath "{p_str}").Delete()')
+        steps.append("Do NOT delete the junction target directory if you want to keep a backup.")
+    elif kind == "symlink":
+        target_note = f" (points to {target})" if target else ""
+        steps.append(f"Verify `{name}` is a symlink{target_note} before unlinking.")
+        steps.append(f'On macOS/Linux: rm "{p_str}"')
+        steps.append(f'On Windows CMD: rmdir "{p_str}"')
+    else:
+        backup_dir = path.parent.parent / f"{path.parent.name}.backup"
+        steps.append(f"Confirm `{p_str}` has no uncommitted changes or custom rules you need to keep.")
+        steps.append(f"Optional backup: move `{p_str}` to `{backup_dir / name}` before deleting.")
+        steps.append(f'On macOS/Linux: rm -rf "{p_str}"')
+        steps.append(f'On Windows PowerShell: Remove-Item -LiteralPath "{p_str}" -Recurse -Force')
+    steps.append("Run `fractalpus doctor` and restart your agent session so only Fractalpus loads.")
+    return steps
+
+
+def detect_legacy_plugins(plugins_dir: str | Path | None = None) -> list[dict[str, Any]]:
+    """Scan `plugins_dir` (default `~/.gemini/config/plugins`) for legacy/conflicting plugins.
+
+    Never modifies or deletes any directory automatically. Returns structured entries with
+    `name`, `path`, `kind` (`junction`|`symlink`|`directory`), `target`, `reason`, and
+    cross-OS `cutover_steps`.
+    """
+    base_dir = (
+        Path(plugins_dir).expanduser()
+        if plugins_dir is not None
+        else (Path.home() / ".gemini" / "config" / "plugins")
+    )
+    if not base_dir.is_dir():
+        return []
+
+    findings: list[dict[str, Any]] = []
+    try:
+        entries = sorted(base_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return []
+
+    for entry in entries:
+        # Skip the canonical Fractalpus install slot itself.
+        if entry.name.lower() == "fractalpus":
+            continue
+
+        kind = _detect_path_kind(entry)
+        try:
+            is_dir_like = kind in ("junction", "symlink") or entry.is_dir()
+        except OSError:
+            is_dir_like = False
+        if not is_dir_like:
+            continue
+
+        reasons: list[str] = []
+        detected_name = entry.name
+
+        if entry.name.lower() in LEGACY_PLUGIN_NAMES:
+            reasons.append(
+                f"legacy plugin directory name {entry.name!r} conflicts with Fractalpus"
+            )
+
+        pj_path = entry / "plugin.json"
+        if pj_path.is_file():
+            pj_data, _pj_err = _read_json_dict(pj_path)
+            if pj_data:
+                pj_name_raw = str(pj_data.get("name") or "").strip()
+                pj_name = pj_name_raw.lower()
+                if pj_name_raw:
+                    detected_name = pj_name_raw
+                if pj_name in CONFLICTING_PLUGIN_NAMES:
+                    reasons.append(
+                        f"plugin.json declares conflicting name {pj_name_raw!r}"
+                    )
+                else:
+                    try:
+                        serialized = json.dumps(pj_data).lower()
+                    except Exception:
+                        serialized = ""
+                    if "megaultraswarm" in serialized:
+                        reasons.append("plugin.json references legacy 'megaultraswarm'")
+
+        if not reasons:
+            continue
+
+        target = _resolve_link_target(entry, kind)
+        findings.append({
+            "name": detected_name,
+            "path": str(entry),
+            "kind": kind,
+            "target": target,
+            "reason": "; ".join(reasons),
+            "cutover_steps": _build_cutover_steps(entry, detected_name, kind, target),
+        })
+
+    return findings
+
+
+def run_repo_upgrade(
+    repo_dir: str | Path,
+    plugin_root: str | Path | None = None,
+    dry_run: bool = False,
+    migrate_legacy: bool = False,
+    plugins_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Orchestrate full idempotent upgrade for a repository and report legacy plugin conflicts.
+
+    Returns a JSON-serializable report dict with keys:
+      `repo_dir`, `dry_run`, `changed`, `config`, `agents_md`,
+      `legacy_plugins`, `actions`, `warnings`.
+    """
+    repo_path = Path(repo_dir).expanduser().resolve()
+    plugin_path = (
+        Path(plugin_root).expanduser().resolve()
+        if plugin_root is not None
+        else config_loader.resolve_plugin_root()
+    )
+
+    cfg_report, effective_cfg = _migrate_repo_config_impl(
+        repo_dir=repo_path,
+        plugin_root=plugin_path,
+        dry_run=dry_run,
+        migrate_legacy=migrate_legacy,
+    )
+    agents_report = migrate_agents_md(
+        repo_dir=repo_path,
+        plugin_root=plugin_path,
+        cfg=effective_cfg,
+        dry_run=dry_run,
+    )
+    legacy_plugins = detect_legacy_plugins(plugins_dir=plugins_dir)
+
+    prefix = "[dry-run] " if dry_run else ""
+    actions: list[str] = []
+    for change in cfg_report.get("changes", []):
+        actions.append(f"{prefix}config: {change}")
+    if agents_report.get("changed"):
+        actions.append(f"{prefix}AGENTS.md: {agents_report.get('reason', 'updated')}")
+
+    warnings: list[str] = []
+    warnings.extend(cfg_report.get("warnings", []))
+    warnings.extend(agents_report.get("warnings", []))
+    if legacy_plugins:
+        names = ", ".join(p["name"] for p in legacy_plugins)
+        warnings.append(
+            f"detected {len(legacy_plugins)} legacy/conflicting plugin(s) ({names}); "
+            "review legacy_plugins cutover_steps for manual removal"
+        )
+
+    return {
+        "repo_dir": str(repo_path),
+        "dry_run": bool(dry_run),
+        "changed": bool(cfg_report.get("changed") or agents_report.get("changed")),
+        "config": cfg_report,
+        "agents_md": agents_report,
+        "legacy_plugins": legacy_plugins,
+        "actions": actions,
+        "warnings": warnings,
+    }

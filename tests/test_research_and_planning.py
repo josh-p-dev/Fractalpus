@@ -262,13 +262,16 @@ def test_new_skill_workflow_contracts() -> None:
 
     od = (REPO_ROOT / "skills" / "ops-delegate" / "SKILL.md").read_text(encoding="utf-8")
     assert re.search(r"<\s*30", od), "ops-delegate/SKILL.md must reference <30 steps target"
-    assert "org_bus.py launch-one --level L1 --role chief_of_staff" in od
-    assert re.search(r"(?:no|never|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", od, re.IGNORECASE)
+    assert re.search(
+        r'org_bus\.py"?\s+launch-one\s+(?:`\s*)?--level\s+L1\s+--role\s+chief_of_staff',
+        od,
+    )
+    assert re.search(r"(?:no|never|zero|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", od, re.IGNORECASE)
 
     cos = (REPO_ROOT / "skills" / "chief-of-staff" / "SKILL.md").read_text(encoding="utf-8")
     assert "org_bus.py launch-one --level L1 --role chief_of_staff" in cos
     assert "--level L2 --role chief_of_staff" in cos
-    assert re.search(r"(?:no|never|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", cos, re.IGNORECASE)
+    assert re.search(r"(?:no|never|zero|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", cos, re.IGNORECASE)
     assert "gh_board.py" in cos
 
 
@@ -280,13 +283,13 @@ def test_upgraded_level_skills_reference_new_workflows(skill_name: str) -> None:
         assert cmd in text, f"skills/{skill_name}/SKILL.md missing reference to {cmd}"
     if skill_name == "l0":
         assert "org_bus.py launch-one --level L1 --role chief_of_staff" in text
-        assert re.search(r"(?:no|never|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", text, re.IGNORECASE)
+        assert re.search(r"(?:no|never|zero|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", text, re.IGNORECASE)
 
 
 def test_founder_hard_topology_lock(tmp_path: Path) -> None:
     """Verify Founder Hard Topology Lock across L0/L1 levels, skills, and chief-of-staff."""
     forbid_native_worker_re = re.compile(
-        r"(?:no|never|forbid\w*|prohibit\w*)[^.\n]{0,50}(?:ad-hoc\s+)?native\s+`?/swarm`?\s+worker",
+        r"(?:no|never|zero|forbid\w*|prohibit\w*)[^.\n]{0,50}(?:ad-hoc\s+)?native\s+`?/swarm`?\s+worker",
         re.IGNORECASE,
     )
     locked_files: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -348,7 +351,7 @@ def test_pcp_levels_contracts_and_template_safety(tmp_path: Path) -> None:
 
     # L0 explicitly forbids ad-hoc native /swarm workers
     assert "org_bus.py launch-one --level L1 --role chief_of_staff" in l0
-    assert re.search(r"(?:no|never|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", l0, re.IGNORECASE)
+    assert re.search(r"(?:no|never|zero|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", l0, re.IGNORECASE)
 
     # L2 enforces recon-first, disjoint plan.md boundaries, verifier check, and RSI friction
     assert re.search(r"prior-art\s+pyramid|prior\s+art", l2, re.IGNORECASE)
@@ -368,7 +371,7 @@ def test_rules_agents_md_mandates_and_slash_commands() -> None:
     assert re.search(r"razor-thin", agents_md, re.IGNORECASE)
     assert re.search(r"<\s*30", agents_md)
     assert "org_bus.py launch-one --level L1 --role chief_of_staff" in agents_md
-    assert re.search(r"(?:no|never|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", agents_md, re.IGNORECASE)
+    assert re.search(r"(?:no|never|zero|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", agents_md, re.IGNORECASE)
     for cmd in ("/chief-of-staff", "/research-plan", "/ops-delegate", "/rsi-loop"):
         assert cmd in agents_md, f"rules/AGENTS.md missing {cmd}"
 

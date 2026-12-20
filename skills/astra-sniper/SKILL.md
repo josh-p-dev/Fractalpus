@@ -24,7 +24,7 @@ Auto-discovers `codex` on `PATH`/standard dirs (zero hardcoded paths).
 ### A. Forensic Audit (`--mode audit`)
 ```bash
 python -X utf8 "<PLUGIN_ROOT>/scripts/invoke_astra_portable.py" \
-  --mode audit --effort high --cwd "<repo_root>" \
+  --mode audit --effort auto --pass-index 1 --cwd "<repo_root>" \
   --prompt "Audit git diff main...HEAD for races, fallbacks, shortcuts, missing tests. PASS/FAIL, file:line, smallest fix (<= 60 lines)." \
   --output "<ops_runtime_dir>/sniper_audit.md" \
   --meta-json "<ops_runtime_dir>/sniper_audit.meta.json"
@@ -34,7 +34,7 @@ python -X utf8 "<PLUGIN_ROOT>/scripts/invoke_astra_portable.py" \
 Use **one** selector (`--base`, `--commit`, `--uncommitted`, or custom prompt):
 ```bash
 python -X utf8 "<PLUGIN_ROOT>/scripts/invoke_astra_portable.py" \
-  --mode review --effort high --cwd "<repo_root>" --base main \
+  --mode review --effort auto --pass-index 1 --cwd "<repo_root>" --base main \
   --title "Adversarial PR Red-Team" \
   --output "<ops_runtime_dir>/sniper_review.md"
 ```
@@ -43,8 +43,12 @@ python -X utf8 "<PLUGIN_ROOT>/scripts/invoke_astra_portable.py" \
 Run 2-3 audits as background tasks (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=600`). Wait reactively; never poll `~/.codex/`.
 
 ## 3. Guardrails
-1. **1-round cap** per PR (re-audit only on P0 rewrite); fix P0/P1 with tests, defer P2/P3.
+1. **Hard 1-pass cap (`max_astra_audits_per_pr = 1`):** Fix confirmed Pass-1 P0/P1s with deterministic regression tests + executable probes and ship. **NEVER** block PR open/merge on Round-2+ nitpick loops (`--pass-index 2 --deterministic-green` auto-skips; re-audit at `low` effort only on a P0 rewrite).
 2. **No full suites** in `-s read-only`; pass local receipt, inspect diffs directly.
 3. **Privacy:** Exclude credentials, PII, `safety_rails.forbidden_path_patterns`.
 4. **Verify citations:** Check `file:line` and rerun targeted local tests.
-5. **Effort:** `low` (sanity), `medium`/`high` (PR/multimodal), `xhigh` (deep forensics).
+5. **Jev Proportional Effort (`--effort auto` default — never hardcode `xhigh`):** Let `jev_gates.py` (`jev-1.16.0` System-1 `noul`, uncertainty, blast radius) + active Gear (`gear_shifting.py`) choose:
+   - `skip` (`0s`): docs/SVG/mechanical diffs (`needs_astra_sniper < 0.30`) or `pass_index >= 2` with deterministic tests green.
+   - `low` (`~35s`) / `medium` (`~90s`): localized diffs or `eco`/`cruise` ceiling.
+   - `high` (`~3m`): core state/hook/bus diffs (`0.75–0.90` risk).
+   - `xhigh` (`~8m`): **Pass-1 ONLY** on critical security/secret/concurrency forensics (`has_secret_or_leak >= 0.70` or `needs_astra_sniper >= 0.90` in `high`/`overdrive`, or explicit human `--force-effort xhigh`).

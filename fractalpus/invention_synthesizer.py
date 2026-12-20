@@ -1,0 +1,701 @@
+"""Pure-stdlib CEGIS / SyGuS Invention Synthesizer and Hash-Pinned Capsules.
+
+Provides:
+1. Bounded Pure-Expression AST (zero eval/exec, depth & step bounded).
+2. CEGIS / SyGuS Synthesizer with H-4 compositional recombination.
+3. Hash-Pinned Executable Capsules & Repo-Isolated CapsuleArchive.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+MAX_AST_DEPTH = 10
+MAX_EVAL_STEPS = 512
+CAPSULE_SCHEMA_VERSION = "1.0.0"
+
+_BINARY_ARITH_OPS = frozenset({"ADD", "SUB", "MUL", "MOD"})
+_BINARY_CMP_OPS = frozenset({"EQ", "NE", "LT", "LE", "GT", "GE"})
+_BINARY_BOOL_OPS = frozenset({"AND", "OR"})
+_UNARY_OPS = frozenset({"NOT"})
+_TERNARY_OPS = frozenset({"IF"})
+_LEAF_OPS = frozenset({"CONST", "VAR"})
+_ALL_OPS = (
+    _LEAF_OPS
+    | _BINARY_ARITH_OPS
+    | _BINARY_CMP_OPS
+    | _BINARY_BOOL_OPS
+    | _UNARY_OPS
+    | _TERNARY_OPS
+)
+
+_SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+class CapsuleTamperError(ValueError):
+    """Raised when a capsule fails SHA-256 integrity or AST validation."""
+
+
+class RepoAirgapError(ValueError):
+    """Raised when a capsule or archive violates repository isolation."""
+
+
+@dataclass(frozen=True)
+class ASTNode:
+    """Bounded pure-expression AST node."""
+
+    op: str
+    args: tuple[Any, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.op not in _ALL_OPS:
+            raise ValueError(f"Unsupported AST op: {self.op!r}")
+        if not isinstance(self.args, tuple):
+            object.__setattr__(self, "args", tuple(self.args))
+
+
+def _validate_ast_node(node: ASTNode, depth: int = 1) -> None:
+    if depth > MAX_AST_DEPTH:
+        raise ValueError(f"AST depth {depth} exceeds MAX_AST_DEPTH ({MAX_AST_DEPTH})")
+    if not isinstance(node, ASTNode):
+        raise ValueError(f"Expected ASTNode, got {type(node).__name__}")
+    op = node.op
+    args = node.args
+    if op == "CONST":
+        if len(args) != 1 or not isinstance(args[0], (int, bool)):
+            raise ValueError(f"CONST requires 1 int/bool arg, got {args!r}")
+        return
+    if op == "VAR":
+        if len(args) != 1 or not isinstance(args[0], str) or not args[0]:
+            raise ValueError(f"VAR requires 1 non-empty str arg, got {args!r}")
+        return
+    if op in _UNARY_OPS:
+        if len(args) != 1:
+            raise ValueError(f"{op} requires 1 arg, got {len(args)}")
+        _validate_ast_node(args[0], depth + 1)
+        return
+    if op in (_BINARY_ARITH_OPS | _BINARY_CMP_OPS | _BINARY_BOOL_OPS):
+        if len(args) != 2:
+            raise ValueError(f"{op} requires 2 args, got {len(args)}")
+        _validate_ast_node(args[0], depth + 1)
+        _validate_ast_node(args[1], depth + 1)
+        return
+    if op in _TERNARY_OPS:
+        if len(args) != 3:
+            raise ValueError(f"{op} requires 3 args, got {len(args)}")
+        _validate_ast_node(args[0], depth + 1)
+        _validate_ast_node(args[1], depth + 1)
+        _validate_ast_node(args[2], depth + 1)
+        return
+    raise ValueError(f"Unsupported AST op: {op!r}")
+
+
+def ast_to_dict(node: ASTNode) -> dict[str, Any]:
+    """Serialize an ASTNode to a JSON-safe dict."""
+    _validate_ast_node(node)
+    if node.op in _LEAF_OPS:
+        return {"op": node.op, "args": [node.args[0]]}
+    return {"op": node.op, "args": [ast_to_dict(arg) for arg in node.args]}
+
+
+def ast_from_dict(data: Mapping[str, Any], *, _depth: int = 1) -> ASTNode:
+    """Deserialize and validate an ASTNode from a dict."""
+    if _depth > MAX_AST_DEPTH:
+        raise ValueError(f"AST depth {_depth} exceeds MAX_AST_DEPTH ({MAX_AST_DEPTH})")
+    if not isinstance(data, Mapping):
+        raise ValueError("AST dict must be a mapping")
+    op = data.get("op")
+    raw_args = data.get("args")
+    if not isinstance(op, str) or op not in _ALL_OPS:
+        raise ValueError(f"Unknown or unsafe AST op: {op!r}")
+    if not isinstance(raw_args, (list, tuple)):
+        raise ValueError(f"AST args must be a list/tuple for op {op!r}")
+
+    if op == "CONST":
+        if len(raw_args) != 1 or not isinstance(raw_args[0], (int, bool)):
+            raise ValueError(f"CONST requires 1 int/bool arg, got {raw_args!r}")
+        return ASTNode("CONST", (raw_args[0],))
+    if op == "VAR":
+        if len(raw_args) != 1 or not isinstance(raw_args[0], str) or not raw_args[0]:
+            raise ValueError(f"VAR requires 1 non-empty str arg, got {raw_args!r}")
+        return ASTNode("VAR", (raw_args[0],))
+
+    expected_arity = 1 if op in _UNARY_OPS else (3 if op in _TERNARY_OPS else 2)
+    if len(raw_args) != expected_arity:
+        raise ValueError(f"{op} requires {expected_arity} args, got {len(raw_args)}")
+
+    parsed_args = tuple(ast_from_dict(a, _depth=_depth + 1) for a in raw_args)
+    return ASTNode(op, parsed_args)
+
+
+def eval_ast(
+    node: ASTNode,
+    env: Mapping[str, Any],
+    *,
+    max_steps: int = MAX_EVAL_STEPS,
+) -> Any:
+    """Evaluate a bounded pure-expression AST without eval/exec."""
+    if max_steps <= 0:
+        raise ValueError("max_steps must be positive")
+    steps = 0
+
+    def _eval(n: ASTNode, depth: int) -> Any:
+        nonlocal steps
+        if depth > MAX_AST_DEPTH:
+            raise ValueError(f"AST depth {depth} exceeds MAX_AST_DEPTH ({MAX_AST_DEPTH})")
+        steps += 1
+        if steps > max_steps:
+            raise RuntimeError(f"AST evaluation exceeded max_steps ({max_steps})")
+
+        op = n.op
+        args = n.args
+        if op == "CONST":
+            return args[0]
+        if op == "VAR":
+            name = args[0]
+            if name not in env:
+                raise KeyError(f"Missing variable in env: {name!r}")
+            return env[name]
+        if op == "NOT":
+            return not bool(_eval(args[0], depth + 1))
+        if op == "AND":
+            left = bool(_eval(args[0], depth + 1))
+            if not left:
+                return False
+            return bool(_eval(args[1], depth + 1))
+        if op == "OR":
+            left = bool(_eval(args[0], depth + 1))
+            if left:
+                return True
+            return bool(_eval(args[1], depth + 1))
+        if op == "IF":
+            cond = bool(_eval(args[0], depth + 1))
+            branch = args[1] if cond else args[2]
+            return _eval(branch, depth + 1)
+
+        lv = _eval(args[0], depth + 1)
+        rv = _eval(args[1], depth + 1)
+        if op == "ADD":
+            return lv + rv
+        if op == "SUB":
+            return lv - rv
+        if op == "MUL":
+            return lv * rv
+        if op == "MOD":
+            if rv == 0:
+                raise ZeroDivisionError("Modulo by zero in AST evaluation")
+            return lv % rv
+        if op == "EQ":
+            return lv == rv
+        if op == "NE":
+            return lv != rv
+        if op == "LT":
+            return lv < rv
+        if op == "LE":
+            return lv <= rv
+        if op == "GT":
+            return lv > rv
+        if op == "GE":
+            return lv >= rv
+        raise ValueError(f"Unsupported AST op: {op!r}")
+
+    return _eval(node, 1)
+
+
+@dataclass(frozen=True)
+class TraceExample:
+    """Input-output trace example for CEGIS synthesis."""
+
+    inputs: dict[str, Any]
+    output: Any
+
+
+@dataclass(frozen=True)
+class SynthesisResult:
+    """Result of CEGIS synthesis."""
+
+    program: ASTNode
+    verified: bool
+    iterations: int
+    counterexamples_checked: int
+    composed_from: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class InventionCapsule:
+    """Hash-pinned, repo-isolated executable invention capsule."""
+
+    capsule_id: str
+    name: str
+    repo_id: str
+    schema_version: str
+    input_vars: tuple[str, ...]
+    ast_dict: dict[str, Any]
+    domain_tags: tuple[str, ...]
+    parent_capsule_ids: tuple[str, ...]
+    sha256: str
+    created_utc: str
+    verification_summary: dict[str, Any]
+
+
+def _canonical_capsule_payload(
+    *,
+    capsule_id: str,
+    name: str,
+    repo_id: str,
+    schema_version: str,
+    input_vars: Sequence[str],
+    ast_dict: Mapping[str, Any],
+    domain_tags: Sequence[str],
+    parent_capsule_ids: Sequence[str],
+    created_utc: str,
+    verification_summary: Mapping[str, Any],
+) -> dict[str, Any]:
+    return {
+        "capsule_id": capsule_id,
+        "name": name,
+        "repo_id": repo_id,
+        "schema_version": schema_version,
+        "input_vars": list(input_vars),
+        "ast_dict": ast_dict,
+        "domain_tags": list(domain_tags),
+        "parent_capsule_ids": list(parent_capsule_ids),
+        "created_utc": created_utc,
+        "verification_summary": dict(verification_summary),
+    }
+
+
+def _compute_capsule_sha256(payload: Mapping[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def build_capsule(
+    name: str,
+    program: ASTNode,
+    input_vars: Sequence[str],
+    *,
+    repo_id: str,
+    domain_tags: Sequence[str] = (),
+    parent_capsule_ids: Sequence[str] = (),
+    verification_summary: Mapping[str, Any] | None = None,
+) -> InventionCapsule:
+    """Build a hash-pinned InventionCapsule from a verified ASTNode."""
+    _safe_repo_slug(repo_id)
+    ast_dict = ast_to_dict(program)
+    capsule_id = f"cap_{uuid.uuid4().hex[:16]}"
+    created_utc = datetime.now(timezone.utc).isoformat()
+    summary = dict(verification_summary) if verification_summary is not None else {}
+    payload = _canonical_capsule_payload(
+        capsule_id=capsule_id,
+        name=name,
+        repo_id=repo_id,
+        schema_version=CAPSULE_SCHEMA_VERSION,
+        input_vars=tuple(input_vars),
+        ast_dict=ast_dict,
+        domain_tags=tuple(domain_tags),
+        parent_capsule_ids=tuple(parent_capsule_ids),
+        created_utc=created_utc,
+        verification_summary=summary,
+    )
+    sha256 = _compute_capsule_sha256(payload)
+    return InventionCapsule(
+        capsule_id=capsule_id,
+        name=name,
+        repo_id=repo_id,
+        schema_version=CAPSULE_SCHEMA_VERSION,
+        input_vars=tuple(input_vars),
+        ast_dict=ast_dict,
+        domain_tags=tuple(domain_tags),
+        parent_capsule_ids=tuple(parent_capsule_ids),
+        sha256=sha256,
+        created_utc=created_utc,
+        verification_summary=summary,
+    )
+
+
+def verify_capsule_integrity(capsule: InventionCapsule) -> bool:
+    """Verify capsule SHA-256 and AST validity; raise CapsuleTamperError on failure."""
+    try:
+        ast_from_dict(capsule.ast_dict)
+    except Exception as exc:
+        raise CapsuleTamperError(f"Invalid capsule AST: {exc}") from exc
+
+    payload = _canonical_capsule_payload(
+        capsule_id=capsule.capsule_id,
+        name=capsule.name,
+        repo_id=capsule.repo_id,
+        schema_version=capsule.schema_version,
+        input_vars=capsule.input_vars,
+        ast_dict=capsule.ast_dict,
+        domain_tags=capsule.domain_tags,
+        parent_capsule_ids=capsule.parent_capsule_ids,
+        created_utc=capsule.created_utc,
+        verification_summary=capsule.verification_summary,
+    )
+    expected_sha = _compute_capsule_sha256(payload)
+    if capsule.sha256 != expected_sha:
+        raise CapsuleTamperError(
+            f"Capsule {capsule.capsule_id} SHA-256 mismatch: "
+            f"expected {expected_sha}, got {capsule.sha256}"
+        )
+    return True
+
+
+def execute_capsule(
+    capsule: InventionCapsule,
+    env: Mapping[str, Any],
+    *,
+    expected_repo_id: str | None = None,
+) -> Any:
+    """Execute a capsule after checking repo airgap and SHA-256 integrity."""
+    if expected_repo_id is not None and capsule.repo_id != expected_repo_id:
+        raise RepoAirgapError(
+            f"Repo airgap violation: expected {expected_repo_id!r}, "
+            f"got {capsule.repo_id!r}"
+        )
+    verify_capsule_integrity(capsule)
+    node = ast_from_dict(capsule.ast_dict)
+    return eval_ast(node, env)
+
+
+def _safe_repo_slug(repo_id: str) -> str:
+    if not isinstance(repo_id, str) or not _SAFE_SLUG_RE.match(repo_id):
+        raise RepoAirgapError(f"Invalid or unsafe repo_id: {repo_id!r}")
+    if ".." in repo_id:
+        raise RepoAirgapError(f"Path traversal in repo_id: {repo_id!r}")
+    return repo_id
+
+
+class CapsuleArchive:
+    """Repo-isolated disk archive for hash-pinned InventionCapsules."""
+
+    def __init__(self, store_dir: Path | str, repo_id: str) -> None:
+        self.store_dir = Path(store_dir)
+        self.repo_id = _safe_repo_slug(repo_id)
+        self.repo_dir = self.store_dir / self.repo_id
+
+    def save_capsule(self, capsule: InventionCapsule) -> Path:
+        if capsule.repo_id != self.repo_id:
+            raise RepoAirgapError(
+                f"Cannot save capsule for repo {capsule.repo_id!r} "
+                f"into archive for {self.repo_id!r}"
+            )
+        verify_capsule_integrity(capsule)
+        self.repo_dir.mkdir(parents=True, exist_ok=True)
+        target_path = self.repo_dir / f"{capsule.capsule_id}.json"
+        data = _canonical_capsule_payload(
+            capsule_id=capsule.capsule_id,
+            name=capsule.name,
+            repo_id=capsule.repo_id,
+            schema_version=capsule.schema_version,
+            input_vars=capsule.input_vars,
+            ast_dict=capsule.ast_dict,
+            domain_tags=capsule.domain_tags,
+            parent_capsule_ids=capsule.parent_capsule_ids,
+            created_utc=capsule.created_utc,
+            verification_summary=capsule.verification_summary,
+        )
+        data["sha256"] = capsule.sha256
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{capsule.capsule_id}_", suffix=".tmp", dir=str(self.repo_dir)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, sort_keys=True)
+            os.replace(tmp_name, target_path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+        return target_path
+
+    def load_capsule(self, capsule_id: str) -> InventionCapsule:
+        _safe_repo_slug(capsule_id)
+        path = self.repo_dir / f"{capsule_id}.json"
+        if not path.is_file():
+            raise FileNotFoundError(f"Capsule not found: {capsule_id}")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        capsule = InventionCapsule(
+            capsule_id=raw["capsule_id"],
+            name=raw["name"],
+            repo_id=raw["repo_id"],
+            schema_version=raw["schema_version"],
+            input_vars=tuple(raw["input_vars"]),
+            ast_dict=raw["ast_dict"],
+            domain_tags=tuple(raw.get("domain_tags", ())),
+            parent_capsule_ids=tuple(raw.get("parent_capsule_ids", ())),
+            sha256=raw["sha256"],
+            created_utc=raw["created_utc"],
+            verification_summary=dict(raw.get("verification_summary", {})),
+        )
+        if capsule.repo_id != self.repo_id:
+            raise RepoAirgapError(
+                f"Capsule {capsule_id} belongs to repo {capsule.repo_id!r}, "
+                f"not {self.repo_id!r}"
+            )
+        verify_capsule_integrity(capsule)
+        return capsule
+
+    def list_capsules(self) -> list[InventionCapsule]:
+        if not self.repo_dir.is_dir():
+            return []
+        capsules: list[InventionCapsule] = []
+        for path in sorted(self.repo_dir.glob("*.json")):
+            capsules.append(self.load_capsule(path.stem))
+        return capsules
+
+
+def compose_primitives(
+    cap_a: InventionCapsule,
+    cap_b: InventionCapsule,
+    op: str = "AND",
+) -> ASTNode:
+    """Compose two verified InventionCapsules into a combined ASTNode."""
+    if op not in ("AND", "OR"):
+        raise ValueError(f"Unsupported composition op: {op!r}")
+    verify_capsule_integrity(cap_a)
+    verify_capsule_integrity(cap_b)
+    node_a = ast_from_dict(cap_a.ast_dict)
+    node_b = ast_from_dict(cap_b.ast_dict)
+    return ASTNode(op, (node_a, node_b))
+
+
+def _ast_depth(node: ASTNode) -> int:
+    """Return AST depth where leaf nodes (CONST/VAR) have depth 0."""
+    child_depths = [_ast_depth(a) for a in node.args if isinstance(a, ASTNode)]
+    if not child_depths:
+        return 0
+    return 1 + max(child_depths)
+
+
+class CEGISSynthesizer:
+    """Counterexample-Guided Inductive Synthesis (CEGIS) engine."""
+
+    def __init__(self, max_depth: int = 5, max_iterations: int = 64) -> None:
+        self.max_depth = min(max_depth, MAX_AST_DEPTH)
+        self.max_iterations = max_iterations
+
+    def _matches_all(self, node: ASTNode, examples: Sequence[TraceExample]) -> bool:
+        for ex in examples:
+            try:
+                out = eval_ast(node, ex.inputs)
+            except (ZeroDivisionError, ValueError, KeyError, RuntimeError):
+                return False
+            if out != ex.output or type(out) is not type(ex.output):
+                if not (
+                    isinstance(out, bool)
+                    and isinstance(ex.output, bool)
+                    and out == ex.output
+                ):
+                    if isinstance(out, bool) != isinstance(ex.output, bool):
+                        return False
+                    if out != ex.output:
+                        return False
+        return True
+
+    def _generate_candidates(
+        self,
+        examples: Sequence[TraceExample],
+        input_vars: Sequence[str],
+        mod_choices: Sequence[int],
+        threshold_candidates: Sequence[int] | None,
+        prior_capsules: Sequence[InventionCapsule],
+    ) -> list[tuple[ASTNode, tuple[str, ...]]]:
+        candidates: list[tuple[ASTNode, tuple[str, ...]]] = []
+
+        # 1. H-4 Compositional recombination from prior_capsules
+        for cap in prior_capsules:
+            try:
+                verify_capsule_integrity(cap)
+                candidates.append((ast_from_dict(cap.ast_dict), (cap.capsule_id,)))
+            except (CapsuleTamperError, ValueError):
+                continue
+
+        for i, cap_a in enumerate(prior_capsules):
+            for cap_b in prior_capsules[i + 1 :]:
+                for op in ("AND", "OR"):
+                    try:
+                        node = compose_primitives(cap_a, cap_b, op=op)
+                        candidates.append((node, (cap_a.capsule_id, cap_b.capsule_id)))
+                    except (CapsuleTamperError, ValueError):
+                        continue
+
+        # 2. Phase threshold candidates
+        thresh_vals: list[int] = []
+        if threshold_candidates is not None:
+            thresh_vals = list(dict.fromkeys(threshold_candidates))
+        else:
+            seen: set[int] = {0, 1}
+            for ex in examples:
+                for v in input_vars:
+                    val = ex.inputs.get(v)
+                    if isinstance(val, int) and not isinstance(val, bool):
+                        seen.update((val - 1, val, val + 1))
+            thresh_vals = sorted(seen)
+
+        # 2b. H-4 Capsule Motif Recombination (bypasses from-scratch max_depth)
+        mod_motifs: list[tuple[InventionCapsule, ASTNode]] = []
+        thresh_motifs: list[tuple[InventionCapsule, ASTNode]] = []
+        for cap in prior_capsules:
+            try:
+                verify_capsule_integrity(cap)
+                cap_ast = ast_from_dict(cap.ast_dict)
+            except (CapsuleTamperError, ValueError):
+                continue
+            if (
+                cap_ast.op == "EQ"
+                and len(cap_ast.args) == 2
+                and isinstance(cap_ast.args[0], ASTNode)
+                and cap_ast.args[0].op == "MOD"
+            ):
+                mod_motifs.append((cap, cap_ast))
+            elif cap_ast.op in ("GE", "LE", "GT", "LT"):
+                thresh_motifs.append((cap, cap_ast))
+
+        if mod_motifs and thresh_motifs:
+            for cap_m, m_ast in mod_motifs:
+                m_inner = m_ast.args[0]
+                m_variants: list[ASTNode] = [m_ast]
+                if (
+                    isinstance(m_inner, ASTNode)
+                    and len(m_inner.args) == 2
+                    and isinstance(m_inner.args[1], ASTNode)
+                    and m_inner.args[1].op == "CONST"
+                    and isinstance(m_ast.args[1], ASTNode)
+                    and m_ast.args[1].op == "CONST"
+                ):
+                    for v in input_vars:
+                        for m_val in mod_choices:
+                            if m_val == 0:
+                                continue
+                            m_node = ASTNode("CONST", (m_val,))
+                            mod_expr = ASTNode("MOD", (ASTNode("VAR", (v,)), m_node))
+                            for r_val in range(abs(m_val)):
+                                m_variants.append(
+                                    ASTNode("EQ", (mod_expr, ASTNode("CONST", (r_val,))))
+                                )
+                for cap_t, t_ast in thresh_motifs:
+                    t_op = t_ast.op
+                    for v in input_vars:
+                        var_node = ASTNode("VAR", (v,))
+                        for t_val in thresh_vals:
+                            t_param = ASTNode(t_op, (var_node, ASTNode("CONST", (t_val,))))
+                            for m_param in m_variants:
+                                candidates.append(
+                                    (
+                                        ASTNode("AND", (m_param, t_param)),
+                                        (cap_m.capsule_id, cap_t.capsule_id),
+                                    )
+                                )
+
+        def _add_scratch(node: ASTNode) -> None:
+            if _ast_depth(node) <= self.max_depth:
+                candidates.append((node, ()))
+
+        thresh_nodes: list[ASTNode] = []
+        for v in input_vars:
+            var_node = ASTNode("VAR", (v,))
+            for t in thresh_vals:
+                c_node = ASTNode("CONST", (t,))
+                for cmp_op in ("GE", "LE", "GT", "LT", "EQ"):
+                    node = ASTNode(cmp_op, (var_node, c_node))
+                    thresh_nodes.append(node)
+                    _add_scratch(node)
+
+        # 3. Modular residue candidates
+        mod_nodes: list[ASTNode] = []
+        for m in mod_choices:
+            if m == 0:
+                continue
+            m_node = ASTNode("CONST", (m,))
+            for v in input_vars:
+                mod_expr = ASTNode("MOD", (ASTNode("VAR", (v,)), m_node))
+                for r in range(abs(m)):
+                    eq_node = ASTNode("EQ", (mod_expr, ASTNode("CONST", (r,))))
+                    mod_nodes.append(eq_node)
+                    _add_scratch(eq_node)
+            for i, v1 in enumerate(input_vars):
+                for v2 in input_vars[i + 1 :]:
+                    for arith_op in ("ADD", "SUB"):
+                        sum_expr = ASTNode(
+                            arith_op, (ASTNode("VAR", (v1,)), ASTNode("VAR", (v2,)))
+                        )
+                        mod_expr = ASTNode("MOD", (sum_expr, m_node))
+                        for r in range(abs(m)):
+                            eq_node = ASTNode("EQ", (mod_expr, ASTNode("CONST", (r,))))
+                            mod_nodes.append(eq_node)
+                            _add_scratch(eq_node)
+
+        # 4. Constants
+        _add_scratch(ASTNode("CONST", (True,)))
+        _add_scratch(ASTNode("CONST", (False,)))
+
+        # 5. Pairwise combinations of mod_nodes and thresh_nodes
+        for m_node in mod_nodes[:64]:
+            for t_node in thresh_nodes:
+                _add_scratch(ASTNode("AND", (m_node, t_node)))
+                _add_scratch(ASTNode("OR", (m_node, t_node)))
+
+        return candidates
+
+    def synthesize(
+        self,
+        examples: Sequence[TraceExample],
+        input_vars: Sequence[str],
+        *,
+        mod_choices: Sequence[int] = (5, 7, 11),
+        threshold_candidates: Sequence[int] | None = None,
+        prior_capsules: Sequence[InventionCapsule] = (),
+        verifier_fn: Callable[[ASTNode], TraceExample | None] | None = None,
+    ) -> SynthesisResult:
+        """Synthesize an ASTNode satisfying all examples and verifier_fn."""
+        pool = list(examples)
+        candidates = self._generate_candidates(
+            pool, input_vars, mod_choices, threshold_candidates, prior_capsules
+        )
+        iterations = 0
+        counterexamples_checked = 0
+
+        for cand, composed_from in candidates:
+            if iterations >= self.max_iterations:
+                break
+            if not self._matches_all(cand, pool):
+                continue
+            iterations += 1
+            if verifier_fn is None:
+                return SynthesisResult(
+                    program=cand,
+                    verified=True,
+                    iterations=iterations,
+                    counterexamples_checked=counterexamples_checked,
+                    composed_from=composed_from,
+                )
+            ce = verifier_fn(cand)
+            if ce is None:
+                return SynthesisResult(
+                    program=cand,
+                    verified=True,
+                    iterations=iterations,
+                    counterexamples_checked=counterexamples_checked,
+                    composed_from=composed_from,
+                )
+            counterexamples_checked += 1
+            pool.append(ce)
+
+        return SynthesisResult(
+            program=ASTNode("CONST", (False,)),
+            verified=False,
+            iterations=iterations,
+            counterexamples_checked=counterexamples_checked,
+            composed_from=(),
+        )

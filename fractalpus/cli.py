@@ -14,6 +14,7 @@ import threading
 from typing import Any
 
 from ._paths import load_plugin_script
+from .invention_synthesizer import CapsuleArchive
 
 _cli_mod = load_plugin_script("fractalpus_cli")
 
@@ -648,6 +649,15 @@ def main(argv: list[str] | None = None) -> int:
         parser = build_parser()
         args = parser.parse_args(effective_argv)
         return _handle_cockpit(args)
+    if effective_argv and effective_argv[0] == "capsules":
+        cap_parser = argparse.ArgumentParser(prog="fractalpus capsules")
+        cap_parser.add_argument("--store-dir", default=".ops/capsules")
+        cap_parser.add_argument("--repo-id", default="Fractalpus")
+        args = cap_parser.parse_args(effective_argv[1:])
+        archive = CapsuleArchive(args.store_dir, args.repo_id)
+        for cap in archive.list_capsules():
+            print(f"{cap.capsule_id} {cap.name} {cap.sha256[:12]}")
+        return 0
     return int(_cli_mod.main(argv))
 
 

@@ -116,6 +116,7 @@ def _run_cli(
     dry_run: bool = False,
     risk_gate: bool = False,
     astra_cmd: str = "",
+    astra_policy: str = "off",
     receipt_out: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
     cmd = [
@@ -141,6 +142,8 @@ def _run_cli(
         cmd.append("--risk-gate")
     if astra_cmd:
         cmd.extend(["--astra-cmd", astra_cmd])
+    if astra_policy:
+        cmd.extend(["--astra-policy", astra_policy])
     if receipt_out is not None:
         cmd.extend(["--receipt-out", str(receipt_out)])
 
@@ -421,7 +424,7 @@ def test_risk_gate_pass_and_fail_and_bisect(tmp_path: Path) -> None:
     pass_cmd = _py_cmd(
         "import os; "
         "assert 'hooks/safety_guard.py' in os.environ['MERGE_TRAIN_HIGH_RISK_FILES']; "
-        "print('ASTRA_OK')"
+        "print('ASTRA_OK: clean')"
     )
     proc_pass, rec_pass = _run_cli(
         repo,
@@ -444,7 +447,9 @@ def test_risk_gate_pass_and_fail_and_bisect(tmp_path: Path) -> None:
         "import os, sys; "
         "files = os.environ.get('MERGE_TRAIN_HIGH_RISK_FILES', ''); "
         "print('BLOCKED:' + files, file=sys.stderr); "
-        "sys.exit(1 if 'scripts/org_bus.py' in files else 0)"
+        "blocked = 'scripts/org_bus.py' in files; "
+        "print('verdict: pass' if not blocked else 'verdict: fail'); "
+        "sys.exit(1 if blocked else 0)"
     )
     proc_fail, rec_fail = _run_cli(
         repo,

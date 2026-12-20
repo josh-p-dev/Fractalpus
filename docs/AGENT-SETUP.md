@@ -428,7 +428,7 @@ fractalpus models show --repo /path/to/your-repo --json
      fractalpus bus validate --kind handoff --file <shift_dir>/SHIFT_HANDOFF.json
      ```
    - Parent audits completeness (verbatim intent, Honesty-Ladder receipts, active PIDs, dead ends, unsanitized tensions, Move 1–3).
-   - Parent launches Shift N+1 via `fractalpus bus launch-one`.
+   - Parent launches Shift N+1 **automatically** via `fractalpus bus launch-one` (`--level L0` on the **yellow threshold** of `shift_budgets` for L0 shifts; never ask the human to copy-paste a boot prompt to rotate shifts).
    - Shift N+1 performs Move 1 cold-start verification and replies `[HANDOFF_ACK]` (or `[HANDOFF_DISCREPANCY]`).
    - Parent archives Shift N cleanly:
      ```bash

@@ -30,8 +30,8 @@
       </p>
       <pre><code>pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
-fractalpus init --auto /path/to/your-repo
-fractalpus doctor --repo /path/to/your-repo</code></pre>
+fractalpus init --auto  # defaults to . (cwd)
+fractalpus doctor</code></pre>
       <blockquote>
         <strong>For AI Agents:</strong> Read <a href="llms.txt"><code>llms.txt</code></a> for the ultra-dense machine contract, or <a href="docs/AGENT-SETUP.md"><code>docs/AGENT-SETUP.md</code></a> for schema &amp; cross-OS setup.
       </blockquote>
@@ -73,8 +73,9 @@ fractalpus doctor --repo /path/to/your-repo</code></pre>
 pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 
-# 2. Initialize any repo (auto-detects github.repo from origin remote)
-fractalpus init --auto /path/to/your-repo
+# 2. Initialize any repo (defaults to . cwd; writes .ops/fractalpus.lock.json & auto-detects github.repo from origin remote)
+fractalpus init --auto
+# Or pass an explicit path: fractalpus init --auto /path/to/your-repo
 # Or inside your agent session, run: /init-org
 
 # 3. Verify config, git, gh CLI, hooks, scripts, and .ops/ state
@@ -98,7 +99,7 @@ fractalpus upgrade --all-repos
 
 Configure **custom model bans** and **mutable gearing ratios** (`eco`, `cruise`, `high`, `overdrive`) globally in `~/.config/fractalpus/config.json` (or per-repo in `.ops/fractalpus.json` / `.ops/fractalpus.local.json`), and shift anytime via `fractalpus gear set <eco|cruise|high|overdrive>` or `fractalpus models set ...`. See [`docs/GEAR_SHIFTING.md`](docs/GEAR_SHIFTING.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-*(For local editable dev: `git clone https://github.com/josh-p-dev/Fractalpus.git && cd Fractalpus && pip install -e . && fractalpus install`. `init` stamps `AGENTS.md`, `.ops/fractalpus.json`, `.ops/MISSION.json`, `.ops/CURRENT.md`, `.ops/pcp/project.md`, and optional `.codex/` hooks. Presets live in `examples/`: `balanced`, `frontier-heavy`, `budget-fast`.)*
+*(For local editable dev: `git clone https://github.com/josh-p-dev/Fractalpus.git && cd Fractalpus && pip install -e . && fractalpus install`. `init` stamps `AGENTS.md`, `.ops/fractalpus.json`, `.ops/fractalpus.lock.json` (so `doctor` passes `config_lock_sync` on Day 1), `.ops/MISSION.json`, `.ops/CURRENT.md`, `.ops/pcp/project.md`, and optional `.codex/` hooks. Presets live in `examples/`: `balanced`, `frontier-heavy`, `budget-fast`.)*
 
 ---
 
@@ -208,12 +209,12 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | Command | Key Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | GitHub Epics, native Sub-Issues, status labels, and self-healing audit |
-| `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Conversation lifecycle, `status --tree`, blackboard, zero-token OS watcher |
+| `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Conversation lifecycle, `status --tree`, blackboard, zero-token OS watcher (forwards verbatim to `org_bus`) |
 | `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha>` | 4-variant behavioral crosscheck backed by `behavioral_crosscheck` (exits `0` `no_interaction_in_probes`, `1` `interaction_found`/`branch_already_broken`, `2` invalid args, `3` `inconclusive_merge_conflict`/`inconclusive_env_error`) |
 | `fractalpus doctor` | `--repo <dir>`, `--json` | Validate configs, `git`, `gh`, `hooks.json`, core scripts, and `.ops/` state |
 | `fractalpus fleet` | `add`, `list`, `remove` | Manage registered repositories for multi-repo status and upgrades |
 | `fractalpus gear` | `show\|set <eco\|cruise\|high\|overdrive>`, `--scope <org\|epic:N\|slot:name\|path:glob>`, `--min-gear`, `--max-gear`, `--override` | Inspect or set automatic transmission gears and envelopes ([`docs/GEAR_SHIFTING.md`](docs/GEAR_SHIFTING.md)) |
-| `fractalpus init` | `--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--preset`, `--codex-hooks`, `--force` | Stamp `AGENTS.md`, `.ops/`, and optional `.codex/` bridge into any repo |
+| `fractalpus init` | `[repo_dir]` (default `.`), `--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--preset`, `--codex-hooks`, `--force` | Stamp `AGENTS.md`, `.ops/` (including Day-1 `.ops/fractalpus.lock.json`), and optional `.codex/` bridge into any repo |
 | `fractalpus install` | `--target <dir>`, `--mode symlink\|copy`, `--force` | Install Fractalpus into your Antigravity plugins directory |
 | `fractalpus metrics` | `--ops-dir <dir>`, `--json`, `--markdown`, `--out <path>` | Swarm RSI metrics & depth/verifier telemetry aggregator (`--format html` via `rsi_metrics.py`) |
 | `fractalpus models` | `set` (`--l0`..`--l3-subagent`, `--worker`, `--ban`), `show` | Atomically update or inspect effective model tiers, overrides, and bans |

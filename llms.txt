@@ -7,7 +7,7 @@
 ```bash
 pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
-fractalpus init --auto /path/to/your-repo  # auto-detects github.repo from origin remote
+fractalpus init --auto  # defaults to . (cwd); pass [repo_dir] for another repo; writes .ops/fractalpus.lock.json & auto-detects github.repo
 fractalpus doctor --repo /path/to/your-repo
 fractalpus status --repo /path/to/your-repo
 fractalpus bus status --tree
@@ -30,12 +30,12 @@ fractalpus upgrade --all-repos
 ## 17 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 - `fractalpus board`: `bootstrap` (`bootstrap-labels`), `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan`
-- `fractalpus bus`: `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift`
+- `fractalpus bus`: `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` (forwards verbatim to `org_bus`)
 - `fractalpus crosscheck`: `--base <sha> --a <sha> --b <sha>` — 4-variant behavioral crosscheck backed by `behavioral_crosscheck` (exits `0` `no_interaction_in_probes`, `1` `interaction_found`/`branch_already_broken`, `2` invalid args, `3` `inconclusive_merge_conflict`/`inconclusive_env_error`)
 - `fractalpus doctor`: validate config, `git`, `gh`, `hooks.json`, core scripts, `.ops/` state (`--repo`, `--json`)
 - `fractalpus fleet`: `add`, `list`, `remove`
 - `fractalpus gear`: `show|set <eco|cruise|high|overdrive>` with `--scope`, `--min-gear`, `--max-gear`, `--override` (see `docs/GEAR_SHIFTING.md`)
-- `fractalpus init`: stamp `AGENTS.md`, `.ops/`, optional `.codex/` (`--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--preset`, `--codex-hooks`, `--force`)
+- `fractalpus init`: `[repo_dir]` (default `.`); stamp `AGENTS.md`, `.ops/` (incl. Day-1 `.ops/fractalpus.lock.json` for immediate `doctor` `config_lock_sync` pass), optional `.codex/` (`--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--preset`, `--codex-hooks`, `--force`)
 - `fractalpus install`: link/copy plugin into Antigravity plugins dir (`--target`, `--mode symlink|copy`, `--force`)
 - `fractalpus metrics`: Swarm RSI metrics & depth/verifier telemetry (`--ops-dir`, `--json`, `--markdown`, `--out`; HTML cockpit via `rsi_metrics.py --format html`)
 - `fractalpus models`: `set` (`--l0`..`--l3-subagent`, `--worker`, `--ban`), `show`

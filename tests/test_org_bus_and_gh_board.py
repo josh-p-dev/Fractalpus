@@ -6,8 +6,10 @@ and temporary directories. Zero live network or API calls are made.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -1400,12 +1402,16 @@ def test_org_bus_launch_manifest_parent_cid_and_l4_reject(
     )
 
     calls: list[dict[str, Any]] = []
+    calls_lock = threading.Lock()
+    cid_seq = itertools.count(1)
 
     def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
         if method == "UpdateConversation":
             return {"ok": True}
-        calls.append(payload)
-        return {"conversation": {"id": f"cid-mc-{len(calls)}", "model": payload["model"]}}
+        with calls_lock:
+            calls.append(payload)
+            cid = f"cid-mc-{next(cid_seq)}"
+        return {"conversation": {"id": cid, "model": payload["model"]}}
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
     monkeypatch.setattr(
@@ -1422,10 +1428,13 @@ def test_org_bus_launch_manifest_parent_cid_and_l4_reject(
     assert org_bus.main() == 0
     updated = json.loads(manifest_path.read_text(encoding="utf-8"))
     by_slot = {c["slot"]: c for c in updated["conversations"]}
+    inherit_cid = by_slot["l3_inherit"]["conversation_id"]
+    explicit_cid = by_slot["l3_explicit"]["conversation_id"]
+    assert inherit_cid != explicit_cid
     assert by_slot["l3_inherit"]["parent_conversation_id"] == "cid-cli-override"
     assert by_slot["l3_explicit"]["parent_conversation_id"] == "cid-entry-explicit"
-    assert json.loads((shifts_dir / "cid-mc-1.json").read_text(encoding="utf-8"))["parent_conversation_id"] == "cid-cli-override"
-    assert json.loads((shifts_dir / "cid-mc-2.json").read_text(encoding="utf-8"))["parent_conversation_id"] == "cid-entry-explicit"
+    assert json.loads((shifts_dir / f"{inherit_cid}.json").read_text(encoding="utf-8"))["parent_conversation_id"] == "cid-cli-override"
+    assert json.loads((shifts_dir / f"{explicit_cid}.json").read_text(encoding="utf-8"))["parent_conversation_id"] == "cid-entry-explicit"
 
     # L4 manifest entry fails closed before RPC
     bad_manifest = tmp_path / "bad_manifest.json"

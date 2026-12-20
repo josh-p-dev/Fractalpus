@@ -77,7 +77,7 @@ pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.7.0/fr
 fractalpus install --mode copy
 
 # 2. Initialize any repo (defaults to . cwd; auto-discovers Python/TS/Rust/Go toolchains,
-#    writes .ops/fractalpus.lock.json, and detects github.repo from origin remote)
+#    writes .ops/fractalpus.lock.json, and auto-detects github.repo from origin remote)
 fractalpus init --auto
 # Or pass an explicit path: fractalpus init --auto /path/to/your-repo
 # Or inside your agent session, run: /init-org
@@ -181,7 +181,7 @@ Route cheap roles cleanly via `models.role_overrides` (default maps `chief_of_st
 | **Organizational Vitals &amp; Mega-Epic Continuity** | `shift_budgets`, `github` | **Shipped** — `fractalpus vitals --assert-live` (`scripts/org_vitals.py`) + mechanical Mega-Epic cold-start &amp; compaction hooks ([`docs/STRATEGIC_CONTINUITY.md`](docs/STRATEGIC_CONTINUITY.md)) |
 | **Native CLI &amp; `/l3` Skill Parity** | `topology`, `github` | **Shipped** — 18 CLI commands, 15 skills, strict 4-tier lock ([`docs/wave11_cli.md`](docs/wave11_cli.md)) |
 | **Swarm RSI Cockpit &amp; Depth Tree** | `shift_budgets` | **Shipped** — `fractalpus metrics --ops-dir .ops --markdown\|--json` (HTML via `rsi_metrics.py --format html`), `fractalpus bus status --tree`, self-healing `fractalpus board audit` |
-| **Self-Contained Wheel Packaging** | `schema_version: "1.0"` | **Shipped** — `fractalpus-1.7.0-py3-none-any.whl` zero-dependency wheel with bundled `_plugin_root/` &amp; `share/fractalpus/` data files |
+| **Self-Contained Wheel Packaging** | `schema_version: "1.0"` | **Shipped** — `fractalpus-1.7.0-py3-none-any.whl` zero-dependency wheel with bundled `_plugin_root/` &amp; `share/fractalpus/` (including `share/fractalpus/assets/logo.svg`) data files |
 | **Supervisor &amp; Stall Recovery** | `supervisor` (`stall_seconds`, `loop_threshold`, `max_restarts`, `restart_policy`, `auto_escalate_model`) | **Shipped** — `scripts/org_bus_supervisor.py` &amp; `fractalpus top` |
 | **Bi-Temporal Graveyard Graph** | `graveyard` (`path`, `inject_max_scars`, `inject_max_chars`, `require_receipt_verified`) | **Shipped** — `scripts/graveyard_graph.py` scar recall &amp; injection |
 | **Adaptive Shadow Routing** | `adaptive_routing` (`mode: "shadow"`, `ledger_path`, `high_risk_threshold`, `min_samples_for_rec`) | **Shipped** — `scripts/routing_bandit.py` &amp; `scripts/rsi_propose.py` |

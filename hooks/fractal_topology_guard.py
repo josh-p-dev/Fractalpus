@@ -112,14 +112,14 @@ _NON_EXEC_PREFIXES: tuple[str, ...] = (
 )
 _PYTEST_MOD_PREFIX_RE = re.compile(r"^(?:python3?|py)\s+(?:-\S+\s+)*-m\s+pytest\b", re.IGNORECASE)
 _ORG_BUS_CMD_RE = re.compile(
-    r"(?:org_bus\.py\b|\bfractalpus\s+bus\b|-m\s+scripts\.org_bus\b|-m\s+fractalpus(?:\.cli)?\s+bus\b)",
+    r"(?:org_bus\.py\b|\bfractalpus\s+bus\b|fractalpus_cli\.py[\"']?\s+bus\b|-m\s+scripts\.org_bus\b|-m\s+fractalpus(?:\.cli)?\s+bus\b)",
     re.IGNORECASE,
 )
 _BUS_LAUNCH_SUBCMD_RE = re.compile(r"\blaunch(?:-[a-z0-9]+)?\b", re.IGNORECASE)
 _ROTATE_SHIFT_RE = re.compile(r"(?:\brotate-shift\b|--rotate-shift\b)", re.IGNORECASE)
 _LAUNCH_SNIPER_RE = re.compile(r"\blaunch-sniper\b", re.IGNORECASE)
 _BUS_CONTROL_SUBCMD_RE = re.compile(
-    r"\b(?:launch(?:-[a-z0-9]+)?|status|watch|validate|retire|rotate-shift)\b",
+    r"\b(?:launch(?:-[a-z0-9]+)?|status|watch|validate|retire|rotate-shift|rebind|prune-cards|audit-worktrees)\b",
     re.IGNORECASE,
 )
 _PROMPT_LEVEL_CONTRACT_RE = re.compile(
@@ -1553,12 +1553,32 @@ def _resolve_shift_card_dict(payload: dict[str, Any], ws_root: Path | None) -> d
 
 
 def _resolve_sniper_context(payload: dict[str, Any], ws_root: Path | None) -> tuple[bool, list[str]]:
-    """Return `(is_sniper, sniper_files)` from payload and/or shift card."""
+    """Return `(is_sniper, sniper_files)` from payload and/or shift card.
+
+    Recognizes explicit `sniper: true` as well as `role == "sniper"` (or
+    `composable_role == "sniper"`, case-insensitive). An explicit
+    `payload["sniper"] is False` override always disables sniper mode.
+    """
     if payload.get("sniper") is False:
         return False, []
     card = _resolve_shift_card_dict(payload, ws_root)
-    is_sniper = payload.get("sniper") is True or (
-        payload.get("sniper") is None and isinstance(card, dict) and card.get("sniper") is True
+    payload_role = str(payload.get("role") or "").strip().lower()
+    payload_comp_role = str(payload.get("composable_role") or "").strip().lower()
+    card_role = str(card.get("role") or "").strip().lower() if isinstance(card, dict) else ""
+    card_comp_role = str(card.get("composable_role") or "").strip().lower() if isinstance(card, dict) else ""
+    is_sniper = (
+        payload.get("sniper") is True
+        or payload_role == "sniper"
+        or payload_comp_role == "sniper"
+        or (
+            payload.get("sniper") is None
+            and isinstance(card, dict)
+            and (
+                card.get("sniper") is True
+                or card_role == "sniper"
+                or card_comp_role == "sniper"
+            )
+        )
     )
     if not is_sniper:
         return False, []
@@ -1572,7 +1592,7 @@ def _resolve_sniper_context(payload: dict[str, Any], ws_root: Path | None) -> tu
 
 
 def _resolve_is_sniper(payload: dict[str, Any], ws_root: Path | None) -> bool:
-    """Return True if payload or caller's shift card sets `\"sniper\": true`."""
+    """Return True if payload or caller's shift card indicates sniper mode."""
     is_sniper, _ = _resolve_sniper_context(payload, ws_root)
     return is_sniper
 

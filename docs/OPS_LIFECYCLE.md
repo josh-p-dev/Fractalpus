@@ -16,3 +16,10 @@ Wave 8.5 / Epic F (`#183`) adds three focused operational guardrails:
 ## 3. CI Router (`scripts/ci_router.py`)
 - Classifies changed files and routes pull requests to the appropriate test and check lanes so focused edits do not wait on unrelated suites.
 - Covered by `tests/test_ci_router.py`.
+
+## 4. Wave 15 RSI Hygiene (`#371`, Epic `#326`)
+- **Sniper L2 exemption (`hooks/fractal_topology_guard.py`, `scripts/org_bus.py`):** `_resolve_sniper_context` recognizes `sniper: true`, `role == "sniper"`, and `composable_role == "sniper"` (case-insensitive) from payload or shift card while preserving an explicit `payload["sniper"] is False` override. Sniper L2 sessions are exempted from the L2 child-launch / 8-shell-command escalation hard-block while retaining `sniper_files`, critical-governance, and 3-file cap rails. `org_bus.cmd_launch` and `org_bus.cmd_launch_one` also propagate `sniper: true` and `sniper_files` onto minted shift cards.
+- **Bus control command recognition & exemptions (`hooks/fractal_topology_guard.py`):** `_ORG_BUS_CMD_RE` recognizes `fractalpus_cli.py bus` (including quoted/unquoted absolute paths with forward or back slashes), ensuring both control exemptions (`retire`, `status`, `watch`, `validate`, `rotate-shift`, `rebind`, `prune-cards`, `audit-worktrees`) and illegal tier-skip / `L4+` launch blocks apply uniformly. Per-segment checking in `_is_exempt_bus_control_cmd` remains strict so chained non-bus commands are not exempted.
+- **`bus launch --manifest` structured JSON summary (`scripts/org_bus.py`):** `cmd_launch` emits and flushes a structured JSON summary line on stdout (`ok`, `manifest`, `launched_count`, `skipped_count`, `failed_count`, `launched`, `skipped`, `failed`) covering all launched, idempotently skipped, and failed slots (with `conversation_id` whenever created) — including before raising on partial failure.
+- **`board transition --status done` hint (`scripts/gh_board.py`):** `done` remains invalid for `transition`; `compute_status_label_delta` and `cmd_transition` include an explicit `fractalpus board close --issue <N>` hint in the `ValueError` message.
+- Covered by `tests/test_w15_rsi_hygiene.py`.

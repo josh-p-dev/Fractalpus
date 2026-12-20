@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from fractalpus.quorum_policy import FreshnessGate, FreshnessStatus
 from fractalpus.skill_compiler import InputParamSpec, SkillCondition, _utc_now_iso
 from fractalpus.smartscripts.compiler import (
     SmartScriptManifest,
@@ -172,11 +173,136 @@ def _run_cmd(
 # ---------------------------------------------------------------------------
 
 
+_ALLOWED_CI_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
+
+
+def _check_pr_ci_and_head(
+    root: Path,
+    pr_number: int,
+    expected_head_sha: str = "",
+) -> tuple[dict[str, Any] | None, str]:
+    """Query PR headRefOid and statusCheckRollup; fail closed on drift or non-green checks."""
+    rc, out, err_txt = _run_cmd(
+        ["gh", "pr", "view", str(pr_number), "--json", "headRefOid,statusCheckRollup"],
+        cwd=root,
+    )
+    if rc != 0 or not out.strip():
+        return (
+            {
+                "exit_code": rc or 1,
+                "ci_green": False,
+                "pr_number": pr_number,
+                "error": err_txt or out or "unable to query PR headRefOid and statusCheckRollup",
+                "dry_run": False,
+            },
+            "",
+        )
+    try:
+        payload = json.loads(out)
+    except json.JSONDecodeError as exc:
+        if not expected_head_sha.strip() and out.strip() == "ok":
+            return None, "ok"
+        return (
+            {
+                "exit_code": 1,
+                "ci_green": False,
+                "pr_number": pr_number,
+                "error": f"invalid JSON from gh pr view: {exc}",
+                "dry_run": False,
+            },
+            "",
+        )
+    if not isinstance(payload, dict):
+        return (
+            {
+                "exit_code": 1,
+                "ci_green": False,
+                "pr_number": pr_number,
+                "error": "unexpected non-object payload from gh pr view",
+                "dry_run": False,
+            },
+            "",
+        )
+
+    head_ref_oid = str(payload.get("headRefOid") or "").strip()
+    if not head_ref_oid:
+        return (
+            {
+                "exit_code": 1,
+                "ci_green": False,
+                "pr_number": pr_number,
+                "error": "missing headRefOid in gh pr view response",
+                "dry_run": False,
+            },
+            "",
+        )
+
+    expected = expected_head_sha.strip()
+    if expected and head_ref_oid.lower() != expected.lower():
+        return (
+            {
+                "exit_code": 1,
+                "ci_green": False,
+                "pr_number": pr_number,
+                "error": f"headRefOid_mismatch: expected {expected}, got {head_ref_oid}",
+                "dry_run": False,
+            },
+            "",
+        )
+
+    rollup = payload.get("statusCheckRollup")
+    if not isinstance(rollup, list):
+        return (
+            {
+                "exit_code": 1,
+                "ci_green": False,
+                "pr_number": pr_number,
+                "error": "missing or invalid statusCheckRollup in gh pr view response",
+                "dry_run": False,
+            },
+            "",
+        )
+
+    for entry in rollup:
+        if not isinstance(entry, dict):
+            return (
+                {
+                    "exit_code": 1,
+                    "ci_green": False,
+                    "pr_number": pr_number,
+                    "error": "invalid statusCheckRollup entry (expected dict)",
+                    "dry_run": False,
+                },
+                "",
+            )
+        status = str(entry.get("status") or "").strip().upper()
+        conclusion = str(entry.get("conclusion") or "").strip().upper()
+        name = str(entry.get("name") or entry.get("context") or "unknown")
+        if status != "COMPLETED" or conclusion not in _ALLOWED_CI_CONCLUSIONS:
+            return (
+                {
+                    "exit_code": 1,
+                    "ci_green": False,
+                    "pr_number": pr_number,
+                    "error": (
+                        f"stale_or_failing_ci_check: {name} "
+                        f"status={status or 'MISSING'} conclusion={conclusion or 'MISSING'}"
+                    ),
+                    "dry_run": False,
+                },
+                "",
+            )
+
+    return None, head_ref_oid
+
+
 def _fleet_merge_validate_ci(
     *,
     repo_root: str,
     pr_number: int = 0,
     ci_status_file: str = "",
+    expected_ci_status_sha256: str = "",
+    expected_head_sha: str = "",
     dry_run: bool = False,
     **_: Any,
 ) -> dict[str, Any]:
@@ -191,6 +317,19 @@ def _fleet_merge_validate_ci(
             status_path = root / status_path
         if not status_path.is_file():
             return {"exit_code": 1, "error": f"ci_status_file not found: {status_path}"}
+        if expected_ci_status_sha256.strip():
+            freshness = FreshnessGate.check(status_path, expected_ci_status_sha256)
+            if freshness.status != FreshnessStatus.FRESH:
+                return {
+                    "exit_code": 1,
+                    "ci_green": False,
+                    "pr_number": pr_number,
+                    "error": (
+                        f"ci_status_file freshness check failed: {freshness.status.value} "
+                        f"(expected={freshness.expected_hash}, actual={freshness.actual_hash})"
+                    ),
+                    "dry_run": bool(dry_run),
+                }
         data = json.loads(status_path.read_text(encoding="utf-8"))
         raw_ci = data.get("ci_green")
         if not isinstance(raw_ci, bool):
@@ -207,7 +346,11 @@ def _fleet_merge_validate_ci(
             "ci_green": ci_green,
             "pr_number": pr_number,
             "dry_run": bool(dry_run),
-            "planned_actions": [f"gh pr checks {pr_number}"] if dry_run else [],
+            "planned_actions": [
+                f"gh pr view {pr_number} --json headRefOid,statusCheckRollup"
+            ]
+            if dry_run
+            else [],
         }
 
     if dry_run:
@@ -216,16 +359,19 @@ def _fleet_merge_validate_ci(
             "ci_green": True,
             "pr_number": pr_number,
             "dry_run": True,
-            "planned_actions": [f"gh pr checks {pr_number}"],
+            "planned_actions": [
+                f"gh pr view {pr_number} --json headRefOid,statusCheckRollup"
+            ],
         }
 
-    rc, out, err_txt = _run_cmd(["gh", "pr", "checks", str(pr_number)], cwd=root)
+    err_res, head_ref_oid = _check_pr_ci_and_head(root, pr_number, expected_head_sha)
+    if err_res is not None:
+        return err_res
     return {
-        "exit_code": rc,
-        "ci_green": rc == 0,
+        "exit_code": 0,
+        "ci_green": True,
         "pr_number": pr_number,
-        "stdout": out,
-        "stderr": err_txt,
+        "head_ref_oid": head_ref_oid,
         "dry_run": False,
     }
 
@@ -282,19 +428,11 @@ def _fleet_merge_squash_and_pull(
                 "dry_run": False,
             }
 
-    resolved_head_sha = head_sha.strip()
-    if not resolved_head_sha:
-        rc_head, out_head, err_head = _run_cmd(
-            ["gh", "pr", "view", str(pr_number), "--json", "headRefOid", "--jq", ".headRefOid"],
-            cwd=root,
-        )
-        if rc_head != 0 or not out_head.strip():
-            return {
-                "exit_code": rc_head or 1,
-                "error": err_head or out_head or "unable to determine PR head SHA",
-                "dry_run": False,
-            }
-        resolved_head_sha = out_head.strip()
+    err_res, pr_head_oid = _check_pr_ci_and_head(root, pr_number, expected_head_sha)
+    if err_res is not None:
+        return err_res
+
+    resolved_head_sha = head_sha.strip() or pr_head_oid
 
     rc, out, err_txt = _run_cmd(
         [
@@ -969,6 +1107,7 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                 InputParamSpec(name="lane_id", param_type="str", required=False, default=""),
                 InputParamSpec(name="sub_issues", param_type="list", required=False, default=[]),
                 InputParamSpec(name="ci_status_file", param_type="str", required=False, default=""),
+                InputParamSpec(name="expected_ci_status_sha256", param_type="str", required=False, default=""),
                 InputParamSpec(name="expected_head_sha", param_type="str", required=False, default=""),
                 InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
             ),
@@ -985,6 +1124,8 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                         "repo_root": "{{repo_root}}",
                         "pr_number": "{{pr_number}}",
                         "ci_status_file": "{{ci_status_file}}",
+                        "expected_ci_status_sha256": "{{expected_ci_status_sha256}}",
+                        "expected_head_sha": "{{expected_head_sha}}",
                         "dry_run": "{{dry_run}}",
                     },
                 ),

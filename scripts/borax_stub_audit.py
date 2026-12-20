@@ -226,6 +226,21 @@ def _collect_non_type_checking_imports(
                     if alias.name != "*":
                         imports.add(f"{node.module}.{alias.name}")
             return
+        if isinstance(node, ast.Call):
+            func = node.func
+            loader_name: str | None = None
+            if isinstance(func, ast.Name):
+                loader_name = func.id
+            elif isinstance(func, ast.Attribute):
+                loader_name = func.attr
+            if loader_name in ("_load_script_module", "load_plugin_script") and node.args:
+                first_arg = node.args[0]
+                if (
+                    isinstance(first_arg, ast.Constant)
+                    and isinstance(first_arg.value, str)
+                    and first_arg.value
+                ):
+                    imports.add(f"scripts.{first_arg.value}")
         for child in ast.iter_child_nodes(node):
             walk(child)
 
@@ -258,6 +273,58 @@ def _discover_fractalpus_modules(repo_root: Path) -> dict[str, Path]:
         if mod_name:
             modules[mod_name] = py_file
     return modules
+
+
+def _discover_excluded_bridge_modules(repo_root: Path) -> dict[str, Path]:
+    """Return mapping of dotted module name -> Path for excluded bridge modules under fractalpus/."""
+    pkg_dir = repo_root / "fractalpus"
+    modules: dict[str, Path] = {}
+    if not pkg_dir.is_dir():
+        return modules
+    for py_file in sorted(pkg_dir.rglob("*.py")):
+        rel = _rel_posix(repo_root, py_file)
+        if _is_test_path(rel):
+            continue
+        if py_file.stem not in EXCLUDED_MODULE_STEMS:
+            continue
+        mod_name = _path_to_module_name(repo_root, py_file)
+        if mod_name:
+            modules[mod_name] = py_file
+    return modules
+
+
+def _discover_script_modules(repo_root: Path) -> dict[str, Path]:
+    """Return mapping of dotted module name (`scripts.<name>`) -> Path for scripts/*.py."""
+    scripts_dir = repo_root / "scripts"
+    modules: dict[str, Path] = {}
+    if not scripts_dir.is_dir():
+        return modules
+    for py_file in sorted(scripts_dir.glob("*.py")):
+        rel = _rel_posix(repo_root, py_file)
+        if _is_test_path(rel):
+            continue
+        mod_name = _path_to_module_name(repo_root, py_file)
+        if mod_name:
+            modules[mod_name] = py_file
+    return modules
+
+
+def _extract_proxy_script_targets(tree: ast.Module) -> list[str]:
+    """Extract `<name>` from `load_plugin_script("<name>", ...)` calls in a proxy shim."""
+    targets: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_loader = (isinstance(func, ast.Name) and func.id == "load_plugin_script") or (
+            isinstance(func, ast.Attribute) and func.attr == "load_plugin_script"
+        )
+        if not is_loader or not node.args:
+            continue
+        first_arg = node.args[0]
+        if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str) and first_arg.value:
+            targets.append(first_arg.value)
+    return targets
 
 
 def _discover_registered_hooks(repo_root: Path) -> tuple[list[Path], set[str]]:
@@ -360,6 +427,9 @@ def _resolve_fractalpus_targets(
         if imp in known_modules:
             targets.add(imp)
             continue
+        if f"scripts.{imp}" in known_modules:
+            targets.add(f"scripts.{imp}")
+            continue
         # Handle `from fractalpus.foo import Bar` -> `fractalpus.foo.Bar`
         parts = imp.split(".")
         while len(parts) > 1:
@@ -367,6 +437,9 @@ def _resolve_fractalpus_targets(
             candidate = ".".join(parts)
             if candidate in known_modules:
                 targets.add(candidate)
+                break
+            if f"scripts.{candidate}" in known_modules:
+                targets.add(f"scripts.{candidate}")
                 break
     return targets
 
@@ -778,7 +851,10 @@ def run_borax_stub_audit(repo_root: Path) -> BoraxAuditReport:
         raise NotADirectoryError(f"Audit target is not a directory: {raw_root}")
     root = raw_root.resolve()
     modules = _discover_fractalpus_modules(root)
+    bridge_modules = _discover_excluded_bridge_modules(root)
+    script_modules = _discover_script_modules(root)
     known_modules = set(modules.keys())
+    all_traversal_modules = known_modules | set(bridge_modules.keys()) | set(script_modules.keys())
     entrypoints = _discover_entrypoints(root)
     hook_files, _ = _discover_registered_hooks(root)
     rust_dir = root / "crates" / "fractalpus-cul" / "src"
@@ -793,22 +869,25 @@ def run_borax_stub_audit(repo_root: Path) -> BoraxAuditReport:
     ):
         raise ValueError(f"Audit target yielded zero scannable files: {raw_root}")
 
-    # Parse all production modules once
+    # Parse all production modules (and excluded bridge modules for BFS traversal) once
     module_trees: dict[str, ast.Module] = {}
     module_deps: dict[str, set[str]] = {}
-    for mod_name, mod_path in modules.items():
+    for mod_name, mod_path in {**bridge_modules, **script_modules, **modules}.items():
         tree = _parse_python(mod_path)
         if tree is None:
             module_deps[mod_name] = set()
             continue
-        module_trees[mod_name] = tree
+        if mod_name in known_modules:
+            module_trees[mod_name] = tree
         raw = _collect_non_type_checking_imports(tree, mod_name)
-        module_deps[mod_name] = _resolve_fractalpus_targets(raw, known_modules)
+        module_deps[mod_name] = _resolve_fractalpus_targets(raw, all_traversal_modules)
 
     # Build reachability and importer maps from real production entrypoints
     importers_map: dict[str, set[str]] = {m: set() for m in known_modules}
     live_entrypoints_map: dict[str, set[str]] = {m: set() for m in known_modules}
     reachable: set[str] = set()
+    all_reachable: set[str] = set()
+    traversal_live_entrypoints: dict[str, set[str]] = {}
 
     for ep in entrypoints:
         ep_rel = _rel_posix(root, ep)
@@ -817,27 +896,52 @@ def run_borax_stub_audit(repo_root: Path) -> BoraxAuditReport:
             continue
         ep_mod = _path_to_module_name(root, ep)
         raw = _collect_non_type_checking_imports(tree, ep_mod)
-        direct_targets = _resolve_fractalpus_targets(raw, known_modules)
+        direct_targets = _resolve_fractalpus_targets(raw, all_traversal_modules)
 
+        if ep_mod in all_traversal_modules:
+            all_reachable.add(ep_mod)
+            traversal_live_entrypoints.setdefault(ep_mod, set()).add(ep_rel)
         if ep_mod in known_modules:
             reachable.add(ep_mod)
             live_entrypoints_map[ep_mod].add(ep_rel)
 
         queue: deque[str] = deque(sorted(direct_targets))
-        visited_ep: set[str] = set()
+        visited_ep: set[str] = set(direct_targets)
         for t in direct_targets:
-            importers_map[t].add(ep_rel)
-            if t not in visited_ep:
-                visited_ep.add(t)
+            if t in known_modules:
+                importers_map[t].add(ep_rel)
         while queue:
             cur = queue.popleft()
-            reachable.add(cur)
-            live_entrypoints_map[cur].add(ep_rel)
+            all_reachable.add(cur)
+            traversal_live_entrypoints.setdefault(cur, set()).add(ep_rel)
+            if cur in known_modules:
+                reachable.add(cur)
+                live_entrypoints_map[cur].add(ep_rel)
             for dep in sorted(module_deps.get(cur, set())):
-                importers_map[dep].add(cur)
+                if dep in known_modules:
+                    importers_map[dep].add(cur)
                 if dep not in visited_ep:
                     visited_ep.add(dep)
                     queue.append(dep)
+
+    # Follow load_plugin_script("<name>") in proxy shims to scripts/<name>.py
+    entrypoint_rels = {_rel_posix(root, ep) for ep in entrypoints}
+    for mod_name, tree in module_trees.items():
+        if mod_name in reachable:
+            continue
+        for script_name in _extract_proxy_script_targets(tree):
+            target_rel = f"scripts/{script_name}.py"
+            target_mod = f"scripts.{script_name}"
+            if target_rel in entrypoint_rels:
+                reachable.add(mod_name)
+                importers_map[mod_name].add(target_rel)
+                live_entrypoints_map[mod_name].add(target_rel)
+            elif target_mod in all_reachable:
+                reachable.add(mod_name)
+                importers_map[mod_name].add(target_rel)
+                live_entrypoints_map[mod_name].update(
+                    traversal_live_entrypoints.get(target_mod, set())
+                )
 
     alarms: list[BoraxAlarm] = []
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
+import contextlib
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -195,6 +196,97 @@ def _is_expired(expires_utc: str, now: datetime | None = None) -> bool:
         return True
     ref = now if now is not None else _utc_now()
     return ref >= exp
+
+
+def _latency_ms(start_iso: str | None, end_iso: str | None) -> float | None:
+    if not start_iso or not end_iso:
+        return None
+    try:
+        delta = (_parse_utc(end_iso) - _parse_utc(start_iso)).total_seconds() * 1000.0
+    except ValueError:
+        return None
+    return max(0.0, round(delta, 3))
+
+
+def _resolve_routing_ledger_path(state_path: Path, ledger_path: Path | str | None = None) -> Path:
+    if ledger_path is not None:
+        return Path(ledger_path)
+    if state_path.parent.name == ".ops":
+        return state_path.parent / "routing_ledger.jsonl"
+    return state_path.parent / ".ops" / "routing_ledger.jsonl"
+
+
+def _append_routing_ledger(path: Path, entry: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(dict(entry), ensure_ascii=True) + "\n"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(line)
+        handle.flush()
+
+
+def _make_org_bus_wake_callback(
+    *,
+    timeout: float = 5.0,
+    inbox_dir: Path | str | None = None,
+) -> Callable[[WakeDelivery], dict[str, Any]]:
+    """Build a wake callback that dispatches live wake messages via org_bus."""
+
+    def _callback(delivery: WakeDelivery) -> dict[str, Any]:
+        try:
+            try:
+                import org_bus as _org_bus  # type: ignore[import-not-found]
+            except ImportError:
+                from scripts import org_bus as _org_bus  # type: ignore[no-redef]
+            message = (
+                f"[jev_watch] watch_id={delivery.watch_id} delivery_id={delivery.delivery_id} "
+                f"outcome={delivery.outcome} transition={delivery.transition} "
+                f"evidence_ref={delivery.evidence_ref} revision={delivery.evidence_revision}"
+            )
+            resp = _org_bus.send_conversation_message(
+                delivery.subscriber,
+                message,
+                timeout=timeout,
+                inbox_dir=inbox_dir,
+            )
+            resp_map = dict(resp) if isinstance(resp, Mapping) else {"result": str(resp)}
+            transport = str(resp_map.get("transport") or "org_bus")
+            queued = bool(resp_map.get("queued") is True or resp_map.get("fallback_used") is True)
+            sent = bool(resp_map.get("sent") is True)
+            if queued:
+                status = "queued"
+            elif sent:
+                status = "dispatched"
+            else:
+                status = str(resp_map.get("status") or "failed")
+            dispatch_id = str(
+                resp_map.get("dispatch_id")
+                or resp_map.get("message_id")
+                or resp_map.get("id")
+                or (f"orgbus-{delivery.delivery_id}" if (sent or queued) else "")
+            )
+            receipt: dict[str, Any] = {
+                "transport": transport,
+                "status": status,
+                "target_cid": delivery.subscriber,
+                "dispatch_id": dispatch_id or None,
+                "sent": sent,
+                "queued": queued,
+            }
+            if status == "failed":
+                receipt["error"] = _redact_text(str(resp_map.get("error") or "org_bus_send_failed"))
+            return receipt
+        except Exception as exc:
+            return {
+                "transport": "org_bus",
+                "status": "failed",
+                "target_cid": delivery.subscriber,
+                "dispatch_id": None,
+                "sent": False,
+                "queued": False,
+                "error": _redact_text(str(exc)),
+            }
+
+    return _callback
 
 
 def _deadline_bucket(expires_utc: str) -> int:
@@ -491,12 +583,14 @@ class WatchService:
         self,
         state_path: Path | str,
         *,
-        wake_callback: Callable[[WakeDelivery], None] | None = None,
+        wake_callback: Callable[[WakeDelivery], Any] | None = None,
         config_loader_fn: Callable[[], dict[str, Any]] | None = None,
+        ledger_path: Path | str | None = None,
     ) -> None:
         self.state_path = Path(state_path)
         self._wake_callback = wake_callback
         self._config_loader_fn = config_loader_fn
+        self._ledger_path = Path(ledger_path) if ledger_path is not None else None
         self._lock = threading.RLock()
         self._state = self._load_state()
 
@@ -515,6 +609,42 @@ class WatchService:
 
     def _persist(self) -> None:
         _atomic_write_json(self.state_path, self._state)
+
+    @contextlib.contextmanager
+    def _file_lock(self, timeout_s: float = 5.0) -> Any:
+        """Cross-process exclusive lock file beside ``self.state_path``."""
+        lock_path = self.state_path.with_name(f"{self.state_path.name}.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + timeout_s
+        fd: int | None = None
+        while True:
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, f"{os.getpid()}\n".encode("ascii", errors="replace"))
+                break
+            except FileExistsError:
+                try:
+                    age = time.time() - lock_path.stat().st_mtime
+                    if age > 30.0:
+                        lock_path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    continue
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"timed out acquiring state lock: {lock_path}")
+                time.sleep(0.01)
+        try:
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _resolve_config(self) -> dict[str, Any]:
         if self._config_loader_fn is not None:
@@ -725,6 +855,7 @@ class WatchService:
         if dedup_key in self._state["dedup_keys"]:
             return None
         delivery_id = self._make_delivery_id(watch_id, evidence_revision, transition)
+        now_iso = _utc_now_iso()
         rec = {
             "delivery_id": delivery_id,
             "watch_id": watch_id,
@@ -736,7 +867,15 @@ class WatchService:
             "answer": answer,
             "verification_state": verification_state,
             "acked": False,
-            "created_utc": _utc_now_iso(),
+            "created_utc": now_iso,
+            "matched_at_utc": now_iso,
+            "wake_dispatched_at_utc": None,
+            "wake_dispatch_receipt": None,
+            "wake_status": "pending",
+            "wake_error": None,
+            "acked_at_utc": None,
+            "wake_latency_ms": None,
+            "ack_latency_ms": None,
         }
         self._state["deliveries"][delivery_id] = rec
         self._state["dedup_keys"].append(dedup_key)
@@ -1311,21 +1450,116 @@ class WatchService:
             self._persist()
 
         if self._wake_callback is not None:
+            ledger_path = _resolve_routing_ledger_path(self.state_path, self._ledger_path)
             for delivery in deliveries_to_emit:
-                self._wake_callback(delivery)
+                dispatched_at = _utc_now_iso()
+                cb_exc: Exception | None = None
+                try:
+                    cb_result = self._wake_callback(delivery)
+                except Exception as exc:
+                    cb_exc = exc
+                    err_text = _redact_text(str(exc))
+                    wake_status = "failed"
+                    wake_error: str | None = err_text
+                    receipt: dict[str, Any] = {
+                        "transport": "callback",
+                        "status": "failed",
+                        "error": err_text,
+                        "dispatch_id": None,
+                    }
+                else:
+                    if isinstance(cb_result, Mapping):
+                        receipt = dict(cb_result)
+                        raw_status = str(receipt.get("status") or "").strip().lower()
+                        if raw_status in ("failed", "error") or receipt.get("ok") is False:
+                            wake_status = "failed"
+                            wake_error = _redact_text(str(receipt.get("error") or "wake_failed"))
+                        else:
+                            wake_status = str(receipt.get("status") or "dispatched")
+                            wake_error = None
+                    else:
+                        wake_status = "dispatched"
+                        wake_error = None
+                        receipt = {
+                            "transport": "callback",
+                            "status": "dispatched",
+                            "dispatch_id": f"cb-{delivery.delivery_id}",
+                        }
+
+                with self._lock, self._file_lock():
+                    disk_state = self._load_state()
+                    rec = disk_state["deliveries"].get(delivery.delivery_id)
+                    if rec is None:
+                        rec = self._state["deliveries"].get(delivery.delivery_id)
+                        if rec is not None:
+                            disk_state["deliveries"][delivery.delivery_id] = dict(rec)
+                            rec = disk_state["deliveries"][delivery.delivery_id]
+                    if rec is not None:
+                        matched_at = rec.get("matched_at_utc") or rec.get("created_utc")
+                        if matched_at and _parse_utc(dispatched_at) < _parse_utc(matched_at):
+                            dispatched_at = matched_at
+                        rec["wake_dispatched_at_utc"] = dispatched_at
+                        rec["wake_dispatch_receipt"] = receipt
+                        rec["wake_status"] = wake_status
+                        rec["wake_error"] = wake_error
+                        rec["wake_latency_ms"] = _latency_ms(matched_at, dispatched_at)
+                        self._state = disk_state
+                        self._persist()
+                        _append_routing_ledger(
+                            ledger_path,
+                            {
+                                "event": "wake_dispatch",
+                                "delivery_id": delivery.delivery_id,
+                                "watch_id": delivery.watch_id,
+                                "subscriber": delivery.subscriber,
+                                "matched_at_utc": matched_at,
+                                "wake_dispatched_at_utc": dispatched_at,
+                                "wake_status": wake_status,
+                                "wake_error": wake_error,
+                                "wake_dispatch_receipt": receipt,
+                                "wake_latency_ms": rec["wake_latency_ms"],
+                                "acked": bool(rec.get("acked", False)),
+                            },
+                        )
+                if cb_exc is not None:
+                    raise cb_exc
 
         return deliveries_to_emit
 
     def ack_delivery(self, delivery_id: str, *, principal: str) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._file_lock():
+            if self.state_path.exists():
+                self._state = self._load_state()
             rec = self._state["deliveries"].get(delivery_id)
             if rec is None:
                 raise KeyError(f"delivery not found: {delivery_id}")
             watch = self._state["watches"].get(rec["watch_id"])
             if watch is None or watch.get("principal") != principal:
                 raise PermissionError(f"principal mismatch for delivery {delivery_id}")
+            acked_at = _utc_now_iso()
+            base_ts = rec.get("wake_dispatched_at_utc") or rec.get("matched_at_utc") or rec.get("created_utc")
+            if base_ts and _parse_utc(acked_at) < _parse_utc(base_ts):
+                acked_at = base_ts
             rec["acked"] = True
+            rec["acked_at_utc"] = acked_at
+            rec["ack_latency_ms"] = _latency_ms(base_ts, acked_at)
             self._persist()
+            ledger_path = _resolve_routing_ledger_path(self.state_path, self._ledger_path)
+            _append_routing_ledger(
+                ledger_path,
+                {
+                    "event": "delivery_ack",
+                    "delivery_id": delivery_id,
+                    "watch_id": rec["watch_id"],
+                    "subscriber": rec["subscriber"],
+                    "matched_at_utc": rec.get("matched_at_utc"),
+                    "wake_dispatched_at_utc": rec.get("wake_dispatched_at_utc"),
+                    "acked_at_utc": acked_at,
+                    "wake_latency_ms": rec.get("wake_latency_ms"),
+                    "ack_latency_ms": rec["ack_latency_ms"],
+                    "acked": True,
+                },
+            )
             return json.loads(json.dumps(rec))
 
     def replay_pending(self, *, max_items: int = 50) -> list[WakeDelivery]:
@@ -1374,6 +1608,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ing = sub.add_parser("ingest", parents=[state_parent], help="Ingest an event JSON payload or file path")
     p_ing.add_argument("--event", "--event-json", dest="event_json", required=True, help="Event JSON string or file path")
     p_ing.add_argument("--live", action="store_true")
+    p_ing.add_argument(
+        "--wake-transport",
+        choices=("none", "org_bus"),
+        default=None,
+        help="Wake delivery transport (defaults to org_bus with --live, none otherwise)",
+    )
 
     p_ack = sub.add_parser("ack", parents=[state_parent], help="Acknowledge a wake delivery")
     p_ack.add_argument("--delivery-id", required=True)
@@ -1395,7 +1635,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         code = exc.code if isinstance(exc.code, int) else 2
         return code
 
-    service = WatchService(args.state)
+    wake_callback: Callable[[WakeDelivery], Any] | None = None
+    if args.command == "ingest":
+        selected_transport = args.wake_transport
+        if selected_transport is None:
+            selected_transport = "org_bus" if bool(args.live) else "none"
+        if selected_transport == "org_bus":
+            wake_callback = _make_org_bus_wake_callback()
+    service = WatchService(args.state, wake_callback=wake_callback)
     try:
         if args.command == "register":
             raw_arg = args.spec_json

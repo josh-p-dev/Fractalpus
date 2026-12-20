@@ -14,10 +14,12 @@ import argparse
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -36,6 +38,8 @@ except ImportError:
     import jev_adapter  # type: ignore[no-redef]
 
 DEFAULT_MODEL = jev_adapter.DEFAULT_MODEL
+DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
+DEFAULT_INPUT_USD_PER_MTOK = 0.04
 MAX_QUESTION_CONTEXT_CHARS = 24000
 MAX_REQUEST_CONTEXT_CHARS = 48000
 DEFAULT_TILE_MAX_CHARS = 12000
@@ -750,17 +754,139 @@ def search_file(
     return search_haystack(text, query, path=str(target), **kwargs)
 
 
+def estimate_usd_cost(
+    input_tokens: int | None,
+    *,
+    usd_per_mtok: float = DEFAULT_INPUT_USD_PER_MTOK,
+) -> float:
+    """Deterministically estimate USD input cost for a tile-search run."""
+    if input_tokens is None or isinstance(input_tokens, bool) or input_tokens <= 0:
+        return 0.0
+    return round((int(input_tokens) / 1_000_000.0) * float(usd_per_mtok), 8)
+
+
+def _append_ledger_record(ledger_path: str | Path | None, record: Mapping[str, Any]) -> bool:
+    """Append a compact JSONL telemetry record; safe no-op on ``OSError``."""
+    if ledger_path is None:
+        return False
+    target = Path(ledger_path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(dict(record), allow_nan=False, sort_keys=True) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+_REPO_SKIP_DIRS = {".git", ".ops", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
+_REPO_ALLOWED_EXTS = {
+    ".py", ".md", ".txt", ".json", ".jsonl", ".yaml", ".yml", ".toml",
+    ".ini", ".cfg", ".sh", ".ps1", ".js", ".ts", ".tsx", ".jsx", ".css",
+    ".html", ".sql", ".csv",
+}
+_SENSITIVE_NAME_TOKENS = (
+    "secret", "credential", "credentials", "id_rsa", "id_ed25519",
+    ".pem", ".key", ".p12", ".pfx", "token",
+)
+
+
+def _is_sensitive_repo_path(rel_posix: str) -> bool:
+    """Return True for sensitive or runtime-local paths excluded from repo search."""
+    parts = [p.lower() for p in rel_posix.split("/") if p]
+    if any(p in _REPO_SKIP_DIRS for p in parts):
+        return True
+    name = parts[-1] if parts else ""
+    if name == ".env" or name.startswith(".env."):
+        return True
+    if any(tok in name for tok in _SENSITIVE_NAME_TOKENS):
+        return True
+    return False
+
+
+def _collect_repo_files(
+    repo_dir: Path,
+    max_files: int = 200,
+    max_bytes_per_file: int = 64000,
+) -> list[tuple[str, str]]:
+    """Collect bounded ``(rel_posix_path, text)`` pairs from approved repo files."""
+    candidates: list[Path] = []
+    tracked_ok = False
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "-z"],
+            cwd=repo_dir,
+            capture_output=True,
+            check=False,
+            timeout=5.0,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            tracked_ok = True
+            for raw_rel in sorted(proc.stdout.split(b"\x00")):
+                if not raw_rel:
+                    continue
+                rel_str = raw_rel.decode("utf-8", errors="ignore")
+                if _is_sensitive_repo_path(rel_str):
+                    continue
+                candidates.append(repo_dir / rel_str)
+    except (OSError, subprocess.SubprocessError):
+        tracked_ok = False
+
+    if not tracked_ok:
+        for fpath in sorted(repo_dir.rglob("*")):
+            if not fpath.is_file():
+                continue
+            try:
+                rel = fpath.relative_to(repo_dir).as_posix()
+            except ValueError:
+                continue
+            if _is_sensitive_repo_path(rel):
+                continue
+            if fpath.suffix.lower() not in _REPO_ALLOWED_EXTS:
+                continue
+            candidates.append(fpath)
+
+    items: list[tuple[str, str]] = []
+    for fpath in candidates:
+        if len(items) >= max_files:
+            break
+        if not fpath.is_file():
+            continue
+        try:
+            rel = fpath.relative_to(repo_dir).as_posix()
+            if _is_sensitive_repo_path(rel):
+                continue
+            with fpath.open("rb") as fh:
+                raw = fh.read(max_bytes_per_file)
+            if b"\x00" in raw:
+                continue
+            items.append((rel, raw.decode("utf-8", errors="replace")))
+        except OSError:
+            continue
+    return items
+
+
+def _collect_repo_text(repo_dir: Path, max_files: int = 200, max_bytes_per_file: int = 64000) -> str:
+    """Collect a bounded concatenation of text files from a repository directory."""
+    items = _collect_repo_files(repo_dir, max_files=max_files, max_bytes_per_file=max_bytes_per_file)
+    return "".join(f"=== {rel} ===\n{text}\n" for rel, text in items)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jev_tile_search",
-        description="Semantic needle-in-a-haystack search over logs, diffs, and tool spools.",
+        description="Semantic needle-in-a-haystack search over repos, logs, diffs, and tool spools.",
     )
-    parser.add_argument("path", help="Path to text file, diff, log, or .ops/tool_spools/*.txt")
+    parser.add_argument("path", nargs="?", default=None, help="Path to text file, diff, log, or .ops/tool_spools/*.txt")
+    parser.add_argument("--repo", default=None, help="Repository directory to scan for needles")
+    parser.add_argument("--diff", default=None, help="Path to unified diff file")
+    parser.add_argument("--spool", default=None, help="Path to tool spool file")
     parser.add_argument("--query", "-q", required=True, help="Query terms or question to locate")
-    parser.add_argument("--max-requests", type=int, default=16, help="Max Jev API requests")
-    parser.add_argument("--max-tokens", type=int, default=64000, help="Max input tokens")
-    parser.add_argument("--max-seconds", type=float, default=30.0, help="Max wall-clock seconds")
+    parser.add_argument("--max-requests", "--budget-requests", dest="max_requests", type=int, default=16, help="Max Jev API requests")
+    parser.add_argument("--max-tokens", "--budget-tokens", dest="max_tokens", type=int, default=64000, help="Max input tokens")
+    parser.add_argument("--max-seconds", "--budget-seconds", dest="max_seconds", type=float, default=30.0, help="Max wall-clock seconds")
     parser.add_argument("--top-k", type=int, default=5, help="Max citations to return")
+    parser.add_argument("--ledger", default=None, help="Path to routing_ledger.jsonl (default: <repo>/.ops/routing_ledger.jsonl)")
     parser.add_argument("--offline", action="store_true", help="Force deterministic offline mode")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     return parser
@@ -768,22 +894,107 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    t0 = time.monotonic()
     budget = SearchBudget(
         max_requests=args.max_requests,
         max_tokens=args.max_tokens,
         max_seconds=args.max_seconds,
     )
-    result = search_file(
-        args.path,
-        args.query,
-        budget=budget,
-        live=False if args.offline else None,
-        top_k=args.top_k,
-    )
-    if args.json:
-        print(json.dumps(result.to_dict(), indent=2))
+    live_flag: bool | None = False if args.offline else None
+
+    if args.repo:
+        repo_path = Path(args.repo)
+        repo_files = _collect_repo_files(repo_path)
+        all_citations: list[Citation] = []
+        total_requests = 0
+        total_tokens = 0
+        total_tiles_scanned = 0
+        total_tiles_total = 0
+        status = "ok"
+        fallback_reason: str | None = None
+        for rel, ftext in repo_files:
+            rem_req = max(0, budget.max_requests - total_requests)
+            rem_tok = max(0, budget.max_tokens - total_tokens)
+            if rem_req <= 0 or rem_tok <= 0:
+                status = "budget_exhausted"
+                break
+            sub_budget = SearchBudget(
+                max_requests=rem_req,
+                max_tokens=rem_tok,
+                max_seconds=max(0.0, budget.max_seconds - (time.monotonic() - t0)),
+            )
+            sub_res = search_haystack(
+                ftext,
+                args.query,
+                path=rel,
+                budget=sub_budget,
+                live=live_flag,
+                top_k=args.top_k,
+            )
+            all_citations.extend(sub_res.citations)
+            total_requests += sub_res.requests_used
+            total_tokens += sub_res.tokens_used
+            total_tiles_scanned += sub_res.tiles_scanned
+            total_tiles_total += sub_res.tiles_total
+            if sub_res.fallback_reason and not fallback_reason:
+                fallback_reason = sub_res.fallback_reason
+            if sub_res.status == "budget_exhausted":
+                status = "budget_exhausted"
+                break
+        all_citations.sort(key=lambda c: (-c.score, c.path, c.line_start))
+        result = SearchResult(
+            query=args.query,
+            status=status,
+            citations=tuple(all_citations[: max(1, args.top_k)]),
+            tiles_total=total_tiles_total,
+            tiles_scanned=total_tiles_scanned,
+            requests_used=total_requests,
+            tokens_used=total_tokens,
+            elapsed_seconds=round(time.monotonic() - t0, 4),
+            fallback_reason=fallback_reason,
+        )
+        default_ledger = repo_path / DEFAULT_LEDGER_PATH
     else:
-        print(f"status={result.status} abstained={result.abstained} tiles={result.tiles_scanned}")
+        target = args.diff or args.spool or args.path
+        if not target:
+            print("error: provide a positional path or one of --repo, --diff, --spool", file=sys.stderr)
+            return 2
+        result = search_file(
+            target,
+            args.query,
+            budget=budget,
+            live=live_flag,
+            top_k=args.top_k,
+        )
+        default_ledger = DEFAULT_LEDGER_PATH
+
+    latency_ms = int(round((time.monotonic() - t0) * 1000.0))
+    usd_cost = estimate_usd_cost(result.tokens_used)
+    ledger_target = Path(args.ledger) if args.ledger else default_ledger
+    _append_ledger_record(ledger_target, {
+        "record_type": "jev_tile_search",
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "query": result.query,
+        "status": result.status,
+        "fallback_reason": result.fallback_reason,
+        "tiles_scanned": result.tiles_scanned,
+        "tiles_zoomed": result.tiles_zoomed,
+        "requests_used": result.requests_used,
+        "input_tokens": result.tokens_used,
+        "latency_ms": latency_ms,
+        "estimated_usd_cost": usd_cost,
+        "abstained": result.abstained,
+        "citation_count": len(result.citations),
+    })
+
+    if args.json:
+        payload = result.to_dict()
+        payload["latency_ms"] = latency_ms
+        payload["input_tokens"] = result.tokens_used
+        payload["estimated_usd_cost"] = usd_cost
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"status={result.status} abstained={result.abstained} tiles={result.tiles_scanned} cost=${usd_cost:.8f}")
         for cit in result.citations:
             print(f"  {cit.format()} ({cit.score:.2f}) {cit.snippet}")
     return 0

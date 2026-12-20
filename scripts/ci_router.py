@@ -14,11 +14,14 @@ Stdlib-only helper for chief_of_staff:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 DEFAULT_GH_TIMEOUT_SECONDS = 30
 DEFAULT_EXCERPT_LINES = 25
@@ -115,11 +118,12 @@ def load_manifest(path: Path) -> dict[str, Any]:
 def load_state(path: Path | None) -> dict[str, Any]:
     """Load persisted failure-strike state, or return an empty default."""
     if path is None or not path.exists():
-        return {"strikes": {}, "wave_merged_notified": False}
+        return {"strikes": {}, "seen_attempts": {}, "wave_merged_notified": False}
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        return {"strikes": {}, "wave_merged_notified": False}
+        return {"strikes": {}, "seen_attempts": {}, "wave_merged_notified": False}
     data.setdefault("strikes", {})
+    data.setdefault("seen_attempts", {})
     data.setdefault("wave_merged_notified", False)
     return data
 
@@ -151,6 +155,36 @@ def _extract_run_id(check: dict[str, Any]) -> str | None:
     return None
 
 
+def _attempt_fingerprint(check: dict[str, Any]) -> str:
+    """Derive a stable attempt identity for a check run/execution."""
+    raw_url = str(check.get("detailsUrl") or check.get("targetUrl") or "").strip()
+    if raw_url:
+        run_match = re.search(r"/runs/(\d+)", raw_url)
+        job_match = re.search(r"/(?:jobs|job)/(\d+)", raw_url)
+        if run_match and job_match:
+            return f"run:{run_match.group(1)}:job:{job_match.group(1)}"
+        if run_match:
+            return f"run:{run_match.group(1)}"
+        parsed = urlparse(raw_url)
+        normalized = f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+        if parsed.query:
+            normalized = f"{normalized}?{parsed.query}"
+        if normalized:
+            return normalized
+
+    for key in ("runId", "databaseId", "id"):
+        val = check.get(key)
+        if val is not None and str(val).strip():
+            return f"{key}:{str(val).strip()}"
+
+    for key in ("startedAt", "completedAt"):
+        val = check.get(key)
+        if val is not None and str(val).strip():
+            return f"{key}:{str(val).strip()}"
+
+    return "unknown-attempt"
+
+
 def fetch_pr_status(
     pr_number: int,
     repo: str | None = None,
@@ -158,7 +192,7 @@ def fetch_pr_status(
     runner: RunnerFn = default_runner,
 ) -> dict[str, Any]:
     """Fetch PR state and statusCheckRollup via ``gh pr view`` with bounded timeout."""
-    cmd = ["gh", "pr", "view", str(pr_number), "--json", "number,state,headRefName,statusCheckRollup,url"]
+    cmd = ["gh", "pr", "view", str(pr_number), "--json", "number,state,headRefName,headRefOid,statusCheckRollup,url"]
     if repo:
         cmd.extend(["--repo", repo])
     proc = runner(cmd, timeout)
@@ -206,6 +240,7 @@ def route_wave_ci(
     wave = str(manifest.get("wave") or "unknown-wave")
     pr_entries = manifest.get("prs") or []
     strikes: dict[str, int] = state.setdefault("strikes", {})
+    seen_attempts: dict[str, bool] = state.setdefault("seen_attempts", {})
 
     pr_results: list[dict[str, Any]] = []
     l1_routes: list[dict[str, Any]] = []
@@ -242,7 +277,12 @@ def route_wave_ci(
 
         if not failing:
             # Never fetch logs on passing or pending PRs.
-            status = "pending" if pending else "passing"
+            if pending:
+                status = "pending"
+            elif passing:
+                status = "passing"
+            else:
+                status = "pending"
             pr_results.append(
                 {
                     "pr": pr_number,
@@ -256,13 +296,19 @@ def route_wave_ci(
             )
             continue
 
+        head_sha = str(pr_data.get("headRefOid") or "")
         logs_fetched = 0
         for check in failing:
             check_name = _check_name(check)
             run_id = _extract_run_id(check)
+            attempt_fingerprint = _attempt_fingerprint(check)
+            attempt_key = f"pr:{pr_number}:sha:{head_sha}:check:{check_name}:attempt:{attempt_fingerprint}"
             strike_key = f"pr:{pr_number}:{check_name}"
-            strikes[strike_key] = int(strikes.get(strike_key, 0)) + 1
-            strike_count = strikes[strike_key]
+            is_new_attempt = attempt_key not in seen_attempts
+            if is_new_attempt:
+                seen_attempts[attempt_key] = True
+                strikes[strike_key] = int(strikes.get(strike_key, 0)) + 1
+            strike_count = int(strikes.get(strike_key, 0))
 
             if run_id:
                 raw_log = fetch_failing_log(run_id, repo=repo, timeout=timeout, runner=runner)
@@ -278,12 +324,14 @@ def route_wave_ci(
                 "branch": branch,
                 "check": check_name,
                 "run_id": run_id,
+                "head_sha": head_sha,
+                "attempt_fingerprint": attempt_fingerprint,
                 "strike_count": strike_count,
                 "excerpt": excerpt,
             }
             l1_routes.append(route_payload)
 
-            if strike_count >= STRIKE_ESCALATION_THRESHOLD:
+            if is_new_attempt and strike_count >= STRIKE_ESCALATION_THRESHOLD:
                 l0_wakes.append(
                     {
                         "reason": "two_strike_escalation",
@@ -292,6 +340,8 @@ def route_wave_ci(
                         "branch": branch,
                         "owner_l1": owner_l1,
                         "check": check_name,
+                        "head_sha": head_sha,
+                        "attempt_fingerprint": attempt_fingerprint,
                         "strike_count": strike_count,
                         "excerpt": excerpt,
                     }
@@ -329,6 +379,171 @@ def route_wave_ci(
     }
 
 
+_HIGH_RISK_EXACT = {
+    "scripts/config_loader.py",
+    "scripts/live_activation_verify.py",
+    "scripts/fractalpus_cli.py",
+    "pyproject.toml",
+}
+_HIGH_RISK_PREFIXES = (
+    "hooks/",
+    "scripts/org_bus",
+    ".github/workflows/",
+    "fractalpus/",
+)
+_DOCS_ASSET_PREFIXES = ("docs/", "assets/", "skills/", "pcp/", "rules/")
+
+
+def _normalize_repo_path(path_str: str) -> str:
+    p = path_str.strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def _is_high_risk_path(posix_path: str) -> bool:
+    if posix_path in _HIGH_RISK_EXACT:
+        return True
+    return any(posix_path.startswith(prefix) for prefix in _HIGH_RISK_PREFIXES)
+
+
+def _scan_tests_for_module(tests_dir: Path, module_name: str) -> list[str]:
+    """Return sorted repo-relative test files referencing ``module_name``."""
+    matched: list[str] = []
+    if not tests_dir.is_dir():
+        return matched
+
+    py_file_ref = f"{module_name}.py"
+    dotted_ref = f"scripts.{module_name}"
+
+    for test_path in sorted(tests_dir.glob("test_*.py")):
+        try:
+            source = test_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+
+        if module_name not in source:
+            continue
+
+        found = py_file_ref in source
+        if not found:
+            try:
+                tree = ast.parse(source, filename=str(test_path))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            if alias.name == module_name or alias.name == dotted_ref:
+                                found = True
+                                break
+                    elif isinstance(node, ast.ImportFrom):
+                        mod = node.module or ""
+                        if mod == module_name or mod == dotted_ref:
+                            found = True
+                            break
+                        if mod == "scripts" and any(alias.name == module_name for alias in node.names):
+                            found = True
+                            break
+                    if found:
+                        break
+            except SyntaxError:
+                pass
+
+        if found:
+            matched.append(f"tests/{test_path.name}")
+
+    return matched
+
+
+def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> dict[str, Any]:
+    """Select minimal impacted pytest targets for a set of changed repo-relative paths."""
+    root = Path(repo_root)
+    normalized: list[str] = []
+    seen_files: set[str] = set()
+    for raw in changed_files:
+        norm = _normalize_repo_path(raw)
+        if norm and norm not in seen_files:
+            seen_files.add(norm)
+            normalized.append(norm)
+
+    if not normalized:
+        return {
+            "full_matrix_required": True,
+            "reason": "No changed files detected; defaulting to full test matrix.",
+            "changed_files": [],
+            "pytest_targets": ["tests"],
+            "high_risk_matches": [],
+        }
+
+    high_risk_matches = [p for p in normalized if _is_high_risk_path(p)]
+    if high_risk_matches:
+        return {
+            "full_matrix_required": True,
+            "reason": f"High-risk core files changed: {', '.join(high_risk_matches)}",
+            "changed_files": normalized,
+            "pytest_targets": ["tests"],
+            "high_risk_matches": high_risk_matches,
+        }
+
+    targets: set[str] = set()
+    tests_dir = root / "tests"
+    showcase_test = tests_dir / "test_svg_readme_showcase.py"
+
+    for path_str in normalized:
+        if path_str.startswith("tests/test_") and path_str.endswith(".py"):
+            if (root / path_str).is_file():
+                targets.add(path_str)
+            continue
+
+        if path_str.startswith("scripts/") and path_str.endswith(".py"):
+            rel_in_scripts = path_str[len("scripts/") :]
+            if "/" not in rel_in_scripts:
+                module_name = rel_in_scripts[: -len(".py")]
+                targets.update(_scan_tests_for_module(tests_dir, module_name))
+            continue
+
+        if (
+            path_str == "README.md"
+            or path_str.endswith(".svg")
+            or any(path_str.startswith(prefix) for prefix in _DOCS_ASSET_PREFIXES)
+        ):
+            if showcase_test.is_file():
+                targets.add("tests/test_svg_readme_showcase.py")
+
+    if not targets:
+        return {
+            "full_matrix_required": False,
+            "reason": "No specific test files matched; falling back to tests directory.",
+            "changed_files": normalized,
+            "pytest_targets": ["tests"],
+            "high_risk_matches": [],
+        }
+
+    return {
+        "full_matrix_required": False,
+        "reason": f"Scoped change matched {len(targets)} test file(s).",
+        "changed_files": normalized,
+        "pytest_targets": sorted(targets),
+        "high_risk_matches": [],
+    }
+
+
+def _git_changed_files(
+    repo_root: Path,
+    base: str,
+    head: str,
+    runner: RunnerFn = default_runner,
+    timeout: int = DEFAULT_GH_TIMEOUT_SECONDS,
+) -> list[str]:
+    cmd = ["git", "-C", str(repo_root), "diff", "--name-only", f"{base}...{head}"]
+    proc = runner(cmd, timeout)
+    if proc.returncode != 0:
+        fallback_cmd = ["git", "-C", str(repo_root), "diff", "--name-only", base, head]
+        proc = runner(fallback_cmd, timeout)
+        if proc.returncode != 0:
+            raise RuntimeError(f"git diff failed for {base}..{head}: {proc.stderr.strip() or proc.stdout.strip()}")
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
 def _parse_pr_arg(raw: str) -> dict[str, Any]:
     """Parse ``<pr>:<owner_l1>`` or ``<pr>:<branch>:<owner_l1>`` CLI argument."""
     parts = raw.split(":")
@@ -359,12 +574,50 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Subprocess timeout in seconds for gh calls (default: {DEFAULT_GH_TIMEOUT_SECONDS}).",
     )
     parser.add_argument("--notify-cmd", help="Optional command to invoke with JSON payload on stdin.")
+    parser.add_argument("--select-tests", action="store_true", help="Run diff-impact test selector and exit.")
+    parser.add_argument("--base", help="Base git ref for --select-tests.")
+    parser.add_argument("--head", default="HEAD", help="Head git ref for --select-tests (default: HEAD).")
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path("."),
+        help="Repository root for --select-tests (default: current directory).",
+    )
+    parser.add_argument(
+        "--changed-files",
+        nargs="*",
+        help="Explicit list of changed repo-relative paths for --select-tests.",
+    )
+    parser.add_argument(
+        "--github-output",
+        type=Path,
+        help="Optional GitHub Actions output file to append full_matrix_required and pytest_targets.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.select_tests:
+        if args.changed_files is not None:
+            changed = list(args.changed_files)
+        else:
+            if not args.base:
+                parser.error("--select-tests requires --base <ref> when --changed-files is not provided.")
+            changed = _git_changed_files(args.repo_root, args.base, args.head, timeout=args.timeout)
+
+        result = select_impacted_tests(args.repo_root, changed)
+        print(json.dumps(result, indent=2))
+
+        if args.github_output is not None:
+            args.github_output.parent.mkdir(parents=True, exist_ok=True)
+            with args.github_output.open("a", encoding="utf-8") as fh:
+                fh.write(f"full_matrix_required={'true' if result['full_matrix_required'] else 'false'}\n")
+                fh.write(f"pytest_targets={' '.join(result['pytest_targets'])}\n")
+
+        return 0
 
     if args.manifest:
         manifest = load_manifest(args.manifest)

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 800" width="1280" height="800" role="img" aria-labelledby="svg-title svg-desc">
-  <title id="svg-title">Fractalpus 4-Tier Strict Topology &amp; Wave 7 Control Plane Flywheel</title>
-  <desc id="svg-desc">Animated architecture diagram showing the strict L0 to L1 to L2 to L3 to Leaf fractal topology via fractalpus bus and /swarm, plus the closed Wave 7+ stage-gated control plane flywheel governed by the DETECTED to ACCELERATED ladder with preregistered revert on regress.</desc>
+  <title id="svg-title">Fractalpus 4-Tier Strict Topology &amp; v1.9.0+ Agent-Native Control Plane</title>
+  <desc id="svg-desc">Animated architecture diagram showing physics-bounded parallel fan-out across L0 to L1 to L2 to L3 to Leaf via fractalpus bus and /swarm, plus the v1.9.0+ Agent-Native Control Plane featuring sub-15ms AST SymbolGuard, SQLite-WAL BudgetLedger, 7.6 KB Live SSE Swarm Cockpit, and 1-Pass Astra Cap.</desc>
 
   <defs>
     <style>
@@ -210,13 +210,13 @@
     <circle cx="40" cy="44" r="2.4" fill="#ecfeff"/>
 
     <text x="58" y="47" class="sans" font-size="18.5" font-weight="800" fill="#f8fafc" letter-spacing="0.9">FRACTALPUS · 4-TIER STRICT TOPOLOGY</text>
-    <text x="58" y="67" class="mono" font-size="11.2" fill="#94a3b8" letter-spacing="0.2">v1.6.0 · Strict 4-Tier Topology · 5x8 DRY PCP Matrix · 14 Skills</text>
+    <text x="58" y="67" class="mono" font-size="11.2" fill="#94a3b8" letter-spacing="0.2">v1.9.0+ Agent-Native Control Plane · Physics-Bounded Parallel Fan-Out · 7.6 KB Live SSE Cockpit</text>
 
     <!-- Header amber/emerald pill badge -->
     <g transform="translate(978, 29)">
       <rect x="0" y="0" width="268" height="32" rx="16" fill="#172038" stroke="#fbbf24" stroke-width="1.2" stroke-opacity="0.78"/>
       <circle cx="18" cy="16" r="4" fill="#34d399" class="pulse-dot"/>
-      <text x="142" y="20" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#fde68a">l2_direct_edit_soft_limit: 0</text>
+      <text x="142" y="20" text-anchor="middle" class="mono" font-size="10.6" font-weight="700" fill="#fde68a">1-Pass Astra Cap · L2 edits: 0</text>
     </g>
 
     <line x1="28" y1="81" x2="1252" y2="81" stroke="#334155" stroke-width="1" stroke-opacity="0.65"/>
@@ -372,7 +372,7 @@
       <rect x="0" y="0" width="250" height="62" rx="12" fill="url(#cardSlate)" stroke="#e879f9" stroke-width="1.3" stroke-opacity="0.72"/>
       <text x="125" y="22" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#f472b6" letter-spacing="0.4">ASTRA PEER SNIPER</text>
       <text x="125" y="39" text-anchor="middle" class="mono" font-size="10.2" fill="#cbd5e1">gpt-6.3-astra · dual-family</text>
-      <text x="125" y="53" text-anchor="middle" class="mono" font-size="9.8" fill="#f9a8d4">read-only adversarial QA</text>
+      <text x="125" y="53" text-anchor="middle" class="mono" font-size="9.8" fill="#f9a8d4">1-Pass Astra Cap · read-only</text>
     </g>
   </g>
 
@@ -541,20 +541,20 @@
     </g>
   </g>
 
-  <!-- Clean unobstructed Mode A annotation between LEAF and Wave 7 panel -->
+  <!-- Clean unobstructed Mode A annotation between LEAF and Control Plane panel -->
   <g>
     <rect x="381" y="541" width="518" height="17" rx="8.5" fill="#0b1528" stroke="#38bdf8" stroke-width="0.8" stroke-opacity="0.45"/>
     <text x="640" y="553" text-anchor="middle" class="mono" font-size="9.4" fill="#7dd3fc">L3: Isolated Execution Conversations via fractalpus bus launch-one</text>
   </g>
 
-  <!-- ==================== REGION 2: WAVE 7 FLYWHEEL ==================== -->
-  <g id="wave7-flywheel">
+  <!-- ==================== REGION 2: V1.9.0+ CONTROL PLANE ==================== -->
+  <g id="v19-control-plane">
     <rect x="32" y="564" width="1216" height="172" rx="14" fill="url(#flywheelBg)" stroke="#28335c" stroke-width="1.5"/>
     <rect x="33" y="565" width="1214" height="170" rx="13" fill="none" stroke="url(#flywheelBorder)" stroke-width="0.9" stroke-opacity="0.75"/>
 
     <!-- Panel header -->
     <circle cx="58" cy="586" r="4" fill="#22d3ee" class="pulse-dot"/>
-    <text x="72" y="590" class="sans" font-size="11.5" font-weight="800" fill="#f1f5f9" letter-spacing="0.9">WAVE 7+ STAGE-GATED CONTROL PLANE FLYWHEEL</text>
+    <text x="72" y="590" class="sans" font-size="11.5" font-weight="800" fill="#f1f5f9" letter-spacing="0.9">v1.9.0+ AGENT-NATIVE CONTROL PLANE FLYWHEEL</text>
 
     <rect x="1038" y="575" width="186" height="20" rx="10" fill="#131c34" stroke="#8b5cf6" stroke-width="0.9" stroke-opacity="0.65"/>
     <text x="1131" y="588.5" text-anchor="middle" class="mono" font-size="9.5" fill="#c4b5fd">closed self-healing loop</text>
@@ -565,49 +565,49 @@
     <line x1="746" y1="646" x2="768" y2="646" stroke="#34d399" stroke-width="1.8" marker-end="url(#arrowEmerald)"/>
     <line x1="982" y1="646" x2="1004" y2="646" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrowSky)"/>
 
-    <!-- Card 1: Erlang/OTP Supervisor -->
+    <!-- Card 1: AST SymbolGuard -->
     <g transform="translate(62, 608)">
       <rect x="0" y="0" width="212" height="76" rx="11" fill="#0d1d2d" stroke="#22d3ee" stroke-width="1.3" stroke-opacity="0.82"/>
       <rect x="0" y="0" width="212" height="4" rx="2" fill="#22d3ee" fill-opacity="0.7"/>
-      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#67e8f9">Erlang/OTP Supervisor</text>
-      <text x="106" y="45" text-anchor="middle" class="mono" font-size="9.6" fill="#e2e8f0">org_bus_supervisor.py</text>
-      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#94a3b8">zero-token watchdog</text>
+      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#67e8f9">AST SymbolGuard</text>
+      <text x="106" y="45" text-anchor="middle" class="mono" font-size="9.6" fill="#e2e8f0">symbol_guard.py · &lt;15ms</text>
+      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#94a3b8">semantic AST shield</text>
     </g>
 
-    <!-- Card 2: Bi-Temporal Graveyard -->
+    <!-- Card 2: SQLite-WAL BudgetLedger -->
     <g transform="translate(298, 608)">
       <rect x="0" y="0" width="212" height="76" rx="11" fill="#171433" stroke="#a78bfa" stroke-width="1.3" stroke-opacity="0.82"/>
       <rect x="0" y="0" width="212" height="4" rx="2" fill="#a78bfa" fill-opacity="0.75"/>
-      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#c4b5fd">Bi-Temporal Graveyard</text>
-      <text x="106" y="45" text-anchor="middle" class="mono" font-size="9.6" fill="#e2e8f0">graveyard_graph.py</text>
-      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#94a3b8">scar injection</text>
+      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#c4b5fd">SQLite-WAL BudgetLedger</text>
+      <text x="106" y="45" text-anchor="middle" class="mono" font-size="9.6" fill="#e2e8f0">budget_ledger.py · ACID</text>
+      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#94a3b8">spend &amp; fan-out gate</text>
     </g>
 
-    <!-- Card 3: Immutable Contract Lock -->
+    <!-- Card 3: Physics-Bounded Fan-Out -->
     <g transform="translate(534, 608)">
       <rect x="0" y="0" width="212" height="76" rx="11" fill="#0d2320" stroke="#34d399" stroke-width="1.3" stroke-opacity="0.82"/>
       <rect x="0" y="0" width="212" height="4" rx="2" fill="#34d399" fill-opacity="0.75"/>
-      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#6ee7b7">Immutable Contract Lock</text>
+      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#6ee7b7">Physics-Bounded Fan-Out</text>
       <text x="106" y="45" text-anchor="middle" class="mono" font-size="9.6" fill="#e2e8f0">contract.sha256</text>
-      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#94a3b8">drift shield</text>
+      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#94a3b8">disjoint parallel waves</text>
     </g>
 
-    <!-- Card 4: Optimistic Merge Train -->
+    <!-- Card 4: Live SSE Swarm Cockpit -->
     <g transform="translate(770, 608)">
       <rect x="0" y="0" width="212" height="76" rx="11" fill="#0e1b33" stroke="#38bdf8" stroke-width="1.3" stroke-opacity="0.82"/>
       <rect x="0" y="0" width="212" height="4" rx="2" fill="#38bdf8" fill-opacity="0.75"/>
-      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#7dd3fc">Optimistic Merge Train</text>
-      <text x="106" y="45" text-anchor="middle" class="mono" font-size="9.6" fill="#e2e8f0">merge_train.py</text>
-      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#94a3b8">AST + CI gate</text>
+      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#7dd3fc">Live SSE Swarm Cockpit</text>
+      <text x="106" y="45" text-anchor="middle" class="mono" font-size="9.6" fill="#e2e8f0">7.6 KB zero-dep stream</text>
+      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#94a3b8">real-time topology HUD</text>
     </g>
 
-    <!-- Card 5: Astra Risk Gate -->
+    <!-- Card 5: 1-Pass Astra Cap -->
     <g transform="translate(1006, 608)">
       <rect x="0" y="0" width="212" height="76" rx="11" fill="#23162b" stroke="#f59e0b" stroke-width="1.3" stroke-opacity="0.85"/>
       <rect x="0" y="0" width="212" height="4" rx="2" fill="#e879f9" fill-opacity="0.75"/>
-      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#fde68a">Astra Risk Gate</text>
+      <text x="106" y="27" text-anchor="middle" class="sans" font-size="11.2" font-weight="700" fill="#fde68a">1-Pass Astra Cap</text>
       <text x="106" y="45" text-anchor="middle" class="mono" font-size="9.6" fill="#e2e8f0">gpt-6.3-astra</text>
-      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#f9a8d4">dual-family audit</text>
+      <text x="106" y="61" text-anchor="middle" class="mono" font-size="9.3" fill="#f9a8d4">dual-family risk gate</text>
     </g>
 
     <!-- Closed-loop animated return arc: Card 5 -> Card 1 -->
@@ -640,19 +640,19 @@
     <g transform="translate(590, 752)">
       <rect x="0" y="0" width="158" height="26" rx="13" fill="#111a30" stroke="#f59e0b" stroke-width="0.9" stroke-opacity="0.62"/>
       <circle cx="15" cy="13" r="3" fill="#f59e0b"/>
-      <text x="86" y="16.5" text-anchor="middle" class="mono" font-size="9.8" fill="#fde68a">Hard L4 Ceiling</text>
+      <text x="86" y="16.5" text-anchor="middle" class="mono" font-size="9.8" fill="#fde68a">&lt;15ms SymbolGuard</text>
     </g>
 
     <g transform="translate(776, 752)">
       <rect x="0" y="0" width="182" height="26" rx="13" fill="#111a30" stroke="#a78bfa" stroke-width="0.9" stroke-opacity="0.62"/>
       <circle cx="15" cy="13" r="3" fill="#a78bfa"/>
-      <text x="98" y="16.5" text-anchor="middle" class="mono" font-size="9.8" fill="#cbd5e1">5x8 DRY PCP Matrix</text>
+      <text x="98" y="16.5" text-anchor="middle" class="mono" font-size="9.8" fill="#cbd5e1">7.6 KB SSE Cockpit</text>
     </g>
 
     <g transform="translate(986, 752)">
       <rect x="0" y="0" width="212" height="26" rx="13" fill="#111a30" stroke="#e879f9" stroke-width="0.9" stroke-opacity="0.62"/>
       <circle cx="15" cy="13" r="3" fill="#e879f9"/>
-      <text x="113" y="16.5" text-anchor="middle" class="mono" font-size="9.8" fill="#cbd5e1">prefers-reduced-motion</text>
+      <text x="113" y="16.5" text-anchor="middle" class="mono" font-size="9.8" fill="#cbd5e1">1-Pass Astra · WAL Ledger</text>
     </g>
   </g>
 </svg>

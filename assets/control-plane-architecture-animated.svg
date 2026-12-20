@@ -1,0 +1,391 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="cp-title cp-desc">
+  <title id="cp-title">The v1.9.0+ Agent-Native Control Plane &amp; Dogfood Singularity</title>
+  <desc id="cp-desc">Animated dual-theme architecture diagram of the Fractalpus v1.9.0+ 5-layer Agent-Native Control Plane: Layer 1 Resilience and Budget (SQLite-WAL BudgetLedger and 3-class circuit breakers), Layer 2 Code Intelligence (incremental AST RepoGraph, SymbolGuard, FactCard), Layer 3 Governance and Quorum (OrgPhysicsContract, PivotController FSM, QuorumBallot), Layer 4 Context and Review (RoleOverlay, O(1) MemoryRollup, BlindExcerpt), and Layer 5 Live Telemetry (zero-bloat localhost SSE Swarm Cockpit), closed by a live self-hosting Dogfood Loop returning feedback from Layer 5 back to Layer 1.</desc>
+
+  <defs>
+    <style><![CDATA[
+      :root {
+        --bg-base: #070b14;
+        --bg-elev: #0d1526;
+        --grid-line: rgba(56, 189, 248, 0.055);
+        --card-fill: #0f172a;
+        --card-stroke: #1e293b;
+        --text-primary: #f1f5f9;
+        --text-secondary: #94a3b8;
+        --text-muted: #64748b;
+        --pill-bg: rgba(15, 23, 42, 0.92);
+        --pill-stroke: #334155;
+        --badge-bg: rgba(14, 165, 233, 0.14);
+        --badge-stroke: rgba(56, 189, 248, 0.45);
+        --badge-text: #7dd3fc;
+        --tile-bg: rgba(7, 11, 20, 0.65);
+        --track-bg: rgba(56, 189, 248, 0.14);
+        --accent-cyan: #22d3ee;
+        --accent-blue: #38bdf8;
+        --accent-indigo: #818cf8;
+        --accent-violet: #a78bfa;
+        --accent-emerald: #34d399;
+        --accent-amber: #fbbf24;
+        --accent-rose: #fb7185;
+      }
+
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg-base: #f8fafc;
+          --bg-elev: #f1f5f9;
+          --grid-line: rgba(15, 23, 42, 0.05);
+          --card-fill: #ffffff;
+          --card-stroke: #cbd5e1;
+          --text-primary: #0f172a;
+          --text-secondary: #475569;
+          --text-muted: #64748b;
+          --pill-bg: #f8fafc;
+          --pill-stroke: #cbd5e1;
+          --badge-bg: rgba(2, 132, 199, 0.08);
+          --badge-stroke: rgba(2, 132, 199, 0.35);
+          --badge-text: #0369a1;
+          --tile-bg: #f1f5f9;
+          --track-bg: rgba(14, 116, 144, 0.16);
+          --accent-cyan: #0891b2;
+          --accent-blue: #0284c7;
+          --accent-indigo: #4f46e5;
+          --accent-violet: #7c3aed;
+          --accent-emerald: #059669;
+          --accent-amber: #d97706;
+          --accent-rose: #e11d48;
+        }
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg-base: #070b14;
+          --bg-elev: #0d1526;
+          --grid-line: rgba(56, 189, 248, 0.055);
+          --card-fill: #0f172a;
+          --card-stroke: #1e293b;
+          --text-primary: #f1f5f9;
+          --text-secondary: #94a3b8;
+          --text-muted: #64748b;
+          --pill-bg: rgba(15, 23, 42, 0.92);
+          --pill-stroke: #334155;
+          --badge-bg: rgba(14, 165, 233, 0.14);
+          --badge-stroke: rgba(56, 189, 248, 0.45);
+          --badge-text: #7dd3fc;
+          --tile-bg: rgba(7, 11, 20, 0.65);
+          --track-bg: rgba(56, 189, 248, 0.14);
+          --accent-cyan: #22d3ee;
+          --accent-blue: #38bdf8;
+          --accent-indigo: #818cf8;
+          --accent-violet: #a78bfa;
+          --accent-emerald: #34d399;
+          --accent-amber: #fbbf24;
+          --accent-rose: #fb7185;
+        }
+      }
+
+      .font-sans {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      }
+      .font-mono {
+        font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+      }
+
+      .bg-base { fill: var(--bg-base); }
+      .card-bg { fill: var(--card-fill); stroke: var(--card-stroke); stroke-width: 1.4; }
+      .tile-bg { fill: var(--tile-bg); stroke: var(--card-stroke); stroke-width: 1.1; }
+      .pill-bg { fill: var(--pill-bg); stroke: var(--pill-stroke); stroke-width: 1.1; }
+      .badge-bg { fill: var(--badge-bg); stroke: var(--badge-stroke); stroke-width: 1.15; }
+      .badge-text { fill: var(--badge-text); }
+      .text-primary { fill: var(--text-primary); }
+      .text-secondary { fill: var(--text-secondary); }
+      .text-muted { fill: var(--text-muted); }
+
+      .dash-down {
+        stroke-dasharray: 5 5;
+        stroke-dashoffset: 0;
+        animation: cp-flow-down 1.4s linear infinite;
+      }
+      .dash-return {
+        stroke-dasharray: 9 6;
+        stroke-dashoffset: 0;
+        animation: cp-flow-return 1.8s linear infinite;
+      }
+      .pulse-dot {
+        animation: cp-pulse 2.2s ease-in-out infinite;
+      }
+
+      @keyframes cp-flow-down {
+        from { stroke-dashoffset: 0; }
+        to { stroke-dashoffset: -20; }
+      }
+      @keyframes cp-flow-return {
+        from { stroke-dashoffset: 0; }
+        to { stroke-dashoffset: -30; }
+      }
+      @keyframes cp-pulse {
+        0%, 100% { opacity: 0.45; }
+        50% { opacity: 1; }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .dash-down,
+        .dash-return,
+        .pulse-dot {
+          animation: none;
+        }
+        .motion-orb {
+          display: none;
+        }
+      }
+    ]]></style>
+
+    <pattern id="cp-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="var(--grid-line)" stroke-width="1"/>
+    </pattern>
+
+    <radialGradient id="cp-glow-tl" cx="12%" cy="10%" r="42%">
+      <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cp-glow-br" cx="88%" cy="82%" r="44%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cp-glow-mid" cx="50%" cy="50%" r="38%">
+      <stop offset="0%" stop-color="#8b5cf6" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#8b5cf6" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="cp-return-grad" x1="0%" y1="100%" x2="0%" y2="0%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="50%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+
+    <marker id="arr-cyan" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="var(--accent-cyan)"/>
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="var(--accent-violet)"/>
+    </marker>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="var(--accent-indigo)"/>
+    </marker>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="var(--accent-emerald)"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="var(--accent-amber)"/>
+    </marker>
+
+    <!-- Return loop motion path: Layer 5 right edge -> Dogfood Bus up -> Layer 1 right edge -->
+    <path id="dogfood-return-path" d="M 944 530 L 966 530 Q 974 530 974 522 L 974 162 Q 974 154 966 154 L 944 154" fill="none"/>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect width="1280" height="640" class="bg-base"/>
+  <rect width="1280" height="640" fill="url(#cp-grid)"/>
+  <rect width="1280" height="640" fill="url(#cp-glow-tl)"/>
+  <rect width="1280" height="640" fill="url(#cp-glow-mid)"/>
+  <rect width="1280" height="640" fill="url(#cp-glow-br)"/>
+
+  <!-- Header -->
+  <g id="header">
+    <rect x="44" y="24" width="300" height="24" rx="12" class="badge-bg"/>
+    <circle cx="58" cy="36" r="3.5" fill="var(--accent-cyan)" class="pulse-dot"/>
+    <text x="69" y="40" font-size="10.5" font-weight="700" letter-spacing="0.06em" class="font-mono badge-text">v1.9.0+ · AGENT-NATIVE CONTROL PLANE</text>
+
+    <rect x="990" y="24" width="246" height="24" rx="12" fill="rgba(16, 185, 129, 0.12)" stroke="var(--accent-emerald)" stroke-opacity="0.45" stroke-width="1.15"/>
+    <circle cx="1006" cy="36" r="3.5" fill="var(--accent-emerald)" class="pulse-dot"/>
+    <text x="1017" y="40" font-size="10.5" font-weight="700" letter-spacing="0.05em" class="font-mono" fill="var(--accent-emerald)">LIVE DOGFOOD · 6/6 STAGES OK</text>
+
+    <text x="44" y="75" font-size="24" font-weight="700" class="font-sans text-primary">The v1.9.0+ Agent-Native Control Plane &amp; Dogfood Singularity</text>
+    <text x="44" y="98" font-size="12.5" class="font-sans text-secondary">Closed runtime nervous system: atomic budgets, incremental AST, quorum governance, blind review, and zero-bloat SSE telemetry.</text>
+  </g>
+
+  <!-- Vertical Conduits between Layers -->
+  <g id="conduits">
+    <!-- L1 -> L2 -->
+    <line x1="250" y1="190" x2="250" y2="210" stroke="var(--accent-amber)" stroke-width="1.8" class="dash-down" marker-end="url(#arr-amber)"/>
+    <line x1="494" y1="190" x2="494" y2="210" stroke="var(--accent-cyan)" stroke-width="2" class="dash-down" marker-end="url(#arr-cyan)"/>
+    <line x1="738" y1="190" x2="738" y2="210" stroke="var(--accent-amber)" stroke-width="1.8" class="dash-down" marker-end="url(#arr-amber)"/>
+
+    <!-- L2 -> L3 -->
+    <line x1="250" y1="284" x2="250" y2="304" stroke="var(--accent-cyan)" stroke-width="1.8" class="dash-down" marker-end="url(#arr-cyan)"/>
+    <line x1="494" y1="284" x2="494" y2="304" stroke="var(--accent-violet)" stroke-width="2" class="dash-down" marker-end="url(#arr-violet)"/>
+    <line x1="738" y1="284" x2="738" y2="304" stroke="var(--accent-cyan)" stroke-width="1.8" class="dash-down" marker-end="url(#arr-cyan)"/>
+
+    <!-- L3 -> L4 -->
+    <line x1="250" y1="378" x2="250" y2="398" stroke="var(--accent-violet)" stroke-width="1.8" class="dash-down" marker-end="url(#arr-violet)"/>
+    <line x1="494" y1="378" x2="494" y2="398" stroke="var(--accent-indigo)" stroke-width="2" class="dash-down" marker-end="url(#arr-indigo)"/>
+    <line x1="738" y1="378" x2="738" y2="398" stroke="var(--accent-violet)" stroke-width="1.8" class="dash-down" marker-end="url(#arr-violet)"/>
+
+    <!-- L4 -> L5 -->
+    <line x1="250" y1="472" x2="250" y2="492" stroke="var(--accent-indigo)" stroke-width="1.8" class="dash-down" marker-end="url(#arr-indigo)"/>
+    <line x1="494" y1="472" x2="494" y2="492" stroke="var(--accent-emerald)" stroke-width="2" class="dash-down" marker-end="url(#arr-emerald)"/>
+    <line x1="738" y1="472" x2="738" y2="492" stroke="var(--accent-indigo)" stroke-width="1.8" class="dash-down" marker-end="url(#arr-indigo)"/>
+  </g>
+
+  <!-- Layer 1: Resilience & Budget -->
+  <g id="layer-1">
+    <rect x="44" y="118" width="900" height="72" rx="12" class="card-bg"/>
+    <rect x="44" y="118" width="6" height="72" rx="3" fill="var(--accent-amber)"/>
+    <rect x="64" y="131" width="76" height="20" rx="5" fill="rgba(251, 191, 36, 0.14)" stroke="var(--accent-amber)" stroke-opacity="0.5" stroke-width="1"/>
+    <text x="102" y="145" text-anchor="middle" font-size="10" font-weight="700" class="font-mono" fill="var(--accent-amber)">LAYER 01</text>
+    <text x="152" y="146" font-size="14.5" font-weight="700" class="font-sans text-primary">Resilience &amp; Budget</text>
+    <text x="64" y="172" font-size="11.5" class="font-sans text-secondary">SQLite-WAL BudgetLedger + 3-Class Circuit Breakers — atomic lease &amp; quarantine</text>
+
+    <rect x="652" y="138" width="84" height="30" rx="7" class="pill-bg"/>
+    <text x="694" y="157" text-anchor="middle" font-size="10" font-weight="600" class="font-mono" fill="var(--accent-amber)">TRANSIENT</text>
+
+    <rect x="744" y="138" width="88" height="30" rx="7" class="pill-bg"/>
+    <text x="788" y="157" text-anchor="middle" font-size="10" font-weight="600" class="font-mono" fill="var(--accent-cyan)">RATE_LIMIT</text>
+
+    <rect x="840" y="138" width="88" height="30" rx="7" class="pill-bg"/>
+    <text x="884" y="157" text-anchor="middle" font-size="10" font-weight="600" class="font-mono" fill="var(--accent-rose)">PERMANENT</text>
+  </g>
+
+  <!-- Layer 2: Code Intelligence -->
+  <g id="layer-2">
+    <rect x="44" y="212" width="900" height="72" rx="12" class="card-bg"/>
+    <rect x="44" y="212" width="6" height="72" rx="3" fill="var(--accent-cyan)"/>
+    <rect x="64" y="225" width="76" height="20" rx="5" fill="rgba(34, 211, 238, 0.14)" stroke="var(--accent-cyan)" stroke-opacity="0.5" stroke-width="1"/>
+    <text x="102" y="239" text-anchor="middle" font-size="10" font-weight="700" class="font-mono" fill="var(--accent-cyan)">LAYER 02</text>
+    <text x="152" y="240" font-size="14.5" font-weight="700" class="font-sans text-primary">Code Intelligence</text>
+    <text x="64" y="266" font-size="11.5" class="font-sans text-secondary">Incremental AST RepoGraph &amp; SymbolGuard + FactCard grounding</text>
+
+    <rect x="606" y="232" width="96" height="30" rx="7" class="pill-bg"/>
+    <text x="654" y="251" text-anchor="middle" font-size="10" font-weight="600" class="font-mono" fill="var(--accent-blue)">&lt;15ms AST</text>
+
+    <rect x="710" y="232" width="132" height="30" rx="7" class="pill-bg"/>
+    <text x="776" y="251" text-anchor="middle" font-size="10" font-weight="600" class="font-mono" fill="var(--accent-cyan)">6.593ms warm med.</text>
+
+    <rect x="850" y="232" width="78" height="30" rx="7" class="pill-bg"/>
+    <text x="889" y="251" text-anchor="middle" font-size="10" font-weight="600" class="font-mono text-primary">FactCard</text>
+  </g>
+
+  <!-- Layer 3: Governance & Quorum -->
+  <g id="layer-3">
+    <rect x="44" y="306" width="900" height="72" rx="12" class="card-bg"/>
+    <rect x="44" y="306" width="6" height="72" rx="3" fill="var(--accent-violet)"/>
+    <rect x="64" y="319" width="76" height="20" rx="5" fill="rgba(167, 139, 250, 0.14)" stroke="var(--accent-violet)" stroke-opacity="0.5" stroke-width="1"/>
+    <text x="102" y="333" text-anchor="middle" font-size="10" font-weight="700" class="font-mono" fill="var(--accent-violet)">LAYER 03</text>
+    <text x="152" y="334" font-size="14.5" font-weight="700" class="font-sans text-primary">Governance &amp; Quorum</text>
+    <text x="64" y="360" font-size="11.5" class="font-sans text-secondary">Immutable OrgPhysicsContract + Overwrite-Proof PivotController FSM + Diverse QuorumBallot</text>
+
+    <rect x="634" y="326" width="92" height="30" rx="7" class="pill-bg"/>
+    <text x="680" y="345" text-anchor="middle" font-size="10" font-weight="600" class="font-mono" fill="var(--accent-violet)">OrgPhysics</text>
+
+    <rect x="734" y="326" width="84" height="30" rx="7" class="pill-bg"/>
+    <text x="776" y="345" text-anchor="middle" font-size="10" font-weight="600" class="font-mono text-primary">Pivot FSM</text>
+
+    <rect x="826" y="326" width="102" height="30" rx="7" class="pill-bg"/>
+    <text x="877" y="345" text-anchor="middle" font-size="10" font-weight="600" class="font-mono" fill="var(--accent-violet)">QuorumBallot</text>
+  </g>
+
+  <!-- Layer 4: Context & Review -->
+  <g id="layer-4">
+    <rect x="44" y="400" width="900" height="72" rx="12" class="card-bg"/>
+    <rect x="44" y="400" width="6" height="72" rx="3" fill="var(--accent-indigo)"/>
+    <rect x="64" y="413" width="76" height="20" rx="5" fill="rgba(129, 140, 248, 0.14)" stroke="var(--accent-indigo)" stroke-opacity="0.5" stroke-width="1"/>
+    <text x="102" y="427" text-anchor="middle" font-size="10" font-weight="700" class="font-mono" fill="var(--accent-indigo)">LAYER 04</text>
+    <text x="152" y="428" font-size="14.5" font-weight="700" class="font-sans text-primary">Context &amp; Review</text>
+    <text x="64" y="454" font-size="11.5" class="font-sans text-secondary">Pure RoleOverlay + O(1) MemoryRollup + BlindExcerpt independent review</text>
+
+    <rect x="626" y="420" width="96" height="30" rx="7" class="pill-bg"/>
+    <text x="674" y="439" text-anchor="middle" font-size="10" font-weight="600" class="font-mono" fill="var(--accent-indigo)">RoleOverlay</text>
+
+    <rect x="730" y="420" width="92" height="30" rx="7" class="pill-bg"/>
+    <text x="776" y="439" text-anchor="middle" font-size="10" font-weight="600" class="font-mono" fill="var(--accent-cyan)">O(1) Rollup</text>
+
+    <rect x="830" y="420" width="98" height="30" rx="7" class="pill-bg"/>
+    <text x="879" y="439" text-anchor="middle" font-size="10" font-weight="600" class="font-mono text-primary">BlindExcerpt</text>
+  </g>
+
+  <!-- Layer 5: Live Telemetry -->
+  <g id="layer-5">
+    <rect x="44" y="494" width="900" height="72" rx="12" class="card-bg"/>
+    <rect x="44" y="494" width="6" height="72" rx="3" fill="var(--accent-emerald)"/>
+    <rect x="64" y="507" width="76" height="20" rx="5" fill="rgba(52, 211, 153, 0.14)" stroke="var(--accent-emerald)" stroke-opacity="0.5" stroke-width="1"/>
+    <text x="102" y="521" text-anchor="middle" font-size="10" font-weight="700" class="font-mono" fill="var(--accent-emerald)">LAYER 05</text>
+    <text x="152" y="522" font-size="14.5" font-weight="700" class="font-sans text-primary">Live Telemetry</text>
+    <text x="64" y="548" font-size="11.5" class="font-sans text-secondary">Zero-Bloat Localhost Live SSE Swarm Cockpit — real-time event streaming</text>
+
+    <rect x="668" y="514" width="106" height="30" rx="7" class="pill-bg"/>
+    <text x="721" y="533" text-anchor="middle" font-size="10" font-weight="600" class="font-mono" fill="var(--accent-emerald)">7,678 B gz UI</text>
+
+    <rect x="782" y="514" width="146" height="30" rx="7" class="pill-bg"/>
+    <text x="855" y="533" text-anchor="middle" font-size="10" font-weight="600" class="font-mono" fill="var(--accent-emerald)">1.016ms p95 @ 100k</text>
+  </g>
+
+  <!-- Closing Return Bus Conduit (L5 -> Dogfood Loop -> L1) -->
+  <g id="return-bus">
+    <path d="M 944 530 L 966 530 Q 974 530 974 522 L 974 162 Q 974 154 966 154 L 948 154" fill="none" stroke="url(#cp-return-grad)" stroke-width="2.6" class="dash-return" marker-end="url(#arr-amber)"/>
+    <circle r="4.5" fill="var(--accent-emerald)" class="motion-orb">
+      <animateMotion dur="3.6s" repeatCount="indefinite">
+        <mpath href="#dogfood-return-path"/>
+      </animateMotion>
+    </circle>
+    <circle r="3" fill="#ffffff" opacity="0.85" class="motion-orb">
+      <animateMotion dur="3.6s" repeatCount="indefinite" begin="1.8s">
+        <mpath href="#dogfood-return-path"/>
+      </animateMotion>
+    </circle>
+  </g>
+
+  <!-- Right Panel: Live Self-Hosting Dogfood Loop -->
+  <g id="dogfood-loop">
+    <rect x="992" y="118" width="244" height="448" rx="14" class="card-bg" stroke="var(--accent-emerald)" stroke-opacity="0.45"/>
+    <rect x="992" y="118" width="244" height="5" rx="2.5" fill="var(--accent-emerald)"/>
+
+    <rect x="1012" y="140" width="136" height="22" rx="11" fill="rgba(52, 211, 153, 0.14)" stroke="var(--accent-emerald)" stroke-opacity="0.5" stroke-width="1"/>
+    <circle cx="1026" cy="151" r="3.2" fill="var(--accent-emerald)" class="pulse-dot"/>
+    <text x="1036" y="155" font-size="9.5" font-weight="700" letter-spacing="0.06em" class="font-mono" fill="var(--accent-emerald)">CLOSING BUS</text>
+
+    <text x="1012" y="190" font-size="16" font-weight="700" class="font-sans text-primary">Live Self-Hosting</text>
+    <text x="1012" y="211" font-size="16" font-weight="700" class="font-sans text-primary">Dogfood Loop</text>
+    <text x="1012" y="233" font-size="11" class="font-sans text-secondary">Feeds verified telemetry directly</text>
+    <text x="1012" y="249" font-size="11" class="font-sans text-secondary">back into Layer 01 budgets.</text>
+
+    <!-- Metric Tile 1 -->
+    <rect x="1012" y="274" width="204" height="68" rx="10" class="tile-bg"/>
+    <text x="1028" y="303" font-size="22" font-weight="700" class="font-mono" fill="var(--accent-emerald)">6/6</text>
+    <text x="1028" y="325" font-size="11" class="font-sans text-secondary">stages ok · causal ladder</text>
+
+    <!-- Metric Tile 2 -->
+    <rect x="1012" y="356" width="204" height="68" rx="10" class="tile-bg"/>
+    <text x="1028" y="385" font-size="22" font-weight="700" class="font-mono" fill="var(--accent-cyan)">1.093ms</text>
+    <text x="1028" y="407" font-size="11" class="font-sans text-secondary">hook latency · fail-open</text>
+
+    <!-- Metric Tile 3 -->
+    <rect x="1012" y="438" width="204" height="72" rx="10" class="tile-bg"/>
+    <text x="1028" y="465" font-size="11.5" font-weight="700" class="font-mono" fill="var(--accent-amber)">negative_ledger.jsonl</text>
+    <text x="1028" y="489" font-size="11" class="font-sans text-secondary">immutable feedback memory</text>
+
+    <!-- Bottom return label -->
+    <text x="1114" y="542" text-anchor="middle" font-size="10.5" font-weight="600" class="font-mono" fill="var(--accent-emerald)">▲ RETURN TO LAYER 01 ▲</text>
+  </g>
+
+  <!-- Footer -->
+  <g id="footer">
+    <line x1="44" y1="586" x2="1236" y2="586" stroke="var(--card-stroke)" stroke-width="1"/>
+
+    <circle cx="52" cy="610" r="4" fill="var(--accent-amber)"/>
+    <text x="62" y="614" font-size="11" class="font-sans text-muted">Resilience</text>
+
+    <circle cx="136" cy="610" r="4" fill="var(--accent-cyan)"/>
+    <text x="146" y="614" font-size="11" class="font-sans text-muted">Code Intel</text>
+
+    <circle cx="220" cy="610" r="4" fill="var(--accent-violet)"/>
+    <text x="230" y="614" font-size="11" class="font-sans text-muted">Governance</text>
+
+    <circle cx="314" cy="610" r="4" fill="var(--accent-indigo)"/>
+    <text x="324" y="614" font-size="11" class="font-sans text-muted">Context</text>
+
+    <circle cx="386" cy="610" r="4" fill="var(--accent-emerald)"/>
+    <text x="396" y="614" font-size="11" class="font-sans text-muted">Telemetry &amp; Dogfood Bus</text>
+
+    <rect x="880" y="597" width="356" height="24" rx="12" class="pill-bg"/>
+    <text x="1058" y="613" text-anchor="middle" font-size="10.5" font-weight="600" class="font-mono text-secondary">Pure stdlib · Dual-theme SVG · Zero external deps</text>
+  </g>
+</svg>

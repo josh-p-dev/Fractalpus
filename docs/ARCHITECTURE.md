@@ -1,6 +1,6 @@
-# Fractalpus Architecture (`v1.6.0`)
+# Fractalpus Architecture (`v1.9.0+`)
 
-Fractalpus is a local-first organizational operating system for multi-agent engineering. It separates durable repo-level governance from runtime harnesses so teams can scale from a single focused shift to a coordinated swarm with deterministic gates, mutable model gearing, and replayable computer-use automation.
+Fractalpus is a local-first organizational operating system for multi-agent engineering. It separates durable repository-level governance from runtime harnesses so teams can scale from a single focused shift to a coordinated swarm with deterministic gates, mutable model gearing, zero-trust knowledge exchange, and authorized, replayable computer-use automation.
 
 For the motivation and design principles behind this model, see [ORIGIN_AND_PHILOSOPHY.md](ORIGIN_AND_PHILOSOPHY.md).
 
@@ -12,27 +12,31 @@ For the motivation and design principles behind this model, see [ORIGIN_AND_PHIL
 
 Fractalpus enforces a strict four-tier command hierarchy with atomic execution leaves:
 
-```text
-L0 (Portfolio Strategy)
-  -> L1 (Domain Lead)
-    -> L2 (Feature Coordinator)
-      -> L3 (Scoped Shift Executor)
-        -> Atomic Subagents (Disjoint File Authors / Verifiers)
+```mermaid
+flowchart TD
+    L0["L0: Portfolio Strategy<br/>(pinned, zero /swarm workers)"] --> L1["L1: Domain Lead<br/>(pinned, zero /swarm workers)"]
+    L1 --> L2["L2: Feature Coordinator<br/>(unpinned, zero /swarm workers,<br/>l2_enforce_mode: strict)"]
+    L2 --> L3["L3: Mode A Scoped Shift Executor<br/>(unpinned, hard L4 ceiling)"]
+    L3 --> W["Atomic Subagents &amp; /swarm Workers<br/>(disjoint file ownership)"]
+    L0 -. "1-hop hotfix (&lt; 4 files)" .-> S["Sniper Fast Path<br/>(auto-archived on push)"]
 ```
 
-- **Disjoint ownership:** Parallel authors never share a file; each slice owns a non-overlapping path set and lands through small, reviewed PRs.
-- **Shift-relay continuity:** Long-running work rotates across bounded shifts rather than drifting inside a single bloated context window.
+- **Zero native `/swarm` workers at `L0`–`L2`:** Under default `l2_enforce_mode: "strict"` and `l2_direct_edit_soft_limit: 0`, `L0`, `L1`, and `L2` delegate exclusively via `fractalpus bus launch-one` and never edit product code or spawn native `/swarm` workers directly. Only Mode A `L3` spawns atomic `/swarm` workers and leaf subagents for disjoint slices.
+- **1-hop sniper fast path (`< 4` files):** Deterministic CI/test fixups affecting fewer than 4 files use `fractalpus bus launch-sniper` (single boot, auto-archived immediately on push) instead of multi-tier `L2 -> L3 -> worker` chains.
+- **Hard `L4` ceiling:** `L3` is the deepest orchestration tier (`MAX_ORG_DEPTH = 3`); `L4` conversations are never launched.
+- **Sidebar pinning & recursive auto-archive hygiene:** Only active `L0` and `L1` conversations are pinned. Every completion, retirement, or shift rotation recursively unpins and archives the conversation and all descendant `L2`/`L3`/sniper chats.
+- **Disjoint ownership & shift-relay continuity:** Parallel authors never share a file. Long-running work rotates cleanly across bounded shifts rather than drifting inside a bloated context window.
 
 ![Shift Relay](../assets/shift-relay-animated.svg)
 
 ### Mutable Model Gearing
 
-Model routing is decoupled from role definitions and stored in user-level config (`~/.config/fractalpus/config.json`) with optional repo-level overrides. Teams shift tiers dynamically across four gears—`eco`, `cruise`, `high`, and `overdrive`—matching model cost and reasoning depth to the task at hand without rewriting prompts or org topology.
+Model routing is decoupled from role definitions and stored in user-level config (`~/.config/fractalpus/config.json`) with optional repo-level overrides (`.ops/fractalpus.json`). Teams shift tiers dynamically across four gears—`eco`, `cruise`, `high`, and `overdrive`—matching model cost and reasoning depth to the task without rewriting prompts or org topology.
 
 ![Model Gearing Engine](../assets/model-gearing-engine-animated.svg)
 
-- **Gear switching & policy:** [GEAR_SHIFTING.md](GEAR_SHIFTING.md)
-- **CLI surface & inspection:** [wave11_cli.md](wave11_cli.md)
+- **Gear switching & policy:** [GEAR_SHIFTING.md](GEAR_SHIFTING.md) · [MODEL_GEARING_CONFIG.md](MODEL_GEARING_CONFIG.md)
+- **CLI surface & ops lifecycle:** [wave11_cli.md](wave11_cli.md) · [OPS_LIFECYCLE.md](OPS_LIFECYCLE.md) · [STRATEGIC_CONTINUITY.md](STRATEGIC_CONTINUITY.md)
 
 ---
 
@@ -40,49 +44,157 @@ Model routing is decoupled from role definitions and stored in user-level config
 
 Fractalpus coordinates up to three complementary runtimes inside one governed workflow:
 
-1. **Gemini 4 Swarm (Primary Orchestration & Execution):** Runs the `L0 -> L1 -> L2 -> L3` hierarchy, parallel disjoint workers, and board-based coordination.
-2. **GPT-6.3 Astra `xhigh` Peer Sniper (Optional):** Isolated challenger invoked for forensic audits, diff reviews, and adversarial cross-checks against proposed changes.
-3. **Jev-1.16.0 System-1 Hot-Loop (Optional):** Low-latency local/sidecar gatekeeper for fast classification, guardrails, and watch loops before expensive reasoning tiers engage.
+1. **Primary Orchestration & Execution Swarm:** Runs the `L0 -> L1 -> L2 -> L3` hierarchy, parallel disjoint workers, and board-based coordination.
+2. **Peer Sniper Challenger (Optional, 1-Pass Cap):** Isolated cross-harness auditor invoked for forensic audits, diff reviews, and adversarial cross-checks (`max_astra_audits_per_pr = 1`).
+3. **System-1 Hot-Loop (Optional):** Low-latency local/sidecar gatekeeper for fast classification, guardrails, and watch loops before expensive reasoning tiers engage.
 
 ![Cross-Harness Triad](../assets/cross-harness-triad-animated.svg)
 
-- **Hot-loop architecture:** [JEV_HOT_LOOP.md](JEV_HOT_LOOP.md)
-- **System-1 gates:** [JEV_SYSTEM1_GATES.md](JEV_SYSTEM1_GATES.md)
-- **Watch loop operations:** [jev_watch.md](jev_watch.md)
-- **Behavioral cross-checks:** [behavioral_crosscheck.md](behavioral_crosscheck.md)
+- **Hot-loop & gates:** [JEV_HOT_LOOP.md](JEV_HOT_LOOP.md) · [JEV_SYSTEM1_GATES.md](JEV_SYSTEM1_GATES.md) · [jev_watch.md](jev_watch.md) · [JEV_LIVE_INTEGRATION.md](JEV_LIVE_INTEGRATION.md)
+- **Cross-checks & merge train:** [behavioral_crosscheck.md](behavioral_crosscheck.md) · [MERGE_TRAIN_ASTRA.md](MERGE_TRAIN_ASTRA.md)
 
 ---
 
-## 3. Rust `fractalpus-cul` Computer Use Layer & `O v1` NDJSON Replay Lab
+## 3. Pure-Stdlib Control Plane Primitives
 
-For GUI and desktop automation, Fractalpus provides `fractalpus-cul`, a Rust-based Computer Use Layer built around deterministic observation and replay.
+All core governance, budget, code-graph, and memory primitives run on **pure Python 3.10+ standard library** with zero third-party runtime dependencies and fail-closed defaults.
 
-- **Structured action & observation stream:** Sessions record and consume `O v1` NDJSON event logs so runs can be inspected, diffed, and replayed deterministically offline.
-- **Replay Lab:** Separates policy evaluation from live OS side effects, allowing regressions in perception, action selection, or timing to be caught before touching production environments.
+### 3.1 Budget Ledger & Resilience (`fractalpus.budget`, `fractalpus.infra`)
+
+- **`BudgetLedger` (SQLite WAL + `BEGIN IMMEDIATE`):** Multi-thread and multi-process-safe spend accounting using `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA busy_timeout=30000`, and up to `max_busy_retries=120` jittered exponential retries. Monetary values are stored as exact `Decimal` `TEXT` strings across `scope_caps`, `reservations`, and `window_spend` tables. Admission strictly enforces `spent_usd + active_reserved_usd + estimated_usd <= cap_usd` with TTL reaping and automatic lease rollback on exit.
+- **3-Class `CircuitRegistry` / `CircuitBreaker`:** Single `threading.RLock`-guarded registry that never holds locks across `await` or user callbacks. Classifies failures via `ErrorClass`:
+  - `TRANSIENT`: increments `consecutive_failures` toward `failure_threshold` (default `5`); auto-recovers via atomic epoch-stamped `HALF_OPEN` probes (`half_open_max_calls`).
+  - `RATE_LIMIT`: applies exponential backoff with jitter (`rate_limit_base_backoff_s=1.0`, `rate_limit_max_backoff_s=60.0`) per key without permanent quarantine.
+  - `PERMANENT`: immediately quarantines the specific key or circuit (`401`/`402`/`403`, billing/quota errors) until `reset()`.
+- **Deep dive:** [budget_ledger_and_resilience.md](budget_ledger_and_resilience.md)
+
+### 3.2 Incremental AST `RepoGraph`, `SymbolGuard` & `FactCard`
+
+- **`RepoGraph` (`scripts/repo_graph.py`):** Per-repo SQLite WAL + FTS5 code graph at `<repo_root>/.ops/cache/code_graph.db` using `tokenize="unicode61 tokenchars '_'"` so snake_case identifiers stay intact. `update_incremental()` skips files whose `(mtime_ns, content_sha256)` are unchanged. `search_bm25f()` applies column weights `(name: 10.0, signature: 3.0, rel_path: 2.0, kind: 1.0)` with tie-break boosts and clarity confidence scoring.
+- **`SymbolGuard` (`scripts/symbol_guard.py`):** Symlink-loop-safe containment (`_MAX_SYMLINK_HOPS = 16`), AST definition checks, and line-range validation returning a 5-value status taxonomy (`VALID`, `HALLUCINATED_PATH`, `HALLUCINATED_SYMBOL`, `IMPORTED_NOT_DEFINED`, `LINE_OUT_OF_RANGE`) with deterministic top-5 Levenshtein suggestions.
+- **`FactCard` (`scripts/fact_card.py`):** Extracts canonical `ast_sha256` (without line/column attributes), enforces a sparsity guardrail (`sparse_mode = symbol_count < 3` -> `"docstring_only"`), classifies symbols into 5 `semantic_role` values (`threshold`, `limit`, `config`, `model`, `internal`), and verifies prose ownership claims via `check_grounding()`.
+- **Deep dive:** [repo_graph_and_symbol_guard.md](repo_graph_and_symbol_guard.md)
+
+### 3.3 World Contract, Pivot Controller, Quorum Policy & Calibration
+
+- **`OrgPhysicsContract` & `OrgRuntimeBounds` (`fractalpus.bus_contract`):** Frozen contract locking `allowed_tiers = ("L0", "L1", "L2", "L3")` and `max_depth = 3`, paired with atomically validated mutable bounds (`max_inflight_tasks`, `max_payload_bytes`, `max_brief_chars`, `max_replan_passes`).
+- **`PivotController` (`fractalpus.pivot_controller`):** Strictly monotonic, thread-safe FSM (`RUNNING -> PIVOT_REQUESTED -> REPLANNING -> COMMITTED | ESCALATED`). Blocks baseline synthesis while a pivot is in flight and rechecks state after `baseline_synthesis()` so committed plans can never be silently overwritten.
+- **`QuorumBallot`, `FreshnessGate`, `PolicyGate` & `IntegrityCheck` (`fractalpus.quorum_policy`):**
+  - `QuorumBallot`: blind, diverse-model voting that rejects homogeneous panels (`< 2` distinct model families), escalates ties, and enforces a strict `>` quorum ratio.
+  - `FreshnessGate`: 64 KiB streaming SHA-256 with constant-time `hmac.compare_digest`.
+  - `PolicyGate`: immediately discards free-text `context` (`del context`) and validates only structured paths and `argv` sequences.
+  - `IntegrityCheck`: AST-aware stub/TODO scanner (exempting `Protocol`, `@overload`, `@abstractmethod`) plus strict ISO-8601 UTC timestamp validation.
+- **`CalibrationStore` (`fractalpus.evolve_calibration`):** Append-only RFC-8259-safe JSONL store (`allow_nan=False`, quarantining non-finite confidences as `SUSPICIOUS`) with `min_samples = 20` gating and deterministic F1 / Youden's *J* threshold selection.
+- **Deep dive:** [world_contract_pivot_quorum.md](world_contract_pivot_quorum.md)
+
+### 3.4 Role Overlays, `O(1)` Memory Rollups & Blind Review
+
+- **`RoleOverlay` (`scripts/role_overlay.py`):** Immutable, bounded suffix overlays (`DEFAULT_MAX_OVERLAY_CHARS = 800`) validated against 15 forbidden override phrases and stamped with a SHA-256 digest.
+- **`MemoryRollup` (`scripts/memory_rollup.py`):** `O(1)` delta compaction seeking directly to authoritative `rollup.json["byte_offset"]` over newline-terminated UTF-8 JSONL, with case-safe `<scope_id>__<sha256[:8]>` isolation, `45` daily / `16` weekly retention, `MAX_ROLLUP_BYTES = 20480`, and dual-budget `recall_budgeted()` (`DEFAULT_RECALL_MAX_CHARS = 700`).
+- **`BaselineScorer` (`scripts/baseline_scorer.py`):** Strict leave-one-out scorer excluding the target sample before slicing `prior[-window:]`.
+- **`BlindExcerpt` (`scripts/blind_excerpt.py`):** Clean-room secret/email/path redaction, cross-platform lock-file queue transactions, finite positive TTLs, and hard deletion of `excerpt` and `metadata["excerpt"]` on finalization or expiry.
+- **Deep dive:** [overlays_rollups_and_blind_review.md](overlays_rollups_and_blind_review.md)
+
+---
+
+## 4. Zero-Bloat Localhost Live SSE Swarm Cockpit
+
+The Live Swarm Cockpit (`fractalpus/cockpit/` + `fractalpus/rsi/anomaly_and_synthesis.py`) provides pure-stdlib observability and operator safety controls over loopback-only HTTP/1.1 + SSE (`127.0.0.1`, `::1`, or `localhost`).
+
+```mermaid
+flowchart LR
+    Swarm["Swarm Tasks (L0-L3)"] -->|"emit()"| EB["EventBus (JSONL, fsync_every=10)"]
+    EB -->|"ingest_event / batch"| SI["StateIndex (SQLite WAL)"]
+    EB -->|"on_event"| AM["CockpitAnomalyMonitor"]
+    EB -->|"bounded SSE queues"| CS["CockpitServer (loopback HTTP/1.1 + SSE)"]
+    AM --> AD["AdaptiveAnomalyDetector"]
+    AM -->|"optional"| PS["ProposalSynthesizer (advisory_only)"]
+    CP["ControlPlane (kill / throttle / rollback)"] --> CS
+    UI["static_ui.py (&lt;= 150 KB gzip)"] -->|"GET /"| CS
+    CS -->|"127.0.0.1 / ::1"| Op["Operator Browser"]
+```
+
+- **Bundle & UI budget:** `static_ui.py` serves a single dark-mode HTML bundle strictly `<= 150 KB` gzipped with zero external CDN links and XSS-safe DOM rendering (`document.createElement` + `textContent`).
+- **Ledger & materialized state:** `EventBus` uses batched `fsync` (`fsync_every_lines=10`, `fsync_interval_s=1.0`) with crash-safe rename rotation and `drop-oldest` backpressure emitting `overflow` frames. `StateIndex` maintains SQLite WAL tables (`busy_timeout=5000`) with strict three-way cost semantics (`null` unmeasured vs. `0.0` verified free vs. numeric USD).
+- **Security invariants:** Proxy headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`) are ignored; peer IP, `Host`, and `Origin` are enforced on every request with `X-Frame-Options: DENY` and `Content-Security-Policy: default-src 'self' 'unsafe-inline'; connect-src 'self'`. Two-phase rollback returns `409 Conflict` when any worker lease is active.
+- **Warm-up adaptive RSI anomaly detector:** `AdaptiveAnomalyDetector` transitions from `fallback` (`fallback_rate_threshold=5`) to `adaptive` z-score (`adaptive_z_threshold=3.0`) after dual-criteria warm-up (`warmup_min_samples=100` or `warmup_min_seconds=86400.0`), guarded by `min_count_floor=3` and `cooldown_seconds=60.0`. `ProposalSynthesizer` writes strictly advisory proposals (`advisory_only: true`, `auto_commit: false`) into `.ops/rsi_proposals/`.
+- **Deep dive:** [live_swarm_cockpit.md](live_swarm_cockpit.md)
+
+---
+
+## 5. Authorized, Zero-Stealth Computer Use Layer (CUL)
+
+Fractalpus combines the Rust `fractalpus-cul` crate (`O v1` NDJSON Replay Lab) with the pure-stdlib Python CUL control plane (`fractalpus/cul/` + `fractalpus/cul_pool.py`), resolving UI actions strictly from cheapest deterministic tier to paid vision:
+
+`Tier 0: CACHED_LOCATOR -> Tier 1: A11Y_TREE -> Tier 2: STRUCTURED_DOM -> Tier 3: VISION_FALLBACK`
 
 ![fractalpus-cul Computer Use Layer](../assets/fractalpus-cul-animated.svg)
 
-- **Crate & usage guide:** [cul/README.md](cul/README.md)
+- **`ElementStore` (SQLite WAL + FTS5/BM25F):** Indexes `ui_elements_meta` and `ui_elements_fts` with weights `(role_tag: 5.0, attrs: 3.0, visible_text: 1.0)` and `sqrt(gap_top2)` clarity gating. `lookup_tier0()` requires `min_confidence=0.80`, valid `viewport_hash`, non-demoted status, and `fail_count < max_fail_count` (default `2`).
+- **`NativeBridge`:** Authorized local stdio/in-process transport with 4-byte little-endian `uint32` length-prefixed JSON framing, `MAX_MSG_BYTES = 1 MiB`, `DEFAULT_MAX_PENDING = 32` backpressure, and strict immutable `allowed_origins` pinning. Zero listening TCP ports, zero shell execution, zero stealth.
+- **`PoolScheduler`:** Dual `BoundedSemaphore` pools isolating deterministic Tiers `0–2` (`tier0_2_slots=128`) from Tier `3` vision (`tier3_vision_slots=8`), backed by SQLite WAL monotonic fencing leases, per-app circuit breakers, and Tier-3 paid budget reservation/commit/refund.
+- **`CulSessionPool` & global atomic kill switch:** Isolates concurrent agents on `headless_browser_cdp` and `virtual_display_container` (`max_concurrency=256`, `physical_cursor_shared=False`), while enforcing host-wide `max_concurrency=1` exclusivity for `local_desktop_exclusive`. Monotonic fencing tokens (`type(token) is int`) reject stale/expired/revoked calls. Tripping `.ops/cul_kill_switch` or `trigger_kill_switch()` revokes all leases in memory first and appends durable JSONL revocation receipts.
+- **Modality Router & Skill Compiler:** `ModalityRouter` (`cli_api` -> `browser_dom_uia` -> `cul_dirty_tile_vision` -> `system2_llm`) pairs with `SkillCompiler` (`min_verified_runs >= 2`, SHA-256-sealed `CompiledSkillManifest`) and `SkillExecutor` (6-step guard pipeline with automatic `system2_fallback`).
+- **Deep dives:** [cul/README.md](cul/README.md) · [cul_element_store_and_bridge.md](cul_element_store_and_bridge.md) · [cul_multi_agent_pool_b2.md](cul_multi_agent_pool_b2.md) · [modality_router_skill_compiler_g2.md](modality_router_skill_compiler_g2.md)
 
 ---
 
-## 4. Self-Hosting RSI Flywheel & Held-Out Verification
+## 6. `FractalWire` (`FWP`) Agent-to-Agent Protocol
 
-Fractalpus tracks self-improvement strictly through a **6-stage causal ladder** rather than assuming automatic compounding across waves:
+`FractalWire` (`fractalpus/wire_protocol.py` + `hooks/wire_lexicon_guard.py`) compresses repeated inter-agent coordination payloads using real BPE token calibration (`tiktoken` `cl100k_base` / `o200k_base`, never `len // 4`) to prevent symbol-soup backfire.
+
+```mermaid
+flowchart LR
+    B0["Gen 1 (B0): Markdown Prose"] --> B1["Baseline (B1): Compact JSON"]
+    B1 --> C1["Gen 2 (C1): !FWP1 / !FWP1T"]
+    C1 --> C2["Gen 2.5 (C2): CodebookEvolver + ConceptRegistry"]
+    C2 --> C3["Gen 3-4 (C3): !FWP3 EvidenceGraph + EventSubscriptionBus"]
+```
+
+- **Fail-closed registers:** `!FWP1` (strict bijective key/enum frames with SHA-256 lexicon hash), `!FWP1T` (telegraphic causal shorthand with registered `$MACRO` and `C:<CONCEPT_ID>` tokens), and `!FWP3` (versioned `EvidenceGraph` delta pointers). Unknown hashes, macros, concepts, or steganographic payloads raise `WireProtocolError`.
+- **`SidecarDecoderSentinel` & `SpookyAlert`:** Performs a `$0` deterministic decode pass first, invokes an optional sidecar callback only when `deterministic_coverage < 1.0`, and emits `SpookyAlert` objects (`OPAQUE_DRIFT`, `UNKNOWN_SIGIL`, `POLICY_EVASION`, `ROUNDTRIP_MISMATCH`) formatted for the Cockpit SSE stream.
+- **Gen-4 `EventSubscriptionBus`:** Evaluates declarative predicates on `EvidenceGraph` transitions and fires `StigmergicTrigger` actions with `llm_tokens_used = 0`.
+- **Honest offline benchmark (`tiktoken:cl100k_base`, 16 messages, `live_llm_mode: false`):**
+  - Generation-time primed: `C3` achieves **`+91.6%` payload / `+90.4%` E2E token reduction** vs. `B0` (`267` vs. `2782` total tokens, `5/16` messages eliminated at `0` tokens, `100.0%` fidelity).
+  - Post-hoc `25%` hook retry rate: `C1` (`-4.5%`) and `C2` (`-12.9%`) turn net negative, while `C3` retains **`+76.4%` E2E reduction** (`656` vs. `2782`). Prefer generation-time priming (`FRACTALPUS_WIRE_ENFORCE=audit`) over post-hoc retry blocking.
+- **Deep dive:** [fractalwire_agent_comms.md](fractalwire_agent_comms.md)
+
+---
+
+## 7. Self-Hosting Dogfood Loop & RSI Flywheel
+
+Fractalpus tracks self-improvement strictly through a **6-stage causal ladder**:
 
 `DETECTED -> DECIDED -> ENFORCED -> TRANSFERRED -> REPLICATED -> ACCELERATED`
 
-1. **`DETECTED`:** Vitals or observers emit a reproducible finding or test failure from synthetic or live evidence.
-2. **`DECIDED`:** An explicit policy or ticket records the intended remediation and owner.
-3. **`ENFORCED`:** A hook, CLI gate (`fractalpus vitals --assert-live`), or CI check blocks regression automatically.
-4. **`TRANSFERRED`:** The check operates cleanly on an independent repository or worktree without repo-specific hardcoding.
-5. **`REPLICATED`:** Multiple independent shifts or waves reproduce the detection or fix reliably.
-6. **`ACCELERATED`:** Measured cycle-time or defect-escape reduction beats the pre-change baseline (`unit_verified != live_verified`).
-
-- **Preregistered `revert` enforcement:** Policy changes are rolled back automatically when held-out benchmarks return negative or ceiling outcomes (`wrong_effects > 0`, `ContaminationError`, `safety_envelope_unchanged != True`, or regression vs. `cold_start`).
-
 ![RSI Flywheel](../assets/rsi-flywheel-animated.svg)
 
-- **Evidence ladder & vitals:** [META_RSI_VITALS.md](META_RSI_VITALS.md)
-- **Mutation gate:** [MUTATION_GATE.md](MUTATION_GATE.md)
-- **Transfer & verification results:** [RSI_WAVE11_TRANSFER.md](RSI_WAVE11_TRANSFER.md)
+The **self-hosting dogfood loop** (`fractalpus/self_host_dogfood.py` + `hooks/dogfood_telemetry_hook.py`) routes Fractalpus's own waves through six compounding stdlib engines:
+
+| Stage | Engine Module(s) | Wave 2 Live Receipt Latency | Verified Role |
+| :--- | :--- | ---: | :--- |
+| 1. Profile & Memoize | `cognitive_profiler.py`, `trace_jit.py` | `16.577 ms` | JSONL trace ledger, `ReadSetMemoGraph` early-cutoff, `IRTGuard` snap-bailout to T4 |
+| 2. Stigmergy & Scars | `blackboard_g1.py`, `self_host_dogfood.py` | `27.262 ms` | TTL-decayed `< 800`-char blackboard + bi-temporal `CausalGraveyard` recall |
+| 3. Route & Compile | `modality_router.py`, `skill_compiler.py` | `13.871 ms` | Deterministic-first routing + SHA-256-sealed System-1 skill replay |
+| 4. Zero-Trust Exchange | `federated_tablets.py` | `35.660 ms` | Content-addressed bundles, symmetric hygiene gate, local re-verification |
+| 5. Shadow Evolution | `evolve_engine.py` | `412.226 ms` | Firewalled held-out trials (`SymmetricEProcess`, McNemar, Pareto dominance, negative ledger) |
+| 6. Isolated CUL Pool | `cul_pool.py` | `8.067 ms` | Fencing, exclusive contention, kill-switch revocation (simulated control-plane drivers) |
+
+- **Observer hook:** `hooks/dogfood_telemetry_hook.py` is a stdlib-only, strictly fail-open, **`< 5 ms` hot-path** observer (`< 1 ms` target in-process) that sanitizes secrets and local home paths before appending to `.ops/cognitive_traces.jsonl` and emitting compact non-blocking `[GRAVEYARD SCAR]` advisories.
+- **Honesty invariant:** `unit_verified != live_verified`. Modeled token savings are labeled separately from measured outcomes, and policy changes revert automatically on negative or contaminated held-out runs.
+- **Deep dives:** [self_host_dogfood_loop.md](self_host_dogfood_loop.md) · [SELF_HOST_LOOP.md](SELF_HOST_LOOP.md) · [META_RSI_VITALS.md](META_RSI_VITALS.md) · [MUTATION_GATE.md](MUTATION_GATE.md) · [RSI_ASTRA_LOOP.md](RSI_ASTRA_LOOP.md) · [RSI_NORTH_STAR.md](RSI_NORTH_STAR.md) · [RSI_WAVE11_TRANSFER.md](RSI_WAVE11_TRANSFER.md)
+
+---
+
+## 8. Additional Deep-Dive Index
+
+| Area | Document |
+| :--- | :--- |
+| Cognitive Profiler & Trace-JIT | [cognitive_profiler_trace_jit.md](cognitive_profiler_trace_jit.md) |
+| Blackboard & Collective IQ | [blackboard_collective_iq.md](blackboard_collective_iq.md) |
+| Federated Swarm Protocol | [federated_swarm_protocol_e2.md](federated_swarm_protocol_e2.md) |
+| Shadow Evolution & Eval Firewall | [shadow_evolution_f2.md](shadow_evolution_f2.md) · [eval_firewall_shadow_rsi.md](eval_firewall_shadow_rsi.md) |
+| Active Executable Tablets & Mechanisms | [active_executable_tablets_j3.md](active_executable_tablets_j3.md) · [mechanism_index_h1.md](mechanism_index_h1.md) |
+| BOED Scientist & Second-Order Recursion | [boed_scientist_i1.md](boed_scientist_i1.md) · [second_order_recursion_k1.md](second_order_recursion_k1.md) |
+| Topology Arena & Tile Search | [topology_arena_l1.md](topology_arena_l1.md) · [JEV_TILE_SEARCH_AND_SPOOL.md](JEV_TILE_SEARCH_AND_SPOOL.md) |
+| Setup & Frontier Research | [AGENT-SETUP.md](AGENT-SETUP.md) · [FRONTIER-RESEARCH.md](FRONTIER-RESEARCH.md) |

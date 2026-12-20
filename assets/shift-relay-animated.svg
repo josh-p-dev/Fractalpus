@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 580" width="1280" height="580" role="img" aria-label="Fractalpus Lossless Shift Relay and RSI Flywheel">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 580" width="1280" height="580" role="img" aria-labelledby="svg-title svg-desc">
+  <title id="svg-title">Fractalpus v1.9.0+ Lossless Shift Relay &amp; RSI Flywheel</title>
+  <desc id="svg-desc">Animated diagram of the v1.9.0+ lossless shift relay and RSI flywheel featuring O(1)-delta bounded MemoryRollup, automated CHECKPOINT #1 and CHECKPOINT #2+ handoff validation, self-loop-safe parent cutover, and recursive archive hygiene via fractalpus bus retire --archive with auto-unpin and 0 zombies.</desc>
   <defs>
     <!-- Outer slate canvas & ambient glows -->
     <linearGradient id="bgSlate" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -191,7 +193,7 @@
     <!-- Small brand diamond accent -->
     <rect x="42" y="34" width="6" height="36" rx="3" fill="url(#heroBorder)"/>
     <text x="60" y="51" class="title">LOSSLESS SHIFT RELAY &amp; RSI FLYWHEEL</text>
-    <text x="60" y="71" class="subtitle">v1.6.0  ·  Atomic Handoff  ·  Self-Loop-Safe Cutover  ·  Dual-Stamped Archive</text>
+    <text x="60" y="71" class="subtitle">v1.9.0+  ·  O(1)-Delta MemoryRollup  ·  CHECKPOINT #1/#2+ Gate  ·  Recursive Archive Hygiene</text>
 
     <!-- Right status badge -->
     <rect x="1082" y="36" width="158" height="32" rx="16" fill="#06241f" stroke="#34d399" stroke-width="1.2"/>
@@ -202,7 +204,7 @@
   <!-- ==================== TOP MINI-STRIP: PCP & STALENESS ==================== -->
   <g>
     <rect x="40" y="92" width="1200" height="42" rx="11" fill="#0b1224" stroke="#253252" stroke-width="1"/>
-    <text x="58" y="117" class="strip-label">PCP TRIGGERS</text>
+    <text x="58" y="117" class="strip-label">CHECKPOINTS</text>
 
     <!-- Checkpoint #1 -->
     <rect x="166" y="100" width="292" height="26" rx="13" fill="#0a2034" stroke="#22d3ee" stroke-width="1.1"/>
@@ -210,7 +212,7 @@
     <text x="193" y="117" class="mono-xs">
       <tspan fill="#67e8f9">CHECKPOINT #1</tspan>
       <tspan fill="#64748b"> → </tspan>
-      <tspan fill="#e2e8f0">Auto-Restore 5x8 DRY PCP</tspan>
+      <tspan fill="#e2e8f0">Validate + Restore PCP</tspan>
     </text>
 
     <!-- Mini connector -->
@@ -337,8 +339,8 @@
     <rect x="187" y="16" width="70" height="20" rx="10" fill="#1e1438" stroke="#8b5cf6" stroke-width="0.9"/>
     <text x="222" y="29" text-anchor="middle" class="stage-tag" fill="#d8b4fe">SNAPSHOT</text>
     <text x="16" y="59" class="card-title-mono" fill="#e9d5ff">SHIFT_HANDOFF.json</text>
-    <text x="16" y="79" class="card-body">Atomic state snapshot</text>
-    <text x="16" y="96" class="card-body">+ pinned receipts &amp; active PIDs</text>
+    <text x="16" y="79" class="card-body">Atomic state + O(1)-delta rollup</text>
+    <text x="16" y="96" class="card-body">MemoryRollup bounded · active PIDs</text>
     <text x="16" y="112" class="card-note">Schema-validated before relay</text>
   </g>
 
@@ -395,9 +397,9 @@
     <rect x="234" y="16" width="66" height="20" rx="10" fill="#251335" stroke="#c084fc" stroke-width="0.9"/>
     <text x="267" y="29" text-anchor="middle" class="stage-tag" fill="#e9d5ff">ARCHIVE</text>
     <text x="18" y="59" class="card-title-mono-sm" fill="#f0abfc">fractalpus bus retire --archive</text>
-    <text x="18" y="79" class="card-body">Dual-stamped archive · 0 zombies</text>
-    <text x="18" y="96" class="card-body">Transcript + JSON sealed for forensics</text>
-    <text x="18" y="112" class="card-note">Clean PID teardown · zero orphan tasks</text>
+    <text x="18" y="79" class="card-body">Auto-unpin + recursive archive</text>
+    <text x="18" y="96" class="card-body">Descendants archived · 0 zombies</text>
+    <text x="18" y="112" class="card-note">Dual-stamped transcript &amp; PID teardown</text>
   </g>
 
   <!-- Stage 07: Self-Upgrade & Next Wave (Hero) -->
@@ -410,7 +412,7 @@
     <rect x="224" y="16" width="76" height="20" rx="10" fill="#072826" stroke="#34d399" stroke-width="0.9"/>
     <text x="262" y="29" text-anchor="middle" class="stage-tag" fill="#6ee7b7">FLYWHEEL</text>
     <text x="18" y="59" class="card-title-sans">Self-Upgrade &amp; Next Wave</text>
-    <text x="18" y="79" class="card-sub-mono" fill="#67e8f9">RSI Flywheel → v1.6.0</text>
+    <text x="18" y="79" class="card-sub-mono" fill="#67e8f9">RSI Flywheel → v1.9.0+</text>
     <text x="18" y="96" class="card-body">Fold wave friction into sharper rules</text>
     <text x="18" y="112" class="card-note">Stage-gated; revert on regress</text>
   </g>
@@ -422,24 +424,24 @@
     <circle cx="151" cy="541" r="4" fill="#34d399" filter="url(#tightGlow)"/>
     <text x="165" y="545" class="pill-text">Zero-Drop State</text>
 
-    <!-- Pill 2: Self-Loop Safe -->
+    <!-- Pill 2: O(1)-Delta Rollup -->
     <rect x="337" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#22d3ee" stroke-width="1" stroke-opacity="0.75"/>
     <circle cx="359" cy="541" r="4" fill="#22d3ee" filter="url(#tightGlow)"/>
-    <text x="373" y="545" class="pill-text">Self-Loop Safe</text>
+    <text x="373" y="545" class="pill-text">O(1)-Delta Rollup</text>
 
-    <!-- Pill 3: Dual-Stamped Audit -->
+    <!-- Pill 3: Auto-Unpin Archive -->
     <rect x="545" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#a78bfa" stroke-width="1" stroke-opacity="0.75"/>
     <circle cx="567" cy="541" r="4" fill="#a78bfa" filter="url(#tightGlow)"/>
-    <text x="581" y="545" class="pill-text">Dual-Stamped Audit</text>
+    <text x="581" y="545" class="pill-text">Auto-Unpin Archive</text>
 
-    <!-- Pill 4: Bi-Temporal Scars -->
+    <!-- Pill 4: Recursive Hygiene -->
     <rect x="753" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#fbbf24" stroke-width="1" stroke-opacity="0.75"/>
     <circle cx="775" cy="541" r="4" fill="#fbbf24" filter="url(#tightGlow)"/>
-    <text x="789" y="545" class="pill-text">Bi-Temporal Scars</text>
+    <text x="789" y="545" class="pill-text">Recursive Hygiene</text>
 
-    <!-- Pill 5: 5x8 PCP Recovery -->
+    <!-- Pill 5: CHECKPOINT #1/#2+ -->
     <rect x="961" y="526" width="190" height="30" rx="15" fill="#0a1628" stroke="#38bdf8" stroke-width="1" stroke-opacity="0.75"/>
     <circle cx="983" cy="541" r="4" fill="#38bdf8" filter="url(#tightGlow)"/>
-    <text x="997" y="545" class="pill-text">5x8 PCP Recovery</text>
+    <text x="997" y="545" class="pill-text">CHECKPOINT #1/#2+</text>
   </g>
 </svg>

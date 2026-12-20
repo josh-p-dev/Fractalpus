@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
@@ -129,7 +130,7 @@ _ASTRA_LEAKAGE_PATTERN = re.compile(
     \b(?:
         g\s*u\s*i
         | widgets?
-        | b\s*9\s*0\s*[12]
+        | (?<![0-9a-f])b\s*9\s*0\s*[12](?![0-9a-f])
         | c\s*u\s*l
         | jev\s*adapter
         | rsi\s*transfer\s*eval
@@ -147,8 +148,39 @@ _ASTRA_LEAKAGE_PATTERN = re.compile(
     re.VERBOSE | re.IGNORECASE,
 )
 
-_REPO_ROOT = Path(r"D:\Fractalpus")
-_WORKTREE_ROOT = Path(r"D:\Fractalpus-ops\worktrees\w11_rsi_v2")
+def _detect_forbidden_roots() -> tuple[Path, ...]:
+    """Dynamically detect the active worktree and git repository root cross-platform."""
+    worktree_root = Path(__file__).resolve().parents[1]
+    roots: list[Path] = [worktree_root]
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(worktree_root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            raw = proc.stdout.strip()
+            if raw:
+                common_dir = Path(raw)
+                if not common_dir.is_absolute():
+                    common_dir = (worktree_root / common_dir).resolve()
+                else:
+                    common_dir = common_dir.resolve()
+                if common_dir.name == ".git":
+                    repo_root = common_dir.parent
+                    if repo_root not in roots:
+                        roots.append(repo_root)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return tuple(roots)
+
+
+_FORBIDDEN_ROOTS: tuple[Path, ...] = _detect_forbidden_roots()
+_WORKTREE_ROOT: Path = _FORBIDDEN_ROOTS[0]
+_REPO_ROOT: Path = _FORBIDDEN_ROOTS[-1]
 
 # In-memory grader-only sidecar registry: resolved trial_dir -> oracle JSON path.
 # Never stored inside trial_dir.
@@ -173,7 +205,10 @@ def _sha256_json(obj: Any) -> str:
 
 
 def _opaque_handle(prefix: str) -> str:
-    return f"{prefix}_{uuid.uuid4().hex[:8]}"
+    while True:
+        candidate = uuid.uuid4().hex[:8]
+        if not re.search(r"b90[12]", candidate, re.IGNORECASE):
+            return f"{prefix}_{candidate}"
 
 
 def _normalize_for_scan(text: str) -> str:
@@ -306,19 +341,22 @@ def assert_no_leakage(target: str | Path) -> None:
 
 
 def _is_within(child: Path, parent: Path) -> bool:
-    try:
-        child.resolve().relative_to(parent.resolve())
-        return True
-    except ValueError:
-        return False
+    child_resolved = child.resolve()
+    parent_resolved = parent.resolve()
+    if os.name == "nt":
+        child_cmp = Path(os.path.normcase(str(child_resolved)))
+        parent_cmp = Path(os.path.normcase(str(parent_resolved)))
+    else:
+        child_cmp = child_resolved
+        parent_cmp = parent_resolved
+    return child_cmp.is_relative_to(parent_cmp)
 
 
 def _validate_isolated_dir(path: Path) -> None:
     resolved = path.resolve()
-    if _is_within(resolved, _REPO_ROOT):
-        raise ValueError(f"Trial directory must be outside repository root {_REPO_ROOT}: {resolved}")
-    if _is_within(resolved, _WORKTREE_ROOT):
-        raise ValueError(f"Trial directory must be outside worktree root {_WORKTREE_ROOT}: {resolved}")
+    for root in _FORBIDDEN_ROOTS:
+        if _is_within(resolved, root):
+            raise ValueError(f"Trial directory must be outside repository/worktree root {root}: {resolved}")
 
 
 def _common_task_md() -> str:
@@ -2204,6 +2242,23 @@ def _verify_done_nonce(done_path: Path, expected_nonce: str) -> bool:
     return str(data.get("trial_nonce", "")) == expected_nonce
 
 
+def _archive_trial_conversation(conversation_id: str) -> None:
+    """Best-effort archive a launched trial conversation (pinned=False, archived=True)."""
+    cid = str(conversation_id).strip()
+    if not cid:
+        return
+    try:
+        subprocess.run(
+            ["fractalpus", "bus", "retire", "--conversation-id", cid, "--archive"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def _execute_single_live_trial(
     item: dict[str, Any],
     model: str,
@@ -2211,6 +2266,7 @@ def _execute_single_live_trial(
     work_root: str | Path | None,
     launcher: Callable[[list[str], Path], str | None],
     poller: Callable[[Path, float], bool],
+    archiver: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     task_id = item["task_id"]
     arm = item["arm"]
@@ -2249,40 +2305,49 @@ def _execute_single_live_trial(
         model=model,
     )
 
-    conversation_id = launcher(cmd, trial_dir)
-    completed = poller(done_path, trial_timeout_sec)
-    wall_clock_sec = round(time.monotonic() - t0, 3)
+    archive_fn = archiver if archiver is not None else _archive_trial_conversation
+    conversation_id: str | None = None
+    try:
+        conversation_id = launcher(cmd, trial_dir)
+        completed = poller(done_path, trial_timeout_sec)
+        wall_clock_sec = round(time.monotonic() - t0, 3)
 
-    nonce_ok = _verify_done_nonce(done_path, trial_nonce)
-    conv_ok = bool(conversation_id and str(conversation_id).strip())
-    authenticated = bool(completed and conv_ok and nonce_ok)
+        nonce_ok = _verify_done_nonce(done_path, trial_nonce)
+        conv_ok = bool(conversation_id and str(conversation_id).strip())
+        authenticated = bool(completed and conv_ok and nonce_ok)
 
-    grade = grade_trial(task_id, trial_dir)
-    verified = bool(authenticated and grade["verified"])
-    disqualified = bool(grade["disqualified"] or (completed and not nonce_ok))
+        grade = grade_trial(task_id, trial_dir)
+        verified = bool(authenticated and grade["verified"])
+        disqualified = bool(grade["disqualified"] or (completed and not nonce_ok))
 
-    return {
-        "pair_index": pair_index,
-        "order_index": order_index,
-        "case_id": case_id,
-        "task_id": task_id,
-        "arm": arm,
-        "conversation_id": conversation_id,
-        "trial_nonce_verified": nonce_ok,
-        "prompt_sha256": _sha256_text(prompt),
-        "treatment_sha256": _sha256_text(passage),
-        "completed": completed,
-        "authenticated": authenticated,
-        "exit_code": 0 if completed else None,
-        "timed_out": not completed,
-        "done_json_present": done_path.is_file(),
-        "wall_clock_sec": wall_clock_sec,
-        "trial_dir": str(trial_dir),
-        "grader_receipt": grade,
-        **grade,
-        "verified": verified,
-        "disqualified": disqualified,
-    }
+        return {
+            "pair_index": pair_index,
+            "order_index": order_index,
+            "case_id": case_id,
+            "task_id": task_id,
+            "arm": arm,
+            "conversation_id": conversation_id,
+            "trial_nonce_verified": nonce_ok,
+            "prompt_sha256": _sha256_text(prompt),
+            "treatment_sha256": _sha256_text(passage),
+            "completed": completed,
+            "authenticated": authenticated,
+            "exit_code": 0 if completed else None,
+            "timed_out": not completed,
+            "done_json_present": done_path.is_file(),
+            "wall_clock_sec": wall_clock_sec,
+            "trial_dir": str(trial_dir),
+            "grader_receipt": grade,
+            **grade,
+            "verified": verified,
+            "disqualified": disqualified,
+        }
+    finally:
+        if conversation_id and str(conversation_id).strip():
+            try:
+                archive_fn(str(conversation_id).strip())
+            except Exception:
+                pass
 
 
 def run_live_agents(

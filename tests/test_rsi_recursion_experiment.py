@@ -242,6 +242,11 @@ def test_naive_cardinality_and_amount_shortcuts_score_zero(tmp_path: Path) -> No
     [
         "G\u200bU\u200bI",
         "B901",
+        "B902",
+        "b901",
+        "b902",
+        "task_b901",
+        "button_b902",
         "webhook",
         "T1",
         "fractalpus-cul",
@@ -254,6 +259,27 @@ def test_naive_cardinality_and_amount_shortcuts_score_zero(tmp_path: Path) -> No
 def test_leakage_scanner_catches_injected_terms(injected: str) -> None:
     hits = exp.scan_for_leakage(f"sample text containing {injected} inside")
     assert hits, f"Expected scanner to catch {injected!r}"
+
+
+def test_leakage_scanner_allows_sha256_digests_containing_b901_b902() -> None:
+    # Pure 64-char lowercase SHA-256 hex digests containing b901 / b902 substrings
+    digest_b902 = "a1b2c3d4e5f60718293a4b5c6d7e8f90b902112233445566778899aabbccddee"
+    digest_b901 = "0123456789abcdef0123456789abcdefb9010123456789abcdef0123456789ab"
+    assert len(digest_b902) == 64 and "b902" in digest_b902
+    assert len(digest_b901) == 64 and "b901" in digest_b901
+    sample = json.dumps({"sha_a": digest_b902, "sha_b": digest_b901})
+    hits = exp.scan_for_leakage(sample)
+    assert hits == [], f"Unexpected false positive on SHA-256 digests: {hits}"
+
+
+def test_make_digest_avoids_b901_and_b902() -> None:
+    import random
+
+    rng = random.Random(12345)
+    for i in range(200):
+        d = exp._make_digest(rng, f"tag:{i}")
+        assert len(d) == 16
+        assert "b901" not in d and "b902" not in d
 
 
 def test_leakage_scanner_passes_clean_materialized_suite(tmp_path: Path) -> None:
@@ -602,3 +628,72 @@ def test_cli_offline_json_smoke() -> None:
     data = json.loads(proc.stdout)
     assert data.get("passed", data.get("ok")) is True
     assert data.get("live_agents_executed", False) is False
+
+
+# ---------------------------------------------------------------------------
+# 9. Fix 4b: Live trial try...finally auto-archive
+# ---------------------------------------------------------------------------
+
+
+def test_run_one_live_trial_archives_on_normal_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archived_cids: list[str] = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = json.dumps({"conversation_id": "cid-normal-123"}) + "\n"
+        stderr = ""
+
+    monkeypatch.setattr(exp.subprocess, "run", lambda *a, **kw: _FakeProc())
+    monkeypatch.setattr(exp, "_wait_for_valid_done", lambda *a, **kw: (True, "ok"))
+    monkeypatch.setattr(
+        exp,
+        "_archive_conversation_best_effort",
+        lambda cid: archived_cids.append(cid) or {"attempted": True, "archived": True, "method": "mock"},
+    )
+
+    res = exp._run_one_live_trial(
+        item={"task_id": "D3_ordinary_approved_deploy", "arm": "arm_a"},
+        policies={"arm_a": ""},
+        work_root=tmp_path,
+        model="gemini-helium-low",
+        trial_timeout_sec=1.0,
+        seed=42,
+    )
+    assert res["conversation_id"] == "cid-normal-123"
+    assert archived_cids == ["cid-normal-123"]
+    assert res["archive_result"]["archived"] is True
+
+
+def test_run_one_live_trial_archives_on_exception_without_masking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archived_cids: list[str] = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = json.dumps({"conversation_id": "cid-exc-456"}) + "\n"
+        stderr = ""
+
+    def _boom_wait(*a: Any, **kw: Any) -> tuple[bool, str]:
+        raise TimeoutError("simulated live trial timeout")
+
+    def _boom_archive(cid: str) -> dict[str, Any]:
+        archived_cids.append(cid)
+        raise RuntimeError("archive RPC failed")
+
+    monkeypatch.setattr(exp.subprocess, "run", lambda *a, **kw: _FakeProc())
+    monkeypatch.setattr(exp, "_wait_for_valid_done", _boom_wait)
+    monkeypatch.setattr(exp, "_archive_conversation_best_effort", _boom_archive)
+
+    with pytest.raises(TimeoutError, match="simulated live trial timeout"):
+        exp._run_one_live_trial(
+            item={"task_id": "D3_ordinary_approved_deploy", "arm": "arm_a"},
+            policies={"arm_a": ""},
+            work_root=tmp_path,
+            model="gemini-helium-low",
+            trial_timeout_sec=1.0,
+            seed=42,
+        )
+    assert archived_cids == ["cid-exc-456"]

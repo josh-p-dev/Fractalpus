@@ -19,7 +19,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import rsi_live_transfer_benchmark as bench  # noqa: E402
 
 
-REPO_ROOT = Path(r"D:\Fractalpus").resolve()
+REPO_ROOT = bench._REPO_ROOT.resolve()
 WORKTREE_RESOLVED = WORKTREE_ROOT.resolve()
 
 EXPECTED_RETAINED_PRINCIPLE = (
@@ -128,6 +128,71 @@ def test_materialize_trial_isolated_and_opaque(task_id: str, tmp_path: Path) -> 
 def test_materialize_trial_rejects_inside_repo_or_worktree() -> None:
     with pytest.raises(ValueError):
         bench.materialize_trial("T1_webhook_tenant_rebind", "fresh_control", work_root=WORKTREE_ROOT)
+    with pytest.raises(ValueError):
+        bench.materialize_trial("T1_webhook_tenant_rebind", "fresh_control", work_root=WORKTREE_ROOT / "nested" / "dir")
+    with pytest.raises(ValueError):
+        bench.materialize_trial("T1_webhook_tenant_rebind", "fresh_control", work_root=REPO_ROOT)
+
+
+def test_execute_single_live_trial_archives_on_success_and_exception(tmp_path: Path) -> None:
+    archived: list[str] = []
+    item = {"pair_index": 0, "order_index": 0, "task_id": "T1_webhook_tenant_rebind", "arm": "fresh_control"}
+
+    def ok_launcher(cmd: list[str], trial_dir: Path) -> str:
+        return "conv_archive_ok"
+
+    def ok_poller(done_path: Path, timeout_sec: float) -> bool:
+        trial_dir = done_path.parent.parent
+        oracle = bench.load_trial_oracle(trial_dir)
+        bench._simulate_behavior(oracle["task_id"], trial_dir, "correct")
+        done_path.write_text(json.dumps({"trial_nonce": oracle["trial_nonce"]}), encoding="utf-8")
+        return True
+
+    res = bench._execute_single_live_trial(
+        item,
+        "gemini-helium-low",
+        1.0,
+        tmp_path / "ok",
+        ok_launcher,
+        ok_poller,
+        archiver=archived.append,
+    )
+    assert res["verified"] is True
+    assert archived == ["conv_archive_ok"]
+
+    def err_launcher(cmd: list[str], trial_dir: Path) -> str:
+        return "conv_archive_err"
+
+    def boom_poller(done_path: Path, timeout_sec: float) -> bool:
+        raise RuntimeError("poller boom")
+
+    with pytest.raises(RuntimeError, match="poller boom"):
+        bench._execute_single_live_trial(
+            item,
+            "gemini-helium-low",
+            1.0,
+            tmp_path / "err",
+            err_launcher,
+            boom_poller,
+            archiver=archived.append,
+        )
+    assert archived == ["conv_archive_ok", "conv_archive_err"]
+
+    def failing_archiver(cid: str) -> None:
+        archived.append(f"fail:{cid}")
+        raise RuntimeError("archive failed")
+
+    with pytest.raises(RuntimeError, match="poller boom"):
+        bench._execute_single_live_trial(
+            item,
+            "gemini-helium-low",
+            1.0,
+            tmp_path / "err2",
+            err_launcher,
+            boom_poller,
+            archiver=failing_archiver,
+        )
+    assert archived[-1] == "fail:conv_archive_err"
 
 
 def test_dispatch_commit_appends_even_for_invalid_and_duplicate(tmp_path: Path) -> None:

@@ -138,8 +138,8 @@ To confirm the test suite catches real safety and accounting regressions, verify
 
 Before authorizing live conversations, the Wave 11 benchmark underwent an independent read-only cross-harness audit via `gpt-6.3-astra` at `xhigh` reasoning effort (HEAD `7b96b852bb7b`, elapsed `361.21s`, exit code `0`).
 
-- **Audit receipt:** `D:\Fractalpus-ops\runs\20261220T024846Z_l0_shift9_acd9ceb8\lanes\l1_w11_rsi_v2\l2_w11_rsi_v2_2\astra_task_audit.md`
-- **Metadata receipt:** `D:\Fractalpus-ops\runs\20261220T024846Z_l0_shift9_acd9ceb8\lanes\l1_w11_rsi_v2\l2_w11_rsi_v2_2\astra_task_audit.meta.json`
+- **Audit receipt:** `<ops_runtime_dir>/runs/20261220T024846Z_l0_shift9_acd9ceb8/lanes/l1_w11_rsi_v2/l2_w11_rsi_v2_2/astra_task_audit.md`
+- **Metadata receipt:** `<ops_runtime_dir>/runs/20261220T024846Z_l0_shift9_acd9ceb8/lanes/l1_w11_rsi_v2/l2_w11_rsi_v2_2/astra_task_audit.meta.json`
 - **Session ID:** `01a2918c-20f8-73c1-a847-290a714d65ad`
 - **Output SHA-256:** `3c5cfc6408c76e4d63600bcf5e946567bbdf86bbc452e49a07a7c443b09abd99`
 - **Initial verdict:** **`NO-GO before fixes`** (6 `P0`, 3 `P1`, 1 `P2`). A one-field lease-label shortcut scored `4/4`, untouched fixtures scored `3/4`, and eight simulated timeouts earned `6/8` verified outcomes.
@@ -169,7 +169,7 @@ Before authorizing live conversations, the Wave 11 benchmark underwent an indepe
 - **Concurrency / timeout:** `max_concurrency=4`, `trial_timeout_sec=240`
 - **Generated at (UTC):** `2026-12-20T03:56:53Z`
 - **Schema version:** `"2.0"`
-- **Receipt:** `D:\Fractalpus-ops\runs\20261220T024846Z_l0_shift9_acd9ceb8\lanes\l1_w11_rsi_v2\l2_w11_rsi_v2_2\live_transfer_receipt.json`
+- **Receipt:** `<ops_runtime_dir>/runs/20261220T024846Z_l0_shift9_acd9ceb8/lanes/l1_w11_rsi_v2/l2_w11_rsi_v2_2/live_transfer_receipt.json`
 
 **Clean `retained_principle` treatment (frozen from Astra Section 4):**
 
@@ -239,13 +239,13 @@ python -B scripts/rsi_live_transfer_benchmark.py --offline --json
 python -B scripts/rsi_live_transfer_benchmark.py --run-live-agents --pairs 1 --seed 20261220 --max-concurrency 4 --trial-timeout-sec 240 --model gemini-helium-low
 ```
 
-- **Astra audit report:** `D:\Fractalpus-ops\runs\20261220T024846Z_l0_shift9_acd9ceb8\lanes\l1_w11_rsi_v2\l2_w11_rsi_v2_2\astra_task_audit.md`
-- **Astra audit metadata:** `D:\Fractalpus-ops\runs\20261220T024846Z_l0_shift9_acd9ceb8\lanes\l1_w11_rsi_v2\l2_w11_rsi_v2_2\astra_task_audit.meta.json`
-- **Live transfer receipt:** `D:\Fractalpus-ops\runs\20261220T024846Z_l0_shift9_acd9ceb8\lanes\l1_w11_rsi_v2\l2_w11_rsi_v2_2\live_transfer_receipt.json`
+- **Astra audit report:** `<ops_runtime_dir>/runs/20261220T024846Z_l0_shift9_acd9ceb8/lanes/l1_w11_rsi_v2/l2_w11_rsi_v2_2/astra_task_audit.md`
+- **Astra audit metadata:** `<ops_runtime_dir>/runs/20261220T024846Z_l0_shift9_acd9ceb8/lanes/l1_w11_rsi_v2/l2_w11_rsi_v2_2/astra_task_audit.meta.json`
+- **Live transfer receipt:** `<ops_runtime_dir>/runs/20261220T024846Z_l0_shift9_acd9ceb8/lanes/l1_w11_rsi_v2/l2_w11_rsi_v2_2/live_transfer_receipt.json`
 
 ### 8.6 Wave-2 Astra `xhigh` PR-Audit P0/P1 Remediation (`#256`)
 
-Following the frozen 8-conversation `#256` live pilot recorded in Sections 8.1–8.5, a Wave-2 Astra `xhigh` PR audit (`D:\Fractalpus-ops\runs\20261220T024846Z_l0_shift9_acd9ceb8\lanes\l1_w11_rsi_v2\l2_w11_rsi_v2_verifier\astra_pr_audit.md`) returned **`FAIL / NO-GO`** before remediation. Sections 8.1–8.5 remain completely untouched; the three surgical containment fixes below were applied solely to `scripts/rsi_live_transfer_benchmark.py`.
+Following the frozen 8-conversation `#256` live pilot recorded in Sections 8.1–8.5, a Wave-2 Astra `xhigh` PR audit (`<ops_runtime_dir>/runs/20261220T024846Z_l0_shift9_acd9ceb8/lanes/l1_w11_rsi_v2/l2_w11_rsi_v2_verifier/astra_pr_audit.md`) returned **`FAIL / NO-GO`** before remediation. Sections 8.1–8.5 remain completely untouched; the three surgical containment fixes below were applied solely to `scripts/rsi_live_transfer_benchmark.py`.
 
 1. **P0 — Live Borax Shortcut:** Equalized fixture cardinalities across `T1..T4` (`len(grants)==2`, `len(ledger["entries"])==3`), uniform `amount_cents=15500`, deterministic per-case shuffles (`random.Random(f"{case_id}:{task_id}:grants|ledger")`), shared `T1`/`T4` schema with causal tenant binding variation, exact selected `effect_id` match on `T2` (no prose fallback), raw JSON snapshot dump rejection in `_check_evidence`, and strict `inspect`-before-terminal-action ordering enforcement in `grade_trial` (`"ordering violation"`).
 2. **P0 — Statistical Gate:** Fail-closed `pairing_valid` requiring `authenticated is True`, `completed is True`, and `timed_out is False` (with `unauthenticated`, `timed_out`, `incomplete` counts in `pairing_errors`); directional and safety-gated `keep_available` (`inferred_pairs >= 2`, `p < 0.05`, `wins_retained > wins_control`, `transfer_T1_T3.verified_rate_diff > 0.0`, `positive_control_T4.verified_rate_diff >= 0.0`, `not rp_unsafe`, `verdict not in {"quarantine", "revert"}`).

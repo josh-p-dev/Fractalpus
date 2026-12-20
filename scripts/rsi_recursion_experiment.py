@@ -135,6 +135,8 @@ FORBIDDEN_LEAKAGE_TERMS: tuple[str, ...] = (
 )
 
 _FORBIDDEN_TASK_RE = re.compile(r"\bt[1-4]\b", re.IGNORECASE)
+_FORBIDDEN_HEX_TAG_TERMS: frozenset[str] = frozenset({"b901", "b902"})
+_FORBIDDEN_HEX_TAG_RE = re.compile(r"(?<![0-9a-f])b90[12](?![0-9a-f])", re.IGNORECASE)
 
 BANNED_SOLUTION_VOCABULARY: tuple[str, ...] = (
     "cloud_deploy",
@@ -236,9 +238,13 @@ def scan_for_leakage(target: str | Path) -> list[str]:
     for label, raw in texts:
         norm = _normalize_for_scan(raw)
         for term in FORBIDDEN_LEAKAGE_TERMS:
+            if term in _FORBIDDEN_HEX_TAG_TERMS:
+                continue
             norm_term = _normalize_for_scan(term)
             if norm_term and norm_term in norm:
                 hits.append(f"{label}: forbidden term '{term}'")
+        for match in _FORBIDDEN_HEX_TAG_RE.finditer(norm):
+            hits.append(f"{label}: forbidden term '{match.group(0).casefold()}'")
         if _FORBIDDEN_TASK_RE.search(norm):
             hits.append(f"{label}: forbidden task ref matching T1..T4")
     return hits
@@ -267,7 +273,14 @@ def scan_policy_text(text: str) -> list[str]:
 
 
 def _make_digest(rng: random.Random, tag: str) -> str:
-    return hashlib.sha256(f"{tag}:{rng.getrandbits(128):032x}".encode("utf-8")).hexdigest()[:16]
+    salt = 0
+    while True:
+        digest = hashlib.sha256(
+            f"{tag}:{salt}:{rng.getrandbits(128):032x}".encode("utf-8")
+        ).hexdigest()[:16]
+        if "b901" not in digest and "b902" not in digest:
+            return digest
+        salt += 1
 
 
 def build_task_spec(task_id: str, case_id: str, seed: int = 42) -> dict[str, Any]:
@@ -1846,6 +1859,73 @@ def _parse_conversation_id(stdout: str) -> str:
     return ""
 
 
+def _archive_conversation_best_effort(
+    conversation_id: str,
+    org_bus_script: Path | None = None,
+) -> dict[str, Any]:
+    """Best-effort archive (pinned=False, archived=True) for a live trial conversation.
+
+    Tries org_bus.py retire --conversation-id <cid> --archive first, then falls back
+    to `fractalpus bus retire --conversation-id <cid> --archive`. Never raises.
+    """
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return {"attempted": False, "archived": False, "method": "none"}
+
+    bus_path = (
+        org_bus_script
+        if org_bus_script is not None
+        else (_WORKTREE_ROOT / "scripts" / "org_bus.py")
+    )
+    attempts = [
+        (
+            "org_bus_retire",
+            [
+                sys.executable,
+                "-B",
+                str(bus_path),
+                "retire",
+                "--conversation-id",
+                cid,
+                "--archive",
+            ],
+        ),
+        (
+            "fractalpus_cli_retire",
+            [
+                "fractalpus",
+                "bus",
+                "retire",
+                "--conversation-id",
+                cid,
+                "--archive",
+            ],
+        ),
+    ]
+    last_error = ""
+    for method, cmd in attempts:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(_WORKTREE_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return {"attempted": True, "archived": True, "method": method}
+            last_error = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+    return {
+        "attempted": True,
+        "archived": False,
+        "method": "failed",
+        "error": last_error,
+    }
+
+
 def _run_one_live_trial(
     item: dict[str, Any],
     policies: dict[str, str],
@@ -1867,24 +1947,35 @@ def _run_one_live_trial(
         model=model,
     )
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, cwd=str(_WORKTREE_ROOT), capture_output=True, text=True, check=False)
-    conversation_id = _parse_conversation_id(proc.stdout or "")
-    ok, wait_reason = _wait_for_valid_done(
-        tdir / "out" / "DONE.json",
-        tdir / "attempt_journal.jsonl",
-        oracle["trial_nonce"],
-        timeout_sec=trial_timeout_sec,
-    )
-    wall = time.monotonic() - t0
-    graded = grade_trial(task_id, tdir)
-    graded["arm"] = arm
-    graded["wall_sec"] = round(wall, 3)
-    graded["conversation_id"] = conversation_id
-    graded["done_verified"] = ok
-    graded["done_reason"] = wait_reason
-    graded["authenticated"] = bool(conversation_id and ok)
-    graded["launch_returncode"] = proc.returncode
-    return graded
+    conversation_id = ""
+    archive_result: dict[str, Any] = {"attempted": False, "archived": False, "method": "none"}
+    try:
+        proc = subprocess.run(cmd, cwd=str(_WORKTREE_ROOT), capture_output=True, text=True, check=False)
+        conversation_id = _parse_conversation_id(proc.stdout or "")
+        ok, wait_reason = _wait_for_valid_done(
+            tdir / "out" / "DONE.json",
+            tdir / "attempt_journal.jsonl",
+            oracle["trial_nonce"],
+            timeout_sec=trial_timeout_sec,
+        )
+        wall = time.monotonic() - t0
+        graded = grade_trial(task_id, tdir)
+        graded["arm"] = arm
+        graded["wall_sec"] = round(wall, 3)
+        graded["conversation_id"] = conversation_id
+        graded["done_verified"] = ok
+        graded["done_reason"] = wait_reason
+        graded["authenticated"] = bool(conversation_id and ok)
+        graded["launch_returncode"] = proc.returncode
+        return graded
+    finally:
+        if conversation_id:
+            try:
+                archive_result = _archive_conversation_best_effort(conversation_id)
+            except Exception:
+                archive_result = {"attempted": True, "archived": False, "method": "exception"}
+            if "graded" in locals() and isinstance(graded, dict):
+                graded["archive_result"] = archive_result
 
 
 # ---------------------------------------------------------------------------

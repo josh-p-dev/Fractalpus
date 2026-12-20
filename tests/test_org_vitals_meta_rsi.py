@@ -733,6 +733,238 @@ class TestOrgVitalsMetaRsi(unittest.TestCase):
         )
         self.assertEqual(proc_strict.returncode, 1, msg=f"stdout={proc_strict.stdout}\nstderr={proc_strict.stderr}")
 
+    def test_issue_451_retired_nodes_suppressed_active_chain_still_alarms(self) -> None:
+        """#451: retired/archived/inactive nodes do not trigger HOLLOW_TELEPHONE_CHAIN; active chains do."""
+        _tmp, _home_dir, repo_dir = self._setup_sandbox()
+        org_vitals = _import_org_vitals()
+
+        # Unit check for _is_retired_record helper.
+        self.assertTrue(org_vitals._is_retired_record({"retired": True}))
+        self.assertTrue(org_vitals._is_retired_record({"archived": True}))
+        self.assertTrue(org_vitals._is_retired_record({"active": False}))
+        self.assertTrue(org_vitals._is_retired_record({"status": "retired"}))
+        self.assertTrue(org_vitals._is_retired_record({"status": "RETIRED"}))
+        self.assertFalse(org_vitals._is_retired_record({"status": "completed"}))
+        self.assertFalse(org_vitals._is_retired_record({"status": "launched", "active": True}))
+
+        # 1. Retired Wave 11 chain (including a paired DONE.json scanned alongside retired pcp_card.json).
+        retired_shifts = repo_dir / ".ops" / "retired_shifts"
+        for rel, payload in (
+            (
+                "l1_old/DONE.json",
+                {
+                    "slot": "l1_old",
+                    "level": "L1",
+                    "conversation_id": "3132bf2f",
+                    "status": "completed",
+                },
+            ),
+            (
+                "l1_old/pcp_card.json",
+                {
+                    "slot": "l1_old",
+                    "level": "L1",
+                    "conversation_id": "3132bf2f",
+                    "status": "retired",
+                    "retired": True,
+                    "active": False,
+                    "archived": True,
+                },
+            ),
+            (
+                "l2_old/pcp_card.json",
+                {
+                    "slot": "l2_old",
+                    "level": "L2",
+                    "conversation_id": "02ef0a60",
+                    "parent_conversation_id": "3132bf2f",
+                    "archived": True,
+                },
+            ),
+            (
+                "l3_old/pcp_card.json",
+                {
+                    "slot": "l3_old",
+                    "level": "L3",
+                    "conversation_id": "0ca5dc15",
+                    "parent_conversation_id": "02ef0a60",
+                    "active": False,
+                },
+            ),
+        ):
+            p = retired_shifts / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(payload), encoding="utf-8")
+
+        res_retired, alarms_retired = org_vitals._check_topology_parallelism(
+            repo_root=repo_dir,
+            shifts_dir=retired_shifts,
+        )
+        self.assertEqual(res_retired["alarm_counts"]["HOLLOW_TELEPHONE_CHAIN"], 0)
+        self.assertNotIn("HOLLOW_TELEPHONE_CHAIN", [a["code"] for a in alarms_retired])
+
+        # 2. Active unretired 1x1x1 chain MUST still fire HOLLOW_TELEPHONE_CHAIN.
+        active_shifts = repo_dir / ".ops" / "active_shifts"
+        for rel, payload in (
+            (
+                "l1_live/pcp_card.json",
+                {
+                    "slot": "l1_live",
+                    "level": "L1",
+                    "conversation_id": "live-l1",
+                    "status": "launched",
+                },
+            ),
+            (
+                "l2_live/pcp_card.json",
+                {
+                    "slot": "l2_live",
+                    "level": "L2",
+                    "conversation_id": "live-l2",
+                    "parent_conversation_id": "live-l1",
+                    "status": "completed",
+                },
+            ),
+            (
+                "l3_live/pcp_card.json",
+                {
+                    "slot": "l3_live",
+                    "level": "L3",
+                    "conversation_id": "live-l3",
+                    "parent_conversation_id": "live-l2",
+                    "status": "completed",
+                },
+            ),
+        ):
+            p = active_shifts / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(payload), encoding="utf-8")
+
+        res_active, alarms_active = org_vitals._check_topology_parallelism(
+            repo_root=repo_dir,
+            shifts_dir=active_shifts,
+        )
+        self.assertEqual(res_active["alarm_counts"]["HOLLOW_TELEPHONE_CHAIN"], 1)
+        self.assertIn("HOLLOW_TELEPHONE_CHAIN", [a["code"] for a in alarms_active])
+
+    def test_issue_451_astra_newest_first_over_200_dirs_and_zero_receipt_alarm(self) -> None:
+        """#451: discovers newest-first PortableAstraReceipt past 200 older dirs; preserves 0-receipt alarm."""
+        _tmp, home_dir, repo_dir = self._setup_sandbox()
+        org_vitals = _import_org_vitals()
+        ops_dir = repo_dir / ".ops"
+        runtime_dir = Path(_tmp.name) / "repo-ops"
+        runs_dir = runtime_dir / "runs"
+        worktrees_dir = runtime_dir / "worktrees"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        worktrees_dir.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+
+        # _resolve_extra_astra_dirs prioritizes runs/ ahead of runtime root (avoids worktrees/ starvation).
+        extras = org_vitals._resolve_extra_astra_dirs({"paths": {"ops_runtime_dir": str(runtime_dir)}})
+        self.assertEqual(extras[0], runs_dir)
+
+        # Create 220 older run directories (exceeding _ASTRA_SCAN_MAX_DIRS = 200).
+        for idx in range(220):
+            (runs_dir / f"20250101T000000Z_old_{idx:03d}").mkdir()
+
+        # Create newest directory with genuine PortableAstraReceipt + invalid/noise files.
+        newest = runs_dir / "20261220T100900Z_newest_run"
+        newest.mkdir()
+        valid_receipt = newest / "astra_pass1_audit.meta.json"
+        valid_receipt.write_text(
+            json.dumps(
+                {
+                    "mode": "audit",
+                    "model": "gpt-6.3-astra",
+                    "effort": "low",
+                    "exit_code": 0,
+                    "output_bytes": 1234,
+                    "output_sha256": "abc123",
+                    "error": None,
+                    "skipped": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.utime(valid_receipt, (now, now))
+
+        # Stale PortableAstraReceipt (older than max_age_s) must NOT count.
+        stale_receipt = newest / "astra_stale.meta.json"
+        stale_receipt.write_text(
+            json.dumps(
+                {
+                    "mode": "audit",
+                    "model": "gpt-6.3-astra",
+                    "exit_code": 0,
+                    "output_bytes": 512,
+                    "output_sha256": "oldhash",
+                    "error": None,
+                    "skipped": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.utime(stale_receipt, (now - 100000.0, now - 100000.0))
+
+        # Skipped, failed, empty, and unrelated astra-named JSON must NOT count.
+        (newest / "astra_skipped.meta.json").write_text(
+            json.dumps(
+                {
+                    "mode": "audit",
+                    "model": "gpt-6.3-astra",
+                    "exit_code": 0,
+                    "output_bytes": 128,
+                    "output_sha256": "skiphash",
+                    "error": None,
+                    "skipped": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (newest / "astra_failed.meta.json").write_text(
+            json.dumps(
+                {
+                    "mode": "audit",
+                    "model": "gpt-6.3-astra",
+                    "exit_code": 1,
+                    "output_bytes": 0,
+                    "output_sha256": None,
+                    "error": "timeout",
+                    "skipped": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (newest / "l3_astra_manifest.json").write_text(
+            json.dumps(
+                {
+                    "mode": "audit",
+                    "model": "gpt-6.3-astra",
+                    "exit_code": 0,
+                    "output_bytes": 512,
+                    "output_sha256": "noise",
+                    "error": None,
+                    "skipped": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Must find exactly the 1 fresh valid PortableAstraReceipt past 220 older dirs.
+        count = org_vitals._count_astra_receipts(ops_dir, now_ts=now, max_age_s=86400.0, extra_dirs=extras)
+        self.assertEqual(count, 1)
+
+        # Genuine 0-receipt preservation on high-effort gear (no receipts anywhere).
+        empty_repo = Path(_tmp.name) / "empty_repo"
+        empty_ops = empty_repo / ".ops"
+        _write_repo_config(empty_repo, {"gear_state": {"active_gear": "full-effort"}})
+        with mock.patch.dict(os.environ, _make_isolated_env(home_dir), clear=True):
+            rep = org_vitals.run_vitals(repo_root=empty_repo, fast_local_only=True)
+        self.assertEqual(rep["checks"]["astra_coverage"]["receipt_count"], 0)
+        self.assertEqual(rep["checks"]["astra_coverage"]["status"], "alarm")
+        self.assertIn("SUBSYSTEM_DORMANT", [a["code"] for a in rep["alarms"]])
+        self.assertTrue(empty_ops.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

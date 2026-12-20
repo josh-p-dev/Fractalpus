@@ -1054,11 +1054,39 @@ def _check_backlog_queue(
     )
 
 
+_VALID_PORTABLE_ASTRA_MODES: frozenset[str] = frozenset({"audit", "review", "challenger"})
+
+
+def _is_portable_astra_receipt_obj(data: Mapping[str, Any]) -> bool:
+    """Return True when ``data`` matches a successful ``invoke_astra_portable.py`` receipt."""
+    exit_code = data.get("exit_code")
+    if isinstance(exit_code, bool) or exit_code != 0:
+        return False
+    mode = str(data.get("mode") or "").strip().lower()
+    if mode not in _VALID_PORTABLE_ASTRA_MODES:
+        return False
+    model = str(data.get("model") or "").strip()
+    if not model:
+        return False
+    if data.get("error") is not None:
+        return False
+    output_bytes = data.get("output_bytes")
+    if isinstance(output_bytes, bool) or not isinstance(output_bytes, int) or output_bytes <= 0:
+        return False
+    output_sha256 = data.get("output_sha256")
+    return isinstance(output_sha256, str) and bool(output_sha256.strip())
+
+
+def _has_receipt_timestamp(rec: Mapping[str, Any]) -> bool:
+    return any(field in rec and rec.get(field) is not None for field in _RECEIPT_TS_FIELDS)
+
+
 def _is_valid_astra_receipt_obj(
     data: Mapping[str, Any],
     *,
     now_ts: float,
     max_age_s: float,
+    file_mtime: float | None = None,
 ) -> bool:
     """Return True only when an Astra receipt represents an actual recent executed audit."""
     if not data or not _is_receipt_recent(data, now_ts=now_ts, max_age_s=max_age_s):
@@ -1082,11 +1110,19 @@ def _is_valid_astra_receipt_obj(
     has_positive_passes = (
         isinstance(passes_used, int) and not isinstance(passes_used, bool) and passes_used > 0
     )
-    return (
+    if (
         status in _VALID_DONE_AUDIT_STATUSES
         or verdict in _VALID_ASTRA_VERDICTS
         or has_positive_passes
-    )
+    ):
+        return True
+
+    if _is_portable_astra_receipt_obj(data):
+        if _has_receipt_timestamp(data):
+            return True
+        return file_mtime is not None and (float(now_ts) - float(file_mtime)) <= float(max_age_s)
+
+    return False
 
 
 _ASTRA_SCAN_MAX_DEPTH = 4
@@ -1220,7 +1256,9 @@ def _count_astra_receipts(
             with os.scandir(scan_dir) as it:
                 for entry in it:
                     name_low = entry.name.lower()
-                    is_astra_json = name_low.startswith("astra_audit") and name_low.endswith(".json")
+                    is_astra_json = name_low.endswith(".json") and (
+                        name_low.startswith("astra_") or name_low == "astra.json"
+                    )
                     is_astra_jsonl = "astra" in name_low and name_low.endswith(".jsonl")
                     is_merge_train = name_low.startswith("merge_train") and name_low.endswith(".json")
                     if not (is_astra_json or is_astra_jsonl or is_merge_train):
@@ -1228,6 +1266,7 @@ def _count_astra_receipts(
                     try:
                         if not entry.is_file(follow_symlinks=False):
                             continue
+                        file_mtime = entry.stat(follow_symlinks=False).st_mtime
                     except OSError:
                         continue
                     fkey = os.path.normcase(entry.path)
@@ -1237,7 +1276,12 @@ def _count_astra_receipts(
                     path = Path(entry.path)
                     if is_astra_json:
                         data = _read_json_object(path)
-                        if data is not None and _is_valid_astra_receipt_obj(data, now_ts=now, max_age_s=max_age_s):
+                        if data is not None and _is_valid_astra_receipt_obj(
+                            data,
+                            now_ts=now,
+                            max_age_s=max_age_s,
+                            file_mtime=file_mtime,
+                        ):
                             count += 1
                     elif is_astra_jsonl:
                         for rec in _read_jsonl_objects(path):
@@ -1324,11 +1368,10 @@ def _resolve_extra_astra_dirs(overlay: Mapping[str, Any]) -> list[Path]:
     if not isinstance(raw, str) or not raw.strip():
         return []
     runtime_dir = Path(raw.strip()).expanduser()
-    extras: list[Path] = [runtime_dir]
     runs_sub = runtime_dir / "runs"
     if runs_sub.is_dir():
-        extras.append(runs_sub)
-    return extras
+        return [runs_sub, runtime_dir]
+    return [runtime_dir]
 
 
 def _check_astra_coverage(
@@ -1542,6 +1585,14 @@ def _safe_int(raw: Any) -> int | None:
         except ValueError:
             return None
     return None
+
+
+def _is_retired_record(record: Mapping[str, Any]) -> bool:
+    """Return True if a topology record marks a retired, archived, or inactive node."""
+    if record.get("retired") is True or record.get("archived") is True or record.get("active") is False:
+        return True
+    status = str(record.get("status") or "").strip().lower()
+    return status == "retired"
 
 
 def _is_sniper_record(record: Mapping[str, Any]) -> bool:
@@ -1825,21 +1876,30 @@ def _check_topology_parallelism(
 
     records: list[dict[str, Any]] = []
     node_by_id: dict[str, dict[str, Any]] = {}
+    retired_node_ids: set[str] = set()
     children_by_parent: dict[str, set[str]] = {}
     manifest_items: list[tuple[Path, dict[str, Any]]] = []
 
     def _register_node(rec: Mapping[str, Any], source_path: Path) -> None:
         node_id = _record_cid(rec) or _record_slot(rec)
+        if _is_retired_record(rec):
+            if node_id:
+                retired_node_ids.add(node_id)
+                node_by_id.pop(node_id, None)
+            return
+        if node_id and node_id in retired_node_ids:
+            return
         if node_id:
             if node_id not in node_by_id:
                 node_by_id[node_id] = dict(rec)
             parent = str(
                 rec.get("parent_cid") or rec.get("parent_conversation_id") or ""
             ).strip()
-            if parent:
+            if parent and parent not in retired_node_ids:
                 children_by_parent.setdefault(parent, set()).add(node_id)
             for cref in _extract_child_refs(rec):
-                children_by_parent.setdefault(node_id, set()).add(cref)
+                if cref not in retired_node_ids:
+                    children_by_parent.setdefault(node_id, set()).add(cref)
         records.append({**dict(rec), "_source_path": str(source_path)})
 
     for path in candidate_files:
@@ -1935,12 +1995,14 @@ def _check_topology_parallelism(
     # 2. HOLLOW_TELEPHONE_CHAIN
     seen_chains: set[tuple[str, ...]] = set()
     for node_id, rec in node_by_id.items():
-        if _is_sniper_record(rec):
+        if node_id in retired_node_ids or _is_retired_record(rec) or _is_sniper_record(rec):
             continue
         level = _normalize_level(rec.get("level") or rec.get("tier"))
         if level not in _TOPO_COORDINATOR_TIERS:
             continue
-        direct_children = children_by_parent.get(node_id, set())
+        direct_children = {
+            c for c in children_by_parent.get(node_id, set()) if c not in retired_node_ids
+        }
         if len(direct_children) != 1:
             continue
         chain_ids = [node_id]
@@ -1950,11 +2012,15 @@ def _check_topology_parallelism(
         visited = {node_id}
         while cur_id not in visited:
             visited.add(cur_id)
+            if cur_id in retired_node_ids:
+                break
             cur_rec = node_by_id.get(cur_id)
-            if cur_rec is None or _is_sniper_record(cur_rec):
+            if cur_rec is None or _is_retired_record(cur_rec) or _is_sniper_record(cur_rec):
                 break
             cur_level = _normalize_level(cur_rec.get("level") or cur_rec.get("tier"))
-            cur_children = children_by_parent.get(cur_id, set())
+            cur_children = {
+                c for c in children_by_parent.get(cur_id, set()) if c not in retired_node_ids
+            }
             chain_ids.append(cur_id)
             chain_tiers.append(cur_level or "?")
             if len(cur_children) == 1 and cur_level in _TOPO_COORDINATOR_TIERS:

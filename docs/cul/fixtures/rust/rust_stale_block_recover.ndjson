@@ -1,0 +1,7 @@
+{"v":1,"run":"rust_stale_block_recover","seq":0,"t_us":100,"source":"sim","agent":"a","task":"t1","seat":0,"epoch":0,"scene":1,"target":"b901","branch":"main","approval":null,"kind":"observe","ref":null,"reason":null}
+{"v":1,"run":"rust_stale_block_recover","seq":1,"t_us":200,"source":"sim","agent":"a","task":"t1","seat":0,"epoch":0,"scene":1,"target":"b901","branch":"main","approval":null,"kind":"block","ref":0,"reason":"stale_binding"}
+{"v":1,"run":"rust_stale_block_recover","seq":2,"t_us":300,"source":"sim","agent":"a","task":"t1","seat":0,"epoch":1,"scene":1,"target":"b901","branch":"main","approval":null,"kind":"yield","ref":null,"reason":null}
+{"v":1,"run":"rust_stale_block_recover","seq":3,"t_us":400,"source":"sim","agent":"a","task":"t1","seat":0,"epoch":1,"scene":1,"target":"b901","branch":"main","approval":null,"kind":"observe","ref":null,"reason":null}
+{"v":1,"run":"rust_stale_block_recover","seq":4,"t_us":500,"source":"sim","agent":"a","task":"t1","seat":0,"epoch":1,"scene":1,"target":"b901","branch":"main","approval":null,"kind":"approve","ref":3,"reason":null}
+{"v":1,"run":"rust_stale_block_recover","seq":5,"t_us":600,"source":"sim","agent":"a","task":"t1","seat":0,"epoch":1,"scene":1,"target":"b901","branch":"main","approval":4,"kind":"dispatch","ref":3,"reason":null}
+{"v":1,"run":"rust_stale_block_recover","seq":6,"t_us":700,"source":"sim","agent":"a","task":"t1","seat":0,"epoch":1,"scene":1,"target":"b901","branch":"main","approval":null,"kind":"verify","ref":5,"reason":null}

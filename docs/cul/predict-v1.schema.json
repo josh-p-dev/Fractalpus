@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fractalpus.local/schemas/cul/predict-v1.schema.json",
+  "title": "CUL Replay Prediction Input v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "run", "observe", "choices"],
+  "$defs": {
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{1,64}$"
+    },
+    "safe_uint": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    }
+  },
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "run": {
+      "$ref": "#/$defs/slug"
+    },
+    "observe": {
+      "$ref": "#/$defs/safe_uint"
+    },
+    "choices": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["branch", "target", "expect"],
+        "properties": {
+          "branch": {
+            "$ref": "#/$defs/slug"
+          },
+          "target": {
+            "$ref": "#/$defs/slug"
+          },
+          "expect": {
+            "$ref": "#/$defs/slug"
+          }
+        }
+      }
+    }
+  }
+}

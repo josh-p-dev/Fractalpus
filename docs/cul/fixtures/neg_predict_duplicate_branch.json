@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "run": "r1",
+  "observe": 0,
+  "choices": [
+    {
+      "branch": "save",
+      "score": 1.0
+    },
+    {
+      "branch": "save",
+      "score": 0.5
+    }
+  ]
+}

@@ -1,12 +1,12 @@
-# Fractalpus (`1.8.0`)
+# Fractalpus (`1.9.0`)
 
 > Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*). Pure Python 3.10+ stdlib (`schema_version: "1.0"`). Enforces strict 4-tier `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents` topology (`L4+` rejected/hard-blocked), 5x9 DRY `/pcp` post-compaction prompts, GitHub Epics/Sub-Issues shared memory, lossless shift handoffs, and RSI cockpit telemetry.
 
 ## Quickstart (Native `fractalpus` CLI)
 
 ```bash
-# Pinned v1.8.0 release wheel (recommended one-liner)
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.8.0/fractalpus-1.8.0-py3-none-any.whl
+# Pinned v1.9.0 release wheel (recommended one-liner)
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.9.0/fractalpus-1.9.0-py3-none-any.whl
 # Or track main directly:
 # pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -45,7 +45,7 @@ fractalpus upgrade --all-repos
 - `fractalpus metrics`: Swarm RSI metrics & depth/verifier telemetry (`--ops-dir`, `--json`, `--markdown`, `--out`; HTML cockpit via `rsi_metrics.py --format html`)
 - `fractalpus models`: `set` (`--l0`..`--l3-subagent`, `--worker`, `--ban`), `show`
 - `fractalpus preset`: list/apply `balanced`, `frontier-heavy`, `budget-fast` (`--list`, `--repo`, `--config`)
-- `fractalpus status`: report version `1.8.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
+- `fractalpus status`: report version `1.9.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
 - `fractalpus top`: live supervisor and org-bus dashboard backed by `org_bus_supervisor.py`
 - `fractalpus train`: `run --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` — merge-train integration with streamed `ci_router` checks, non-advisory `gate_p0` 4-variant behavioral crosscheck, and Live Jev perception (see `docs/wave11_cli.md`)
 - `fractalpus upgrade`: pull from GitHub, update `.ops/fractalpus.lock.json`, migrate fleet (`--repo`, `--from-github`, `--ref`, `--auto-upgrade`, `--all-repos`, `--dry-run`, `--json`)
@@ -78,7 +78,11 @@ Friction is a gift. Hone autonomic reflex. Improve through the work. Channel the
 
 ## Control Plane & Release Evolution (`fractalpus.config.json`)
 
-- **Shipped in `1.8.0`:** builds on `1.7.0` with Wave 15 + Wave 16 Core capabilities:
+- **Shipped in `1.9.0` ("The Agent-Native Control Plane", 11 PRs `#450`–`#461`):**
+  - `BudgetLedger` SQLite-WAL & 3-class circuit breakers (`#458`, `#413`, `M-3`), incremental AST call graph / BM25F clarity search / `symbol_guard.py` / `fact_card.py` (`#459`, `#414`, `C-2`), `OrgPhysicsContract` / `PivotController` FSM / `QuorumBallot` / `PolicyGate` / `CalibrationStore` (`#452`, `#415`, `F-3`)
+  - Zero-stealth CUL `ElementStore` / `NativeBridge` / `PoolScheduler` / `CulModalityRouter` (`#456`, `#416`, `B-3`), pure `RoleOverlay` / `O(1)`-delta `MemoryRollup` / LOO `BaselineScorer` / `BlindExcerpt` (`#454`, `#417`, `G-3`), localhost live SSE Swarm Cockpit (`7,678 B` gzipped) & adaptive RSI anomaly detector (`#461`, `#418`, `A-2`)
+  - Active Executable Tablets harness (`#450`, `#419`, `J-3`, `NEGATIVE` live trial `1/24=4.17%`), consumer UX / `board audit` / dynamic `__version__` (`#455`, `#420`, `D-2`), live self-hosting dogfood loop (`#457`, `#440`, `A-3`, `6/6 ok`, `live_verified: true`), 4-gen `FractalWire` (`#460`, `#447`, `C-3`, `live_llm_mode=false`), and `org_vitals.py` retired-card filtering (`#453`, `#451`)
+- **Historical `1.8.0` baseline:** builds on `1.7.0` with Wave 15 + Wave 16 Core capabilities:
   - Autonomous Shadow-Evolution RSI Engine (`fractalpus evolve`, `#408`, `F-2`), Zero-Trust Federated Open-Source Swarm Protocol (`#411`, `E-2`), Unified Cost-Aware Modality Router & WAL Skill Compiler (`#412`, `G-2`), and Multi-Agent Isolated Computer-Use Pool (`cul_pool`, `#410`, `B-2`)
   - Stigmergic Blackboard, Bi-Temporal Causal Graveyard, PlanSearch+S* Crossover & Civic Peer Reputation Ledger (`#407`, `G-1`)
   - BOED Active-Inference Loop (`#390`, `I-1`), 5-Topology Organizational Arena (`#391`, `L-1`), Domain-Agnostic Mechanism Index (`#382`, `H-1`), Cognitive Profiler & Trace-JIT (`M-1`, `#377`), `AlchemyGrid-N` Benchmark (`J-1`, `#378`), and 2nd-Order Recursion Matrix (`K-1`, `#379`)

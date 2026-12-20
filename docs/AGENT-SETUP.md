@@ -1,6 +1,6 @@
-# Fractalpus (`v1.8.0`) — Agent-Native Setup & Configuration Reference
+# Fractalpus (`v1.9.0`) — Agent-Native Setup & Configuration Reference
 
-This guide is designed for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v1.8.0`** (*Octopus fractalis agenticus*).
+This guide is designed for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v1.9.0`** (*Octopus fractalis agenticus*).
 
 > Looking for the ultra-compact machine manifest? Read [`../llms.txt`](../llms.txt).
 
@@ -21,10 +21,10 @@ This guide is designed for both human maintainers and autonomous AI agents (Anti
 
 Fractalpus packages a collision-free `fractalpus/` Python namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin tree bundled inside `fractalpus/_plugin_root/` via the in-tree PEP 517 backend (`fractalpus/_build_backend.py`) and wheel data files including `share/fractalpus/assets/logo.svg` (sourced from `assets/logo.svg`). Top-level `scripts/` and `hooks/` packages are never installed into downstream `site-packages/`.
 
-**Option A — Pinned `v1.8.0` Release Wheel (One-Liner):**
+**Option A — Pinned `v1.9.0` Release Wheel (One-Liner):**
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.8.0/fractalpus-1.8.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.9.0/fractalpus-1.9.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus doctor --repo /path/to/your-repo
 ```
@@ -108,7 +108,21 @@ Files stamped by `fractalpus init`:
 - **Polyglot profiling (`init --auto`):** Zero-config discovery across root and nested monorepo package manifests (**Python / TS / Rust / Go**), auto-wiring `merge_train.default_test_cmd` with the detected test runner(s) (never falling back to `pytest` on non-Python repositories) and seeding `merge_train.high_risk_globs` routed through `scripts/ci_router.py` and consumed by `merge_train.assess_risk`. When `git remote get-url origin` resolves to a GitHub `owner/repo` (SSH or HTTPS), `github.repo` is populated with `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true`; when `github.repo` is empty/unconfigured, both flags default to `false` for local-first operation.
 - **Offline-safe diagnostics (`fractalpus doctor`):** Reports detected repository binaries on `PATH` under `repo_toolchains` (`PASS`/`WARN`) and surfaces optional accelerators (`jev`, `astra`) under `accelerators` as `ready` or `degraded_offline_safe` (advisory only — never `FAIL`).
 
-### What Shipped in `v1.8.0`
+### What Shipped in `v1.9.0` ("The Agent-Native Control Plane")
+
+- **PR `#458` (`#413`, `M-3`):** Durable SQLite-WAL `Reserve -> Commit / Rollback` `BudgetLedger` & lock-safe 3-class circuit breakers (`TRANSIENT` / `RATE_LIMIT` / `PERMANENT`).
+- **PR `#459` (`#414`, `C-2`):** Bare-metal incremental AST call graph (`repo_graph.py`), BM25F + `sqrt(gap_top2)` clarity search index, `<15ms` pre-edit `symbol_guard.py` (`6.593ms` warm median), and grounded `fact_card.py`.
+- **PR `#452` (`#415`, `F-3`):** Immutable `OrgPhysicsContract` vs mutable `OrgRuntimeBounds`, overwrite-proof `PivotController` FSM, diverse `QuorumBallot`, non-bypassable `PolicyGate`, and `CalibrationStore`.
+- **PR `#456` (`#416`, `B-3`):** Authorized, zero-stealth CUL SQLite-WAL FTS5/BM25F `ElementStore`, framed stdio `NativeBridge`, tier-isolated `PoolScheduler`, and `CulModalityRouter` (`0 SQLITE_BUSY`, p99 `0.919ms`).
+- **PR `#454` (`#417`, `G-3`):** Pure `RoleOverlay`, `O(1)`-delta bounded `MemoryRollup`, leave-one-out `BaselineScorer`, and evidence-safe `BlindExcerpt`.
+- **PR `#461` (`#418`, `A-2`):** Zero-bloat localhost live SSE Swarm Cockpit (`7,678 B` gzipped UI, loopback-only HTTP/SSE, snapshot-backed rollback, `1.016ms` p95 at 100k events) & warm-up adaptive RSI anomaly detector.
+- **PR `#450` (`#419`, `J-3`):** Active Executable Tablets (`C5` + BOED EIG) harness + honest `NEGATIVE` live trial (`1/24=4.17%`, Double Premature Closure + `6/12` budget cannibalization discovery).
+- **PR `#455` (`#420`, `D-2`):** Consumer UX, `fractalpus board audit` (`0 P0`, `0 mega_epic_orphan`), Cognitive Profiler/JIT polish, and dynamic `__version__`.
+- **PR `#457` (`#440`, `A-3`):** Live self-hosting dogfood loop wiring all 6 `v1.8.0` engines + `1.093ms` fail-open telemetry/graveyard hook (`6/6` stages `ok`, `live_verified: true`).
+- **PR `#460` (`#447`, `C-3`):** 4-generation `FractalWire` (`!FWP1`/`!FWP1T`/`!FWP3`, `SidecarDecoderSentinel` + `SpookyAlert`, `ConceptRegistry`, `EventSubscriptionBus`), `wire_lexicon_guard.py`, and honest 5-arm deterministic benchmark (`C3` Gen 3/4 `+90.4%` primed vs `B1` Compact JSON `+31.3%` vs Gen-2 `C1`/`C2` losing under codebook/retry tax, `live_llm_mode=false`).
+- **PR `#453` (`#451`):** `org_vitals.py` retired-card filtering & newest-first `PortableAstraReceipt` discovery (clearing `SUBSYSTEM_DORMANT` and `HOLLOW_TELEPHONE_CHAIN`).
+
+### Previously in `v1.8.0`
 
 - **Autonomous Shadow-Evolution RSI Engine (`fractalpus evolve`, `#408`, `F-2`):** Shadow evolution and auto-pruning gate.
 - **Multi-Agent Isolated Computer-Use Pool (`cul_pool`, `#410`, `B-2`):** Isolated multi-agent computer-use sessions.

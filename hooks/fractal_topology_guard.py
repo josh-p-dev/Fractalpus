@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 import json
 import os
 import posixpath
+import random
 import re
 import subprocess
 import sys
@@ -60,7 +61,26 @@ _DEFAULT_TOPOLOGY: dict[str, Any] = {
     "max_subagents_per_l3": 4,
     "l2_direct_edit_soft_limit": 2,
     "l2_enforce_mode": "nudge",
+    "adaptive_depth": False,
+    "high_risk_globs": [
+        "hooks/**",
+        ".github/workflows/**",
+        "scripts/org_bus.py",
+        "scripts/pcp_engine.py",
+        "scripts/config_loader.py",
+        "fractalpus.config.json",
+        ".ops/fractalpus.json",
+    ],
 }
+
+_CRITICAL_GOVERNANCE_GLOBS: tuple[str, ...] = (
+    "hooks/**",
+    "fractalpus.config.json",
+    ".ops/fractalpus.json",
+    "scripts/org_bus.py",
+    "scripts/pcp_engine.py",
+    "scripts/config_loader.py",
+)
 
 _VALID_L2_ENFORCE_MODES: frozenset[str] = frozenset({"off", "nudge", "strict"})
 
@@ -231,6 +251,7 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
     merged["fanout_law"] = dict(_DEFAULT_TOPOLOGY["fanout_law"])
     merged["forbid_direct_code_edits_at"] = list(_DEFAULT_TOPOLOGY["forbid_direct_code_edits_at"])
     merged["allowed_coordinator_edit_globs"] = list(_DEFAULT_TOPOLOGY["allowed_coordinator_edit_globs"])
+    merged["high_risk_globs"] = list(_DEFAULT_TOPOLOGY["high_risk_globs"])
 
     if isinstance(raw_cfg_topo.get("fanout_law"), dict):
         for k, v in raw_cfg_topo["fanout_law"].items():
@@ -272,6 +293,14 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
         norm_mode = mode_val.strip().lower()
         if norm_mode in _VALID_L2_ENFORCE_MODES:
             merged["l2_enforce_mode"] = norm_mode
+    ad_val = raw.get("adaptive_depth") if "adaptive_depth" in raw else raw_cfg_topo.get("adaptive_depth")
+    if isinstance(ad_val, bool):
+        merged["adaptive_depth"] = ad_val
+    hr_val = raw.get("high_risk_globs") if "high_risk_globs" in raw else raw_cfg_topo.get("high_risk_globs")
+    if isinstance(hr_val, list):
+        merged["high_risk_globs"] = [
+            str(g).strip() for g in hr_val if isinstance(g, str) and g.strip()
+        ]
     return merged
 
 
@@ -916,43 +945,51 @@ def _l2_state_lock(lock_path: Path, timeout_s: float = 2.0) -> Iterator[None]:
     try:
         try:
             lock_path.parent.mkdir(parents=True, exist_ok=True)
-            fh = open(lock_path, "a+b")
         except OSError:
-            fh = None
-        if fh is not None:
-            deadline = time.monotonic() + max(0.05, float(timeout_s))
-            delay = 0.005
-            if os.name == "nt":
-                import msvcrt
+            pass
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        delay = 0.005
+        if os.name == "nt":
+            import msvcrt
 
-                fh.seek(0, os.SEEK_END)
-                if fh.tell() == 0:
-                    fh.write(b"\0")
-                    fh.flush()
-                while True:
-                    try:
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                        locked = True
+            while True:
+                try:
+                    if fh is None:
+                        fh = open(lock_path, "a+b")
+                    fh.seek(0, os.SEEK_END)
+                    if fh.tell() == 0:
+                        fh.write(b"\0")
+                        fh.flush()
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except (PermissionError, OSError):
+                    if fh is not None:
+                        try:
+                            fh.close()
+                        except (PermissionError, OSError):
+                            pass
+                        fh = None
+                    if time.monotonic() >= deadline:
                         break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            break
-                        time.sleep(delay)
-                        delay = min(0.05, delay * 1.5)
-            else:
-                import fcntl
+                    time.sleep(delay * random.uniform(0.5, 1.5))
+                    delay = min(0.05, delay * 1.5)
+        else:
+            import fcntl
 
-                while True:
-                    try:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        locked = True
+            while True:
+                try:
+                    if fh is None:
+                        fh = open(lock_path, "a+b")
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except (PermissionError, OSError):
+                    if time.monotonic() >= deadline:
                         break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            break
-                        time.sleep(delay)
-                        delay = min(0.05, delay * 1.5)
+                    time.sleep(delay * random.uniform(0.5, 1.5))
+                    delay = min(0.05, delay * 1.5)
         yield
     finally:
         if fh is not None:
@@ -967,11 +1004,11 @@ def _l2_state_lock(lock_path: Path, timeout_s: float = 2.0) -> Iterator[None]:
                         import fcntl
 
                         fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                except OSError:
+                except (PermissionError, OSError):
                     pass
             try:
                 fh.close()
-            except OSError:
+            except (PermissionError, OSError):
                 pass
 
 
@@ -1030,12 +1067,30 @@ def _modify_l2_state(
         return state, result
 
 
-def _resolve_is_sniper(payload: dict[str, Any], ws_root: Path | None) -> bool:
-    """Return True if payload or caller's shift card sets `\"sniper\": true`."""
-    if payload.get("sniper") is True:
-        return True
-    if payload.get("sniper") is False:
+def _matches_any_glob(
+    path_str: str,
+    globs: list[str] | tuple[str, ...],
+    ws_root: Path | None,
+) -> bool:
+    """Return True if `path_str` matches any glob in `globs`."""
+    candidates = _candidate_paths(path_str, ws_root)
+    if not candidates:
         return False
+    compiled = [_compile_glob(g) for g in globs if isinstance(g, str) and g.strip()]
+    for pat in compiled:
+        for cand in candidates:
+            if pat.match(cand):
+                return True
+    return False
+
+
+def _is_critical_governance_path(path_str: str, ws_root: Path | None) -> bool:
+    """Return True if `path_str` matches a critical governance or hook file."""
+    return _matches_any_glob(path_str, _CRITICAL_GOVERNANCE_GLOBS, ws_root)
+
+
+def _resolve_shift_card_dict(payload: dict[str, Any], ws_root: Path | None) -> dict[str, Any] | None:
+    """Resolve the caller's shift card dictionary via `pcp_engine.resolve_shift_card`."""
     conv_id = str(payload.get("conversationId") or "").strip()
     art_dir = payload.get("artifactDirectoryPath")
     art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
@@ -1049,9 +1104,96 @@ def _resolve_is_sniper(payload: dict[str, Any], ws_root: Path | None) -> bool:
             workspace_paths=ws_paths,
         )
         card = result[0] if isinstance(result, tuple) and result else result
-        return isinstance(card, dict) and card.get("sniper") is True
+        return card if isinstance(card, dict) else None
     except Exception:
+        return None
+
+
+def _resolve_sniper_context(payload: dict[str, Any], ws_root: Path | None) -> tuple[bool, list[str]]:
+    """Return `(is_sniper, sniper_files)` from payload and/or shift card."""
+    if payload.get("sniper") is False:
+        return False, []
+    card = _resolve_shift_card_dict(payload, ws_root)
+    is_sniper = payload.get("sniper") is True or (
+        payload.get("sniper") is None and isinstance(card, dict) and card.get("sniper") is True
+    )
+    if not is_sniper:
+        return False, []
+    raw_files = payload.get("sniper_files")
+    if not isinstance(raw_files, list) and isinstance(card, dict):
+        raw_files = card.get("sniper_files")
+    sniper_files = [
+        str(f).strip() for f in (raw_files or []) if isinstance(f, str) and str(f).strip()
+    ] if isinstance(raw_files, list) else []
+    return True, sniper_files
+
+
+def _resolve_is_sniper(payload: dict[str, Any], ws_root: Path | None) -> bool:
+    """Return True if payload or caller's shift card sets `\"sniper\": true`."""
+    is_sniper, _ = _resolve_sniper_context(payload, ws_root)
+    return is_sniper
+
+
+def _glob_top_level_pkg(glob_str: str) -> str | None:
+    """Return the single top-level directory/package for a glob, or None if root/wildcard."""
+    norm = glob_str.replace("\\", "/").strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or norm.startswith("/"):
+        return None
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return None
+    first = parts[0]
+    if any(ch in first for ch in ("*", "?", "[")):
+        return None
+    return first.lower()
+
+
+def _is_adaptive_sprint_allowed(
+    payload: dict[str, Any],
+    ws_root: Path | None,
+    topo: dict[str, Any],
+    product_targets: list[str],
+) -> bool:
+    """Return True iff `topology.adaptive_depth` is True and caller is a safe single-pkg Sprint."""
+    if topo.get("adaptive_depth") is not True:
         return False
+    card = _resolve_shift_card_dict(payload, ws_root)
+    raw_tier = payload.get("execution_tier")
+    if raw_tier is None and isinstance(card, dict):
+        raw_tier = card.get("execution_tier")
+    if str(raw_tier or "").strip().lower() != "sprint":
+        return False
+
+    raw_globs = payload.get("owned_globs")
+    if not isinstance(raw_globs, list) and isinstance(card, dict):
+        raw_globs = card.get("owned_globs")
+    if not isinstance(raw_globs, list):
+        return False
+    owned_globs = [str(g).strip() for g in raw_globs if isinstance(g, str) and str(g).strip()]
+    if not owned_globs or len(owned_globs) > 15:
+        return False
+
+    pkgs: set[str] = set()
+    for g in owned_globs:
+        pkg = _glob_top_level_pkg(g)
+        if pkg is None:
+            return False
+        pkgs.add(pkg)
+    if len(pkgs) != 1:
+        return False
+
+    high_risk_globs = list(topo.get("high_risk_globs") or _DEFAULT_TOPOLOGY["high_risk_globs"])
+    for g in owned_globs:
+        if _matches_any_glob(g, high_risk_globs, ws_root):
+            return False
+    for target in product_targets:
+        if _matches_any_glob(target, high_risk_globs, ws_root):
+            return False
+        if not _matches_any_glob(target, owned_globs, ws_root):
+            return False
+    return True
 
 
 def _is_post_compaction(payload: dict[str, Any]) -> bool:
@@ -2145,10 +2287,14 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
         l2_mode = str(topo.get("l2_enforce_mode", "nudge")).lower()
         if _is_swarm_add(tool_name, args):
-            if level in _HARD_BLOCK_SWARM_ADD_LEVELS or _is_strict_org_bus_law(law_val):
+            l2_sprint_ok = level == "L2" and _is_adaptive_sprint_allowed(payload, ws_root, topo, [])
+            if level in _HARD_BLOCK_SWARM_ADD_LEVELS:
                 msg = build_guard_message(level, "swarm_add", "swarm:add", topo)
                 return _deny_response(msg, harness)
-            if level == "L2" and l2_mode == "strict":
+            if _is_strict_org_bus_law(law_val) and not l2_sprint_ok:
+                msg = build_guard_message(level, "swarm_add", "swarm:add", topo)
+                return _deny_response(msg, harness)
+            if level == "L2" and l2_mode == "strict" and not l2_sprint_ok:
                 return _deny_response(_build_l2_strict_swarm_add_block_message(topo), harness)
 
         if level == "L2" and l2_mode != "off":
@@ -2181,6 +2327,49 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                         product_targets.append(norm_target)
 
                 if product_targets:
+                    if _is_adaptive_sprint_allowed(payload, ws_root, topo, product_targets):
+                        return _allow_response(harness)
+
+                    is_sniper, sniper_files = _resolve_sniper_context(payload, ws_root)
+                    if is_sniper:
+                        if sniper_files:
+                            for norm_target in product_targets:
+                                if not _matches_any_glob(norm_target, sniper_files, ws_root):
+                                    return _deny_response(
+                                        f"HARD BLOCK: Sniper L2 edit '{norm_target}' is not in declared sniper_files.",
+                                        harness,
+                                    )
+                        else:
+                            for norm_target in product_targets:
+                                if _is_critical_governance_path(norm_target, ws_root):
+                                    return _deny_response(
+                                        f"HARD BLOCK: Legacy sniper L2 edit denied on critical governance/hook file '{norm_target}'.",
+                                        harness,
+                                    )
+
+                        def _track_sniper_edit(st: dict[str, Any]) -> tuple[bool, str | None]:
+                            edited_files = list(st.get("edited_files") or [])
+                            concern_buckets = list(st.get("concern_buckets") or [])
+                            for norm_target in product_targets:
+                                if norm_target not in edited_files:
+                                    edited_files.append(norm_target)
+                                bucket = _classify_concern_bucket(norm_target)
+                                if bucket and bucket not in concern_buckets:
+                                    concern_buckets.append(bucket)
+                            if len(edited_files) > 3:
+                                return False, (
+                                    f"HARD BLOCK: Sniper L2 edit cap exceeded ({len(edited_files)} > 3 files). "
+                                    "Delegate via `fractalpus bus launch-one --level L3`."
+                                )
+                            st["edited_files"] = edited_files
+                            st["concern_buckets"] = concern_buckets
+                            return True, None
+
+                        _, sniper_deny = _modify_l2_state(payload, _track_sniper_edit)
+                        if sniper_deny is not None:
+                            return _deny_response(sniper_deny, harness)
+                        return _allow_response(harness)
+
                     if l2_mode == "strict" and soft_limit == 0:
                         return _deny_response(
                             _build_l2_soft_limit_zero_block_message(product_targets[0], topo),
@@ -2731,7 +2920,9 @@ def _run_self_test() -> int:
             "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "y.py")}},
         }) == {"decision": "allow"}
 
-        # Strict mode with l2_direct_edit_soft_limit=0 blocks VERY FIRST edit unconditionally
+        # Strict mode with l2_direct_edit_soft_limit=0:
+        # (a) valid sniper L2 is ALLOWED
+        # (b) non-sniper L2 is DENIED with l2_direct_edit_soft_limit=0 and launch-one --level L3
         soft0_art = Path(td) / "art_l2_soft0"
         (ops_dir / "fractalpus.json").write_text(
             json.dumps({"topology": {"l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 0}}),
@@ -2744,12 +2935,19 @@ def _run_self_test() -> int:
             "artifactDirectoryPath": str(soft0_art),
             "toolCall": {"name": "invoke_subagent", "args": {"Role": "l3-impl"}},
         })
-        soft0_deny = handle_payload({
+        soft0_sniper_ok = handle_payload({
             "cwd": cwd,
             "level": "L2",
             "sniper": True,
             "artifactDirectoryPath": str(soft0_art),
             "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "first.py")}},
+        })
+        assert soft0_sniper_ok.get("decision") == "allow", soft0_sniper_ok
+        soft0_deny = handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(soft0_art),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "second.py")}},
         })
         assert soft0_deny.get("decision") == "deny", soft0_deny
         assert "l2_direct_edit_soft_limit=0" in soft0_deny["reason"], soft0_deny

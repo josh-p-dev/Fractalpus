@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-19
+
+### Fixed
+- **Gear Safety Clamp (`#194`):** Guaranteed non-empty allowed model fallback in `resolve_gear()` when `banned_models` (`universal_substrings` or `child_only_substrings`) empties a tier's primary bucket, recording `fallback_reason` explicitly in both JSON and CLI `fractalpus gear show` output.
+- Added invariant and mutation-minded tests in `tests/test_gear_shifting.py` and documented fallback semantics in `docs/GEAR_SHIFTING.md`.
+
+### Changed
+- Bumped package and plugin version to `1.5.2` in `pyproject.toml` and `plugin.json` (`#195`).
+
 ## [1.5.1] - 2026-12-19
 
 Wave 8.5 / Epic F (`#183`) release: L0 ops-surface guard, bounded `bus status` hang fix, autonomous lifecycle `[DONE]` push & auto `retire --archive`, idle-stall alerts, and `scripts/ci_router.py`.

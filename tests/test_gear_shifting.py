@@ -155,3 +155,48 @@ def test_cli_gear_set_and_show(tmp_path: Path, capsys: pytest.CaptureFixture[str
     assert shown["scope"] == "epic:180"
     assert shown["min_gear"] == "eco"
     assert shown["max_gear"] == "high"
+
+
+def test_gear_safety_clamp_invariant_and_fallback_reason(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Every gear resolves every tier to a non-empty allowed model list under strict bans."""
+    cfg = _base_cfg()
+    cfg["banned_models"] = {
+        "universal_substrings": [
+            "carbon", "neon-xhigh", "flash_lite", "flash-lite", "claude",
+            "anthropic", "opus", "sonnet", "haiku", "neon-high", "neon-medium",
+            "neon-low", "helium-high",
+        ],
+        "child_only_substrings": ["gemini-helium-medium"],
+    }
+
+    for gear_name in gs.GEAR_ORDER:
+        res = gs.resolve_gear(cfg, requested_gear=gear_name, override=True)
+        for tier in gs.MODEL_TIERS:
+            models = res["models"][tier]
+            assert models, f"{gear_name}.{tier} resolved to empty model list"
+            for m in models:
+                assert gs.find_banned_substring(
+                    m, cfg, allow_l0=(tier in ("l0", "peer_sniper"))
+                ) is None, f"{gear_name}.{tier} leaked banned model {m}"
+
+    # Mutation-minded assertion: cruise.l1 primary bucket is strictly banned here,
+    # so disabling fallback logic would leave l1 empty and omit fallback_reason.
+    cruise = gs.resolve_gear(cfg, requested_gear="cruise", override=True)
+    assert cruise["dropped_banned"]["l1"] == ["gemini-helium-medium"]
+    assert cruise["models"]["l1"] == ["gemini-helium-low"]
+    assert "l1" in cruise["fallback_reason"]
+    assert "gemini-helium-low" in cruise["fallback_reason"]["l1"]
+
+    # CLI `gear show` must expose fallback_reason and never print '(none allowed)'.
+    cfg_path = tmp_path / ".ops" / "fractalpus.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    rc = fractalpus_cli.main(["gear", "show", "--config", str(cfg_path)])
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "(none allowed)" not in stdout
+    assert "fallback_reason:" in stdout
+    assert "gemini-helium-low" in stdout

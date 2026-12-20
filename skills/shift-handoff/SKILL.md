@@ -35,6 +35,6 @@ Never rotate in GREEN to save quota or dodge a bug.
    `fractalpus bus validate --kind handoff --file "<shift_dir>/SHIFT_HANDOFF.json"`
    `send_message` parent with path, trigger (`yellow`/`red`/`phase_boundary`), top 3 tensions.
 2. **Parent Audits:** Verify receipts, verbatim intent, tensions, `fractalpus bus status --tree`.
-3. **Spawn N+1:** `fractalpus bus launch-one --level <L1|L2|L3> --role <role> --auto-role-layer` (`L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`; hard `L4+` ceiling). Move #1: Cold-Start Audit.
+3. **Spawn N+1 (Auto-Pin `L0`/`L1`):** `fractalpus bus launch-one --level <L0|L1|L2|L3> --role <role> --auto-role-layer` (`L0`/`L1` auto-pinned `annotations.pinned = true`; `L2`/`L3` unpinned; hard `L4+` ceiling). Move #1: Cold-Start Audit.
 4. **Ack & Rebind:** N+1 sends `[HANDOFF_ACK]`/`[HANDOFF_DISCREPANCY]`, then `fractalpus bus rebind --manifest "<m>" --parent-cid "<SHIFT_N+1_CID>"`.
-5. **Retire N:** `fractalpus bus retire --conversation-id "<SHIFT_N_CID>" --archive`.
+5. **Retire N (Auto-Unpin & Recursive Archive):** `fractalpus bus retire --conversation-id "<SHIFT_N_CID>" --archive` — unpins and archives Shift N (and recursively archives any completed descendant `L2`/`L3`/trial chats so `0` stale conversations remain in the operator sidebar).

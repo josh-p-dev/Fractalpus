@@ -31,13 +31,16 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
   fractalpus bus watch --manifest "<ops_dir>/MANIFEST_L1.json" --wake-mode any --interval 15 --max-wait 1800
   ```
 
-## 4. Synthesis & Shift Rotation
-- Cap `scripts/invoke_astra_portable.py --mode audit` at **1 pass/PR**.
-- Flat escape hatch (`< 4` files): `fractalpus bus launch-sniper`.
+## 4. Pipelined Velocity, Streaming Train & Shift Rotation
+- **Stream-Merge Green Disjoint PRs Immediately:** Never park CI-green disjoint PRs behind slower lanes; run `fractalpus train run --prs <green_prs> --crosscheck --crosscheck-policy gate` (omit `--astra-audit` when lanes already ran Pass 1) and batch-gate ONLY coupled branches sharing an integration probe.
+- **Pipeline Wave N+1 on Stacked Disjoint Worktrees:** While `L1-Chief-of-Staff` streams Wave N CI & merges, fan out Wave N+1 disjoint builder `L1`s on stacked worktrees so builder capacity never idles at 0.
+- **1-Hop CI Hotfixes (`< 4` files):** Use `fractalpus bus launch-sniper` (`1` boot, archived immediately after push) instead of 3-tier `L1 -> L2 -> Mode A L3` chains.
+- **1-Pass Astra Cap (`--effort auto`):** Cap `scripts/invoke_astra_portable.py` at **1 pass/PR** using `--effort auto` (Jev + Gear proportional routing; zero Round-2+ nitpick loops).
 - Telemetry: `fractalpus metrics --ops-dir <ops_dir> --markdown`.
-- Shift rotation:
+- **Pin Hygiene & Automatic Shift Rotation (on YELLOW watchdog):**
+  - Active `L0` and active `L1`s stay `pinned: true`; unpin + recursively archive (`fractalpus bus retire --conversation-id <CID> --archive`) every completed `L1` (and its `L2`/`L3` subtree) immediately on closeout.
   1. `fractalpus bus validate --kind handoff --file "<path>/SHIFT_HANDOFF.json"`
-  2. `fractalpus bus rotate-shift --shift-id <id> --role-level L1`
-  3. `fractalpus bus rebind --manifest "<l1_dir>/l2_registry.json" --parent-cid "<NEW_L1_CID>"`
-  4. `fractalpus bus retire --conversation-id "<OLD_L1_CID>" --archive`
+  2. `fractalpus bus launch-one --level L0` (or `rotate-shift --archive`, auto-pinning Shift N+1)
+  3. `fractalpus bus rebind --manifest "<manifest.json>" --parent-cid "<NEW_CID>"` + native `send_message` wake
+  4. `fractalpus bus retire --conversation-id "<OLD_CID>" --archive` (unpins & archives Shift N after `[HANDOFF_ACK]`)
 - Post-merge: `fractalpus board close`, update `.ops/CURRENT.md`.

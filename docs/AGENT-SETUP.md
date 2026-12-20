@@ -1,6 +1,6 @@
-# Fractalpus (`v1.5.3`) — Agent-Native Setup & Configuration Reference
+# Fractalpus (`v1.6.0`) — Agent-Native Setup & Configuration Reference
 
-This guide is designed for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v1.5.3`** (*Octopus fractalis agenticus*).
+This guide is designed for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v1.6.0`** (*Octopus fractalis agenticus*).
 
 > Looking for the ultra-compact machine manifest? Read [`../llms.txt`](../llms.txt).
 
@@ -93,26 +93,29 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 11 Top-Level Commands)
+## 4. Native CLI Reference (All 17 Top-Level Commands)
 
-Fractalpus `v1.4.0` exposes **11 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v1.6.0` exposes **17 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 | Command | Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | Jira-grade GitHub Epics, native Sub-Issues, status transitions, self-healing drift audit, and wave plan application |
 | `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Multi-level conversation bus, ASCII 4-tier tree (`status --tree`), zero-token `watch`, blackboard, worktree audit, and shift lifecycle |
+| `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha> [options]` | 4-variant behavioral crosscheck CLI backed by `behavioral_crosscheck` ([`docs/wave11_cli.md`](wave11_cli.md)) |
 | `fractalpus doctor` | `[--repo <dir>] [--json]` | Verify config, schema, hooks, `git`/`gh` CLIs, core runtime scripts, and `.ops/` health |
 | `fractalpus fleet` | `add`, `list`, `remove` | Manage the multi-repo fleet registry for batch upgrades |
+| `fractalpus gear` | `show\|set <eco\|cruise\|high\|overdrive> [--scope <org\|epic:N\|slot:name\|path:glob>] [--min-gear ...] [--max-gear ...] [--override]` | Inspect or set automatic transmission gears and envelopes ([`docs/GEAR_SHIFTING.md`](GEAR_SHIFTING.md)) |
 | `fractalpus init` | `[--auto] [--interactive] [--preset <name>] ...` | Bootstrap a repository with `AGENTS.md`, `.ops/`, and optional `.codex/` bridge |
 | `fractalpus install` | `[--mode symlink\|copy] [--target <dir>] [--force]` | Install the bundled plugin tree into your harness plugins directory |
 | `fractalpus metrics` | `[--ops-dir <dir>] [--json \| --markdown] [--out <path>]` | Aggregate empirical cross-wave RSI & depth telemetry (Swarm RSI Cockpit reporting) |
 | `fractalpus models` | `set`, `show` | View merged effective model config/overrides or atomically update tier slugs and bans |
 | `fractalpus preset` | `[--list] <balanced\|frontier-heavy\|budget-fast> [--repo <dir>]` | List or apply curated model and shift-budget presets |
-| `fractalpus gear` | `show\|set <eco\|cruise\|high\|overdrive> [--scope <org\|epic:N\|slot:name\|path:glob>] [--min-gear ...] [--max-gear ...] [--override]` | Inspect or set automatic transmission gears and envelopes ([`docs/GEAR_SHIFTING.md`](GEAR_SHIFTING.md)) |
 | `fractalpus status` | `[--repo <dir>]` | Inspect plugin version, install mode/target, repo schema, overrides, and legacy conflicts |
+| `fractalpus top` | `[--ops-dir <dir>] [--json]` | Live supervisor & stall-recovery dashboard backed by `org_bus_supervisor.py` |
+| `fractalpus train` | `run --crosscheck [--crosscheck-policy {advisory,gate}] [--crosscheck-cmd <cmd>]` | Merge-train execution with optional 4-variant behavioral crosscheck ([`docs/wave11_cli.md`](wave11_cli.md)) |
 | `fractalpus upgrade` | `[--from-github] [--ref <ref>] [--repo <dir> \| --all-repos] [--dry-run] [--json]` | Pull updates from GitHub (pinning `.ops/fractalpus.lock.json`), run idempotent migrations, and verify with `doctor` |
+| `fractalpus vitals` | `[--assert-live] [--strict-advisory] [--json] [--repo-root <path>] [--config <path>]` | Organizational vitals and anti-dormancy checker backed by `scripts/org_vitals.py` ([`docs/META_RSI_VITALS.md`](META_RSI_VITALS.md)) |
 | `fractalpus watch` | `<subcmd> [options]` | Standing evidence watch and idempotent wake CLI backed by `jev_watch` ([`docs/wave11_cli.md`](wave11_cli.md)) |
-| `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha> [options]` | 4-variant behavioral crosscheck CLI backed by `behavioral_crosscheck` ([`docs/wave11_cli.md`](wave11_cli.md)) |
 
 > **Merge-train crosscheck:** `fractalpus train run --crosscheck [--crosscheck-policy {advisory,gate}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](wave11_cli.md)).
 

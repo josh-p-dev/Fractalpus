@@ -1,4 +1,4 @@
-# Fractalpus (`1.5.3`)
+# Fractalpus (`1.6.0`)
 
 > Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*). Pure Python 3.10+ stdlib (`schema_version: "1.0"`). Enforces strict 4-tier `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents` topology (`L4+` rejected/hard-blocked), 5x8 DRY `/pcp` post-compaction prompts, GitHub Epics/Sub-Issues shared memory, lossless shift handoffs, and RSI cockpit telemetry.
 
@@ -27,7 +27,7 @@ fractalpus upgrade --all-repos
 - `L3` (Mode A Leads): `swarm:subagent`, `models.l3` / `models.l3_subagent`, `max_subagents_per_l3: 4`, label `level:L3`. Mandatory read-only verifier separation (`verifier` / `skeptic`).
 - `L4+`: Rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`.
 
-## 16 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 17 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 - `fractalpus board`: `bootstrap` (`bootstrap-labels`), `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan`
 - `fractalpus bus`: `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift`
@@ -40,10 +40,11 @@ fractalpus upgrade --all-repos
 - `fractalpus metrics`: Swarm RSI metrics & depth/verifier telemetry (`--ops-dir`, `--json`, `--markdown`, `--out`; HTML cockpit via `rsi_metrics.py --format html`)
 - `fractalpus models`: `set` (`--l0`..`--l3-subagent`, `--worker`, `--ban`), `show`
 - `fractalpus preset`: list/apply `balanced`, `frontier-heavy`, `budget-fast` (`--list`, `--repo`, `--config`)
-- `fractalpus status`: report version `1.5.3`, install mode, repo schema, conflicts (`--repo`, `--json`)
+- `fractalpus status`: report version `1.6.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
 - `fractalpus top`: live supervisor and org-bus dashboard backed by `org_bus_supervisor.py`
 - `fractalpus train`: `run --crosscheck [--crosscheck-policy {advisory,gate}] [--crosscheck-cmd <cmd>]` — merge-train integration with 4-variant behavioral crosscheck (see `docs/wave11_cli.md`)
 - `fractalpus upgrade`: pull from GitHub, update `.ops/fractalpus.lock.json`, migrate fleet (`--repo`, `--from-github`, `--ref`, `--auto-upgrade`, `--all-repos`, `--dry-run`, `--json`)
+- `fractalpus vitals`: `[--assert-live] [--strict-advisory] [--json] [--repo-root <path>] [--config <path>]` — organizational vitals and anti-dormancy checker backed by `org_vitals.py` (see `docs/META_RSI_VITALS.md`)
 - `fractalpus watch`: `<subcmd>` — standing evidence watch and idempotent wake CLI backed by `jev_watch` (exits `0` clean, `1` error/`jev_watch` unavailable/`budget_exhausted`, `2` invalid args)
 
 ## 5x8 DRY PCP Matrix (`scripts/pcp_engine.py`)
@@ -71,7 +72,7 @@ Friction is a gift. Hone autonomic reflex. Improve through the work. Channel the
 ## Control Plane & Release Evolution (`fractalpus.config.json`)
 
 - **Historical `1.4.0` baseline:** introduced the strict 4-tier lock, 14 skills, `fractalpus metrics` (`--markdown`/`--json`; HTML cockpit via `rsi_metrics.py --format html`), `fractalpus bus status --tree`, self-healing `fractalpus board audit`, and self-contained wheel (`fractalpus/`, bundled `_plugin_root/`, `share/fractalpus/{hooks,scripts}`).
-- **Shipped in `1.5.3`:** all 16 top-level CLI commands and 26 `scripts/*.py` modules, including:
+- **Shipped in `1.6.0`:** all 17 top-level CLI commands and 26 `scripts/*.py` modules, including:
   - `supervisor` (`enabled`, `stall_seconds`, `loop_threshold`, `max_restarts`, `restart_policy`, `auto_escalate_model`) — `scripts/org_bus_supervisor.py` / `fractalpus top`
   - `graveyard` (`enabled`, `path`, `inject_max_scars`, `inject_max_chars`, `require_receipt_verified`) — `scripts/graveyard_graph.py`
   - `contract_lock` (`enabled`, `lockfile: ".ops/contract.sha256"`) — contract-lock integrity enforcement

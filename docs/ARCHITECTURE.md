@@ -1,4 +1,4 @@
-# Fractalpus Architecture
+# Fractalpus Architecture (`v1.6.0`)
 
 Fractalpus is a local-first organizational operating system for multi-agent engineering. It separates durable repo-level governance from runtime harnesses so teams can scale from a single focused shift to a coordinated swarm with deterministic gates, mutable model gearing, and replayable computer-use automation.
 
@@ -68,14 +68,21 @@ For GUI and desktop automation, Fractalpus provides `fractalpus-cul`, a Rust-bas
 
 ## 4. Self-Hosting RSI Flywheel & Held-Out Verification
 
-Fractalpus improves its own operating procedures through a closed-loop Recursive Self-Improvement (RSI) flywheel:
+Fractalpus tracks self-improvement strictly through a **6-stage causal ladder** rather than assuming automatic compounding across waves:
 
-1. **Observe:** Capture execution friction, gate failures, and shift handoff artifacts.
-2. **Diagnose:** Separate structural workflow defects from model capability gaps.
-3. **Patch:** Propose targeted, reversible changes with explicit rationale and expiry.
-4. **Verify (Held-Out):** Validate patches against held-out checks and mutation gates rather than trusting self-reported success.
+`DETECTED -> DECIDED -> ENFORCED -> TRANSFERRED -> REPLICATED -> ACCELERATED`
+
+1. **`DETECTED`:** Vitals or observers emit a reproducible finding or test failure from synthetic or live evidence.
+2. **`DECIDED`:** An explicit policy or ticket records the intended remediation and owner.
+3. **`ENFORCED`:** A hook, CLI gate (`fractalpus vitals --assert-live`), or CI check blocks regression automatically.
+4. **`TRANSFERRED`:** The check operates cleanly on an independent repository or worktree without repo-specific hardcoding.
+5. **`REPLICATED`:** Multiple independent shifts or waves reproduce the detection or fix reliably.
+6. **`ACCELERATED`:** Measured cycle-time or defect-escape reduction beats the pre-change baseline (`unit_verified != live_verified`).
+
+- **Preregistered `revert` enforcement:** Policy changes are rolled back automatically when held-out benchmarks return negative or ceiling outcomes (`wrong_effects > 0`, `ContaminationError`, `safety_envelope_unchanged != True`, or regression vs. `cold_start`).
 
 ![RSI Flywheel](../assets/rsi-flywheel-animated.svg)
 
+- **Evidence ladder & vitals:** [META_RSI_VITALS.md](META_RSI_VITALS.md)
 - **Mutation gate:** [MUTATION_GATE.md](MUTATION_GATE.md)
 - **Transfer & verification results:** [RSI_WAVE11_TRANSFER.md](RSI_WAVE11_TRANSFER.md)

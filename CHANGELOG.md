@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-19
+
+Wave 11 release: `fractalpus vitals` (`cli=17`), RSI 6-stage causal ladder & preregistered `revert` honesty updates across animated SVGs and docs, and atomic `1.6.0` version bump.
+
+### Added
+- **Organizational Vitals CLI (`fractalpus vitals`, `cli=17`):** Documented `fractalpus vitals` (`[--assert-live]`, `[--strict-advisory]`, `[--json]`, `[--repo-root <path>]`, `[--config <path>]`) backed by `scripts/org_vitals.py` (`docs/META_RSI_VITALS.md`).
+
+### Changed
+- **RSI Causal Ladder & Revert Honesty:** Updated `README.md`, `docs/ARCHITECTURE.md`, and animated SVGs to teach the 6-stage causal ladder (`DETECTED -> DECIDED -> ENFORCED -> TRANSFERRED -> REPLICATED -> ACCELERATED`), distinguish synthetic from live evidence (`unit_verified != live_verified`), and document preregistered `revert` enforcement when held-out benchmarks fail (`wrong_effects > 0`, `ContaminationError`, `safety_envelope_unchanged != True`, or regression vs. `cold_start`).
+- **CLI Reference Parity:** Updated `README.md`, `llms.txt`, and `docs/AGENT-SETUP.md` to list all 17 top-level `fractalpus` commands (including `top`, `train`, and `vitals`).
+- **Version Bump:** Atomic `1.6.0` version bump across package metadata and documentation.
+
 ## [1.5.3] - 2026-12-19
 
 Wave 10 release: L0 Carbon High + L1 Neon High routing and PostToolUse integration.

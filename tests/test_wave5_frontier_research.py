@@ -49,7 +49,7 @@ EXPECTED_SKILLS: tuple[str, ...] = (
 )
 
 MAX_PCP_CHARS = 8192
-BASELINE_POLICY_BYTES = 25301  # rules/AGENTS.md + pcp/**/*.md on main @ a031fe8
+BASELINE_POLICY_BYTES = 27350  # v1.6.0 human-approved /learn rules in rules/AGENTS.md + pcp/levels/l0.md + pcp/levels/l1.md bring total to 27297B (prior baseline: 25301B @ a031fe8)
 MIN_UNIQUE_CITATIONS = 40
 
 EPIC71_FILES: tuple[str, ...] = (

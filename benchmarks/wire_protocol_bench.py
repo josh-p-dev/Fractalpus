@@ -2191,6 +2191,23 @@ def grade_pilot_answers(pilot_dir: Path, answers_path: Path) -> dict[str, Any]:
     }
 
 
+def _compute_blinded_manifest_sha256(
+    gt: dict[str, Any], arm_mapping: dict[str, Any]
+) -> str:
+    """Compute canonical SHA-256 hex digest over the frozen blinded task/arm manifest."""
+    manifest = {
+        "difficulty_tier": gt.get("difficulty_tier"),
+        "seed": gt.get("seed"),
+        "tokenizer": gt.get("tokenizer"),
+        "codebook_prompt_overhead_tokens": gt.get("codebook_prompt_overhead_tokens"),
+        "arm_mapping": arm_mapping,
+        "expected_answers": gt.get("expected_answers"),
+        "token_accounting": gt.get("token_accounting"),
+    }
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def export_blinded_benchmark(
     out_dir: Path,
     *,
@@ -2301,11 +2318,28 @@ def export_blinded_benchmark(
         "token_accounting": token_accounting,
         "task_specs": tasks,
     }
+    manifest_sha256 = _compute_blinded_manifest_sha256(ground_truth, arm_mapping)
+    ground_truth["manifest_sha256"] = manifest_sha256
     (private_dir / "ground_truth.json").write_text(
         json.dumps(ground_truth, indent=2) + "\n", encoding="utf-8"
     )
+    public_manifest = {
+        "schema_version": "live_3arm_manifest_1.0",
+        "manifest_sha256": manifest_sha256,
+        "task_count": len(tasks),
+        "trial_count": len(all_packets),
+        "batch_count": len(batch_files),
+        "batch_files": batch_files,
+        "difficulty_tier": difficulty_tier,
+        "seed": seed,
+        "tokenizer": ground_truth["tokenizer"],
+    }
+    (out_path / "blinded" / "manifest_public.json").write_text(
+        json.dumps(public_manifest, indent=2) + "\n", encoding="utf-8"
+    )
 
     return {
+        "manifest_sha256": manifest_sha256,
         "task_count": len(tasks),
         "trial_count": len(all_packets),
         "batch_count": len(batch_files),
@@ -2338,6 +2372,21 @@ def grade_blinded_benchmark(
         arm_mapping_path.read_text(encoding="utf-8")
     )
     gt: dict[str, Any] = json.loads(ground_truth_path.read_text(encoding="utf-8"))
+
+    expected_manifest_sha256 = _compute_blinded_manifest_sha256(gt, arm_mapping)
+    recorded_manifest_sha256 = gt.get("manifest_sha256")
+    if not recorded_manifest_sha256 or recorded_manifest_sha256 != expected_manifest_sha256:
+        raise ValueError(
+            "Blinded manifest_sha256 mismatch or missing in private/ground_truth.json"
+        )
+    public_manifest_path = base / "blinded" / "manifest_public.json"
+    if public_manifest_path.exists():
+        public_manifest = json.loads(public_manifest_path.read_text(encoding="utf-8"))
+        if public_manifest.get("manifest_sha256") != recorded_manifest_sha256:
+            raise ValueError(
+                "Blinded manifest_sha256 mismatch between blinded/manifest_public.json and private/ground_truth.json"
+            )
+
     answers = _load_answers_map(Path(answers_path), "trial_id")
 
     expected_ids = set(arm_mapping.keys())
@@ -2519,10 +2568,14 @@ def grade_blinded_benchmark(
         "c3_zero_token_eliminated_events": arms_out["C3"]["zero_token_eliminated_events"],
     }
 
+    prov_model = (
+        execution_provenance.get("model") if isinstance(execution_provenance, dict) else None
+    )
     provenance_verified = bool(
         isinstance(execution_provenance, dict)
         and execution_provenance.get("verified") is True
         and bool(execution_provenance.get("worker_receipts"))
+        and (prov_model is None or prov_model == model)
     )
     receipt_kind = "provenance_bound" if provenance_verified else "integrity_only"
     reported_model = model if provenance_verified else "unverified_submission"
@@ -2530,6 +2583,7 @@ def grade_blinded_benchmark(
     report: dict[str, Any] = {
         "schema_version": "live_3arm_1.0",
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "manifest_sha256": recorded_manifest_sha256,
         "live_llm_mode": provenance_verified,
         "execution_provenance_verified": provenance_verified,
         "receipt_kind": receipt_kind,
@@ -2554,7 +2608,8 @@ def grade_blinded_benchmark(
         "# FractalWire Live 3-Arm Paired Multi-Hop Benchmark Summary",
         "",
         f"- **Generated (UTC):** `{report['generated_at_utc']}`",
-        f"- **Model:** `{model}` (`live_llm_mode=true`)",
+        f"- **Model:** `{report['model']}` (`live_llm_mode={str(report['live_llm_mode']).lower()}`)",
+        f"- **Manifest SHA-256:** `{report['manifest_sha256']}`",
         f"- **Tokenizer:** `{report['tokenizer']}`",
         f"- **Difficulty Tier:** `{report['difficulty_tier']}` | **Seed:** `{report['seed']}`",
         f"- **Tasks:** `{n_tasks}` | **Blinded Trials:** `{len(arm_mapping)}` | **Events:** `{total_events}`",
@@ -2680,6 +2735,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional path to pilot receipt JSON to embed in blinded results.",
     )
     parser.add_argument(
+        "--execution-provenance",
+        default=None,
+        help="Optional path to execution provenance JSON for --grade-blinded.",
+    )
+    parser.add_argument(
         "--difficulty-tier",
         type=int,
         default=2,
@@ -2737,6 +2797,11 @@ def main(argv: list[str] | None = None) -> int:
         pilot_receipt_obj: dict[str, Any] | None = None
         if args.pilot_receipt:
             pilot_receipt_obj = json.loads(Path(args.pilot_receipt).read_text(encoding="utf-8"))
+        exec_prov_obj: dict[str, Any] | None = None
+        if args.execution_provenance:
+            exec_prov_obj = json.loads(
+                Path(args.execution_provenance).read_text(encoding="utf-8")
+            )
         report = grade_blinded_benchmark(
             Path(args.grade_blinded),
             Path(args.answers),
@@ -2744,6 +2809,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.summary_md),
             pilot_receipt=pilot_receipt_obj,
             model=str(args.model),
+            execution_provenance=exec_prov_obj,
         )
         print(json.dumps(report["overall_summary"], indent=2))
         return 0

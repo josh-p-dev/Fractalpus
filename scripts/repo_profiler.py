@@ -1371,13 +1371,6 @@ def profile_repo(repo_root: str | Path, *, max_depth: int = 3) -> dict[str, Any]
         mono_tool = mono_tool or "go"
         mono_workspaces.update(_parse_go_work(root / "go.work"))
 
-    is_monorepo = bool(mono_tool) or bool(mono_workspaces)
-    monorepo: dict[str, Any] = {
-        "is_monorepo": is_monorepo,
-        "tool": mono_tool,
-        "workspaces": sorted(mono_workspaces),
-    }
-
     docker: dict[str, Any] = {
         "present": bool(docker_files),
         "files": sorted(docker_files),
@@ -1399,6 +1392,20 @@ def profile_repo(repo_root: str | Path, *, max_depth: int = 3) -> dict[str, Any]
             cmds_typecheck.add(pkg["typecheck_cmd"])
         if pkg["build_cmd"]:
             cmds_build.add(pkg["build_cmd"])
+
+    nested_pkg_paths = sorted({pkg["path"] for pkg in packages if pkg.get("path")})
+    if not mono_workspaces and len(nested_pkg_paths) >= 2:
+        mono_workspaces.update(nested_pkg_paths)
+        if not mono_tool:
+            nested_pkg_langs = {pkg.get("language") for pkg in packages if pkg.get("language")}
+            mono_tool = "polyglot-nested" if len(nested_pkg_langs) >= 2 else "nested"
+
+    is_monorepo = bool(mono_tool) or bool(mono_workspaces) or len(nested_pkg_paths) >= 2
+    monorepo: dict[str, Any] = {
+        "is_monorepo": is_monorepo,
+        "tool": mono_tool,
+        "workspaces": sorted(mono_workspaces),
+    }
 
     risk_globs = _build_risk_globs(rel_files, frameworks, root=root)
 

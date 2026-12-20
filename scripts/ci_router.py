@@ -401,18 +401,263 @@ _PACKAGING_METADATA_TESTS = (
 )
 _DOCS_ASSET_PREFIXES = ("docs/", "assets/", "skills/", "pcp/", "rules/")
 
+_EXT_TO_ECOSYSTEM: dict[str, str] = {
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".mts": "typescript",
+    ".cts": "typescript",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".rs": "rust",
+    ".go": "go",
+    ".java": "java",
+    ".kt": "java",
+    ".kts": "java",
+    ".c": "cpp",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".cxx": "cpp",
+    ".h": "cpp",
+    ".hpp": "cpp",
+}
+_MANIFEST_TO_ECOSYSTEM: dict[str, str] = {
+    "package.json": "javascript",
+    "package-lock.json": "javascript",
+    "pnpm-lock.yaml": "javascript",
+    "pnpm-workspace.yaml": "javascript",
+    "yarn.lock": "javascript",
+    "bun.lock": "javascript",
+    "bun.lockb": "javascript",
+    "tsconfig.json": "typescript",
+    "Cargo.toml": "rust",
+    "Cargo.lock": "rust",
+    "go.mod": "go",
+    "go.sum": "go",
+    "go.work": "go",
+    "pom.xml": "java",
+    "build.gradle": "java",
+    "build.gradle.kts": "java",
+    "CMakeLists.txt": "cpp",
+}
+_ECOSYSTEM_DEFAULT_TEST_CMD: dict[str, str] = {
+    "typescript": "npm test",
+    "javascript": "npm test",
+    "rust": "cargo test",
+    "go": "go test ./...",
+    "java": "mvn -B test",
+    "cpp": "ctest --test-dir build --output-on-failure",
+}
+_ECOSYSTEM_CMD_TOKENS: dict[str, tuple[str, ...]] = {
+    "typescript": ("npm", "pnpm", "yarn", "bun", "vitest", "jest", "tsc"),
+    "javascript": ("npm", "pnpm", "yarn", "bun", "vitest", "jest", "node --test"),
+    "rust": ("cargo",),
+    "go": ("go ", "go\t"),
+    "java": ("mvn", "gradle", "./gradlew"),
+    "cpp": ("ctest", "cmake"),
+}
+
 
 def _normalize_repo_path(path_str: str) -> str:
     p = path_str.strip().replace("\\", "/")
     while p.startswith("./"):
         p = p[2:]
-    return p
+    return p.lstrip("/")
 
 
-def _is_high_risk_path(posix_path: str) -> bool:
+def _glob_match_path(path: str, pattern: str) -> bool:
+    """Pure stdlib path glob matcher supporting *, ?, **, **/, and /**."""
+    norm_path = _normalize_repo_path(path)
+    norm_pat = _normalize_repo_path(pattern)
+    if not norm_pat:
+        return False
+    parts: list[str] = ["^"]
+    i = 0
+    n = len(norm_pat)
+    while i < n:
+        if norm_pat.startswith("**/", i):
+            parts.append("(?:.*/)?")
+            i += 3
+        elif norm_pat.startswith("/**", i):
+            parts.append("(?:/.*)?")
+            i += 3
+        elif norm_pat.startswith("**", i):
+            parts.append(".*")
+            i += 2
+        elif norm_pat[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif norm_pat[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(norm_pat[i]))
+            i += 1
+    parts.append("$")
+    rx = "".join(parts)
+    if "/" not in norm_pat:
+        basename = norm_path.rsplit("/", 1)[-1]
+        return bool(re.match(rx, norm_path) or re.match(rx, basename))
+    return bool(re.match(rx, norm_path))
+
+
+def _load_repo_config(repo_root: Path) -> dict[str, Any]:
+    """Load merged repo config (.ops/fractalpus.json with .ops/fractalpus.local.json override)."""
+    merged: dict[str, Any] = {}
+    for cfg_path in (
+        repo_root / ".ops" / "fractalpus.json",
+        repo_root / ".ops" / "fractalpus.local.json",
+    ):
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            for key, value in data.items():
+                if isinstance(value, dict) and isinstance(merged.get(key), dict):
+                    merged[key] = {**merged[key], **value}
+                else:
+                    merged[key] = value
+    return merged
+
+
+def _load_high_risk_globs(repo_config: dict[str, Any]) -> list[str]:
+    """Return configured merge_train.high_risk_globs strings, if any."""
+    mt = repo_config.get("merge_train")
+    if not isinstance(mt, dict):
+        return []
+    raw_globs = mt.get("high_risk_globs")
+    if not isinstance(raw_globs, (list, tuple)):
+        return []
+    return [g.strip() for g in raw_globs if isinstance(g, str) and g.strip()]
+
+
+def _is_high_risk_path(posix_path: str, configured_globs: list[str] | None = None) -> bool:
     if posix_path in _HIGH_RISK_EXACT:
         return True
-    return any(posix_path.startswith(prefix) for prefix in _HIGH_RISK_PREFIXES)
+    if any(posix_path.startswith(prefix) for prefix in _HIGH_RISK_PREFIXES):
+        return True
+    if configured_globs:
+        return any(_glob_match_path(posix_path, pat) for pat in configured_globs)
+    return False
+
+
+def _detect_file_ecosystem(posix_path: str) -> str | None:
+    basename = posix_path.rsplit("/", 1)[-1]
+    if basename in _MANIFEST_TO_ECOSYSTEM:
+        return _MANIFEST_TO_ECOSYSTEM[basename]
+    if basename.startswith("tsconfig.") and basename.endswith(".json"):
+        return "typescript"
+    suffix = Path(basename).suffix.lower()
+    return _EXT_TO_ECOSYSTEM.get(suffix)
+
+
+def _match_package_for_path(posix_path: str, packages: list[dict[str, Any]]) -> dict[str, Any] | None:
+    best: dict[str, Any] | None = None
+    best_len = -1
+    for pkg in packages:
+        raw_pkg_path = pkg.get("path")
+        if not isinstance(raw_pkg_path, str):
+            continue
+        pkg_path = _normalize_repo_path(raw_pkg_path).rstrip("/")
+        if not pkg_path:
+            continue
+        if posix_path == pkg_path or posix_path.startswith(f"{pkg_path}/"):
+            if len(pkg_path) > best_len:
+                best = pkg
+                best_len = len(pkg_path)
+    return best
+
+
+def _route_polyglot_changes(
+    normalized_files: list[str],
+    repo_config: dict[str, Any],
+) -> tuple[list[str], list[str], list[str], dict[str, list[str]], bool]:
+    """Analyze changed files for non-Python ecosystems and package-scoped checks.
+
+    Returns ``(ecosystems, impacted_packages, polyglot_commands, ecosystem_checks, has_python_changes)``.
+    """
+    repo_profile = repo_config.get("repo_profile") if isinstance(repo_config.get("repo_profile"), dict) else {}
+    raw_packages = repo_profile.get("packages") if isinstance(repo_profile.get("packages"), list) else []
+    packages = [p for p in raw_packages if isinstance(p, dict)]
+    cmds_section = repo_profile.get("commands") if isinstance(repo_profile.get("commands"), dict) else {}
+    profile_test_cmds = [
+        c.strip() for c in (cmds_section.get("test") or []) if isinstance(c, str) and c.strip()
+    ]
+
+    non_py_ecosystems: set[str] = set()
+    impacted_packages: set[str] = set()
+    polyglot_commands: set[str] = set()
+    ecosystem_checks: dict[str, set[str]] = {}
+    covered_unmatched_ecosystems: set[str] = set()
+    has_python_changes = False
+
+    for path_str in normalized_files:
+        basename = path_str.rsplit("/", 1)[-1]
+        is_py_file = path_str.endswith(".py") or basename == "pyproject.toml"
+        if is_py_file:
+            has_python_changes = True
+
+        file_eco = _detect_file_ecosystem(path_str)
+        pkg = _match_package_for_path(path_str, packages)
+        if pkg is not None:
+            pkg_path = _normalize_repo_path(str(pkg.get("path") or "")).rstrip("/")
+            pkg_lang = str(pkg.get("language") or "").strip().lower()
+            pkg_test_cmd = str(pkg.get("test_cmd") or "").strip()
+            eco = file_eco or pkg_lang
+            if eco and eco != "python":
+                # Prefer the package's declared language (e.g. typescript over generic package.json -> javascript)
+                if pkg_lang and pkg_lang != "python" and (file_eco in (None, "javascript")):
+                    eco = pkg_lang
+                non_py_ecosystems.add(eco)
+                if pkg_path:
+                    impacted_packages.add(pkg_path)
+                if pkg_test_cmd:
+                    polyglot_commands.add(pkg_test_cmd)
+                    ecosystem_checks.setdefault(eco, set()).add(pkg_test_cmd)
+                    covered_unmatched_ecosystems.add(eco)
+            elif pkg_lang == "python" and is_py_file and pkg_path:
+                impacted_packages.add(pkg_path)
+                if pkg_test_cmd:
+                    ecosystem_checks.setdefault("python", set()).add(pkg_test_cmd)
+            continue
+
+        if file_eco is not None:
+            non_py_ecosystems.add(file_eco)
+
+    # For non-Python ecosystems without a matched package test_cmd, fall back to
+    # repo_profile.commands.test entries matching that ecosystem, else a standard default.
+    for eco in sorted(non_py_ecosystems):
+        if eco in ecosystem_checks:
+            continue
+        tokens = _ECOSYSTEM_CMD_TOKENS.get(eco, ())
+        matched_cmds = [c for c in profile_test_cmds if any(tok in c.lower() for tok in tokens)]
+        if matched_cmds:
+            for cmd in matched_cmds:
+                polyglot_commands.add(cmd)
+                ecosystem_checks.setdefault(eco, set()).add(cmd)
+        elif eco in _ECOSYSTEM_DEFAULT_TEST_CMD and eco not in covered_unmatched_ecosystems:
+            default_cmd = _ECOSYSTEM_DEFAULT_TEST_CMD[eco]
+            polyglot_commands.add(default_cmd)
+            ecosystem_checks.setdefault(eco, set()).add(default_cmd)
+
+    # If mixed Python + non-Python changes occurred and Python had package-scoped commands,
+    # include them in polyglot_commands so callers receive the complete cross-ecosystem list.
+    if non_py_ecosystems and has_python_changes:
+        for cmd in ecosystem_checks.get("python", set()):
+            polyglot_commands.add(cmd)
+
+    sorted_eco_checks = {eco: sorted(cmds) for eco, cmds in sorted(ecosystem_checks.items())}
+    return (
+        sorted(non_py_ecosystems),
+        sorted(impacted_packages),
+        sorted(polyglot_commands),
+        sorted_eco_checks,
+        has_python_changes,
+    )
 
 
 def _scan_tests_for_module(tests_dir: Path, module_name: str) -> list[str]:
@@ -480,16 +725,37 @@ def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> di
             "changed_files": [],
             "pytest_targets": ["tests"],
             "high_risk_matches": [],
+            "impacted_packages": [],
+            "polyglot_commands": [],
+            "ecosystem_checks": {},
         }
 
-    high_risk_matches = [p for p in normalized if _is_high_risk_path(p)]
+    repo_config = _load_repo_config(root)
+    configured_globs = _load_high_risk_globs(repo_config)
+    (
+        polyglot_ecosystems,
+        impacted_packages,
+        polyglot_commands,
+        ecosystem_checks,
+        has_python_changes,
+    ) = _route_polyglot_changes(normalized, repo_config)
+
+    high_risk_matches = [p for p in normalized if _is_high_risk_path(p, configured_globs)]
     if high_risk_matches:
+        hr_pytest_targets = (
+            ["tests"]
+            if (has_python_changes or not polyglot_ecosystems or (root / "tests").is_dir())
+            else []
+        )
         return {
             "full_matrix_required": True,
             "reason": f"High-risk core files changed: {', '.join(high_risk_matches)}",
             "changed_files": normalized,
-            "pytest_targets": ["tests"],
+            "pytest_targets": hr_pytest_targets,
             "high_risk_matches": high_risk_matches,
+            "impacted_packages": impacted_packages,
+            "polyglot_commands": polyglot_commands,
+            "ecosystem_checks": ecosystem_checks,
         }
 
     targets: set[str] = set()
@@ -523,6 +789,22 @@ def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> di
             if showcase_test.is_file():
                 targets.add("tests/test_svg_readme_showcase.py")
 
+    if polyglot_ecosystems:
+        pg_pytest_targets = sorted(targets) if targets else (["tests"] if has_python_changes else [])
+        return {
+            "full_matrix_required": True,
+            "reason": (
+                f"Non-Python ecosystem changes detected ({', '.join(polyglot_ecosystems)}); "
+                "routing polyglot checks."
+            ),
+            "changed_files": normalized,
+            "pytest_targets": pg_pytest_targets,
+            "high_risk_matches": [],
+            "impacted_packages": impacted_packages,
+            "polyglot_commands": polyglot_commands,
+            "ecosystem_checks": ecosystem_checks,
+        }
+
     if not targets:
         return {
             "full_matrix_required": False,
@@ -530,6 +812,9 @@ def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> di
             "changed_files": normalized,
             "pytest_targets": ["tests"],
             "high_risk_matches": [],
+            "impacted_packages": impacted_packages,
+            "polyglot_commands": polyglot_commands,
+            "ecosystem_checks": ecosystem_checks,
         }
 
     return {
@@ -538,6 +823,9 @@ def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> di
         "changed_files": normalized,
         "pytest_targets": sorted(targets),
         "high_risk_matches": [],
+        "impacted_packages": impacted_packages,
+        "polyglot_commands": polyglot_commands,
+        "ecosystem_checks": ecosystem_checks,
     }
 
 

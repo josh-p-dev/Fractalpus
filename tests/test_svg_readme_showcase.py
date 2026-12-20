@@ -43,6 +43,9 @@ STALE_PROSE_PATTERNS = (
     r"\b11-Command\b",
     r"\b11 CLI commands\b",
     r"\b11 Top-Level\b",
+    r"\b16-Command\b",
+    r"\b16 CLI commands\b",
+    r"\b16 Top-Level\b",
     r"\b10 scripts\b",
     r"scripts/,\s*10 files",
 )

@@ -425,6 +425,47 @@ def _resolve_target_config_path(
     return find_plugin_root() / "fractalpus.config.json"
 
 
+def _resolve_writable_target_config_path(
+    *,
+    config_arg: str | None,
+    repo_arg: str | None,
+    user_config: bool = False,
+) -> Path:
+    """Resolve a writable config target path via config_loader, failing closed on plugin/uninitialized targets."""
+    plugin_root = find_plugin_root()
+    config_loader_mod = _load_script_module("config_loader", plugin_root=plugin_root)
+    resolve_fn = getattr(config_loader_mod, "resolve_writable_config_path", None) if config_loader_mod is not None else None
+    if not callable(resolve_fn):
+        raise RuntimeError("config_loader.resolve_writable_config_path is unavailable")
+    return resolve_fn(
+        config_path=config_arg,
+        repo_root=repo_arg,
+        user_config=user_config,
+        cwd=Path.cwd().resolve(),
+        plugin_root=plugin_root,
+    )
+
+
+def _resolve_writable_or_error(
+    *,
+    config_arg: str | None,
+    repo_arg: str | None,
+    emit_json: bool = False,
+) -> Path | None:
+    """Resolve a writable config target or emit ConfigError to stderr and return None."""
+    plugin_root = find_plugin_root()
+    config_loader_mod = _load_script_module("config_loader", plugin_root=plugin_root)
+    config_error_cls = getattr(config_loader_mod, "ConfigError", None) if config_loader_mod is not None else None
+    try:
+        return _resolve_writable_target_config_path(config_arg=config_arg, repo_arg=repo_arg)
+    except Exception as exc:
+        if (isinstance(config_error_cls, type) and issubclass(config_error_cls, BaseException) and isinstance(exc, config_error_cls)) or type(exc).__name__ == "ConfigError":
+            msg = json.dumps({"error": str(exc)}) if emit_json else f"error: {exc}"
+            print(msg, file=sys.stderr)
+            return None
+        raise
+
+
 def _try_load_migrations_module() -> Any | None:
     """Import scripts/migrations.py safely across repo checkouts and installed wheels."""
     return _load_script_module("migrations")
@@ -1311,7 +1352,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     tmpl_vars = {
         "PROJECT_NAME": project_name,
         "REPO_SLUG": repo_slug,
-        "SCOPE_REPO": str(repo_dir).replace("\\", "\\\\"),
+        "SCOPE_REPO": ".",
         "MISSION_TEXT": mission_text,
         "CREATED_AT": now_iso,
         "MODEL_L0": models.get("l0", _FALLBACK_DEFAULT_CONFIG["models"]["l0"]),
@@ -2785,7 +2826,19 @@ def cmd_models_show(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     cfg_path = Path(args.config).expanduser().resolve() if args.config else None
     cfg = _load_effective_config(repo_dir=repo_dir, config_path=cfg_path)
-    models = _with_l3_model_defaults(_get_models_dict(cfg))
+    plugin_root = find_plugin_root()
+    config_loader_mod = _load_script_module("config_loader", plugin_root=plugin_root)
+    resolve_gear_models_fn = (
+        getattr(config_loader_mod, "resolve_active_gear_models", None)
+        if config_loader_mod is not None
+        else None
+    )
+    if callable(resolve_gear_models_fn):
+        gear_info = resolve_gear_models_fn(repo_dir, cfg=cfg, plugin_root=plugin_root)
+        gear_models = gear_info.get("models") if isinstance(gear_info, dict) else None
+        models = _with_l3_model_defaults(dict(gear_models)) if isinstance(gear_models, dict) else _with_l3_model_defaults(_get_models_dict(cfg))
+    else:
+        models = _with_l3_model_defaults(_get_models_dict(cfg))
     role_overrides = _get_resolved_role_overrides(cfg)
     banned = _get_banned_list(cfg)
     if args.json:
@@ -2850,11 +2903,9 @@ def _build_ban_check_config(
 
 
 def cmd_models_set(args: argparse.Namespace) -> int:
-    target = _resolve_target_config_path(
-        config_arg=args.config,
-        repo_arg=args.repo,
-        create_if_missing=bool(args.repo or args.config),
-    )
+    target = _resolve_writable_or_error(config_arg=args.config, repo_arg=args.repo)
+    if target is None:
+        return 2
     plugin_root = find_plugin_root()
     if target.is_file():
         cfg = _read_json(target)
@@ -3008,11 +3059,9 @@ def cmd_preset(args: argparse.Namespace) -> int:
         return 0
 
     preset_path = _resolve_preset_path(plugin_root, args.name)
-    target = _resolve_target_config_path(
-        config_arg=args.config,
-        repo_arg=args.repo,
-        create_if_missing=bool(args.repo or args.config),
-    )
+    target = _resolve_writable_or_error(config_arg=args.config, repo_arg=args.repo)
+    if target is None:
+        return 2
     preset_data = _read_json(preset_path)
     base = _read_json(target) if target.is_file() else _load_base_config(plugin_root)
     merged = _deep_merge(base, preset_data)
@@ -3112,11 +3161,13 @@ def cmd_gear_set(args: argparse.Namespace) -> int:
     """Set the transmission gear and/or ``[min_gear, max_gear]`` envelope."""
     gs = _import_gear_shifting()
     plugin_root = find_plugin_root()
-    target = _resolve_target_config_path(
+    target = _resolve_writable_or_error(
         config_arg=args.config,
         repo_arg=args.repo,
-        create_if_missing=bool(args.repo or args.config),
+        emit_json=bool(getattr(args, "json", False)),
     )
+    if target is None:
+        return 2
     cfg = _read_json(target) if target.is_file() else _load_base_config(plugin_root)
     effective_cfg = _load_effective_config(
         repo_dir=Path(args.repo).resolve() if args.repo else None,
@@ -3628,12 +3679,28 @@ def _dispatch_crosscheck(forwarded: list[str]) -> int:
         return _normalize_exit_code(exc.code)
 
 
+def _dispatch_vitals(forwarded: list[str]) -> int:
+    mod = _load_script_module("org_vitals")
+    main_fn = getattr(mod, "main", None) if mod is not None else None
+    if not callable(main_fn):
+        print(
+            json.dumps({"ok": False, "error": "org_vitals is unavailable (scripts/org_vitals.py not found)"}),
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        return _normalize_exit_code(main_fn(forwarded))
+    except SystemExit as exc:
+        return _normalize_exit_code(exc.code)
+
+
 _PASSTHROUGH_DISPATCH = {
     "bus": _dispatch_bus,
     "board": _dispatch_board,
     "train": _dispatch_train,
     "watch": _dispatch_watch,
     "crosscheck": _dispatch_crosscheck,
+    "vitals": _dispatch_vitals,
 }
 
 
@@ -3655,6 +3722,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 def cmd_crosscheck(args: argparse.Namespace) -> int:
     return _dispatch_crosscheck(list(getattr(args, "crosscheck_args", []) or []))
+
+
+def cmd_vitals(args: argparse.Namespace) -> int:
+    return _dispatch_vitals(list(getattr(args, "vitals_args", []) or []))
 
 
 # ---------------------------------------------------------------------------
@@ -4275,6 +4346,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_crosscheck = sub.add_parser("crosscheck", add_help=False, help="Forward commands verbatim to behavioral_crosscheck.")
     p_crosscheck.add_argument("crosscheck_args", nargs=argparse.REMAINDER)
     p_crosscheck.set_defaults(func=cmd_crosscheck)
+
+    # vitals
+    p_vitals = sub.add_parser("vitals", add_help=False, help="Forward commands verbatim to org_vitals.")
+    p_vitals.add_argument("vitals_args", nargs=argparse.REMAINDER)
+    p_vitals.set_defaults(func=cmd_vitals)
 
     return parser
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 600" width="1280" height="600" role="img" aria-labelledby="rsi-title rsi-desc">
   <title id="rsi-title">Fractalpus Closed-Loop RSI Flywheel</title>
-  <desc id="rsi-desc">Animated 7-stage closed-loop Recursive Self-Improvement flywheel: Observe and org_vitals, Propose and Borax Hunt, 4-Tier Disjoint Build, Mutation and Jev/Astra Gates, Merge and Self-Upgrade, activated_live, and Blind G0 to G1 Transfer, looping back into Observe with telemetry pulse orbs.</desc>
+  <desc id="rsi-desc">Animated 7-stage closed-loop Recursive Self-Improvement flywheel governed by the 6-stage causal ladder (DETECTED, DECIDED, ENFORCED, TRANSFERRED, REPLICATED, ACCELERATED): Observe and org_vitals, Propose and Borax Hunt, 4-Tier Disjoint Build, Mutation and Jev/Astra Gates, Merge and Self-Upgrade, Stage Gate (ENFORCED), and Held-Out G0 to G1 Transfer with preregistered revert on negative or ceiling outcomes, looping back into Observe with telemetry pulse orbs.</desc>
 
   <defs>
     <style><![CDATA[
@@ -223,7 +223,7 @@
 
   <!-- Header Flow Subtitle -->
   <text x="640" y="92" text-anchor="middle" class="font-sans text-primary" font-size="18.5" font-weight="700" letter-spacing="-0.2">
-    Observe → Propose → 4-Tier Build → Verify → Merge → Activated Live → Blind G0→G1 Transfer
+    Observe → Propose → 4-Tier Build → Verify → Merge → Stage Gate → Held-Out Transfer (or Revert)
   </text>
   <line x1="220" y1="112" x2="1060" y2="112" stroke="url(#rsi-grad-fwd)" stroke-width="1" opacity="0.35"/>
 
@@ -325,10 +325,10 @@
     <rect x="0" y="0" width="290" height="4" rx="2" fill="var(--accent-amber)"/>
     <rect x="16" y="16" width="38" height="22" rx="6" fill="rgba(251,191,36,0.14)" stroke="rgba(251,191,36,0.45)" stroke-width="1"/>
     <text x="35" y="31" text-anchor="middle" class="font-mono" font-size="11" font-weight="700" fill="var(--accent-amber)">06</text>
-    <text x="274" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">PROVE</text>
-    <text x="18" y="64" class="font-mono text-primary" font-size="15.5" font-weight="700">activated_live</text>
-    <text x="18" y="88" class="font-sans text-secondary" font-size="11.5">Cryptographic activation proof</text>
-    <text x="18" y="106" class="font-sans text-secondary" font-size="11.5">(strict boolean witness)</text>
+    <text x="274" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">ENFORCED</text>
+    <text x="18" y="64" class="font-mono text-primary" font-size="15.5" font-weight="700">Stage Gate (ENFORCED)</text>
+    <text x="18" y="88" class="font-sans text-secondary" font-size="11.5">Boolean witness (unit ≠ live)</text>
+    <text x="18" y="106" class="font-sans text-secondary" font-size="11.5">6-stage ladder check</text>
   </g>
 
   <!-- STAGE 7: Blind G0→G1 Transfer -->
@@ -339,8 +339,8 @@
     <text x="35" y="31" text-anchor="middle" class="font-mono" font-size="11" font-weight="700" fill="var(--accent-emerald)">07</text>
     <text x="274" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">TRANSFER</text>
     <text x="18" y="64" class="font-sans text-primary" font-size="15.5" font-weight="700">Blind G0→G1 Transfer</text>
-    <text x="18" y="88" class="font-sans text-secondary" font-size="11.5">Held-out evaluation confirming</text>
-    <text x="18" y="106" class="font-sans text-secondary" font-size="11.5">real compounding gain</text>
+    <text x="18" y="88" class="font-sans text-secondary" font-size="11.5">Held-out eval (synthetic ≠ live)</text>
+    <text x="18" y="106" class="font-sans text-secondary" font-size="11.5">Promote on gain; revert on regress</text>
   </g>
 
   <!-- Animated pulse orbs (hidden when prefers-reduced-motion: reduce) -->
@@ -390,6 +390,6 @@
   </g>
 
   <text x="640" y="574" text-anchor="middle" class="font-mono text-muted" font-size="10" letter-spacing="0.8">
-    7-STAGE RECURSIVE SELF-IMPROVEMENT · DISJOINT WRITERS · CRYPTOGRAPHIC ACTIVATION
+    DETECTED → DECIDED → ENFORCED → TRANSFERRED → REPLICATED → ACCELERATED · REVERT ON REGRESS
   </text>
 </svg>

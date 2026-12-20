@@ -28,7 +28,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
@@ -1262,6 +1262,44 @@ def _verify_returned_model(
         )
 
 
+def _is_not_found_error(exc: BaseException) -> bool:
+    """Return True if an exception indicates a missing/404 conversation."""
+    msg = str(exc or "").lower()
+    return "http 404" in msg or "not_found" in msg or "not found" in msg
+
+
+def _should_auto_pin_level(
+    level: str,
+    *,
+    is_sniper: bool = False,
+    ephemeral: bool = False,
+) -> bool:
+    """Auto-pin only active L0/L1 non-sniper, non-ephemeral conversations."""
+    if is_sniper or ephemeral:
+        return False
+    return normalize_bus_level(level) in ("l0", "l1")
+
+
+def _apply_conversation_pin(
+    cid: str,
+    *,
+    pinned: bool,
+    archived: bool = False,
+    title: str = "",
+    tags: list[str] | None = None,
+    call_cs_fn: Any = None,
+) -> dict[str, Any]:
+    """Apply pinned/archived annotations to a conversation via ConversationService."""
+    return org_bus_supervisor._apply_conversation_pin(
+        cid,
+        pinned=pinned,
+        archived=archived,
+        title=title,
+        tags=tags,
+        call_cs_fn=call_cs_fn or call_cs,
+    )
+
+
 def create_full_conversation(
     *,
     project_id: str,
@@ -1271,6 +1309,10 @@ def create_full_conversation(
     prompt_text: str,
     allow_l0: bool = False,
     cwd: pathlib.Path | None = None,
+    level: str = "",
+    is_sniper: bool = False,
+    ephemeral: bool = False,
+    auto_pin: bool | None = None,
 ) -> tuple[dict[str, Any], str]:
     validate_child_model(model, allow_l0=allow_l0, cwd=cwd)
     payload = {
@@ -1284,7 +1326,73 @@ def create_full_conversation(
     resp = call_cs("CreateConversation", payload)
     conv = _safe_dict(resp.get("conversation")) if isinstance(resp, dict) and "conversation" in resp else _safe_dict(resp)
     _verify_returned_model(conv, model, allow_l0=allow_l0, cwd=cwd)
+    if auto_pin is not None or bool(str(level or "").strip()) or bool(ephemeral):
+        pin = bool(auto_pin) if auto_pin is not None else _should_auto_pin_level(
+            level, is_sniper=is_sniper, ephemeral=ephemeral
+        )
+        cid = str(conv.get("id") or "").strip()
+        if cid:
+            _apply_conversation_pin(
+                cid,
+                pinned=pin,
+                archived=False,
+                title=title,
+                tags=tags,
+                call_cs_fn=call_cs,
+            )
     return conv, model
+
+
+@contextlib.contextmanager
+def ephemeral_conversation(
+    *,
+    project_id: str,
+    title: str,
+    model: str,
+    tags: list[str] | None = None,
+    prompt_text: str,
+    level: str = "L3",
+    allow_l0: bool = False,
+    cwd: pathlib.Path | None = None,
+    prefix: str = "[EPHEMERAL-DONE]",
+) -> Iterator[tuple[dict[str, Any], str]]:
+    """Create an unpinned ephemeral conversation and guarantee archive+unpin on exit."""
+    conv, used_model = create_full_conversation(
+        project_id=project_id,
+        title=title,
+        model=model,
+        tags=list(tags or []),
+        prompt_text=prompt_text,
+        allow_l0=allow_l0,
+        cwd=cwd,
+        level=level,
+        ephemeral=True,
+    )
+    try:
+        yield conv, used_model
+    finally:
+        cid = str(conv.get("id") or "").strip()
+        if cid:
+            try:
+                ann: dict[str, Any] = {"pinned": False, "archived": True}
+                try:
+                    d = _safe_dict(call_cs("GetConversation", {"conversationId": cid}))
+                    c = _safe_dict(d.get("conversation")) if "conversation" in d else d
+                    old_ann = _safe_dict(c.get("annotations"))
+                    old_title = str(old_ann.get("title") or title or cid)
+                    ann["title"] = old_title if old_title.startswith(prefix) else f"{prefix} {old_title}"
+                    old_tags = list(_safe_list(old_ann.get("tags")) or list(tags or []))
+                    if "ephemeral-done" not in old_tags:
+                        old_tags.append("ephemeral-done")
+                    ann["tags"] = old_tags
+                except Exception as exc:
+                    if _is_not_found_error(exc):
+                        ann = {}
+                if ann:
+                    call_cs("UpdateConversation", {"conversationId": cid, "annotations": ann})
+            except Exception:
+                # Teardown must never mask the caller's exception (including 404).
+                pass
 
 
 def _atomic_write_json(path: pathlib.Path, obj: Any) -> None:
@@ -1492,6 +1600,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
             tags=tags,
             prompt_text=brief_text,
             cwd=resolved_cwd,
+            level=pcp_level,
+            is_sniper=bool(entry.get("sniper")),
         )
         cid = conv.get("id")
         if not cid:
@@ -1677,6 +1787,8 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         prompt_text=brief_text,
         allow_l0=bool(args.allow_l0_model),
         cwd=resolved_cwd,
+        level=pcp_level,
+        is_sniper=is_sniper,
     )
     cid = conv.get("id")
     if not cid:
@@ -2448,53 +2560,46 @@ def cmd_prune_cards(args: argparse.Namespace) -> int:
     )
 
 
-def cmd_retire(args: argparse.Namespace) -> int:
-    d = _safe_dict(call_cs("GetConversation", {"conversationId": args.conversation_id}))
-    c = _safe_dict(d.get("conversation")) if "conversation" in d else d
-    annotations = _safe_dict(c.get("annotations"))
-    state = _safe_dict(c.get("state"))
-    metadata = _safe_dict(c.get("metadata"))
-    old_title = str(annotations.get("title") or state.get("summary") or args.conversation_id)
-    prefix = args.prefix or "[SHIFT-ENDED]"
-    new_title = old_title if old_title.startswith(prefix) else f"{prefix} {old_title}"
-    old_tags = list(_safe_list(annotations.get("tags")) or _safe_list(metadata.get("tags")))
-    if "shift-ended" not in old_tags:
-        old_tags.append("shift-ended")
-    effective_archived = bool(args.archive) or bool(annotations.get("archived"))
-    call_cs(
-        "UpdateConversation",
-        {
-            "conversationId": args.conversation_id,
-            "annotations": {
-                "title": new_title,
-                "pinned": False,
-                "archived": effective_archived,
-                "tags": old_tags,
-            },
-        },
+def retire_conversation_tree(
+    root_cid: str,
+    *,
+    archive: bool = True,
+    recursive: bool = True,
+    prefix: str = "[SHIFT-ENDED]",
+    shifts_dir: str = "",
+    repo_root: str = "",
+    manifest_path: str = "",
+    manifest: dict[str, Any] | None = None,
+    now_utc: str = "",
+) -> dict[str, Any]:
+    return org_bus_supervisor.retire_conversation_tree(
+        root_cid,
+        archive=archive,
+        recursive=recursive,
+        prefix=prefix,
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
+        manifest_path=manifest_path,
+        manifest=manifest,
+        now_utc=now_utc,
+        call_cs_fn=call_cs,
+        resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
+        atomic_write_json_fn=_atomic_write_json,
     )
-    now_utc = _utc_now_iso()
-    cards_updated = _stamp_retired_shift_cards(
+
+
+def cmd_retire(args: argparse.Namespace) -> int:
+    result = retire_conversation_tree(
         args.conversation_id,
-        archived=effective_archived,
+        archive=bool(getattr(args, "archive", True)),
+        recursive=bool(getattr(args, "recursive", True)),
+        prefix=args.prefix or "[SHIFT-ENDED]",
         shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
         repo_root=str(getattr(args, "repo_root", "") or ""),
         manifest_path=str(getattr(args, "manifest", "") or ""),
-        now_utc=now_utc,
     )
-    print(
-        json.dumps(
-            {
-                "retired": args.conversation_id,
-                "new_title": new_title,
-                "archived": effective_archived,
-                "cards_updated": cards_updated,
-                "retired_utc": now_utc,
-            }
-        ),
-        flush=True,
-    )
-    return 0
+    print(json.dumps(result), flush=True)
+    return 1 if result.get("descendant_errors") else 0
 
 
 def _resolve_shifts_dir_for_manifest(
@@ -3435,7 +3540,7 @@ def collect_live_shift_snapshot(
     )
 
 
-def _retire_conversation_quiet(cid: str, *, archive: bool = False, prefix: str = "[SHIFT-ENDED]") -> dict[str, Any]:
+def _retire_conversation_quiet(cid: str, *, archive: bool = True, prefix: str = "[SHIFT-ENDED]") -> dict[str, Any]:
     return org_bus_supervisor._retire_conversation_quiet(
         cid,
         archive=archive,
@@ -3448,11 +3553,11 @@ def _run_lifecycle_action(**kwargs: Any) -> int:
     return org_bus_supervisor._run_lifecycle_action(
         snapshot_fn=collect_live_shift_snapshot,
         validate_packet_fn=validate_json_packet,
-        retire_fn=_retire_conversation_quiet,
         call_cs_fn=call_cs,
         load_config_fn=config_loader.load_config,
         resolve_paths_fn=config_loader.resolve_paths,
         resolve_shift_budgets_fn=config_loader.resolve_shift_budgets,
+        resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
         **kwargs,
     )
 
@@ -3462,11 +3567,11 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
         args,
         snapshot_fn=collect_live_shift_snapshot,
         validate_packet_fn=validate_json_packet,
-        retire_fn=_retire_conversation_quiet,
         call_cs_fn=call_cs,
         load_config_fn=config_loader.load_config,
         resolve_paths_fn=config_loader.resolve_paths,
         resolve_shift_budgets_fn=config_loader.resolve_shift_budgets,
+        resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
     )
 
 
@@ -3477,11 +3582,11 @@ def cmd_rotate_shift(args: argparse.Namespace) -> int:
         format_level_display_fn=_format_level_display,
         snapshot_fn=collect_live_shift_snapshot,
         validate_packet_fn=validate_json_packet,
-        retire_fn=_retire_conversation_quiet,
         call_cs_fn=call_cs,
         load_config_fn=config_loader.load_config,
         resolve_paths_fn=config_loader.resolve_paths,
         resolve_shift_budgets_fn=config_loader.resolve_shift_budgets,
+        resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
     )
 
 
@@ -3868,12 +3973,15 @@ def main() -> int:
 
     p_retire = sub.add_parser("retire", allow_abbrev=False)
     p_retire.add_argument("--conversation-id", required=True)
-    p_retire.add_argument("--archive", action="store_true")
+    p_retire.add_argument("--archive", dest="archive", action="store_true")
+    p_retire.add_argument("--no-archive", dest="archive", action="store_false")
+    p_retire.add_argument("--recursive", dest="recursive", action="store_true")
+    p_retire.add_argument("--no-recursive", dest="recursive", action="store_false")
     p_retire.add_argument("--prefix", default="[SHIFT-ENDED]")
     p_retire.add_argument("--repo-root", default="", help="Optional repository root hint for locating shift cards")
     p_retire.add_argument("--shifts-dir", default="", help="Optional override shifts index directory")
     p_retire.add_argument("--manifest", default="", help="Optional manifest JSON path for locating linked shift cards")
-    p_retire.set_defaults(func=cmd_retire)
+    p_retire.set_defaults(func=cmd_retire, archive=True, recursive=True)
 
     p_rebind = sub.add_parser("rebind", allow_abbrev=False, help="Atomically rebind active child conversations and shift cards to a new parent CID")
     p_rebind.add_argument("--manifest", default="")
@@ -3969,6 +4077,7 @@ def main() -> int:
     p_cw.add_argument("--wave", required=True)
     p_cw.add_argument("--manifest", default="")
     p_cw.add_argument("--repo-root", default="")
+    p_cw.add_argument("--shifts-dir", default="", help="Optional override shifts index directory")
     p_cw.add_argument("--ops-dir", default="")
     p_cw.add_argument("--current-md", default="")
     p_cw.add_argument("--handoff-out", default="")
@@ -3976,14 +4085,18 @@ def main() -> int:
     p_cw.add_argument("--next-move", action="append", default=[])
     p_cw.add_argument("--no-retire", action="store_true")
     p_cw.add_argument("--dry-run", action="store_true")
-    p_cw.add_argument("--archive", action="store_true")
+    p_cw.add_argument("--archive", dest="archive", action="store_true")
+    p_cw.add_argument("--no-archive", dest="archive", action="store_false")
+    p_cw.add_argument("--recursive", dest="recursive", action="store_true")
+    p_cw.add_argument("--no-recursive", dest="recursive", action="store_false")
     _add_telemetry_cli_args(p_cw)
-    p_cw.set_defaults(func=cmd_close_wave)
+    p_cw.set_defaults(func=cmd_close_wave, archive=True, recursive=True)
 
     p_rs = sub.add_parser("rotate-shift", allow_abbrev=False)
     p_rs.add_argument("--shift-id", required=True)
     p_rs.add_argument("--role-level", choices=["L0", "L1", "L2", "L3"], default="L0")
     p_rs.add_argument("--conversation-id", default="")
+    p_rs.add_argument("--new-conversation-id", default="")
     p_rs.add_argument("--parent-cid", default="")
     p_rs.add_argument("--trigger-level", choices=sorted(VALID_TRIGGER_LEVELS), default="yellow")
     p_rs.add_argument("--trigger-reason", action="append", default=[])
@@ -3991,14 +4104,18 @@ def main() -> int:
     p_rs.add_argument("--next-move", action="append", default=[])
     p_rs.add_argument("--manifest", default="")
     p_rs.add_argument("--repo-root", default="")
+    p_rs.add_argument("--shifts-dir", default="", help="Optional override shifts index directory")
     p_rs.add_argument("--ops-dir", default="")
     p_rs.add_argument("--current-md", default="")
     p_rs.add_argument("--handoff-out", default="")
     p_rs.add_argument("--no-retire", action="store_true")
     p_rs.add_argument("--dry-run", action="store_true")
-    p_rs.add_argument("--archive", action="store_true")
+    p_rs.add_argument("--archive", dest="archive", action="store_true")
+    p_rs.add_argument("--no-archive", dest="archive", action="store_false")
+    p_rs.add_argument("--recursive", dest="recursive", action="store_true")
+    p_rs.add_argument("--no-recursive", dest="recursive", action="store_false")
     _add_telemetry_cli_args(p_rs)
-    p_rs.set_defaults(func=cmd_rotate_shift)
+    p_rs.set_defaults(func=cmd_rotate_shift, archive=True, recursive=True)
 
     args = ap.parse_args()
     if args.self_test:

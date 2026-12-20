@@ -299,9 +299,12 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
         "max_parallel_l3_per_l2",
         "max_subagents_per_l3",
     ):
+        has_key = int_key in raw or int_key in raw_cfg_topo
         val = raw.get(int_key) if int_key in raw else raw_cfg_topo.get(int_key)
-        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
-            merged[int_key] = val
+        if has_key and val is None:
+            merged[int_key] = None
+        elif isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            merged[int_key] = None if val == 0 else val
     raw_soft = raw_cfg_topo.get("l2_direct_edit_soft_limit")
     if isinstance(raw_soft, int) and not isinstance(raw_soft, bool) and raw_soft >= 0:
         merged["l2_direct_edit_soft_limit"] = raw_soft
@@ -1682,6 +1685,21 @@ def _build_pre_invocation_pulse(level: str, pulse_msg: str = "") -> str:
     return f"{base} | {clean_pulse}" if clean_pulse else base
 
 
+def _format_fanout_cap(val: Any) -> str:
+    """Format a fan-out width cap where `0`/`None` means unbounded (physics-bounded)."""
+    if val is None or (isinstance(val, int) and not isinstance(val, bool) and val <= 0):
+        return "unbounded (physics-bounded)"
+    return str(val)
+
+
+def _format_max_suffix(val: Any, unit: str = "") -> str:
+    """Format a parenthetical cap suffix without ever emitting `max 0` or `max None`."""
+    if val is None or (isinstance(val, int) and not isinstance(val, bool) and val <= 0):
+        return "(physics-bounded by disjointness & host/budget backpressure)"
+    tail = f" {unit}" if unit else ""
+    return f"(max {val}{tail})"
+
+
 def _build_l2_strict_swarm_add_block_message(topo: dict[str, Any]) -> str:
     max_l3 = topo.get("max_parallel_l3_per_l2", 4)
     return (
@@ -1690,7 +1708,7 @@ def _build_l2_strict_swarm_add_block_message(topo: dict[str, Any]) -> str:
         "Launch an independent Mode A top-level L3 conversation instead:\n"
         "  fractalpus bus launch-one --level L3 --role builder --auto-role-layer "
         '--slot <slot> --title "<title>" --epic <N> --issue <M> --brief-file <brief.md> --output-dir <dir> '
-        f"(max {max_l3} per L2)\n"
+        f"{_format_max_suffix(max_l3, 'per L2')}\n"
         "`invoke_subagent` remains available for read-only lookups."
     )
 
@@ -1703,7 +1721,7 @@ def _build_l2_soft_limit_zero_block_message(target: str, topo: dict[str, Any]) -
         "Delegate ALL product edits via Mode A top-level L3:\n"
         "  fractalpus bus launch-one --level L3 --role builder --auto-role-layer "
         '--slot <slot> --title "<title>" --epic <N> --issue <M> --brief-file <brief.md> --output-dir <dir> '
-        f"(max {max_l3} per L2)"
+        f"{_format_max_suffix(max_l3, 'per L2')}"
     )
 
 
@@ -1980,8 +1998,8 @@ def _build_l2_pre_invocation_reminder(topo: dict[str, Any]) -> str:
     return (
         "[FRACTAL-TOPOLOGY GUARD] L2->L3 Decomposition Contract:\n"
         f"- Sniper escape hatch: 1-file single-concern edit (< {soft} files) may stay direct at L2.\n"
-        f'- Mode B (atomic subagents): >= {soft} files or >= 2 concerns -> `invoke_subagent` / `swarm{{action:"add"}}` (max {max_sub} per L3).\n'
-        f"- Mode A (independent L3): >= 5 files or deep slices -> `fractalpus bus launch-one --level L3 ...` (max {max_l3} per L2). "
+        f'- Mode B (atomic subagents): >= {soft} files or >= 2 concerns -> `invoke_subagent` / `swarm{{action:"add"}}` {_format_max_suffix(max_sub, "per L3")}.\n'
+        f"- Mode A (independent L3): >= 5 files or deep slices -> `fractalpus bus launch-one --level L3 ...` {_format_max_suffix(max_l3, 'per L2')}. "
         "Mandatory read-only verifier separation (builder never grades own homework)."
     )
 
@@ -1995,7 +2013,7 @@ def _build_l2_pending_nudge(state: dict[str, Any], topo: dict[str, Any]) -> str:
         f"(files={len(files)}: {', '.join(files[:5])}; concerns={', '.join(buckets) or 'none'}; l3_delegations=0).\n"
         f"Mode A (deep / >=5-file slice): fractalpus bus launch-one --level L3 "
         f"--role builder --auto-role-layer --slot <slot> --title \"<title>\" --epic <N> --issue <M> "
-        f"--brief-file <brief.md> --output-dir <dir> (max {max_l3})\n"
+        f"--brief-file <brief.md> --output-dir <dir> {_format_max_suffix(max_l3)}\n"
         'Mode B (2-4 files / orthogonal concerns): `invoke_subagent` or `swarm{action:"add", '
         'workspace:"inherit", name:"l3-impl|l3-test|l3-docs|l3-verifier", ...}`\n'
         "Independent verifier rule: spawn a read-only `verifier` / `skeptic` subagent — the builder never grades its own homework."
@@ -2060,9 +2078,10 @@ def build_guard_message(
     )
     why = (
         "Why: isolated context windows, zero context rot, independent /swarm boards, "
-        f"and true massive L0 -> L1 -> L2 -> worker parallelism "
-        f"(live fan-out budgets: max_parallel_l1={max_l1}, "
-        f"max_parallel_l2_per_l1={max_l2}, max_workers_per_l2={max_w})."
+        "and physics-bounded parallelism (by disjointness & host/budget backpressure; "
+        f"fan-out budgets: max_parallel_l1={_format_fanout_cap(max_l1)}, "
+        f"max_parallel_l2_per_l1={_format_fanout_cap(max_l2)}, "
+        f"max_workers_per_l2={_format_fanout_cap(max_w)})."
     )
     if violation_kind == "reminder":
         return (

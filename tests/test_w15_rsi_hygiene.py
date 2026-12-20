@@ -413,3 +413,76 @@ def test_gh_board_cmd_transition_done_includes_issue_number_hint(
     args = SimpleNamespace(repo="owner/repo", issue=371, status="done", comment="")
     with pytest.raises(ValueError, match=r"fractalpus board close --issue 371"):
         gh_board.cmd_transition(args)
+
+
+# ---------------------------------------------------------------------------
+# Fix 5: Physics-bounded max_parallel_* (0 / None = unbounded) & reminder prose
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw_val", [0, None])
+def test_load_topology_treats_zero_and_none_caps_as_unbounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_val: Any
+) -> None:
+    repo = tmp_path / f"repo_cap_{raw_val}"
+    ops = repo / ".ops"
+    ops.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "topology": {
+            "enforce_topology_hook": True,
+            "max_parallel_l1": raw_val,
+            "max_parallel_l2_per_l1": raw_val,
+            "max_workers_per_l2": raw_val,
+            "max_parallel_l3_per_l2": raw_val,
+            "max_subagents_per_l3": raw_val,
+        }
+    }
+    (ops / "fractalpus.json").write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setattr(guard.config_loader, "resolve_topology", lambda cwd=None: dict(cfg["topology"]))
+
+    topo = guard._load_topology(repo)
+    for k in (
+        "max_parallel_l1",
+        "max_parallel_l2_per_l1",
+        "max_workers_per_l2",
+        "max_parallel_l3_per_l2",
+        "max_subagents_per_l3",
+    ):
+        assert topo[k] is None, f"expected {k}=None for raw_val={raw_val!r}, got {topo[k]!r}"
+
+    msgs = [
+        guard.build_guard_message("L0", "reminder", "L0", topo),
+        guard._build_l2_strict_swarm_add_block_message(topo),
+        guard._build_l2_soft_limit_zero_block_message("scripts/a.py", topo),
+        guard._build_l2_pre_invocation_reminder(topo),
+        guard._build_l2_pending_nudge({"edited_files": ["a.py"], "concern_buckets": ["code"]}, topo),
+    ]
+    for msg in msgs:
+        assert "max 0" not in msg
+        assert "max None" not in msg
+        assert "physics-bounded" in msg.lower()
+        assert "disjointness" in msg.lower()
+        assert "backpressure" in msg.lower()
+
+
+def test_positive_integer_caps_remain_backward_compatible() -> None:
+    topo = {
+        "fanout_law": {"L0": "org_bus:L1"},
+        "max_parallel_l1": 3,
+        "max_parallel_l2_per_l1": 4,
+        "max_workers_per_l2": 5,
+        "max_parallel_l3_per_l2": 2,
+        "max_subagents_per_l3": 6,
+        "l2_direct_edit_soft_limit": 2,
+    }
+    guard_msg = guard.build_guard_message("L0", "reminder", "L0", topo)
+    assert "max_parallel_l1=3" in guard_msg
+    assert "max_parallel_l2_per_l1=4" in guard_msg
+    assert "max_workers_per_l2=5" in guard_msg
+    assert "physics-bounded" in guard_msg.lower()
+    assert "(max 2 per L2)" in guard._build_l2_strict_swarm_add_block_message(topo)
+    assert "(max 2 per L2)" in guard._build_l2_soft_limit_zero_block_message("a.py", topo)
+    l2_rem = guard._build_l2_pre_invocation_reminder(topo)
+    assert "(max 6 per L3)" in l2_rem
+    assert "(max 2 per L2)" in l2_rem
+    assert "(max 2)" in guard._build_l2_pending_nudge({"edited_files": ["a.py"], "concern_buckets": ["code"]}, topo)

@@ -8,7 +8,7 @@ and ranked MAST friction bottlenecks. Uses only the Python standard library.
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 import hashlib
@@ -186,6 +186,7 @@ class FrictionBottleneck:
     mean_severity: float
     sample_trace_ids: tuple[str, ...]
     attribution_summary: str
+    attribution_details: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -195,12 +196,14 @@ class FrictionBottleneck:
             "mean_severity": self.mean_severity,
             "sample_trace_ids": list(self.sample_trace_ids),
             "attribution_summary": self.attribution_summary,
+            "attribution_details": dict(self.attribution_details),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FrictionBottleneck:
         tag_raw = data["mast_tag"]
         tag = tag_raw if isinstance(tag_raw, MASTTag) else MASTTag(str(tag_raw))
+        details_raw = data.get("attribution_details", {})
         return cls(
             mast_tag=tag,
             occurrence_count=_safe_int(data.get("occurrence_count", 0)),
@@ -208,6 +211,7 @@ class FrictionBottleneck:
             mean_severity=_safe_float(data.get("mean_severity", 0.0)),
             sample_trace_ids=tuple(str(x) for x in data.get("sample_trace_ids", ())),
             attribution_summary=str(data.get("attribution_summary", "")),
+            attribution_details=dict(details_raw) if isinstance(details_raw, Mapping) else {},
         )
 
 
@@ -330,6 +334,148 @@ class TelemetryMiner:
             sev = min(1.0, max(0.3, record.compactions / 4.0))
             return (round(float(record.compactions * 20 + record.steps * 0.25), 3), round(sev, 4))
         return (0.0, 0.0)
+
+    @classmethod
+    def _sanitize_value(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return cls.sanitize_text(value)
+        if isinstance(value, Mapping):
+            return {
+                cls.sanitize_text(str(k)): cls._sanitize_value(v)
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [cls._sanitize_value(v) for v in value]
+        if isinstance(value, tuple):
+            return [cls._sanitize_value(v) for v in value]
+        return value
+
+    @staticmethod
+    def _tier_rank(model_tier: str) -> int:
+        lower = model_tier.lower()
+        if "xhigh" in lower:
+            return 4
+        if "high" in lower:
+            return 3
+        if "medium" in lower:
+            return 2
+        if "low" in lower:
+            return 1
+        return 0
+
+    @classmethod
+    def _build_attribution(
+        cls,
+        tag: MASTTag,
+        tag_records: Sequence[SanitizedTraceRecord],
+        total_cost: float,
+        mean_sev: float,
+    ) -> tuple[str, dict[str, Any]]:
+        count = len(tag_records)
+        base_summary = (
+            f"{tag.value}: {count} trace(s), "
+            f"total_cost_impact={total_cost}, mean_severity={mean_sev}"
+        )
+        details: dict[str, Any] = {}
+
+        if tag == MASTTag.STEP_BUDGET_SPIKE:
+            total_steps = sum(r.steps for r in tag_records)
+            total_ops_steps = sum(r.ops_steps for r in tag_records)
+            total_compactions = sum(r.compactions for r in tag_records)
+            mean_steps = round(total_steps / max(1, count), 2)
+            mean_budget_util = round(
+                sum(r.budget_utilization for r in tag_records) / max(1, count), 4
+            )
+            ops_overhead_ratio = round(total_ops_steps / max(1, total_steps), 4)
+            compaction_amplification = round(total_compactions / max(1, count), 4)
+            if ops_overhead_ratio >= 0.4 and compaction_amplification >= 1.5:
+                excess_steps_cause = "ops_overhead_and_compaction_churn"
+            elif ops_overhead_ratio >= 0.4:
+                excess_steps_cause = "ops_overhead"
+            elif compaction_amplification >= 1.5:
+                excess_steps_cause = "compaction_churn"
+            else:
+                excess_steps_cause = "high_step_volume"
+            details = {
+                "ops_overhead_ratio": ops_overhead_ratio,
+                "compaction_amplification": compaction_amplification,
+                "excess_steps_cause": excess_steps_cause,
+                "total_steps": total_steps,
+                "total_ops_steps": total_ops_steps,
+                "total_compactions": total_compactions,
+                "mean_steps": mean_steps,
+                "mean_budget_utilization": mean_budget_util,
+            }
+            summary = (
+                f"{base_summary}, cause={excess_steps_cause} "
+                f"(ops_overhead_ratio={ops_overhead_ratio}, "
+                f"compaction_amplification={compaction_amplification})"
+            )
+        elif tag == MASTTag.GEAR_MISMATCH:
+            over_tiered_worker = sum(
+                1
+                for r in tag_records
+                if r.level.upper() == "L3"
+                and r.role.lower() in {"builder", "worker", "impl", "verifier"}
+                and any(t in r.model_tier.lower() for t in ("high", "medium"))
+            )
+            ops_heavy_coordinator = sum(
+                1
+                for r in tag_records
+                if r.ops_steps >= 10 and r.ops_steps > r.strategy_steps * 2
+            )
+            deltas: list[int] = []
+            for r in tag_records:
+                actual = cls._tier_rank(r.model_tier)
+                expected = 1 if r.level.upper() == "L3" else 2
+                deltas.append(max(0, actual - expected) if actual > 0 else 0)
+            tier_delta = round(sum(deltas) / max(1, len(deltas)), 2)
+            total_ops_steps = sum(r.ops_steps for r in tag_records)
+            total_strategy_steps = sum(r.strategy_steps for r in tag_records)
+            details = {
+                "over_tiered_worker": over_tiered_worker,
+                "ops_heavy_coordinator": ops_heavy_coordinator,
+                "tier_delta": tier_delta,
+                "total_ops_steps": total_ops_steps,
+                "total_strategy_steps": total_strategy_steps,
+            }
+            summary = (
+                f"{base_summary}, over_tiered_worker={over_tiered_worker}, "
+                f"ops_heavy_coordinator={ops_heavy_coordinator}, tier_delta={tier_delta}"
+            )
+        elif tag == MASTTag.WATCH_STALL:
+            total_stall_s = round(sum(r.stall_seconds for r in tag_records), 3)
+            max_stall_s = round(max((r.stall_seconds for r in tag_records), default=0.0), 3)
+            details = {
+                "total_stall_seconds": total_stall_s,
+                "max_stall_seconds": max_stall_s,
+            }
+            summary = f"{base_summary}, total_stall_seconds={total_stall_s}"
+        elif tag == MASTTag.WASTED_RETRY:
+            total_retries = sum(r.retry_count for r in tag_records)
+            details = {
+                "total_retries": total_retries,
+                "mean_retries": round(total_retries / max(1, count), 2),
+            }
+            summary = f"{base_summary}, total_retries={total_retries}"
+        elif tag == MASTTag.CI_FAILURE:
+            total_ci_failed = sum(r.ci_failed for r in tag_records)
+            details = {
+                "total_ci_failed": total_ci_failed,
+                "mean_ci_failed": round(total_ci_failed / max(1, count), 2),
+            }
+            summary = f"{base_summary}, total_ci_failed={total_ci_failed}"
+        elif tag == MASTTag.COMPACTION_CHURN:
+            total_compactions = sum(r.compactions for r in tag_records)
+            details = {
+                "total_compactions": total_compactions,
+                "mean_compactions": round(total_compactions / max(1, count), 2),
+            }
+            summary = f"{base_summary}, total_compactions={total_compactions}"
+        else:
+            summary = base_summary
+
+        return cls.sanitize_text(summary), cls._sanitize_value(details)
 
     def _mine_leaf_dir(self, leaf_dir: Path, wave_name: str) -> SanitizedTraceRecord | None:
         done_data = _read_json_safe(leaf_dir / "DONE.json") if (leaf_dir / "DONE.json").is_file() else {}
@@ -457,10 +603,7 @@ class TelemetryMiner:
             total_cost = round(sum(c for c, _ in impacts), 3)
             mean_sev = round(sum(s for _, s in impacts) / len(impacts), 4)
             sample_ids = tuple(r.trace_id for r in tag_records[:5])
-            summary = (
-                f"{tag.value}: {len(tag_records)} trace(s), "
-                f"total_cost_impact={total_cost}, mean_severity={mean_sev}"
-            )
+            summary, details = self._build_attribution(tag, tag_records, total_cost, mean_sev)
             bottlenecks.append(
                 FrictionBottleneck(
                     mast_tag=tag,
@@ -468,7 +611,8 @@ class TelemetryMiner:
                     total_cost_impact=total_cost,
                     mean_severity=mean_sev,
                     sample_trace_ids=sample_ids,
-                    attribution_summary=self.sanitize_text(summary),
+                    attribution_summary=summary,
+                    attribution_details=details,
                 )
             )
 

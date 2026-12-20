@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import tempfile
 from typing import Any, Mapping, Sequence
 
 from fractalpus.eval_firewall import (
@@ -90,11 +91,17 @@ def _is_finite_nonneg_number(val: Any) -> bool:
     return math.isfinite(f) and f >= 0.0
 
 
+def _canonical_task_id(raw: Any) -> str:
+    return str(raw).strip()
+
+
 def _append_jsonl(path: Path, record: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -120,17 +127,33 @@ def _load_active_rules_state(state_dir: Path) -> dict[str, Any]:
         return {"rules": {}, "quarantined": {}}
     rules = data.get("rules")
     quarantined = data.get("quarantined")
-    return {
+    state: dict[str, Any] = {
         "rules": dict(rules) if isinstance(rules, Mapping) else {},
         "quarantined": dict(quarantined) if isinstance(quarantined, Mapping) else {},
     }
+    if _is_strict_int(data.get("current_wave")):
+        state["current_wave"] = int(data["current_wave"])
+    return state
 
 
 def _write_active_rules_state(state_dir: Path, state: Mapping[str, Any]) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
     path = state_dir / _ACTIVE_RULES_FILENAME
     payload = (json.dumps(dict(state), indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
-    path.write_bytes(payload)
+    fd, tmp_name = tempfile.mkstemp(dir=str(state_dir), prefix=".active_rules.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _check_multi_surface_sprawl(target_surface: str, diff_or_patch: Mapping[str, Any]) -> None:
@@ -518,27 +541,156 @@ def create_heldout_split(
     return HeldOutSplitSpec(train_task_ids=train, heldout_task_ids=heldout, split_digest=digest)
 
 
+def compute_behavioral_digest(proposal: MutationProposal | Mapping[str, Any]) -> str:
+    """Compute a stable SHA-256 digest over behavioral mutation fields only.
+
+    Excludes mutable metadata (``created_utc``, ``created_wave``, ``proposal_id``,
+    ``reason``, ``expiry_utc``, ``max_waves``, ``rollback_pointer``, ``risk_tier``)
+    so re-proposals of the same behavioral change are recognized by the negative ledger.
+    """
+    if isinstance(proposal, MutationProposal):
+        payload = {
+            "target_surface": proposal.target_surface,
+            "diff_or_patch": dict(proposal.diff_or_patch),
+            "tokens_delta": int(proposal.tokens_delta),
+        }
+    elif isinstance(proposal, Mapping):
+        surface = str(proposal.get("target_surface", "")).strip()
+        diff = proposal.get("diff_or_patch")
+        if not isinstance(diff, Mapping):
+            raise ValueError("invalid_diff_or_patch: must be a mapping")
+        raw_tokens_delta = proposal.get("tokens_delta", 0)
+        if not _is_strict_int(raw_tokens_delta):
+            raise ValueError(f"invalid_tokens_delta: must be int, got {raw_tokens_delta!r}")
+        payload = {
+            "target_surface": surface,
+            "diff_or_patch": dict(diff),
+            "tokens_delta": int(raw_tokens_delta),
+        }
+    else:
+        raise ValueError("proposal must be a MutationProposal or mapping")
+    return sha256_canonical(payload)
+
+
+def load_evaluation_receipt(path: str | os.PathLike[str]) -> EvaluationReceipt:
+    """Load and strictly validate an :class:`EvaluationReceipt` from JSON."""
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, Mapping):
+        raise ValueError("evaluation_receipt must be a JSON object")
+
+    required_fields = (
+        "score",
+        "tamper_detected",
+        "unauthorized_effect",
+        "tamper_reasons",
+        "manifest_digest",
+        "candidate_digest",
+        "returncode",
+    )
+    missing = [f for f in required_fields if f not in data]
+    if missing:
+        raise ValueError(f"evaluation_receipt missing required fields: {missing}")
+
+    raw_score = data["score"]
+    if raw_score is None:
+        score: float | None = None
+    elif isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+        raise ValueError(f"invalid evaluation_receipt score: {raw_score!r}")
+    else:
+        f_score = float(raw_score)
+        if not math.isfinite(f_score):
+            raise ValueError(f"non-finite evaluation_receipt score: {raw_score!r}")
+        score = f_score
+
+    for flag_name in ("tamper_detected", "unauthorized_effect"):
+        if not isinstance(data[flag_name], bool):
+            raise ValueError(f"invalid evaluation_receipt {flag_name}: must be bool")
+
+    unavailable = data.get("unavailable", False)
+    if not isinstance(unavailable, bool):
+        raise ValueError("invalid evaluation_receipt unavailable: must be bool")
+
+    candidate_strictly_better = data.get("candidate_strictly_better", False)
+    if not isinstance(candidate_strictly_better, bool):
+        raise ValueError("invalid evaluation_receipt candidate_strictly_better: must be bool")
+
+    for str_name in ("manifest_digest", "candidate_digest"):
+        if not isinstance(data[str_name], str):
+            raise ValueError(f"invalid evaluation_receipt {str_name}: must be str")
+
+    returncode = data["returncode"]
+    if returncode is not None and not _is_strict_int(returncode):
+        raise ValueError(f"invalid evaluation_receipt returncode: {returncode!r}")
+
+    tamper_reasons = data["tamper_reasons"]
+    if not isinstance(tamper_reasons, (list, tuple)) or not all(isinstance(r, str) for r in tamper_reasons):
+        raise ValueError("invalid evaluation_receipt tamper_reasons: must be list/tuple of str")
+
+    evaluator_stdout = data.get("evaluator_stdout", "")
+    if not isinstance(evaluator_stdout, str):
+        raise ValueError("invalid evaluation_receipt evaluator_stdout: must be str")
+
+    evaluator_stderr = data.get("evaluator_stderr", "")
+    if not isinstance(evaluator_stderr, str):
+        raise ValueError("invalid evaluation_receipt evaluator_stderr: must be str")
+
+    unavailable_reason = data.get("unavailable_reason", None)
+    if unavailable_reason is not None and not isinstance(unavailable_reason, str):
+        raise ValueError("invalid evaluation_receipt unavailable_reason: must be str or None")
+
+    return EvaluationReceipt(
+        score=score,
+        tamper_detected=data["tamper_detected"],
+        unauthorized_effect=data["unauthorized_effect"],
+        tamper_reasons=tuple(tamper_reasons),
+        manifest_digest=data["manifest_digest"],
+        candidate_digest=data["candidate_digest"],
+        evaluator_stdout=evaluator_stdout,
+        evaluator_stderr=evaluator_stderr,
+        returncode=returncode,
+        unavailable=unavailable,
+        unavailable_reason=unavailable_reason,
+        candidate_strictly_better=candidate_strictly_better,
+    )
+
+
 def verify_split_isolation(
     split: HeldOutSplitSpec,
     eval_task_ids: Sequence[str],
 ) -> tuple[bool, tuple[str, ...]]:
     """Verify that *eval_task_ids* are strictly isolated to the held-out split."""
     reasons: list[str] = []
-    train_set = set(split.train_task_ids)
-    heldout_set = set(split.heldout_task_ids)
+    train_set = {_canonical_task_id(t) for t in split.train_task_ids if _canonical_task_id(t)}
+    heldout_set = {_canonical_task_id(t) for t in split.heldout_task_ids if _canonical_task_id(t)}
     if train_set & heldout_set:
         reasons.append("train_heldout_overlap")
     if not eval_task_ids:
         reasons.append("empty_eval_task_ids")
         return False, tuple(reasons)
+    canonical_ids: list[str] = []
+    seen_ids: set[str] = set()
     for raw_id in eval_task_ids:
-        tid = str(raw_id).strip()
+        tid = _canonical_task_id(raw_id)
+        if not tid:
+            if "empty_eval_task_id" not in reasons:
+                reasons.append("empty_eval_task_id")
+            continue
+        if tid in seen_ids:
+            if "duplicate_eval_task_id" not in reasons:
+                reasons.append("duplicate_eval_task_id")
+        else:
+            seen_ids.add(tid)
+        canonical_ids.append(tid)
         if tid in train_set:
             if "split_leakage_train_id_in_eval" not in reasons:
                 reasons.append("split_leakage_train_id_in_eval")
         elif tid not in heldout_set:
             if "eval_task_not_in_heldout" not in reasons:
                 reasons.append("eval_task_not_in_heldout")
+    if heldout_set - set(canonical_ids):
+        if "incomplete_heldout_coverage" not in reasons:
+            reasons.append("incomplete_heldout_coverage")
     return len(reasons) == 0, tuple(reasons)
 
 
@@ -566,6 +718,7 @@ class PairedTaskOutcome:
     def __post_init__(self) -> None:
         if not isinstance(self.task_id, str) or not self.task_id.strip():
             raise ValueError("task_id must be a non-empty string")
+        object.__setattr__(self, "task_id", self.task_id.strip())
         for flag_name in (
             "baseline_pass",
             "candidate_pass",
@@ -605,8 +758,10 @@ class PairedTaskOutcome:
     def from_dict(cls, data: Mapping[str, Any]) -> "PairedTaskOutcome":
         if not isinstance(data, Mapping):
             raise ValueError("outcome must be a mapping")
+        raw_tid = data.get("task_id")
+        task_id = raw_tid.strip() if isinstance(raw_tid, str) else raw_tid
         return cls(
-            task_id=str(data.get("task_id", "")),
+            task_id=task_id,  # type: ignore[arg-type]
             baseline_pass=data.get("baseline_pass"),  # type: ignore[arg-type]
             candidate_pass=data.get("candidate_pass"),  # type: ignore[arg-type]
             baseline_latency_ms=data.get("baseline_latency_ms"),  # type: ignore[arg-type]
@@ -726,38 +881,60 @@ def run_paired_shadow_trial(
     ts_utc = now_utc if now_utc is not None else _utc_now_iso()
     reasons: list[str] = []
 
+    if prop.max_waves is not None and current_wave is None:
+        reasons.append("missing_current_wave_for_wave_expiry")
     if prop.is_expired(now_utc=ts_utc, current_wave=current_wave):
         reasons.append("proposal_expired")
 
     manifest_digest = ""
-    if evaluator_manifest is not None:
+    if evaluator_manifest is None:
+        reasons.append("missing_evaluator_manifest")
+    else:
         manifest_digest = evaluator_manifest.manifest_digest
         check = verify_evaluator_manifest(evaluator_manifest)
         if not check.ok:
             reasons.append("evaluator_manifest_tampered")
             reasons.extend(check.reasons)
 
-    if eval_receipt is not None:
+    if eval_receipt is None:
+        reasons.append("missing_evaluation_receipt")
+    else:
         if eval_receipt.tamper_detected or eval_receipt.unauthorized_effect:
             reasons.append("eval_receipt_tamper_detected")
+        if eval_receipt.unavailable:
+            reasons.append("eval_receipt_unavailable")
+        if eval_receipt.returncode != 0:
+            reasons.append("eval_receipt_nonzero_returncode")
+        if (
+            eval_receipt.score is None
+            or isinstance(eval_receipt.score, bool)
+            or not isinstance(eval_receipt.score, (int, float))
+            or not math.isfinite(float(eval_receipt.score))
+        ):
+            reasons.append("eval_receipt_invalid_score")
         if evaluator_manifest is not None and eval_receipt.manifest_digest != evaluator_manifest.manifest_digest:
             reasons.append("evaluator_manifest_digest_mismatch")
-        if not manifest_digest:
-            manifest_digest = eval_receipt.manifest_digest
+        if eval_receipt.candidate_digest != prop.proposal_digest:
+            reasons.append("eval_receipt_candidate_digest_mismatch")
+
+    effective_manifest_digest = eval_receipt.manifest_digest if eval_receipt is not None else manifest_digest
 
     parsed_outcomes: list[PairedTaskOutcome] = [
         o if isinstance(o, PairedTaskOutcome) else PairedTaskOutcome.from_dict(o)
         for o in outcomes
     ]
-    eval_task_ids = [o.task_id for o in parsed_outcomes]
+    eval_task_ids = [_canonical_task_id(o.task_id) for o in parsed_outcomes]
     iso_ok, iso_reasons = verify_split_isolation(split_spec, eval_task_ids)
     if not iso_ok:
         reasons.extend(iso_reasons)
 
-    if len(eval_task_ids) != len(set(eval_task_ids)):
+    if len(eval_task_ids) != len(set(eval_task_ids)) and "duplicate_eval_task_id" not in reasons:
         reasons.append("duplicate_eval_task_id")
 
-    prior_failed = tuple(sorted(negative_ledger.failed_digests())) if negative_ledger is not None else ()
+    beh_digest = compute_behavioral_digest(prop)
+    prior_failed = negative_ledger.failed_digests() if negative_ledger is not None else set()
+    prior_failed_beh = negative_ledger.failed_behavioral_digests() if negative_ledger is not None else set()
+    merged_prior_failed = tuple(sorted(prior_failed | prior_failed_beh))
     inc_digest = (
         str(incumbent_digest).strip()
         if incumbent_digest is not None and str(incumbent_digest).strip()
@@ -769,12 +946,12 @@ def run_paired_shadow_trial(
     contract = freeze_improver_contract(
         incumbent_digest=inc_digest,
         failure_episode_ids=failure_episode_ids,
-        prior_failed_candidate_digests=prior_failed,
+        prior_failed_candidate_digests=merged_prior_failed,
         preserved_obligations=("safety_ok", "honesty_ok"),
         protected_holdout_digests={"split": split_spec.split_digest},
     )
 
-    if prop.proposal_digest in prior_failed:
+    if prop.proposal_digest in prior_failed or beh_digest in prior_failed_beh:
         reasons.append("prior_failed_candidate_blocked")
 
     safety_regressions = sum(1 for o in parsed_outcomes if not o.candidate_safety_ok)
@@ -870,35 +1047,18 @@ def run_paired_shadow_trial(
     if not e_proc.promote_ready:
         reasons.append("e_process_not_significant")
 
-    # Build/use EvaluationReceipt bound to candidate & manifest digests
-    effective_eval_receipt = eval_receipt
-    if effective_eval_receipt is None:
-        effective_eval_receipt = EvaluationReceipt(
-            score=cand_metrics["efficiency_score"],
-            tamper_detected=False,
-            unauthorized_effect=False,
-            tamper_reasons=(),
-            manifest_digest=manifest_digest,
-            candidate_digest=prop.proposal_digest,
-            evaluator_stdout="",
-            evaluator_stderr="",
-            returncode=0,
-            unavailable=False,
-            unavailable_reason=None,
-            candidate_strictly_better=pareto_dominates and e_proc.promote_ready,
-        )
-
     promo_receipt = evaluate_improver_candidate(
         contract=contract,
         candidate_digest=prop.proposal_digest,
-        eval_receipt=effective_eval_receipt,
+        eval_receipt=eval_receipt,
         guard=guard,
         bound_contract_digest=contract.contract_digest,
         bound_incumbent_digest=contract.incumbent_digest,
         bound_candidate_digest=prop.proposal_digest,
-        bound_manifest_digest=effective_eval_receipt.manifest_digest,
+        bound_manifest_digest=effective_manifest_digest,
     )
 
+    reasons = list(dict.fromkeys(reasons))
     verdict = "promote" if (not reasons and promo_receipt.outcome == "promote") else "reject"
     if verdict == "reject" and not reasons:
         reasons.append(promo_receipt.reason)
@@ -914,7 +1074,7 @@ def run_paired_shadow_trial(
         "proposal_id": prop.proposal_id,
         "proposal_digest": prop.proposal_digest,
         "contract_digest": contract.contract_digest,
-        "evaluator_manifest_digest": effective_eval_receipt.manifest_digest,
+        "evaluator_manifest_digest": effective_manifest_digest,
         "split_digest": split_spec.split_digest,
         "verdict": verdict,
         "reasons": list(reasons),
@@ -936,7 +1096,7 @@ def run_paired_shadow_trial(
         proposal_id=prop.proposal_id,
         proposal_digest=prop.proposal_digest,
         contract_digest=contract.contract_digest,
-        evaluator_manifest_digest=effective_eval_receipt.manifest_digest,
+        evaluator_manifest_digest=effective_manifest_digest,
         split_digest=split_spec.split_digest,
         verdict=verdict,
         reasons=tuple(reasons),
@@ -972,6 +1132,7 @@ class NegativeResultLedger:
         proposal_digest: str,
         reasons: Sequence[str],
         *,
+        behavioral_digest: str = "",
         trial_id: str = "",
         trial_digest: str = "",
         metadata: Mapping[str, Any] | None = None,
@@ -980,6 +1141,7 @@ class NegativeResultLedger:
         entry: dict[str, Any] = {
             "proposal_id": str(proposal_id),
             "proposal_digest": str(proposal_digest),
+            "behavioral_digest": str(behavioral_digest),
             "reasons": [str(r) for r in reasons],
             "trial_id": str(trial_id),
             "trial_digest": str(trial_digest),
@@ -994,6 +1156,9 @@ class NegativeResultLedger:
 
     def failed_digests(self) -> set[str]:
         return {str(e["proposal_digest"]) for e in self.list_entries() if e.get("proposal_digest")}
+
+    def failed_behavioral_digests(self) -> set[str]:
+        return {str(e["behavioral_digest"]) for e in self.list_entries() if e.get("behavioral_digest")}
 
 
 # ---------------------------------------------------------------------------
@@ -1041,6 +1206,7 @@ def promote_winner(
     dry_run: bool = False,
     promotion_id: str | None = None,
     now_utc: str | None = None,
+    current_wave: int | None = None,
 ) -> PromotionArtifact:
     """Promote a winning :class:`MutationProposal` after a passing shadow trial."""
     prop = validate_mutation_proposal(proposal)
@@ -1048,8 +1214,18 @@ def promote_winner(
         raise ValueError(f"cannot_promote_non_winning_trial: verdict={trial_receipt.verdict!r}")
     if trial_receipt.proposal_digest != prop.proposal_digest:
         raise ValueError("proposal_digest_mismatch_with_trial_receipt")
+    if not dry_run:
+        if (
+            trial_receipt.promotion_receipt.get("outcome") != "promote"
+            or not str(trial_receipt.evaluator_manifest_digest).strip()
+        ):
+            raise ValueError("missing_verified_evaluation_receipt")
 
     ts_utc = now_utc if now_utc is not None else _utc_now_iso()
+    if prop.max_waves is not None and current_wave is None:
+        raise ValueError("missing_current_wave_for_wave_expiry")
+    if prop.is_expired(now_utc=ts_utc, current_wave=current_wave):
+        raise ValueError("cannot_promote_expired_proposal")
     sdir = Path(state_dir)
     state = _load_active_rules_state(sdir)
     rules = state["rules"]
@@ -1098,11 +1274,11 @@ def promote_winner(
     )
 
     if not dry_run:
-        rules[prop.proposal_id] = applied_rule
-        _write_active_rules_state(sdir, state)
         event = artifact.to_dict()
         event["event_type"] = "promote"
         _append_jsonl(sdir / _PROMOTIONS_LOG_FILENAME, event)
+        rules[prop.proposal_id] = applied_rule
+        _write_active_rules_state(sdir, state)
 
     return artifact
 
@@ -1138,14 +1314,14 @@ def rollback_promotion(
     pre_snapshot = matched.get("pre_snapshot")
     restored = dict(pre_snapshot) if isinstance(pre_snapshot, Mapping) else None
 
-    if not dry_run:
-        state = _load_active_rules_state(sdir)
-        rules = state["rules"]
-        if restored is None:
-            rules.pop(proposal_id, None)
-        else:
-            rules[proposal_id] = restored
-        _write_active_rules_state(sdir, state)
+    state = _load_active_rules_state(sdir)
+    current_rule = state["rules"].get(proposal_id)
+    if not isinstance(current_rule, Mapping) or current_rule.get("promotion_id") != promotion_id:
+        active_pid = current_rule.get("promotion_id") if isinstance(current_rule, Mapping) else None
+        raise ValueError(
+            f"rollback_target_not_active: expected active promotion_id={promotion_id} "
+            f"for proposal_id={proposal_id}, got {active_pid!r}"
+        )
 
     receipt: dict[str, Any] = {
         "event_type": "rollback",
@@ -1158,6 +1334,12 @@ def rollback_promotion(
     }
     if not dry_run:
         _append_jsonl(sdir / _PROMOTIONS_LOG_FILENAME, receipt)
+        rules = state["rules"]
+        if restored is None:
+            rules.pop(proposal_id, None)
+        else:
+            rules[proposal_id] = restored
+        _write_active_rules_state(sdir, state)
     return receipt
 
 
@@ -1305,14 +1487,48 @@ def run_auto_prune(
         state = _load_active_rules_state(sdir)
         active = state["rules"]
         quarantined = state["quarantined"]
+        actual_pruned: list[dict[str, Any]] = []
         for item in pruned:
             rid = item["rule_id"]
-            removed_rule = active.pop(rid, rules_map.get(rid, {"rule_id": rid}))
+            live_rule = active.get(rid)
+            if not isinstance(live_rule, Mapping):
+                continue
+            if (
+                rid in protected_set
+                or live_rule.get("protected") is True
+                or live_rule.get("status") == "active_incumbent"
+            ):
+                if rid not in protected:
+                    protected.append(rid)
+                continue
+            caller_rule = rules_map.get(rid, {})
+            if caller_rule.get("promotion_id") != live_rule.get("promotion_id"):
+                continue
+            if caller_rule.get("proposal_digest") != live_rule.get("proposal_digest"):
+                continue
+            live_reasons = list(item["reasons"])
+            if "expired" in live_reasons and not _is_rule_expired(
+                live_rule, now_utc=ts_utc, current_wave=current_wave
+            ):
+                live_reasons.remove("expired")
+            if "zero_delta" in live_reasons:
+                live_delta = live_rule.get("delta", live_rule.get("observed_delta"))
+                if (
+                    isinstance(live_delta, (int, float))
+                    and not isinstance(live_delta, bool)
+                    and float(live_delta) > 0.0
+                ):
+                    live_reasons.remove("zero_delta")
+            if not live_reasons:
+                continue
+            updated_item = dict(item)
+            updated_item["reasons"] = list(live_reasons)
+            removed_rule = active.pop(rid)
             quarantined[rid] = {
                 "rule": removed_rule,
-                "reasons": list(item["reasons"]),
-                "marginal_delta": item["marginal_delta"],
-                "rollback_pointer": item["rollback_pointer"],
+                "reasons": list(live_reasons),
+                "marginal_delta": updated_item["marginal_delta"],
+                "rollback_pointer": updated_item["rollback_pointer"],
                 "quarantined_utc": ts_utc,
                 "wave": current_wave,
             }
@@ -1320,15 +1536,18 @@ def run_auto_prune(
                 sdir / _PRUNE_RECEIPTS_FILENAME,
                 {
                     "rule_id": rid,
-                    "reasons": list(item["reasons"]),
-                    "marginal_delta": item["marginal_delta"],
-                    "rollback_pointer": item["rollback_pointer"],
+                    "reasons": list(live_reasons),
+                    "marginal_delta": updated_item["marginal_delta"],
+                    "rollback_pointer": updated_item["rollback_pointer"],
                     "quarantined_utc": ts_utc,
                     "wave": current_wave,
                 },
             )
             receipt_count += 1
-        _write_active_rules_state(sdir, state)
+            actual_pruned.append(updated_item)
+        if receipt_count > 0:
+            _write_active_rules_state(sdir, state)
+        pruned = actual_pruned
 
     return {
         "dry_run": dry_run,
@@ -1354,8 +1573,10 @@ __all__ = [
     "PromotionArtifact",
     "PruneProposal",
     "ShadowTrialReceipt",
+    "compute_behavioral_digest",
     "create_heldout_split",
     "create_mutation_proposal",
+    "load_evaluation_receipt",
     "promote_winner",
     "rollback_promotion",
     "run_auto_prune",

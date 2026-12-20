@@ -64,6 +64,17 @@ def _add_evolve_subparser(parser: argparse.ArgumentParser) -> None:
     p_shadow.add_argument("--outcomes-file", required=True)
     p_shadow.add_argument("--splits-file", default=None)
     p_shadow.add_argument("--manifest-file", default=None)
+    p_shadow.add_argument(
+        "--receipt",
+        default=None,
+        help="Path to verified EvaluationReceipt JSON file required for live promotion.",
+    )
+    p_shadow.add_argument(
+        "--current-wave",
+        type=int,
+        default=None,
+        help="Authoritative current wave number for wave-expiry checks.",
+    )
     p_shadow.add_argument("--alpha", type=float, default=0.05)
     p_shadow.add_argument("--p1", type=float, default=0.75)
     p_shadow.add_argument("--state-dir", default=None)
@@ -243,12 +254,28 @@ def _handle_evolve(args: argparse.Namespace) -> int:
                 if args.manifest_file
                 else None
             )
+            eval_receipt = (
+                ee.load_evaluation_receipt(args.receipt)
+                if args.receipt
+                else None
+            )
+            current_wave: int | None = args.current_wave
+            if current_wave is None and args.state_dir:
+                active_rules_path = Path(args.state_dir) / "active_rules.json"
+                if active_rules_path.exists() and active_rules_path.is_file():
+                    active_rules_data = _load_json(str(active_rules_path))
+                    if isinstance(active_rules_data, dict):
+                        raw_wave = active_rules_data.get("current_wave")
+                        if isinstance(raw_wave, int) and not isinstance(raw_wave, bool):
+                            current_wave = raw_wave
 
             result = ee.run_paired_shadow_trial(
                 proposal=proposal,
                 outcomes=outcomes,
                 split_spec=split_spec,
                 evaluator_manifest=evaluator_manifest,
+                eval_receipt=eval_receipt,
+                current_wave=current_wave,
                 negative_ledger=ee.NegativeResultLedger(args.state_dir) if args.state_dir else None,
                 alpha=args.alpha,
                 p1=args.p1,
@@ -258,10 +285,15 @@ def _handle_evolve(args: argparse.Namespace) -> int:
             action_taken: str | None = None
             if not dry_run and args.state_dir:
                 if verdict == "promote":
+                    if evaluator_manifest is None or eval_receipt is None:
+                        raise ValueError(
+                            "Live promotion requires both --manifest-file and a verified --receipt."
+                        )
                     ee.promote_winner(
                         state_dir=args.state_dir,
                         proposal=proposal,
                         trial_receipt=result,
+                        current_wave=current_wave,
                     )
                     action_taken = "promote"
                 elif verdict == "reject":
@@ -272,6 +304,7 @@ def _handle_evolve(args: argparse.Namespace) -> int:
                         reasons=result.reasons,
                         trial_id=result.trial_id,
                         trial_digest=result.trial_digest,
+                        behavioral_digest=ee.compute_behavioral_digest(proposal),
                     )
                     action_taken = "record_negative"
 

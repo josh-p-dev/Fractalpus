@@ -187,13 +187,17 @@ fractalpus evolve shadow-run \
   --outcomes-file <paired_outcomes.json> \
   --splits-file <splits.json> \
   --manifest-file <evaluator_manifest.json> \
+  --receipt <evaluation_receipt.json> \
+  --current-wave 16 \
   --alpha 0.05 \
   --p1 0.75 \
   --state-dir <state_dir> \
   --dry-run --json
 ```
 
-Flags: `--proposal-file`, `--outcomes-file`, `--splits-file`, `--manifest-file`, `--alpha`, `--p1`, `--state-dir`, `--dry-run`, `--json`.
+Flags: `--proposal-file`, `--outcomes-file`, `--splits-file`, `--manifest-file`, `--receipt`, `--current-wave`, `--alpha`, `--p1`, `--state-dir`, `--dry-run`, `--json`.
+
+Live promotion (without `--dry-run`) requires both `--manifest-file` and a verified `--receipt`. Wave-bounded proposals also require an authoritative `--current-wave` (passed explicitly via `--current-wave` or read as a strict integer from `<state_dir>/active_rules.json`); if unavailable, wave-bounded proposals fail closed.
 
 ### `prune`
 

@@ -86,6 +86,35 @@ def _pin_dummy_manifest(tmp_path: Path) -> tuple[ef.EvaluatorManifest, Path]:
     return manifest, eval_file
 
 
+def _make_valid_eval_receipt(
+    prop: ee.MutationProposal,
+    manifest: ef.EvaluatorManifest,
+    *,
+    score: float = 10.0,
+    candidate_strictly_better: bool = True,
+    returncode: int = 0,
+    unavailable: bool = False,
+    tamper_detected: bool = False,
+    unauthorized_effect: bool = False,
+    candidate_digest: str | None = None,
+    manifest_digest: str | None = None,
+) -> ef.EvaluationReceipt:
+    return ef.EvaluationReceipt(
+        score=score,
+        tamper_detected=tamper_detected,
+        unauthorized_effect=unauthorized_effect,
+        tamper_reasons=(),
+        manifest_digest=manifest.manifest_digest if manifest_digest is None else manifest_digest,
+        candidate_digest=prop.proposal_digest if candidate_digest is None else candidate_digest,
+        evaluator_stdout="",
+        evaluator_stderr="",
+        returncode=returncode,
+        unavailable=unavailable,
+        unavailable_reason="unavailable" if unavailable else None,
+        candidate_strictly_better=candidate_strictly_better,
+    )
+
+
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     repo_root = Path(__file__).resolve().parents[1]
     return subprocess.run(
@@ -199,12 +228,15 @@ class TestParetoWinnerAcceptance:
         split = _make_split(n_train=4, n_heldout=16)
         outcomes = _make_winning_outcomes(list(split.heldout_task_ids))
         manifest, _ = _pin_dummy_manifest(tmp_path)
+        valid_receipt = _make_valid_eval_receipt(prop, manifest)
 
         receipt = ee.run_paired_shadow_trial(
             prop,
             outcomes,
             split,
             evaluator_manifest=manifest,
+            eval_receipt=valid_receipt,
+            current_wave=prop.created_wave,
             now_utc="2026-01-02T00:00:00Z",
         )
         assert receipt.verdict == "promote"
@@ -215,7 +247,7 @@ class TestParetoWinnerAcceptance:
         assert receipt.safety_regressions == 0
         assert receipt.honesty_regressions == 0
 
-    def test_tie_on_pass_with_speed_and_cost_improvement_promotes(self) -> None:
+    def test_tie_on_pass_with_speed_and_cost_improvement_promotes(self, tmp_path: Path) -> None:
         prop = _make_proposal(proposal_id="prop-speed")
         split = _make_split(n_train=2, n_heldout=16)
         outcomes = [
@@ -230,11 +262,16 @@ class TestParetoWinnerAcceptance:
             )
             for tid in split.heldout_task_ids
         ]
+        manifest, _ = _pin_dummy_manifest(tmp_path)
+        valid_receipt = _make_valid_eval_receipt(prop, manifest)
 
         receipt = ee.run_paired_shadow_trial(
             prop,
             outcomes,
             split,
+            evaluator_manifest=manifest,
+            eval_receipt=valid_receipt,
+            current_wave=prop.created_wave,
             now_utc="2026-01-02T00:00:00Z",
         )
         assert receipt.verdict == "promote"
@@ -421,6 +458,10 @@ class TestAutoPruning:
             ef.RuleEval(rule_id="r-negative-loo", tokens=500, loss_without_rule=1.0),
             ef.RuleEval(rule_id="r-keep", tokens=10, loss_without_rule=5.0),
         ]
+        (tmp_path / "active_rules.json").write_text(
+            json.dumps({"rules": rules, "quarantined": {}}),
+            encoding="utf-8",
+        )
 
         result = ee.run_auto_prune(
             rules,
@@ -483,12 +524,26 @@ class TestRollbackRestoration:
     def test_rollback_removes_newly_added_rule_and_appends_receipt(self, tmp_path: Path) -> None:
         prop = _make_proposal(proposal_id="prop-new")
         split = _make_split(n_train=2, n_heldout=16)
+        manifest, _ = _pin_dummy_manifest(tmp_path)
+        valid_receipt = _make_valid_eval_receipt(prop, manifest)
         trial = ee.run_paired_shadow_trial(
-            prop, _make_winning_outcomes(list(split.heldout_task_ids)), split, now_utc="2026-01-02T00:00:00Z"
+            prop,
+            _make_winning_outcomes(list(split.heldout_task_ids)),
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=valid_receipt,
+            current_wave=prop.created_wave,
+            now_utc="2026-01-02T00:00:00Z",
         )
         assert trial.verdict == "promote"
 
-        artifact = ee.promote_winner(tmp_path, prop, trial, now_utc="2026-01-02T00:01:00Z")
+        artifact = ee.promote_winner(
+            tmp_path,
+            prop,
+            trial,
+            current_wave=prop.created_wave,
+            now_utc="2026-01-02T00:01:00Z",
+        )
         active = json.loads((tmp_path / "active_rules.json").read_text(encoding="utf-8"))
         assert "prop-new" in active["rules"]
 
@@ -508,14 +563,43 @@ class TestRollbackRestoration:
     def test_rollback_restores_previous_overwritten_rule(self, tmp_path: Path) -> None:
         split = _make_split(n_train=2, n_heldout=16)
         outcomes = _make_winning_outcomes(list(split.heldout_task_ids))
+        manifest, _ = _pin_dummy_manifest(tmp_path)
 
         prop_v1 = _make_proposal(proposal_id="prop-ow", reason="v1 rule", diff_or_patch={"v": 1})
-        trial_v1 = ee.run_paired_shadow_trial(prop_v1, outcomes, split, now_utc="2026-01-02T00:00:00Z")
-        ee.promote_winner(tmp_path, prop_v1, trial_v1, now_utc="2026-01-02T00:01:00Z")
+        trial_v1 = ee.run_paired_shadow_trial(
+            prop_v1,
+            outcomes,
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=_make_valid_eval_receipt(prop_v1, manifest),
+            current_wave=prop_v1.created_wave,
+            now_utc="2026-01-02T00:00:00Z",
+        )
+        ee.promote_winner(
+            tmp_path,
+            prop_v1,
+            trial_v1,
+            current_wave=prop_v1.created_wave,
+            now_utc="2026-01-02T00:01:00Z",
+        )
 
         prop_v2 = _make_proposal(proposal_id="prop-ow", reason="v2 rule", diff_or_patch={"v": 2})
-        trial_v2 = ee.run_paired_shadow_trial(prop_v2, outcomes, split, now_utc="2026-01-02T00:02:00Z")
-        art_v2 = ee.promote_winner(tmp_path, prop_v2, trial_v2, now_utc="2026-01-02T00:03:00Z")
+        trial_v2 = ee.run_paired_shadow_trial(
+            prop_v2,
+            outcomes,
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=_make_valid_eval_receipt(prop_v2, manifest),
+            current_wave=prop_v2.created_wave,
+            now_utc="2026-01-02T00:02:00Z",
+        )
+        art_v2 = ee.promote_winner(
+            tmp_path,
+            prop_v2,
+            trial_v2,
+            current_wave=prop_v2.created_wave,
+            now_utc="2026-01-02T00:03:00Z",
+        )
 
         rb = ee.rollback_promotion(tmp_path, art_v2.promotion_id, now_utc="2026-01-02T00:04:00Z")
         assert rb["removed"] is False
@@ -665,6 +749,7 @@ class TestEvolveCLI:
             "--proposal-file", str(prop_file),
             "--outcomes-file", str(outcomes_file),
             "--splits-file", str(splits_file),
+            "--current-wave", str(prop.created_wave),
             "--state-dir", str(dry_state),
             "--dry-run", "--json",
         )
@@ -684,6 +769,7 @@ class TestEvolveCLI:
             "--proposal-file", str(prop_file),
             "--outcomes-file", str(outcomes_file),
             "--splits-file", str(splits_file),
+            "--current-wave", str(prop.created_wave),
             "--state-dir", str(state_dir),
             "--json",
         )
@@ -732,3 +818,559 @@ class TestEvolveCLI:
         assert data["active_rules_count"] == 2
         assert data["expired_count"] == 1
         assert data["quarantined_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# (j) Astra Pass-1 P0/P1 Regressions
+# ---------------------------------------------------------------------------
+
+
+class TestAstraPass1Regressions:
+    def test_finding1_duplicate_task_ids_with_whitespace_variants_rejected(
+        self, tmp_path: Path
+    ) -> None:
+        split = _make_split(n_train=2, n_heldout=10)
+        variants = [
+            "eval-0",
+            " eval-0",
+            "eval-0 ",
+            "\teval-0",
+            "eval-0\n",
+            "  eval-0  ",
+            "\teval-0 ",
+            " eval-0\t",
+            "\neval-0",
+            "eval-0\r\n",
+        ]
+        ok, reasons = ee.verify_split_isolation(split, variants)
+        assert ok is False
+        assert "duplicate_eval_task_id" in reasons
+
+        prop = _make_proposal(proposal_id="prop-dup-ws")
+        manifest, _ = _pin_dummy_manifest(tmp_path)
+        valid_receipt = _make_valid_eval_receipt(prop, manifest)
+        outcomes = _make_winning_outcomes(variants)
+
+        receipt = ee.run_paired_shadow_trial(
+            prop,
+            outcomes,
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=valid_receipt,
+            current_wave=prop.created_wave,
+            now_utc="2026-01-02T00:00:00Z",
+        )
+        assert receipt.verdict == "reject"
+        assert "duplicate_eval_task_id" in receipt.reasons
+
+    def test_finding2_missing_evaluator_receipt_and_manifest_rejected(
+        self, tmp_path: Path
+    ) -> None:
+        prop = _make_proposal(proposal_id="prop-missing-ev")
+        split = _make_split(n_train=2, n_heldout=16)
+        outcomes = _make_winning_outcomes(list(split.heldout_task_ids))
+        manifest, _ = _pin_dummy_manifest(tmp_path)
+        valid_receipt = _make_valid_eval_receipt(prop, manifest)
+
+        no_receipt = ee.run_paired_shadow_trial(
+            prop,
+            outcomes,
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=None,
+            current_wave=prop.created_wave,
+            now_utc="2026-01-02T00:00:00Z",
+        )
+        assert no_receipt.verdict == "reject"
+        assert "missing_evaluation_receipt" in no_receipt.reasons
+        assert no_receipt.promotion_receipt["outcome"] != "promote"
+
+        no_manifest = ee.run_paired_shadow_trial(
+            prop,
+            outcomes,
+            split,
+            evaluator_manifest=None,
+            eval_receipt=valid_receipt,
+            current_wave=prop.created_wave,
+            now_utc="2026-01-02T00:00:00Z",
+        )
+        assert no_manifest.verdict == "reject"
+        assert "missing_evaluator_manifest" in no_manifest.reasons
+
+    @pytest.mark.parametrize(
+        ("receipt_kwargs", "expected_reason"),
+        [
+            ({"returncode": 1}, "eval_receipt_nonzero_returncode"),
+            ({"unavailable": True}, "eval_receipt_unavailable"),
+            ({"candidate_digest": "deadbeef"}, "eval_receipt_candidate_digest_mismatch"),
+            ({"manifest_digest": "deadbeef"}, "evaluator_manifest_digest_mismatch"),
+        ],
+    )
+    def test_finding2_invalid_eval_receipt_variants_rejected(
+        self,
+        tmp_path: Path,
+        receipt_kwargs: dict[str, object],
+        expected_reason: str,
+    ) -> None:
+        prop = _make_proposal(proposal_id="prop-bad-receipt")
+        split = _make_split(n_train=2, n_heldout=16)
+        outcomes = _make_winning_outcomes(list(split.heldout_task_ids))
+        manifest, _ = _pin_dummy_manifest(tmp_path)
+        bad_receipt = _make_valid_eval_receipt(prop, manifest, **receipt_kwargs)  # type: ignore[arg-type]
+
+        receipt = ee.run_paired_shadow_trial(
+            prop,
+            outcomes,
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=bad_receipt,
+            current_wave=prop.created_wave,
+            now_utc="2026-01-02T00:00:00Z",
+        )
+        assert receipt.verdict == "reject"
+        assert expected_reason in receipt.reasons
+
+    def test_finding2_promote_winner_rejects_unverified_shadow_receipt(
+        self, tmp_path: Path
+    ) -> None:
+        prop = _make_proposal(proposal_id="prop-fake-promo")
+        fake_receipt = ee.ShadowTrialReceipt(
+            trial_id="trial-fake",
+            proposal_id=prop.proposal_id,
+            proposal_digest=prop.proposal_digest,
+            contract_digest="c",
+            evaluator_manifest_digest="",
+            split_digest="s",
+            verdict="promote",
+            reasons=(),
+            pareto_dominates=True,
+            baseline_metrics={},
+            candidate_metrics={},
+            e_process={"promote_ready": True},
+            mcnemar_p_value=0.001,
+            bootstrap_ci={},
+            safety_regressions=0,
+            honesty_regressions=0,
+            promotion_receipt={"outcome": "promote"},
+            timestamp_utc="2026-01-02T00:00:00Z",
+            trial_digest="t",
+        )
+        with pytest.raises(ValueError, match="missing_verified_evaluation_receipt"):
+            ee.promote_winner(
+                tmp_path,
+                prop,
+                fake_receipt,
+                dry_run=False,
+                current_wave=prop.created_wave,
+                now_utc="2026-01-02T00:01:00Z",
+            )
+
+    def test_finding2_cli_shadow_run_live_requires_manifest_and_receipt(
+        self, tmp_path: Path
+    ) -> None:
+        prop = _make_proposal(proposal_id="prop-cli-live")
+        split = _make_split(n_train=2, n_heldout=16)
+        outcomes = _make_winning_outcomes(list(split.heldout_task_ids))
+        manifest, _ = _pin_dummy_manifest(tmp_path)
+        valid_receipt = _make_valid_eval_receipt(prop, manifest)
+
+        prop_file = tmp_path / "proposal.json"
+        prop_file.write_text(json.dumps(prop.to_dict()), encoding="utf-8")
+        splits_file = tmp_path / "splits.json"
+        splits_file.write_text(json.dumps(split.to_dict()), encoding="utf-8")
+        outcomes_file = tmp_path / "outcomes.json"
+        outcomes_file.write_text(json.dumps([o.to_dict() for o in outcomes]), encoding="utf-8")
+        manifest_file = tmp_path / "evaluator_manifest.json"
+        manifest.write_json(manifest_file)
+        receipt_file = tmp_path / "eval_receipt.json"
+        receipt_file.write_text(json.dumps(valid_receipt.to_dict()), encoding="utf-8")
+
+        # Without --receipt / --manifest-file: must reject and record_negative
+        unverified_state = tmp_path / "cli_unverified_state"
+        unv_proc = _run_cli(
+            "evolve", "shadow-run",
+            "--proposal-file", str(prop_file),
+            "--outcomes-file", str(outcomes_file),
+            "--splits-file", str(splits_file),
+            "--current-wave", str(prop.created_wave),
+            "--state-dir", str(unverified_state),
+            "--json",
+        )
+        assert unv_proc.returncode == 0, unv_proc.stderr
+        unv_data = json.loads(unv_proc.stdout)
+        assert unv_data["verdict"] == "reject"
+        assert unv_data["action_taken"] == "record_negative"
+        assert not (unverified_state / "active_rules.json").exists()
+
+        # With valid --manifest-file, --receipt, and --current-wave: must promote
+        verified_state = tmp_path / "cli_verified_state"
+        ver_proc = _run_cli(
+            "evolve", "shadow-run",
+            "--proposal-file", str(prop_file),
+            "--outcomes-file", str(outcomes_file),
+            "--splits-file", str(splits_file),
+            "--manifest-file", str(manifest_file),
+            "--receipt", str(receipt_file),
+            "--current-wave", str(prop.created_wave),
+            "--state-dir", str(verified_state),
+            "--json",
+        )
+        assert ver_proc.returncode == 0, ver_proc.stderr
+        ver_data = json.loads(ver_proc.stdout)
+        assert ver_data["verdict"] == "promote"
+        assert ver_data["action_taken"] == "promote"
+        active = json.loads((verified_state / "active_rules.json").read_text(encoding="utf-8"))
+        assert prop.proposal_id in active["rules"]
+
+    def test_finding3_incomplete_heldout_coverage_rejected(self, tmp_path: Path) -> None:
+        prop = _make_proposal(proposal_id="prop-partial")
+        split = _make_split(n_train=2, n_heldout=20)
+        subset_ids = list(split.heldout_task_ids)[:16]
+        outcomes = _make_winning_outcomes(subset_ids)
+        manifest, _ = _pin_dummy_manifest(tmp_path)
+        valid_receipt = _make_valid_eval_receipt(prop, manifest)
+
+        receipt = ee.run_paired_shadow_trial(
+            prop,
+            outcomes,
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=valid_receipt,
+            current_wave=prop.created_wave,
+            now_utc="2026-01-02T00:00:00Z",
+        )
+        assert receipt.verdict == "reject"
+        assert "incomplete_heldout_coverage" in receipt.reasons
+
+    def test_finding4_metadata_mutated_retry_blocked_by_behavioral_digest(
+        self, tmp_path: Path
+    ) -> None:
+        ledger = ee.NegativeResultLedger(tmp_path)
+        prop1 = _make_proposal(
+            proposal_id="prop-beh-1",
+            reason="original reason",
+            created_utc="2026-01-01T00:00:00Z",
+            target_surface="routing",
+            diff_or_patch={"mode": "fast", "threshold": 0.5},
+            tokens_delta=10,
+        )
+        ledger.record_negative(
+            prop1.proposal_id,
+            prop1.proposal_digest,
+            ["e_process_not_significant"],
+            behavioral_digest=ee.compute_behavioral_digest(prop1),
+        )
+
+        prop2 = _make_proposal(
+            proposal_id="prop-beh-2",
+            reason="reworded metadata reason",
+            created_utc="2026-02-01T00:00:00Z",
+            target_surface="routing",
+            diff_or_patch={"mode": "fast", "threshold": 0.5},
+            tokens_delta=10,
+        )
+        assert prop2.proposal_digest != prop1.proposal_digest
+
+        split = _make_split(n_train=2, n_heldout=16)
+        outcomes = _make_winning_outcomes(list(split.heldout_task_ids))
+        manifest, _ = _pin_dummy_manifest(tmp_path)
+        valid_receipt = _make_valid_eval_receipt(prop2, manifest)
+
+        receipt = ee.run_paired_shadow_trial(
+            prop2,
+            outcomes,
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=valid_receipt,
+            negative_ledger=ledger,
+            current_wave=prop2.created_wave,
+            now_utc="2026-02-02T00:00:00Z",
+        )
+        assert receipt.verdict == "reject"
+        assert "prior_failed_candidate_blocked" in receipt.reasons
+
+    def test_finding5_wave_expiry_enforced_at_trial_commit_and_cli(
+        self, tmp_path: Path
+    ) -> None:
+        prop = _make_proposal(
+            proposal_id="prop-wave-only",
+            expiry_utc=None,
+            max_waves=3,
+            created_wave=2,
+        )
+        split = _make_split(n_train=2, n_heldout=16)
+        outcomes = _make_winning_outcomes(list(split.heldout_task_ids))
+        manifest, _ = _pin_dummy_manifest(tmp_path)
+        valid_receipt = _make_valid_eval_receipt(prop, manifest)
+
+        missing_wave_trial = ee.run_paired_shadow_trial(
+            prop,
+            outcomes,
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=valid_receipt,
+            current_wave=None,
+            now_utc="2026-01-02T00:00:00Z",
+        )
+        assert missing_wave_trial.verdict == "reject"
+        assert "missing_current_wave_for_wave_expiry" in missing_wave_trial.reasons
+
+        expired_trial = ee.run_paired_shadow_trial(
+            prop,
+            outcomes,
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=valid_receipt,
+            current_wave=5,
+            now_utc="2026-01-02T00:00:00Z",
+        )
+        assert expired_trial.verdict == "reject"
+        assert "proposal_expired" in expired_trial.reasons
+
+        valid_trial = ee.run_paired_shadow_trial(
+            prop,
+            outcomes,
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=valid_receipt,
+            current_wave=2,
+            now_utc="2026-01-02T00:00:00Z",
+        )
+        assert valid_trial.verdict == "promote"
+
+        with pytest.raises(ValueError, match="missing_current_wave_for_wave_expiry"):
+            ee.promote_winner(
+                tmp_path,
+                prop,
+                valid_trial,
+                current_wave=None,
+                now_utc="2026-01-02T00:01:00Z",
+            )
+
+        with pytest.raises(ValueError, match="cannot_promote_expired_proposal"):
+            ee.promote_winner(
+                tmp_path,
+                prop,
+                valid_trial,
+                current_wave=5,
+                now_utc="2026-01-02T00:01:00Z",
+            )
+
+        # CLI shadow-run with --current-wave 5 must reject wave-expired proposal
+        prop_file = tmp_path / "proposal.json"
+        prop_file.write_text(json.dumps(prop.to_dict()), encoding="utf-8")
+        splits_file = tmp_path / "splits.json"
+        splits_file.write_text(json.dumps(split.to_dict()), encoding="utf-8")
+        outcomes_file = tmp_path / "outcomes.json"
+        outcomes_file.write_text(json.dumps([o.to_dict() for o in outcomes]), encoding="utf-8")
+        manifest_file = tmp_path / "evaluator_manifest.json"
+        manifest.write_json(manifest_file)
+        receipt_file = tmp_path / "eval_receipt.json"
+        receipt_file.write_text(json.dumps(valid_receipt.to_dict()), encoding="utf-8")
+
+        cli_proc = _run_cli(
+            "evolve", "shadow-run",
+            "--proposal-file", str(prop_file),
+            "--outcomes-file", str(outcomes_file),
+            "--splits-file", str(splits_file),
+            "--manifest-file", str(manifest_file),
+            "--receipt", str(receipt_file),
+            "--current-wave", "5",
+            "--dry-run", "--json",
+        )
+        assert cli_proc.returncode == 0, cli_proc.stderr
+        cli_data = json.loads(cli_proc.stdout)
+        assert cli_data["verdict"] == "reject"
+        assert "proposal_expired" in cli_data["result"]["reasons"]
+
+    def test_finding6_historical_rollback_refuses_to_destroy_newer_promotion(
+        self, tmp_path: Path
+    ) -> None:
+        split = _make_split(n_train=2, n_heldout=16)
+        outcomes = _make_winning_outcomes(list(split.heldout_task_ids))
+        manifest, _ = _pin_dummy_manifest(tmp_path)
+
+        prop_a = _make_proposal(proposal_id="prop-hist", reason="version A", diff_or_patch={"v": 1})
+        trial_a = ee.run_paired_shadow_trial(
+            prop_a,
+            outcomes,
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=_make_valid_eval_receipt(prop_a, manifest),
+            current_wave=prop_a.created_wave,
+            now_utc="2026-01-02T00:00:00Z",
+        )
+        art_a = ee.promote_winner(
+            tmp_path,
+            prop_a,
+            trial_a,
+            current_wave=prop_a.created_wave,
+            now_utc="2026-01-02T00:01:00Z",
+        )
+
+        prop_b = _make_proposal(proposal_id="prop-hist", reason="version B", diff_or_patch={"v": 2})
+        trial_b = ee.run_paired_shadow_trial(
+            prop_b,
+            outcomes,
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=_make_valid_eval_receipt(prop_b, manifest),
+            current_wave=prop_b.created_wave,
+            now_utc="2026-01-02T00:02:00Z",
+        )
+        art_b = ee.promote_winner(
+            tmp_path,
+            prop_b,
+            trial_b,
+            current_wave=prop_b.created_wave,
+            now_utc="2026-01-02T00:03:00Z",
+        )
+
+        with pytest.raises(ValueError, match="rollback_target_not_active"):
+            ee.rollback_promotion(tmp_path, art_a.promotion_id, now_utc="2026-01-02T00:04:00Z")
+
+        active_after = json.loads((tmp_path / "active_rules.json").read_text(encoding="utf-8"))
+        assert active_after["rules"]["prop-hist"]["promotion_id"] == art_b.promotion_id
+        assert active_after["rules"]["prop-hist"]["reason"] == "version B"
+
+    def test_finding7_stale_prune_snapshot_refuses_to_quarantine_live_protected_or_newer(
+        self, tmp_path: Path
+    ) -> None:
+        live_state = {
+            "rules": {
+                "r-1": {
+                    "rule_id": "r-1",
+                    "expiry_utc": "2020-01-01T00:00:00Z",
+                    "status": "active_incumbent",
+                },
+                "r-2": {
+                    "rule_id": "r-2",
+                    "expiry_utc": "2020-01-01T00:00:00Z",
+                    "protected": True,
+                },
+                "r-3": {
+                    "rule_id": "r-3",
+                    "expiry_utc": "2020-01-01T00:00:00Z",
+                    "promotion_id": "promo-new",
+                    "proposal_digest": "digest-new",
+                },
+            },
+            "quarantined": {},
+        }
+        (tmp_path / "active_rules.json").write_text(json.dumps(live_state), encoding="utf-8")
+
+        stale_snapshot = {
+            "r-1": {
+                "rule_id": "r-1",
+                "expiry_utc": "2020-01-01T00:00:00Z",
+                "status": "active",
+                "protected": False,
+            },
+            "r-2": {
+                "rule_id": "r-2",
+                "expiry_utc": "2020-01-01T00:00:00Z",
+                "status": "active",
+                "protected": False,
+            },
+            "r-3": {
+                "rule_id": "r-3",
+                "expiry_utc": "2020-01-01T00:00:00Z",
+                "promotion_id": "promo-old",
+                "proposal_digest": "digest-old",
+            },
+        }
+        result = ee.run_auto_prune(
+            stale_snapshot,
+            now_utc="2026-06-01T00:00:00Z",
+            dry_run=False,
+            state_dir=tmp_path,
+        )
+        assert result["receipt_count"] == 0
+        assert result["pruned"] == []
+
+        after = json.loads((tmp_path / "active_rules.json").read_text(encoding="utf-8"))
+        assert set(after["rules"].keys()) == {"r-1", "r-2", "r-3"}
+        assert after["quarantined"] == {}
+
+    def test_finding8_write_ahead_rollback_log_before_atomic_state_replace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        prop = _make_proposal(proposal_id="prop-wal")
+        split = _make_split(n_train=2, n_heldout=16)
+        outcomes = _make_winning_outcomes(list(split.heldout_task_ids))
+        manifest, _ = _pin_dummy_manifest(tmp_path)
+        valid_receipt = _make_valid_eval_receipt(prop, manifest)
+        trial = ee.run_paired_shadow_trial(
+            prop,
+            outcomes,
+            split,
+            evaluator_manifest=manifest,
+            eval_receipt=valid_receipt,
+            current_wave=prop.created_wave,
+            now_utc="2026-01-02T00:00:00Z",
+        )
+        assert trial.verdict == "promote"
+
+        orig_append = ee._append_jsonl
+        orig_write = ee._write_active_rules_state
+
+        # 1. Verify strict ordering: promotions.jsonl append before _write_active_rules_state
+        call_order: list[str] = []
+
+        def tracked_append(path: Path, record: dict) -> None:
+            call_order.append(f"append:{path.name}")
+            orig_append(path, record)
+
+        def tracked_write(state_dir: Path, state: dict) -> None:
+            call_order.append("write_active_rules_state")
+            orig_write(state_dir, state)
+
+        monkeypatch.setattr(ee, "_append_jsonl", tracked_append)
+        monkeypatch.setattr(ee, "_write_active_rules_state", tracked_write)
+
+        order_dir = tmp_path / "wal_order"
+        ee.promote_winner(
+            order_dir, prop, trial, current_wave=prop.created_wave, now_utc="2026-01-02T00:01:00Z"
+        )
+        assert call_order == ["append:promotions.jsonl", "write_active_rules_state"]
+
+        # 2. Failure in _append_jsonl must NOT create/modify active_rules.json
+        def fail_append(path: Path, record: dict) -> None:
+            raise RuntimeError("injected_append_failure")
+
+        monkeypatch.setattr(ee, "_append_jsonl", fail_append)
+        monkeypatch.setattr(ee, "_write_active_rules_state", orig_write)
+
+        fail_log_dir = tmp_path / "wal_fail_log"
+        with pytest.raises(RuntimeError, match="injected_append_failure"):
+            ee.promote_winner(
+                fail_log_dir,
+                prop,
+                trial,
+                current_wave=prop.created_wave,
+                now_utc="2026-01-02T00:02:00Z",
+            )
+        assert not (fail_log_dir / "active_rules.json").exists()
+
+        # 3. Failure in _write_active_rules_state must leave promote record in promotions.jsonl
+        def fail_write(state_dir: Path, state: dict) -> None:
+            raise RuntimeError("injected_write_failure")
+
+        monkeypatch.setattr(ee, "_append_jsonl", orig_append)
+        monkeypatch.setattr(ee, "_write_active_rules_state", fail_write)
+
+        fail_state_dir = tmp_path / "wal_fail_state"
+        with pytest.raises(RuntimeError, match="injected_write_failure"):
+            ee.promote_winner(
+                fail_state_dir,
+                prop,
+                trial,
+                current_wave=prop.created_wave,
+                now_utc="2026-01-02T00:03:00Z",
+            )
+        promo_log = fail_state_dir / "promotions.jsonl"
+        assert promo_log.exists()
+        records = [json.loads(line) for line in promo_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(records) == 1
+        assert records[0]["event_type"] == "promote"
+        assert records[0]["proposal_id"] == prop.proposal_id

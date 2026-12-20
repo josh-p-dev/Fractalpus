@@ -1,0 +1,39 @@
+[package]
+name = "fractalpus-cul"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "cadence"
+
+[dependencies]
+
+[features]
+default = []
+qt = []
+win_fixture = []
+
+[[bin]]
+name = "cadence"
+path = "src/bin/cadence.rs"
+
+[[bin]]
+name = "schedule"
+path = "src/bin/schedule.rs"
+
+[[bin]]
+name = "vision"
+path = "src/bin/vision.rs"
+
+[[bin]]
+name = "cul_identity"
+path = "src/bin/cul_identity.rs"
+
+[[bin]]
+name = "qt_wall"
+path = "src/bin/qt_wall.rs"
+required-features = ["qt"]
+
+[[bin]]
+name = "qt_identity"
+path = "src/bin/qt_identity.rs"
+required-features = ["qt"]

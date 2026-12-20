@@ -327,7 +327,7 @@ def test_default_topology_config_presets_and_pcp_headers(tmp_path: Path) -> None
     assert topo["fanout_law"] == {
         "L0": "org_bus:L1",
         "L1": "org_bus:L2",
-        "L2": "swarm:worker|org_bus:L3",
+        "L2": "org_bus:L3",
         "L3": "swarm:subagent",
     }
     assert topo["enforce_topology_hook"] is True
@@ -338,8 +338,8 @@ def test_default_topology_config_presets_and_pcp_headers(tmp_path: Path) -> None
     assert topo["max_workers_per_l2"] == 5
     assert topo["max_parallel_l3_per_l2"] == 4
     assert topo["max_subagents_per_l3"] == 4
-    assert topo["l2_direct_edit_soft_limit"] == 2
-    assert topo["l2_enforce_mode"] == "nudge"
+    assert topo["l2_direct_edit_soft_limit"] == 0
+    assert topo["l2_enforce_mode"] == "strict"
 
     for preset_name in ("preset-balanced.json", "preset-budget-fast.json", "preset-frontier-heavy.json"):
         data = json.loads((REPO_ROOT / "examples" / preset_name).read_text(encoding="utf-8"))
@@ -422,18 +422,28 @@ def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
         })
         assert st["decision"] == "allow", st
 
-    # 2. L2 and worker may edit code and use swarm add freely
-    for lvl in ("L2", "worker"):
-        assert fractal_topology_guard.handle_payload({
-            "cwd": cwd,
-            "level": lvl,
-            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "app.py")}},
-        })["decision"] == "allow"
-        assert fractal_topology_guard.handle_payload({
-            "cwd": cwd,
-            "level": lvl,
-            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
-        })["decision"] == "allow"
+    # 2. Strict 4-tier default blocks L2 direct product edits and native swarm add;
+    #    worker (and L3) may edit code and use swarm add freely.
+    assert fractal_topology_guard.handle_payload({
+        "cwd": cwd,
+        "level": "L2",
+        "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "app.py")}},
+    })["decision"] == "deny"
+    assert fractal_topology_guard.handle_payload({
+        "cwd": cwd,
+        "level": "L2",
+        "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
+    })["decision"] == "deny"
+    assert fractal_topology_guard.handle_payload({
+        "cwd": cwd,
+        "level": "worker",
+        "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "app.py")}},
+    })["decision"] == "allow"
+    assert fractal_topology_guard.handle_payload({
+        "cwd": cwd,
+        "level": "worker",
+        "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
+    })["decision"] == "allow"
 
     # 3. Shift-card level resolution (without explicit payload level key)
     pcp_engine.mint_shift_card(
@@ -474,7 +484,7 @@ def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
     )
     l2_pc_msg = l2_pc["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[FRACTAL-TOPOLOGY GUARD]" in l2_pc_msg
-    assert "L2->L3 Decomposition Contract" in l2_pc_msg
+    assert "Active caller level is L2 (`org_bus:L3`)" in l2_pc_msg
     assert fractal_topology_guard.handle_payload({"cwd": cwd, "level": "L2", "invocationNum": 1}) == {}
 
     # 5. Codex payload format returns hookSpecificOutput deny
@@ -725,7 +735,7 @@ def test_l3_config_schema_presets_and_loader_parity(tmp_path: Path, monkeypatch:
     assert "L3" in topo_schema["properties"]["fanout_law"]["properties"]
     assert topo_schema["properties"]["max_parallel_l3_per_l2"]["minimum"] == 1
     assert topo_schema["properties"]["max_subagents_per_l3"]["minimum"] == 1
-    assert topo_schema["properties"]["l2_direct_edit_soft_limit"]["minimum"] == 1
+    assert topo_schema["properties"]["l2_direct_edit_soft_limit"]["minimum"] == 0
     assert topo_schema["properties"]["l2_enforce_mode"]["enum"] == ["off", "nudge", "strict"]
 
     # 3. All 3 presets carry valid, allowed, unbanned L3 models & chief_of_staff levels
@@ -806,8 +816,8 @@ def test_l3_config_schema_presets_and_loader_parity(tmp_path: Path, monkeypatch:
     bad_topo = config_loader.resolve_topology(cwd=empty, cfg=bad_topo_cfg)
     assert bad_topo["max_parallel_l3_per_l2"] == 4
     assert bad_topo["max_subagents_per_l3"] == 4
-    assert bad_topo["l2_direct_edit_soft_limit"] == 2
-    assert bad_topo["l2_enforce_mode"] == "nudge"
+    assert bad_topo["l2_direct_edit_soft_limit"] == 0
+    assert bad_topo["l2_enforce_mode"] == "strict"
 
 
 def test_cli_upgrade_migration_note_local_and_from_github(

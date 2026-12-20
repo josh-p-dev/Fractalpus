@@ -319,6 +319,19 @@ class TestL2SidecarTrackerAndModes:
     def test_l2_pre_invocation_reminder_and_debounce(self, tmp_path: Path) -> None:
         repo = tmp_path / "l2_rem_repo"
         repo.mkdir()
+        _write_topology_config(
+            repo,
+            {
+                "l2_enforce_mode": "nudge",
+                "l2_direct_edit_soft_limit": 2,
+                "fanout_law": {
+                    "L0": "org_bus:L1",
+                    "L1": "org_bus:L2",
+                    "L2": "swarm:worker|org_bus:L3",
+                    "L3": "swarm:subagent",
+                },
+            },
+        )
         art = tmp_path / "l2_rem_art"
 
         rem = _run_hook_cli(
@@ -374,6 +387,7 @@ class TestL2SidecarTrackerAndModes:
     def test_brooks_law_one_file_sniper_escape_hatch(self, tmp_path: Path) -> None:
         repo = tmp_path / "l2_one_file_repo"
         repo.mkdir()
+        _write_topology_config(repo, {"l2_enforce_mode": "nudge", "l2_direct_edit_soft_limit": 2})
         art = tmp_path / "l2_one_file_art"
 
         res = _run_hook_cli(
@@ -408,6 +422,7 @@ class TestL2SidecarTrackerAndModes:
     def test_nudge_mode_multifile_and_multiconcern_non_deadlocking(self, tmp_path: Path) -> None:
         repo = tmp_path / "l2_nudge_repo"
         repo.mkdir()
+        _write_topology_config(repo, {"l2_enforce_mode": "nudge", "l2_direct_edit_soft_limit": 2})
         art = tmp_path / "l2_nudge_art"
         cwd = str(repo)
 
@@ -526,7 +541,7 @@ class TestL2SidecarTrackerAndModes:
     ) -> None:
         repo = tmp_path / "l2_strict_repo"
         repo.mkdir()
-        _write_topology_config(repo, {"l2_enforce_mode": "strict"})
+        _write_topology_config(repo, {"l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 2})
         art = tmp_path / "l2_strict_art"
         cwd = str(repo)
 
@@ -611,7 +626,7 @@ class TestL2SidecarTrackerAndModes:
         for mode in ("nudge", "strict"):
             repo = tmp_path / f"sniper_{mode}_repo"
             repo.mkdir()
-            _write_topology_config(repo, {"l2_enforce_mode": mode})
+            _write_topology_config(repo, {"l2_enforce_mode": mode, "l2_direct_edit_soft_limit": 2})
             art = tmp_path / f"sniper_{mode}_art"
             cid = f"cid-sniper-{mode}"
             _mint_card(

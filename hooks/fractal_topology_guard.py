@@ -2223,20 +2223,31 @@ def _run_self_test() -> int:
         })
         assert r6.get("decision") == "allow", r6
 
-        # 7. L2 and worker direct edit src/app.py and swarm add -> allow
-        for lvl in ("L2", "worker"):
-            re_ok = handle_payload({
-                "cwd": cwd,
-                "level": lvl,
-                "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "app.py")}},
-            })
-            rs_ok = handle_payload({
-                "cwd": cwd,
-                "level": lvl,
-                "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
-            })
-            assert re_ok.get("decision") == "allow", f"{lvl} edit: {re_ok}"
-            assert rs_ok.get("decision") == "allow", f"{lvl} swarm: {rs_ok}"
+        # 7. Strict 4-tier default denies L2 direct edit and native swarm add; worker -> allow
+        r7_l2_edit = handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "app.py")}},
+        })
+        r7_l2_swarm = handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
+        })
+        assert r7_l2_edit.get("decision") == "deny", f"L2 edit: {r7_l2_edit}"
+        assert r7_l2_swarm.get("decision") == "deny", f"L2 swarm: {r7_l2_swarm}"
+        re_ok = handle_payload({
+            "cwd": cwd,
+            "level": "worker",
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "app.py")}},
+        })
+        rs_ok = handle_payload({
+            "cwd": cwd,
+            "level": "worker",
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": "w1"}},
+        })
+        assert re_ok.get("decision") == "allow", f"worker edit: {re_ok}"
+        assert rs_ok.get("decision") == "allow", f"worker swarm: {rs_ok}"
 
         # 8. enforce_topology_hook: false via temp repo .ops/fractalpus.json -> allow
         ops_dir = repo / ".ops"
@@ -2281,7 +2292,7 @@ def _run_self_test() -> int:
             "checkpointNum": 2,
         })
         msg9_l2_pc = r9_l2_pc["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert "L2->L3" in msg9_l2_pc and "Mode A" in msg9_l2_pc and "Mode B" in msg9_l2_pc and "verifier" in msg9_l2_pc.lower(), msg9_l2_pc
+        assert "Active caller level is L2 (`org_bus:L3`)" in msg9_l2_pc and "fractalpus bus launch-one --level L3" in msg9_l2_pc and "verifier" in msg9_l2_pc.lower(), msg9_l2_pc
         assert "fractalpus bus launch-one --level L3" in msg9_l2_pc, msg9_l2_pc
         assert handle_payload({
             "cwd": cwd,
@@ -2442,27 +2453,27 @@ def _run_self_test() -> int:
         })
         assert r13_block.get("decision") == "deny", r13_block
 
-        # L2 impulse edit -> advisory injectSteps with terminationBehavior == ""
-        imp_art = Path(td) / "art_l2_imp"
+        # L3 impulse edit -> advisory injectSteps with terminationBehavior == ""
+        imp_art = Path(td) / "art_l3_imp"
         r13_adv = handle_payload({
             "cwd": cwd,
-            "level": "L2",
+            "level": "L3",
             "artifactDirectoryPath": str(imp_art),
             "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "a.py"), "Replacement": "time.sleep(1)"}},
         })
         assert r13_adv.get("terminationBehavior") == "" and "injectSteps" in r13_adv, r13_adv
         assert "[IMPULSE-GATE — CURE THE SOURCE]" in r13_adv["injectSteps"][0]["systemMessage"]["systemMessage"], r13_adv
 
-        # L2 healthy edit stays allow (Codex stays {})
+        # L3 healthy edit stays allow (Codex stays {})
         assert handle_payload({
             "cwd": cwd,
-            "level": "L2",
+            "level": "L3",
             "artifactDirectoryPath": str(imp_art),
             "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "a.py"), "Replacement": "return 42"}},
         }) == {"decision": "allow"}
         assert handle_payload({
             "cwd": cwd,
-            "level": "L2",
+            "level": "L3",
             "artifactDirectoryPath": str(imp_art),
             "tool_name": "edit_file",
             "tool_input": {"Path": str(repo / "src" / "a.py"), "Replacement": "return 42"},
@@ -2488,6 +2499,11 @@ def _run_self_test() -> int:
             }) == {"decision": "allow"}
 
         # 15. L2->L3 sidecar tracker (nudge, delegation unlock, sniper hatch, strict mode)
+        ops_dir.mkdir(parents=True, exist_ok=True)
+        (ops_dir / "fractalpus.json").write_text(
+            json.dumps({"topology": {"l2_enforce_mode": "nudge", "l2_direct_edit_soft_limit": 2}}),
+            encoding="utf-8",
+        )
         nudge_art = Path(td) / "art_l2_nudge"
         assert handle_payload({
             "cwd": cwd,
@@ -2555,7 +2571,7 @@ def _run_self_test() -> int:
         strict_art = Path(td) / "art_l2_strict"
         ops_dir.mkdir(parents=True, exist_ok=True)
         (ops_dir / "fractalpus.json").write_text(
-            json.dumps({"topology": {"l2_enforce_mode": "strict"}}),
+            json.dumps({"topology": {"l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 2}}),
             encoding="utf-8",
         )
         strict_swarm = handle_payload({
@@ -2566,7 +2582,6 @@ def _run_self_test() -> int:
         })
         assert strict_swarm.get("decision") == "deny", strict_swarm
         assert "fractalpus bus launch-one --level L3" in strict_swarm["reason"], strict_swarm
-        assert "invoke_subagent" in strict_swarm["reason"], strict_swarm
         assert handle_payload({
             "cwd": cwd,
             "level": "L2",

@@ -20,6 +20,7 @@ import argparse
 import ast
 import hashlib
 import importlib
+import itertools
 import json
 import os
 import re
@@ -1415,12 +1416,136 @@ def evaluate_crosscheck_gate(
     policy: str = "advisory",
 ) -> tuple[bool, str | None]:
     """Evaluate a behavioral crosscheck result under the configured policy."""
-    if policy != "gate":
+    if policy == "advisory":
         return (True, None)
     verdict = crosscheck_result.get("verdict")
-    if verdict != "no_interaction_in_probes":
-        return (False, f"behavioral crosscheck failed under gate policy: verdict={verdict}")
+    if policy == "gate":
+        if verdict != "no_interaction_in_probes":
+            return (False, f"behavioral crosscheck failed under gate policy: verdict={verdict}")
+        return (True, None)
+    if policy == "gate_p0":
+        if (
+            crosscheck_result.get("p0_conflict") is True
+            or crosscheck_result.get("interaction_detected") is True
+        ):
+            return (False, f"behavioral crosscheck failed under gate_p0 policy: verdict={verdict}")
+        blocking_verdicts = {
+            "interaction_detected",
+            "interaction_found",
+            "conflict",
+            "p0_conflict",
+            "failed",
+            "error",
+            "timeout",
+        }
+        if verdict in blocking_verdicts:
+            return (False, f"behavioral crosscheck failed under gate_p0 policy: verdict={verdict}")
+        allowed_verdicts = {
+            "no_interaction_in_probes",
+            "skipped",
+            "no_probes",
+            "inconclusive",
+            "branch_already_broken",
+        }
+        if verdict in allowed_verdicts:
+            return (True, None)
+        return (False, f"behavioral crosscheck failed under gate_p0 policy: verdict={verdict}")
     return (True, None)
+
+
+_ALLOWED_RANKING_FALLBACK_REASONS: frozenset[str] = frozenset({
+    "single_branch_or_empty",
+    "no_probes",
+    "module_unavailable",
+    "jev_unconfigured_offline",
+    "jev_transport_unavailable",
+    "jev_transport_error",
+    "jev_transport_timeout",
+    "jev_type_error",
+    "ranking_fallback",
+})
+
+
+def _sanitize_ranking_fallback_reason(
+    reason: Any, *, default: str = "ranking_fallback"
+) -> str | None:
+    if reason is None:
+        return None
+    if isinstance(reason, str):
+        cleaned = reason.strip()
+        if cleaned in _ALLOWED_RANKING_FALLBACK_REASONS:
+            return cleaned
+    return default
+
+
+def resolve_jev_live_config(config_path: Path | None = None) -> dict[str, Any]:
+    """Resolve Jev live API configuration metadata without exposing secrets."""
+    cfg_file = config_path if config_path is not None else (Path.home() / ".fractalpus" / "config.json")
+    raw_cfg: dict[str, Any] = {}
+    try:
+        if cfg_file.is_file():
+            loaded = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw_cfg = loaded
+    except Exception:
+        raw_cfg = {}
+
+    jev_section = raw_cfg.get("jev") if isinstance(raw_cfg.get("jev"), dict) else {}
+
+    def _clean_str(val: Any) -> str | None:
+        if isinstance(val, str):
+            s = val.strip()
+            return s if s else None
+        return None
+
+    endpoint = (
+        _clean_str(jev_section.get("endpoint"))
+        or _clean_str(jev_section.get("base_url"))
+        or _clean_str(raw_cfg.get("endpoint"))
+        or _clean_str(raw_cfg.get("base_url"))
+    )
+    model = _clean_str(jev_section.get("model")) or _clean_str(raw_cfg.get("model"))
+
+    env_key = os.environ.get("JEV_API_KEY")
+    if isinstance(env_key, str) and env_key.strip():
+        return {
+            "configured": True,
+            "source": "env",
+            "endpoint": endpoint,
+            "model": model,
+        }
+
+    cfg_key = (
+        _clean_str(jev_section.get("api_key"))
+        or _clean_str(raw_cfg.get("JEV_API_KEY"))
+        or _clean_str(raw_cfg.get("api_key"))
+    )
+    if cfg_key:
+        return {
+            "configured": True,
+            "source": "config",
+            "endpoint": endpoint,
+            "model": model,
+        }
+
+    return {
+        "configured": False,
+        "source": "none",
+        "endpoint": endpoint,
+        "model": model,
+    }
+
+
+def _append_routing_ledger_receipt(repo_root: Path, entry: dict[str, Any]) -> None:
+    """Append a single JSONL routing telemetry receipt (strictly fail-open)."""
+    try:
+        ledger_path = repo_root / ".ops" / "routing_ledger.jsonl"
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(entry, sort_keys=True) + "\n"
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(payload)
+    except Exception:
+        return
 
 
 def _run_behavioral_crosscheck(
@@ -1434,37 +1559,86 @@ def _run_behavioral_crosscheck(
     worktree_root: Path,
     timeout: int,
 ) -> dict[str, Any]:
-    """Invoke behavioral_crosscheck when at least two branches are evaluated."""
+    """Invoke behavioral_crosscheck across all branch pairs when at least two branches are evaluated."""
+    t0 = time.monotonic()
+    jev_cfg = resolve_jev_live_config()
+
+    def _emit_ledger(out: dict[str, Any]) -> None:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        cc_passed, _ = evaluate_crosscheck_gate(out, policy=crosscheck_policy)
+        _append_routing_ledger_receipt(
+            repo_root,
+            {
+                "ts_utc": _utc_now_iso(),
+                "subsystem": "merge_train_crosscheck",
+                "policy": crosscheck_policy,
+                "verdict": out.get("verdict"),
+                "passed": cc_passed,
+                "branch_count": len(branches),
+                "pairs_checked": int(out.get("pairs_checked", 0)),
+                "jev_live": bool(out.get("jev_live", False)),
+                "ranking_mode": str(out.get("ranking_mode", "deterministic_fallback")),
+                "ranking_fallback_reason": _sanitize_ranking_fallback_reason(
+                    out.get("ranking_fallback_reason")
+                ),
+                "latency_ms": latency_ms,
+            },
+        )
+
     if len(branches) < 2:
-        return {
+        out: dict[str, Any] = {
             "enabled": True,
             "verdict": "no_interaction_in_probes",
             "policy": crosscheck_policy,
             "probes_coverage": {"total": 0, "executed": 0, "skipped": 0},
             "note": "single_branch_or_empty",
+            "pairs_checked": 0,
+            "checked_pairs": [],
+            "pair_verdicts": [],
+            "jev_live": False,
+            "ranking_mode": "deterministic_fallback",
+            "ranking_fallback_reason": "single_branch_or_empty",
         }
+        _emit_ledger(out)
+        return out
+
+    probe_cmd = (crosscheck_cmd if crosscheck_cmd is not None else test_cmd) or ""
+    if not probe_cmd.strip():
+        out = {
+            "enabled": True,
+            "verdict": "no_probes",
+            "inconclusive_reason": "empty crosscheck probe command",
+            "policy": crosscheck_policy,
+            "pairs_checked": 0,
+            "checked_pairs": [],
+            "pair_verdicts": [],
+            "jev_live": False,
+            "ranking_mode": "deterministic_fallback",
+            "ranking_fallback_reason": "no_probes",
+        }
+        _emit_ledger(out)
+        return out
+
     try:
         _bc = importlib.import_module("behavioral_crosscheck")
         ProbeSpec = _bc.ProbeSpec
         run_crosscheck = _bc.run_crosscheck
     except (ImportError, AttributeError):
-        return {
+        out = {
             "enabled": True,
             "verdict": "inconclusive_env_error",
             "inconclusive_reason": "behavioral_crosscheck module unavailable",
             "policy": crosscheck_policy,
             "passed": False,
+            "pairs_checked": 0,
+            "checked_pairs": [],
+            "pair_verdicts": [],
+            "jev_live": False,
+            "ranking_mode": "deterministic_fallback",
+            "ranking_fallback_reason": "module_unavailable",
         }
-
-    probe_cmd = (crosscheck_cmd if crosscheck_cmd is not None else test_cmd) or ""
-    if not probe_cmd.strip():
-        return {
-            "enabled": True,
-            "verdict": "inconclusive_env_error",
-            "inconclusive_reason": "empty crosscheck probe command",
-            "policy": crosscheck_policy,
-            "passed": False,
-        }
+        _emit_ledger(out)
+        return out
 
     probes = [
         ProbeSpec(
@@ -1474,18 +1648,178 @@ def _run_behavioral_crosscheck(
             timeout_s=timeout,
         )
     ]
-    res = run_crosscheck(
-        base=base,
-        branch_a=branches[0],
-        branch_b=branches[1],
-        probes=probes,
-        repo_root=repo_root,
-        worktree_root=worktree_root,
-        timeout_s=timeout,
+
+    def _pair_severity_rank(pair_raw: dict[str, Any], pair_passed: bool) -> int:
+        verdict = pair_raw.get("verdict")
+        if (
+            pair_raw.get("p0_conflict") is True
+            or pair_raw.get("interaction_detected") is True
+            or verdict in {"interaction_found", "interaction_detected", "conflict", "p0_conflict"}
+        ):
+            return 0
+        if (
+            not pair_passed
+            or (isinstance(verdict, str) and verdict.startswith("inconclusive_"))
+            or verdict in {"error", "timeout", "failed"}
+        ):
+            return 1
+        if verdict in {"inconclusive", "branch_already_broken", "skipped", "no_probes"}:
+            return 2
+        if verdict == "no_interaction_in_probes":
+            return 3
+        return 2
+
+    pairs = list(itertools.combinations(branches, 2))
+    pair_verdicts: list[dict[str, Any]] = []
+    best_rank: int | None = None
+    best_raw: dict[str, Any] = {}
+
+    for branch_a, branch_b in pairs:
+        call_kwargs: dict[str, Any] = {
+            "base": base,
+            "branch_a": branch_a,
+            "branch_b": branch_b,
+            "probes": probes,
+            "repo_root": repo_root,
+            "worktree_root": worktree_root,
+            "timeout_s": timeout,
+        }
+        pair_fallback_reason: str | None = None
+        try:
+            if jev_cfg["configured"]:
+                try:
+                    pair_res = run_crosscheck(**call_kwargs, jev_rank=True)
+                except TypeError:
+                    pair_fallback_reason = "jev_type_error"
+                    pair_res = run_crosscheck(**call_kwargs)
+                except TimeoutError:
+                    pair_fallback_reason = "jev_transport_timeout"
+                    pair_res = run_crosscheck(**call_kwargs)
+                except (OSError, RuntimeError, ValueError):
+                    pair_fallback_reason = "jev_transport_error"
+                    pair_res = run_crosscheck(**call_kwargs)
+            else:
+                pair_fallback_reason = "jev_unconfigured_offline"
+                pair_res = run_crosscheck(**call_kwargs)
+        except Exception as exc:
+            safe_err = (
+                "jev_transport_timeout"
+                if isinstance(exc, TimeoutError)
+                else "jev_transport_error"
+            )
+            pair_verdicts.append(
+                {
+                    "branch_a": branch_a,
+                    "branch_b": branch_b,
+                    "verdict": "inconclusive_env_error",
+                    "passed": False,
+                    "jev_live": False,
+                    "ranking_mode": "error",
+                    "ranking_fallback_reason": safe_err,
+                }
+            )
+            out = {
+                "enabled": True,
+                "verdict": "inconclusive_env_error",
+                "inconclusive_reason": f"crosscheck invocation failed: {type(exc).__name__}",
+                "policy": crosscheck_policy,
+                "passed": False,
+                "jev_live": False,
+                "ranking_mode": "error",
+                "ranking_fallback_reason": safe_err,
+                "pairs_checked": len(pair_verdicts),
+                "checked_pairs": [list(p) for p in pairs[: len(pair_verdicts)]],
+                "pair_verdicts": pair_verdicts,
+            }
+            _emit_ledger(out)
+            return out
+
+        pair_raw = pair_res if isinstance(pair_res, dict) else {}
+        if not jev_cfg["configured"]:
+            pair_jev_live, pair_ranking_mode, pair_reason = (
+                False,
+                "deterministic_fallback",
+                "jev_unconfigured_offline",
+            )
+        elif pair_fallback_reason is not None:
+            pair_jev_live, pair_ranking_mode, pair_reason = (
+                False,
+                "deterministic_fallback",
+                pair_fallback_reason,
+            )
+        elif pair_raw.get("ranking_source") == "jev_live":
+            pair_jev_live, pair_ranking_mode, pair_reason = True, "jev_live", None
+        else:
+            raw_reason = pair_raw.get("ranking_fallback_reason")
+            safe_reason = (
+                "jev_transport_unavailable"
+                if raw_reason is None or (isinstance(raw_reason, str) and not raw_reason.strip())
+                else _sanitize_ranking_fallback_reason(raw_reason, default="ranking_fallback")
+            )
+            pair_jev_live, pair_ranking_mode, pair_reason = (
+                False,
+                "deterministic_fallback",
+                safe_reason,
+            )
+
+        pair_passed, _ = evaluate_crosscheck_gate(pair_raw, policy=crosscheck_policy)
+        pair_verdicts.append(
+            {
+                "branch_a": branch_a,
+                "branch_b": branch_b,
+                "verdict": pair_raw.get("verdict"),
+                "passed": pair_passed,
+                "jev_live": pair_jev_live,
+                "ranking_mode": pair_ranking_mode,
+                "ranking_fallback_reason": pair_reason,
+            }
+        )
+        rank = _pair_severity_rank(pair_raw, pair_passed)
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best_raw = pair_raw
+
+    safe_keys = (
+        "verdict",
+        "probes_coverage",
+        "p0_conflict",
+        "interaction_detected",
+        "inconclusive_reason",
+        "note",
+        "ranking_source",
     )
-    out = dict(res) if isinstance(res, dict) else {"raw_result": res}
+    out = {k: best_raw[k] for k in safe_keys if k in best_raw}
+    all_live = all(pv["jev_live"] for pv in pair_verdicts)
+    if all_live:
+        agg_jev_live = True
+        agg_ranking_mode = "jev_live"
+        agg_reason: str | None = None
+    else:
+        agg_jev_live = False
+        agg_ranking_mode = "deterministic_fallback"
+        first_reason = next(
+            (
+                pv["ranking_fallback_reason"]
+                for pv in pair_verdicts
+                if pv["ranking_fallback_reason"] is not None
+            ),
+            None,
+        )
+        agg_reason = _sanitize_ranking_fallback_reason(
+            first_reason, default="jev_transport_unavailable"
+        )
+        if agg_reason is None:
+            agg_reason = "jev_transport_unavailable"
+
     out["enabled"] = True
     out["policy"] = crosscheck_policy
+    out["checked_pairs"] = [list(p) for p in pairs]
+    out["pairs_checked"] = len(pairs)
+    out["pair_verdicts"] = pair_verdicts
+    out["jev_live"] = agg_jev_live
+    out["ranking_mode"] = agg_ranking_mode
+    out["ranking_fallback_reason"] = _sanitize_ranking_fallback_reason(agg_reason)
+    _emit_ledger(out)
     return out
 
 
@@ -2564,8 +2898,8 @@ def run_merge_train(
     worktree_root: Path | None = None,
     repo_root: Path | None = None,
     timeout: int = 300,
-    crosscheck: bool = False,
-    crosscheck_policy: str = "advisory",
+    crosscheck: bool | None = None,
+    crosscheck_policy: str | None = None,
     crosscheck_cmd: str | None = None,
     astra_audit: bool = False,
     astra_policy: str | None = None,
@@ -2577,6 +2911,13 @@ def run_merge_train(
 
     if not branch_list:
         raise ValueError("At least one branch must be supplied via --branches.")
+
+    effective_crosscheck = (len(branch_list) >= 2) if crosscheck is None else bool(crosscheck)
+    effective_crosscheck_policy = (
+        ("gate_p0" if len(branch_list) >= 2 else "advisory")
+        if crosscheck_policy is None
+        else crosscheck_policy
+    )
 
     raw_root = (repo_root or Path.cwd()).resolve()
     top_proc = _run_git(["rev-parse", "--show-toplevel"], cwd=raw_root, check=False)
@@ -2616,7 +2957,7 @@ def run_merge_train(
         "crosscheck_result": {
             "enabled": False,
             "verdict": "skipped",
-            "policy": crosscheck_policy,
+            "policy": effective_crosscheck_policy,
         },
         "astra_audit_result": _default_astra_audit_result(
             enabled=bool(astra_cfg.get("enabled", False)),
@@ -2680,8 +3021,8 @@ def run_merge_train(
                 timeout=timeout,
                 created_refs=created_refs,
                 created_wts=created_wts,
-                crosscheck=crosscheck,
-                crosscheck_policy=crosscheck_policy,
+                crosscheck=effective_crosscheck,
+                crosscheck_policy=effective_crosscheck_policy,
                 crosscheck_cmd=crosscheck_cmd,
                 astra_cfg=astra_cfg,
                 branch_shas=branch_shas,
@@ -2794,8 +3135,9 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--repo-root", type=Path, default=None, help="Target git repository root (default: cwd).")
     run_p.add_argument("--receipt-out", type=Path, default=None, help="Optional file path to write JSON receipt atomically.")
     run_p.add_argument("--timeout", type=int, default=300, help="Per-command timeout in seconds (default: 300).")
-    run_p.add_argument("--crosscheck", action="store_true", default=False, help="Run behavioral crosscheck between merged branches.")
-    run_p.add_argument("--crosscheck-policy", choices=("advisory", "gate"), default="advisory", help="Policy for behavioral crosscheck verdicts (default: advisory).")
+    run_p.add_argument("--crosscheck", action="store_true", default=None, help="Run behavioral crosscheck between merged branches (default: enabled for 2+ branches).")
+    run_p.add_argument("--no-crosscheck", dest="crosscheck", action="store_false", help="Disable behavioral crosscheck even for 2+ branches.")
+    run_p.add_argument("--crosscheck-policy", choices=("advisory", "gate", "gate_p0"), default=None, help="Policy for behavioral crosscheck verdicts (default: gate_p0 for 2+ branches, advisory otherwise).")
     run_p.add_argument("--crosscheck-cmd", default=None, help="Optional probe command override for behavioral crosscheck.")
     run_p.add_argument("--astra-audit", action="store_true", default=False, help="Run post-test/crosscheck System-2 Astra audit pass.")
     run_p.add_argument("--astra-policy", choices=("gate", "warn", "off"), default=None, help="Policy for System-2 Astra audit (default: gear-dependent).")

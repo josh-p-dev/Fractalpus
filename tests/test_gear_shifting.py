@@ -1,0 +1,157 @@
+"""Unit tests for automatic transmission gear shifting (Epic E / #181)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import fractalpus_cli  # noqa: E402
+import gear_shifting as gs  # noqa: E402
+
+
+def _base_cfg() -> dict:
+    return {
+        "banned_models": {
+            "universal_substrings": ["carbon", "claude", "opus"],
+            "child_only_substrings": ["neon-high"],
+        },
+        "gear_state": {
+            "default": "cruise",
+            "min_gear": "eco",
+            "max_gear": "high",
+            "scopes": {},
+        },
+        "gears": json.loads(json.dumps(gs.DEFAULT_GEARS)),
+    }
+
+
+def test_default_gears_schema() -> None:
+    assert tuple(gs.DEFAULT_GEARS.keys()) == ("eco", "cruise", "high", "overdrive")
+    for name, gdef in gs.DEFAULT_GEARS.items():
+        assert set(gs.MODEL_TIERS).issubset(gdef["models"].keys()), name
+        assert len(gdef["intelligence_range"]) == 2
+        assert "shift_up_when" in gdef
+        assert "shift_down_when" in gdef
+        assert isinstance(gdef["max_escalation_pct"], int)
+        assert gdef["rationale"].strip()
+
+
+def test_scope_precedence_slot_gt_epic_gt_path_gt_org() -> None:
+    cfg = _base_cfg()
+    cfg["gear_state"]["scopes"] = {
+        "path:scripts/**": {"gear": "eco", "min_gear": "eco", "max_gear": "high"},
+        "epic:180": {"gear": "high", "min_gear": "eco", "max_gear": "high"},
+        "slot:l2_w85e_gears": {"gear": "overdrive", "min_gear": "cruise", "max_gear": "overdrive"},
+    }
+    res_org = gs.resolve_gear(cfg)
+    assert res_org["scope"] == "org"
+    assert res_org["gear"] == "cruise"
+
+    res_path = gs.resolve_gear(cfg, path="scripts/gear_shifting.py")
+    assert res_path["scope"] == "path:scripts/**"
+    assert res_path["gear"] == "eco"
+
+    res_epic = gs.resolve_gear(cfg, epic=180, path="scripts/gear_shifting.py")
+    assert res_epic["scope"] == "epic:180"
+    assert res_epic["gear"] == "high"
+
+    res_slot = gs.resolve_gear(cfg, slot="l2_w85e_gears", epic=180, path="scripts/gear_shifting.py")
+    assert res_slot["scope"] == "slot:l2_w85e_gears"
+    assert res_slot["gear"] == "overdrive"
+
+
+def test_envelope_clamp_and_explicit_override() -> None:
+    cfg = _base_cfg()
+    # Autonomous shift above max_gear is clamped to high.
+    clamped = gs.resolve_gear(cfg, requested_gear="overdrive", override=False)
+    assert clamped["gear"] == "high"
+    assert clamped["clamped"] is True
+    assert clamped["reason"] == "autonomous_shift_clamped"
+
+    # Explicit human override bypasses envelope clamp.
+    overridden = gs.resolve_gear(cfg, requested_gear="overdrive", override=True)
+    assert overridden["gear"] == "overdrive"
+    assert overridden["clamped"] is False
+    assert overridden["override"] is True
+    assert overridden["reason"] == "explicit_override"
+
+
+def test_banned_models_hard_clamp() -> None:
+    cfg = _base_cfg()
+    cfg["gears"]["high"]["models"]["l1"].append("claude-opus-4")
+    cfg["gears"]["high"]["models"]["l2"].append("gemini-4-neon-high")
+    cfg["gears"]["high"]["models"]["l0"].append("gemini-4-neon-high")
+
+    res = gs.resolve_gear(cfg, requested_gear="high", override=True)
+    assert "claude-opus-4" not in res["models"]["l1"]
+    assert "gemini-4-neon-high" not in res["models"]["l2"]
+    # child_only_substrings allows neon-high on l0
+    assert "gemini-4-neon-high" in res["models"]["l0"]
+    assert "claude-opus-4" in res["dropped_banned"]["l1"]
+    assert "gemini-4-neon-high" in res["dropped_banned"]["l2"]
+
+
+def test_ledger_audit_logging(tmp_path: Path) -> None:
+    cfg = _base_cfg()
+    ledger = tmp_path / ".ops" / "routing_ledger.jsonl"
+    receipt = gs.apply_gear_set(
+        cfg,
+        gear="overdrive",
+        scope="epic:180",
+        override=True,
+        actor_slot="human",
+        reason="hard sprint",
+        ledger_path=ledger,
+    )
+    assert receipt["to_gear"] == "overdrive"
+    assert receipt["max_gear"] == "overdrive"
+    lines = ledger.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    entry = json.loads(lines[0])
+    assert entry["event"] == "gear_shift"
+    assert entry["actor_slot"] == "human"
+    assert entry["scope"] == "epic:180"
+    assert entry["from_gear"] == "cruise"
+    assert entry["to_gear"] == "overdrive"
+    assert entry["reason"] == "hard sprint"
+    assert entry["jev_status"] == "override"
+    assert "timestamp" in entry
+
+
+def test_cli_gear_set_and_show(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cfg_path = tmp_path / ".ops" / "fractalpus.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(_base_cfg()), encoding="utf-8")
+
+    rc = fractalpus_cli.main([
+        "gear", "set", "high",
+        "--scope", "epic:180",
+        "--min-gear", "eco",
+        "--max-gear", "high",
+        "--config", str(cfg_path),
+        "--json",
+    ])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["scope"] == "epic:180"
+    assert out["to_gear"] == "high"
+
+    rc2 = fractalpus_cli.main([
+        "gear", "show",
+        "--scope", "epic:180",
+        "--config", str(cfg_path),
+        "--json",
+    ])
+    assert rc2 == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["gear"] == "high"
+    assert shown["scope"] == "epic:180"
+    assert shown["min_gear"] == "eco"
+    assert shown["max_gear"] == "high"

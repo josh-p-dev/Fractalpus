@@ -105,17 +105,25 @@ def test_failing_pr_fetches_compact_excerpt_and_routes_to_owning_l1() -> None:
 
 
 def test_second_failure_triggers_two_strike_escalation_to_l0() -> None:
+    attempt_urls = iter(
+        [
+            "https://github.com/org/repo/actions/runs/555/job/1",
+            "https://github.com/org/repo/actions/runs/556/job/2",
+        ]
+    )
+
     def fake_runner(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
         if cmd[:3] == ["gh", "pr", "view"]:
             payload = {
                 "number": 301,
                 "state": "OPEN",
                 "headRefName": "feat/flaky",
+                "headRefOid": "abc123",
                 "statusCheckRollup": [
                     {
                         "name": "ci-check",
                         "conclusion": "FAILURE",
-                        "detailsUrl": "https://github.com/org/repo/actions/runs/555/job/1",
+                        "detailsUrl": next(attempt_urls),
                     }
                 ],
             }

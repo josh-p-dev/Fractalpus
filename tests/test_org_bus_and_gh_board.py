@@ -171,6 +171,8 @@ def test_org_bus_launch_one_happy_path_and_repo_root_project_id(
 
     def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
         calls.append((method, payload))
+        if method == "UpdateConversation":
+            return {"ok": True}
         assert method == "CreateConversation"
         return {
             "conversation": {
@@ -222,14 +224,19 @@ def test_org_bus_launch_one_happy_path_and_repo_root_project_id(
     assert rc == 0
 
     # Mocked RPC received expected payload resolved from --repo-root/.ops/fractalpus.json
-    assert len(calls) == 1
-    method, payload = calls[0]
+    create_calls = [(m, p) for m, p in calls if m == "CreateConversation"]
+    assert len(create_calls) == 1
+    method, payload = create_calls[0]
     assert method == "CreateConversation"
     assert payload["projectId"] == "proj-from-repo-root"
     assert payload["title"] == "L2-QA: Tests"
     assert payload["model"] == "gemini-helium-high"
     assert payload["tags"] == ["l2", "qa"]
     assert payload["prompt"] == [{"text": "/swarm\n# Task\nDo work.\n"}]
+    pin_calls = [(m, p) for m, p in calls if m == "UpdateConversation"]
+    assert len(pin_calls) == 1
+    assert pin_calls[0][1]["annotations"]["pinned"] is False
+    assert pin_calls[0][1]["annotations"]["archived"] is False
 
     # Registry JSON updated atomically with conversation_id & PCP metadata
     reg_data = json.loads(registry.read_text(encoding="utf-8"))
@@ -277,6 +284,8 @@ def test_org_bus_launch_one_gh_issue_binding_and_no_gh_issue(
     called = {"count": 0}
 
     def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if method == "UpdateConversation":
+            return {"ok": True}
         called["count"] += 1
         return {"conversation": {"id": f"cid-{called['count']}", "model": payload["model"]}}
 
@@ -368,6 +377,8 @@ def test_org_bus_launch_manifest_skips_active_and_persists(
     calls: list[dict[str, Any]] = []
 
     def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if method == "UpdateConversation":
+            return {"ok": True}
         calls.append(payload)
         return {"conversation": {"id": "cid-new-2", "model": payload["model"], "state": {"runState": "RUNNING"}}}
 
@@ -442,6 +453,8 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
     rpc_calls: list[dict[str, Any]] = []
 
     def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if method == "UpdateConversation":
+            return {"ok": True}
         rpc_calls.append(payload)
         return {"conversation": {"id": f"cid-m-{len(rpc_calls)}", "model": payload["model"]}}
 
@@ -594,7 +607,11 @@ def test_org_bus_peer_swarm_anti_poaching_and_anti_hogging(
     monkeypatch.setattr(
         org_bus,
         "call_cs",
-        lambda method, payload: (rpc_calls.append(payload) or {"conversation": {"id": f"cid-p-{len(rpc_calls)}", "model": payload["model"]}}),
+        lambda method, payload: (
+            {"ok": True}
+            if method == "UpdateConversation"
+            else (rpc_calls.append(payload) or {"conversation": {"id": f"cid-p-{len(rpc_calls)}", "model": payload["model"]}})
+        ),
     )
 
     def _argv(issue_num: str, extra: list[str] | None = None) -> list[str]:
@@ -876,11 +893,25 @@ def test_org_bus_retire_archives_and_is_idempotent(
             }
         ),
     )
+    # Default retire archives AND unpins (and stays idempotent on prefix/tag)
     monkeypatch.setattr(sys, "argv", ["org_bus.py", "retire", "--conversation-id", "cid-ret-1"])
     assert org_bus.main() == 0
     receipt2 = json.loads(capsys.readouterr().out)
     assert receipt2["new_title"] == "[SHIFT-ENDED] L2-QA: Tests"
-    assert receipt2["archived"] is False
+    assert receipt2["archived"] is True
+    assert calls[1][1]["annotations"]["pinned"] is False
+    assert calls[1][1]["annotations"]["archived"] is True
+    assert calls[1][1]["annotations"]["tags"] == ["l2", "shift-ended"]
+
+    # Explicit --no-archive keeps archived=False while still unpinning
+    calls.clear()
+    monkeypatch.setattr(sys, "argv", ["org_bus.py", "retire", "--conversation-id", "cid-ret-1", "--no-archive"])
+    assert org_bus.main() == 0
+    receipt3 = json.loads(capsys.readouterr().out)
+    assert receipt3["new_title"] == "[SHIFT-ENDED] L2-QA: Tests"
+    assert receipt3["archived"] is False
+    assert calls[1][1]["annotations"]["pinned"] is False
+    assert calls[1][1]["annotations"]["archived"] is False
     assert calls[1][1]["annotations"]["tags"] == ["l2", "shift-ended"]
 
 
@@ -1277,6 +1308,8 @@ def test_org_bus_launch_one_l3_inheritance_and_l4_reject(
     calls: list[dict[str, Any]] = []
 
     def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if method == "UpdateConversation":
+            return {"ok": True}
         calls.append(payload)
         return {"conversation": {"id": f"cid-l3-{len(calls)}", "model": payload["model"]}}
 
@@ -1369,6 +1402,8 @@ def test_org_bus_launch_manifest_parent_cid_and_l4_reject(
     calls: list[dict[str, Any]] = []
 
     def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if method == "UpdateConversation":
+            return {"ok": True}
         calls.append(payload)
         return {"conversation": {"id": f"cid-mc-{len(calls)}", "model": payload["model"]}}
 
@@ -1669,7 +1704,11 @@ def test_org_bus_worktree_central_shift_card_indexing(
     monkeypatch.setattr(
         org_bus,
         "call_cs",
-        lambda method, payload: {"conversation": {"id": "cid-wt-1", "model": payload["model"]}},
+        lambda method, payload: (
+            {"ok": True}
+            if method == "UpdateConversation"
+            else {"conversation": {"id": "cid-wt-1", "model": payload["model"]}}
+        ),
     )
     monkeypatch.setattr(
         sys,

@@ -14,7 +14,7 @@
       </p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-8b5cf6.svg" /></a>
-        <img alt="Version: 1.5.3" src="https://img.shields.io/badge/version-1.5.3-a855f7.svg" />
+        <img alt="Version: 1.6.0" src="https://img.shields.io/badge/version-1.6.0-a855f7.svg" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-22d3ee.svg" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-34d399.svg" />
         <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-c084fc.svg" /></a>
@@ -24,7 +24,7 @@
         <a href="docs/ARCHITECTURE.md">Architecture</a> &middot;
         <a href="#control-plane--cross-harness-triad">Control Plane</a> &middot;
         <a href="#closed-loop-rsi-flywheel">RSI Flywheel</a> &middot;
-        <a href="#16-command-cli-reference">CLI</a> &middot;
+        <a href="#17-command-cli-reference">CLI</a> &middot;
         <a href="#14-bundled-skills">Skills</a> &middot;
         <a href="docs/AGENT-SETUP.md">Agent Setup</a>
       </p>
@@ -154,7 +154,7 @@ Route cheap roles cleanly via `models.role_overrides` (default maps `chief_of_st
 
 ## Control Plane & Cross-Harness Triad
 
-Everything staged in `1.4.0` is now **shipped in `1.5.3`**, pairing the core Python control plane with the optional **Cross-Harness Triad** and Rust-backed **`fractalpus-cul`** telemetry lab:
+Everything staged in `1.4.0` is now **shipped in `1.6.0`**, pairing the core Python control plane with the optional **Cross-Harness Triad** and Rust-backed **`fractalpus-cul`** telemetry lab:
 
 <p align="center">
   <img src="assets/cross-harness-triad-animated.svg" alt="Fractalpus Optional Cross-Harness Triad" width="100%" /><br/>
@@ -166,9 +166,9 @@ Everything staged in `1.4.0` is now **shipped in `1.5.3`**, pairing the core Pyt
   <sub><em><code>fractalpus-cul</code>: Rust-backed causal trace replay &amp; verification lab (<a href="docs/cul/README.md"><code>docs/cul/README.md</code></a>).</em></sub>
 </p>
 
-| Capability | Config Section (`fractalpus.config.json`) | Status in `1.5.3` (from `1.4.0` baseline) |
+| Capability | Config Section (`fractalpus.config.json`) | Status in `1.6.0` (from `1.4.0` baseline) |
 | :--- | :--- | :--- |
-| **Native CLI & `/l3` Skill Parity** | `topology`, `github` | **Shipped** — 16 CLI commands, 14 skills, strict 4-tier lock ([`docs/wave11_cli.md`](docs/wave11_cli.md)) |
+| **Native CLI & `/l3` Skill Parity** | `topology`, `github` | **Shipped** — 17 CLI commands, 14 skills, strict 4-tier lock ([`docs/wave11_cli.md`](docs/wave11_cli.md)) |
 | **Swarm RSI Cockpit & Depth Tree** | `shift_budgets` | **Shipped** — `fractalpus metrics --markdown\|--json` (plus HTML cockpit via `rsi_metrics.py --format html`), `fractalpus bus status --tree`, self-healing `fractalpus board audit` |
 | **Self-Contained Wheel Packaging** | `schema_version: "1.0"` | **Shipped** — `fractalpus/` namespace, bundled `_plugin_root/`, `share/fractalpus/{hooks,scripts}`, and `share/fractalpus/assets/logo.svg` data files |
 | **Supervisor & Stall Recovery** | `supervisor` (`stall_seconds`, `loop_threshold`, `max_restarts`, `restart_policy`, `auto_escalate_model`) | **Shipped** — `scripts/org_bus_supervisor.py` &amp; `fractalpus top` |
@@ -183,10 +183,10 @@ Everything staged in `1.4.0` is now **shipped in `1.5.3`**, pairing the core Pyt
 
 <p align="center">
   <img src="assets/rsi-flywheel-animated.svg" alt="Fractalpus Closed-Loop RSI Flywheel" width="100%" /><br/>
-  <sub><em>Observe friction &rarr; Diagnose (Programs vs. Intelligence) &rarr; Patch with receipts &rarr; Verify compounding ROI.</em></sub>
+  <sub><em>6-stage causal ladder: <code>DETECTED &rarr; DECIDED &rarr; ENFORCED &rarr; TRANSFERRED &rarr; REPLICATED &rarr; ACCELERATED</code> — with preregistered <code>revert</code> enforcement.</em></sub>
 </p>
 
-Every shift feeds measured telemetry back into `scripts/rsi_metrics.py`, `scripts/graveyard_graph.py`, and `scripts/rsi_propose.py` — turning real failures into durable guardrails and lower token waste on the next run.
+Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_graph.py`, and `scripts/rsi_propose.py`, tracked strictly at its highest receipt-backed stage on the 6-stage causal ladder (**`DETECTED -> DECIDED -> ENFORCED -> TRANSFERRED -> REPLICATED -> ACCELERATED`**; see [`docs/META_RSI_VITALS.md`](docs/META_RSI_VITALS.md)). Synthetic harness results are distinguished from live production runs (`unit_verified != live_verified`), and preregistered **`revert`** enforcement rolls back any policy change when held-out benchmarks return negative or ceiling outcomes (`wrong_effects > 0`, `ContaminationError`, `safety_envelope_unchanged != True`, or regression vs. `cold_start`; see [`docs/RSI_WAVE11_TRANSFER.md`](docs/RSI_WAVE11_TRANSFER.md)).
 
 ---
 
@@ -203,7 +203,7 @@ Every shift feeds measured telemetry back into `scripts/rsi_metrics.py`, `script
 
 ---
 
-## 16-Command CLI Reference
+## 17-Command CLI Reference
 
 | Command | Key Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
@@ -218,10 +218,11 @@ Every shift feeds measured telemetry back into `scripts/rsi_metrics.py`, `script
 | `fractalpus metrics` | `--ops-dir <dir>`, `--json`, `--markdown`, `--out <path>` | Swarm RSI metrics & depth/verifier telemetry aggregator (`--format html` via `rsi_metrics.py`) |
 | `fractalpus models` | `set` (`--l0`..`--l3-subagent`, `--worker`, `--ban`), `show` | Atomically update or inspect effective model tiers, overrides, and bans |
 | `fractalpus preset` | `[name]`, `--list`, `--repo <dir>`, `--config <path>` | List or apply `balanced`, `frontier-heavy`, or `budget-fast` presets |
-| `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version (`1.5.3`), install mode, repo schema, and conflicts |
+| `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version (`1.6.0`), install mode, repo schema, and conflicts |
 | `fractalpus top` | `--ops-dir <dir>`, `--json` | Live supervisor & stall-recovery dashboard backed by `org_bus_supervisor.py` |
 | `fractalpus train` | `run --crosscheck [--crosscheck-policy {advisory,gate}] [--crosscheck-cmd <cmd>]` | Merge-train execution with optional 4-variant behavioral crosscheck ([`docs/wave11_cli.md`](docs/wave11_cli.md)) |
 | `fractalpus upgrade` | `--repo <dir>`, `--from-github`, `--ref main`, `--auto-upgrade`, `--all-repos`, `--dry-run`, `--json` | Pull upstream updates, update `.ops/fractalpus.lock.json`, migrate fleet |
+| `fractalpus vitals` | `[--assert-live]`, `[--strict-advisory]`, `[--json]`, `[--repo-root <path>]`, `[--config <path>]` | Organizational vitals and anti-dormancy checker backed by `scripts/org_vitals.py` ([`docs/META_RSI_VITALS.md`](docs/META_RSI_VITALS.md)) |
 | `fractalpus watch` | `<subcmd>` | Standing evidence watch and idempotent wake CLI backed by `jev_watch` (exits `0` clean, `1` error/`jev_watch` unavailable/`budget_exhausted`, `2` invalid args) |
 
 ### GitHub Issues Workflow

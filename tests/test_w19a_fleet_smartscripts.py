@@ -229,7 +229,9 @@ def test_dry_run_and_receipt_schema_zero_tokens(tmp_path: Path, skill_id: str) -
 # ---------------------------------------------------------------------------
 
 
-def test_live_execution_all_six_rituals(tmp_path: Path) -> None:
+def test_live_execution_all_six_rituals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store_dir = tmp_path / "store"
     repo = _init_git_sandbox(tmp_path, branch="feat/live-rituals")
 
@@ -247,25 +249,89 @@ def test_live_execution_all_six_rituals(tmp_path: Path) -> None:
     done_file = repo / ".ops" / "done.json"
     done_file.write_text(json.dumps({"status": "done", "lane_id": "lane-19a"}), encoding="utf-8")
 
+    recorded_cmds: list[list[str]] = []
+    issue_counter = 100
+
+    def _stub_run_cmd(
+        argv: list[str], *, cwd: Path, timeout_s: float = 60.0
+    ) -> tuple[int, str, str]:
+        nonlocal issue_counter
+        recorded_cmds.append(list(argv))
+        if argv[:3] == ["gh", "issue", "create"]:
+            issue_counter += 1
+            return 0, f"https://github.com/org/repo/issues/{issue_counter}\n", ""
+        if argv[:3] == ["gh", "sub-issue", "add"]:
+            return 0, "", ""
+        if argv[-3:] == ["board", "audit", "--json"]:
+            return 0, json.dumps({"p0_count": 0}), ""
+        if argv[:3] == ["git", "rev-parse", "--abbrev-ref"]:
+            return 0, "feat/live-rituals\n", ""
+        if argv[:3] == ["git", "rev-parse", "HEAD"]:
+            return 0, "abc1234\n", ""
+        if argv[:3] == ["git", "status", "--porcelain"]:
+            return 0, "", ""
+        return 0, "ok\n", ""
+
+    monkeypatch.setattr("fractalpus.smartscripts.fleet_ops._run_cmd", _stub_run_cmd)
+
     per_skill_inputs: dict[str, dict[str, Any]] = {
         "merge-closeout": {"repo_root": str(repo), "ci_status_file": str(ci_file), "pr_number": 42},
         "ci-unblock": {"repo_root": str(repo), "log_path": str(log_file), "run_id": "12345"},
-        "seed-epic-tree": {"repo_root": str(repo), "epic_title": "W19A Epic", "sub_issues": ["a", "b"]},
-        "retire-and-prune": {"repo_root": str(repo), "lane_id": "lane-19a", "done_json_path": str(done_file), "conversation_id": "conv-19a"},
+        "seed-epic-tree": {
+            "repo_root": str(repo),
+            "epic_title": "W19A Epic",
+            "sub_issue_titles": ["sub-a", "sub-b"],
+        },
+        "retire-and-prune": {
+            "repo_root": str(repo),
+            "lane_id": "lane-19a",
+            "done_json_path": str(done_file),
+            "conversation_id": "conv-19a",
+        },
         "pre-pr-verify": {"repo_root": str(repo)},
         "shift-rotate": {"repo_root": str(repo), "handoff_file": str(handoff_file)},
     }
 
+    per_skill_cmds: dict[str, list[list[str]]] = {}
     for skill_id in FLEET_SKILL_IDS:
+        start_idx = len(recorded_cmds)
         receipt = run_fleet_script(
             skill_id,
             inputs=per_skill_inputs[skill_id],
             store_dir=store_dir,
-            dry_run=True,
+            dry_run=False,
         )
         assert receipt.success is True, f"{skill_id} failed: {receipt.error_details}"
         assert receipt.tokens_used == 0
         assert receipt.hit_or_miss == "hit"
+        assert receipt.execution_mode == "system1"
+        per_skill_cmds[skill_id] = recorded_cmds[start_idx:]
+        assert per_skill_cmds[skill_id], f"{skill_id} did not invoke any commands"
+
+    # Verify ordering & key commands for seed-epic-tree
+    seed_cmds = per_skill_cmds["seed-epic-tree"]
+    assert seed_cmds[0][:3] == ["gh", "issue", "create"]
+    assert seed_cmds[1][:3] == ["gh", "issue", "create"]
+    assert seed_cmds[2][:3] == ["gh", "sub-issue", "add"]
+    assert seed_cmds[3][:3] == ["gh", "issue", "create"]
+    assert seed_cmds[4][:3] == ["gh", "sub-issue", "add"]
+    assert seed_cmds[-1][-3:] == ["board", "audit", "--json"]
+
+    # Verify failure propagation when a live command fails
+    def _failing_cmd(
+        argv: list[str], *, cwd: Path, timeout_s: float = 60.0
+    ) -> tuple[int, str, str]:
+        return 1, "", "simulated command failure"
+
+    monkeypatch.setattr("fractalpus.smartscripts.fleet_ops._run_cmd", _failing_cmd)
+    fail_receipt = run_fleet_script(
+        "ci-unblock",
+        inputs=per_skill_inputs["ci-unblock"],
+        store_dir=store_dir,
+        dry_run=False,
+    )
+    assert fail_receipt.success is False
+    assert fail_receipt.tokens_used == 0
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +438,193 @@ def test_cli_fleet_run_pre_pr_verify_dry_run(capsys: pytest.CaptureFixture[str])
     assert exit_code == 0
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
+    assert payload["success"] is True
+    assert payload["execution_mode"] == "dry_run"
+    assert payload["tokens_used"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression tests (a)-(f)
+# ---------------------------------------------------------------------------
+
+
+def test_regression_conflicting_sandbox_and_repo_root(tmp_path: Path) -> None:
+    store_dir = tmp_path / "store"
+    repo_a = _init_git_sandbox(tmp_path / "a")
+    repo_b = _init_git_sandbox(tmp_path / "b")
+    with pytest.raises(ValueError, match="conflicts with sandbox"):
+        run_fleet_script(
+            "pre-pr-verify",
+            inputs={"repo_root": str(repo_a)},
+            sandbox=repo_b,
+            store_dir=store_dir,
+            dry_run=True,
+        )
+
+
+def test_regression_failed_done_json_and_malformed_board_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store_dir = tmp_path / "store"
+    repo = _init_git_sandbox(tmp_path, branch="feat/reg-b")
+
+    # 1. Failed DONE.json status in retire-and-prune
+    done_file = repo / ".ops" / "done.json"
+    done_file.write_text(json.dumps({"status": "failed", "lane_id": "lane-b"}), encoding="utf-8")
+    retire_receipt = run_fleet_script(
+        "retire-and-prune",
+        inputs={
+            "repo_root": str(repo),
+            "lane_id": "lane-b",
+            "done_json_path": str(done_file),
+            "conversation_id": "conv-b",
+        },
+        store_dir=store_dir,
+        dry_run=True,
+    )
+    assert retire_receipt.success is False
+    assert retire_receipt.tokens_used == 0
+
+    # 2. Malformed board audit JSON in seed-epic-tree
+    def _malformed_audit_cmd(
+        argv: list[str], *, cwd: Path, timeout_s: float = 60.0
+    ) -> tuple[int, str, str]:
+        if argv[:3] == ["gh", "issue", "create"]:
+            return 0, "https://github.com/org/repo/issues/1\n", ""
+        if argv[-3:] == ["board", "audit", "--json"]:
+            return 0, "{not-valid-json", ""
+        return 0, "ok\n", ""
+
+    monkeypatch.setattr("fractalpus.smartscripts.fleet_ops._run_cmd", _malformed_audit_cmd)
+    seed_receipt = run_fleet_script(
+        "seed-epic-tree",
+        inputs={"repo_root": str(repo), "epic_title": "Epic B", "sub_issue_titles": []},
+        store_dir=store_dir,
+        dry_run=False,
+    )
+    assert seed_receipt.success is False
+    assert seed_receipt.tokens_used == 0
+
+
+def test_regression_merge_closeout_head_sha_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store_dir = tmp_path / "store"
+    repo = _init_git_sandbox(tmp_path, branch="feat/sha-mismatch")
+    ci_file = repo / ".ops" / "ci_status.json"
+    ci_file.write_text(json.dumps({"ci_green": True}), encoding="utf-8")
+
+    recorded: list[list[str]] = []
+
+    def _sha_mismatch_cmd(
+        argv: list[str], *, cwd: Path, timeout_s: float = 60.0
+    ) -> tuple[int, str, str]:
+        recorded.append(list(argv))
+        if argv[:3] == ["git", "rev-parse", "HEAD"]:
+            return 0, "cafebabe\n", ""
+        return 0, "ok\n", ""
+
+    monkeypatch.setattr("fractalpus.smartscripts.fleet_ops._run_cmd", _sha_mismatch_cmd)
+    receipt = run_fleet_script(
+        "merge-closeout",
+        inputs={
+            "repo_root": str(repo),
+            "ci_status_file": str(ci_file),
+            "pr_number": 99,
+            "expected_head_sha": "deadbeef",
+        },
+        store_dir=store_dir,
+        dry_run=False,
+    )
+    assert receipt.success is False
+    assert receipt.tokens_used == 0
+    assert not any(cmd[:3] == ["gh", "pr", "merge"] for cmd in recorded)
+
+
+def test_regression_seed_epic_tree_child_creation_and_partial_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store_dir = tmp_path / "store"
+    repo = _init_git_sandbox(tmp_path, branch="feat/partial-seed")
+    recorded: list[list[str]] = []
+    create_calls = 0
+
+    def _partial_fail_cmd(
+        argv: list[str], *, cwd: Path, timeout_s: float = 60.0
+    ) -> tuple[int, str, str]:
+        nonlocal create_calls
+        recorded.append(list(argv))
+        if argv[:3] == ["gh", "issue", "create"]:
+            create_calls += 1
+            if create_calls <= 2:
+                return 0, f"https://github.com/org/repo/issues/{create_calls}\n", ""
+            return 1, "", "rate limit on child-2"
+        if argv[:3] == ["gh", "sub-issue", "add"]:
+            return 0, "", ""
+        return 0, "ok\n", ""
+
+    monkeypatch.setattr("fractalpus.smartscripts.fleet_ops._run_cmd", _partial_fail_cmd)
+    receipt = run_fleet_script(
+        "seed-epic-tree",
+        inputs={
+            "repo_root": str(repo),
+            "epic_title": "Epic Partial",
+            "sub_issue_titles": ["child-1", "child-2"],
+        },
+        store_dir=store_dir,
+        dry_run=False,
+    )
+    assert receipt.success is False
+    assert receipt.tokens_used == 0
+    assert any(cmd[:3] == ["gh", "sub-issue", "add"] for cmd in recorded)
+    assert not any(cmd[-3:] == ["board", "audit", "--json"] for cmd in recorded)
+
+
+def test_regression_incomplete_builtin_materialization_recovery(tmp_path: Path) -> None:
+    store_dir = tmp_path / "store"
+    materialize_fleet_scripts(store_dir, skill_ids=["pre-pr-verify"])
+    store = SmartScriptStore(store_dir=store_dir)
+    _manifest, _manifest_path, script_path = store.load_manifest("pre-pr-verify", version=1)
+    script_path.unlink()
+    assert not script_path.exists()
+
+    repo = _init_git_sandbox(tmp_path, branch="feat/rematerialize")
+    receipt = run_fleet_script(
+        "pre-pr-verify",
+        inputs={"repo_root": str(repo)},
+        store_dir=store_dir,
+        dry_run=True,
+    )
+    assert receipt.success is True, receipt.error_details
+    assert receipt.tokens_used == 0
+    assert script_path.is_file()
+
+
+def test_regression_cli_healing_with_default_flag_hints_and_dependent_dry_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fractalpus.smartscripts.__main__ import main
+
+    store_dir = tmp_path / "store"
+    spec = get_fleet_catalog()["pre-pr-verify"]
+    assert spec.default_flag_hints
+
+    # Dependent-step dry_run preview via CLI
+    exit_code = main(
+        [
+            "fleet",
+            "run",
+            "pre-pr-verify",
+            "--store-dir",
+            str(store_dir),
+            "--dry-run",
+            "--json",
+            "--input",
+            "repo_root=.",
+        ]
+    )
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
     assert payload["success"] is True
     assert payload["execution_mode"] == "dry_run"
     assert payload["tokens_used"] == 0

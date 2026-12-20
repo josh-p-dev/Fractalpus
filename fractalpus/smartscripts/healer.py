@@ -637,23 +637,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     merged_hints: dict[str, str] = {}
-    repair_callback: RepairStrategy | None = None
-    try:
-        from fractalpus.smartscripts.fleet_ops import (  # type: ignore[import-not-found]
-            build_fleet_repair_callback,
-            default_flag_hints,
-        )
+    from fractalpus.smartscripts.fleet_ops import (
+        build_fleet_repair_callback,
+        get_fleet_catalog,
+    )
 
-        if callable(default_flag_hints):
-            base_hints = default_flag_hints(args.skill_id)
-            if isinstance(base_hints, dict):
-                merged_hints.update(base_hints)
-        elif isinstance(default_flag_hints, dict):
-            merged_hints.update(default_flag_hints)
-        merged_hints.update(cli_hints)
-        repair_callback = build_fleet_repair_callback(merged_hints)
-    except ImportError:
-        merged_hints.update(cli_hints)
+    catalog = get_fleet_catalog()
+    spec = catalog.get(args.skill_id)
+    if spec is not None:
+        merged_hints.update(spec.default_flag_hints)
+    merged_hints.update(cli_hints)
+    repair_callback: RepairStrategy | None = build_fleet_repair_callback(merged_hints)
 
     engine = SelfHealingEngine(
         flag_hints=merged_hints,

@@ -20,6 +20,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -191,7 +192,16 @@ def _fleet_merge_validate_ci(
         if not status_path.is_file():
             return {"exit_code": 1, "error": f"ci_status_file not found: {status_path}"}
         data = json.loads(status_path.read_text(encoding="utf-8"))
-        ci_green = bool(data.get("ci_green", False))
+        raw_ci = data.get("ci_green")
+        if not isinstance(raw_ci, bool):
+            return {
+                "exit_code": 1,
+                "ci_green": False,
+                "pr_number": pr_number,
+                "error": f"invalid 'ci_green' in {status_path}: must be bool, got {type(raw_ci).__name__}",
+                "dry_run": bool(dry_run),
+            }
+        ci_green = raw_ci
         return {
             "exit_code": 0 if ci_green else 1,
             "ci_green": ci_green,
@@ -225,6 +235,8 @@ def _fleet_merge_squash_and_pull(
     repo_root: str,
     pr_number: int = 0,
     base_branch: str = "main",
+    head_sha: str = "",
+    expected_head_sha: str = "",
     dry_run: bool = False,
     **_: Any,
 ) -> dict[str, Any]:
@@ -247,19 +259,71 @@ def _fleet_merge_squash_and_pull(
             "planned_actions": planned,
         }
 
+    expected = expected_head_sha.strip()
+    if expected:
+        rc_local, out_local, err_local = _run_cmd(["git", "rev-parse", "HEAD"], cwd=root)
+        if rc_local != 0 or not out_local.strip():
+            return {
+                "exit_code": rc_local or 1,
+                "error": err_local or out_local or "unable to determine local HEAD SHA",
+                "dry_run": False,
+            }
+        actual_head = out_local.strip()
+        expected_lower = expected.lower()
+        actual_lower = actual_head.lower()
+        if not (
+            actual_lower == expected_lower
+            or actual_lower.startswith(expected_lower)
+            or expected_lower.startswith(actual_lower)
+        ):
+            return {
+                "exit_code": 1,
+                "error": f"head_sha_mismatch: expected {expected}, got {actual_head}",
+                "dry_run": False,
+            }
+
+    resolved_head_sha = head_sha.strip()
+    if not resolved_head_sha:
+        rc_head, out_head, err_head = _run_cmd(
+            ["gh", "pr", "view", str(pr_number), "--json", "headRefOid", "--jq", ".headRefOid"],
+            cwd=root,
+        )
+        if rc_head != 0 or not out_head.strip():
+            return {
+                "exit_code": rc_head or 1,
+                "error": err_head or out_head or "unable to determine PR head SHA",
+                "dry_run": False,
+            }
+        resolved_head_sha = out_head.strip()
+
     rc, out, err_txt = _run_cmd(
-        ["gh", "pr", "merge", str(pr_number), "--squash", "--delete-branch"],
+        [
+            "gh",
+            "pr",
+            "merge",
+            str(pr_number),
+            "--squash",
+            "--delete-branch",
+            "--match-head-commit",
+            resolved_head_sha,
+        ],
         cwd=root,
     )
     if rc != 0:
         return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
 
+    rc_co, out_co, err_co = _run_cmd(["git", "checkout", base_branch], cwd=root)
+    if rc_co != 0:
+        return {"exit_code": rc_co, "error": err_co or out_co, "dry_run": False}
+
     rc_pull, out_pull, err_pull = _run_cmd(["git", "pull", "--ff-only"], cwd=root)
     if rc_pull != 0:
         return {"exit_code": rc_pull, "error": err_pull or out_pull, "dry_run": False}
 
-    rc_sha, sha_out, _ = _run_cmd(["git", "rev-parse", "HEAD"], cwd=root)
-    merged_sha = sha_out.strip() if rc_sha == 0 else ""
+    rc_sha, sha_out, err_sha = _run_cmd(["git", "rev-parse", "HEAD"], cwd=root)
+    if rc_sha != 0 or not sha_out.strip():
+        return {"exit_code": rc_sha or 1, "error": err_sha or "failed to resolve HEAD SHA", "dry_run": False}
+    merged_sha = sha_out.strip()
     return {
         "exit_code": 0,
         "merged_sha": merged_sha,
@@ -299,11 +363,21 @@ def _fleet_merge_cleanup_and_retire(
             "planned_actions": planned,
         }
 
+    commented_issues: list[Any] = []
     for issue in issues:
-        _run_cmd(
+        rc, out, err_txt = _run_cmd(
             ["gh", "issue", "comment", str(issue), "--body", f"Merged in {merged_sha}"],
             cwd=root,
         )
+        if rc != 0:
+            return {
+                "exit_code": rc,
+                "error": err_txt or out,
+                "commented_issues": commented_issues,
+                "failed_issue": issue,
+                "dry_run": False,
+            }
+        commented_issues.append(issue)
     if worktree_path:
         rc, out, err_txt = _run_cmd(["git", "worktree", "remove", worktree_path], cwd=root)
         if rc != 0:
@@ -446,13 +520,59 @@ def _fleet_seed_create_epic_tree(
     if rc != 0:
         return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
 
+    epic_url = out.strip()
+    epic_ref = epic_url.rstrip("/").split("/")[-1] or epic_url
+    created_subs: list[str] = []
+    for sub_title in subs:
+        rc_sub, out_sub, err_sub = _run_cmd(
+            ["gh", "issue", "create", "--title", str(sub_title), "--body", f"Sub-issue of {epic_url}"],
+            cwd=root,
+        )
+        if rc_sub != 0:
+            return {
+                "exit_code": rc_sub,
+                "error": err_sub or out_sub,
+                "epic_title": epic_title,
+                "epic_url": epic_url,
+                "sub_issue_count": len(created_subs),
+                "created_sub_issues": created_subs,
+                "dry_run": False,
+            }
+        sub_url = out_sub.strip()
+        sub_ref = sub_url.rstrip("/").split("/")[-1] or sub_url
+        rc_link, out_link, err_link = _run_cmd(
+            ["gh", "sub-issue", "add", epic_ref, sub_ref],
+            cwd=root,
+        )
+        if rc_link != 0:
+            return {
+                "exit_code": rc_link,
+                "error": err_link or out_link,
+                "epic_title": epic_title,
+                "epic_url": epic_url,
+                "sub_issue_count": len(created_subs),
+                "created_sub_issues": created_subs,
+                "dry_run": False,
+            }
+        created_subs.append(sub_url)
+
     return {
         "exit_code": 0,
         "epic_title": epic_title,
-        "epic_url": out.strip(),
-        "sub_issue_count": len(subs),
+        "epic_url": epic_url,
+        "sub_issue_count": len(created_subs),
+        "created_sub_issues": created_subs,
         "dry_run": False,
     }
+
+
+def _extract_p0_count(data: Any) -> tuple[int | None, str | None]:
+    if not isinstance(data, dict) or "p0_count" not in data:
+        return None, "audit JSON missing required 'p0_count' field"
+    raw = data["p0_count"]
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None, f"invalid 'p0_count' (must be int, got {type(raw).__name__})"
+    return raw, None
 
 
 def _fleet_seed_audit_board(
@@ -473,8 +593,13 @@ def _fleet_seed_audit_board(
             ap = root / ap
         if not ap.is_file():
             return {"exit_code": 1, "error": f"audit_json_path not found: {ap}"}
-        data = json.loads(ap.read_text(encoding="utf-8"))
-        p0_count = int(data.get("p0_count", 0))
+        try:
+            data = json.loads(ap.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            return {"exit_code": 1, "error": f"invalid audit JSON: {exc}"}
+        p0_count, p0_err = _extract_p0_count(data)
+        if p0_err is not None or p0_count is None:
+            return {"exit_code": 1, "error": p0_err or "invalid p0_count"}
         return {
             "exit_code": 0 if p0_count == 0 else 1,
             "p0_count": p0_count,
@@ -498,9 +623,11 @@ def _fleet_seed_audit_board(
         return {"exit_code": rc, "error": err_txt or out, "dry_run": False}
     try:
         parsed = json.loads(out)
-        p0_count = int(parsed.get("p0_count", 0))
-    except (json.JSONDecodeError, ValueError):
-        p0_count = 0
+    except json.JSONDecodeError as exc:
+        return {"exit_code": 1, "error": f"invalid audit JSON from board audit: {exc}", "dry_run": False}
+    p0_count, p0_err = _extract_p0_count(parsed)
+    if p0_err is not None or p0_count is None:
+        return {"exit_code": 1, "error": p0_err or "invalid p0_count", "dry_run": False}
     return {
         "exit_code": 0 if p0_count == 0 else 1,
         "p0_count": p0_count,
@@ -512,6 +639,8 @@ def _fleet_retire_verify_done(
     *,
     repo_root: str,
     done_json_path: str = "",
+    slot: str = "",
+    conversation_id: str = "",
     dry_run: bool = False,
     **_: Any,
 ) -> dict[str, Any]:
@@ -541,6 +670,35 @@ def _fleet_retire_verify_done(
         return {"exit_code": 1, "error": f"invalid DONE.json: {exc}"}
     if not isinstance(data, dict) or not data.get("status"):
         return {"exit_code": 1, "error": "DONE.json missing required 'status' field"}
+
+    raw_status = str(data.get("status", "")).strip().lower()
+    if raw_status not in {"completed", "done", "success"}:
+        return {
+            "exit_code": 1,
+            "done_valid": False,
+            "status": str(data.get("status")),
+            "error": f"DONE.json status {data.get('status')!r} is not an approved terminal status",
+        }
+
+    if slot:
+        done_slot = str(data.get("slot", "")).strip()
+        if done_slot != str(slot).strip():
+            return {
+                "exit_code": 1,
+                "done_valid": False,
+                "status": str(data.get("status")),
+                "error": f"DONE.json slot {done_slot!r} does not match expected {slot!r}",
+            }
+
+    if conversation_id:
+        done_cid = str(data.get("conversation_id", "")).strip()
+        if done_cid != str(conversation_id).strip():
+            return {
+                "exit_code": 1,
+                "done_valid": False,
+                "status": str(data.get("status")),
+                "error": f"DONE.json conversation_id {done_cid!r} does not match expected {conversation_id!r}",
+            }
 
     return {
         "exit_code": 0,
@@ -586,7 +744,25 @@ def _fleet_retire_lane_and_prune(
 
     wt_cleaned = True
     if worktree_path:
-        wt_cleaned = not Path(worktree_path).exists()
+        wt_p = Path(worktree_path)
+        if not wt_p.is_absolute():
+            wt_p = (root / wt_p).resolve()
+        else:
+            wt_p = wt_p.resolve()
+        if wt_p.exists():
+            rc_wt, out_wt, err_wt = _run_cmd(
+                ["git", "worktree", "remove", str(wt_p)],
+                cwd=root,
+            )
+            if rc_wt != 0:
+                return {
+                    "exit_code": rc_wt,
+                    "error": err_wt or out_wt,
+                    "retired_lane": lane_id,
+                    "worktree_cleaned": False,
+                    "dry_run": False,
+                }
+        wt_cleaned = not wt_p.exists()
     return {
         "exit_code": 0 if wt_cleaned else 1,
         "retired_lane": lane_id,
@@ -793,6 +969,7 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                 InputParamSpec(name="lane_id", param_type="str", required=False, default=""),
                 InputParamSpec(name="sub_issues", param_type="list", required=False, default=[]),
                 InputParamSpec(name="ci_status_file", param_type="str", required=False, default=""),
+                InputParamSpec(name="expected_head_sha", param_type="str", required=False, default=""),
                 InputParamSpec(name="dry_run", param_type="bool", required=False, default=False),
             ),
             preconditions=(
@@ -820,6 +997,7 @@ def _build_catalog() -> dict[str, FleetScriptSpec]:
                         "repo_root": "{{repo_root}}",
                         "pr_number": "{{pr_number}}",
                         "base_branch": "{{base_branch}}",
+                        "expected_head_sha": "{{expected_head_sha}}",
                         "dry_run": "{{dry_run}}",
                     },
                 ),
@@ -1109,6 +1287,20 @@ def build_fleet_manifest(skill_id: str, *, version: int = 1) -> tuple[SmartScrip
     return manifest, script_source
 
 
+_SKILL_LOCKS_GUARD = threading.Lock()
+_SKILL_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+
+
+def _get_skill_lock(store_dir: Path, skill_id: str) -> threading.Lock:
+    key = (str(store_dir.resolve()), skill_id)
+    with _SKILL_LOCKS_GUARD:
+        lock = _SKILL_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SKILL_LOCKS[key] = lock
+        return lock
+
+
 def materialize_fleet_skill(
     skill_id: str,
     store_dir: Path | str,
@@ -1121,17 +1313,21 @@ def materialize_fleet_skill(
     script_path = skill_dir / "v1_script.py"
     active_path = skill_dir / "active.json"
 
-    if not overwrite and manifest_path.is_file() and script_path.is_file():
-        existing = SmartScriptManifest.load(manifest_path)
-        if not active_path.is_file():
-            _atomic_write_json(active_path, {"skill_id": skill_id, "active_version": 1})
-        return existing, manifest_path, script_path
+    with _get_skill_lock(Path(store_dir), skill_id):
+        if not overwrite and manifest_path.is_file() and script_path.is_file() and active_path.is_file():
+            try:
+                existing = SmartScriptManifest.load(manifest_path)
+                active_data = json.loads(active_path.read_text(encoding="utf-8"))
+                if isinstance(active_data, dict) and active_data.get("skill_id") == skill_id:
+                    return existing, manifest_path, script_path
+            except (OSError, json.JSONDecodeError, ValueError, KeyError):
+                pass
 
-    manifest, script_source = build_fleet_manifest(skill_id, version=1)
-    _atomic_write_text(script_path, script_source)
-    _atomic_write_json(manifest_path, manifest.to_dict())
-    _atomic_write_json(active_path, {"skill_id": skill_id, "active_version": 1})
-    return manifest, manifest_path, script_path
+        manifest, script_source = build_fleet_manifest(skill_id, version=1)
+        _atomic_write_text(script_path, script_source)
+        _atomic_write_json(manifest_path, manifest.to_dict())
+        _atomic_write_json(active_path, {"skill_id": skill_id, "active_version": 1})
+        return manifest, manifest_path, script_path
 
 
 def materialize_fleet_scripts(
@@ -1240,8 +1436,14 @@ def run_fleet_script(
     materialize_fleet_skill(skill_id, store_dir, overwrite=False)
 
     effective_inputs: dict[str, Any] = dict(inputs or {})
-    if sandbox is not None and "repo_root" not in effective_inputs:
-        effective_inputs["repo_root"] = str(sandbox)
+    if sandbox is not None:
+        resolved_sandbox = Path(sandbox).resolve()
+        if "repo_root" in effective_inputs and effective_inputs["repo_root"]:
+            if Path(effective_inputs["repo_root"]).resolve() != resolved_sandbox:
+                raise ValueError(
+                    f"repo_root {effective_inputs['repo_root']!r} conflicts with sandbox {str(resolved_sandbox)!r}"
+                )
+        effective_inputs["repo_root"] = str(resolved_sandbox)
     if "dry_run" not in effective_inputs or dry_run:
         effective_inputs["dry_run"] = bool(dry_run)
 

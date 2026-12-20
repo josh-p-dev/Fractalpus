@@ -225,7 +225,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     inputs = _parse_inputs(args.input)
     sandbox = getattr(args, "sandbox", None)
     if sandbox is not None:
-        inputs.setdefault("repo_root", str(Path(sandbox).resolve()))
+        inputs["repo_root"] = str(Path(sandbox).resolve())
     dry_run = bool(getattr(args, "dry_run", False))
     if dry_run:
         inputs.setdefault("dry_run", True)
@@ -234,25 +234,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
     healer: SelfHealingEngine | None = None
     if args.auto_heal:
         flag_hints = _parse_flag_hints(getattr(args, "flag_hint", []))
-        repair_callback = None
-        try:
-            from .fleet_ops import (  # type: ignore[import-not-found]
-                build_fleet_repair_callback,
-                default_flag_hints,
-            )
+        from .fleet_ops import build_fleet_repair_callback, get_fleet_catalog
 
-            merged: dict[str, str] = {}
-            if callable(default_flag_hints):
-                base = default_flag_hints(args.skill_id)
-                if isinstance(base, dict):
-                    merged.update(base)
-            elif isinstance(default_flag_hints, dict):
-                merged.update(default_flag_hints)
-            merged.update(flag_hints)
-            flag_hints = merged
-            repair_callback = build_fleet_repair_callback(flag_hints)
-        except ImportError:
-            pass
+        catalog = get_fleet_catalog()
+        merged: dict[str, str] = {}
+        spec = catalog.get(args.skill_id)
+        if spec is not None:
+            merged.update(spec.default_flag_hints)
+        merged.update(flag_hints)
+        flag_hints = merged
+        repair_callback = build_fleet_repair_callback(flag_hints)
         healer = SelfHealingEngine(flag_hints=flag_hints, repair_callback=repair_callback)
 
     runtime = SmartScriptRuntime(store_dir=store_dir, healer=healer)
@@ -304,12 +295,13 @@ def _cmd_heal(args: argparse.Namespace) -> int:
 
 def _cmd_fleet_list(args: argparse.Namespace) -> int:
     store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
-    try:
-        from .fleet_ops import list_fleet_skills  # type: ignore[import-not-found]
+    from .fleet_ops import FLEET_SKILL_IDS
 
-        skills = list_fleet_skills(store_dir=store_dir)
-    except ImportError:
-        skills = SmartScriptStore(store_dir).list_skills()
+    skills = [
+        skill
+        for skill in SmartScriptStore(store_dir).list_skills()
+        if skill.get("skill_id") in FLEET_SKILL_IDS
+    ]
 
     if not skills:
         summary = "no fleet smartscripts found"

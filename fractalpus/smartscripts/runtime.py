@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -150,6 +151,16 @@ class SmartScriptStore:
     ) -> None:
         self.store_dir = Path(store_dir)
         self.include_builtin = bool(include_builtin)
+        self._locks_guard = threading.Lock()
+        self._skill_locks: dict[str, threading.Lock] = {}
+
+    def _get_skill_lock(self, skill_id: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._skill_locks.get(skill_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._skill_locks[skill_id] = lock
+            return lock
 
     def skill_dir(self, skill_id: str) -> Path:
         """Return the directory path for ``skill_id``, rejecting traversal."""
@@ -238,20 +249,26 @@ class SmartScriptStore:
         return results
 
     def ensure_builtin(self, skill_id: str) -> bool:
-        """Materialize a built-in fleet skill on disk if not yet present."""
+        """Materialize a built-in fleet skill on disk if not yet present or incomplete."""
         if not self.include_builtin:
             return False
-        sdir = self.skill_dir(skill_id)
-        if sdir.is_dir() and ((sdir / "active.json").is_file() or _discover_versions(sdir)):
-            return False
-        try:
-            from .fleet_ops import get_fleet_catalog, materialize_fleet_skill
-        except ImportError:
-            return False
-        if skill_id not in get_fleet_catalog():
-            return False
-        materialize_fleet_skill(skill_id, self.store_dir)
-        return True
+        with self._get_skill_lock(skill_id):
+            sdir = self.skill_dir(skill_id)
+            if (
+                sdir.is_dir()
+                and (sdir / "v1_script.py").is_file()
+                and (sdir / "v1.manifest.json").is_file()
+                and (sdir / "active.json").is_file()
+            ):
+                return False
+            try:
+                from .fleet_ops import get_fleet_catalog, materialize_fleet_skill
+            except ImportError:
+                return False
+            if skill_id not in get_fleet_catalog():
+                return False
+            materialize_fleet_skill(skill_id, self.store_dir)
+            return True
 
     def get_active_version(self, skill_id: str) -> int:
         """Return the active version integer for ``skill_id``."""
@@ -276,7 +293,7 @@ class SmartScriptStore:
     ) -> tuple[SmartScriptManifest, Path, Path]:
         """Load ``(manifest, manifest_path, script_path)`` for ``skill_id``."""
         sdir = self.skill_dir(skill_id)
-        if not sdir.is_dir() and self.include_builtin and (version is None or version == 1):
+        if self.include_builtin and (version is None or version == 1):
             self.ensure_builtin(skill_id)
         resolved_version = self.get_active_version(skill_id) if version is None else int(version)
         manifest_path = sdir / f"v{resolved_version}.manifest.json"
@@ -470,25 +487,60 @@ class SmartScriptRuntime:
         params: Any,
         inputs: dict[str, Any],
         step_outputs: list[dict[str, Any]],
+        *,
+        defer_unresolved_steps: bool = False,
     ) -> Any:
         """Pure template substitution for ``{{key}}`` and ``{{steps.<idx>.outputs.<field>}}``."""
         if isinstance(params, str):
             full_match = _FULL_PLACEHOLDER_RE.match(params)
             if full_match:
-                return _resolve_placeholder(full_match.group(1), inputs, step_outputs)
+                expr = full_match.group(1)
+                try:
+                    return _resolve_placeholder(expr, inputs, step_outputs)
+                except (KeyError, IndexError):
+                    if defer_unresolved_steps and expr.strip().startswith("steps."):
+                        return params
+                    raise
 
             def _replace(match: re.Match[str]) -> str:
-                resolved = _resolve_placeholder(match.group(1), inputs, step_outputs)
-                return str(resolved)
+                expr = match.group(1)
+                try:
+                    resolved = _resolve_placeholder(expr, inputs, step_outputs)
+                    return str(resolved)
+                except (KeyError, IndexError):
+                    if defer_unresolved_steps and expr.strip().startswith("steps."):
+                        return match.group(0)
+                    raise
 
             return _PLACEHOLDER_RE.sub(_replace, params)
         if isinstance(params, list):
-            return [self.render_step_params(item, inputs, step_outputs) for item in params]
+            return [
+                self.render_step_params(
+                    item,
+                    inputs,
+                    step_outputs,
+                    defer_unresolved_steps=defer_unresolved_steps,
+                )
+                for item in params
+            ]
         if isinstance(params, tuple):
-            return tuple(self.render_step_params(item, inputs, step_outputs) for item in params)
+            return tuple(
+                self.render_step_params(
+                    item,
+                    inputs,
+                    step_outputs,
+                    defer_unresolved_steps=defer_unresolved_steps,
+                )
+                for item in params
+            )
         if isinstance(params, dict):
             return {
-                k: self.render_step_params(v, inputs, step_outputs)
+                k: self.render_step_params(
+                    v,
+                    inputs,
+                    step_outputs,
+                    defer_unresolved_steps=defer_unresolved_steps,
+                )
                 for k, v in params.items()
             }
         return copy.deepcopy(params)
@@ -914,7 +966,10 @@ class SmartScriptRuntime:
                         continue
                 try:
                     resolved_params = self.render_step_params(
-                        step.params, effective_inputs, []
+                        step.params,
+                        effective_inputs,
+                        [],
+                        defer_unresolved_steps=True,
                     )
                 except (KeyError, IndexError) as exc:
                     return self._make_failure_receipt(

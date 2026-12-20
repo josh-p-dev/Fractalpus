@@ -15,7 +15,9 @@ circular imports from `org_bus.py`). Extracted from `scripts/org_bus.py` Region 
 from __future__ import annotations
 
 import argparse
+import ast
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -971,10 +973,11 @@ def _load_graveyard_records(path: pathlib.Path) -> list[dict[str, Any]]:
 
 
 def _materialize_graveyard_scars(path: pathlib.Path) -> list[dict[str, Any]]:
-    """Fold append-only scar and supersession records into current bi-temporal state."""
+    """Fold append-only scar, supersession, and quarantine records into current bi-temporal state."""
     by_id: dict[str, dict[str, Any]] = {}
     order: list[str] = []
     pending_supersedes: list[tuple[str, str, str | None]] = []
+    pending_quarantines: list[tuple[str, str, float | None, str]] = []
 
     for rec in _load_graveyard_records(path):
         event = str(rec.get("event") or "").strip().lower()
@@ -984,6 +987,15 @@ def _materialize_graveyard_scars(path: pathlib.Path) -> list[dict[str, Any]]:
             inv_at = str(rec.get("invalid_at") or "").strip() or None
             if target_id and sup_by:
                 pending_supersedes.append((target_id, sup_by, inv_at))
+            continue
+        if event == "quarantine":
+            target_id = str(rec.get("target_id") or "").strip()
+            q_reason = str(rec.get("reason") or "").strip()
+            raw_e = rec.get("e_value")
+            q_e_value = float(raw_e) if raw_e is not None and not isinstance(raw_e, bool) else None
+            q_utc = str(rec.get("quarantined_utc") or rec.get("created_utc") or "").strip()
+            if target_id:
+                pending_quarantines.append((target_id, q_reason, q_e_value, q_utc))
             continue
 
         rec_id = str(rec.get("id") or "").strip()
@@ -1008,6 +1020,17 @@ def _materialize_graveyard_scars(path: pathlib.Path) -> list[dict[str, Any]]:
             target["invalid_at"] = inv_at
         target["status"] = "superseded"
 
+    for target_id, q_reason, q_e_value, q_utc in pending_quarantines:
+        target = by_id.get(target_id)
+        if target is None:
+            continue
+        target["quarantined"] = True
+        target["status"] = "quarantined"
+        target["quarantine_reason"] = q_reason
+        target["quarantined_utc"] = q_utc
+        if q_e_value is not None:
+            target["e_value"] = float(q_e_value)
+
     return [by_id[sid] for sid in order]
 
 
@@ -1021,6 +1044,46 @@ def _scar_sort_key(scar: dict[str, Any]) -> tuple[float, int, int, str]:
     raw_seq = scar.get("created_seq")
     seq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else 0
     return (vf_ts, ns, seq, str(scar.get("id") or ""))
+
+
+def compute_ast_hash(file_path: pathlib.Path | str) -> str:
+    """Compute a deterministic SHA-256 hash for a file (AST dump for valid Python, raw bytes otherwise)."""
+    path = pathlib.Path(file_path)
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    if path.suffix.lower() == ".py":
+        try:
+            src = raw.decode("utf-8", errors="replace")
+            tree = ast.parse(src)
+            return hashlib.sha256(ast.dump(tree, include_attributes=False).encode("utf-8")).hexdigest()
+        except SyntaxError:
+            pass
+    return hashlib.sha256(raw).hexdigest()
+
+
+def update_guard_e_value(
+    current_e: float,
+    *,
+    is_false_positive: bool,
+    lr_fp: float = 4.0,
+    lr_tp: float = 0.75,
+    threshold: float = 20.0,
+) -> dict[str, Any]:
+    """Update a sequential e-process value for a graveyard guard after a hit observation."""
+    prev = float(current_e)
+    if is_false_positive:
+        next_e = prev * float(lr_fp)
+    else:
+        next_e = max(1.0, prev * float(lr_tp))
+    return {
+        "previous_e": prev,
+        "e_value": next_e,
+        "threshold": float(threshold),
+        "quarantined": bool(next_e >= float(threshold)),
+        "is_false_positive": bool(is_false_positive),
+    }
 
 
 def record_graveyard_scar(
@@ -1039,6 +1102,12 @@ def record_graveyard_scar(
     boundary_conditions: str = "",
     author: str = "",
     scar_id: str = "",
+    repo_scope: str = "",
+    target_ast_hash: str = "",
+    reason: str = "",
+    expires_utc: str | None = None,
+    e_value: float = 1.0,
+    quarantined: bool = False,
     graveyard_path: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Validate and append a bi-temporal scar record to `.ops/graveyard.jsonl`."""
@@ -1065,6 +1134,14 @@ def record_graveyard_scar(
     raw_ia = str(invalid_at or "").strip() if invalid_at is not None else ""
     if raw_ia and _parse_iso_utc(raw_ia) is None:
         raise ValueError(f"Invalid graveyard scar `invalid_at` timestamp: {invalid_at!r}")
+
+    raw_exp = str(expires_utc or "").strip() if expires_utc is not None else ""
+    if raw_exp and _parse_iso_utc(raw_exp) is None:
+        raise ValueError(f"Invalid graveyard scar `expires_utc` timestamp: {expires_utc!r}")
+
+    if isinstance(e_value, bool) or not math.isfinite(float(e_value)):
+        raise ValueError(f"Graveyard scar `e_value` must be a finite float (got {e_value!r}).")
+    eff_e_value = float(e_value)
 
     clean_sb = str(superseded_by or "").strip() or None
     clean_supersedes = str(supersedes or "").strip()
@@ -1097,6 +1174,12 @@ def record_graveyard_scar(
         "superseded_by": clean_sb,
         "owned_globs": clean_globs,
         "tags": clean_tags,
+        "repo_scope": str(repo_scope or "").strip(),
+        "target_ast_hash": str(target_ast_hash or "").strip(),
+        "reason": str(reason or "").strip(),
+        "expires_utc": raw_exp or None,
+        "e_value": eff_e_value,
+        "quarantined": bool(quarantined),
         "created_utc": created_utc,
         "created_ns": created_ns,
         "created_seq": created_seq,
@@ -1112,6 +1195,48 @@ def record_graveyard_scar(
 
     _append_jsonl_line(gy_path, record)
     return record
+
+
+def quarantine_graveyard_scar(
+    repo_root: pathlib.Path | str,
+    scar_id: str,
+    *,
+    reason: str,
+    e_value: float | None = None,
+    graveyard_path: pathlib.Path | str | None = None,
+) -> dict[str, Any]:
+    """Append a quarantine event for an existing graveyard scar (never rewrites prior lines)."""
+    clean_id = str(scar_id or "").strip()
+    clean_reason = str(reason or "").strip()
+    if not clean_id:
+        raise ValueError("Quarantined scar id (`scar_id`) must be a non-empty string.")
+    if not clean_reason:
+        raise ValueError("Quarantine `reason` must be a non-empty string.")
+
+    gy_path = resolve_graveyard_path(repo_root, graveyard_path=graveyard_path)
+    existing_ids = {str(s.get("id") or "").strip() for s in _materialize_graveyard_scars(gy_path)}
+    if clean_id not in existing_ids:
+        raise ValueError(f"Graveyard scar {clean_id!r} not found in {gy_path}.")
+
+    created_ns, created_seq = _next_blackboard_stamp()
+    now = datetime.fromtimestamp(created_ns // 1_000_000_000, tz=timezone.utc)
+    ts_compact = now.strftime("%Y%m%dT%H%M%SZ")
+    created_utc = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    event: dict[str, Any] = {
+        "schema_version": GRAVEYARD_SCHEMA_VERSION,
+        "event": "quarantine",
+        "id": f"quar-{ts_compact}-{secrets.token_hex(4)}",
+        "target_id": clean_id,
+        "reason": clean_reason,
+        "e_value": float(e_value) if e_value is not None else None,
+        "quarantined_utc": created_utc,
+        "created_utc": created_utc,
+        "created_ns": created_ns,
+        "created_seq": created_seq,
+    }
+    _append_jsonl_line(gy_path, event)
+    return event
 
 
 def supersede_graveyard_scar(
@@ -1204,9 +1329,17 @@ def query_active_scars(
     tags: list[str] | tuple[str, ...] | None = None,
     limit: int = DEFAULT_MAX_INJECTED_SCARS,
     *,
+    now_utc: str | None = None,
     graveyard_path: str | pathlib.Path | None = None,
 ) -> list[dict[str, Any]]:
     """Return active, receipt_verified scars matching `owned_globs` or `tags` (newest/best first)."""
+    if _is_nonempty_str(now_utc):
+        now_dt = _parse_iso_utc(now_utc)
+        if now_dt is None:
+            raise ValueError(f"Invalid `now_utc` timestamp: {now_utc!r}")
+    else:
+        now_dt = datetime.now(timezone.utc)
+
     if limit <= 0:
         return []
 
@@ -1230,6 +1363,15 @@ def query_active_scars(
             continue
         if str(scar.get("status") or "").strip().lower() == "superseded":
             continue
+        if scar.get("quarantined") is True:
+            continue
+        if str(scar.get("status") or "").strip().lower() == "quarantined":
+            continue
+        raw_exp = scar.get("expires_utc")
+        if _is_nonempty_str(raw_exp):
+            exp_dt = _parse_iso_utc(str(raw_exp))
+            if exp_dt is not None and exp_dt < now_dt:
+                continue
 
         matched, score = _scar_match_score(scar, query_globs=query_globs, query_tags=query_tags)
         if not matched:
@@ -1349,10 +1491,13 @@ __all__ = [
     "cmd_board_clear",
     "cmd_board_post",
     "cmd_board_read",
+    "compute_ast_hash",
     "format_scars_for_launch",
+    "quarantine_graveyard_scar",
     "query_active_scars",
     "record_graveyard_scar",
     "resolve_blackboard_dir",
     "resolve_graveyard_path",
     "supersede_graveyard_scar",
+    "update_guard_e_value",
 ]

@@ -32,6 +32,17 @@ import time
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import ci_router  # noqa: E402
+
+try:
+    import graveyard_graph  # noqa: E402
+except ImportError:  # pragma: no cover
+    graveyard_graph = None  # type: ignore[assignment]
+
 # Canonical MAST failure taxonomy (FM-1.1 through FM-3.3).
 MAST_CODES: dict[str, str] = {
     "FM-1.1": "Disobey Task Specification",
@@ -2589,6 +2600,517 @@ def run_borax_tournament(
     }
 
 
+_FULL_TEST_PATH_RE = re.compile(r"tests[/\\]test_[A-Za-z0-9_]+\.py", re.IGNORECASE)
+_BASE_TEST_FILE_RE = re.compile(r"\btest_[A-Za-z0-9_]+\.py\b", re.IGNORECASE)
+_FULL_MATRIX_CMD_RE = re.compile(r"\bpytest\b(?:[^\n\"']*\s)tests(?=\s|$|[\"'])", re.IGNORECASE)
+_TEST_COVERAGE_KEYS: frozenset[str] = frozenset({
+    "tests",
+    "tested_files",
+    "verification",
+    "verification_commands",
+    "commands",
+    "checks",
+    "pytest_targets",
+    "test_receipts",
+    "receipts",
+    "full_matrix_passed",
+})
+_COUNTERFACTUAL_MISSED_TEST_PRS: tuple[dict[str, str], ...] = (
+    {"pr": "#279", "file": "scripts/org_bus.py"},
+    {"pr": "#280", "file": "scripts/fractalpus_cli.py"},
+    {"pr": "#287", "file": "hooks/fractal_topology_guard.py"},
+)
+
+
+def _parse_iso_utc(raw: str | None) -> _dt.datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        dt = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        return dt.astimezone(_dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _file_ast_or_sha_hash(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    if graveyard_graph is not None and hasattr(graveyard_graph, "compute_ast_hash"):
+        try:
+            return str(graveyard_graph.compute_ast_hash(path))
+        except Exception:
+            pass
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _is_test_coverage_key(key: str) -> bool:
+    low = key.strip().lower()
+    if low in _TEST_COVERAGE_KEYS:
+        return True
+    return any(tok in low for tok in ("test", "pytest", "verif", "command", "check", "receipt"))
+
+
+def _extract_covered_tests(
+    tested_files: list[str] | None,
+    done_paths: list[Path | str] | None,
+) -> tuple[set[str], set[str], bool]:
+    covered_display: set[str] = set()
+    covered_basenames: set[str] = set()
+    full_matrix_covered = False
+
+    def _scan_text(text: str) -> None:
+        nonlocal full_matrix_covered
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return
+        norm_direct = cleaned.replace("\\", "/").lstrip("./").rstrip("/")
+        if norm_direct == "tests":
+            full_matrix_covered = True
+            covered_display.add("tests")
+        if _FULL_MATRIX_CMD_RE.search(cleaned):
+            full_matrix_covered = True
+            covered_display.add("tests")
+        for m in _FULL_TEST_PATH_RE.finditer(cleaned):
+            p = m.group(0).replace("\\", "/")
+            covered_display.add(p)
+            covered_basenames.add(Path(p).name.lower())
+        for m in _BASE_TEST_FILE_RE.finditer(cleaned):
+            base = m.group(0)
+            covered_display.add(f"tests/{base}")
+            covered_basenames.add(base.lower())
+        if norm_direct.endswith(".py") and Path(norm_direct).name.lower().startswith("test_"):
+            covered_display.add(norm_direct)
+            covered_basenames.add(Path(norm_direct).name.lower())
+
+    def _scan_value(val: Any) -> None:
+        if isinstance(val, str):
+            _scan_text(val)
+        elif isinstance(val, list):
+            for item in val:
+                _scan_value(item)
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                ks = str(k)
+                if ks.strip().lower() == "full_matrix_passed" and v is True:
+                    nonlocal full_matrix_covered
+                    full_matrix_covered = True
+                    covered_display.add("tests")
+                elif _is_test_coverage_key(ks):
+                    _scan_value(v)
+                elif isinstance(v, (dict, list)):
+                    _scan_value(v)
+
+    for raw in tested_files or []:
+        _scan_text(raw)
+
+    for dp in done_paths or []:
+        p = Path(dp)
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            for k, v in data.items():
+                ks = str(k)
+                if ks.strip().lower() == "full_matrix_passed" and v is True:
+                    full_matrix_covered = True
+                    covered_display.add("tests")
+                elif _is_test_coverage_key(ks):
+                    _scan_value(v)
+
+    return covered_display, covered_basenames, full_matrix_covered
+
+
+def guard_impacted_test_coverage(
+    changed_files: list[str],
+    *,
+    repo_root: Path | str,
+    done_paths: list[Path | str] | None = None,
+    tested_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Verify every ci_router-impacted test target is covered by tested_files or DONE receipts."""
+    t0 = time.perf_counter()
+    sel = ci_router.select_impacted_tests(repo_root, list(changed_files))
+    impacted_tests = list(sel.get("pytest_targets") or [])
+    covered_display, covered_basenames, full_matrix_covered = _extract_covered_tests(
+        tested_files, done_paths
+    )
+    covered_norm_lower = {c.replace("\\", "/").lstrip("./").rstrip("/").lower() for c in covered_display}
+
+    missing_tests: list[str] = []
+    for target in impacted_tests:
+        norm_t = str(target).replace("\\", "/").lstrip("./").rstrip("/")
+        if norm_t == "tests":
+            if not full_matrix_covered:
+                missing_tests.append(target)
+        else:
+            base_t = Path(norm_t).name.lower()
+            if not full_matrix_covered and norm_t.lower() not in covered_norm_lower and base_t not in covered_basenames:
+                missing_tests.append(target)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "guard_id": "guard_impacted_test_coverage",
+        "name": "guard_impacted_test_coverage",
+        "mast_code": "FM-3.3",
+        "passed": len(missing_tests) == 0,
+        "impacted_tests": impacted_tests,
+        "covered_tests": sorted(covered_display),
+        "missing_tests": missing_tests,
+        "full_matrix_required": bool(sel.get("full_matrix_required", False)),
+        "elapsed_ms": elapsed_ms,
+        "reason": (
+            f"Missing impacted test coverage: {', '.join(missing_tests)}"
+            if missing_tests
+            else "All impacted tests covered."
+        ),
+    }
+
+
+def compile_code_guards(
+    findings: list[dict[str, Any]] | None = None,
+    *,
+    repo_root: Path | str | None = None,
+    repo_scope: str = "",
+    ttl_days: int = 30,
+    now_utc: str | None = None,
+) -> list[dict[str, Any]]:
+    """Compile recurring RSI findings into deterministic provenance-bearing code guards."""
+    now_dt = _parse_iso_utc(now_utc) or _dt.datetime.now(_dt.timezone.utc)
+    expires_utc = (now_dt + _dt.timedelta(days=max(1, int(ttl_days)))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    root = Path(repo_root).resolve() if repo_root else _resolve_repo_root(None)
+    eff_scope = repo_scope.strip() if repo_scope and repo_scope.strip() else root.name
+    ci_router_hash = _file_ast_or_sha_hash(root / "scripts" / "ci_router.py")
+    rsi_propose_hash = _file_ast_or_sha_hash(root / "scripts" / "rsi_propose.py")
+
+    guards: list[dict[str, Any]] = [
+        {
+            "guard_id": "guard_impacted_test_coverage",
+            "name": "guard_impacted_test_coverage",
+            "mast_code": "FM-3.3",
+            "category": "INCOMPLETE_VERIFICATION",
+            "repo_scope": eff_scope,
+            "target_path": "scripts/ci_router.py",
+            "target_ast_hash": ci_router_hash,
+            "reason": "Built-in pre-push guard preventing missed impacted tests (e.g. #279/#280/#287).",
+            "expires_utc": expires_utc,
+            "e_value": 1.0,
+            "quarantined": False,
+            "status": "active",
+            "check_type": "impacted_test_coverage",
+            "frequency": 1,
+        }
+    ]
+
+    seen_keys: set[tuple[str, str]] = set()
+    seen_guard_ids: set[str] = {"guard_impacted_test_coverage"}
+    for finding in findings or []:
+        if not isinstance(finding, dict):
+            continue
+        mast_code = str(finding.get("mast_code") or "FM-1.1").strip().upper()
+        if mast_code not in MAST_CODES:
+            mast_code = "FM-1.1"
+        category = str(finding.get("category") or "STALL_OR_REPEATED_ERROR").strip().upper()
+        signature = str(finding.get("signature") or category).strip()
+        dedup_key = (mast_code, signature.lower())
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+
+        raw_slug = _SLUG_RE.sub("-", f"{mast_code}_{signature}".lower()).strip("-")
+        guard_slug = _slugify(f"{mast_code}_{signature}", max_len=48).replace("-", "_")
+        guard_id = f"guard_{guard_slug}"
+        if len(raw_slug) > 48 or guard_id in seen_guard_ids:
+            sig_hash = _stable_hash8(f"{mast_code}:{signature.lower()}")
+            guard_id = f"guard_{guard_slug[:39].rstrip('_')}_{sig_hash}"
+        seen_guard_ids.add(guard_id)
+        target_path = str(finding.get("target_path") or "scripts/rsi_propose.py").strip()
+        target_hash = (
+            _file_ast_or_sha_hash(root / target_path)
+            if (root / target_path).is_file()
+            else rsi_propose_hash
+        )
+        freq = finding.get("frequency", 1)
+        freq_int = int(freq) if _is_int(freq) or (isinstance(freq, float) and freq.is_integer()) else 1
+        title = _short_text(str(finding.get("title") or signature), 140)
+        reason = _short_text(
+            str(finding.get("reason") or finding.get("remediation") or f"Compiled from {title} ({freq_int}x)."),
+            240,
+        )
+        guards.append({
+            "guard_id": guard_id,
+            "name": guard_id,
+            "mast_code": mast_code,
+            "category": category,
+            "signature": signature,
+            "repo_scope": eff_scope,
+            "target_path": target_path,
+            "target_ast_hash": target_hash,
+            "reason": reason,
+            "expires_utc": expires_utc,
+            "e_value": 1.0,
+            "quarantined": False,
+            "status": "active",
+            "check_type": "advisory_pattern",
+            "frequency": max(1, freq_int),
+        })
+
+    return guards
+
+
+def run_prepush_guards(
+    changed_files: list[str],
+    *,
+    repo_root: Path | str | None = None,
+    done_paths: list[Path | str] | None = None,
+    tested_files: list[str] | None = None,
+    guards: list[dict[str, Any]] | None = None,
+    now_utc: str | None = None,
+) -> dict[str, Any]:
+    """Execute active compiled code guards against changed files and optional DONE/test receipts."""
+    t0 = time.perf_counter()
+    root = Path(repo_root).resolve() if repo_root else _resolve_repo_root(None)
+    eff_guards = compile_code_guards([], repo_root=root, now_utc=now_utc) if guards is None else list(guards)
+    now_dt = _parse_iso_utc(now_utc) or _dt.datetime.now(_dt.timezone.utc)
+
+    guards_evaluated = 0
+    guards_quarantined = 0
+    guards_expired = 0
+    results: list[dict[str, Any]] = []
+    violations: list[dict[str, Any]] = []
+    impacted_tests: list[str] = []
+
+    for g in eff_guards:
+        if not isinstance(g, dict):
+            continue
+        raw_e = g.get("e_value", 1.0)
+        try:
+            e_val = float(raw_e) if raw_e is not None and not isinstance(raw_e, bool) else 1.0
+        except (TypeError, ValueError):
+            e_val = 1.0
+
+        is_quarantined = (
+            bool(g.get("quarantined"))
+            or str(g.get("status") or "").strip().lower() == "quarantined"
+            or e_val >= 20.0
+        )
+        if is_quarantined:
+            guards_quarantined += 1
+            continue
+
+        exp_dt = _parse_iso_utc(g.get("expires_utc"))
+        if exp_dt is not None and exp_dt < now_dt:
+            guards_expired += 1
+            continue
+
+        guards_evaluated += 1
+        gid = str(g.get("guard_id") or g.get("name") or "guard_unknown")
+        check_type = str(g.get("check_type") or "")
+        if gid == "guard_impacted_test_coverage" or check_type == "impacted_test_coverage":
+            res = guard_impacted_test_coverage(
+                changed_files,
+                repo_root=root,
+                done_paths=done_paths,
+                tested_files=tested_files,
+            )
+            impacted_tests = list(res.get("impacted_tests") or [])
+        else:
+            gt0 = time.perf_counter()
+            res = {
+                "guard_id": gid,
+                "name": str(g.get("name") or gid),
+                "mast_code": str(g.get("mast_code") or "FM-1.1"),
+                "passed": True,
+                "elapsed_ms": round((time.perf_counter() - gt0) * 1000.0, 3),
+                "reason": f"Advisory compiled guard active: {g.get('reason') or gid}",
+            }
+
+        results.append(res)
+        if not res.get("passed"):
+            violations.append({
+                "guard_id": res.get("guard_id", gid),
+                "mast_code": res.get("mast_code", ""),
+                "reason": res.get("reason", ""),
+                "missing_tests": list(res.get("missing_tests") or []),
+            })
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "passed": len(violations) == 0,
+        "elapsed_ms": elapsed_ms,
+        "guards_evaluated": guards_evaluated,
+        "guards_quarantined": guards_quarantined,
+        "guards_expired": guards_expired,
+        "violations": violations,
+        "results": results,
+        "impacted_tests": impacted_tests,
+    }
+
+
+def harvest_friction_runs(
+    ops_runs_dirs: list[Path | str],
+    *,
+    repo_root: Path | str | None = None,
+    out_receipt_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Mine real ops runs directories, compile code guards, and run counterfactual PR replays."""
+    t0 = time.perf_counter()
+    root = Path(repo_root).resolve() if repo_root else _resolve_repo_root(None)
+    warnings: list[str] = []
+    mast_counts: collections.Counter[str] = collections.Counter()
+    sig_counts: collections.Counter[str] = collections.Counter()
+    sig_meta: dict[str, dict[str, Any]] = {}
+    total_events = 0
+
+    for raw_dir in ops_runs_dirs:
+        d = Path(raw_dir)
+        if not d.exists() or not d.is_dir():
+            warnings.append(f"ops_runs_dir_missing: {d}")
+            continue
+        mined = mine_ops_dir(d)
+        events = list(mined.get("events") or [])
+        total_events += len(events)
+        for w in mined.get("warnings") or []:
+            warnings.append(str(w))
+        for ev in events:
+            mc = str(ev.get("mast_code") or "FM-1.1")
+            sig = str(ev.get("signature") or "unknown")
+            mast_counts[mc] += 1
+            sig_counts[sig] += 1
+            if sig not in sig_meta:
+                sig_meta[sig] = {
+                    "mast_code": mc,
+                    "category": str(ev.get("category") or "STALL_OR_REPEATED_ERROR"),
+                    "signature": sig,
+                    "title": str(ev.get("title") or sig),
+                    "receipt": str(ev.get("receipt") or ""),
+                }
+
+    findings: list[dict[str, Any]] = []
+    recurring_signatures: list[dict[str, Any]] = []
+    for sig, freq in sorted(sig_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        meta = sig_meta[sig]
+        entry = {
+            **meta,
+            "frequency": freq,
+            "reason": f"Observed {freq}x across harvested ops runs: {meta['title']}",
+        }
+        recurring_signatures.append(entry)
+        findings.append(entry)
+
+    compiled_guards = compile_code_guards(findings, repo_root=root)
+
+    counterfactual_replays: list[dict[str, Any]] = []
+    for case in _COUNTERFACTUAL_MISSED_TEST_PRS:
+        changed = [case["file"]]
+        res = run_prepush_guards(
+            changed,
+            repo_root=root,
+            done_paths=None,
+            tested_files=[],
+            guards=compiled_guards,
+        )
+        missing_tests: list[str] = []
+        for v in res.get("violations") or []:
+            for mt in v.get("missing_tests") or []:
+                if mt not in missing_tests:
+                    missing_tests.append(mt)
+        counterfactual_replays.append({
+            "pr": case["pr"],
+            "changed_files": changed,
+            "would_bounce": not bool(res.get("passed")),
+            "elapsed_ms": res["elapsed_ms"],
+            "under_50ms": res["elapsed_ms"] < 50.0,
+            "impacted_tests": res["impacted_tests"],
+            "missing_tests": missing_tests,
+            "violations_count": len(res["violations"]),
+        })
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    receipt: dict[str, Any] = {
+        "schema_version": "1.0",
+        "generated_utc": _utc_now_iso(),
+        "ops_runs_dirs": [str(Path(d)) for d in ops_runs_dirs],
+        "total_events": total_events,
+        "mast_buckets": dict(sorted(mast_counts.items())),
+        "recurring_signatures": recurring_signatures,
+        "compiled_guards_count": len(compiled_guards),
+        "compiled_guards": compiled_guards,
+        "counterfactual_replays": counterfactual_replays,
+        "all_under_50ms": all(r["under_50ms"] for r in counterfactual_replays),
+        "all_would_bounce": all(r["would_bounce"] for r in counterfactual_replays),
+        "elapsed_ms": elapsed_ms,
+        "warnings": warnings,
+    }
+    if out_receipt_path:
+        _atomic_write_text(Path(out_receipt_path), json.dumps(receipt, indent=2) + "\n")
+    return receipt
+
+
+def get_compiled_guards_vitals(
+    repo_root: Path | str | None = None,
+    *,
+    now_utc: str | None = None,
+) -> dict[str, Any]:
+    """Summarize active, quarantined, and expired compiled guards and graveyard scars."""
+    root = Path(repo_root).resolve() if repo_root else _resolve_repo_root(None)
+    now_dt = _parse_iso_utc(now_utc) or _dt.datetime.now(_dt.timezone.utc)
+    built_in = compile_code_guards([], repo_root=root, now_utc=now_utc)
+
+    active_count = 0
+    quarantined_count = 0
+    expired_count = 0
+
+    for g in built_in:
+        exp_dt = _parse_iso_utc(g.get("expires_utc"))
+        if bool(g.get("quarantined")) or str(g.get("status") or "").lower() == "quarantined":
+            quarantined_count += 1
+        elif exp_dt is not None and exp_dt < now_dt:
+            expired_count += 1
+        else:
+            active_count += 1
+
+    gy_path = root / ".ops" / "graveyard.jsonl"
+    if gy_path.is_file() and graveyard_graph is not None and hasattr(graveyard_graph, "_materialize_graveyard_scars"):
+        try:
+            scars = graveyard_graph._materialize_graveyard_scars(gy_path)
+            for scar in scars:
+                st = str(scar.get("status") or "active").strip().lower()
+                raw_e = scar.get("e_value", 1.0)
+                try:
+                    e_val = float(raw_e) if raw_e is not None and not isinstance(raw_e, bool) else 1.0
+                except (TypeError, ValueError):
+                    e_val = 1.0
+                exp_dt = _parse_iso_utc(scar.get("expires_utc"))
+                if bool(scar.get("quarantined")) or st == "quarantined" or e_val >= 20.0:
+                    quarantined_count += 1
+                elif exp_dt is not None and exp_dt < now_dt:
+                    expired_count += 1
+                elif st == "active":
+                    active_count += 1
+        except Exception:
+            pass
+
+    return {
+        "status": "healthy" if active_count >= 1 else "degraded",
+        "active_count": active_count,
+        "quarantined_count": quarantined_count,
+        "expired_count": expired_count,
+        "built_in_guards": ["guard_impacted_test_coverage"],
+        "detail": f"{active_count} active, {quarantined_count} quarantined, {expired_count} expired",
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Deterministic post-wave RSI forensics miner and disjoint wave-plan proposer.",
@@ -2618,6 +3140,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--worktree-root", default="", help="Optional directory root for disposable challenger worktrees.")
     p.add_argument("--timeout", type=float, default=300.0, help="Per-command timeout in seconds (default: 300.0).")
     p.add_argument("--repo-root", default="", help="Optional git repository root for worktrees and script resolution.")
+    p.add_argument("--run-guards", action="store_true", help="Run compiled pre-push code guards and exit 0/1.")
+    p.add_argument("--changed-files", nargs="*", default=[], help="Changed repo-relative files for --run-guards.")
+    p.add_argument("--done-file", action="append", default=[], help="DONE.json path(s) to scan for test coverage.")
+    p.add_argument("--tested-files", nargs="*", default=[], help="Explicitly tested file paths/targets for --run-guards.")
+    p.add_argument("--harvest-friction", nargs="+", default=[], help="Ops run directory path(s) to harvest and replay.")
+    p.add_argument("--out-receipt", default="", help="Optional output path for harvest friction JSON receipt.")
     return p
 
 
@@ -2630,8 +3158,41 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, indent=2))
         return 0
 
+    if args.run_guards:
+        res = run_prepush_guards(
+            args.changed_files,
+            repo_root=args.repo_root or None,
+            done_paths=args.done_file or None,
+            tested_files=args.tested_files or None,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res["passed"] else 1
+
+    if args.harvest_friction:
+        receipt = harvest_friction_runs(
+            args.harvest_friction,
+            repo_root=args.repo_root or None,
+            out_receipt_path=args.out_receipt or None,
+        )
+        if args.json:
+            print(json.dumps(receipt, indent=2))
+        else:
+            summary = {
+                "generated_utc": receipt["generated_utc"],
+                "total_events": receipt["total_events"],
+                "compiled_guards_count": receipt["compiled_guards_count"],
+                "all_under_50ms": receipt["all_under_50ms"],
+                "all_would_bounce": receipt["all_would_bounce"],
+                "elapsed_ms": receipt["elapsed_ms"],
+                "warnings_count": len(receipt["warnings"]),
+            }
+            print(json.dumps(summary, indent=2))
+        return 0
+
     if not args.ops_dir:
-        sys.stderr.write("error: --ops-dir is required unless --self-test is specified.\n")
+        sys.stderr.write(
+            "error: --ops-dir is required unless --self-test, --run-guards, or --harvest-friction is specified.\n"
+        )
         return 2
     ops_path = Path(args.ops_dir)
     if not ops_path.exists() or not ops_path.is_dir():

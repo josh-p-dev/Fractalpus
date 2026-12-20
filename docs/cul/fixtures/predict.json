@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "run": "r1",
+  "observe": 0,
+  "choices": [
+    {
+      "branch": "main",
+      "target": "b901",
+      "expect": "reviewed"
+    },
+    {
+      "branch": "stop",
+      "target": "b901",
+      "expect": "record_changed"
+    }
+  ]
+}

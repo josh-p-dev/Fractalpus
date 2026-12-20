@@ -1,0 +1,800 @@
+#!/usr/bin/env python3
+"""4-variant behavioral crosscheck runner. Python 3.10+, standard library only.
+
+Materializes Base, Base+A, Base+B, and Base+A+B in isolated detached git
+worktrees, runs each contract probe with a credential-scrubbed environment,
+and emits a structured JSON verdict separating merge conflicts, environment
+errors, already-broken branches, and reproducible interaction-only failures.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Literal, Sequence
+
+SCHEMA_VERSION = "1.0"
+CrosscheckVerdict = Literal[
+    "interaction_found",
+    "no_interaction_in_probes",
+    "inconclusive_merge_conflict",
+    "inconclusive_env_error",
+    "branch_already_broken",
+]
+MergeOrder = Literal["a_then_b", "b_then_a"]
+RankingSource = Literal["fixture", "jev_live", "jev_file"]
+
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_ENV_ALLOWLIST = ("PATH", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP", "TMPDIR")
+_GIT_ID_ARGS = (
+    "-c",
+    "user.name=fractalpus-crosscheck",
+    "-c",
+    "user.email=crosscheck@local.invalid",
+)
+_VARIANTS = ("base", "a", "b", "ab")
+_EXIT_ENV_OR_TOOL = frozenset({2, 124, 127})
+
+
+@dataclass(frozen=True)
+class ProbeSpec:
+    probe_id: str
+    contract: str
+    cmd: str
+    timeout_s: int = 120
+    required: bool = True
+
+
+def _utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_constant(token: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _parse_score_value(label: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Score for {label!r} must be a finite number in [0, 1]")
+    fval = float(value)
+    if not math.isfinite(fval) or not (0.0 <= fval <= 1.0):
+        raise ValueError(f"Score for {label!r} must be finite and in [0, 1]")
+    return fval
+
+
+def _parse_jev_scores(raw: str | dict[str, Any], probe_ids: Sequence[str]) -> dict[str, float]:
+    if isinstance(raw, str):
+        data = json.loads(
+            raw,
+            object_pairs_hook=_unique_keys,
+            parse_constant=_reject_constant,
+        )
+    elif isinstance(raw, dict):
+        data = raw
+    else:
+        raise ValueError("Jev response must be a JSON string or dict")
+
+    if not isinstance(data, dict):
+        raise ValueError("Jev scores JSON must be an object")
+
+    answers = data.get("answers")
+    raw_scores = data.get("scores")
+    source: dict[str, Any]
+    if isinstance(answers, dict):
+        source = answers
+    elif isinstance(raw_scores, dict):
+        source = raw_scores
+    else:
+        source = data
+
+    allowed = set(probe_ids)
+    scores: dict[str, float] = {}
+    for pid, item in source.items():
+        if pid not in allowed:
+            continue
+        if isinstance(item, dict):
+            if item.get("type", "noul") != "noul":
+                raise ValueError(f"{pid!r} has the wrong answer type")
+            if "noul" not in item:
+                raise ValueError(f"{pid!r} missing 'noul' score")
+            scores[pid] = _parse_score_value(pid, item["noul"])
+        else:
+            scores[pid] = _parse_score_value(pid, item)
+    return scores
+
+
+def _order_probes(
+    probes: Sequence[ProbeSpec],
+    *,
+    jev_rank: bool = False,
+    jev_answers_path: Path | None = None,
+    transport: Callable[..., Any] | None = None,
+) -> tuple[list[ProbeSpec], dict[str, float | None], RankingSource]:
+    probe_ids = [p.probe_id for p in probes]
+    if jev_answers_path is not None:
+        raw = Path(jev_answers_path).read_text(encoding="utf-8-sig")
+        parsed = _parse_jev_scores(raw, probe_ids)
+        mode: RankingSource = "jev_file"
+    elif jev_rank and transport is not None:
+        raw = transport(probes)
+        parsed = _parse_jev_scores(raw, probe_ids)
+        mode = "jev_live"
+    else:
+        return list(probes), {pid: None for pid in probe_ids}, "fixture"
+
+    score_map: dict[str, float | None] = {pid: parsed.get(pid) for pid in probe_ids}
+    ordered = [
+        p
+        for _, p in sorted(
+            enumerate(probes),
+            key=lambda item: (
+                score_map[item[1].probe_id] is None,
+                -(score_map[item[1].probe_id] or 0.0),
+                item[0],
+            ),
+        )
+    ]
+    return ordered, score_map, mode
+
+
+def _resolve_commit_sha(repo_root: Path, ref: str) -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    sha = proc.stdout.strip()
+    if proc.returncode != 0 or not _SHA40_RE.fullmatch(sha):
+        raise ValueError(f"Unresolvable commit ref {ref!r}: {proc.stderr.strip()}")
+    return sha
+
+
+def _build_scrubbed_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key in _ENV_ALLOWLIST:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "NUL" if os.name == "nt" else "/dev/null"
+    return env
+
+
+def _terminate_process_tree(pid: int) -> None:
+    if pid <= 0:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                capture_output=True,
+                check=False,
+            )
+        else:
+            os.killpg(pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        return
+
+
+def _run_probe_cmd(
+    cmd: str,
+    cwd: Path,
+    timeout_s: int,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "env": env,
+        "shell": True,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(cmd, **kwargs)
+    except (FileNotFoundError, OSError) as exc:
+        return {"rc": 127, "pass": False, "stderr": str(exc)[:400], "timed_out": False}
+    try:
+        _, stderr = proc.communicate(timeout=timeout_s)
+        rc = int(proc.returncode)
+        return {
+            "rc": rc,
+            "pass": rc == 0,
+            "stderr": (stderr or "")[:400],
+            "timed_out": False,
+        }
+    except subprocess.TimeoutExpired:
+        _terminate_process_tree(proc.pid)
+        proc.communicate()
+        return {"rc": 124, "pass": False, "stderr": "timed out", "timed_out": True}
+
+
+def _materialize_variants(
+    repo_root: Path,
+    base_sha: str,
+    a_sha: str,
+    b_sha: str,
+    *,
+    merge_order: MergeOrder = "a_then_b",
+    worktree_root: Path | None = None,
+) -> tuple[Path, bool, dict[str, dict[str, Any]]]:
+    if merge_order not in ("a_then_b", "b_then_a"):
+        raise ValueError(f"Unsupported merge_order: {merge_order!r}")
+    created_root = worktree_root is None
+    root = (
+        Path(tempfile.mkdtemp(prefix="fp-xcheck-"))
+        if worktree_root is None
+        else Path(worktree_root)
+    )
+    root.mkdir(parents=True, exist_ok=True)
+    ab_order = (a_sha, b_sha) if merge_order == "a_then_b" else (b_sha, a_sha)
+    specs: dict[str, tuple[str, tuple[str, ...]]] = {
+        "base": (base_sha, ()),
+        "a": (base_sha, (a_sha,)),
+        "b": (base_sha, (b_sha,)),
+        "ab": (base_sha, ab_order),
+    }
+    variants: dict[str, dict[str, Any]] = {}
+    for name, (start_sha, merges) in specs.items():
+        wt_path = root / name
+        add = subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt_path), start_sha],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if add.returncode != 0:
+            variants[name] = {
+                "path": wt_path,
+                "tree": None,
+                "conflict": False,
+                "error": (add.stderr or add.stdout).strip(),
+                "created": False,
+            }
+            continue
+
+        conflict = False
+        error = ""
+        for sha in merges:
+            merged = subprocess.run(
+                ["git", *_GIT_ID_ARGS, "merge", "--no-edit", sha],
+                cwd=wt_path,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if merged.returncode != 0:
+                conflict = True
+                error = (merged.stderr or merged.stdout).strip()
+                subprocess.run(
+                    ["git", "merge", "--abort"],
+                    cwd=wt_path,
+                    capture_output=True,
+                    check=False,
+                )
+                break
+
+        tree: str | None = None
+        if not conflict:
+            tree_proc = subprocess.run(
+                ["git", "rev-parse", "HEAD^{tree}"],
+                cwd=wt_path,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if tree_proc.returncode == 0:
+                tree = tree_proc.stdout.strip()
+        variants[name] = {
+            "path": wt_path,
+            "tree": tree,
+            "conflict": conflict,
+            "error": error,
+            "created": True,
+        }
+    return root, created_root, variants
+
+
+def _cleanup_worktrees(
+    repo_root: Path,
+    worktree_paths: list[Path],
+    root_dir: Path | None,
+    created_root: bool,
+    temp_refs: list[str] | None = None,
+) -> None:
+    for wt in worktree_paths:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(wt)],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+        )
+    subprocess.run(
+        ["git", "worktree", "prune"],
+        cwd=repo_root,
+        capture_output=True,
+        check=False,
+    )
+    for ref in temp_refs or []:
+        subprocess.run(
+            ["git", "update-ref", "-d", ref],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+        )
+    if created_root and root_dir is not None and root_dir.exists():
+        try:
+            root_dir.rmdir()
+        except OSError:
+            return
+
+
+def _count_leaks(
+    repo_root: Path,
+    worktree_paths: list[Path],
+    temp_refs: list[str] | None = None,
+) -> tuple[int, int]:
+    wt_leaks = 0
+    registered: set[str] = set()
+    wt_list = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if wt_list.returncode == 0:
+        for line in wt_list.stdout.splitlines():
+            if line.startswith("worktree "):
+                registered.add(os.path.normcase(line.removeprefix("worktree ").strip()))
+    for wt in worktree_paths:
+        if wt.exists() or os.path.normcase(str(wt)) in registered:
+            wt_leaks += 1
+
+    ref_leaks = 0
+    for ref in temp_refs or []:
+        check = subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", ref],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+        )
+        if check.returncode == 0:
+            ref_leaks += 1
+    return wt_leaks, ref_leaks
+
+
+def _base_result(
+    *,
+    verdict: CrosscheckVerdict,
+    base_sha: str,
+    a_sha: str,
+    b_sha: str,
+    merge_order: MergeOrder,
+    variant_trees: dict[str, str | None],
+    ranking_source: RankingSource,
+    total_probes: int,
+    executed_probes: int,
+    witnesses: list[dict[str, Any]],
+    probe_rows: list[dict[str, Any]],
+    inconclusive_reason: str | None,
+    env_errors: list[str],
+    leaked_worktrees: int,
+    leaked_refs: int,
+) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "verdict": verdict,
+        "revisions": {
+            "base_sha": base_sha,
+            "a_sha": a_sha,
+            "b_sha": b_sha,
+        },
+        "merge_order": merge_order,
+        "variant_trees": variant_trees,
+        "ranking_source": ranking_source,
+        "probes_coverage": {
+            "total": total_probes,
+            "executed": executed_probes,
+            "skipped": max(0, total_probes - executed_probes),
+        },
+        "witnesses": witnesses,
+        "probes": probe_rows,
+        "inconclusive_reason": inconclusive_reason,
+        "env_errors": env_errors,
+        "leaked_worktrees": leaked_worktrees,
+        "leaked_refs": leaked_refs,
+        "timestamp_utc": _utc_now_iso(),
+    }
+
+
+def run_crosscheck(
+    *,
+    base: str,
+    branch_a: str,
+    branch_b: str,
+    probes: Sequence[ProbeSpec],
+    repo_root: Path | None = None,
+    worktree_root: Path | None = None,
+    merge_order: MergeOrder = "a_then_b",
+    jev_rank: bool = False,
+    jev_answers_path: Path | None = None,
+    transport: Callable[..., Any] | None = None,
+    timeout_s: int = 120,
+) -> dict[str, Any]:
+    repo = Path(repo_root) if repo_root is not None else Path.cwd()
+    empty_trees: dict[str, str | None] = {v: None for v in _VARIANTS}
+    env_errors: list[str] = []
+
+    try:
+        base_sha = _resolve_commit_sha(repo, base)
+        a_sha = _resolve_commit_sha(repo, branch_a)
+        b_sha = _resolve_commit_sha(repo, branch_b)
+    except (ValueError, OSError) as exc:
+        env_errors.append(str(exc))
+        return _base_result(
+            verdict="inconclusive_env_error",
+            base_sha="",
+            a_sha="",
+            b_sha="",
+            merge_order=merge_order,
+            variant_trees=empty_trees,
+            ranking_source="fixture",
+            total_probes=len(probes),
+            executed_probes=0,
+            witnesses=[],
+            probe_rows=[],
+            inconclusive_reason="ref_resolution_failed",
+            env_errors=env_errors,
+            leaked_worktrees=0,
+            leaked_refs=0,
+        )
+
+    try:
+        ordered_probes, score_map, ranking_source = _order_probes(
+            probes,
+            jev_rank=jev_rank,
+            jev_answers_path=jev_answers_path,
+            transport=transport,
+        )
+    except OSError as exc:
+        env_errors.append(str(exc))
+        return _base_result(
+            verdict="inconclusive_env_error",
+            base_sha=base_sha,
+            a_sha=a_sha,
+            b_sha=b_sha,
+            merge_order=merge_order,
+            variant_trees=empty_trees,
+            ranking_source="jev_file" if jev_answers_path is not None else "fixture",
+            total_probes=len(probes),
+            executed_probes=0,
+            witnesses=[],
+            probe_rows=[],
+            inconclusive_reason="ranking_error",
+            env_errors=env_errors,
+            leaked_worktrees=0,
+            leaked_refs=0,
+        )
+
+    root_dir: Path | None = None
+    created_root = False
+    worktree_paths: list[Path] = []
+    temp_refs: list[str] = []
+    variant_trees: dict[str, str | None] = dict(empty_trees)
+    probe_rows: list[dict[str, Any]] = []
+    witnesses: list[dict[str, Any]] = []
+    verdict: CrosscheckVerdict = "no_interaction_in_probes"
+    inconclusive_reason: str | None = None
+    executed = 0
+
+    try:
+        root_dir, created_root, variants = _materialize_variants(
+            repo,
+            base_sha,
+            a_sha,
+            b_sha,
+            merge_order=merge_order,
+            worktree_root=worktree_root,
+        )
+        for name in _VARIANTS:
+            info = variants[name]
+            if info["created"]:
+                worktree_paths.append(info["path"])
+            variant_trees[name] = info["tree"]
+
+        for name in _VARIANTS:
+            info = variants[name]
+            if info["conflict"]:
+                verdict = "inconclusive_merge_conflict"
+                inconclusive_reason = f"merge_conflict_in_{name}"
+                if info["error"]:
+                    env_errors.append(info["error"][:400])
+                break
+            if not info["created"] or info["tree"] is None:
+                verdict = "inconclusive_env_error"
+                inconclusive_reason = f"worktree_failed_in_{name}"
+                if info["error"]:
+                    env_errors.append(info["error"][:400])
+                break
+
+        if inconclusive_reason is None:
+            scrubbed_env = _build_scrubbed_env()
+            saw_env_error = False
+            saw_flaky = False
+            saw_already_broken = False
+
+            for spec in ordered_probes:
+                eff_timeout = spec.timeout_s if spec.timeout_s > 0 else timeout_s
+                runs: dict[str, dict[str, Any]] = {}
+                for name in _VARIANTS:
+                    raw_run = _run_probe_cmd(
+                        spec.cmd,
+                        variants[name]["path"],
+                        eff_timeout,
+                        scrubbed_env,
+                    )
+                    runs[name] = {"rc": raw_run["rc"], "pass": bool(raw_run["pass"])}
+                    if raw_run["rc"] in _EXIT_ENV_OR_TOOL or raw_run["timed_out"]:
+                        saw_env_error = True
+                        detail = raw_run["stderr"] or f"rc={raw_run['rc']}"
+                        env_errors.append(f"{spec.probe_id}/{name}: {detail}")
+
+                executed += 1
+                base_pass = runs["base"]["pass"]
+                a_pass = runs["a"]["pass"]
+                b_pass = runs["b"]["pass"]
+                ab_pass = runs["ab"]["pass"]
+                interaction_only = base_pass and a_pass and b_pass and (not ab_pass)
+
+                if interaction_only and not saw_env_error:
+                    recheck_base = _run_probe_cmd(
+                        spec.cmd, variants["base"]["path"], eff_timeout, scrubbed_env
+                    )
+                    recheck_ab = _run_probe_cmd(
+                        spec.cmd, variants["ab"]["path"], eff_timeout, scrubbed_env
+                    )
+                    if not recheck_base["pass"] or recheck_ab["pass"]:
+                        interaction_only = False
+                        saw_flaky = True
+                        env_errors.append(
+                            f"{spec.probe_id}: non-reproducible candidate "
+                            f"(base_rc={recheck_base['rc']}, ab_rc={recheck_ab['rc']})"
+                        )
+
+                if not (base_pass and a_pass and b_pass):
+                    saw_already_broken = True
+
+                if interaction_only:
+                    witnesses.append(
+                        {
+                            "probe_id": spec.probe_id,
+                            "contract": spec.contract,
+                            "owning_revisions": [a_sha, b_sha],
+                            "runs": runs,
+                        }
+                    )
+
+                probe_rows.append(
+                    {
+                        "probe_id": spec.probe_id,
+                        "contract": spec.contract,
+                        "required": spec.required,
+                        "ranking_score": score_map.get(spec.probe_id),
+                        "interaction_only": interaction_only,
+                        "runs": runs,
+                    }
+                )
+
+            if saw_env_error:
+                verdict = "inconclusive_env_error"
+                inconclusive_reason = "probe_env_error"
+            elif saw_flaky:
+                verdict = "inconclusive_env_error"
+                inconclusive_reason = "flaky_probe"
+            elif saw_already_broken:
+                verdict = "branch_already_broken"
+            elif witnesses:
+                verdict = "interaction_found"
+            else:
+                verdict = "no_interaction_in_probes"
+    finally:
+        _cleanup_worktrees(repo, worktree_paths, root_dir, created_root, temp_refs)
+        leaked_worktrees, leaked_refs = _count_leaks(repo, worktree_paths, temp_refs)
+
+    return _base_result(
+        verdict=verdict,
+        base_sha=base_sha,
+        a_sha=a_sha,
+        b_sha=b_sha,
+        merge_order=merge_order,
+        variant_trees=variant_trees,
+        ranking_source=ranking_source,
+        total_probes=len(probes),
+        executed_probes=executed,
+        witnesses=witnesses,
+        probe_rows=probe_rows,
+        inconclusive_reason=inconclusive_reason,
+        env_errors=env_errors,
+        leaked_worktrees=leaked_worktrees,
+        leaked_refs=leaked_refs,
+    )
+
+
+def _load_probes_from_args(args: argparse.Namespace) -> list[ProbeSpec]:
+    if args.probes_file is not None:
+        raw_probes = json.loads(
+            args.probes_file.read_text(encoding="utf-8-sig"),
+            object_pairs_hook=_unique_keys,
+            parse_constant=_reject_constant,
+        )
+        if not isinstance(raw_probes, list) or not raw_probes:
+            raise ValueError("--probes-file must contain a non-empty JSON array")
+        probes: list[ProbeSpec] = []
+        for idx, item in enumerate(raw_probes):
+            if not isinstance(item, dict):
+                raise ValueError(f"Probe entry {idx} must be a JSON object")
+            probe_id = item.get("probe_id")
+            contract = item.get("contract", "")
+            cmd = item.get("cmd")
+            timeout_s = item.get("timeout_s", args.timeout_s)
+            required = item.get("required", True)
+            if not isinstance(probe_id, str) or not probe_id.strip():
+                raise ValueError(f"Probe entry {idx} missing valid 'probe_id'")
+            if not isinstance(cmd, str) or not cmd.strip():
+                raise ValueError(f"Probe entry {idx} missing valid 'cmd'")
+            if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or timeout_s <= 0:
+                raise ValueError(f"Probe entry {idx} has invalid 'timeout_s'")
+            if not isinstance(required, bool):
+                raise ValueError(f"Probe entry {idx} has invalid 'required'")
+            probes.append(
+                ProbeSpec(
+                    probe_id=probe_id,
+                    contract=str(contract),
+                    cmd=cmd,
+                    timeout_s=timeout_s,
+                    required=required,
+                )
+            )
+        return probes
+
+    if not args.probe_cmd:
+        raise ValueError("Provide --probes-file or at least one --probe-cmd")
+
+    probes = []
+    for idx, cmd in enumerate(args.probe_cmd):
+        pid = args.probe_id[idx] if idx < len(args.probe_id) else f"probe_{idx}"
+        contract = args.contract[idx] if idx < len(args.contract) else ""
+        probes.append(
+            ProbeSpec(
+                probe_id=pid,
+                contract=contract,
+                cmd=cmd,
+                timeout_s=args.timeout_s,
+                required=True,
+            )
+        )
+    return probes
+
+
+def _render_text(result: dict[str, Any]) -> str:
+    lines = [
+        f"Behavioral crosscheck | verdict={result['verdict']} | order={result['merge_order']}",
+        f"Revisions: base={result['revisions']['base_sha'][:12]} "
+        f"a={result['revisions']['a_sha'][:12]} b={result['revisions']['b_sha'][:12]}",
+        f"Ranking: {result['ranking_source']} | "
+        f"Probes: {result['probes_coverage']['executed']}/{result['probes_coverage']['total']} executed",
+    ]
+    for row in result["probes"]:
+        cells = " ".join(f"{v}={'PASS' if row['runs'][v]['pass'] else 'FAIL'}" for v in _VARIANTS)
+        marker = "  <-- interaction" if row["interaction_only"] else ""
+        lines.append(f"  {row['probe_id']}: {cells}{marker}")
+    if result["inconclusive_reason"]:
+        lines.append(f"Inconclusive reason: {result['inconclusive_reason']}")
+    for err in result["env_errors"]:
+        lines.append(f"Env error: {err}")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="4-variant behavioral crosscheck runner")
+    parser.add_argument("--base", required=True, help="Base commit ref")
+    parser.add_argument("--a", required=True, help="Branch A commit ref")
+    parser.add_argument("--b", required=True, help="Branch B commit ref")
+    parser.add_argument("--repo-root", type=Path, default=None, help="Repository root path")
+    parser.add_argument("--worktree-root", type=Path, default=None, help="Parent dir for temp worktrees")
+    parser.add_argument(
+        "--merge-order",
+        choices=("a_then_b", "b_then_a"),
+        default="a_then_b",
+        help="Order in which A and B are merged into Base",
+    )
+    parser.add_argument("--probe-cmd", action="append", default=[], help="Repeatable probe shell command")
+    parser.add_argument("--probe-id", action="append", default=[], help="Repeatable probe identifier")
+    parser.add_argument("--contract", action="append", default=[], help="Repeatable contract label")
+    parser.add_argument("--probes-file", type=Path, default=None, help="JSON array of ProbeSpec objects")
+    parser.add_argument("--timeout-s", type=int, default=120, help="Per-probe timeout in seconds")
+    parser.add_argument("--jev-rank", action="store_true", help="Enable Jev ranking (reordering only)")
+    parser.add_argument("--jev-answers", type=Path, default=None, help="Path to saved Jev response JSON")
+    parser.add_argument("--advisory", action="store_true", help="Return exit 0 on completed runs")
+    parser.add_argument("--json", action="store_true", help="Print structured JSON verdict")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    if args.timeout_s <= 0:
+        print("Error: --timeout-s must be positive", file=sys.stderr)
+        return 2
+
+    try:
+        probes = _load_probes_from_args(args)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        result = run_crosscheck(
+            base=args.base,
+            branch_a=args.a,
+            branch_b=args.b,
+            probes=probes,
+            repo_root=args.repo_root,
+            worktree_root=args.worktree_root,
+            merge_order=args.merge_order,
+            jev_rank=args.jev_rank,
+            jev_answers_path=args.jev_answers,
+            timeout_s=args.timeout_s,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(result, indent=2, allow_nan=False))
+    else:
+        print(_render_text(result))
+
+    verdict = result["verdict"]
+    if args.advisory or verdict == "no_interaction_in_probes":
+        return 0
+    if verdict in ("interaction_found", "branch_already_broken"):
+        return 1
+    return 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

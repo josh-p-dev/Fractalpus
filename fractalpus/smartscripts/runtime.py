@@ -142,8 +142,14 @@ def _resolve_placeholder(
 class SmartScriptStore:
     """On-disk store for versioned SmartScript manifests and scripts."""
 
-    def __init__(self, store_dir: Path | str = ".ops/smartscripts") -> None:
+    def __init__(
+        self,
+        store_dir: Path | str = ".ops/smartscripts",
+        *,
+        include_builtin: bool = True,
+    ) -> None:
         self.store_dir = Path(store_dir)
+        self.include_builtin = bool(include_builtin)
 
     def skill_dir(self, skill_id: str) -> Path:
         """Return the directory path for ``skill_id``, rejecting traversal."""
@@ -155,48 +161,97 @@ class SmartScriptStore:
 
     def list_skills(self) -> list[dict[str, Any]]:
         """Scan ``store_dir`` and return summary dicts for discovered skills."""
+        builtin_catalog: dict[str, Any] = {}
+        try:
+            from .fleet_ops import get_fleet_catalog
+
+            builtin_catalog = get_fleet_catalog()
+        except ImportError:
+            pass
+        builtin_ids = set(builtin_catalog.keys())
+
         results: list[dict[str, Any]] = []
-        if not self.store_dir.is_dir():
-            return results
-        for entry in sorted(self.store_dir.iterdir(), key=lambda p: p.name):
-            if not entry.is_dir():
-                continue
-            active_path = entry / "active.json"
-            versions = _discover_versions(entry)
-            if not active_path.is_file() and not versions:
-                continue
-            skill_id = entry.name
-            summary: dict[str, Any] = {
-                "skill_id": skill_id,
-                "workflow_name": skill_id,
-                "active_version": None,
-                "versions": versions,
-                "enabled": False,
-                "rollback_disabled": False,
-                "degraded": False,
-                "provenance": "",
-                "step_count": 0,
-                "store_path": str(entry),
-            }
-            try:
-                active_version = self.get_active_version(skill_id)
-                manifest, _, _ = self.load_manifest(skill_id, active_version)
-                summary.update(
+        disk_ids: set[str] = set()
+        if self.store_dir.is_dir():
+            for entry in sorted(self.store_dir.iterdir(), key=lambda p: p.name):
+                if not entry.is_dir():
+                    continue
+                active_path = entry / "active.json"
+                versions = _discover_versions(entry)
+                if not active_path.is_file() and not versions:
+                    continue
+                skill_id = entry.name
+                disk_ids.add(skill_id)
+                summary: dict[str, Any] = {
+                    "skill_id": skill_id,
+                    "workflow_name": skill_id,
+                    "active_version": None,
+                    "versions": versions,
+                    "enabled": False,
+                    "rollback_disabled": False,
+                    "degraded": False,
+                    "provenance": "",
+                    "step_count": 0,
+                    "store_path": str(entry),
+                    "builtin": skill_id in builtin_ids,
+                    "materialized": True,
+                }
+                try:
+                    active_version = self.get_active_version(skill_id)
+                    manifest, _, _ = self.load_manifest(skill_id, active_version)
+                    summary.update(
+                        {
+                            "workflow_name": manifest.workflow_name,
+                            "active_version": active_version,
+                            "versions": versions or [active_version],
+                            "enabled": bool(manifest.enabled),
+                            "rollback_disabled": bool(manifest.rollback_disabled),
+                            "degraded": bool(manifest.degraded),
+                            "provenance": manifest.provenance,
+                            "step_count": len(manifest.steps),
+                        }
+                    )
+                except Exception as exc:
+                    summary["error"] = f"{type(exc).__name__}: {exc}"
+                results.append(summary)
+
+        if self.include_builtin:
+            for skill_id, spec in sorted(builtin_catalog.items()):
+                if skill_id in disk_ids:
+                    continue
+                results.append(
                     {
-                        "workflow_name": manifest.workflow_name,
-                        "active_version": active_version,
-                        "versions": versions or [active_version],
-                        "enabled": bool(manifest.enabled),
-                        "rollback_disabled": bool(manifest.rollback_disabled),
-                        "degraded": bool(manifest.degraded),
-                        "provenance": manifest.provenance,
-                        "step_count": len(manifest.steps),
+                        "skill_id": skill_id,
+                        "workflow_name": getattr(spec, "workflow_name", skill_id),
+                        "active_version": 1,
+                        "versions": [1],
+                        "enabled": True,
+                        "rollback_disabled": False,
+                        "degraded": False,
+                        "provenance": "live_execution",
+                        "step_count": len(getattr(spec, "steps", ())),
+                        "store_path": str(self.skill_dir(skill_id)),
+                        "builtin": True,
+                        "materialized": False,
                     }
                 )
-            except Exception as exc:
-                summary["error"] = f"{type(exc).__name__}: {exc}"
-            results.append(summary)
         return results
+
+    def ensure_builtin(self, skill_id: str) -> bool:
+        """Materialize a built-in fleet skill on disk if not yet present."""
+        if not self.include_builtin:
+            return False
+        sdir = self.skill_dir(skill_id)
+        if sdir.is_dir() and ((sdir / "active.json").is_file() or _discover_versions(sdir)):
+            return False
+        try:
+            from .fleet_ops import get_fleet_catalog, materialize_fleet_skill
+        except ImportError:
+            return False
+        if skill_id not in get_fleet_catalog():
+            return False
+        materialize_fleet_skill(skill_id, self.store_dir)
+        return True
 
     def get_active_version(self, skill_id: str) -> int:
         """Return the active version integer for ``skill_id``."""
@@ -221,6 +276,8 @@ class SmartScriptStore:
     ) -> tuple[SmartScriptManifest, Path, Path]:
         """Load ``(manifest, manifest_path, script_path)`` for ``skill_id``."""
         sdir = self.skill_dir(skill_id)
+        if not sdir.is_dir() and self.include_builtin and (version is None or version == 1):
+            self.ensure_builtin(skill_id)
         resolved_version = self.get_active_version(skill_id) if version is None else int(version)
         manifest_path = sdir / f"v{resolved_version}.manifest.json"
         if not manifest_path.is_file():
@@ -389,7 +446,17 @@ class SmartScriptRuntime:
         receipt_log_path: Path | str | None = None,
     ) -> None:
         self.store = SmartScriptStore(store_dir)
-        self.callable_registry: dict[str, Callable[..., Any]] = dict(callable_registry or {})
+        fleet_callables: dict[str, Callable[..., Any]] = {}
+        try:
+            from .fleet_ops import get_fleet_callable_registry
+
+            fleet_callables = get_fleet_callable_registry()
+        except ImportError:
+            pass
+        self.callable_registry: dict[str, Callable[..., Any]] = {
+            **fleet_callables,
+            **(callable_registry or {}),
+        }
         self.cul_adapter = cul_adapter
         self.healer = healer
         self.receipt_log_path = (
@@ -749,6 +816,7 @@ class SmartScriptRuntime:
         *,
         version: int | None = None,
         auto_heal: bool = False,
+        dry_run: bool = False,
     ) -> SmartScriptExecutionReceipt:
         """Execute a compiled SmartScript through the full guarded pipeline."""
         t_start = time.perf_counter()
@@ -824,6 +892,70 @@ class SmartScriptRuntime:
                     t_start=t_start,
                     error_details={"reason": cond_reason, "field_path": cond.field_path},
                 )
+
+        if dry_run:
+            planned_steps: list[dict[str, Any]] = []
+            for step in manifest.steps:
+                context: dict[str, Any] = {
+                    "inputs": effective_inputs,
+                    "outputs": {},
+                    "steps": [],
+                }
+                if step.when is not None:
+                    when_ok, _ = _evaluate_condition(step.when, context)
+                    if not when_ok:
+                        planned_steps.append(
+                            {
+                                "step_index": step.step_index,
+                                "skipped": True,
+                                "kind": step.step_kind,
+                            }
+                        )
+                        continue
+                try:
+                    resolved_params = self.render_step_params(
+                        step.params, effective_inputs, []
+                    )
+                except (KeyError, IndexError) as exc:
+                    return self._make_failure_receipt(
+                        skill_id=manifest.skill_id,
+                        version=manifest.version,
+                        workflow_name=manifest.workflow_name,
+                        fallback_reason="template_render_failed",
+                        t_start=t_start,
+                        failed_step_index=step.step_index,
+                        error_details={"message": f"{type(exc).__name__}: {exc}"},
+                    )
+                planned_steps.append(
+                    {
+                        "step_index": step.step_index,
+                        "skipped": False,
+                        "kind": step.step_kind,
+                        "params": resolved_params,
+                    }
+                )
+            dry_receipt = SmartScriptExecutionReceipt(
+                receipt_id=uuid.uuid4().hex,
+                timestamp_utc=_utc_now_iso(),
+                skill_id=manifest.skill_id,
+                version=manifest.version,
+                workflow_name=manifest.workflow_name,
+                execution_mode="dry_run",
+                hit_or_miss="dry_run",
+                success=True,
+                healed=False,
+                healed_to_version=None,
+                fallback_to_system2=False,
+                fallback_reason=None,
+                failed_step_index=None,
+                error_details=None,
+                step_outputs=[],
+                outputs={"dry_run": True, "planned_steps": planned_steps},
+                latency_ms=(time.perf_counter() - t_start) * 1000.0,
+                tokens_used=0,
+                baseline_tokens_saved=baseline_tokens,
+            )
+            return self._record_receipt(dry_receipt)
 
         # 6. Execute steps in order
         step_outputs: list[dict[str, Any]] = []

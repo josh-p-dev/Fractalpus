@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Any, Sequence
 
 from .compiler import SmartScriptCompiler
-from .healer import SelfHealingEngine
+from .healer import SelfHealingEngine, _parse_flag_hints, main as healer_main
 from .recorder import (
     TrajectoryRecorder,
     append_session_step,
@@ -172,8 +173,16 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_store_dir(store_dir: str | None, sandbox: str | None) -> str:
+    if store_dir is not None and store_dir != DEFAULT_STORE_DIR:
+        return store_dir
+    if sandbox is not None:
+        return str(Path(sandbox) / ".ops" / "smartscripts")
+    return DEFAULT_STORE_DIR
+
+
 def _cmd_list(args: argparse.Namespace) -> int:
-    store = SmartScriptStore(args.store_dir)
+    store = SmartScriptStore(_resolve_store_dir(args.store_dir, getattr(args, "sandbox", None)))
     skills = store.list_skills()
     if not skills:
         summary = "no smartscripts found"
@@ -190,7 +199,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    store = SmartScriptStore(args.store_dir)
+    store = SmartScriptStore(_resolve_store_dir(args.store_dir, getattr(args, "sandbox", None)))
     manifest, manifest_path, script_path = store.load_manifest(
         args.skill_id,
         version=args.version,
@@ -214,13 +223,45 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     inputs = _parse_inputs(args.input)
-    healer = SelfHealingEngine() if args.auto_heal else None
-    runtime = SmartScriptRuntime(store_dir=args.store_dir, healer=healer)
+    sandbox = getattr(args, "sandbox", None)
+    if sandbox is not None:
+        inputs.setdefault("repo_root", str(Path(sandbox).resolve()))
+    dry_run = bool(getattr(args, "dry_run", False))
+    if dry_run:
+        inputs.setdefault("dry_run", True)
+
+    store_dir = _resolve_store_dir(args.store_dir, sandbox)
+    healer: SelfHealingEngine | None = None
+    if args.auto_heal:
+        flag_hints = _parse_flag_hints(getattr(args, "flag_hint", []))
+        repair_callback = None
+        try:
+            from .fleet_ops import (  # type: ignore[import-not-found]
+                build_fleet_repair_callback,
+                default_flag_hints,
+            )
+
+            merged: dict[str, str] = {}
+            if callable(default_flag_hints):
+                base = default_flag_hints(args.skill_id)
+                if isinstance(base, dict):
+                    merged.update(base)
+            elif isinstance(default_flag_hints, dict):
+                merged.update(default_flag_hints)
+            merged.update(flag_hints)
+            flag_hints = merged
+            repair_callback = build_fleet_repair_callback(flag_hints)
+        except ImportError:
+            pass
+        healer = SelfHealingEngine(flag_hints=flag_hints, repair_callback=repair_callback)
+
+    runtime = SmartScriptRuntime(store_dir=store_dir, healer=healer)
     receipt = runtime.run(
         args.skill_id,
         inputs,
         version=args.version,
         auto_heal=args.auto_heal,
+        dry_run=dry_run,
     )
     payload = receipt.to_dict()
     summary = (
@@ -233,7 +274,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_rollback(args: argparse.Namespace) -> int:
-    store = SmartScriptStore(args.store_dir)
+    store = SmartScriptStore(_resolve_store_dir(args.store_dir, getattr(args, "sandbox", None)))
     result = store.rollback(
         args.skill_id,
         args.to_version,
@@ -248,9 +289,57 @@ def _cmd_rollback(args: argparse.Namespace) -> int:
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:
-    runtime = SmartScriptRuntime(store_dir=args.store_dir)
+    runtime = SmartScriptRuntime(store_dir=_resolve_store_dir(args.store_dir, getattr(args, "sandbox", None)))
     stats = runtime.get_stats()
     _emit_output(stats, as_json=args.json)
+    return 0
+
+
+def _cmd_heal(args: argparse.Namespace) -> int:
+    rest = list(args.rest)
+    if getattr(args, "json", False) and "--json" not in rest:
+        rest.append("--json")
+    return healer_main(rest)
+
+
+def _cmd_fleet_list(args: argparse.Namespace) -> int:
+    store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
+    try:
+        from .fleet_ops import list_fleet_skills  # type: ignore[import-not-found]
+
+        skills = list_fleet_skills(store_dir=store_dir)
+    except ImportError:
+        skills = SmartScriptStore(store_dir).list_skills()
+
+    if not skills:
+        summary = "no fleet smartscripts found"
+    else:
+        lines = []
+        for skill in skills:
+            sid = skill.get("skill_id", "?")
+            ver = skill.get("active_version", "?")
+            wf = skill.get("workflow_name", "")
+            lines.append(f"{sid} (v{ver}) {wf}".strip())
+        summary = "\n".join(lines)
+    _emit_output(skills, as_json=args.json, summary=summary)
+    return 0
+
+
+def _cmd_fleet_materialize(args: argparse.Namespace) -> int:
+    store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
+    try:
+        from .fleet_ops import materialize_fleet_scripts  # type: ignore[import-not-found]
+    except ImportError as exc:
+        _emit_error(f"fleet_ops unavailable: {exc}", as_json=args.json)
+        return 1
+
+    result = materialize_fleet_scripts(
+        store_dir=store_dir,
+        skill_id=args.skill_id,
+        overwrite=args.overwrite,
+    )
+    summary = f"materialized fleet smartscripts into {store_dir}"
+    _emit_output(result, as_json=args.json, summary=summary)
     return 0
 
 
@@ -384,6 +473,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_STORE_DIR,
         help="SmartScript store directory.",
     )
+    p_list.add_argument(
+        "--sandbox",
+        default=None,
+        help="Optional sandbox repo root path.",
+    )
     p_list.set_defaults(func=_cmd_list)
 
     # inspect
@@ -397,6 +491,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--store-dir",
         default=DEFAULT_STORE_DIR,
         help="SmartScript store directory.",
+    )
+    p_inspect.add_argument(
+        "--sandbox",
+        default=None,
+        help="Optional sandbox repo root path.",
     )
     p_inspect.add_argument(
         "--version",
@@ -417,6 +516,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--store-dir",
         default=DEFAULT_STORE_DIR,
         help="SmartScript store directory.",
+    )
+    p_run.add_argument(
+        "--sandbox",
+        default=None,
+        help="Optional sandbox repo root path.",
+    )
+    p_run.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Run in dry-run mode.",
+    )
+    p_run.add_argument(
+        "--flag-hint",
+        action="append",
+        default=[],
+        metavar="OLD=NEW",
+        help="Flag replacement hint OLD=NEW (repeatable).",
     )
     p_run.add_argument(
         "--input",
@@ -458,6 +575,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="SmartScript store directory.",
     )
     p_rollback.add_argument(
+        "--sandbox",
+        default=None,
+        help="Optional sandbox repo root path.",
+    )
+    p_rollback.add_argument(
         "--reason",
         default="operator_rollback",
         help="Rollback reason string.",
@@ -475,7 +597,75 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_STORE_DIR,
         help="SmartScript store directory.",
     )
+    p_stats.add_argument(
+        "--sandbox",
+        default=None,
+        help="Optional sandbox repo root path.",
+    )
     p_stats.set_defaults(func=_cmd_stats)
+
+    # heal
+    p_heal = subparsers.add_parser(
+        "heal",
+        help="Run a SmartScript with SelfHealingEngine enabled.",
+        add_help=False,
+    )
+    p_heal.add_argument("rest", nargs=argparse.REMAINDER)
+    p_heal.set_defaults(func=_cmd_heal)
+
+    # fleet
+    p_fleet = subparsers.add_parser(
+        "fleet",
+        help="Fleet SmartScripts operations.",
+        parents=[json_parent],
+    )
+    fleet_subparsers = p_fleet.add_subparsers(dest="fleet_command", required=True)
+
+    p_fleet_list = fleet_subparsers.add_parser(
+        "list",
+        help="List fleet SmartScripts.",
+        parents=[json_parent],
+    )
+    p_fleet_list.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_fleet_list.add_argument("--sandbox", default=None, help="Optional sandbox repo root path.")
+    p_fleet_list.set_defaults(func=_cmd_fleet_list)
+
+    p_fleet_inspect = fleet_subparsers.add_parser(
+        "inspect",
+        help="Inspect a fleet SmartScript manifest.",
+        parents=[json_parent],
+    )
+    p_fleet_inspect.add_argument("skill_id", help="Skill ID to inspect.")
+    p_fleet_inspect.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_fleet_inspect.add_argument("--sandbox", default=None, help="Optional sandbox repo root path.")
+    p_fleet_inspect.add_argument("--version", type=int, default=None, help="Specific version number.")
+    p_fleet_inspect.set_defaults(func=_cmd_inspect)
+
+    p_fleet_run = fleet_subparsers.add_parser(
+        "run",
+        help="Execute a fleet SmartScript.",
+        parents=[json_parent],
+    )
+    p_fleet_run.add_argument("skill_id", help="Skill ID to run.")
+    p_fleet_run.add_argument("--sandbox", default=None, help="Optional sandbox repo root path.")
+    p_fleet_run.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_fleet_run.add_argument("--dry-run", action="store_true", default=False, help="Run in dry-run mode.")
+    p_fleet_run.add_argument("--auto-heal", action="store_true", default=False, help="Enable SelfHealingEngine.")
+    p_fleet_run.add_argument("--flag-hint", action="append", default=[], metavar="OLD=NEW", help="Flag replacement hint.")
+    p_fleet_run.add_argument("--input", action="append", default=[], metavar="K=V", help="Input key=value pair.")
+    p_fleet_run.add_argument("--version", type=int, default=None, help="Specific version number.")
+    p_fleet_run.set_defaults(func=_cmd_run)
+
+    p_fleet_mat = fleet_subparsers.add_parser(
+        "materialize",
+        help="Materialize fleet SmartScripts into a store.",
+        parents=[json_parent],
+    )
+    p_fleet_mat.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_fleet_mat.add_argument("--sandbox", default=None, help="Optional sandbox repo root path.")
+    p_fleet_mat.add_argument("--skill-id", default=None, help="Optional specific skill ID to materialize.")
+    p_fleet_mat.add_argument("--overwrite", action="store_true", default=False, help="Overwrite existing scripts.")
+    p_fleet_mat.set_defaults(func=_cmd_fleet_materialize)
 
     return parser
 

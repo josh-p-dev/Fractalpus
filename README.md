@@ -14,7 +14,7 @@
       </p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-8b5cf6.svg" /></a>
-        <img alt="Version: 1.7.0" src="https://img.shields.io/badge/version-1.7.0-a855f7.svg" />
+        <img alt="Version: 1.8.0" src="https://img.shields.io/badge/version-1.8.0-a855f7.svg" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-22d3ee.svg" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-34d399.svg" />
         <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-c084fc.svg" /></a>
@@ -22,13 +22,13 @@
       <p>
         <a href="#60-second-quickstart"><strong>Quickstart</strong></a> &middot;
         <a href="docs/ARCHITECTURE.md">Architecture</a> &middot;
-        <a href="#control-plane--what-shipped-in-v170">Control Plane</a> &middot;
+        <a href="#control-plane--what-shipped-in-v180">Control Plane</a> &middot;
         <a href="#closed-loop-rsi-flywheel">RSI Flywheel</a> &middot;
         <a href="#18-command-cli-reference">CLI</a> &middot;
         <a href="#15-bundled-skills">Skills</a> &middot;
         <a href="docs/AGENT-SETUP.md">Agent Setup</a>
       </p>
-      <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.7.0/fractalpus-1.7.0-py3-none-any.whl
+      <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.8.0/fractalpus-1.8.0-py3-none-any.whl
 # Or track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto  # zero-config polyglot discovery in . (cwd)
@@ -70,8 +70,8 @@ fractalpus doctor</code></pre>
 ## 60-Second Quickstart
 
 ```bash
-# 1. Install self-contained zero-dependency v1.7.0 wheel (Python 3.10+)
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.7.0/fractalpus-1.7.0-py3-none-any.whl
+# 1. Install self-contained zero-dependency v1.8.0 wheel (Python 3.10+)
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.8.0/fractalpus-1.8.0-py3-none-any.whl
 # Or install directly from main:
 # pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -159,9 +159,9 @@ Route cheap roles cleanly via `models.role_overrides` (default maps `chief_of_st
 
 ---
 
-## Control Plane & What Shipped in `v1.7.0`
+## Control Plane & What Shipped in `v1.8.0`
 
-**`v1.7.0`** builds on the strict 4-tier architecture introduced in the `1.4.0` baseline and promotes the full control plane to production with zero-config polyglot discovery, first-class Computer Use Layer (`fractalpus cul`), non-advisory `gate_p0` merge-train crosschecks, Live Jev perception, `fractalpus vitals`, and mechanical Mega-Epic continuity hooks — alongside the optional **Cross-Harness Triad**:
+**`v1.8.0`** builds on `v1.7.0` and the strict 4-tier architecture introduced in the `1.4.0` baseline, adding Wave 15 + Wave 16 Core autonomous evolution (`fractalpus evolve`), isolated multi-agent computer-use pool (`cul_pool`), unified cost-aware modality router & WAL skill compiler, stigmergic blackboard & bi-temporal graveyard, BOED active-inference scientist, 5-topology organizational arena, domain-agnostic mechanism index, and zero-trust federated open-source swarm protocol (`E-2`) — alongside the optional **Cross-Harness Triad**:
 
 <p align="center">
   <img src="assets/cross-harness-triad-animated.svg" alt="Fractalpus Optional Cross-Harness Triad" width="100%" /><br/>
@@ -173,7 +173,7 @@ Route cheap roles cleanly via `models.role_overrides` (default maps `chief_of_st
   <sub><em><code>fractalpus-cul</code>: Rust-backed causal trace replay &amp; verification lab (<a href="docs/cul/README.md"><code>docs/cul/README.md</code></a>).</em></sub>
 </p>
 
-| Capability | Config Section (`fractalpus.config.json`) | Status in `v1.7.0` |
+| Capability | Config Section (`fractalpus.config.json`) | Status in `v1.8.0` |
 | :--- | :--- | :--- |
 | **Polyglot Monorepo Auto-Discovery** | `merge_train`, `paths` | **Shipped** — zero-config `Python / TS / Rust / Go` detection via `fractalpus init --auto` &amp; `scripts/ci_router.py` (routed checks &amp; high-risk globs) |
 | **First-Class `fractalpus cul` &amp; Safety Hook** | `cul` (`enabled`, `kill_switch_path`, `outcomes_log_path`) | **Shipped** — 8-subcommand CLI + `hooks/guard_universal_safety.py` + optional Rust `cul_cli` binary ([`skills/cul/SKILL.md`](skills/cul/SKILL.md)) |
@@ -181,7 +181,7 @@ Route cheap roles cleanly via `models.role_overrides` (default maps `chief_of_st
 | **Organizational Vitals &amp; Mega-Epic Continuity** | `shift_budgets`, `github` | **Shipped** — `fractalpus vitals --assert-live` (`scripts/org_vitals.py`) + mechanical Mega-Epic cold-start &amp; compaction hooks ([`docs/STRATEGIC_CONTINUITY.md`](docs/STRATEGIC_CONTINUITY.md)) |
 | **Native CLI &amp; `/l3` Skill Parity** | `topology`, `github` | **Shipped** — 18 CLI commands, 15 skills, strict 4-tier lock ([`docs/wave11_cli.md`](docs/wave11_cli.md)) |
 | **Swarm RSI Cockpit &amp; Depth Tree** | `shift_budgets` | **Shipped** — `fractalpus metrics --ops-dir .ops --markdown\|--json` (HTML via `rsi_metrics.py --format html`), `fractalpus bus status --tree`, self-healing `fractalpus board audit` |
-| **Self-Contained Wheel Packaging** | `schema_version: "1.0"` | **Shipped** — `fractalpus-1.7.0-py3-none-any.whl` zero-dependency wheel with bundled `_plugin_root/` &amp; `share/fractalpus/` (including `share/fractalpus/assets/logo.svg`) data files |
+| **Self-Contained Wheel Packaging** | `schema_version: "1.0"` | **Shipped** — `fractalpus-1.8.0-py3-none-any.whl` zero-dependency wheel with bundled `_plugin_root/` &amp; `share/fractalpus/` (including `share/fractalpus/assets/logo.svg`) data files |
 | **Supervisor &amp; Stall Recovery** | `supervisor` (`stall_seconds`, `loop_threshold`, `max_restarts`, `restart_policy`, `auto_escalate_model`) | **Shipped** — `scripts/org_bus_supervisor.py` &amp; `fractalpus top` |
 | **Bi-Temporal Graveyard Graph** | `graveyard` (`path`, `inject_max_scars`, `inject_max_chars`, `require_receipt_verified`) | **Shipped** — `scripts/graveyard_graph.py` scar recall &amp; injection |
 | **Adaptive Shadow Routing** | `adaptive_routing` (`mode: "shadow"`, `ledger_path`, `high_risk_threshold`, `min_samples_for_rec`) | **Shipped** — `scripts/routing_bandit.py` &amp; `scripts/rsi_propose.py` |
@@ -229,7 +229,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `fractalpus metrics` | `--ops-dir <dir>`, `--json`, `--markdown`, `--out <path>` | Swarm RSI metrics & depth/verifier telemetry aggregator (`--format html` via `rsi_metrics.py`) |
 | `fractalpus models` | `set` (`--l0`..`--l3-subagent`, `--worker`, `--ban`), `show` | Atomically update or inspect effective model tiers, overrides, and bans |
 | `fractalpus preset` | `[name]`, `--list`, `--repo <dir>`, `--config <path>` | List or apply `balanced`, `frontier-heavy`, or `budget-fast` presets |
-| `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version (`1.7.0`), install mode, repo schema, and conflicts |
+| `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version (`1.8.0`), install mode, repo schema, and conflicts |
 | `fractalpus top` | `--ops-dir <dir>`, `--json` | Live supervisor & stall-recovery dashboard backed by `org_bus_supervisor.py` |
 | `fractalpus train` | `run [--crosscheck\|--no-crosscheck] [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>] [--astra-audit] [--astra-policy {gate,warn,off}]` | Merge-train execution with non-advisory `gate_p0` default for 2+ branches and optional Live Jev / Astra gates ([`docs/wave11_cli.md`](docs/wave11_cli.md)) |
 | `fractalpus upgrade` | `--repo <dir>`, `--from-github`, `--ref main`, `--auto-upgrade`, `--all-repos`, `--dry-run`, `--json` | Pull upstream updates, update `.ops/fractalpus.lock.json`, migrate fleet |

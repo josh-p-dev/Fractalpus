@@ -352,7 +352,7 @@ for:
 - **Private key PEM headers:** Asymmetric private key block markers (never embed literal header
   lines in federated bundles or docs).
 - **Private absolute local paths:** Windows drive user paths (`<DRIVE>:\Users\<username>\...`),
-  macOS user directories (`/Users/<username>/...`), Linux home directories (`/home/username/...`),
+  macOS user directories (`/Users/<username>/...`), Linux home directories (`/home/<username>/...`),
   and UNC share paths.
 - **RFC1918 private IPv4 ranges:** Internal network addresses in `10/8`, `172.16/12`, and
   `192.168/16` (refer to them conceptually or as `<PRIVATE_IPV4>`).

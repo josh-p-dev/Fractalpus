@@ -32,6 +32,7 @@ import re
 import subprocess
 import sys
 from typing import Any
+import warnings
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
@@ -40,6 +41,7 @@ if str(_THIS_DIR) not in sys.path:
 import config_loader  # noqa: E402
 
 STANDARD_LABELS: tuple[tuple[str, str, str], ...] = (
+    ("type:mega-epic", "3B0086", "Multi-wave portfolio Mega-Epic grouping child Epics and cross-epic relationships"),
     ("type:epic", "5319E7", "L1-owned multi-ticket Epic with native GitHub sub-issues"),
     ("type:decision", "FBCA04", "Board / human architectural or spend decision gate"),
     ("type:bug", "D73A4A", "Verified defect or broken seam with file:line receipt"),
@@ -335,10 +337,107 @@ def cmd_comment(args: argparse.Namespace) -> int:
     return 0
 
 
+_CLOSE_PR_URL_RE = re.compile(r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+")
+_CLOSE_PR_REF_RE = re.compile(r"\bPR\s*#\d+\b", re.IGNORECASE)
+_CLOSE_SHA_PREFIX_RE = re.compile(r"\b(?:sha|commit)\s*[:=#]?\s*[0-9a-f]{7,40}\b", re.IGNORECASE)
+_CLOSE_SHA_MIXED_RE = re.compile(
+    r"\b(?=[0-9a-fA-F]{7,40}\b)(?=[0-9a-fA-F]*[0-9])(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{7,40}\b"
+)
+_CLOSE_KEYWORD_RE = re.compile(r"\b(pytest|self-test|verified|receipt|merged)\b", re.IGNORECASE)
+
+
+def validate_close_evidence(comment: str, *, allow_no_evidence: bool = False) -> tuple[bool, str]:
+    """Validate that a close comment contains a recognized evidence receipt."""
+    if allow_no_evidence:
+        return True, "bypassed"
+    text = (comment or "").strip()
+    if not text:
+        return (
+            False,
+            "Close comment is empty; include a PR URL, PR #N, commit SHA, or verification receipt "
+            "keyword (pytest/self-test/verified/receipt/merged), or pass --allow-no-evidence.",
+        )
+    if _CLOSE_PR_URL_RE.search(text):
+        return True, "pr_url"
+    if _CLOSE_PR_REF_RE.search(text):
+        return True, "pr_ref"
+    if _CLOSE_SHA_PREFIX_RE.search(text) or _CLOSE_SHA_MIXED_RE.search(text):
+        return True, "commit_sha"
+    if _CLOSE_KEYWORD_RE.search(text):
+        return True, "verification_keyword"
+    return (
+        False,
+        "Close comment lacks a recognized evidence receipt (PR URL, PR #N, 7-40 char commit SHA, "
+        "or keyword: pytest/self-test/verified/receipt/merged). Pass --allow-no-evidence for meta/duplicate closes.",
+    )
+
+
+_MEGA_EPIC_CLOSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("adopted", re.compile(r"\bADOPTED\b", re.IGNORECASE)),
+    ("measured_benefit", re.compile(r"\bMEASURED_BENEFIT\b", re.IGNORECASE)),
+    ("strategic_outcome", re.compile(r"\bstrategic\s+outcome\b", re.IGNORECASE)),
+    ("north_star", re.compile(r"\bnorth\s+star\b", re.IGNORECASE)),
+    ("human_approved_comment", re.compile(r"\bhuman-approved\b", re.IGNORECASE)),
+)
+_MEGA_EPIC_NEGATED_RE = re.compile(
+    r"\b(?:not|no|never|without|haven't|hasn't|isn't|aren't)\s+(?:yet\s+)?(?:been\s+)?"
+    r"(?:adopted|measured[\s_-]+benefit|strategic[\s_-]+outcome|human[\s_-]+approved|north[\s_-]+star)\b",
+    re.IGNORECASE,
+)
+_MEGA_EPIC_UNADOPTED_RE = re.compile(r"\bunadopted\b", re.IGNORECASE)
+
+
+def _has_mega_epic_label(labels: Any) -> bool:
+    if not labels:
+        return False
+    for lb in labels:
+        name = lb.get("name") if isinstance(lb, dict) else lb
+        if isinstance(name, str) and name.strip().lower() == "type:mega-epic":
+            return True
+    return False
+
+
+def validate_mega_epic_close(
+    labels: Any,
+    comment: str,
+    *,
+    approve_mega_epic_close: bool = False,
+) -> tuple[bool, str]:
+    """Refuse closing a type:mega-epic without strategic-outcome evidence or explicit approval."""
+    if not _has_mega_epic_label(labels):
+        return True, "not_mega_epic"
+    if approve_mega_epic_close:
+        return True, "human_approved"
+    text = (comment or "").strip().replace("\u2019", "'")
+    sanitized = _MEGA_EPIC_UNADOPTED_RE.sub(" ", _MEGA_EPIC_NEGATED_RE.sub(" ", text))
+    for kind, pattern in _MEGA_EPIC_CLOSE_PATTERNS:
+        if pattern.search(sanitized):
+            return True, kind
+    return (
+        False,
+        "Cannot close type:mega-epic without strategic-outcome evidence in --comment "
+        "(ADOPTED, MEASURED_BENEFIT, 'strategic outcome', 'north star', or 'human-approved'), "
+        "or pass --approve-mega-epic-close.",
+    )
+
+
 def cmd_close(args: argparse.Namespace) -> int:
+    ok, reason = validate_close_evidence(
+        args.comment,
+        allow_no_evidence=bool(getattr(args, "allow_no_evidence", False)),
+    )
+    if not ok:
+        raise ValueError(reason)
     repo = resolve_repo(args.repo)
     info = _get_issue_node(repo, args.issue)
     cur_labels = [lb["name"] for lb in info.get("labels", []) if isinstance(lb, dict) and "name" in lb]
+    mega_ok, mega_reason = validate_mega_epic_close(
+        cur_labels,
+        args.comment,
+        approve_mega_epic_close=bool(getattr(args, "approve_mega_epic_close", False)),
+    )
+    if not mega_ok:
+        raise ValueError(mega_reason)
     rem_lbs = compute_close_label_removals(cur_labels)
     if rem_lbs:
         edit_cmd = ["issue", "edit", str(args.issue), "-R", repo]
@@ -349,6 +448,108 @@ def cmd_close(args: argparse.Namespace) -> int:
         run_gh(["issue", "comment", str(args.issue), "-R", repo, "--body-file", "-"], stdin_text=args.comment)
     run_gh(["issue", "close", str(args.issue), "-R", repo])
     print(json.dumps({"repo": repo, "issue": args.issue, "closed": True, "removed": rem_lbs}))
+    return 0
+
+
+VALID_RELATION_KINDS: frozenset[str] = frozenset({
+    "depends_on",
+    "blocks",
+    "relates_to",
+    "portfolio_child",
+})
+_RELATION_COMMENT_RE = re.compile(
+    r"<!--\s*fractalpus:relation\s+kind=([a-z_]+)\s+target=#(\d+)\s*-->",
+    re.IGNORECASE,
+)
+
+
+def format_relation_entry(kind: str, target_issue: int, note: str = "") -> str:
+    """Format a machine-parseable HTML comment marker plus human-readable relation line."""
+    norm_kind = str(kind or "").strip().lower()
+    if norm_kind not in VALID_RELATION_KINDS:
+        raise ValueError(f"Invalid relation kind {kind!r}; expected one of {sorted(VALID_RELATION_KINDS)}")
+    if isinstance(target_issue, bool) or not isinstance(target_issue, int) or target_issue <= 0:
+        raise ValueError(f"target_issue must be a positive int, got {target_issue!r}")
+    marker = f"<!-- fractalpus:relation kind={norm_kind} target=#{target_issue} -->"
+    clean_note = (note or "").strip()
+    line = f"- **{norm_kind}**: #{target_issue}" + (f" — {clean_note}" if clean_note else "")
+    return f"{marker}\n{line}"
+
+
+def parse_issue_relations(text: str) -> list[dict[str, Any]]:
+    """Parse deduplicated fractalpus relation markers from issue body/comments."""
+    if not text:
+        return []
+    relations: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for match in _RELATION_COMMENT_RE.finditer(text):
+        kind = match.group(1).strip().lower()
+        target = int(match.group(2))
+        if kind not in VALID_RELATION_KINDS or target <= 0:
+            continue
+        key = (kind, target)
+        if key not in seen:
+            seen.add(key)
+            relations.append({"kind": kind, "target": target})
+    return relations
+
+
+def relate_issues(
+    repo: str,
+    from_issue: int,
+    to_issue: int,
+    kind: str,
+    *,
+    note: str = "",
+    link_native: bool = False,
+    runner=None,
+    gql=None,
+) -> dict[str, Any]:
+    """Post a structured relation comment on from_issue and optionally link native sub-issue."""
+    if isinstance(from_issue, bool) or not isinstance(from_issue, int) or from_issue <= 0:
+        raise ValueError(f"from_issue must be a positive int, got {from_issue!r}")
+    if isinstance(to_issue, bool) or not isinstance(to_issue, int) or to_issue <= 0:
+        raise ValueError(f"to_issue must be a positive int, got {to_issue!r}")
+    if from_issue == to_issue:
+        raise ValueError(f"Cannot relate issue #{from_issue} to itself.")
+    norm_kind = str(kind or "").strip().lower()
+    entry = format_relation_entry(norm_kind, to_issue, note=note)
+    run = runner or run_gh
+    run(["issue", "comment", str(from_issue), "-R", repo, "--body-file", "-"], stdin_text=entry)
+    native_linked = False
+    if link_native and norm_kind == "portfolio_child":
+        parent = json.loads(run(["issue", "view", str(from_issue), "-R", repo, "--json", "id,number,title,labels,url"]))
+        child = json.loads(run(["issue", "view", str(to_issue), "-R", repo, "--json", "id,number,title,labels,url"]))
+        link_subissue(
+            parent["id"],
+            child["id"],
+            epic_number=from_issue,
+            child_number=to_issue,
+            replace_parent=False,
+            gql=gql,
+        )
+        native_linked = True
+    return {
+        "repo": repo,
+        "from": from_issue,
+        "to": to_issue,
+        "kind": norm_kind,
+        "related": True,
+        "native_linked": native_linked,
+    }
+
+
+def cmd_relate(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    result = relate_issues(
+        repo,
+        args.from_issue,
+        args.to_issue,
+        args.kind,
+        note=args.note,
+        link_native=bool(args.link),
+    )
+    print(json.dumps(result))
     return 0
 
 
@@ -374,7 +575,7 @@ def evaluate_peer_swarm_lanes(
         feature_count = 0
         for it in issues:
             lbs = {lb["name"] for lb in it.get("labels", []) if isinstance(lb, dict) and "name" in lb}
-            if owner_lb not in lbs or "type:epic" in lbs:
+            if owner_lb not in lbs or is_container_issue(lbs):
                 continue
             is_feat = is_first_class_feature_ticket(lbs)
             if is_feat:
@@ -1065,6 +1266,77 @@ FINDING_KINDS: tuple[str, ...] = (
     "orphan_sub_issue",
     "missing_level_label",
 )
+MEGA_EPIC_FINDING_KINDS: tuple[str, ...] = (
+    "mega_epic_orphan",
+    "mega_epic_unlinked_epic",
+    "mega_epic_starvation",
+    "mega_epic_dormant_capability",
+    "mega_epic_missing_sections",
+    "mega_epic_label_mismatch",
+    "mega_epic_relation_cycle",
+    "mega_epic_close_readiness",
+)
+ALL_FINDING_KINDS: tuple[str, ...] = FINDING_KINDS + MEGA_EPIC_FINDING_KINDS
+CAPABILITY_MATURITY_STAGES: tuple[str, ...] = (
+    "PROPOSED",
+    "IMPLEMENTED",
+    "UNIT_VERIFIED",
+    "INTEGRATION_VERIFIED",
+    "LIVE_VERIFIED",
+    "ADOPTED",
+    "MEASURED_BENEFIT",
+)
+_DORMANT_MATURITY_STAGES: frozenset[str] = frozenset({
+    "IMPLEMENTED",
+    "UNIT_VERIFIED",
+    "INTEGRATION_VERIFIED",
+    "LIVE_VERIFIED",
+})
+_MATURITY_MARKER_RE = re.compile(
+    r"<!--\s*fractalpus:maturity\s+stage=([A-Za-z_]+)\s*-->",
+    re.IGNORECASE,
+)
+_MATURITY_TEXT_RE = re.compile(
+    r"\bmaturity(?:\*\*)?\s*:\s*(?:\*\*)?`?([A-Za-z_]+)`?\b",
+    re.IGNORECASE,
+)
+_MEGA_EPIC_OBJECTIVE_RE = re.compile(
+    r"(?:^|\n)\s*(?:#{1,6}\s*|[-*]\s*)?(?:\*\*)?(?:strategic\s+objective|north\s+star)\b"
+    r"|<!--\s*fractalpus:(?:strategic[-_]objective|north[-_]star)\b",
+    re.IGNORECASE,
+)
+_MEGA_EPIC_OUTCOME_RE = re.compile(
+    r"(?:^|\n)\s*(?:#{1,6}\s*|[-*]\s*)?(?:\*\*)?(?:adoption|outcome|success)(?:\s+criteria)?\b"
+    r"|<!--\s*fractalpus:(?:adoption|outcome|success)\b",
+    re.IGNORECASE,
+)
+
+
+def parse_maturity_stage(text: str) -> str | None:
+    """Parse Maturity: <STAGE> or <!-- fractalpus:maturity stage=<STAGE> --> (case-insensitive)."""
+    if not text:
+        return None
+    for regex in (_MATURITY_MARKER_RE, _MATURITY_TEXT_RE):
+        for match in regex.finditer(text):
+            stage = match.group(1).strip().upper()
+            if stage in CAPABILITY_MATURITY_STAGES:
+                return stage
+    return None
+_MEGA_EPIC_NON_CONTAINER_TYPES: frozenset[str] = frozenset({
+    "type:feature",
+    "type:bug",
+    "type:hygiene",
+    "type:spike",
+})
+_MEGA_EPIC_LEAF_LEVELS: frozenset[str] = frozenset({
+    "level:l2",
+    "level:l3",
+})
+_CYCLE_RELATION_KINDS: frozenset[str] = frozenset({
+    "depends_on",
+    "blocks",
+    "portfolio_child",
+})
 _TERMINAL_CARD_STATUSES: frozenset[str] = frozenset({
     "retired",
     "completed",
@@ -1218,6 +1490,112 @@ def load_ops_shift_cards(ops_dir: str | pathlib.Path) -> list[dict[str, Any]]:
     return cards
 
 
+def _extract_issue_parent_number(issue: dict[str, Any]) -> int | None:
+    for key in ("parent_issue", "parent", "parentIssue"):
+        val = issue.get(key)
+        if isinstance(val, dict):
+            num = _parse_positive_int(val.get("number"))
+            if num is not None:
+                return num
+        else:
+            num = _parse_positive_int(val)
+            if num is not None:
+                return num
+    return None
+
+
+def _extract_issue_subissues(issue: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = issue.get("subIssues")
+    if isinstance(raw, dict):
+        items = raw.get("nodes") or []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for item in items:
+        if isinstance(item, dict):
+            num = _parse_positive_int(item.get("number"))
+            state = str(item.get("state") or "").strip().upper()
+        else:
+            num = _parse_positive_int(item)
+            state = ""
+        if num is not None and num not in seen:
+            seen.add(num)
+            out.append({"number": num, "state": state})
+    return out
+
+
+def _collect_issue_relations(issue: dict[str, Any]) -> list[dict[str, Any]]:
+    rels: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for item in parse_issue_relations(str(issue.get("body") or "")):
+        key = (item["kind"], item["target"])
+        if key not in seen:
+            seen.add(key)
+            rels.append(item)
+    raw_comments = issue.get("comments")
+    if isinstance(raw_comments, dict):
+        comment_items = raw_comments.get("nodes") or []
+    elif isinstance(raw_comments, list):
+        comment_items = raw_comments
+    else:
+        comment_items = []
+    for entry in comment_items:
+        if isinstance(entry, dict):
+            comment_text = str(entry.get("body") or "")
+        elif isinstance(entry, str):
+            comment_text = entry
+        else:
+            continue
+        for item in parse_issue_relations(comment_text):
+            key = (item["kind"], item["target"])
+            if key not in seen:
+                seen.add(key)
+                rels.append(item)
+    raw_rels = issue.get("relations")
+    if isinstance(raw_rels, list):
+        for item in raw_rels:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("kind") or "").strip().lower()
+            target = _parse_positive_int(item.get("target") if "target" in item else item.get("to"))
+            if kind in VALID_RELATION_KINDS and target is not None:
+                key = (kind, target)
+                if key not in seen:
+                    seen.add(key)
+                    rels.append({"kind": kind, "target": target})
+    return rels
+
+
+def _find_relation_cycles(
+    edges: dict[int, list[int]],
+    open_issue_nums: set[int],
+) -> list[tuple[int, list[int]]]:
+    """Find unique directed elementary cycles involving at least one open issue on the board."""
+    canonical_cycles: dict[tuple[int, ...], list[int]] = {}
+    all_nodes = sorted(set(edges.keys()) | {t for targets in edges.values() for t in targets})
+
+    for start in all_nodes:
+        stack: list[tuple[int, list[int], set[int]]] = [(start, [start], {start})]
+        while stack:
+            node, path, on_path = stack.pop()
+            for nxt in sorted(edges.get(node, [])):
+                if nxt < start:
+                    continue
+                if nxt == start:
+                    if any(n in open_issue_nums for n in path):
+                        canon = tuple(path)
+                        if canon not in canonical_cycles:
+                            canonical_cycles[canon] = [*path, start]
+                elif nxt not in on_path:
+                    stack.append((nxt, [*path, nxt], on_path | {nxt}))
+
+    result = [(canon[0], full_path) for canon, full_path in sorted(canonical_cycles.items())]
+    return result
+
+
 def analyze_board_drift(
     issues: list[dict[str, Any]],
     *,
@@ -1260,6 +1638,62 @@ def analyze_board_drift(
     findings: list[dict[str, Any]] = []
     open_issues_checked = 0
 
+    # Pre-index all issues (open and closed) for mega-epic & relation cycle checks.
+    issue_by_num: dict[int, dict[str, Any]] = {}
+    state_by_num: dict[int, str] = {}
+    open_issue_nums: set[int] = set()
+    mega_epic_nums: set[int] = set()
+    open_mega_epic_nums: set[int] = set()
+    mega_children: dict[int, dict[int, str]] = {}
+    relation_edges: dict[int, list[int]] = {}
+
+    for issue in issues:
+        if not isinstance(issue, dict):
+            continue
+        num = _parse_positive_int(issue.get("number"))
+        if num is None:
+            continue
+        state = str(issue.get("state") or "OPEN").strip().upper()
+        issue_by_num[num] = issue
+        state_by_num[num] = state
+        lower_set = {lb.lower() for lb in _label_names(issue)}
+        if state == "OPEN":
+            open_issue_nums.add(num)
+        if "type:mega-epic" in lower_set:
+            mega_epic_nums.add(num)
+            if state == "OPEN":
+                open_mega_epic_nums.add(num)
+            mega_children.setdefault(num, {})
+
+    for num, issue in issue_by_num.items():
+        rels = _collect_issue_relations(issue)
+        for rel in rels:
+            if rel["kind"] in _CYCLE_RELATION_KINDS:
+                # Unified waits-on / depends-on edge direction:
+                # A depends_on B -> A -> B; A blocks B -> B -> A; A portfolio_child B -> A -> B
+                if rel["kind"] == "blocks":
+                    src, dst = rel["target"], num
+                else:
+                    src, dst = num, rel["target"]
+                targets = relation_edges.setdefault(src, [])
+                if dst not in targets:
+                    targets.append(dst)
+            if num in mega_epic_nums and rel["kind"] == "portfolio_child":
+                child_num = rel["target"]
+                mega_children[num].setdefault(child_num, state_by_num.get(child_num, ""))
+        if num in mega_epic_nums:
+            for sub in _extract_issue_subissues(issue):
+                child_num = sub["number"]
+                child_state = sub["state"] or state_by_num.get(child_num, "")
+                mega_children[num][child_num] = child_state
+        parent_num = _extract_issue_parent_number(issue)
+        if parent_num is not None and parent_num in mega_epic_nums:
+            mega_children[parent_num][num] = state_by_num.get(num, "")
+
+    children_of_any_mega: set[int] = set()
+    for ch_map in mega_children.values():
+        children_of_any_mega.update(ch_map.keys())
+
     for issue in issues:
         if not isinstance(issue, dict):
             continue
@@ -1274,7 +1708,9 @@ def analyze_board_drift(
         labels = _label_names(issue)
         lower_labels = [lb.lower() for lb in labels]
         lower_set = set(lower_labels)
-        is_epic = "type:epic" in lower_set
+        is_epic = is_container_issue(lower_labels)
+        is_mega_epic = "type:mega-epic" in lower_set
+        is_regular_epic = "type:epic" in lower_set and not is_mega_epic
 
         # 1. status_conflict (P0)
         status_labels = sorted({lb for lb in lower_labels if lb.startswith("status:")})
@@ -1380,10 +1816,151 @@ def analyze_board_drift(
                 "remediation": f"gh issue edit {num}{repo_flag} --add-label level:L2",
             })
 
+        # 6. mega_epic_orphan / mega_epic_close_readiness / mega_epic_starvation (P1)
+        updated_ts = _parse_iso_dt(issue.get("updatedAt"))
+        updated_age_hours = (ref_now - updated_ts).total_seconds() / 3600.0 if updated_ts is not None else None
+        if is_mega_epic:
+            child_map = mega_children.get(num, {})
+            if not child_map:
+                findings.append({
+                    "severity": "P1",
+                    "kind": "mega_epic_orphan",
+                    "issue_number": num,
+                    "title": title,
+                    "reason": "Open type:mega-epic has zero linked children (no subIssues, portfolio_child relation, or child parent link).",
+                    "remediation": f"fractalpus board relate{repo_flag} --from {num} --to <EPIC_NUM> --kind portfolio_child --link",
+                })
+            else:
+                child_states = [st or state_by_num.get(cnum, "") for cnum, st in child_map.items()]
+                all_closed = bool(child_states) and all(st == "CLOSED" for st in child_states)
+                if all_closed:
+                    findings.append({
+                        "severity": "P1",
+                        "kind": "mega_epic_close_readiness",
+                        "issue_number": num,
+                        "title": title,
+                        "reason": (
+                            f"All {len(child_map)} linked child issue(s) are CLOSED; "
+                            "Mega-Epic is ready to close with a portfolio rollup receipt."
+                        ),
+                        "remediation": f'fractalpus board close{repo_flag} --issue {num} --comment "Verified all {len(child_map)} child issues closed"',
+                    })
+                elif "status:in-review" in lower_set and any(st == "OPEN" for st in child_states):
+                    open_children = sorted(cnum for cnum, st in child_map.items() if (st or state_by_num.get(cnum, "")) == "OPEN")
+                    open_str = ", ".join(f"#{c}" for c in open_children)
+                    findings.append({
+                        "severity": "P1",
+                        "kind": "mega_epic_close_readiness",
+                        "issue_number": num,
+                        "title": title,
+                        "reason": f"Mega-Epic is labeled status:in-review while linked child issue(s) remain OPEN: {open_str}.",
+                        "remediation": f"fractalpus board transition{repo_flag} --issue {num} --status in-progress",
+                    })
+                if not all_closed and updated_age_hours is not None and updated_age_hours > stale_hours:
+                    has_active_child = False
+                    for cnum in child_map:
+                        child_obj = issue_by_num.get(cnum)
+                        if not child_obj:
+                            continue
+                        child_lbs = {lb.lower() for lb in _label_names(child_obj)}
+                        if "status:in-progress" in child_lbs or "status:in-review" in child_lbs:
+                            has_active_child = True
+                            break
+                    if not has_active_child:
+                        findings.append({
+                            "severity": "P1",
+                            "kind": "mega_epic_starvation",
+                            "issue_number": num,
+                            "title": title,
+                            "reason": (
+                                f"Open type:mega-epic has {len(child_map)} linked child(ren) with none "
+                                f"status:in-progress/status:in-review and was last updated "
+                                f"{updated_age_hours:.1f}h ago (> {stale_hours:g}h threshold)."
+                            ),
+                            "remediation": f"fractalpus board transition{repo_flag} --issue <CHILD_NUM> --status in-progress",
+                        })
+
+            body_text = str(issue.get("body") or "")
+            missing_secs: list[str] = []
+            if not _MEGA_EPIC_OBJECTIVE_RE.search(body_text):
+                missing_secs.append("Strategic Objective / North Star")
+            if not _MEGA_EPIC_OUTCOME_RE.search(body_text):
+                missing_secs.append("Adoption / Outcome / Success criteria")
+            if missing_secs:
+                findings.append({
+                    "severity": "P1",
+                    "kind": "mega_epic_missing_sections",
+                    "issue_number": num,
+                    "title": title,
+                    "reason": f"Open type:mega-epic is missing required North Star section(s): {', '.join(missing_secs)}.",
+                    "remediation": f"gh issue edit {num}{repo_flag} --body-file <updated_body.md>",
+                })
+
+        # 6b. mega_epic_dormant_capability (P1)
+        if (is_mega_epic or is_regular_epic) and updated_age_hours is not None and updated_age_hours > stale_hours:
+            stage = parse_maturity_stage(str(issue.get("body") or ""))
+            if stage in _DORMANT_MATURITY_STAGES:
+                findings.append({
+                    "severity": "P1",
+                    "kind": "mega_epic_dormant_capability",
+                    "issue_number": num,
+                    "title": title,
+                    "reason": (
+                        f"Issue declares maturity stage {stage} (not yet ADOPTED/MEASURED_BENEFIT) "
+                        f"and was last updated {updated_age_hours:.1f}h ago (> {stale_hours:g}h threshold)."
+                    ),
+                    "remediation": f"Update adoption plan or advance Maturity stage on #{num}.",
+                })
+
+        # 7. mega_epic_unlinked_epic (P1)
+        if is_regular_epic and open_mega_epic_nums:
+            parent_num = _extract_issue_parent_number(issue)
+            has_mega_parent = (parent_num is not None and parent_num in mega_epic_nums) or (num in children_of_any_mega)
+            if not has_mega_parent:
+                findings.append({
+                    "severity": "P1",
+                    "kind": "mega_epic_unlinked_epic",
+                    "issue_number": num,
+                    "title": title,
+                    "reason": "Open type:epic is not linked to any parent type:mega-epic.",
+                    "remediation": f"fractalpus board relate{repo_flag} --from <MEGA_EPIC_NUM> --to {num} --kind portfolio_child --link",
+                })
+
+        # 8. mega_epic_label_mismatch (P1)
+        if is_mega_epic:
+            bad_labels: list[str] = []
+            if "type:epic" in lower_set:
+                bad_labels.append("type:epic")
+            bad_labels.extend(sorted(lower_set & _MEGA_EPIC_NON_CONTAINER_TYPES))
+            bad_labels.extend(sorted(lower_set & _MEGA_EPIC_LEAF_LEVELS))
+            if bad_labels:
+                rem_flags = " ".join(f"--remove-label {lb}" for lb in bad_labels)
+                findings.append({
+                    "severity": "P1",
+                    "kind": "mega_epic_label_mismatch",
+                    "issue_number": num,
+                    "title": title,
+                    "reason": f"Open type:mega-epic carries conflicting label(s): {', '.join(bad_labels)}.",
+                    "remediation": f"gh issue edit {num}{repo_flag} {rem_flags}",
+                })
+
+    # 9. mega_epic_relation_cycle (P0) — one finding per cycle anchored on min(cycle_nodes).
+    for anchor, cycle_path in _find_relation_cycles(relation_edges, open_issue_nums):
+        cycle_str = " -> ".join(f"#{n}" for n in cycle_path)
+        anchor_title = str((issue_by_num.get(anchor) or {}).get("title") or "").strip()
+        findings.append({
+            "severity": "P0",
+            "kind": "mega_epic_relation_cycle",
+            "issue_number": anchor,
+            "title": anchor_title,
+            "reason": f"Directed relation cycle detected: {cycle_str}.",
+            "remediation": f"Remove cyclic relation marker/link on #{anchor} ({cycle_str}).",
+        })
+
     findings.sort(key=lambda f: (SEVERITY_ORDER.get(f["severity"], 99), f["kind"], f["issue_number"]))
 
     by_severity = {"P0": 0, "P1": 0, "P2": 0}
-    by_kind = {kind: 0 for kind in FINDING_KINDS}
+    by_kind = {kind: 0 for kind in ALL_FINDING_KINDS}
     for f in findings:
         sev = f["severity"]
         by_severity[sev] = by_severity.get(sev, 0) + 1
@@ -1494,7 +2071,13 @@ def _enrich_native_parent_links(
     *,
     runner=None,
 ) -> list[dict[str, Any]]:
-    """Attach native GitHub parent numbers only for open non-epic level:L2 issues missing body refs."""
+    """Attach native GitHub parent numbers for open L2 leaves and (when mega-epics exist) open type:epic issues."""
+    has_open_mega_epic = any(
+        isinstance(issue, dict)
+        and str(issue.get("state") or "OPEN").strip().upper() == "OPEN"
+        and _has_mega_epic_label(_label_names(issue))
+        for issue in issues
+    )
     candidate_nums: list[int] = []
     for issue in issues:
         if not isinstance(issue, dict):
@@ -1503,9 +2086,15 @@ def _enrich_native_parent_links(
         if state != "OPEN":
             continue
         lower_set = {lb.lower() for lb in _label_names(issue)}
-        if "level:l2" not in lower_set or "type:epic" in lower_set:
+        if "type:mega-epic" in lower_set:
             continue
-        if _issue_has_parent_epic(issue):
+        is_l2_leaf = "level:l2" in lower_set and not is_container_issue(lower_set)
+        is_epic_for_mega = has_open_mega_epic and "type:epic" in lower_set
+        if is_l2_leaf and not _issue_has_parent_epic(issue):
+            pass
+        elif is_epic_for_mega and _extract_issue_parent_number(issue) is None:
+            pass
+        else:
             continue
         num = _parse_positive_int(issue.get("number"))
         if num is not None:
@@ -1519,7 +2108,7 @@ def _enrich_native_parent_links(
     for issue in issues:
         if isinstance(issue, dict):
             num = _parse_positive_int(issue.get("number"))
-            if num is not None and num in parent_map and not _issue_has_parent_epic(issue):
+            if num is not None and num in parent_map and _extract_issue_parent_number(issue) is None:
                 copy = dict(issue)
                 copy["parent"] = {"number": parent_map[num]}
                 enriched.append(copy)
@@ -1528,18 +2117,270 @@ def _enrich_native_parent_links(
     return enriched
 
 
+def _split_repo_owner_name(repo: str) -> tuple[str, str]:
+    parts = [p.strip() for p in str(repo or "").split("/")]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError(f"Expected repo in 'owner/name' format, got {repo!r}")
+    return parts[0], parts[1]
+
+
+def fetch_paginated_subissues(
+    repo: str,
+    issue_number: int,
+    *,
+    page_size: int = 100,
+    max_pages: int = 20,
+    gql=None,
+) -> list[dict[str, Any]]:
+    """Walk repository.issue(number).subIssues via GraphQL cursor pagination."""
+    owner, name = _split_repo_owner_name(repo)
+    run_gql = gql or graphql
+    query = (
+        "query($owner: String!, $name: String!, $number: Int!, $first: Int!, $after: String) {"
+        " repository(owner: $owner, name: $name) {"
+        "  issue(number: $number) {"
+        "   subIssues(first: $first, after: $after) {"
+        "    pageInfo { hasNextPage endCursor }"
+        "    nodes { number state }"
+        "   }"
+        "  }"
+        " }"
+        "}"
+    )
+    results: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    after: str | None = None
+    for _ in range(max(0, int(max_pages))):
+        resp = run_gql(
+            query,
+            {
+                "owner": owner,
+                "name": name,
+                "number": int(issue_number),
+                "first": int(page_size),
+                "after": after,
+            },
+        )
+        repo_node = ((resp or {}).get("data") or {}).get("repository") if isinstance(resp, dict) else None
+        issue_node = (repo_node or {}).get("issue") if isinstance(repo_node, dict) else None
+        conn = (issue_node or {}).get("subIssues") if isinstance(issue_node, dict) else None
+        if not isinstance(conn, dict):
+            break
+        for node in conn.get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            num = _parse_positive_int(node.get("number"))
+            if num is None or num in seen:
+                continue
+            seen.add(num)
+            results.append({
+                "number": num,
+                "state": str(node.get("state") or "OPEN").strip().upper(),
+            })
+        page_info = conn.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            break
+        end_cursor = page_info.get("endCursor")
+        if not end_cursor:
+            break
+        after = str(end_cursor)
+    return results
+
+
+def _normalize_graphql_issue(
+    node: dict[str, Any],
+    repo: str,
+    *,
+    page_size: int = 100,
+    max_pages: int = 20,
+    gql=None,
+) -> dict[str, Any]:
+    num = _parse_positive_int(node.get("number"))
+    raw_labels = node.get("labels")
+    label_items = raw_labels.get("nodes") or [] if isinstance(raw_labels, dict) else (raw_labels or [])
+    labels: list[dict[str, str]] = []
+    for lb in label_items:
+        name = lb.get("name") if isinstance(lb, dict) else lb
+        if isinstance(name, str) and name.strip():
+            labels.append({"name": name.strip()})
+
+    raw_parent = node.get("parent")
+    parent_num = _parse_positive_int(raw_parent.get("number")) if isinstance(raw_parent, dict) else _parse_positive_int(raw_parent)
+    parent: dict[str, int] | None = {"number": parent_num} if parent_num is not None else None
+
+    raw_subs = node.get("subIssues")
+    sub_issues: list[dict[str, Any]] = []
+    if isinstance(raw_subs, dict):
+        page_info = raw_subs.get("pageInfo") or {}
+        if page_info.get("hasNextPage") and num is not None:
+            sub_issues = fetch_paginated_subissues(
+                repo,
+                num,
+                page_size=page_size,
+                max_pages=max_pages,
+                gql=gql,
+            )
+        else:
+            seen_subs: set[int] = set()
+            for sn in raw_subs.get("nodes") or []:
+                if not isinstance(sn, dict):
+                    continue
+                snum = _parse_positive_int(sn.get("number"))
+                if snum is None or snum in seen_subs:
+                    continue
+                seen_subs.add(snum)
+                sub_issues.append({
+                    "number": snum,
+                    "state": str(sn.get("state") or "OPEN").strip().upper(),
+                })
+    elif isinstance(raw_subs, list):
+        sub_issues = _extract_issue_subissues(node)
+
+    raw_comments = node.get("comments")
+    comment_nodes = (
+        raw_comments.get("nodes") or []
+        if isinstance(raw_comments, dict)
+        else (raw_comments if isinstance(raw_comments, list) else [])
+    )
+    comments = [
+        {"body": str(c.get("body") or "")}
+        for c in comment_nodes
+        if isinstance(c, dict)
+    ]
+
+    return {
+        "number": num,
+        "title": str(node.get("title") or ""),
+        "body": str(node.get("body") or ""),
+        "state": str(node.get("state") or "OPEN").strip().upper(),
+        "url": str(node.get("url") or ""),
+        "createdAt": str(node.get("createdAt") or ""),
+        "updatedAt": str(node.get("updatedAt") or ""),
+        "labels": labels,
+        "parent": parent,
+        "subIssues": sub_issues,
+        "comments": comments,
+    }
+
+
+def fetch_paginated_issues(
+    repo: str,
+    *,
+    states: tuple[str, ...] = ("OPEN",),
+    page_size: int = 100,
+    max_pages: int = 20,
+    return_meta: bool = False,
+    gql=None,
+) -> list[dict[str, Any]] | dict[str, Any]:
+    """Walk repository.issues via GraphQL cursor pagination and normalize each node."""
+    owner, name = _split_repo_owner_name(repo)
+    run_gql = gql or graphql
+    query = (
+        "query($owner: String!, $name: String!, $first: Int!, $after: String, $states: [IssueState!]) {"
+        " repository(owner: $owner, name: $name) {"
+        "  issues(first: $first, after: $after, states: $states) {"
+        "   pageInfo { hasNextPage endCursor }"
+        "   nodes {"
+        "    number title body state url createdAt updatedAt"
+        "    labels(first: 100) { nodes { name } }"
+        "    parent { number }"
+        "    subIssues(first: 100) { pageInfo { hasNextPage endCursor } nodes { number state } }"
+        "    comments(last: 50) { nodes { body } }"
+        "   }"
+        "  }"
+        " }"
+        "}"
+    )
+    results: list[dict[str, Any]] = []
+    after: str | None = None
+    end_cursor: str | None = None
+    pages_fetched = 0
+    truncated = False
+    limit = max(0, int(max_pages))
+    state_list = [str(s).strip().upper() for s in states]
+    for _ in range(limit):
+        resp = run_gql(
+            query,
+            {
+                "owner": owner,
+                "name": name,
+                "first": int(page_size),
+                "after": after,
+                "states": state_list,
+            },
+        )
+        pages_fetched += 1
+        repo_node = ((resp or {}).get("data") or {}).get("repository") if isinstance(resp, dict) else None
+        conn = (repo_node or {}).get("issues") if isinstance(repo_node, dict) else None
+        if not isinstance(conn, dict):
+            break
+        for node in conn.get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            results.append(
+                _normalize_graphql_issue(
+                    node,
+                    repo,
+                    page_size=page_size,
+                    max_pages=max_pages,
+                    gql=run_gql,
+                )
+            )
+        page_info = conn.get("pageInfo") or {}
+        raw_cursor = page_info.get("endCursor")
+        end_cursor = str(raw_cursor) if raw_cursor else None
+        if not page_info.get("hasNextPage"):
+            break
+        if not end_cursor:
+            break
+        if pages_fetched >= limit:
+            truncated = True
+            msg = (
+                f"fetch_paginated_issues({repo}) truncated at max_pages={limit} with hasNextPage=True "
+                f"(fetched {len(results)} issues, end_cursor={end_cursor!r})."
+            )
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            print(f"WARNING: {msg}", file=sys.stderr)
+            break
+        after = end_cursor
+    if return_meta:
+        return {
+            "issues": results,
+            "truncated": truncated,
+            "pages_fetched": pages_fetched,
+            "end_cursor": end_cursor,
+        }
+    return results
+
+
 def _fetch_audit_data(
     repo: str,
     *,
     merged_limit: int = 100,
+    use_cursor_pagination: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    issues = json.loads(
-        run_gh([
-            "issue", "list", "-R", repo, "--state", "open", "--limit", "200",
-            "--json", "number,title,body,labels,state,createdAt,updatedAt,url",
-        ]) or "[]"
-    )
-    issues = _enrich_native_parent_links(repo, issues)
+    def _list_issues() -> list[dict[str, Any]]:
+        return json.loads(
+            run_gh([
+                "issue", "list", "-R", repo, "--state", "open", "--limit", "200",
+                "--json", "number,title,body,labels,state,createdAt,updatedAt,url",
+            ]) or "[]"
+        )
+
+    if use_cursor_pagination:
+        try:
+            issues = fetch_paginated_issues(repo)
+        except Exception:
+            issues = _enrich_native_parent_links(repo, _list_issues())
+    else:
+        issues = _list_issues()
+        if len(issues) >= 200:
+            try:
+                issues = fetch_paginated_issues(repo)
+            except Exception:
+                issues = _enrich_native_parent_links(repo, issues)
+        else:
+            issues = _enrich_native_parent_links(repo, issues)
     open_prs = json.loads(
         run_gh([
             "pr", "list", "-R", repo, "--state", "open", "--limit", "100",
@@ -1633,7 +2474,28 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--repo", default="")
     p_cl.add_argument("--issue", type=int, required=True)
     p_cl.add_argument("--comment", required=True)
+    p_cl.add_argument(
+        "--allow-no-evidence",
+        action="store_true",
+        default=False,
+        help="Allow closing without an evidence receipt (for meta or duplicate closes)",
+    )
+    p_cl.add_argument(
+        "--approve-mega-epic-close",
+        action="store_true",
+        default=False,
+        help="Explicitly approve closing a type:mega-epic even without strategic-outcome keywords",
+    )
     p_cl.set_defaults(func=cmd_close)
+
+    p_rel = sub.add_parser("relate", help="Record a cross-issue relation comment and optional native sub-issue link")
+    p_rel.add_argument("--repo", default="")
+    p_rel.add_argument("--from", dest="from_issue", type=int, required=True)
+    p_rel.add_argument("--to", dest="to_issue", type=int, required=True)
+    p_rel.add_argument("--kind", choices=sorted(VALID_RELATION_KINDS), required=True)
+    p_rel.add_argument("--note", default="")
+    p_rel.add_argument("--link", action="store_true", default=False, help="Also link native sub-issue when kind is portfolio_child")
+    p_rel.set_defaults(func=cmd_relate)
 
     p_bd = sub.add_parser("board", help="Render high-SNR Epic/Decision/Queue summary")
     p_bd.add_argument("--repo", default="")
@@ -1669,6 +2531,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def _run_self_test() -> int:
     assert len(STANDARD_LABELS) >= 20
     std_by_name = {name: (color, desc) for name, color, desc in STANDARD_LABELS}
+    assert "type:mega-epic" in std_by_name, "Missing type:mega-epic in STANDARD_LABELS"
+    assert std_by_name["type:mega-epic"][0] == "3B0086" and std_by_name["type:mega-epic"][1].strip()
     assert "level:L3" in std_by_name, "Missing level:L3 in STANDARD_LABELS"
     assert std_by_name["level:L3"][0] == "0E8A16" and std_by_name["level:L3"][1].strip()
     add_lb, rem_lbs = compute_status_label_delta(["type:bug", "status:ready", "status:blocked-decision"], "in-progress")
@@ -1815,11 +2679,321 @@ def _run_self_test() -> int:
         strict=True,
     )
     found_kinds = {f["kind"] for f in drift_report["findings"]}
-    assert found_kinds == set(FINDING_KINDS), found_kinds
+    expected_base_kinds = {
+        "merged_pr_unclosed_issue",
+        "status_conflict",
+        "stale_in_progress",
+        "orphan_sub_issue",
+        "missing_level_label",
+    }
+    assert found_kinds == expected_base_kinds, found_kinds
+    assert FINDING_KINDS == (
+        "merged_pr_unclosed_issue",
+        "status_conflict",
+        "stale_in_progress",
+        "orphan_sub_issue",
+        "missing_level_label",
+    ), FINDING_KINDS
+    assert len(MEGA_EPIC_FINDING_KINDS) == 8, MEGA_EPIC_FINDING_KINDS
+    assert ALL_FINDING_KINDS == FINDING_KINDS + MEGA_EPIC_FINDING_KINDS
+    assert set(drift_report["summary"]["by_kind"].keys()) == set(ALL_FINDING_KINDS)
     assert drift_report["summary"]["by_severity"] == {"P0": 3, "P1": 1, "P2": 1}, drift_report["summary"]
     assert drift_report["strict_failed"] is True
     md = render_board_audit_markdown(drift_report)
     assert "## P0 (3)" in md and "gh issue close 1" in md and "fractalpus board transition" in md
+
+    # Self-test Section 3: GraphQL cursor pagination for issues & subIssues.
+    def _mock_gql_pages(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+        after = (variables or {}).get("after")
+        if "subIssues(first:" in query and "issue(number: $number)" in query:
+            if after is None:
+                return {"data": {"repository": {"issue": {"subIssues": {
+                    "pageInfo": {"hasNextPage": True, "endCursor": "sc1"},
+                    "nodes": [{"number": 101, "state": "CLOSED"}],
+                }}}}}
+            return {"data": {"repository": {"issue": {"subIssues": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [{"number": 102, "state": "CLOSED"}],
+            }}}}}
+        if after is None:
+            return {"data": {"repository": {"issues": {
+                "pageInfo": {"hasNextPage": True, "endCursor": "ic1"},
+                "nodes": [{
+                    "number": 100, "title": "Mega", "body": "", "state": "OPEN",
+                    "url": "https://github.com/acme/demo/issues/100",
+                    "createdAt": "2026-12-01T00:00:00Z", "updatedAt": "2026-12-02T00:00:00Z",
+                    "labels": {"nodes": [{"name": "type:mega-epic"}, {"name": "level:L0"}]},
+                    "parent": None,
+                    "subIssues": {"pageInfo": {"hasNextPage": True, "endCursor": "sc0"}, "nodes": [{"number": 101, "state": "CLOSED"}]},
+                }],
+            }}}}
+        return {"data": {"repository": {"issues": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{
+                "number": 103, "title": "Child", "body": "", "state": "OPEN",
+                "url": "https://github.com/acme/demo/issues/103",
+                "createdAt": "2026-12-01T00:00:00Z", "updatedAt": "2026-12-02T00:00:00Z",
+                "labels": {"nodes": [{"name": "type:epic"}, {"name": "level:L1"}]},
+                "parent": {"number": 100},
+                "subIssues": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
+            }],
+        }}}}
+
+    paged_issues = fetch_paginated_issues("acme/demo", page_size=1, gql=_mock_gql_pages)
+    assert [it["number"] for it in paged_issues] == [100, 103], paged_issues
+    assert paged_issues[0]["subIssues"] == [{"number": 101, "state": "CLOSED"}, {"number": 102, "state": "CLOSED"}]
+    assert paged_issues[1]["parent"] == {"number": 100}
+
+    # Self-test Section 4: relate_issues & parser/formatter.
+    rel_args = parser.parse_args(["relate", "--repo", "acme/demo", "--from", "10", "--to", "20", "--kind", "portfolio_child", "--link"])
+    assert rel_args.func is cmd_relate and rel_args.from_issue == 10 and rel_args.to_issue == 20 and rel_args.link is True
+    formatted_rel = format_relation_entry("depends_on", 42, note="blocker")
+    assert "<!-- fractalpus:relation kind=depends_on target=#42 -->" in formatted_rel
+    parsed_rels = parse_issue_relations(formatted_rel + "\n" + formatted_rel)
+    assert parsed_rels == [{"kind": "depends_on", "target": 42}], parsed_rels
+    rel_calls: list[list[str]] = []
+
+    def _mock_rel_runner(args: list[str], stdin_text: str | None = None) -> str:
+        rel_calls.append(args)
+        if args[:2] == ["issue", "view"]:
+            num = int(args[2])
+            return json.dumps({"id": f"I_{num}", "number": num, "title": f"T{num}", "labels": [], "url": ""})
+        return ""
+
+    rel_res = relate_issues(
+        "acme/demo", 10, 20, "portfolio_child", link_native=True,
+        runner=_mock_rel_runner,
+        gql=lambda q, v=None: {"data": {"addSubIssue": {"issue": {"number": 10}, "subIssue": {"number": 20}}}},
+    )
+    assert rel_res == {"repo": "acme/demo", "from": 10, "to": 20, "kind": "portfolio_child", "related": True, "native_linked": True}
+
+    # Self-test Section 5: all 5 mega_epic_* audit checks.
+    mega_issues = [
+        {"number": 200, "title": "Orphan Mega", "state": "OPEN", "labels": [{"name": "type:mega-epic"}, {"name": "type:epic"}, {"name": "level:L2"}]},
+        {"number": 201, "title": "Unlinked Epic", "state": "OPEN", "labels": [{"name": "type:epic"}, {"name": "level:L1"}]},
+        {
+            "number": 202, "title": "Closed-Children Mega", "state": "OPEN",
+            "labels": [{"name": "type:mega-epic"}, {"name": "level:L0"}],
+            "subIssues": [{"number": 203, "state": "CLOSED"}],
+        },
+        {
+            "number": 204, "title": "Cycle A", "state": "OPEN",
+            "labels": [{"name": "type:epic"}, {"name": "level:L1"}],
+            "body": format_relation_entry("depends_on", 205),
+            "parent": {"number": 206},
+        },
+        {
+            "number": 205, "title": "Cycle B", "state": "OPEN",
+            "labels": [{"name": "type:epic"}, {"name": "level:L1"}],
+            "body": format_relation_entry("depends_on", 204),
+            "parent": {"number": 206},
+        },
+        {
+            "number": 206, "title": "In-Review Mega with Open Children", "state": "OPEN",
+            "labels": [{"name": "type:mega-epic"}, {"name": "level:L0"}, {"name": "status:in-review"}],
+        },
+    ]
+    mega_report = analyze_board_drift(mega_issues, now=ref_now, repo="acme/demo", strict=True)
+    mega_kinds = {f["kind"] for f in mega_report["findings"]}
+    expected_mega_kinds = {
+        "mega_epic_orphan",
+        "mega_epic_unlinked_epic",
+        "mega_epic_label_mismatch",
+        "mega_epic_relation_cycle",
+        "mega_epic_close_readiness",
+    }
+    assert expected_mega_kinds.issubset(mega_kinds), mega_kinds
+    cyc_findings = [f for f in mega_report["findings"] if f["kind"] == "mega_epic_relation_cycle"]
+    assert len(cyc_findings) == 1 and cyc_findings[0]["severity"] == "P0" and cyc_findings[0]["issue_number"] == 204
+    assert "#204 -> #205 -> #204" in cyc_findings[0]["reason"]
+    assert mega_report["strict_failed"] is True
+
+    # Self-test Section 6: validate_close_evidence & --allow-no-evidence.
+    cl_args = parser.parse_args(["close", "--issue", "12", "--comment", "dup", "--allow-no-evidence", "--approve-mega-epic-close"])
+    assert cl_args.func is cmd_close and cl_args.allow_no_evidence is True and cl_args.approve_mega_epic_close is True
+    assert validate_close_evidence("Closed by https://github.com/acme/demo/pull/42")[0] is True
+    assert validate_close_evidence("Closed by PR #42")[0] is True
+    assert validate_close_evidence("Shipped in commit abc1234")[0] is True
+    assert validate_close_evidence("Verified with pytest")[0] is True
+    assert validate_close_evidence("Done!")[0] is False
+    assert validate_close_evidence("Duplicate close", allow_no_evidence=True) == (True, "bypassed")
+
+    # Self-test Section 7: maturity ladder, 3 new mega_epic_* checks, mega-epic close guard, 3-call compat.
+    assert CAPABILITY_MATURITY_STAGES == (
+        "PROPOSED",
+        "IMPLEMENTED",
+        "UNIT_VERIFIED",
+        "INTEGRATION_VERIFIED",
+        "LIVE_VERIFIED",
+        "ADOPTED",
+        "MEASURED_BENEFIT",
+    )
+    assert parse_maturity_stage("Maturity: implemented") == "IMPLEMENTED"
+    assert parse_maturity_stage("<!-- fractalpus:maturity stage=live_verified -->") == "LIVE_VERIFIED"
+    assert parse_maturity_stage("Maturity: bogus") is None
+    assert parse_maturity_stage("") is None
+
+    sec7_issues = [
+        {
+            "number": 300,
+            "title": "Starved Dormant Missing-Sections Mega",
+            "state": "OPEN",
+            "labels": [{"name": "type:mega-epic"}, {"name": "level:L0"}],
+            "body": "Maturity: UNIT_VERIFIED\nJust notes, no sections.",
+            "updatedAt": "2026-12-10T00:00:00Z",
+            "subIssues": [{"number": 301, "state": "OPEN"}],
+        },
+        {
+            "number": 301,
+            "title": "Idle Child Epic",
+            "state": "OPEN",
+            "labels": [{"name": "type:epic"}, {"name": "level:L1"}, {"name": "status:ready"}],
+            "body": "<!-- fractalpus:maturity stage=IMPLEMENTED -->",
+            "updatedAt": "2026-12-10T00:00:00Z",
+            "parent": {"number": 300},
+        },
+        {
+            "number": 302,
+            "title": "Healthy Mega",
+            "state": "OPEN",
+            "labels": [{"name": "type:mega-epic"}, {"name": "level:L0"}],
+            "body": "## Strategic Objective\nWin.\n## Success Criteria\nAdopted.\nMaturity: ADOPTED",
+            "updatedAt": "2026-12-10T00:00:00Z",
+            "subIssues": [{"number": 303, "state": "OPEN"}],
+        },
+        {
+            "number": 303,
+            "title": "Active Child Epic",
+            "state": "OPEN",
+            "labels": [{"name": "type:epic"}, {"name": "level:L1"}, {"name": "status:in-progress"}],
+            "body": "",
+            "updatedAt": "2026-12-19T11:00:00Z",
+            "parent": {"number": 302},
+        },
+        {
+            "number": 304,
+            "title": "Missing UpdatedAt Mega",
+            "state": "OPEN",
+            "labels": [{"name": "type:mega-epic"}, {"name": "level:L0"}],
+            "body": "## North Star\nGrow.\n## Adoption\nMetrics.\nMaturity: IMPLEMENTED",
+            "subIssues": [{"number": 305, "state": "OPEN"}],
+        },
+        {
+            "number": 305,
+            "title": "No-Timestamp Child",
+            "state": "OPEN",
+            "labels": [{"name": "type:epic"}, {"name": "level:L1"}, {"name": "status:ready"}],
+            "body": "",
+            "parent": {"number": 304},
+        },
+    ]
+    sec7_report = analyze_board_drift(sec7_issues, stale_hours=24, now=ref_now, repo="acme/demo")
+    sec7_findings = {(f["kind"], f["issue_number"]) for f in sec7_report["findings"]}
+    assert ("mega_epic_starvation", 300) in sec7_findings, sec7_findings
+    assert ("mega_epic_dormant_capability", 300) in sec7_findings, sec7_findings
+    assert ("mega_epic_dormant_capability", 301) in sec7_findings, sec7_findings
+    assert ("mega_epic_missing_sections", 300) in sec7_findings, sec7_findings
+    assert ("mega_epic_starvation", 302) not in sec7_findings, sec7_findings
+    assert ("mega_epic_missing_sections", 302) not in sec7_findings, sec7_findings
+    assert ("mega_epic_dormant_capability", 302) not in sec7_findings, sec7_findings
+    assert ("mega_epic_starvation", 304) not in sec7_findings, sec7_findings
+    assert ("mega_epic_dormant_capability", 304) not in sec7_findings, sec7_findings
+    assert ("mega_epic_missing_sections", 304) not in sec7_findings, sec7_findings
+
+    assert validate_mega_epic_close(["type:epic"], "Closed by PR #10") == (True, "not_mega_epic")
+    assert validate_mega_epic_close([{"name": "type:mega-epic"}], "Closed by PR #10")[0] is False
+    assert validate_mega_epic_close(["type:mega-epic"], "Closed by PR #10", approve_mega_epic_close=True) == (True, "human_approved")
+    assert validate_mega_epic_close(["type:mega-epic"], "Verified ADOPTED in prod")[0] is True
+    assert validate_mega_epic_close(["type:mega-epic"], "MEASURED_BENEFIT confirmed")[0] is True
+    assert validate_mega_epic_close(["type:mega-epic"], "Strategic outcome met")[0] is True
+    assert validate_mega_epic_close(["type:mega-epic"], "North Star achieved")[0] is True
+    assert validate_mega_epic_close(["type:mega-epic"], "human-approved rollout")[0] is True
+    assert validate_mega_epic_close(["type:mega-epic"], "PR #42 merged, but not adopted. No measured benefit.")[0] is False
+    assert validate_mega_epic_close(["type:mega-epic"], "still unadopted")[0] is False
+    assert validate_mega_epic_close(["type:mega-epic"], "PR #42 merged — ADOPTED and measured_benefit verified.")[0] is True
+
+    # Self-test Section 8: Astra P1 fixes (comment relations, blocks/depends_on direction, epic parent enrichment, pagination truncation).
+    assert _collect_issue_relations({"comments": [{"body": format_relation_entry("depends_on", 11)}]}) == [{"kind": "depends_on", "target": 11}]
+    assert _collect_issue_relations({"comments": {"nodes": [{"body": format_relation_entry("blocks", 12)}]}}) == [{"kind": "blocks", "target": 12}]
+    assert _collect_issue_relations({"comments": [format_relation_entry("relates_to", 13)]}) == [{"kind": "relates_to", "target": 13}]
+
+    no_cyc_report = analyze_board_drift(
+        [
+            {"number": 10, "title": "Blocker", "state": "OPEN", "labels": [{"name": "type:epic"}, {"name": "level:L1"}], "comments": [{"body": format_relation_entry("blocks", 20)}]},
+            {"number": 20, "title": "Waiter", "state": "OPEN", "labels": [{"name": "type:epic"}, {"name": "level:L1"}], "comments": {"nodes": [{"body": format_relation_entry("depends_on", 10)}]}},
+        ],
+        now=ref_now,
+        repo="acme/demo",
+    )
+    assert not any(f["kind"] == "mega_epic_relation_cycle" for f in no_cyc_report["findings"]), no_cyc_report["findings"]
+
+    real_cyc_report = analyze_board_drift(
+        [
+            {"number": 10, "title": "A", "state": "OPEN", "labels": [{"name": "type:epic"}, {"name": "level:L1"}], "comments": [format_relation_entry("blocks", 20), format_relation_entry("depends_on", 20)]},
+            {"number": 20, "title": "B", "state": "OPEN", "labels": [{"name": "type:epic"}, {"name": "level:L1"}], "body": ""},
+        ],
+        now=ref_now,
+        repo="acme/demo",
+    )
+    real_cyc_findings = [f for f in real_cyc_report["findings"] if f["kind"] == "mega_epic_relation_cycle"]
+    assert len(real_cyc_findings) == 1 and real_cyc_findings[0]["severity"] == "P0", real_cyc_findings
+
+    queried_nums: list[int] = []
+    def _mock_parent_runner(args: list[str], stdin_text: str | None = None) -> str:
+        payload = json.loads(stdin_text or "{}")
+        q = str(payload.get("query") or "")
+        for m in re.finditer(r"issue\(number:\s*(\d+)\)", q):
+            queried_nums.append(int(m.group(1)))
+        return json.dumps({"data": {"repository": {"i_401": {"parent": {"number": 400}}}}})
+    enriched_epics = _enrich_native_parent_links(
+        "acme/demo",
+        [
+            {"number": 400, "title": "Mega", "state": "OPEN", "labels": [{"name": "type:mega-epic"}, {"name": "level:L0"}]},
+            {"number": 401, "title": "Child Epic", "state": "OPEN", "labels": [{"name": "type:epic"}, {"name": "level:L1"}]},
+        ],
+        runner=_mock_parent_runner,
+    )
+    assert queried_nums == [401], queried_nums
+    assert enriched_epics[1].get("parent") == {"number": 400}, enriched_epics[1]
+
+    def _mock_trunc_gql(query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "data": {
+                "repository": {
+                    "issues": {
+                        "pageInfo": {"hasNextPage": True, "endCursor": "cur-1"},
+                        "nodes": [
+                            {
+                                "number": 500, "title": "Paged", "body": "", "state": "OPEN",
+                                "labels": {"nodes": [{"name": "type:epic"}]},
+                                "comments": {"nodes": [None, {"body": format_relation_entry("depends_on", 501)}]},
+                            }
+                        ],
+                    }
+                }
+            }
+        }
+    with warnings.catch_warnings(record=True) as caught_w:
+        warnings.simplefilter("always")
+        meta = fetch_paginated_issues("acme/demo", max_pages=1, return_meta=True, gql=_mock_trunc_gql)
+    assert isinstance(meta, dict) and meta["truncated"] is True and meta["pages_fetched"] == 1 and meta["end_cursor"] == "cur-1"
+    assert meta["issues"][0]["comments"] == [{"body": format_relation_entry("depends_on", 501)}]
+    assert any(issubclass(w.category, RuntimeWarning) and "max_pages" in str(w.message) for w in caught_w)
+
+    fetch_calls: list[list[str]] = []
+    orig_run_gh_sec7 = globals()["run_gh"]
+    try:
+        def _mock_small_board(args: list[str], stdin_text: str | None = None) -> str:
+            fetch_calls.append(args)
+            if args[:2] == ["issue", "list"]:
+                return json.dumps([{"number": 1, "title": "Small", "state": "OPEN", "labels": [{"name": "type:epic"}], "body": ""}])
+            return json.dumps([])
+        globals()["run_gh"] = _mock_small_board
+        got_issues, got_open_prs, got_merged_prs = _fetch_audit_data("acme/demo", use_cursor_pagination=False)
+        assert len(fetch_calls) == 3, fetch_calls
+        assert len(got_issues) == 1 and got_open_prs == [] and got_merged_prs == []
+    finally:
+        globals()["run_gh"] = orig_run_gh_sec7
     clean_report = analyze_board_drift(
         [{"number": 90, "title": "Wave Epic", "state": "OPEN", "labels": [{"name": "type:epic"}, {"name": "level:L1"}]}],
         now=ref_now,

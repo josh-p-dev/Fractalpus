@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 580" width="1280" height="580" role="img" aria-labelledby="svg-title svg-desc">
-  <title id="svg-title">Fractalpus v1.9.0+ Lossless Shift Relay &amp; RSI Flywheel</title>
-  <desc id="svg-desc">Animated diagram of the v1.9.0+ lossless shift relay and RSI flywheel featuring O(1)-delta bounded MemoryRollup, automated CHECKPOINT #1 and CHECKPOINT #2+ handoff validation, self-loop-safe parent cutover, and recursive archive hygiene via fractalpus bus retire --archive with auto-unpin and 0 zombies.</desc>
+  <title id="svg-title">Fractalpus v1.10.0+ Lossless Shift Relay &amp; RSI Flywheel</title>
+  <desc id="svg-desc">Animated diagram of the v1.10.0+ lossless shift relay and RSI flywheel featuring O(1)-delta bounded MemoryRollup, automated CHECKPOINT #1 and CHECKPOINT #2+ handoff validation, self-loop-safe parent cutover, and recursive archive hygiene via fractalpus bus retire --archive with auto-unpin and 0 zombies.</desc>
   <defs>
     <!-- Outer slate canvas & ambient glows -->
     <linearGradient id="bgSlate" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -193,7 +193,7 @@
     <!-- Small brand diamond accent -->
     <rect x="42" y="34" width="6" height="36" rx="3" fill="url(#heroBorder)"/>
     <text x="60" y="51" class="title">LOSSLESS SHIFT RELAY &amp; RSI FLYWHEEL</text>
-    <text x="60" y="71" class="subtitle">v1.9.0+  ·  O(1)-Delta MemoryRollup  ·  CHECKPOINT #1/#2+ Gate  ·  Recursive Archive Hygiene</text>
+    <text x="60" y="71" class="subtitle">v1.10.0+  ·  O(1)-Delta MemoryRollup  ·  CHECKPOINT #1/#2+ Gate  ·  Recursive Archive Hygiene</text>
 
     <!-- Right status badge -->
     <rect x="1082" y="36" width="158" height="32" rx="16" fill="#06241f" stroke="#34d399" stroke-width="1.2"/>
@@ -412,7 +412,7 @@
     <rect x="224" y="16" width="76" height="20" rx="10" fill="#072826" stroke="#34d399" stroke-width="0.9"/>
     <text x="262" y="29" text-anchor="middle" class="stage-tag" fill="#6ee7b7">FLYWHEEL</text>
     <text x="18" y="59" class="card-title-sans">Self-Upgrade &amp; Next Wave</text>
-    <text x="18" y="79" class="card-sub-mono" fill="#67e8f9">RSI Flywheel → v1.9.0+</text>
+    <text x="18" y="79" class="card-sub-mono" fill="#67e8f9">RSI Flywheel → v1.10.0+</text>
     <text x="18" y="96" class="card-body">Fold wave friction into sharper rules</text>
     <text x="18" y="112" class="card-note">Stage-gated; revert on regress</text>
   </g>

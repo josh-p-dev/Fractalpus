@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="triad-title triad-desc">
-  <title id="triad-title">Fractalpus v1.9.0+ Cross-Harness Triad: Gemini 4 Swarm, GPT-6.3 Astra (--effort auto), and Jev-1.16.0 System-1</title>
-  <desc id="triad-desc">Animated architecture diagram of the Fractalpus v1.9.0+ Cross-Harness Triad showing 1-Pass Peer Sniper Cap (--effort auto) driven by Jev System-1 gates and Gear proportional effort routing (reserving xhigh strictly for Pass-1 P0 forensics; max_astra_audits_per_pr = 1).</desc>
+  <title id="triad-title">Fractalpus v1.10.0+ Cross-Harness Triad: Gemini 4 Swarm, GPT-6.3 Astra (--effort auto), and Jev-1.16.0 System-1</title>
+  <desc id="triad-desc">Animated architecture diagram of the Fractalpus v1.10.0+ Cross-Harness Triad showing 1-Pass Peer Sniper Cap (--effort auto) driven by Jev System-1 gates and Gear proportional effort routing (reserving xhigh strictly for Pass-1 P0 forensics; max_astra_audits_per_pr = 1).</desc>
 
   <defs>
     <style><![CDATA[
@@ -271,7 +271,7 @@
     <circle cx="42" cy="44" r="6" fill="#22d3ee" class="pulse-dot" filter="url(#softGlow)"/>
     <circle cx="42" cy="44" r="2.4" fill="#ecfeff"/>
 
-    <text x="60" y="45" class="sans" font-size="18.5" font-weight="800" fill="#f8fafc" letter-spacing="0.9">FRACTALPUS v1.9.0+ · CROSS-HARNESS TRIAD</text>
+    <text x="60" y="45" class="sans" font-size="18.5" font-weight="800" fill="#f8fafc" letter-spacing="0.9">FRACTALPUS v1.10.0+ · CROSS-HARNESS TRIAD</text>
     <text x="60" y="65" class="mono" font-size="11.2" fill="#94a3b8" letter-spacing="0.15">Gemini 4 Swarm × GPT-6.3 Astra (--effort auto) × Jev-1.16.0 System-1</text>
 
     <!-- Header right pill badge -->
@@ -372,7 +372,7 @@
 
     <text x="36" y="34" class="sans" font-size="15" font-weight="800" fill="#f8fafc" letter-spacing="0.5">GEMINI 4 SWARM</text>
     <rect x="316" y="18" width="124" height="22" rx="11" fill="#0d2238" stroke="#22d3ee" stroke-width="1"/>
-    <text x="378" y="33" text-anchor="middle" class="mono" font-size="9.4" font-weight="700" fill="#67e8f9">v1.9.0+ · TIERS</text>
+    <text x="378" y="33" text-anchor="middle" class="mono" font-size="9.4" font-weight="700" fill="#67e8f9">v1.10.0+ · TIERS</text>
 
     <text x="36" y="58" class="sans" font-size="11.6" font-weight="600" fill="#e2e8f0">Strict 4-Tier Orchestration</text>
     <text x="36" y="79" class="mono" font-size="10.4" fill="#a5f3fc">L0 → L1 → L2 → Mode A L3 → Native /swarm</text>
@@ -439,7 +439,7 @@
     <g transform="translate(876, 13)">
       <rect x="0" y="0" width="268" height="32" rx="8" fill="#0f172a" stroke="#34d399" stroke-width="1" stroke-opacity="0.72"/>
       <circle cx="18" cy="16" r="3.5" fill="#34d399" class="pulse-dot"/>
-      <text x="142" y="20" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#a7f3d0">v1.9.0+ · Fail-Closed</text>
+      <text x="142" y="20" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#a7f3d0">v1.10.0+ · Fail-Closed</text>
     </g>
   </g>
 </svg>

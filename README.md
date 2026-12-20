@@ -11,7 +11,7 @@
       </p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-8b5cf6.svg" /></a>
-        <img alt="Version: 1.9.0" src="https://img.shields.io/badge/version-1.9.0-a855f7.svg" />
+        <img alt="Version: 1.10.0" src="https://img.shields.io/badge/version-1.10.0-a855f7.svg" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-22d3ee.svg" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-34d399.svg" />
         <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-c084fc.svg" /></a>
@@ -20,12 +20,12 @@
         <a href="#normal-ai-chat-vs-fractalpus"><strong>Why Use It</strong></a> &middot;
         <a href="#60-second-quickstart"><strong>Quickstart</strong></a> &middot;
         <a href="#deep-tech-architecture">Architecture</a> &middot;
-        <a href="#control-plane--what-shipped-in-v190">v1.9.0 Control Plane</a> &middot;
+        <a href="#control-plane--what-shipped-in-v1100">v1.10.0 Control Plane</a> &middot;
         <a href="#grand-experiment-honesty-ladder">Honesty Ladder</a> &middot;
         <a href="#18-command-cli-reference">CLI</a> &middot;
         <a href="#15-bundled-skills">Skills</a>
       </p>
-      <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.9.0/fractalpus-1.9.0-py3-none-any.whl
+      <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.10.0/fractalpus-1.10.0-py3-none-any.whl
 # Or track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto  # zero-config setup in your current repo
@@ -68,8 +68,8 @@ Ever started a big coding session with an AI, felt unstoppable for 20 minutes, a
 ## 60-Second Quickstart
 
 ```bash
-# 1. Install the zero-dependency v1.9.0 wheel (Python 3.10+)
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.9.0/fractalpus-1.9.0-py3-none-any.whl
+# 1. Install the zero-dependency v1.10.0 wheel (Python 3.10+)
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.10.0/fractalpus-1.10.0-py3-none-any.whl
 # Or install directly from main:
 # pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -147,29 +147,23 @@ Everything below explains *how* Fractalpus guarantees speed, safety, and honesty
 
 ---
 
-### 2. Control Plane & What Shipped in `v1.9.0`
-*Plain English: Opt-in SQLite budget caps, fast AST code maps, and a tiny live dashboard so you can keep runs bounded.*
+### 2. Control Plane & What Shipped in `v1.10.0`
+*Plain English: Opt-in SQLite budget caps, fast AST code maps, zero-stub enforcement, and a tiny live dashboard so you can keep runs bounded.*
 
 <p align="center">
   <img src="assets/control-plane-architecture-animated.svg" alt="Fractalpus Control Plane Architecture and Dogfood Singularity" width="100%" /><br/>
   <sub><em>Control Plane Architecture &amp; Dogfood Singularity — SQLite-WAL budgets, 3-class circuit breakers, sub-15ms AST symbol guard, and a <code>7,678 B</code> gzipped live SSE dashboard.</em></sub>
 </p>
 
-**`v1.9.0` ("The Agent-Native Control Plane")** builds on `v1.8.0` with **11 PRs (`#450`–`#461`)**:
+**`v1.10.0` ("The Zero-Stub Singularity")** builds on `v1.9.0` with **Wave 18** live control-plane wiring, coarse-to-fine visual pyramid, self-healing SmartScripts, mechanical anti-stub enforcement, consumer auto-upgrade, and 2nd-gen Grand Experiment receipts:
 
-| PR / Issue | Epic | Summary | Deep-Dive Doc |
-| :--- | :--- | :--- | :--- |
-| **PR `#458` (`#413`)** | M-3 | Durable SQLite-WAL `Reserve -> Commit / Rollback` `BudgetLedger` (`busy_timeout=30000`, `max_busy_retries=120`) & 3-Class Circuit Breakers (`TRANSIENT` / `RATE_LIMIT` / `PERMANENT`). | [`budget_ledger_and_resilience.md`](docs/budget_ledger_and_resilience.md) |
-| **PR `#459` (`#414`)** | C-2 | Incremental AST Call Graph (`repo_graph.py`, BM25F weights `10/2/3/1`), `<15ms` Pre-Edit `symbol_guard.py` (`6.593ms` warm median), and `fact_card.py`. | [`repo_graph_and_symbol_guard.md`](docs/repo_graph_and_symbol_guard.md) |
-| **PR `#452` (`#415`)** | F-3 | Immutable `OrgPhysicsContract` vs mutable `OrgRuntimeBounds`, `PivotController` FSM, `QuorumBallot`, `PolicyGate`, and `CalibrationStore` (`min_samples=20`). | [`world_contract_pivot_quorum.md`](docs/world_contract_pivot_quorum.md) |
-| **PR `#456` (`#416`)** | B-3 | Authorized, zero-stealth CUL SQLite-WAL FTS5/BM25F `ElementStore` (`Tier 0->1->2->3`), Framed Stdio `NativeBridge`, `PoolScheduler`, and `CulModalityRouter` (`0 SQLITE_BUSY`, p99 `0.919ms`). | [`cul_element_store_and_bridge.md`](docs/cul_element_store_and_bridge.md) |
-| **PR `#454` (`#417`)** | G-3 | Pure `RoleOverlay` (`max_chars=800`), `O(1)`-delta bounded `MemoryRollup`, Leave-One-Out `BaselineScorer`, and `BlindExcerpt`. | [`overlays_rollups_and_blind_review.md`](docs/overlays_rollups_and_blind_review.md) |
-| **PR `#461` (`#418`)** | A-2 | Zero-bloat localhost Live SSE Swarm Cockpit (`7,678 B` gzipped UI, loopback-only HTTP/SSE, `1.016ms` p95 at 100k events) & warm-up adaptive anomaly detector. | [`live_swarm_cockpit.md`](docs/live_swarm_cockpit.md) |
-| **PR `#450` (`#419`)** | J-3 | Active Executable Tablets (`C5` + BOED EIG) harness + honest `NEGATIVE` live trial (`1/24=4.17%`, Double Premature Closure + `6/12` budget cannibalization discovery). | [`active_executable_tablets_j3.md`](docs/active_executable_tablets_j3.md) |
-| **PR `#455` (`#420`)** | D-2 | Consumer UX, `fractalpus board audit` (`0 P0`, `0 mega_epic_orphan`), Cognitive Profiler/JIT polish, and dynamic `__version__`. | [`cognitive_profiler_trace_jit.md`](docs/cognitive_profiler_trace_jit.md) |
-| **PR `#457` (`#440`)** | A-3 | Live Self-Hosting Dogfood Loop wiring all 6 `v1.8.0` engines + `1.093ms` fail-open telemetry/graveyard hook (`6/6` stages `ok`, `live_verified: true`). | [`self_host_dogfood_loop.md`](docs/self_host_dogfood_loop.md) |
-| **PR `#460` (`#447`)** | C-3 | 4-Gen `FractalWire` (`!FWP1`/`!FWP1T`/`!FWP3`, `SidecarDecoderSentinel` + `SpookyAlert`), `wire_lexicon_guard.py`, and 5-arm deterministic benchmark. | [`fractalwire_agent_comms.md`](docs/fractalwire_agent_comms.md) |
-| **PR `#453` (`#451`)** | — | `org_vitals.py` retired-card filtering & newest-first `PortableAstraReceipt` discovery. | [`META_RSI_VITALS.md`](docs/META_RSI_VITALS.md) |
+- **Live Control Plane (`W18-A`, `W18-B`, `W18-C`):** `<5ms` (`4.685ms`) `symbol_guard_hook.py` + ALL 3 hooks LIVE in `hooks.json` (`W18-A #516`); SQLite-WAL `BudgetLedger` + 3-Class `CircuitRegistry` + `O(1)` `MemoryRollup` + `PivotController` wired in `org_bus.py`/`org_bus_supervisor.py` (`W18-B #503`); Swarm Cockpit active-fleet boot (`1,403` lanes) + Rust DXGI `cul_cli.exe` + `3/3` signed tablets (`W18-C #515`).
+- **Real Live `jev-1.16.0` Coarse-to-Fine Visual Pyramid (`W18-J` + `W18-L` + `W18-O`):** `IoU=0.924`, `83%` tile pruning, `100%` absent abstention, `542×` Tier-3->Tier-0 speedup (`414.88 ms ($0.01) -> 0.7645 ms ($0.00)`) mounted live in `VisualQaEngine` Tier-3, Rust `VisionClient`, and `fractalpus cul find`.
+- **Real Self-Healing SmartScripts (`W18-M` + `W18-O`):** `fractalpus script record|compile|run|heal|rollback`, `v1 -> heal -> v2` `$0`-token execution.
+- **Mechanical Anti-Stub & Anti-Theater Enforcer (`W18-N` + `W18-O`):** `scripts/borax_stub_audit.py --fail-on-p0` EXIT `0` LIVE in `org_vitals --assert-live` + CI, plus honest `self_host_dogfood.py`.
+- **Consumer Auto-Upgrade (`W18-K`) & Hydrogen/`eco` Slugs:** Automatic wheel->plugin SessionStart self-upgrade (`1.9.0 -> 1.10.0`) + Hydrogen/`eco` verified model slugs (`gemini-4-hydrogen-high|medium|low`) in `fractalpus.config.json`.
+- **Airgap Zero-Leakage Privacy Firewall & RSI Bus Ergonomics (`W19-E` `#558`):** `fractalpus init --airgap` zero-leakage privacy firewall (`docs/PRIVACY-AIRGAP.md`) + Wave 18 RSI bus ergonomics (`fractalpus bus retire --manifest` & WAL flake fix).
+- **Honest Wave 18 2nd-Gen Grand Experiment Summary:** `K-3` (`#526`): `+22.2%` 1st-order lift (`q=3.18e-6`) / 2nd-order `INCONCLUSIVE` (`+0.0015`, `q=0.946`); `L-3` (`#531`): `fractalpus_4tier` `8/8 (100%)` at `0.84×` single-agent tokens & `3.5×` faster (directional `p=0.1250` at `n=8`, not claiming `MEASURED_BENEFIT` at `α=0.05` yet); `J-4` (`#524`): `72/72` blind trials curing `J-3` cannibalization (`6/12 -> 2/12 C6 / 0/12 C7`) & premature closure (`4.17% -> 100%`); `H-3` (`#521`): cured `0/20 -> 16/16` compiler confounder (`INCONCLUSIVE` at `0/16` due to residual compositional gap); `C-5` (`#518`): Astra-hardened shadow bridge (7 P1s fixed, `96 passed`, pre-fix live superseded).
 
 ---
 
@@ -295,7 +289,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `fractalpus preset` | `[name]`, `--list`, `--repo <dir>`, `--config <path>` | List or apply `balanced`, `frontier-heavy`, or `budget-fast` presets |
 | `fractalpus profile` | `[--ledger <path>]`, `[--json]` | Inspect cognitive trace profiler ledger and spend summaries |
 | `fractalpus script` | `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` | Record, compile, run, list, inspect, heal, rollback, and stat SmartScripts |
-| `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version (`1.9.0`), install mode, repo schema, and conflicts |
+| `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version (`1.10.0`), install mode, repo schema, and conflicts |
 | `fractalpus tablets` | `[--registry-dir <dir>]`, `[--json]` | Inspect `FederatedRegistry` tablets and bundle hygiene |
 | `fractalpus top` | `--ops-dir <dir>`, `--json` | Live supervisor & stall-recovery dashboard backed by `org_bus_supervisor.py` |
 | `fractalpus train` | `run --branches feature-a feature-b [--crosscheck\|--no-crosscheck] [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>] [--astra-audit] [--astra-policy {gate,warn,off}]` | Merge-train execution with `gate_p0` default for 2+ branches (`advisory` otherwise; [`docs/wave11_cli.md`](docs/wave11_cli.md)) |
@@ -305,7 +299,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `fractalpus wire` | `protocol`, `bridge` | Run wire protocol (`wire_protocol`) or shadow fleet bridge (`wire_fleet_bridge`) commands |
 
 ### Self-Contained Packaging
-`fractalpus-1.9.0-py3-none-any.whl` is a zero-dependency wheel bundling `_plugin_root/` and `share/fractalpus/` (including `share/fractalpus/assets/logo.svg`).
+`fractalpus-1.10.0-py3-none-any.whl` is a zero-dependency wheel bundling `_plugin_root/` and `share/fractalpus/` (including `share/fractalpus/assets/logo.svg`).
 
 ---
 

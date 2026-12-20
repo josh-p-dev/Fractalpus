@@ -30,6 +30,8 @@ EXPECTED_ANIMATED_SVGS: tuple[str, ...] = (
 STALE_STRINGS: tuple[str, ...] = (
     "wave 7",
     "v1.6.0",
+    "1.9.0",
+    "v1.9.0",
 )
 
 IGNORED_LINK_PREFIXES: tuple[str, ...] = (

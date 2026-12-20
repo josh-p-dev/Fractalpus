@@ -45,7 +45,7 @@ flowchart TD
 
 All drivers implement the `SessionBackendDriver` protocol and return a `BackendHandle(session_id, backend, display_endpoint, metadata, closed=False)`.
 
-> **Note:** The 3 built-in drivers (`HeadlessBrowserCdpDriver`, `VirtualDisplayContainerDriver`, and `LocalDesktopExclusiveDriver`) are isolated control-plane stubs (no physical OS mouse/keyboard I/O) implementing the `SessionBackendDriver` protocol.
+> **Honest Driver Scope:** The 3 built-in drivers (`headless_browser_cdp`, `virtual_display_container`, and `local_desktop_exclusive`) are deterministic in-process reference/pluggable session drivers (`simulated: true` in action receipts). They enforce real pool isolation, fencing, concurrency, and revocation guarantees without performing physical OS mouse/keyboard I/O. Production deployments plug in real CDP, Xvfb, or Rust CUL adapters via the `SessionBackendDriver` protocol.
 
 | Backend Name | Driver Class | Endpoint Scheme | Default `max_concurrency` | `physical_cursor_shared` | Isolation Model |
 | --- | --- | --- | --- | --- | --- |
@@ -62,7 +62,7 @@ All lease state, fencing counters, tombstones, contention metrics, action counte
 - Lease expiry is computed using `time.monotonic()` (or an injected `clock_monotonic` callable), making TTL enforcement immune to wall-clock jumps or NTP jitter.
 - `auto_reclaim_expired=True` (default) reclaims expired leases before capacity checks and records their tokens as tombstones.
 - Passing a **wrong, expired, released, revoked, or unknown** `fencing_token` to `execute_action()`, `renew()`, or `release()` always raises `FencingViolationError`.
-- **Kill-switch vs. fencing precedence:** While the kill switch is active, `execute_action()` and `renew()` raise `KillSwitchTrippedError` before fencing validation. By contrast, `release()` does not check the kill switch and raises `FencingViolationError` on tombstoned (revoked, released, or expired) tokens.
+- **Kill-switch vs. fencing precedence:** While the kill switch is active, `acquire()`, `execute_action()`, and `renew()` prioritize `KillSwitchTrippedError` before fencing validation. After the kill switch is cleared (or for expired, released, or wrong-type tokens), stale/revoked tokens raise `FencingViolationError` (requiring strict `type(fencing_token) is int`). `release()` does not check the kill switch and raises `FencingViolationError` on tombstoned (revoked, released, or expired) tokens.
 - Exception hierarchy (all inherit `CulPoolError(RuntimeError)`):
   - `KillSwitchTrippedError`
   - `FencingViolationError`
@@ -74,17 +74,18 @@ All lease state, fencing counters, tombstones, contention metrics, action counte
 
 The pool checks both the internal kill-switch flag and the presence of the sentinel file `DEFAULT_KILL_SWITCH_PATH` (`".ops/cul_kill_switch"`, configurable via `kill_switch_path`).
 
-- The check runs **atomically** under the pool lock before every `acquire()`, `execute_action()`, `renew()`, and inside `status()`.
-- Calling `trigger_kill_switch(reason="manual_trigger") -> int` sets the internal flag, persists the kill-switch sentinel, **immediately revokes all active leases** (including 100+ concurrent sessions), closes their backend handles, appends durable JSONL revocation receipts with `revoked=True`, and returns the count of revoked leases.
+- External `.ops/cul_kill_switch` sentinel detection is **operation-driven**: checked atomically before every `acquire()`, `execute_action()`, and `renew()` (and surfaced in `status()`).
+- Calling `trigger_kill_switch(reason="manual_trigger") -> int` is **failure-atomic**: it sets the internal flag and revokes all logical lease ownership in memory **first** (non-blocking with respect to driver I/O and fallible telemetry/sentinel writes), notifies all capacity waiters, closes backend handles outside the pool-state lock, appends durable JSONL revocation receipts with `revoked=True`, retains any failed receipts in a pending retry buffer, and returns the count of revoked leases.
+- In-flight/reentrant `acquire()` calls re-validate kill state before publishing newly allocated leases and close rejected handles if the kill switch tripped during allocation.
 - `is_kill_switch_active() -> bool` reports whether either the internal flag or sentinel file is active.
-- While tripped, new `acquire()`, `execute_action()`, and `renew()` calls fail closed with `KillSwitchTrippedError` (taking precedence over fencing validation for `execute_action()` and `renew()`). `release()` does not check the kill switch and raises `FencingViolationError` on tombstoned (revoked, released, or expired) tokens.
+- While tripped, new `acquire()`, `execute_action()`, and `renew()` calls fail closed with `KillSwitchTrippedError` (taking precedence over fencing validation). After the kill switch is cleared, stale/revoked tokens raise `FencingViolationError` (requiring strict `type(fencing_token) is int`). `release()` does not check the kill switch and raises `FencingViolationError` on tombstoned tokens.
 
 ## 6. Host-Desktop Exclusivity
 
 `LocalDesktopExclusiveDriver` (`backend="local_desktop_exclusive"`) exposes the host desktop (`local://host-desktop/exclusive`) with a **hard-enforced `max_concurrency=1`**.
 
 - Only one agent can hold a `local_desktop_exclusive` lease at any time.
-- Exclusivity is enforced cross-pool in-process via `_GLOBAL_EXCLUSIVE_ENDPOINTS`, preventing multiple `CulSessionPool` instances in the same process from concurrently acquiring `local_desktop_exclusive` on the same host-desktop endpoint.
+- Exclusivity is enforced **host-wide across independent pool instances and processes** via a host-wide lockfile and process registry, rejecting incompatible injected drivers.
 - A concurrent second `acquire(preferred_backend="local_desktop_exclusive", wait_timeout_sec=...)` waits on the pool `Condition` for up to `wait_timeout_sec`.
 - The wait duration is recorded in `contention_wait_ms` metrics (surfaced via `status()`).
 - If the lease is still held when `wait_timeout_sec` elapses, the acquire fails closed with `ExclusiveLeaseContentionError` (a subclass of `PoolCapacityError`).
@@ -104,7 +105,8 @@ Every action and revocation appends one JSON object per line to `DEFAULT_TELEMET
 | `fencing_token` | Monotonic fencing token issued for the lease. |
 | `action_kind` | Action name executed (or revocation event kind). |
 | `latency_ms` | Measured action latency in milliseconds. |
-| `abstained` | `True` if the action was explicitly abstained (`abstain=True`), `False` for real executed actions. |
+| `abstained` | `True` if the action was explicitly abstained (`abstain=True`), `False` for executed actions. |
+| `simulated` | `True` when executed by a built-in deterministic reference driver rather than a real CDP/Xvfb/Rust CUL adapter. |
 | `kill_switch_checked` | `True` when the global kill-switch gate ran atomically before the operation. |
 | `isolation_verified` | `True` when the backend session is isolated without shared physical cursor contention. |
 | `revoked` | `True` for durable revocation receipts written when the kill switch revokes an active lease. |
@@ -112,16 +114,15 @@ Every action and revocation appends one JSON object per line to `DEFAULT_TELEMET
 
 ### Honesty Invariant
 
-Status metrics track `total_actions`, `non_abstained_actions`, and `failed_actions`:
+Status metrics track distinct counters: `attempted_actions`, `succeeded_actions`, `failed_actions`, `abstained_actions`, `non_abstained_actions`, and `simulated_actions`.
 
-- `non_abstained_actions` only counts **successful** non-abstained actions; failed actions are recorded under `failed_actions` and do not increment `non_abstained_actions`.
-- `status()["healthy"]` is **`False`** whenever either condition holds:
-  1. `kill_switch_active` is `True`, **OR**
-  2. `total_actions > 0` **and** `non_abstained_actions == 0`:
-     - `health_reason="all_actions_abstained"` when all recorded actions were abstained.
-     - `health_reason="no_successful_actions"` when `total_actions > 0` and `non_abstained_actions == 0` (for example, when non-abstained actions all failed).
+- `succeeded_actions` and `non_abstained_actions` only credit **successful** execution evidence; failed actions are recorded under `failed_actions` and never inflate effective health.
+- `status()["healthy"]` is **`False`** whenever any of the following holds:
+  1. `kill_switch_active` is `True`,
+  2. all recorded actions abstained (`abstained_actions == attempted_actions` with `attempted_actions > 0`), **OR**
+  3. all recorded actions failed (`succeeded_actions == 0` / `non_abstained_actions == 0` with `attempted_actions > 0`).
 
-Abstained/no-op or failed actions can never satisfy pool health on their own.
+Abstained, simulated-only metadata without success evidence, or failed actions can never satisfy pool health on their own.
 
 ## 8. Quick-Start Python API
 

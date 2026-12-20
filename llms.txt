@@ -1,5 +1,7 @@
 # Fractalpus (`1.9.0`)
 
+> **Stop babysitting one rambling AI chat.** Fractalpus turns any repo into a self-organizing coding team with clear ownership, automatic context recovery, built-in safety rails, and real PR receipts — so vibe coders and coding agents ship bigger changes without stepping on each other's files.
+>
 > Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*). Pure Python 3.10+ stdlib (`schema_version: "1.0"`). Enforces strict 4-tier `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents` topology (`L4+` rejected/hard-blocked), 5x9 DRY `/pcp` post-compaction prompts, GitHub Epics/Sub-Issues shared memory, lossless shift handoffs, and RSI cockpit telemetry.
 
 ## Quickstart (Native `fractalpus` CLI)
@@ -38,6 +40,7 @@ fractalpus upgrade --all-repos
 - `fractalpus crosscheck`: `--base <sha> --a <sha> --b <sha>` — 4-variant behavioral crosscheck backed by `behavioral_crosscheck` (exits `0` `no_interaction_in_probes`, `1` `interaction_found`/`branch_already_broken`, `2` invalid args, `3` `inconclusive_merge_conflict`/`inconclusive_env_error`)
 - `fractalpus cul`: `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `replay`, `auth`, `kill-switch {engage|status|clear}` — fail-closed Computer Use Layer wrapper (safety hook + optional Rust `cul_cli` binary) with atomic kill-switch and `.ops/cul_outcomes.jsonl` telemetry (see `skills/cul/SKILL.md`)
 - `fractalpus doctor`: validate config, `git`, `gh`, `hooks.json`, core scripts, `.ops/` state (`--repo`, `--json`)
+- `fractalpus dogfood`: `run` (`--ops-dir`, `--repo-root`, `--unit-only`, `--json`, `--json-out`) — run the self-host 6-engine dogfood cycle
 - `fractalpus fleet`: `add`, `list`, `remove`
 - `fractalpus gear`: `show|set <eco|cruise|high|overdrive>` with `--scope`, `--min-gear`, `--max-gear`, `--override` (see `docs/GEAR_SHIFTING.md`)
 - `fractalpus init`: `[repo_dir]` (default `.`); stamp `AGENTS.md`, `.ops/` (incl. Day-1 `.ops/fractalpus.lock.json` for immediate `doctor` `config_lock_sync` pass), optional `.codex/` (`--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--preset`, `--codex-hooks`, `--force`)
@@ -47,7 +50,7 @@ fractalpus upgrade --all-repos
 - `fractalpus preset`: list/apply `balanced`, `frontier-heavy`, `budget-fast` (`--list`, `--repo`, `--config`)
 - `fractalpus status`: report version `1.9.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
 - `fractalpus top`: live supervisor and org-bus dashboard backed by `org_bus_supervisor.py`
-- `fractalpus train`: `run --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` — merge-train integration with streamed `ci_router` checks, non-advisory `gate_p0` 4-variant behavioral crosscheck, and Live Jev perception (see `docs/wave11_cli.md`)
+- `fractalpus train`: `run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` — merge-train integration with streamed `ci_router` checks, 4-variant behavioral crosscheck (`--branches` required; defaults to `gate_p0` for 2+ branches, `advisory` otherwise), and Live Jev perception (see `docs/wave11_cli.md`)
 - `fractalpus upgrade`: pull from GitHub, update `.ops/fractalpus.lock.json`, migrate fleet (`--repo`, `--from-github`, `--ref`, `--auto-upgrade`, `--all-repos`, `--dry-run`, `--json`)
 - `fractalpus vitals`: `[--assert-live] [--strict-advisory] [--json] [--repo-root <path>] [--config <path>]` — organizational vitals and anti-dormancy checker with `--assert-live` enforcement, backed by `org_vitals.py` (see `docs/META_RSI_VITALS.md`)
 - `fractalpus watch`: `<subcmd>` — standing evidence watch and idempotent wake CLI backed by `jev_watch` (exits `0` clean, `1` error/`jev_watch` unavailable/`budget_exhausted`, `2` invalid args)
@@ -112,10 +115,13 @@ Friction is a gift. Hone autonomic reflex. Improve through the work. Channel the
 - `README.md`: showcase front page, visual diagrams, quickstart, CLI & skills reference
 - `docs/AGENT-SETUP.md`: full schema, cross-OS setup, presets, troubleshooting
 - `docs/ARCHITECTURE.md`: multi-level architecture, control plane, and cross-harness design
+- `docs/FRONTIER-RESEARCH.md`: frontier research index, honest benchmark verdicts, and Wave 16/17 findings
 - `docs/wave11_cli.md`: merge-train and 4-variant behavioral crosscheck CLI guide
 - `docs/JEV_HOT_LOOP.md`: optional Jev-1.16.0 System-1 hot-loop and `fractalpus watch`
 - `docs/GEAR_SHIFTING.md`: dynamic gear shifting (`eco`/`cruise`/`high`/`overdrive`)
 - `docs/cul/README.md`: Rust `fractalpus-cul` companion overview
+- **Wave 17 (`1.9.0`) deep-dives:** `docs/budget_ledger_and_resilience.md`, `docs/repo_graph_and_symbol_guard.md`, `docs/world_contract_pivot_quorum.md`, `docs/cul_element_store_and_bridge.md`, `docs/overlays_rollups_and_blind_review.md`, `docs/live_swarm_cockpit.md`, `docs/active_executable_tablets_j3.md`, `docs/self_host_dogfood_loop.md`, `docs/fractalwire_agent_comms.md`
+- **Wave 16 (`1.8.0`) deep-dives:** `docs/shadow_evolution_f2.md`, `docs/federated_swarm_protocol_e2.md`, `docs/modality_router_skill_compiler_g2.md`, `docs/cul_multi_agent_pool_b2.md`, `docs/blackboard_collective_iq.md`, `docs/boed_scientist_i1.md`, `docs/topology_arena_l1.md`, `docs/mechanism_index_h1.md`, `docs/cognitive_profiler_trace_jit.md`, `docs/alchemy_grid_lost_civilization.md`, `docs/second_order_recursion_k1.md`
 - `fractalpus.config.json` / `fractalpus.config.schema.json`: default config & Draft 2020-12 schema
 - `hooks.json` / `hooks/fractal_topology_guard.py` / `hooks/pcp_recovery_hook.py`: lifecycle hooks
 - `assets/logo.svg` (bundled in wheel as `share/fractalpus/assets/logo.svg`): emblem asset

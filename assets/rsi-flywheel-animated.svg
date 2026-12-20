@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 600" width="1280" height="600" role="img" aria-labelledby="rsi-title rsi-desc">
   <title id="rsi-title">Fractalpus Closed-Loop RSI Flywheel</title>
-  <desc id="rsi-desc">Animated 7-stage closed-loop Recursive Self-Improvement flywheel governed by the 6-stage causal ladder (DETECTED, DECIDED, ENFORCED, TRANSFERRED, REPLICATED, ACCELERATED): Observe and org_vitals, Propose and Borax Hunt, 4-Tier Disjoint Build, Mutation and Jev/Astra Gates, Merge and Self-Upgrade, Stage Gate (ENFORCED), and Held-Out G0 to G1 Transfer with preregistered revert on negative or ceiling outcomes, looping back into Observe with telemetry pulse orbs.</desc>
+  <desc id="rsi-desc">Animated v1.9.0+ 7-stage closed-loop Recursive Self-Improvement flywheel governed by the 6-stage causal ladder (DETECTED, DECIDED, ENFORCED, TRANSFERRED, REPLICATED, ACCELERATED): Observe and org_vitals with live 1.093ms self-hosting telemetry and graveyard loop and Warm-Up Adaptive RSI Anomaly Detector, Propose and Borax Hunt, 4-Tier Disjoint Build, Mutation and Jev/Astra Gates, Merge and Self-Upgrade, Stage Gate (ENFORCED), and Held-Out G0 to G1 Transfer with preregistered revert on negative or ceiling outcomes, looping back into Observe with telemetry pulse orbs.</desc>
 
   <defs>
     <style><![CDATA[
@@ -13,7 +13,7 @@
         --text-primary: #f1f5f9;
         --text-secondary: #94a3b8;
         --text-muted: #64748b;
-        --pill-bg: rgba(15, 23, 42, 0.9);
+        --pill-bg: #0f172a;
         --pill-stroke: #334155;
         --badge-bg: rgba(14, 165, 233, 0.14);
         --badge-stroke: rgba(56, 189, 248, 0.45);
@@ -64,7 +64,7 @@
           --text-primary: #f1f5f9;
           --text-secondary: #94a3b8;
           --text-muted: #64748b;
-          --pill-bg: rgba(15, 23, 42, 0.9);
+          --pill-bg: #0f172a;
           --pill-stroke: #334155;
           --badge-bg: rgba(14, 165, 233, 0.14);
           --badge-stroke: rgba(56, 189, 248, 0.45);
@@ -216,9 +216,9 @@
 
   <!-- Header Badge -->
   <g transform="translate(640, 44)">
-    <rect x="-188" y="-14" width="376" height="28" rx="14" class="badge-bg"/>
-    <circle cx="-168" cy="0" r="4" fill="var(--accent-cyan)" class="pulse-ring"/>
-    <text x="6" y="4.5" text-anchor="middle" class="font-mono badge-text" font-size="11.5" font-weight="700" letter-spacing="1.4">FRACTALPUS · CLOSED-LOOP RSI FLYWHEEL</text>
+    <rect x="-228" y="-14" width="456" height="28" rx="14" class="badge-bg"/>
+    <circle cx="-208" cy="0" r="4" fill="var(--accent-cyan)" class="pulse-ring"/>
+    <text x="6" y="4.5" text-anchor="middle" class="font-mono badge-text" font-size="11.2" font-weight="700" letter-spacing="1.2">FRACTALPUS v1.9.0+ · CLOSED-LOOP RSI FLYWHEEL</text>
   </g>
 
   <!-- Header Flow Subtitle -->
@@ -253,6 +253,28 @@
     <path d="M 72 408 C 22 408 22 212 68 212" stroke="url(#rsi-grad-ret)" stroke-width="3" class="dash-return" marker-end="url(#rsi-arrow-cyan)"/>
   </g>
 
+  <!-- Animated pulse orbs (hidden when prefers-reduced-motion: reduce; rendered behind pills and cards) -->
+  <g class="motion-only motion-orb">
+    <!-- Orb 1: Return feedback pulse 7→1 -->
+    <circle r="5.5" fill="#34d399" filter="url(#rsi-orb-glow)">
+      <animateMotion dur="2.8s" repeatCount="indefinite" rotate="auto">
+        <mpath href="#rsi-return-path" xlink:href="#rsi-return-path"/>
+      </animateMotion>
+    </circle>
+    <!-- Orb 2: Return feedback trailing pulse -->
+    <circle r="3.5" fill="#22d3ee" filter="url(#rsi-orb-glow)">
+      <animateMotion dur="2.8s" begin="1.4s" repeatCount="indefinite" rotate="auto">
+        <mpath href="#rsi-return-path" xlink:href="#rsi-return-path"/>
+      </animateMotion>
+    </circle>
+    <!-- Orb 3: Full-loop telemetry packet -->
+    <circle r="4.5" fill="#38bdf8" filter="url(#rsi-orb-glow)" opacity="0.9">
+      <animateMotion dur="9s" repeatCount="indefinite" rotate="auto">
+        <mpath href="#rsi-orbit-full" xlink:href="#rsi-orbit-full"/>
+      </animateMotion>
+    </circle>
+  </g>
+
   <!-- Return loop label pill -->
   <g transform="translate(34, 310) rotate(-90)">
     <rect x="-58" y="-11" width="116" height="22" rx="11" class="pill-bg"/>
@@ -265,10 +287,10 @@
     <rect x="0" y="0" width="260" height="4" rx="2" fill="var(--accent-cyan)"/>
     <rect x="14" y="16" width="38" height="22" rx="6" fill="rgba(34,211,238,0.14)" stroke="rgba(34,211,238,0.45)" stroke-width="1"/>
     <text x="33" y="31" text-anchor="middle" class="font-mono" font-size="11" font-weight="700" fill="var(--accent-cyan)">01</text>
-    <text x="246" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">SENSE</text>
+    <text x="246" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">DETECTED</text>
     <text x="16" y="64" class="font-sans text-primary" font-size="15.5" font-weight="700">Observe &amp; org_vitals</text>
-    <text x="16" y="88" class="font-sans text-secondary" font-size="11.5">Telemetry, friction tags &amp;</text>
-    <text x="16" y="106" class="font-sans text-secondary" font-size="11.5">dormant-key alarms</text>
+    <text x="16" y="88" class="font-sans text-secondary" font-size="10.6">1.093ms telemetry/graveyard loop</text>
+    <text x="16" y="106" class="font-sans text-secondary" font-size="10.6">Warm-Up Adaptive Anomaly Detector</text>
   </g>
 
   <!-- STAGE 2: Propose & Borax Hunt -->
@@ -301,10 +323,24 @@
     <rect x="0" y="0" width="260" height="4" rx="2" fill="var(--accent-violet)"/>
     <rect x="14" y="16" width="38" height="22" rx="6" fill="rgba(167,139,250,0.14)" stroke="rgba(167,139,250,0.45)" stroke-width="1"/>
     <text x="33" y="31" text-anchor="middle" class="font-mono" font-size="11" font-weight="700" fill="var(--accent-violet)">04</text>
-    <text x="246" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">VERIFY</text>
-    <text x="16" y="64" class="font-sans text-primary" font-size="15.5" font-weight="700">Mutation + Jev/Astra Gates</text>
-    <text x="16" y="88" class="font-sans text-secondary" font-size="11.5">Kill-oracles, System-1 jev_gates</text>
-    <text x="16" y="106" class="font-sans text-secondary" font-size="11.5">&amp; System-2 xhigh red-team</text>
+    <text x="246" y="30" text-anchor="end" class="font-mono text-muted" font-size="9.5" letter-spacing="0.8">DECIDED</text>
+    <text x="16" y="64" class="font-sans text-primary" font-size="14.0" font-weight="700">Mutation + Jev/Astra Gates</text>
+    <text x="16" y="88" class="font-sans text-secondary" font-size="11.2">Kill-oracles, System-1 jev_gates</text>
+    <text x="16" y="106" class="font-sans text-secondary" font-size="11.2">&amp; System-2 xhigh red-team</text>
+  </g>
+
+  <!-- Inline live telemetry highlight strip between Row 1 and Row 2 -->
+  <g transform="translate(520, 310)">
+    <g transform="translate(-210, 0)">
+      <rect x="-188" y="-14" width="376" height="28" rx="14" class="pill-bg"/>
+      <circle cx="-168" cy="0" r="3.5" fill="var(--accent-cyan)" class="pulse-ring"/>
+      <text x="8" y="4" text-anchor="middle" class="font-mono text-primary" font-size="10.2" font-weight="600">1.093ms self-hosting telemetry / graveyard loop</text>
+    </g>
+    <g transform="translate(198, 0)">
+      <rect x="-168" y="-14" width="336" height="28" rx="14" class="pill-bg"/>
+      <circle cx="-148" cy="0" r="3.5" fill="var(--accent-emerald)" class="pulse-ring"/>
+      <text x="8" y="4" text-anchor="middle" class="font-mono text-primary" font-size="10.2" font-weight="600">Warm-Up Adaptive RSI Anomaly Detector</text>
+    </g>
   </g>
 
   <!-- STAGE 5: Merge & Self-Upgrade -->
@@ -341,28 +377,6 @@
     <text x="18" y="64" class="font-sans text-primary" font-size="15.5" font-weight="700">Blind G0→G1 Transfer</text>
     <text x="18" y="88" class="font-sans text-secondary" font-size="11.5">Held-out eval (synthetic ≠ live)</text>
     <text x="18" y="106" class="font-sans text-secondary" font-size="11.5">Promote on gain; revert on regress</text>
-  </g>
-
-  <!-- Animated pulse orbs (hidden when prefers-reduced-motion: reduce) -->
-  <g class="motion-only motion-orb">
-    <!-- Orb 1: Return feedback pulse 7→1 -->
-    <circle r="5.5" fill="#34d399" filter="url(#rsi-orb-glow)">
-      <animateMotion dur="2.8s" repeatCount="indefinite" rotate="auto">
-        <mpath href="#rsi-return-path" xlink:href="#rsi-return-path"/>
-      </animateMotion>
-    </circle>
-    <!-- Orb 2: Return feedback trailing pulse -->
-    <circle r="3.5" fill="#22d3ee" filter="url(#rsi-orb-glow)">
-      <animateMotion dur="2.8s" begin="1.4s" repeatCount="indefinite" rotate="auto">
-        <mpath href="#rsi-return-path" xlink:href="#rsi-return-path"/>
-      </animateMotion>
-    </circle>
-    <!-- Orb 3: Full-loop telemetry packet -->
-    <circle r="4.5" fill="#38bdf8" filter="url(#rsi-orb-glow)" opacity="0.9">
-      <animateMotion dur="9s" repeatCount="indefinite" rotate="auto">
-        <mpath href="#rsi-orbit-full" xlink:href="#rsi-orbit-full"/>
-      </animateMotion>
-    </circle>
   </g>
 
   <!-- Bottom Ethos Pill Strip -->

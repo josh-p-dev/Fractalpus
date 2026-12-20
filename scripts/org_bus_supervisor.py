@@ -33,11 +33,35 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import weakref
+from collections.abc import Mapping
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Iterable
+
+_REPO_ROOT_DIR = str(pathlib.Path(__file__).resolve().parent.parent)
+if _REPO_ROOT_DIR not in sys.path:
+    sys.path.insert(0, _REPO_ROOT_DIR)
+
+from fractalpus.bus_contract import OrgPhysicsContract, OrgRuntimeBounds
+from fractalpus.evolve_calibration import (
+    CalibrationRecord,
+    CalibrationStore,
+    OutcomeLabel,
+)
+from fractalpus.pivot_controller import (
+    PivotController,
+    PivotDecision,
+    PivotEvent,
+    PivotEventKind,
+    PivotPlan,
+    PivotSeverity,
+    PivotState,
+)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -161,6 +185,11 @@ __all__ = [
     "is_retired_entry",
     "build_supervisor_event",
     "stable_hash",
+    # Control-plane wiring helpers (W18 Epic M4)
+    "validate_supervisor_contract",
+    "build_typed_pivot_event",
+    "route_supervisor_pivot",
+    "record_supervisor_outcome",
     # OTP Supervisor primitives
     "SignatureRingBuffer",
     "extract_transcript_signatures",
@@ -971,12 +1000,14 @@ def has_active_descendants(
     *,
     check_done_fn: Callable[..., tuple[bool, str]] | None = None,
     active_children_fn: Callable[[str, pathlib.Path | None], list[str]] | None = None,
-    max_depth: int = 4,
+    max_depth: int = 3,
 ) -> list[str]:
     """Breadth-first scan for active descendant conversation IDs (cycle-safe, max depth bounded)."""
     root_cid = str(parent_cid or "").strip()
     if not root_cid or shifts_dir is None or not shifts_dir.is_dir():
         return []
+    contract_max_depth = OrgPhysicsContract().max_depth
+    effective_max_depth = min(max(0, int(max_depth)), contract_max_depth)
     get_kids = active_children_fn or (
         lambda cid, sd: _active_child_conversations(cid, sd, check_done_fn=check_done_fn)
     )
@@ -985,7 +1016,7 @@ def has_active_descendants(
     queue: collections.deque[tuple[str, int]] = collections.deque([(root_cid, 0)])
     while queue:
         cur_cid, depth = queue.popleft()
-        if depth >= max_depth:
+        if depth >= effective_max_depth:
             continue
         for child_cid in get_kids(cur_cid, shifts_dir):
             if child_cid in visited:
@@ -1599,6 +1630,187 @@ def load_watch_entries(
 
 
 # ---------------------------------------------------------------------------
+# Live Control-Plane Wiring Helpers (W18 Epic M4 / #474)
+# ---------------------------------------------------------------------------
+
+_PIVOT_EVENT_DISPATCH: dict[str, tuple[PivotEventKind, PivotSeverity]] = {
+    EVENT_BLAST_QUARANTINE: (PivotEventKind.SAFETY_VIOLATION, PivotSeverity.CRITICAL),
+    EVENT_LOOP_SIGNATURE: (PivotEventKind.ASSUMPTION_FALSIFIED, PivotSeverity.HIGH),
+    EVENT_STALL_IDLE: (PivotEventKind.DEPENDENCY_BLOCKED, PivotSeverity.MEDIUM),
+    "IDLE_NO_DONE": (PivotEventKind.DEPENDENCY_BLOCKED, PivotSeverity.MEDIUM),
+    "CONTRACT_BREACH": (PivotEventKind.CONTRACT_BREACH, PivotSeverity.HIGH),
+    "EXTERNAL_DIRECTIVE": (PivotEventKind.EXTERNAL_DIRECTIVE, PivotSeverity.MEDIUM),
+}
+
+
+def validate_supervisor_contract(
+    entries: list[dict[str, Any]],
+    *,
+    contract: OrgPhysicsContract | None = None,
+    bounds: OrgRuntimeBounds | None = None,
+    repo_root: Path | str | None = None,
+    strict_layout: bool = False,
+) -> dict[str, Any]:
+    """Validate watch entries and runtime bounds against ``OrgPhysicsContract``."""
+    eff_contract = contract if contract is not None else OrgPhysicsContract()
+    eff_bounds = bounds if bounds is not None else OrgRuntimeBounds()
+    eff_bounds.validate()
+
+    if len(entries) > eff_bounds.max_inflight_tasks:
+        raise ValueError(
+            f"Inflight entry count {len(entries)} exceeds max_inflight_tasks={eff_bounds.max_inflight_tasks}."
+        )
+
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        raw_tier = str(entry.get("pcp_level") or entry.get("level") or "").strip()
+        if raw_tier and raw_tier.lower() != "worker":
+            norm_tier = raw_tier.upper()
+            if not eff_contract.validate_tier(norm_tier):
+                slot_hint = str(entry.get("slot") or entry.get("conversation_id") or idx)
+                raise ValueError(
+                    f"Entry {slot_hint!r} has invalid tier {raw_tier!r}; "
+                    f"allowed tiers are {eff_contract.allowed_tiers}."
+                )
+        if "depth" in entry and entry["depth"] is not None:
+            eff_contract.validate_depth(entry["depth"])
+
+    if strict_layout:
+        if repo_root is None or not str(repo_root).strip():
+            raise ValueError("strict_layout=True requires repo_root to validate repository layout.")
+        missing = eff_contract.validate_layout(repo_root)
+        if missing:
+            raise ValueError(
+                f"Repository layout under {str(repo_root)!r} is missing required directories: {missing}."
+            )
+
+    return {
+        "valid": True,
+        "schema_version": eff_contract.schema_version,
+        "max_depth": eff_contract.max_depth,
+        "entry_count": len(entries),
+        "bounds": eff_bounds.to_dict(),
+    }
+
+
+def build_typed_pivot_event(
+    event_type: str,
+    *,
+    source_id: str,
+    evidence: Mapping[str, Any] | str | None = None,
+    reason: str = "",
+) -> PivotEvent:
+    """Construct a typed ``PivotEvent`` via exact constant dispatch (zero substring hacks)."""
+    spec = _PIVOT_EVENT_DISPATCH.get(event_type)
+    if spec is None:
+        raise ValueError(
+            f"Unknown pivot event_type {event_type!r}; expected one of {sorted(_PIVOT_EVENT_DISPATCH)}."
+        )
+    kind, severity = spec
+    if isinstance(evidence, Mapping):
+        ev_payload = json.dumps(dict(evidence), sort_keys=True, default=str)
+    elif evidence is not None:
+        ev_payload = str(evidence)
+    else:
+        ev_payload = event_type
+    evidence_hash = hashlib.sha256(ev_payload.encode("utf-8", errors="replace")).hexdigest()
+    return PivotEvent(
+        kind=kind,
+        severity=severity,
+        source_id=source_id,
+        evidence_hash=evidence_hash,
+        reason=reason,
+    )
+
+
+_PIVOT_DISPATCH_LOCK_GUARD = threading.Lock()
+_PIVOT_CONTROLLER_LOCKS: weakref.WeakKeyDictionary[PivotController, threading.RLock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_pivot_controller_lock(controller: PivotController) -> threading.RLock:
+    with _PIVOT_DISPATCH_LOCK_GUARD:
+        lock = _PIVOT_CONTROLLER_LOCKS.get(controller)
+        if lock is None:
+            lock = threading.RLock()
+            _PIVOT_CONTROLLER_LOCKS[controller] = lock
+        return lock
+
+
+def route_supervisor_pivot(
+    controller: PivotController,
+    event: PivotEvent,
+    *,
+    restart_fn: Callable[[], tuple[bool, str, tuple[str, ...]]] | None = None,
+) -> PivotDecision:
+    """Route a typed ``PivotEvent`` through the monotonic ``PivotController`` FSM.
+
+    Immutability guard: once ``controller.state`` is ``COMMITTED`` or ``ESCALATED``,
+    no transition methods are invoked and the existing decision is returned intact.
+    Serialized per controller to prevent concurrent callers from duplicating restart side effects.
+    """
+    ctrl_lock = _get_pivot_controller_lock(controller)
+    with ctrl_lock:
+        if controller.state in (PivotState.COMMITTED, PivotState.ESCALATED):
+            return controller.execute_or_pivot(baseline_synthesis=lambda: None)
+
+        if controller.state == PivotState.RUNNING:
+            controller.request_pivot(event)
+            next_state = controller.begin_replan()
+        elif controller.state in (PivotState.PIVOT_REQUESTED, PivotState.REPLANNING):
+            next_state = controller.begin_replan()
+        else:
+            return controller.execute_or_pivot(baseline_synthesis=lambda: None)
+
+        if next_state == PivotState.ESCALATED:
+            return controller.execute_or_pivot(baseline_synthesis=lambda: None)
+
+        if next_state == PivotState.REPLANNING:
+            if restart_fn is not None:
+                ok, plan_id, steps = restart_fn()
+                if ok:
+                    plan = PivotPlan(
+                        plan_id=plan_id,
+                        steps=tuple(steps),
+                        trigger_event=event,
+                        metadata={"source_id": event.source_id},
+                    )
+                    controller.commit_replan(plan)
+                    return controller.execute_or_pivot(baseline_synthesis=lambda: None)
+                controller.escalate(reason=f"restart_failed:{event.kind.value}:{plan_id}")
+                return controller.execute_or_pivot(baseline_synthesis=lambda: None)
+            controller.escalate(reason=f"no_restart_fn:{event.kind.value}")
+
+        return controller.execute_or_pivot(baseline_synthesis=lambda: None)
+
+
+def record_supervisor_outcome(
+    store: CalibrationStore | None,
+    *,
+    evaluator_id: str,
+    raw_output: str,
+    confidence: float,
+    outcome: OutcomeLabel,
+    metadata: dict[str, Any] | None = None,
+) -> CalibrationRecord | None:
+    """Fail-open calibration outcome recorder (no-op when ``store`` is ``None``)."""
+    if store is None:
+        return None
+    try:
+        return store.record(
+            evaluator_id=evaluator_id,
+            raw_output=raw_output,
+            confidence=confidence,
+            outcome=outcome,
+            metadata=metadata,
+        )
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Watch CLI & main loop
 # ---------------------------------------------------------------------------
 
@@ -1624,6 +1836,10 @@ def add_watch_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--loop-threshold", type=int, default=DEFAULT_LOOP_THRESHOLD, help="Identical (tool,target_hash,error_hash) repeat count for LOOP_SIGNATURE")
     parser.add_argument("--ring-buffer-size", type=int, default=DEFAULT_RING_BUFFER_SIZE, help="Capacity of per-child tool signature ring buffer")
     parser.add_argument("--events-out", default="", help="Optional JSONL path to persist typed supervisor events")
+    parser.add_argument("--max-inflight-tasks", type=int, default=None, help="OrgRuntimeBounds max_inflight_tasks ceiling (default: adaptive when omitted)")
+    parser.add_argument("--max-replan-passes", type=int, default=3, help="OrgRuntimeBounds max_replan_passes ceiling for PivotController (default: 3)")
+    parser.add_argument("--calibration-out", default="", help="Optional JSONL path for CalibrationStore raw supervisor outcome logging")
+    parser.add_argument("--strict-contract", action="store_true", help="Validate repository layout directories against OrgPhysicsContract on startup")
 
 
 def _default_resolve_shifts_dir(ws_hint: pathlib.Path | None) -> pathlib.Path | None:
@@ -1676,6 +1892,10 @@ def cmd_watch(
     resolve_shifts_dir_fn: Callable[[pathlib.Path | None], pathlib.Path | None] | None = None,
     brain_roots: list[pathlib.Path] | None = None,
     scan_inbox_fn: Callable[[], dict[str, list[dict[str, Any]]]] | None = None,
+    contract: OrgPhysicsContract | None = None,
+    runtime_bounds: OrgRuntimeBounds | None = None,
+    pivot_controllers: dict[str, PivotController] | None = None,
+    calibration_store: CalibrationStore | None = None,
 ) -> int:
     manifest_arg = str(getattr(args, "manifest", "") or "").strip()
     registry_arg = str(getattr(args, "registry_json", "") or "").strip()
@@ -1728,6 +1948,68 @@ def cmd_watch(
     max_restarts = int(getattr(args, "max_restarts", 0))
     events_out_raw = str(getattr(args, "events_out", "") or "").strip()
     events_out = pathlib.Path(events_out_raw) if events_out_raw else None
+
+    effective_contract = contract if contract is not None else OrgPhysicsContract()
+    strict_contract = bool(getattr(args, "strict_contract", False))
+    try:
+        if runtime_bounds is not None:
+            effective_bounds = runtime_bounds
+            effective_bounds.validate()
+        else:
+            raw_max_inflight = getattr(args, "max_inflight_tasks", None)
+            if raw_max_inflight is None and not strict_contract:
+                eff_max_inflight = min(max(16, len(entries)), 256)
+            else:
+                eff_max_inflight = int(16 if raw_max_inflight is None else raw_max_inflight)
+            effective_bounds = OrgRuntimeBounds(
+                max_inflight_tasks=eff_max_inflight,
+                max_replan_passes=int(getattr(args, "max_replan_passes", 3)),
+            )
+        validate_supervisor_contract(
+            entries,
+            contract=effective_contract,
+            bounds=effective_bounds,
+            repo_root=ws_hint,
+            strict_layout=strict_contract,
+        )
+    except ValueError as exc:
+        print(f"[watch] Contract validation failed: {exc}", flush=True)
+        return 1
+
+    controllers: dict[str, PivotController] = (
+        pivot_controllers if pivot_controllers is not None else {}
+    )
+    cal_out_raw = str(getattr(args, "calibration_out", "") or "").strip()
+    cal_store: CalibrationStore | None = calibration_store
+    if cal_store is None and cal_out_raw:
+        cal_store = CalibrationStore(cal_out_raw)
+    recorded_done_keys: set[tuple[str, str]] = set()
+    recorded_idle_keys: set[tuple[str, str]] = set()
+
+    def _get_pivot_controller(slot_name: str, conv_id: str) -> PivotController:
+        ctrl_key = f"{slot_name}:{conv_id}" if conv_id else slot_name
+        ctrl = controllers.get(ctrl_key)
+        if ctrl is not None:
+            return ctrl
+        if slot_name in controllers:
+            return controllers[slot_name]
+        ctrl = PivotController(bounds=effective_bounds)
+        controllers[ctrl_key] = ctrl
+        return ctrl
+
+    def _record_done_outcome(slot_name: str, conv_id: str) -> None:
+        dk = (slot_name, conv_id)
+        if dk in recorded_done_keys:
+            return
+        recorded_done_keys.add(dk)
+        record_supervisor_outcome(
+            cal_store,
+            evaluator_id=f"org_bus_supervisor:{slot_name or conv_id}",
+            raw_output="DONE",
+            confidence=1.0,
+            outcome=OutcomeLabel.TP,
+            metadata={"slot": slot_name, "conversation_id": conv_id, "event": "DONE"},
+        )
 
     state_fn = get_conv_state_fn or (lambda _cid: "UNKNOWN")
     done_fn = check_done_fn or _default_check_done_minimal
@@ -1819,6 +2101,8 @@ def cmd_watch(
             return " | ".join(loc_parts)
 
         if args.wake_mode == "any" and local_done_entries:
+            for s_done, c_done, _ in local_done_entries:
+                _record_done_outcome(s_done, c_done)
             line = _local_status_line()
             if line != last_line:
                 print(f"[{elapsed:6.1f}s] {line}", flush=True)
@@ -1826,6 +2110,8 @@ def cmd_watch(
             print(f"[WAKE_ANY] Settled: {local_done_entries}", flush=True)
             return 0
         if args.wake_mode == "all" and all(done_by_key[(e["slot"], e["conversation_id"])][0] for e in entries):
+            for s_done, c_done, _ in local_done_entries:
+                _record_done_outcome(s_done, c_done)
             line = _local_status_line()
             if line != last_line:
                 print(f"[{elapsed:6.1f}s] {line}", flush=True)
@@ -1880,6 +2166,8 @@ def cmd_watch(
                     recheck_keys.add(k_re)
                     recheck_settled.append((s_re, c_re, "DONE"))
             if args.wake_mode == "any" and recheck_settled:
+                for s_done, c_done, _ in recheck_settled:
+                    _record_done_outcome(s_done, c_done)
                 line = _local_status_line()
                 if line != last_line:
                     print(f"[{elapsed:6.1f}s] {line}", flush=True)
@@ -1890,6 +2178,8 @@ def cmd_watch(
                 done_by_key[(e_all["slot"], e_all["conversation_id"])][0] for e_all in entries
             ):
                 all_done_entries = [(e_all["slot"], e_all["conversation_id"], "DONE") for e_all in entries]
+                for s_done, c_done, _ in all_done_entries:
+                    _record_done_outcome(s_done, c_done)
                 line = _local_status_line()
                 if line != last_line:
                     print(f"[{elapsed:6.1f}s] {line}", flush=True)
@@ -1950,6 +2240,14 @@ def cmd_watch(
                             detail=f"tool={loop_info['tool']} repeated {loop_info['count']}x (>={loop_threshold})",
                             data=loop_info,
                         ))
+                        record_supervisor_outcome(
+                            cal_store,
+                            evaluator_id=f"org_bus_supervisor:{slot or cid}",
+                            raw_output=EVENT_LOOP_SIGNATURE,
+                            confidence=0.95,
+                            outcome=OutcomeLabel.TP,
+                            metadata={"slot": slot, "conversation_id": cid, "event": EVENT_LOOP_SIGNATURE, "loop_info": loop_info},
+                        )
                         restart_reason = EVENT_LOOP_SIGNATURE
 
                 owned_globs = e.get("owned_globs")
@@ -1966,6 +2264,14 @@ def cmd_watch(
                     )
                     if bq_evt is not None:
                         _emit(bq_evt)
+                        record_supervisor_outcome(
+                            cal_store,
+                            evaluator_id=f"org_bus_supervisor:{slot or cid}",
+                            raw_output=EVENT_BLAST_QUARANTINE,
+                            confidence=0.95,
+                            outcome=OutcomeLabel.TP,
+                            metadata={"slot": slot, "conversation_id": cid, "event": EVENT_BLAST_QUARANTINE},
+                        )
                         if not restart_reason:
                             restart_reason = EVENT_BLAST_QUARANTINE
 
@@ -1983,7 +2289,7 @@ def cmd_watch(
 
             if not done_ok:
                 will_restart = restart_fn is not None and (
-                    restart_reason == EVENT_LOOP_SIGNATURE
+                    restart_reason in (EVENT_LOOP_SIGNATURE, EVENT_BLAST_QUARANTINE)
                     or ((not only_done) and idle_streaks[key] >= 3)
                 )
                 will_idle_no_done = (not only_done) and idle_streaks[key] >= 3
@@ -1995,34 +2301,79 @@ def cmd_watch(
 
             restarted_this_tick = False
             if (not done_ok) and restart_fn is not None and (
-                restart_reason == EVENT_LOOP_SIGNATURE
+                restart_reason in (EVENT_LOOP_SIGNATURE, EVENT_BLAST_QUARANTINE)
                 or ((not only_done) and idle_streaks[key] >= 3)
             ):
                 reason = restart_reason or "IDLE_NO_DONE"
-                r_evt = attempt_one_for_one_restart(e, reason=reason, budget=budget, restart_fn=restart_fn)
-                _emit(r_evt)
-                if r_evt["event"] == EVENT_RESTART_TRIGGERED:
-                    restarted_this_tick = True
-                    old_key = key
-                    old_dp = dp_by_key.pop(old_key, None)
-                    done_by_key.pop(old_key, None)
-                    seen_running.pop(old_key, None)
-                    idle_streaks.pop(old_key, None)
-                    last_progress.pop(old_key, None)
-                    restarted_tx_watermarks.pop(old_key, None)
-                    cid = e["conversation_id"]
-                    key = (slot, cid)
-                    dp_by_key[key] = _resolve_done_sentinel_path(e) if old_dp is None else old_dp
-                    done_by_key[key] = (False, "missing")
-                    seen_running[key] = False
-                    idle_streaks[key] = 0
-                    last_progress[key] = now_t
-                    if reason == EVENT_LOOP_SIGNATURE and tx_paths:
-                        restarted_tx_watermarks[key] = _tx_snapshot(tx_paths)
+                ctrl = _get_pivot_controller(slot, cid)
+                if ctrl.state not in (PivotState.COMMITTED, PivotState.ESCALATED):
+                    pivot_evt = build_typed_pivot_event(
+                        reason,
+                        source_id=f"{slot}:{cid}",
+                        evidence={"slot": slot, "conversation_id": cid, "reason": reason},
+                        reason=reason,
+                    )
+                    r_evt_holder: list[dict[str, Any]] = []
+
+                    def _run_restart_for_pivot() -> tuple[bool, str, tuple[str, ...]]:
+                        evt = attempt_one_for_one_restart(e, reason=reason, budget=budget, restart_fn=restart_fn)
+                        r_evt_holder.append(evt)
+                        if evt["event"] == EVENT_RESTART_TRIGGERED:
+                            new_id = str(evt.get("conversation_id") or e.get("conversation_id") or "")
+                            return (
+                                True,
+                                f"restart-{slot}-{new_id or cid}",
+                                (f"restart:{reason}", f"track:{new_id or cid}"),
+                            )
+                        return (False, f"restart-failed-{slot}-{cid}", ())
+
+                    route_supervisor_pivot(ctrl, pivot_evt, restart_fn=_run_restart_for_pivot)
+                    if r_evt_holder:
+                        r_evt = r_evt_holder[0]
+                        _emit(r_evt)
+                        if r_evt["event"] == EVENT_RESTART_TRIGGERED:
+                            record_supervisor_outcome(
+                                cal_store,
+                                evaluator_id=f"org_bus_supervisor:{slot or cid}",
+                                raw_output=EVENT_RESTART_TRIGGERED,
+                                confidence=0.85,
+                                outcome=OutcomeLabel.TP,
+                                metadata={"slot": slot, "conversation_id": e["conversation_id"], "reason": reason},
+                            )
+                            restarted_this_tick = True
+                            old_key = key
+                            old_dp = dp_by_key.pop(old_key, None)
+                            done_by_key.pop(old_key, None)
+                            seen_running.pop(old_key, None)
+                            idle_streaks.pop(old_key, None)
+                            last_progress.pop(old_key, None)
+                            restarted_tx_watermarks.pop(old_key, None)
+                            cid = e["conversation_id"]
+                            key = (slot, cid)
+                            # Allocate a fresh controller for the replacement CID so subsequent
+                            # restarts within max_restarts are not blocked by the prior COMMITTED FSM.
+                            controllers[f"{slot}:{cid}"] = PivotController(bounds=effective_bounds)
+                            dp_by_key[key] = _resolve_done_sentinel_path(e) if old_dp is None else old_dp
+                            done_by_key[key] = (False, "missing")
+                            seen_running[key] = False
+                            idle_streaks[key] = 0
+                            last_progress[key] = now_t
+                            if reason == EVENT_LOOP_SIGNATURE and tx_paths:
+                                restarted_tx_watermarks[key] = _tx_snapshot(tx_paths)
+                        elif r_evt["event"] == EVENT_RESTART_EXHAUSTED:
+                            record_supervisor_outcome(
+                                cal_store,
+                                evaluator_id=f"org_bus_supervisor:{slot or cid}",
+                                raw_output=EVENT_RESTART_EXHAUSTED,
+                                confidence=0.9,
+                                outcome=OutcomeLabel.FP,
+                                metadata={"slot": slot, "conversation_id": cid, "reason": reason},
+                            )
 
             if done_ok:
                 finished_count += 1
                 tag = "DONE"
+                _record_done_outcome(slot, cid)
                 if key not in settled_keys:
                     settled_keys.add(key)
                     newly_settled.append((slot, cid, tag))
@@ -2031,6 +2382,16 @@ def cmd_watch(
             elif (not only_done) and idle_streaks[key] >= 3:
                 finished_count += 1
                 tag = "IDLE_NO_DONE"
+                if key not in recorded_idle_keys:
+                    recorded_idle_keys.add(key)
+                    record_supervisor_outcome(
+                        cal_store,
+                        evaluator_id=f"org_bus_supervisor:{slot or cid}",
+                        raw_output="IDLE_NO_DONE",
+                        confidence=0.8,
+                        outcome=OutcomeLabel.FN,
+                        metadata={"slot": slot, "conversation_id": cid, "done_state": done_state},
+                    )
                 if key not in settled_keys:
                     settled_keys.add(key)
                     newly_settled.append((slot, cid, tag))
@@ -2070,6 +2431,18 @@ def cmd_watch(
             print(f"[WAKE_ANY] Settled: {newly_settled}", flush=True)
             return 0
         if elapsed >= args.max_wait:
+            record_supervisor_outcome(
+                cal_store,
+                evaluator_id="org_bus_supervisor:watch",
+                raw_output="TIMEOUT",
+                confidence=0.9,
+                outcome=OutcomeLabel.FN,
+                metadata={
+                    "max_wait": args.max_wait,
+                    "finished_count": finished_count,
+                    "entry_count": len(entries),
+                },
+            )
             print(f"[TIMEOUT] Reached max_wait={args.max_wait}s ({finished_count}/{len(entries)} settled)", flush=True)
             return 2
         _sleep(args.interval)

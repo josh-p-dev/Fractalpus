@@ -37,6 +37,7 @@ from typing import Any
 VERBOSE_PROSE_TOKEN_THRESHOLD = 24
 VERBOSE_PROSE_CHAR_THRESHOLD = 120
 DEFAULT_AUDIT_PATH = Path(".ops") / "wire_audit.jsonl"
+GEN2_SHORTHAND_DEFAULT = False
 EXAMPLE_WIRE = "!FWP1@<hash>|DONE|i=447;s=IR;k=42;x=0"
 VALID_MODES = frozenset({"0", "1", "audit", "strict"})
 _MESSAGE_KEYS = ("Message", "message", "content", "text", "body")
@@ -254,6 +255,7 @@ def evaluate_hook_payload(
             "estimated_savings_tokens": 0,
             "retry_overhead_tokens": 0,
             "generation_time_primed": False,
+            "gen2_shorthand_default": GEN2_SHORTHAND_DEFAULT,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             "reason": "wire enforcement disabled (FRACTALPUS_WIRE_ENFORCE=0)",
         }
@@ -272,6 +274,7 @@ def evaluate_hook_payload(
             "estimated_savings_tokens": 0,
             "retry_overhead_tokens": 0,
             "generation_time_primed": False,
+            "gen2_shorthand_default": GEN2_SHORTHAND_DEFAULT,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             "reason": f"unknown FRACTALPUS_WIRE_ENFORCE value {effective_mode!r}; failing open",
         }
@@ -290,6 +293,7 @@ def evaluate_hook_payload(
             "estimated_savings_tokens": 0,
             "retry_overhead_tokens": 0,
             "generation_time_primed": False,
+            "gen2_shorthand_default": GEN2_SHORTHAND_DEFAULT,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             "reason": "non-send_message tool; skipped",
         }
@@ -308,6 +312,7 @@ def evaluate_hook_payload(
             "estimated_savings_tokens": 0,
             "retry_overhead_tokens": 0,
             "generation_time_primed": False,
+            "gen2_shorthand_default": GEN2_SHORTHAND_DEFAULT,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             "reason": "human-directed destination; skipped",
         }
@@ -373,6 +378,7 @@ def evaluate_hook_payload(
         "wire_tokens": wire_tokens,
         "estimated_savings_tokens": estimated_savings_tokens,
         "generation_time_primed": generation_time_primed,
+        "gen2_shorthand_default": GEN2_SHORTHAND_DEFAULT,
         "decision": decision,
         "retry_overhead_tokens": retry_overhead_tokens,
         "latency_ms": latency_ms,
@@ -392,6 +398,7 @@ def evaluate_hook_payload(
         "estimated_savings_tokens": estimated_savings_tokens,
         "retry_overhead_tokens": retry_overhead_tokens,
         "generation_time_primed": generation_time_primed,
+        "gen2_shorthand_default": GEN2_SHORTHAND_DEFAULT,
         "latency_ms": latency_ms,
         "reason": reason,
     }

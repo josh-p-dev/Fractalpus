@@ -139,7 +139,7 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
     try:
         if not path.is_file():
             return None
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, TypeError):
         return None
     if not isinstance(raw, dict):
@@ -2292,6 +2292,374 @@ def _check_cul_outcomes(
     return result, alarms
 
 
+_SEMVER_RE = re.compile(
+    r"^[vV]?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+_PYPROJECT_PROJECT_SECTION_RE = re.compile(
+    r"^\[project\][ \t]*\r?\n(.*?)(?=^\[|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+_PYPROJECT_NAME_RE = re.compile(
+    r'^[ \t]*name[ \t]*=[ \t]*(?:"([^"]+)"|\'([^\']+)\')',
+    re.MULTILINE,
+)
+_PYPROJECT_VERSION_RE = re.compile(
+    r'^[ \t]*version[ \t]*=[ \t]*(?:"([^"]+)"|\'([^\']+)\')',
+    re.MULTILINE,
+)
+
+
+def _parse_semver(raw: str | None) -> tuple[int, int, int, tuple[str, ...]] | None:
+    """Parse a SemVer 2.0.0 string into ``(major, minor, patch, prerelease_tokens)``."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    match = _SEMVER_RE.match(text)
+    if match is None:
+        return None
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    prerelease = match.group(4)
+    tokens = tuple(prerelease.split(".")) if prerelease is not None else ()
+    return (major, minor, patch, tokens)
+
+
+def _compare_semver(
+    a: tuple[int, int, int, tuple[str, ...]],
+    b: tuple[int, int, int, tuple[str, ...]],
+) -> int:
+    """Compare two parsed SemVer 2.0.0 tuples per §11, returning -1, 0, or 1."""
+    core_a = (a[0], a[1], a[2])
+    core_b = (b[0], b[1], b[2])
+    if core_a < core_b:
+        return -1
+    if core_a > core_b:
+        return 1
+
+    pre_a, pre_b = a[3], b[3]
+    if not pre_a and not pre_b:
+        return 0
+    if not pre_a:
+        return 1
+    if not pre_b:
+        return -1
+
+    for tok_a, tok_b in zip(pre_a, pre_b):
+        if tok_a == tok_b:
+            continue
+        num_a = tok_a.isdigit()
+        num_b = tok_b.isdigit()
+        if num_a and num_b:
+            ia, ib = int(tok_a), int(tok_b)
+            return -1 if ia < ib else 1
+        if num_a != num_b:
+            return -1 if num_a else 1
+        return -1 if tok_a < tok_b else 1
+
+    if len(pre_a) < len(pre_b):
+        return -1
+    if len(pre_a) > len(pre_b):
+        return 1
+    return 0
+
+
+def _resolve_wheel_version(explicit_version: str | None = None) -> str | None:
+    """Resolve the installed ``fractalpus`` wheel version, fail-safe to ``None``."""
+    if explicit_version is not None:
+        return str(explicit_version).strip() or None
+    try:
+        import importlib.metadata
+
+        ver = importlib.metadata.version("fractalpus")
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    except Exception:
+        pass
+    try:
+        import fractalpus  # type: ignore[import-not-found]
+
+        ver = getattr(fractalpus, "__version__", None)
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_repo_version(repo_root: Path) -> str | None:
+    """Resolve ``[project].version`` from ``<repo_root>/pyproject.toml``."""
+    pyproject_path = repo_root / "pyproject.toml"
+    try:
+        raw_bytes = pyproject_path.read_bytes()
+    except OSError:
+        return None
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            text = raw_bytes.decode("utf-8-sig")
+            section_match = _PYPROJECT_PROJECT_SECTION_RE.search(text)
+            if section_match is None:
+                return None
+            name_match = _PYPROJECT_NAME_RE.search(section_match.group(1))
+            if name_match is None:
+                return None
+            proj_name = (name_match.group(1) or name_match.group(2) or "").strip().lower()
+            if proj_name != "fractalpus":
+                return None
+            ver_match = _PYPROJECT_VERSION_RE.search(section_match.group(1))
+            if ver_match is None:
+                return None
+            ver = (ver_match.group(1) or ver_match.group(2) or "").strip()
+            return ver or None
+        except Exception:
+            return None
+    try:
+        data = tomllib.loads(raw_bytes.decode("utf-8-sig"))
+        project = data.get("project")
+        if isinstance(project, Mapping):
+            proj_name = project.get("name")
+            if not isinstance(proj_name, str) or proj_name.strip().lower() != "fractalpus":
+                return None
+            ver = project.get("version")
+            if isinstance(ver, str) and ver.strip():
+                return ver.strip()
+    except Exception:
+        return None
+    return None
+
+
+def check_plugin_version_drift(
+    repo_root: Path,
+    *,
+    plugin_json_path: Path | None = None,
+    wheel_version: str | None = None,
+) -> dict[str, Any]:
+    """Detect whether the installed Fractalpus plugin lags the wheel or repo version."""
+    root = Path(repo_root).expanduser()
+    target_plugin_json = (
+        Path(plugin_json_path).expanduser()
+        if plugin_json_path is not None
+        else (Path.home() / ".gemini" / "config" / "plugins" / "fractalpus" / "plugin.json")
+    )
+    resolved_wheel_ver = _resolve_wheel_version(wheel_version)
+    repo_ver = _resolve_repo_version(root)
+    plugin_data = _read_json_object(target_plugin_json)
+    raw_plugin_ver = plugin_data.get("version") if isinstance(plugin_data, Mapping) else None
+    plugin_ver = (
+        raw_plugin_ver.strip()
+        if isinstance(raw_plugin_ver, str) and raw_plugin_ver.strip()
+        else None
+    )
+    plugin_semver = _parse_semver(plugin_ver)
+
+    if plugin_data is None or plugin_ver is None or plugin_semver is None:
+        if plugin_data is None:
+            reason = "missing_or_corrupt_plugin_json"
+        elif plugin_ver is None:
+            reason = "missing_plugin_version"
+        else:
+            reason = "unparseable_plugin_version"
+        return {
+            "status": "no_plugin_installed",
+            "drift_detected": False,
+            "plugin_json_path": str(target_plugin_json),
+            "plugin_version": plugin_ver,
+            "wheel_version": resolved_wheel_ver,
+            "repo_version": repo_ver,
+            "target_version": None,
+            "target_source": None,
+            "remediation": None,
+            "reason": reason,
+            "alarms": [],
+        }
+
+    wheel_semver = _parse_semver(resolved_wheel_ver)
+    repo_semver = _parse_semver(repo_ver)
+
+    target_version: str | None = None
+    target_source: str | None = None
+    target_semver: tuple[int, int, int, tuple[str, ...]] | None = None
+
+    if wheel_semver is not None and repo_semver is not None:
+        cmp_val = _compare_semver(wheel_semver, repo_semver)
+        if cmp_val > 0:
+            target_version, target_source, target_semver = resolved_wheel_ver, "wheel", wheel_semver
+        elif cmp_val < 0:
+            target_version, target_source, target_semver = repo_ver, "repo", repo_semver
+        else:
+            target_version, target_source, target_semver = resolved_wheel_ver, "wheel+repo", wheel_semver
+    elif wheel_semver is not None:
+        target_version, target_source, target_semver = resolved_wheel_ver, "wheel", wheel_semver
+    elif repo_semver is not None:
+        target_version, target_source, target_semver = repo_ver, "repo", repo_semver
+
+    if target_semver is None or _compare_semver(plugin_semver, target_semver) >= 0:
+        return {
+            "status": "ok",
+            "drift_detected": False,
+            "plugin_json_path": str(target_plugin_json),
+            "plugin_version": plugin_ver,
+            "wheel_version": resolved_wheel_ver,
+            "repo_version": repo_ver,
+            "target_version": target_version,
+            "target_source": target_source,
+            "remediation": None,
+            "alarms": [],
+        }
+
+    remediation = "auto-remediated by hooks/session_start.py or run: fractalpus install --mode copy --force"
+    alarm = {
+        "code": "PLUGIN_VERSION_DRIFT",
+        "severity": _ADVISORY_SEVERITY,
+        "detail": (
+            f"Installed plugin version ({plugin_ver}) lags {target_source} version "
+            f"({target_version}). Remediation: {remediation}"
+        ),
+        "remediation": remediation,
+    }
+    return {
+        "status": "advisory",
+        "drift_detected": True,
+        "plugin_json_path": str(target_plugin_json),
+        "plugin_version": plugin_ver,
+        "wheel_version": resolved_wheel_ver,
+        "repo_version": repo_ver,
+        "target_version": target_version,
+        "target_source": target_source,
+        "remediation": remediation,
+        "alarms": [alarm],
+    }
+
+
+def _collect_enabled_hook_commands(node: Any, out: list[str]) -> None:
+    """Recursively collect ``command`` strings from enabled hook entries."""
+    if isinstance(node, Mapping):
+        if node.get("enabled") is False:
+            return
+        cmd = node.get("command")
+        if isinstance(cmd, str):
+            out.append(cmd)
+        for key, value in node.items():
+            if key == "command":
+                continue
+            _collect_enabled_hook_commands(value, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_enabled_hook_commands(item, out)
+
+
+def check_compounding_hooks_unwired(
+    repo_root: Path,
+    *,
+    hooks_dir: Path | None = None,
+    hooks_json_path: Path | None = None,
+) -> dict[str, Any]:
+    """Detect ``*_hook.py`` / ``*_guard.py`` files not referenced by enabled ``hooks.json`` commands."""
+    root = Path(repo_root).expanduser()
+    if hooks_dir is not None or hooks_json_path is not None:
+        target_hooks_dir = (
+            Path(hooks_dir).expanduser() if hooks_dir is not None else (root / "hooks")
+        )
+        target_hooks_json = (
+            Path(hooks_json_path).expanduser()
+            if hooks_json_path is not None
+            else (root / "hooks.json")
+        )
+        no_dir_reason = "no_hooks_dir"
+    elif (root / "hooks").is_dir() and (root / "hooks.json").is_file():
+        target_hooks_dir = root / "hooks"
+        target_hooks_json = root / "hooks.json"
+        no_dir_reason = "no_hooks_dir"
+    else:
+        plugin_dir = Path.home() / ".gemini" / "config" / "plugins" / "fractalpus"
+        target_hooks_dir = plugin_dir / "hooks"
+        target_hooks_json = plugin_dir / "hooks.json"
+        no_dir_reason = "no_plugin_installed"
+    hooks_json_exists = target_hooks_json.is_file()
+
+    if not target_hooks_dir.is_dir():
+        return {
+            "status": "ok",
+            "hooks_dir": str(target_hooks_dir),
+            "hooks_json_path": str(target_hooks_json),
+            "hooks_json_exists": hooks_json_exists,
+            "discovered_hooks": [],
+            "wired_hooks": [],
+            "unwired_hooks": [],
+            "remediation": None,
+            "reason": no_dir_reason,
+            "alarms": [],
+        }
+
+    discovered_hooks = sorted(
+        entry.name
+        for entry in target_hooks_dir.iterdir()
+        if entry.is_file()
+        and not entry.name.startswith("_")
+        and (entry.name.endswith("_hook.py") or entry.name.endswith("_guard.py"))
+    )
+
+    hooks_data = _read_json_object(target_hooks_json)
+    commands: list[str] = []
+    if isinstance(hooks_data, Mapping):
+        for value in hooks_data.values():
+            if isinstance(value, Mapping) and value.get("enabled") is False:
+                continue
+            _collect_enabled_hook_commands(value, commands)
+
+    wired_hooks: list[str] = []
+    unwired_hooks: list[str] = []
+    for name in discovered_hooks:
+        pat = re.compile(rf"(?:^|[/\\ \t'\"]){re.escape(name)}(?:$|[\s'\"])")
+        if any(pat.search(cmd) for cmd in commands):
+            wired_hooks.append(name)
+        else:
+            unwired_hooks.append(name)
+
+    if unwired_hooks:
+        remediation = (
+            "Register each unwired hook in hooks.json under the appropriate lifecycle event "
+            "(or remove/rename obsolete files)."
+        )
+        alarm = {
+            "code": "COMPOUNDING_HOOKS_UNWIRED",
+            "severity": _ADVISORY_SEVERITY,
+            "detail": (
+                f"Unwired hook file(s) in {target_hooks_dir.name}/ not referenced in "
+                f"{target_hooks_json.name}: {', '.join(unwired_hooks)}. "
+                f"Remediation: {remediation}"
+            ),
+            "remediation": remediation,
+        }
+        return {
+            "status": "advisory",
+            "hooks_dir": str(target_hooks_dir),
+            "hooks_json_path": str(target_hooks_json),
+            "hooks_json_exists": hooks_json_exists,
+            "discovered_hooks": discovered_hooks,
+            "wired_hooks": wired_hooks,
+            "unwired_hooks": unwired_hooks,
+            "remediation": remediation,
+            "alarms": [alarm],
+        }
+
+    return {
+        "status": "ok",
+        "hooks_dir": str(target_hooks_dir),
+        "hooks_json_path": str(target_hooks_json),
+        "hooks_json_exists": hooks_json_exists,
+        "discovered_hooks": discovered_hooks,
+        "wired_hooks": wired_hooks,
+        "unwired_hooks": unwired_hooks,
+        "remediation": None,
+        "alarms": [],
+    }
+
+
 def _derive_health_state(
     *,
     jev_cfg: Mapping[str, Any],
@@ -2405,6 +2773,12 @@ def run_vitals(
     cul_check, cul_alarms = _check_cul_outcomes(root, ops_dir, cul_cfg)
     alarms.extend(cul_alarms)
 
+    plugin_version_check = check_plugin_version_drift(root)
+    alarms.extend(plugin_version_check.get("alarms", []))
+
+    compounding_hooks_check = check_compounding_hooks_unwired(root)
+    alarms.extend(compounding_hooks_check.get("alarms", []))
+
     observer = reconcile_observer_events(ops_dir=ops_dir)
     if observer["health_state"] == "degraded" and observer["missed_count"] > 0:
         alarms.append(
@@ -2451,6 +2825,8 @@ def run_vitals(
             "compiled_code_guards": compiled_guards_check,
             "topology_parallelism": topo_check,
             "cul_outcomes": cul_check,
+            "plugin_version_drift": plugin_version_check,
+            "compounding_hooks_unwired": compounding_hooks_check,
         },
         "cul": cul_check,
         "cul_outcomes_count": cul_check["cul_outcomes_count"],

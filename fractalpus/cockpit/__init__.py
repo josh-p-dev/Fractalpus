@@ -20,6 +20,10 @@ __all__ = [
     "ControlPlane",
     "CockpitAnomalyMonitor",
     "CockpitServer",
+    "FleetBridgeConfig",
+    "FleetTelemetryBridge",
+    "CockpitStack",
+    "build_cockpit_stack",
 ]
 
 _EXPORT_MAP: dict[str, str] = {
@@ -33,6 +37,10 @@ _EXPORT_MAP: dict[str, str] = {
     "ControlPlane": ".controls",
     "CockpitAnomalyMonitor": ".anomaly",
     "CockpitServer": ".server",
+    "FleetBridgeConfig": ".fleet_bridge",
+    "FleetTelemetryBridge": ".fleet_bridge",
+    "CockpitStack": ".fleet_bridge",
+    "build_cockpit_stack": ".fleet_bridge",
 }
 
 

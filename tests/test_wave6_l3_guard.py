@@ -511,11 +511,12 @@ class TestL2SidecarTrackerAndModes:
         assert sorted(mc_state["concern_buckets"]) == ["code", "tests"]
 
     @pytest.mark.parametrize(
-        "delegation_call,expected_verifier",
+        "delegation_call,expected_verifier,unlocks_strict",
         [
             (
                 {"name": "invoke_subagent", "args": {"Role": "Independent Skeptic"}},
-                True,
+                False,
+                False,
             ),
             (
                 {
@@ -523,12 +524,14 @@ class TestL2SidecarTrackerAndModes:
                     "args": {"CommandLine": "python -B scripts/org_bus.py launch-one --level L3 --role builder"},
                 },
                 False,
+                True,
             ),
             (
                 {
                     "name": "run_command",
                     "args": {"CommandLine": "python -B scripts/org_bus.py launch-one --level L3 --role verifier"},
                 },
+                True,
                 True,
             ),
         ],
@@ -538,6 +541,7 @@ class TestL2SidecarTrackerAndModes:
         tmp_path: Path,
         delegation_call: dict[str, Any],
         expected_verifier: bool,
+        unlocks_strict: bool,
     ) -> None:
         repo = tmp_path / "l2_strict_repo"
         repo.mkdir()
@@ -572,7 +576,8 @@ class TestL2SidecarTrackerAndModes:
         assert r2.get("decision") == "deny"
         assert "STRICT L2->L3 BLOCK" in r2.get("reason", "")
 
-        # Delegate via swarm add / invoke_subagent / org_bus launch-one --level L3
+        # In strict mode, ONLY org_bus launch-one --level L3 unlocks l3_delegations
+        # (invoke_subagent without disallowed TypeName is allowed but does not unlock).
         r_del = _run_hook_cli(
             "fractal_topology_guard.py",
             {
@@ -586,10 +591,10 @@ class TestL2SidecarTrackerAndModes:
         assert r_del == {"decision": "allow"}
 
         state_after_del = _read_l2_state(art)
-        assert state_after_del["l3_delegations"] == 1
+        assert state_after_del["l3_delegations"] == (1 if unlocks_strict else 0)
         assert state_after_del["verifier_spawned"] is expected_verifier
 
-        # Subsequent edit is now ALLOWED
+        # Subsequent edit is unlocked ONLY by org_bus --level L3 launch in strict mode
         r3 = _run_hook_cli(
             "fractal_topology_guard.py",
             {
@@ -600,7 +605,31 @@ class TestL2SidecarTrackerAndModes:
             },
             cwd=repo,
         )
-        assert r3 == {"decision": "allow"}
+        if unlocks_strict:
+            assert r3 == {"decision": "allow"}
+        else:
+            assert r3.get("decision") == "deny"
+            assert "STRICT L2->L3 BLOCK" in r3.get("reason", "")
+
+    def test_nudge_mode_counts_invoke_subagent_as_delegation_and_verifier(self, tmp_path: Path) -> None:
+        repo = tmp_path / "l2_nudge_sub_repo"
+        repo.mkdir()
+        _write_topology_config(repo, {"l2_enforce_mode": "nudge", "l2_direct_edit_soft_limit": 2})
+        art = tmp_path / "l2_nudge_sub_art"
+        r_del = _run_hook_cli(
+            "fractal_topology_guard.py",
+            {
+                "cwd": str(repo),
+                "level": "L2",
+                "artifactDirectoryPath": str(art),
+                "toolCall": {"name": "invoke_subagent", "args": {"Role": "Independent Skeptic"}},
+            },
+            cwd=repo,
+        )
+        assert r_del == {"decision": "allow"}
+        state = _read_l2_state(art)
+        assert state["l3_delegations"] == 1
+        assert state["verifier_spawned"] is True
 
     def test_strict_mode_denies_l2_native_swarm_add(self, tmp_path: Path) -> None:
         repo = tmp_path / "l2_strict_swarm_repo"

@@ -1000,7 +1000,26 @@ class TestFractalTopologyGuard:
         }) == {"decision": "allow"}
         assert json.loads((art_c / "scratch" / ".topology_l2_state.json").read_text(encoding="utf-8"))["pending_nudge"] is True
 
-        # Strict mode blocks crossing edit until L3/subagent delegation; verifier_spawned tracks role/name
+        # Nudge mode retains legacy invoke_subagent delegation & verifier_spawned tracking
+        art_nd = tmp_path / "nudge_del_art"
+        fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art_nd),
+            "toolCall": {"name": "invoke_subagent", "args": {"Role": "Implementer", "brief": "verify locally"}},
+        })
+        nd_state = json.loads((art_nd / "scratch" / ".topology_l2_state.json").read_text(encoding="utf-8"))
+        assert nd_state["l3_delegations"] == 1 and nd_state["verifier_spawned"] is False
+        fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art_nd),
+            "toolCall": {"name": "invoke_subagent", "args": {"Role": "Skeptic Reviewer"}},
+        })
+        nd_state2 = json.loads((art_nd / "scratch" / ".topology_l2_state.json").read_text(encoding="utf-8"))
+        assert nd_state2["l3_delegations"] == 2 and nd_state2["verifier_spawned"] is True
+
+        # Strict mode blocks crossing edit until org_bus --level L3 launch (invoke_subagent/swarm:add do NOT unlock)
         (ops / "fractalpus.json").write_text(
             json.dumps({"topology": {"l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 2}}),
             encoding="utf-8",
@@ -1031,28 +1050,45 @@ class TestFractalTopologyGuard:
         assert "fractalpus bus launch-one --level L3" in swarm_denied["reason"]
         s_state0 = json.loads((art_s / "scratch" / ".topology_l2_state.json").read_text(encoding="utf-8"))
         assert s_state0["l3_delegations"] == 0
-        # Non-verifier subagent mentioning "verify" must NOT set verifier_spawned
+        # Strict mode: invoke_subagent must NOT increment l3_delegations, set verifier_spawned, or unlock direct edits
         fractal_topology_guard.handle_payload({
             "cwd": cwd,
             "level": "L2",
             "artifactDirectoryPath": str(art_s),
             "toolCall": {"name": "invoke_subagent", "args": {"Role": "Implementer", "brief": "verify locally"}},
         })
+        s_state_sub = json.loads((art_s / "scratch" / ".topology_l2_state.json").read_text(encoding="utf-8"))
+        assert s_state_sub["l3_delegations"] == 0 and s_state_sub["verifier_spawned"] is False
+        still_blocked = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art_s),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "s2.py")}},
+        })
+        assert still_blocked["decision"] == "deny"
+        assert "[FRACTAL-TOPOLOGY GUARD] STRICT L2->L3 BLOCK" in still_blocked["reason"]
+        # Strict mode: ONLY org_bus / fractalpus bus --level L3 launch unlocks direct edits
+        fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(art_s),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "fractalpus bus launch-one --level L3 --role builder"}},
+        })
         s_state = json.loads((art_s / "scratch" / ".topology_l2_state.json").read_text(encoding="utf-8"))
         assert s_state["l3_delegations"] == 1 and s_state["verifier_spawned"] is False
-        # Unlocked after delegation
+        # Unlocked after org_bus L3 delegation
         assert fractal_topology_guard.handle_payload({
             "cwd": cwd,
             "level": "L2",
             "artifactDirectoryPath": str(art_s),
             "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "s2.py")}},
         }) == {"decision": "allow"}
-        # Skeptic subagent sets verifier_spawned
+        # Strict mode: org_bus L3 launch with verifier role sets verifier_spawned
         fractal_topology_guard.handle_payload({
             "cwd": cwd,
             "level": "L2",
             "artifactDirectoryPath": str(art_s),
-            "toolCall": {"name": "invoke_subagent", "args": {"Role": "Skeptic Reviewer"}},
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "fractalpus bus launch-one --level L3 --role verifier"}},
         })
         s_state2 = json.loads((art_s / "scratch" / ".topology_l2_state.json").read_text(encoding="utf-8"))
         assert s_state2["l3_delegations"] == 2 and s_state2["verifier_spawned"] is True
@@ -1173,10 +1209,30 @@ class TestFractalTopologyGuard:
             })
             assert res["hookSpecificOutput"]["permissionDecision"] == "deny", (tool_name, res)
 
-        # Valid L3 launch and harmless mentions are NOT blocked
-        for ok_cmd in (
+        # W13-5 Req 1: L3 is hard-blocked from `launch-one` at ANY target level
+        for l3_cmd in (
             "python -B scripts/org_bus.py launch-one --level L3 --role builder",
             "python -B scripts/org_bus.py launch-one --level L2 --role builder",
+            "fractalpus bus launch-one --level L3 --role builder",
+        ):
+            l3_deny = fractal_topology_guard.handle_payload({
+                "cwd": cwd,
+                "level": "L3",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": l3_cmd}},
+            })
+            assert l3_deny["decision"] == "deny", (l3_cmd, l3_deny)
+            assert "[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: L3 must not call bus `launch-one`" in l3_deny["reason"]
+
+        # Valid L2->L3 launch and harmless mentions at L3 are NOT blocked
+        l2_ok = fractal_topology_guard.handle_payload({
+            "cwd": cwd,
+            "level": "L2",
+            "artifactDirectoryPath": str(tmp_path / "l2_ok_art"),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "python -B scripts/org_bus.py launch-one --level L3 --role builder"}},
+        })
+        assert l2_ok == {"decision": "allow"}, l2_ok
+
+        for ok_cmd in (
             'git commit -m "block org_bus.py launch-one --level L4"',
             'echo "org_bus.py launch-one --level L4"',
         ):

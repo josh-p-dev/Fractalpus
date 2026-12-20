@@ -260,7 +260,18 @@ def test_schema_banned_models_accepts_object_and_legacy_list() -> None:
 # 3. Astra P1-D1 (#16): null / empty repo banned_models never wipe plugin bans
 # ---------------------------------------------------------------------------
 
-def test_astra_p1_d1_null_or_empty_repo_banned_models_preserve_plugin_bans(tmp_path: Path) -> None:
+def test_astra_p1_d1_null_or_empty_repo_banned_models_preserve_plugin_bans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "no_user_config.json"))
+    for env_key in (
+        "FRACTALPUS_CONFIG",
+        "FRACTALPUS_BANNED_MODELS",
+        "FRACTALPUS_BANNED_MODELS_MODE",
+        "FRACTALPUS_UNBAN_MODELS",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
     plugin_root = tmp_path / "plugin"
     plugin_root.mkdir()
     (plugin_root / "fractalpus.config.json").write_text(

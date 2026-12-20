@@ -201,7 +201,7 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
             self.assertEqual(org_bus.route_model_for_role("L2", "verifier", cwd=repo), "gemini-helium-medium")
             self.assertEqual(org_bus.route_model_for_role("L2", "builder", cwd=repo), "gemini-helium-high")
             self.assertEqual(org_bus.route_model_for_role("L2", "builder", tags=["hygiene"], cwd=repo), "gemini-helium-medium")
-            self.assertEqual(org_bus.route_model_for_role("L0", "coordinator", cwd=repo), "gemini-4-neon-high")
+            self.assertEqual(org_bus.route_model_for_role("L0", "coordinator", cwd=repo), "gemini-4-neon-xhigh")
 
             # models.role_overrides respected defensively
             self._write_repo_cfg(

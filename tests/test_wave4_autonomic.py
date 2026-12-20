@@ -168,7 +168,13 @@ class TestValidateTelemetryEnrichment(unittest.TestCase):
             )
 
             buf = io.StringIO()
-            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": str(fake_app_data)}), mock.patch.object(
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": str(fake_app_data),
+                    "FRACTALPUS_USER_CONFIG": str(root / "no_user_config.json"),
+                },
+            ), mock.patch.object(
                 sys,
                 "argv",
                 ["org_bus.py", "validate", "--kind", "done", "--file", str(done_path)],
@@ -278,7 +284,13 @@ class TestValidateTelemetryEnrichment(unittest.TestCase):
             before_raw = done_path.read_text(encoding="utf-8")
 
             buf = io.StringIO()
-            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": str(fake_app_data)}), mock.patch.object(
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "ANTIGRAVITY_APP_DATA_DIR": str(fake_app_data),
+                    "FRACTALPUS_USER_CONFIG": str(root / "no_user_config.json"),
+                },
+            ), mock.patch.object(
                 sys,
                 "argv",
                 ["org_bus.py", "validate", "--kind", "done", "--file", str(done_path)],

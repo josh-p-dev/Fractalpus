@@ -352,19 +352,33 @@ def test_cli_no_crosscheck_and_python_false_opt_out(
 # ---------------------------------------------------------------------------
 
 
-def test_offline_fallback_sets_reason_and_writes_ledger(tmp_path: Path) -> None:
+def test_offline_fallback_sets_reason_and_writes_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import jev_adapter
+
     repo = _init_repo(tmp_path)
     wt_root = tmp_path / "wt"
     fake_home = tmp_path / "home"
     fake_home.mkdir()
-    env = _isolated_env(fake_home, jev_api_key=None)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.delenv("JEV_API_KEY", raising=False)
+    monkeypatch.setattr(jev_adapter, "is_configured", lambda: False)
 
     b1 = _make_branch(repo, "off-a", {"off_a.py": "A = 1\n"})
     b2 = _make_branch(repo, "off-b", {"off_b.py": "B = 2\n"})
     probe = _py_cmd("import sys; sys.exit(0)")
 
-    proc, receipt = _run_cli(repo, wt_root, [b1, b2], env=env, crosscheck_cmd=probe)
-    assert proc.returncode == 0, proc.stderr
+    receipt = merge_train.run_merge_train(
+        branches=[b1, b2],
+        base="main",
+        test_cmd="",
+        crosscheck_cmd=probe,
+        repo_root=repo,
+        worktree_root=wt_root,
+    )
+    assert receipt["status"] == "pass"
 
     rows = _read_crosscheck_ledger_rows(repo)
     assert len(rows) >= 1, "Expected structured merge_train_crosscheck row in .ops/routing_ledger.jsonl"

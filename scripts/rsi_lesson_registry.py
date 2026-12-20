@@ -15,6 +15,26 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+try:
+    from fractalpus.eval_firewall import (
+        RuleEval,
+        SymmetricEProcess,
+        loo_mdl_prune,
+    )
+except ModuleNotFoundError:
+    import importlib.util as _importlib_util
+
+    _ef_path = Path(__file__).resolve().parent.parent / "fractalpus" / "eval_firewall.py"
+    _ef_spec = _importlib_util.spec_from_file_location("_fractalpus_eval_firewall", _ef_path)
+    if _ef_spec is None or _ef_spec.loader is None:
+        raise
+    _ef_mod = _importlib_util.module_from_spec(_ef_spec)
+    sys.modules[_ef_spec.name] = _ef_mod
+    _ef_spec.loader.exec_module(_ef_mod)
+    RuleEval = _ef_mod.RuleEval
+    SymmetricEProcess = _ef_mod.SymmetricEProcess
+    loo_mdl_prune = _ef_mod.loo_mdl_prune
+
 SCHEMA_VERSION = "1.0"
 RETAINED_PRINCIPLE_ID = "principle_v1_abstract_caution"
 INCUMBENT_LESSON_ID = "incumbent_known_good_v1"
@@ -155,6 +175,68 @@ def update_sequential_evidence(
     seq["log_e_value"] = log_e
     seq["e_value"] = math.exp(min(log_e, 700.0))
     return seq
+
+
+def update_symmetric_sequential_evidence(
+    seq: dict[str, Any],
+    wins: int = 0,
+    losses: int = 0,
+    ties: int = 0,
+    p1: float = DEFAULT_E_PROCESS_P1,
+) -> dict[str, Any]:
+    """Update both demotion (existing fields) and promotion e-process evidence in place."""
+    alpha = float(seq.get("demotion_alpha", DEFAULT_DEMOTION_ALPHA))
+    eproc = SymmetricEProcess(
+        alpha=alpha,
+        p1=p1,
+        wins=int(seq.get("wins", 0)),
+        losses=int(seq.get("losses", 0)),
+        ties=int(seq.get("ties", 0)),
+        promotion_log_e=float(seq.get("promotion_log_e_value", 0.0)),
+        demotion_log_e=float(seq.get("log_e_value", 0.0)),
+    )
+    eproc.update(wins=wins, losses=losses, ties=ties)
+    seq["live_receipt_count"] = int(seq.get("live_receipt_count", 0)) + 1
+    seq["wins"] = eproc.wins
+    seq["losses"] = eproc.losses
+    seq["ties"] = eproc.ties
+    seq["log_e_value"] = eproc.demotion_log_e
+    seq["e_value"] = eproc.demotion_e_value
+    seq["promotion_log_e_value"] = eproc.promotion_log_e
+    seq["promotion_e_value"] = eproc.promotion_e_value
+    seq["promotion_threshold"] = eproc.threshold
+    seq["promote_ready"] = eproc.promote_ready
+    return seq
+
+
+def prune_registry_rules_mdl(
+    registry: dict[str, Any],
+    full_loss: float,
+    rule_evals: list[dict[str, Any]] | list[RuleEval],
+    lambda_tokens: float = 0.001,
+) -> list[dict[str, Any]]:
+    """Run LOO + MDL pruning via ``eval_firewall.loo_mdl_prune`` and quarantine net-negative rules."""
+    eval_objs = [
+        r if isinstance(r, RuleEval) else RuleEval(
+            rule_id=str(r["rule_id"]),
+            tokens=int(r["tokens"]),
+            loss_without_rule=float(r["loss_without_rule"]),
+        )
+        for r in rule_evals
+    ]
+    decisions = loo_mdl_prune(full_loss=full_loss, rules=eval_objs, lambda_tokens=lambda_tokens)
+    lessons = registry.get("lessons", {})
+    quarantined_any = False
+    for decision in decisions:
+        if decision.action == "quarantine" and decision.rule_id in lessons:
+            entry = lessons[decision.rule_id]
+            entry["status"] = "quarantined"
+            entry["eval_only_archived"] = True
+            entry["exclusion_reason"] = "loo_mdl_prune"
+            quarantined_any = True
+    if quarantined_any:
+        registry["policy_revision"] = int(registry.get("policy_revision", 1)) + 1
+    return [d.to_dict() for d in decisions]
 
 
 def _extract_paired_counts(data: dict[str, Any]) -> tuple[int, int, int] | None:

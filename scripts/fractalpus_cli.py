@@ -1473,6 +1473,10 @@ def cmd_init(args: argparse.Namespace) -> int:
             else:
                 print(f"kept  {dst} (use --force to overwrite)")
 
+    lock_path, lockfile_written = _sync_repo_lockfile(repo_dir, plugin_root)
+    if lockfile_written:
+        print(f"wrote {lock_path}")
+
     _mig = _try_load_migrations_module()
     if _mig is not None and callable(getattr(_mig, "register_fleet_repo", None)):
         try:
@@ -1484,9 +1488,43 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cleanup_stale_staging_dirs(
+    parent_dir: Path,
+    target_name: str = "fractalpus",
+    stale_after_s: float = 300.0,
+) -> None:
+    """Best-effort removal of stale installer staging directories in *parent_dir*."""
+    if not parent_dir.is_dir():
+        return
+    if not target_name.strip():
+        return
+    prefix = f".{target_name.lower()}.staging-"
+    try:
+        entries = list(parent_dir.iterdir())
+    except OSError:
+        return
+    now = time.time()
+    for entry in entries:
+        if not entry.name.lower().startswith(prefix):
+            continue
+        if not entry.is_dir() or entry.is_symlink() or _is_junction(entry):
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        if stale_after_s > 0 and (now - st.st_mtime) < stale_after_s:
+            continue
+        try:
+            shutil.rmtree(entry)
+        except OSError:
+            pass
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     src = find_plugin_root().resolve()
     dst = _absolute_no_follow(Path(args.target)) if args.target else _default_plugins_dir()
+    _cleanup_stale_staging_dirs(dst.parent, dst.name)
     ok, _actual_mode, msg = _install_plugin_target(src, dst, args.mode, force=bool(args.force))
     if ok:
         print(msg)
@@ -1495,16 +1533,17 @@ def cmd_install(args: argparse.Namespace) -> int:
     return 1
 
 
-_TEMP_PLUGIN_DIR_RE = re.compile(r"^\..*\.(?:staging|backup)-")
+_TEMP_PLUGIN_DIR_RE = re.compile(r"^\..*\.(?:staging|backup)-", re.IGNORECASE)
 
 
 def _is_temp_plugin_dir(name: str) -> bool:
     """Return True if *name* is a dot-prefixed installer staging or backup directory."""
     if not name:
         return False
+    lower = name.lower()
     return (
-        name.startswith(".fractalpus.staging-")
-        or name.startswith(".fractalpus.backup-")
+        lower.startswith(".fractalpus.staging-")
+        or lower.startswith(".fractalpus.backup-")
         or bool(_TEMP_PLUGIN_DIR_RE.match(name))
     )
 
@@ -3598,7 +3637,24 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
             except Exception:
                 repo_profile_for_doctor = None
 
+    _LANG_TO_EXEC: dict[str, str] = {
+        "rust": "rustc",
+        "python": "python",
+        "typescript": "node",
+        "javascript": "node",
+        "go": "go",
+        "java": "java",
+        "csharp": "dotnet",
+        "c#": "dotnet",
+        "ruby": "ruby",
+        "php": "php",
+        "kotlin": "java",
+        "elixir": "elixir",
+        "zig": "zig",
+    }
+
     raw_cmds: list[str] = []
+    detected_bins_set: set[str] = set()
     if isinstance(repo_profile_for_doctor, dict):
         prof_cmds = repo_profile_for_doctor.get("commands")
         if isinstance(prof_cmds, dict):
@@ -3606,18 +3662,34 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
                 vals = prof_cmds.get(key)
                 if isinstance(vals, list):
                     raw_cmds.extend(str(v).strip() for v in vals if str(v).strip())
+        prof_langs = repo_profile_for_doctor.get("languages")
+        if isinstance(prof_langs, list):
+            for lang in prof_langs:
+                if isinstance(lang, str):
+                    mapped = _LANG_TO_EXEC.get(lang.strip().lower())
+                    if mapped:
+                        detected_bins_set.add(mapped)
         pkgs = repo_profile_for_doctor.get("packages")
         if isinstance(pkgs, list):
             for pkg in pkgs:
                 if not isinstance(pkg, dict):
                     continue
-                for val in pkg.values():
-                    if isinstance(val, str) and val.strip():
-                        raw_cmds.append(val.strip())
-                    elif isinstance(val, list):
-                        raw_cmds.extend(str(v).strip() for v in val if isinstance(v, str) and v.strip())
+                pkg_lang = pkg.get("language")
+                if isinstance(pkg_lang, str):
+                    mapped = _LANG_TO_EXEC.get(pkg_lang.strip().lower())
+                    if mapped:
+                        detected_bins_set.add(mapped)
+                pkg_cmds = pkg.get("commands")
+                if isinstance(pkg_cmds, dict):
+                    for key in ("test", "lint", "typecheck", "build"):
+                        vals = pkg_cmds.get(key)
+                        if isinstance(vals, str) and vals.strip():
+                            raw_cmds.append(vals.strip())
+                        elif isinstance(vals, list):
+                            raw_cmds.extend(str(v).strip() for v in vals if isinstance(v, str) and v.strip())
+                elif isinstance(pkg_cmds, list):
+                    raw_cmds.extend(str(v).strip() for v in pkg_cmds if isinstance(v, str) and v.strip())
 
-    detected_bins_set: set[str] = set()
     for cmd_str in raw_cmds:
         s = cmd_str.strip()
         if not s or s.startswith("(") or s.startswith("cd "):
@@ -3626,6 +3698,8 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
         if not parts:
             continue
         head = parts[0]
+        if ("/" in head or "\\" in head) and not (head.startswith("./") or head.startswith(".\\")):
+            continue
         if head in ("uv", "poetry") and len(parts) >= 2 and parts[1] == "run":
             detected_bins_set.add(head)
         else:
@@ -3640,6 +3714,8 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
                 found_bins.append(bin_name)
             else:
                 missing_bins.append(bin_name)
+        elif "/" in bin_name or "\\" in bin_name:
+            continue
         elif shutil.which(bin_name) is not None:
             found_bins.append(bin_name)
         else:
@@ -4348,7 +4424,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     # init
     p_init = sub.add_parser("init", help="Adapt a repository with .ops/, AGENTS.md, and optional .codex/ hooks.")
-    p_init.add_argument("repo_dir", help="Target repository directory.")
+    p_init.add_argument(
+        "repo_dir",
+        nargs="?",
+        default=".",
+        help="Target repository directory (defaults to current directory).",
+    )
     p_init.add_argument("--project", help="Human-readable project name (defaults to directory name).")
     p_init.add_argument("--mission", help="Initial mission summary.")
     p_init.add_argument("--github-repo", dest="github_repo", help="Override github.repo (owner/repo) in .ops/fractalpus.json.")

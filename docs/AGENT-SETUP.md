@@ -63,7 +63,8 @@ fractalpus install --target /path/to/your-repo/.agents/plugins/fractalpus --mode
 ## 3. Bootstrap Any Repository (`fractalpus init`)
 
 ```bash
-fractalpus init --auto /path/to/your-repo
+fractalpus init --auto                    # defaults to current directory (.)
+fractalpus init --auto /path/to/your-repo # or pass an explicit path
 ```
 
 Useful flags:
@@ -85,6 +86,7 @@ Files stamped by `fractalpus init`:
 
 - `AGENTS.md` — Lean `< 1,000`-token Layer-2 project cartridge (with Cross-Harness Org Kernel)
 - `.ops/fractalpus.json` — Portable per-repo override config (inherits all unset keys from plugin defaults)
+- `.ops/fractalpus.lock.json` — Day-1 plugin/config lockfile so `fractalpus doctor` passes `config_lock_sync` immediately
 - `.ops/fractalpus.local.json` — Optional gitignored machine-local overrides (`paths.worktree_root`, `paths.ops_runtime_dir`, etc.)
 - `.ops/MISSION.json` — Mechanical mission authority gate (`status`, `scope_repo`, `superseded_by`)
 - `.ops/CURRENT.md` — Compact live status board auto-injected on `SessionStart`
@@ -105,12 +107,12 @@ Fractalpus `v1.6.0` exposes **17 top-level `fractalpus` commands**. Always invok
 | Command | Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | Jira-grade GitHub Epics, native Sub-Issues, status transitions, self-healing drift audit, and wave plan application |
-| `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Multi-level conversation bus, ASCII 4-tier tree (`status --tree`), zero-token `watch`, blackboard, worktree audit, and shift lifecycle |
+| `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Multi-level conversation bus (forwards verbatim to `org_bus`), ASCII 4-tier tree (`status --tree`), zero-token `watch`, blackboard, worktree audit, and shift lifecycle |
 | `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha> [options]` | 4-variant behavioral crosscheck CLI backed by `behavioral_crosscheck` ([`docs/wave11_cli.md`](wave11_cli.md)) |
 | `fractalpus doctor` | `[--repo <dir>] [--json]` | Verify config, schema, hooks, `git`/`gh` CLIs, core runtime scripts, `.ops/` health, offline-safe `repo_toolchains` (detected binaries on `PATH` as `PASS`/`WARN`), and advisory `accelerators` (`jev` and `astra` as `ready` vs `degraded_offline_safe` — never `FAIL`) |
 | `fractalpus fleet` | `add`, `list`, `remove` | Manage the multi-repo fleet registry for batch upgrades |
 | `fractalpus gear` | `show\|set <eco\|cruise\|high\|overdrive> [--scope <org\|epic:N\|slot:name\|path:glob>] [--min-gear ...] [--max-gear ...] [--override]` | Inspect or set automatic transmission gears and envelopes ([`docs/GEAR_SHIFTING.md`](GEAR_SHIFTING.md)) |
-| `fractalpus init` | `[--auto] [--interactive] [--preset <name>] ...` | Bootstrap a repository with `AGENTS.md`, `.ops/`, and optional `.codex/` bridge |
+| `fractalpus init` | `[repo_dir] [--auto] [--interactive] [--preset <name>] ...` | Bootstrap a repository (defaults to `.`) with `AGENTS.md`, `.ops/` (including Day-1 `.ops/fractalpus.lock.json`), and optional `.codex/` bridge |
 | `fractalpus install` | `[--mode symlink\|copy] [--target <dir>] [--force]` | Install the bundled plugin tree into your harness plugins directory |
 | `fractalpus metrics` | `[--ops-dir <dir>] [--json \| --markdown] [--out <path>]` | Aggregate empirical cross-wave RSI & depth telemetry (Swarm RSI Cockpit reporting) |
 | `fractalpus models` | `set`, `show` | View merged effective model config/overrides or atomically update tier slugs and bans |
@@ -153,6 +155,8 @@ fractalpus metrics --ops-dir /path/to/ops --json --out rsi_report.json
 ```
 
 ### Multi-Level Bus (`fractalpus bus`)
+
+Forwards subcommands and flags verbatim to `org_bus` (including `--help`).
 
 ```bash
 # Inspect the live 4-tier ASCII tree and watchdog zones

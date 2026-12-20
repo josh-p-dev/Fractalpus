@@ -29,6 +29,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -240,11 +241,14 @@ def _run_cmd_with_pg_kill(
     extra_env: dict[str, str] | None = None,
     shell: bool = True,
     tail_output: bool = True,
+    stream_output: bool = False,
 ) -> tuple[int, str, str]:
     """Run a command in its own process group and kill the entire tree on timeout."""
     env = os.environ.copy()
     if extra_env:
         env.update(extra_env)
+    if stream_output:
+        env["PYTHONUNBUFFERED"] = "1"
     popen_kwargs: dict[str, Any] = {
         "cwd": str(cwd),
         "shell": shell,
@@ -261,6 +265,63 @@ def _run_cmd_with_pg_kill(
         popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
+    if stream_output:
+        out_chunks: list[str] = []
+        err_chunks: list[str] = []
+        write_lock = threading.Lock()
+
+        def _pump(pipe: Any, chunks: list[str]) -> None:
+            if pipe is None:
+                return
+            try:
+                for line in pipe:
+                    chunks.append(line)
+                    with write_lock:
+                        sys.stderr.write(line)
+                        sys.stderr.flush()
+            except Exception:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+        t_out = threading.Thread(target=_pump, args=(proc.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_pump, args=(proc.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+        try:
+            rc = proc.wait(timeout=timeout)
+            t_out.join(timeout=5)
+            t_err.join(timeout=5)
+            out_s = "".join(out_chunks)
+            err_s = "".join(err_chunks)
+            if tail_output:
+                return rc, _tail(out_s), _tail(err_s)
+            return rc, out_s, err_s
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+            out_s = "".join(out_chunks)
+            err_s = "".join(err_chunks)
+            suffix = f"\n[merge_train] command timed out after {timeout}s"
+            if tail_output:
+                return 124, _tail(out_s), _tail(err_s + suffix)
+            return 124, out_s, err_s + suffix
+
     try:
         out, err = proc.communicate(timeout=timeout)
         if tail_output:
@@ -294,8 +355,17 @@ def _run_shell_cmd(
     cwd: Path,
     timeout: int = 300,
     extra_env: dict[str, str] | None = None,
+    stream_output: bool = False,
 ) -> tuple[int, str, str]:
-    return _run_cmd_with_pg_kill(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env, shell=True, tail_output=True)
+    return _run_cmd_with_pg_kill(
+        cmd,
+        cwd=cwd,
+        timeout=timeout,
+        extra_env=extra_env,
+        shell=True,
+        tail_output=True,
+        stream_output=stream_output,
+    )
 
 
 def _safe_unparse(node: ast.AST | None) -> str | None:
@@ -997,12 +1067,8 @@ def _glob_match_path(path: str, pattern: str) -> bool:
     return bool(re.match(rx, norm_path))
 
 
-def _resolve_repo_default_test_cmd(repo_root: Path) -> str:
-    """Resolve merge_train.default_test_cmd from repo-local configs only.
-
-    Precedence: .ops/fractalpus.local.json > .ops/fractalpus.json.
-    Does not fall back to plugin-global defaults so unconfigured bare repos skip tests.
-    """
+def _resolve_repo_default_test_cmd_raw(repo_root: Path) -> str | None:
+    """Resolve merge_train.default_test_cmd from repo-local configs, distinguishing unset (None) from explicit ''."""
     for cfg_path in (
         repo_root / ".ops" / "fractalpus.local.json",
         repo_root / ".ops" / "fractalpus.json",
@@ -1014,6 +1080,166 @@ def _resolve_repo_default_test_cmd(repo_root: Path) -> str:
             if isinstance(val, str):
                 return val.strip()
             return ""
+    return None
+
+
+def _resolve_repo_default_test_cmd(repo_root: Path) -> str:
+    """Resolve merge_train.default_test_cmd from repo-local configs only.
+
+    Precedence: .ops/fractalpus.local.json > .ops/fractalpus.json.
+    Does not fall back to plugin-global defaults so unconfigured bare repos skip tests.
+    """
+    raw = _resolve_repo_default_test_cmd_raw(repo_root)
+    return raw if raw is not None else ""
+
+
+_SHELL_META_TOKENS: tuple[str, ...] = ("&&", "||", ";", "|", ">", "<", "`", "$(", "\n", "\r")
+_PYTEST_QUIET_FLAGS: frozenset[str] = frozenset({"-q", "--quiet"})
+_PYTHON_BASENAME_RE = re.compile(r"^python3\.\d+(?:\.exe)?$")
+_PYTEST_SCAN_PRUNE_DIRS: frozenset[str] = frozenset({
+    ".git",
+    "node_modules",
+    ".venv",
+    "target",
+    "__pycache__",
+})
+
+
+def _is_standalone_default_pytest_cmd(cmd: str) -> bool:
+    """Return True only if cmd is a plain default pytest invocation with optional -q/--quiet."""
+    if not cmd or not cmd.strip():
+        return False
+    if any(tok in cmd for tok in _SHELL_META_TOKENS):
+        return False
+    try:
+        tokens = shlex.split(cmd, posix=(os.name != "nt"))
+    except ValueError:
+        return False
+    if os.name == "nt":
+        stripped: list[str] = []
+        for tok in tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+                tok = tok[1:-1]
+            stripped.append(tok)
+        tokens = stripped
+    if not tokens:
+        return False
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
+        return False
+
+    exe_name = Path(tokens[0]).name.lower()
+    if exe_name in ("pytest", "pytest.exe"):
+        return all(tok in _PYTEST_QUIET_FLAGS for tok in tokens[1:])
+
+    is_python = exe_name in ("python", "python.exe", "python3", "python3.exe") or bool(
+        _PYTHON_BASENAME_RE.match(exe_name)
+    )
+    if not is_python:
+        try:
+            is_python = Path(tokens[0]).resolve() == Path(sys.executable).resolve()
+        except OSError:
+            is_python = False
+    if not is_python:
+        return False
+
+    idx = 1
+    if idx < len(tokens) and tokens[idx] == "-B":
+        idx += 1
+    if idx + 1 >= len(tokens):
+        return False
+    if tokens[idx] != "-m" or tokens[idx + 1] != "pytest":
+        return False
+    return all(tok in _PYTEST_QUIET_FLAGS for tok in tokens[idx + 2 :])
+
+
+def _dir_has_python_tests(d: Path) -> bool:
+    """Return True if directory d contains at least one test_*.py or *_test.py file."""
+    if not d.is_dir():
+        return False
+    for _root, dirs, files in os.walk(d):
+        dirs[:] = [name for name in dirs if name not in _PYTEST_SCAN_PRUNE_DIRS]
+        for fn in files:
+            if fn.endswith(".py") and (fn.startswith("test_") or fn.endswith("_test.py")):
+                return True
+    return False
+
+
+def _repo_has_pytest_config(wt_path: Path) -> bool:
+    """Return True if wt_path declares pytest configuration or conftest files."""
+    for rel in ("pytest.ini", "conftest.py", "tests/conftest.py"):
+        if (wt_path / rel).is_file():
+            return True
+    markers = (
+        ("pyproject.toml", "[tool.pytest"),
+        ("setup.cfg", "[tool:pytest]"),
+        ("tox.ini", "[pytest]"),
+    )
+    for rel, needle in markers:
+        cfg_path = wt_path / rel
+        if not cfg_path.is_file():
+            continue
+        try:
+            text = cfg_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if needle in text.lower():
+            return True
+    return False
+
+
+def _resolve_impacted_test_cmd(
+    wt_path: Path,
+    repo_root: Path,
+    touched_files: Sequence[str],
+    default_test_cmd: str | None,
+) -> str:
+    """Resolve an impacted pytest command via ci_router when --test-cmd is omitted."""
+    if default_test_cmd == "":
+        return ""
+    if default_test_cmd and not _is_standalone_default_pytest_cmd(default_test_cmd):
+        return default_test_cmd
+    if (
+        not default_test_cmd
+        and not (repo_root / ".ops" / "fractalpus.json").is_file()
+        and not _repo_has_pytest_config(wt_path)
+        and not _dir_has_python_tests(wt_path / "tests")
+    ):
+        return ""
+    try:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        ci_router = importlib.import_module("ci_router")
+        result = ci_router.select_impacted_tests(wt_path, list(touched_files))
+        if isinstance(result, dict) and not result.get("full_matrix_required"):
+            raw_targets = result.get("pytest_targets") or []
+            valid_targets: list[str] = []
+            for target in raw_targets:
+                if not isinstance(target, str) or not target.strip():
+                    continue
+                if default_test_cmd and target.strip() == "tests":
+                    continue
+                target_path = wt_path / target
+                if not target_path.exists():
+                    continue
+                if not default_test_cmd:
+                    if target_path.is_file():
+                        if not target_path.name.endswith(".py"):
+                            continue
+                    elif target_path.is_dir():
+                        if not (_dir_has_python_tests(target_path) or _repo_has_pytest_config(wt_path)):
+                            continue
+                    else:
+                        continue
+                valid_targets.append(target)
+            if valid_targets:
+                return _cmd_from_argv([sys.executable, "-B", "-m", "pytest", "-q", *valid_targets])
+    except Exception:
+        pass
+    if default_test_cmd:
+        return default_test_cmd
+    if _dir_has_python_tests(wt_path / "tests") or _repo_has_pytest_config(wt_path):
+        return _cmd_from_argv([sys.executable, "-B", "-m", "pytest", "-q"])
     return ""
 
 
@@ -1758,6 +1984,7 @@ def _evaluate_subset(
     astra_cfg: dict[str, Any] | None = None,
     branch_shas: dict[str, str] | None = None,
     astra_dedup_cache: dict[Any, dict[str, Any]] | None = None,
+    auto_select_tests: bool = False,
 ) -> EvalResult:
     suffix = "batch" if step_idx == 0 else f"b{step_idx}"
     ref_name = f"_train/{run_id}_{suffix}"
@@ -1984,8 +2211,17 @@ def _evaluate_subset(
             result.risk_gate_result["jev_advisory"] = jev_advisory
 
         # 5. Execute verification command inside the ephemeral worktree.
-        if test_cmd:
-            rc, out_t, err_t = _run_shell_cmd(test_cmd, cwd=wt_path, timeout=timeout)
+        effective_cmd = test_cmd
+        if auto_select_tests:
+            default_raw = _resolve_repo_default_test_cmd_raw(repo_root)
+            effective_cmd = _resolve_impacted_test_cmd(wt_path, repo_root, touched_files, default_raw)
+        if effective_cmd:
+            rc, out_t, err_t = _run_shell_cmd(
+                effective_cmd,
+                cwd=wt_path,
+                timeout=timeout,
+                stream_output=True,
+            )
             result.test_returncode = rc
             result.test_stdout_tail = out_t
             result.test_stderr_tail = err_t
@@ -2450,6 +2686,7 @@ def run_merge_train(
                 astra_cfg=astra_cfg,
                 branch_shas=branch_shas,
                 astra_dedup_cache=astra_dedup_cache,
+                auto_select_tests=(test_cmd is None),
             )
 
         batch_res = eval_subset(branch_list)
@@ -2547,7 +2784,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p = sub.add_parser("run", help="Run speculative batch merge train against a base branch.")
     run_p.add_argument("--branches", nargs="+", required=True, help="Branch names/refs to merge speculatively.")
     run_p.add_argument("--base", default="main", help="Base branch/ref to merge against (default: main).")
-    run_p.add_argument("--test-cmd", default=None, help="Test command executed inside the ephemeral worktree (omit to use repo .ops/fractalpus.json default_test_cmd; pass \"\" to skip).")
+    run_p.add_argument("--test-cmd", default=None, help="Test command executed inside the ephemeral worktree (omit to auto-select impacted pytest targets via ci_router or repo default_test_cmd; pass \"\" to skip).")
     run_p.add_argument("--dry-run", action="store_true", help="Check mergeability, AST drift, and risk without running tests/risk gate; exit 0.")
     run_p.add_argument("--json", action="store_true", help="Print structured graveyard-ready receipt JSON to stdout.")
     run_p.add_argument("--risk-gate", action="store_true", help="Invoke peer sniper gate when high-risk paths are touched.")

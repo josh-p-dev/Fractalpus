@@ -97,6 +97,18 @@ fractalpus upgrade --all-repos
 
 ---
 
+## Origin & Philosophy
+
+Fractalpus is rooted in two `@joshpdev` insights — **¿Por Qué No Los Dos?** (May 22: pairing strategic direction with a swarm of specialist coders instead of one monolithic loop) and **Octopus fractalis agenticus** (Aug 28: *"2/3 of the compute in a bio-octopus is located in their arms"* — distributed local autonomy across `L1`/`L2`/`L3` arms with a razor-thin `L0` Mantle). Read the full story in [`docs/ORIGIN_AND_PHILOSOPHY.md`](docs/ORIGIN_AND_PHILOSOPHY.md).
+
+<p align="center">
+  <img src="assets/lore/por-que-no-los-dos-may22.jpg" alt="May 22 — ¿Por Qué No Los Dos?" width="46%" />
+  &nbsp;
+  <img src="assets/lore/fractalpus-octopus-fractalis-agenticus-aug28.jpg" alt="Aug 28 — FRACTALPUS (Octopus fractalis agenticus)" width="46%" />
+</p>
+
+---
+
 ## Strict 4-Tier Architecture
 
 <p align="center">

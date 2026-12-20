@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-20
+
+Patch release cutting `v1.6.1` cleanly past the immutable `v1.6.0` tag (`GH013`), shipping Wave 12 + Wave 13 landed capabilities on `main` (`92ec991`).
+
+### Added
+- **Fast PR CI Gate (`#298`):** Slimmed `ci.yml` with `windows-fast-gate`, tag-gated full matrix, and pip caching for `<60s` PR verification.
+- **Pre-Push RSI Code Guards (`#299`):** Added pre-push code guards, graveyard e-process quarantine, and proportional `org_vitals`.
+- **Tamper-Proof `ACCELERATED` Gate (`#300`):** Added tamper-proof `ACCELERATED` gate, live git benchmark miner, and shadow bandit harvest.
+- **Unified Glob & Concurrent Atomic Bus (`#305`):** Added unified glob engine, transactional pre-RPC reservations, concurrent launch, and safe board containers in `org_bus` and `gh_board`.
+- **Zero-Config External Polyglot Cartridge v2 (`#308`):** Expanded external polyglot repository detection and cartridge scaffolding.
+- **Anti-Serial RSI/Vitals & Day-1 Zero False Alarms (`#312`):** Added anti-serial topology detectors, `MAST-TOPO-SERIAL` compiler, and zero Day-1 external false alarms.
+
+### Fixed
+- **Concurrent Manifest Launch Test Race (`#315`):** Made concurrent manifest launch CID lookup thread-safe in `tests/test_org_bus_and_gh_board.py`.
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `1.6.0` to `1.6.1` in `pyproject.toml` and `plugin.json`.
+
 ## [1.6.0] - 2026-12-19
 
 Wave 11 release: `fractalpus vitals` (`cli=17`), RSI 6-stage causal ladder & preregistered `revert` honesty updates across animated SVGs and docs, and atomic `1.6.0` version bump.

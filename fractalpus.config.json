@@ -280,5 +280,11 @@
       "rationale": "Max capability within banned_models for hardest architecture/proof sprints (explicit human opt-in)."
     }
   },
-  "antigravity_project_id": ""
+  "antigravity_project_id": "",
+  "privacy": {
+    "airgap_mode": false
+  },
+  "federated_tablets": {
+    "export_enabled": false
+  }
 }

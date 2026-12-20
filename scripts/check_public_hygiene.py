@@ -207,6 +207,97 @@ def _redact_secret(value: str) -> str:
     return f"{value[:6]}...{value[-4:]}"
 
 
+def _load_private_denylist() -> list[re.Pattern[str]]:
+    """Load optional local denylist patterns from FRACTALPUS_PRIVATE_DENYLIST or ~/.config/fractalpus/private_denylist.txt."""
+    env_path = os.environ.get("FRACTALPUS_PRIVATE_DENYLIST", "").strip()
+    denylist_path = (
+        Path(env_path).expanduser()
+        if env_path
+        else Path.home() / ".config" / "fractalpus" / "private_denylist.txt"
+    )
+    if not denylist_path.is_file():
+        return []
+    patterns: list[re.Pattern[str]] = []
+    for raw_line in denylist_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("re:"):
+            expr = line[3:]
+            if expr:
+                patterns.append(re.compile(expr))
+        else:
+            patterns.append(re.compile(re.escape(line)))
+    return patterns
+
+
+def _scan_text_for_denylist(
+    rel_path: str,
+    text: str,
+    patterns: list[re.Pattern[str]],
+) -> list[dict[str, Any]]:
+    """Scan decoded text line-by-line against optional local private denylist patterns."""
+    if not patterns:
+        return []
+    findings: list[dict[str, Any]] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        for pattern in patterns:
+            for match in pattern.finditer(line):
+                findings.append({
+                    "kind": "hygiene",
+                    "rule": "private_denylist",
+                    "path": rel_path,
+                    "line": line_no,
+                    "column": match.start() + 1,
+                    "match": _redact_secret(match.group(0)),
+                    "message": "Private denylist term detected.",
+                })
+    return findings
+
+
+def _scan_filename_for_denylist(
+    rel_path: str,
+    patterns: list[re.Pattern[str]],
+) -> list[dict[str, Any]]:
+    """Scan a repo-relative path against optional local private denylist patterns."""
+    if not patterns:
+        return []
+    findings: list[dict[str, Any]] = []
+    for pattern in patterns:
+        for match in pattern.finditer(rel_path):
+            findings.append({
+                "kind": "hygiene",
+                "rule": "private_denylist",
+                "path": rel_path,
+                "line": None,
+                "column": None,
+                "match": _redact_secret(match.group(0)),
+                "message": "Private denylist term detected in filename.",
+            })
+    return findings
+
+
+def _scan_staged_diff_for_denylist(
+    repo_root: Path,
+    patterns: list[re.Pattern[str]],
+) -> list[dict[str, Any]]:
+    """Scan `git diff --cached` output against optional local private denylist patterns."""
+    if not patterns or not (repo_root / ".git").exists():
+        return []
+    proc = subprocess.run(
+        ["git", "diff", "--cached", "--no-color", "-U0"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    return _scan_text_for_denylist("<staged-diff>", proc.stdout, patterns)
+
+
 def _is_known_binary_path(rel_path: str) -> bool:
     lower = rel_path.lower()
     if lower.endswith(".tar.gz"):
@@ -1076,8 +1167,10 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
     root = Path(repo_root).resolve()
     findings: list[dict[str, Any]] = []
     files_scanned = 0
+    denylist_patterns = _load_private_denylist()
 
     for rel_path in _discover_repo_files(root):
+        findings.extend(_scan_filename_for_denylist(rel_path, denylist_patterns))
         if _is_known_binary_path(rel_path):
             continue
         file_path = root / rel_path
@@ -1088,6 +1181,9 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
             continue
         files_scanned += 1
         findings.extend(scan_file_text(rel_path, text))
+        findings.extend(_scan_text_for_denylist(rel_path, text, denylist_patterns))
+
+    findings.extend(_scan_staged_diff_for_denylist(root, denylist_patterns))
 
     parity_summary, parity_findings = _evaluate_parity(root)
     findings.extend(parity_findings)

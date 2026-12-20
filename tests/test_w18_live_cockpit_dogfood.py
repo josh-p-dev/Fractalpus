@@ -429,7 +429,14 @@ def test_run_live_cockpit_qa_in_process_server(tmp_path: Path) -> None:
     assert checks["disposable_sandbox_probe"]["passed"] is True
 
 
-def test_mint_and_verify_wave_tablets(tmp_path: Path) -> None:
+def test_mint_and_verify_wave_tablets(tmp_path: Path, monkeypatch) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps({"privacy": {"airgap_mode": False}, "federated_tablets": {"export_enabled": True}}),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
     res = mint_and_verify_wave_tablets(tmp_path)
     assert res["signed_bundles_verified"] >= 3
     assert res["all_verified"] is True
@@ -437,7 +444,14 @@ def test_mint_and_verify_wave_tablets(tmp_path: Path) -> None:
         assert item.get("hygiene_violations", []) == []
 
 
-def test_failed_qa_does_not_mint_pass_receipt(tmp_path: Path) -> None:
+def test_failed_qa_does_not_mint_pass_receipt(tmp_path: Path, monkeypatch) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps({"privacy": {"airgap_mode": False}, "federated_tablets": {"export_enabled": True}}),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
     fail_dir = tmp_path / "fail_tabs"
     live_cockpit_qa.mint_and_verify_wave_tablets(fail_dir, qa_passed=False)
     eval_receipt = json.loads(

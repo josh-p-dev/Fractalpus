@@ -1121,13 +1121,19 @@ def send_conversation_message(
     *,
     timeout: float = 5.0,
     inbox_dir: pathlib.Path | str | None = None,
+    allow_file_inbox: bool = False,
 ) -> dict[str, Any]:
     """Send a single message to an active conversation via ConversationService.
 
-    On HTTP 404 (host RPC endpoint missing), persists the message to the durable
-    file inbox and returns a structured receipt with `sent=False`,
-    `transport='durable_inbox'`, `http_status=404`, `fallback_used=True`,
-    and `queued=True`. Any other exception is re-raised.
+    On HTTP 404 (host RPC endpoint missing):
+    - When ``allow_file_inbox=True``, persists the message to the durable file
+      inbox and returns a structured receipt with ``sent=False``,
+      ``transport='durable_inbox'``, ``http_status=404``, ``fallback_used=True``,
+      and ``queued=True``.
+    - When ``allow_file_inbox=False`` (default), returns a crisp JSON
+      diagnostic with ``sent=False``, ``http_status=404``, ``diagnostic``, and
+      ``hint`` without writing to the file inbox.
+    Any other exception is re-raised.
     """
     clean_cid = str(cid or "").strip()
     if not clean_cid:
@@ -1146,22 +1152,40 @@ def send_conversation_message(
     except Exception as exc:
         err_text = str(exc)
         if "HTTP 404" in err_text:
-            sentinel_path = write_durable_inbox_sentinel(
-                clean_cid,
-                text,
-                error=err_text,
-                http_status=404,
-                inbox_dir=inbox_dir,
-            )
+            if allow_file_inbox:
+                sentinel_path = write_durable_inbox_sentinel(
+                    clean_cid,
+                    text,
+                    error=err_text,
+                    http_status=404,
+                    inbox_dir=inbox_dir,
+                )
+                return {
+                    "conversation_id": clean_cid,
+                    "sent": False,
+                    "transport": "durable_inbox",
+                    "http_status": 404,
+                    "fallback_used": True,
+                    "queued": True,
+                    "error": err_text,
+                    "inbox_path": str(sentinel_path),
+                    "response": {},
+                }
             return {
                 "conversation_id": clean_cid,
                 "sent": False,
-                "transport": "durable_inbox",
+                "transport": "rpc:SendMessage",
                 "http_status": 404,
-                "fallback_used": True,
-                "queued": True,
+                "fallback_used": False,
+                "queued": False,
                 "error": err_text,
-                "inbox_path": str(sentinel_path),
+                "diagnostic": (
+                    "ConversationService.SendMessage returned HTTP 404 (host RPC endpoint unavailable)."
+                ),
+                "hint": (
+                    "Use the built-in send_message tool for live coordinator-to-worker messaging, "
+                    "or pass --file-inbox if durable file-inbox fallback is explicitly desired."
+                ),
                 "response": {},
             }
         raise
@@ -3737,6 +3761,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         monotonic_fn=time.monotonic,
         normalize_glob_fn=normalize_owned_glob,
         globs_overlap_fn=globs_may_overlap,
+        resolve_shifts_dir_fn=pcp_engine.resolve_shifts_dir,
     )
 
 
@@ -3817,16 +3842,104 @@ def retire_conversation_tree(
 
 
 def cmd_retire(args: argparse.Namespace) -> int:
+    cid_arg = str(getattr(args, "conversation_id", "") or "").strip()
+    manifest_arg = str(getattr(args, "manifest", "") or "").strip()
+    if not cid_arg and not manifest_arg:
+        print(
+            json.dumps({"error": "Provide --conversation-id/--cid or --manifest."}),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+
     shifts_dir_arg = str(getattr(args, "shifts_dir", "") or "")
     repo_root_arg = str(getattr(args, "repo_root", "") or "")
+    archive_flag = bool(getattr(args, "archive", True))
+    recursive_flag = bool(getattr(args, "recursive", True))
+    prefix_arg = args.prefix or "[SHIFT-ENDED]"
+    dry_run_flag = bool(getattr(args, "dry_run", False))
+
+    if manifest_arg and not cid_arg:
+        manifest_path = pathlib.Path(manifest_arg).resolve()
+        try:
+            raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            entries, _ = org_bus_supervisor._normalize_registry_payload(raw_manifest)
+        except Exception as exc:
+            print(
+                json.dumps({"manifest": str(manifest_path), "error": f"Failed to load manifest: {exc}"}),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+
+        lanes: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        retired_count = 0
+        for entry in entries:
+            lane_cid = str(entry.get("conversation_id") or entry.get("cid") or entry.get("id") or "").strip()
+            slot = str(entry.get("slot") or "").strip()
+            if not lane_cid:
+                continue
+            if dry_run_flag:
+                lanes.append(
+                    {
+                        "slot": slot,
+                        "conversation_id": lane_cid,
+                        "dry_run": True,
+                        "planned_archive": archive_flag,
+                        "planned_recursive": recursive_flag,
+                    }
+                )
+                continue
+            try:
+                res = retire_conversation_tree(
+                    lane_cid,
+                    archive=archive_flag,
+                    recursive=recursive_flag,
+                    prefix=prefix_arg,
+                    shifts_dir=shifts_dir_arg,
+                    repo_root=repo_root_arg,
+                    manifest_path=str(manifest_path),
+                )
+                lanes.append({"slot": slot, "conversation_id": lane_cid, "result": res})
+                retired_count += 1
+                if res.get("descendant_errors"):
+                    errors.append({"slot": slot, "conversation_id": lane_cid, "descendant_errors": res["descendant_errors"]})
+            except Exception as exc:
+                errors.append({"slot": slot, "conversation_id": lane_cid, "error": str(exc)})
+
+        payload = {
+            "manifest": str(manifest_path),
+            "dry_run": dry_run_flag,
+            "lanes": lanes,
+            "retired_count": retired_count,
+            "errors": errors,
+        }
+        print(json.dumps(payload), flush=True)
+        return 1 if errors else 0
+
+    if dry_run_flag:
+        print(
+            json.dumps(
+                {
+                    "conversation_id": cid_arg,
+                    "dry_run": True,
+                    "planned_archive": archive_flag,
+                    "planned_recursive": recursive_flag,
+                }
+            ),
+            flush=True,
+        )
+        return 0
+
     result = retire_conversation_tree(
-        args.conversation_id,
-        archive=bool(getattr(args, "archive", True)),
-        recursive=bool(getattr(args, "recursive", True)),
-        prefix=args.prefix or "[SHIFT-ENDED]",
+        cid_arg,
+        archive=archive_flag,
+        recursive=recursive_flag,
+        prefix=prefix_arg,
         shifts_dir=shifts_dir_arg,
         repo_root=repo_root_arg,
-        manifest_path=str(getattr(args, "manifest", "") or ""),
+        manifest_path=manifest_arg,
     )
     ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip() or None
     res_id = str(getattr(args, "budget_reservation_id", "") or "").strip()
@@ -4122,7 +4235,11 @@ def cmd_send(args: argparse.Namespace) -> int:
         )
         return 0
     try:
-        receipt = send_conversation_message(cid, text)
+        receipt = send_conversation_message(
+            cid,
+            text,
+            allow_file_inbox=bool(getattr(args, "file_inbox", False)),
+        )
     except Exception as exc:
         err_text = str(exc)
         http_status = _parse_http_status(err_text)
@@ -4146,7 +4263,9 @@ def cmd_send(args: argparse.Namespace) -> int:
         print(json.dumps(receipt), flush=True)
         return 0
     if isinstance(receipt, dict) and receipt.get("sent") is False:
-        print(json.dumps(receipt), file=sys.stderr, flush=True)
+        print(json.dumps(receipt), flush=True)
+        if receipt.get("fallback_used") and receipt.get("queued"):
+            return 0
         return 1
     print(json.dumps({"conversation_id": cid, "sent": True, "response": receipt}), flush=True)
     return 0
@@ -5313,7 +5432,7 @@ def main() -> int:
     p_watch.set_defaults(func=cmd_watch)
 
     p_retire = sub.add_parser("retire", allow_abbrev=False)
-    p_retire.add_argument("--conversation-id", "--cid", dest="conversation_id", required=True)
+    p_retire.add_argument("--conversation-id", "--cid", dest="conversation_id", default="")
     p_retire.add_argument("--archive", dest="archive", action="store_true")
     p_retire.add_argument("--no-archive", dest="archive", action="store_false")
     p_retire.add_argument("--recursive", dest="recursive", action="store_true")
@@ -5321,7 +5440,8 @@ def main() -> int:
     p_retire.add_argument("--prefix", default="[SHIFT-ENDED]")
     p_retire.add_argument("--repo-root", default="", help="Optional repository root hint for locating shift cards")
     p_retire.add_argument("--shifts-dir", default="", help="Optional override shifts index directory")
-    p_retire.add_argument("--manifest", default="", help="Optional manifest JSON path for locating linked shift cards")
+    p_retire.add_argument("--manifest", default="", help="Optional manifest JSON path for locating linked shift cards or batch-retiring lanes")
+    p_retire.add_argument("--dry-run", action="store_true", help="Report planned retirements without mutating/archiving")
     p_retire.add_argument("--budget-reservation-id", default="", help="Optional BudgetLedger reservation ID to settle on retire")
     p_retire.add_argument("--actual-usd", type=float, default=None, help="Optional actual USD spend to commit on retire")
     p_retire.add_argument("--rollback-budget", action="store_true", help="Roll back the budget reservation instead of committing")
@@ -5346,10 +5466,11 @@ def main() -> int:
 
     p_send = sub.add_parser("send", allow_abbrev=False, help="Send a direct message to an active conversation")
     p_send.add_argument("cid_pos", nargs="?", default="", help="Target conversation ID")
-    p_send.add_argument("--conversation-id", default="", help="Target conversation ID")
+    p_send.add_argument("--conversation-id", "--cid", dest="conversation_id", default="", help="Target conversation ID")
     p_send.add_argument("--msg", default="", help="Message text to send")
     p_send.add_argument("--message", default="", help="Alias for --msg")
     p_send.add_argument("--dry-run", action="store_true", help="Validate arguments and print payload without sending")
+    p_send.add_argument("--file-inbox", action="store_true", help="Allow durable file-inbox fallback on HTTP 404")
     p_send.set_defaults(func=cmd_send)
 
     p_inbox = sub.add_parser("inbox", allow_abbrev=False, help="Read or acknowledge queued durable inbox messages")

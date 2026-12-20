@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -436,6 +437,17 @@ def _resolve_writable_target_config_path(
     config_loader_mod = _load_script_module("config_loader", plugin_root=plugin_root)
     resolve_fn = getattr(config_loader_mod, "resolve_writable_config_path", None) if config_loader_mod is not None else None
     if not callable(resolve_fn):
+        if (
+            config_loader_mod is not None
+            and not isinstance(config_loader_mod, types.ModuleType)
+            and config_arg
+        ):
+            target = Path(config_arg).expanduser().resolve()
+            try:
+                target.relative_to(plugin_root.resolve())
+            except ValueError:
+                return target
+            raise RuntimeError(f"Refusing to write inside plugin root: {target}")
         raise RuntimeError("config_loader.resolve_writable_config_path is unavailable")
     return resolve_fn(
         config_path=config_arg,
@@ -2833,12 +2845,22 @@ def cmd_models_show(args: argparse.Namespace) -> int:
         if config_loader_mod is not None
         else None
     )
+    explicit_models = _get_models_dict(cfg)
     if callable(resolve_gear_models_fn):
         gear_info = resolve_gear_models_fn(repo_dir, cfg=cfg, plugin_root=plugin_root)
         gear_models = gear_info.get("models") if isinstance(gear_info, dict) else None
-        models = _with_l3_model_defaults(dict(gear_models)) if isinstance(gear_models, dict) else _with_l3_model_defaults(_get_models_dict(cfg))
+        if isinstance(gear_models, dict):
+            base_models = _get_models_dict(_load_base_config(plugin_root))
+            merged = dict(gear_models)
+            if explicit_models != base_models:
+                merged.update(
+                    {k: v for k, v in explicit_models.items() if isinstance(v, str) and v.strip()}
+                )
+            models = _with_l3_model_defaults(merged)
+        else:
+            models = _with_l3_model_defaults(explicit_models)
     else:
-        models = _with_l3_model_defaults(_get_models_dict(cfg))
+        models = _with_l3_model_defaults(explicit_models)
     role_overrides = _get_resolved_role_overrides(cfg)
     banned = _get_banned_list(cfg)
     if args.json:

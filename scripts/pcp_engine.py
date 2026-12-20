@@ -1113,7 +1113,7 @@ def render_pcp(
             "2. Retire any intra-conversation `/swarm` workers (`swarm{action:\"kill\"}`).\n"
             "3. Run `/shift-handoff` to seal a lossless `SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` "
             "(verbatim intent, Honesty Ladder receipts, active PIDs/children, rejected-path mini-graveyard, unsanitized unresolved tensions, cold-start Move #1).\n"
-            "4. Notify your parent coordinator (or Founder at L0) so Shift N+1 can take the baton cleanly before retiring this shift."
+            "4. Notify your parent coordinator (or the human at L0) so Shift N+1 can take the baton cleanly before retiring this shift."
         )
 
     tail_sections = [s for s in (ctx_section, pins_section, rotation_section) if s]

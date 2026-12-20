@@ -124,7 +124,7 @@ flowchart LR
 
 ---
 
-## 3. The 10 Founder v1.2.0 Cognitive Org-Physics Principles (DRY-Mapped)
+## 3. The 10 Human v1.2.0 Cognitive Org-Physics Principles (DRY-Mapped)
 
 | # | Principle | Canonical Home | Enforcement |
 | :- | :--- | :--- | :--- |

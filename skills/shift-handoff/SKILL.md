@@ -5,7 +5,7 @@ description: Detect shift staleness (shift_budgets) and run lossless Shift N -> 
 
 # `/shift-handoff` — Staleness & Rotation
 
-Shared rules (Honesty Ladder, safety, Founder supremacy): `pcp/base.md`, `rules/AGENTS.md`.
+Shared rules (Honesty Ladder, safety, human supremacy): `pcp/base.md`, `rules/AGENTS.md`.
 
 ## 1. Staleness (`shift_budgets` defaults)
 Override in `.ops/fractalpus.json` or `fractalpus preset <name>`.

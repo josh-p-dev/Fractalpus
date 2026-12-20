@@ -13,8 +13,8 @@ Target **`<30` steps/wave** across `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Nat
 | `fractalpus board` sync, tickets, transitions | Wave architecture, Epic splits |
 | Verbatim `gh issue view` (`issues_spec.md`) | Disjoint `plan.md` boundaries |
 | Ops dirs, `git status`, `audit-worktrees` | Conflict arbitration & ship calls |
-| Disjoint brief drafting | Synthesis & Founder SNR |
-| PR body, SHA rollups, hygiene | Founder alignment & rotations |
+| Disjoint brief drafting | Synthesis & human SNR |
+| PR body, SHA rollups, hygiene | Human alignment & rotations |
 
 ## 2. Level-Matched Launch (Strict 4-Tier)
 `pcp/roles/chief_of_staff.md` (`allow_at_levels`: `["L0","L1","L2","L3"]`):

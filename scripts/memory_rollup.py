@@ -1,0 +1,573 @@
+"""Stdlib-only, zero-LLM incremental memory rollup engine.
+
+Provides append-only JSONL episode logging, O(1) cursor-based incremental
+compaction with daily/weekly buckets and deterministic byte caps, and
+strictly scope-isolated, budget-enforced recall.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DEFAULT_DAILY_RETAIN = 45
+DEFAULT_WEEKLY_RETAIN = 16
+MAX_ROLLUP_BYTES = 20 * 1024
+DEFAULT_RECALL_MAX_CHARS = 700
+DEFAULT_RECALL_LIMIT = 5
+
+_SCOPE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_BUCKET_SUMMARY_MAX_CHARS = 240
+_ENTRY_SUMMARY_MAX_CHARS = 400
+
+
+def _validate_scope_id(scope_id: str) -> str:
+    """Validate that ``scope_id`` is safe for use as a single path component."""
+    if not isinstance(scope_id, str) or not scope_id:
+        raise ValueError("scope_id must be a non-empty string")
+    if "\x00" in scope_id or "/" in scope_id or "\\" in scope_id:
+        raise ValueError("scope_id contains forbidden path characters")
+    if scope_id == "." or ".." in scope_id:
+        raise ValueError("scope_id must not be '.' or contain '..'")
+    if any(ch.isspace() for ch in scope_id):
+        raise ValueError("scope_id must not contain whitespace")
+    if not _SCOPE_ID_RE.fullmatch(scope_id):
+        raise ValueError("scope_id must contain only [A-Za-z0-9._-]")
+    return scope_id
+
+
+def _scope_paths(scope_id: str, base_dir: str | Path) -> tuple[Path, Path, Path, Path]:
+    """Return ``(scope_dir, episodes_path, cursor_path, rollup_path)``."""
+    safe_scope = _validate_scope_id(scope_id)
+    digest = hashlib.sha256(safe_scope.encode("utf-8")).hexdigest()[:8]
+    scope_dir = Path(base_dir) / f"{safe_scope}__{digest}"
+    return (
+        scope_dir,
+        scope_dir / "episodes.jsonl",
+        scope_dir / "cursor.json",
+        scope_dir / "rollup.json",
+    )
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Atomically write raw bytes to ``target`` via a sibling temp file."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(data)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _serialize_compact(obj: Any) -> bytes:
+    """Serialize ``obj`` to compact UTF-8 JSON bytes."""
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _parse_utc_timestamp(value: Any) -> datetime:
+    """Parse an ISO-8601 timestamp into a timezone-aware UTC datetime."""
+    if value is None:
+        return datetime.now(timezone.utc)
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(float(value), tz=timezone.utc)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return datetime.now(timezone.utc)
+        if text.endswith("Z"):
+            text = f"{text[:-1]}+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt
+    raise ValueError(f"Unsupported timestamp value: {value!r}")
+
+
+def _normalize_tags(raw_tags: Any) -> list[str]:
+    """Normalize tags to a deduplicated, order-preserving list of non-empty strings."""
+    if raw_tags is None:
+        return []
+    if isinstance(raw_tags, str):
+        candidates: list[Any] = [raw_tags]
+    elif isinstance(raw_tags, (list, tuple, set)):
+        candidates = list(raw_tags)
+    else:
+        candidates = [raw_tags]
+
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for item in candidates:
+        tag = str(item).strip()
+        if tag and tag not in seen:
+            seen.add(tag)
+            normalized.append(tag)
+    return normalized
+
+
+def _extract_summary(episode: dict[str, Any]) -> str:
+    """Extract normalized summary text from an episode record."""
+    if "summary" in episode and episode["summary"] is not None:
+        return str(episode["summary"])
+    if "text" in episode and episode["text"] is not None:
+        return str(episode["text"])
+    if "content" in episode and episode["content"] is not None:
+        return str(episode["content"])
+    return ""
+
+
+def _empty_rollup(scope_id: str) -> dict[str, Any]:
+    """Return a fresh, empty rollup state dictionary."""
+    return {
+        "scope_id": scope_id,
+        "byte_offset": 0,
+        "daily": {},
+        "weekly": {},
+        "entries": [],
+    }
+
+
+def _load_json_dict(path: Path) -> dict[str, Any] | None:
+    """Load a JSON object from ``path``, returning ``None`` if missing or invalid."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _truncate_text(text: str, max_len: int) -> str:
+    """Truncate ``text`` to at most ``max_len`` characters."""
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    if max_len == 1:
+        return text[:1]
+    return text[: max_len - 1] + "~"
+
+
+def _merge_bucket(
+    buckets: dict[str, dict[str, Any]],
+    key: str,
+    ts_iso: str,
+    summary: str,
+    tags: list[str],
+) -> None:
+    """Update a daily or weekly summary bucket in place."""
+    bucket = buckets.get(key)
+    if not isinstance(bucket, dict):
+        buckets[key] = {
+            "count": 1,
+            "first_ts": ts_iso,
+            "last_ts": ts_iso,
+            "summary": _truncate_text(summary, _BUCKET_SUMMARY_MAX_CHARS),
+            "tags": list(tags),
+        }
+        return
+
+    bucket["count"] = int(bucket.get("count", 0)) + 1
+    first_ts = bucket.get("first_ts")
+    last_ts = bucket.get("last_ts")
+    if not isinstance(first_ts, str) or ts_iso < first_ts:
+        bucket["first_ts"] = ts_iso
+    if not isinstance(last_ts, str) or ts_iso > last_ts:
+        bucket["last_ts"] = ts_iso
+
+    existing_summary = str(bucket.get("summary", ""))
+    if summary:
+        combined = f"{existing_summary} | {summary}" if existing_summary else summary
+        bucket["summary"] = _truncate_text(combined, _BUCKET_SUMMARY_MAX_CHARS)
+
+    existing_tags = _normalize_tags(bucket.get("tags"))
+    for tag in tags:
+        if tag not in existing_tags:
+            existing_tags.append(tag)
+    bucket["tags"] = existing_tags
+
+
+def _trim_buckets(buckets: dict[str, Any], retain: int) -> dict[str, Any]:
+    """Keep only the newest ``retain`` keys sorted ascending."""
+    if retain <= 0:
+        return {}
+    keys = sorted(k for k in buckets if isinstance(k, str))
+    kept = keys[-retain:]
+    return {k: buckets[k] for k in kept}
+
+
+def _enforce_max_bytes(rollup: dict[str, Any], max_rollup_bytes: int) -> bytes:
+    """Deterministically shrink ``rollup`` until its UTF-8 JSON <= ``max_rollup_bytes``."""
+    payload = _serialize_compact(rollup)
+    if len(payload) <= max_rollup_bytes:
+        return payload
+
+    # Stage 1: drop oldest entries first.
+    entries = rollup.get("entries")
+    if isinstance(entries, list):
+        entries.sort(key=lambda item: float(item.get("timestamp_epoch", 0.0)))
+        while entries and len(payload) > max_rollup_bytes:
+            entries.pop(0)
+            payload = _serialize_compact(rollup)
+        if len(payload) <= max_rollup_bytes:
+            return payload
+
+    # Stage 2: truncate longest summary values across entries, daily, weekly.
+    def _summary_holders() -> list[dict[str, Any]]:
+        holders: list[dict[str, Any]] = []
+        for group_name in ("entries",):
+            group = rollup.get(group_name)
+            if isinstance(group, list):
+                holders.extend(item for item in group if isinstance(item, dict) and item.get("summary"))
+        for group_name in ("daily", "weekly"):
+            group = rollup.get(group_name)
+            if isinstance(group, dict):
+                holders.extend(item for item in group.values() if isinstance(item, dict) and item.get("summary"))
+        return holders
+
+    while len(payload) > max_rollup_bytes:
+        holders = _summary_holders()
+        if not holders:
+            break
+        longest = max(holders, key=lambda item: len(str(item.get("summary", ""))))
+        current = str(longest.get("summary", ""))
+        if not current:
+            break
+        new_len = max(0, len(current) // 2)
+        if new_len == len(current):
+            new_len = len(current) - 1
+        longest["summary"] = current[:new_len]
+        payload = _serialize_compact(rollup)
+
+    if len(payload) <= max_rollup_bytes:
+        return payload
+
+    # Stage 3: drop oldest daily / weekly buckets.
+    for group_name in ("daily", "weekly"):
+        group = rollup.get(group_name)
+        if not isinstance(group, dict):
+            continue
+        for key in sorted(group.keys()):
+            if len(payload) <= max_rollup_bytes:
+                return payload
+            group.pop(key, None)
+            payload = _serialize_compact(rollup)
+
+    # Stage 4: strip tags and metadata so termination is guaranteed.
+    for group_name in ("entries",):
+        group = rollup.get(group_name)
+        if isinstance(group, list):
+            for item in group:
+                if isinstance(item, dict):
+                    item.pop("tags", None)
+    for group_name in ("daily", "weekly"):
+        group = rollup.get(group_name)
+        if isinstance(group, dict):
+            for item in group.values():
+                if isinstance(item, dict):
+                    item.pop("tags", None)
+                    item.pop("first_ts", None)
+                    item.pop("last_ts", None)
+    payload = _serialize_compact(rollup)
+    if len(payload) <= max_rollup_bytes:
+        return payload
+
+    # Final fallback for extremely small byte caps.
+    for key in ("entries", "daily", "weekly", "scope_id"):
+        if len(payload) <= max_rollup_bytes:
+            return payload
+        rollup.pop(key, None)
+        payload = _serialize_compact(rollup)
+
+    return payload
+
+
+def _tokenize(text: str) -> set[str]:
+    """Tokenize text into lowercase alphanumeric tokens."""
+    return set(_TOKEN_RE.findall(text.lower()))
+
+
+def append_episode(
+    scope_id: str,
+    episode: dict[str, Any],
+    *,
+    base_dir: str | Path = ".ops/memory_rollups",
+) -> dict[str, Any]:
+    """Append a normalized episode record to ``<base_dir>/<scope_id>__<sha256[:8]>/episodes.jsonl``."""
+    safe_scope = _validate_scope_id(scope_id)
+    if not isinstance(episode, dict):
+        raise TypeError("episode must be a dict")
+
+    ts = _parse_utc_timestamp(episode.get("timestamp"))
+    record: dict[str, Any] = {
+        "scope_id": safe_scope,
+        "timestamp": ts.isoformat(),
+        "summary": _extract_summary(episode),
+        "tags": _normalize_tags(episode.get("tags")),
+    }
+
+    scope_dir, episodes_path, _, _ = _scope_paths(safe_scope, base_dir)
+    scope_dir.mkdir(parents=True, exist_ok=True)
+    line = _serialize_compact(record) + b"\n"
+    with open(episodes_path, "ab") as handle:
+        handle.write(line)
+
+    return record
+
+
+def compact_incremental(
+    scope_id: str,
+    *,
+    base_dir: str | Path = ".ops/memory_rollups",
+    daily_retain: int = DEFAULT_DAILY_RETAIN,
+    weekly_retain: int = DEFAULT_WEEKLY_RETAIN,
+    max_rollup_bytes: int = MAX_ROLLUP_BYTES,
+) -> dict[str, Any]:
+    """Incrementally compact new complete JSONL lines using a byte-offset cursor."""
+    safe_scope = _validate_scope_id(scope_id)
+    if (
+        isinstance(daily_retain, bool)
+        or not isinstance(daily_retain, int)
+        or daily_retain < 0
+        or daily_retain > DEFAULT_DAILY_RETAIN
+    ):
+        raise ValueError(f"daily_retain must be an int in [0, {DEFAULT_DAILY_RETAIN}]")
+    if (
+        isinstance(weekly_retain, bool)
+        or not isinstance(weekly_retain, int)
+        or weekly_retain < 0
+        or weekly_retain > DEFAULT_WEEKLY_RETAIN
+    ):
+        raise ValueError(f"weekly_retain must be an int in [0, {DEFAULT_WEEKLY_RETAIN}]")
+    if (
+        isinstance(max_rollup_bytes, bool)
+        or not isinstance(max_rollup_bytes, int)
+        or max_rollup_bytes <= 0
+        or max_rollup_bytes > MAX_ROLLUP_BYTES
+    ):
+        raise ValueError(f"max_rollup_bytes must be an int in [1, {MAX_ROLLUP_BYTES}]")
+
+    _, episodes_path, cursor_path, rollup_path = _scope_paths(safe_scope, base_dir)
+
+    rollup_data = _load_json_dict(rollup_path)
+    if rollup_data is not None:
+        if rollup_data.get("scope_id") != safe_scope:
+            raise ValueError(
+                f"rollup scope_id mismatch: expected {safe_scope!r}, got {rollup_data.get('scope_id')!r}"
+            )
+        raw_offset = rollup_data.get("byte_offset", 0)
+        if isinstance(raw_offset, int) and not isinstance(raw_offset, bool) and raw_offset >= 0:
+            byte_offset = raw_offset
+        else:
+            byte_offset = 0
+        rollup: dict[str, Any] = {
+            "scope_id": safe_scope,
+            "byte_offset": byte_offset,
+            "daily": rollup_data["daily"] if isinstance(rollup_data.get("daily"), dict) else {},
+            "weekly": rollup_data["weekly"] if isinstance(rollup_data.get("weekly"), dict) else {},
+            "entries": rollup_data["entries"] if isinstance(rollup_data.get("entries"), list) else [],
+        }
+    else:
+        byte_offset = 0
+        rollup = _empty_rollup(safe_scope)
+
+    bytes_read = 0
+    new_records = 0
+    new_offset = byte_offset
+
+    if episodes_path.is_file():
+        with open(episodes_path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            file_size = handle.tell()
+            if file_size < byte_offset:
+                byte_offset = 0
+                new_offset = 0
+                rollup = _empty_rollup(safe_scope)
+
+            handle.seek(byte_offset)
+            raw = handle.read()
+            bytes_read = len(raw)
+
+        last_nl = raw.rfind(b"\n")
+        if last_nl != -1:
+            complete_chunk = raw[: last_nl + 1]
+            new_offset = byte_offset + last_nl + 1
+            for raw_line in complete_chunk.splitlines():
+                if not raw_line.strip():
+                    continue
+                try:
+                    parsed = json.loads(raw_line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(parsed, dict):
+                    continue
+                try:
+                    ts = _parse_utc_timestamp(parsed.get("timestamp"))
+                except ValueError:
+                    continue
+
+                ts_iso = ts.isoformat()
+                ts_epoch = ts.timestamp()
+                summary = _extract_summary(parsed)
+                tags = _normalize_tags(parsed.get("tags"))
+
+                day_key = f"{ts.year:04d}-{ts.month:02d}-{ts.day:02d}"
+                iso = ts.isocalendar()
+                week_key = f"{iso.year:04d}-W{iso.week:02d}"
+
+                _merge_bucket(rollup["daily"], day_key, ts_iso, summary, tags)
+                _merge_bucket(rollup["weekly"], week_key, ts_iso, summary, tags)
+                rollup["entries"].append(
+                    {
+                        "timestamp": ts_iso,
+                        "timestamp_epoch": ts_epoch,
+                        "summary": _truncate_text(summary, _ENTRY_SUMMARY_MAX_CHARS),
+                        "tags": tags,
+                    }
+                )
+                new_records += 1
+
+    rollup["daily"] = _trim_buckets(rollup["daily"], daily_retain)
+    rollup["weekly"] = _trim_buckets(rollup["weekly"], weekly_retain)
+    rollup["entries"].sort(key=lambda item: float(item.get("timestamp_epoch", 0.0)))
+
+    rollup["byte_offset"] = new_offset
+    payload = _enforce_max_bytes(rollup, max_rollup_bytes)
+
+    _atomic_write_bytes(rollup_path, payload)
+    _atomic_write_bytes(
+        cursor_path,
+        _serialize_compact({"scope_id": safe_scope, "byte_offset": new_offset}),
+    )
+
+    daily_out = rollup.get("daily")
+    weekly_out = rollup.get("weekly")
+    return {
+        "scope_id": safe_scope,
+        "bytes_read": bytes_read,
+        "new_records": new_records,
+        "byte_offset": new_offset,
+        "daily_count": len(daily_out) if isinstance(daily_out, dict) else 0,
+        "weekly_count": len(weekly_out) if isinstance(weekly_out, dict) else 0,
+        "rollup_bytes": len(payload),
+    }
+
+
+def recall_budgeted(
+    scope_id: str,
+    query: str,
+    *,
+    max_chars: int = DEFAULT_RECALL_MAX_CHARS,
+    limit: int = DEFAULT_RECALL_LIMIT,
+    base_dir: str | Path = ".ops/memory_rollups",
+) -> list[dict[str, Any]]:
+    """Return top matching rollup entries strictly scoped and within ``max_chars``."""
+    safe_scope = _validate_scope_id(scope_id)
+    if max_chars <= 0 or limit <= 0:
+        return []
+
+    _, _, _, rollup_path = _scope_paths(safe_scope, base_dir)
+    rollup_data = _load_json_dict(rollup_path)
+    if rollup_data is None or rollup_data.get("scope_id") != safe_scope:
+        return []
+
+    raw_entries = rollup_data.get("entries")
+    if not isinstance(raw_entries, list):
+        return []
+
+    query_tokens = _tokenize(query if isinstance(query, str) else str(query))
+    scored: list[tuple[int, float, int, dict[str, Any]]] = []
+
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        summary = str(entry.get("summary", ""))
+        tags = _normalize_tags(entry.get("tags"))
+        entry_tokens = _tokenize(f"{summary} {' '.join(tags)}")
+        score = len(query_tokens & entry_tokens)
+        if query_tokens and score <= 0:
+            continue
+
+        epoch = entry.get("timestamp_epoch")
+        if isinstance(epoch, (int, float)) and not isinstance(epoch, bool):
+            ts_epoch = float(epoch)
+        else:
+            try:
+                ts_epoch = _parse_utc_timestamp(entry.get("timestamp")).timestamp()
+            except ValueError:
+                ts_epoch = 0.0
+
+        candidate = {
+            "timestamp": str(entry.get("timestamp", "")),
+            "summary": summary,
+            "tags": tags,
+            "score": score,
+        }
+        scored.append((score, ts_epoch, len(summary), candidate))
+
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+
+    results: list[dict[str, Any]] = []
+    summary_chars = 0
+
+    for _, _, _, candidate in scored:
+        if len(results) >= limit:
+            break
+
+        trial = results + [candidate]
+        trial_summary_chars = summary_chars + len(candidate["summary"])
+        if trial_summary_chars <= max_chars and len(json.dumps(trial)) <= max_chars:
+            results.append(candidate)
+            summary_chars = trial_summary_chars
+            continue
+
+        if not results:
+            # Truncate the single top candidate's summary so it fits within max_chars.
+            full_summary = candidate["summary"]
+            base_item = dict(candidate)
+            base_item["summary"] = ""
+            if len(json.dumps([base_item])) > max_chars:
+                break
+
+            lo, hi = 0, len(full_summary)
+            best = ""
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                test_summary = _truncate_text(full_summary, mid)
+                base_item["summary"] = test_summary
+                if len(test_summary) <= max_chars and len(json.dumps([base_item])) <= max_chars:
+                    best = test_summary
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            base_item["summary"] = best
+            results.append(base_item)
+            summary_chars = len(best)
+            break
+
+    return results

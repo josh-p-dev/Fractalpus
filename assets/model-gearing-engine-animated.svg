@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="svg-title svg-desc">
   <title id="svg-title">Fractalpus Model Gearing Engine &amp; Strict 4-Tier Multi-Model Topology</title>
-  <desc id="svg-desc">Animated precision-telemetry architecture diagram depicting the strict L0 to L1 to L2 to L3 to Atomic Workers pipeline with a hard L4 ceiling barrier and the mutable gearing ratio rack configured in ~/.fractalpus/config.json.</desc>
+  <desc id="svg-desc">Animated precision-telemetry architecture diagram for Fractalpus v1.9.0+ depicting the strict L0 to L1 to L2 to L3 to Leaf Worker pipeline with a hard L4 ceiling barrier and the config-driven mutable gearing ratio rack resolved from fractalpus.config.json.</desc>
 
   <defs>
     <style><![CDATA[
@@ -25,6 +25,19 @@
       .gear-card-bg { fill: #0d1528; }
       .gear-card-active { fill: #12203b; }
       .bar-track { fill: #1e293b; }
+      .accent-cyan { fill: #22d3ee; }
+      .accent-cyan-hi { fill: #67e8f9; }
+      .accent-violet { fill: #a78bfa; }
+      .accent-violet-hi { fill: #c4b5fd; }
+      .accent-purple { fill: #c084fc; }
+      .accent-purple-hi { fill: #e9d5ff; }
+      .accent-sky { fill: #38bdf8; }
+      .accent-sky-hi { fill: #7dd3fc; }
+      .accent-emerald { fill: #34d399; }
+      .accent-emerald-hi { fill: #6ee7b7; }
+      .accent-amber { fill: #fbbf24; }
+      .accent-amber-hi { fill: #fde68a; }
+      .accent-fuchsia { fill: #e879f9; }
 
       /* Dashoffset periods: abs(from - to) % sum(stroke-dasharray) == 0 */
       .flow-line {
@@ -81,6 +94,19 @@
         .gear-card-bg { fill: #f8fafc; }
         .gear-card-active { fill: #ecfeff; }
         .bar-track { fill: #e2e8f0; }
+        .accent-cyan { fill: #0e7490; }
+        .accent-cyan-hi { fill: #0891b2; }
+        .accent-violet { fill: #6d28d9; }
+        .accent-violet-hi { fill: #5b21b6; }
+        .accent-purple { fill: #7e22ce; }
+        .accent-purple-hi { fill: #6b21a8; }
+        .accent-sky { fill: #0369a1; }
+        .accent-sky-hi { fill: #0284c7; }
+        .accent-emerald { fill: #047857; }
+        .accent-emerald-hi { fill: #059669; }
+        .accent-amber { fill: #b45309; }
+        .accent-amber-hi { fill: #92400e; }
+        .accent-fuchsia { fill: #a21caf; }
       }
 
       @media (prefers-color-scheme: dark) {
@@ -97,6 +123,19 @@
         .gear-card-bg { fill: #0d1528; }
         .gear-card-active { fill: #12203b; }
         .bar-track { fill: #1e293b; }
+        .accent-cyan { fill: #22d3ee; }
+        .accent-cyan-hi { fill: #67e8f9; }
+        .accent-violet { fill: #a78bfa; }
+        .accent-violet-hi { fill: #c4b5fd; }
+        .accent-purple { fill: #c084fc; }
+        .accent-purple-hi { fill: #e9d5ff; }
+        .accent-sky { fill: #38bdf8; }
+        .accent-sky-hi { fill: #7dd3fc; }
+        .accent-emerald { fill: #34d399; }
+        .accent-emerald-hi { fill: #6ee7b7; }
+        .accent-amber { fill: #fbbf24; }
+        .accent-amber-hi { fill: #fde68a; }
+        .accent-fuchsia { fill: #e879f9; }
       }
 
       @media (prefers-reduced-motion: reduce) {
@@ -212,14 +251,14 @@
     <circle cx="40" cy="42" r="6" fill="#22d3ee" class="pulse-dot" filter="url(#softGlow)"/>
     <circle cx="40" cy="42" r="2.4" fill="#ecfeff"/>
 
-    <text x="58" y="45" class="sans title-text" font-size="18.5" font-weight="800" letter-spacing="0.9">FRACTALPUS · MODEL GEARING ENGINE</text>
-    <text x="58" y="65" class="mono subtitle-text" font-size="11.0" letter-spacing="0.2">Strict 4-Tier Multi-Model Topology · Mutable ~/.fractalpus/config.json · Hard L4 Ceiling</text>
+    <text x="58" y="45" class="sans title-text" font-size="18.5" font-weight="800" letter-spacing="0.9">FRACTALPUS v1.9.0+ · MODEL GEARING ENGINE</text>
+    <text x="58" y="65" class="mono subtitle-text" font-size="11.0" letter-spacing="0.2">Strict 4-Tier Multi-Model Topology · Config-Driven fractalpus.config.json · Hard L4 Ceiling</text>
 
     <!-- Active gearing badge -->
     <g transform="translate(970, 27)">
       <rect x="0" y="0" width="276" height="32" rx="16" class="pill-bg" stroke="#22d3ee" stroke-width="1.2" stroke-opacity="0.78"/>
       <circle cx="18" cy="16" r="4" fill="#22d3ee" class="pulse-dot"/>
-      <text x="148" y="20" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#22d3ee">gearing: cruise (rank 20)</text>
+      <text x="148" y="20" text-anchor="middle" class="mono accent-cyan" font-size="10.8" font-weight="700">gearing: cruise (rank 20)</text>
     </g>
 
     <line x1="28" y1="80" x2="1252" y2="80" class="divider-line" stroke-width="1" stroke-opacity="0.65"/>
@@ -250,16 +289,16 @@
 
     <!-- Conduit pills -->
     <rect x="225" y="168" width="42" height="16" rx="8" class="pill-bg" stroke="#22d3ee" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="246" y="179" text-anchor="middle" class="mono" font-size="8.6" font-weight="700" fill="#22d3ee">bus:L1</text>
+    <text x="246" y="179" text-anchor="middle" class="mono accent-cyan" font-size="8.6" font-weight="700">bus:L1</text>
 
     <rect x="457" y="168" width="42" height="16" rx="8" class="pill-bg" stroke="#a78bfa" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="478" y="179" text-anchor="middle" class="mono" font-size="8.6" font-weight="700" fill="#a78bfa">bus:L2</text>
+    <text x="478" y="179" text-anchor="middle" class="mono accent-violet" font-size="8.6" font-weight="700">bus:L2</text>
 
     <rect x="689" y="168" width="42" height="16" rx="8" class="pill-bg" stroke="#c084fc" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="710" y="179" text-anchor="middle" class="mono" font-size="8.6" font-weight="700" fill="#c084fc">bus:L3</text>
+    <text x="710" y="179" text-anchor="middle" class="mono accent-purple" font-size="8.6" font-weight="700">bus:L3</text>
 
     <rect x="921" y="168" width="42" height="16" rx="8" class="pill-bg" stroke="#34d399" stroke-width="0.9" stroke-opacity="0.72"/>
-    <text x="942" y="179" text-anchor="middle" class="mono" font-size="8.4" font-weight="700" fill="#34d399">/swarm</text>
+    <text x="942" y="179" text-anchor="middle" class="mono accent-emerald" font-size="8.4" font-weight="700">/swarm</text>
   </g>
 
   <!-- ==================== TIER PIPELINE CARDS ==================== -->
@@ -267,13 +306,13 @@
     <!-- Section label -->
     <text x="34" y="106" class="sans muted-text" font-size="10.2" font-weight="700" letter-spacing="1.0">STRICT 4-TIER EXECUTION PIPELINE</text>
 
-    <!-- L0: Carbon High -->
+    <!-- L0: Strategy Tier (config-driven) -->
     <g transform="translate(34, 120)">
       <rect x="0" y="0" width="192" height="162" rx="13" class="card-surface" stroke="#22d3ee" stroke-width="1.5" stroke-opacity="0.88"/>
       <rect x="0" y="0" width="192" height="4" rx="2" fill="#22d3ee" fill-opacity="0.85"/>
       <rect x="14" y="16" width="38" height="20" rx="6" class="pill-bg" stroke="#22d3ee" stroke-width="1"/>
-      <text x="33" y="30" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#22d3ee">L0</text>
-      <text x="178" y="30" text-anchor="end" class="mono" font-size="9.2" font-weight="700" fill="#67e8f9">Carbon High</text>
+      <text x="33" y="30" text-anchor="middle" class="mono accent-cyan" font-size="10.2" font-weight="700">L0</text>
+      <text x="178" y="30" text-anchor="end" class="mono accent-cyan-hi" font-size="9.2" font-weight="700">L0 Strategy</text>
 
       <text x="14" y="60" class="sans title-text" font-size="12.2" font-weight="700">Executive</text>
       <text x="14" y="76" class="sans title-text" font-size="12.2" font-weight="700">Orchestrator</text>
@@ -281,16 +320,16 @@
       <text x="14" y="114" class="sans body-text" font-size="9.8">portfolio verification</text>
 
       <rect x="14" y="128" width="164" height="20" rx="10" class="pill-bg" stroke="#22d3ee" stroke-width="0.8" stroke-opacity="0.5"/>
-      <text x="96" y="141" text-anchor="middle" class="mono" font-size="8.8" fill="#67e8f9">0 direct edits · 0 /swarm</text>
+      <text x="96" y="141" text-anchor="middle" class="mono accent-cyan-hi" font-size="8.8">0 direct edits · 0 /swarm</text>
     </g>
 
-    <!-- L1: Neon -->
+    <!-- L1: Domain Tier (config-driven) -->
     <g transform="translate(266, 120)">
       <rect x="0" y="0" width="192" height="162" rx="13" class="card-surface" stroke="#8b5cf6" stroke-width="1.5" stroke-opacity="0.88"/>
       <rect x="0" y="0" width="192" height="4" rx="2" fill="#8b5cf6" fill-opacity="0.85"/>
       <rect x="14" y="16" width="38" height="20" rx="6" class="pill-bg" stroke="#8b5cf6" stroke-width="1"/>
-      <text x="33" y="30" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#a78bfa">L1</text>
-      <text x="178" y="30" text-anchor="end" class="mono" font-size="9.2" font-weight="700" fill="#c4b5fd">Neon</text>
+      <text x="33" y="30" text-anchor="middle" class="mono accent-violet" font-size="10.2" font-weight="700">L1</text>
+      <text x="178" y="30" text-anchor="end" class="mono accent-violet-hi" font-size="9.2" font-weight="700">L1 Domain</text>
 
       <text x="14" y="60" class="sans title-text" font-size="12.2" font-weight="700">Domain</text>
       <text x="14" y="76" class="sans title-text" font-size="12.2" font-weight="700">Coordinator</text>
@@ -298,16 +337,16 @@
       <text x="14" y="114" class="sans body-text" font-size="9.8">decomposition &amp; sync</text>
 
       <rect x="14" y="128" width="164" height="20" rx="10" class="pill-bg" stroke="#8b5cf6" stroke-width="0.8" stroke-opacity="0.5"/>
-      <text x="96" y="141" text-anchor="middle" class="mono" font-size="8.8" fill="#c4b5fd">0 direct edits · 0 /swarm</text>
+      <text x="96" y="141" text-anchor="middle" class="mono accent-violet-hi" font-size="8.8">0 direct edits · 0 /swarm</text>
     </g>
 
-    <!-- L2: Helium -->
+    <!-- L2: Feature Tier (config-driven) -->
     <g transform="translate(498, 120)">
       <rect x="0" y="0" width="192" height="162" rx="13" class="card-surface" stroke="#c084fc" stroke-width="1.5" stroke-opacity="0.88"/>
       <rect x="0" y="0" width="192" height="4" rx="2" fill="#c084fc" fill-opacity="0.85"/>
       <rect x="14" y="16" width="38" height="20" rx="6" class="pill-bg" stroke="#c084fc" stroke-width="1"/>
-      <text x="33" y="30" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#c084fc">L2</text>
-      <text x="178" y="30" text-anchor="end" class="mono" font-size="9.2" font-weight="700" fill="#e9d5ff">Helium</text>
+      <text x="33" y="30" text-anchor="middle" class="mono accent-purple" font-size="10.2" font-weight="700">L2</text>
+      <text x="178" y="30" text-anchor="end" class="mono accent-purple-hi" font-size="9.2" font-weight="700">L2 Feature</text>
 
       <text x="14" y="60" class="sans title-text" font-size="12.2" font-weight="700">Feature Lead</text>
       <text x="14" y="76" class="sans title-text" font-size="12.2" font-weight="700">&amp; Contract Lock</text>
@@ -315,33 +354,33 @@
       <text x="14" y="114" class="sans body-text" font-size="9.8">&amp; strict gate routing</text>
 
       <rect x="14" y="128" width="164" height="20" rx="10" class="pill-bg" stroke="#fbbf24" stroke-width="0.8" stroke-opacity="0.6"/>
-      <text x="96" y="141" text-anchor="middle" class="mono" font-size="8.8" font-weight="700" fill="#fbbf24">0 direct edits · 0 /swarm</text>
+      <text x="96" y="141" text-anchor="middle" class="mono accent-amber" font-size="8.8" font-weight="700">0 direct edits · 0 /swarm</text>
     </g>
 
-    <!-- L3: Mode A L3 -->
+    <!-- L3: Execution Tier (config-driven) -->
     <g transform="translate(730, 120)">
       <rect x="0" y="0" width="192" height="162" rx="13" class="card-surface" stroke="#38bdf8" stroke-width="1.5" stroke-opacity="0.88"/>
       <rect x="0" y="0" width="192" height="4" rx="2" fill="#38bdf8" fill-opacity="0.85"/>
       <rect x="14" y="16" width="38" height="20" rx="6" class="pill-bg" stroke="#38bdf8" stroke-width="1"/>
-      <text x="33" y="30" text-anchor="middle" class="mono" font-size="10.2" font-weight="700" fill="#38bdf8">L3</text>
-      <text x="178" y="30" text-anchor="end" class="mono" font-size="9.2" font-weight="700" fill="#7dd3fc">Mode A L3</text>
+      <text x="33" y="30" text-anchor="middle" class="mono accent-sky" font-size="10.2" font-weight="700">L3</text>
+      <text x="178" y="30" text-anchor="end" class="mono accent-sky-hi" font-size="9.2" font-weight="700">L3 Execution</text>
 
       <text x="14" y="60" class="sans title-text" font-size="12.2" font-weight="700">Independent</text>
       <text x="14" y="76" class="sans title-text" font-size="12.2" font-weight="700">Shift Execution</text>
       <text x="14" y="100" class="sans body-text" font-size="9.8">Top-level shift via</text>
-      <text x="14" y="114" class="mono" font-size="8.7" fill="#7dd3fc">fractalpus bus launch-one</text>
+      <text x="14" y="114" class="mono accent-sky-hi" font-size="8.7">fractalpus bus launch-one</text>
 
       <rect x="14" y="128" width="164" height="20" rx="10" class="pill-bg" stroke="#38bdf8" stroke-width="0.8" stroke-opacity="0.5"/>
-      <text x="96" y="141" text-anchor="middle" class="mono" font-size="8.8" fill="#7dd3fc">isolated context · globs</text>
+      <text x="96" y="141" text-anchor="middle" class="mono accent-sky-hi" font-size="8.8">isolated context · globs</text>
     </g>
 
-    <!-- Atomic Workers: Native /swarm -->
+    <!-- Leaf Worker: Native /swarm -->
     <g transform="translate(962, 120)">
       <rect x="0" y="0" width="192" height="162" rx="13" class="card-surface" stroke="#34d399" stroke-width="1.5" stroke-opacity="0.88"/>
       <rect x="0" y="0" width="192" height="4" rx="2" fill="#34d399" fill-opacity="0.85"/>
       <rect x="14" y="16" width="46" height="20" rx="6" class="pill-bg" stroke="#34d399" stroke-width="1"/>
-      <text x="37" y="30" text-anchor="middle" class="mono" font-size="9.4" font-weight="700" fill="#34d399">LEAF</text>
-      <text x="178" y="30" text-anchor="end" class="mono" font-size="9.0" font-weight="700" fill="#6ee7b7">Native /swarm</text>
+      <text x="37" y="30" text-anchor="middle" class="mono accent-emerald" font-size="9.4" font-weight="700">LEAF</text>
+      <text x="178" y="30" text-anchor="end" class="mono accent-emerald-hi" font-size="9.0" font-weight="700">Leaf Worker</text>
 
       <text x="14" y="60" class="sans title-text" font-size="12.2" font-weight="700">Atomic Workers</text>
       <text x="14" y="76" class="sans title-text" font-size="12.2" font-weight="700">&amp; Verifiers</text>
@@ -349,7 +388,7 @@
       <text x="14" y="114" class="sans body-text" font-size="9.8">&amp; read-only skeptics</text>
 
       <rect x="14" y="128" width="164" height="20" rx="10" class="pill-bg" stroke="#34d399" stroke-width="0.8" stroke-opacity="0.5"/>
-      <text x="96" y="141" text-anchor="middle" class="mono" font-size="8.6" fill="#6ee7b7">workspace:"inherit"</text>
+      <text x="96" y="141" text-anchor="middle" class="mono accent-emerald-hi" font-size="8.6">workspace:"inherit"</text>
     </g>
 
     <!-- HARD L4 CEILING barrier wall -->
@@ -382,18 +421,18 @@
     <circle cx="58" cy="370" r="4" fill="#22d3ee" class="pulse-dot"/>
     <text x="72" y="374" class="sans title-text" font-size="11.8" font-weight="800" letter-spacing="0.9">MUTABLE GEARING RATIO RACK</text>
 
-    <!-- Config badge referencing ~/.fractalpus/config.json -->
+    <!-- Config badge referencing fractalpus.config.json -->
     <g transform="translate(972, 357)">
       <rect x="0" y="0" width="254" height="26" rx="13" class="pill-bg" stroke="#a78bfa" stroke-width="1" stroke-opacity="0.75"/>
-      <text x="127" y="16.5" text-anchor="middle" class="mono" font-size="9.8" font-weight="700" fill="#c4b5fd">~/.fractalpus/config.json</text>
+      <text x="127" y="16.5" text-anchor="middle" class="mono accent-violet-hi" font-size="9.8" font-weight="700">config: fractalpus.config.json</text>
     </g>
 
     <!-- Gear 1: eco (rank 10) -->
     <g transform="translate(56, 398)">
       <rect x="0" y="0" width="276" height="144" rx="11" class="gear-card-bg" stroke="#34d399" stroke-width="1.2" stroke-opacity="0.75"/>
-      <text x="18" y="28" class="mono" font-size="14" font-weight="800" fill="#34d399">eco</text>
+      <text x="18" y="28" class="mono accent-emerald" font-size="14" font-weight="800">eco</text>
       <rect x="196" y="14" width="64" height="19" rx="9.5" class="pill-bg" stroke="#34d399" stroke-width="0.8"/>
-      <text x="228" y="27" text-anchor="middle" class="mono" font-size="9.0" font-weight="700" fill="#6ee7b7">rank 10</text>
+      <text x="228" y="27" text-anchor="middle" class="mono accent-emerald-hi" font-size="9.0" font-weight="700">rank 10</text>
 
       <text x="18" y="54" class="sans body-text" font-size="10.2">Low-cost scout &amp; maintenance gear</text>
       <text x="18" y="70" class="mono muted-text" font-size="9.0">minimal fan-out · economy thrust</text>
@@ -408,52 +447,52 @@
     <!-- Gear 2: cruise (rank 20, default) -->
     <g transform="translate(352, 398)">
       <rect x="0" y="0" width="276" height="144" rx="11" class="gear-card-active" stroke="#22d3ee" stroke-width="1.8"/>
-      <text x="18" y="28" class="mono" font-size="14" font-weight="800" fill="#22d3ee">cruise</text>
+      <text x="18" y="28" class="mono accent-cyan" font-size="14" font-weight="800">cruise</text>
       <rect x="174" y="14" width="86" height="19" rx="9.5" class="pill-bg" stroke="#22d3ee" stroke-width="0.9"/>
-      <text x="217" y="27" text-anchor="middle" class="mono" font-size="8.8" font-weight="700" fill="#67e8f9">rank 20 · def</text>
+      <text x="217" y="27" text-anchor="middle" class="mono accent-cyan-hi" font-size="8.8" font-weight="700">rank 20 · def</text>
 
       <text x="18" y="54" class="sans title-text" font-size="10.2" font-weight="600">Default daily engineering gear</text>
-      <text x="18" y="70" class="mono" font-size="9.0" fill="#67e8f9">balanced speed &amp; verification</text>
+      <text x="18" y="70" class="mono accent-cyan-hi" font-size="9.0">balanced speed &amp; verification</text>
 
       <!-- Gauge bar 50% -->
       <rect x="18" y="92" width="240" height="10" rx="5" class="bar-track"/>
       <rect x="18" y="92" width="120" height="10" rx="5" fill="url(#gearCruise)" class="gauge-pulse"/>
-      <text x="18" y="122" class="mono" font-size="8.8" fill="#67e8f9">thrust: 50%</text>
-      <text x="258" y="122" text-anchor="end" class="mono" font-size="8.8" fill="#22d3ee">ACTIVE DEFAULT</text>
+      <text x="18" y="122" class="mono accent-cyan-hi" font-size="8.8">thrust: 50%</text>
+      <text x="258" y="122" text-anchor="end" class="mono accent-cyan" font-size="8.8">ACTIVE DEFAULT</text>
     </g>
 
     <!-- Gear 3: high (rank 30, auto-Astra) -->
     <g transform="translate(648, 398)">
       <rect x="0" y="0" width="276" height="144" rx="11" class="gear-card-bg" stroke="#a78bfa" stroke-width="1.2" stroke-opacity="0.82"/>
-      <text x="18" y="28" class="mono" font-size="14" font-weight="800" fill="#a78bfa">high</text>
+      <text x="18" y="28" class="mono accent-violet" font-size="14" font-weight="800">high</text>
       <rect x="196" y="14" width="64" height="19" rx="9.5" class="pill-bg" stroke="#a78bfa" stroke-width="0.8"/>
-      <text x="228" y="27" text-anchor="middle" class="mono" font-size="9.0" font-weight="700" fill="#c4b5fd">rank 30</text>
+      <text x="228" y="27" text-anchor="middle" class="mono accent-violet-hi" font-size="9.0" font-weight="700">rank 30</text>
 
       <text x="18" y="54" class="sans body-text" font-size="10.2">Elevated reasoning &amp; QA gate</text>
-      <text x="18" y="70" class="mono" font-size="9.0" fill="#c4b5fd">auto-Astra dual-family review</text>
+      <text x="18" y="70" class="mono accent-violet-hi" font-size="9.0">auto-Astra dual-family review</text>
 
       <!-- Gauge bar 75% -->
       <rect x="18" y="92" width="240" height="10" rx="5" class="bar-track"/>
       <rect x="18" y="92" width="180" height="10" rx="5" fill="url(#gearHigh)" class="gauge-pulse"/>
       <text x="18" y="122" class="mono muted-text" font-size="8.8">thrust: 75%</text>
-      <text x="258" y="122" text-anchor="end" class="mono" font-size="8.8" fill="#e879f9">auto-Astra</text>
+      <text x="258" y="122" text-anchor="end" class="mono accent-fuchsia" font-size="8.8">auto-Astra</text>
     </g>
 
     <!-- Gear 4: overdrive (rank 40, max thrust + auto-Astra) -->
     <g transform="translate(944, 398)">
       <rect x="0" y="0" width="276" height="144" rx="11" class="gear-card-bg" stroke="#f59e0b" stroke-width="1.3" stroke-opacity="0.88"/>
-      <text x="18" y="28" class="mono" font-size="14" font-weight="800" fill="#fbbf24">overdrive</text>
+      <text x="18" y="28" class="mono accent-amber" font-size="14" font-weight="800">overdrive</text>
       <rect x="196" y="14" width="64" height="19" rx="9.5" class="pill-bg" stroke="#f59e0b" stroke-width="0.8"/>
-      <text x="228" y="27" text-anchor="middle" class="mono" font-size="9.0" font-weight="700" fill="#fde68a">rank 40</text>
+      <text x="228" y="27" text-anchor="middle" class="mono accent-amber-hi" font-size="9.0" font-weight="700">rank 40</text>
 
       <text x="18" y="54" class="sans body-text" font-size="10.2">Max thrust &amp; full fan-out</text>
-      <text x="18" y="70" class="mono" font-size="9.0" fill="#fde68a">max thrust + auto-Astra gate</text>
+      <text x="18" y="70" class="mono accent-amber-hi" font-size="9.0">max thrust + auto-Astra gate</text>
 
       <!-- Gauge bar 100% -->
       <rect x="18" y="92" width="240" height="10" rx="5" class="bar-track"/>
       <rect x="18" y="92" width="240" height="10" rx="5" fill="url(#gearOverdrive)" class="gauge-pulse"/>
       <text x="18" y="122" class="mono muted-text" font-size="8.8">thrust: 100%</text>
-      <text x="258" y="122" text-anchor="end" class="mono" font-size="8.8" fill="#fbbf24">MAX + auto-Astra</text>
+      <text x="258" y="122" text-anchor="end" class="mono accent-amber" font-size="8.8">MAX + auto-Astra</text>
     </g>
   </g>
 

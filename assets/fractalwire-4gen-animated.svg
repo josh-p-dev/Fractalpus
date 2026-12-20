@@ -1,0 +1,418 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 650" width="1280" height="650" role="img" aria-labelledby="fw-title fw-desc">
+  <title id="fw-title">4-Generation FractalWire Protocol and Honest 5-Arm Cost Accounting</title>
+  <desc id="fw-desc">Animated comparison of the 4-generation FractalWire protocol evolution (B0 Prose, B1 Compact JSON, C1 Static !FWP1, C2 Evolving !FWP1 plus Concepts, and C3 Shared-State !FWP3 plus Event Bus) with honest 5-arm end-to-end token accounting measured in tiktoken cl100k_base across 16 messages, 6 corpus files, and a 25 percent post-hoc retry rate.</desc>
+
+  <defs>
+    <style><![CDATA[
+      :root {
+        --bg-base: #070b14;
+        --bg-elev: #0d1526;
+        --grid-line: rgba(56, 189, 248, 0.055);
+        --card-fill: #0f172a;
+        --card-stroke: #1e293b;
+        --text-primary: #f1f5f9;
+        --text-secondary: #94a3b8;
+        --text-muted: #64748b;
+        --pill-bg: rgba(15, 23, 42, 0.92);
+        --pill-stroke: #334155;
+        --badge-bg: rgba(251, 191, 36, 0.12);
+        --badge-stroke: rgba(251, 113, 133, 0.65);
+        --badge-text: #fde68a;
+        --bar-b0: #475569;
+        --bar-track: rgba(30, 41, 59, 0.55);
+        --ref-line: #94a3b8;
+        --accent-cyan: #22d3ee;
+        --accent-violet: #a78bfa;
+        --accent-emerald: #34d399;
+        --accent-emerald-dim: rgba(52, 211, 153, 0.42);
+        --accent-amber: #fbbf24;
+        --accent-rose: #fb7185;
+        --penalty-fill: rgba(251, 113, 133, 0.78);
+        --penalty-stroke: #fb7185;
+        --emerald-pill-bg: rgba(52, 211, 153, 0.14);
+        --emerald-pill-stroke: rgba(52, 211, 153, 0.55);
+        --emerald-pill-text: #6ee7b7;
+        --bar-label-ink: #070b14;
+      }
+
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg-base: #f8fafc;
+          --bg-elev: #f1f5f9;
+          --grid-line: rgba(15, 23, 42, 0.05);
+          --card-fill: #ffffff;
+          --card-stroke: #cbd5e1;
+          --text-primary: #0f172a;
+          --text-secondary: #475569;
+          --text-muted: #64748b;
+          --pill-bg: #ffffff;
+          --pill-stroke: #cbd5e1;
+          --badge-bg: rgba(217, 119, 6, 0.09);
+          --badge-stroke: rgba(225, 29, 72, 0.55);
+          --badge-text: #92400e;
+          --bar-b0: #64748b;
+          --bar-track: rgba(203, 213, 225, 0.45);
+          --ref-line: #475569;
+          --accent-cyan: #0891b2;
+          --accent-violet: #7c3aed;
+          --accent-emerald: #059669;
+          --accent-emerald-dim: rgba(5, 150, 105, 0.35);
+          --accent-amber: #d97706;
+          --accent-rose: #e11d48;
+          --penalty-fill: rgba(225, 29, 72, 0.72);
+          --penalty-stroke: #e11d48;
+          --emerald-pill-bg: rgba(5, 150, 105, 0.1);
+          --emerald-pill-stroke: rgba(5, 150, 105, 0.45);
+          --emerald-pill-text: #065f46;
+          --bar-label-ink: #ffffff;
+        }
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg-base: #070b14;
+          --bg-elev: #0d1526;
+          --grid-line: rgba(56, 189, 248, 0.055);
+          --card-fill: #0f172a;
+          --card-stroke: #1e293b;
+          --text-primary: #f1f5f9;
+          --text-secondary: #94a3b8;
+          --text-muted: #64748b;
+          --pill-bg: rgba(15, 23, 42, 0.92);
+          --pill-stroke: #334155;
+          --badge-bg: rgba(251, 191, 36, 0.12);
+          --badge-stroke: rgba(251, 113, 133, 0.65);
+          --badge-text: #fde68a;
+          --bar-b0: #475569;
+          --bar-track: rgba(30, 41, 59, 0.55);
+          --ref-line: #94a3b8;
+          --accent-cyan: #22d3ee;
+          --accent-violet: #a78bfa;
+          --accent-emerald: #34d399;
+          --accent-emerald-dim: rgba(52, 211, 153, 0.42);
+          --accent-amber: #fbbf24;
+          --accent-rose: #fb7185;
+          --penalty-fill: rgba(251, 113, 133, 0.78);
+          --penalty-stroke: #fb7185;
+          --emerald-pill-bg: rgba(52, 211, 153, 0.14);
+          --emerald-pill-stroke: rgba(52, 211, 153, 0.55);
+          --emerald-pill-text: #6ee7b7;
+          --bar-label-ink: #070b14;
+        }
+      }
+
+      .font-sans {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      }
+      .font-mono {
+        font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+      }
+
+      .bg-base { fill: var(--bg-base); }
+      .card-bg { fill: var(--card-fill); stroke: var(--card-stroke); stroke-width: 1.4; }
+      .text-primary { fill: var(--text-primary); }
+      .text-secondary { fill: var(--text-secondary); }
+      .text-muted { fill: var(--text-muted); }
+      .pill-bg { fill: var(--pill-bg); stroke: var(--pill-stroke); stroke-width: 1.2; }
+      .honesty-badge { fill: var(--badge-bg); stroke: var(--badge-stroke); stroke-width: 1.4; }
+      .honesty-text { fill: var(--badge-text); }
+
+      .dash-flow {
+        stroke-dasharray: 6 5;
+        stroke-dashoffset: 0;
+        animation: fw-dash 1.4s linear infinite;
+      }
+      .pulse-dot {
+        animation: fw-pulse 2.2s ease-in-out infinite;
+      }
+      .bar-sheen {
+        animation: fw-sheen 3.2s ease-in-out infinite;
+      }
+
+      @keyframes fw-dash {
+        from { stroke-dashoffset: 0; }
+        to { stroke-dashoffset: -22; }
+      }
+      @keyframes fw-pulse {
+        0%, 100% { opacity: 0.45; }
+        50% { opacity: 1; }
+      }
+      @keyframes fw-sheen {
+        0%, 100% { opacity: 0.92; }
+        50% { opacity: 1; }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .dash-flow,
+        .pulse-dot,
+        .bar-sheen {
+          animation: none;
+        }
+        .motion-only,
+        .motion-orb {
+          display: none;
+        }
+      }
+    ]]></style>
+
+    <pattern id="fw-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="var(--grid-line)" stroke-width="1"/>
+    </pattern>
+
+    <pattern id="fw-penalty-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="8" height="8" fill="var(--penalty-fill)"/>
+      <line x1="0" y1="0" x2="0" y2="8" stroke="rgba(255,255,255,0.22)" stroke-width="2"/>
+    </pattern>
+
+    <radialGradient id="fw-glow-tl" cx="12%" cy="10%" r="42%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="fw-glow-br" cx="88%" cy="82%" r="40%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="fw-grad-c3" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+
+    <marker id="fw-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent-cyan)"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1280" height="650" class="bg-base"/>
+  <rect width="1280" height="650" fill="url(#fw-grid)"/>
+  <rect width="1280" height="650" fill="url(#fw-glow-tl)"/>
+  <rect width="1280" height="650" fill="url(#fw-glow-br)"/>
+
+  <!-- Header -->
+  <g transform="translate(32, 22)">
+    <text x="0" y="24" class="font-sans text-primary" font-size="18.5" font-weight="700" letter-spacing="-0.3">
+      4-Generation FractalWire Protocol &amp; Honest 5-Arm Cost Accounting
+    </text>
+    <text x="0" y="47" class="font-sans text-secondary" font-size="12.5">
+      Protocol evolution from prose to shared-state event bus · 16 msgs · 6 corpus files · 25% post-hoc retry rate · tiktoken:cl100k_base
+    </text>
+
+    <!-- Mandatory Honesty Ladder Badge -->
+    <g transform="translate(752, 6)">
+      <rect x="0" y="0" width="464" height="34" rx="17" class="honesty-badge"/>
+      <circle cx="18" cy="17" r="4.5" fill="var(--accent-amber)" class="pulse-dot"/>
+      <text x="240" y="21" text-anchor="middle" class="font-mono honesty-text" font-size="10.4" font-weight="600">
+        Deterministic Sim (live_llm_mode=false) · Live-LLM Eval Active
+      </text>
+    </g>
+  </g>
+
+  <!-- Top Strip: 4-Generation Flow (B0 -> B1 -> C1 -> C2 -> C3) -->
+  <g transform="translate(32, 92)">
+    <!-- Connectors with animated dashes -->
+    <line x1="218" y1="34" x2="246" y2="34" stroke="var(--accent-cyan)" stroke-width="2" class="dash-flow" marker-end="url(#fw-arrow)"/>
+    <line x1="468" y1="34" x2="496" y2="34" stroke="var(--accent-cyan)" stroke-width="2" class="dash-flow" marker-end="url(#fw-arrow)"/>
+    <line x1="718" y1="34" x2="746" y2="34" stroke="var(--accent-violet)" stroke-width="2" class="dash-flow" marker-end="url(#fw-arrow)"/>
+    <line x1="968" y1="34" x2="996" y2="34" stroke="var(--accent-emerald)" stroke-width="2" class="dash-flow" marker-end="url(#fw-arrow)"/>
+
+    <!-- Motion orbs traveling across top strip -->
+    <circle r="3" fill="var(--accent-cyan)" class="motion-orb">
+      <animateMotion dur="2.2s" repeatCount="indefinite" path="M 218 34 L 246 34"/>
+    </circle>
+    <circle r="3" fill="var(--accent-violet)" class="motion-orb">
+      <animateMotion dur="2.2s" begin="0.7s" repeatCount="indefinite" path="M 718 34 L 746 34"/>
+    </circle>
+    <circle r="3" fill="var(--accent-emerald)" class="motion-orb">
+      <animateMotion dur="2.2s" begin="1.3s" repeatCount="indefinite" path="M 968 34 L 996 34"/>
+    </circle>
+
+    <!-- Node 1: B0 -->
+    <rect x="0" y="0" width="216" height="68" rx="10" class="card-bg"/>
+    <rect x="0" y="0" width="216" height="3.5" rx="1.75" fill="var(--bar-b0)"/>
+    <text x="16" y="28" class="font-sans text-primary" font-size="13" font-weight="700">Gen 1: B0 Prose</text>
+    <text x="16" y="48" class="font-mono text-secondary" font-size="11">Markdown · 2,782 tok</text>
+
+    <!-- Node 2: B1 -->
+    <rect x="250" y="0" width="216" height="68" rx="10" class="card-bg"/>
+    <rect x="250" y="0" width="216" height="3.5" rx="1.75" fill="var(--accent-cyan)"/>
+    <text x="266" y="28" class="font-sans text-primary" font-size="13" font-weight="700">Baseline: B1 JSON</text>
+    <text x="266" y="48" class="font-mono text-secondary" font-size="11">Compact · 0 codebook tax</text>
+
+    <!-- Node 3: C1 -->
+    <rect x="500" y="0" width="216" height="68" rx="10" class="card-bg"/>
+    <rect x="500" y="0" width="216" height="3.5" rx="1.75" fill="var(--accent-violet)"/>
+    <text x="516" y="28" class="font-sans text-primary" font-size="13" font-weight="700">Gen 2: C1 !FWP1</text>
+    <text x="516" y="48" class="font-mono text-secondary" font-size="11">Static codebook</text>
+
+    <!-- Node 4: C2 -->
+    <rect x="750" y="0" width="216" height="68" rx="10" class="card-bg"/>
+    <rect x="750" y="0" width="216" height="3.5" rx="1.75" fill="var(--accent-amber)"/>
+    <text x="766" y="28" class="font-sans text-primary" font-size="13" font-weight="700">Gen 2.5: C2 Evolving</text>
+    <text x="766" y="48" class="font-mono text-secondary" font-size="11">Codebook + Concepts</text>
+
+    <!-- Node 5: C3 -->
+    <rect x="1000" y="0" width="216" height="68" rx="10" class="card-bg" stroke="var(--accent-emerald)"/>
+    <rect x="1000" y="0" width="216" height="3.5" rx="1.75" fill="var(--accent-emerald)"/>
+    <text x="1016" y="28" class="font-sans text-primary" font-size="13" font-weight="700">Gen 3/4: C3 !FWP3+Bus</text>
+    <text x="1016" y="48" class="font-mono" fill="var(--accent-emerald)" font-size="11" font-weight="600">Shared state · 0-tok events</text>
+  </g>
+
+  <!-- Main Chart Card: Honest 5-Arm E2E Token Cost Comparison -->
+  <g transform="translate(32, 180)">
+    <rect x="0" y="0" width="1216" height="314" rx="14" class="card-bg"/>
+
+    <!-- Chart Header & Legend -->
+    <text x="24" y="30" class="font-sans text-primary" font-size="15.5" font-weight="700">
+      Honest 5-Arm E2E Token Cost Comparison
+    </text>
+    <text x="24" y="48" class="font-mono text-muted" font-size="10.8">
+      Max scale: 3,400 tok · Dashed reference: B0 = 2,782 tok · Post-hoc includes 25% retry rate
+    </text>
+
+    <!-- Legend pills -->
+    <g transform="translate(690, 18)">
+      <rect x="0" y="0" width="12" height="12" rx="3" fill="var(--accent-violet)"/>
+      <text x="18" y="10.5" class="font-sans text-secondary" font-size="11">Primed cost</text>
+
+      <rect x="96" y="0" width="12" height="12" rx="3" fill="url(#fw-penalty-hatch)" stroke="var(--penalty-stroke)" stroke-width="0.8"/>
+      <text x="114" y="10.5" class="font-sans text-secondary" font-size="11">+25% retry penalty</text>
+
+      <rect x="234" y="0" width="12" height="12" rx="3" fill="var(--accent-emerald-dim)" stroke="var(--accent-emerald)" stroke-width="0.8"/>
+      <text x="252" y="10.5" class="font-sans text-secondary" font-size="11">C3 post-hoc</text>
+
+      <line x1="336" y1="6" x2="360" y2="6" stroke="var(--ref-line)" stroke-width="1.8" stroke-dasharray="4 3"/>
+      <text x="366" y="10.5" class="font-sans text-secondary" font-size="11">B0 = 2,782 tok</text>
+    </g>
+
+    <!-- Horizontal Grid / Vertical Axis Ticks (Plot x=320..968, width=648 -> 0.1905882 px/tok) -->
+    <g class="font-mono text-muted" font-size="10">
+      <line x1="320" y1="66" x2="320" y2="282" stroke="var(--card-stroke)" stroke-width="1"/>
+      <text x="320" y="298" text-anchor="middle">0</text>
+
+      <line x1="415.3" y1="66" x2="415.3" y2="282" stroke="var(--card-stroke)" stroke-width="1" stroke-dasharray="2 4"/>
+      <text x="415.3" y="298" text-anchor="middle">500</text>
+
+      <line x1="510.6" y1="66" x2="510.6" y2="282" stroke="var(--card-stroke)" stroke-width="1" stroke-dasharray="2 4"/>
+      <text x="510.6" y="298" text-anchor="middle">1,000</text>
+
+      <line x1="605.9" y1="66" x2="605.9" y2="282" stroke="var(--card-stroke)" stroke-width="1" stroke-dasharray="2 4"/>
+      <text x="605.9" y="298" text-anchor="middle">1,500</text>
+
+      <line x1="701.2" y1="66" x2="701.2" y2="282" stroke="var(--card-stroke)" stroke-width="1" stroke-dasharray="2 4"/>
+      <text x="701.2" y="298" text-anchor="middle">2,000</text>
+
+      <line x1="796.5" y1="66" x2="796.5" y2="282" stroke="var(--card-stroke)" stroke-width="1" stroke-dasharray="2 4"/>
+      <text x="796.5" y="298" text-anchor="middle">2,500</text>
+
+      <line x1="891.8" y1="66" x2="891.8" y2="282" stroke="var(--card-stroke)" stroke-width="1" stroke-dasharray="2 4"/>
+      <text x="891.8" y="298" text-anchor="middle">3,000</text>
+
+      <line x1="968" y1="66" x2="968" y2="282" stroke="var(--card-stroke)" stroke-width="1" stroke-dasharray="2 4"/>
+      <text x="968" y="298" text-anchor="middle">3,400 tok</text>
+    </g>
+
+    <!-- Row 1: B0 Gen-1 Markdown Prose (2,782 tok -> 530.2px) -->
+    <g transform="translate(0, 74)">
+      <text x="24" y="16" class="font-sans text-primary" font-size="12.5" font-weight="700">B0  Gen-1 Markdown Prose</text>
+      <text x="24" y="31" class="font-mono text-muted" font-size="10.2">Uncompressed baseline</text>
+      <rect x="320" y="6" width="648" height="24" rx="5" fill="var(--bar-track)"/>
+      <rect x="320" y="6" width="530.2" height="24" rx="5" fill="var(--bar-b0)"/>
+      <text x="842" y="22" text-anchor="end" class="font-mono" fill="#f8fafc" font-size="10.5" font-weight="600">2,782</text>
+      <text x="984" y="22" class="font-mono text-secondary" font-size="11">2,782 tok (0.0% baseline)</text>
+    </g>
+
+    <!-- Row 2: B1 Compact JSON (1,910 tok -> 364.0px) -->
+    <g transform="translate(0, 117)">
+      <text x="24" y="16" class="font-sans text-primary" font-size="12.5" font-weight="700">B1  Compact JSON</text>
+      <text x="24" y="31" class="font-mono text-muted" font-size="10.2">0 codebook tax · no schema retry</text>
+      <rect x="320" y="6" width="648" height="24" rx="5" fill="var(--bar-track)"/>
+      <rect x="320" y="6" width="364.0" height="24" rx="5" fill="var(--accent-cyan)"/>
+      <text x="676" y="22" text-anchor="end" class="font-mono" fill="var(--bar-label-ink)" font-size="10.5" font-weight="700">1,910</text>
+      <text x="984" y="22" class="font-mono text-primary" font-size="11">1,910 tok <tspan fill="var(--accent-cyan)" font-weight="600">(-31.3%)</tspan></text>
+    </g>
+
+    <!-- Row 3: C1 Gen-2 Static !FWP1 (primed 2,390 -> 455.5px, retry +517 -> +98.5px, total 2,907 -> 554.0px) -->
+    <g transform="translate(0, 160)">
+      <text x="24" y="16" class="font-sans text-primary" font-size="12.5" font-weight="700">C1  Gen-2 Static !FWP1</text>
+      <text x="24" y="31" class="font-mono text-muted" font-size="10.2">+517 tok retry penalty @25%</text>
+      <rect x="320" y="6" width="648" height="24" rx="5" fill="var(--bar-track)"/>
+      <rect x="320" y="6" width="455.5" height="24" rx="5" fill="var(--accent-violet)"/>
+      <rect x="775.5" y="6" width="98.5" height="24" rx="4" fill="url(#fw-penalty-hatch)" stroke="var(--penalty-stroke)" stroke-width="1"/>
+      <text x="767" y="22" text-anchor="end" class="font-mono" fill="var(--bar-label-ink)" font-size="10.5" font-weight="700">2,390</text>
+      <text x="824.8" y="22" text-anchor="middle" class="font-mono" fill="#ffffff" font-size="9.5" font-weight="700">+517</text>
+      <text x="984" y="22" class="font-mono text-primary" font-size="10.6">2,390 <tspan fill="var(--text-muted)">(-14.1%)</tspan> / <tspan fill="var(--accent-rose)" font-weight="600">2,907 (+4.5%)</tspan></text>
+    </g>
+
+    <!-- Row 4: C2 Gen-2.5 Evolving !FWP1 + Concepts (primed 2,624 -> 500.1px, retry +517 -> +98.5px, total 3,141 -> 598.6px) -->
+    <g transform="translate(0, 203)">
+      <text x="24" y="16" class="font-sans text-primary" font-size="12.5" font-weight="700">C2  Gen-2.5 Evolving !FWP1+Concepts</text>
+      <text x="24" y="31" class="font-mono text-muted" font-size="10.2">+517 tok retry penalty @25%</text>
+      <rect x="320" y="6" width="648" height="24" rx="5" fill="var(--bar-track)"/>
+      <rect x="320" y="6" width="500.1" height="24" rx="5" fill="var(--accent-amber)"/>
+      <rect x="820.1" y="6" width="98.5" height="24" rx="4" fill="url(#fw-penalty-hatch)" stroke="var(--penalty-stroke)" stroke-width="1"/>
+      <text x="812" y="22" text-anchor="end" class="font-mono" fill="#070b14" font-size="10.5" font-weight="700">2,624</text>
+      <text x="869.4" y="22" text-anchor="middle" class="font-mono" fill="#ffffff" font-size="9.5" font-weight="700">+517</text>
+      <text x="984" y="22" class="font-mono text-primary" font-size="10.6">2,624 <tspan fill="var(--text-muted)">(-5.7%)</tspan> / <tspan fill="var(--accent-rose)" font-weight="600">3,141 (+12.9%)</tspan></text>
+    </g>
+
+    <!-- Row 5: C3 Gen-3/4 Shared-State !FWP3 + Event Bus (primed 267 -> 50.9px, post-hoc 656 -> 125.0px) -->
+    <g transform="translate(0, 246)">
+      <text x="24" y="16" class="font-sans text-primary" font-size="12.5" font-weight="700">C3  Gen-3/4 !FWP3 + Event Bus</text>
+      <text x="24" y="31" class="font-mono" fill="var(--accent-emerald)" font-size="10.2" font-weight="600">5/16 msgs eliminated to 0 tok</text>
+      <rect x="320" y="6" width="648" height="24" rx="5" fill="var(--bar-track)"/>
+      <rect x="320" y="6" width="125.0" height="24" rx="5" fill="var(--accent-emerald-dim)" stroke="var(--accent-emerald)" stroke-width="1"/>
+      <rect x="320" y="6" width="50.9" height="24" rx="5" fill="url(#fw-grad-c3)" class="bar-sheen"/>
+      <text x="345" y="22" text-anchor="middle" class="font-mono" fill="#070b14" font-size="10" font-weight="700">267</text>
+      <!-- Gate Pill inside empty plot space -->
+      <rect x="458" y="7" width="268" height="22" rx="11" fill="var(--emerald-pill-bg)" stroke="var(--emerald-pill-stroke)" stroke-width="1.1"/>
+      <text x="592" y="21.5" text-anchor="middle" class="font-mono" fill="var(--emerald-pill-text)" font-size="10.2" font-weight="600">
+        MEASURED_BENEFIT gate &gt;= 40%
+      </text>
+      <text x="984" y="22" class="font-mono text-primary" font-size="10.6">267 <tspan fill="var(--accent-emerald)" font-weight="700">(-90.4%)</tspan> / <tspan fill="var(--accent-emerald)" font-weight="600">656 (-76.4%)</tspan></text>
+    </g>
+
+    <!-- Dashed B0 Baseline Reference Line (2,782 tok -> x=850.2) -->
+    <line x1="850.2" y1="62" x2="850.2" y2="282" stroke="var(--ref-line)" stroke-width="1.8" stroke-dasharray="5 4"/>
+    <rect x="804" y="54" width="92" height="16" rx="4" class="pill-bg"/>
+    <text x="850" y="65.5" text-anchor="middle" class="font-mono text-secondary" font-size="9.2" font-weight="600">B0 = 2,782 tok</text>
+  </g>
+
+  <!-- Bottom Architecture Strip (3 compact cards) -->
+  <g transform="translate(32, 512)">
+    <!-- Card 1 -->
+    <rect x="0" y="0" width="392" height="80" rx="10" class="card-bg"/>
+    <rect x="0" y="0" width="5" height="80" rx="2.5" fill="var(--accent-emerald)"/>
+    <text x="20" y="29" class="font-mono text-primary" font-size="13.5" font-weight="700">EventSubscriptionBus</text>
+    <text x="20" y="51" class="font-sans text-secondary" font-size="12">
+      <tspan fill="var(--accent-emerald)" font-weight="600">5/16</tspan> msgs eliminated (<tspan class="font-mono" font-weight="600">0</tspan> LLM tok) via pub/sub
+    </text>
+    <text x="20" y="68" class="font-mono text-muted" font-size="10">deterministic state-delta delivery</text>
+
+    <!-- Card 2 -->
+    <rect x="412" y="0" width="392" height="80" rx="10" class="card-bg"/>
+    <rect x="412" y="0" width="5" height="80" rx="2.5" fill="var(--accent-cyan)"/>
+    <text x="432" y="29" class="font-mono text-primary" font-size="13.5" font-weight="700">SidecarDecoderSentinel</text>
+    <text x="432" y="51" class="font-sans text-secondary" font-size="12">
+      <tspan fill="var(--accent-cyan)" font-weight="600">$0</tspan> flatten-to-English + roundtrip check
+    </text>
+    <text x="432" y="68" class="font-mono text-muted" font-size="10">human-auditable wire decode</text>
+
+    <!-- Card 3 -->
+    <rect x="824" y="0" width="392" height="80" rx="10" class="card-bg"/>
+    <rect x="824" y="0" width="5" height="80" rx="2.5" fill="var(--accent-rose)"/>
+    <text x="844" y="29" class="font-mono text-primary" font-size="13.5" font-weight="700">SpookyAlert</text>
+    <text x="844" y="51" class="font-sans text-secondary" font-size="12">
+      opaque drift / evasion &#8594; <tspan fill="var(--accent-rose)" font-weight="600">Cockpit SSE</tspan>
+    </text>
+    <text x="844" y="68" class="font-mono text-muted" font-size="10">real-time integrity telemetry</text>
+  </g>
+
+  <!-- Formula Footer -->
+  <g transform="translate(32, 608)">
+    <rect x="198" y="0" width="820" height="28" rx="14" class="pill-bg"/>
+    <text x="608" y="18" text-anchor="middle" class="font-mono text-secondary" font-size="11.2">
+      E2E = codebook_overhead + sender + retry + receiver + sidecar_decode  &#183;  tiktoken:cl100k_base
+    </text>
+  </g>
+</svg>

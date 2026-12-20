@@ -1,0 +1,434 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 660" width="1280" height="660" role="img" aria-labelledby="honesty-title honesty-desc">
+  <title id="honesty-title">The 14 Persistent Mega-Epics (A-N) and Brutal Honesty Ladder</title>
+  <desc id="honesty-desc">Dual-theme diagram of Fractalpus's 14 persistent Mega-Epics (A through N) grouped by scientific outcome: MEASURED_BENEFIT (I-2 BOED Autonomous Scientist, M-2 Salsa Memoization), LIVE_VERIFIED (A-3 Self-Hosting Dogfood, D Vitals and Board, E/F/G Federated, Shadow RSI, Collective IQ), and NEGATIVE / INCONCLUSIVE breakthroughs (J-3 Active Tablets, L-2 5-Topology Arena, H-2 Keyword Retrieval, K-2 1.0 Ceiling Trap), followed by the full A-N matrix strip and animated Honesty Ladder progression bar branching into negative_ledger.jsonl.</desc>
+
+  <defs>
+    <style><![CDATA[
+      :root {
+        --bg-base: #070b14;
+        --bg-elev: #0d1526;
+        --grid-line: rgba(56, 189, 248, 0.06);
+        --card-fill: #0f172a;
+        --subcard-fill: #0b1220;
+        --card-stroke: #1e293b;
+        --text-primary: #f1f5f9;
+        --text-secondary: #94a3b8;
+        --text-muted: #64748b;
+        --pill-bg: #0f172a;
+        --pill-stroke: #334155;
+        --badge-bg: rgba(14, 165, 233, 0.14);
+        --badge-stroke: rgba(56, 189, 248, 0.45);
+        --badge-text: #7dd3fc;
+        --track-bg: rgba(56, 189, 248, 0.16);
+        --accent-cyan: #22d3ee;
+        --accent-violet: #a78bfa;
+        --accent-emerald: #34d399;
+        --accent-amber: #fbbf24;
+        --accent-rose: #fb7185;
+        --tint-emerald: rgba(52, 211, 153, 0.12);
+        --tint-cyan: rgba(34, 211, 238, 0.12);
+        --tint-rose: rgba(251, 113, 133, 0.12);
+        --tint-amber: rgba(251, 191, 36, 0.12);
+        --tint-violet: rgba(167, 139, 250, 0.12);
+      }
+
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg-base: #f8fafc;
+          --bg-elev: #f1f5f9;
+          --grid-line: rgba(15, 23, 42, 0.055);
+          --card-fill: #ffffff;
+          --subcard-fill: #f8fafc;
+          --card-stroke: #cbd5e1;
+          --text-primary: #0f172a;
+          --text-secondary: #475569;
+          --text-muted: #64748b;
+          --pill-bg: #ffffff;
+          --pill-stroke: #cbd5e1;
+          --badge-bg: rgba(2, 132, 199, 0.08);
+          --badge-stroke: rgba(2, 132, 199, 0.35);
+          --badge-text: #0369a1;
+          --track-bg: rgba(14, 116, 144, 0.18);
+          --accent-cyan: #0891b2;
+          --accent-violet: #7c3aed;
+          --accent-emerald: #059669;
+          --accent-amber: #d97706;
+          --accent-rose: #e11d48;
+          --tint-emerald: rgba(5, 150, 105, 0.10);
+          --tint-cyan: rgba(8, 145, 178, 0.10);
+          --tint-rose: rgba(225, 29, 72, 0.09);
+          --tint-amber: rgba(217, 119, 6, 0.10);
+          --tint-violet: rgba(124, 58, 237, 0.09);
+        }
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg-base: #070b14;
+          --bg-elev: #0d1526;
+          --grid-line: rgba(56, 189, 248, 0.06);
+          --card-fill: #0f172a;
+          --subcard-fill: #0b1220;
+          --card-stroke: #1e293b;
+          --text-primary: #f1f5f9;
+          --text-secondary: #94a3b8;
+          --text-muted: #64748b;
+          --pill-bg: #0f172a;
+          --pill-stroke: #334155;
+          --badge-bg: rgba(14, 165, 233, 0.14);
+          --badge-stroke: rgba(56, 189, 248, 0.45);
+          --badge-text: #7dd3fc;
+          --track-bg: rgba(56, 189, 248, 0.16);
+          --accent-cyan: #22d3ee;
+          --accent-violet: #a78bfa;
+          --accent-emerald: #34d399;
+          --accent-amber: #fbbf24;
+          --accent-rose: #fb7185;
+          --tint-emerald: rgba(52, 211, 153, 0.12);
+          --tint-cyan: rgba(34, 211, 238, 0.12);
+          --tint-rose: rgba(251, 113, 133, 0.12);
+          --tint-amber: rgba(251, 191, 36, 0.12);
+          --tint-violet: rgba(167, 139, 250, 0.12);
+        }
+      }
+
+      .font-sans {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      }
+      .font-mono {
+        font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+      }
+
+      .bg-base { fill: var(--bg-base); }
+      .card-bg { fill: var(--card-fill); stroke: var(--card-stroke); stroke-width: 1.5; }
+      .subcard-bg { fill: var(--subcard-fill); stroke: var(--card-stroke); stroke-width: 1; }
+      .text-primary { fill: var(--text-primary); }
+      .text-secondary { fill: var(--text-secondary); }
+      .text-muted { fill: var(--text-muted); }
+      .pill-bg { fill: var(--pill-bg); stroke: var(--pill-stroke); stroke-width: 1.25; }
+      .badge-bg { fill: var(--badge-bg); stroke: var(--badge-stroke); stroke-width: 1.2; }
+      .badge-text { fill: var(--badge-text); }
+
+      .dash-flow {
+        stroke-dasharray: 7 5;
+        stroke-dashoffset: 0;
+        animation: hl-flow 1.8s linear infinite;
+      }
+      .pulse-dot {
+        animation: hl-pulse 2.4s ease-in-out infinite;
+      }
+      .pulse-dot-slow {
+        animation: hl-pulse 3.1s ease-in-out infinite;
+      }
+
+      @keyframes hl-flow {
+        from { stroke-dashoffset: 0; }
+        to { stroke-dashoffset: -24; }
+      }
+      @keyframes hl-pulse {
+        0%, 100% { opacity: 0.45; }
+        50% { opacity: 1; }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .dash-flow,
+        .pulse-dot,
+        .pulse-dot-slow {
+          animation: none;
+        }
+        .motion-only,
+        .motion-orb {
+          display: none;
+        }
+      }
+    ]]></style>
+
+    <pattern id="hl-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="var(--grid-line)" stroke-width="1"/>
+    </pattern>
+
+    <radialGradient id="hl-glow-tl" cx="12%" cy="10%" r="42%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="hl-glow-tr" cx="88%" cy="16%" r="40%">
+      <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#f43f5e" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="hl-glow-bc" cx="50%" cy="88%" r="45%">
+      <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="hl-ladder-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="30%" stop-color="#a78bfa"/>
+      <stop offset="60%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="1280" height="660" class="bg-base"/>
+  <rect x="0" y="0" width="1280" height="660" fill="url(#hl-grid)"/>
+  <rect x="0" y="0" width="1280" height="660" fill="url(#hl-glow-tl)"/>
+  <rect x="0" y="0" width="1280" height="660" fill="url(#hl-glow-tr)"/>
+  <rect x="0" y="0" width="1280" height="660" fill="url(#hl-glow-bc)"/>
+
+  <!-- Header -->
+  <g id="header">
+    <rect x="48" y="24" width="332" height="26" rx="13" class="badge-bg"/>
+    <circle cx="64" cy="37" r="4" fill="var(--accent-cyan)" class="pulse-dot"/>
+    <text x="76" y="41" class="font-mono badge-text" font-size="10.5" font-weight="700" letter-spacing="0.4">SCIENTIFIC RIGOR · 14 MEGA-EPICS (A–N)</text>
+
+    <text x="48" y="78" class="font-sans text-primary" font-size="27" font-weight="800" letter-spacing="-0.4">The 14 Persistent Mega-Epics (A–N) &amp; Brutal Honesty Ladder</text>
+    <text x="48" y="102" class="font-sans text-secondary" font-size="13.5">Preregistered statistical gates, live end-to-end receipts, and immutable negative ledgers — zero cherry-picking.</text>
+
+    <rect x="1034" y="24" width="198" height="26" rx="13" class="pill-bg"/>
+    <circle cx="1050" cy="37" r="4" fill="var(--accent-emerald)" class="pulse-dot-slow"/>
+    <text x="1062" y="41" class="font-mono text-secondary" font-size="10.5" font-weight="600">IMMUTABLE LEDGER ACTIVE</text>
+  </g>
+
+  <!-- Column 1: MEASURED_BENEFIT -->
+  <g id="col-measured">
+    <rect x="48" y="122" width="380" height="346" rx="14" class="card-bg"/>
+    <rect x="48" y="122" width="380" height="4" rx="2" fill="var(--accent-emerald)"/>
+
+    <circle cx="70" cy="152" r="5" fill="var(--accent-emerald)" class="pulse-dot"/>
+    <text x="84" y="156" class="font-mono" fill="var(--accent-emerald)" font-size="12.5" font-weight="700" letter-spacing="0.5">MEASURED_BENEFIT</text>
+    <rect x="336" y="140" width="76" height="22" rx="11" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1"/>
+    <text x="374" y="155" text-anchor="middle" class="font-mono" fill="var(--accent-emerald)" font-size="10.5" font-weight="700">2 EPICS</text>
+
+    <!-- I-2 -->
+    <rect x="64" y="176" width="348" height="114" rx="10" class="subcard-bg"/>
+    <rect x="78" y="190" width="44" height="22" rx="6" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1"/>
+    <text x="100" y="205" text-anchor="middle" class="font-mono" fill="var(--accent-emerald)" font-size="11" font-weight="700">I-2</text>
+    <text x="132" y="206" class="font-sans text-primary" font-size="14" font-weight="700">BOED Autonomous Scientist</text>
+    <text x="78" y="232" class="font-mono" fill="var(--accent-emerald)" font-size="12" font-weight="700">90.0% vs 76.7% passive</text>
+    <text x="78" y="253" class="font-mono text-secondary" font-size="11.5">Holm p = 0.0215 · -15.9% queries</text>
+    <text x="78" y="274" class="font-sans text-muted" font-size="11.5">Optimal experiment design beats passive sampling</text>
+
+    <!-- M-2 -->
+    <rect x="64" y="302" width="348" height="106" rx="10" class="subcard-bg"/>
+    <rect x="78" y="316" width="44" height="22" rx="6" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1"/>
+    <text x="100" y="331" text-anchor="middle" class="font-mono" fill="var(--accent-emerald)" font-size="11" font-weight="700">M-2</text>
+    <text x="132" y="332" class="font-sans text-primary" font-size="14" font-weight="700">Salsa Memoization</text>
+    <text x="78" y="359" class="font-mono" fill="var(--accent-emerald)" font-size="16" font-weight="800">46.52x speedup</text>
+    <text x="78" y="381" class="font-sans text-secondary" font-size="12">Incremental recomputation across repeated</text>
+    <text x="78" y="397" class="font-sans text-secondary" font-size="12">graph evaluations without stale cache drift</text>
+
+    <!-- Bottom Tag -->
+    <rect x="64" y="422" width="348" height="30" rx="8" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1" stroke-opacity="0.6"/>
+    <text x="238" y="441" text-anchor="middle" class="font-mono" fill="var(--accent-emerald)" font-size="11" font-weight="700">Statistical win + held-out delta</text>
+  </g>
+
+  <!-- Column 2: LIVE_VERIFIED -->
+  <g id="col-live">
+    <rect x="450" y="122" width="380" height="346" rx="14" class="card-bg"/>
+    <rect x="450" y="122" width="380" height="4" rx="2" fill="var(--accent-cyan)"/>
+
+    <circle cx="472" cy="152" r="5" fill="var(--accent-cyan)" class="pulse-dot-slow"/>
+    <text x="486" y="156" class="font-mono" fill="var(--accent-cyan)" font-size="12.5" font-weight="700" letter-spacing="0.5">LIVE_VERIFIED</text>
+    <rect x="738" y="140" width="76" height="22" rx="11" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1"/>
+    <text x="776" y="155" text-anchor="middle" class="font-mono" fill="var(--accent-cyan)" font-size="10.5" font-weight="700">5 EPICS</text>
+
+    <!-- A-3 -->
+    <rect x="466" y="176" width="348" height="72" rx="10" class="subcard-bg"/>
+    <rect x="480" y="189" width="44" height="22" rx="6" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1"/>
+    <text x="502" y="204" text-anchor="middle" class="font-mono" fill="var(--accent-cyan)" font-size="11" font-weight="700">A-3</text>
+    <text x="534" y="205" class="font-sans text-primary" font-size="13.5" font-weight="700">Live Self-Hosting Dogfood</text>
+    <text x="480" y="232" class="font-mono" fill="var(--accent-cyan)" font-size="11.5" font-weight="600">6/6 stages ok · 1.093ms hook latency</text>
+
+    <!-- D -->
+    <rect x="466" y="258" width="348" height="68" rx="10" class="subcard-bg"/>
+    <rect x="480" y="271" width="32" height="22" rx="6" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1"/>
+    <text x="496" y="286" text-anchor="middle" class="font-mono" fill="var(--accent-cyan)" font-size="11" font-weight="700">D</text>
+    <text x="522" y="287" class="font-sans text-primary" font-size="13.5" font-weight="700">Vitals &amp; Board</text>
+    <text x="480" y="311" class="font-mono text-secondary" font-size="11.5">0 P0 / 0 alarms · live telemetry health</text>
+
+    <!-- E / F / G -->
+    <rect x="466" y="336" width="348" height="72" rx="10" class="subcard-bg"/>
+    <rect x="480" y="349" width="66" height="22" rx="6" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1"/>
+    <text x="513" y="364" text-anchor="middle" class="font-mono" fill="var(--accent-cyan)" font-size="11" font-weight="700">E / F / G</text>
+    <text x="556" y="365" class="font-sans text-primary" font-size="13.5" font-weight="700">Federated · RSI · CIQ</text>
+    <text x="480" y="392" class="font-sans text-secondary" font-size="10.5">Federated (E) · Shadow RSI (F) · Collective IQ (G)</text>
+
+    <!-- Bottom Tag -->
+    <rect x="466" y="422" width="348" height="30" rx="8" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1" stroke-opacity="0.6"/>
+    <text x="640" y="441" text-anchor="middle" class="font-mono" fill="var(--accent-cyan)" font-size="11" font-weight="700">End-to-end live integration receipt</text>
+  </g>
+
+  <!-- Column 3: NEGATIVE / INCONCLUSIVE -->
+  <g id="col-negative">
+    <rect x="852" y="122" width="380" height="346" rx="14" class="card-bg"/>
+    <rect x="852" y="122" width="380" height="4" rx="2" fill="var(--accent-rose)"/>
+
+    <circle cx="874" cy="152" r="5" fill="var(--accent-rose)" class="pulse-dot"/>
+    <text x="888" y="156" class="font-mono" fill="var(--accent-rose)" font-size="12" font-weight="700" letter-spacing="0.4">NEGATIVE / INCONCLUSIVE</text>
+    <rect x="1140" y="140" width="76" height="22" rx="11" fill="var(--tint-rose)" stroke="var(--accent-rose)" stroke-width="1"/>
+    <text x="1178" y="155" text-anchor="middle" class="font-mono" fill="var(--accent-rose)" font-size="10.5" font-weight="700">4 EPICS</text>
+
+    <!-- J-3 -->
+    <rect x="868" y="176" width="348" height="68" rx="10" class="subcard-bg"/>
+    <rect x="882" y="187" width="44" height="20" rx="6" fill="var(--tint-rose)" stroke="var(--accent-rose)" stroke-width="1"/>
+    <text x="904" y="201" text-anchor="middle" class="font-mono" fill="var(--accent-rose)" font-size="10.5" font-weight="700">J-3</text>
+    <text x="936" y="202" class="font-sans text-primary" font-size="13" font-weight="700">Active Tablets</text>
+    <text x="882" y="222" class="font-mono" fill="var(--accent-rose)" font-size="11" font-weight="600">1/24 = 4.17% · Double Premature Closure</text>
+    <text x="882" y="237" class="font-sans text-secondary" font-size="11">6/12 Budget Cannibalization caught</text>
+
+    <!-- L-2 -->
+    <rect x="868" y="252" width="348" height="68" rx="10" class="subcard-bg"/>
+    <rect x="882" y="263" width="44" height="20" rx="6" fill="var(--tint-amber)" stroke="var(--accent-amber)" stroke-width="1"/>
+    <text x="904" y="277" text-anchor="middle" class="font-mono" fill="var(--accent-amber)" font-size="10.5" font-weight="700">L-2</text>
+    <text x="936" y="278" class="font-sans text-primary" font-size="13" font-weight="700">5-Topology Arena</text>
+    <text x="882" y="298" class="font-mono text-secondary" font-size="10.8">90 paired trials · 75–77% Flat-Peer Coord Tax</text>
+    <text x="882" y="313" class="font-mono" fill="var(--accent-amber)" font-size="10.8" font-weight="600">→ [0.25, 0.65] Pre-Freeze Calibration Law</text>
+
+    <!-- H-2 -->
+    <rect x="868" y="328" width="348" height="44" rx="10" class="subcard-bg"/>
+    <rect x="882" y="340" width="44" height="20" rx="6" fill="var(--tint-rose)" stroke="var(--accent-rose)" stroke-width="1"/>
+    <text x="904" y="354" text-anchor="middle" class="font-mono" fill="var(--accent-rose)" font-size="10.5" font-weight="700">H-2</text>
+    <text x="936" y="354" class="font-sans text-primary" font-size="12.5" font-weight="700">Keyword Retrieval</text>
+    <text x="1062" y="354" class="font-sans text-secondary" font-size="10.2">Negative vs baseline</text>
+
+    <!-- K-2 -->
+    <rect x="868" y="380" width="348" height="44" rx="10" class="subcard-bg"/>
+    <rect x="882" y="392" width="44" height="20" rx="6" fill="var(--tint-amber)" stroke="var(--accent-amber)" stroke-width="1"/>
+    <text x="904" y="406" text-anchor="middle" class="font-mono" fill="var(--accent-amber)" font-size="10.5" font-weight="700">K-2</text>
+    <text x="936" y="406" class="font-sans text-primary" font-size="12.5" font-weight="700">1.0 Ceiling Trap</text>
+    <text x="1054" y="406" class="font-sans text-secondary" font-size="10.2">Saturated metric retired</text>
+
+    <!-- Bottom Tag -->
+    <rect x="868" y="432" width="348" height="22" rx="6" fill="var(--tint-rose)" stroke="var(--accent-rose)" stroke-width="1" stroke-opacity="0.5"/>
+    <text x="1042" y="447" text-anchor="middle" class="font-mono" fill="var(--accent-rose)" font-size="10" font-weight="700">Breakthroughs: failures converted into design laws</text>
+  </g>
+
+  <!-- Full A-N Mega-Epic Matrix Strip -->
+  <g id="matrix-strip">
+    <rect x="48" y="486" width="1184" height="76" rx="12" class="card-bg"/>
+    <text x="70" y="508" class="font-mono text-secondary" font-size="10.5" font-weight="700" letter-spacing="0.5">FULL A–N MEGA-EPIC MATRIX (14 PERSISTENT TRACKS)</text>
+
+    <!-- Legend -->
+    <rect x="758" y="497" width="8" height="8" rx="2" fill="var(--accent-emerald)"/>
+    <text x="772" y="505" class="font-sans text-secondary" font-size="10.5">Measured</text>
+    <rect x="840" y="497" width="8" height="8" rx="2" fill="var(--accent-cyan)"/>
+    <text x="854" y="505" class="font-sans text-secondary" font-size="10.5">Live Verified</text>
+    <rect x="938" y="497" width="8" height="8" rx="2" fill="var(--accent-rose)"/>
+    <text x="952" y="505" class="font-sans text-secondary" font-size="10.5">Negative / Inconcl.</text>
+    <rect x="1072" y="497" width="8" height="8" rx="2" fill="none" stroke="var(--accent-violet)" stroke-width="1.5"/>
+    <text x="1086" y="505" class="font-sans text-secondary" font-size="10.5">Pool / Active Wave</text>
+
+    <!-- 14 Tiles: width=74, gap=8, start x=70 -->
+    <!-- A: Cyan -->
+    <rect x="70" y="518" width="74" height="34" rx="7" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1.2"/>
+    <text x="107" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-cyan)" font-size="12" font-weight="800">A</text>
+    <text x="107" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">Dogfood</text>
+
+    <!-- B: Violet outline -->
+    <rect x="152" y="518" width="74" height="34" rx="7" fill="var(--tint-violet)" stroke="var(--accent-violet)" stroke-width="1.2" stroke-dasharray="3 2"/>
+    <text x="189" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-violet)" font-size="12" font-weight="800">B</text>
+    <text x="189" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">CUL Pool</text>
+
+    <!-- C: Violet outline -->
+    <rect x="234" y="518" width="74" height="34" rx="7" fill="var(--tint-violet)" stroke="var(--accent-violet)" stroke-width="1.2" stroke-dasharray="3 2"/>
+    <text x="271" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-violet)" font-size="12" font-weight="800">C</text>
+    <text x="271" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">FractalWire</text>
+
+    <!-- D: Cyan -->
+    <rect x="316" y="518" width="74" height="34" rx="7" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1.2"/>
+    <text x="353" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-cyan)" font-size="12" font-weight="800">D</text>
+    <text x="353" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">Vitals</text>
+
+    <!-- E: Cyan -->
+    <rect x="398" y="518" width="74" height="34" rx="7" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1.2"/>
+    <text x="435" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-cyan)" font-size="12" font-weight="800">E</text>
+    <text x="435" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">Federated</text>
+
+    <!-- F: Cyan -->
+    <rect x="480" y="518" width="74" height="34" rx="7" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1.2"/>
+    <text x="517" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-cyan)" font-size="12" font-weight="800">F</text>
+    <text x="517" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">Shadow RSI</text>
+
+    <!-- G: Cyan -->
+    <rect x="562" y="518" width="74" height="34" rx="7" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1.2"/>
+    <text x="599" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-cyan)" font-size="12" font-weight="800">G</text>
+    <text x="599" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">CIQ</text>
+
+    <!-- H: Rose -->
+    <rect x="644" y="518" width="74" height="34" rx="7" fill="var(--tint-rose)" stroke="var(--accent-rose)" stroke-width="1.2"/>
+    <text x="681" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-rose)" font-size="12" font-weight="800">H</text>
+    <text x="681" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">Retrieval</text>
+
+    <!-- I: Emerald -->
+    <rect x="726" y="518" width="74" height="34" rx="7" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1.4"/>
+    <text x="763" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-emerald)" font-size="12" font-weight="800">I</text>
+    <text x="763" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">BOED</text>
+
+    <!-- J: Rose -->
+    <rect x="808" y="518" width="74" height="34" rx="7" fill="var(--tint-rose)" stroke="var(--accent-rose)" stroke-width="1.2"/>
+    <text x="845" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-rose)" font-size="12" font-weight="800">J</text>
+    <text x="845" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">Tablets</text>
+
+    <!-- K: Amber -->
+    <rect x="890" y="518" width="74" height="34" rx="7" fill="var(--tint-amber)" stroke="var(--accent-amber)" stroke-width="1.2"/>
+    <text x="927" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-amber)" font-size="12" font-weight="800">K</text>
+    <text x="927" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">Ceiling</text>
+
+    <!-- L: Amber -->
+    <rect x="972" y="518" width="74" height="34" rx="7" fill="var(--tint-amber)" stroke="var(--accent-amber)" stroke-width="1.2"/>
+    <text x="1009" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-amber)" font-size="12" font-weight="800">L</text>
+    <text x="1009" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">5-Topo</text>
+
+    <!-- M: Emerald -->
+    <rect x="1054" y="518" width="74" height="34" rx="7" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1.4"/>
+    <text x="1091" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-emerald)" font-size="12" font-weight="800">M</text>
+    <text x="1091" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">Salsa</text>
+
+    <!-- N: Violet outline -->
+    <rect x="1136" y="518" width="74" height="34" rx="7" fill="var(--tint-violet)" stroke="var(--accent-violet)" stroke-width="1.2" stroke-dasharray="3 2"/>
+    <text x="1173" y="534" text-anchor="middle" class="font-mono" fill="var(--accent-violet)" font-size="12" font-weight="800">N</text>
+    <text x="1173" y="546" text-anchor="middle" class="font-sans text-secondary" font-size="8.5">Active Wave</text>
+  </g>
+
+  <!-- Animated Footer Callout: Honesty Ladder Progression Strip -->
+  <g id="honesty-footer">
+    <rect x="48" y="580" width="1184" height="54" rx="12" class="card-bg"/>
+
+    <!-- Animated connector line across rungs -->
+    <line x1="120" y1="607" x2="730" y2="607" stroke="url(#hl-ladder-grad)" stroke-width="2" class="dash-flow"/>
+
+    <!-- Pulse orb along ladder -->
+    <circle r="4" fill="var(--accent-emerald)" class="motion-orb">
+      <animateMotion dur="4.2s" repeatCount="indefinite" path="M 120 607 L 730 607"/>
+    </circle>
+
+    <!-- Rung pills -->
+    <rect x="66" y="593" width="102" height="28" rx="14" class="pill-bg"/>
+    <text x="117" y="611" text-anchor="middle" class="font-mono text-secondary" font-size="10.5" font-weight="700">INTENDED</text>
+
+    <rect x="190" y="593" width="122" height="28" rx="14" class="pill-bg"/>
+    <text x="251" y="611" text-anchor="middle" class="font-mono text-secondary" font-size="10.5" font-weight="700">IMPLEMENTED</text>
+
+    <rect x="334" y="593" width="90" height="28" rx="14" class="pill-bg" stroke="var(--accent-violet)"/>
+    <text x="379" y="611" text-anchor="middle" class="font-mono" fill="var(--accent-violet)" font-size="10.5" font-weight="700">TESTED</text>
+
+    <rect x="446" y="593" width="132" height="28" rx="14" fill="var(--card-fill)"/>
+    <rect x="446" y="593" width="132" height="28" rx="14" fill="var(--tint-cyan)" stroke="var(--accent-cyan)" stroke-width="1.2"/>
+    <text x="512" y="611" text-anchor="middle" class="font-mono" fill="var(--accent-cyan)" font-size="10.5" font-weight="700">LIVE_VERIFIED</text>
+
+    <rect x="600" y="593" width="160" height="28" rx="14" fill="var(--card-fill)"/>
+    <rect x="600" y="593" width="160" height="28" rx="14" fill="var(--tint-emerald)" stroke="var(--accent-emerald)" stroke-width="1.4"/>
+    <text x="680" y="611" text-anchor="middle" class="font-mono" fill="var(--accent-emerald)" font-size="10.5" font-weight="700">MEASURED_BENEFIT</text>
+
+    <!-- Branch divider -->
+    <line x1="782" y1="590" x2="782" y2="624" stroke="var(--card-stroke)" stroke-width="1.5"/>
+
+    <!-- Branch to negative_ledger.jsonl -->
+    <rect x="802" y="593" width="204" height="28" rx="14" fill="var(--tint-rose)" stroke="var(--accent-rose)" stroke-width="1.2"/>
+    <text x="904" y="611" text-anchor="middle" class="font-mono" fill="var(--accent-rose)" font-size="10.5" font-weight="700">NEGATIVE / INCONCLUSIVE</text>
+
+    <line x1="1008" y1="607" x2="1034" y2="607" stroke="var(--accent-amber)" stroke-width="1.8" class="dash-flow"/>
+    <rect x="1036" y="593" width="178" height="28" rx="14" fill="var(--tint-amber)" stroke="var(--accent-amber)" stroke-width="1.2"/>
+    <text x="1125" y="611" text-anchor="middle" class="font-mono" fill="var(--accent-amber)" font-size="10.5" font-weight="700">negative_ledger.jsonl</text>
+  </g>
+</svg>

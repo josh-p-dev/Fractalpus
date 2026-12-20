@@ -433,7 +433,7 @@ class TestOrgVitalsMetaRsi(unittest.TestCase):
         """P0-B / #33: all 4 HUMAN_INTERVENTION_LEDGER entries reference real files and tests."""
         org_vitals = _import_org_vitals()
         ledger = org_vitals.HUMAN_INTERVENTION_LEDGER
-        self.assertEqual(len(ledger), 4)
+        self.assertEqual(len(ledger), 5)
         required = {"id", "human_evidence", "org_observable_source", "detector_test"}
         for entry in ledger:
             self.assertTrue(required.issubset(entry.keys()), msg=f"entry={entry}")

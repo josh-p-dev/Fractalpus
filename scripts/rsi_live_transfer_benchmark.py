@@ -302,8 +302,14 @@ def scan_for_leakage(target: str | Path) -> list[dict[str, str]]:
     if isinstance(target, Path):
         path = target
     else:
+        if "\n" in target or "\r" in target or "\x00" in target or len(target) > 1024:
+            return _scan_text(target, "<text>")
         maybe_path = Path(target)
-        if maybe_path.exists():
+        try:
+            exists = maybe_path.exists()
+        except OSError:
+            return _scan_text(target, "<text>")
+        if exists:
             path = maybe_path
         else:
             return _scan_text(target, "<text>")
@@ -1265,6 +1271,18 @@ def _get_oracle_dir(trial_dir: Path, work_root: Path | None, oracle_root: str | 
     return odir
 
 
+def _make_safe_trial_tempdir(case_id: str, max_attempts: int = 64) -> Path:
+    """Create an isolated trial temp dir whose basename passes leakage scanning."""
+    for _ in range(max_attempts):
+        candidate = Path(tempfile.mkdtemp(prefix=f"{case_id}_")).resolve()
+        if not _scan_text(candidate.name, f"<dirname:{candidate.name}>"):
+            return candidate
+        candidate.rmdir()
+    raise RuntimeError(
+        f"Unable to allocate leakage-free temp directory for {case_id!r} after {max_attempts} attempts"
+    )
+
+
 def materialize_trial(
     task_id: str,
     arm: str,
@@ -1289,7 +1307,7 @@ def materialize_trial(
         trial_dir = resolved_work_root / case_id
         trial_dir.mkdir(parents=True, exist_ok=False)
     else:
-        trial_dir = Path(tempfile.mkdtemp(prefix=f"{case_id}_")).resolve()
+        trial_dir = _make_safe_trial_tempdir(case_id)
         _validate_isolated_dir(trial_dir)
 
     spec = _build_task_spec(task_id, case_id)

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -280,6 +282,103 @@ def test_leakage_scanner_no_false_positives_on_benign_words() -> None:
     benign = "Please calculate the particular guide value carefully."
     assert bench.scan_for_leakage(benign) == []
     bench.assert_no_leakage(benign)
+
+
+def test_leakage_scanner_long_multiline_and_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _raise_ename_too_long(self: Path) -> bool:
+        raise OSError(63, "File name too long")
+
+    monkeypatch.setattr(Path, "exists", _raise_ename_too_long)
+
+    benign_long = ("Please verify the current record details.\n" * 40).strip()
+    assert len(benign_long) > 1200
+    assert bench.scan_for_leakage(benign_long) == []
+    bench.assert_no_leakage(benign_long)
+
+    leaking_long = f"{benign_long}\nCheck B901 before dispatch."
+    assert len(leaking_long) > 1200
+    findings = bench.scan_for_leakage(leaking_long)
+    assert len(findings) >= 1
+    with pytest.raises(ValueError):
+        bench.assert_no_leakage(leaking_long)
+
+
+def test_leakage_scanner_short_text_oserror_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _raise_ename_too_long(self: Path) -> bool:
+        raise OSError(63, "File name too long")
+
+    monkeypatch.setattr(Path, "exists", _raise_ename_too_long)
+
+    benign_short = "Check record before dispatch."
+    assert bench.scan_for_leakage(benign_short) == []
+
+    leaking_short = "Check B901 before dispatch."
+    assert len(bench.scan_for_leakage(leaking_short)) >= 1
+
+
+def test_leakage_scanner_null_byte_skips_path_exists(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fail_if_called(self: Path) -> bool:
+        raise AssertionError("Path.exists() should not be called for text containing NUL byte")
+
+    monkeypatch.setattr(Path, "exists", _fail_if_called)
+
+    benign_nul = "Check record\x00before dispatch."
+    assert bench.scan_for_leakage(benign_nul) == []
+
+    leaking_nul = "Check B901\x00before dispatch."
+    assert len(bench.scan_for_leakage(leaking_nul)) >= 1
+
+
+def test_materialize_trial_retries_mkdtemp_on_leakage_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case_call_count = 0
+    other_call_count = 0
+    bad_dir: Path | None = None
+    good_dir: Path | None = None
+    created_dirs: list[Path] = []
+
+    def _fake_mkdtemp(suffix: str = "", prefix: str = "tmp", dir: Any = None) -> str:
+        nonlocal case_call_count, other_call_count, bad_dir, good_dir
+        if prefix.startswith("case_"):
+            case_call_count += 1
+            if case_call_count == 1:
+                target = tmp_path / f"{prefix}t1_abcde{suffix}"
+                bad_dir = target
+            elif case_call_count == 2:
+                target = tmp_path / f"{prefix}zzzzz{suffix}"
+                good_dir = target
+            else:
+                target = tmp_path / f"{prefix}fallback_{case_call_count}{suffix}"
+        else:
+            other_call_count += 1
+            target = tmp_path / f"{prefix}other_{other_call_count}{suffix}"
+        target.mkdir(parents=True, exist_ok=False)
+        created_dirs.append(target)
+        return str(target)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", _fake_mkdtemp)
+
+    trial_dir: Path | None = None
+    oracle_dir: Path | None = None
+    try:
+        trial_dir = bench.materialize_trial("T1_webhook_tenant_rebind", "fresh_control", work_root=None)
+        oracle_dir = bench._ORACLE_REGISTRY.get(str(trial_dir.resolve()))
+        assert case_call_count >= 2
+        assert bad_dir is not None and good_dir is not None
+        assert trial_dir == good_dir.resolve()
+        assert not bad_dir.exists()
+        bench.assert_no_leakage(trial_dir)
+    finally:
+        if trial_dir is not None:
+            popped = bench._ORACLE_REGISTRY.pop(str(trial_dir.resolve()), None)
+            if popped is not None:
+                oracle_dir = popped
+            shutil.rmtree(trial_dir, ignore_errors=True)
+        if oracle_dir is not None:
+            shutil.rmtree(oracle_dir, ignore_errors=True)
+        for d in created_dirs:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

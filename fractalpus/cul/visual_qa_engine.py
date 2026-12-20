@@ -36,6 +36,7 @@ from fractalpus.cul.errors import (
     TerminalUIError,
 )
 from fractalpus.cul.modality_router import CulModalityRouter, CulTier
+from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid, make_jev_vision_handler
 from fractalpus.cul.native_bridge import NativeBridge, normalize_origin
 from fractalpus.cul.pool_scheduler import PoolScheduler
 from scripts import jev_tile_search
@@ -1110,6 +1111,9 @@ class VisualQaEngine:
         tier0_2_slots: int = 128,
         tier3_vision_slots: int = 8,
         tile_cache_dir: str | Path | None = None,
+        vision_mode: str = "jev-pyramid",
+        vision_pyramid: JevVisualPyramid | None = None,
+        default_image_path: bytes | str | Path | None = None,
     ) -> None:
         self.db_path = db_path
         self.trace_path = Path(trace_path) if trace_path is not None else None
@@ -1117,6 +1121,13 @@ class VisualQaEngine:
         self.cul_cli_bin = cul_cli_bin
         self.paid_budget_usd = float(paid_budget_usd)
         self.tile_cache_path = _resolve_tile_cache_path(db_path, tile_cache_dir)
+        self.vision_mode = str(vision_mode)
+        self.vision_pyramid = (
+            vision_pyramid
+            if vision_pyramid is not None
+            else (JevVisualPyramid() if self.vision_mode == "jev-pyramid" else None)
+        )
+        self.default_image_path = default_image_path
 
         effective_t02 = max(100, int(tier0_2_slots))
         self.element_store = ElementStore(db_path)
@@ -1201,14 +1212,44 @@ class VisualQaEngine:
             )
         return {"tier": 2, "query": query, "ok": True}
 
-    @staticmethod
     def _handle_tier3(
+        self,
         query: str,
-        _origin: str,
-        _route_pattern: str,
-        _viewport_hash: str,
-        _params: dict[str, Any],
+        origin: str,
+        route_pattern: str,
+        viewport_hash: str,
+        params: dict[str, Any],
     ) -> dict[str, Any]:
+        _assert_kill_switch_clear(self.kill_switch_path)
+        if self.vision_mode == "jev-pyramid" or self.vision_pyramid is not None:
+            image_path = (
+                params.get("image_path")
+                or params.get("screenshot_path")
+                or params.get("default_image_path")
+                or self.default_image_path
+            )
+            if image_path is None:
+                return {
+                    "tier": 3,
+                    "query": query,
+                    "escalated": True,
+                    "abstained": True,
+                    "abstain_reason": "missing_image_path",
+                    "answered_model": None,
+                    "cache_written": False,
+                }
+            pyramid = self.vision_pyramid if self.vision_pyramid is not None else JevVisualPyramid()
+            handler = make_jev_vision_handler(
+                pyramid,
+                element_store=self.element_store,
+                default_image_path=self.default_image_path,
+                raise_on_budget=False,
+                writeback_tier0=True,
+            )
+            result = handler(query, origin, route_pattern, viewport_hash, params)
+            result["tier"] = 3
+            result["escalated"] = True
+            return result
         return {"tier": 3, "query": query, "escalated": True}
 
     def _ensure_query_pool_warmed(self) -> None:
@@ -1353,6 +1394,9 @@ class VisualQaEngine:
                 if res.selected_tier is not None and int(res.selected_tier) in (0, 1, 2, 3):
                     selected = int(res.selected_tier)
                     zero_dollar_local = selected in (0, 1, 2) and assertion_passed
+                elif res.stats.tier3_calls > 0:
+                    selected = 3
+                    abstained = True
                 else:
                     abstained = True
             except BudgetExhaustedError:

@@ -181,6 +181,8 @@ Fractalpus `v1.10.0` exposes **25 top-level `fractalpus` commands**. Always invo
 | `fractalpus vitals` | `[--assert-live] [--strict-advisory] [--json] [--repo-root <path>] [--config <path>]` | Organizational vitals, anti-dormancy, and `borax_stub_audit` checker with `--assert-live` enforcement (`CRITICAL` alarm on `p0_count > 0`), backed by `scripts/org_vitals.py` ([`docs/META_RSI_VITALS.md`](META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](borax_anti_stub_enforcer.md)) |
 | `fractalpus watch` | `<subcmd> [options]` | Standing evidence watch and idempotent wake CLI backed by `jev_watch` ([`docs/wave11_cli.md`](wave11_cli.md)) |
 | `fractalpus wire` | `protocol`, `bridge` | Run wire protocol (`wire_protocol`) or shadow fleet bridge (`wire_fleet_bridge`) commands |
+| `fractalpus quorum` | `[--json]` | Run quorum consensus and voting checks |
+| `fractalpus shadow-rsi` | `[--json]` | Run shadow RSI cycle and telemetry checks |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](wave11_cli.md)).
 

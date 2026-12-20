@@ -297,6 +297,8 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `fractalpus vitals` | `[--assert-live]`, `[--strict-advisory]`, `[--json]`, `[--repo-root <path>]`, `[--config <path>]` | Organizational vitals, anti-dormancy, and `borax_stub_audit` checker (`--assert-live` emits `CRITICAL` on `p0_count > 0`) ([`docs/META_RSI_VITALS.md`](docs/META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](docs/borax_anti_stub_enforcer.md)) |
 | `fractalpus watch` | `<subcmd>` | Standing evidence watch and idempotent wake CLI backed by `jev_watch` |
 | `fractalpus wire` | `protocol`, `bridge` | Run wire protocol (`wire_protocol`) or shadow fleet bridge (`wire_fleet_bridge`) commands |
+| `fractalpus quorum` | `[--json]` | Run quorum consensus and voting checks |
+| `fractalpus shadow-rsi` | `[--json]` | Run shadow RSI cycle and telemetry checks |
 
 ### Self-Contained Packaging
 `fractalpus-1.10.0-py3-none-any.whl` is a zero-dependency wheel bundling `_plugin_root/` and `share/fractalpus/` (including `share/fractalpus/assets/logo.svg`).

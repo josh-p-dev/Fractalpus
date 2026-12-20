@@ -122,9 +122,11 @@ class TestCrosscheckCliParsing(unittest.TestCase):
     def test_defaults(self) -> None:
         parser = merge_train.build_parser()
         args = parser.parse_args(["run", "--branches", "a", "b"])
-        self.assertFalse(args.crosscheck)
-        self.assertEqual(args.crosscheck_policy, "advisory")
+        self.assertIsNone(args.crosscheck)
+        self.assertIsNone(args.crosscheck_policy)
         self.assertIsNone(args.crosscheck_cmd)
+        no_cc_args = parser.parse_args(["run", "--branches", "a", "b", "--no-crosscheck"])
+        self.assertIs(no_cc_args.crosscheck, False)
 
     def test_explicit_flags(self) -> None:
         parser = merge_train.build_parser()
@@ -171,9 +173,22 @@ class TestCrosscheckReceiptAndPolicies(unittest.TestCase):
         self.assertTrue(EXPECTED_BASE_RECEIPT_KEYS.issubset(receipt.keys()))
         self.assertEqual(receipt["status"], "pass")
         self.assertIsInstance(receipt["crosscheck_result"], dict)
-        self.assertFalse(receipt["crosscheck_result"]["enabled"])
-        self.assertEqual(receipt["crosscheck_result"]["verdict"], "skipped")
-        self.assertEqual(receipt["crosscheck_result"]["policy"], "advisory")
+        self.assertIs(receipt["crosscheck_result"]["enabled"], True)
+        self.assertEqual(receipt["crosscheck_result"]["policy"], "gate_p0")
+
+        receipt_opt_out = merge_train.run_merge_train(
+            branches=["feat-a", "feat-b"],
+            base="main",
+            test_cmd="",
+            repo_root=self.repo,
+            worktree_root=self.wt_root,
+            crosscheck=False,
+        )
+        self.assertTrue(EXPECTED_BASE_RECEIPT_KEYS.issubset(receipt_opt_out.keys()))
+        self.assertEqual(receipt_opt_out["status"], "pass")
+        self.assertIsInstance(receipt_opt_out["crosscheck_result"], dict)
+        self.assertIs(receipt_opt_out["crosscheck_result"]["enabled"], False)
+        self.assertEqual(receipt_opt_out["crosscheck_result"]["verdict"], "skipped")
 
     def test_advisory_policy_never_fails_on_non_clean_verdicts(self) -> None:
         for verdict in NON_CLEAN_VERDICTS:

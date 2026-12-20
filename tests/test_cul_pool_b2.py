@@ -1,0 +1,625 @@
+from __future__ import annotations
+
+import builtins
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fractalpus.cul_pool import (
+    BACKEND_HEADLESS_BROWSER_CDP,
+    BACKEND_LOCAL_DESKTOP_EXCLUSIVE,
+    BACKEND_VIRTUAL_DISPLAY_CONTAINER,
+    BackendHandle,
+    CulSessionPool,
+    ExclusiveLeaseContentionError,
+    FencingViolationError,
+    HeadlessBrowserCdpDriver,
+    KillSwitchTrippedError,
+    LocalDesktopExclusiveDriver,
+    PoolCapacityError,
+    SessionLease,
+    VirtualDisplayContainerDriver,
+)
+
+REQUIRED_TELEMETRY_KEYS = {
+    "timestamp_utc",
+    "session_id",
+    "agent_id",
+    "backend",
+    "fencing_token",
+    "action_kind",
+    "latency_ms",
+    "abstained",
+    "kill_switch_checked",
+    "isolation_verified",
+    "revoked",
+    "error",
+}
+
+
+class _FakeClock:
+    def __init__(self, initial: float = 100.0) -> None:
+        self._now = float(initial)
+        self._lock = threading.Lock()
+
+    def __call__(self) -> float:
+        with self._lock:
+            return self._now
+
+    def advance(self, seconds: float) -> float:
+        with self._lock:
+            self._now += seconds
+            return self._now
+
+
+class _TrackingDriver:
+    """Thin wrapper around a real driver to verify handle closure on teardown."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.allocated: list[BackendHandle] = []
+        self.closed_count = 0
+        self._lock = threading.Lock()
+
+    @property
+    def name(self) -> str:
+        return self._inner.name
+
+    @property
+    def max_concurrency(self) -> int:
+        return self._inner.max_concurrency
+
+    @property
+    def physical_cursor_shared(self) -> bool:
+        return self._inner.physical_cursor_shared
+
+    def allocate(self, session_id: str, agent_id: str) -> BackendHandle:
+        handle = self._inner.allocate(session_id, agent_id)
+        with self._lock:
+            self.allocated.append(handle)
+        return handle
+
+    def execute(
+        self,
+        handle: BackendHandle,
+        action_kind: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self._inner.execute(handle, action_kind, payload)
+
+    def close_handle(self, handle: BackendHandle) -> None:
+        self._inner.close_handle(handle)
+        with self._lock:
+            self.closed_count += 1
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [json.loads(line) for line in lines]
+
+
+def _make_pool(
+    tmp_path: Path,
+    *,
+    drivers: list[Any] | None = None,
+    default_ttl_sec: float = 30.0,
+    clock_monotonic: Any = None,
+) -> tuple[CulSessionPool, Path, Path]:
+    kill_switch_path = tmp_path / "cul_kill_switch"
+    telemetry_path = tmp_path / "cul_pool_telemetry.jsonl"
+    pool = CulSessionPool(
+        drivers=drivers,
+        kill_switch_path=kill_switch_path,
+        telemetry_path=telemetry_path,
+        default_ttl_sec=default_ttl_sec,
+        clock_monotonic=clock_monotonic,
+    )
+    return pool, kill_switch_path, telemetry_path
+
+
+def test_120_concurrent_isolated_leases(tmp_path: Path) -> None:
+    pool, _, telemetry_path = _make_pool(tmp_path)
+    total = 120
+    acquire_barrier = threading.Barrier(total)
+    hold_barrier = threading.Barrier(total)
+    results_lock = threading.Lock()
+    leases: list[SessionLease] = []
+    isolation_flags: list[bool] = []
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        backend = (
+            BACKEND_HEADLESS_BROWSER_CDP
+            if idx < 60
+            else BACKEND_VIRTUAL_DISPLAY_CONTAINER
+        )
+        try:
+            acquire_barrier.wait(timeout=15.0)
+            lease = pool.acquire(agent_id=f"agent-{idx:03d}", preferred_backend=backend)
+            with results_lock:
+                leases.append(lease)
+            hold_barrier.wait(timeout=15.0)
+            action = pool.execute_action(
+                lease.session_id,
+                lease.fencing_token,
+                "click",
+                {"x": idx, "y": idx},
+                abstain=False,
+            )
+            with results_lock:
+                isolation_flags.append(action.isolation_verified)
+            pool.release(lease.session_id, lease.fencing_token)
+        except BaseException as exc:
+            with results_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(total)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30.0)
+
+    assert not errors, f"Unexpected worker errors: {errors!r}"
+    assert len(leases) == total
+    assert len({lease.session_id for lease in leases}) == total
+    assert len({lease.display_endpoint for lease in leases}) == total
+    assert all(flag is True for flag in isolation_flags)
+
+    status = pool.status()
+    assert status["peak_concurrency"] >= 100
+    assert status["active_leases"] == 0
+    assert status["non_abstained_actions"] == total
+    assert status["healthy"] is True
+    assert len(_read_jsonl(telemetry_path)) >= total
+    pool.close()
+
+
+def test_local_desktop_exclusive_strict_max_concurrency_one(tmp_path: Path) -> None:
+    assert issubclass(ExclusiveLeaseContentionError, PoolCapacityError)
+
+    with pytest.raises(ValueError):
+        LocalDesktopExclusiveDriver(max_concurrency=2)
+
+    pool, _, _ = _make_pool(tmp_path)
+    try:
+        lease1 = pool.acquire(
+            agent_id="desktop-agent-1",
+            preferred_backend=BACKEND_LOCAL_DESKTOP_EXCLUSIVE,
+        )
+        assert lease1.backend == BACKEND_LOCAL_DESKTOP_EXCLUSIVE
+
+        with pytest.raises(ExclusiveLeaseContentionError):
+            pool.acquire(
+                agent_id="desktop-agent-2",
+                preferred_backend=BACKEND_LOCAL_DESKTOP_EXCLUSIVE,
+                wait_timeout_sec=0.05,
+            )
+
+        status = pool.status()
+        assert status["contention_wait_ms"]["count"] >= 1
+        assert status["contention_wait_ms"]["max"] >= 0.0
+
+        pool.release(lease1.session_id, lease1.fencing_token)
+
+        lease2 = pool.acquire(
+            agent_id="desktop-agent-2",
+            preferred_backend=BACKEND_LOCAL_DESKTOP_EXCLUSIVE,
+        )
+        assert lease2.fencing_token > lease1.fencing_token
+        pool.release(lease2.session_id, lease2.fencing_token)
+    finally:
+        pool.close()
+
+
+def test_fencing_token_monotonicity_and_stale_rejection(tmp_path: Path) -> None:
+    clock = _FakeClock(1000.0)
+    pool, _, _ = _make_pool(tmp_path, default_ttl_sec=10.0, clock_monotonic=clock)
+    try:
+        l1 = pool.acquire(agent_id="a1", preferred_backend=BACKEND_HEADLESS_BROWSER_CDP)
+        l2 = pool.acquire(agent_id="a2", preferred_backend=BACKEND_VIRTUAL_DISPLAY_CONTAINER)
+        l3 = pool.acquire(agent_id="a3", preferred_backend=BACKEND_HEADLESS_BROWSER_CDP)
+
+        assert l1.fencing_token < l2.fencing_token < l3.fencing_token
+
+        # Wrong fencing token rejected across mutating calls
+        wrong_token = l1.fencing_token + 9999
+        with pytest.raises(FencingViolationError):
+            pool.execute_action(l1.session_id, wrong_token, "noop")
+        with pytest.raises(FencingViolationError):
+            pool.renew(l1.session_id, wrong_token)
+        with pytest.raises(FencingViolationError):
+            pool.release(l1.session_id, wrong_token)
+
+        # Released lease token rejected
+        pool.release(l1.session_id, l1.fencing_token)
+        with pytest.raises(FencingViolationError):
+            pool.execute_action(l1.session_id, l1.fencing_token, "noop")
+        with pytest.raises(FencingViolationError):
+            pool.renew(l1.session_id, l1.fencing_token)
+        with pytest.raises(FencingViolationError):
+            pool.release(l1.session_id, l1.fencing_token)
+
+        # Expired lease reclaimed via fake monotonic clock; stale token rejected
+        clock.advance(11.0)
+        with pytest.raises(FencingViolationError):
+            pool.execute_action(l2.session_id, l2.fencing_token, "noop")
+        with pytest.raises(FencingViolationError):
+            pool.renew(l2.session_id, l2.fencing_token)
+        with pytest.raises(FencingViolationError):
+            pool.release(l2.session_id, l2.fencing_token)
+
+        # Active lease revoked by kill switch emits receipt and blocks subsequent calls
+        l4 = pool.acquire(agent_id="a4", preferred_backend=BACKEND_HEADLESS_BROWSER_CDP)
+        revoked_count = pool.trigger_kill_switch(reason="fencing_revoke_check")
+        assert revoked_count >= 1
+        with pytest.raises(KillSwitchTrippedError):
+            pool.execute_action(l4.session_id, l4.fencing_token, "noop")
+        with pytest.raises(KillSwitchTrippedError):
+            pool.renew(l4.session_id, l4.fencing_token)
+        with pytest.raises(KillSwitchTrippedError):
+            pool.acquire(agent_id="a5", preferred_backend=BACKEND_HEADLESS_BROWSER_CDP)
+    finally:
+        pool.close()
+
+
+def test_kill_switch_trigger_revokes_105_sessions(tmp_path: Path) -> None:
+    pool, kill_switch_path, telemetry_path = _make_pool(tmp_path)
+    try:
+        leases = [
+            pool.acquire(
+                agent_id=f"agent-{i:03d}",
+                preferred_backend=(
+                    BACKEND_HEADLESS_BROWSER_CDP
+                    if i < 55
+                    else BACKEND_VIRTUAL_DISPLAY_CONTAINER
+                ),
+            )
+            for i in range(105)
+        ]
+
+        revoked = pool.trigger_kill_switch(reason="test_emergency_stop")
+        assert revoked == 105
+        assert kill_switch_path.exists()
+
+        status = pool.status()
+        assert status["active_leases"] == 0
+        assert status["kill_switch_active"] is True
+        assert status["healthy"] is False
+        assert status["revoked_leases_total"] == 105
+
+        rows = _read_jsonl(telemetry_path)
+        revoke_rows = [
+            r
+            for r in rows
+            if r.get("revoked") is True
+            and r.get("action_kind") == "lease_revoke"
+            and r.get("error") == "test_emergency_stop"
+        ]
+        expected_pairs = {(lease.session_id, lease.fencing_token) for lease in leases}
+        actual_pairs = [(r.get("session_id"), r.get("fencing_token")) for r in revoke_rows]
+        assert len(actual_pairs) == 105
+        assert len(set(actual_pairs)) == 105
+        assert set(actual_pairs) == expected_pairs
+
+        sample = leases[0]
+        with pytest.raises(KillSwitchTrippedError):
+            pool.acquire(agent_id="post-kill", preferred_backend=BACKEND_HEADLESS_BROWSER_CDP)
+        with pytest.raises(KillSwitchTrippedError):
+            pool.execute_action(sample.session_id, sample.fencing_token, "click")
+        with pytest.raises(KillSwitchTrippedError):
+            pool.renew(sample.session_id, sample.fencing_token)
+    finally:
+        pool.close()
+
+
+def test_kill_switch_external_file_revokes_105_sessions(tmp_path: Path) -> None:
+    pool, kill_switch_path, telemetry_path = _make_pool(tmp_path)
+    try:
+        leases = [
+            pool.acquire(
+                agent_id=f"ext-agent-{i:03d}",
+                preferred_backend=(
+                    BACKEND_HEADLESS_BROWSER_CDP
+                    if i < 55
+                    else BACKEND_VIRTUAL_DISPLAY_CONTAINER
+                ),
+            )
+            for i in range(105)
+        ]
+
+        kill_switch_path.write_text("external_stop\n", encoding="utf-8")
+
+        status = pool.status()
+        assert status["kill_switch_active"] is True
+        assert status["active_leases"] == 0
+        assert status["healthy"] is False
+        assert status["revoked_leases_total"] == 105
+
+        rows = _read_jsonl(telemetry_path)
+        revoke_rows = [
+            r
+            for r in rows
+            if r.get("revoked") is True and r.get("action_kind") == "lease_revoke"
+        ]
+        expected_pairs = {(lease.session_id, lease.fencing_token) for lease in leases}
+        actual_pairs = [(r.get("session_id"), r.get("fencing_token")) for r in revoke_rows]
+        assert len(actual_pairs) == 105
+        assert len(set(actual_pairs)) == 105
+        assert set(actual_pairs) == expected_pairs
+
+        with pytest.raises(KillSwitchTrippedError):
+            pool.acquire(agent_id="blocked", preferred_backend=BACKEND_HEADLESS_BROWSER_CDP)
+    finally:
+        pool.close()
+
+
+def test_honest_telemetry_counters_and_jsonl_schema(tmp_path: Path) -> None:
+    pool, _, telemetry_path = _make_pool(tmp_path)
+    try:
+        lease = pool.acquire(agent_id="honest-agent", preferred_backend=BACKEND_HEADLESS_BROWSER_CDP)
+
+        pool.execute_action(lease.session_id, lease.fencing_token, "observe", abstain=True)
+        pool.execute_action(lease.session_id, lease.fencing_token, "observe", abstain=True)
+
+        status_abstained = pool.status()
+        assert status_abstained["total_actions"] == 2
+        assert status_abstained["non_abstained_actions"] == 0
+        assert status_abstained["abstained_actions"] == 2
+        assert status_abstained["effective_action_rate"] == 0.0
+        assert status_abstained["healthy"] is False
+
+        pool.execute_action(lease.session_id, lease.fencing_token, "click", {"x": 10, "y": 20}, abstain=False)
+
+        status_active = pool.status()
+        assert status_active["total_actions"] == 3
+        assert status_active["non_abstained_actions"] == 1
+        assert status_active["effective_action_rate"] > 0.0
+        assert status_active["healthy"] is True
+
+        rows = _read_jsonl(telemetry_path)
+        assert len(rows) == 3
+        for row in rows:
+            missing = REQUIRED_TELEMETRY_KEYS - set(row.keys())
+            assert not missing, f"Missing telemetry keys: {sorted(missing)}"
+
+        pool.release(lease.session_id, lease.fencing_token)
+    finally:
+        pool.close()
+
+
+def test_context_manager_clean_teardown_no_leaked_handles(tmp_path: Path) -> None:
+    cdp_driver = _TrackingDriver(HeadlessBrowserCdpDriver())
+    vdisp_driver = _TrackingDriver(VirtualDisplayContainerDriver())
+    local_driver = _TrackingDriver(LocalDesktopExclusiveDriver())
+
+    kill_switch_path = tmp_path / "cul_kill_switch"
+    telemetry_path = tmp_path / "cul_pool_telemetry.jsonl"
+
+    with CulSessionPool(
+        drivers=[cdp_driver, vdisp_driver, local_driver],
+        kill_switch_path=kill_switch_path,
+        telemetry_path=telemetry_path,
+    ) as pool:
+        pool.acquire(agent_id="ctx-cdp-1", preferred_backend=BACKEND_HEADLESS_BROWSER_CDP)
+        pool.acquire(agent_id="ctx-cdp-2", preferred_backend=BACKEND_HEADLESS_BROWSER_CDP)
+        pool.acquire(agent_id="ctx-vdisp-1", preferred_backend=BACKEND_VIRTUAL_DISPLAY_CONTAINER)
+        pool.acquire(agent_id="ctx-local-1", preferred_backend=BACKEND_LOCAL_DESKTOP_EXCLUSIVE)
+        assert pool.status()["active_leases"] == 4
+
+    assert pool.status()["active_leases"] == 0
+    for drv in (cdp_driver, vdisp_driver, local_driver):
+        assert len(drv.allocated) >= 1
+        assert drv.closed_count == len(drv.allocated)
+        assert all(handle.closed is True for handle in drv.allocated)
+
+
+def test_two_pools_contest_local_desktop_exclusive(tmp_path: Path) -> None:
+    pool1, _, _ = _make_pool(tmp_path / "pool1")
+    pool2, _, _ = _make_pool(tmp_path / "pool2")
+    try:
+        lease1 = pool1.acquire(
+            agent_id="pool1-agent",
+            preferred_backend=BACKEND_LOCAL_DESKTOP_EXCLUSIVE,
+        )
+        with pytest.raises(ExclusiveLeaseContentionError):
+            pool2.acquire(
+                agent_id="pool2-agent",
+                preferred_backend=BACKEND_LOCAL_DESKTOP_EXCLUSIVE,
+                wait_timeout_sec=0.05,
+            )
+
+        pool1.release(lease1.session_id, lease1.fencing_token)
+
+        lease2 = pool2.acquire(
+            agent_id="pool2-agent",
+            preferred_backend=BACKEND_LOCAL_DESKTOP_EXCLUSIVE,
+            wait_timeout_sec=0.05,
+        )
+        assert lease2.backend == BACKEND_LOCAL_DESKTOP_EXCLUSIVE
+        pool2.release(lease2.session_id, lease2.fencing_token)
+    finally:
+        pool1.close()
+        pool2.close()
+
+
+def test_telemetry_oserror_during_revocation_buffers_pending_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool, _, telemetry_path = _make_pool(tmp_path)
+    try:
+        num_leases = 5
+        for i in range(num_leases):
+            pool.acquire(
+                agent_id=f"oserror-agent-{i}",
+                preferred_backend=(
+                    BACKEND_HEADLESS_BROWSER_CDP
+                    if i < 3
+                    else BACKEND_VIRTUAL_DISPLAY_CONTAINER
+                ),
+            )
+
+        real_path_open = Path.open
+        real_builtin_open = builtins.open
+        target = str(telemetry_path.resolve())
+
+        def _is_telemetry(file: Any) -> bool:
+            try:
+                return str(Path(file).resolve()) == target
+            except (TypeError, ValueError):
+                return False
+
+        def _failing_path_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+            if _is_telemetry(self):
+                raise OSError("disk full")
+            return real_path_open(self, *args, **kwargs)
+
+        def _failing_builtin_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+            if _is_telemetry(file):
+                raise OSError("disk full")
+            return real_builtin_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", _failing_path_open)
+        monkeypatch.setattr(builtins, "open", _failing_builtin_open)
+
+        revoked = pool.trigger_kill_switch(reason="disk_full_test")
+        assert revoked == num_leases
+
+        status = pool.status()
+        assert status["active_leases"] == 0
+        assert status["kill_switch_active"] is True
+        assert len(pool._pending_receipts) == num_leases
+    finally:
+        pool.close()
+
+
+def test_throwing_driver_marks_unhealthy_with_zero_effective_action_rate(
+    tmp_path: Path,
+) -> None:
+    class _ThrowingDriver(_TrackingDriver):
+        def execute(
+            self,
+            handle: BackendHandle,
+            action_kind: str,
+            payload: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            raise RuntimeError("boom")
+
+    throwing_driver = _ThrowingDriver(HeadlessBrowserCdpDriver())
+    pool, _, _ = _make_pool(tmp_path, drivers=[throwing_driver])
+    try:
+        lease = pool.acquire(
+            agent_id="throwing-agent",
+            preferred_backend=BACKEND_HEADLESS_BROWSER_CDP,
+        )
+        with pytest.raises(RuntimeError, match="boom"):
+            pool.execute_action(
+                lease.session_id,
+                lease.fencing_token,
+                "click",
+                {"x": 1, "y": 2},
+                abstain=False,
+            )
+
+        status = pool.status()
+        assert status["failed_actions"] == 1
+        assert status["non_abstained_actions"] == 0
+        assert status["effective_action_rate"] == 0.0
+        assert status["healthy"] is False
+        assert status["health_reason"] == "no_successful_actions"
+    finally:
+        pool.close()
+
+
+def test_reentrant_kill_switch_inside_allocate_closes_handle(tmp_path: Path) -> None:
+    pool_holder: list[CulSessionPool] = []
+
+    class _ReentrantKillDriver(_TrackingDriver):
+        def allocate(self, session_id: str, agent_id: str) -> BackendHandle:
+            pool_holder[0].trigger_kill_switch(reason="reentrant")
+            return super().allocate(session_id, agent_id)
+
+    driver = _ReentrantKillDriver(HeadlessBrowserCdpDriver())
+    pool, _, _ = _make_pool(tmp_path, drivers=[driver])
+    pool_holder.append(pool)
+    try:
+        with pytest.raises(KillSwitchTrippedError):
+            pool.acquire(
+                agent_id="reentrant-agent",
+                preferred_backend=BACKEND_HEADLESS_BROWSER_CDP,
+            )
+
+        assert len(driver.allocated) == 1
+        assert driver.allocated[0].closed is True
+        assert pool.status()["active_leases"] == 0
+    finally:
+        pool.close()
+
+
+def test_strict_fencing_token_type_rejects_bool_and_float(tmp_path: Path) -> None:
+    pool, _, _ = _make_pool(tmp_path)
+    try:
+        lease = pool.acquire(
+            agent_id="type-check-agent",
+            preferred_backend=BACKEND_HEADLESS_BROWSER_CDP,
+        )
+        assert lease.fencing_token == 1
+
+        for bad_token in (True, 1.0):
+            with pytest.raises(FencingViolationError):
+                pool.execute_action(lease.session_id, bad_token, "noop")  # type: ignore[arg-type]
+            with pytest.raises(FencingViolationError):
+                pool.renew(lease.session_id, bad_token)  # type: ignore[arg-type]
+            with pytest.raises(FencingViolationError):
+                pool.release(lease.session_id, bad_token)  # type: ignore[arg-type]
+
+        pool.release(lease.session_id, lease.fencing_token)
+    finally:
+        pool.close()
+
+
+def test_local_desktop_exclusive_prompt_expiry_wakeup(tmp_path: Path) -> None:
+    pool, _, _ = _make_pool(tmp_path)
+    try:
+        lease1 = pool.acquire(
+            agent_id="short-ttl-holder",
+            preferred_backend=BACKEND_LOCAL_DESKTOP_EXCLUSIVE,
+            ttl_sec=0.02,
+        )
+
+        waiter_result: list[SessionLease] = []
+        waiter_errors: list[BaseException] = []
+        elapsed_holder: list[float] = []
+
+        def waiter() -> None:
+            t0 = time.monotonic()
+            try:
+                lease2 = pool.acquire(
+                    agent_id="prompt-waiter",
+                    preferred_backend=BACKEND_LOCAL_DESKTOP_EXCLUSIVE,
+                    wait_timeout_sec=0.25,
+                )
+                elapsed_holder.append(time.monotonic() - t0)
+                waiter_result.append(lease2)
+            except BaseException as exc:
+                elapsed_holder.append(time.monotonic() - t0)
+                waiter_errors.append(exc)
+
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        thread.join(timeout=1.0)
+
+        assert not thread.is_alive(), "Waiter thread did not finish in time"
+        assert not waiter_errors, f"Unexpected waiter error: {waiter_errors!r}"
+        assert len(waiter_result) == 1
+        assert waiter_result[0].fencing_token > lease1.fencing_token
+        assert elapsed_holder[0] < 0.15, f"Waiter woke up too slowly: {elapsed_holder[0]:.4f}s"
+
+        pool.release(waiter_result[0].session_id, waiter_result[0].fencing_token)
+    finally:
+        pool.close()

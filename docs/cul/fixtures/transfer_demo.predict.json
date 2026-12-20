@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "run": "r_xfer",
+  "observe": 0,
+  "choices": [
+    {
+      "branch": "save",
+      "target": "b901",
+      "expect": "picker_visible"
+    },
+    {
+      "branch": "overwrite",
+      "target": "b901",
+      "expect": "overwrite_prompt"
+    }
+  ]
+}

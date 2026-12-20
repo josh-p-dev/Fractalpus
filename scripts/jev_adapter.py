@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, MutableMapping, Sequence
+import copy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -20,6 +21,7 @@ import sys
 import time
 from typing import Any, Callable, Literal
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_BASE_URL = "https://api.typesafe.ai"
@@ -31,6 +33,19 @@ _NON_RETRYABLE_INVALID_STATUSES = frozenset({400, 413, 415, 422})
 _RETRYABLE_STATUSES = frozenset({429, 529})
 
 DecisionStatus = Literal["ok", "unavailable", "invalid", "stale"]
+VerificationState = Literal[
+    "not_requested",
+    "verified",
+    "disagreed",
+    "second_transport_failed",
+    "second_response_invalid",
+    "missing_choice",
+    "unverifiable_single_choice",
+    "timeout_or_budget",
+]
+
+_DEFAULT_CALLER_SCOPE = "__local_default__"
+_CACHEABLE_VERIFICATION_STATES = frozenset({"not_requested", "verified"})
 
 
 @dataclass(frozen=True)
@@ -46,6 +61,11 @@ class JevDecision:
     attempts: int
     input_tokens: int | None
     fallback_reason: str | None
+    verification_state: VerificationState = "not_requested"
+    judgment_key: str = ""
+    cache_hit: bool = False
+    caller_scope: str | None = None
+    verification_detail: dict[str, Any] | None = None
 
 
 LOCAL_CONFIG_PATH = Path(".ops") / "fractalpus.local.json"
@@ -186,9 +206,98 @@ def compute_state_digest(state: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _normalize_endpoint(base_url: str) -> str:
+    """Return normalized scheme://host[:port]/v1/systemone without credentials or query."""
+    parsed = urllib.parse.urlsplit(base_url.strip())
+    scheme = (parsed.scheme or "https").lower()
+    host = (parsed.hostname or "").lower()
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    return f"{scheme}://{netloc}/v1/systemone"
+
+
+def _canonicalize_question_preserving_choice_order(q_body: Mapping[str, Any]) -> dict[str, Any]:
+    """Canonicalize a question body while preserving choice criteria order."""
+    out = copy.deepcopy(dict(q_body))
+    if out.get("type") == "choice" and "criteria" in out:
+        criteria = out["criteria"]
+        if isinstance(criteria, Mapping):
+            out["criteria"] = [[k, v] for k, v in criteria.items()]
+        elif isinstance(criteria, Sequence) and not isinstance(criteria, (str, bytes)):
+            out["criteria"] = list(criteria)
+    return out
+
+
+def compute_judgment_cache_key(
+    state: Mapping[str, Any] | None = None,
+    questions: Sequence[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]] = (),
+    *,
+    state_digest: str | None = None,
+    model: str = DEFAULT_MODEL,
+    base_url: str = DEFAULT_BASE_URL,
+    long_context: bool = False,
+    verify_order: bool = False,
+    caller_scope: str | None = None,
+    rubric_version: str | None = None,
+    evidence_id: str | None = None,
+    region_revision: str | None = None,
+) -> str:
+    """Compute a versioned, order-preserving judgment cache key."""
+    if state_digest is None:
+        if state is None:
+            raise ValueError("either state or state_digest must be provided")
+        state_digest = compute_state_digest(state)
+    effective_scope = _DEFAULT_CALLER_SCOPE if caller_scope is None else str(caller_scope)
+    q_entries: list[dict[str, Any]] = []
+    if isinstance(questions, Mapping):
+        for qid, q_body in questions.items():
+            q_entries.append({
+                "id": str(qid),
+                "payload": _canonicalize_question_preserving_choice_order(q_body),
+            })
+    else:
+        for idx, q in enumerate(questions):
+            q_copy = copy.deepcopy(dict(q))
+            qid = str(q_copy.pop("id", f"q_{idx}"))
+            q_entries.append({
+                "id": qid,
+                "payload": _canonicalize_question_preserving_choice_order(q_copy),
+            })
+
+    key_material: dict[str, Any] = {
+        "v": 2,
+        "state_digest": state_digest,
+        "evidence_id": evidence_id,
+        "region_revision": region_revision,
+        "model": model,
+        "endpoint": _normalize_endpoint(base_url),
+        "long_context": bool(long_context),
+        "verify_order": bool(verify_order),
+        "rubric_version": rubric_version,
+        "caller_scope": effective_scope,
+        "questions": q_entries,
+    }
+    canonical = json.dumps(
+        key_material,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"jev:judgment:v2:{digest}"
+
+
 def validate_request_payload(payload: Mapping[str, Any]) -> bytes:
     """Validate request hygiene and return UTF-8 JSON bytes without BOM."""
     _check_depth_and_finiteness(payload, depth=0)
+    questions_node = payload.get("questions")
+    if isinstance(questions_node, Mapping):
+        for qid, q_body in questions_node.items():
+            if not isinstance(q_body, Mapping):
+                raise ValueError(f"question {qid!r} must be a mapping")
+            q_type = q_body.get("type")
+            if q_type is not None and q_type not in {"noul", "choice", "score", "box"}:
+                raise ValueError(f"question {qid!r} has unsupported type: {q_type!r}")
     encoded_str = json.dumps(
         payload,
         separators=(",", ":"),
@@ -279,44 +388,122 @@ def _parse_retry_after(headers: Any) -> float | None:
     return None
 
 
-def _rotate_choice_questions(questions: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
-    """Cyclically rotate criteria order for choice questions."""
+def _build_systemone_payload(
+    model: str,
+    state: Mapping[str, Any],
+    normalized_questions: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Build the System-1 wire payload preserving exact dict insertion order."""
+    return {
+        "model": model,
+        "state": copy.deepcopy(dict(state)),
+        "questions": {str(qid): copy.deepcopy(dict(q_body)) for qid, q_body in normalized_questions.items()},
+    }
+
+
+def _normalize_questions_map(questions: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Deep-copy a sequence of question dicts into an ordered {id: body} map."""
+    questions_map: dict[str, dict[str, Any]] = {}
+    for idx, q in enumerate(questions):
+        q_copy = copy.deepcopy(dict(q))
+        qid = str(q_copy.pop("id", f"q_{idx}"))
+        questions_map[qid] = q_copy
+    return questions_map
+
+
+def _rotate_choice_questions(
+    questions: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], bool, bool]:
+    """Cyclically rotate criteria order for choice questions.
+
+    Returns ``(rotated_questions, did_rotate, has_single_choice)``.
+    Supports both Mapping and Sequence (non-str/bytes) criteria.
+    Non-choice questions are preserved verbatim.
+    """
     rotated: list[dict[str, Any]] = []
     did_rotate = False
+    has_single_choice = False
     for q in questions:
-        q_copy = dict(q)
-        if q_copy.get("type") == "choice" and isinstance(q_copy.get("criteria"), Sequence) and not isinstance(q_copy.get("criteria"), (str, bytes)):
-            criteria = list(q_copy["criteria"])
-            if len(criteria) > 1:
-                q_copy["criteria"] = criteria[1:] + criteria[:1]
-                did_rotate = True
+        q_copy = copy.deepcopy(dict(q))
+        if q_copy.get("type") == "choice":
+            criteria = q_copy.get("criteria")
+            if isinstance(criteria, Mapping):
+                items = list(criteria.items())
+                if len(items) >= 2:
+                    q_copy["criteria"] = dict(items[1:] + items[:1])
+                    did_rotate = True
+                else:
+                    has_single_choice = True
+            elif isinstance(criteria, Sequence) and not isinstance(criteria, (str, bytes)):
+                seq = list(criteria)
+                if len(seq) >= 2:
+                    q_copy["criteria"] = seq[1:] + seq[:1]
+                    did_rotate = True
+                else:
+                    has_single_choice = True
         rotated.append(q_copy)
-    return rotated, did_rotate
+    return rotated, did_rotate, has_single_choice
 
 
-def _extract_choice_picks(answers: Any) -> dict[str, Any]:
-    """Extract selected choice values per question id for order comparison."""
+def _extract_choice_picks(
+    answers: Any,
+    *,
+    rotated_seq_lengths: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """Extract selected choice values per question id for order comparison.
+
+    When ``rotated_seq_lengths`` is provided and a choice pick is a positional
+    integer index on a rotated sequence, maps ``(idx + 1) % n`` back to the
+    original semantic option index before comparison.
+    """
     picks: dict[str, Any] = {}
+
+    def _maybe_unrotate(qid: str, pick: Any) -> Any:
+        if (
+            rotated_seq_lengths
+            and qid in rotated_seq_lengths
+            and isinstance(pick, int)
+            and not isinstance(pick, bool)
+        ):
+            n = rotated_seq_lengths[qid]
+            if n >= 2:
+                return (pick + 1) % n
+        return pick
+
     if isinstance(answers, Mapping):
         for qid, val in answers.items():
+            key = str(qid)
             if isinstance(val, Mapping):
                 if "choice" in val:
-                    picks[str(qid)] = val["choice"]
+                    picks[key] = _maybe_unrotate(key, val["choice"])
                 elif "answer" in val:
-                    picks[str(qid)] = val["answer"]
+                    picks[key] = _maybe_unrotate(key, val["answer"])
                 elif isinstance(val.get("probabilities"), Mapping) and val["probabilities"]:
-                    picks[str(qid)] = max(val["probabilities"].items(), key=lambda kv: kv[1])[0]
+                    picks[key] = max(val["probabilities"].items(), key=lambda kv: kv[1])[0]
     elif isinstance(answers, list):
         for idx, val in enumerate(answers):
             if isinstance(val, Mapping):
                 key = str(val.get("id", idx))
                 if "choice" in val:
-                    picks[key] = val["choice"]
+                    picks[key] = _maybe_unrotate(key, val["choice"])
                 elif "answer" in val:
-                    picks[key] = val["answer"]
+                    picks[key] = _maybe_unrotate(key, val["answer"])
                 elif isinstance(val.get("probabilities"), Mapping) and val["probabilities"]:
                     picks[key] = max(val["probabilities"].items(), key=lambda kv: kv[1])[0]
     return picks
+
+
+def _extract_answer_qids(answers: Any) -> set[str]:
+    """Extract all question ids present in a response answers object."""
+    qids: set[str] = set()
+    if isinstance(answers, Mapping):
+        for qid in answers.keys():
+            qids.add(str(qid))
+    elif isinstance(answers, list):
+        for idx, val in enumerate(answers):
+            if isinstance(val, Mapping):
+                qids.add(str(val.get("id", idx)))
+    return qids
 
 
 def _send_json_request(
@@ -399,17 +586,30 @@ def ask_pack(
     long_context: bool = False,
     verify_order: bool = False,
     opener: Callable[..., Any] | None = None,
+    caller_scope: str | None = None,
+    rubric_version: str | None = None,
+    evidence_id: str | None = None,
+    region_revision: str | None = None,
+    isolate_cache: bool = False,
+    require_scope: bool = False,
 ) -> JevDecision:
     """Send a single batched structured evaluation request.
 
-    Checks cache by canonical state digest first, validates request/response
-    hygiene, enforces retry semantics, and optionally verifies choice-order
-    stability by re-querying with cyclically rotated criteria.
+    Validates the request payload before cache lookup, checks the versioned
+    judgment cache by order-preserving key, enforces retry semantics, and
+    optionally verifies choice-order stability by re-querying with cyclically
+    rotated criteria.
     """
     t0 = time.monotonic()
+    effective_scope = _DEFAULT_CALLER_SCOPE if caller_scope is None else str(caller_scope)
+    bypass_cache = bool(isolate_cache) or (
+        bool(require_scope) and (caller_scope is None or not str(caller_scope).strip())
+    )
 
     try:
-        state_digest = compute_state_digest(state)
+        state_copy = copy.deepcopy(dict(state))
+        questions_copy = copy.deepcopy(list(questions))
+        state_digest = compute_state_digest(state_copy)
     except (TypeError, ValueError) as exc:
         elapsed = int((time.monotonic() - t0) * 1000)
         return JevDecision(
@@ -422,10 +622,76 @@ def ask_pack(
             attempts=0,
             input_tokens=None,
             fallback_reason=f"invalid_state: {str(exc)[:120]}",
+            caller_scope=effective_scope,
         )
 
-    if cache is not None and state_digest in cache:
-        return cache[state_digest]
+    questions_map = _normalize_questions_map(questions_copy)
+    expected_qids = set(questions_map.keys())
+    payload = _build_systemone_payload(model, state_copy, questions_map)
+
+    try:
+        body_bytes = validate_request_payload(payload)
+    except (TypeError, ValueError) as exc:
+        secret = _get_api_key()
+        elapsed = int((time.monotonic() - t0) * 1000)
+        return JevDecision(
+            status="invalid",
+            answer=None,
+            requested_model=model,
+            answered_model=None,
+            state_digest=state_digest,
+            latency_ms=elapsed,
+            attempts=0,
+            input_tokens=None,
+            fallback_reason=f"invalid_request: {_redact_secret(str(exc), secret)[:120]}",
+            caller_scope=effective_scope,
+        )
+
+    judgment_key = compute_judgment_cache_key(
+        state_digest=state_digest,
+        model=model,
+        base_url=base_url,
+        questions=questions_map,
+        long_context=long_context,
+        verify_order=verify_order,
+        caller_scope=caller_scope,
+        rubric_version=rubric_version,
+        evidence_id=evidence_id,
+        region_revision=region_revision,
+    )
+
+    if cache is not None and not bypass_cache and judgment_key in cache:
+        entry = cache[judgment_key]
+        entry_answer_qids = (
+            _extract_answer_qids(entry.answer.get("answers"))
+            if isinstance(entry.answer, Mapping)
+            else set()
+        )
+        if (
+            entry.status == "ok"
+            and entry.answer is not None
+            and entry.requested_model == model
+            and entry.caller_scope == effective_scope
+            and entry.verification_state in _CACHEABLE_VERIFICATION_STATES
+            and not entry.answer.get("review_needed", False)
+            and expected_qids.issubset(entry_answer_qids)
+        ):
+            return JevDecision(
+                status=entry.status,
+                answer=copy.deepcopy(entry.answer),
+                requested_model=entry.requested_model,
+                answered_model=entry.answered_model,
+                state_digest=entry.state_digest,
+                latency_ms=entry.latency_ms,
+                attempts=entry.attempts,
+                input_tokens=entry.input_tokens,
+                fallback_reason=entry.fallback_reason,
+                verification_state=entry.verification_state,
+                judgment_key=entry.judgment_key,
+                cache_hit=True,
+                caller_scope=entry.caller_scope,
+                verification_detail=copy.deepcopy(entry.verification_detail),
+            )
 
     if not is_configured():
         elapsed = int((time.monotonic() - t0) * 1000)
@@ -439,36 +705,11 @@ def ask_pack(
             attempts=0,
             input_tokens=None,
             fallback_reason="missing_api_key",
+            judgment_key=judgment_key,
+            caller_scope=effective_scope,
         )
 
     secret = _get_api_key()
-    questions_map: dict[str, dict[str, Any]] = {}
-    for idx, q in enumerate(questions):
-        q_copy = dict(q)
-        qid = str(q_copy.pop("id", f"q_{idx}"))
-        questions_map[qid] = q_copy
-    payload: dict[str, Any] = {
-        "model": model,
-        "state": dict(state),
-        "questions": questions_map,
-    }
-
-    try:
-        body_bytes = validate_request_payload(payload)
-    except (TypeError, ValueError) as exc:
-        elapsed = int((time.monotonic() - t0) * 1000)
-        return JevDecision(
-            status="invalid",
-            answer=None,
-            requested_model=model,
-            answered_model=None,
-            state_digest=state_digest,
-            latency_ms=elapsed,
-            attempts=0,
-            input_tokens=None,
-            fallback_reason=f"invalid_request: {_redact_secret(str(exc), secret)[:120]}",
-        )
-
     url = f"{base_url.rstrip('/')}/v1/systemone"
     headers: dict[str, str] = {
         "Authorization": f"Bearer {secret}",
@@ -499,28 +740,65 @@ def ask_pack(
             attempts=attempts,
             input_tokens=None,
             fallback_reason=fallback_reason,
+            judgment_key=judgment_key,
+            caller_scope=effective_scope,
         )
 
-    answer_dict: dict[str, Any] = dict(validated)
+    answer_dict: dict[str, Any] = copy.deepcopy(validated)
     total_attempts = attempts
-    total_tokens = _extract_input_tokens(validated)
+    pass1_tokens = _extract_input_tokens(validated)
+    total_tokens = pass1_tokens
+    verification_state: VerificationState = "not_requested"
+    decision_fallback_reason: str | None = None
+    verification_detail: dict[str, Any] | None = None
 
     if verify_order:
-        rotated_questions, did_rotate = _rotate_choice_questions(questions)
-        if did_rotate:
-            rot_questions_map: dict[str, dict[str, Any]] = {}
-            for idx, q in enumerate(rotated_questions):
-                q_copy = dict(q)
-                qid = str(q_copy.pop("id", f"q_{idx}"))
-                rot_questions_map[qid] = q_copy
-            rot_payload: dict[str, Any] = {
-                "model": model,
-                "state": dict(state),
-                "questions": rot_questions_map,
+        rotated_questions, did_rotate, has_single_choice = _rotate_choice_questions(questions_copy)
+        rotated_seq_lengths: dict[str, int] = {}
+        for qid, q_body in questions_map.items():
+            if q_body.get("type") == "choice":
+                crit = q_body.get("criteria")
+                if isinstance(crit, Sequence) and not isinstance(crit, (str, bytes)) and len(crit) >= 2:
+                    rotated_seq_lengths[qid] = len(crit)
+
+        if has_single_choice and not did_rotate:
+            verification_state = "unverifiable_single_choice"
+            answer_dict["review_needed"] = True
+            answer_dict["verification_state"] = verification_state
+            decision_fallback_reason = "unverifiable_single_choice"
+            verification_detail = {
+                "passes_sent": 1,
+                "wire_orders_distinct": False,
+                "pass1_attempts": attempts,
+                "pass2_attempts": 0,
+                "pass1_tokens": pass1_tokens,
+                "pass2_tokens": None,
+                "second_status": None,
+                "second_fallback_reason": None,
             }
+        elif did_rotate:
+            rot_questions_map = _normalize_questions_map(rotated_questions)
+            rot_payload = _build_systemone_payload(model, state_copy, rot_questions_map)
             try:
                 rot_bytes = validate_request_payload(rot_payload)
-                rot_validated, rot_attempts, rot_status, _rot_err = _execute_post_with_retry(
+            except (TypeError, ValueError) as exc:
+                verification_state = "second_response_invalid"
+                answer_dict["review_needed"] = True
+                answer_dict["verification_state"] = verification_state
+                decision_fallback_reason = f"second_response_invalid: {_redact_secret(str(exc), secret)[:120]}"
+                verification_detail = {
+                    "passes_sent": 1,
+                    "wire_orders_distinct": False,
+                    "pass1_attempts": attempts,
+                    "pass2_attempts": 0,
+                    "pass1_tokens": pass1_tokens,
+                    "pass2_tokens": None,
+                    "second_status": "invalid",
+                    "second_fallback_reason": decision_fallback_reason,
+                }
+            else:
+                wire_orders_distinct = rot_bytes != body_bytes
+                rot_validated, rot_attempts, rot_status, rot_err = _execute_post_with_retry(
                     url=url,
                     body_bytes=rot_bytes,
                     headers=headers,
@@ -530,18 +808,71 @@ def ask_pack(
                     opener=opener,
                 )
                 total_attempts += rot_attempts
-                if rot_status == "ok" and rot_validated is not None:
-                    rot_tokens = _extract_input_tokens(rot_validated)
-                    if total_tokens is not None and rot_tokens is not None:
-                        total_tokens += rot_tokens
-                    elif rot_tokens is not None:
-                        total_tokens = rot_tokens
+                rot_tokens = _extract_input_tokens(rot_validated) if isinstance(rot_validated, Mapping) else None
+                if total_tokens is not None and rot_tokens is not None:
+                    total_tokens += rot_tokens
+                elif rot_tokens is not None:
+                    total_tokens = rot_tokens
+
+                if rot_status != "ok" or rot_validated is None:
+                    if rot_err and "timeout" in rot_err.lower():
+                        verification_state = "timeout_or_budget"
+                        decision_fallback_reason = "timeout_or_budget"
+                    elif rot_status == "invalid":
+                        verification_state = "second_response_invalid"
+                        decision_fallback_reason = f"second_response_invalid: {rot_err or 'invalid'}"
+                    else:
+                        verification_state = "second_transport_failed"
+                        decision_fallback_reason = f"second_transport_failed: {rot_err or 'unavailable'}"
+                    answer_dict["review_needed"] = True
+                    answer_dict["verification_state"] = verification_state
+                else:
                     orig_picks = _extract_choice_picks(validated.get("answers"))
-                    rot_picks = _extract_choice_picks(rot_validated.get("answers"))
-                    if orig_picks != rot_picks:
+                    rot_picks = _extract_choice_picks(
+                        rot_validated.get("answers"),
+                        rotated_seq_lengths=rotated_seq_lengths,
+                    )
+                    choice_qids = {
+                        qid for qid, q_body in questions_map.items() if q_body.get("type") == "choice"
+                    }
+                    missing_in_either = any(
+                        qid not in orig_picks or qid not in rot_picks for qid in choice_qids
+                    )
+                    if missing_in_either:
+                        verification_state = "missing_choice"
                         answer_dict["review_needed"] = True
-            except (TypeError, ValueError):
-                answer_dict["review_needed"] = True
+                        answer_dict["verification_state"] = verification_state
+                        decision_fallback_reason = "missing_choice"
+                    elif orig_picks != rot_picks:
+                        verification_state = "disagreed"
+                        answer_dict["review_needed"] = True
+                        answer_dict["verification_state"] = verification_state
+                        decision_fallback_reason = "order_verification_disagreed"
+                    else:
+                        verification_state = "verified"
+
+                verification_detail = {
+                    "passes_sent": 2,
+                    "wire_orders_distinct": wire_orders_distinct,
+                    "pass1_attempts": attempts,
+                    "pass2_attempts": rot_attempts,
+                    "pass1_tokens": pass1_tokens,
+                    "pass2_tokens": rot_tokens,
+                    "second_status": rot_status,
+                    "second_fallback_reason": rot_err,
+                }
+        else:
+            verification_state = "not_requested"
+            verification_detail = {
+                "passes_sent": 1,
+                "wire_orders_distinct": False,
+                "pass1_attempts": attempts,
+                "pass2_attempts": 0,
+                "pass1_tokens": pass1_tokens,
+                "pass2_tokens": None,
+                "second_status": None,
+                "second_fallback_reason": None,
+            }
 
     elapsed = int((time.monotonic() - t0) * 1000)
     decision = JevDecision(
@@ -553,11 +884,26 @@ def ask_pack(
         latency_ms=elapsed,
         attempts=total_attempts,
         input_tokens=total_tokens,
-        fallback_reason=None,
+        fallback_reason=decision_fallback_reason,
+        verification_state=verification_state,
+        judgment_key=judgment_key,
+        cache_hit=False,
+        caller_scope=effective_scope,
+        verification_detail=verification_detail,
     )
 
-    if cache is not None:
-        cache[state_digest] = decision
+    answer_qids = _extract_answer_qids(answer_dict.get("answers"))
+    can_cache = (
+        cache is not None
+        and not bypass_cache
+        and decision.status == "ok"
+        and decision.answer is not None
+        and decision.verification_state in _CACHEABLE_VERIFICATION_STATES
+        and decision.answer.get("review_needed") is not True
+        and expected_qids.issubset(answer_qids)
+    )
+    if can_cache and cache is not None:
+        cache[judgment_key] = copy.deepcopy(decision)
     return decision
 
 
@@ -644,7 +990,8 @@ def classify_routing_fallback(
 ) -> dict[str, Any]:
     """Deterministically merge a JevDecision with a local routing_bandit result.
 
-    Preserves the local result unchanged whenever decision.status != "ok".
+    Preserves the local result unchanged whenever decision.status != "ok" or
+    verification failed / review_needed is True.
     """
     merged = dict(local_result)
     if decision.status != "ok" or decision.answer is None:
@@ -653,13 +1000,25 @@ def classify_routing_fallback(
         merged["routing_source"] = "local"
         return merged
 
+    if (
+        decision.verification_state not in _CACHEABLE_VERIFICATION_STATES
+        or decision.answer.get("review_needed") is True
+    ):
+        merged["jev_status"] = "ok"
+        merged["jev_model"] = decision.answered_model
+        merged["jev_state_digest"] = decision.state_digest
+        merged["jev_answer"] = decision.answer
+        merged["jev_verification_state"] = decision.verification_state
+        merged["review_needed"] = True
+        merged["routing_source"] = "local"
+        return merged
+
     merged["jev_status"] = "ok"
     merged["jev_model"] = decision.answered_model
     merged["jev_state_digest"] = decision.state_digest
     merged["jev_answer"] = decision.answer
+    merged["jev_verification_state"] = decision.verification_state
     merged["routing_source"] = "jev"
-    if decision.answer.get("review_needed"):
-        merged["review_needed"] = True
     return merged
 
 
@@ -709,6 +1068,7 @@ def _decision_to_shadow_dict(
     jev_invoked: bool,
 ) -> dict[str, Any]:
     """Convert a JevDecision into a normalized shadow telemetry dict."""
+    review_needed = bool(decision.answer.get("review_needed", False)) if isinstance(decision.answer, Mapping) else False
     return {
         "kind": kind,
         "status": decision.status,
@@ -722,6 +1082,10 @@ def _decision_to_shadow_dict(
         "latency_ms": decision.latency_ms,
         "attempts": decision.attempts,
         "input_tokens": decision.input_tokens,
+        "verification_state": decision.verification_state,
+        "judgment_key": decision.judgment_key,
+        "cache_hit": decision.cache_hit,
+        "review_needed": review_needed,
         "answer": decision.answer,
     }
 
@@ -761,6 +1125,10 @@ def shadow_judge(
             "latency_ms": 0,
             "attempts": 0,
             "input_tokens": None,
+            "verification_state": "not_requested",
+            "judgment_key": "",
+            "cache_hit": False,
+            "review_needed": False,
             "answer": None,
         }
 
@@ -780,6 +1148,10 @@ def shadow_judge(
             "latency_ms": 0,
             "attempts": 0,
             "input_tokens": None,
+            "verification_state": "not_requested",
+            "judgment_key": "",
+            "cache_hit": False,
+            "review_needed": False,
             "answer": None,
         }
 
@@ -975,6 +1347,10 @@ def audit_done_receipt_payload(
             "claims_match_receipts": None,
             "claims_abstention": "uncertain",
             "evidence_sufficient": None,
+            "review_needed": False,
+            "verification_state": "not_requested",
+            "judgment_key": "",
+            "cache_hit": False,
             "causal_mask": None,
         }
 
@@ -1003,6 +1379,10 @@ def audit_done_receipt_payload(
             "claims_match_receipts": None,
             "claims_abstention": "uncertain",
             "evidence_sufficient": None,
+            "review_needed": False,
+            "verification_state": "not_requested",
+            "judgment_key": "",
+            "cache_hit": False,
             "causal_mask": None,
         }
 
@@ -1019,12 +1399,13 @@ def audit_done_receipt_payload(
     if ev_suff_p is not None:
         verdicts["evidence_sufficient"] = ev_suff_p
 
+    review_needed = bool(decision.answer.get("review_needed", False))
     abstention = (
         check_companion_noul(claims_p, high=high, low=low)
         if claims_p is not None
         else "uncertain"
     )
-    if ev_suff_p is not None and ev_suff_p <= low:
+    if (ev_suff_p is not None and ev_suff_p <= low) or review_needed:
         abstention = "uncertain"
 
     causal_mask: dict[str, Any] | None = None
@@ -1068,7 +1449,10 @@ def audit_done_receipt_payload(
         "claims_match_receipts": (claims_p >= high) if claims_p is not None else None,
         "claims_abstention": abstention,
         "evidence_sufficient": (ev_suff_p >= high) if ev_suff_p is not None else None,
-        "review_needed": bool(decision.answer.get("review_needed", False)),
+        "review_needed": review_needed,
+        "verification_state": decision.verification_state,
+        "judgment_key": decision.judgment_key,
+        "cache_hit": decision.cache_hit,
         "causal_mask": causal_mask,
     }
 

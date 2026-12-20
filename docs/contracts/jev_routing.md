@@ -136,3 +136,70 @@ On a `2xx` response, the adapter MUST validate:
 
 - This contract and its implementations MUST contain **zero** private repository names, **zero** machine-local or personal filesystem paths, and **zero** embedded API keys or secrets.
 - Telemetry and audit logs MUST record only opaque request digests, pinned model names, status codes, latency, and validated numeric summaries.
+
+---
+
+## 10. Frozen Contract B: Judgment Cache, Order Verification & Consumer Gates
+
+> **Status:** Frozen Contract B specification for `scripts/jev_adapter.py` and its callers (`classify_routing_fallback`, `shadow_judge`, `audit_done_receipt_payload`).
+
+### 10.1 Evidence Identity vs. Judgment Identity
+
+- **Evidence identity (`compute_state_digest(state)`):** Deterministic SHA-256 digest representing the canonicalized input evidence payload (`state`) only. It is independent of model version, prompt/rubric wording, question order, or caller scope.
+- **Judgment identity (`compute_judgment_cache_key(...)`):** Namespaced with the `jev:judgment:v2:` prefix. It binds the evidence identity together with the full judgment context (model identifier, question/rubric definitions, order-preserving choice canonicalization, verification mode, and `caller_scope`).
+- Callers MUST NOT treat a raw evidence digest (`compute_state_digest`) as a reusable judgment cache key.
+
+### 10.2 Order-Preserving Choice Canonicalization
+
+Choice order is semantically significant for position-bias detection and cache correctness. Canonicalization MUST preserve input order:
+- **`Mapping` choices:** Canonicalized as an ordered list of `[key, value]` pairs preserving insertion/iteration order (never sorted by key).
+- **`Sequence` choices:** Canonicalized as an ordered list preserving element order.
+- Reordering choices produces a distinct `jev:judgment:v2:` cache key.
+
+### 10.3 Cache Scope & Isolation Rules
+
+- **Default scope:** Unscoped local invocations use the explicit sentinel scope `__local_default__`.
+- **Distinct caller scopes:** Separate callers MUST supply distinct `caller_scope` values so judgments produced under one rubric or gate cannot leak into another.
+- **Isolation flag (`isolate_cache=True`):** Bypasses shared cache lookup/reuse so each invocation executes in an isolated cache context.
+- **Required scope (`require_scope=True`):** Rejects calls that omit an explicit `caller_scope` (no silent fallback to `__local_default__`).
+- **Legacy `<64-hex>` non-match:** Bare 64-character hexadecimal legacy keys MUST NOT match `jev:judgment:v2:` entries.
+- **Deep-copy non-aliasing:** Values read from or written to the judgment cache MUST be deep-copied so caller mutations cannot alias or corrupt cached entries.
+- **Pre-lookup validation:** Request hygiene, scope requirements, and key construction MUST be validated before any cache lookup occurs.
+
+### 10.4 Exact `VerificationState` Taxonomy
+
+Every judgment result MUST record one of the exact `VerificationState` values below:
+
+| `VerificationState` | Meaning |
+| --- | --- |
+| `not_requested` | Dual-pass order verification was not requested for this call. |
+| `verified` | Both primary and rotated passes succeeded and agreed on the semantic choice. |
+| `disagreed` | Both passes succeeded, but the mapped semantic choices diverged (position bias detected). |
+| `second_transport_failed` | Primary pass succeeded, but the rotated second pass failed due to transport/network/HTTP error. |
+| `second_response_invalid` | Primary pass succeeded, but the rotated second pass returned an invalid or unparseable response. |
+| `missing_choice` | Response lacked the required choice field needed to perform semantic comparison. |
+| `unverifiable_single_choice` | Fewer than two choices were supplied, so order rotation cannot verify position invariance. |
+| `timeout_or_budget` | Dual-pass verification could not complete within the configured timeout or attempt budget. |
+
+### 10.5 Dual-Pass Wire Rotation
+
+When order verification is enabled:
+- **Cyclic rotation by 1:** Both `Mapping` and `Sequence` choice containers are cyclically rotated by 1 position for the second wire pass.
+- **Single serializer without `sort_keys=True`:** Both passes use a single JSON serializer that preserves insertion order (`sort_keys=False` / no `sort_keys=True`) so the rotated wire order actually reaches the API.
+- **Semantic index mapping:** Rotated choice index `idx` maps back to the original semantic choice index via `(idx + 1) % n` (where `n` is the choice count).
+- **Zero input mutation:** Rotation constructs new containers and MUST NOT mutate the caller's input objects.
+- **Combined accounting:** Attempt count, latency, and token usage MUST be accounted for across both passes.
+
+### 10.6 Consumer Gate Rules
+
+- **`classify_routing_fallback`:** MUST use a distinct `caller_scope` and consume only verified or policy-allowed judgment states. Any non-`verified` verification outcome when verification is required, or any cache/validation error, MUST fall back to local/default routing policy.
+- **`shadow_judge`:** Operates in non-blocking shadow mode with isolated/distinct `caller_scope`. Shadow judgments MUST NOT override live routing decisions and MUST record `VerificationState` and accounting metrics for offline evaluation.
+- **`audit_done_receipt_payload`:** Audits receipt payloads using a distinct `caller_scope` and strict validation. Ambiguous, disagreed, invalid, or unverifiable states MUST be surfaced explicitly in the audit verdict rather than treated as passing.
+
+### 10.7 Per-Caller Limitations & Rollback Condition
+
+- **Per-caller limitations:**
+  - `classify_routing_fallback`: Cannot rely on cross-caller cache hits; if `require_scope=True` is enabled without configuring `caller_scope`, calls fail validation and fall back locally.
+  - `shadow_judge`: Doubles request volume when dual-pass verification is enabled and is subject to engine-level `429` cooldowns and timeout budgets.
+  - `audit_done_receipt_payload`: Single-choice payloads always yield `unverifiable_single_choice` and cannot detect position bias.
+- **Rollback condition:** If `jev:judgment:v2:` caching, dual-pass rotation, or consumer gates cause elevated fallback rates, unexpected `disagreed`/`second_response_invalid` spikes, or latency/budget regressions, disable live Jev consultation (revert to `--dry-run` / local default policy) and set `isolate_cache=True` while preserving the existing `jev_routing.md` Sections 1–9 contract.

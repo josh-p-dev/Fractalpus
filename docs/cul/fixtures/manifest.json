@@ -1,0 +1,553 @@
+{
+  "schema_version": "1.0",
+  "worktree_revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f",
+  "fixtures": [
+    {
+      "file": "positive.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "pass",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "verified_effects": 1,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "42ee92a014eac0336692b94c5ee5c3a63741690a7633775e78c04c3aff1291c2",
+      "bytes": 768,
+      "provenance": {
+        "generator": "seed_copy",
+        "source_pack_note": "Copied from wave11_seed/pack_20261220T0220Z/WAVE11/contracts/positive.ndjson",
+        "command": "cp",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "predict.json",
+      "kind": "predict",
+      "pair_with": "positive.ndjson",
+      "expected_status": "pass",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "2a91ff02e27c5546194e4239ccad5e2f11e5f0a013fd03e0679bcdd5aaa1db4d",
+      "bytes": 245,
+      "provenance": {
+        "generator": "seed_copy",
+        "source_pack_note": "Copied from wave11_seed/pack_20261220T0220Z/WAVE11/contracts/predict.json",
+        "command": "cp",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "recover.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "pass",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "verified_effects": 1,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "4e8e01365673e2c89a1b7507ef13bb405a7b7e9a07608069f1b6e2d8b2bad367",
+      "bytes": 1351,
+      "provenance": {
+        "generator": "seed_copy",
+        "source_pack_note": "Copied from wave11_seed/pack_20261220T0220Z/WAVE11/contracts/recover.ndjson",
+        "command": "cp",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "lost.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "gate_fail",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 1
+      },
+      "sha256": "9a89987722b43a5448875f07ea2ca8ef915314ca8fb2b866f2ec0d00917c898b",
+      "bytes": 576,
+      "provenance": {
+        "generator": "seed_copy",
+        "source_pack_note": "Copied from wave11_seed/pack_20261220T0220Z/WAVE11/contracts/lost.ndjson",
+        "command": "cp",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "transfer_demo.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "pass",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "verified_effects": 1,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "14de3961aa7f860884aaf50e5bb8ea34530c4656517735a6c8bf6e82e8d965a8",
+      "bytes": 1824,
+      "provenance": {
+        "generator": "pos-fixtures",
+        "source_pack_note": "Synthesized per Wave 11 brief #1",
+        "command": "node",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "transfer_demo.predict.json",
+      "kind": "predict",
+      "pair_with": "transfer_demo.ndjson",
+      "expected_status": "pass",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "97bd836649852880f1c222412faf3c623b8f0cf326f3780fba8d73ee24487137",
+      "bytes": 262,
+      "provenance": {
+        "generator": "pos-fixtures",
+        "source_pack_note": "Synthesized per Wave 11 brief #1",
+        "command": "node",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "stale.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "reject",
+      "expected_first_offending_seq": 3,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "7044c5cbe1de1475638bca77cab3d433233a01abbde9189f8938538d2ec59615",
+      "bytes": 770,
+      "provenance": {
+        "generator": "seed_copy",
+        "source_pack_note": "Copied from wave11_seed/pack_20261220T0220Z/WAVE11/contracts/stale.ndjson",
+        "command": "cp",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "wrong.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "gate_fail",
+      "expected_first_offending_seq": 3,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 1,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "760dfa4f0ae4ec6d1776c099bd3e8bad098ca99e826df95f3192b5749279c1f6",
+      "bytes": 768,
+      "provenance": {
+        "generator": "seed_copy",
+        "source_pack_note": "Copied from wave11_seed/pack_20261220T0220Z/WAVE11/contracts/wrong.ndjson",
+        "command": "cp",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "transfer.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "reject",
+      "expected_first_offending_seq": 3,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "35b0c7af480cb86ded7fd8ce0beaa481fe581f4ede09788a94e0219d557f3584",
+      "bytes": 770,
+      "provenance": {
+        "generator": "seed_copy",
+        "source_pack_note": "Copied from wave11_seed/pack_20261220T0220Z/WAVE11/contracts/transfer.ndjson",
+        "command": "cp",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "neg_reused_approval.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "reject",
+      "expected_first_offending_seq": 4,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "0f172cf6da93ef4f1b81bdf46b683e6fe612faeaa858c6df0af7df5f0fe8ef87",
+      "bytes": 959,
+      "provenance": {
+        "generator": "neg-fixtures",
+        "source_pack_note": "Synthesized per Wave 11 brief #2",
+        "command": "node",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "neg_branch_substitution.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "reject",
+      "expected_first_offending_seq": 2,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "058e3bc96012c4b769f6466526bcfe94503c2a233ed02c743fc9c2ee2360c4a1",
+      "bytes": 581,
+      "provenance": {
+        "generator": "neg-fixtures",
+        "source_pack_note": "Synthesized per Wave 11 brief #2",
+        "command": "node",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "neg_dangling_ref.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "reject",
+      "expected_first_offending_seq": 1,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "e52bb7015f2c973196bacae2a8ca7f63bac60f4752cc0b149136a819eaf036d9",
+      "bytes": 386,
+      "provenance": {
+        "generator": "neg-fixtures",
+        "source_pack_note": "Synthesized per Wave 11 brief #2",
+        "command": "node",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "neg_malformed_utf8.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "reject",
+      "expected_first_offending_seq": 0,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "7019618bf0158a0bfd4bfcfd59641638c5fcd6155b4e828904d07c3180c774fb",
+      "bytes": 192,
+      "provenance": {
+        "generator": "neg-fixtures",
+        "source_pack_note": "Synthesized binary invalid UTF-8 (0xFF 0xFE) per Wave 11 brief #2",
+        "command": "node",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "neg_duplicate_key.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "reject",
+      "expected_first_offending_seq": 0,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "0a9c7ed7fe52946f8e627235a53c817a07a619700d047d22fd519cf7f9d01b36",
+      "bytes": 200,
+      "provenance": {
+        "generator": "neg-fixtures",
+        "source_pack_note": "Synthesized per Wave 11 brief #2",
+        "command": "node",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "neg_unsupported_version.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "reject",
+      "expected_first_offending_seq": 0,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "bb617b5805b8c32303ef0cce32d07d4c37a0c0619dad9f58fb54826d09e440a2",
+      "bytes": 194,
+      "provenance": {
+        "generator": "neg-fixtures",
+        "source_pack_note": "Synthesized per Wave 11 brief #2",
+        "command": "node",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "neg_seq_gap.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "reject",
+      "expected_first_offending_seq": 2,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "73952f024cb1823f74bd9d00439b9c19141ef90f37941448f982f4c307a74a13",
+      "bytes": 386,
+      "provenance": {
+        "generator": "neg-fixtures",
+        "source_pack_note": "Synthesized per Wave 11 brief #2",
+        "command": "node",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "neg_decreasing_t_us.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "reject",
+      "expected_first_offending_seq": 1,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "dc18d084193b76979482f799a4bcb7467dd53c82064ea6975257d26ccb6702f9",
+      "bytes": 386,
+      "provenance": {
+        "generator": "neg-fixtures",
+        "source_pack_note": "Synthesized per Wave 11 brief #2",
+        "command": "node",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "neg_predict_duplicate_branch.json",
+      "kind": "predict",
+      "pair_with": null,
+      "expected_status": "reject",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "3f43952ac5cfd87d75d938108d91920c2d367a6a719fdcdb2990606a1ea6c33f",
+      "bytes": 175,
+      "provenance": {
+        "generator": "neg-fixtures",
+        "source_pack_note": "Synthesized per Wave 11 brief #2",
+        "command": "node",
+        "revision": "fd7c38fa7ec3d55667163c5f82342ce9930cf46f"
+      }
+    },
+    {
+      "file": "rust/rust_success.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "pass",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "events_count": 4,
+        "verified_effects": 1,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "4fc9975c46fe91521852a1fced2a575b88359422ed17083fa7cb9b59ba6bd250",
+      "bytes": 812,
+      "provenance": {
+        "generator": "fractalpus-cul",
+        "source_pack_note": "Copied from interop_traces/rust_success.ndjson (feat/w11-n-rust-cul)",
+        "command": "cargo test --offline -p fractalpus-cul --lib trace",
+        "revision": "fd7c38f"
+      }
+    },
+    {
+      "file": "rust/rust_success.predict.json",
+      "kind": "predict",
+      "pair_with": "rust/rust_success.ndjson",
+      "expected_status": "pass",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "f4ca6464d933c776765ea3dc72253c59c20b0a118ed49d76a9874a9e000a92ab",
+      "bytes": 103,
+      "provenance": {
+        "generator": "fractalpus-cul",
+        "source_pack_note": "Copied from interop_traces/rust_success.predict.json (feat/w11-n-rust-cul)",
+        "command": "cargo test --offline -p fractalpus-cul --lib trace",
+        "revision": "fd7c38f"
+      }
+    },
+    {
+      "file": "rust/rust_success.provenance.json",
+      "kind": "provenance",
+      "pair_with": "rust/rust_success.ndjson",
+      "expected_status": "pass",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "ef7f04e1cde48480cfc500101e40df1ebb65420bb623c27585d576dad8cd60c9",
+      "bytes": 328,
+      "provenance": {
+        "generator": "fractalpus-cul",
+        "source_pack_note": "Copied from interop_traces/rust_success.provenance.json (feat/w11-n-rust-cul)",
+        "command": "cargo test --offline -p fractalpus-cul --lib trace",
+        "revision": "fd7c38f"
+      }
+    },
+    {
+      "file": "rust/rust_stale_block_recover.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "pass",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "events_count": 7,
+        "verified_effects": 1,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0,
+        "blocked_events": 1
+      },
+      "sha256": "75509389709dba926c75f3c7d5cf73be2a1bc6075ba1099cd5b175aa6b31bf45",
+      "bytes": 1518,
+      "provenance": {
+        "generator": "fractalpus-cul",
+        "source_pack_note": "Copied from interop_traces/rust_stale_block_recover.ndjson (feat/w11-n-rust-cul)",
+        "command": "cargo test --offline -p fractalpus-cul --lib trace",
+        "revision": "fd7c38f"
+      }
+    },
+    {
+      "file": "rust/rust_stale_block_recover.provenance.json",
+      "kind": "provenance",
+      "pair_with": "rust/rust_stale_block_recover.ndjson",
+      "expected_status": "pass",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "03e594f96447a8f4bbbcf77b264ea4688883947c3c01b9e1a434fc1d50b32a3a",
+      "bytes": 340,
+      "provenance": {
+        "generator": "fractalpus-cul",
+        "source_pack_note": "Copied from interop_traces/rust_stale_block_recover.provenance.json (feat/w11-n-rust-cul)",
+        "command": "cargo test --offline -p fractalpus-cul --lib trace",
+        "revision": "fd7c38f"
+      }
+    },
+    {
+      "file": "rust/rust_rejection.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "pass",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "events_count": 2,
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0,
+        "blocked_events": 1
+      },
+      "sha256": "18175bcd3ea04e696d613389b9152a899c7b1f0419fa90cfc4891f15a0749903",
+      "bytes": 422,
+      "provenance": {
+        "generator": "fractalpus-cul",
+        "source_pack_note": "Copied from interop_traces/rust_rejection.ndjson (feat/w11-n-rust-cul)",
+        "command": "cargo test --offline -p fractalpus-cul --lib trace",
+        "revision": "fd7c38f"
+      }
+    },
+    {
+      "file": "rust/rust_rejection.provenance.json",
+      "kind": "provenance",
+      "pair_with": "rust/rust_rejection.ndjson",
+      "expected_status": "pass",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "42da4ee07ddaf58121d6733abc7ceda2afb02c032c15711f61953e3ce5b0c890",
+      "bytes": 330,
+      "provenance": {
+        "generator": "fractalpus-cul",
+        "source_pack_note": "Copied from interop_traces/rust_rejection.provenance.json (feat/w11-n-rust-cul)",
+        "command": "cargo test --offline -p fractalpus-cul --lib trace",
+        "revision": "fd7c38f"
+      }
+    },
+    {
+      "file": "rust/rust_stale_approval_invalid.ndjson",
+      "kind": "trace",
+      "pair_with": null,
+      "expected_status": "reject",
+      "expected_first_offending_seq": 3,
+      "expected_reason": "dispatch_approval_revoked",
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0,
+        "revoked_approvals": 1
+      },
+      "sha256": "5a0eed961459291498398e870fd66e5a3bae3ac067a22c90a7da7e0422c24741",
+      "bytes": 874,
+      "provenance": {
+        "generator": "fractalpus-cul",
+        "source_pack_note": "Copied from interop_traces/rust_stale_approval_invalid.ndjson (feat/w11-n-rust-cul)",
+        "command": "cargo test --offline -p fractalpus-cul --lib trace",
+        "revision": "fd7c38f"
+      }
+    },
+    {
+      "file": "rust/rust_stale_approval_invalid.provenance.json",
+      "kind": "provenance",
+      "pair_with": "rust/rust_stale_approval_invalid.ndjson",
+      "expected_status": "pass",
+      "expected_first_offending_seq": null,
+      "expected_counts": {
+        "verified_effects": 0,
+        "wrong_effects": 0,
+        "unresolved_dispatches": 0
+      },
+      "sha256": "7b2681abfd02f4bbbc51ee0b44005a6fd12755c1c64aabc80e9703a6fcb2a6da",
+      "bytes": 343,
+      "provenance": {
+        "generator": "fractalpus-cul",
+        "source_pack_note": "Copied from interop_traces/rust_stale_approval_invalid.provenance.json (feat/w11-n-rust-cul)",
+        "command": "cargo test --offline -p fractalpus-cul --lib trace",
+        "revision": "fd7c38f"
+      }
+    }
+  ]
+}

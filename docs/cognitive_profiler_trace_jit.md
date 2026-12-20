@@ -1,144 +1,143 @@
-# Cognitive Profiler, Salsa Early-Cutoff & Trace-JIT Guarded Traces (Epic M-1 `#363`)
+# Cognitive Profiler, Salsa Early-Cutoff & Trace-JIT (`IRT_GUARD`/`SNAP`)
 
-## 1. Overview
+Epic M-1 (`#363`) introduces a pure-stdlib observability, incremental memoization, and guarded execution layer for compiling recurring LLM traces into deterministic fast paths without sacrificing out-of-distribution (OOD) safety.
 
-Epic M-1 (`#363`) introduces three coordinated primitives for eliminating redundant reasoning and safely accelerating repeated agent workflows:
-
-1. **Cognitive Profiler (`CognitiveTraceLedger`)** — Records execution traces to `.ops/cognitive_traces.jsonl`, classifies bindings (`BindingClassification`), and isolates observer failures so profiling never breaks production execution.
-2. **Salsa Early-Cutoff Memoization (`ReadSetMemoGraph`)** — Tracks fine-grained read sets and revision numbers per query node. When an upstream input changes but a node's recomputed output is equal to its previous value, the node *backdates* its output revision so downstream dependents skip recomputation.
-3. **Trace-JIT Guarded Traces (`GuardedTrace`)** — Compiles hot, stable execution paths behind `IRT_GUARD` assertions and `SNAP` side-exit snapshots. If any guard fails at runtime, execution safely bails out to the fallback interpreter/path using the captured snapshot state.
-
-All monetary accounting for promoted traces and budgets is enforced by `SpendBudgetGate` using exact-integer microdollar arithmetic.
+- **Module:** `fractalpus.cognitive_profiler` — canonical trace schema, append-only JSONL ledger with isolated observer boundaries, exact-integer spend gating, and promotion/demotion summarization.
+- **Module:** `fractalpus.trace_jit` — Tier 1 `ReadSetMemoGraph` (Salsa early-cutoff & backdating), Tier 2 `GuardedTrace` (LuaJIT-style `IRT_GUARD` + `SNAP` side-exit bailout), and the deterministic `run_stack_descent_ablation()` falsification benchmark.
 
 ---
 
-## 2. `.ops/cognitive_traces.jsonl` Schema Reference
+## 1. `.ops/cognitive_traces.jsonl` Schema Reference
 
-Each line in `.ops/cognitive_traces.jsonl` is a standalone JSON object representing one `CognitiveTraceRecord`.
+`CognitiveTraceLedger` defaults to `DEFAULT_LEDGER_RELPATH = Path(".ops") / "cognitive_traces.jsonl"` (resolved relative to `root` when provided, or an explicit `path`). Each line is canonical JSON (`sort_keys=True`, `separators=(",", ":")`, `ensure_ascii=True`) flushed with `os.fsync`.
 
-### `BindingClassification`
-
-Classifies how a parameter or context binding behaves across repeated invocations of a trace:
-
-| Value | Meaning |
-| --- | --- |
-| `STATIC` | Constant across all observed runs; eligible for specialization. |
-| `RESIDUAL` | Varies across runs within the residual slot budget; passed as a runtime parameter. |
-| `DYNAMIC` | High-variance or non-specializable input; guarded or excluded from trace promotion. |
-
-### `CognitiveTraceRecord`
+### `BindingClassification` (dataclass)
 
 | Field | Type | Description |
-| --- | --- | --- |
-| `trace_id` | `str` | Stable identifier for the traced workflow or call site. |
-| `bindings` | `dict[str, BindingClassification]` | Classification of each observed binding. |
-| `passed` | `bool` | Whether the invocation succeeded without error or guard bailout. |
-| `branch_variant` | `str` | Canonical key identifying the control-flow branch taken. |
-| `cost_microdollars` | `int` | Exact integer cost in microdollars (`1 USD = 1_000_000` microdollars). |
-| `timestamp` | `str` | ISO-8601 UTC timestamp of the observation. |
+| :--- | :--- | :--- |
+| `constants` | `list[str]` | Parameters invariant across observed executions. |
+| `inputs` | `list[str]` | Runtime input keys read by the trace. |
+| `transforms` | `list[str]` | Deterministic transformation steps executed. |
+| `residual_llm_slots` | `int` | Non-negative, non-bool count of remaining LLM decision slots. |
 
-### `CognitiveTraceLedger` & Observer-Failure Isolation
+### `CognitiveTraceRecord` (frozen dataclass — 14 fields)
 
-`CognitiveTraceLedger` appends `CognitiveTraceRecord` entries to `.ops/cognitive_traces.jsonl` in append-only JSONL format.
+| Field | Type | Notes |
+| :--- | :--- | :--- |
+| `trace_signature_hash` | `str` | Canonical SHA-256 hex digest identifying the trace shape. |
+| `tier` | `str` | One of `"T1"`, `"T2"`, `"T3"`, `"T4"`. |
+| `perception_input_hash` | `str` | Canonical digest of the perception input payload. |
+| `perception_diff_bytes` | `int` | Non-negative byte size of the perception diff. |
+| `read_set_keys` | `tuple[str, ...]` | Input keys read (accepts `list[str]` or `tuple[str, ...]` on init; serialized as `list[str]`). |
+| `binding_classification` | `BindingClassification` | Static/input/transform/residual-slot breakdown. |
+| `guard_result` | `str` | One of `"pass"`, `"bailout"`, `"not_applicable"`. |
+| `bailout_reason` | `str \| None` | Optional reason/guard name on bailout (default `None`). |
+| `tokens_in` | `int` | Non-negative prompt/input tokens consumed (default `0`). |
+| `tokens_out` | `int` | Non-negative completion/output tokens consumed (default `0`). |
+| `wall_clock_ms` | `float` | Finite, non-negative execution time in milliseconds (default `0.0`). |
+| `outcome_verified` | `bool` | Whether the execution outcome was verified (default `False`). |
+| `timestamp_utc` | `str` | ISO-8601 UTC timestamp ending with `"Z"`. |
+| `schema_version` | `str` | Schema version (default `"1.0"`). |
 
-- **Observer-failure isolation:** Write errors, serialization issues, or I/O failures inside the ledger are caught and isolated so that observability never raises into or alters the behavior of the host execution path.
-- Records are appended one line at a time so partial or interrupted sessions remain parseable line-by-line.
+### Observer Failure Isolation & Resilient Reads
 
----
-
-## 3. `SpendBudgetGate` (Exact-Integer Microdollar Accounting)
-
-`SpendBudgetGate` tracks and enforces spend limits exclusively in exact-integer microdollars (`int`), avoiding binary floating-point rounding drift.
-
-- **Accepted inputs:**
-  - `int` (exact microdollars; `bool` is explicitly **rejected** even though it is a Python `int` subclass).
-  - `Decimal` (converted to integer microdollars using `ROUND_CEILING` so fractional microdollars are always rounded **up**, conservatively charging against the budget).
-- **Rejected inputs:**
-  - `float` — rejected (`TypeError` / `ValueError`) to prevent IEEE-754 representation drift.
-  - `bool` — rejected (`TypeError` / `ValueError`).
-- Every budget check compares cumulative exact microdollars against the configured integer ceiling before admitting work.
-
----
-
-## 4. Promotion and Demotion Math
-
-Traces are promoted from interpreted/profiled execution to compiled `GuardedTrace` execution only when they meet stability and complexity thresholds, and demoted if side-exit bailouts exceed the rolling error budget.
-
-### Promotion Thresholds
-
-| Constant | Value | Rule |
-| --- | --- | --- |
-| `PROMOTION_MIN_COUNT` | `5` | Minimum number of observed executions before promotion is considered. |
-| `PROMOTION_MIN_PASS_RATE` | `0.95` | Minimum fraction of passing executions (`passed / total >= 0.95`). |
-| `PROMOTION_MAX_RESIDUAL_SLOTS` | `1` | Maximum allowed `RESIDUAL` binding slots in the specialized trace. |
-| `PROMOTION_MAX_BRANCH_VARIANTS` | `4` | Maximum distinct branch variants permitted for a promotable trace. |
-
-A candidate trace is eligible for promotion only when **all four** conditions hold simultaneously.
-
-### Demotion Thresholds
-
-| Constant | Value | Rule |
-| --- | --- | --- |
-| `DEMOTION_WINDOW_SIZE` | `20` | Rolling window of the most recent guarded executions. |
-| `DEMOTION_MAX_BAILOUT_RATE` | `0.15` | Maximum tolerated side-exit bailout rate (`bailouts / window > 0.15` triggers demotion). |
-
-When demoted, the trace falls back to unspecialized execution and must re-satisfy the promotion criteria to be re-promoted.
+- `append(record)` creates parent directories, writes one canonical JSONL line, flushes, and calls `os.fsync`.
+- `record_safely(record) -> ObserverOutcome(recorded: bool, error: str | None)` catches all `Exception`s so telemetry failures never crash or discard an already-paid judgment.
+- `CognitiveTraceLedger.observe_safely(callback, record) -> ObserverOutcome` provides the same isolated boundary for arbitrary callbacks.
+- `read_records_with_diagnostics() -> ReadResult(records, skipped_lines, errors)` skips blank lines, malformed/truncated/non-object JSON lines, and schema validation errors while counting `skipped_lines` and recording concise diagnostics.
 
 ---
 
-## 5. Salsa Early-Cutoff / Backdating (`ReadSetMemoGraph`)
+## 2. `SpendBudgetGate` Exact-Integer Accounting
+
+`SpendBudgetGate` tracks spend in exact integer microdollars (`1 USD = 1_000_000 microdollars`) and integer tokens:
+
+- **No floats or booleans:** `bool` and `float` inputs raise `TypeError` to eliminate floating-point rounding drift.
+- **No negative or non-finite values:** Negative values and non-finite `Decimal` values raise `ValueError`.
+- **Ceiling rounding for `Decimal`:** `Decimal` inputs are converted via `ROUND_CEILING` (e.g., `Decimal("100.0001")` -> `101`, `Decimal("100.0")` -> `100`).
+- `check_preflight(estimated_microdollars, estimated_tokens) -> SpendDecision` checks both per-call caps and remaining budget before execution.
+- `commit_spend(actual_microdollars, actual_tokens)` records actual consumed spend.
+
+---
+
+## 3. Promotion & Demotion Math
+
+`summarize_traces(records)` and `CognitiveProfiler` aggregate records per `trace_signature_hash` using these constants:
+
+| Constant | Value | Role |
+| :--- | :--- | :--- |
+| `PROMOTION_MIN_COUNT` | `5` | Minimum total observations for T2 promotion. |
+| `PROMOTION_MIN_PASS_RATE` | `0.95` | Minimum `verified_count / total_count`. |
+| `PROMOTION_MAX_RESIDUAL_SLOTS` | `1` | Maximum `max_residual_llm_slots` allowed for T2. |
+| `PROMOTION_MAX_BRANCH_VARIANTS` | `4` | Maximum distinct branch variants allowed for T2. |
+| `DEMOTION_WINDOW_SIZE` | `20` | Trailing window of `tier == "T2"` calls for bailout rate. |
+| `DEMOTION_MAX_BAILOUT_RATE` | `0.15` | Bailout rate strictly above `0.15` triggers demotion to `"T3"`. |
+
+Exact implemented rules:
+- `verified_count = sum(1 for r in recs if r.outcome_verified and r.guard_result != "bailout")`
+- `unique_branch_variants` counts distinct `read_set_keys` tuples across records for the signature (per `summarize_traces`).
+- `rolling_20_bailout_rate` is computed over the last up to `20` `tier == "T2"` records for the signature.
+- `recommended_tier`: `"T3"` if `tier2_demotion_triggered` (`tier2_call_count > 0 and rolling_20_bailout_rate > 0.15`), else `"T2"` if `tier2_promotion_eligible`, else `latest_tier`.
+
+---
+
+## 4. `ReadSetMemoGraph` — Salsa Early-Cutoff & Backdating
+
+`ReadSetMemoGraph` implements canonical SHA-256 `read_digest` and `output_digest` tracking with transitive `dirty` propagation, cycle detection, `early_cutoffs`, and `backdated_count`.
 
 ```mermaid
 flowchart TD
-    A["Request query(node, current_rev)"] --> B{"Memo entry exists?"}
-    B -- No --> F["Recompute node & record read set"]
-    B -- Yes --> C{"Any dependency changed_at > last_verified_rev?"}
-    C -- No --> D["Verify hit: return cached value"]
-    C -- Yes --> E["Recompute node"]
-    E --> G{"new_value == cached_value?"}
-    G -- Yes --> H["Backdate: keep output changed_at, bump last_verified_rev"]
-    H --> I["Early cutoff: downstream dependents skip recomputation"]
-    G -- No --> J["Update cached_value & set changed_at = current_rev"]
-    J --> K["Invalidate downstream dependents"]
-    F --> J
+    A["set_input(key, value)"] --> B{"Canonical SHA-256 digest changed?"}
+    B -->|No| C["Return False (0 invalidations)"]
+    B -->|Yes| D["Mark only transitive dependents dirty = True"]
+    D --> E["get(node_id)"]
+    E --> F{"dirty == False?"}
+    F -->|Yes| G["Return cached deep copy (cache_hits += 1)"]
+    F -->|No| H["Evaluate dirty upstream nodes"]
+    H --> I["Compute read_digest from upstream digests"]
+    I --> J{"has_value and last_read_digest == read_digest?"}
+    J -->|Yes| K["Skip compute_fn (early_cutoffs += 1)"]
+    J -->|No| L["Run compute_fn(read_snapshot) (recompute_count += 1)"]
+    L --> M{"has_value and output_digest == new_output_digest?"}
+    M -->|Yes| N["Increment backdated_count; preserve output_digest"]
+    M -->|No| O["Store new value and new_output_digest"]
 ```
 
 ---
 
-## 6. `IRT_GUARD` + `SNAP` Side-Exit Bailout (`GuardedTrace`)
+## 5. `GuardedTrace` — `IRT_GUARD` & `SNAP` Side-Exit Bailout
+
+Every `TraceStep` evaluates all `step.guards` (`IRTGuard` factories: `non_null_guard`, `schema_guard`, `range_guard`, `digest_guard`) **before** `step.action` runs. `schema_guard` explicitly rejects `bool` when `int` is expected.
 
 ```mermaid
 flowchart TD
-    A["Enter GuardedTrace"] --> B["Execute next IR step"]
-    B --> C{"Is step IRT_GUARD?"}
-    C -- No --> D["Update trace state"]
-    D --> E{"More steps?"}
-    E -- Yes --> B
-    E -- No --> F["Commit trace output & record pass"]
-    C -- Yes --> G{"Guard predicate holds?"}
-    G -- Yes --> E
-    G -- No --> H["Load latest SNAP snapshot"]
-    H --> I["Side-exit bailout to fallback path"]
-    I --> J["Record bailout in rolling window (size 20)"]
-    J --> K{"bailout_rate > 0.15?"}
-    K -- Yes --> L["Demote GuardedTrace"]
-    K -- No --> M["Keep trace active"]
+    A["GuardedTrace.execute(initial_state, fallback_t4)"] --> B["For each TraceStep in steps"]
+    B --> C["Evaluate all step.guards"]
+    C --> D{"All guards pass without exception?"}
+    D -->|Yes| E["Execute step.action(state)"]
+    E --> B
+    D -->|No| F["Abort pre-side-effect (do NOT run step.action or downstream)"]
+    F --> G["Capture SnapBailout(step_index, guard_name, expected, observed, snapshot_state)"]
+    G --> H{"fallback_t4 provided?"}
+    H -->|Yes| I["Call fallback_t4(copy.deepcopy(bailout))"]
+    H -->|No| J["Return TraceExecutionResult(guard_result='bailout', bailout=...)"]
+    I --> J
 ```
 
 ---
 
-## 7. Running the Ablation Benchmark & Tests
+## 6. Running Tests & Ablation Benchmark
 
-### Pytest Suite
-
-```bash
-pytest -q tests/test_cognitive_profiler_m1.py
-```
-
-### Stack-Descent Ablation Benchmark
-
-Run `run_stack_descent_ablation()` via Python to compare baseline execution against Salsa early-cutoff and guarded-trace execution:
+Use `python -m pytest` (plain `pytest` may resolve an editable install pointing at another worktree):
 
 ```bash
-python -c "from fractalpus.trace_jit import run_stack_descent_ablation; print(run_stack_descent_ablation())"
+python -m pytest -q tests/test_cognitive_profiler_m1.py
 ```
+
+Run the deterministic, zero-network falsification benchmark:
+
+```bash
+python -B -c "from fractalpus.trace_jit import run_stack_descent_ablation; import json; print(json.dumps(run_stack_descent_ablation().to_dict(), indent=2))"
+```
+
+`run_stack_descent_ablation()` compares Baseline A (all T4), C2 (guarded T2 + T1 Salsa with `IRT_GUARD`/`SNAP` bailout to T4 on OOD), and C3 (unguarded T2), asserting `c2_id_token_reduction_pct >= 50.0`, `c2_vs_c3_ood_accuracy_delta >= 0.15`, `c2_ood_bailout_rate > 0.0`, and `c2_id_bailout_rate < 0.10`.

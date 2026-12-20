@@ -70,7 +70,7 @@ Useful flags:
 
 | Flag | Purpose |
 | :--- | :--- |
-| `--auto` | Profile repository layout automatically, auto-detect `github.repo` (`owner/repo`) from `git remote get-url origin` (SSH or HTTPS), and enable `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true` in `.ops/fractalpus.json` |
+| `--auto` | Day-1 polyglot profiling across root and nested package manifests; auto-wires `merge_train.default_test_cmd` (detected test runner(s), never defaulting to `pytest` for non-Python repos) and stack-seeded `merge_train.high_risk_globs` (consumed by `merge_train.assess_risk`); auto-detects `github.repo` (`owner/repo`) from `git remote get-url origin` (SSH or HTTPS) and enables `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true` when configured, or sets both to `false` (local-first) when `github.repo` is empty/unconfigured |
 | `--interactive` | Run guided interactive setup prompts |
 | `--github-repo <owner/name>` | Bind the repository's GitHub Issues board (`github.repo`) |
 | `--worktree-root <dir>` | Write machine-local worktree root into gitignored `.ops/fractalpus.local.json` |
@@ -91,6 +91,11 @@ Files stamped by `fractalpus init`:
 - `.ops/pcp/project.md` — Project-specific overlay composed automatically by `/pcp`
 - `.codex/` *(with `--codex-hooks`)* — Portable cross-harness hook bridge
 
+### Day-1 Polyglot `init --auto` & Offline-Safe `doctor`
+
+- **Polyglot profiling (`init --auto`):** Scans root and nested package manifests to auto-wire `merge_train.default_test_cmd` with the detected test runner(s) (never falling back to `pytest` on non-Python repositories) and seeds `merge_train.high_risk_globs` for `merge_train.assess_risk`. When `git remote get-url origin` resolves to a GitHub `owner/repo` (SSH or HTTPS), `github.repo` is populated with `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true`; when `github.repo` is empty/unconfigured, both flags default to `false` for local-first operation.
+- **Offline-safe diagnostics (`fractalpus doctor`):** Reports detected repository binaries on `PATH` under `repo_toolchains` (`PASS`/`WARN`) and surfaces optional accelerators (`jev`, `astra`) under `accelerators` as `ready` or `degraded_offline_safe` (advisory only — never `FAIL`).
+
 ---
 
 ## 4. Native CLI Reference (All 17 Top-Level Commands)
@@ -102,7 +107,7 @@ Fractalpus `v1.6.0` exposes **17 top-level `fractalpus` commands**. Always invok
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | Jira-grade GitHub Epics, native Sub-Issues, status transitions, self-healing drift audit, and wave plan application |
 | `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Multi-level conversation bus, ASCII 4-tier tree (`status --tree`), zero-token `watch`, blackboard, worktree audit, and shift lifecycle |
 | `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha> [options]` | 4-variant behavioral crosscheck CLI backed by `behavioral_crosscheck` ([`docs/wave11_cli.md`](wave11_cli.md)) |
-| `fractalpus doctor` | `[--repo <dir>] [--json]` | Verify config, schema, hooks, `git`/`gh` CLIs, core runtime scripts, and `.ops/` health |
+| `fractalpus doctor` | `[--repo <dir>] [--json]` | Verify config, schema, hooks, `git`/`gh` CLIs, core runtime scripts, `.ops/` health, offline-safe `repo_toolchains` (detected binaries on `PATH` as `PASS`/`WARN`), and advisory `accelerators` (`jev` and `astra` as `ready` vs `degraded_offline_safe` — never `FAIL`) |
 | `fractalpus fleet` | `add`, `list`, `remove` | Manage the multi-repo fleet registry for batch upgrades |
 | `fractalpus gear` | `show\|set <eco\|cruise\|high\|overdrive> [--scope <org\|epic:N\|slot:name\|path:glob>] [--min-gear ...] [--max-gear ...] [--override]` | Inspect or set automatic transmission gears and envelopes ([`docs/GEAR_SHIFTING.md`](GEAR_SHIFTING.md)) |
 | `fractalpus init` | `[--auto] [--interactive] [--preset <name>] ...` | Bootstrap a repository with `AGENTS.md`, `.ops/`, and optional `.codex/` bridge |
@@ -154,8 +159,8 @@ fractalpus metrics --ops-dir /path/to/ops --json --out rsi_report.json
 fractalpus bus status --tree
 
 # Launch an independent top-level conversation (L1, L2, or Mode A L3)
-fractalpus bus launch-one --level L1 --role chief_of_staff --brief <brief.md>
-fractalpus bus launch-one --level L3 --parent-cid <L2_CID> --role builder --brief <brief.md>
+fractalpus bus launch-one --level L1 --role chief_of_staff --slot l1_cos --title "L1 Chief of Staff" --brief-file <brief.md> --output-dir <run_dir>
+fractalpus bus launch-one --level L3 --parent-cid <L2_CID> --role builder --auto-role-layer --slot l3_impl --title "L3 Builder" --brief-file <brief.md> --output-dir <run_dir>
 
 # Wait reactively with zero LLM polling overhead
 fractalpus bus watch
@@ -357,6 +362,7 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | `enabled` | `boolean` | `true` |
 | `ast_interface_check` | `boolean` | `true` |
 | `default_test_cmd` | `string` | `"python -B -m pytest -q"` |
+| `high_risk_globs` | `string[]` | `[]` *(stack-seeded by `init --auto`; globs consumed by `merge_train.assess_risk` for risk-gate scoring)* |
 
 #### `adaptive_routing`
 

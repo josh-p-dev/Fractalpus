@@ -83,7 +83,7 @@ fractalpus doctor --repo /path/to/your-repo
 # 4. Sync GitHub Epics / Sub-Issues & launch work via native CLI
 fractalpus board board
 fractalpus bus status --tree
-fractalpus bus launch-one --level L1 --role chief_of_staff --brief <brief.md>
+fractalpus bus launch-one --level L1 --role chief_of_staff --slot l1_cos --title "L1 Chief of Staff" --brief-file <brief.md> --output-dir <run_dir>
 
 # 5. Inspect RSI Cockpit, live supervisor, & fleet health
 fractalpus metrics --markdown --out cockpit.md
@@ -285,8 +285,8 @@ fractalpus board audit
 
 ## Repository Scripts & Verification
 
-26 scripts ship in `scripts/`:
-`behavioral_crosscheck.py`, `check_public_hygiene.py`, `ci_router.py`, `config_loader.py`, `fractalpus_cli.py`, `gear_shifting.py`, `gh_board.py`, `graveyard_graph.py`, `invoke_astra_portable.py`, `jev_adapter.py`, `jev_gates.py`, `jev_tile_search.py`, `jev_watch.py`, `merge_train.py`, `migrations.py`, `mutation_check.py`, `north_star_cul_demo.py`, `org_bus.py`, `org_bus_supervisor.py`, `pcp_engine.py`, `repo_profiler.py`, `rolling_ledger.py`, `routing_bandit.py`, `rsi_metrics.py`, `rsi_propose.py`, `rsi_transfer_eval.py`.
+31 scripts ship in `scripts/`:
+`behavioral_crosscheck.py`, `check_public_hygiene.py`, `ci_router.py`, `config_loader.py`, `fractalpus_cli.py`, `gear_shifting.py`, `gh_board.py`, `graveyard_graph.py`, `invoke_astra_portable.py`, `jev_adapter.py`, `jev_gates.py`, `jev_tile_search.py`, `jev_watch.py`, `live_activation_verify.py`, `merge_train.py`, `migrations.py`, `mutation_check.py`, `north_star_cul_demo.py`, `org_bus.py`, `org_bus_supervisor.py`, `org_vitals.py`, `pcp_engine.py`, `repo_profiler.py`, `rolling_ledger.py`, `routing_bandit.py`, `rsi_lesson_registry.py`, `rsi_live_transfer_benchmark.py`, `rsi_metrics.py`, `rsi_propose.py`, `rsi_recursion_experiment.py`, `rsi_transfer_eval.py`.
 
 ```bash
 # Public hygiene, secret scanning, schema/version & doc-sync parity gate

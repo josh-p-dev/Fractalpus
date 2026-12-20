@@ -572,15 +572,178 @@ def _read_git_blob(wt_path: Path, rev: str, rel_path: str) -> str | None:
     return proc.stdout
 
 
+_POLYGLOT_EXT_TO_FAMILY: dict[str, str] = {
+    ".ts": "js_ts",
+    ".tsx": "js_ts",
+    ".js": "js_ts",
+    ".jsx": "js_ts",
+    ".mjs": "js_ts",
+    ".cjs": "js_ts",
+    ".rs": "rust",
+    ".go": "go",
+}
+_JS_COMMENT_OR_STRING_RE = re.compile(
+    r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`)'
+    r"|//[^\n]*"
+    r"|/\*[\s\S]*?\*/"
+)
+_GO_COMMENT_OR_STRING_RE = re.compile(
+    r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`)'
+    r"|//[^\n]*"
+    r"|/\*[\s\S]*?\*/"
+)
+_JS_ID = r"[$A-Za-z_][$A-Za-z0-9_]*"
+_JS_EXPORT_FUNC_RE = re.compile(
+    rf"(?<![$A-Za-z0-9_])export\s+(?:default\s+)?(?:async\s+)?function\s+({_JS_ID})"
+)
+_JS_EXPORT_CLASS_RE = re.compile(
+    rf"(?<![$A-Za-z0-9_])export\s+(?:default\s+)?(?:abstract\s+)?class\s+({_JS_ID})"
+)
+_JS_EXPORT_DECL_RE = re.compile(
+    rf"(?<![$A-Za-z0-9_])export\s+(?:default\s+)?(?:const|let|var|interface|type|enum)\s+({_JS_ID})"
+)
+_JS_EXPORT_BRACE_RE = re.compile(
+    r"(?<![$A-Za-z0-9_])export(?:\s+type)?\s*\{([^}]*)\}", re.DOTALL
+)
+_JS_EXPORT_DEFAULT_RE = re.compile(
+    r"(?<![$A-Za-z0-9_])export\s+default(?![$A-Za-z0-9_])"
+)
+_JS_DEFAULT_IMPORT_RE = re.compile(
+    r"(?<![$A-Za-z0-9_])(?:"
+    + r"import\s+(?:type\s+)?" + _JS_ID + r"\s*(?:,\s*(?:\{[^}]*\}|\*\s+as\s+" + _JS_ID + r"))?"
+    + r"|(?:import|export)(?:\s+type)?\s*\{[^}]*(?<![$A-Za-z0-9_])default(?:\s+as\s+" + _JS_ID + r")?(?![$A-Za-z0-9_])[^}]*\}"
+    + r")\s*from\s*['\"]([^'\"]+)['\"]",
+    re.DOTALL,
+)
+_JS_IDENT_RE = re.compile(rf"^{_JS_ID}$")
+_RUST_PUB_EXPORT_RE = re.compile(
+    r"\bpub\s+(?:async\s+|unsafe\s+|const\s+)*(?:fn|struct|enum|trait|type)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+_GO_EXPORT_FUNC_RE = re.compile(
+    r"^func\s+(?:\([^)]*\)\s*)?([A-Z][A-Za-z0-9_]*)\s*(?:\[|\()", re.MULTILINE
+)
+_GO_EXPORT_TYPE_RE = re.compile(r"^type\s+([A-Z][A-Za-z0-9_]*)\b", re.MULTILINE)
+
+
+def _polyglot_family(rel_path: str) -> str | None:
+    _, ext = os.path.splitext(rel_path)
+    return _POLYGLOT_EXT_TO_FAMILY.get(ext.lower())
+
+
+def _strip_c_style_comments(src: str, family: str) -> str:
+    """Strip // and /* */ comments while preserving string literals and newlines."""
+    pattern = _GO_COMMENT_OR_STRING_RE if family == "go" else _JS_COMMENT_OR_STRING_RE
+
+    def _repl(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return match.group(1)
+        return re.sub(r"[^\n]", " ", match.group(0))
+
+    return pattern.sub(_repl, src)
+
+
+def _strip_comments_and_strings(src: str, family: str) -> str:
+    """Strip // and /* */ comments and mask string literals while preserving newlines."""
+    pattern = _GO_COMMENT_OR_STRING_RE if family == "go" else _JS_COMMENT_OR_STRING_RE
+
+    def _repl(match: re.Match[str]) -> str:
+        return re.sub(r"[^\n]", " ", match.group(0))
+
+    return pattern.sub(_repl, src)
+
+
+def _js_target_stems(rel_path: str) -> set[str]:
+    norm = _norm_rel(rel_path)
+    no_ext = os.path.splitext(norm)[0]
+    parts = [p for p in no_ext.split("/") if p]
+    if not parts:
+        return set()
+    stems = {parts[-1]}
+    if parts[-1] == "index" and len(parts) >= 2:
+        stems.add(parts[-2])
+    return stems
+
+
+def _js_has_default_import(ref_src: str, target_rel: str, ref_rel: str) -> bool:
+    stems = _js_target_stems(target_rel)
+    target_norm = _norm_rel(target_rel)
+    target_dir = os.path.dirname(target_norm)
+    ref_dir = os.path.dirname(_norm_rel(ref_rel))
+    target_is_index = os.path.basename(target_norm).rsplit(".", 1)[0] == "index"
+    for match in _JS_DEFAULT_IMPORT_RE.finditer(ref_src):
+        spec = match.group(1).strip().replace("\\", "/")
+        if target_is_index and spec in (".", "./") and ref_dir == target_dir:
+            return True
+        spec_no_ext = re.sub(r"\.(?:[cm]?[jt]sx?)$", "", spec.rstrip("/"))
+        spec_stem = spec_no_ext.rsplit("/", 1)[-1]
+        if spec_stem in stems:
+            return True
+    return False
+
+
+def _extract_polyglot_exports(src: str, family: str) -> set[str]:
+    """Extract exported symbol names from JS/TS, Rust, or Go source using stdlib regex."""
+    exports: set[str] = set()
+    if family == "js_ts":
+        cleaned = _strip_comments_and_strings(src, family)
+        for rx in (_JS_EXPORT_FUNC_RE, _JS_EXPORT_CLASS_RE, _JS_EXPORT_DECL_RE):
+            exports.update(rx.findall(cleaned))
+        if _JS_EXPORT_DEFAULT_RE.search(cleaned):
+            exports.add("default")
+        for block in _JS_EXPORT_BRACE_RE.findall(cleaned):
+            for raw_item in block.split(","):
+                item = re.sub(r"^type\s+", "", raw_item.strip()).strip()
+                if not item:
+                    continue
+                parts = re.split(r"\s+as\s+", item, maxsplit=1)
+                name = parts[-1].strip()
+                if _JS_IDENT_RE.match(name):
+                    exports.add(name)
+    elif family == "rust":
+        cleaned = _strip_c_style_comments(src, family)
+        exports.update(_RUST_PUB_EXPORT_RE.findall(cleaned))
+    elif family == "go":
+        cleaned = _strip_c_style_comments(src, family)
+        exports.update(_GO_EXPORT_FUNC_RE.findall(cleaned))
+        exports.update(_GO_EXPORT_TYPE_RE.findall(cleaned))
+    return exports
+
+
+def _collect_family_sources(repo_dir: Path, family: str) -> dict[str, str]:
+    """Read and comment-strip all non-excluded files belonging to a language family."""
+    sources: dict[str, str] = {}
+    for root, dirs, files in os.walk(repo_dir):
+        dirs[:] = [d for d in dirs if d not in _EXCLUDED_WALK_DIRS]
+        for fname in files:
+            if _polyglot_family(fname) != family:
+                continue
+            fpath = Path(root) / fname
+            rel = _norm_rel(str(fpath.relative_to(repo_dir)))
+            try:
+                raw = fpath.read_text(encoding="utf-8", errors="replace")
+            except (OSError, UnicodeDecodeError):
+                continue
+            sources[rel] = _strip_c_style_comments(raw, family)
+    return sources
+
+
 def validate_ast_drift(wt_path: Path, base_sha: str) -> list[dict[str, Any]]:
-    """Compare Python files modified/deleted between base_sha and HEAD for breaking AST drift."""
+    """Compare Python and polyglot files modified/deleted between base_sha and HEAD for breaking drift."""
     changed = _get_changed_files_status(wt_path, base_sha)
     py_changed = [(st, rel) for st, rel in changed if rel.endswith(".py") and st in ("M", "D", "A")]
-    if not py_changed:
+    poly_changed = [
+        (st, rel, fam)
+        for st, rel in changed
+        if st in ("M", "D") and (fam := _polyglot_family(rel)) is not None
+    ]
+    if not py_changed and not poly_changed:
         return []
 
     findings: list[dict[str, Any]] = []
-    symbol_refs, module_refs = _build_repo_reference_index(wt_path)
+    symbol_refs: dict[str, set[str]] = {}
+    module_refs: dict[str, set[str]] = {}
+    if py_changed:
+        symbol_refs, module_refs = _build_repo_reference_index(wt_path)
 
     for status, rel in py_changed:
         if status == "A":
@@ -741,17 +904,184 @@ def validate_ast_drift(wt_path: Path, base_sha: str) -> list[dict[str, Any]]:
                 "references": [],
             })
 
+    family_sources: dict[str, dict[str, str]] = {}
+    for status, rel, family in poly_changed:
+        base_src = _read_git_blob(wt_path, base_sha, rel)
+        if base_src is None:
+            continue
+        base_exports = _extract_polyglot_exports(base_src, family)
+        if status == "D":
+            new_exports: set[str] = set()
+        else:
+            new_path = wt_path / rel
+            if not new_path.is_file():
+                continue
+            try:
+                new_src = new_path.read_text(encoding="utf-8", errors="replace")
+            except (OSError, UnicodeDecodeError):
+                continue
+            new_exports = _extract_polyglot_exports(new_src, family)
+        removed = sorted(base_exports - new_exports)
+        if not removed:
+            continue
+        if family not in family_sources:
+            family_sources[family] = _collect_family_sources(wt_path, family)
+        sources = family_sources[family]
+        for sym in removed:
+            if family == "js_ts" and sym == "default":
+                other_files = [
+                    ref_rel
+                    for ref_rel, ref_src in sources.items()
+                    if ref_rel != rel and _js_has_default_import(ref_src, rel, ref_rel)
+                ]
+            elif family == "js_ts":
+                sym_re = re.compile(rf"(?<![$A-Za-z0-9_]){re.escape(sym)}(?![$A-Za-z0-9_])")
+                other_files = [
+                    ref_rel
+                    for ref_rel, ref_src in sources.items()
+                    if ref_rel != rel and sym_re.search(ref_src)
+                ]
+            else:
+                sym_re = re.compile(rf"\b{re.escape(sym)}\b")
+                other_files = [
+                    ref_rel
+                    for ref_rel, ref_src in sources.items()
+                    if ref_rel != rel and sym_re.search(ref_src)
+                ]
+            if other_files:
+                refs = sorted(other_files)[:_MAX_REF_LIST]
+                findings.append({
+                    "file": rel,
+                    "symbol": sym,
+                    "kind": "removed_symbol",
+                    "detail": f"exported symbol '{sym}' removed; still referenced in {', '.join(refs)}",
+                    "references": refs,
+                })
+
     return findings
 
 
-def assess_risk(touched_files: Sequence[str]) -> tuple[int, list[str]]:
-    """Score touched files against high-risk security/orchestration paths."""
-    high_risk: set[str] = set()
+def _glob_match_path(path: str, pattern: str) -> bool:
+    """Pure stdlib path glob matcher supporting *, ?, **, **/, and /**."""
+    norm_path = _norm_rel(path)
+    norm_pat = _norm_rel(pattern)
+    if not norm_pat:
+        return False
+    parts: list[str] = ["^"]
+    i = 0
+    n = len(norm_pat)
+    while i < n:
+        if norm_pat.startswith("**/", i):
+            parts.append("(?:.*/)?")
+            i += 3
+        elif norm_pat.startswith("/**", i):
+            parts.append("(?:/.*)?")
+            i += 3
+        elif norm_pat.startswith("**", i):
+            parts.append(".*")
+            i += 2
+        elif norm_pat[i] == "*":
+            parts.append("[^/]*")
+            i += 1
+        elif norm_pat[i] == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(norm_pat[i]))
+            i += 1
+    parts.append("$")
+    rx = "".join(parts)
+    if "/" not in norm_pat:
+        basename = norm_path.rsplit("/", 1)[-1]
+        return bool(re.match(rx, norm_path) or re.match(rx, basename))
+    return bool(re.match(rx, norm_path))
+
+
+def _resolve_repo_default_test_cmd(repo_root: Path) -> str:
+    """Resolve merge_train.default_test_cmd from repo-local configs only.
+
+    Precedence: .ops/fractalpus.local.json > .ops/fractalpus.json.
+    Does not fall back to plugin-global defaults so unconfigured bare repos skip tests.
+    """
+    for cfg_path in (
+        repo_root / ".ops" / "fractalpus.local.json",
+        repo_root / ".ops" / "fractalpus.json",
+    ):
+        data = _load_raw_json_config(cfg_path)
+        mt = data.get("merge_train")
+        if isinstance(mt, dict) and "default_test_cmd" in mt:
+            val = mt["default_test_cmd"]
+            if isinstance(val, str):
+                return val.strip()
+            return ""
+    return ""
+
+
+def _resolve_configured_high_risk_globs(repo_root: Path) -> list[str] | None:
+    """Resolve merge_train.high_risk_globs from config_loader or local JSON configs."""
+    try:
+        config_loader = importlib.import_module("config_loader")
+        cfg = config_loader.load_config(cwd=repo_root) if hasattr(config_loader, "load_config") else None
+        if isinstance(cfg, dict):
+            mt = cfg.get("merge_train")
+            if isinstance(mt, dict) and "high_risk_globs" in mt:
+                raw_globs = mt["high_risk_globs"]
+                if isinstance(raw_globs, (list, tuple)):
+                    return [g for g in raw_globs if isinstance(g, str) and g.strip()]
+            return None
+    except Exception:
+        pass
+
+    for cfg_path in (
+        repo_root / ".ops" / "fractalpus.local.json",
+        repo_root / ".ops" / "fractalpus.json",
+        repo_root / "fractalpus.config.json",
+    ):
+        data = _load_raw_json_config(cfg_path)
+        mt = data.get("merge_train")
+        if isinstance(mt, dict) and "high_risk_globs" in mt:
+            raw_globs = mt["high_risk_globs"]
+            if isinstance(raw_globs, (list, tuple)):
+                return [g for g in raw_globs if isinstance(g, str) and g.strip()]
+    return None
+
+
+def assess_risk(
+    touched_files: Sequence[str],
+    *,
+    high_risk_globs: Sequence[str] | None = None,
+    repo_root: Path | None = None,
+) -> tuple[int, list[str]]:
+    """Score touched files against configured high-risk globs or legacy Fractalpus paths."""
+    effective_globs: list[str] | None = None
+    if high_risk_globs is not None:
+        effective_globs = [g for g in high_risk_globs if isinstance(g, str) and g.strip()]
+    elif repo_root is not None:
+        effective_globs = _resolve_configured_high_risk_globs(repo_root)
+
+    if effective_globs is not None:
+        if not effective_globs:
+            return 0, []
+        high_risk = {
+            norm
+            for raw in touched_files
+            if (norm := _norm_rel(raw)) and any(_glob_match_path(norm, g) for g in effective_globs)
+        }
+        ordered = sorted(high_risk)
+        return len(ordered), ordered
+
+    if repo_root is not None and not (
+        any((repo_root / p).exists() for p in HIGH_RISK_EXACT_FILES if p.startswith("scripts/"))
+        or any((repo_root / p.rstrip("/")).is_dir() for p in HIGH_RISK_PREFIXES)
+    ):
+        return 0, []
+
+    high_risk_legacy: set[str] = set()
     for raw in touched_files:
         norm = _norm_rel(raw)
         if norm in HIGH_RISK_EXACT_FILES or any(norm.startswith(p) for p in HIGH_RISK_PREFIXES):
-            high_risk.add(norm)
-    ordered = sorted(high_risk)
+            high_risk_legacy.add(norm)
+    ordered = sorted(high_risk_legacy)
     return len(ordered), ordered
 
 
@@ -1489,10 +1819,15 @@ def _evaluate_subset(
                 _run_git(["merge", "--abort"], cwd=wt_path, check=False)
                 return result
 
-        # 2. Compute touched files & risk score.
+        # 2. Compute touched files & risk score using trusted operator repo_root policy.
         changed = _get_changed_files_status(wt_path, base_sha)
         touched_files = [rel for _, rel in changed]
-        risk_score, high_risk_files = assess_risk(touched_files)
+        configured_globs = _resolve_configured_high_risk_globs(repo_root)
+        risk_score, high_risk_files = assess_risk(
+            touched_files,
+            high_risk_globs=configured_globs,
+            repo_root=wt_path,
+        )
         result.risk_score = risk_score
         result.high_risk_files = high_risk_files
 
@@ -1985,7 +2320,7 @@ def run_merge_train(
     *,
     branches: Sequence[str],
     base: str = "main",
-    test_cmd: str = "",
+    test_cmd: str | None = None,
     dry_run: bool = False,
     risk_gate: bool = False,
     astra_cmd: str = "",
@@ -2011,6 +2346,7 @@ def run_merge_train(
     top_proc = _run_git(["rev-parse", "--show-toplevel"], cwd=raw_root, check=False)
     resolved_repo = Path(top_proc.stdout.strip()).resolve() if top_proc.returncode == 0 else raw_root
     wt_root = (worktree_root.resolve() if worktree_root is not None else _default_worktree_root(resolved_repo))
+    effective_test_cmd = _resolve_repo_default_test_cmd(resolved_repo) if test_cmd is None else test_cmd
 
     astra_cfg = _resolve_astra_policy(resolved_repo, astra_audit, astra_policy)
     astra_dedup_cache: dict[Any, dict[str, Any]] = {}
@@ -2100,7 +2436,7 @@ def run_merge_train(
                 base=base_ref,
                 base_sha=base_sha,
                 branches=subset,
-                test_cmd=test_cmd,
+                test_cmd=effective_test_cmd,
                 dry_run=dry_run,
                 risk_gate=risk_gate,
                 astra_cmd=astra_cmd,
@@ -2211,7 +2547,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p = sub.add_parser("run", help="Run speculative batch merge train against a base branch.")
     run_p.add_argument("--branches", nargs="+", required=True, help="Branch names/refs to merge speculatively.")
     run_p.add_argument("--base", default="main", help="Base branch/ref to merge against (default: main).")
-    run_p.add_argument("--test-cmd", default="", help="Test command executed inside the ephemeral worktree.")
+    run_p.add_argument("--test-cmd", default=None, help="Test command executed inside the ephemeral worktree (omit to use repo .ops/fractalpus.json default_test_cmd; pass \"\" to skip).")
     run_p.add_argument("--dry-run", action="store_true", help="Check mergeability, AST drift, and risk without running tests/risk gate; exit 0.")
     run_p.add_argument("--json", action="store_true", help="Print structured graveyard-ready receipt JSON to stdout.")
     run_p.add_argument("--risk-gate", action="store_true", help="Invoke peer sniper gate when high-risk paths are touched.")

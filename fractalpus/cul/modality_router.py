@@ -1,0 +1,786 @@
+"""Deterministic-first 4-tier CUL modality router and ModalityRouter adapters."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
+import threading
+import time
+from enum import IntEnum
+from typing import Any
+
+from fractalpus.cul.element_store import ElementSearchHit, ElementStore
+from fractalpus.cul.errors import (
+    BudgetExhaustedError,
+    CulError,
+    RetryableUIError,
+    TerminalUIError,
+    is_budget_error,
+    is_retryable_error,
+    is_terminal_error,
+)
+from fractalpus.cul.native_bridge import NativeBridge
+from fractalpus.cul.pool_scheduler import PoolScheduler
+from fractalpus.modality_router import (
+    ModalityAdapter,
+    ModalityAttemptResult,
+    ModalityOutcome,
+    ModalityRouteRequest,
+    ModalityTier,
+)
+
+__all__ = [
+    "CulTier",
+    "CulRouteStats",
+    "CulRouteResult",
+    "CulModalityRouter",
+    "make_modality_router_adapters",
+]
+
+
+class CulTier(IntEnum):
+    """Ordered Computer Use Layer tiers from cached locator to vision fallback."""
+
+    CACHED_LOCATOR = 0
+    A11Y_TREE = 1
+    STRUCTURED_DOM = 2
+    VISION_FALLBACK = 3
+
+
+@dataclass
+class CulRouteStats:
+    """Telemetry snapshot recorded for a single CUL routing invocation."""
+
+    selected_tier: CulTier | None = None
+    attempts: int = 0
+    tier0_calls: int = 0
+    tier1_calls: int = 0
+    tier2_calls: int = 0
+    tier3_calls: int = 0
+    retries: int = 0
+    escalations: int = 0
+    element_hit: bool = False
+    cache_skipped: bool = False
+    terminal_error: str | None = None
+    budget_exhausted: bool = False
+    estimated_cost_usd: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable copy of the route telemetry."""
+        return {
+            "selected_tier": (
+                int(self.selected_tier) if self.selected_tier is not None else None
+            ),
+            "selected_tier_name": (
+                self.selected_tier.name if self.selected_tier is not None else None
+            ),
+            "attempts": self.attempts,
+            "tier0_calls": self.tier0_calls,
+            "tier1_calls": self.tier1_calls,
+            "tier2_calls": self.tier2_calls,
+            "tier3_calls": self.tier3_calls,
+            "retries": self.retries,
+            "escalations": self.escalations,
+            "element_hit": self.element_hit,
+            "cache_skipped": self.cache_skipped,
+            "terminal_error": self.terminal_error,
+            "budget_exhausted": self.budget_exhausted,
+            "estimated_cost_usd": self.estimated_cost_usd,
+        }
+
+
+@dataclass
+class CulRouteResult:
+    """Result returned by :meth:`CulModalityRouter.route`."""
+
+    selected_tier: CulTier | None
+    value: Any
+    stats: CulRouteStats
+    element_hit: ElementSearchHit | None = None
+    error: Exception | None = None
+
+    @property
+    def success(self) -> bool:
+        return self.error is None and self.selected_tier is not None
+
+    @property
+    def attempts(self) -> int:
+        return self.stats.attempts
+
+    @property
+    def tier0_calls(self) -> int:
+        return self.stats.tier0_calls
+
+    @property
+    def tier1_calls(self) -> int:
+        return self.stats.tier1_calls
+
+    @property
+    def tier2_calls(self) -> int:
+        return self.stats.tier2_calls
+
+    @property
+    def tier3_calls(self) -> int:
+        return self.stats.tier3_calls
+
+    @property
+    def retries(self) -> int:
+        return self.stats.retries
+
+    @property
+    def escalations(self) -> int:
+        return self.stats.escalations
+
+
+def _attach_route_stats(exc: BaseException, stats: CulRouteStats) -> None:
+    """Attach route telemetry to CulError.details without overwriting existing data."""
+    if isinstance(exc, CulError):
+        exc.details.setdefault("route_stats", stats.to_dict())
+
+
+def _has_bridge_transport(bridge: NativeBridge) -> bool:
+    """Return True if *bridge* has a handler or stdio stream transport configured."""
+    return bridge._transport_handler is not None or (
+        bridge._stdin_stream is not None and bridge._stdout_stream is not None
+    )
+
+
+class CulModalityRouter:
+    """Routes UI queries across Tier 0-3 with origin pinning, leases, and budgets."""
+
+    def __init__(
+        self,
+        element_store: ElementStore,
+        native_bridge: NativeBridge,
+        pool_scheduler: PoolScheduler,
+        *,
+        tier0_executor: Callable[[ElementSearchHit, dict[str, Any]], Any] | None = None,
+        a11y_handler: Callable[[str, str, str, str, dict[str, Any]], Any] | None = None,
+        dom_handler: Callable[[str, str, str, str, dict[str, Any]], Any] | None = None,
+        vision_handler: Callable[[str, str, str, str, dict[str, Any]], Any] | None = None,
+        default_min_confidence: float = 0.80,
+        tier3_estimated_cost_usd: float = 0.01,
+        worker_id_default: str = "cul-worker",
+    ) -> None:
+        self.element_store = element_store
+        self.native_bridge = native_bridge
+        self.pool_scheduler = pool_scheduler
+        self.tier0_executor = tier0_executor
+        self.a11y_handler = a11y_handler
+        self.dom_handler = dom_handler
+        self.vision_handler = vision_handler
+        self.default_min_confidence = float(default_min_confidence)
+        self.tier3_estimated_cost_usd = float(tier3_estimated_cost_usd)
+        self.worker_id_default = worker_id_default
+
+        self._stats_lock = threading.Lock()
+        self._last_stats: CulRouteStats | None = None
+
+    @property
+    def last_stats(self) -> CulRouteStats | None:
+        """Return the telemetry object from the most recent route() call."""
+        with self._stats_lock:
+            return self._last_stats
+
+    @property
+    def last_route_summary(self) -> dict[str, Any] | None:
+        """Return a dict snapshot of the most recent route() call telemetry."""
+        with self._stats_lock:
+            stats = self._last_stats
+            return stats.to_dict() if stats is not None else None
+
+    @property
+    def last_route_metrics(self) -> dict[str, Any] | None:
+        """Alias for :attr:`last_route_summary`."""
+        return self.last_route_summary
+
+    def _set_last_stats(self, stats: CulRouteStats) -> None:
+        with self._stats_lock:
+            self._last_stats = stats
+
+    def route(
+        self,
+        query: str,
+        *,
+        app_origin: str,
+        route_pattern: str = "/",
+        viewport_hash: str = "",
+        worker_id: str | None = None,
+        params: dict[str, Any] | None = None,
+        min_confidence: float | None = None,
+        allow_free_tiers: bool = True,
+        allow_vision: bool = True,
+        estimated_cost_usd: float | None = None,
+        lease_ttl_sec: float = 30.0,
+    ) -> CulRouteResult:
+        """Route *query* across deterministic Tiers 0-2 and optional paid Tier 3."""
+        stats = CulRouteStats()
+        self._set_last_stats(stats)
+
+        try:
+            normalized_origin = self.native_bridge.validate_origin(app_origin)
+        except Exception as exc:
+            if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
+                stats.terminal_error = type(exc).__name__
+                _attach_route_stats(exc, stats)
+            raise
+
+        wid = worker_id if worker_id is not None else self.worker_id_default
+        req_params: dict[str, Any] = dict(params) if params is not None else {}
+        min_conf = (
+            self.default_min_confidence
+            if min_confidence is None
+            else float(min_confidence)
+        )
+        cost = (
+            self.tier3_estimated_cost_usd
+            if estimated_cost_usd is None
+            else float(estimated_cost_usd)
+        )
+        last_error: Exception | None = None
+
+        if allow_free_tiers:
+            # Tier 0: CACHED_LOCATOR ($0.00)
+            hit = self.element_store.lookup_tier0(
+                query,
+                app_origin=normalized_origin,
+                route_pattern=route_pattern,
+                viewport_hash=viewport_hash,
+                min_confidence=min_conf,
+            )
+            if hit is None:
+                stats.cache_skipped = True
+            else:
+                def _run_t0() -> Any:
+                    stats.attempts += 1
+                    stats.tier0_calls += 1
+                    if self.tier0_executor is not None:
+                        return self.tier0_executor(hit, req_params)
+                    return {
+                        "locator": hit.record.locator,
+                        "bbox": hit.record.bbox,
+                        "element_key": hit.record.element_key,
+                    }
+
+                try:
+                    value = self.pool_scheduler.execute(
+                        wid,
+                        normalized_origin,
+                        int(CulTier.CACHED_LOCATOR),
+                        _run_t0,
+                        estimated_cost_usd=0.0,
+                        lease_ttl_sec=lease_ttl_sec,
+                    )
+                except Exception as exc:
+                    if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
+                        stats.terminal_error = type(exc).__name__
+                        _attach_route_stats(exc, stats)
+                        raise
+                    if isinstance(exc, BudgetExhaustedError) or is_budget_error(exc):
+                        stats.budget_exhausted = True
+                        _attach_route_stats(exc, stats)
+                        raise
+                    if isinstance(exc, RetryableUIError) or is_retryable_error(exc):
+                        self.element_store.record_failure(
+                            hit.record.app_origin,
+                            hit.record.route_pattern,
+                            hit.record.element_key,
+                        )
+                        stats.escalations += 1
+                        last_error = exc
+                    else:
+                        raise
+                else:
+                    self.element_store.record_success(
+                        hit.record.app_origin,
+                        hit.record.route_pattern,
+                        hit.record.element_key,
+                    )
+                    stats.selected_tier = CulTier.CACHED_LOCATOR
+                    stats.element_hit = True
+                    return CulRouteResult(
+                        selected_tier=CulTier.CACHED_LOCATOR,
+                        value=value,
+                        stats=stats,
+                        element_hit=hit,
+                        error=None,
+                    )
+
+            # Tier 1: A11Y_TREE ($0.00)
+            if self.a11y_handler is not None:
+                a11y_handler = self.a11y_handler
+
+                def _run_t1() -> Any:
+                    stats.attempts += 1
+                    stats.tier1_calls += 1
+                    return a11y_handler(
+                        query,
+                        normalized_origin,
+                        route_pattern,
+                        viewport_hash,
+                        req_params,
+                    )
+
+                try:
+                    value = self.pool_scheduler.execute(
+                        wid,
+                        normalized_origin,
+                        int(CulTier.A11Y_TREE),
+                        _run_t1,
+                        estimated_cost_usd=0.0,
+                        lease_ttl_sec=lease_ttl_sec,
+                    )
+                except Exception as exc:
+                    if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
+                        stats.terminal_error = type(exc).__name__
+                        _attach_route_stats(exc, stats)
+                        raise
+                    if isinstance(exc, BudgetExhaustedError) or is_budget_error(exc):
+                        stats.budget_exhausted = True
+                        _attach_route_stats(exc, stats)
+                        raise
+                    if isinstance(exc, RetryableUIError) or is_retryable_error(exc):
+                        stats.escalations += 1
+                        last_error = exc
+                    else:
+                        raise
+                else:
+                    stats.selected_tier = CulTier.A11Y_TREE
+                    return CulRouteResult(
+                        selected_tier=CulTier.A11Y_TREE,
+                        value=value,
+                        stats=stats,
+                        element_hit=None,
+                        error=None,
+                    )
+
+            # Tier 2: STRUCTURED_DOM ($0.00)
+            try:
+                normalized_origin = self.native_bridge.validate_origin(normalized_origin)
+            except Exception as exc:
+                if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
+                    stats.terminal_error = type(exc).__name__
+                    _attach_route_stats(exc, stats)
+                raise
+
+            if self.dom_handler is not None:
+                dom_handler = self.dom_handler
+
+                def _run_t2() -> Any:
+                    stats.attempts += 1
+                    stats.tier2_calls += 1
+                    return dom_handler(
+                        query,
+                        normalized_origin,
+                        route_pattern,
+                        viewport_hash,
+                        req_params,
+                    )
+
+                try:
+                    value = self.pool_scheduler.execute(
+                        wid,
+                        normalized_origin,
+                        int(CulTier.STRUCTURED_DOM),
+                        _run_t2,
+                        estimated_cost_usd=0.0,
+                        lease_ttl_sec=lease_ttl_sec,
+                    )
+                except Exception as exc:
+                    if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
+                        stats.terminal_error = type(exc).__name__
+                        _attach_route_stats(exc, stats)
+                        raise
+                    if isinstance(exc, BudgetExhaustedError) or is_budget_error(exc):
+                        stats.budget_exhausted = True
+                        _attach_route_stats(exc, stats)
+                        raise
+                    if isinstance(exc, RetryableUIError) or is_retryable_error(exc):
+                        last_error = exc
+                        if allow_vision:
+                            stats.escalations += 1
+                        else:
+                            return CulRouteResult(
+                                selected_tier=None,
+                                value=None,
+                                stats=stats,
+                                element_hit=None,
+                                error=exc,
+                            )
+                    else:
+                        raise
+                else:
+                    stats.selected_tier = CulTier.STRUCTURED_DOM
+                    return CulRouteResult(
+                        selected_tier=CulTier.STRUCTURED_DOM,
+                        value=value,
+                        stats=stats,
+                        element_hit=None,
+                        error=None,
+                    )
+            elif _has_bridge_transport(self.native_bridge):
+                bridge_params = {
+                    "query": query,
+                    "route_pattern": route_pattern,
+                    "viewport_hash": viewport_hash,
+                    **req_params,
+                }
+
+                def _run_t2_bridge() -> Any:
+                    stats.attempts += 1
+                    stats.tier2_calls += 1
+                    return self.native_bridge.call(
+                        "dom.query",
+                        bridge_params,
+                        origin=normalized_origin,
+                    )
+
+                try:
+                    value = self.pool_scheduler.execute(
+                        wid,
+                        normalized_origin,
+                        int(CulTier.STRUCTURED_DOM),
+                        _run_t2_bridge,
+                        estimated_cost_usd=0.0,
+                        lease_ttl_sec=lease_ttl_sec,
+                    )
+                except Exception as exc:
+                    if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
+                        stats.terminal_error = type(exc).__name__
+                        _attach_route_stats(exc, stats)
+                        raise
+                    if isinstance(exc, BudgetExhaustedError) or is_budget_error(exc):
+                        stats.budget_exhausted = True
+                        _attach_route_stats(exc, stats)
+                        raise
+                    if isinstance(exc, RetryableUIError) or is_retryable_error(exc):
+                        last_error = exc
+                        if allow_vision:
+                            stats.escalations += 1
+                        else:
+                            return CulRouteResult(
+                                selected_tier=None,
+                                value=None,
+                                stats=stats,
+                                element_hit=None,
+                                error=exc,
+                            )
+                    else:
+                        raise
+                else:
+                    stats.selected_tier = CulTier.STRUCTURED_DOM
+                    return CulRouteResult(
+                        selected_tier=CulTier.STRUCTURED_DOM,
+                        value=value,
+                        stats=stats,
+                        element_hit=None,
+                        error=None,
+                    )
+
+        # Tier 3: VISION_FALLBACK (paid)
+        if allow_vision and self.vision_handler is not None:
+            vision_handler = self.vision_handler
+
+            def _run_t3() -> Any:
+                stats.attempts += 1
+                stats.tier3_calls += 1
+                return vision_handler(
+                    query,
+                    normalized_origin,
+                    route_pattern,
+                    viewport_hash,
+                    req_params,
+                )
+
+            try:
+                value = self.pool_scheduler.execute(
+                    wid,
+                    normalized_origin,
+                    int(CulTier.VISION_FALLBACK),
+                    _run_t3,
+                    estimated_cost_usd=cost,
+                    lease_ttl_sec=lease_ttl_sec,
+                )
+            except Exception as exc:
+                if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
+                    stats.terminal_error = type(exc).__name__
+                    _attach_route_stats(exc, stats)
+                    raise
+                if isinstance(exc, BudgetExhaustedError) or is_budget_error(exc):
+                    stats.budget_exhausted = True
+                    _attach_route_stats(exc, stats)
+                    raise
+                if isinstance(exc, RetryableUIError) or is_retryable_error(exc):
+                    return CulRouteResult(
+                        selected_tier=None,
+                        value=None,
+                        stats=stats,
+                        element_hit=None,
+                        error=exc,
+                    )
+                raise
+            else:
+                stats.selected_tier = CulTier.VISION_FALLBACK
+                stats.estimated_cost_usd = cost
+                return CulRouteResult(
+                    selected_tier=CulTier.VISION_FALLBACK,
+                    value=value,
+                    stats=stats,
+                    element_hit=None,
+                    error=None,
+                )
+
+        return CulRouteResult(
+            selected_tier=None,
+            value=None,
+            stats=stats,
+            element_hit=None,
+            error=last_error,
+        )
+
+    async def aroute(
+        self,
+        query: str,
+        *,
+        app_origin: str,
+        route_pattern: str = "/",
+        viewport_hash: str = "",
+        worker_id: str | None = None,
+        params: dict[str, Any] | None = None,
+        min_confidence: float | None = None,
+        allow_free_tiers: bool = True,
+        allow_vision: bool = True,
+        estimated_cost_usd: float | None = None,
+        lease_ttl_sec: float = 30.0,
+    ) -> CulRouteResult:
+        """Async wrapper running :meth:`route` in a worker thread."""
+        return await asyncio.to_thread(
+            self.route,
+            query,
+            app_origin=app_origin,
+            route_pattern=route_pattern,
+            viewport_hash=viewport_hash,
+            worker_id=worker_id,
+            params=params,
+            min_confidence=min_confidence,
+            allow_free_tiers=allow_free_tiers,
+            allow_vision=allow_vision,
+            estimated_cost_usd=estimated_cost_usd,
+            lease_ttl_sec=lease_ttl_sec,
+        )
+
+
+def make_modality_router_adapters(
+    cul_router: CulModalityRouter,
+    *,
+    default_origin: str | None = None,
+    default_route_pattern: str = "/",
+    default_viewport_hash: str = "",
+    max_latched_tasks: int = 1024,
+) -> dict[ModalityTier, ModalityAdapter]:
+    """Build ModalityRouter adapters for BROWSER_DOM_UIA and CUL_DIRTY_TILE_VISION."""
+    if max_latched_tasks < 1:
+        raise ValueError(f"max_latched_tasks must be >= 1, got {max_latched_tasks}")
+
+    latch_lock = threading.Lock()
+    terminal_latches: OrderedDict[str, tuple[str, str]] = OrderedDict()
+
+    def _latch_terminal(task_id: str, err_type: str, err_msg: str) -> None:
+        with latch_lock:
+            if task_id in terminal_latches:
+                terminal_latches.move_to_end(task_id)
+            terminal_latches[task_id] = (err_type, err_msg)
+            while len(terminal_latches) > max_latched_tasks:
+                terminal_latches.popitem(last=False)
+
+    def _pop_terminal_latch(task_id: str) -> tuple[str, str] | None:
+        with latch_lock:
+            return terminal_latches.pop(task_id, None)
+
+    def _extract_route_kwargs(request: ModalityRouteRequest) -> tuple[str, dict[str, Any]]:
+        params = request.params if isinstance(request.params, dict) else {}
+        metadata = request.metadata if isinstance(request.metadata, dict) else {}
+
+        query = str(params.get("query") or request.action)
+        app_origin = (
+            params.get("app_origin")
+            or metadata.get("app_origin")
+            or default_origin
+            or ""
+        )
+        route_pattern = str(
+            params.get("route_pattern")
+            or metadata.get("route_pattern")
+            or default_route_pattern
+        )
+        viewport_hash = str(
+            params.get("viewport_hash")
+            or metadata.get("viewport_hash")
+            or default_viewport_hash
+        )
+        worker_id = params.get("worker_id") or metadata.get("worker_id")
+        min_confidence = params.get("min_confidence")
+        estimated_cost_usd = params.get("estimated_cost_usd")
+        lease_ttl_sec = params.get("lease_ttl_sec", 30.0)
+
+        kwargs: dict[str, Any] = {
+            "app_origin": str(app_origin),
+            "route_pattern": route_pattern,
+            "viewport_hash": viewport_hash,
+            "worker_id": str(worker_id) if worker_id is not None else None,
+            "params": dict(params),
+            "min_confidence": min_confidence,
+            "estimated_cost_usd": estimated_cost_usd,
+            "lease_ttl_sec": float(lease_ttl_sec),
+        }
+        return query, kwargs
+
+    def _wrap_payload(value: Any, selected_tier: CulTier) -> dict[str, Any]:
+        if isinstance(value, dict):
+            return dict(value)
+        return {"value": value, "cul_tier": int(selected_tier)}
+
+    def _free_tiers_adapter(request: ModalityRouteRequest) -> ModalityAttemptResult:
+        t0 = time.perf_counter()
+        query, kwargs = _extract_route_kwargs(request)
+        try:
+            res = cul_router.route(
+                query,
+                allow_free_tiers=True,
+                allow_vision=False,
+                **kwargs,
+            )
+        except Exception as exc:
+            elapsed_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+            if isinstance(exc, BudgetExhaustedError) or is_budget_error(exc):
+                return ModalityAttemptResult(
+                    tier=ModalityTier.BROWSER_DOM_UIA,
+                    outcome=ModalityOutcome.BUDGET_EXCEEDED,
+                    reason="budget_exhausted",
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    latency_ms=elapsed_ms,
+                    cost_units=0.0,
+                )
+            if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
+                _latch_terminal(request.task_id, type(exc).__name__, str(exc))
+                return ModalityAttemptResult(
+                    tier=ModalityTier.BROWSER_DOM_UIA,
+                    outcome=ModalityOutcome.ERROR,
+                    reason="terminal_ui_error",
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    latency_ms=elapsed_ms,
+                    cost_units=0.0,
+                )
+            return ModalityAttemptResult(
+                tier=ModalityTier.BROWSER_DOM_UIA,
+                outcome=ModalityOutcome.ERROR,
+                reason=f"cul_route_error:{type(exc).__name__}",
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+                latency_ms=elapsed_ms,
+                cost_units=0.0,
+            )
+
+        elapsed_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+        if res.success and res.selected_tier is not None:
+            return ModalityAttemptResult(
+                tier=ModalityTier.BROWSER_DOM_UIA,
+                outcome=ModalityOutcome.SUCCESS,
+                payload=_wrap_payload(res.value, res.selected_tier),
+                reason=f"cul_tier_{int(res.selected_tier)}_{res.selected_tier.name.lower()}",
+                latency_ms=elapsed_ms,
+                cost_units=0.0,
+            )
+        return ModalityAttemptResult(
+            tier=ModalityTier.BROWSER_DOM_UIA,
+            outcome=ModalityOutcome.DECLINED,
+            reason="free_tiers_exhausted",
+            error_type=type(res.error).__name__ if res.error is not None else None,
+            error_message=str(res.error) if res.error is not None else None,
+            latency_ms=elapsed_ms,
+            cost_units=0.0,
+        )
+
+    def _vision_tier_adapter(request: ModalityRouteRequest) -> ModalityAttemptResult:
+        latched = _pop_terminal_latch(request.task_id)
+        if latched is not None:
+            err_type, err_msg = latched
+            return ModalityAttemptResult(
+                tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+                outcome=ModalityOutcome.DECLINED,
+                reason="halted_by_terminal_ui_error",
+                error_type=err_type,
+                error_message=err_msg,
+                latency_ms=0.0,
+                cost_units=0.0,
+            )
+
+        t0 = time.perf_counter()
+        query, kwargs = _extract_route_kwargs(request)
+        try:
+            res = cul_router.route(
+                query,
+                allow_free_tiers=False,
+                allow_vision=True,
+                **kwargs,
+            )
+        except Exception as exc:
+            elapsed_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+            if isinstance(exc, BudgetExhaustedError) or is_budget_error(exc):
+                return ModalityAttemptResult(
+                    tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+                    outcome=ModalityOutcome.BUDGET_EXCEEDED,
+                    reason="budget_exhausted",
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    latency_ms=elapsed_ms,
+                    cost_units=0.0,
+                )
+            if isinstance(exc, TerminalUIError) or is_terminal_error(exc):
+                return ModalityAttemptResult(
+                    tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+                    outcome=ModalityOutcome.ERROR,
+                    reason="terminal_ui_error",
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                    latency_ms=elapsed_ms,
+                    cost_units=0.0,
+                )
+            return ModalityAttemptResult(
+                tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+                outcome=ModalityOutcome.ERROR,
+                reason=f"cul_route_error:{type(exc).__name__}",
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+                latency_ms=elapsed_ms,
+                cost_units=0.0,
+            )
+
+        elapsed_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+        if res.success and res.selected_tier is not None:
+            return ModalityAttemptResult(
+                tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+                outcome=ModalityOutcome.SUCCESS,
+                payload=_wrap_payload(res.value, res.selected_tier),
+                reason=f"cul_tier_{int(res.selected_tier)}_{res.selected_tier.name.lower()}",
+                latency_ms=elapsed_ms,
+                cost_units=float(res.stats.estimated_cost_usd),
+            )
+        return ModalityAttemptResult(
+            tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+            outcome=ModalityOutcome.DECLINED,
+            reason="vision_tier_unavailable_or_failed",
+            error_type=type(res.error).__name__ if res.error is not None else None,
+            error_message=str(res.error) if res.error is not None else None,
+            latency_ms=elapsed_ms,
+            cost_units=0.0,
+        )
+
+    return {
+        ModalityTier.BROWSER_DOM_UIA: _free_tiers_adapter,
+        ModalityTier.CUL_DIRTY_TILE_VISION: _vision_tier_adapter,
+    }

@@ -1192,7 +1192,7 @@ def test_gh_board_transition_comment_and_close(
     # Close skips issue edit when no status:* labels exist
     gh_calls.clear()
     cur_labels["value"] = [{"name": "type:feature"}]
-    assert gh_board.main(["close", "--issue", "12", "--comment", "Done"]) == 0
+    assert gh_board.main(["close", "--issue", "12", "--comment", "Done", "--allow-no-evidence"]) == 0
     assert not any(args[:2] == ["issue", "edit"] for args, _ in gh_calls)
 
 

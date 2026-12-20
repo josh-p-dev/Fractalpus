@@ -57,6 +57,7 @@ VALID_BOARD_SUBCOMMANDS: frozenset[str] = frozenset({
     "bootstrap-labels",
     "create",
     "link",
+    "relate",
     "transition",
     "comment",
     "close",

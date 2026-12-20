@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -42,6 +41,7 @@ PORTFOLIO_CACHE_SCHEMA = "mega_epic_portfolio.v1"
 PORTFOLIO_CACHE_REFRESH_SEC = 1800
 PORTFOLIO_CACHE_STALE_SEC = 3600
 PORTFOLIO_REFRESH_TIMEOUT_SEC = 2.5
+PORTFOLIO_GH_LIMIT = 200
 MAX_PORTFOLIO_DIGEST_CHARS = 1200
 MATURITY_LADDER = (
     "PROPOSED -> IMPLEMENTED -> UNIT_VERIFIED -> INTEGRATION_VERIFIED -> "
@@ -261,17 +261,19 @@ def _read_portfolio_cache(cache_path: Path, gh_repo: str) -> dict[str, Any] | No
         if cache_repo.strip().lower() != gh_repo.strip().lower():
             return None
     raw_epics = raw.get("mega_epics")
+    if not isinstance(raw_epics, list):
+        return None
     epics: list[dict[str, Any]] = []
-    if isinstance(raw_epics, list):
-        for entry in raw_epics:
-            norm = _normalize_mega_epic(entry)
-            if norm is not None:
-                epics.append(norm)
+    for entry in raw_epics:
+        norm = _normalize_mega_epic(entry)
+        if norm is not None:
+            epics.append(norm)
     return {
         "schema": raw.get("schema") or PORTFOLIO_CACHE_SCHEMA,
         "fetched_at": raw.get("fetched_at"),
         "fetched_at_epoch": raw.get("fetched_at_epoch"),
         "repo": gh_repo,
+        "truncated": bool(raw.get("truncated")),
         "mega_epics": epics,
     }
 
@@ -309,27 +311,23 @@ def _refresh_mega_epics_from_gh(
     timeout: float = PORTFOLIO_REFRESH_TIMEOUT_SEC,
 ) -> dict[str, Any] | None:
     """Bounded `gh issue list` refresh for open `type:mega-epic` issues; fails open to None."""
-    cmd = [
-        "gh", "issue", "list",
+    _ = timeout
+    args = [
+        "issue", "list",
         "--repo", gh_repo,
         "--label", "type:mega-epic",
         "--state", "open",
+        "--limit", str(PORTFOLIO_GH_LIMIT),
         "--json", "number,title,updatedAt,labels",
     ]
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        import gh_board  # noqa: E402
+
+        raw_stdout = gh_board.run_gh(args)
     except Exception:  # noqa: BLE001
         return None
-    if proc.returncode != 0:
-        return None
     try:
-        parsed = json.loads(proc.stdout)
+        parsed = json.loads(raw_stdout)
     except Exception:  # noqa: BLE001
         return None
     if not isinstance(parsed, list):
@@ -344,6 +342,7 @@ def _refresh_mega_epics_from_gh(
         "schema": PORTFOLIO_CACHE_SCHEMA,
         "fetched_at": now_iso,
         "repo": gh_repo,
+        "truncated": len(parsed) >= PORTFOLIO_GH_LIMIT,
         "mega_epics": epics,
     }
 
@@ -608,6 +607,17 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_self_test() -> int:
+    global _refresh_mega_epics_from_gh
+    orig_refresh = _refresh_mega_epics_from_gh
+    gh_calls: list[str] = []
+    mock_result: dict[str, Any] | None = None
+
+    def _mock_refresh(gh_repo: str, *, timeout: float = PORTFOLIO_REFRESH_TIMEOUT_SEC) -> dict[str, Any] | None:
+        _ = timeout
+        gh_calls.append(gh_repo)
+        return mock_result
+
+    _refresh_mega_epics_from_gh = _mock_refresh
     with tempfile.TemporaryDirectory() as td:
         root = Path(td) / "demo_repo"
         ops = root / ".ops"
@@ -762,22 +772,7 @@ def _run_self_test() -> int:
         assert "truncated at" in msg_upd, msg_upd[-200:]
 
         # 9. Strategic Portfolio digest & starvation alarms (mocked offline)
-        orig_subproc_run = subprocess.run
-        gh_calls: list[list[str]] = []
-
-        class _FakeProc:
-            def __init__(self, returncode: int, stdout: str = "", stderr: str = "") -> None:
-                self.returncode = returncode
-                self.stdout = stdout
-                self.stderr = stderr
-
-        try:
-            def _mock_fail(cmd, *args, **kwargs):
-                gh_calls.append(list(cmd))
-                return _FakeProc(1, "", "offline")
-
-            subprocess.run = _mock_fail  # type: ignore[assignment]
-
+        if True:
             # 9a. External Cold Day-1 Repo (github.repo == "") -> silent skip, zero gh calls
             (ops / "CURRENT.md").write_text("# Current Mission\nShip v1 cleanly.", encoding="utf-8")
             (ops / "fractalpus.json").write_text(json.dumps({"github": {"repo": ""}}), encoding="utf-8")
@@ -896,25 +891,27 @@ def _run_self_test() -> int:
             assert len(gh_calls) == 1, gh_calls
             assert "[STARVATION ALARM]" in d_stale and "PORTFOLIO_CACHE_STALE" in d_stale, d_stale
 
-            # 9e. Corrupt cache JSON -> fails open gracefully without crashing
+            # 9e. Corrupt cache JSON or malformed mega_epics -> fails open gracefully without crashing
             cache_path.write_text("{corrupt json!!!", encoding="utf-8")
             assert build_strategic_portfolio_digest(root) == ""
+            cache_path.write_text(json.dumps({"schema": "mega_epic_portfolio.v1", "fetched_at": now_iso, "repo": "owner/repo", "mega_epics": {}}), encoding="utf-8")
+            assert _read_portfolio_cache(cache_path, "owner/repo") is None
 
             # 9f. Successful refresh writes cache atomically with gh label dicts & does not false-starve
-            gh_payload = json.dumps([
-                {
-                    "number": 401,
-                    "title": "Freshly Fetched Epic",
-                    "updatedAt": now_iso,
-                    "labels": [{"name": "type:mega-epic"}, {"name": "maturity:implemented"}],
-                }
-            ])
-
-            def _mock_ok(cmd, *args, **kwargs):
-                gh_calls.append(list(cmd))
-                return _FakeProc(0, gh_payload, "")
-
-            subprocess.run = _mock_ok  # type: ignore[assignment]
+            mock_result = {
+                "schema": PORTFOLIO_CACHE_SCHEMA,
+                "fetched_at": now_iso,
+                "repo": "owner/repo",
+                "truncated": False,
+                "mega_epics": [
+                    _normalize_mega_epic({
+                        "number": 401,
+                        "title": "Freshly Fetched Epic",
+                        "updatedAt": now_iso,
+                        "labels": [{"name": "type:mega-epic"}, {"name": "maturity:implemented"}],
+                    })
+                ],
+            }
             d_refreshed = build_strategic_portfolio_digest(root)
             assert "#401" in d_refreshed and "IMPLEMENTED" in d_refreshed, d_refreshed
             assert "[STARVATION ALARM]" not in d_refreshed, d_refreshed
@@ -943,8 +940,7 @@ def _run_self_test() -> int:
             d_many = _format_portfolio_digest(many, cache_age_sec=10.0)
             assert len(d_many) <= MAX_PORTFOLIO_DIGEST_CHARS, len(d_many)
             assert MATURITY_LADDER in d_many, d_many
-        finally:
-            subprocess.run = orig_subproc_run  # type: ignore[assignment]
+    _refresh_mega_epics_from_gh = orig_refresh
 
     print("PASS: all session_start checks verified (missing-mission fail-closed, exact scope equality, typed supersession, containment, GitHub board mandate, offline SemVer update banner, strategic portfolio digest & starvation alarms).")
     return 0

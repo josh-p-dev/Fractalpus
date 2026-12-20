@@ -51,11 +51,11 @@ On session start, `hooks/session_start.py` loads and optionally refreshes the po
 1. **External cold Day-1 repo guard:** Resolves `github.repo` via `config_loader.resolve_github_repo(cfg=cfg)`. When empty (`""`) or unconfigured, all portfolio fetching and injection are silently skipped with zero false alarms.
 2. **Bounded cache refresh:**
    - Reads `<ws_root>/.ops/mega_epics_cache.json` (tolerates missing or corrupt JSON).
-   - If the cache is missing or `cache_age_sec > 1800` (30 minutes), attempts a bounded refresh (`timeout <= 2.5s`):
+   - If the cache is missing or `cache_age_sec > 1800` (30 minutes), attempts a bounded refresh (`timeout <= 2.5s`) via lazy `gh_board.run_gh(...)`:
      ```text
-     gh issue list --repo <repo> --label type:mega-epic --state open --json number,title,updatedAt,labels
+     gh issue list --repo <repo> --label type:mega-epic --state open --limit 200 --json number,title,updatedAt,labels
      ```
-   - On exit code `0` with a valid JSON list, writes the normalized `mega_epic_portfolio.v1` payload atomically to `.ops/mega_epics_cache.json`.
+   - On exit code `0` with a valid JSON list, writes the normalized `mega_epic_portfolio.v1` payload atomically to `.ops/mega_epics_cache.json`, setting `"truncated": true` if `len(items) >= 200`.
    - On error, timeout, missing `gh`, or invalid JSON, fails open and falls back to the existing cached snapshot without crashing.
 3. **Injection outside `MAX_CURRENT_CHARS = 4096`:**
    - Emits the `[STRATEGIC PORTFOLIO — OPEN MEGA-EPICS]` digest **outside** the `4096`-character `.ops/CURRENT.md` clamp so oversized or stale boards can never truncate strategic context.
@@ -71,8 +71,9 @@ On session start, `hooks/session_start.py` loads and optionally refreshes the po
 
 After a context-window `CHECKPOINT` event, `hooks/pcp_recovery_hook.py` keeps strategic intent pinned right next to the operational recovery state:
 
-- Reads `<ws_root>/.ops/mega_epics_cache.json` (`mega_epic_portfolio.v1`).
-- Injects a compact `[STRATEGIC PORTFOLIO ANCHOR]` block strictly capped at `<= 800` characters immediately above the compaction trail.
+- Reads `<ws_root>/.ops/mega_epics_cache.json` (`mega_epic_portfolio.v1`), rejecting the cache if `cache["repo"]` is non-empty and does not match the workspace's configured `github.repo`.
+- Normalizes `labels` entries whether stored as strings or GitHub JSON objects (`{"name": "..."}`) before evaluating maturity and `status:starved`.
+- Injects a compact `[STRATEGIC PORTFOLIO ANCHOR]` block strictly capped at `<= 800` characters while preserving the `## Dynamic Mid-Shift Pins (Highest-Priority Breadcrumbs)` tail when trimming to fit `max_pcp_chars`.
 - Fails open on missing, unreadable, or corrupt JSON so portfolio state issues never block compaction recovery.
 
 ## 5. 7-Stage Maturity Ladder

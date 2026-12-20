@@ -796,6 +796,17 @@ def format_strategic_portfolio_anchor(
         msg = f"{heading}\n- Warning: `.ops/mega_epics_cache.json` has invalid structure."
         return _trim_with_ellipsis(msg, max_chars) if len(msg) > max_chars else msg
 
+    cache_repo = data.get("repo")
+    if isinstance(cache_repo, str) and cache_repo.strip():
+        try:
+            import config_loader  # noqa: E402
+
+            configured_repo = config_loader.resolve_github_repo(cfg=config_loader.load_config(repo_root))
+        except Exception:
+            configured_repo = ""
+        if configured_repo and cache_repo.strip().lower() != configured_repo.strip().lower():
+            return ""
+
     fetched_epoch = _parse_portfolio_fetched_epoch(data)
     is_stale = (
         fetched_epoch is not None
@@ -815,7 +826,17 @@ def format_strategic_portfolio_anchor(
         title_raw = str(item.get("title") or "").strip().replace("\n", " ")
         title = _trim_with_ellipsis(title_raw, 60) if len(title_raw) > 60 else (title_raw or "(untitled)")
         raw_labels = item.get("labels")
-        labels = [str(lbl).strip() for lbl in raw_labels if isinstance(lbl, str)] if isinstance(raw_labels, list) else []
+        labels: list[str] = []
+        if isinstance(raw_labels, list):
+            for lbl in raw_labels:
+                if isinstance(lbl, str):
+                    cleaned = lbl.strip()
+                    if cleaned:
+                        labels.append(cleaned)
+                elif isinstance(lbl, dict):
+                    name = lbl.get("name")
+                    if isinstance(name, str) and name.strip():
+                        labels.append(name.strip())
         maturity = _extract_mega_epic_maturity(item, labels)
 
         active_children = item.get("active_children")
@@ -970,7 +991,27 @@ def _append_compaction_trail(base_text: str, trail: str, max_chars: int) -> str:
     if budget_for_base <= 0:
         return _trim_with_ellipsis(trail, max_chars)
 
-    result = f"{_trim_with_ellipsis(base_text, budget_for_base)}\n\n{trail}"
+    # Preserve priority shift pins tail intact when trimming base_text.
+    pins_marker = "## Dynamic Mid-Shift Pins (Highest-Priority Breadcrumbs)"
+    pins_idx = base_text.find(f"\n\n{pins_marker}")
+    pins_sep_len = 2
+    if pins_idx == -1:
+        pins_idx = base_text.find(pins_marker)
+        pins_sep_len = 0
+    if pins_idx != -1:
+        body_part = base_text[:pins_idx].rstrip()
+        pins_tail = base_text[pins_idx + pins_sep_len :]
+        if len(pins_tail) < budget_for_base:
+            body_budget = budget_for_base - len(pins_tail) - 2
+            if body_part and body_budget > 0:
+                trimmed_base = f"{_trim_with_ellipsis(body_part, body_budget)}\n\n{pins_tail}"
+            else:
+                trimmed_base = pins_tail
+        else:
+            trimmed_base = pins_tail[:budget_for_base]
+        result = f"{trimmed_base}\n\n{trail}"
+    else:
+        result = f"{_trim_with_ellipsis(base_text, budget_for_base)}\n\n{trail}"
     if len(result) > max_chars:
         return result[:max_chars]
     return result

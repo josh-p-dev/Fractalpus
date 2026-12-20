@@ -349,3 +349,95 @@ def test_pcp_recovery_corrupt_cache_fails_open_with_warning(tmp_path: Path) -> N
 
     assert msg != ""
     assert any(tok in msg.upper() for tok in ("WARN", "CORRUPT", "MALFORMED", "INVALID", "PORTFOLIO"))
+
+
+# ---------------------------------------------------------------------------
+# Pass-1 Sniper regression tests (priority pins, repo guard, label objects,
+# malformed cache rejection, & offline refresh mock assertion)
+# ---------------------------------------------------------------------------
+
+
+def _import_hook_module(name: str, path: Path) -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_pcp_append_preserves_priority_shift_pins_at_8192_budget() -> None:
+    pcp_mod = _import_hook_module("pcp_recovery_hook_pins_test", PCP_RECOVERY_HOOK)
+    pins = "## Dynamic Mid-Shift Pins (Highest-Priority Breadcrumbs)\n1. Keep PR #326 green.\n2. Do not drop pins."
+    filler = "A" * 7800
+    base = f"[HEADER]\n\n{filler}\n\n{pins}"
+    trail = "[STRATEGIC PORTFOLIO ANCHOR]\n- #317 Mega-Epic D (IMPLEMENTED) [STARVATION ALARM]"
+
+    out = pcp_mod._append_compaction_trail(base, trail, 8192)
+    assert len(out) <= 8192
+    assert "Keep PR #326 green." in out
+    assert "Do not drop pins." in out
+    assert "[STRATEGIC PORTFOLIO ANCHOR]" in out
+    assert out.find("## Dynamic Mid-Shift Pins") < out.find("[STRATEGIC PORTFOLIO ANCHOR]")
+
+
+def test_pcp_recovery_rejects_mismatched_repo_cache(tmp_path: Path) -> None:
+    pcp_mod = _import_hook_module("pcp_recovery_hook_repo_test", PCP_RECOVERY_HOOK)
+    cache = _sample_cache(repo="other/repo", active_children=0)
+    ws = _init_repo(tmp_path, github_repo="owner/repo", cache_obj=cache)
+
+    assert pcp_mod.format_strategic_portfolio_anchor(ws) == ""
+
+
+def test_pcp_recovery_normalizes_github_dict_label_objects(tmp_path: Path) -> None:
+    pcp_mod = _import_hook_module("pcp_recovery_hook_labels_test", PCP_RECOVERY_HOOK)
+    now_iso = _iso_utc(datetime.now(timezone.utc) - timedelta(minutes=2))
+    cache = {
+        "schema": "mega_epic_portfolio.v1",
+        "fetched_at": now_iso,
+        "repo": "owner/repo",
+        "mega_epics": [
+            {
+                "number": 412,
+                "title": "Dict Label Epic",
+                "updatedAt": now_iso,
+                "labels": [{"name": "status:starved"}, {"name": "maturity:adopted"}],
+            }
+        ],
+    }
+    ws = _init_repo(tmp_path, github_repo="owner/repo", cache_obj=cache)
+
+    anchor = pcp_mod.format_strategic_portfolio_anchor(ws)
+    assert "#412" in anchor
+    assert "ADOPTED" in anchor
+    assert "[STARVATION ALARM]" in anchor
+
+
+def test_session_start_rejects_malformed_mega_epics_dict_and_calls_refresh_mock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ss_mod = _import_hook_module("session_start_malformed_test", SESSION_START_HOOK)
+    now_iso = _iso_utc(datetime.now(timezone.utc) - timedelta(minutes=2))
+    ws = _init_repo(
+        tmp_path,
+        github_repo="owner/repo",
+        cache_obj={
+            "schema": "mega_epic_portfolio.v1",
+            "fetched_at": now_iso,
+            "repo": "owner/repo",
+            "mega_epics": {},
+        },
+    )
+    cache_path = ws / ".ops" / "mega_epics_cache.json"
+    assert ss_mod._read_portfolio_cache(cache_path, "owner/repo") is None
+
+    calls: list[str] = []
+
+    def _fake_refresh(gh_repo: str, *, timeout: float = 2.5) -> dict[str, Any] | None:
+        _ = timeout
+        calls.append(gh_repo)
+        return None
+
+    monkeypatch.setattr(ss_mod, "_refresh_mega_epics_from_gh", _fake_refresh)
+    digest = ss_mod.build_strategic_portfolio_digest(ws)
+    assert calls == ["owner/repo"]
+    assert "(none open)" not in digest

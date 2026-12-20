@@ -1057,7 +1057,7 @@ class TestFractalTopologyGuard:
         s_state2 = json.loads((art_s / "scratch" / ".topology_l2_state.json").read_text(encoding="utf-8"))
         assert s_state2["l3_delegations"] == 2 and s_state2["verifier_spawned"] is True
 
-        # Shift card sniper:true allows <=2 files even in strict mode, blocks on 3rd
+        # Shift card sniper:true allows <=3 files even in strict mode, blocks on 4th
         art_sn = tmp_path / "sniper_art"
         card_dir = art_sn / "scratch"
         card_dir.mkdir(parents=True)
@@ -1070,7 +1070,7 @@ class TestFractalTopologyGuard:
             }),
             encoding="utf-8",
         )
-        for rel in ("scripts/sn1.py", "scripts/sn2.py"):
+        for rel in ("scripts/sn1.py", "scripts/sn2.py", "scripts/sn3.py"):
             assert fractal_topology_guard.handle_payload({
                 "cwd": cwd,
                 "conversationId": "cid-sniper-test",
@@ -1081,7 +1081,7 @@ class TestFractalTopologyGuard:
             "cwd": cwd,
             "conversationId": "cid-sniper-test",
             "artifactDirectoryPath": str(art_sn),
-            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "sn3.py")}},
+            "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "scripts" / "sn4.py")}},
         })["decision"] == "deny"
 
         # Off mode disables L2 PreInvocation reminder and sidecar enforcement (when dual-mode fanout_law is set)

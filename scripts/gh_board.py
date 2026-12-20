@@ -63,6 +63,23 @@ STANDARD_LABELS: tuple[tuple[str, str, str], ...] = (
     ("status:blocked-compute", "F9D0C4", "Awaiting external compute / GPU allocation"),
 )
 
+CONTAINER_ISSUE_LABELS: frozenset[str] = frozenset({
+    "type:epic",
+    "type:mega-epic",
+})
+
+
+def is_container_issue(labels: Any) -> bool:
+    """Return True if labels (iterable of str or GitHub label dicts) mark a container issue."""
+    if not labels:
+        return False
+    for lb in labels:
+        name = lb.get("name") if isinstance(lb, dict) else lb
+        if isinstance(name, str) and name.strip().lower() in CONTAINER_ISSUE_LABELS:
+            return True
+    return False
+
+
 VALID_STATUSES = frozenset({
     "ready",
     "in-progress",
@@ -124,11 +141,17 @@ def compute_close_label_removals(existing_labels: list[str]) -> list[str]:
     return [lb for lb in existing_labels if lb.startswith("status:")]
 
 
-def build_add_subissue_mutation(parent_node_id: str, child_node_id: str) -> dict[str, Any]:
+def build_add_subissue_mutation(
+    parent_node_id: str,
+    child_node_id: str,
+    *,
+    replace_parent: bool = False,
+) -> dict[str, Any]:
+    replace_literal = "true" if replace_parent else "false"
     return {
         "query": (
             "mutation($parentId: ID!, $childId: ID!) {"
-            " addSubIssue(input: {issueId: $parentId, subIssueId: $childId, replaceParent: true}) {"
+            f" addSubIssue(input: {{issueId: $parentId, subIssueId: $childId, replaceParent: {replace_literal}}}) {{"
             " issue { number } subIssue { number } } }"
         ),
         "variables": {"parentId": parent_node_id, "childId": child_node_id},
@@ -175,7 +198,11 @@ def cmd_link(args: argparse.Namespace) -> int:
     repo = resolve_repo(args.repo)
     parent = _get_issue_node(repo, args.epic)
     child = _get_issue_node(repo, args.issue)
-    mut = build_add_subissue_mutation(parent["id"], child["id"])
+    mut = build_add_subissue_mutation(
+        parent["id"],
+        child["id"],
+        replace_parent=bool(getattr(args, "replace_parent", False)),
+    )
     graphql(mut["query"], mut["variables"])
     print(json.dumps({"repo": repo, "epic": args.epic, "sub_issue": args.issue, "linked": True}))
     return 0
@@ -900,7 +927,7 @@ def cmd_board(args: argparse.Namespace) -> int:
         owners = sorted(lb for lb in lbs if lb.startswith("owner:"))
         owner_badge = f" [{', '.join(owners)}]" if owners else ""
         line = f"- #{it['number']} {it['title']}{owner_badge}" + (f" (`{ms}`)" if ms else "")
-        if "type:epic" in lbs:
+        if is_container_issue(lbs):
             epics.append(line)
         elif "type:decision" in lbs or "status:blocked-decision" in lbs:
             decisions.append(line)
@@ -1490,6 +1517,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_link.add_argument("--repo", default="")
     p_link.add_argument("--epic", type=int, required=True)
     p_link.add_argument("--issue", type=int, required=True)
+    p_link.add_argument(
+        "--replace-parent",
+        action="store_true",
+        default=False,
+        help="Re-parent the child issue if it already belongs to another parent issue",
+    )
     p_link.set_defaults(func=cmd_link)
 
     p_tr = sub.add_parser("transition", help="Atomically transition status:* label and optional shift comment")
@@ -1559,6 +1592,14 @@ def _run_self_test() -> int:
         pass
     mut = build_add_subissue_mutation("I_parent123", "I_child456")
     assert "addSubIssue" in mut["query"] and mut["variables"]["parentId"] == "I_parent123"
+    assert "replaceParent: false" in mut["query"]
+    mut_rep = build_add_subissue_mutation("I_parent123", "I_child456", replace_parent=True)
+    assert "replaceParent: true" in mut_rep["query"]
+    assert is_container_issue(["type:epic"]) is True
+    assert is_container_issue(["  TYPE:MEGA-EPIC "]) is True
+    assert is_container_issue([{"name": "type:mega-epic"}, {"name": None}, None, 42]) is True
+    assert is_container_issue(["type:feature", {"name": "status:ready"}]) is False
+    assert is_container_issue([]) is False
     assert compute_close_label_removals(["feature", "status:in-review", "level:L2"]) == ["status:in-review"]
     assert compute_close_label_removals(["feature", "status:in-review", "level:L3"]) == ["status:in-review"]
     sample_issues = [

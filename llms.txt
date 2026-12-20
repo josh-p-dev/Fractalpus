@@ -1,4 +1,4 @@
-# Fractalpus (`1.6.1`)
+# Fractalpus (`1.7.0`)
 
 > Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*). Pure Python 3.10+ stdlib (`schema_version: "1.0"`). Enforces strict 4-tier `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents` topology (`L4+` rejected/hard-blocked), 5x8 DRY `/pcp` post-compaction prompts, GitHub Epics/Sub-Issues shared memory, lossless shift handoffs, and RSI cockpit telemetry.
 
@@ -41,7 +41,7 @@ fractalpus upgrade --all-repos
 - `fractalpus metrics`: Swarm RSI metrics & depth/verifier telemetry (`--ops-dir`, `--json`, `--markdown`, `--out`; HTML cockpit via `rsi_metrics.py --format html`)
 - `fractalpus models`: `set` (`--l0`..`--l3-subagent`, `--worker`, `--ban`), `show`
 - `fractalpus preset`: list/apply `balanced`, `frontier-heavy`, `budget-fast` (`--list`, `--repo`, `--config`)
-- `fractalpus status`: report version `1.6.1`, install mode, repo schema, conflicts (`--repo`, `--json`)
+- `fractalpus status`: report version `1.7.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
 - `fractalpus top`: live supervisor and org-bus dashboard backed by `org_bus_supervisor.py`
 - `fractalpus train`: `run --crosscheck [--crosscheck-policy {advisory,gate}] [--crosscheck-cmd <cmd>]` — merge-train integration with 4-variant behavioral crosscheck (see `docs/wave11_cli.md`)
 - `fractalpus upgrade`: pull from GitHub, update `.ops/fractalpus.lock.json`, migrate fleet (`--repo`, `--from-github`, `--ref`, `--auto-upgrade`, `--all-repos`, `--dry-run`, `--json`)

@@ -37,3 +37,12 @@ Read-only on tracked repo files; write only in `<output_dir>`/`<ops_dir>`. Never
 - Blockers: `none` | `<cmd, exit, file:line>`
 ```
 Write `deliverable.md`, then atomic `DONE.json`; run `fractalpus bus validate --kind done --file <output_dir>/DONE.json`; `send_message` parent CID.
+
+## 5. Parallel L2 CoS Fan-Out (Anti-Serial)
+When an `L1` `chief_of_staff` receives `>= 2` independent ops workstreams (e.g., merge-train, board transitions, hygiene/install), fan out parallel `L2` `chief_of_staff` lanes via `fractalpus bus launch --manifest MANIFEST_L2.json --parent-cid <L1_CID> --repo-root <repo>` instead of running 30+ serial shell turns at L1. *(Reason: cuts serial L1 ops latency and keeps L1 coordinator thin; valid while L2 bus slots remain available)*
+
+Compact workflow (disjoint lane ownership; one writer per ops domain):
+1. **Manifest (`MANIFEST_L2.json`):** Define one entry per disjoint ops workstream (e.g., `merge_train`, `board_sync`, `hygiene_install`) with required fields: `slot`, `title`, `level` (`"L2"`), `role` (`"chief_of_staff"`), `brief_path`, `output_dir`, `owned_globs`, and `auto_role_layer: true`.
+2. **Launch & Verify IDs:** Run `fractalpus bus launch --manifest MANIFEST_L2.json --parent-cid <L1_CID> --repo-root <repo>` and verify BOTH that it exited `0` AND that `MANIFEST_L2.json` now contains non-empty, distinct `conversation_id` values for **every** planned lane before watching (`org_bus_supervisor.py` silently drops entries missing `conversation_id`).
+3. **Watch (reactive):** `fractalpus bus watch --manifest MANIFEST_L2.json --wake-mode all`
+4. **Retire (recursive):** Once `DONE.json` receipts are verified, run `fractalpus bus retire --conversation-id <CID> --archive` for each lane (CLI flag is `--conversation-id`, NOT `--cid`).

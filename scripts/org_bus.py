@@ -1846,7 +1846,9 @@ def cmd_launch(args: argparse.Namespace) -> int:
             out_dir.mkdir(parents=True, exist_ok=True)
             entry["done_sentinel"] = str(entry.get("done_sentinel") or (out_dir / "DONE.json"))
             entry["deliverable_path"] = str(entry.get("deliverable_path") or (out_dir / "deliverable.md"))
-            brief_path_str = str(entry["brief_path"])
+            brief_path_str = str(entry.get("brief_path") or entry.get("brief_file") or "").strip()
+            if not brief_path_str:
+                raise ValueError(f"Manifest entry {slot_name!r} is missing required brief_path/brief_file")
             brief_text = pathlib.Path(brief_path_str).read_text(encoding="utf-8")
 
             tags = list(entry.get("tags") or [])
@@ -1981,7 +1983,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 live_gh_key = (pcp_level, epic_val, ticket_val, parent_issue_val, no_gh, allow_peer_takeover)
 
                 pf = verified_preflight.get(slot_name)
-                if pf is None or pf["gh_key"] != live_gh_key or pf["brief_path"] != str(live_entry.get("brief_path") or ""):
+                live_brief_path = str(live_entry.get("brief_path") or live_entry.get("brief_file") or "").strip()
+                if pf is None or pf["gh_key"] != live_gh_key or pf["brief_path"] != live_brief_path:
                     needs_retry = True
                     break
 
@@ -2076,6 +2079,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 model=lane["resolved_model"],
                 tags=lane["tags"],
                 prompt_text=lane["brief_text"],
+                allow_l0=(lane["norm_bus_lvl"] == "l0"),
                 cwd=resolved_cwd,
                 level=lane["pcp_level"],
                 is_sniper=bool(entry.get("sniper")),
@@ -2178,7 +2182,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 title=entry["title"],
                 parent_conversation_id=pcp_parent,
                 workspace_root=args.repo_root or None,
-                brief_file=str(pathlib.Path(entry["brief_path"]).resolve()),
+                brief_file=str(pathlib.Path(str(entry.get("brief_path") or entry.get("brief_file") or "")).resolve()),
                 child_manifest=str(entry.get("child_manifest") or ""),
                 deliverable_path=entry["deliverable_path"],
                 done_sentinel=entry["done_sentinel"],
@@ -2374,7 +2378,7 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
             model=resolved_model,
             tags=tags,
             prompt_text=brief_text,
-            allow_l0=bool(args.allow_l0_model),
+            allow_l0=(bool(args.allow_l0_model) or norm_bus_lvl == "l0"),
             cwd=resolved_cwd,
             level=pcp_level,
             is_sniper=is_sniper,
@@ -4309,6 +4313,7 @@ def _run_self_test_body() -> int:
         _canonical_cwd = pathlib.Path(_model_td) / "canonical"
         _canonical_cwd.mkdir(parents=True)
         validate_child_model("gemini-4-carbon-high", allow_l0=True, cwd=_canonical_cwd)
+        validate_child_model("gemini-4-neon-xhigh", allow_l0=True, cwd=_canonical_cwd)
         validate_child_model("gemini-4-neon-high", allow_l0=True, cwd=_canonical_cwd)
         validate_child_model("gemini-4-neon-high", cwd=_canonical_cwd)
         validate_child_model("gemini-4-neon-medium", cwd=_canonical_cwd)
@@ -4320,7 +4325,7 @@ def _run_self_test_body() -> int:
                 raise AssertionError(f"Expected child rejection for {bad}")
             except ValueError:
                 pass
-        for bad_l0 in ("gemini-4-neon-xhigh", "flash_lite", "claude-opus-4"):
+        for bad_l0 in ("flash_lite", "claude-opus-4"):
             try:
                 validate_child_model(bad_l0, allow_l0=True, cwd=_canonical_cwd)
                 raise AssertionError(f"Expected L0 rejection for {bad_l0}")
@@ -4330,7 +4335,7 @@ def _run_self_test_body() -> int:
     with tempfile.TemporaryDirectory() as td:
         empty_dir = pathlib.Path(td) / "empty"
         empty_dir.mkdir(parents=True)
-        assert resolve_default_model("L0", cwd=empty_dir) == "gemini-4-neon-high"
+        assert resolve_default_model("L0", cwd=empty_dir) == "gemini-4-neon-xhigh"
         assert resolve_default_model("L1", cwd=empty_dir) == "gemini-4-neon-medium"
         assert resolve_default_model("L2", cwd=empty_dir) == "gemini-helium-high"
         assert resolve_default_model("worker", cwd=empty_dir) == "gemini-helium-medium"
@@ -4520,7 +4525,7 @@ def main() -> int:
     p_one.add_argument("--auto-role-layer", action="store_true", help="Auto-prepend DRY pcp/levels/<level>.md + pcp/roles/<role>.md layers ahead of brief")
     p_one.add_argument("--sniper", action="store_true", help=f"Direct sniper mode for <{MAX_SNIPER_FILES + 1}-file hotfixes (defaults to L2/builder)")
     p_one.add_argument("--sniper-file", action="append", default=[], help=f"Target file for sniper mode (1..{MAX_SNIPER_FILES} files; repeatable)")
-    p_one.add_argument("--allow-l0-model", action="store_true", help="Allow L0 model (gemini-4-neon-high) strictly for L0 shift rotation (--level L0 required)")
+    p_one.add_argument("--allow-l0-model", action="store_true", help="Allow L0 model (gemini-4-neon-xhigh) strictly for L0 shift rotation (--level L0 required)")
     p_one.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
     p_one.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after operator reassignment")
     p_one.set_defaults(func=cmd_launch_one)
@@ -4576,10 +4581,11 @@ def main() -> int:
 
     p_watch = sub.add_parser("watch", allow_abbrev=False)
     org_bus_supervisor.add_watch_cli_args(p_watch)
+    p_watch.add_argument("--timeout", dest="max_wait", type=float, default=argparse.SUPPRESS, help="Alias for --max-wait")
     p_watch.set_defaults(func=cmd_watch)
 
     p_retire = sub.add_parser("retire", allow_abbrev=False)
-    p_retire.add_argument("--conversation-id", required=True)
+    p_retire.add_argument("--conversation-id", "--cid", dest="conversation_id", required=True)
     p_retire.add_argument("--archive", dest="archive", action="store_true")
     p_retire.add_argument("--no-archive", dest="archive", action="store_false")
     p_retire.add_argument("--recursive", dest="recursive", action="store_true")

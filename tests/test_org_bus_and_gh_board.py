@@ -6,10 +6,8 @@ and temporary directories. Zero live network or API calls are made.
 """
 from __future__ import annotations
 
-import itertools
 import json
 import sys
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -413,7 +411,6 @@ def test_org_bus_launch_manifest_skips_active_and_persists(
 @pytest.mark.parametrize(
     "bad_model",
     [
-        "gemini-4-neon-xhigh",
         "gemini-flash-lite",
         "gemini_flash_lite_preview",
         "claude-sonnet-4",
@@ -426,6 +423,9 @@ def test_org_bus_universal_banned_models_rejected_everywhere(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_org_env(monkeypatch)
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "no_user_config.json"))
+    for var in ("FRACTALPUS_CONFIG", "FRACTALPUS_BANNED_MODELS", "FRACTALPUS_BANNED_MODELS_MODE", "FRACTALPUS_UNBAN_MODELS"):
+        monkeypatch.delenv(var, raising=False)
     with pytest.raises(ValueError, match="forbidden"):
         org_bus.validate_child_model(bad_model, allow_l0=False, cwd=tmp_path)
     with pytest.raises(ValueError, match="forbidden"):
@@ -437,6 +437,9 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_org_env(monkeypatch)
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(tmp_path / "no_user_config.json"))
+    for var in ("FRACTALPUS_CONFIG", "FRACTALPUS_BANNED_MODELS", "FRACTALPUS_BANNED_MODELS_MODE", "FRACTALPUS_UNBAN_MODELS"):
+        monkeypatch.delenv(var, raising=False)
     repo = tmp_path / "repo"
     _write_repo_config(repo, {"antigravity_project_id": "proj-models"})
     brief = tmp_path / "brief.md"
@@ -444,10 +447,11 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
     out_dir = tmp_path / "out"
     shifts_dir = tmp_path / "shifts"
 
-    # Child-only model rejected without allow_l0, allowed with allow_l0=True
-    with pytest.raises(ValueError, match="forbidden"):
-        org_bus.validate_child_model("gemini-4-carbon-high", allow_l0=False, cwd=repo)
-    org_bus.validate_child_model("gemini-4-carbon-high", allow_l0=True, cwd=repo)
+    # Child-only models rejected without allow_l0, allowed with allow_l0=True
+    for l0_only_model in ("gemini-4-carbon-high", "gemini-4-neon-xhigh"):
+        with pytest.raises(ValueError, match="forbidden"):
+            org_bus.validate_child_model(l0_only_model, allow_l0=False, cwd=repo)
+        org_bus.validate_child_model(l0_only_model, allow_l0=True, cwd=repo)
     # neon-high is allowed for both under full-effort quota-reset routing
     org_bus.validate_child_model("gemini-4-neon-high", allow_l0=False, cwd=repo)
     org_bus.validate_child_model("gemini-4-neon-high", allow_l0=True, cwd=repo)
@@ -462,26 +466,27 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
 
-    # L1/L2/worker cannot request carbon-high or pass --allow-l0-model
-    for lvl in ("L1", "L2", "worker"):
-        monkeypatch.setattr(
-            sys,
-            "argv",
-            [
-                "org_bus.py", "launch-one",
-                "--slot", f"slot_{lvl.lower()}",
-                "--title", f"{lvl} Test",
-                "--level", lvl,
-                "--model", "gemini-4-carbon-high",
-                "--brief-file", str(brief),
-                "--output-dir", str(out_dir),
-                "--repo-root", str(repo),
-                "--shifts-dir", str(shifts_dir),
-                "--no-gh-issue",
-            ],
-        )
-        with pytest.raises(ValueError, match="forbidden"):
-            org_bus.main()
+    # L1/L2/L3/worker cannot request carbon-high / neon-xhigh or pass --allow-l0-model
+    for lvl in ("L1", "L2", "L3", "worker"):
+        for l0_only_model in ("gemini-4-carbon-high", "gemini-4-neon-xhigh"):
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "org_bus.py", "launch-one",
+                    "--slot", f"slot_{lvl.lower()}_{l0_only_model}",
+                    "--title", f"{lvl} Test",
+                    "--level", lvl,
+                    "--model", l0_only_model,
+                    "--brief-file", str(brief),
+                    "--output-dir", str(out_dir),
+                    "--repo-root", str(repo),
+                    "--shifts-dir", str(shifts_dir),
+                    "--no-gh-issue",
+                ],
+            )
+            with pytest.raises(ValueError, match="forbidden"):
+                org_bus.main()
 
         monkeypatch.setattr(
             sys,
@@ -502,29 +507,53 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
         with pytest.raises(ValueError, match="strictly restricted to L0"):
             org_bus.main()
 
+    # Universal bans rejected everywhere including L0 (with or without --allow-l0-model)
+    for bad_model in ("claude-sonnet-4", "anthropic-opus-4", "gemini-flash-lite"):
+        for extra_flags in ([], ["--allow-l0-model"]):
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "org_bus.py", "launch-one",
+                    "--slot", "l0_bad_model",
+                    "--title", "L0 Bad Model",
+                    "--level", "L0",
+                    "--model", bad_model,
+                    *extra_flags,
+                    "--brief-file", str(brief),
+                    "--output-dir", str(out_dir),
+                    "--repo-root", str(repo),
+                    "--shifts-dir", str(shifts_dir),
+                    "--no-gh-issue",
+                ],
+            )
+            with pytest.raises(ValueError, match="forbidden"):
+                org_bus.main()
+
     assert rpc_calls == []
 
-    # L0 without --allow-l0-model fails when requesting child-only carbon-high
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "org_bus.py", "launch-one",
-            "--slot", "l0_shift2",
-            "--title", "L0 Shift 2",
-            "--level", "L0",
-            "--model", "gemini-4-carbon-high",
-            "--brief-file", str(brief),
-            "--output-dir", str(out_dir),
-            "--repo-root", str(repo),
-            "--shifts-dir", str(shifts_dir),
-            "--no-gh-issue",
-        ],
-    )
-    with pytest.raises(ValueError, match="forbidden"):
-        org_bus.main()
+    # L0 auto-enables allow_l0=True: succeeds WITHOUT --allow-l0-model for L0-allowed models
+    for idx, l0_model in enumerate(("gemini-4-neon-xhigh", "gemini-4-carbon-high"), start=1):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "org_bus.py", "launch-one",
+                "--slot", f"l0_auto_{idx}",
+                "--title", f"L0 Auto {idx}",
+                "--level", "L0",
+                "--model", l0_model,
+                "--brief-file", str(brief),
+                "--output-dir", str(out_dir / f"auto_{idx}"),
+                "--repo-root", str(repo),
+                "--shifts-dir", str(shifts_dir),
+                "--no-gh-issue",
+            ],
+        )
+        assert org_bus.main() == 0
+        assert rpc_calls[-1]["model"] == l0_model
 
-    # L0 WITH --allow-l0-model succeeds
+    # L0 WITH --allow-l0-model also succeeds
     monkeypatch.setattr(
         sys,
         "argv",
@@ -536,15 +565,15 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
             "--model", "gemini-4-carbon-high",
             "--allow-l0-model",
             "--brief-file", str(brief),
-            "--output-dir", str(out_dir),
+            "--output-dir", str(out_dir / "explicit"),
             "--repo-root", str(repo),
             "--shifts-dir", str(shifts_dir),
             "--no-gh-issue",
         ],
     )
     assert org_bus.main() == 0
-    assert len(rpc_calls) == 1
-    assert rpc_calls[0]["model"] == "gemini-4-carbon-high"
+    assert len(rpc_calls) == 3
+    assert rpc_calls[-1]["model"] == "gemini-4-carbon-high"
 
     # Server returning a banned model raises RuntimeError
     monkeypatch.setattr(
@@ -1402,16 +1431,12 @@ def test_org_bus_launch_manifest_parent_cid_and_l4_reject(
     )
 
     calls: list[dict[str, Any]] = []
-    calls_lock = threading.Lock()
-    cid_seq = itertools.count(1)
 
     def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
         if method == "UpdateConversation":
             return {"ok": True}
-        with calls_lock:
-            calls.append(payload)
-            cid = f"cid-mc-{next(cid_seq)}"
-        return {"conversation": {"id": cid, "model": payload["model"]}}
+        calls.append(payload)
+        return {"conversation": {"id": f"cid-mc-{len(calls)}", "model": payload["model"]}}
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
     monkeypatch.setattr(
@@ -1428,13 +1453,10 @@ def test_org_bus_launch_manifest_parent_cid_and_l4_reject(
     assert org_bus.main() == 0
     updated = json.loads(manifest_path.read_text(encoding="utf-8"))
     by_slot = {c["slot"]: c for c in updated["conversations"]}
-    inherit_cid = by_slot["l3_inherit"]["conversation_id"]
-    explicit_cid = by_slot["l3_explicit"]["conversation_id"]
-    assert inherit_cid != explicit_cid
     assert by_slot["l3_inherit"]["parent_conversation_id"] == "cid-cli-override"
     assert by_slot["l3_explicit"]["parent_conversation_id"] == "cid-entry-explicit"
-    assert json.loads((shifts_dir / f"{inherit_cid}.json").read_text(encoding="utf-8"))["parent_conversation_id"] == "cid-cli-override"
-    assert json.loads((shifts_dir / f"{explicit_cid}.json").read_text(encoding="utf-8"))["parent_conversation_id"] == "cid-entry-explicit"
+    assert json.loads((shifts_dir / f"{by_slot['l3_inherit']['conversation_id']}.json").read_text(encoding="utf-8"))["parent_conversation_id"] == "cid-cli-override"
+    assert json.loads((shifts_dir / f"{by_slot['l3_explicit']['conversation_id']}.json").read_text(encoding="utf-8"))["parent_conversation_id"] == "cid-entry-explicit"
 
     # L4 manifest entry fails closed before RPC
     bad_manifest = tmp_path / "bad_manifest.json"

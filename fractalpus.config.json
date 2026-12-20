@@ -3,7 +3,7 @@
   "schema_version": "1.0",
   "org_name": "Fractalpus",
   "models": {
-    "l0": "gemini-4-neon-high",
+    "l0": "gemini-4-neon-xhigh",
     "l1": "gemini-4-neon-medium",
     "l2": "gemini-helium-high",
     "l3": "gemini-helium-medium",
@@ -15,6 +15,8 @@
     "allowed_l0_models": [
       "gemini-4-carbon-high",
       "gemini-carbon-high",
+      "gemini-4-neon-xhigh",
+      "gemini-neon-xhigh",
       "gemini-4-neon-high",
       "gemini-helium-medium",
       "gemini-helium-low"
@@ -40,7 +42,6 @@
   },
   "banned_models": {
     "universal_substrings": [
-      "neon-xhigh",
       "flash_lite",
       "flash-lite",
       "claude",
@@ -50,7 +51,8 @@
       "haiku"
     ],
     "child_only_substrings": [
-      "carbon"
+      "carbon",
+      "neon-xhigh"
     ]
   },
   "shift_budgets": {

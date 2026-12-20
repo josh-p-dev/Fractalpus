@@ -12,6 +12,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import config_loader as cl  # noqa: E402
 import fractalpus_cli  # noqa: E402
 import gear_shifting as gs  # noqa: E402
 
@@ -313,3 +314,24 @@ def test_find_banned_substring_honors_allow_overrides() -> None:
     assert gs.find_banned_substring("claude-sonnet-4", cfg=cfg, allow_l0=False) == "claude"
     assert gs.find_banned_substring("claude-sonnet-4", cfg=cfg, allow_l0=True) == "claude"
     assert gs.find_banned_substring("carbon-1", cfg=cfg, allow_l0=False) == "carbon"
+
+
+def test_live_config_allows_neon_xhigh_for_l0_only() -> None:
+    """Live fractalpus.config.json routes L0 to gemini-4-neon-xhigh and bans it for children."""
+    cfg_path = Path(__file__).resolve().parent.parent / "fractalpus.config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    assert cfg["models"]["l0"] == "gemini-4-neon-xhigh"
+    allowed_l0 = cfg["models"]["allowed_l0_models"]
+    assert "gemini-4-neon-xhigh" in allowed_l0
+    assert "gemini-neon-xhigh" in allowed_l0
+
+    banned = cfg["banned_models"]
+    assert "neon-xhigh" not in banned["universal_substrings"]
+    assert "neon-xhigh" in banned["child_only_substrings"]
+
+    assert gs.find_banned_substring("gemini-4-neon-xhigh", cfg, allow_l0=True) is None
+    assert gs.find_banned_substring("gemini-4-neon-xhigh", cfg, allow_l0=False) == "neon-xhigh"
+
+    assert "gemini-4-neon-xhigh" in cl.resolve_allowed_models(allow_l0=True, cfg=cfg)
+    assert "gemini-4-neon-xhigh" not in cl.resolve_allowed_models(allow_l0=False, cfg=cfg)

@@ -24,8 +24,8 @@
         <a href="docs/ARCHITECTURE.md">Architecture</a> &middot;
         <a href="#control-plane--cross-harness-triad">Control Plane</a> &middot;
         <a href="#closed-loop-rsi-flywheel">RSI Flywheel</a> &middot;
-        <a href="#17-command-cli-reference">CLI</a> &middot;
-        <a href="#14-bundled-skills">Skills</a> &middot;
+        <a href="#18-command-cli-reference">CLI</a> &middot;
+        <a href="#15-bundled-skills">Skills</a> &middot;
         <a href="docs/AGENT-SETUP.md">Agent Setup</a>
       </p>
       <pre><code>pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
@@ -169,7 +169,7 @@ Everything staged in `1.4.0` is now **shipped in `1.6.0`**, pairing the core Pyt
 
 | Capability | Config Section (`fractalpus.config.json`) | Status in `1.6.0` (from `1.4.0` baseline) |
 | :--- | :--- | :--- |
-| **Native CLI & `/l3` Skill Parity** | `topology`, `github` | **Shipped** — 17 CLI commands, 14 skills, strict 4-tier lock ([`docs/wave11_cli.md`](docs/wave11_cli.md)) |
+| **Native CLI & `/l3` Skill Parity** | `topology`, `github` | **Shipped** — 18 CLI commands, 15 skills, strict 4-tier lock ([`docs/wave11_cli.md`](docs/wave11_cli.md)) |
 | **Swarm RSI Cockpit & Depth Tree** | `shift_budgets` | **Shipped** — `fractalpus metrics --markdown\|--json` (plus HTML cockpit via `rsi_metrics.py --format html`), `fractalpus bus status --tree`, self-healing `fractalpus board audit` |
 | **Self-Contained Wheel Packaging** | `schema_version: "1.0"` | **Shipped** — `fractalpus/` namespace, bundled `_plugin_root/`, `share/fractalpus/{hooks,scripts}`, and `share/fractalpus/assets/logo.svg` data files |
 | **Supervisor & Stall Recovery** | `supervisor` (`stall_seconds`, `loop_threshold`, `max_restarts`, `restart_policy`, `auto_escalate_model`) | **Shipped** — `scripts/org_bus_supervisor.py` &amp; `fractalpus top` |
@@ -204,13 +204,14 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 
 ---
 
-## 17-Command CLI Reference
+## 18-Command CLI Reference
 
 | Command | Key Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | GitHub Epics, native Sub-Issues, status labels, and self-healing audit |
 | `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Conversation lifecycle, `status --tree`, blackboard, zero-token OS watcher (forwards verbatim to `org_bus`) |
 | `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha>` | 4-variant behavioral crosscheck backed by `behavioral_crosscheck` (exits `0` `no_interaction_in_probes`, `1` `interaction_found`/`branch_already_broken`, `2` invalid args, `3` `inconclusive_merge_conflict`/`inconclusive_env_error`) |
+| `fractalpus cul` | `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `replay`, `auth`, `kill-switch {engage\|status\|clear}` | Fail-closed Computer Use Layer wrapper for owned-window perception, transactional input, atomic kill-switch, and `.ops/cul_outcomes.jsonl` telemetry ([`skills/cul/SKILL.md`](skills/cul/SKILL.md)) |
 | `fractalpus doctor` | `--repo <dir>`, `--json` | Validate configs, `git`, `gh`, `hooks.json`, core scripts, and `.ops/` state |
 | `fractalpus fleet` | `add`, `list`, `remove` | Manage registered repositories for multi-repo status and upgrades |
 | `fractalpus gear` | `show\|set <eco\|cruise\|high\|overdrive>`, `--scope <org\|epic:N\|slot:name\|path:glob>`, `--min-gear`, `--max-gear`, `--override` | Inspect or set automatic transmission gears and envelopes ([`docs/GEAR_SHIFTING.md`](docs/GEAR_SHIFTING.md)) |
@@ -240,13 +241,14 @@ fractalpus board audit
 
 ---
 
-## 14 Bundled Skills
+## 15 Bundled Skills
 
 | Skill | Purpose |
 | :--- | :--- |
 | `/astra-sniper` | Scoped 1-pass cross-harness read-only peer red-team & multimodal judge (`models.peer_sniper`) |
 | `/borax-party` | Anti-slop Borax hunts, Prior-Art Pyramid ascension, and Swarm Cup culture |
 | `/chief-of-staff` | Standing DRY ops charter reusable across `L0`–`L3` (board sync, verbatim dumps, PR prep) |
+| `/cul` | Safe Computer Use Layer (`fractalpus cul`) owned-window workflow, kill-switch, and telemetry ([`skills/cul/SKILL.md`](skills/cul/SKILL.md)) |
 | `/gh-board` | Jira-style GitHub Epics, native Sub-Issues, `apply-plan`, and status label workflows |
 | `/init-org` | Stamp the Layer-2 project cartridge (`AGENTS.md`, `.ops/`, optional `.codex/`) into any repo |
 | `/l0` | Executive orchestrator & maintainer interface (`models.l0`, Central Mantle) |

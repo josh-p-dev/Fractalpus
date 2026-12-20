@@ -16,6 +16,7 @@ Commands:
   fractalpus train <args...>       Forward commands verbatim to merge_train.
   fractalpus watch <args...>       Forward commands verbatim to jev_watch.
   fractalpus crosscheck <args...>  Forward commands verbatim to behavioral_crosscheck.
+  fractalpus cul <subcmd>          Desktop/window CUL operator, capture, probe, topology, replay, auth, and kill-switch.
 """
 from __future__ import annotations
 
@@ -189,6 +190,15 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "ledger_path": ".ops/routing_ledger.jsonl",
         "high_risk_threshold": 0.7,
         "min_samples_for_rec": 5,
+    },
+    "cul": {
+        "enabled": False,
+        "kill_switch_path": ".ops/cul_kill_switch",
+        "max_lease_ttl_sec": 120,
+        "allowed_tiers": ["L0", "L1", "L2", "L3"],
+        "hwnd_allowlist": [],
+        "process_allowlist": [],
+        "outcomes_log_path": ".ops/cul_outcomes.jsonl",
     },
     "antigravity_project_id": "",
 }
@@ -4410,6 +4420,574 @@ def cmd_top(args: argparse.Namespace) -> int:
         return 0
 
 
+_CUL_BUILD_HINT = (
+    "cargo build --manifest-path crates/fractalpus-cul/Cargo.toml "
+    "--release --features windows_live --bin cul_cli"
+)
+_CUL_TELEMETRY_COMMANDS = frozenset({"operator", "capture", "probe", "topology"})
+_CUL_KILL_SWITCH_GATED_COMMANDS = frozenset({"operator", "capture", "probe", "topology"})
+_CUL_LIVE_COMMANDS = frozenset({"operator", "capture", "probe", "topology"})
+_CUL_KILL_SWITCH_ENV_VAR = "FRACTALPUS_CUL_KILL_SWITCH"
+_CUL_KILL_SWITCH_TRUE_VALUES = frozenset({"1", "true", "TRUE"})
+
+
+def _cul_discover_repo_root(start: Path) -> Path:
+    plugin_root = find_plugin_root()
+    config_loader = _load_script_module("config_loader", plugin_root=plugin_root)
+    if config_loader is not None:
+        fn = getattr(config_loader, "find_repo_root", None)
+        if callable(fn):
+            try:
+                found = fn(start)
+                if found is not None:
+                    return Path(found).resolve()
+            except Exception:
+                pass
+    for anc in (start, *start.parents):
+        if (anc / ".ops").is_dir() or (anc / ".git").exists():
+            return anc
+    return start
+
+
+def _cul_is_kill_switch_engaged(ks_path: Path) -> bool:
+    env_val = os.environ.get(_CUL_KILL_SWITCH_ENV_VAR, "")
+    if env_val in _CUL_KILL_SWITCH_TRUE_VALUES:
+        return True
+    return ks_path.exists()
+
+
+def _cul_parse_hwnd_int(raw: str) -> int | None:
+    s = raw.strip().lower()
+    try:
+        if s.startswith("0x"):
+            return int(s, 16)
+        return int(s, 10)
+    except ValueError:
+        return None
+
+
+def _cul_hwnd_is_allowlisted(raw_hwnd: str, allowlist: list[str]) -> bool:
+    norm = raw_hwnd.strip().lower()
+    if not norm:
+        return False
+    if norm == "owned-demo":
+        return True
+    norm_int = _cul_parse_hwnd_int(norm)
+    for entry in allowlist:
+        cand = str(entry).strip().lower()
+        if not cand:
+            continue
+        if cand == norm:
+            return True
+        if norm_int is not None:
+            cand_int = _cul_parse_hwnd_int(cand)
+            if cand_int is not None and cand_int == norm_int:
+                return True
+    return False
+
+
+def _cul_get_caller_tier() -> str | None:
+    for env_key in ("FRACTALPUS_LEVEL", "PCP_LEVEL"):
+        val = os.environ.get(env_key, "").strip().upper()
+        if val:
+            return val
+    return None
+
+
+def _cul_check_authorization(
+    args: argparse.Namespace,
+    ctx: dict[str, Any],
+    command: str,
+) -> str | None:
+    if command not in _CUL_LIVE_COMMANDS:
+        return None
+    if not ctx.get("enabled", False):
+        return "cul_disabled"
+
+    allowed_tiers = [str(t).strip().upper() for t in ctx.get("allowed_tiers", []) if str(t).strip()]
+    if not allowed_tiers:
+        return "tier_not_allowed"
+    caller_tier = _cul_get_caller_tier()
+    if caller_tier is not None and caller_tier not in allowed_tiers:
+        return "tier_not_allowed"
+
+    hwnd_allowlist: list[str] = list(ctx.get("hwnd_allowlist") or [])
+    raw_hwnd = getattr(args, "hwnd", None)
+
+    if command == "capture":
+        target = str(raw_hwnd if raw_hwnd is not None else "owned-demo")
+        if not _cul_hwnd_is_allowlisted(target, hwnd_allowlist):
+            return "target_not_allowlisted"
+    elif command == "operator":
+        owned_demo = bool(getattr(args, "owned_window_demo", False))
+        if raw_hwnd is not None:
+            if not _cul_hwnd_is_allowlisted(str(raw_hwnd), hwnd_allowlist):
+                return "target_not_allowlisted"
+        elif not owned_demo:
+            return "target_not_allowlisted"
+    elif command == "probe":
+        if raw_hwnd is not None and not _cul_hwnd_is_allowlisted(str(raw_hwnd), hwnd_allowlist):
+            return "target_not_allowlisted"
+
+    return None
+
+
+def _cul_utc_now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _cul_resolve_path(raw: str, repo_root: Path) -> Path:
+    p = Path(raw).expanduser()
+    if p.is_absolute():
+        return p
+    return repo_root / p
+
+
+def _cul_load_context(args: argparse.Namespace) -> dict[str, Any]:
+    raw_repo = getattr(args, "cul_repo_root", None)
+    repo_root = (
+        Path(raw_repo).expanduser().resolve()
+        if raw_repo
+        else _cul_discover_repo_root(Path.cwd().resolve())
+    )
+    raw_cfg = getattr(args, "cul_config", None)
+    cfg_path = Path(raw_cfg).expanduser().resolve() if raw_cfg else None
+
+    loaded = _try_load_config_module(repo_dir=repo_root, config_path=cfg_path)
+    if not isinstance(loaded, dict):
+        loaded = _load_base_config(find_plugin_root())
+        if cfg_path is not None and cfg_path.is_file():
+            loaded = _deep_merge(loaded, _read_json(cfg_path))
+    defaults = dict(_FALLBACK_DEFAULT_CONFIG["cul"])
+    raw_cul = loaded.get("cul") if isinstance(loaded, dict) else None
+    cul_cfg = _deep_merge(defaults, raw_cul) if isinstance(raw_cul, dict) else defaults
+
+    ks_override = getattr(args, "cul_kill_switch_path", None)
+    ks_raw = str(ks_override) if ks_override else str(cul_cfg.get("kill_switch_path") or defaults["kill_switch_path"])
+    ks_path = _cul_resolve_path(ks_raw, repo_root)
+
+    ol_override = getattr(args, "cul_outcomes_log", None)
+    ol_raw = str(ol_override) if ol_override else str(cul_cfg.get("outcomes_log_path") or defaults["outcomes_log_path"])
+    ol_path = _cul_resolve_path(ol_raw, repo_root)
+
+    allowed_tiers_raw = cul_cfg.get("allowed_tiers")
+    allowed_tiers = [str(x) for x in allowed_tiers_raw] if isinstance(allowed_tiers_raw, list) else list(defaults["allowed_tiers"])
+    hwnd_raw = cul_cfg.get("hwnd_allowlist")
+    hwnd_allowlist = [str(x) for x in hwnd_raw] if isinstance(hwnd_raw, list) else []
+    proc_raw = cul_cfg.get("process_allowlist")
+    process_allowlist = [str(x) for x in proc_raw] if isinstance(proc_raw, list) else []
+    try:
+        max_lease_ttl_sec = int(cul_cfg.get("max_lease_ttl_sec", defaults["max_lease_ttl_sec"]))
+    except (TypeError, ValueError):
+        max_lease_ttl_sec = int(defaults["max_lease_ttl_sec"])
+
+    return {
+        "repo_root": repo_root,
+        "enabled": bool(cul_cfg.get("enabled", False)),
+        "allowed_tiers": allowed_tiers,
+        "max_lease_ttl_sec": max_lease_ttl_sec,
+        "hwnd_allowlist": hwnd_allowlist,
+        "process_allowlist": process_allowlist,
+        "kill_switch_path": ks_path,
+        "outcomes_log_path": ol_path,
+        "as_json": bool(getattr(args, "cul_json", False)),
+    }
+
+
+def _cul_resolve_binary(repo_root: Path) -> Path | None:
+    env_bin = os.environ.get("CUL_CLI_BIN", "").strip()
+    if env_bin:
+        cand = Path(env_bin).expanduser()
+        if cand.is_file():
+            return cand
+    rel_candidates = (
+        repo_root / "crates" / "fractalpus-cul" / "target" / "release" / "cul_cli.exe",
+        repo_root / "crates" / "fractalpus-cul" / "target" / "release" / "cul_cli",
+        repo_root / "crates" / "fractalpus-cul" / "target" / "debug" / "cul_cli.exe",
+        repo_root / "crates" / "fractalpus-cul" / "target" / "debug" / "cul_cli",
+    )
+    for cand in rel_candidates:
+        if cand.is_file():
+            return cand
+    which_bin = shutil.which("cul_cli")
+    if which_bin:
+        cand = Path(which_bin)
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _cul_append_outcome(outcomes_path: Path, record: dict[str, Any]) -> None:
+    outcomes_path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    with outcomes_path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(line)
+
+
+def _cul_build_outcome_record(
+    command: str,
+    payload: dict[str, Any],
+    *,
+    exit_code: int | None = None,
+) -> dict[str, Any]:
+    raw_latency = payload.get("action_latency_ms", 0.0)
+    if isinstance(raw_latency, bool) or not isinstance(raw_latency, (int, float)):
+        latency = 0.0
+    else:
+        latency = float(raw_latency)
+
+    record: dict[str, Any] = {
+        "timestamp_utc": str(payload.get("timestamp_utc") or _cul_utc_now_iso()),
+        "command": str(payload.get("command") or command),
+        "backend": str(payload.get("backend") or "unknown"),
+        "task_success": bool(payload.get("task_success") is True),
+        "action_latency_ms": latency,
+        "dirty_rect_hit": bool(payload.get("dirty_rect_hit") is True),
+        "preempted": bool(payload.get("preempted") is True),
+        "abstained": bool(payload.get("abstained") is True),
+    }
+    for key in (
+        "mode",
+        "reason",
+        "wndproc_clicks",
+        "wndproc_keys",
+        "dirty_tiles_count",
+        "ok",
+        "exit_code",
+    ):
+        if key in payload:
+            record[key] = payload[key]
+    if exit_code is not None and "exit_code" not in record:
+        record["exit_code"] = exit_code
+    return record
+
+
+def _cul_parse_json_stdout(stdout_text: str) -> dict[str, Any] | None:
+    stripped = stdout_text.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    for line in reversed(stripped.splitlines()):
+        cand = line.strip()
+        if not cand.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(cand)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _cul_median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def cmd_cul_kill_switch(args: argparse.Namespace) -> int:
+    ctx = _cul_load_context(args)
+    ks_path: Path = ctx["kill_switch_path"]
+    action = str(args.action)
+    if action == "engage":
+        ks_path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(ks_path, _cul_utc_now_iso() + "\n")
+    elif action == "clear":
+        ks_path.unlink(missing_ok=True)
+    engaged = _cul_is_kill_switch_engaged(ks_path)
+    payload = {
+        "command": "kill-switch",
+        "action": action,
+        "path": str(ks_path),
+        "engaged": engaged,
+        "ok": True,
+    }
+    print(json.dumps(payload))
+    return 0
+
+
+def cmd_cul_auth(args: argparse.Namespace) -> int:
+    ctx = _cul_load_context(args)
+    ks_path: Path = ctx["kill_switch_path"]
+    payload = {
+        "command": "auth",
+        "ok": True,
+        "enabled": ctx["enabled"],
+        "allowed_tiers": ctx["allowed_tiers"],
+        "max_lease_ttl_sec": ctx["max_lease_ttl_sec"],
+        "hwnd_allowlist": ctx["hwnd_allowlist"],
+        "process_allowlist": ctx["process_allowlist"],
+        "kill_switch_path": str(ks_path),
+        "kill_switch_engaged": _cul_is_kill_switch_engaged(ks_path),
+        "outcomes_log_path": str(ctx["outcomes_log_path"]),
+    }
+    if ctx["as_json"]:
+        print(json.dumps(payload))
+    else:
+        for k, v in payload.items():
+            if k in ("command", "ok"):
+                continue
+            print(f"{k}: {v}")
+    return 0
+
+
+def cmd_cul_replay(args: argparse.Namespace) -> int:
+    ctx = _cul_load_context(args)
+    ol_path: Path = ctx["outcomes_log_path"]
+    limit = int(getattr(args, "limit", 20))
+    records: list[dict[str, Any]] = []
+    malformed_lines = 0
+    if ol_path.is_file():
+        with ol_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError:
+                    malformed_lines += 1
+                    continue
+                if isinstance(parsed, dict):
+                    records.append(parsed)
+                else:
+                    malformed_lines += 1
+
+    count = len(records)
+    success_count = sum(1 for r in records if r.get("task_success") is True)
+    dirty_hits = sum(1 for r in records if r.get("dirty_rect_hit") is True)
+    preemptions = sum(1 for r in records if r.get("preempted") is True)
+    abstentions = sum(1 for r in records if r.get("abstained") is True)
+    latencies = [
+        float(v)
+        for r in records
+        for v in (r.get("action_latency_ms"),)
+        if not isinstance(v, bool) and isinstance(v, (int, float))
+    ]
+    med_lat = _cul_median(latencies)
+    summary = {
+        "count": count,
+        "success_count": success_count,
+        "success_rate": round(success_count / count, 4) if count > 0 else None,
+        "p50_latency_ms": round(med_lat, 3) if med_lat is not None else None,
+        "dirty_rect_hit_rate": round(dirty_hits / count, 4) if count > 0 else None,
+        "preemptions": preemptions,
+        "abstentions": abstentions,
+        "abstention_rate": round(abstentions / count, 4) if count > 0 else None,
+        "malformed_lines": malformed_lines,
+    }
+    entries = records if limit <= 0 else records[-limit:]
+    payload = {
+        "command": "replay",
+        "ok": True,
+        "outcomes_log_path": str(ol_path),
+        "summary": summary,
+        "entries": entries,
+    }
+    if ctx["as_json"]:
+        print(json.dumps(payload))
+    else:
+        print(f"outcomes_log_path: {ol_path}")
+        print(
+            f"count={count} success={success_count} "
+            f"success_rate={summary['success_rate']} "
+            f"p50_latency_ms={summary['p50_latency_ms']} "
+            f"dirty_rect_hit_rate={summary['dirty_rect_hit_rate']} "
+            f"preemptions={preemptions} abstentions={abstentions} "
+            f"abstention_rate={summary['abstention_rate']} "
+            f"malformed_lines={malformed_lines}"
+        )
+    return 0
+
+
+def _cul_run_native(args: argparse.Namespace, command: str) -> int:
+    ctx = _cul_load_context(args)
+    ks_path: Path = ctx["kill_switch_path"]
+    ol_path: Path = ctx["outcomes_log_path"]
+    as_json: bool = ctx["as_json"]
+
+    # Kill-switch pre-check BEFORE locating or invoking cul_cli.
+    if command in _CUL_KILL_SWITCH_GATED_COMMANDS and _cul_is_kill_switch_engaged(ks_path):
+        receipt = {
+            "command": command,
+            "ok": False,
+            "backend": "python_gate",
+            "task_success": False,
+            "action_latency_ms": 0.0,
+            "dirty_rect_hit": False,
+            "preempted": False,
+            "abstained": True,
+            "reason": "kill_switch_engaged",
+        }
+        _cul_append_outcome(ol_path, _cul_build_outcome_record(command, receipt, exit_code=2))
+        print(json.dumps(receipt))
+        return 2
+
+    # Authorization policy pre-check BEFORE locating or invoking cul_cli.
+    auth_reason = _cul_check_authorization(args, ctx, command)
+    if auth_reason is not None:
+        receipt = {
+            "command": command,
+            "ok": False,
+            "backend": "python_gate",
+            "task_success": False,
+            "action_latency_ms": 0.0,
+            "dirty_rect_hit": False,
+            "preempted": False,
+            "abstained": True,
+            "reason": auth_reason,
+        }
+        if command in _CUL_TELEMETRY_COMMANDS:
+            _cul_append_outcome(ol_path, _cul_build_outcome_record(command, receipt, exit_code=2))
+        print(json.dumps(receipt))
+        return 2
+
+    cul_bin = _cul_resolve_binary(ctx["repo_root"])
+    if cul_bin is None:
+        receipt = {
+            "command": command,
+            "ok": False,
+            "backend": "python_gate",
+            "task_success": False,
+            "action_latency_ms": 0.0,
+            "dirty_rect_hit": False,
+            "preempted": False,
+            "abstained": True,
+            "reason": "cul_cli_not_found",
+            "build_hint": _CUL_BUILD_HINT,
+        }
+        if command in _CUL_TELEMETRY_COMMANDS:
+            _cul_append_outcome(ol_path, _cul_build_outcome_record(command, receipt, exit_code=2))
+        if as_json:
+            print(json.dumps(receipt))
+        else:
+            print(f"error: cul_cli binary not found. Build with: {_CUL_BUILD_HINT}", file=sys.stderr)
+        return 2
+
+    cmd_args: list[str]
+    if command == "status":
+        cmd_args = ["status", "--kill-switch-path", str(ks_path), "--json"]
+    elif command == "topology":
+        cmd_args = ["topology", "--json"]
+    elif command == "capture":
+        hwnd = str(getattr(args, "hwnd", None) or "owned-demo")
+        cmd_args = ["capture", "--hwnd", hwnd, "--kill-switch-path", str(ks_path), "--json"]
+    elif command == "probe":
+        cmd_args = ["probe", "--text", str(args.text)]
+        hwnd = getattr(args, "hwnd", None)
+        if hwnd:
+            cmd_args.extend(["--hwnd", str(hwnd)])
+        cmd_args.append("--json")
+    elif command == "operator":
+        cmd_args = ["operator"]
+        if getattr(args, "owned_window_demo", False):
+            cmd_args.append("--owned-window-demo")
+        hwnd = getattr(args, "hwnd", None)
+        if hwnd:
+            cmd_args.extend(["--hwnd", str(hwnd)])
+        cmd_args.extend(["--kill-switch-path", str(ks_path), "--json"])
+        extra = list(getattr(args, "extra_args", None) or [])
+        if extra and extra[0] == "--":
+            extra = extra[1:]
+        cmd_args.extend(extra)
+    else:
+        raise ValueError(f"Unsupported cul command: {command}")
+
+    argv = [sys.executable, str(cul_bin), *cmd_args] if cul_bin.suffix.lower() == ".py" else [str(cul_bin), *cmd_args]
+
+    try:
+        proc = subprocess.run(
+            argv,
+            shell=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        reason = "cul_cli_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "cul_cli_exec_error"
+        receipt = {
+            "command": command,
+            "ok": False,
+            "backend": "python_gate",
+            "task_success": False,
+            "action_latency_ms": 0.0,
+            "dirty_rect_hit": False,
+            "preempted": False,
+            "abstained": True,
+            "reason": reason,
+            "error": str(exc),
+        }
+        if command in _CUL_TELEMETRY_COMMANDS:
+            _cul_append_outcome(ol_path, _cul_build_outcome_record(command, receipt, exit_code=2))
+        print(json.dumps(receipt))
+        return 2
+
+    stdout_text = proc.stdout or ""
+    if command in _CUL_TELEMETRY_COMMANDS:
+        parsed = _cul_parse_json_stdout(stdout_text)
+        if parsed is None:
+            receipt = {
+                "command": command,
+                "ok": False,
+                "backend": "python_gate",
+                "task_success": False,
+                "action_latency_ms": 0.0,
+                "dirty_rect_hit": False,
+                "preempted": False,
+                "abstained": True,
+                "reason": "cul_cli_invalid_json",
+                "exit_code": proc.returncode,
+            }
+            _cul_append_outcome(ol_path, _cul_build_outcome_record(command, receipt, exit_code=2))
+            if proc.stderr:
+                sys.stderr.write(proc.stderr)
+            print(json.dumps(receipt))
+            return 2
+        _cul_append_outcome(ol_path, _cul_build_outcome_record(command, parsed, exit_code=proc.returncode))
+        if stdout_text:
+            sys.stdout.write(stdout_text if stdout_text.endswith("\n") else stdout_text + "\n")
+        return int(proc.returncode)
+
+    if stdout_text:
+        sys.stdout.write(stdout_text if stdout_text.endswith("\n") else stdout_text + "\n")
+    elif proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return int(proc.returncode)
+
+
+def cmd_cul_status(args: argparse.Namespace) -> int:
+    return _cul_run_native(args, "status")
+
+
+def cmd_cul_topology(args: argparse.Namespace) -> int:
+    return _cul_run_native(args, "topology")
+
+
+def cmd_cul_capture(args: argparse.Namespace) -> int:
+    return _cul_run_native(args, "capture")
+
+
+def cmd_cul_probe(args: argparse.Namespace) -> int:
+    return _cul_run_native(args, "probe")
+
+
+def cmd_cul_operator(args: argparse.Namespace) -> int:
+    return _cul_run_native(args, "operator")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fractalpus",
@@ -4607,6 +5185,62 @@ def build_parser() -> argparse.ArgumentParser:
     p_top.add_argument("--all", action="store_true", help="Include retired/completed conversations.")
     p_top.add_argument("--json", action="store_true", help="Emit structured JSON snapshot.")
     p_top.set_defaults(func=cmd_top)
+
+    # cul
+    def _add_cul_common_args(target: argparse.ArgumentParser, *, suppress_defaults: bool, include_path_alias: bool = False) -> None:
+        dflt = argparse.SUPPRESS if suppress_defaults else None
+        target.add_argument("--repo-root", dest="cul_repo_root", default=dflt, help="Repository root for resolving config and relative paths.")
+        target.add_argument("--config", dest="cul_config", default=dflt, help="Explicit config JSON path.")
+        target.add_argument("--json", dest="cul_json", action="store_true", default=dflt, help="Output JSON.")
+        if include_path_alias:
+            target.add_argument("--kill-switch-path", "--path", dest="cul_kill_switch_path", default=dflt, help="Override kill-switch sentinel path.")
+        else:
+            target.add_argument("--kill-switch-path", dest="cul_kill_switch_path", default=dflt, help="Override kill-switch sentinel path.")
+        target.add_argument("--outcomes-log", dest="cul_outcomes_log", default=dflt, help="Override CUL outcomes JSONL log path.")
+
+    p_cul = sub.add_parser("cul", help="Desktop/window CUL operator, capture, probe, topology, replay, auth, and kill-switch.")
+    _add_cul_common_args(p_cul, suppress_defaults=False)
+    cul_sub = p_cul.add_subparsers(dest="cul_command", required=True)
+
+    p_cul_status = cul_sub.add_parser("status", help="Query cul_cli backend and kill-switch status.")
+    _add_cul_common_args(p_cul_status, suppress_defaults=True)
+    p_cul_status.set_defaults(func=cmd_cul_status)
+
+    p_cul_topology = cul_sub.add_parser("topology", help="Inspect CUL window/display topology.")
+    _add_cul_common_args(p_cul_topology, suppress_defaults=True)
+    p_cul_topology.set_defaults(func=cmd_cul_topology)
+
+    p_cul_capture = cul_sub.add_parser("capture", help="Capture a target window via cul_cli (gated by kill-switch).")
+    _add_cul_common_args(p_cul_capture, suppress_defaults=True)
+    p_cul_capture.add_argument("--hwnd", default="owned-demo", help="Target window handle or alias (default: owned-demo).")
+    p_cul_capture.set_defaults(func=cmd_cul_capture)
+
+    p_cul_probe = cul_sub.add_parser("probe", help="Probe text/UI state via cul_cli.")
+    _add_cul_common_args(p_cul_probe, suppress_defaults=True)
+    p_cul_probe.add_argument("--text", required=True, help="Probe text query.")
+    p_cul_probe.add_argument("--hwnd", default=None, help="Optional target window handle or alias.")
+    p_cul_probe.set_defaults(func=cmd_cul_probe)
+
+    p_cul_operator = cul_sub.add_parser("operator", help="Run CUL operator action via cul_cli (gated by kill-switch).")
+    _add_cul_common_args(p_cul_operator, suppress_defaults=True)
+    p_cul_operator.add_argument("--owned-window-demo", dest="owned_window_demo", action="store_true", help="Run the owned-window demo mode.")
+    p_cul_operator.add_argument("--hwnd", default=None, help="Optional target window handle or alias.")
+    p_cul_operator.add_argument("extra_args", nargs=argparse.REMAINDER, help="Additional arguments forwarded to cul_cli operator.")
+    p_cul_operator.set_defaults(func=cmd_cul_operator)
+
+    p_cul_replay = cul_sub.add_parser("replay", help="Replay and summarize CUL outcomes JSONL telemetry.")
+    _add_cul_common_args(p_cul_replay, suppress_defaults=True)
+    p_cul_replay.add_argument("--limit", type=int, default=20, help="Number of trailing entries to return (<=0 for all; default: 20).")
+    p_cul_replay.set_defaults(func=cmd_cul_replay)
+
+    p_cul_auth = cul_sub.add_parser("auth", help="Report effective CUL authorization policy.")
+    _add_cul_common_args(p_cul_auth, suppress_defaults=True)
+    p_cul_auth.set_defaults(func=cmd_cul_auth)
+
+    p_cul_ks = cul_sub.add_parser("kill-switch", help="Inspect, engage, or clear the CUL kill-switch sentinel.")
+    _add_cul_common_args(p_cul_ks, suppress_defaults=True, include_path_alias=True)
+    p_cul_ks.add_argument("action", choices=("status", "engage", "clear"), help="Kill-switch action.")
+    p_cul_ks.set_defaults(func=cmd_cul_kill_switch)
 
     # bus
     p_bus = sub.add_parser("bus", add_help=False, help="Forward commands verbatim to org_bus.")

@@ -100,15 +100,16 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 17 Top-Level Commands)
+## 4. Native CLI Reference (All 18 Top-Level Commands)
 
-Fractalpus `v1.6.1` exposes **17 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v1.6.1` exposes **18 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 | Command | Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | Jira-grade GitHub Epics, native Sub-Issues, status transitions, self-healing drift audit, and wave plan application |
 | `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Multi-level conversation bus (forwards verbatim to `org_bus`), ASCII 4-tier tree (`status --tree`), zero-token `watch`, blackboard, worktree audit, and shift lifecycle |
 | `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha> [options]` | 4-variant behavioral crosscheck CLI backed by `behavioral_crosscheck` ([`docs/wave11_cli.md`](wave11_cli.md)) |
+| `fractalpus cul` | `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `replay`, `auth`, `kill-switch {engage\|status\|clear}` | Fail-closed Computer Use Layer wrapper for owned-window perception, transactional input, atomic kill-switch, and `.ops/cul_outcomes.jsonl` telemetry ([`skills/cul/SKILL.md`](../skills/cul/SKILL.md)) |
 | `fractalpus doctor` | `[--repo <dir>] [--json]` | Verify config, schema, hooks, `git`/`gh` CLIs, core runtime scripts, `.ops/` health, offline-safe `repo_toolchains` (detected binaries on `PATH` as `PASS`/`WARN`), and advisory `accelerators` (`jev` and `astra` as `ready` vs `degraded_offline_safe` — never `FAIL`) |
 | `fractalpus fleet` | `add`, `list`, `remove` | Manage the multi-repo fleet registry for batch upgrades |
 | `fractalpus gear` | `show\|set <eco\|cruise\|high\|overdrive> [--scope <org\|epic:N\|slot:name\|path:glob>] [--min-gear ...] [--max-gear ...] [--override]` | Inspect or set automatic transmission gears and envelopes ([`docs/GEAR_SHIFTING.md`](GEAR_SHIFTING.md)) |
@@ -203,7 +204,7 @@ fractalpus board close --repo owner/name --issue <M> --comment "Merged in #<PR> 
 
 ---
 
-## 5. Strict 4-Tier Topology, 5×8 PCP Matrix & 14 Bundled Skills
+## 5. Strict 4-Tier Topology, 5×8 PCP Matrix & 15 Bundled Skills
 
 Fractalpus `v1.4.0` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
 
@@ -221,11 +222,11 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 - **5 PCP Levels:** `l0`, `l1`, `l2`, `l3`, `worker`
 - **9 PCP Roles:** `architect`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `mutation_verifier`, `researcher`, `skeptic`, `verifier`
 
-### 14 Bundled Skills (`skills/*/SKILL.md`)
+### 15 Bundled Skills (`skills/*/SKILL.md`)
 
 - **Core Orchestration & Tiers:** `init-org`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `/ops-delegate`
 - **Planning, Board & Recovery:** `research-plan`, `gh-board`, `pcp`, `shift-handoff`, `rsi-loop`
-- **Adversarial QA & Culture:** `astra-sniper`, `borax-party`
+- **Computer Use & Adversarial QA:** `cul`, `astra-sniper`, `borax-party`
 
 ### RSI Ethos
 

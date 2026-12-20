@@ -27,11 +27,12 @@ fractalpus upgrade --all-repos
 - `L3` (Mode A Leads): `swarm:subagent`, `models.l3` / `models.l3_subagent`, `max_subagents_per_l3: 4`, label `level:L3`. Mandatory read-only verifier separation (`verifier` / `skeptic`).
 - `L4+`: Rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`.
 
-## 17 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 18 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 - `fractalpus board`: `bootstrap` (`bootstrap-labels`), `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan`
 - `fractalpus bus`: `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` (forwards verbatim to `org_bus`)
 - `fractalpus crosscheck`: `--base <sha> --a <sha> --b <sha>` — 4-variant behavioral crosscheck backed by `behavioral_crosscheck` (exits `0` `no_interaction_in_probes`, `1` `interaction_found`/`branch_already_broken`, `2` invalid args, `3` `inconclusive_merge_conflict`/`inconclusive_env_error`)
+- `fractalpus cul`: `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `replay`, `auth`, `kill-switch {engage|status|clear}` — fail-closed Computer Use Layer wrapper with atomic kill-switch and `.ops/cul_outcomes.jsonl` telemetry (see `skills/cul/SKILL.md`)
 - `fractalpus doctor`: validate config, `git`, `gh`, `hooks.json`, core scripts, `.ops/` state (`--repo`, `--json`)
 - `fractalpus fleet`: `add`, `list`, `remove`
 - `fractalpus gear`: `show|set <eco|cruise|high|overdrive>` with `--scope`, `--min-gear`, `--max-gear`, `--override` (see `docs/GEAR_SHIFTING.md`)
@@ -54,9 +55,9 @@ fractalpus upgrade --all-repos
 - Compiles `Base + Level + Role + Project + Pins`. `CHECKPOINT #1` restores PCP; `CHECKPOINT #2+` (`pcp_rotation_compactions: 2`) emits `[SHIFT_ROTATION_TRIGGER]`.
 - `models.role_overrides` defaults: `chief_of_staff`, `researcher`, `skeptic`, `verifier` -> `worker`.
 
-## 14 Bundled Skills (`skills/*/SKILL.md`)
+## 15 Bundled Skills (`skills/*/SKILL.md`)
 
-`astra-sniper`, `borax-party`, `chief-of-staff`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `l3`, `/ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`.
+`astra-sniper`, `borax-party`, `chief-of-staff`, `cul`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `l3`, `/ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`.
 
 ## RSI Ethos
 

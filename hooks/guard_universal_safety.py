@@ -18,8 +18,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -68,9 +70,29 @@ _SECRET_RE = re.compile(
     r"hf_[a-zA-Z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY)",
 )
 _SELF_TEST_RE = re.compile(
-    r"^['\"]?[^\s'\";|&]*python3?(?:\.exe)?['\"]?\s+['\"]?[^\s'\";|&]*guard_universal_safety\.py['\"]?\s+--self-test\s*$",
+    r"^['\"]?[^\s'\";|&]*python3?(?:\.exe)?['\"]?\s+(?:-B\s+)?['\"]?[^\s'\";|&]*guard_universal_safety\.py['\"]?\s+--self-test\s*$",
     re.IGNORECASE,
 )
+_RAW_INPUT_INJECTION_RE = re.compile(
+    r"\b(?:user32\.SendInput|SendInput|mouse_event|keybd_event)\b",
+    re.IGNORECASE,
+)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SAFE_CMD_BASENAMES = frozenset({
+    "git",
+    "rg",
+    "grep",
+    "select-string",
+    "findstr",
+    "pytest",
+    "cargo",
+    "get-content",
+    "cat",
+    "type",
+    "ls",
+    "dir",
+})
+_DEFAULT_CUL_KILL_SWITCH_PATH = ".ops/cul_kill_switch"
 _MAX_BLOB_BYTES = 50 * 1024 * 1024
 
 
@@ -162,18 +184,238 @@ def _check_merged_branch_push(repo_dir: str, push_args: str) -> str | None:
     return None
 
 
+def _strip_outer_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        return token[1:-1]
+    return token
+
+
+def _cmd_basename(token: str) -> str:
+    cleaned = _strip_outer_quotes(token).replace("\\", "/")
+    base = cleaned.rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if base.endswith(suffix):
+            return base[: -len(suffix)]
+    return base
+
+
+def _split_command_segments(cmd: str) -> list[str]:
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+        elif ch == '"' and not in_single:
+            if i == 0 or cmd[i - 1] != "\\":
+                in_double = not in_double
+            buf.append(ch)
+            i += 1
+        elif not in_single and not in_double:
+            if ch in (";", "\r", "\n"):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 1
+            elif ch == "|":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 2 if (i + 1 < n and cmd[i + 1] == "|") else 1
+            elif ch == "&" and i + 1 < n and cmd[i + 1] == "&":
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 2
+            else:
+                buf.append(ch)
+                i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    seg = "".join(buf).strip()
+    if seg:
+        segments.append(seg)
+    return segments
+
+
+def _tokenize_segment(seg: str) -> list[str]:
+    try:
+        raw_tokens = shlex.split(seg, posix=False)
+    except ValueError:
+        raw_tokens = seg.split()
+    return [_strip_outer_quotes(tok) for tok in raw_tokens if tok]
+
+
+def _skip_leading_env_assignments(tokens: list[str]) -> list[str]:
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    return tokens[idx:]
+
+
+def _is_safe_segment(tokens: list[str]) -> bool:
+    rem = _skip_leading_env_assignments(tokens)
+    if not rem:
+        return True
+    head = _cmd_basename(rem[0])
+    if head in _SAFE_CMD_BASENAMES:
+        return True
+    if head in ("python", "python3"):
+        idx = 1
+        if idx < len(rem) and rem[idx] == "-B":
+            idx += 1
+        if idx + 1 < len(rem) and rem[idx] == "-m" and rem[idx + 1].lower() == "pytest":
+            return True
+    return False
+
+
+def _extract_kill_switch_path_arg(tokens: list[str]) -> str | None:
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "--kill-switch-path" and i + 1 < n:
+            return _strip_outer_quotes(tokens[i + 1])
+        if tok.startswith("--kill-switch-path="):
+            return _strip_outer_quotes(tok.split("=", 1)[1])
+        i += 1
+    return None
+
+
+def _resolve_kill_switch_path(
+    tokens: list[str],
+    cwd: str | None,
+    cfg: dict[str, Any] | None = None,
+) -> Path:
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    explicit = _extract_kill_switch_path_arg(tokens)
+    if explicit:
+        raw_path = explicit
+    else:
+        raw_path = _DEFAULT_CUL_KILL_SWITCH_PATH
+        try:
+            loaded = cfg if isinstance(cfg, dict) else config_loader.load_config(cwd)
+            cul_cfg = loaded.get("cul") if isinstance(loaded, dict) else None
+            if isinstance(cul_cfg, dict):
+                configured = cul_cfg.get("kill_switch_path")
+                if isinstance(configured, str) and configured.strip():
+                    raw_path = configured.strip()
+        except Exception:
+            raw_path = _DEFAULT_CUL_KILL_SWITCH_PATH
+    ks_path = Path(raw_path)
+    if not ks_path.is_absolute():
+        ks_path = base_dir / ks_path
+    return ks_path
+
+
+def _extract_subcommand(tokens: list[str]) -> tuple[str, list[str]]:
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "--kill-switch-path":
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return tok.lower(), tokens[i + 1 :]
+    return "", []
+
+
+def _detect_cul_target(tokens: list[str]) -> tuple[str, str, list[str]] | None:
+    rem = _skip_leading_env_assignments(tokens)
+    if not rem:
+        return None
+    head = _cmd_basename(rem[0])
+    if head == "cul_cli":
+        subcmd, sub_rest = _extract_subcommand(rem[1:])
+        return ("cul_cli", subcmd, rem[1:] if not subcmd else sub_rest)
+    if head == "fractalpus":
+        if len(rem) >= 2 and rem[1].lower() == "cul":
+            subcmd, sub_rest = _extract_subcommand(rem[2:])
+            return ("fractalpus", subcmd, rem[2:] if not subcmd else sub_rest)
+        return None
+    if head in ("python", "python3"):
+        idx = 1
+        if idx < len(rem) and rem[idx] == "-B":
+            idx += 1
+        if idx < len(rem) and _cmd_basename(rem[idx]) == "fractalpus_cli.py":
+            if idx + 1 < len(rem) and rem[idx + 1].lower() == "cul":
+                subcmd, sub_rest = _extract_subcommand(rem[idx + 2 :])
+                return ("fractalpus", subcmd, rem[idx + 2 :] if not subcmd else sub_rest)
+    return None
+
+
+def _check_cul_safety(text: str, cwd: str | None, cfg: dict[str, Any] | None = None) -> str | None:
+    for seg in _split_command_segments(text):
+        tokens = _tokenize_segment(seg)
+        if not tokens or _is_safe_segment(tokens):
+            continue
+
+        # Rule A: Raw unleased OS input injection bypass.
+        if _RAW_INPUT_INJECTION_RE.search(seg):
+            return (
+                "Blocked: raw OS input injection (`SendInput` / `user32.SendInput` / "
+                "`mouse_event` / `keybd_event`) is forbidden outside leased CUL runtime paths."
+            )
+
+        target = _detect_cul_target(tokens)
+        if target is None:
+            continue
+        kind, subcmd, rest = target
+
+        # Rule B: Direct unguarded `cul_cli operator` bypass without `--owned-window-demo`.
+        if kind == "cul_cli" and subcmd == "operator":
+            has_demo = any(
+                tok == "--owned-window-demo" or tok.startswith("--owned-window-demo=")
+                for tok in rest
+            )
+            if not has_demo:
+                return (
+                    "Blocked: direct `cul_cli operator` requires `--owned-window-demo`. "
+                    "Use `fractalpus cul operator` for non-demo operator runs."
+                )
+
+        # Rule C: Kill-switch fail-closed gate for operator/capture runs.
+        if subcmd in ("operator", "capture"):
+            ks_path = _resolve_kill_switch_path(rest, cwd, cfg=cfg)
+            if ks_path.exists():
+                return (
+                    f"Blocked: CUL kill-switch sentinel is active at '{ks_path}'. "
+                    "Run `fractalpus cul kill-switch clear` before executing operator/capture commands."
+                )
+    return None
+
+
 def evaluate_command(cmd: str, cwd: str | None = None) -> dict[str, str]:
     text = cmd.strip()
     if not text or _SELF_TEST_RE.match(text):
         return {"decision": "allow"}
 
-    rails = _load_safety_rails(cwd)
+    cfg = config_loader.load_config(cwd)
+    sr = cfg.get("safety_rails")
+    rails = sr if isinstance(sr, dict) else {}
     for pat in _load_project_forbidden_patterns(cwd):
         if pat.search(text):
             return {
                 "decision": "deny",
                 "reason": f"Blocked by Fractalpus safety hook: command matches project forbidden_path_pattern `{pat.pattern}`.",
             }
+
+    cul_err = _check_cul_safety(text, cwd, cfg=cfg)
+    if cul_err:
+        return {"decision": "deny", "reason": cul_err}
 
     if rails.get("block_force_push", True) and _FORCE_PUSH_RE.search(text):
         return {"decision": "deny", "reason": "Blocked: never force-push or rewrite shared git history."}
@@ -237,24 +479,97 @@ def format_response(res: dict[str, str], harness: str) -> dict[str, Any]:
 
 
 def _run_self_test() -> int:
-    cases = [
-        ("git push --force origin feat/x", "deny"),
-        ("git push --no-verify origin feat/x", "deny"),
-        ("git commit -n -m 'skip hooks'", "deny"),
-        ("git push -n origin feat/x", "allow"),  # -n is --dry-run on git push (Astra P2 #14!)
-        ("git push origin main-docs", "allow"),  # feature branch starting with main- (Astra P2 #14!)
-        ("git -c core.hooksPath=/dev/null push origin feat/x", "deny"),
-        ("git push origin main", "deny"),
-        ("rm -rf /tmp/my_worktree", "deny"),
-        ("Stop-Process -Name python -Force", "deny"),
-        ("pkill -9 uvicorn", "deny"),
-        ("Stop-Process -Id 12345 -Force", "allow"),
-        ("git status --short", "allow"),
+    cases: list[tuple[str, str, str | None]] = [
+        ("git push --force origin feat/x", "deny", None),
+        ("git push --no-verify origin feat/x", "deny", None),
+        ("git commit -n -m 'skip hooks'", "deny", None),
+        ("git push -n origin feat/x", "allow", None),  # -n is --dry-run on git push (Astra P2 #14!)
+        ("git push origin main-docs", "allow", None),  # feature branch starting with main- (Astra P2 #14!)
+        ("git -c core.hooksPath=/dev/null push origin feat/x", "deny", None),
+        ("git push origin main", "deny", None),
+        ("rm -rf /tmp/my_worktree", "deny", None),
+        ("Stop-Process -Name python -Force", "deny", None),
+        ("pkill -9 uvicorn", "deny", None),
+        ("Stop-Process -Id 12345 -Force", "allow", None),
+        ("git status --short", "allow", None),
+        # Self-test with optional -B
+        ("python -B hooks/guard_universal_safety.py --self-test", "allow", None),
+        # Rule A: Raw unleased OS input injection
+        ("python -c \"import ctypes; ctypes.windll.user32.SendInput(1, 0, 0)\"", "deny", None),
+        ("powershell -Command \"Add-Type -MemberDefinition '[DllImport(\\\"user32.dll\\\")] public static extern uint SendInput();'\"", "deny", None),
+        ("python -c \"import ctypes; ctypes.windll.user32.mouse_event(0,0,0,0,0)\"", "deny", None),
+        ("python -c \"import ctypes; ctypes.windll.user32.keybd_event(0,0,0,0)\"", "deny", None),
+        # Safe inspection/build/test/VCS commands must NOT false-positive
+        ("pytest -k SendInput", "allow", None),
+        ("python -B -m pytest -k SendInput", "allow", None),
+        ("cargo test", "allow", None),
+        ("cargo build", "allow", None),
+        ("rg SendInput", "allow", None),
+        ("git grep SendInput", "allow", None),
+        ("grep SendInput", "allow", None),
+        ("Select-String SendInput", "allow", None),
     ]
-    for cmd, exp in cases:
-        got = evaluate_command(cmd).get("decision")
-        assert got == exp, f"FAIL: {cmd!r} -> {got} (expected {exp})"
-    print(f"PASS: all {len(cases)} universal safety cases verified.")
+
+    with tempfile.TemporaryDirectory() as tmp_inactive:
+        inactive_cases: list[tuple[str, str, str | None]] = [
+            # Rule B: Direct cul_cli operator bypass
+            ("cul_cli operator --json", "deny", tmp_inactive),
+            (r"C:\tools\cul_cli.exe operator --json", "deny", tmp_inactive),
+            ("cul_cli.exe operator --owned-window-demo --json", "allow", tmp_inactive),
+            ("fractalpus cul operator --json", "allow", tmp_inactive),
+            ("python -B scripts/fractalpus_cli.py cul operator --json", "allow", tmp_inactive),
+        ]
+        for cmd, exp, cwd in cases + inactive_cases:
+            got = evaluate_command(cmd, cwd=cwd).get("decision")
+            assert got == exp, f"FAIL: {cmd!r} -> {got} (expected {exp})"
+
+    total = len(cases) + len(inactive_cases)
+
+    # Rule C: Kill-switch fail-closed gate (default .ops/cul_kill_switch)
+    with tempfile.TemporaryDirectory() as tmp_active:
+        ks_file = Path(tmp_active) / ".ops" / "cul_kill_switch"
+        ks_file.parent.mkdir(parents=True, exist_ok=True)
+        ks_file.write_text("engaged\n", encoding="utf-8")
+        active_cases = [
+            ("fractalpus cul operator --json", "deny"),
+            ("python -B scripts/fractalpus_cli.py cul operator --json", "deny"),
+            ("cul_cli operator --owned-window-demo --json", "deny"),
+            ("fractalpus cul capture --hwnd owned-demo --json", "deny"),
+            ("python -B scripts/fractalpus_cli.py cul capture --hwnd owned-demo --json", "deny"),
+            ("cul_cli capture --hwnd owned-demo --json", "deny"),
+            # Control / status commands MUST still be allowed
+            ("fractalpus cul status --json", "allow"),
+            ("fractalpus cul kill-switch status --json", "allow"),
+            ("fractalpus cul kill-switch clear --json", "allow"),
+            ("fractalpus cul kill-switch engage --json", "allow"),
+            ("fractalpus cul auth --json", "allow"),
+            ("fractalpus cul replay --json", "allow"),
+            ("cul_cli status --json", "allow"),
+            ("cul_cli kill-switch status --json", "allow"),
+        ]
+        for cmd, exp in active_cases:
+            got = evaluate_command(cmd, cwd=tmp_active).get("decision")
+            assert got == exp, f"FAIL (kill-switch active): {cmd!r} -> {got} (expected {exp})"
+        total += len(active_cases)
+
+    # Rule C: Kill-switch fail-closed gate (explicit --kill-switch-path)
+    with tempfile.TemporaryDirectory() as tmp_custom:
+        custom_ks = Path(tmp_custom) / "custom_sentinel.flag"
+        custom_ks.write_text("engaged\n", encoding="utf-8")
+        missing_ks = Path(tmp_custom) / "does_not_exist.flag"
+        custom_cases = [
+            (f'fractalpus cul operator --kill-switch-path "{custom_ks}"', "deny"),
+            (f'cul_cli operator --owned-window-demo --kill-switch-path "{custom_ks}"', "deny"),
+            (f'fractalpus cul operator --kill-switch-path="{custom_ks}"', "deny"),
+            (f'fractalpus cul operator --kill-switch-path "{missing_ks}"', "allow"),
+            (f'cul_cli operator --owned-window-demo --kill-switch-path "{missing_ks}"', "allow"),
+        ]
+        for cmd, exp in custom_cases:
+            got = evaluate_command(cmd, cwd=tmp_custom).get("decision")
+            assert got == exp, f"FAIL (custom kill-switch): {cmd!r} -> {got} (expected {exp})"
+        total += len(custom_cases)
+
+    print(f"PASS: all {total} universal safety cases verified.")
     return 0
 
 

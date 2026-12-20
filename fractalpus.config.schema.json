@@ -478,6 +478,32 @@
         "fail_open": { "type": "boolean" },
         "allow_shared_cache": { "type": "boolean" }
       }
+    },
+    "cul": {
+      "type": "object",
+      "description": "Optional CUL (Computer-Use Lease) configuration for gated desktop/window automation.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "kill_switch_path": { "type": "string", "minLength": 1, "default": ".ops/cul_kill_switch" },
+        "max_lease_ttl_sec": { "type": "integer", "minimum": 1, "default": 120 },
+        "allowed_tiers": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["L0", "L1", "L2", "L3"] },
+          "default": ["L0", "L1", "L2", "L3"]
+        },
+        "hwnd_allowlist": {
+          "type": "array",
+          "items": { "type": ["integer", "string"] },
+          "default": []
+        },
+        "process_allowlist": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": []
+        },
+        "outcomes_log_path": { "type": "string", "minLength": 1, "default": ".ops/cul_outcomes.jsonl" }
+      }
     }
   }
 }

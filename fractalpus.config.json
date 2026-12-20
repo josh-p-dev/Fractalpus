@@ -165,6 +165,15 @@
     "high_risk_threshold": 0.7,
     "min_samples_for_rec": 5
   },
+  "cul": {
+    "enabled": false,
+    "kill_switch_path": ".ops/cul_kill_switch",
+    "max_lease_ttl_sec": 120,
+    "allowed_tiers": ["L0", "L1", "L2", "L3"],
+    "hwnd_allowlist": [],
+    "process_allowlist": [],
+    "outcomes_log_path": ".ops/cul_outcomes.jsonl"
+  },
   "gear_state": {
     "default": "cruise",
     "min_gear": "eco",

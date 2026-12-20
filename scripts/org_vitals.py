@@ -104,6 +104,7 @@ HUMAN_INTERVENTION_LEDGER: tuple[dict[str, str], ...] = (
 _FEAT_FIX_RE = re.compile(r"^(feat|fix)(\([^)]*\))?!?:", re.IGNORECASE)
 _TOP_LEVEL_SECTIONS: tuple[str, ...] = (
     "jev",
+    "cul",
     "gear_state",
     "github",
     "paths",
@@ -2122,6 +2123,75 @@ def _is_cold_day1_repo(root: Path, ops_dir: Path, topo_check: Mapping[str, Any])
     return True
 
 
+def _check_cul_outcomes(
+    root: Path,
+    ops_dir: Path,
+    cul_cfg: Mapping[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """Summarize CUL outcome JSONL telemetry without emitting false alarms."""
+    enabled = bool(cul_cfg.get("enabled") is True)
+    outcomes_rel = str(cul_cfg.get("outcomes_log_path") or ".ops/cul_outcomes.jsonl").strip() or ".ops/cul_outcomes.jsonl"
+    outcomes_path = Path(outcomes_rel)
+    if not outcomes_path.is_absolute():
+        outcomes_path = root / outcomes_path
+
+    exists = outcomes_path.is_file()
+    records = _read_jsonl_objects(outcomes_path) if exists else []
+    count = len(records)
+
+    success_count = 0
+    dirty_rect_hits = 0
+    preemption_count = 0
+    abstention_count = 0
+    latencies: list[float] = []
+
+    for rec in records:
+        success_val = rec.get("task_success")
+        if success_val is None:
+            success_val = rec.get("success")
+        if success_val is True:
+            success_count += 1
+        if rec.get("dirty_rect_hit") is True:
+            dirty_rect_hits += 1
+        if rec.get("preempted") is True:
+            preemption_count += 1
+        if rec.get("abstained") is True:
+            abstention_count += 1
+        lat = rec.get("action_latency_ms")
+        if isinstance(lat, (int, float)) and not isinstance(lat, bool):
+            latencies.append(float(lat))
+
+    task_success_rate = round(success_count / count, 4) if count > 0 else None
+    dirty_rect_hit_rate = round(dirty_rect_hits / count, 4) if count > 0 else None
+    abstention_rate = round(abstention_count / count, 4) if count > 0 else None
+
+    if latencies:
+        latencies.sort()
+        mid = len(latencies) // 2
+        if len(latencies) % 2 == 1:
+            latency_p50: float | None = round(latencies[mid], 3)
+        else:
+            latency_p50 = round((latencies[mid - 1] + latencies[mid]) / 2.0, 3)
+    else:
+        latency_p50 = None
+
+    status = "disabled" if (not enabled and count == 0) else ("no_opportunity" if count == 0 else "ok")
+    result: dict[str, Any] = {
+        "status": status,
+        "enabled": enabled,
+        "outcomes_log_path": outcomes_rel,
+        "outcomes_log_exists": exists,
+        "cul_outcomes_count": count,
+        "cul_task_success_rate": task_success_rate,
+        "cul_action_latency_ms_p50": latency_p50,
+        "cul_dirty_rect_hit_rate": dirty_rect_hit_rate,
+        "cul_preemption_count": preemption_count,
+        "cul_abstention_rate": abstention_rate,
+    }
+    alarms: list[dict[str, str]] = []
+    return result, alarms
+
+
 def _derive_health_state(
     *,
     jev_cfg: Mapping[str, Any],
@@ -2182,6 +2252,7 @@ def run_vitals(
 
     overlay = load_raw_jev_overlay(repo_root=root, config_path=config_path)
     jev_cfg = overlay.get("jev") if isinstance(overlay.get("jev"), Mapping) else {}
+    cul_cfg = overlay.get("cul") if isinstance(overlay.get("cul"), Mapping) else {}
     gear_state = overlay.get("gear_state") if isinstance(overlay.get("gear_state"), Mapping) else {}
     github_cfg = overlay.get("github") if isinstance(overlay.get("github"), Mapping) else {}
 
@@ -2228,6 +2299,9 @@ def run_vitals(
 
     compiled_guards_check = _check_compiled_code_guards(root)
 
+    cul_check, cul_alarms = _check_cul_outcomes(root, ops_dir, cul_cfg)
+    alarms.extend(cul_alarms)
+
     observer = reconcile_observer_events(ops_dir=ops_dir)
     if observer["health_state"] == "degraded" and observer["missed_count"] > 0:
         alarms.append(
@@ -2272,7 +2346,15 @@ def run_vitals(
             "astra_coverage": astra_check,
             "compiled_code_guards": compiled_guards_check,
             "topology_parallelism": topo_check,
+            "cul_outcomes": cul_check,
         },
+        "cul": cul_check,
+        "cul_outcomes_count": cul_check["cul_outcomes_count"],
+        "cul_task_success_rate": cul_check["cul_task_success_rate"],
+        "cul_action_latency_ms_p50": cul_check["cul_action_latency_ms_p50"],
+        "cul_dirty_rect_hit_rate": cul_check["cul_dirty_rect_hit_rate"],
+        "cul_preemption_count": cul_check["cul_preemption_count"],
+        "cul_abstention_rate": cul_check["cul_abstention_rate"],
         "causal_chain": observer["causal_chain"],
         "traffic_counts": observer["traffic_counts"],
         "observer": observer,

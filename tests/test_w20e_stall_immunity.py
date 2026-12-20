@@ -362,6 +362,24 @@ def test_topology_guard_l2_cos_exempt_for_ops_commands_only(tmp_path: Path) -> N
     assert topo_guard._is_exempt_cos_ops_cmd("python scripts/org_bus.py status") is True
 
 
+def test_topology_guard_l1_cos_exempt_past_8_calls(tmp_path: Path) -> None:
+    cmd = r"Set-Location D:\Fractalpus; gh pr list"
+    assert topo_guard._is_exempt_cos_ops_cmd(cmd) is True
+    for _ in range(10):
+        res = topo_guard.handle_payload(
+            {
+                "conversationId": "l1-cos-test-1",
+                "cwd": str(tmp_path),
+                "level": "L1",
+                "role": "chief_of_staff",
+                "tool_name": "run_command",
+                "tool_input": {"CommandLine": cmd},
+            }
+        )
+        assert res.get("permissionDecision") != "deny"
+        assert res.get("terminationBehavior") != "block"
+
+
 @pytest.mark.parametrize(
     "rel_path",
     [

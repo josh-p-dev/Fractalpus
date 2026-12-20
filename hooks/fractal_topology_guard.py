@@ -1666,7 +1666,7 @@ def _resolve_is_chief_of_staff(payload: dict[str, Any], ws_root: Path | None) ->
 
 
 _COS_OPS_CMD_RE = re.compile(
-    r"^(?:git|gh|rg|ls|dir|cat|type|head|tail|pwd|whoami|echo|write-output|write-host|"
+    r"^(?:set-location|cd|pushd|popd|git|gh|rg|ls|dir|cat|type|head|tail|pwd|whoami|echo|write-output|write-host|"
     r"select-string|get-content|get-childitem|get-item|test-path|measure-object|"
     r"fractalpus\s+(?:board|bus|borax|status|version|models|config)|"
     r"(?:python3?|py)\s+(?:-\S+\s+)*(?:-m\s+(?:pytest|scripts\.org_bus|fractalpus(?:\.cli)?\s+(?:board|bus|borax))|"
@@ -2924,13 +2924,13 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     if (level == "L2" and l2_mode != "off")
                     else (False, False)
                 )
-                is_l2_cos_ops = (
-                    level == "L2"
+                is_cos_ops = (
+                    level in ("L1", "L2")
                     and _resolve_is_chief_of_staff(payload, ws_root)
                     and _is_exempt_cos_ops_cmd(cmd_text)
                 )
                 track_unbranched = (
-                    (level == "L1" or (level == "L2" and not is_l2_sniper and not is_l2_cos_ops))
+                    ((level == "L1" and not is_cos_ops) or (level == "L2" and not is_l2_sniper and not is_cos_ops))
                     and not is_exempt_bus
                     and not is_child_launch
                 )

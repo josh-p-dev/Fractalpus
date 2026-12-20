@@ -2319,6 +2319,11 @@ def _validate_explicit_parent_cid(
             return True, ""
     except Exception:
         pass
+    if not live_cids or not re.fullmatch(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        parent,
+    ):
+        return True, ""
     sorted_cids = sorted(live_cids)
     closest = ""
     for cand in sorted_cids:

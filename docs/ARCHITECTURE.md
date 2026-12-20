@@ -1,4 +1,4 @@
-# Fractalpus Architecture (`v1.9.0+`)
+# Fractalpus Architecture (`v1.10.0`)
 
 Fractalpus is a local-first organizational operating system for multi-agent engineering. It separates durable repository-level governance from runtime harnesses so teams can scale from a single focused shift to a coordinated swarm with deterministic gates, mutable model gearing, zero-trust knowledge exchange, and authorized, replayable computer-use automation.
 
@@ -94,6 +94,14 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
 - **`BaselineScorer` (`scripts/baseline_scorer.py`):** Strict leave-one-out scorer excluding the target sample before slicing `prior[-window:]`.
 - **`BlindExcerpt` (`scripts/blind_excerpt.py`):** Clean-room secret/email/path redaction, cross-platform lock-file queue transactions, finite positive TTLs, and hard deletion of `excerpt` and `metadata["excerpt"]` on finalization or expiry.
 - **Deep dive:** [overlays_rollups_and_blind_review.md](overlays_rollups_and_blind_review.md)
+
+### 3.5 `v1.10.0` ("The Zero-Stub Singularity") Live Wiring & Enforcers
+
+- **Live Control Plane (`W18-A`, `W18-B`, `W18-C`):** `<5ms` (`4.685ms`) `symbol_guard_hook.py` + all 3 hooks LIVE in `hooks.json` (`W18-A #516`); SQLite-WAL `BudgetLedger`, 3-Class `CircuitRegistry`, `O(1)` `MemoryRollup`, and `PivotController` wired in `org_bus.py` / `org_bus_supervisor.py` (`W18-B #503`); Swarm Cockpit active-fleet boot (`1,403` lanes) + Rust DXGI `cul_cli.exe` + `3/3` signed tablets (`W18-C #515`).
+- **Real Live `jev-1.16.0` Coarse-to-Fine Visual Pyramid (`W18-J` + `W18-L` + `W18-O`):** `IoU=0.924`, `83%` tile pruning, `100%` absent abstention, `542×` Tier-3->Tier-0 speedup (`414.88 ms ($0.01) -> 0.7645 ms ($0.00)`) mounted live in `VisualQaEngine` Tier-3, Rust `VisionClient`, and `fractalpus cul find`.
+- **Real Self-Healing SmartScripts (`W18-M` + `W18-O`):** `fractalpus script record|compile|run|heal|rollback`, `v1 -> heal -> v2` `$0`-token execution.
+- **Mechanical Anti-Stub & Anti-Theater Enforcer (`W18-N` + `W18-O`):** `scripts/borax_stub_audit.py --fail-on-p0` EXIT `0` LIVE in `org_vitals --assert-live` + CI, plus honest `self_host_dogfood.py`.
+- **Consumer Auto-Upgrade (`W18-K`) & Hydrogen/`eco` Slugs:** Automatic wheel->plugin `SessionStart` self-upgrade (`1.9.0 -> 1.10.0`) + Hydrogen/`eco` verified model slugs (`gemini-4-hydrogen-high|medium|low`) in `fractalpus.config.json`.
 
 ---
 

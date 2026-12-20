@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-20
+
+Minor release ("The Zero-Stub Singularity") shipping Wave 18 live control-plane wiring, `jev-1.16.0` coarse-to-fine visual pyramid, self-healing SmartScripts, mechanical anti-stub enforcement, consumer auto-upgrade, and 2nd-gen Grand Experiment receipts.
+
+### Added
+- **Live Control Plane (`W18-A`, `W18-B`, `W18-C`):** `<5ms` (`4.685ms`) `symbol_guard_hook.py` + ALL 3 hooks LIVE in `hooks.json` (`W18-A #516`); SQLite-WAL `BudgetLedger` + 3-Class `CircuitRegistry` + `O(1)` `MemoryRollup` + `PivotController` wired in `org_bus.py`/`org_bus_supervisor.py` (`W18-B #503`); Swarm Cockpit active-fleet boot (`1,403` lanes) + Rust DXGI `cul_cli.exe` + `3/3` signed tablets (`W18-C #515`).
+- **Real Live `jev-1.16.0` Coarse-to-Fine Visual Pyramid (`W18-J` + `W18-L` + `W18-O`):** `IoU=0.924`, `83%` tile pruning, `100%` absent abstention, `542×` Tier-3->Tier-0 speedup (`414.88 ms ($0.01) -> 0.7645 ms ($0.00)`) mounted live in `VisualQaEngine` Tier-3, Rust `VisionClient`, and `fractalpus cul find`.
+- **Real Self-Healing SmartScripts (`W18-M` + `W18-O`):** `fractalpus script record|compile|run|heal|rollback`, `v1 -> heal -> v2` `$0`-token execution.
+- **Mechanical Anti-Stub & Anti-Theater Enforcer (`W18-N` + `W18-O`):** `scripts/borax_stub_audit.py --fail-on-p0` EXIT `0` LIVE in `org_vitals --assert-live` + CI, plus honest `self_host_dogfood.py`.
+- **Consumer Auto-Upgrade (`W18-K`) & Hydrogen/`eco` Slugs:** Automatic wheel->plugin SessionStart self-upgrade (`1.9.0 -> 1.10.0`) + Hydrogen/`eco` verified model slugs (`gemini-4-hydrogen-high|medium|low`) in `fractalpus.config.json`.
+- **Airgap Zero-Leakage Privacy Firewall & RSI Bus Ergonomics (`W19-E` `#558`):** `fractalpus init --airgap` zero-leakage privacy firewall (`docs/PRIVACY-AIRGAP.md`) + Wave 18 RSI bus ergonomics (`fractalpus bus retire --manifest` & WAL flake fix).
+
+### Honesty Ladder (`v1.10.0` Wave 18 2nd-Gen Grand Experiment)
+- `K-3` (`#526`): `+22.2%` 1st-order lift (`q=3.18e-6`) / 2nd-order `INCONCLUSIVE` (`+0.0015`, `q=0.946`).
+- `L-3` (`#531`): `fractalpus_4tier` `8/8 (100%)` at `0.84×` single-agent tokens & `3.5×` faster (directional `p=0.1250` at `n=8`, not claiming `MEASURED_BENEFIT` at `α=0.05` yet).
+- `J-4` (`#524`): `72/72` blind trials curing `J-3` cannibalization (`6/12 -> 2/12 C6 / 0/12 C7`) & premature closure (`4.17% -> 100%`).
+- `H-3` (`#521`): cured `0/20 -> 16/16` compiler confounder (`INCONCLUSIVE` at `0/16` due to residual compositional gap).
+- `C-5` (`#518`): Astra-hardened shadow bridge (`7` P1s fixed, `96 passed`, pre-fix live superseded).
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `1.9.0` to `1.10.0`.
+
 ## [1.9.0] - 2026-12-20
 
 Minor release ("The Agent-Native Control Plane") shipping **11 PRs (`#450`–`#461`)** since `v1.8.0`: durable SQLite-WAL budget ledgers & 3-class circuit breakers, bare-metal incremental AST call graphs & BM25F clarity search, immutable world-physics governance contracts, zero-stealth CUL `ElementStore`/`NativeBridge`, pure `RoleOverlay` & `O(1)`-delta bounded memory rollups, a zero-bloat localhost live SSE Swarm Cockpit, live self-hosting dogfood wiring of all 6 `v1.8.0` engines, and 4-generation `FractalWire`.

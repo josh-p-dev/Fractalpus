@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="cul-title cul-desc">
-  <title id="cul-title">Fractalpus v1.9.0+ Authorized Agent-Native CUL (fractalpus-cul)</title>
-  <desc id="cul-desc">Animated precision-telemetry architecture diagram of the Fractalpus v1.9.0+ Authorized, Transparent Agent-Native Computer Use Layer featuring Rust DXGI Capture, SQLite-WAL FTS5/BM25F ElementStore (p99 0.919ms, 0 SQLITE_BUSY), Framed Stdio NativeBridge, Tier-Isolated PoolScheduler, CulModalityRouter, and Hardware Kill-Switch.</desc>
+  <title id="cul-title">Fractalpus v1.10.0+ Authorized Agent-Native CUL (fractalpus-cul)</title>
+  <desc id="cul-desc">Animated precision-telemetry architecture diagram of the Fractalpus v1.10.0+ Authorized, Transparent Agent-Native Computer Use Layer featuring Rust DXGI Capture, SQLite-WAL FTS5/BM25F ElementStore (p99 0.919ms, 0 SQLITE_BUSY), Framed Stdio NativeBridge, Tier-Isolated PoolScheduler, CulModalityRouter, and Hardware Kill-Switch.</desc>
 
   <defs>
     <!-- Background & surface gradients -->
@@ -198,7 +198,7 @@
   <g id="header-group">
     <rect x="49" y="36" width="498" height="24" rx="12" fill="#0c2033" stroke="#22d3ee" stroke-width="1" stroke-opacity="0.62"/>
     <circle class="pulse-dot" cx="65" cy="48" r="4" fill="#22d3ee"/>
-    <text class="badge-text" x="78" y="52">FRACTALPUS v1.9.0+ · AGENT-NATIVE CUL (fractalpus-cul)</text>
+    <text class="badge-text" x="78" y="52">FRACTALPUS v1.10.0+ · AGENT-NATIVE CUL (fractalpus-cul)</text>
 
     <text class="title-main" x="49" y="90">Authorized, Transparent Agent-Native CUL</text>
     <text class="title-sub" x="49" y="112">Owned-Window Policy-Gated Substrate · SQLite-WAL FTS5/BM25F · Framed Stdio · Kill-Switch</text>
@@ -450,7 +450,7 @@
       <text class="pill-mono" x="380" y="23" text-anchor="middle" fill="#fde68a">Epoch-1 Parity</text>
 
       <rect x="464" y="0" width="134" height="38" rx="9" fill="#09241d" stroke="#34d399" stroke-width="1" stroke-opacity="0.65"/>
-      <text class="pill-mono" x="531" y="23" text-anchor="middle" fill="#6ee7b7">v1.9.0+ · rs</text>
+      <text class="pill-mono" x="531" y="23" text-anchor="middle" fill="#6ee7b7">v1.10.0+ · rs</text>
     </g>
     <text class="card-mono" x="612" y="584" fill="#64748b">crates/fractalpus-cul · Authorized, Transparent Agent-Native CUL</text>
   </g>

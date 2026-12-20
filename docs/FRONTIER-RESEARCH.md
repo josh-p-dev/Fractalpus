@@ -1,6 +1,6 @@
 # Fractalpus Frontier Research & Architecture Blueprint (2024–2026)
 
-> **Status:** Wave 18 (`v1.9.0+`) living synthesis — preserving Wave 1–7 foundational literature (129-shift forensics) and adding Wave 16–17 harness specifications, `C-3` (`FractalWire`), `G-2`, and Wave 2 dogfood empirical receipts.  
+> **Status:** Wave 18 (`v1.10.0`, "The Zero-Stub Singularity") living synthesis — preserving Wave 1–7 foundational literature (129-shift forensics) and adding Wave 16–18 harness specifications, `C-3` (`FractalWire`), `G-2`, Wave 2 dogfood empirical receipts, and Wave 18 2nd-Gen Grand Experiment verdicts.  
 > **Honesty Rung:** Every claim is badged explicitly (`MEASURED_BENEFIT`, `UNIT_VERIFIED`, `SIM_ONLY`, `NEGATIVE`, `INCONCLUSIVE`, `HYPOTHESIS`, `PLANNED`). Deterministic offline evaluators and modeled token savings are **never** conflated with active live-LLM production runs.  
 > **Companion Specs:** [`../rules/AGENTS.md`](../rules/AGENTS.md) · [`../skills/research-plan/SKILL.md`](../skills/research-plan/SKILL.md) · [`../skills/rsi-loop/SKILL.md`](../skills/rsi-loop/SKILL.md) · [`./AGENT-SETUP.md`](./AGENT-SETUP.md) · [`./ARCHITECTURE.md`](./ARCHITECTURE.md)
 
@@ -233,17 +233,17 @@ Wave 6 established mechanical topology enforcement, shift-rotation budgets, and 
 
 ---
 
-## 6. Wave 18 Frontier Agenda (`PLANNED` / `HYPOTHESIS`)
+## 6. Wave 18 2nd-Gen Grand Experiment Summary (`v1.10.0`)
 
-None of the Wave 18 items below are `VERIFIED` yet; each requires a pre-registered harness, immutable evaluator, and committed `results.json` receipt:
+Each Wave 18 lane below records its honest empirical verdict from committed `v1.10.0` runs:
 
-| Lane | Focus | Status | Required Evidence Gate |
+| Lane | Focus | Status | Honest Empirical Verdict & Receipt |
 | :--- | :--- | :--- | :--- |
-| **`H-3`** | Mechanism-index transfer beyond `H-1` obfuscation baseline | `PLANNED` | Live-LLM receipt comparing `C1/C2/C3` vs `B1` with `lexical_overlap_obfuscated == 0.0`. |
-| **`K-3`** | Second-order recursion amortization & FDR control at scale | `PLANNED` | Out-of-process oracle run confirming `AMORTIZATION_MAX_TASKS <= 50.0` at `FDR q <= 0.05`. |
-| **`J-4`** | Decoupling auto-probe vs. agent-probe budgets in `ActiveTabletHarness` | `PLANNED` | Eliminating budget cannibalization & Premature Closure (`#389`) in live trials. |
-| **`L-3`** | Live-LLM `TopologyArena` runs under matched `BudgetSpec` | `PLANNED` | Exact McNemar + paired sign-flip receipts (`kill_pivot >= +0.05` Pass@1 at `p < 0.05`). |
-| **`C-5`** | Active live-LLM `FractalWire` (`live_llm_mode: true`) evaluation | `HYPOTHESIS` | Replicate `C3 >= 40%` E2E reduction and zero multi-hop accuracy loss with real LLM codecs. |
+| **`K-3`** (`#526`) | Second-order recursion amortization & FDR control | `MEASURED_BENEFIT` (1st-order) / `INCONCLUSIVE` (2nd-order) | **`+22.2%` 1st-order lift** (`q=3.18e-6`); 2nd-order **`INCONCLUSIVE`** (`+0.0015`, `q=0.946`). |
+| **`L-3`** (`#531`) | Live-LLM `TopologyArena` runs under matched `BudgetSpec` | `DIRECTIONAL` (`n=8`, pending `α=0.05` scale) | `fractalpus_4tier` **`8/8 (100%)`** at **`0.84×`** single-agent tokens & **`3.5×` faster** (directional `p=0.1250` at `n=8`; NOT claiming `MEASURED_BENEFIT` at `α=0.05` yet). |
+| **`J-4`** (`#524`) | Decoupling auto-probe vs. agent-probe budgets in `ActiveTabletHarness` | `MEASURED_BENEFIT` | **`72/72` blind trials** curing `J-3` cannibalization (`6/12 -> 2/12 C6 / 0/12 C7`) & premature closure (`4.17% -> 100%`). |
+| **`H-3`** (`#521`) | Mechanism-index transfer beyond `H-1` obfuscation baseline | `INCONCLUSIVE` | Cured `0/20 -> 16/16` compiler confounder; **`INCONCLUSIVE` at `0/16`** due to residual compositional gap. |
+| **`C-5`** (`#518`) | Astra-hardened `FractalWire` shadow bridge | `UNIT_VERIFIED` (superseded pre-fix live) | Astra-hardened shadow bridge (**7 P1s fixed**, **`96 passed`**; pre-fix live run superseded). |
 
 ---
 

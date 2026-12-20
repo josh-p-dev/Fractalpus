@@ -159,6 +159,16 @@ def _compare_outcomes(
     return len(mismatches) == 0, tuple(mismatches)
 
 
+def _is_commutativity_probe(probe: ProbeSpec) -> bool:
+    """Return True when a probe represents a commutativity (I2) claim."""
+    return (
+        probe.invariant == "I2"
+        or ":comm_fwd" in probe.probe_id
+        or ":comm_rev" in probe.probe_id
+        or probe.label == "check_commutativity"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Public Dataclasses
 # ---------------------------------------------------------------------------
@@ -221,7 +231,7 @@ class ProbeObservation:
     invariant: str
     expected: dict[str, Any]
     observed: dict[str, Any]
-    matched: bool
+    matched: bool | None
     status: str
     mismatched_fields: tuple[str, ...] = ()
     eig_bits: float = 0.0
@@ -237,7 +247,7 @@ class ProbeObservation:
             "invariant": self.invariant,
             "expected": dict(self.expected),
             "observed": dict(self.observed),
-            "matched": bool(self.matched),
+            "matched": None if self.matched is None else bool(self.matched),
             "status": self.status,
             "mismatched_fields": list(self.mismatched_fields),
             "eig_bits": float(self.eig_bits),
@@ -702,9 +712,23 @@ class ActiveTabletHarness:
             raise InvalidProbeSpecError("reaction_budget must be an int >= 1 (not bool)")
         if not _is_int(max_auto_probes) or max_auto_probes < 0 or max_auto_probes > reaction_budget:
             raise InvalidProbeSpecError("max_auto_probes must be an int with 0 <= max_auto_probes <= reaction_budget (not bool)")
+        if reference_world is None:
+            raise InvalidProbeSpecError(
+                "reference_world must be provided and independent from target_world"
+            )
+        if reference_world is target_world:
+            raise InvalidProbeSpecError(
+                "reference_world must be independent from target_world"
+            )
+        if boed_selector is not None:
+            for hyp, world in boed_selector.candidate_worlds.items():
+                if world is target_world:
+                    raise InvalidProbeSpecError(
+                        f"boed_selector candidate world {hyp!r} must not alias target_world"
+                    )
 
         self._target_world = target_world
-        self._reference_world = reference_world if reference_world is not None else target_world
+        self._reference_world = reference_world
         self._reaction_budget = int(reaction_budget)
         self._max_auto_probes = int(max_auto_probes)
         self._boed = (
@@ -716,6 +740,12 @@ class ActiveTabletHarness:
         self._auto_probes_used = 0
         self._agent_probes_used = 0
         self._probe_log: list[ProbeObservation] = []
+        self._posterior: dict[str, float] = _normalize_distribution(None, self._boed.hypotheses)
+        self._used_reaction_keys: set[tuple[str, str, float]] = set()
+        self._observation_cache: dict[tuple[str, str, float], dict[str, Any]] = {}
+        self._reaction_step_index: dict[tuple[str, str, float], int] = {}
+        self._reaction_eig: dict[tuple[str, str, float], float] = {}
+        self._pending_comm_claims: list[tuple[int, ProbeSpec]] = []
 
     @property
     def reaction_budget(self) -> int:
@@ -762,6 +792,84 @@ class ActiveTabletHarness:
             collected.extend(extract_probes_from_tablet(item))
         return collected, loaded
 
+    def _evaluate_claim(
+        self,
+        probe: ProbeSpec,
+        rev_expected_by_key: Mapping[tuple[str, str, float], dict[str, Any]],
+    ) -> ProbeObservation:
+        key = probe.reaction_key()
+        observed = self._observation_cache[key]
+        expected = (
+            dict(probe.expected_outcome)
+            if probe.expected_outcome is not None
+            else self._reference_world.react(probe.element_a, probe.element_b, probe.theta)
+        )
+        fwd_matched, fwd_mismatched = _compare_outcomes(expected, observed, self._compare_fields)
+
+        matched: bool | None
+        status: str
+        mismatched: tuple[str, ...]
+
+        if _is_commutativity_probe(probe) and probe.element_a != probe.element_b:
+            if not fwd_matched:
+                matched = False
+                status = "FALSIFIED"
+                mismatched = fwd_mismatched
+            else:
+                rev_key = (probe.element_b, probe.element_a, key[2])
+                if rev_key not in self._observation_cache:
+                    matched = None
+                    status = "INCONCLUSIVE"
+                    mismatched = ()
+                else:
+                    rev_observed = self._observation_cache[rev_key]
+                    rev_expected = (
+                        dict(rev_expected_by_key[rev_key])
+                        if rev_key in rev_expected_by_key
+                        else self._reference_world.react(probe.element_b, probe.element_a, probe.theta)
+                    )
+                    rev_matched, rev_mismatched = _compare_outcomes(
+                        rev_expected, rev_observed, self._compare_fields
+                    )
+                    exp_asym_equal, _ = _compare_outcomes(
+                        expected, rev_expected, self._compare_fields
+                    )
+                    obs_asym_equal, _ = _compare_outcomes(
+                        observed, rev_observed, self._compare_fields
+                    )
+                    if not rev_matched:
+                        matched = False
+                        status = "FALSIFIED"
+                        mismatched = tuple(f"rev:{f}" for f in rev_mismatched)
+                    elif obs_asym_equal != exp_asym_equal:
+                        matched = False
+                        status = "FALSIFIED"
+                        mismatched = ("commutativity_asymmetry",)
+                    else:
+                        matched = True
+                        status = "CONFIRMED"
+                        mismatched = ()
+        else:
+            matched = fwd_matched
+            status = "CONFIRMED" if fwd_matched else "FALSIFIED"
+            mismatched = fwd_mismatched
+
+        return ProbeObservation(
+            probe_id=probe.probe_id,
+            element_a=probe.element_a,
+            element_b=probe.element_b,
+            theta=probe.theta,
+            source=probe.source,
+            invariant=probe.invariant,
+            expected=expected,
+            observed=dict(observed),
+            matched=matched,
+            status=status,
+            mismatched_fields=mismatched,
+            eig_bits=self._reaction_eig.get(key, 0.0),
+            step_index=self._reaction_step_index.get(key, 0),
+        )
+
     def run_arrival_probes(
         self,
         tablets: Sequence[Mapping[str, Any]] | Mapping[str, Any] = (),
@@ -772,13 +880,16 @@ class ActiveTabletHarness:
         """Execute bounded arrival probes, update shift posterior, and return report."""
         tablet_probes, tablets_loaded = self._collect_tablet_probes(tablets)
 
-        raw_pool: list[ProbeSpec] = []
-        raw_pool.extend(tablet_probes)
-        raw_pool.extend(extra_probes)
+        # Preserve EVERY claim from tablets + extra_probes (never discard duplicates).
+        all_claims: list[ProbeSpec] = []
+        all_claims.extend(tablet_probes)
+        all_claims.extend(extra_probes)
+
+        raw_pool: list[ProbeSpec] = list(all_claims)
         if use_boed:
             raw_pool.extend(self._boed.default_candidate_probes())
 
-        # Deduplicate while preserving first occurrence (tablet probes take precedence).
+        # Deduplicate ONLY the execution candidate pool (tablet/extra claims take precedence).
         candidates: list[ProbeSpec] = []
         pool_keys: set[tuple[str, str, float]] = set()
         for probe in raw_pool:
@@ -787,82 +898,120 @@ class ActiveTabletHarness:
                 pool_keys.add(key)
                 candidates.append(probe)
 
-        posterior = _normalize_distribution(None, self._boed.hypotheses)
-        used_keys: set[tuple[str, str, float]] = set()
-        run_observations: list[ProbeObservation] = []
+        remaining_auto = max(0, self._max_auto_probes - self._auto_probes_used)
+        probe_limit = min(remaining_auto, self.remaining_budget)
+        executed_probes: list[ProbeSpec] = []
 
-        probe_limit = min(self._max_auto_probes, self.remaining_budget)
         for _ in range(probe_limit):
             if self.total_probes_used >= self._reaction_budget:
+                break
+            if self._auto_probes_used >= self._max_auto_probes:
                 break
             if use_boed:
                 selected = self._boed.select_next_probe(
                     candidates,
-                    prior=posterior,
-                    exclude_keys=used_keys,
+                    prior=self._posterior,
+                    exclude_keys=self._used_reaction_keys,
                 )
                 if selected is None:
                     break
                 probe, eig_bits = selected
             else:
                 probe = next(
-                    (p for p in candidates if p.reaction_key() not in used_keys),
+                    (p for p in candidates if p.reaction_key() not in self._used_reaction_keys),
                     None,
                 )
                 if probe is None:
                     break
-                eig_bits = self._boed.compute_eig_bits(probe, prior=posterior)
+                eig_bits = self._boed.compute_eig_bits(probe, prior=self._posterior)
 
-            used_keys.add(probe.reaction_key())
-            expected = (
-                dict(probe.expected_outcome)
-                if probe.expected_outcome is not None
-                else self._reference_world.react(probe.element_a, probe.element_b, probe.theta)
-            )
+            key = probe.reaction_key()
+            self._used_reaction_keys.add(key)
             observed = self._target_world.react(probe.element_a, probe.element_b, probe.theta)
-            matched, mismatched = _compare_outcomes(expected, observed, self._compare_fields)
-            status = "CONFIRMED" if matched else "FALSIFIED"
-
+            self._observation_cache[key] = dict(observed)
             step_index = self.total_probes_used
+            self._reaction_step_index[key] = step_index
+            self._reaction_eig[key] = eig_bits
             self._auto_probes_used += 1
-            obs = ProbeObservation(
-                probe_id=probe.probe_id,
-                element_a=probe.element_a,
-                element_b=probe.element_b,
-                theta=probe.theta,
-                source=probe.source,
-                invariant=probe.invariant,
-                expected=expected,
-                observed=observed,
-                matched=matched,
-                status=status,
-                mismatched_fields=mismatched,
-                eig_bits=eig_bits,
-                step_index=step_index,
+            executed_probes.append(probe)
+            self._posterior = self._boed.update_posterior(
+                probe, observed, prior=self._posterior
             )
+
+        # Map explicit reverse expectations from claims (first explicit expected_outcome per key).
+        rev_expected_by_key: dict[tuple[str, str, float], dict[str, Any]] = {}
+        for claim in all_claims:
+            ckey = claim.reaction_key()
+            if claim.expected_outcome is not None and ckey not in rev_expected_by_key:
+                rev_expected_by_key[ckey] = dict(claim.expected_outcome)
+
+        # Re-evaluate any previously INCONCLUSIVE commutativity claims whose reverse now executed.
+        still_pending: list[tuple[int, ProbeSpec]] = []
+        re_evaluated_observations: list[ProbeObservation] = []
+        for log_idx, pending_probe in self._pending_comm_claims:
+            pkey = pending_probe.reaction_key()
+            rev_key = (pending_probe.element_b, pending_probe.element_a, pkey[2])
+            if rev_key in self._observation_cache:
+                updated_obs = self._evaluate_claim(pending_probe, rev_expected_by_key)
+                self._probe_log[log_idx] = updated_obs
+                re_evaluated_observations.append(updated_obs)
+            else:
+                still_pending.append((log_idx, pending_probe))
+        self._pending_comm_claims = still_pending
+
+        # Evaluate EVERY claim in all_claims whose reaction key is cached.
+        run_observations: list[ProbeObservation] = list(re_evaluated_observations)
+        covered_claim_keys: set[tuple[str, str, float]] = set()
+        for claim in all_claims:
+            ckey = claim.reaction_key()
+            if ckey not in self._observation_cache:
+                continue
+            covered_claim_keys.add(ckey)
+            obs = self._evaluate_claim(claim, rev_expected_by_key)
+            log_idx = len(self._probe_log)
             self._probe_log.append(obs)
             run_observations.append(obs)
-            posterior = self._boed.update_posterior(probe, observed, prior=posterior)
+            if obs.status == "INCONCLUSIVE" and _is_commutativity_probe(claim):
+                self._pending_comm_claims.append((log_idx, claim))
 
-        falsified_set = {obs.invariant for obs in run_observations if not obs.matched}
+        # Also emit observations for BOED-only probes executed in this run.
+        for probe in executed_probes:
+            pkey = probe.reaction_key()
+            if pkey in covered_claim_keys:
+                continue
+            obs = self._evaluate_claim(probe, rev_expected_by_key)
+            log_idx = len(self._probe_log)
+            self._probe_log.append(obs)
+            run_observations.append(obs)
+            if obs.status == "INCONCLUSIVE" and _is_commutativity_probe(probe):
+                self._pending_comm_claims.append((log_idx, probe))
+
+        falsified_set = {obs.invariant for obs in run_observations if obs.status == "FALSIFIED"}
+        inconclusive_set = {
+            obs.invariant for obs in run_observations if obs.status == "INCONCLUSIVE"
+        }
         confirmed_set = {
-            obs.invariant for obs in run_observations if obs.matched and obs.invariant not in falsified_set
+            obs.invariant
+            for obs in run_observations
+            if obs.status == "CONFIRMED"
+            and obs.invariant not in falsified_set
+            and obs.invariant not in inconclusive_set
         }
         confirmed_invariants = sorted(confirmed_set)
         falsified_invariants = sorted(falsified_set)
 
         top_hyp = max(
             self._boed.hypotheses,
-            key=lambda h: (posterior[h], h),
+            key=lambda h: (self._posterior[h], h),
         )
         diff = FalsificationDiff(
             confirmed_invariants=confirmed_invariants,
             falsified_invariants=falsified_invariants,
             probe_observations=run_observations,
-            shift_posterior=dict(posterior),
+            shift_posterior=dict(self._posterior),
             top_shift_hypothesis=top_hyp,
-            top_shift_probability=float(posterior[top_hyp]),
-            entropy_bits=posterior_entropy_bits(posterior),
+            top_shift_probability=float(self._posterior[top_hyp]),
+            entropy_bits=posterior_entropy_bits(self._posterior),
         )
         turn1_context = diff.render_turn1_context()
         return TabletExecutionReport(

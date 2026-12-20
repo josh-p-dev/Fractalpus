@@ -220,11 +220,12 @@ def test_probe_spec_validation_and_serialization() -> None:
 def test_harness_rejects_invalid_budget_params(
     reaction_budget: Any, max_auto_probes: Any
 ) -> None:
-    w_train = ag.generate_world(seed=101)
+    w_ref = ag.generate_world(seed=101)
+    w_target = ag.generate_world(seed=101)
     with pytest.raises(ath.InvalidProbeSpecError):
         ath.ActiveTabletHarness(
-            w_train,
-            reference_world=w_train,
+            w_target,
+            reference_world=w_ref,
             reaction_budget=reaction_budget,
             max_auto_probes=max_auto_probes,
         )
@@ -283,15 +284,16 @@ def test_budget_accounting_invariant_and_exhaustion() -> None:
 
 
 def test_max_auto_probes_zero_leaves_full_budget_for_agent() -> None:
-    w_train = ag.generate_world(seed=303)
+    w_ref = ag.generate_world(seed=303)
+    w_target = ag.generate_world(seed=303)
     harness = ath.ActiveTabletHarness(
-        w_train,
-        reference_world=w_train,
+        w_target,
+        reference_world=w_ref,
         reaction_budget=4,
         max_auto_probes=0,
     )
     report = harness.run_arrival_probes(
-        tablets=[_sample_phase_tablet(w_train), _sample_conservation_tablet()],
+        tablets=[_sample_phase_tablet(w_ref), _sample_conservation_tablet()],
         use_boed=True,
     )
     assert report.auto_probes_used == 0
@@ -317,17 +319,18 @@ def test_max_auto_probes_zero_leaves_full_budget_for_agent() -> None:
 
 
 def test_unshifted_world_confirms_invariants_and_favors_no_shift() -> None:
-    w_train = ag.generate_world(seed=404)
+    w_ref = ag.generate_world(seed=404)
+    w_target = ag.generate_world(seed=404)
     harness = ath.ActiveTabletHarness(
-        w_train,
-        reference_world=w_train,
+        w_target,
+        reference_world=w_ref,
         reaction_budget=12,
         max_auto_probes=6,
     )
     report = harness.run_arrival_probes(
         tablets=[
-            _sample_phase_tablet(w_train),
-            _sample_catalyst_tablet(w_train),
+            _sample_phase_tablet(w_ref),
+            _sample_catalyst_tablet(w_ref),
             _sample_conservation_tablet(),
         ],
         use_boed=True,
@@ -335,7 +338,7 @@ def test_unshifted_world_confirms_invariants_and_favors_no_shift() -> None:
     diff = report.falsification_diff
     assert diff.falsified_invariants == []
     assert len(diff.confirmed_invariants) >= 1
-    assert all(obs.matched for obs in diff.probe_observations)
+    assert all(obs.matched is not False for obs in diff.probe_observations)
 
     posterior = diff.shift_posterior
     assert math.isclose(sum(posterior.values()), 1.0, rel_tol=1e-6, abs_tol=1e-6)
@@ -542,3 +545,182 @@ def test_multi_seed_harness_integration(seed: int) -> None:
     assert report.remaining_budget == 10 - report.auto_probes_used
     assert math.isclose(sum(report.falsification_diff.shift_posterior.values()), 1.0, abs_tol=1e-6)
     assert len(report.turn1_context.strip()) > 0
+
+
+# ---------------------------------------------------------------------------
+# 7. P1 Regression Tests
+# ---------------------------------------------------------------------------
+
+
+class _SpyWorld:
+    """Thin proxy counting react() calls without mutating AlchemyWorld."""
+
+    def __init__(self, inner: ag.AlchemyWorld) -> None:
+        self._inner = inner
+        self.call_count = 0
+
+    def react(self, element_a: str, element_b: str, theta: float) -> dict[str, Any]:
+        self.call_count += 1
+        return self._inner.react(element_a, element_b, theta)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def test_p1_no_hidden_target_world_leakage() -> None:
+    w_ref = ag.generate_world(seed=1001)
+    w_target = ag.make_successor_world(w_ref, shift_type="phase_threshold")
+
+    with pytest.raises(ath.InvalidProbeSpecError):
+        ath.ActiveTabletHarness(w_target)  # type: ignore[call-arg]
+
+    with pytest.raises(ath.InvalidProbeSpecError):
+        ath.ActiveTabletHarness(w_target, reference_world=w_target)
+
+    bad_selector = ath.BOEDProbeSelector(
+        w_ref,
+        candidate_worlds={"no_shift": w_ref, "leak": w_target},
+    )
+    with pytest.raises(ath.InvalidProbeSpecError):
+        ath.ActiveTabletHarness(
+            w_target,
+            reference_world=w_ref,
+            boed_selector=bad_selector,
+        )
+
+    spy = _SpyWorld(w_target)
+    harness = ath.ActiveTabletHarness(
+        spy,  # type: ignore[arg-type]
+        reference_world=w_ref,
+        reaction_budget=6,
+        max_auto_probes=3,
+    )
+    report = harness.run_arrival_probes(
+        tablets=[
+            _sample_phase_tablet(w_ref),
+            _sample_catalyst_tablet(w_ref),
+            _sample_conservation_tablet(),
+        ],
+        use_boed=True,
+    )
+    assert spy.call_count == report.auto_probes_used
+
+    harness.agent_probe("E0", "E2", 33.0, label="spy_agent")
+    assert spy.call_count == harness.total_probes_used
+
+
+def test_p1_repeated_arrival_respects_max_auto_probes() -> None:
+    w_ref = ag.generate_world(seed=1002)
+    w_target = ag.make_successor_world(w_ref, shift_type="modulus_shift")
+    spy = _SpyWorld(w_target)
+    harness = ath.ActiveTabletHarness(
+        spy,  # type: ignore[arg-type]
+        reference_world=w_ref,
+        reaction_budget=6,
+        max_auto_probes=2,
+    )
+    tablets = [
+        _sample_phase_tablet(w_ref),
+        _sample_catalyst_tablet(w_ref),
+        _sample_conservation_tablet(),
+    ]
+    report1 = harness.run_arrival_probes(tablets=tablets, use_boed=True)
+    report2 = harness.run_arrival_probes(tablets=tablets, use_boed=True)
+
+    assert report1.auto_probes_used == 2
+    assert report2.auto_probes_used <= 2
+    assert report2.auto_probes_used == 2
+    assert spy.call_count == 2
+
+
+def test_p1_single_direction_cannot_falsely_confirm_commutativity() -> None:
+    w_ref = ag.generate_world(seed=1003)
+    w_target = ag.generate_world(seed=1003)
+    cat = w_ref.catalyst_set[0]
+    other = next(el for el in ag.ELEMENTS if el != cat)
+    assert cat != other
+
+    tablet = _make_tablet(
+        "tab-comm-single",
+        {
+            "ops": [
+                {
+                    "op": "check_commutativity",
+                    "element_a": cat,
+                    "element_b": other,
+                    "theta": 25.0,
+                    "save_as": "comm",
+                }
+            ]
+        },
+        principle="Asymmetric catalyst pair commutativity check.",
+    )
+    harness = ath.ActiveTabletHarness(
+        w_target,
+        reference_world=w_ref,
+        reaction_budget=1,
+        max_auto_probes=1,
+    )
+    report = harness.run_arrival_probes(tablets=[tablet], use_boed=False)
+
+    assert report.auto_probes_used == 1
+    assert len(report.falsification_diff.probe_observations) == 1
+    obs = report.falsification_diff.probe_observations[0]
+    assert obs.invariant == "I2"
+    assert obs.status == "INCONCLUSIVE"
+    assert obs.matched is None
+    assert "I2" not in report.falsification_diff.confirmed_invariants
+
+
+def test_p1_conflicting_claims_on_same_reaction_all_evaluated() -> None:
+    w_ref = ag.generate_world(seed=1004)
+    w_target = ag.generate_world(seed=1004)
+    spy = _SpyWorld(w_target)
+
+    ref_outcome = w_ref.react("E0", "E1", 50.0)
+    matching_outcome = dict(ref_outcome)
+    conflicting_outcome = dict(ref_outcome)
+    conflicting_outcome["product"] = f"NOT_{ref_outcome.get('product')}"
+
+    claim_i1 = ath.ProbeSpec(
+        probe_id="claim-i1-match",
+        element_a="E0",
+        element_b="E1",
+        theta=50.0,
+        invariant="I1",
+        expected_outcome=matching_outcome,
+        source="tablet",
+        label="matching_claim",
+    )
+    claim_i3 = ath.ProbeSpec(
+        probe_id="claim-i3-conflict",
+        element_a="E0",
+        element_b="E1",
+        theta=50.0,
+        invariant="I3",
+        expected_outcome=conflicting_outcome,
+        source="tablet",
+        label="conflicting_claim",
+    )
+
+    harness = ath.ActiveTabletHarness(
+        spy,  # type: ignore[arg-type]
+        reference_world=w_ref,
+        reaction_budget=4,
+        max_auto_probes=1,
+    )
+    report = harness.run_arrival_probes(
+        extra_probes=[claim_i1, claim_i3],
+        use_boed=False,
+    )
+
+    assert spy.call_count == 1
+    assert report.auto_probes_used == 1
+
+    observations = report.falsification_diff.probe_observations
+    by_inv = {obs.invariant: obs for obs in observations}
+    assert "I1" in by_inv
+    assert "I3" in by_inv
+    assert by_inv["I3"].status == "FALSIFIED"
+    assert by_inv["I3"].matched is False
+    assert "I3" in report.falsification_diff.falsified_invariants

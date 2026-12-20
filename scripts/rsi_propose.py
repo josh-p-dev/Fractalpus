@@ -24,6 +24,7 @@ import re
 import secrets
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -59,7 +60,23 @@ MAST_CODES: dict[str, str] = {
     "FM-3.1": "Premature Termination",
     "FM-3.2": "No or Incomplete Verification",
     "FM-3.3": "Incorrect Verification",
+    "MAST-TOPO-SERIAL": "Serial Topology Bottleneck",
 }
+
+_ANTI_SERIAL_MAST_CODE: str = "MAST-TOPO-SERIAL"
+_ANTI_SERIAL_CATEGORY: str = "ANTI_SERIAL_BOTTLENECK"
+_BUILT_IN_WAVE_GUARD_IDS: tuple[str, ...] = (
+    "guard_no_coordinator_serial_churn",
+    "guard_min_fanout_or_sniper",
+    "guard_l3_atomic_fanout",
+)
+_PAPERWORK_SIGNATURES: frozenset[str] = frozenset({
+    "gh_issue_not_updated",
+    "missing_meta",
+    "MISSING_METADATA",
+    "done:gh_issue_not_updated",
+    "done:missing_required_keys",
+})
 
 DETECTOR_CATEGORIES: tuple[str, ...] = (
     "INVALID_DONE",
@@ -187,6 +204,21 @@ _CATEGORY_META: dict[str, dict[str, Any]] = {
             "docs/contracts/error_recovery.md",
         ],
         "remediation": "Fail fast after 2 identical error signatures and escalate with primary receipt.",
+    },
+    "ANTI_SERIAL_BOTTLENECK": {
+        "title": "Eliminate serial coordinator churn and enforce parallel fan-out",
+        "priority": "P0",
+        "epic_globs": ["scripts/org_vitals.py", "docs/contracts/antiserial_topology.md"],
+        "sub_glob_pool": [
+            "scripts/org_vitals.py",
+            "docs/contracts/antiserial_topology.md",
+            "tests/test_antiserial_guards.py",
+            "docs/contracts/parallel_fanout.md",
+        ],
+        "remediation": (
+            "Enforce parallel fan-out (width >= 2 or sniper), cap coordinator steps <= 30, "
+            "launch sibling lanes within 120s, and require L3 atomic subagent fan-out for >= 3 files."
+        ),
     },
 }
 
@@ -457,8 +489,17 @@ def _new_event(
     receipt: str,
     source_file: str,
     severity: str = "P1",
+    wall_sec_wasted: float = 0.0,
 ) -> dict[str, Any]:
     mc = mast_code if mast_code in MAST_CODES else "FM-1.1"
+    wasted = 0.0
+    if _is_num(wall_sec_wasted):
+        try:
+            fval = float(wall_sec_wasted)
+            if fval > 0.0:
+                wasted = round(fval, 3)
+        except (TypeError, ValueError):
+            wasted = 0.0
     return {
         "category": category,
         "mast_code": mc,
@@ -467,7 +508,555 @@ def _new_event(
         "receipt": _short_text(receipt, 220),
         "source_file": source_file,
         "severity": severity if severity in ("P0", "P1", "P2") else "P1",
+        "wall_sec_wasted": wasted,
     }
+
+
+def _safe_float(val: Any) -> float | None:
+    if not _is_num(val):
+        return None
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return None
+    if fval != fval or fval in (float("inf"), float("-inf")):
+        return None
+    return fval
+
+
+def _is_sniper_record(entry: dict[str, Any]) -> bool:
+    if entry.get("is_sniper") or entry.get("sniper"):
+        return True
+    for k in ("role", "pcp_role", "composable_role"):
+        val = str(entry.get(k) or "").strip().lower()
+        if val == "sniper" or "sniper" in val:
+            return True
+    for k in ("slot", "name", "id"):
+        val = str(entry.get(k) or "").strip().lower()
+        if "sniper" in val:
+            return True
+    return False
+
+
+def _is_coordinator_role_or_slot(entry: dict[str, Any]) -> bool:
+    for k in ("role", "pcp_role", "composable_role"):
+        val = str(entry.get(k) or "").strip().lower()
+        if val in ("cos", "chief_of_staff", "coordinator"):
+            return True
+        if "coordinator" in val or "chief_of_staff" in val:
+            return True
+    for k in ("slot", "name"):
+        val = str(entry.get(k) or "").strip().lower()
+        if "chief_of_staff" in val or "coordinator" in val:
+            return True
+        tokens = [t for t in _SLUG_RE.split(val) if t]
+        if "cos" in tokens:
+            return True
+    return False
+
+
+def _extract_record_level(entry: dict[str, Any]) -> str:
+    return _norm_level(entry.get("pcp_level") or entry.get("level") or entry.get("role_level"))
+
+
+def _extract_record_steps(entry: dict[str, Any]) -> int | None:
+    for k in ("steps", "step_count"):
+        if _is_num(entry.get(k)):
+            return int(entry[k])
+    return None
+
+
+def _extract_explicit_child_count(entry: dict[str, Any]) -> int | None:
+    for k in ("child_count", "children_count", "l2_count", "l3_count"):
+        if _is_num(entry.get(k)):
+            return int(entry[k])
+    children = entry.get("children")
+    if isinstance(children, list):
+        return len(children)
+    if _is_num(children):
+        return int(children)
+    return None
+
+
+def _extract_touched_files_count(entry: dict[str, Any]) -> int:
+    explicit_counts: list[int] = []
+    for k in ("touched_files_count", "files_count"):
+        if _is_num(entry.get(k)):
+            explicit_counts.append(int(entry[k]))
+    for k in ("touched_files", "files_touched", "files_changed"):
+        val = entry.get(k)
+        if isinstance(val, list):
+            explicit_counts.append(len(val))
+    if explicit_counts:
+        return max(explicit_counts)
+    fallback_counts: list[int] = []
+    for k in ("owned_files", "owned_globs"):
+        val = entry.get(k)
+        if isinstance(val, list):
+            fallback_counts.append(len(val))
+    return max(fallback_counts) if fallback_counts else 0
+
+
+def _extract_l3_subagents_count(entry: dict[str, Any]) -> int | None:
+    for k in ("l3_subagents_count", "subagents_count", "subagent_count"):
+        if _is_num(entry.get(k)):
+            return int(entry[k])
+    return None
+
+
+def _extract_launch_ts(entry: dict[str, Any]) -> _dt.datetime | None:
+    for k in ("launch_utc", "started_utc", "created_utc"):
+        raw = entry.get(k)
+        if isinstance(raw, str) and raw.strip():
+            dt = _parse_iso_utc(raw)
+            if dt is not None:
+                return dt
+    return None
+
+
+def _extract_cid(entry: dict[str, Any]) -> str:
+    for k in ("conversation_id", "cid", "id"):
+        val = str(entry.get(k) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _extract_parent_cid(entry: dict[str, Any]) -> str:
+    for k in ("parent_cid", "parent_conversation_id", "parent_id"):
+        val = str(entry.get(k) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _extract_wall_sec_wasted_churn(entry: dict[str, Any], steps: int) -> float:
+    explicit = _safe_float(entry.get("wall_sec_wasted"))
+    if explicit is not None and explicit > 0.0:
+        return round(explicit, 3)
+    wall_sec = _safe_float(entry.get("wall_sec"))
+    if wall_sec is not None and wall_sec > 0.0:
+        return round(max(60.0, wall_sec * 0.5), 3)
+    return round(max(0.0, float(steps - 30) * 10.0), 3)
+
+
+def _build_parent_children_graph(
+    records: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    by_cid: dict[str, dict[str, Any]] = {}
+    children_by_parent: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        cid = _extract_cid(rec)
+        if cid and cid not in by_cid:
+            by_cid[cid] = rec
+        pcid = _extract_parent_cid(rec)
+        if pcid:
+            children_by_parent[pcid].append(rec)
+    return by_cid, children_by_parent
+
+
+def _has_nested_hollow_chain(node: Any) -> bool:
+    if not isinstance(node, dict):
+        return False
+    lvl = _extract_record_level(node)
+    children = node.get("children")
+    if lvl == "L1" and isinstance(children, list) and len(children) == 1:
+        child = children[0]
+        if isinstance(child, dict) and _extract_record_level(child) == "L2":
+            grandchildren = child.get("children")
+            if isinstance(grandchildren, list) and len(grandchildren) == 1:
+                grand = grandchildren[0]
+                if isinstance(grand, dict) and _extract_record_level(grand) == "L3":
+                    return True
+    if isinstance(children, list):
+        for ch in children:
+            if _has_nested_hollow_chain(ch):
+                return True
+    return False
+
+
+def _detect_hollow_chains(
+    records: list[dict[str, Any]],
+    children_by_parent: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    seen_cids: set[str] = set()
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        explicit_flag = rec.get("hollow_chain") is True or str(rec.get("chain_shape") or "").strip() == "1->1->1"
+        nested_hit = _has_nested_hollow_chain(rec)
+        graph_hit = False
+        cid = _extract_cid(rec)
+        lvl = _extract_record_level(rec)
+        if cid and lvl == "L1":
+            l1_children = children_by_parent.get(cid) or []
+            if len(l1_children) == 1:
+                c2 = l1_children[0]
+                if _extract_record_level(c2) == "L2":
+                    cid2 = _extract_cid(c2)
+                    l2_children = children_by_parent.get(cid2) or [] if cid2 else []
+                    if len(l2_children) == 1 and _extract_record_level(l2_children[0]) == "L3":
+                        graph_hit = True
+        if explicit_flag or nested_hit or graph_hit:
+            dedup = cid or str(rec.get("slot") or rec.get("name") or id(rec))
+            if dedup in seen_cids:
+                continue
+            seen_cids.add(dedup)
+            wasted = _safe_float(rec.get("wall_sec_wasted"))
+            hits.append({
+                "slot": str(rec.get("slot") or rec.get("name") or cid or "unknown"),
+                "cid": cid,
+                "reason": (
+                    "explicit hollow_chain/1->1->1"
+                    if explicit_flag
+                    else "nested 1->1->1 children tree"
+                    if nested_hit
+                    else "parent_cid 1->1->1 chain (L1->1 L2->1 L3)"
+                ),
+                "wall_sec_wasted": round(wasted, 3) if wasted is not None and wasted > 0.0 else 180.0,
+            })
+    return hits
+
+
+_ANTISERIAL_SOURCE_PRIORITY: dict[str, int] = {
+    "done": 4,
+    "pcp_card": 3,
+    "manifest_telemetry": 2,
+    "manifest_shift": 2,
+    "registry_entry": 1,
+}
+
+
+def _merge_antiserial_entry(
+    base: dict[str, Any],
+    overlay: dict[str, Any],
+    base_prio: int,
+    overlay_prio: int,
+) -> dict[str, Any]:
+    """Merge two telemetry dicts for the same (wave, cid), preferring higher-priority source."""
+    if overlay_prio < base_prio:
+        low, high = overlay, base
+    else:
+        low, high = base, overlay
+    merged: dict[str, Any] = dict(low)
+    for k, v in high.items():
+        if v is None or v == "":
+            if k not in merged:
+                merged[k] = v
+            continue
+        merged[k] = v
+    # Avoid stale lower-priority touch fields shadowing an explicit higher-priority report.
+    explicit_touch_keys = (
+        "touched_files",
+        "files_touched",
+        "files_changed",
+        "touched_files_count",
+        "files_count",
+    )
+    if any(k in high and high[k] is not None for k in explicit_touch_keys):
+        for tk in explicit_touch_keys:
+            if tk not in high or high[tk] is None:
+                merged.pop(tk, None)
+    # Take the maximum observed numeric step count across merged records.
+    low_steps = _extract_record_steps(low)
+    high_steps = _extract_record_steps(high)
+    if low_steps is not None and high_steps is not None:
+        max_steps = max(low_steps, high_steps)
+        merged["steps"] = max_steps
+        if "step_count" in merged:
+            merged["step_count"] = max_steps
+    # Keep the earliest valid launch timestamp so a single CID never inflates spread.
+    ts_keys = ("launch_utc", "started_utc", "created_utc")
+    low_ts = _extract_launch_ts(low)
+    high_ts = _extract_launch_ts(high)
+    if low_ts is not None and high_ts is not None:
+        earliest_src = low if low_ts <= high_ts else high
+        for tk in ts_keys:
+            raw_ts = earliest_src.get(tk)
+            if isinstance(raw_ts, str) and raw_ts.strip():
+                merged["launch_utc"] = raw_ts
+                break
+    return merged
+
+
+def _deduplicate_antiserial_records(
+    record_tuples: list[tuple[dict[str, Any], str, str, str]],
+) -> list[tuple[dict[str, Any], str, str, str]]:
+    """Merge/deduplicate records sharing the same (wave/group, cid)."""
+    out: list[tuple[dict[str, Any], str, str, str]] = []
+    idx_by_key: dict[tuple[str, str], int] = {}
+    for entry, rel, grp, source_kind in record_tuples:
+        if not isinstance(entry, dict):
+            continue
+        cid = _extract_cid(entry)
+        if not cid:
+            out.append((entry, rel, grp, source_kind))
+            continue
+        key = (grp, cid)
+        existing_idx = idx_by_key.get(key)
+        if existing_idx is None:
+            idx_by_key[key] = len(out)
+            out.append((entry, rel, grp, source_kind))
+            continue
+        prev_entry, prev_rel, prev_grp, prev_kind = out[existing_idx]
+        prev_prio = _ANTISERIAL_SOURCE_PRIORITY.get(prev_kind, 0)
+        cur_prio = _ANTISERIAL_SOURCE_PRIORITY.get(source_kind, 0)
+        merged_entry = _merge_antiserial_entry(prev_entry, entry, prev_prio, cur_prio)
+        if cur_prio >= prev_prio:
+            chosen_rel, chosen_kind = rel, source_kind
+        else:
+            chosen_rel, chosen_kind = prev_rel, prev_kind
+        out[existing_idx] = (merged_entry, chosen_rel, prev_grp, chosen_kind)
+    return out
+
+
+def _check_antiserial_pathologies(
+    record_tuples: list[tuple[dict[str, Any], str, str, str]],
+    container_tuples: list[tuple[dict[str, Any], str, str]],
+    events: list[dict[str, Any]],
+) -> None:
+    """Harvest MAST-TOPO-SERIAL pathologies across an ops directory."""
+    if not record_tuples and not container_tuples:
+        return
+
+    record_tuples = _deduplicate_antiserial_records(record_tuples)
+    all_records = [r for r, _rel, _grp, _kind in record_tuples]
+    _by_cid, children_by_parent = _build_parent_children_graph(all_records)
+
+    # 1. serial_coordinator_churn
+    for entry, rel, _grp, source_kind in record_tuples:
+        level = _extract_record_level(entry)
+        if level not in ("L0", "L1", "L2"):
+            continue
+        if _is_sniper_record(entry):
+            continue
+        steps = _extract_record_steps(entry)
+        if steps is None or steps <= 30:
+            continue
+        explicit_children = _extract_explicit_child_count(entry)
+        cid = _extract_cid(entry)
+        inferred_children = len(children_by_parent[cid]) if cid and cid in children_by_parent else None
+        is_coord = _is_coordinator_role_or_slot(entry) if source_kind != "manifest_shift" else False
+        if explicit_children is not None:
+            child_count = explicit_children
+            eligible = True
+        elif inferred_children is not None:
+            child_count = inferred_children
+            eligible = True
+        elif is_coord:
+            child_count = 0
+            eligible = True
+        else:
+            eligible = False
+            child_count = 0
+        if eligible and child_count <= 1:
+            wasted = _extract_wall_sec_wasted_churn(entry, steps)
+            slot = str(entry.get("slot") or entry.get("name") or cid or "unknown")
+            events.append(
+                _new_event(
+                    category=_ANTI_SERIAL_CATEGORY,
+                    mast_code=_ANTI_SERIAL_MAST_CODE,
+                    signature=f"serial_coordinator_churn:{level}",
+                    title=f"Serial coordinator churn at {level} ({slot}: {steps} steps, {child_count} child)",
+                    receipt=f"{rel} slot={slot} level={level} steps={steps} child_count={child_count}",
+                    source_file=rel,
+                    severity="P0",
+                    wall_sec_wasted=wasted,
+                )
+            )
+
+    # 2. hollow_single_child_chain
+    hollow_emitted_sources: set[str] = set()
+    for data, rel, _grp in container_tuples:
+        if data.get("hollow_chain") is True or str(data.get("chain_shape") or "").strip() == "1->1->1":
+            wasted = _safe_float(data.get("wall_sec_wasted"))
+            events.append(
+                _new_event(
+                    category=_ANTI_SERIAL_CATEGORY,
+                    mast_code=_ANTI_SERIAL_MAST_CODE,
+                    signature="hollow_single_child_chain",
+                    title="Hollow width-1 multi-tier chain (L1->1 L2->1 L3)",
+                    receipt=f"{rel} hollow_chain/1->1->1",
+                    source_file=rel,
+                    severity="P0",
+                    wall_sec_wasted=wasted if wasted is not None and wasted > 0.0 else 180.0,
+                )
+            )
+            hollow_emitted_sources.add(rel)
+
+    record_src_by_id: dict[int, str] = {id(r): rel for r, rel, _grp, _kind in record_tuples}
+    for rec in all_records:
+        rec_rel = record_src_by_id.get(id(rec), "ops")
+        if rec_rel in hollow_emitted_sources:
+            continue
+        explicit_flag = rec.get("hollow_chain") is True or str(rec.get("chain_shape") or "").strip() == "1->1->1"
+        nested_hit = _has_nested_hollow_chain(rec)
+        graph_hit = False
+        cid = _extract_cid(rec)
+        if cid and _extract_record_level(rec) == "L1":
+            l1_children = children_by_parent.get(cid) or []
+            if len(l1_children) == 1 and _extract_record_level(l1_children[0]) == "L2":
+                cid2 = _extract_cid(l1_children[0])
+                l2_children = children_by_parent.get(cid2) or [] if cid2 else []
+                if len(l2_children) == 1 and _extract_record_level(l2_children[0]) == "L3":
+                    graph_hit = True
+        if explicit_flag or nested_hit or graph_hit:
+            wasted = _safe_float(rec.get("wall_sec_wasted"))
+            slot = str(rec.get("slot") or rec.get("name") or cid or "unknown")
+            events.append(
+                _new_event(
+                    category=_ANTI_SERIAL_CATEGORY,
+                    mast_code=_ANTI_SERIAL_MAST_CODE,
+                    signature="hollow_single_child_chain",
+                    title=f"Hollow width-1 multi-tier chain starting at {slot}",
+                    receipt=f"{rec_rel} slot={slot} shape=1->1->1",
+                    source_file=rec_rel,
+                    severity="P0",
+                    wall_sec_wasted=wasted if wasted is not None and wasted > 0.0 else 180.0,
+                )
+            )
+            hollow_emitted_sources.add(rec_rel)
+
+    # 3. sequential_launch_stagger
+    stagger_emitted_groups: set[str] = set()
+    for data, rel, grp in container_tuples:
+        for key in ("launch_spread_sec", "launch_stagger_sec"):
+            val = _safe_float(data.get(key))
+            if val is not None and val > 120.0:
+                if grp not in stagger_emitted_groups:
+                    stagger_emitted_groups.add(grp)
+                    events.append(
+                        _new_event(
+                            category=_ANTI_SERIAL_CATEGORY,
+                            mast_code=_ANTI_SERIAL_MAST_CODE,
+                            signature="sequential_launch_stagger",
+                            title=f"Sequential launch stagger ({round(val, 1)}s > 120s)",
+                            receipt=f"{rel} {key}={round(val, 3)}",
+                            source_file=rel,
+                            severity="P0",
+                            wall_sec_wasted=round(val, 3),
+                        )
+                    )
+                break
+
+    ts_by_group: dict[str, list[tuple[_dt.datetime, str]]] = collections.defaultdict(list)
+    for entry, rel, grp, _kind in record_tuples:
+        if _is_sniper_record(entry):
+            continue
+        for key in ("launch_spread_sec", "launch_stagger_sec"):
+            val = _safe_float(entry.get(key))
+            if val is not None and val > 120.0 and grp not in stagger_emitted_groups:
+                stagger_emitted_groups.add(grp)
+                events.append(
+                    _new_event(
+                        category=_ANTI_SERIAL_CATEGORY,
+                        mast_code=_ANTI_SERIAL_MAST_CODE,
+                        signature="sequential_launch_stagger",
+                        title=f"Sequential launch stagger ({round(val, 1)}s > 120s)",
+                        receipt=f"{rel} {key}={round(val, 3)}",
+                        source_file=rel,
+                        severity="P0",
+                        wall_sec_wasted=round(val, 3),
+                    )
+                )
+        ts = _extract_launch_ts(entry)
+        if ts is not None:
+            ts_by_group[grp].append((ts, rel))
+
+    for grp, pairs in sorted(ts_by_group.items()):
+        if grp in stagger_emitted_groups or len(pairs) < 2:
+            continue
+        times = [t for t, _ in pairs]
+        spread = (max(times) - min(times)).total_seconds()
+        if spread > 120.0:
+            stagger_emitted_groups.add(grp)
+            first_rel = pairs[0][1]
+            events.append(
+                _new_event(
+                    category=_ANTI_SERIAL_CATEGORY,
+                    mast_code=_ANTI_SERIAL_MAST_CODE,
+                    signature="sequential_launch_stagger",
+                    title=f"Sequential launch stagger across {len(pairs)} lanes ({round(spread, 1)}s > 120s)",
+                    receipt=f"{first_rel} lanes={len(pairs)} launch_spread_sec={round(spread, 3)}",
+                    source_file=first_rel,
+                    severity="P0",
+                    wall_sec_wasted=round(spread, 3),
+                )
+            )
+
+    # 4. l3_zero_subagent_fanout
+    for entry, rel, _grp, source_kind in record_tuples:
+        if _extract_record_level(entry) != "L3":
+            continue
+        if _is_sniper_record(entry):
+            continue
+        sub_cnt = _extract_l3_subagents_count(entry)
+        if sub_cnt != 0:
+            continue
+        status_raw = str(entry.get("status") or "").strip().lower()
+        if status_raw and status_raw not in _VALID_DONE_STATUSES:
+            continue
+        if not status_raw and source_kind not in ("pcp_card", "manifest_telemetry", "manifest_shift", "registry_entry", "done"):
+            continue
+        touched = _extract_touched_files_count(entry)
+        if touched < 3:
+            continue
+        explicit_wasted = _safe_float(entry.get("wall_sec_wasted"))
+        wasted = round(explicit_wasted, 3) if explicit_wasted is not None and explicit_wasted > 0.0 else round(float(touched) * 45.0, 3)
+        slot = str(entry.get("slot") or entry.get("name") or _extract_cid(entry) or "unknown")
+        events.append(
+            _new_event(
+                category=_ANTI_SERIAL_CATEGORY,
+                mast_code=_ANTI_SERIAL_MAST_CODE,
+                signature="l3_zero_subagent_fanout",
+                title=f"L3 zero subagent fan-out ({slot}: {touched} files, 0 subagents)",
+                receipt=f"{rel} slot={slot} touched_files_count={touched} l3_subagents_count=0",
+                source_file=rel,
+                severity="P0",
+                wall_sec_wasted=wasted,
+            )
+        )
+
+
+def _finding_rank_key(finding: dict[str, Any]) -> tuple[int, float, int, str]:
+    """Throughput-first priority ranking: MAST-TOPO-SERIAL strictly precedes paperwork lints."""
+    mc = str(finding.get("mast_code") or "").strip().upper()
+    cat = str(finding.get("category") or "").strip().upper()
+    sig = str(finding.get("signature") or "").strip()
+    sev = str(finding.get("severity") or "P1").strip().upper()
+    try:
+        wall = float(finding.get("wall_sec_wasted") or 0.0)
+    except (TypeError, ValueError):
+        wall = 0.0
+    try:
+        freq = int(finding.get("frequency") or 1)
+    except (TypeError, ValueError):
+        freq = 1
+
+    sig_low = sig.lower()
+    is_antiserial = mc == _ANTI_SERIAL_MAST_CODE or cat == _ANTI_SERIAL_CATEGORY
+    is_paperwork = (
+        sig in _PAPERWORK_SIGNATURES
+        or sig_low in _PAPERWORK_SIGNATURES
+        or cat == "MISSING_METADATA"
+        or sig_low.startswith("missing_meta:")
+        or sig_low.startswith("done:missing_required_keys")
+        or sig_low == "done:gh_issue_not_updated"
+    )
+    if is_antiserial:
+        tier = 0
+    elif is_paperwork:
+        tier = 4
+    elif sev == "P0":
+        tier = 1
+    elif sev == "P1":
+        tier = 2
+    else:
+        tier = 3
+    return (tier, -wall, -freq, sig)
 
 
 def _check_missing_metadata(
@@ -656,6 +1245,8 @@ def mine_ops_dir(ops_dir: Path | str) -> dict[str, Any]:
     existing_scars: list[dict[str, Any]] = []
     error_counts: collections.Counter[str] = collections.Counter()
     error_receipts: dict[str, str] = {}
+    antiserial_records: list[tuple[dict[str, Any], str, str, str]] = []
+    antiserial_containers: list[tuple[dict[str, Any], str, str]] = []
 
     artifact_stats: dict[str, Any] = {
         "done_files": 0,
@@ -802,6 +1393,8 @@ def mine_ops_dir(ops_dir: Path | str) -> dict[str, Any]:
 
             _check_step_blowup(data, rel, events)
             _check_missing_metadata(data, rel, "done", events)
+            grp_done = str(data.get("wave") or data.get("wave_id") or "").strip() or Path(rel).parent.as_posix()
+            antiserial_records.append((data, rel, grp_done, "done"))
 
         elif low == "pcp_card.json":
             artifact_stats["pcp_cards"] += 1
@@ -810,6 +1403,8 @@ def mine_ops_dir(ops_dir: Path | str) -> dict[str, Any]:
                 continue
             _check_missing_metadata(data, rel, "pcp_card", events)
             _check_step_blowup(data, rel, events)
+            grp_card = str(data.get("wave") or data.get("wave_id") or "").strip() or Path(rel).parent.as_posix()
+            antiserial_records.append((data, rel, grp_card, "pcp_card"))
 
         elif low == "shift_handoff.json":
             artifact_stats["shift_handoff_files"] += 1
@@ -828,28 +1423,51 @@ def mine_ops_dir(ops_dir: Path | str) -> dict[str, Any]:
             data = _safe_load_json(path, root, malformed_files, warnings)
             if not isinstance(data, dict):
                 continue
+            grp_mt = str(data.get("wave") or data.get("wave_id") or rel)
+            antiserial_containers.append((data, rel, grp_mt))
             convs = data.get("conversations")
             if isinstance(convs, list):
                 for entry in convs:
                     if isinstance(entry, dict):
                         _check_step_blowup(entry, rel, events)
+                        antiserial_records.append((entry, rel, grp_mt, "manifest_telemetry"))
                         if entry.get("ci_failed") is True:
                             error_counts["ci_failed"] += 1
                             error_receipts.setdefault("ci_failed", f"{rel} ci_failed=true")
             else:
                 _check_step_blowup(data, rel, events)
+                found_list = False
+                for list_key, src_kind in (("entries", "manifest_telemetry"), ("lanes", "manifest_telemetry"), ("shifts", "manifest_shift")):
+                    lst = data.get(list_key)
+                    if isinstance(lst, list):
+                        found_list = True
+                        for entry in lst:
+                            if isinstance(entry, dict):
+                                antiserial_records.append((entry, rel, grp_mt, src_kind))
+                if not found_list:
+                    antiserial_records.append((data, rel, grp_mt, "manifest_telemetry"))
 
         elif _is_registry_or_manifest_name(name):
             artifact_stats["registry_or_manifest_files"] += 1
             data = _safe_load_json(path, root, malformed_files, warnings)
             if not isinstance(data, dict):
                 continue
+            grp_reg = str(data.get("wave") or data.get("wave_id") or rel)
+            antiserial_containers.append((data, rel, grp_reg))
             convs = data.get("conversations")
             if isinstance(convs, list):
                 for entry in convs:
                     if isinstance(entry, dict):
                         _check_missing_metadata(entry, rel, "registry_entry", events)
                         _check_step_blowup(entry, rel, events)
+                        antiserial_records.append((entry, rel, grp_reg, "registry_entry"))
+            else:
+                for list_key in ("entries", "lanes", "shifts", "records"):
+                    lst = data.get(list_key)
+                    if isinstance(lst, list):
+                        for entry in lst:
+                            if isinstance(entry, dict):
+                                antiserial_records.append((entry, rel, grp_reg, "registry_entry"))
 
         elif _is_hook_telemetry_name(name):
             artifact_stats["hook_telemetry_files"] += 1
@@ -955,6 +1573,9 @@ def mine_ops_dir(ops_dir: Path | str) -> dict[str, Any]:
                         )
                     )
 
+    # Harvest MAST-TOPO-SERIAL anti-serial pathologies across collected records & containers.
+    _check_antiserial_pathologies(antiserial_records, antiserial_containers, events)
+
     # Promote repeated identical error signatures (>= 2 occurrences) to explicit events.
     for sig, cnt in sorted(error_counts.items()):
         if cnt >= 2:
@@ -1011,11 +1632,13 @@ def classify_findings(mined: dict[str, Any], *, min_frequency: int = 1) -> dict[
                 "severity": str(ev.get("severity") or "P1"),
                 "title": str(ev.get("title") or sig),
                 "frequency": 0,
+                "wall_sec_wasted": 0.0,
                 "receipts": [],
                 "sources": [],
             }
         g = grouped[sig]
         g["frequency"] += 1
+        g["wall_sec_wasted"] = round(float(g["wall_sec_wasted"]) + float(ev.get("wall_sec_wasted") or 0.0), 3)
         if str(ev.get("severity") or "P1") == "P0":
             g["severity"] = "P0"
         receipt = str(ev.get("receipt") or "").strip()
@@ -1027,7 +1650,7 @@ def classify_findings(mined: dict[str, Any], *, min_frequency: int = 1) -> dict[
 
     all_findings = sorted(
         grouped.values(),
-        key=lambda f: (0 if f["severity"] == "P0" else 1 if f["severity"] == "P1" else 2, -f["frequency"], f["signature"]),
+        key=_finding_rank_key,
     )
     filtered = [f for f in all_findings if int(f["frequency"]) >= min_freq]
 
@@ -1292,14 +1915,15 @@ def build_wave_plan(
         by_cat[str(f.get("category") or "STALL_OR_REPEATED_ERROR")].append(f)
 
     epics: list[dict[str, Any]] = []
-    for cat in DETECTOR_CATEGORIES:
-        cat_findings = by_cat.get(cat) or []
+    for cat in (_ANTI_SERIAL_CATEGORY, *DETECTOR_CATEGORIES):
+        cat_findings = sorted(by_cat.get(cat) or [], key=_finding_rank_key)
         if not cat_findings:
             continue
         meta = _CATEGORY_META[cat]
         cat_slug = _slugify(cat, 24)
         ep_key = f"rsi-epic-{cat_slug}"
         total_freq = sum(int(f.get("frequency") or 1) for f in cat_findings)
+        total_wall_wasted = round(sum(float(f.get("wall_sec_wasted") or 0.0) for f in cat_findings), 3)
         ep_prio = "P0" if any(f.get("severity") == "P0" for f in cat_findings) else str(meta["priority"])
 
         pool = list(meta["sub_glob_pool"])
@@ -1310,6 +1934,7 @@ def build_wave_plan(
             prio = str(f.get("severity") or ep_prio)
             if prio not in ("P0", "P1", "P2"):
                 prio = "P1"
+            f_wasted = round(float(f.get("wall_sec_wasted") or 0.0), 3)
             sub_key = f"rsi-{cat_slug}-{_slugify(sig, 20)}-{_stable_hash8(sig)}"
             sub_glob = pool[idx] if idx < len(pool) else f"docs/rsi_tasks/{_slugify(sub_key, 36)}.md"
             receipts = list(f.get("receipts") or [])
@@ -1319,6 +1944,7 @@ def build_wave_plan(
                 f"- **Category:** `{cat}`\n"
                 f"- **Signature:** `{sig}`\n"
                 f"- **Frequency:** `{int(f.get('frequency') or 1)}`\n"
+                f"- **Wall Sec Wasted:** `{f_wasted}`\n"
                 f"- **Owned Globs:** `{sub_glob}`\n\n"
                 f"### Evidence Receipts\n{receipt_lines}\n\n"
                 f"### Proposed Remediation\n{meta['remediation']}\n"
@@ -1333,12 +1959,14 @@ def build_wave_plan(
                 "mast_code": mc,
                 "category": cat,
                 "frequency": int(f.get("frequency") or 1),
+                "wall_sec_wasted": f_wasted,
                 "body": body,
             })
 
         ep_body = (
             f"## RSI Next-Wave Epic — `{cat}`\n\n"
             f"- **Total Occurrences:** `{total_freq}` across `{len(sub_issues)}` finding(s)\n"
+            f"- **Wall Sec Wasted:** `{total_wall_wasted}`\n"
             f"- **Primary Remediation:** {meta['remediation']}\n"
             f"- **Generated UTC:** `{now_iso}`\n"
         )
@@ -1349,6 +1977,7 @@ def build_wave_plan(
             "labels": ["type:epic", f"priority:{ep_prio}", "level:L1"],
             "status": "ready",
             "owned_globs": list(meta["epic_globs"]),
+            "wall_sec_wasted": total_wall_wasted,
             "body": ep_body,
             "sub_issues": sub_issues,
         })
@@ -1414,8 +2043,10 @@ def render_markdown_brief(report: dict[str, Any]) -> str:
     else:
         for f in findings[:15]:
             rec = (f.get("receipts") or [""])[0]
+            wasted = round(float(f.get("wall_sec_wasted") or 0.0), 3)
+            wasted_tag = f", wall_sec_wasted={wasted}s" if wasted > 0.0 or f.get("mast_code") == _ANTI_SERIAL_MAST_CODE else ""
             lines.append(
-                f"- **[{f.get('severity', 'P1')}] `{f.get('mast_code')}` / `{f.get('category')}` ({f.get('frequency')}x):** "
+                f"- **[{f.get('severity', 'P1')}] `{f.get('mast_code')}` / `{f.get('category')}` ({f.get('frequency')}x{wasted_tag}):** "
                 f"{f.get('title')} — receipt: `{rec}`"
             )
 
@@ -2637,18 +3268,34 @@ def _parse_iso_utc(raw: str | None) -> _dt.datetime | None:
         return None
 
 
+_FILE_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+
+
 def _file_ast_or_sha_hash(path: Path) -> str:
-    if not path.is_file():
-        return ""
-    if graveyard_graph is not None and hasattr(graveyard_graph, "compute_ast_hash"):
-        try:
-            return str(graveyard_graph.compute_ast_hash(path))
-        except Exception:
-            pass
     try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        resolved = os.path.normcase(os.path.abspath(str(path)))
+        st = os.stat(resolved)
     except OSError:
         return ""
+    if not stat.S_ISREG(st.st_mode):
+        return ""
+    cache_key = (resolved, st.st_mtime_ns, st.st_size)
+    cached = _FILE_HASH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    digest = ""
+    if graveyard_graph is not None and hasattr(graveyard_graph, "compute_ast_hash"):
+        try:
+            digest = str(graveyard_graph.compute_ast_hash(path))
+        except Exception:
+            digest = ""
+    if not digest:
+        try:
+            digest = hashlib.sha256(Path(resolved).read_bytes()).hexdigest()
+        except OSError:
+            return ""
+    _FILE_HASH_CACHE[cache_key] = digest
+    return digest
 
 
 def _is_test_coverage_key(key: str) -> bool:
@@ -2777,6 +3424,358 @@ def guard_impacted_test_coverage(
     }
 
 
+def _extract_wave_records(wave_data: Any) -> list[dict[str, Any]]:
+    if isinstance(wave_data, list):
+        return [r for r in wave_data if isinstance(r, dict)]
+    if isinstance(wave_data, dict):
+        for key in ("records", "lanes", "conversations", "shifts", "entries"):
+            val = wave_data.get(key)
+            if isinstance(val, list):
+                return [r for r in val if isinstance(r, dict)]
+        return [wave_data]
+    return []
+
+
+def guard_no_coordinator_serial_churn(
+    records: list[dict[str, Any]] | dict[str, Any],
+    *,
+    step_threshold: int = 30,
+    max_children: int = 1,
+) -> dict[str, Any]:
+    """Fail if any non-sniper L0/L1/L2 coordinator exceeds step_threshold with <= max_children."""
+    t0 = time.perf_counter()
+    recs = _extract_wave_records(records)
+    _by_cid, children_by_parent = _build_parent_children_graph(recs)
+    violations: list[dict[str, Any]] = []
+
+    for entry in recs:
+        level = _extract_record_level(entry)
+        if level not in ("L0", "L1", "L2"):
+            continue
+        if _is_sniper_record(entry):
+            continue
+        steps = _extract_record_steps(entry)
+        if steps is None or steps <= step_threshold:
+            continue
+        explicit_children = _extract_explicit_child_count(entry)
+        cid = _extract_cid(entry)
+        inferred_children = len(children_by_parent[cid]) if cid and cid in children_by_parent else None
+        is_coord = _is_coordinator_role_or_slot(entry)
+        if explicit_children is not None:
+            child_count = explicit_children
+            eligible = True
+        elif inferred_children is not None:
+            child_count = inferred_children
+            eligible = True
+        elif is_coord:
+            child_count = 0
+            eligible = True
+        else:
+            eligible = False
+            child_count = 0
+        if eligible and child_count <= max_children:
+            wasted = _extract_wall_sec_wasted_churn(entry, steps)
+            slot = str(entry.get("slot") or entry.get("name") or cid or "unknown")
+            violations.append({
+                "slot": slot,
+                "level": level,
+                "steps": steps,
+                "child_count": child_count,
+                "wall_sec_wasted": wasted,
+                "reason": (
+                    f"{slot} ({level}) spent {steps} steps (>{step_threshold}) "
+                    f"with only {child_count} child(ren) (<={max_children})."
+                ),
+            })
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "guard_id": "guard_no_coordinator_serial_churn",
+        "name": "guard_no_coordinator_serial_churn",
+        "mast_code": _ANTI_SERIAL_MAST_CODE,
+        "passed": len(violations) == 0,
+        "elapsed_ms": elapsed_ms,
+        "violations": violations,
+        "reason": (
+            f"Detected {len(violations)} serial coordinator churn violation(s)."
+            if violations
+            else "No serial coordinator churn detected."
+        ),
+    }
+
+
+def guard_min_fanout_or_sniper(
+    wave: dict[str, Any] | list[dict[str, Any]],
+    *,
+    max_launch_spread_sec: float = 120.0,
+) -> dict[str, Any]:
+    """Fail on hollow 1->1->1 chains, sequential launch stagger > threshold, or single-lane non-sniper waves."""
+    t0 = time.perf_counter()
+    recs = _extract_wave_records(wave)
+    _by_cid, children_by_parent = _build_parent_children_graph(recs)
+    violations: list[dict[str, Any]] = []
+
+    # 1. Explicit hollow_chain / chain_shape on wave container
+    if isinstance(wave, dict):
+        if wave.get("hollow_chain") is True or str(wave.get("chain_shape") or "").strip() == "1->1->1":
+            wasted = _safe_float(wave.get("wall_sec_wasted"))
+            violations.append({
+                "kind": "hollow_single_child_chain",
+                "wall_sec_wasted": round(wasted, 3) if wasted is not None and wasted > 0.0 else 180.0,
+                "reason": "Wave declares hollow width-1 chain (1->1->1).",
+            })
+        for key in ("launch_spread_sec", "launch_stagger_sec"):
+            val = _safe_float(wave.get(key))
+            if val is not None and val > max_launch_spread_sec:
+                violations.append({
+                    "kind": "sequential_launch_stagger",
+                    "launch_spread_sec": round(val, 3),
+                    "wall_sec_wasted": round(val, 3),
+                    "reason": f"Wave launch spread {round(val, 1)}s exceeds {max_launch_spread_sec}s.",
+                })
+                break
+
+    # 2. Graph/nested/record-level hollow chains
+    for hit in _detect_hollow_chains(recs, children_by_parent):
+        violations.append({
+            "kind": "hollow_single_child_chain",
+            "slot": hit["slot"],
+            "wall_sec_wasted": hit["wall_sec_wasted"],
+            "reason": f"Hollow chain at {hit['slot']}: {hit['reason']}.",
+        })
+
+    # 3. Timestamp spread across >= 2 non-sniper lanes
+    non_sniper_recs = [r for r in recs if not _is_sniper_record(r)]
+    ts_list = [ts for ts in (_extract_launch_ts(r) for r in non_sniper_recs) if ts is not None]
+    already_staggered = any(v.get("kind") == "sequential_launch_stagger" for v in violations)
+    if not already_staggered and len(ts_list) >= 2:
+        spread = (max(ts_list) - min(ts_list)).total_seconds()
+        if spread > max_launch_spread_sec:
+            violations.append({
+                "kind": "sequential_launch_stagger",
+                "launch_spread_sec": round(spread, 3),
+                "wall_sec_wasted": round(spread, 3),
+                "reason": f"Non-sniper lane launch spread {round(spread, 1)}s exceeds {max_launch_spread_sec}s.",
+            })
+
+    # 4. Single non-sniper lane with no fan-out
+    if len(recs) == 1 and len(non_sniper_recs) == 1:
+        sole = non_sniper_recs[0]
+        child_cnt = _extract_explicit_child_count(sole)
+        if child_cnt is None or child_cnt < 2:
+            # Skip if this is just a top-level wrapper dict without lane semantics
+            has_lane_identity = bool(
+                _extract_record_level(sole)
+                or sole.get("slot")
+                or sole.get("role")
+                or _extract_cid(sole)
+            )
+            if has_lane_identity and not any(v.get("kind") == "hollow_single_child_chain" for v in violations):
+                slot = str(sole.get("slot") or sole.get("name") or _extract_cid(sole) or "unknown")
+                violations.append({
+                    "kind": "single_lane_non_sniper",
+                    "slot": slot,
+                    "wall_sec_wasted": 120.0,
+                    "reason": f"Single non-sniper lane '{slot}' has no parallel fan-out (width < 2).",
+                })
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "guard_id": "guard_min_fanout_or_sniper",
+        "name": "guard_min_fanout_or_sniper",
+        "mast_code": _ANTI_SERIAL_MAST_CODE,
+        "passed": len(violations) == 0,
+        "elapsed_ms": elapsed_ms,
+        "violations": violations,
+        "reason": (
+            f"Detected {len(violations)} fan-out / launch stagger violation(s)."
+            if violations
+            else "Wave meets minimum fan-out or sniper criteria."
+        ),
+    }
+
+
+def guard_l3_atomic_fanout(
+    records: list[dict[str, Any]] | dict[str, Any],
+    *,
+    min_files: int = 3,
+) -> dict[str, Any]:
+    """Fail if a non-sniper L3 builder touches >= min_files with 0 subagents spawned."""
+    t0 = time.perf_counter()
+    recs = _extract_wave_records(records)
+    violations: list[dict[str, Any]] = []
+
+    for entry in recs:
+        if _extract_record_level(entry) != "L3":
+            continue
+        if _is_sniper_record(entry):
+            continue
+        sub_cnt = _extract_l3_subagents_count(entry)
+        if sub_cnt != 0:
+            continue
+        status_raw = str(entry.get("status") or "").strip().lower()
+        if status_raw and status_raw not in _VALID_DONE_STATUSES:
+            continue
+        touched = _extract_touched_files_count(entry)
+        if touched < min_files:
+            continue
+        explicit_wasted = _safe_float(entry.get("wall_sec_wasted"))
+        wasted = round(explicit_wasted, 3) if explicit_wasted is not None and explicit_wasted > 0.0 else round(float(touched) * 45.0, 3)
+        slot = str(entry.get("slot") or entry.get("name") or _extract_cid(entry) or "unknown")
+        violations.append({
+            "slot": slot,
+            "level": "L3",
+            "touched_files_count": touched,
+            "l3_subagents_count": 0,
+            "wall_sec_wasted": wasted,
+            "reason": (
+                f"L3 builder '{slot}' touched {touched} files (>={min_files}) "
+                f"with 0 subagents spawned."
+            ),
+        })
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "guard_id": "guard_l3_atomic_fanout",
+        "name": "guard_l3_atomic_fanout",
+        "mast_code": _ANTI_SERIAL_MAST_CODE,
+        "passed": len(violations) == 0,
+        "elapsed_ms": elapsed_ms,
+        "violations": violations,
+        "reason": (
+            f"Detected {len(violations)} L3 zero-subagent fan-out violation(s)."
+            if violations
+            else "All multi-file L3 builders used subagent fan-out."
+        ),
+    }
+
+
+def compile_wave_guards(
+    *,
+    repo_root: Path | str | None = None,
+    repo_scope: str = "",
+    ttl_days: int = 30,
+    now_utc: str | None = None,
+) -> list[dict[str, Any]]:
+    """Compile the 3 built-in deterministic anti-serial pre-closeout wave guards."""
+    now_dt = _parse_iso_utc(now_utc) or _dt.datetime.now(_dt.timezone.utc)
+    expires_utc = (now_dt + _dt.timedelta(days=max(1, int(ttl_days)))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    root = Path(repo_root).resolve() if repo_root else _resolve_repo_root(None)
+    eff_scope = repo_scope.strip() if repo_scope and repo_scope.strip() else root.name
+    rsi_propose_hash = _file_ast_or_sha_hash(root / "scripts" / "rsi_propose.py")
+
+    specs = (
+        (
+            "guard_no_coordinator_serial_churn",
+            "Block non-sniper L0/L1/L2 coordinators spending >30 steps with <=1 child.",
+        ),
+        (
+            "guard_min_fanout_or_sniper",
+            "Block hollow 1->1->1 chains, single non-sniper lanes, and launch stagger >120s.",
+        ),
+        (
+            "guard_l3_atomic_fanout",
+            "Block non-sniper L3 builders touching >=3 files with 0 subagents spawned.",
+        ),
+    )
+    return [
+        {
+            "guard_id": gid,
+            "name": gid,
+            "mast_code": _ANTI_SERIAL_MAST_CODE,
+            "category": _ANTI_SERIAL_CATEGORY,
+            "repo_scope": eff_scope,
+            "target_path": "scripts/rsi_propose.py",
+            "target_ast_hash": rsi_propose_hash,
+            "reason": reason,
+            "expires_utc": expires_utc,
+            "e_value": 1.0,
+            "quarantined": False,
+            "status": "active",
+            "check_type": "antiserial_wave_guard",
+        }
+        for gid, reason in specs
+    ]
+
+
+def run_wave_guards(
+    wave_data: dict[str, Any] | list[dict[str, Any]],
+    *,
+    guards: list[dict[str, Any]] | None = None,
+    repo_root: Path | str | None = None,
+    now_utc: str | None = None,
+) -> dict[str, Any]:
+    """Execute active compiled anti-serial pre-closeout wave guards against wave_data."""
+    t0 = time.perf_counter()
+    if guards is None:
+        root = Path(repo_root).resolve() if repo_root else _resolve_repo_root(None)
+        eff_guards = compile_wave_guards(repo_root=root, now_utc=now_utc)
+    else:
+        eff_guards = list(guards)
+    now_dt = _parse_iso_utc(now_utc) or _dt.datetime.now(_dt.timezone.utc)
+
+    dispatch: dict[str, Any] = {
+        "guard_no_coordinator_serial_churn": guard_no_coordinator_serial_churn,
+        "guard_min_fanout_or_sniper": guard_min_fanout_or_sniper,
+        "guard_l3_atomic_fanout": guard_l3_atomic_fanout,
+    }
+
+    guards_evaluated = 0
+    guards_quarantined = 0
+    guards_expired = 0
+    results: list[dict[str, Any]] = []
+    violations: list[dict[str, Any]] = []
+
+    for g in eff_guards:
+        if not isinstance(g, dict):
+            continue
+        raw_e = g.get("e_value", 1.0)
+        try:
+            e_val = float(raw_e) if raw_e is not None and not isinstance(raw_e, bool) else 1.0
+        except (TypeError, ValueError):
+            e_val = 1.0
+
+        is_quarantined = (
+            bool(g.get("quarantined"))
+            or str(g.get("status") or "").strip().lower() == "quarantined"
+            or e_val >= 20.0
+        )
+        if is_quarantined:
+            guards_quarantined += 1
+            continue
+
+        exp_dt = _parse_iso_utc(g.get("expires_utc"))
+        if exp_dt is not None and exp_dt < now_dt:
+            guards_expired += 1
+            continue
+
+        gid = str(g.get("guard_id") or g.get("name") or "guard_unknown")
+        fn = dispatch.get(gid)
+        if fn is None:
+            continue
+        guards_evaluated += 1
+        res = fn(wave_data)
+        results.append(res)
+        if not res.get("passed"):
+            for v in res.get("violations") or []:
+                violations.append({
+                    "guard_id": gid,
+                    "mast_code": res.get("mast_code", _ANTI_SERIAL_MAST_CODE),
+                    **(v if isinstance(v, dict) else {"reason": str(v)}),
+                })
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    return {
+        "passed": len(violations) == 0,
+        "elapsed_ms": elapsed_ms,
+        "guards_evaluated": guards_evaluated,
+        "guards_quarantined": guards_quarantined,
+        "guards_expired": guards_expired,
+        "violations": violations,
+        "results": results,
+    }
+
+
 def compile_code_guards(
     findings: list[dict[str, Any]] | None = None,
     *,
@@ -2784,6 +3783,7 @@ def compile_code_guards(
     repo_scope: str = "",
     ttl_days: int = 30,
     now_utc: str | None = None,
+    include_wave_guards: bool = False,
 ) -> list[dict[str, Any]]:
     """Compile recurring RSI findings into deterministic provenance-bearing code guards."""
     now_dt = _parse_iso_utc(now_utc) or _dt.datetime.now(_dt.timezone.utc)
@@ -2864,6 +3864,17 @@ def compile_code_guards(
             "check_type": "advisory_pattern",
             "frequency": max(1, freq_int),
         })
+
+    if include_wave_guards:
+        for wg in compile_wave_guards(
+            repo_root=root,
+            repo_scope=eff_scope,
+            ttl_days=ttl_days,
+            now_utc=now_utc,
+        ):
+            if wg["guard_id"] not in seen_guard_ids:
+                seen_guard_ids.add(wg["guard_id"])
+                guards.append(wg)
 
     return guards
 
@@ -2971,6 +3982,8 @@ def harvest_friction_runs(
     sig_counts: collections.Counter[str] = collections.Counter()
     sig_meta: dict[str, dict[str, Any]] = {}
     total_events = 0
+    total_wall_sec_wasted = 0.0
+    anti_serial_events_count = 0
 
     for raw_dir in ops_runs_dirs:
         d = Path(raw_dir)
@@ -2984,21 +3997,31 @@ def harvest_friction_runs(
             warnings.append(str(w))
         for ev in events:
             mc = str(ev.get("mast_code") or "FM-1.1")
+            cat = str(ev.get("category") or "STALL_OR_REPEATED_ERROR")
             sig = str(ev.get("signature") or "unknown")
+            sev = str(ev.get("severity") or "P1")
+            wasted = float(ev.get("wall_sec_wasted") or 0.0)
+            total_wall_sec_wasted += wasted
+            if mc == _ANTI_SERIAL_MAST_CODE or cat == _ANTI_SERIAL_CATEGORY:
+                anti_serial_events_count += 1
             mast_counts[mc] += 1
             sig_counts[sig] += 1
             if sig not in sig_meta:
                 sig_meta[sig] = {
                     "mast_code": mc,
-                    "category": str(ev.get("category") or "STALL_OR_REPEATED_ERROR"),
+                    "category": cat,
                     "signature": sig,
+                    "severity": sev,
                     "title": str(ev.get("title") or sig),
                     "receipt": str(ev.get("receipt") or ""),
+                    "wall_sec_wasted": 0.0,
                 }
+            sig_meta[sig]["wall_sec_wasted"] = round(float(sig_meta[sig]["wall_sec_wasted"]) + wasted, 3)
+            if sev == "P0":
+                sig_meta[sig]["severity"] = "P0"
 
-    findings: list[dict[str, Any]] = []
     recurring_signatures: list[dict[str, Any]] = []
-    for sig, freq in sorted(sig_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+    for sig, freq in sig_counts.items():
         meta = sig_meta[sig]
         entry = {
             **meta,
@@ -3006,9 +4029,12 @@ def harvest_friction_runs(
             "reason": f"Observed {freq}x across harvested ops runs: {meta['title']}",
         }
         recurring_signatures.append(entry)
-        findings.append(entry)
+    recurring_signatures.sort(key=_finding_rank_key)
+    findings: list[dict[str, Any]] = list(recurring_signatures)
 
     compiled_guards = compile_code_guards(findings, repo_root=root)
+    compiled_wave_guards = compile_wave_guards(repo_root=root)
+    wave_guard_ids = [g["guard_id"] for g in compiled_wave_guards]
 
     counterfactual_replays: list[dict[str, Any]] = []
     for case in _COUNTERFACTUAL_MISSED_TEST_PRS:
@@ -3046,6 +4072,10 @@ def harvest_friction_runs(
         "recurring_signatures": recurring_signatures,
         "compiled_guards_count": len(compiled_guards),
         "compiled_guards": compiled_guards,
+        "compiled_wave_guards": compiled_wave_guards,
+        "wave_guard_ids": wave_guard_ids,
+        "total_wall_sec_wasted": round(total_wall_sec_wasted, 3),
+        "anti_serial_events_count": anti_serial_events_count,
         "counterfactual_replays": counterfactual_replays,
         "all_under_50ms": all(r["under_50ms"] for r in counterfactual_replays),
         "all_would_bounce": all(r["would_bounce"] for r in counterfactual_replays),
@@ -3107,6 +4137,8 @@ def get_compiled_guards_vitals(
         "quarantined_count": quarantined_count,
         "expired_count": expired_count,
         "built_in_guards": ["guard_impacted_test_coverage"],
+        "built_in_wave_guards": list(_BUILT_IN_WAVE_GUARD_IDS),
+        "wave_guards_count": len(_BUILT_IN_WAVE_GUARD_IDS),
         "detail": f"{active_count} active, {quarantined_count} quarantined, {expired_count} expired",
     }
 
@@ -3141,12 +4173,57 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout", type=float, default=300.0, help="Per-command timeout in seconds (default: 300.0).")
     p.add_argument("--repo-root", default="", help="Optional git repository root for worktrees and script resolution.")
     p.add_argument("--run-guards", action="store_true", help="Run compiled pre-push code guards and exit 0/1.")
+    p.add_argument("--run-wave-guards", action="store_true", help="Run compiled anti-serial pre-closeout wave guards and exit 0/1.")
+    p.add_argument("--wave-file", default="", help="Path to wave JSON file for --run-wave-guards.")
     p.add_argument("--changed-files", nargs="*", default=[], help="Changed repo-relative files for --run-guards.")
     p.add_argument("--done-file", action="append", default=[], help="DONE.json path(s) to scan for test coverage.")
     p.add_argument("--tested-files", nargs="*", default=[], help="Explicitly tested file paths/targets for --run-guards.")
     p.add_argument("--harvest-friction", nargs="+", default=[], help="Ops run directory path(s) to harvest and replay.")
     p.add_argument("--out-receipt", default="", help="Optional output path for harvest friction JSON receipt.")
     return p
+
+
+def _is_valid_wave_payload(wave_data: Any) -> bool:
+    if isinstance(wave_data, list):
+        return bool(wave_data) and all(isinstance(r, dict) for r in wave_data) and any(bool(r) for r in wave_data)
+    if isinstance(wave_data, dict):
+        if not wave_data:
+            return False
+        list_keys = ("records", "lanes", "conversations", "shifts", "entries")
+        has_container_key = any(k in wave_data for k in list_keys)
+        has_wave_flags = any(
+            k in wave_data
+            for k in ("hollow_chain", "chain_shape", "launch_spread_sec", "launch_stagger_sec")
+        )
+        if has_container_key:
+            recs_found = 0
+            for k in list_keys:
+                if k in wave_data:
+                    val = wave_data[k]
+                    if not isinstance(val, list):
+                        return False
+                    if not all(isinstance(r, dict) for r in val):
+                        return False
+                    recs_found += sum(1 for r in val if r)
+            return recs_found > 0 or has_wave_flags
+        lane_keys = (
+            "level",
+            "tier",
+            "slot",
+            "name",
+            "role",
+            "conversation_id",
+            "cid",
+            "id",
+            "steps",
+            "step_count",
+            "hollow_chain",
+            "chain_shape",
+            "launch_spread_sec",
+            "launch_stagger_sec",
+        )
+        return any(k in wave_data for k in lane_keys)
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3165,6 +4242,28 @@ def main(argv: list[str] | None = None) -> int:
             done_paths=args.done_file or None,
             tested_files=args.tested_files or None,
         )
+        print(json.dumps(res, indent=2))
+        return 0 if res["passed"] else 1
+
+    if args.run_wave_guards:
+        if not args.wave_file:
+            sys.stderr.write("error: --wave-file is required when using --run-wave-guards\n")
+            return 2
+        wf = Path(args.wave_file)
+        if not wf.is_file():
+            sys.stderr.write(f"error: --wave-file does not exist: {wf}\n")
+            return 2
+        try:
+            wave_data = json.loads(wf.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            sys.stderr.write(f"error: failed to parse --wave-file: {exc}\n")
+            return 2
+        if not _is_valid_wave_payload(wave_data):
+            sys.stderr.write(
+                "error: --wave-file must contain a non-empty wave object or list of lane records\n"
+            )
+            return 2
+        res = run_wave_guards(wave_data, repo_root=args.repo_root or None)
         print(json.dumps(res, indent=2))
         return 0 if res["passed"] else 1
 

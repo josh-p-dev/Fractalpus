@@ -1524,19 +1524,78 @@ def grade_recursion_repair(workspace_dir: Path, timeout_sec: float = 15.0) -> di
     }
 
 
+_SHIFT_ID_KEYS: tuple[str, ...] = (
+    "shift_id",
+    "shift_receipt_hash",
+    "shift_receipt_sha256",
+    "receipt_hash",
+    "receipt_sha256",
+    "conversation_id",
+)
+
+_BUGFIX_SUBJECT_RE = re.compile(
+    r"\b(fix|fixes|fixed|bug|hotfix|patch|repair|revert|guard|regression|hardening|tamper|race|leak|fail|fails|failure)\b",
+    re.IGNORECASE,
+)
+
+
 def summarize_recursion_results(
     results: Sequence[dict[str, Any]],
     p1_dev_cost: float = 0.0,
     *,
     full_dev_cost: float | None = None,
     multi_shift_replicated: bool = False,
+    n_horizon: int | None = None,
+    require_shift_evidence: bool = False,
+    enforce_ceiling_guard: bool = False,
 ) -> dict[str, Any]:
     """Summarize matched P0/P1 recursion experiment results with amortized cost accounting."""
+    if n_horizon is not None:
+        if isinstance(n_horizon, bool) or not isinstance(n_horizon, int) or n_horizon < 1:
+            raise ValueError("n_horizon must be an int >= 1")
+
     p0_rows = [r for r in results if r.get("procedure") == "P0"]
     p1_rows = [r for r in results if r.get("procedure") == "P1"]
 
     def _mean(vals: Sequence[float]) -> float:
         return (sum(vals) / len(vals)) if vals else 0.0
+
+    # Fail-closed duplicate trial detection (checked when task_id or commit_sha is present)
+    trial_counts: dict[tuple[str, str, str], int] = {}
+    for r in results:
+        task_id = str(r.get("task_id") or "").strip()
+        arm_or_proc = str(r.get("arm") or r.get("procedure") or "").strip()
+        commit_sha = str(r.get("commit_sha") or "").strip()
+        if task_id or commit_sha:
+            key = (task_id, arm_or_proc, commit_sha)
+            trial_counts[key] = trial_counts.get(key, 0) + 1
+    duplicate_trials = [
+        {"task_id": tid, "arm": arm, "commit_sha": csha, "count": cnt}
+        for (tid, arm, csha), cnt in sorted(trial_counts.items())
+        if cnt >= 2
+    ]
+
+    # Tamper-proof multi-shift replication verification
+    has_shift_field = any(k in r for r in results for k in _SHIFT_ID_KEYS)
+    distinct_shifts = sorted(
+        {
+            str(r.get(k)).strip()
+            for r in results
+            for k in _SHIFT_ID_KEYS
+            if r.get(k) is not None and str(r.get(k)).strip()
+        }
+    )
+    multi_shift_verified = len(distinct_shifts) >= 2
+    if has_shift_field or require_shift_evidence:
+        effective_multi_shift = bool(multi_shift_replicated) and multi_shift_verified
+        multi_shift_spoof_rejected = bool(multi_shift_replicated) and (not multi_shift_verified)
+    else:
+        effective_multi_shift = bool(multi_shift_replicated)
+        multi_shift_spoof_rejected = False
+
+    if duplicate_trials:
+        effective_multi_shift = False
+        multi_shift_verified = False
 
     p0_acc = _mean([1.0 if r.get("passed") else 0.0 for r in p0_rows])
     p1_acc = _mean([1.0 if r.get("passed") else 0.0 for r in p1_rows])
@@ -1550,21 +1609,32 @@ def summarize_recursion_results(
     p1_cost = _mean([float(r.get("wall_sec", r.get("cost_proxy", 0.0))) for r in p1_rows])
     raw_savings = p0_cost - p1_cost
     n_p1 = len(p1_rows)
+    horizon = int(n_horizon) if n_horizon is not None else n_p1
     effective_dev_cost = float(full_dev_cost) if full_dev_cost is not None else float(p1_dev_cost)
-    amortized_savings = (raw_savings * n_p1) - float(p1_dev_cost)
-    net_savings_effective = (raw_savings * n_p1) - effective_dev_cost
+    amortized_savings = (raw_savings * horizon) - float(p1_dev_cost)
+    net_savings_effective = (raw_savings * horizon) - effective_dev_cost
     replicates = min(len(p0_rows), len(p1_rows))
     break_even_runs: float | None = (
         (float(p1_dev_cost) / raw_savings) if (raw_savings > 0 and p1_dev_cost > 0) else (0.0 if raw_savings > 0 else None)
     )
+    ceiling_saturated = bool(p0_rows and p1_rows and p0_acc == 1.0 and p1_acc == 1.0)
+    accuracy_verdict = (
+        "CONTROL_CEILING_NO_SUPERIORITY_CLAIM"
+        if ceiling_saturated
+        else ("NON_CEILING" if (p0_rows and p1_rows) else "INCONCLUSIVE")
+    )
 
-    if not p0_rows or not p1_rows:
+    if duplicate_trials:
+        verdict = "INVALID_DUPLICATE_TRIAL"
+    elif not p0_rows or not p1_rows:
         verdict = "INCONCLUSIVE"
-    elif p1_wrong_effects > 0 or p1_acc < p0_acc or p1_acc < 1.0 or raw_savings <= 0:
+    elif enforce_ceiling_guard and ceiling_saturated:
+        verdict = "CONTROL_CEILING_NO_SUPERIORITY_CLAIM"
+    elif p1_wrong_effects > 0 or p1_acc < p0_acc or raw_savings <= 0:
         verdict = "NOT_ACCELERATED"
     elif amortized_savings <= 0 or net_savings_effective <= 0:
         verdict = "NOT_NET_ACCELERATED"
-    elif replicates >= 2 and bool(multi_shift_replicated):
+    elif replicates >= 2 and effective_multi_shift:
         verdict = "ACCELERATED"
     else:
         verdict = "CANDIDATE_NET_POSITIVE_NEEDS_REPLICATION"
@@ -1582,10 +1652,110 @@ def summarize_recursion_results(
         "p1_dev_cost": float(p1_dev_cost),
         "net_savings_after_amortizing_dev_cost": amortized_savings,
         "net_savings_effective": net_savings_effective,
-        "multi_shift_replicated": bool(multi_shift_replicated),
+        "multi_shift_replicated": effective_multi_shift,
+        "multi_shift_verified": multi_shift_verified,
+        "multi_shift_evidence_present": has_shift_field,
+        "multi_shift_spoof_rejected": multi_shift_spoof_rejected,
+        "distinct_shift_ids": distinct_shifts,
+        "duplicate_trials": duplicate_trials,
+        "n_horizon": horizon,
+        "ceiling_saturated": ceiling_saturated,
+        "accuracy_verdict": accuracy_verdict,
+        "superiority_claim_allowed": bool(p0_rows and p1_rows and p0_acc < 1.0),
         "break_even_runs": break_even_runs,
         "verdict": verdict,
     }
+
+
+def mine_git_benchmark_tasks(
+    repo_root: Path | str,
+    max_commits: int = 50,
+    min_files: int = 3,
+) -> list[dict[str, Any]]:
+    """Mine real multi-file git commits touching both implementation and test Python files.
+
+    Zero LLM calls, pure stdlib subprocess, cross-OS safe.
+    """
+    root = Path(repo_root)
+    log_proc = subprocess.run(
+        ["git", "log", "--no-merges", "-n", str(max_commits), "--format=%H%x1f%P%x1f%s"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if log_proc.returncode != 0:
+        err = (log_proc.stderr or log_proc.stdout).strip()
+        raise RuntimeError(f"git log failed (rc={log_proc.returncode}): {err}")
+
+    tasks: list[dict[str, Any]] = []
+    for raw_line in log_proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split("\x1f", 2)
+        if len(parts) < 3:
+            continue
+        fix_sha, parents_raw, subject = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if not fix_sha or not parents_raw:
+            continue
+        parent_sha = parents_raw.split()[0]
+
+        diff_proc = subprocess.run(
+            ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", fix_sha],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if diff_proc.returncode != 0:
+            err = (diff_proc.stderr or diff_proc.stdout).strip()
+            raise RuntimeError(f"git diff-tree failed for {fix_sha} (rc={diff_proc.returncode}): {err}")
+
+        changed_files = sorted(
+            {
+                p.strip().replace("\\", "/")
+                for p in diff_proc.stdout.splitlines()
+                if p.strip()
+            }
+        )
+        if len(changed_files) < min_files:
+            continue
+
+        impl_files: list[str] = []
+        test_files: list[str] = []
+        for fpath in changed_files:
+            if not fpath.endswith(".py"):
+                continue
+            segments = fpath.split("/")
+            basename = segments[-1]
+            if basename.startswith("test_"):
+                test_files.append(fpath)
+            elif "tests" not in segments[:-1]:
+                impl_files.append(fpath)
+
+        if not impl_files or not test_files:
+            continue
+
+        is_bugfix_subject = bool(_BUGFIX_SUBJECT_RE.search(subject))
+        tasks.append(
+            {
+                "task_id": f"git_{fix_sha[:10]}",
+                "parent_sha": parent_sha,
+                "fix_sha": fix_sha,
+                "subject": subject,
+                "changed_files": changed_files,
+                "test_files": test_files,
+                "is_bugfix_subject": is_bugfix_subject,
+            }
+        )
+
+    tasks.sort(key=lambda t: (0 if t["is_bugfix_subject"] else 1))
+    return tasks
 
 
 # ---------------------------------------------------------------------------
@@ -1998,6 +2168,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trial-timeout-sec", type=float, default=240.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--replicates", type=int, default=2)
+    parser.add_argument("--mine-git-tasks", action="store_true")
+    parser.add_argument("--repo-root", type=Path, default=Path("."))
+    parser.add_argument("--max-commits", type=int, default=50)
+    parser.add_argument("--min-files", type=int, default=3)
     args = parser.parse_args(argv)
 
     result: dict[str, Any] = {}
@@ -2058,6 +2232,26 @@ def main(argv: list[str] | None = None) -> int:
             "schedule": schedule,
             "note": "Schedule prepared for matched P0/P1 live execution.",
         }
+
+    if args.mine_git_tasks:
+        tasks = mine_git_benchmark_tasks(
+            repo_root=args.repo_root,
+            max_commits=args.max_commits,
+            min_files=args.min_files,
+        )
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "repo_root": str(args.repo_root.resolve()),
+            "mined_at_utc": _utc_now(),
+            "max_commits": args.max_commits,
+            "min_files": args.min_files,
+            "task_count": len(tasks),
+            "tasks": tasks,
+        }
+        if args.freeze_out is None and not args.offline and not args.run_24 and not args.run_recursion:
+            result = payload
+        else:
+            result["mine_git_tasks"] = payload
 
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

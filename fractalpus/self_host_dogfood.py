@@ -27,7 +27,7 @@ import secrets
 import sys
 import tempfile
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from fractalpus.blackboard_g1 import (
     BlackboardEntry,
@@ -106,6 +106,43 @@ BLACKBOARD_FILENAME = "blackboard.json"
 GRAVEYARD_FILENAME = "graveyard.json"
 COGNITIVE_TRACE_FILENAME = "cognitive_traces.jsonl"
 SEEDED_TRACE_FILENAME = "seeded_cognitive_traces.jsonl"
+SYNTHETIC_WAL_FILENAME = "ops_workflows.synthetic.wal.jsonl"
+
+EvidenceClass = Literal[
+    "live_external_receipt",
+    "live_local_os_or_fs",
+    "synthetic_smoke",
+    "mock_only",
+    "degraded",
+]
+EVIDENCE_CLASSES: tuple[str, ...] = (
+    "live_external_receipt",
+    "live_local_os_or_fs",
+    "synthetic_smoke",
+    "mock_only",
+    "degraded",
+)
+NON_LIVE_EVIDENCE_CLASSES: frozenset[str] = frozenset(
+    {"synthetic_smoke", "mock_only", "degraded"}
+)
+SYNTHETIC_THEATER_ERROR_CODE = "SYNTHETIC_THEATER_VIOLATION"
+
+
+class SyntheticTheaterViolationError(RuntimeError):
+    """Raised when a stage claims live_verified=True on non-live evidence."""
+
+
+def validate_stage_honesty(receipt: EngineStageReceipt) -> None:
+    if receipt.evidence_class not in EVIDENCE_CLASSES:
+        raise ValueError(
+            f"Invalid evidence_class {receipt.evidence_class!r} for stage {receipt.engine_id!r}; "
+            f"expected one of {EVIDENCE_CLASSES}"
+        )
+    if receipt.live_verified and receipt.evidence_class in NON_LIVE_EVIDENCE_CLASSES:
+        raise SyntheticTheaterViolationError(
+            f"{SYNTHETIC_THEATER_ERROR_CODE}: stage {receipt.engine_id!r} cannot claim "
+            f"live_verified=True with evidence_class={receipt.evidence_class!r}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +263,12 @@ class EngineStageReceipt:
     measured_benefit: dict[str, Any] = field(default_factory=dict)
     modeled_benefit: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    evidence_class: EvidenceClass = "synthetic_smoke"
+    synthetic_smoke_ok: bool = False
+    provenance_summary: str = ""
+
+    def __post_init__(self) -> None:
+        validate_stage_honesty(self)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -240,6 +283,9 @@ class EngineStageReceipt:
             "measured_benefit": self.measured_benefit,
             "modeled_benefit": self.modeled_benefit,
             "error": self.error,
+            "evidence_class": self.evidence_class,
+            "synthetic_smoke_ok": self.synthetic_smoke_ok,
+            "provenance_summary": self.provenance_summary,
         }
 
 
@@ -394,14 +440,46 @@ def seed_causal_graveyard(ops_dir: str | Path) -> dict[str, Any]:
         )
         blackboard.publish(entry)
 
+    active_scars = graveyard.query_active(at_time=now_epoch)
+    active_non_seed_scars = [
+        s
+        for s in active_scars
+        if s.episode_id != "self_host_dogfood_seed" and s.status == "active"
+    ]
+    active_non_seed_scar_ids = sorted(s.scar_id for s in active_non_seed_scars)
+
+    seed_ids = {str(s["id"]) for s in DEFAULT_SEED_SCARS}
+    index_scars: list[dict[str, Any]] = [
+        {**dict(s), "episode_id": "self_host_dogfood_seed", "is_seed": True, "status": "active"}
+        for s in DEFAULT_SEED_SCARS
+    ]
+    for scar in active_non_seed_scars:
+        if scar.scar_id in seed_ids:
+            continue
+        index_scars.append(
+            {
+                "id": scar.scar_id,
+                "title": scar.signature or scar.scar_id,
+                "summary": scar.summary,
+                "mitigation": "",
+                "globs": [],
+                "tags": list(scar.scope_tags),
+                "severity": "high",
+                "evidence_kind": "live_graveyard_scar",
+                "episode_id": scar.episode_id,
+                "is_seed": False,
+                "status": scar.status,
+            }
+        )
+
     index_payload = {
         "schema_version": SCHEMA_VERSION,
         "updated_utc": utc_now_iso(),
-        "scars": [dict(s) for s in DEFAULT_SEED_SCARS],
+        "scars": index_scars,
     }
     _atomic_write_json(idx_path, index_payload)
 
-    active_scars = graveyard.query_active(at_time=now_epoch)
+    real_non_seed_scar_count = len(active_non_seed_scars)
     ranked_entries = blackboard.query_ranked(now=now_epoch, k=5)
     injection_preview = blackboard.render_injection(now=now_epoch, k=5)
 
@@ -412,6 +490,8 @@ def seed_causal_graveyard(ops_dir: str | Path) -> dict[str, Any]:
         "total_seed_scars": len(DEFAULT_SEED_SCARS),
         "newly_seeded_scars": seeded_count,
         "active_scar_count": len(active_scars),
+        "real_non_seed_scar_count": real_non_seed_scar_count,
+        "active_non_seed_scar_ids": active_non_seed_scar_ids,
         "ranked_entry_count": len(ranked_entries),
         "injection_preview_chars": len(injection_preview),
         "injection_preview": injection_preview,
@@ -506,17 +586,53 @@ def _parse_trace_line_to_record(raw: Mapping[str, Any]) -> CognitiveTraceRecord 
 
     # Compact hook telemetry envelope from hooks/dogfood_telemetry_hook.py
     if "event_type" in raw and "tool_name" in raw:
-        tool_name = str(raw.get("tool_name") or "unknown_tool")
-        signature = str(raw.get("signature") or f"{tool_name}:call")
-        status = str(raw.get("status") or "unknown").lower()
+        event_type_raw = raw.get("event_type")
+        tool_name_raw = raw.get("tool_name")
+        if not (isinstance(event_type_raw, str) and event_type_raw.strip()):
+            return None
+        if not (isinstance(tool_name_raw, str) and tool_name_raw.strip()):
+            return None
+        event_type = event_type_raw.strip()
+        tool_name = tool_name_raw.strip()
+
+        signature_raw = raw.get("signature")
+        if signature_raw is not None:
+            if not (isinstance(signature_raw, str) and signature_raw.strip()):
+                return None
+            signature = signature_raw.strip()
+        else:
+            signature = f"{tool_name}:call"
+
+        status_raw = raw.get("status")
+        if status_raw is not None:
+            if not (isinstance(status_raw, str) and status_raw.strip()):
+                return None
+            status = status_raw.strip().lower()
+        else:
+            status = "unknown"
+
         duration_raw = raw.get("duration_ms")
-        duration_ms = (
-            float(duration_raw)
-            if isinstance(duration_raw, (int, float)) and not isinstance(duration_raw, bool) and duration_raw >= 0
-            else 0.0
-        )
+        if duration_raw is not None:
+            if not (
+                isinstance(duration_raw, (int, float))
+                and not isinstance(duration_raw, bool)
+                and duration_raw >= 0
+            ):
+                return None
+            duration_ms = float(duration_raw)
+        else:
+            duration_ms = 0.0
+
+        ts_raw = raw.get("ts_utc")
+        if ts_raw is not None:
+            if not (isinstance(ts_raw, str) and ts_raw.strip()):
+                return None
+            timestamp_utc = ts_raw.strip()
+        else:
+            timestamp_utc = utc_now_iso()
+
         sig_hash = canonical_digest({"signature": signature, "tool_name": tool_name})
-        inp_hash = canonical_digest({"event_type": str(raw.get("event_type")), "ts": str(raw.get("ts_utc", ""))})
+        inp_hash = canonical_digest({"event_type": event_type, "ts": str(ts_raw or "")})
         guard_result = "pass" if status == "ok" else ("bailout" if status == "error" else "not_applicable")
         return CognitiveTraceRecord(
             trace_signature_hash=sig_hash,
@@ -536,7 +652,7 @@ def _parse_trace_line_to_record(raw: Mapping[str, Any]) -> CognitiveTraceRecord 
             tokens_out=0,
             wall_clock_ms=duration_ms,
             outcome_verified=(status == "ok"),
-            timestamp_utc=str(raw.get("ts_utc") or utc_now_iso()),
+            timestamp_utc=timestamp_utc,
         )
     return None
 
@@ -634,7 +750,10 @@ def _run_stage_cognitive_profiler_and_jit(repo_root: Path, ops_dir: Path, live_m
     memo.set_input("repo_name", repo_root.name)  # unchanged -> early cutoff / cache hit
     _third = memo.get("check_plan")
 
-    # Exercise GuardedTrace + IRTGuard (pass run + bailout fallback run)
+    # Exercise GuardedTrace + IRTGuard using evidence-derived inputs (pass run + bailout fallback run)
+    observed_record_count = len(records)
+    observed_signature_count = len(summaries)
+    repo_name_input = repo_root.name.strip() if repo_root.name else ""
     trace = GuardedTrace(
         name="dogfood_ops_preflight",
         steps=[
@@ -643,7 +762,9 @@ def _run_stage_cognitive_profiler_and_jit(repo_root: Path, ops_dir: Path, live_m
                 guards=[
                     non_null_guard("repo_name"),
                     schema_guard("file_count", int),
-                    range_guard("file_count", min_value=0, max_value=100000),
+                    range_guard("file_count", min_value=1, max_value=100000),
+                    schema_guard("signature_count", int),
+                    range_guard("signature_count", min_value=1, max_value=100000),
                 ],
                 action=lambda st: {**st, "validated": True, "route": "system1_jit"},
             ),
@@ -654,9 +775,19 @@ def _run_stage_cognitive_profiler_and_jit(repo_root: Path, ops_dir: Path, live_m
             ),
         ],
     )
-    pass_res = trace.execute({"repo_name": repo_root.name, "file_count": 42})
+    pass_res = trace.execute(
+        {
+            "repo_name": repo_name_input or None,
+            "file_count": observed_record_count,
+            "signature_count": observed_signature_count,
+        }
+    )
     bailout_res = trace.execute(
-        {"repo_name": None, "file_count": 42},
+        {
+            "repo_name": None,
+            "file_count": observed_record_count,
+            "signature_count": observed_signature_count,
+        },
         fallback_t4=lambda bailout: {"status": "fallback_handled", "guard": bailout.guard_name},
         fallback_tokens=1000,
     )
@@ -668,12 +799,32 @@ def _run_stage_cognitive_profiler_and_jit(repo_root: Path, ops_dir: Path, live_m
         assumed_tokens_per_t4_call if pass_res.guard_result == "pass" else 0
     )
 
+    has_real_telemetry = (
+        source_kind == "hook_ledger" and observed_record_count > 0 and observed_signature_count > 0
+    )
+    if has_real_telemetry:
+        stage_evidence_class: EvidenceClass = "live_local_os_or_fs" if jit_ok else "degraded"
+        stage_live_verified = bool(live_mode and jit_ok)
+        mode_note = "" if live_mode else " (live_mode=False; live_verified suppressed)"
+        provenance_summary = (
+            f"Loaded {len(records)} real trace record(s) from {hook_ledger_path} "
+            f"(native_records_parsed={native_records_parsed}, "
+            f"hook_envelopes_parsed={hook_envelopes_parsed}){mode_note}."
+        )
+    else:
+        stage_evidence_class = "synthetic_smoke"
+        stage_live_verified = False
+        provenance_summary = (
+            f"No real {COGNITIVE_TRACE_FILENAME} records found; "
+            f"used {len(records)} deterministic seed trace(s) from {seeded_ledger_path}."
+        )
+
     return EngineStageReceipt(
         engine_id="cognitive_profiler_trace_jit",
         stage_name="Cognitive Profiler + Trace-JIT",
         status="ok" if jit_ok else "degraded",
         unit_verified=bool(jit_ok),
-        live_verified=bool(live_mode and jit_ok),
+        live_verified=stage_live_verified,
         latency_ms=elapsed_ms,
         metrics={
             "source_kind": source_kind,
@@ -702,6 +853,9 @@ def _run_stage_cognitive_profiler_and_jit(repo_root: Path, ops_dir: Path, live_m
             "assumptions": f"Assumes {assumed_tokens_per_t4_call} tokens per bypassed T4 LLM call.",
             "estimated_tokens_saved": modeled_tokens_saved,
         },
+        evidence_class=stage_evidence_class,
+        synthetic_smoke_ok=bool(jit_ok),
+        provenance_summary=provenance_summary,
     )
 
 
@@ -728,17 +882,47 @@ def _run_stage_blackboard_graveyard(ops_dir: Path, live_mode: bool) -> EngineSta
         and len(advisories) >= 1
         and len(formatted) > 0
     )
+    real_non_seed_scar_count = int(seed_result["real_non_seed_scar_count"])
+    active_non_seed_ids = set(seed_result.get("active_non_seed_scar_ids", ()))
+    non_seed_advisory_hits = [
+        str(a["id"]) for a in advisories if str(a.get("id", "")) in active_non_seed_ids
+    ]
+    if non_seed_advisory_hits:
+        stage_evidence_class: EvidenceClass = "live_local_os_or_fs" if ok else "degraded"
+        stage_live_verified = bool(live_mode and ok)
+        mode_note = "" if live_mode else " (live_mode=False; live_verified suppressed)"
+        provenance_summary = (
+            f"Matched {len(non_seed_advisory_hits)} eligible active non-seed scar(s) "
+            f"in brief advisory recall ({', '.join(non_seed_advisory_hits)}) from "
+            f"{seed_result['graveyard_path']}{mode_note}."
+        )
+    else:
+        stage_evidence_class = "synthetic_smoke"
+        stage_live_verified = False
+        if real_non_seed_scar_count > 0:
+            provenance_summary = (
+                f"Found {real_non_seed_scar_count} active non-seed scar(s) in "
+                f"{seed_result['graveyard_path']}, but none matched brief advisory recall."
+            )
+        else:
+            provenance_summary = (
+                "Only DEFAULT_SEED_SCARS (episode_id='self_host_dogfood_seed') are active; "
+                "no eligible non-seed graveyard scar participated in advisory recall."
+            )
+
     return EngineStageReceipt(
         engine_id="blackboard_causal_graveyard",
         stage_name="Stigmergic Blackboard & Causal Graveyard",
         status="ok" if ok else "degraded",
         unit_verified=bool(ok),
-        live_verified=bool(live_mode and ok),
+        live_verified=stage_live_verified,
         latency_ms=elapsed_ms,
         metrics={
             "total_seed_scars": seed_result["total_seed_scars"],
             "newly_seeded_scars": seed_result["newly_seeded_scars"],
             "active_scar_count": seed_result["active_scar_count"],
+            "real_non_seed_scar_count": real_non_seed_scar_count,
+            "non_seed_advisory_hits": non_seed_advisory_hits,
             "ranked_entry_count": seed_result["ranked_entry_count"],
             "injection_preview_chars": seed_result["injection_preview_chars"],
             "sample_query_hits": len(advisories),
@@ -759,6 +943,9 @@ def _run_stage_blackboard_graveyard(ops_dir: Path, live_mode: bool) -> EngineSta
             "assumptions": "Qualitative prevention of repeat scar incidents via pre-launch brief recall.",
             "estimated_repeat_incidents_avoided": 0,
         },
+        evidence_class=stage_evidence_class,
+        synthetic_smoke_ok=bool(ok),
+        provenance_summary=provenance_summary,
     )
 
 
@@ -773,6 +960,7 @@ def _run_stage_modality_and_skill_compiler(repo_root: Path, ops_dir: Path, live_
     skills_dir.mkdir(parents=True, exist_ok=True)
     modality_receipts_path = skills_dir / "modality_receipts.jsonl"
     wal_path = skills_dir / "ops_workflows.wal.jsonl"
+    synthetic_wal_path = skills_dir / SYNTHETIC_WAL_FILENAME
     exec_receipts_path = skills_dir / "skill_exec_receipts.jsonl"
 
     def _cli_ops_adapter(req: ModalityRouteRequest) -> ModalityAttemptResult:
@@ -780,18 +968,29 @@ def _run_stage_modality_and_skill_compiler(repo_root: Path, ops_dir: Path, live_
             script_exists = (repo_root / "scripts" / "check_public_hygiene.py").is_file()
             return ModalityAttemptResult(
                 tier=ModalityTier.CLI_API,
-                outcome=ModalityOutcome.SUCCESS,
-                payload={"script_exists": script_exists, "exit_code": 0},
-                reason="deterministic_fs_check",
+                outcome=ModalityOutcome.SUCCESS if script_exists else ModalityOutcome.FAILURE,
+                payload={"script_exists": script_exists, "exit_code": 0 if script_exists else 1},
+                reason="deterministic_fs_check" if script_exists else "hygiene_script_missing",
                 latency_ms=0.5,
                 cost_units=0.1,
             )
         if req.action == "check_pr_closeout_checklist":
+            required_checks = (
+                ("pyproject.toml", (repo_root / "pyproject.toml").is_file()),
+                ("scripts/check_public_hygiene.py", (repo_root / "scripts" / "check_public_hygiene.py").is_file()),
+                ("tests", (repo_root / "tests").is_dir()),
+            )
+            missing = [label for label, present in required_checks if not present]
+            checklist_ready = len(missing) == 0
             return ModalityAttemptResult(
                 tier=ModalityTier.CLI_API,
-                outcome=ModalityOutcome.SUCCESS,
-                payload={"checklist_ready": True, "exit_code": 0},
-                reason="deterministic_checklist_check",
+                outcome=ModalityOutcome.SUCCESS if checklist_ready else ModalityOutcome.FAILURE,
+                payload={
+                    "checklist_ready": checklist_ready,
+                    "missing": missing,
+                    "exit_code": 0 if checklist_ready else 1,
+                },
+                reason="deterministic_checklist_check" if checklist_ready else "checklist_prerequisites_missing",
                 latency_ms=0.3,
                 cost_units=0.1,
             )
@@ -812,78 +1011,60 @@ def _run_stage_modality_and_skill_compiler(repo_root: Path, ops_dir: Path, live_
         ModalityRouteRequest(task_id="dogfood_closeout", action="check_pr_closeout_checklist", allow_system2_fallback=False)
     )
 
-    # Write deterministic idempotent WAL trajectories (2 verified runs each)
-    wal_trajectories = [
-        WorkflowTrajectory(
-            trajectory_id="wal-hygiene-001",
-            workflow_name="public_hygiene_gate",
-            inputs={"target_name": "repo"},
-            steps=[
-                TrajectoryStep(
-                    step_index=0,
-                    modality="cli_api",
-                    action="check_hygiene_presence",
-                    params={"target": "repo"},
-                    expected_exit_code=0,
-                    latency_ms=1.0,
-                    tokens_used=0,
-                )
-            ],
-            outputs={"exit_code": 0, "status": "ok"},
-            verification=VerificationReceipt(
-                verified=True,
-                exit_code=0,
-                assertions_passed=2,
-                assertions_total=2,
-                abstained=False,
-                receipt_hash=hashlib.sha256(b"wal-hygiene-001").hexdigest(),
-            ),
-            source_tier="cli_api",
-            total_latency_ms=1.0,
-            total_tokens=0,
-            timestamp_utc=utc_now_iso(),
-        ),
-        WorkflowTrajectory(
-            trajectory_id="wal-hygiene-002",
-            workflow_name="public_hygiene_gate",
-            inputs={"target_name": "worktree"},
-            steps=[
-                TrajectoryStep(
-                    step_index=0,
-                    modality="cli_api",
-                    action="check_hygiene_presence",
-                    params={"target": "worktree"},
-                    expected_exit_code=0,
-                    latency_ms=1.0,
-                    tokens_used=0,
-                )
-            ],
-            outputs={"exit_code": 0, "status": "ok"},
-            verification=VerificationReceipt(
-                verified=True,
-                exit_code=0,
-                assertions_passed=2,
-                assertions_total=2,
-                abstained=False,
-                receipt_hash=hashlib.sha256(b"wal-hygiene-002").hexdigest(),
-            ),
-            source_tier="cli_api",
-            total_latency_ms=1.0,
-            total_tokens=0,
-            timestamp_utc=utc_now_iso(),
-        ),
-    ]
-    wal_text = "\n".join(json.dumps(t.to_dict(), sort_keys=True) for t in wal_trajectories) + "\n"
-    _atomic_write_text(wal_path, wal_text)
-
-    compiler = SkillCompiler(min_verified_runs=2)
-    compiled_manifests = compiler.compile_from_wal(wal_path, version="1.0.0")
-
-    saved_manifest_paths: list[str] = []
-    for manifest in compiled_manifests:
-        out_path = skills_dir / f"{manifest.skill_id}.json"
-        _atomic_write_json(out_path, manifest.to_dict())
-        saved_manifest_paths.append(str(out_path))
+    # Scan candidate WAL files for live_execution trajectories BEFORE writing synthetic fixtures.
+    candidate_wal_paths = (
+        skills_dir / "live_workflows.wal.jsonl",
+        ops_dir / "live_workflows.wal.jsonl",
+        wal_path,
+    )
+    live_rows: list[dict[str, Any]] = []
+    live_sha256s: list[str] = []
+    live_source_paths: list[str] = []
+    seen_source_paths: set[str] = set()
+    for cand_path in candidate_wal_paths:
+        if not cand_path.is_file():
+            continue
+        try:
+            content = cand_path.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        cand_had_live = False
+        for line in content.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                row = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            if row.get("provenance") == "live_execution":
+                verification = row.get("verification")
+                if not isinstance(verification, dict):
+                    continue
+                if verification.get("verified") is not True:
+                    continue
+                if verification.get("exit_code") != 0:
+                    continue
+                if verification.get("abstained") is True:
+                    continue
+                assertions_passed = verification.get("assertions_passed")
+                if not (
+                    isinstance(assertions_passed, int)
+                    and not isinstance(assertions_passed, bool)
+                    and assertions_passed > 0
+                ):
+                    continue
+                row_canonical = json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                live_rows.append(row)
+                live_sha256s.append(hashlib.sha256(row_canonical.encode("utf-8")).hexdigest())
+                cand_had_live = True
+        if cand_had_live:
+            path_str = str(cand_path)
+            if path_str not in seen_source_paths:
+                seen_source_paths.add(path_str)
+                live_source_paths.append(path_str)
 
     def _step_runner(step: TrajectoryStep, params: dict[str, Any]) -> dict[str, Any]:
         receipt = router.route(
@@ -894,22 +1075,192 @@ def _run_stage_modality_and_skill_compiler(repo_root: Path, ops_dir: Path, live_
                 allow_system2_fallback=False,
             )
         )
+        payload = dict(receipt.payload or {})
         if not receipt.success:
-            return {"exit_code": 1, "status": "error"}
-        return {"exit_code": 0, "status": "ok", **(receipt.payload or {})}
+            return {"exit_code": int(payload.get("exit_code", 1) or 1), "status": "error", **payload}
+        if payload.get("exit_code", 0) != 0:
+            return {"status": "error", **payload}
+        if "script_exists" in payload and not payload["script_exists"]:
+            return {"exit_code": 1, "status": "error", **payload}
+        if "checklist_ready" in payload and not payload["checklist_ready"]:
+            return {"exit_code": 1, "status": "error", **payload}
+        return {"exit_code": 0, "status": "ok", **payload}
 
-    executor = SkillExecutor(step_runner=_step_runner, receipt_log_path=exec_receipts_path)
-    replay_receipts = [executor.execute(m, {"target_name": "dogfood_replay"}) for m in compiled_manifests]
-    replay_hits = sum(1 for r in replay_receipts if r.success and r.execution_mode == "system1_compiled")
+    compiler = SkillCompiler(min_verified_runs=2)
+    compile_error: str | None = None
+    compiled_manifests: list[Any] = []
+    saved_manifest_paths: list[str] = []
+    replay_receipts: list[Any] = []
 
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    ok = route_receipt_1.success and route_receipt_2.success and len(compiled_manifests) >= 1 and replay_hits == len(compiled_manifests)
+    if live_rows:
+        tmp_wal_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                prefix=".live_wal_",
+                suffix=".jsonl",
+                dir=str(skills_dir),
+                delete=False,
+            ) as tmp_fh:
+                tmp_wal_path = Path(tmp_fh.name)
+                for row in live_rows:
+                    tmp_fh.write(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n")
+            compiled_manifests = compiler.compile_from_wal(tmp_wal_path, version="1.0.0")
+        except Exception as exc:
+            compiled_manifests = []
+            compile_error = f"{exc.__class__.__name__}: {exc}"
+        finally:
+            if tmp_wal_path is not None:
+                try:
+                    tmp_wal_path.unlink()
+                except OSError:
+                    pass
+
+        for manifest in compiled_manifests:
+            out_path = skills_dir / f"{manifest.skill_id}.json"
+            _atomic_write_json(out_path, manifest.to_dict())
+            saved_manifest_paths.append(str(out_path))
+
+        executor = SkillExecutor(step_runner=_step_runner, receipt_log_path=exec_receipts_path)
+        for manifest in compiled_manifests:
+            replay_inputs: dict[str, Any] = {"target_name": "dogfood_replay"}
+            for row in live_rows:
+                wf_name = row.get("workflow_name")
+                if wf_name == manifest.workflow_name or wf_name == manifest.skill_id:
+                    row_inputs = row.get("inputs")
+                    if isinstance(row_inputs, dict):
+                        replay_inputs = dict(row_inputs)
+                    break
+            replay_receipts.append(executor.execute(manifest, replay_inputs))
+
+        replay_hits = sum(1 for r in replay_receipts if r.success and r.execution_mode == "system1_compiled")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        ok = (
+            route_receipt_1.success
+            and route_receipt_2.success
+            and len(compiled_manifests) >= 1
+            and replay_hits == len(compiled_manifests)
+            and compile_error is None
+        )
+        stage_evidence_class: EvidenceClass = "live_local_os_or_fs" if ok else "degraded"
+        stage_live_verified = bool(live_mode and ok)
+        mode_note = "" if live_mode else " (live_mode=False; live_verified suppressed)"
+        err_note = f" Error: {compile_error}." if compile_error else ""
+        provenance_summary = (
+            f"Compiled from {len(live_rows)} live_execution WAL trajectory row(s) in "
+            f"{', '.join(live_source_paths)} "
+            f"(sha256={', '.join(live_sha256s)}){mode_note}.{err_note}"
+        )
+        stage_artifacts = [
+            str(modality_receipts_path),
+            *live_source_paths,
+            str(exec_receipts_path),
+            *saved_manifest_paths,
+        ]
+    else:
+        # Write deterministic idempotent WAL trajectories (2 verified runs each)
+        wal_trajectories = [
+            WorkflowTrajectory(
+                trajectory_id="wal-hygiene-001",
+                workflow_name="public_hygiene_gate",
+                inputs={"target_name": "repo"},
+                steps=[
+                    TrajectoryStep(
+                        step_index=0,
+                        modality="cli_api",
+                        action="check_hygiene_presence",
+                        params={"target": "repo"},
+                        expected_exit_code=0,
+                        latency_ms=1.0,
+                        tokens_used=0,
+                    )
+                ],
+                outputs={"exit_code": 0, "status": "ok"},
+                verification=VerificationReceipt(
+                    verified=True,
+                    exit_code=0,
+                    assertions_passed=2,
+                    assertions_total=2,
+                    abstained=False,
+                    receipt_hash=hashlib.sha256(b"wal-hygiene-001").hexdigest(),
+                ),
+                source_tier="cli_api",
+                total_latency_ms=1.0,
+                total_tokens=0,
+                timestamp_utc=utc_now_iso(),
+            ),
+            WorkflowTrajectory(
+                trajectory_id="wal-hygiene-002",
+                workflow_name="public_hygiene_gate",
+                inputs={"target_name": "worktree"},
+                steps=[
+                    TrajectoryStep(
+                        step_index=0,
+                        modality="cli_api",
+                        action="check_hygiene_presence",
+                        params={"target": "worktree"},
+                        expected_exit_code=0,
+                        latency_ms=1.0,
+                        tokens_used=0,
+                    )
+                ],
+                outputs={"exit_code": 0, "status": "ok"},
+                verification=VerificationReceipt(
+                    verified=True,
+                    exit_code=0,
+                    assertions_passed=2,
+                    assertions_total=2,
+                    abstained=False,
+                    receipt_hash=hashlib.sha256(b"wal-hygiene-002").hexdigest(),
+                ),
+                source_tier="cli_api",
+                total_latency_ms=1.0,
+                total_tokens=0,
+                timestamp_utc=utc_now_iso(),
+            ),
+        ]
+        wal_text = "\n".join(json.dumps(t.to_dict(), sort_keys=True) for t in wal_trajectories) + "\n"
+        _atomic_write_text(synthetic_wal_path, wal_text)
+
+        compiled_manifests = compiler.compile_from_wal(synthetic_wal_path, version="1.0.0")
+
+        for manifest in compiled_manifests:
+            out_path = skills_dir / f"{manifest.skill_id}.json"
+            _atomic_write_json(out_path, manifest.to_dict())
+            saved_manifest_paths.append(str(out_path))
+
+        executor = SkillExecutor(step_runner=_step_runner, receipt_log_path=exec_receipts_path)
+        replay_receipts = [executor.execute(m, {"target_name": "dogfood_replay"}) for m in compiled_manifests]
+        replay_hits = sum(1 for r in replay_receipts if r.success and r.execution_mode == "system1_compiled")
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        ok = (
+            route_receipt_1.success
+            and route_receipt_2.success
+            and len(compiled_manifests) >= 1
+            and replay_hits == len(compiled_manifests)
+        )
+        stage_evidence_class = "synthetic_smoke"
+        stage_live_verified = False
+        provenance_summary = (
+            "No live_execution WAL rows found; used hardcoded synthetic fixtures "
+            f"(wal-hygiene-001/002) in {SYNTHETIC_WAL_FILENAME} only."
+        )
+        stage_artifacts = [
+            str(modality_receipts_path),
+            str(synthetic_wal_path),
+            str(exec_receipts_path),
+            *saved_manifest_paths,
+        ]
+
     return EngineStageReceipt(
         engine_id="modality_router_skill_compiler",
         stage_name="Modality Router & WAL Skill Compiler",
         status="ok" if ok else "degraded",
         unit_verified=bool(ok),
-        live_verified=bool(live_mode and ok),
+        live_verified=stage_live_verified,
         latency_ms=elapsed_ms,
         metrics={
             "modality_routes_ok": int(route_receipt_1.success) + int(route_receipt_2.success),
@@ -917,13 +1268,10 @@ def _run_stage_modality_and_skill_compiler(repo_root: Path, ops_dir: Path, live_
             "compiled_skill_ids": [m.skill_id for m in compiled_manifests],
             "replay_hits": replay_hits,
             "replay_total": len(replay_receipts),
+            "live_trajectory_count": len(live_rows),
+            "live_trajectory_sha256s": live_sha256s,
         },
-        artifacts=[
-            str(modality_receipts_path),
-            str(wal_path),
-            str(exec_receipts_path),
-            *saved_manifest_paths,
-        ],
+        artifacts=stage_artifacts,
         measured_benefit={
             "system1_skills_compiled": len(compiled_manifests),
             "system1_replay_hits": replay_hits,
@@ -934,6 +1282,10 @@ def _run_stage_modality_and_skill_compiler(repo_root: Path, ops_dir: Path, live_
             "assumptions": "Assumes 800 tokens saved per compiled System-1 replay replacing a System-2 checklist call.",
             "estimated_tokens_saved": replay_hits * 800,
         },
+        error=compile_error,
+        evidence_class=stage_evidence_class,
+        synthetic_smoke_ok=bool(ok),
+        provenance_summary=provenance_summary,
     )
 
 
@@ -1049,7 +1401,7 @@ def _run_stage_federated_tablets(ops_dir: Path, live_mode: bool) -> EngineStageR
         stage_name="Zero-Trust Federated Tablets Publisher & Verifier",
         status="ok" if ok else "degraded",
         unit_verified=bool(ok),
-        live_verified=bool(live_mode and ok),
+        live_verified=False,
         latency_ms=elapsed_ms,
         metrics={
             "exported_count": len(exported_paths),
@@ -1071,6 +1423,12 @@ def _run_stage_federated_tablets(ops_dir: Path, live_mode: bool) -> EngineStageR
             "assumptions": "Zero-trust signing and hygiene gating prevent unsafe cross-org knowledge propagation.",
             "estimated_bad_imports_prevented": 0,
         },
+        evidence_class="synthetic_smoke",
+        synthetic_smoke_ok=bool(ok),
+        provenance_summary=(
+            "Hardcoded in-process synthetic bundles signed with an ephemeral per-run HMAC key; "
+            "no external publisher or registry receipt."
+        ),
     )
 
 
@@ -1261,7 +1619,7 @@ def _run_stage_shadow_evolution(ops_dir: Path, live_mode: bool) -> EngineStageRe
         stage_name="Live Shadow-Evolution Cycle",
         status="ok" if ok else "degraded",
         unit_verified=bool(ok),
-        live_verified=bool(live_mode and ok and eval_receipt_a.returncode == 0 and eval_receipt_b.returncode == 0),
+        live_verified=False,
         latency_ms=elapsed_ms,
         metrics={
             "split_isolation_ok": iso_ok,
@@ -1293,6 +1651,12 @@ def _run_stage_shadow_evolution(ops_dir: Path, live_mode: bool) -> EngineStageRe
             "assumptions": "Deterministic held-out split smoke; real fleet ROI requires production wave telemetry.",
             "estimated_eval_regressions_blocked": len(rejected_ids),
         },
+        evidence_class="synthetic_smoke",
+        synthetic_smoke_ok=bool(ok),
+        provenance_summary=(
+            "Uses hardcoded synthetic paired outcomes (outcomes_a, outcomes_b) "
+            f"even when firewalled_subprocess_used={bool(live_mode)}."
+        ),
     )
 
 
@@ -1380,7 +1744,7 @@ def _run_stage_cul_pool(ops_dir: Path, live_mode: bool) -> EngineStageReceipt:
         stage_name="Authorized CUL Session Pool Host Verification",
         status="ok" if ok else "degraded",
         unit_verified=bool(ok),
-        live_verified=bool(live_mode and ok),
+        live_verified=False,
         latency_ms=elapsed_ms,
         metrics={
             "workers_leased": workers_leased,
@@ -1404,6 +1768,12 @@ def _run_stage_cul_pool(ops_dir: Path, live_mode: bool) -> EngineStageReceipt:
             "assumptions": "Control-plane smoke only; zero physical OS mouse/keyboard input or anti-bot activity.",
             "estimated_cursor_collisions_prevented": 1 if exclusive_contention_passed else 0,
         },
+        evidence_class="mock_only",
+        synthetic_smoke_ok=bool(ok),
+        provenance_summary=(
+            "driver_mode='isolated_control_plane_simulated'; "
+            "no physical OS input or live browser host receipt."
+        ),
     )
 
 
@@ -1416,6 +1786,8 @@ def _run_stage_safely(engine_id: str, stage_name: str, fn: Any) -> EngineStageRe
     t0 = time.perf_counter()
     try:
         return fn()
+    except SyntheticTheaterViolationError:
+        raise
     except Exception as exc:
         return EngineStageReceipt(
             engine_id=engine_id,
@@ -1425,6 +1797,9 @@ def _run_stage_safely(engine_id: str, stage_name: str, fn: Any) -> EngineStageRe
             live_verified=False,
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             error=f"{exc.__class__.__name__}: {exc}",
+            evidence_class="degraded",
+            synthetic_smoke_ok=False,
+            provenance_summary=f"Stage raised {exc.__class__.__name__}: {exc}",
         )
 
 
@@ -1475,6 +1850,9 @@ def run_self_host_dogfood_cycle(
         ),
     ]
 
+    for stage in stages:
+        validate_stage_honesty(stage)
+
     statuses = {s.status for s in stages}
     if "error" in statuses:
         overall_status = "error"
@@ -1504,8 +1882,11 @@ def run_self_host_dogfood_cycle(
         "implemented": True,
         "unit_verified": unit_verified,
         "live_verified": live_verified,
+        "synthetic_smoke_ok": all(s.synthetic_smoke_ok for s in stages),
+        "evidence_classes": {s.engine_id: s.evidence_class for s in stages},
         "merged": False,
         "notes": (
+            "Synthetic, mock, and degraded stages never report live_verified=True. "
             "CUL built-in drivers execute in isolated control-plane simulated mode "
             "(no physical OS input). Shadow evolution promotes/rejects strictly by "
             "deterministic held-out rubric."
@@ -1526,6 +1907,9 @@ def run_self_host_dogfood_cycle(
         stages=stages,
         honesty_ladder=honesty_ladder,
     )
+
+
+run_dogfood = run_self_host_dogfood_cycle
 
 
 # ---------------------------------------------------------------------------

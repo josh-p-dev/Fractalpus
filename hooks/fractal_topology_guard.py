@@ -112,14 +112,14 @@ _NON_EXEC_PREFIXES: tuple[str, ...] = (
 )
 _PYTEST_MOD_PREFIX_RE = re.compile(r"^(?:python3?|py)\s+(?:-\S+\s+)*-m\s+pytest\b", re.IGNORECASE)
 _ORG_BUS_CMD_RE = re.compile(
-    r"(?:org_bus\.py\b|\bfractalpus\s+bus\b|-m\s+scripts\.org_bus\b|-m\s+fractalpus(?:\.cli)?\s+bus\b)",
+    r"(?:org_bus\.py\b|\bfractalpus\s+bus\b|fractalpus_cli\.py[\"']?\s+bus\b|-m\s+scripts\.org_bus\b|-m\s+fractalpus(?:\.cli)?\s+bus\b)",
     re.IGNORECASE,
 )
 _BUS_LAUNCH_SUBCMD_RE = re.compile(r"\blaunch(?:-[a-z0-9]+)?\b", re.IGNORECASE)
 _ROTATE_SHIFT_RE = re.compile(r"(?:\brotate-shift\b|--rotate-shift\b)", re.IGNORECASE)
 _LAUNCH_SNIPER_RE = re.compile(r"\blaunch-sniper\b", re.IGNORECASE)
 _BUS_CONTROL_SUBCMD_RE = re.compile(
-    r"\b(?:launch(?:-[a-z0-9]+)?|status|watch|validate|retire|rotate-shift)\b",
+    r"\b(?:launch(?:-[a-z0-9]+)?|status|watch|validate|retire|rotate-shift|rebind|prune-cards|audit-worktrees)\b",
     re.IGNORECASE,
 )
 _PROMPT_LEVEL_CONTRACT_RE = re.compile(
@@ -299,9 +299,12 @@ def _load_topology(ws_root: Path | None) -> dict[str, Any]:
         "max_parallel_l3_per_l2",
         "max_subagents_per_l3",
     ):
+        has_key = int_key in raw or int_key in raw_cfg_topo
         val = raw.get(int_key) if int_key in raw else raw_cfg_topo.get(int_key)
-        if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
-            merged[int_key] = val
+        if has_key and val is None:
+            merged[int_key] = None
+        elif isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            merged[int_key] = None if val == 0 else val
     raw_soft = raw_cfg_topo.get("l2_direct_edit_soft_limit")
     if isinstance(raw_soft, int) and not isinstance(raw_soft, bool) and raw_soft >= 0:
         merged["l2_direct_edit_soft_limit"] = raw_soft
@@ -822,14 +825,48 @@ def _is_non_exec_segment(stripped: str) -> bool:
     return False
 
 
+def _normalize_line_continuations(cmd_text: str) -> str:
+    """Join POSIX (``\\``) and PowerShell (`` ` ``) line continuations without inserting whitespace."""
+    if not cmd_text:
+        return ""
+    return re.sub(r"[`\\][ \t]*\r?\n", "", cmd_text)
+
+
+def _strip_unquoted_shell_comment(segment: str) -> str:
+    """Strip an unquoted `# ...` comment from a single shell command segment."""
+    if not segment or "#" not in segment:
+        return segment
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(segment):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if ch == "#" and not in_single and not in_double:
+            if idx == 0 or segment[idx - 1].isspace():
+                return segment[:idx].rstrip()
+    return segment
+
+
 def _iter_bus_launch_level_values(cmd_text: str) -> list[str]:
     """Extract `--level` argument values from `org_bus.py` / `fractalpus bus` launch segments."""
     if not cmd_text:
         return []
+    cmd_text = _normalize_line_continuations(cmd_text)
     scalar_vars, array_vars = _parse_ps_variables(cmd_text)
     values: list[str] = []
     for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
-        stripped = seg.strip()
+        stripped = _strip_unquoted_shell_comment(seg.strip())
         if not stripped or _is_non_exec_segment(stripped):
             continue
         if not _ORG_BUS_CMD_RE.search(stripped):
@@ -872,10 +909,11 @@ def _iter_bus_launch_events(cmd_text: str) -> list[dict[str, Any]]:
     """Extract launch/rotate-shift events (subcmd, level values, flags) from `org_bus` segments."""
     if not cmd_text:
         return []
+    cmd_text = _normalize_line_continuations(cmd_text)
     scalar_vars, array_vars = _parse_ps_variables(cmd_text)
     events: list[dict[str, Any]] = []
     for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
-        stripped = seg.strip()
+        stripped = _strip_unquoted_shell_comment(seg.strip())
         if not stripped or _is_non_exec_segment(stripped):
             continue
         if not _ORG_BUS_CMD_RE.search(stripped):
@@ -888,6 +926,8 @@ def _iter_bus_launch_events(cmd_text: str) -> list[dict[str, Any]]:
         matched_subcmd = ""
         is_rotate = False
         is_sniper = False
+        is_help = False
+        has_manifest = False
         levels: list[str] = []
         seen_levels: set[str] = set()
         for cand in candidates:
@@ -901,6 +941,14 @@ def _iter_bus_launch_events(cmd_text: str) -> list[dict[str, Any]]:
                 is_rotate = True
             if _LAUNCH_SNIPER_RE.search(cand):
                 is_sniper = True
+            if re.search(r"(?:^|\s)(?:--help|-h)(?:\s|$)", cand):
+                is_help = True
+            if re.search(
+                r"(?:^|\s)--manifest(?:=|\s+)(?:\"[^\"]+\"|'[^']+'|[^\s;|&\"'-][^\s;|&]*)",
+                cand,
+                re.IGNORECASE,
+            ):
+                has_manifest = True
             for match in _LEVEL_FLAG_RE.finditer(cand):
                 raw_val = match.group("val").strip().strip("\"'")
                 if not raw_val:
@@ -919,6 +967,8 @@ def _iter_bus_launch_events(cmd_text: str) -> list[dict[str, Any]]:
                 "levels": levels,
                 "is_rotate": is_rotate,
                 "is_sniper": is_sniper,
+                "is_help": is_help,
+                "has_manifest": has_manifest,
             })
     return events
 
@@ -1023,10 +1073,11 @@ def _is_exempt_bus_control_cmd(cmd_text: str) -> bool:
     """Return True if all non-empty non-comment segments are exempt org_bus control commands."""
     if not cmd_text or not cmd_text.strip():
         return False
+    cmd_text = _normalize_line_continuations(cmd_text)
     saw_bus = False
     for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
-        stripped = seg.strip()
-        if not stripped or stripped.startswith("#"):
+        stripped = _strip_unquoted_shell_comment(seg.strip())
+        if not stripped:
             continue
         if _ORG_BUS_CMD_RE.search(stripped) and _BUS_CONTROL_SUBCMD_RE.search(stripped):
             saw_bus = True
@@ -1041,15 +1092,17 @@ def _count_launch_one_calls(cmd_text: str) -> int:
 
 
 def _is_legal_child_launch(caller_level: str, cmd_text: str) -> bool:
-    """Return True if `cmd_text` launches a legal direct child (`L1->L2` or `L2->L3` or `launch-sniper`)."""
+    """Return True if `cmd_text` launches a legal direct child (`L1->L2`, `L2->L3`, `launch-sniper`, or `launch --manifest`)."""
     caller = _normalize_level(caller_level)
     expected_num = 2 if caller == "L1" else (3 if caller == "L2" else None)
     if expected_num is None:
         return False
     for ev in _iter_bus_launch_events(cmd_text):
-        if ev["is_rotate"]:
+        if ev["is_rotate"] or ev.get("is_help"):
             continue
         if ev["is_sniper"] and not ev["levels"]:
+            return True
+        if ev["subcmd"] == "launch" and not ev["levels"] and ev.get("has_manifest"):
             return True
         for raw_val in ev["levels"]:
             m = _DEPTH_LEVEL_RE.match(raw_val)
@@ -1553,12 +1606,32 @@ def _resolve_shift_card_dict(payload: dict[str, Any], ws_root: Path | None) -> d
 
 
 def _resolve_sniper_context(payload: dict[str, Any], ws_root: Path | None) -> tuple[bool, list[str]]:
-    """Return `(is_sniper, sniper_files)` from payload and/or shift card."""
+    """Return `(is_sniper, sniper_files)` from payload and/or shift card.
+
+    Recognizes explicit `sniper: true` as well as `role == "sniper"` (or
+    `composable_role == "sniper"`, case-insensitive). An explicit
+    `payload["sniper"] is False` override always disables sniper mode.
+    """
     if payload.get("sniper") is False:
         return False, []
     card = _resolve_shift_card_dict(payload, ws_root)
-    is_sniper = payload.get("sniper") is True or (
-        payload.get("sniper") is None and isinstance(card, dict) and card.get("sniper") is True
+    payload_role = str(payload.get("role") or "").strip().lower()
+    payload_comp_role = str(payload.get("composable_role") or "").strip().lower()
+    card_role = str(card.get("role") or "").strip().lower() if isinstance(card, dict) else ""
+    card_comp_role = str(card.get("composable_role") or "").strip().lower() if isinstance(card, dict) else ""
+    is_sniper = (
+        payload.get("sniper") is True
+        or payload_role == "sniper"
+        or payload_comp_role == "sniper"
+        or (
+            payload.get("sniper") is None
+            and isinstance(card, dict)
+            and (
+                card.get("sniper") is True
+                or card_role == "sniper"
+                or card_comp_role == "sniper"
+            )
+        )
     )
     if not is_sniper:
         return False, []
@@ -1572,7 +1645,7 @@ def _resolve_sniper_context(payload: dict[str, Any], ws_root: Path | None) -> tu
 
 
 def _resolve_is_sniper(payload: dict[str, Any], ws_root: Path | None) -> bool:
-    """Return True if payload or caller's shift card sets `\"sniper\": true`."""
+    """Return True if payload or caller's shift card indicates sniper mode."""
     is_sniper, _ = _resolve_sniper_context(payload, ws_root)
     return is_sniper
 
@@ -1662,6 +1735,21 @@ def _build_pre_invocation_pulse(level: str, pulse_msg: str = "") -> str:
     return f"{base} | {clean_pulse}" if clean_pulse else base
 
 
+def _format_fanout_cap(val: Any) -> str:
+    """Format a fan-out width cap where `0`/`None` means unbounded (physics-bounded)."""
+    if val is None or (isinstance(val, int) and not isinstance(val, bool) and val <= 0):
+        return "unbounded (physics-bounded)"
+    return str(val)
+
+
+def _format_max_suffix(val: Any, unit: str = "") -> str:
+    """Format a parenthetical cap suffix without ever emitting `max 0` or `max None`."""
+    if val is None or (isinstance(val, int) and not isinstance(val, bool) and val <= 0):
+        return "(physics-bounded by disjointness & host/budget backpressure)"
+    tail = f" {unit}" if unit else ""
+    return f"(max {val}{tail})"
+
+
 def _build_l2_strict_swarm_add_block_message(topo: dict[str, Any]) -> str:
     max_l3 = topo.get("max_parallel_l3_per_l2", 4)
     return (
@@ -1670,7 +1758,7 @@ def _build_l2_strict_swarm_add_block_message(topo: dict[str, Any]) -> str:
         "Launch an independent Mode A top-level L3 conversation instead:\n"
         "  fractalpus bus launch-one --level L3 --role builder --auto-role-layer "
         '--slot <slot> --title "<title>" --epic <N> --issue <M> --brief-file <brief.md> --output-dir <dir> '
-        f"(max {max_l3} per L2)\n"
+        f"{_format_max_suffix(max_l3, 'per L2')}\n"
         "`invoke_subagent` remains available for read-only lookups."
     )
 
@@ -1683,7 +1771,7 @@ def _build_l2_soft_limit_zero_block_message(target: str, topo: dict[str, Any]) -
         "Delegate ALL product edits via Mode A top-level L3:\n"
         "  fractalpus bus launch-one --level L3 --role builder --auto-role-layer "
         '--slot <slot> --title "<title>" --epic <N> --issue <M> --brief-file <brief.md> --output-dir <dir> '
-        f"(max {max_l3} per L2)"
+        f"{_format_max_suffix(max_l3, 'per L2')}"
     )
 
 
@@ -1960,8 +2048,8 @@ def _build_l2_pre_invocation_reminder(topo: dict[str, Any]) -> str:
     return (
         "[FRACTAL-TOPOLOGY GUARD] L2->L3 Decomposition Contract:\n"
         f"- Sniper escape hatch: 1-file single-concern edit (< {soft} files) may stay direct at L2.\n"
-        f'- Mode B (atomic subagents): >= {soft} files or >= 2 concerns -> `invoke_subagent` / `swarm{{action:"add"}}` (max {max_sub} per L3).\n'
-        f"- Mode A (independent L3): >= 5 files or deep slices -> `fractalpus bus launch-one --level L3 ...` (max {max_l3} per L2). "
+        f'- Mode B (atomic subagents): >= {soft} files or >= 2 concerns -> `invoke_subagent` / `swarm{{action:"add"}}` {_format_max_suffix(max_sub, "per L3")}.\n'
+        f"- Mode A (independent L3): >= 5 files or deep slices -> `fractalpus bus launch-one --level L3 ...` {_format_max_suffix(max_l3, 'per L2')}. "
         "Mandatory read-only verifier separation (builder never grades own homework)."
     )
 
@@ -1975,7 +2063,7 @@ def _build_l2_pending_nudge(state: dict[str, Any], topo: dict[str, Any]) -> str:
         f"(files={len(files)}: {', '.join(files[:5])}; concerns={', '.join(buckets) or 'none'}; l3_delegations=0).\n"
         f"Mode A (deep / >=5-file slice): fractalpus bus launch-one --level L3 "
         f"--role builder --auto-role-layer --slot <slot> --title \"<title>\" --epic <N> --issue <M> "
-        f"--brief-file <brief.md> --output-dir <dir> (max {max_l3})\n"
+        f"--brief-file <brief.md> --output-dir <dir> {_format_max_suffix(max_l3)}\n"
         'Mode B (2-4 files / orthogonal concerns): `invoke_subagent` or `swarm{action:"add", '
         'workspace:"inherit", name:"l3-impl|l3-test|l3-docs|l3-verifier", ...}`\n'
         "Independent verifier rule: spawn a read-only `verifier` / `skeptic` subagent — the builder never grades its own homework."
@@ -2040,9 +2128,10 @@ def build_guard_message(
     )
     why = (
         "Why: isolated context windows, zero context rot, independent /swarm boards, "
-        f"and true massive L0 -> L1 -> L2 -> worker parallelism "
-        f"(live fan-out budgets: max_parallel_l1={max_l1}, "
-        f"max_parallel_l2_per_l1={max_l2}, max_workers_per_l2={max_w})."
+        "and physics-bounded parallelism (by disjointness & host/budget backpressure; "
+        f"fan-out budgets: max_parallel_l1={_format_fanout_cap(max_l1)}, "
+        f"max_parallel_l2_per_l1={_format_fanout_cap(max_l2)}, "
+        f"max_workers_per_l2={_format_fanout_cap(max_w)})."
     )
     if violation_kind == "reminder":
         return (
@@ -2803,6 +2892,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 track_unbranched = (
                     (level == "L1" or (level == "L2" and not is_l2_sniper))
                     and not is_exempt_bus
+                    and not is_child_launch
                 )
                 if n_launch_one > 0 or is_child_launch or l2_is_del or track_unbranched:
                     def _update_cmd_state(st: dict[str, Any]) -> tuple[bool, tuple[str | None, str]]:

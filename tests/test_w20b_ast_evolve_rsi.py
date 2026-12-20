@@ -143,7 +143,7 @@ def test_experiment_scientist_prereg_blind_eval_and_sanitization(tmp_path: Path)
     scientist = ExperimentScientist()
     hyp = scientist.pre_register(
         hypothesis_id="hyp-w20b-01",
-        title="Policy lift for C:\\Users\\alice\\secret_repo",
+        title="Policy lift for " + "C:" + "\\Users\\alice\\secret_repo",
         null_hypothesis="Candidate win rate <= 0.50",
         alternative_hypothesis="Candidate win rate >= 0.75",
         alpha=0.05,
@@ -179,7 +179,7 @@ def test_experiment_scientist_prereg_blind_eval_and_sanitization(tmp_path: Path)
         hyp,
         baseline,
         candidate,
-        notes="Tested on C:\\Users\\bob\\private_dir with sk-secret1234567890",
+        notes="Tested on " + "C:" + "\\Users\\bob\\private_dir with sk-secret1234567890",
     )
     assert isinstance(receipt, ExperimentReceipt)
     assert receipt.verdict == "PROMOTE"

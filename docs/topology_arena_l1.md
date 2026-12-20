@@ -14,9 +14,9 @@ Topology Arena L-1 evaluates whether structured multi-agent coordination earns i
 | --- | --- |
 | **Matched `(B_tok, B_time, B_tool)` budget** | Every arm operates under the identical `BudgetSpec(max_tokens: int = 24000, max_wall_clock_s: float = 120.0, max_tool_calls: int = 40)`. |
 | **Zero budget leakage** | `BudgetUsage(tokens_used: int, wall_clock_s: float, tool_calls: int, coordination_tokens: int, verifier_tokens: int)` enforces `tokens_used <= max_tokens`, `wall_clock_s <= max_wall_clock_s`, and `tool_calls <= max_tool_calls`. All coordinator overhead, retries, and verification passes are charged directly to the arm's budget. |
-| **Topology-blind external evaluator** | Scoring executes behind an out-of-process deterministic oracle boundary that observes only final task artifacts, never the arm's internal topology or debate trace. |
+| **Topology-blind oracle evaluator** | In-process scoring reads only the task's `oracle_spec` checklist and final submission fields, ignoring arm/topology metadata. (This synthetic harness does not run an out-of-process sandbox.) |
 | **Honesty Ladder separation** | Claims strictly distinguish `Intended`, `Implemented`, `Tested`, `Merged`, and `Verified Live`. A passing `--self-test` synthetic run confirms harness invariants and statistical wiring—it is **not** a live multi-model benchmark result. |
-| **Negative results published verbatim** | Arms that lose to `matched_budget_best_of_n` or `strong_single_agent` are reported with exact deltas, confidence intervals, and `coordination_tax_dominated` flags—never suppressed or softened. |
+| **Negative results published verbatim** | Multi-agent arms are gated against `matched_budget_best_of_n` (with `strong_single_agent` reported alongside as `single_agent_reference`), publishing exact deltas, confidence intervals, and `coordination_tax_dominated` flags—never suppressed or softened. |
 
 ---
 
@@ -105,8 +105,8 @@ All comparisons pair each arm against `matched_budget_best_of_n` on the exact sa
 | Function | Signature | Behavior |
 | --- | --- | --- |
 | `mcnemar_exact_p_value` | `(b: int, c: int) -> float` | Exact two-sided binomial McNemar test on discordant outcome pairs `(b, c)`. |
-| `paired_bootstrap_ci` | `(arm_outcomes: Sequence[int], baseline_outcomes: Sequence[int], seed: int = 42, n_resamples: int = 2000) -> dict` | Returns `{"delta", "ci_low", "ci_high", "p_value"}` from seeded paired bootstrap resampling. |
-| `evaluate_kill_pivot` | `(arm_outcomes, baseline_outcomes, min_delta=0.05, alpha=0.05, seed=42) -> dict` | Sets `coordination_tax_dominated = True` (`status = "coordination_tax_dominated"`) whenever a multi-agent arm fails to beat `matched_budget_best_of_n` by `>= +0.05` Pass@1 with `p < 0.05` under both exact McNemar and paired bootstrap checks. |
+| `paired_bootstrap_ci` | `(arm_outcomes: Sequence[int], baseline_outcomes: Sequence[int], seed: int = 42, n_resamples: int = 2000) -> dict` | Returns `{"delta", "ci_low", "ci_high", "p_value"}`: percentile 95% CI from seeded paired bootstrap resampling and two-sided null-calibrated paired sign-flip `p_value`. |
+| `evaluate_kill_pivot` | `(arm_outcomes, baseline_outcomes, min_delta=0.05, alpha=0.05, seed=42) -> dict` | Sets `coordination_tax_dominated = True` (`status = "coordination_tax_dominated"`) whenever a multi-agent arm fails to beat `matched_budget_best_of_n` by `>= +0.05` Pass@1 (full float precision) with `p < 0.05` under both exact McNemar and null-calibrated paired sign-flip checks. |
 
 ---
 
@@ -120,7 +120,7 @@ The calibrator benchmarks scoring and aggregation rules for multi-agent peer rev
 | --- | --- | --- |
 | `compute_brier_score` | `(predicted_prob: float, outcome: bool \| int \| float) -> float` | Computes `(p - y)^2` rounded to 6 decimals, aligned with `scripts/jev_gates.py:861-870` (ledger integration via `log_brier_calibration` at `scripts/jev_gates.py:873-907`). |
 | `compute_bts_scores` | `(reports: Sequence[int], predictions: Sequence[float], alpha: float = 1.0) -> list[float]` | Prelec (2004) Bayesian Truth Serum information score plus prediction score. |
-| `run_peer_audit_benchmark` | `(seed: int = 42, n_items: int = 60) -> dict` | Evaluates all four aggregation modes across all four reviewer archetypes and defect classes. |
+| `run_peer_audit_benchmark` | `(seed: int = 42, n_items: int = 60) -> dict` | Fits reviewer weights on an independent seeded calibration cohort, then evaluates all four aggregation modes on identical reviewer observations in a disjoint held-out evaluation cohort plus a separate `correlated_raw_bts_scenario`. |
 
 ### Defect Taxonomy, Archetypes & Aggregation Modes
 
@@ -151,7 +151,7 @@ python -B benchmarks/topology_arena_l1.py --self-test --json [--seed 42] [--task
 
 **Exit behavior:** Exits `0` when all self-test invariants pass; emits strictly valid JSON with `allow_nan=False`.
 
-### Top-Level JSON Keys (12 Total)
+### Top-Level JSON Keys (13 Total for `--self-test`)
 
 | # | Key | Contents |
 | --- | --- | --- |
@@ -161,9 +161,10 @@ python -B benchmarks/topology_arena_l1.py --self-test --json [--seed 42] [--task
 | 4 | `budget_spec` | Matched `BudgetSpec` values (`max_tokens`, `max_wall_clock_s`, `max_tool_calls`). |
 | 5 | `topologies` | Tuple/list of the 5 `TOPOLOGIES`. |
 | 6 | `arm_ids` | Tuple/list of the 6 `ARM_IDS`. |
-| 7 | `regimes` | Regime metadata (`R1`, `R2`, `R3`) and expected profiles. |
+| 7 | `regimes` | Mapping of regime codes (`R1`, `R2`, `R3`) to label strings (`embarrassingly_parallel`, `tightly_coupled_sequential`, `adversarial_ambiguous`). |
 | 8 | `arena_results` | Per-regime, per-arm outcome metrics and `BudgetUsage` accounting. |
-| 9 | `kill_pivot_summary` | Exact McNemar, paired bootstrap CI, and `coordination_tax_dominated` verdicts per arm vs. `matched_budget_best_of_n`. |
+| 9 | `kill_pivot_summary` | Exact McNemar, paired bootstrap CI, null-calibrated paired sign-flip p-value, and `coordination_tax_dominated` verdicts per multi-agent arm vs. `matched_budget_best_of_n`. |
 | 10 | `regime_router` | `select_topology_for_regime` mappings and `compute_dynamic_width` verification checks. |
-| 11 | `peer_audit_calibration` | `run_peer_audit_benchmark` results across all 4 modes, 4 archetypes, and `correlated_same_family_breaks_raw_bts`. |
-| 12 | `self_test_passed` | Boolean indicating all deterministic self-test invariants passed. |
+| 11 | `peer_audit_calibration` | `run_peer_audit_benchmark` results: independent calibration cohort weights, held-out metrics across all 4 modes on identical observations, separate `correlated_raw_bts_scenario`, and `correlated_same_family_breaks_raw_bts`. |
+| 12 | `self_test_checks` | Dictionary mapping each self-test invariant name to its boolean pass/fail result (emitted under `--self-test`). |
+| 13 | `self_test_passed` | Boolean indicating all deterministic self-test invariants passed (emitted under `--self-test`). |

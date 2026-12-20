@@ -24,6 +24,7 @@ from benchmarks.topology_arena_l1 import (  # noqa: E402
     TOPOLOGIES,
     BudgetSpec,
     BudgetUsage,
+    _run_arm_on_task,
     compute_brier_score,
     compute_bts_scores,
     compute_dynamic_width,
@@ -137,6 +138,18 @@ def test_tight_budget_truncates_cleanly_without_leakage() -> None:
             total_truncated += metrics["truncated_count"]
 
     assert total_truncated > 0
+
+
+def test_truncated_execution_rejected_with_zero_score() -> None:
+    task = generate_regime_tasks("R1", n_tasks=1, seed=42)[0]
+    budget = BudgetSpec(max_tool_calls=14)
+    run = _run_arm_on_task("fractalpus_4tier", task, budget, seed=42)
+    assert run["completed"] is False
+    assert run["truncated"] is True
+    assert run["budget_usage"]["verifier_tokens"] == 0
+    assert run["passed"] is False
+    assert run["score"] == 0.0
+    assert run["failure_reason"] == "budget_truncated"
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +332,21 @@ def test_paired_bootstrap_ci() -> None:
         paired_bootstrap_ci([1, 0], [0, 1], n_resamples=-5)
 
 
+def test_paired_bootstrap_singleton_is_null_calibrated() -> None:
+    singleton = paired_bootstrap_ci([1], [0], seed=42, n_resamples=2000)
+    assert singleton["delta"] == 1.0
+    assert singleton["p_value"] == 1.0
+
+
+def test_evaluate_kill_pivot_full_precision_threshold() -> None:
+    # 6/9 = 0.6666666666... < 0.6666669, must NOT pass due to rounding to 0.666667.
+    arm = [1] * 6 + [0] * 3
+    base = [0] * 9
+    res = evaluate_kill_pivot(arm, base, min_delta=0.6666669, alpha=0.05, seed=42)
+    assert res["coordination_tax_dominated"] is True
+    assert res["status"] == "coordination_tax_dominated"
+
+
 def test_evaluate_kill_pivot() -> None:
     # Null A/A sequence -> coordination_tax_dominated.
     seq = [1, 0, 1, 0, 1, 1, 0, 0] * 4
@@ -450,7 +478,9 @@ def test_compute_bts_scores() -> None:
 def test_run_peer_audit_benchmark() -> None:
     res = run_peer_audit_benchmark(seed=42, n_items=60)
     assert res["passed"] is True
+    assert res["calibration_cohort_size"] == 60
     assert res["correlated_same_family_breaks_raw_bts"] is True
+    assert res["correlated_raw_bts_scenario"]["f1"] < res["modes"]["bts_brier_calibrated"]["f1"]
 
     weights = res["reviewer_weights"]
     cal_w = weights["calibrated_cross_family"]
@@ -487,7 +517,7 @@ def test_cli_self_test_json_contract() -> None:
     assert proc.returncode == 0, f"stderr={proc.stderr!r}\nstdout={proc.stdout[:500]!r}"
 
     payload = json.loads(proc.stdout, parse_constant=_reject_non_finite_json)
-    required_keys = {
+    expected_keys = {
         "schema_version",
         "seed",
         "tasks_per_regime",
@@ -499,7 +529,8 @@ def test_cli_self_test_json_contract() -> None:
         "kill_pivot_summary",
         "regime_router",
         "peer_audit_calibration",
+        "self_test_checks",
         "self_test_passed",
     }
-    assert required_keys.issubset(payload.keys())
+    assert set(payload.keys()) == expected_keys
     assert payload["self_test_passed"] is True

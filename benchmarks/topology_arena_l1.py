@@ -3,7 +3,7 @@
 Pure Python 3.10+ standard library, zero third-party dependencies, cross-OS.
 Evaluates five competing organizational topologies (six evaluated arms) across
 three stratified task regimes under strict zero-leakage (token, wall-clock,
-tool-call) budgets with an independent topology-blind evaluator, exact McNemar
+tool-call) budgets with an in-process topology-blind oracle evaluator, exact McNemar
 and paired bootstrap Kill/Pivot gates, dynamic physics-driven width scaling,
 and a Prelec BTS + Brier peer-audit calibration benchmark.
 """
@@ -683,13 +683,20 @@ def _run_arm_on_task(
 
     usage.assert_within(budget)
 
-    submission: dict[str, Any] = {
-        "task_id": task["task_id"],
-        "solved_slices": solved_slices,
-        "resolved_edge_cases": sorted(resolved_edges),
-        "artifact_digest": _artifact_digest(task["task_id"], solved_slices, resolved_edges),
-    }
-    eval_result = evaluate_submission_blind(task["oracle_spec"], submission)
+    if not completed or truncated:
+        eval_result = {
+            "passed": False,
+            "score": 0.0,
+            "failure_reason": "budget_truncated",
+        }
+    else:
+        submission: dict[str, Any] = {
+            "task_id": task["task_id"],
+            "solved_slices": solved_slices,
+            "resolved_edge_cases": sorted(resolved_edges),
+            "artifact_digest": _artifact_digest(task["task_id"], solved_slices, resolved_edges),
+        }
+        eval_result = evaluate_submission_blind(task["oracle_spec"], submission)
     return {
         "task_id": task["task_id"],
         "regime": regime,
@@ -737,13 +744,51 @@ def mcnemar_exact_p_value(b: int, c: int) -> float:
     return float(min(1.0, max(0.0, 2.0 * tail)))
 
 
+def _paired_sign_flip_p_value(
+    diffs: Sequence[int | float],
+    *,
+    seed: int = 42,
+    n_resamples: int = 2000,
+) -> float:
+    """Two-sided null-calibrated paired sign-flip randomization p-value.
+
+    Uses exact enumeration for n <= 12 non-zero differences (so a single pair
+    yields p = 1.0) and seeded Monte Carlo sign flips for larger n.
+    """
+    nonzero = [d for d in diffs if d != 0]
+    m = len(nonzero)
+    if m == 0:
+        return 1.0
+    obs = abs(sum(nonzero))
+    tol = 1e-12
+    if m <= 12:
+        total = 1 << m
+        extreme = 0
+        for mask in range(total):
+            s = 0.0
+            for idx, val in enumerate(nonzero):
+                s += val if (mask >> idx) & 1 else -val
+            if abs(s) >= obs - tol:
+                extreme += 1
+        return float(min(1.0, max(0.0, extreme / total)))
+    rng = random.Random(seed)
+    extreme = 0
+    for _ in range(n_resamples):
+        s = 0.0
+        for val in nonzero:
+            s += val if rng.getrandbits(1) else -val
+        if abs(s) >= obs - tol:
+            extreme += 1
+    return float(min(1.0, max(0.0, (extreme + 1) / (n_resamples + 1))))
+
+
 def paired_bootstrap_ci(
     arm_outcomes: Sequence[int],
     baseline_outcomes: Sequence[int],
     seed: int = 42,
     n_resamples: int = 2000,
 ) -> dict[str, float]:
-    """Compute paired bootstrap mean delta, 95% CI, and two-sided p-value."""
+    """Compute paired mean delta, bootstrap 95% CI, and null-calibrated two-sided p-value."""
     arm = [int(x) for x in arm_outcomes]
     base = [int(x) for x in baseline_outcomes]
     if not arm or len(arm) != len(base):
@@ -762,24 +807,15 @@ def paired_bootstrap_ci(
         }
     rng = random.Random(seed)
     means: list[float] = []
-    le_zero = 0
-    ge_zero = 0
     for _ in range(n_resamples):
         total = 0
         for _ in range(n):
             total += diffs[rng.randrange(n)]
-        m = total / n
-        means.append(m)
-        if m <= 0.0:
-            le_zero += 1
-        if m >= 0.0:
-            ge_zero += 1
+        means.append(total / n)
     means.sort()
     low_idx = int(0.025 * (n_resamples - 1))
     high_idx = int(0.975 * (n_resamples - 1))
-    frac_le = (le_zero + 1) / (n_resamples + 1)
-    frac_ge = (ge_zero + 1) / (n_resamples + 1)
-    p_value = min(1.0, max(0.0, 2.0 * min(frac_le, frac_ge)))
+    p_value = _paired_sign_flip_p_value(diffs, seed=seed, n_resamples=n_resamples)
     return {
         "delta": round(float(delta), 6),
         "ci_low": round(float(means[low_idx]), 6),
@@ -800,15 +836,16 @@ def evaluate_kill_pivot(
     base = [1 if int(x) else 0 for x in baseline_outcomes]
     if not arm or len(arm) != len(base):
         raise ValueError("arm_outcomes and baseline_outcomes must be non-empty and equal length")
-    b = sum(1 for a, r in zip(arm, base) if a == 1 and r == 0)
-    c = sum(1 for a, r in zip(arm, base) if a == 0 and r == 1)
+    diffs = [a - r for a, r in zip(arm, base)]
+    raw_delta = sum(diffs) / len(diffs)
+    b = sum(1 for d in diffs if d == 1)
+    c = sum(1 for d in diffs if d == -1)
     mcnemar_p = mcnemar_exact_p_value(b, c)
     bootstrap = paired_bootstrap_ci(arm, base, seed=seed)
-    delta = float(bootstrap["delta"])
-    bootstrap_p = float(bootstrap["p_value"])
-    dominated = (delta < min_delta) or (mcnemar_p >= alpha) or (bootstrap_p >= alpha)
+    bootstrap_p_raw = _paired_sign_flip_p_value(diffs, seed=seed, n_resamples=2000)
+    dominated = (raw_delta < min_delta) or (mcnemar_p >= alpha) or (bootstrap_p_raw >= alpha)
     return {
-        "delta": round(delta, 6),
+        "delta": round(raw_delta, 6),
         "min_delta": round(float(min_delta), 6),
         "alpha": round(float(alpha), 6),
         "b": b,
@@ -817,7 +854,7 @@ def evaluate_kill_pivot(
         "bootstrap": bootstrap,
         "ci_low": bootstrap["ci_low"],
         "ci_high": bootstrap["ci_high"],
-        "bootstrap_p_value": round(bootstrap_p, 6),
+        "bootstrap_p_value": round(bootstrap_p_raw, 6),
         "coordination_tax_dominated": bool(dominated),
         "status": "coordination_tax_dominated" if dominated else "validated",
     }
@@ -1025,19 +1062,18 @@ def _simulate_reviewer(
     return report, round(prob, 6), round(peer_pred, 6)
 
 
-def run_peer_audit_benchmark(seed: int = 42, n_items: int = 60) -> dict[str, Any]:
-    """Compare unscored majority, raw BTS vote, Brier, and BTS+Brier calibration."""
-    if isinstance(n_items, bool) or not isinstance(n_items, int) or n_items < 12:
-        raise ValueError("n_items must be an integer >= 12")
-    rng = _derive_rng(seed, "peer_audit")
-    archetypes = (
-        "calibrated_cross_family",
-        "correlated_same_family",
-        "rubber_stamper",
-        "nitpicker",
-    )
-
-    # Stratified defect injection: P0, P1, P2, clean.
+def _generate_peer_audit_cohort(
+    rng: random.Random,
+    n_items: int,
+    archetypes: tuple[str, ...],
+) -> tuple[
+    list[int],
+    dict[str, int],
+    dict[str, list[tuple[int, float, float]]],
+    list[list[int]],
+    list[list[float]],
+]:
+    """Generate a stratified peer-audit cohort with 4 primary archetypes + correlated cohort."""
     defect_types: list[str] = []
     n_p0 = max(1, int(round(0.20 * n_items)))
     n_p1 = max(1, int(round(0.20 * n_items)))
@@ -1050,9 +1086,7 @@ def run_peer_audit_benchmark(seed: int = 42, n_items: int = 60) -> dict[str, Any
     rng.shuffle(defect_types)
     labels = [0 if dt == "clean" else 1 for dt in defect_types]
 
-    # Collect per-item reviewer observations across the 4 primary archetypes.
     obs_by_arch: dict[str, list[tuple[int, float, float]]] = {a: [] for a in archetypes}
-    # Separate correlated peer cohort used to test raw BTS vulnerability.
     correlated_cohort_reports: list[list[int]] = []
     correlated_cohort_preds: list[list[float]] = []
 
@@ -1060,7 +1094,6 @@ def run_peer_audit_benchmark(seed: int = 42, n_items: int = 60) -> dict[str, Any
         blind_spot = (dt in ("P0", "P1")) and (rng.random() < 0.78)
         for arch in archetypes:
             obs_by_arch[arch].append(_simulate_reviewer(arch, dt, y, rng, blind_spot))
-        # Cohort of 3 correlated same-family reviewers sharing the blind spot.
         c_reports: list[int] = []
         c_preds: list[float] = []
         for _ in range(3):
@@ -1070,11 +1103,56 @@ def run_peer_audit_benchmark(seed: int = 42, n_items: int = 60) -> dict[str, Any
         correlated_cohort_reports.append(c_reports)
         correlated_cohort_preds.append(c_preds)
 
-    # Compute reviewer profiles (Brier, ECE, mean BTS score).
+    dist = {"P0": n_p0, "P1": n_p1, "P2": n_p2, "clean": n_clean}
+    return labels, dist, obs_by_arch, correlated_cohort_reports, correlated_cohort_preds
+
+
+def _aggregate_raw_bts(
+    vote_vec: Sequence[int],
+    pred_vec: Sequence[float],
+    prob_vec: Sequence[float],
+) -> tuple[float, int]:
+    """Score reviewers with raw Prelec BTS and return shifted-weight consensus."""
+    bts_vec = compute_bts_scores(vote_vec, pred_vec)
+    pos_w = [max(0.01, sc - min(bts_vec) + 0.05) for sc in bts_vec]
+    w_sum = sum(pos_w)
+    p = min(1.0, max(0.0, sum(w * pv for w, pv in zip(pos_w, prob_vec)) / w_sum))
+    return p, (1 if p >= 0.5 else 0)
+
+
+def run_peer_audit_benchmark(seed: int = 42, n_items: int = 60) -> dict[str, Any]:
+    """Compare aggregation modes on a held-out cohort using frozen calibration weights.
+
+    Reviewer reliability weights are fit on an independent seeded calibration
+    cohort, then frozen and evaluated on the disjoint held-out evaluation cohort.
+    All four primary aggregation modes consume identical reviewer observations.
+    The correlated same-family failure mode is evaluated separately as its own
+    named scenario.
+    """
+    if isinstance(n_items, bool) or not isinstance(n_items, int) or n_items < 12:
+        raise ValueError("n_items must be an integer >= 12")
+    archetypes = (
+        "calibrated_cross_family",
+        "correlated_same_family",
+        "rubber_stamper",
+        "nitpicker",
+    )
+
+    # Independent calibration cohort (disjoint RNG stream & items).
+    cal_rng = _derive_rng(seed, "peer_audit_calibration")
+    cal_labels, _, cal_obs, _, _ = _generate_peer_audit_cohort(cal_rng, n_items, archetypes)
+
+    # Held-out evaluation cohort (disjoint RNG stream & items).
+    eval_rng = _derive_rng(seed, "peer_audit_eval")
+    labels, dist, obs_by_arch, correlated_cohort_reports, correlated_cohort_preds = (
+        _generate_peer_audit_cohort(eval_rng, n_items, archetypes)
+    )
+
+    # Fit reviewer profiles & frozen weights strictly on the calibration cohort.
     bts_sum: dict[str, float] = {a: 0.0 for a in archetypes}
     for i in range(n_items):
-        r_vec = [obs_by_arch[a][i][0] for a in archetypes]
-        p_vec = [obs_by_arch[a][i][2] for a in archetypes]
+        r_vec = [cal_obs[a][i][0] for a in archetypes]
+        p_vec = [cal_obs[a][i][2] for a in archetypes]
         scores = compute_bts_scores(r_vec, p_vec)
         for arch, sc in zip(archetypes, scores):
             bts_sum[arch] += sc
@@ -1084,12 +1162,12 @@ def run_peer_audit_benchmark(seed: int = 42, n_items: int = 60) -> dict[str, Any
     bts_brier_raw_weights: dict[str, float] = {}
 
     for arch in archetypes:
-        arch_probs = [t[1] for t in obs_by_arch[arch]]
-        arch_reports = [t[0] for t in obs_by_arch[arch]]
-        mean_brier = sum(compute_brier_score(p, y) for p, y in zip(arch_probs, labels)) / n_items
-        ece = compute_ece(arch_probs, labels, n_bins=10)
+        arch_probs = [t[1] for t in cal_obs[arch]]
+        arch_reports = [t[0] for t in cal_obs[arch]]
+        mean_brier = sum(compute_brier_score(p, y) for p, y in zip(arch_probs, cal_labels)) / n_items
+        ece = compute_ece(arch_probs, cal_labels, n_bins=10)
         mean_bts = bts_sum[arch] / n_items
-        acc = sum(1 for r, y in zip(arch_reports, labels) if r == y) / n_items
+        acc = sum(1 for r, y in zip(arch_reports, cal_labels) if r == y) / n_items
         reviewer_profiles[arch] = {
             "accuracy": round(acc, 6),
             "brier": round(mean_brier, 6),
@@ -1114,6 +1192,7 @@ def run_peer_audit_benchmark(seed: int = 42, n_items: int = 60) -> dict[str, Any
     brier_weights = _normalize(brier_raw_weights)
     bts_brier_weights = _normalize(bts_brier_raw_weights)
 
+    # All four modes evaluated on identical held-out reviewer observations.
     # Mode 1: unscored_majority (equal weight average of the 4 archetypes).
     maj_probs: list[float] = []
     maj_preds: list[int] = []
@@ -1122,24 +1201,18 @@ def run_peer_audit_benchmark(seed: int = 42, n_items: int = 60) -> dict[str, Any
         maj_probs.append(p)
         maj_preds.append(1 if p >= 0.5 else 0)
 
-    # Mode 2: raw_bts_vote (correlated same-family cohort + 1 calibrated reviewer).
+    # Mode 2: raw_bts_vote (on the identical 4 archetypes).
     raw_bts_probs: list[float] = []
     raw_bts_preds: list[int] = []
     for i in range(n_items):
-        cal_r, cal_p, cal_pred = obs_by_arch["calibrated_cross_family"][i]
-        vote_vec = correlated_cohort_reports[i] + [cal_r]
-        pred_vec = correlated_cohort_preds[i] + [cal_pred]
-        bts_vec = compute_bts_scores(vote_vec, pred_vec)
-        # Raw BTS picks highest-scoring answer / consensus weighted by shifted BTS score.
-        pos_w = [max(0.01, sc - min(bts_vec) + 0.05) for sc in bts_vec]
-        w_sum = sum(pos_w)
-        # Probability leans heavily toward the correlated cohort's wrong consensus on P0/P1.
-        prob_vec = [0.22 if r == 0 else 0.78 for r in correlated_cohort_reports[i]] + [cal_p]
-        p = sum(w * pv for w, pv in zip(pos_w, prob_vec)) / w_sum
-        raw_bts_probs.append(min(1.0, max(0.0, p)))
-        raw_bts_preds.append(1 if p >= 0.5 else 0)
+        vote_vec = [obs_by_arch[a][i][0] for a in archetypes]
+        pred_vec = [obs_by_arch[a][i][2] for a in archetypes]
+        prob_vec = [obs_by_arch[a][i][1] for a in archetypes]
+        p, pred = _aggregate_raw_bts(vote_vec, pred_vec, prob_vec)
+        raw_bts_probs.append(p)
+        raw_bts_preds.append(pred)
 
-    # Mode 3: brier_calibrated.
+    # Mode 3: brier_calibrated (frozen weights from calibration cohort).
     brier_probs: list[float] = []
     brier_preds: list[int] = []
     for i in range(n_items):
@@ -1147,7 +1220,7 @@ def run_peer_audit_benchmark(seed: int = 42, n_items: int = 60) -> dict[str, Any
         brier_probs.append(min(1.0, max(0.0, p)))
         brier_preds.append(1 if p >= 0.5 else 0)
 
-    # Mode 4: bts_brier_calibrated (with abstention gating for extreme miscalibration).
+    # Mode 4: bts_brier_calibrated (frozen weights + abstention gating).
     bts_brier_probs: list[float] = []
     bts_brier_preds: list[int] = []
     for i in range(n_items):
@@ -1155,7 +1228,6 @@ def run_peer_audit_benchmark(seed: int = 42, n_items: int = 60) -> dict[str, Any
         w_used = 0.0
         for arch in archetypes:
             w = bts_brier_weights[arch]
-            # Abstention gate suppresses low-weight extreme reviewers completely.
             if w < 0.08:
                 continue
             weighted_p += w * obs_by_arch[arch][i][1]
@@ -1174,13 +1246,28 @@ def run_peer_audit_benchmark(seed: int = 42, n_items: int = 60) -> dict[str, Any
         "bts_brier_calibrated": _classification_metrics(bts_brier_preds, bts_brier_probs, labels),
     }
 
+    # Separate named scenario: 3 correlated same-family reviewers + 1 calibrated reviewer.
+    corr_raw_bts_probs: list[float] = []
+    corr_raw_bts_preds: list[int] = []
+    for i in range(n_items):
+        cal_r, cal_p, cal_pred = obs_by_arch["calibrated_cross_family"][i]
+        vote_vec = correlated_cohort_reports[i] + [cal_r]
+        pred_vec = correlated_cohort_preds[i] + [cal_pred]
+        prob_vec = [0.22 if r == 0 else 0.78 for r in correlated_cohort_reports[i]] + [cal_p]
+        p, pred = _aggregate_raw_bts(vote_vec, pred_vec, prob_vec)
+        corr_raw_bts_probs.append(p)
+        corr_raw_bts_preds.append(pred)
+    correlated_raw_bts_scenario = _classification_metrics(
+        corr_raw_bts_preds, corr_raw_bts_probs, labels
+    )
+
     cal_w = bts_brier_weights["calibrated_cross_family"]
     rub_w = bts_brier_weights["rubber_stamper"]
     nit_w = bts_brier_weights["nitpicker"]
 
     correlated_breaks_raw = (
-        modes["raw_bts_vote"]["f1"] < modes["bts_brier_calibrated"]["f1"]
-        and modes["raw_bts_vote"]["accuracy"] < modes["bts_brier_calibrated"]["accuracy"]
+        correlated_raw_bts_scenario["f1"] < modes["bts_brier_calibrated"]["f1"]
+        and correlated_raw_bts_scenario["accuracy"] < modes["bts_brier_calibrated"]["accuracy"]
     )
     rubber_suppressed = rub_w < cal_w and rub_w < 0.25
     nitpicker_suppressed = nit_w < cal_w and nit_w < 0.25
@@ -1209,16 +1296,13 @@ def run_peer_audit_benchmark(seed: int = 42, n_items: int = 60) -> dict[str, Any
     return {
         "seed": seed,
         "n_items": n_items,
-        "defect_distribution": {
-            "P0": n_p0,
-            "P1": n_p1,
-            "P2": n_p2,
-            "clean": n_clean,
-        },
+        "calibration_cohort_size": n_items,
+        "defect_distribution": dist,
         "reviewer_profiles": reviewer_profiles,
         "brier_weights": brier_weights,
         "reviewer_weights": bts_brier_weights,
         "modes": modes,
+        "correlated_raw_bts_scenario": correlated_raw_bts_scenario,
         "correlated_same_family_breaks_raw_bts": correlated_breaks_raw,
         "rubber_stamper_suppressed": rubber_suppressed,
         "nitpicker_suppressed": nitpicker_suppressed,

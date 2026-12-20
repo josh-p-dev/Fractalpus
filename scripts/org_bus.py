@@ -2816,6 +2816,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
             if changed:
                 _atomic_write_json(path, data)
                 out["telemetry_recorded"] = changed
+        _jev_audit = _maybe_run_jev_done_audit(path, data)
+        if _jev_audit is not None:
+            out["jev_done_audit"] = _jev_audit
         print(json.dumps(out), flush=True)
         return 0
     errs = validate_json_packet(path, args.kind)
@@ -3152,7 +3155,113 @@ def cmd_rotate_shift(args: argparse.Namespace) -> int:
     )
 
 
+def _maybe_run_jev_done_audit(
+    path: pathlib.Path,
+    data: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Fail-open advisory Jev done-audit hook (Contract E.3).
+
+    Returns None when disabled or unavailable in default config so clean repos
+    perform zero network calls and preserve 100% existing output shape.
+    """
+    resolve_fn = getattr(config_loader, "resolve_jev_config", None)
+    if not callable(resolve_fn):
+        return None
+    try:
+        jev_cfg = resolve_fn(cwd=path.parent)
+    except Exception:
+        try:
+            jev_cfg = resolve_fn()
+        except Exception:
+            return None
+    if not isinstance(jev_cfg, dict):
+        return None
+    live_hooks = jev_cfg.get("live_hooks") or {}
+    if not isinstance(live_hooks, dict) or not bool(live_hooks.get("done_audit")):
+        return None
+    budget = jev_cfg.get("budget") if isinstance(jev_cfg.get("budget"), dict) else {}
+    timeout_s = budget.get("timeout_s") or budget.get("request_timeout_s")
+    try:
+        import jev_adapter  # type: ignore[import-not-found]
+    except Exception as exc:
+        return {"status": "degraded", "unavailable_reason": f"jev_adapter_import:{exc}"}
+    if not callable(getattr(jev_adapter, "compute_judgment_cache_key", None)):
+        return None
+    try:
+        import jev_gates  # type: ignore[import-not-found]
+    except Exception as exc:
+        return {"status": "degraded", "unavailable_reason": f"jev_gates_import:{exc}"}
+    audit_fn = getattr(jev_gates, "audit_done_receipt", None)
+    if not callable(audit_fn):
+        return {"status": "degraded", "unavailable_reason": "audit_done_receipt_missing"}
+    kwargs: dict[str, Any] = {"live": True}
+    if timeout_s is not None:
+        try:
+            kwargs["timeout_s"] = float(timeout_s)
+        except (TypeError, ValueError):
+            pass
+    try:
+        result = audit_fn(data if isinstance(data, dict) else {"file": str(path)}, **kwargs)
+    except TypeError:
+        try:
+            result = audit_fn(data if isinstance(data, dict) else {"file": str(path)}, live=True)
+        except Exception as exc:
+            return {"status": "degraded", "on_error": str(exc)}
+    except Exception as exc:
+        return {"status": "degraded", "on_error": str(exc)}
+    try:
+        ledger_path = pathlib.Path(".ops") / "routing_ledger.jsonl"
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "event": "jev_done_audit",
+            "file": str(path),
+            "result": result,
+            "ts_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+    return result if isinstance(result, dict) else {"status": "ok", "result": result}
+
+
 def _run_self_test() -> int:
+    _iso_keys = (
+        "FRACTALPUS_USER_CONFIG",
+        "HOME",
+        "USERPROFILE",
+        "FRACTALPUS_CONFIG",
+        "FRACTALPUS_BANNED_MODELS",
+        "FRACTALPUS_BANNED_MODELS_MODE",
+        "FRACTALPUS_UNBAN_MODELS",
+    )
+    _saved_env = {k: os.environ.get(k) for k in _iso_keys}
+    _iso_td = tempfile.TemporaryDirectory()
+    try:
+        _iso_root = pathlib.Path(_iso_td.name)
+        _iso_user_cfg = _iso_root / "user_config.json"
+        _iso_user_cfg.write_text("{}", encoding="utf-8")
+        os.environ["FRACTALPUS_USER_CONFIG"] = str(_iso_user_cfg)
+        os.environ["HOME"] = str(_iso_root)
+        os.environ["USERPROFILE"] = str(_iso_root)
+        for _k in (
+            "FRACTALPUS_CONFIG",
+            "FRACTALPUS_BANNED_MODELS",
+            "FRACTALPUS_BANNED_MODELS_MODE",
+            "FRACTALPUS_UNBAN_MODELS",
+        ):
+            os.environ.pop(_k, None)
+        return _run_self_test_body()
+    finally:
+        for _k, _v in _saved_env.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+        _iso_td.cleanup()
+
+
+def _run_self_test_body() -> int:
     # 1. Model policy enforcement & level defaults (isolated from ambient .ops/fractalpus.json)
     with tempfile.TemporaryDirectory() as _model_td:
         _canonical_cwd = pathlib.Path(_model_td) / "canonical"

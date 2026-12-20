@@ -52,6 +52,37 @@ def _write_json(path: pathlib.Path, data: Any, *, bom: bool = False) -> pathlib.
     return path
 
 
+_ISOLATED_ENV_KEYS = (
+    "FRACTALPUS_USER_CONFIG",
+    "FRACTALPUS_CONFIG",
+    "FRACTALPUS_BANNED_MODELS",
+    "FRACTALPUS_BANNED_MODELS_MODE",
+    "FRACTALPUS_UNBAN_MODELS",
+)
+
+
+def _isolated_policy_env(
+    root: pathlib.Path,
+    *,
+    home_dir: pathlib.Path | None = None,
+    user_config: pathlib.Path | None = None,
+    project_config: pathlib.Path | None = None,
+) -> dict[str, str]:
+    eff_home = home_dir if home_dir is not None else (root / "home")
+    eff_home.mkdir(parents=True, exist_ok=True)
+    eff_user_cfg = user_config if user_config is not None else _write_json(eff_home / ".fractalpus" / "isolated_user_config.json", {})
+    env = {
+        "HOME": str(eff_home),
+        "USERPROFILE": str(eff_home),
+        "FRACTALPUS_USER_CONFIG": str(eff_user_cfg),
+        "FRACTALPUS_CONFIG": str(project_config) if project_config is not None else "",
+        "FRACTALPUS_BANNED_MODELS": "",
+        "FRACTALPUS_BANNED_MODELS_MODE": "",
+        "FRACTALPUS_UNBAN_MODELS": "",
+    }
+    return env
+
+
 def _run_py(
     script: pathlib.Path,
     args: list[str] | None = None,
@@ -62,6 +93,8 @@ def _run_py(
 ) -> subprocess.CompletedProcess[str]:
     cmd = [sys.executable, "-B", str(script), *(args or [])]
     eff_env = os.environ.copy()
+    for key in _ISOLATED_ENV_KEYS:
+        eff_env.pop(key, None)
     eff_env["PYTHONDONTWRITEBYTECODE"] = "1"
     eff_env["PYTHONIOENCODING"] = "utf-8"
     if env:
@@ -689,6 +722,17 @@ class TestSessionStartOfflineUpdateBanner(unittest.TestCase):
 class TestRsiMetricsScorecards(unittest.TestCase):
     """#70: `rsi_metrics.py` per-role scorecards & banned-model-safe `role_overrides`."""
 
+    def setUp(self) -> None:
+        self._iso_tmp = tempfile.TemporaryDirectory()
+        self._iso_root = pathlib.Path(self._iso_tmp.name)
+        self._iso_env = _isolated_policy_env(self._iso_root)
+        self._env_patch = mock.patch.dict(os.environ, self._iso_env, clear=False)
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._iso_tmp.cleanup()
+
     def test_cli_json_markdown_and_min_samples_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ops = pathlib.Path(td) / "ops"
@@ -851,6 +895,49 @@ class TestRsiMetricsScorecards(unittest.TestCase):
             }
             ov = rsi_metrics.recommend_role_overrides(cards, min_samples=3)
             self.assertEqual(ov["role_overrides"], {}, f"Banned model leaked: {banned}")
+
+    def test_host_unban_user_config_cannot_override_isolated_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            fake_home = root / "host_home"
+            permissive_payload = {
+                "banned_models": [],
+                "banned_models_mode": "replace",
+                "allow_overrides": True,
+                "models": {
+                    "banned": [],
+                    "banned_mode": "replace",
+                    "allow_overrides": True,
+                },
+            }
+            _write_json(fake_home / ".fractalpus" / "config.json", permissive_payload)
+            _write_json(fake_home / ".config" / "fractalpus" / "config.json", permissive_payload)
+
+            fixture_user_cfg = _write_json(root / "fixture" / "user_config.json", {})
+            iso_env = _isolated_policy_env(
+                root,
+                home_dir=fake_home,
+                user_config=fixture_user_cfg,
+            )
+            with mock.patch.dict(os.environ, iso_env, clear=False):
+                for banned in (
+                    "gemini-4-carbon-high",
+                    "gemini-4-neon-xhigh",
+                    "gemini-flash-lite",
+                    "claude-sonnet",
+                    "anthropic-opus",
+                ):
+                    cards = {
+                        "builder": {
+                            "role": "builder",
+                            "sample_size": 5,
+                            "terminal_count": 5,
+                            "success_rate": 1.0,
+                            "recommended_tier": banned,
+                        }
+                    }
+                    ov = rsi_metrics.recommend_role_overrides(cards, min_samples=3)
+                    self.assertEqual(ov["role_overrides"], {}, f"Host user config unbanned: {banned}")
 
 
 class TestTypedBlackboardCli(unittest.TestCase):

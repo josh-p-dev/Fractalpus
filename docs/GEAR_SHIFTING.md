@@ -10,9 +10,14 @@ Wave 8.5 / Epic E / Sub-Issue `#181` introduces **automatic transmission gear sh
 | `cruise` | Balanced default with auto-shift on elevated risk or repeated failures | `["low", "medium"]` | `15` |
 | `high` | High-velocity complex work with upper buckets on L1/L2 | `["medium", "high"]` | `35` |
 | `overdrive` | Max capability within `banned_models` (explicit human opt-in) | `["high", "high"]` | `100` |
+| `full-effort` *(custom)* | Wave 11 full-effort envelope (defined via user/repo `gears`, default `rank: 50`) | `["low", "high"]` | `100` |
+
+Custom user/repo gears can be defined alongside the built-in ladder with explicit `rank` values (`eco: 10`, `cruise: 20`, `high: 30`, `overdrive: 40`, custom default `50`) or ordered via `gear_order`. See [MODEL_GEARING_CONFIG.md](./MODEL_GEARING_CONFIG.md) for the full 7-layer config precedence, custom gear slug rules, and the canonical `full-effort` JSON example.
 
 Each gear defines:
-- `models`: candidate lists for `l0`, `l1`, `l2`, `l3`, `worker`, `peer_sniper`
+- `rank`: numeric sort rank used for `[min_gear, max_gear]` clamping (optional; defaults per tier above)
+- `models`: candidate lists for `l0`, `l1`, `l2`, `l3`, `worker`, `cul`, `peer_sniper`
+- `ratios`: named routing ratios (optional)
 - `intelligence_range`: `[min_effort, max_effort]`
 - `shift_up_when`: thresholds (`noul_min`, `score_min`, `risk_globs`, `repeated_errors_min`)
 - `shift_down_when`: mechanical criteria (`mechanical_globs`, `confidence_min`)
@@ -38,7 +43,7 @@ fractalpus gear set overdrive --scope slot:l2_w85e_gears --override
 1. **Explicit human/CLI override** (`--override`) — may expand `[min_gear, max_gear]`.
 2. **Narrowest matching scope** — `slot:<name>` > `epic:<N>` > `path:<glob>` > `org`.
 3. **Autonomous agent / Jev shift** — hard-clamped inside `[min_gear, max_gear]`.
-4. **Hard safety clamp** — `banned_models` (`universal_substrings` and `child_only_substrings`) always wins and drops any banned candidate. If banning empties a tier's primary bucket, `resolve_gear` guarantees a non-empty fallback to the highest allowed non-banned model across gears/tiers and records the reason in `fallback_reason` (both in `--json` output and in `gear show` CLI text).
+4. **Hard safety clamp** — mutable `banned_models` (`mode`: `"merge"` | `"replace"`, `universal_substrings`, `child_only_substrings`, `unban_substrings`, `child_only_unban_substrings`, and `allow_overrides`) always wins and drops any banned candidate not explicitly allowed. If banning empties a tier's primary bucket, `resolve_gear` guarantees a non-empty fallback to the highest allowed non-banned model across gears/tiers and records the reason in `fallback_reason` (both in `--json` output and in `gear show` CLI text). See [MODEL_GEARING_CONFIG.md](./MODEL_GEARING_CONFIG.md) for full configuration details.
 
 ## 4. Audit Receipt Logging
 

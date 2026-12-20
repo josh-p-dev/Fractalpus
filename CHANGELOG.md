@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-19
+
+Wave 8.5 / Epic F (`#183`) release: L0 ops-surface guard, bounded `bus status` hang fix, autonomous lifecycle `[DONE]` push & auto `retire --archive`, idle-stall alerts, and `scripts/ci_router.py`.
+
+### Added
+- **L0 Ops-Surface Guard (`#184`):** Added L0 ops-surface guard in `hooks/fractal_topology_guard.py` with unit tests (`tests/test_l0_ops_guard.py`).
+- **Autonomous Lifecycle Plumbing (`#185`):** Added `[DONE]` parent push, auto `retire --archive` when no active children remain, `[IDLE-STALL]` alert formatting/evaluation, and bounded `bus status` wall-clock/RPC timeouts in `scripts/org_bus.py` and `scripts/org_bus_supervisor.py` (`tests/test_org_bus_lifecycle.py`).
+- **CI Router (`#186`):** Added `scripts/ci_router.py` and `tests/test_ci_router.py`.
+- **Docs:** Added `docs/OPS_LIFECYCLE.md`.
+
+### Changed
+- Bumped package and plugin version to `1.5.1` in `pyproject.toml` and `plugin.json`.
+
 ## [1.4.0] - 2026-12-18
 
 Wave 7 (`v1.4.0`) release: native `fractalpus` CLI skills overhaul, first-class `/l3` skill, Swarm RSI Cockpit, self-healing board audit, strict 4-tier config defaults, staged Wave 7 config schema sections, Astra `P1-A9` wheel packaging fix, and ground-up animated SVG & docs overhaul.

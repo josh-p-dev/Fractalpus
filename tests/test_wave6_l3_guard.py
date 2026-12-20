@@ -744,7 +744,12 @@ class TestHardBlockL4Plus:
                 },
                 cwd=repo,
             )
-            assert res == {"decision": "allow"}, f"{level} false-positive blocked {cmd!r}: {res}"
+            if level == "L0" and cmd.startswith("git commit"):
+                injected = json.dumps(res.get("injectSteps") or [])
+                assert "[L0-OPS GUARD]" in injected, f"Expected [L0-OPS GUARD], got: {res}"
+                assert "L4" not in injected, f"Unexpected L4 hard-block in {cmd!r}: {res}"
+            else:
+                assert res == {"decision": "allow"}, f"{level} false-positive blocked {cmd!r}: {res}"
 
 
 # =============================================================================

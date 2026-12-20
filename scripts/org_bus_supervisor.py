@@ -48,6 +48,77 @@ _TELEMETRY_BOOL_KEYS: tuple[str, ...] = ("ci_caught", "ci_failed", "ci_passed")
 _STEPS_REASON_RE = re.compile(r"\bsteps\s*=\s*(\d+)\b", re.IGNORECASE)
 
 EVENT_STALL_IDLE = "STALL_IDLE"
+TERMINAL_DONE_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+def format_idle_stall_alert(slot: str, cid: str, idle_seconds: float, stall_seconds: float) -> str:
+    """Format a concise idle-stall alert for a child that went quiet with no DONE.json."""
+    return (
+        f"[IDLE-STALL] slot={slot} cid={cid} idle={idle_seconds:.1f}s "
+        f">= threshold={stall_seconds:.1f}s (no DONE.json)"
+    )
+
+
+def notify_and_maybe_retire_on_done(
+    *,
+    cid: str,
+    slot: str,
+    done_data: dict[str, Any],
+    done_path: pathlib.Path | str,
+    parent_conversation_id: str = "",
+    send_fn: Callable[[str, str], Any] | None = None,
+    active_children_fn: Callable[[str], list[str]] | None = None,
+    retire_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """On valid terminal DONE.json, push [DONE] to parent and auto-retire if no live children remain."""
+    status = str(done_data.get("status") or "").strip().lower()
+    receipt: dict[str, Any] = {
+        "cid": cid,
+        "slot": slot,
+        "status": status,
+        "notified_parent": False,
+        "retired": False,
+        "active_children": [],
+        "errors": [],
+    }
+    if status not in TERMINAL_DONE_STATUSES:
+        receipt["skipped"] = f"non_terminal_status:{status or 'empty'}"
+        return receipt
+
+    summary = str(done_data.get("summary") or "").strip()
+    if len(summary) > 240:
+        summary = summary[:237] + "..."
+    parent_cid = str(
+        parent_conversation_id
+        or done_data.get("parent_conversation_id")
+        or done_data.get("parent_cid")
+        or ""
+    ).strip()
+
+    if parent_cid and send_fn is not None:
+        msg = f"[DONE] slot={slot} cid={cid} status={status} receipt={done_path} summary={summary}"
+        try:
+            send_fn(parent_cid, msg)
+            receipt["notified_parent"] = True
+        except Exception as exc:
+            receipt["errors"].append(f"notify_failed:{type(exc).__name__}:{exc}")
+
+    live_children: list[str] = []
+    if active_children_fn is not None:
+        try:
+            live_children = list(active_children_fn(cid) or [])
+        except Exception as exc:
+            receipt["errors"].append(f"active_children_check_failed:{type(exc).__name__}:{exc}")
+            return receipt
+    receipt["active_children"] = live_children
+
+    if not live_children and retire_fn is not None:
+        try:
+            retire_fn(cid, archive=True)
+            receipt["retired"] = True
+        except Exception as exc:
+            receipt["errors"].append(f"retire_failed:{type(exc).__name__}:{exc}")
+    return receipt
 EVENT_LOOP_SIGNATURE = "LOOP_SIGNATURE"
 EVENT_BLAST_QUARANTINE = "BLAST_QUARANTINE"
 EVENT_RESTART_TRIGGERED = "RESTART_TRIGGERED"

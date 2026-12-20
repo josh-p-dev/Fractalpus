@@ -580,7 +580,7 @@ def resolve_proportional_sniper_effort(
         transport=transport,
         model=model,
         base_url=base_url,
-        ledger_path=ledger_path,
+        ledger_path=None,
     )
     verdicts = dict(pr_result.get("verdicts") or {})
     needs_astra = float(verdicts.get("needs_astra_sniper", 0.0))

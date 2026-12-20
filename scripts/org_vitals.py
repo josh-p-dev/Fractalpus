@@ -96,7 +96,16 @@ HUMAN_INTERVENTION_LEDGER: tuple[dict[str, str], ...] = (
 )
 
 _FEAT_FIX_RE = re.compile(r"^(feat|fix)(\([^)]*\))?!?:", re.IGNORECASE)
-_TOP_LEVEL_SECTIONS: tuple[str, ...] = ("jev", "gear_state", "github")
+_TOP_LEVEL_SECTIONS: tuple[str, ...] = (
+    "jev",
+    "gear_state",
+    "github",
+    "paths",
+    "models",
+    "proportional_effort",
+    "gear_shifting",
+    "jev_gates",
+)
 _GIT_TIMEOUT_SECONDS = 5.0
 _SHOWCASE_STALE_THRESHOLD = 3
 _ADVISORY_SEVERITY = "advisory"
@@ -1045,40 +1054,187 @@ def _is_valid_astra_receipt_obj(
     )
 
 
+_ASTRA_SCAN_MAX_DEPTH = 4
+_ASTRA_SCAN_MAX_DIRS = 200
+
+
+def _collect_bounded_dirs(root: Path, *, max_depth: int = _ASTRA_SCAN_MAX_DEPTH, max_dirs: int = _ASTRA_SCAN_MAX_DIRS) -> list[Path]:
+    """Return ``root`` and bounded nested subdirectories (newest-first breadth-first, fast)."""
+    if not root.is_dir():
+        return []
+    from collections import deque
+
+    result: list[Path] = []
+    queue: deque[tuple[Path, int]] = deque([(root, 0)])
+    seen: set[Path] = set()
+    while queue and len(result) < max_dirs:
+        current, depth = queue.popleft()
+        try:
+            resolved = current.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        result.append(current)
+        if depth >= max_depth:
+            continue
+        children: list[Path] = []
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            children.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+        # Reverse-sort so ISO-timestamped run directories are scanned newest-first under the cap.
+        children.sort(key=lambda p: p.name, reverse=True)
+        for child in children:
+            queue.append((child, depth + 1))
+    return result
+
+
+def _discover_sibling_ops_runs_dirs(ops_dir: Path) -> list[Path]:
+    """Discover sibling ``*-ops/runs`` directories (including enclosing ``*-ops/runs`` for linked worktrees)."""
+    repo_root = ops_dir.parent
+    parent = repo_root.parent
+    if not parent.is_dir() or parent == repo_root:
+        return []
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add_if_dir(candidate: Path) -> None:
+        if not candidate.is_dir():
+            return
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return
+        if resolved not in seen:
+            seen.add(resolved)
+            found.append(candidate)
+
+    search_parents: list[Path] = [parent]
+    if parent.name == "worktrees" and parent.parent.is_dir() and parent.parent != parent:
+        enclosing = parent.parent
+        if enclosing.name.endswith("-ops"):
+            _add_if_dir(enclosing / "runs")
+        if enclosing.parent.is_dir() and enclosing.parent != enclosing:
+            search_parents.append(enclosing.parent)
+
+    for sp in search_parents:
+        try:
+            with os.scandir(sp) as it:
+                for entry in it:
+                    if not entry.name.endswith("-ops"):
+                        continue
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        _add_if_dir(Path(entry.path) / "runs")
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return found
+
+
 def _count_astra_receipts(
     ops_dir: Path,
     *,
     now_ts: float | None = None,
     max_age_s: float = 86400.0,
+    extra_dirs: Sequence[Path | str] | None = None,
 ) -> int:
-    """Count validated, recent local Astra audit receipts under ``.ops``."""
-    if not ops_dir.is_dir():
+    """Count validated, recent local Astra audit receipts across ``.ops``, nested ``.ops/runs``, ``extra_dirs``, and sibling ``*-ops/runs``."""
+    now = float(now_ts) if now_ts is not None else time.time()
+    scan_dirs: list[Path] = []
+    seen_dirs: set[Path] = set()
+
+    def _add_tree(root: Path, *, max_depth: int) -> None:
+        for d in _collect_bounded_dirs(root, max_depth=max_depth, max_dirs=_ASTRA_SCAN_MAX_DIRS):
+            if len(seen_dirs) >= _ASTRA_SCAN_MAX_DIRS:
+                return
+            try:
+                resolved = d.resolve()
+            except OSError:
+                continue
+            if resolved not in seen_dirs:
+                seen_dirs.add(resolved)
+                scan_dirs.append(d)
+
+    if ops_dir.is_dir():
+        _add_tree(ops_dir, max_depth=0)
+        runs_subdir = ops_dir / "runs"
+        if runs_subdir.is_dir():
+            _add_tree(runs_subdir, max_depth=_ASTRA_SCAN_MAX_DEPTH)
+
+    if extra_dirs:
+        for raw_dir in extra_dirs:
+            if not raw_dir:
+                continue
+            p = Path(raw_dir).expanduser()
+            if p.is_dir():
+                _add_tree(p, max_depth=_ASTRA_SCAN_MAX_DEPTH)
+
+    for sibling_runs in _discover_sibling_ops_runs_dirs(ops_dir):
+        _add_tree(sibling_runs, max_depth=_ASTRA_SCAN_MAX_DEPTH)
+
+    if not scan_dirs:
         return 0
 
-    now = float(now_ts) if now_ts is not None else time.time()
+    seen_files: set[Path] = set()
     count = 0
 
-    try:
-        for path in ops_dir.glob("astra_audit*.json"):
-            if path.is_file():
+    for scan_dir in scan_dirs:
+        try:
+            for path in scan_dir.glob("astra_audit*.json"):
+                if not path.is_file():
+                    continue
+                try:
+                    resolved_file = path.resolve()
+                except OSError:
+                    continue
+                if resolved_file in seen_files:
+                    continue
+                seen_files.add(resolved_file)
                 data = _read_json_object(path)
                 if data is not None and _is_valid_astra_receipt_obj(data, now_ts=now, max_age_s=max_age_s):
                     count += 1
-    except OSError:
-        pass
+        except OSError:
+            pass
 
-    try:
-        for path in ops_dir.glob("*astra*.jsonl"):
-            if path.is_file():
+        try:
+            for path in scan_dir.glob("*astra*.jsonl"):
+                if not path.is_file():
+                    continue
+                try:
+                    resolved_file = path.resolve()
+                except OSError:
+                    continue
+                if resolved_file in seen_files:
+                    continue
+                seen_files.add(resolved_file)
                 for rec in _read_jsonl_objects(path):
                     if _is_valid_astra_receipt_obj(rec, now_ts=now, max_age_s=max_age_s):
                         count += 1
-    except OSError:
-        pass
+        except OSError:
+            pass
 
-    try:
-        for path in ops_dir.glob("merge_train*.json"):
-            if path.is_file():
+        try:
+            for path in scan_dir.glob("merge_train*.json"):
+                if not path.is_file():
+                    continue
+                try:
+                    resolved_file = path.resolve()
+                except OSError:
+                    continue
+                if resolved_file in seen_files:
+                    continue
+                seen_files.add(resolved_file)
                 data = _read_json_object(path)
                 if data is not None:
                     res = data.get("astra_audit_result")
@@ -1086,15 +1242,94 @@ def _count_astra_receipts(
                         res, now_ts=now, max_age_s=max_age_s
                     ):
                         count += 1
-    except OSError:
-        pass
+        except OSError:
+            pass
 
     return count
+
+
+def _resolve_proportional_effort_state(overlay: Mapping[str, Any]) -> tuple[bool, bool]:
+    """Return ``(proportional_active, explicitly_non_proportional)`` from config overlay."""
+    gear_state = overlay.get("gear_state") if isinstance(overlay.get("gear_state"), Mapping) else {}
+    models_cfg = overlay.get("models") if isinstance(overlay.get("models"), Mapping) else {}
+    prop_cfg = overlay.get("proportional_effort")
+    gear_shifting_cfg = overlay.get("gear_shifting")
+    jev_gates_cfg = overlay.get("jev_gates")
+
+    # Explicit opt-out takes precedence over heuristics.
+    if gear_state.get("proportional_effort") is False:
+        return False, True
+    if isinstance(prop_cfg, bool) and prop_cfg is False:
+        return False, True
+    if isinstance(prop_cfg, Mapping) and prop_cfg.get("enabled") is False:
+        return False, True
+    if str(models_cfg.get("peer_sniper_effort") or "").strip().lower() == "fixed":
+        return False, True
+
+    # Positive signals that proportional --effort auto routing is active.
+    if str(models_cfg.get("peer_sniper_effort") or "").strip().lower() == "auto":
+        return True, False
+    if gear_state.get("proportional_effort") is True or gear_state.get("auto_effort") is True:
+        return True, False
+    if str(gear_state.get("mode") or "").strip().lower() in {"auto", "proportional"}:
+        return True, False
+    if isinstance(prop_cfg, bool) and prop_cfg is True:
+        return True, False
+    if isinstance(prop_cfg, Mapping) and prop_cfg.get("enabled") is True:
+        return True, False
+    if isinstance(gear_shifting_cfg, Mapping) and (
+        gear_shifting_cfg.get("enabled") is True
+        or str(gear_shifting_cfg.get("mode") or "").strip().lower() in {"auto", "proportional"}
+    ):
+        return True, False
+    if isinstance(jev_gates_cfg, Mapping) and (
+        jev_gates_cfg.get("enabled") is True
+        or str(jev_gates_cfg.get("effort") or jev_gates_cfg.get("mode") or "").strip().lower() == "auto"
+    ):
+        return True, False
+
+    return False, False
+
+
+def _is_ephemeral_worktree(repo_root: Path, ops_dir: Path) -> bool:
+    """Return True for a linked git worktree (``.git`` file) with no local Astra history files."""
+    if not (repo_root / ".git").is_file():
+        return False
+    if not ops_dir.is_dir():
+        return True
+    for pattern in ("astra_audit*.json", "*astra*.jsonl", "merge_train*.json"):
+        try:
+            if any(p.is_file() for p in ops_dir.glob(pattern)):
+                return False
+        except OSError:
+            continue
+    return True
+
+
+def _resolve_extra_astra_dirs(overlay: Mapping[str, Any]) -> list[Path]:
+    """Extract configured runtime ops directories (e.g. ``paths.ops_runtime_dir``)."""
+    paths_cfg = overlay.get("paths")
+    if not isinstance(paths_cfg, Mapping):
+        return []
+    raw = paths_cfg.get("ops_runtime_dir")
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    runtime_dir = Path(raw.strip()).expanduser()
+    extras: list[Path] = [runtime_dir]
+    runs_sub = runtime_dir / "runs"
+    if runs_sub.is_dir():
+        extras.append(runs_sub)
+    return extras
 
 
 def _check_astra_coverage(
     ops_dir: Path,
     active_gear: str,
+    *,
+    extra_dirs: Sequence[Path | str] | None = None,
+    proportional_effort: bool = False,
+    explicitly_non_proportional: bool = False,
+    ephemeral_worktree: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Require Astra audit receipts only when active gear is in ``HIGH_EFFORT_GEARS``."""
     if active_gear not in HIGH_EFFORT_GEARS:
@@ -1104,12 +1339,39 @@ def _check_astra_coverage(
                 "active_gear": active_gear,
                 "required": False,
                 "receipt_count": 0,
+                "proportional_effort": proportional_effort,
+                "ephemeral_worktree": ephemeral_worktree,
             },
             [],
         )
 
-    receipt_count = _count_astra_receipts(ops_dir)
+    receipt_count = _count_astra_receipts(ops_dir, extra_dirs=extra_dirs)
     if receipt_count == 0:
+        if (not explicitly_non_proportional) and (proportional_effort or ephemeral_worktree):
+            reason = (
+                "proportional --effort auto routing active"
+                if proportional_effort
+                else "clean ephemeral worktree without local Astra history"
+            )
+            alarm = {
+                "code": "ASTRA_COVERAGE_ADVISORY",
+                "severity": _ADVISORY_SEVERITY,
+                "detail": (
+                    f"No recent Astra audit receipts found for high-effort gear '{active_gear}' "
+                    f"({reason})."
+                ),
+            }
+            return (
+                {
+                    "status": "advisory",
+                    "active_gear": active_gear,
+                    "required": False,
+                    "receipt_count": 0,
+                    "proportional_effort": proportional_effort,
+                    "ephemeral_worktree": ephemeral_worktree,
+                },
+                [alarm],
+            )
         alarm = {
             "code": "SUBSYSTEM_DORMANT",
             "severity": "alarm",
@@ -1121,6 +1383,8 @@ def _check_astra_coverage(
                 "active_gear": active_gear,
                 "required": True,
                 "receipt_count": 0,
+                "proportional_effort": proportional_effort,
+                "ephemeral_worktree": ephemeral_worktree,
             },
             [alarm],
         )
@@ -1131,9 +1395,61 @@ def _check_astra_coverage(
             "active_gear": active_gear,
             "required": True,
             "receipt_count": receipt_count,
+            "proportional_effort": proportional_effort,
+            "ephemeral_worktree": ephemeral_worktree,
         },
         [],
     )
+
+
+def _check_compiled_code_guards(repo_root: Path) -> dict[str, Any]:
+    """Query ``rsi_propose.get_compiled_guards_vitals`` with a safe fallback."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    added_path = False
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+        added_path = True
+    try:
+        import rsi_propose  # noqa: PLC0415
+
+        getter = getattr(rsi_propose, "get_compiled_guards_vitals")
+        result = getter(repo_root=repo_root)
+        if isinstance(result, Mapping):
+            out = dict(result)
+            out.setdefault("status", "healthy")
+            return out
+        return {
+            "status": "pending",
+            "active_count": 0,
+            "quarantined_count": 0,
+            "expired_count": 0,
+            "built_in_guards": [],
+            "detail": "rsi_propose.get_compiled_guards_vitals returned non-mapping result.",
+        }
+    except (ImportError, AttributeError) as exc:
+        return {
+            "status": "pending",
+            "active_count": 0,
+            "quarantined_count": 0,
+            "expired_count": 0,
+            "built_in_guards": [],
+            "detail": f"rsi_propose.get_compiled_guards_vitals unavailable ({type(exc).__name__}).",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "status": "degraded",
+            "active_count": 0,
+            "quarantined_count": 0,
+            "expired_count": 0,
+            "built_in_guards": [],
+            "detail": f"rsi_propose.get_compiled_guards_vitals failed ({type(exc).__name__}: {exc}).",
+        }
+    finally:
+        if added_path and scripts_dir in sys.path:
+            try:
+                sys.path.remove(scripts_dir)
+            except ValueError:
+                pass
 
 
 def _derive_health_state(
@@ -1209,8 +1525,20 @@ def run_vitals(
     backlog_check, backlog_alarms = _check_backlog_queue(ops_dir, github_cfg)
     alarms.extend(backlog_alarms)
 
-    astra_check, astra_alarms = _check_astra_coverage(ops_dir, active_gear)
+    extra_astra_dirs = _resolve_extra_astra_dirs(overlay)
+    proportional_active, explicitly_non_proportional = _resolve_proportional_effort_state(overlay)
+    ephemeral_worktree = _is_ephemeral_worktree(root, ops_dir)
+    astra_check, astra_alarms = _check_astra_coverage(
+        ops_dir,
+        active_gear,
+        extra_dirs=extra_astra_dirs,
+        proportional_effort=proportional_active,
+        explicitly_non_proportional=explicitly_non_proportional,
+        ephemeral_worktree=ephemeral_worktree,
+    )
     alarms.extend(astra_alarms)
+
+    compiled_guards_check = _check_compiled_code_guards(root)
 
     observer = reconcile_observer_events(ops_dir=ops_dir)
     if observer["health_state"] == "degraded" and observer["missed_count"] > 0:
@@ -1253,6 +1581,7 @@ def run_vitals(
             "showcase_sync": showcase_check,
             "backlog_queue": backlog_check,
             "astra_coverage": astra_check,
+            "compiled_code_guards": compiled_guards_check,
         },
         "causal_chain": observer["causal_chain"],
         "traffic_counts": observer["traffic_counts"],

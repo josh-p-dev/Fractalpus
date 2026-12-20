@@ -44,6 +44,8 @@ _MAX_TOUCHED_FILES = 15
 _MAX_RECENT_FAILURES = 5
 _MAX_FAILURE_CMD_CHARS = 120
 _MAX_COMPACTION_TRAIL_CHARS = 780
+_MAX_PORTFOLIO_ANCHOR_CHARS = 800
+_PORTFOLIO_CACHE_STALE_SEC = 3600
 _ATOMIC_REPLACE_ATTEMPTS = 5
 _ATOMIC_REPLACE_BASE_SLEEP = 0.05
 _WIN_SHARING_ERRS: frozenset[int] = frozenset({5, 32, 33})
@@ -731,6 +733,116 @@ def _format_recent_failures_block(failures: list[dict[str, Any]], budget: int) -
     return "\n".join([header, *kept_rev])
 
 
+def _parse_portfolio_fetched_epoch(data: dict[str, Any]) -> float | None:
+    """Parse `fetched_at_epoch` or ISO-8601 `fetched_at` (with Z or offset) into UTC epoch seconds."""
+    raw_epoch = data.get("fetched_at_epoch")
+    if isinstance(raw_epoch, (int, float)) and not isinstance(raw_epoch, bool):
+        return float(raw_epoch)
+    raw_iso = data.get("fetched_at")
+    if isinstance(raw_iso, str) and raw_iso.strip():
+        iso = raw_iso.strip()
+        if iso.endswith("Z"):
+            iso = iso[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_mega_epic_maturity(item: dict[str, Any], labels: list[str]) -> str:
+    """Extract maturity from explicit field or `maturity:*` label, defaulting to `PROPOSED`."""
+    explicit = item.get("maturity")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().upper()
+    for lbl in labels:
+        if lbl.lower().startswith("maturity:"):
+            val = lbl.split(":", 1)[1].strip()
+            if val:
+                return val.upper()
+    return "PROPOSED"
+
+
+def format_strategic_portfolio_anchor(
+    repo_root: Path,
+    *,
+    max_chars: int = _MAX_PORTFOLIO_ANCHOR_CHARS,
+) -> str:
+    """Render a compact `[STRATEGIC PORTFOLIO ANCHOR]` block from `.ops/mega_epics_cache.json`.
+
+    - Missing cache file -> returns `""` (silent no-op).
+    - Corrupt/malformed JSON or invalid structure -> fail-open compact warning note.
+    - Valid cache -> lists open Mega-Epics with number, concise title, maturity, and starvation/stale flags.
+    - Strictly enforces `<= max_chars`.
+    """
+    if max_chars <= 0:
+        return ""
+    cache_path = Path(repo_root) / ".ops" / "mega_epics_cache.json"
+    if not cache_path.exists():
+        return ""
+
+    heading = "[STRATEGIC PORTFOLIO ANCHOR]"
+    try:
+        raw = cache_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except Exception:
+        msg = f"{heading}\n- Warning: `.ops/mega_epics_cache.json` is corrupt/unreadable."
+        return _trim_with_ellipsis(msg, max_chars) if len(msg) > max_chars else msg
+
+    if not isinstance(data, dict) or not isinstance(data.get("mega_epics"), list):
+        msg = f"{heading}\n- Warning: `.ops/mega_epics_cache.json` has invalid structure."
+        return _trim_with_ellipsis(msg, max_chars) if len(msg) > max_chars else msg
+
+    fetched_epoch = _parse_portfolio_fetched_epoch(data)
+    is_stale = (
+        fetched_epoch is not None
+        and (time.time() - fetched_epoch) > _PORTFOLIO_CACHE_STALE_SEC
+    )
+
+    mega_epics = [item for item in data["mega_epics"] if isinstance(item, dict)]
+    if not mega_epics:
+        return ""
+
+    lines: list[str] = [heading]
+    if is_stale:
+        lines.append("- Flag: PORTFOLIO_CACHE_STALE")
+
+    for item in mega_epics:
+        num = item.get("number")
+        title_raw = str(item.get("title") or "").strip().replace("\n", " ")
+        title = _trim_with_ellipsis(title_raw, 60) if len(title_raw) > 60 else (title_raw or "(untitled)")
+        raw_labels = item.get("labels")
+        labels = [str(lbl).strip() for lbl in raw_labels if isinstance(lbl, str)] if isinstance(raw_labels, list) else []
+        maturity = _extract_mega_epic_maturity(item, labels)
+
+        active_children = item.get("active_children")
+        starved = (
+            (isinstance(active_children, int) and not isinstance(active_children, bool) and active_children == 0)
+            or any(lbl.lower() == "status:starved" for lbl in labels)
+        )
+
+        num_part = f"#{num}" if num is not None else "#?"
+        flags: list[str] = []
+        if starved:
+            flags.append("[STARVATION ALARM]")
+        flag_suffix = f" {' '.join(flags)}" if flags else ""
+        candidate = f"- {num_part} {title} ({maturity}){flag_suffix}"
+
+        tentative = "\n".join([*lines, candidate])
+        if len(tentative) <= max_chars:
+            lines.append(candidate)
+        else:
+            break
+
+    block = "\n".join(lines)
+    if len(block) > max_chars:
+        return _trim_with_ellipsis(block, max_chars)
+    return block
+
+
 def format_compaction_trail(state: dict[str, Any], max_chars: int = _MAX_COMPACTION_TRAIL_CHARS) -> str:
     """Render a deterministic bounded markdown anchor trail (`< 800` chars).
 
@@ -1071,8 +1183,14 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
         )
 
         max_pcp_chars = int(getattr(pcp_engine, "MAX_PCP_CHARS", 8192))
+        portfolio_anchor = (
+            format_strategic_portfolio_anchor(ws_root, max_chars=_MAX_PORTFOLIO_ANCHOR_CHARS)
+            if ws_root is not None
+            else ""
+        )
         trail = format_compaction_trail(state, max_chars=_MAX_COMPACTION_TRAIL_CHARS)
-        final_text = _append_compaction_trail(rendered["text"], trail, max_pcp_chars)
+        anchor_block = "\n\n".join(part for part in (portfolio_anchor, trail) if part)
+        final_text = _append_compaction_trail(rendered["text"], anchor_block, max_pcp_chars)
 
         if telemetry_changed or uninjected:
             wrote = _write_telemetry_sidecar(card, conv_id, snapshot)

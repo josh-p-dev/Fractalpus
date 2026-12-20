@@ -17,8 +17,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +38,15 @@ except Exception:  # noqa: BLE001
     org_vitals = None  # type: ignore[assignment]
 
 MAX_CURRENT_CHARS = 4096
+PORTFOLIO_CACHE_SCHEMA = "mega_epic_portfolio.v1"
+PORTFOLIO_CACHE_REFRESH_SEC = 1800
+PORTFOLIO_CACHE_STALE_SEC = 3600
+PORTFOLIO_REFRESH_TIMEOUT_SEC = 2.5
+MAX_PORTFOLIO_DIGEST_CHARS = 1200
+MATURITY_LADDER = (
+    "PROPOSED -> IMPLEMENTED -> UNIT_VERIFIED -> INTEGRATION_VERIFIED -> "
+    "LIVE_VERIFIED -> ADOPTED -> MEASURED_BENEFIT"
+)
 _SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
     r"(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
@@ -145,6 +157,296 @@ def read_cached_update_banner(ws_root: Path, *, plugin_root: Path | None = None)
     if _compare_semver(latest_parsed, installed_parsed) > 0:
         return f"[FRACTALPUS UPDATE AVAILABLE: {_format_semver(installed_parsed)} -> {_format_semver(latest_parsed)}]"
     return ""
+
+
+def _parse_portfolio_epoch(cache_data: dict[str, Any]) -> float | None:
+    """Parse UTC epoch seconds from ISO-8601 `fetched_at` or numeric `fetched_at_epoch`."""
+    raw_iso = cache_data.get("fetched_at")
+    if isinstance(raw_iso, str) and raw_iso.strip():
+        text = raw_iso.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            pass
+    raw_epoch = cache_data.get("fetched_at_epoch")
+    if isinstance(raw_epoch, (int, float)) and not isinstance(raw_epoch, bool):
+        return float(raw_epoch)
+    return None
+
+
+def _normalize_labels(raw_labels: Any) -> list[str]:
+    """Normalize labels from list[str] or list[{'name': str}] into lowercase strings."""
+    if not isinstance(raw_labels, list):
+        return []
+    out: list[str] = []
+    for entry in raw_labels:
+        name: Any = None
+        if isinstance(entry, str):
+            name = entry
+        elif isinstance(entry, dict):
+            name = entry.get("name")
+        if isinstance(name, str):
+            cleaned = name.strip().lower()
+            if cleaned:
+                out.append(cleaned)
+    return out
+
+
+def _extract_maturity(item: dict[str, Any], labels: list[str]) -> str:
+    """Extract maturity stage from explicit field or `maturity:*` label; default PROPOSED."""
+    explicit = item.get("maturity")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().upper()
+    for lbl in labels:
+        if lbl.startswith("maturity:"):
+            stage = lbl.split(":", 1)[1].strip().upper()
+            if stage:
+                return stage
+    return "PROPOSED"
+
+
+def _normalize_mega_epic(raw: Any) -> dict[str, Any] | None:
+    """Normalize a single Mega-Epic entry from cache or `gh issue list` output."""
+    if not isinstance(raw, dict):
+        return None
+    number = raw.get("number")
+    if type(number) is not int:
+        return None
+    title = raw.get("title")
+    title_str = title.strip() if isinstance(title, str) else ""
+    updated = raw.get("updatedAt")
+    updated_str = updated.strip() if isinstance(updated, str) else ""
+    labels = _normalize_labels(raw.get("labels"))
+    maturity = _extract_maturity(raw, labels)
+    entry: dict[str, Any] = {
+        "number": number,
+        "title": title_str,
+        "updatedAt": updated_str,
+        "labels": labels,
+        "maturity": maturity,
+    }
+    ac = raw.get("active_children")
+    if type(ac) is int:
+        entry["active_children"] = ac
+    return entry
+
+
+def _is_mega_epic_starved(item: dict[str, Any]) -> bool:
+    """An open Mega-Epic is starved iff active_children is explicitly int 0 or `status:starved`."""
+    ac = item.get("active_children")
+    if type(ac) is int and ac == 0:
+        return True
+    if "status:starved" in _normalize_labels(item.get("labels")):
+        return True
+    return False
+
+
+def _read_portfolio_cache(cache_path: Path, gh_repo: str) -> dict[str, Any] | None:
+    """Read `<ws_root>/.ops/mega_epics_cache.json` safely; return None if missing/corrupt/mismatched."""
+    try:
+        if not cache_path.is_file():
+            return None
+        raw = json.loads(cache_path.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(raw, dict):
+        return None
+    cache_repo = raw.get("repo")
+    if isinstance(cache_repo, str) and cache_repo.strip():
+        if cache_repo.strip().lower() != gh_repo.strip().lower():
+            return None
+    raw_epics = raw.get("mega_epics")
+    epics: list[dict[str, Any]] = []
+    if isinstance(raw_epics, list):
+        for entry in raw_epics:
+            norm = _normalize_mega_epic(entry)
+            if norm is not None:
+                epics.append(norm)
+    return {
+        "schema": raw.get("schema") or PORTFOLIO_CACHE_SCHEMA,
+        "fetched_at": raw.get("fetched_at"),
+        "fetched_at_epoch": raw.get("fetched_at_epoch"),
+        "repo": gh_repo,
+        "mega_epics": epics,
+    }
+
+
+def _write_portfolio_cache_atomic(cache_path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write cache JSON via temp file in `.ops/` + `os.replace`."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(cache_path.parent),
+            prefix=".mega_epics_cache.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            json.dump(payload, fh, indent=2)
+            fh.write("\n")
+            fh.flush()
+        os.replace(tmp_path, str(cache_path))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _refresh_mega_epics_from_gh(
+    gh_repo: str,
+    *,
+    timeout: float = PORTFOLIO_REFRESH_TIMEOUT_SEC,
+) -> dict[str, Any] | None:
+    """Bounded `gh issue list` refresh for open `type:mega-epic` issues; fails open to None."""
+    cmd = [
+        "gh", "issue", "list",
+        "--repo", gh_repo,
+        "--label", "type:mega-epic",
+        "--state", "open",
+        "--json", "number,title,updatedAt,labels",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        parsed = json.loads(proc.stdout)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(parsed, list):
+        return None
+    epics: list[dict[str, Any]] = []
+    for entry in parsed:
+        norm = _normalize_mega_epic(entry)
+        if norm is not None:
+            epics.append(norm)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "schema": PORTFOLIO_CACHE_SCHEMA,
+        "fetched_at": now_iso,
+        "repo": gh_repo,
+        "mega_epics": epics,
+    }
+
+
+def _format_portfolio_digest(
+    epics: list[dict[str, Any]],
+    *,
+    cache_age_sec: float | None,
+) -> str:
+    """Format `[STRATEGIC PORTFOLIO — OPEN MEGA-EPICS]` digest strictly <= 1200 chars."""
+    is_stale = cache_age_sec is None or cache_age_sec > PORTFOLIO_CACHE_STALE_SEC
+    starved_nums = [e["number"] for e in epics if _is_mega_epic_starved(e)]
+
+    head_lines = ["[STRATEGIC PORTFOLIO — OPEN MEGA-EPICS]"]
+    if is_stale:
+        age_txt = f"{int(cache_age_sec // 60)}m" if cache_age_sec is not None else "unknown"
+        head_lines.append(
+            f"[STARVATION ALARM] PORTFOLIO_CACHE_STALE (age={age_txt}; refresh failed or offline)."
+        )
+    if starved_nums:
+        nums_str = ", ".join(f"#{n}" for n in starved_nums[:12])
+        head_lines.append(
+            f"[STARVATION ALARM] Open Mega-Epic(s) starved (no active children or status:starved): {nums_str}"
+        )
+
+    tail_lines: list[str] = []
+    if epics:
+        tail_lines.append(f"Maturity Ladder: {MATURITY_LADDER}")
+
+    body_lines: list[str] = []
+    if not epics:
+        body_lines.append("- (none open)")
+    else:
+        for idx, epic in enumerate(epics):
+            num = epic["number"]
+            title = epic.get("title") or "(untitled)"
+            if len(title) > 72:
+                title = title[:69].rstrip() + "..."
+            mat = epic.get("maturity") or "PROPOSED"
+            if _is_mega_epic_starved(epic):
+                status = "STARVED"
+            elif type(epic.get("active_children")) is int:
+                status = f"active={epic['active_children']}"
+            else:
+                status = "open"
+            candidate = f"- #{num} {title} [{mat}] ({status})"
+            remaining = len(epics) - (idx + 1)
+            overflow_note = f"- ...(+{remaining} more)" if remaining > 0 else ""
+            # Check total length with head + body_lines + candidate + optional overflow + tail
+            trial_lines = head_lines + body_lines + [candidate]
+            if overflow_note:
+                trial_lines.append(overflow_note)
+            trial_lines.extend(tail_lines)
+            if len("\n".join(trial_lines)) <= MAX_PORTFOLIO_DIGEST_CHARS:
+                body_lines.append(candidate)
+            else:
+                more_cnt = len(epics) - idx
+                body_lines.append(f"- ...(+{more_cnt} more)")
+                break
+
+    result = "\n".join(head_lines + body_lines + tail_lines)
+    if len(result) > MAX_PORTFOLIO_DIGEST_CHARS:
+        result = result[: MAX_PORTFOLIO_DIGEST_CHARS - 3].rstrip() + "..."
+    return result
+
+
+def build_strategic_portfolio_digest(
+    ws_root: Path,
+    cfg: dict[str, Any] | None = None,
+    *,
+    now_epoch: float | None = None,
+) -> str:
+    """Load/refresh `.ops/mega_epics_cache.json` and return portfolio digest ('' on external repos)."""
+    if cfg is None:
+        cfg = config_loader.load_config(ws_root)
+    gh_repo = config_loader.resolve_github_repo(cfg=cfg)
+    if not gh_repo:
+        return ""
+
+    cache_path = Path(ws_root) / ".ops" / "mega_epics_cache.json"
+    now_ts = time.time() if now_epoch is None else float(now_epoch)
+
+    cache_data = _read_portfolio_cache(cache_path, gh_repo)
+    cache_age_sec: float | None = None
+    if cache_data is not None:
+        fetched_ts = _parse_portfolio_epoch(cache_data)
+        if fetched_ts is not None:
+            cache_age_sec = max(0.0, now_ts - fetched_ts)
+
+    if cache_data is None or cache_age_sec is None or cache_age_sec > PORTFOLIO_CACHE_REFRESH_SEC:
+        refreshed = _refresh_mega_epics_from_gh(gh_repo)
+        if refreshed is not None:
+            try:
+                _write_portfolio_cache_atomic(cache_path, refreshed)
+            except Exception:  # noqa: BLE001
+                pass
+            cache_data = refreshed
+            cache_age_sec = 0.0
+
+    if cache_data is None:
+        return ""
+
+    return _format_portfolio_digest(cache_data.get("mega_epics") or [], cache_age_sec=cache_age_sec)
 
 
 def validate_mission_authority(mission: Any, workspace_root: Path) -> tuple[bool, str]:
@@ -285,6 +587,9 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
         "keep coordinators razor-thin (<30 steps/wave) via `chief_of_staff` (`/ops-delegate`); "
         "capture wave lessons in `/rsi-loop`."
     )
+    portfolio_digest = build_strategic_portfolio_digest(ws_root, cfg=cfg)
+    if portfolio_digest:
+        header_bits.append(portfolio_digest)
     header_bits.append(_AUTONOMIC_REFLEX)
 
     current_path, board_status = pcp_engine.resolve_validated_board_path(ws_root)
@@ -456,7 +761,192 @@ def _run_self_test() -> int:
         assert msg_upd.splitlines()[1] == "[FRACTALPUS UPDATE AVAILABLE: 1.1.0 -> 1.2.0]", msg_upd[:300]
         assert "truncated at" in msg_upd, msg_upd[-200:]
 
-    print("PASS: all 9 hardened session_start checks verified (missing-mission fail-closed, exact scope equality, typed supersession, containment, GitHub board mandate, offline SemVer update banner).")
+        # 9. Strategic Portfolio digest & starvation alarms (mocked offline)
+        orig_subproc_run = subprocess.run
+        gh_calls: list[list[str]] = []
+
+        class _FakeProc:
+            def __init__(self, returncode: int, stdout: str = "", stderr: str = "") -> None:
+                self.returncode = returncode
+                self.stdout = stdout
+                self.stderr = stderr
+
+        try:
+            def _mock_fail(cmd, *args, **kwargs):
+                gh_calls.append(list(cmd))
+                return _FakeProc(1, "", "offline")
+
+            subprocess.run = _mock_fail  # type: ignore[assignment]
+
+            # 9a. External Cold Day-1 Repo (github.repo == "") -> silent skip, zero gh calls
+            (ops / "CURRENT.md").write_text("# Current Mission\nShip v1 cleanly.", encoding="utf-8")
+            (ops / "fractalpus.json").write_text(json.dumps({"github": {"repo": ""}}), encoding="utf-8")
+            cache_path = ops / "mega_epics_cache.json"
+            if cache_path.exists():
+                cache_path.unlink()
+            gh_calls.clear()
+            r_ext = build_session_injection({"cwd": str(root)})
+            msg_ext = r_ext["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert "[STRATEGIC PORTFOLIO" not in msg_ext, msg_ext
+            assert "[STARVATION ALARM]" not in msg_ext, msg_ext
+            assert gh_calls == [], gh_calls
+
+            # Restore configured github.repo for remaining portfolio tests
+            (ops / "fractalpus.json").write_text(json.dumps({"github": {"repo": "owner/repo"}}), encoding="utf-8")
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 9b. Fresh cache with non-starved mega-epic -> digest injected, no alarm, <= 1200 chars
+            cache_path.write_text(
+                json.dumps({
+                    "schema": "mega_epic_portfolio.v1",
+                    "fetched_at": now_iso,
+                    "repo": "owner/repo",
+                    "mega_epics": [
+                        {
+                            "number": 317,
+                            "title": "Mega-Epic D: Strategic Continuity & RSI",
+                            "updatedAt": now_iso,
+                            "labels": ["type:mega-epic", "maturity:implemented"],
+                            "maturity": "IMPLEMENTED",
+                            "active_children": 1,
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            gh_calls.clear()
+            r_pf = build_session_injection({"cwd": str(root)})
+            msg_pf = r_pf["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert "[STRATEGIC PORTFOLIO — OPEN MEGA-EPICS]" in msg_pf, msg_pf
+            assert "#317" in msg_pf and "IMPLEMENTED" in msg_pf, msg_pf
+            assert MATURITY_LADDER in msg_pf, msg_pf
+            assert "[STARVATION ALARM]" not in msg_pf, msg_pf
+            assert gh_calls == [], gh_calls
+            pf_digest = build_strategic_portfolio_digest(root)
+            assert len(pf_digest) <= MAX_PORTFOLIO_DIGEST_CHARS, len(pf_digest)
+
+            # 9c. Starved mega-epic via active_children == 0 -> [STARVATION ALARM]
+            cache_path.write_text(
+                json.dumps({
+                    "schema": "mega_epic_portfolio.v1",
+                    "fetched_at": now_iso,
+                    "repo": "owner/repo",
+                    "mega_epics": [
+                        {
+                            "number": 318,
+                            "title": "Orphan Mega-Epic",
+                            "labels": ["type:mega-epic"],
+                            "active_children": 0,
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            d_starved0 = build_strategic_portfolio_digest(root)
+            assert "[STARVATION ALARM]" in d_starved0 and "#318" in d_starved0 and "STARVED" in d_starved0, d_starved0
+
+            # 9c2. Starved mega-epic via status:starved label; active_children=None is NOT starved
+            cache_path.write_text(
+                json.dumps({
+                    "schema": "mega_epic_portfolio.v1",
+                    "fetched_at": now_iso,
+                    "repo": "owner/repo",
+                    "mega_epics": [
+                        {
+                            "number": 319,
+                            "title": "Labeled Starved Epic",
+                            "labels": [{"name": "type:mega-epic"}, {"name": "status:starved"}],
+                            "active_children": None,
+                        },
+                        {
+                            "number": 320,
+                            "title": "Unknown Children Not Starved",
+                            "labels": [{"name": "type:mega-epic"}, {"name": "maturity:unit_verified"}],
+                            "active_children": None,
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            d_starved_lbl = build_strategic_portfolio_digest(root)
+            assert "[STARVATION ALARM]" in d_starved_lbl and "#319" in d_starved_lbl, d_starved_lbl
+            assert "#320" in d_starved_lbl and "UNIT_VERIFIED" in d_starved_lbl and "(open)" in d_starved_lbl, d_starved_lbl
+            assert "#320" not in d_starved_lbl.splitlines()[1], d_starved_lbl
+
+            # 9d. Stale cache (> 3600s) with failed refresh -> PORTFOLIO_CACHE_STALE alarm
+            stale_epoch = time.time() - 7200
+            cache_path.write_text(
+                json.dumps({
+                    "schema": "mega_epic_portfolio.v1",
+                    "fetched_at_epoch": stale_epoch,
+                    "repo": "owner/repo",
+                    "mega_epics": [
+                        {
+                            "number": 317,
+                            "title": "Mega-Epic D",
+                            "labels": ["type:mega-epic"],
+                            "active_children": 2,
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            gh_calls.clear()
+            d_stale = build_strategic_portfolio_digest(root)
+            assert len(gh_calls) == 1, gh_calls
+            assert "[STARVATION ALARM]" in d_stale and "PORTFOLIO_CACHE_STALE" in d_stale, d_stale
+
+            # 9e. Corrupt cache JSON -> fails open gracefully without crashing
+            cache_path.write_text("{corrupt json!!!", encoding="utf-8")
+            assert build_strategic_portfolio_digest(root) == ""
+
+            # 9f. Successful refresh writes cache atomically with gh label dicts & does not false-starve
+            gh_payload = json.dumps([
+                {
+                    "number": 401,
+                    "title": "Freshly Fetched Epic",
+                    "updatedAt": now_iso,
+                    "labels": [{"name": "type:mega-epic"}, {"name": "maturity:implemented"}],
+                }
+            ])
+
+            def _mock_ok(cmd, *args, **kwargs):
+                gh_calls.append(list(cmd))
+                return _FakeProc(0, gh_payload, "")
+
+            subprocess.run = _mock_ok  # type: ignore[assignment]
+            d_refreshed = build_strategic_portfolio_digest(root)
+            assert "#401" in d_refreshed and "IMPLEMENTED" in d_refreshed, d_refreshed
+            assert "[STARVATION ALARM]" not in d_refreshed, d_refreshed
+            saved = json.loads(cache_path.read_text(encoding="utf-8"))
+            assert saved["schema"] == "mega_epic_portfolio.v1" and saved["repo"] == "owner/repo", saved
+            assert "active_children" not in saved["mega_epics"][0], saved
+
+            # 9g. Huge CURRENT.md (> 6000 chars) -> portfolio digest survives outside 4096 clamp
+            (ops / "CURRENT.md").write_text("Y" * 6500, encoding="utf-8")
+            r_huge = build_session_injection({"cwd": str(root)})
+            msg_huge = r_huge["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert "[STRATEGIC PORTFOLIO — OPEN MEGA-EPICS]" in msg_huge, msg_huge
+            assert "#401" in msg_huge and MATURITY_LADDER in msg_huge, msg_huge
+            assert "truncated at" in msg_huge, msg_huge[-200:]
+
+            # 9h. Many long Mega-Epics -> strictly <= 1200 chars
+            many = [
+                {
+                    "number": 500 + i,
+                    "title": f"Very Long Strategic Mega-Epic Title Number {i} " + ("Z" * 80),
+                    "labels": ["type:mega-epic", "maturity:proposed"],
+                    "active_children": 1,
+                }
+                for i in range(40)
+            ]
+            d_many = _format_portfolio_digest(many, cache_age_sec=10.0)
+            assert len(d_many) <= MAX_PORTFOLIO_DIGEST_CHARS, len(d_many)
+            assert MATURITY_LADDER in d_many, d_many
+        finally:
+            subprocess.run = orig_subproc_run  # type: ignore[assignment]
+
+    print("PASS: all session_start checks verified (missing-mission fail-closed, exact scope equality, typed supersession, containment, GitHub board mandate, offline SemVer update banner, strategic portfolio digest & starvation alarms).")
     return 0
 
 

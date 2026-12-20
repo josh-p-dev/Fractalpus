@@ -189,7 +189,6 @@ def test_empty_status_check_rollup_is_pending_never_passing(rollup: list[dict] |
         "scripts/org_bus.py",
         "scripts/config_loader.py",
         ".github/workflows/ci.yml",
-        "pyproject.toml",
         "fractalpus/cli.py",
     ],
 )
@@ -311,19 +310,14 @@ def test_ci_workflow_slim_job_gating_and_caching() -> None:
     content = wf_path.read_text(encoding="utf-8")
     jobs = _parse_job_blocks(content)
 
-    # 1. Exact fast-gate job name preserved
+    # 1. Exact fast-gate job name preserved and uses pytest-xdist for multi-target/full runs
     assert "fast-gate" in jobs
     assert "name: Fast gate (ubuntu-latest / Python 3.12)" in jobs["fast-gate"]
+    assert "pytest-xdist" in jobs["fast-gate"]
+    assert "pytest -n auto --dist loadfile -q" in jobs["fast-gate"]
 
-    # 2. windows-fast-gate job contract
-    assert "windows-fast-gate" in jobs
-    win_gate = jobs["windows-fast-gate"]
-    assert "name: Windows fast gate (windows-latest / Python 3.12)" in win_gate
-    assert "runs-on: windows-latest" in win_gate
-    assert (
-        "if: github.event_name == 'pull_request' && needs.classify-risk.outputs.full_matrix_required == 'true'"
-        in win_gate
-    )
+    # 2. PR windows-fast-gate job removed (Windows coverage lives in full-matrix on tags/dispatch)
+    assert "windows-fast-gate" not in jobs
 
     # 3. full-matrix strictly gated to workflow_dispatch or v* tags
     assert "full-matrix" in jobs
@@ -347,6 +341,6 @@ def test_ci_workflow_slim_job_gating_and_caching() -> None:
     assert "pip install --upgrade pip" not in content
 
     # 6. pip cache configured in each test job block
-    for job_id in ("fast-gate", "windows-fast-gate", "full-matrix"):
+    for job_id in ("fast-gate", "full-matrix"):
         assert "cache: pip" in jobs[job_id], f"Missing cache: pip in {job_id}"
 

@@ -9,6 +9,8 @@ echoes ``JEV_API_KEY`` or any secret values.
 from __future__ import annotations
 
 import argparse
+import importlib
+import importlib.util
 import json
 import os
 import re
@@ -1468,15 +1470,25 @@ def _check_astra_coverage(
     )
 
 
+def _import_sibling_script(name: str) -> Any:
+    """Import a sibling script from the same directory, even under ``python -I``."""
+    if name in sys.modules:
+        return sys.modules[name]
+    script_path = Path(__file__).resolve().parent / f"{name}.py"
+    if script_path.is_file():
+        spec = importlib.util.spec_from_file_location(name, script_path)
+        if spec is not None and spec.loader is not None:
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            spec.loader.exec_module(module)
+            return module
+    return importlib.import_module(name)
+
+
 def _check_compiled_code_guards(repo_root: Path) -> dict[str, Any]:
     """Query ``rsi_propose.get_compiled_guards_vitals`` with a safe fallback."""
-    scripts_dir = str(Path(__file__).resolve().parent)
-    added_path = False
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-        added_path = True
     try:
-        import rsi_propose  # noqa: PLC0415
+        rsi_propose = _import_sibling_script("rsi_propose")
 
         getter = getattr(rsi_propose, "get_compiled_guards_vitals")
         result = getter(repo_root=repo_root)
@@ -1510,12 +1522,6 @@ def _check_compiled_code_guards(repo_root: Path) -> dict[str, Any]:
             "built_in_guards": [],
             "detail": f"rsi_propose.get_compiled_guards_vitals failed ({type(exc).__name__}: {exc}).",
         }
-    finally:
-        if added_path and scripts_dir in sys.path:
-            try:
-                sys.path.remove(scripts_dir)
-            except ValueError:
-                pass
 
 
 _TOPO_TS_KEYS: tuple[str, ...] = (
@@ -2710,10 +2716,7 @@ def _derive_health_state(
 
 def _check_borax_stub_audit(root: Path) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Run Borax anti-stub and wiring audit and return (check_dict, alarms)."""
-    try:
-        import borax_stub_audit as _borax_stub_audit
-    except ImportError:
-        from scripts import borax_stub_audit as _borax_stub_audit
+    _borax_stub_audit = _import_sibling_script("borax_stub_audit")
 
     try:
         report = _borax_stub_audit.run_borax_stub_audit(root)

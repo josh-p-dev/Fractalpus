@@ -1650,6 +1650,41 @@ def _resolve_is_sniper(payload: dict[str, Any], ws_root: Path | None) -> bool:
     return is_sniper
 
 
+def _resolve_is_chief_of_staff(payload: dict[str, Any], ws_root: Path | None) -> bool:
+    """Return True if payload or caller's shift card has role `chief_of_staff`."""
+    payload_role = str(payload.get("role") or "").strip().lower()
+    payload_comp_role = str(payload.get("composable_role") or "").strip().lower()
+    if payload_role == "chief_of_staff" or payload_comp_role == "chief_of_staff":
+        return True
+    card = _resolve_shift_card_dict(payload, ws_root)
+    if isinstance(card, dict):
+        card_role = str(card.get("role") or "").strip().lower()
+        card_comp_role = str(card.get("composable_role") or "").strip().lower()
+        if card_role == "chief_of_staff" or card_comp_role == "chief_of_staff":
+            return True
+    return False
+
+
+_COS_OPS_CMD_RE = re.compile(
+    r"^(?:set-location|cd|pushd|popd|git|gh|rg|ls|dir|cat|type|head|tail|pwd|whoami|echo|write-output|write-host|"
+    r"select-string|get-content|get-childitem|get-item|test-path|measure-object|"
+    r"fractalpus\s+(?:board|bus|borax|status|version|models|config)|"
+    r"(?:python3?|py)\s+(?:-\S+\s+)*(?:-m\s+(?:pytest|scripts\.org_bus|fractalpus(?:\.cli)?\s+(?:board|bus|borax))|"
+    r"[\"']?(?:[A-Za-z]:[/\\])?[^\"']*?(?:org_bus|org_vitals|borax|board|ci_router)\.py[\"']?))\b",
+    re.IGNORECASE,
+)
+
+
+def _is_exempt_cos_ops_cmd(cmd_text: str) -> bool:
+    """Return True if every command segment is a read-only/git/gh/board/bus/borax/worktree ops command."""
+    if not cmd_text or not cmd_text.strip():
+        return False
+    segments = [s.strip() for s in _CMD_SEGMENT_SPLIT_RE.split(cmd_text) if s.strip()]
+    if not segments:
+        return False
+    return all(_COS_OPS_CMD_RE.search(seg) is not None for seg in segments)
+
+
 def _glob_top_level_pkg(glob_str: str) -> str | None:
     """Return the single top-level directory/package for a glob, or None if root/wildcard."""
     norm = glob_str.replace("\\", "/").strip()
@@ -2889,8 +2924,13 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     if (level == "L2" and l2_mode != "off")
                     else (False, False)
                 )
+                is_cos_ops = (
+                    level in ("L1", "L2")
+                    and _resolve_is_chief_of_staff(payload, ws_root)
+                    and _is_exempt_cos_ops_cmd(cmd_text)
+                )
                 track_unbranched = (
-                    (level == "L1" or (level == "L2" and not is_l2_sniper))
+                    ((level == "L1" and not is_cos_ops) or (level == "L2" and not is_l2_sniper and not is_cos_ops))
                     and not is_exempt_bus
                     and not is_child_launch
                 )

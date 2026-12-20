@@ -1,8 +1,8 @@
-# Fractalpus (`v1.10.0`) — Agent-Native Setup & Configuration Reference
+# Fractalpus (`v1.11.0`) — Agent-Native Setup & Configuration Reference
 
 **Plain-English intro:** If you've ever watched a single AI coding session lose the plot halfway through a big feature, overwrite its own work, or burn tokens re-explaining the repo, Fractalpus fixes that. It turns any repository into a coordinated multi-agent team with strict file ownership, automatic context recovery, built-in safety guardrails, and GitHub Issues as shared memory — using pure Python 3.10+ stdlib with zero third-party dependencies.
 
-This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v1.10.0`** (*Octopus fractalis agenticus*).
+This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v1.11.0`** (*Octopus fractalis agenticus*).
 
 > **Flagship docs:** [`../README.md`](../README.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`FRONTIER-RESEARCH.md`](FRONTIER-RESEARCH.md) · [`../llms.txt`](../llms.txt) (ultra-compact machine manifest).
 
@@ -23,10 +23,10 @@ This guide is for both human maintainers and autonomous AI agents (Antigravity, 
 
 Fractalpus packages a collision-free `fractalpus/` Python namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin tree bundled inside `fractalpus/_plugin_root/` via the in-tree PEP 517 backend (`fractalpus/_build_backend.py`) and wheel data files including `share/fractalpus/assets/logo.svg` (sourced from `assets/logo.svg`). Top-level `scripts/` and `hooks/` packages are never installed into downstream `site-packages/`.
 
-**Option A — Pinned `v1.10.0` Release Wheel (One-Liner):**
+**Option A — Pinned `v1.11.0` Release Wheel (One-Liner):**
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.10.0/fractalpus-1.10.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.11.0/fractalpus-1.11.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus doctor --repo /path/to/your-repo
 ```
@@ -110,6 +110,13 @@ Files stamped by `fractalpus init`:
 - **Polyglot profiling (`init --auto`):** Zero-config discovery across root and nested monorepo package manifests (**Python / TS / Rust / Go**), auto-wiring `merge_train.default_test_cmd` with the detected test runner(s) (never falling back to `pytest` on non-Python repositories) and seeding `merge_train.high_risk_globs` routed through `scripts/ci_router.py` and consumed by `merge_train.assess_risk`. When `git remote get-url origin` resolves to a GitHub `owner/repo` (SSH or HTTPS), `github.repo` is populated with `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true`; when `github.repo` is empty/unconfigured, both flags default to `false` for local-first operation.
 - **Offline-safe diagnostics (`fractalpus doctor`):** Reports detected repository binaries on `PATH` under `repo_toolchains` (`PASS`/`WARN`) and surfaces optional accelerators (`jev`, `astra`) under `accelerators` as `ready` or `degraded_offline_safe` (advisory only — never `FAIL`).
 
+### What Shipped in `v1.11.0` ("The Adaptive Organism")
+
+- **Experiment Scientist (`fractalpus.experiment_scientist`):** Pre-registered, paired randomized blind evaluation (`PreRegisteredHypothesis`, `ExperimentScientist`, `ExperimentReceipt`) using anytime-valid `SymmetricEProcess` betting martingales ([`EXPERIMENT-SCIENTIST.md`](EXPERIMENT-SCIENTIST.md)).
+- **Adaptive Topology Gearing Router (`fractalpus.topology_router`):** Deterministic pre-dispatch router (`route_topology`, `TopologyDecision`, `LinUCBBandit`, `update_bandit`) combining AdaptOrch $O(|V|+|E|)$ DAG shape classification, AgentConductor density-aware cost penalty, Symphony-Coord online LinUCB contextual bandit, and optional Jev System-1 live feature extraction ([`ADAPTIVE-TOPOLOGY-ROUTER.md`](ADAPTIVE-TOPOLOGY-ROUTER.md)).
+- **CEGIS/SyGuS Invention Synthesizer (`fractalpus.invention_synthesizer`):** Bounded pure-expression AST (`MAX_AST_DEPTH=10`, `MAX_EVAL_STEPS=512`, zero `eval`/`exec`), `CEGISSynthesizer`, compositional `H-4` recombination, and hash-pinned, repo-isolated `CapsuleArchive` ([`INVENTION-SYNTHESIZER.md`](INVENTION-SYNTHESIZER.md)).
+- **Borax Zero-Shelfware Convergence (`W20-C`):** `DEAD_SHELFWARE` converged `10 -> 0` in `scripts/borax_stub_audit.py` via proxy-shim/bridge BFS traversal and mounting `fractalpus quorum`, `fractalpus cul cockpit-qa`, and `fractalpus shadow-rsi` ([`BORAX-ZERO-SHELFWARE.md`](BORAX-ZERO-SHELFWARE.md)).
+
 ### What Shipped in `v1.10.0` ("The Zero-Stub Singularity")
 
 - **Live Control Plane (`W18-A`, `W18-B`, `W18-C`):** `<5ms` (`4.685ms`) `symbol_guard_hook.py` + all 3 hooks LIVE in `hooks.json` (`W18-A #516`); SQLite-WAL `BudgetLedger` + 3-Class `CircuitRegistry` + `O(1)` `MemoryRollup` + `PivotController` wired in `org_bus.py`/`org_bus_supervisor.py` (`W18-B #503`); Swarm Cockpit active-fleet boot (`1,403` lanes) + Rust DXGI `cul_cli.exe` + `3/3` signed tablets (`W18-C #515`).
@@ -152,7 +159,7 @@ Files stamped by `fractalpus init`:
 
 ## 4. Native CLI Reference (All 25 Top-Level Commands)
 
-Fractalpus `v1.10.0` exposes **25 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v1.11.0` exposes **27 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 | Command | Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
@@ -183,10 +190,12 @@ Fractalpus `v1.10.0` exposes **25 top-level `fractalpus` commands**. Always invo
 | `fractalpus wire` | `protocol`, `bridge` | Run wire protocol (`wire_protocol`) or shadow fleet bridge (`wire_fleet_bridge`) commands |
 | `fractalpus quorum` | `[--json]` | Run quorum consensus and voting checks |
 | `fractalpus shadow-rsi` | `[--json]` | Run shadow RSI cycle and telemetry checks |
+| `fractalpus experiment-scientist` | `--baseline <path> --candidate <path> --output <path>` | Run pre-registered, paired randomized blind evaluation with anytime-valid `SymmetricEProcess` |
+| `fractalpus topology` | `[--task-json <json>] [--use-jev] [--state-path <path>] [--self-test]` | Route tasks via Adaptive Topology Gearing Router (`AdaptOrch` + `AgentConductor` + `LinUCBBandit`) |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](wave11_cli.md)).
 
-### Fleet Lifecycle & Upgrade (`v1.10.0`)
+### Fleet Lifecycle & Upgrade (`v1.11.0`)
 
 ```bash
 # Inspect plugin version, install mode/target, repo schema, and legacy conflicts
@@ -265,7 +274,7 @@ fractalpus board close --repo owner/name --issue <M> --comment "Merged in #<PR> 
 
 ## 5. Strict 4-Tier Topology, 5×9 PCP Matrix & 15 Bundled Skills
 
-Fractalpus `v1.10.0` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
+Fractalpus `v1.11.0` enforces the **strict 4-tier architecture** (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
 
 ```text
 L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents
@@ -387,7 +396,7 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | `routing` | `mode` (`"balanced"` \| `"budget-fast"` \| `"frontier-heavy"`), `allow_fallback` (`true`), `respect_role_overrides` (`true`) |
 | `chief_of_staff` | `enabled` (`true`), `role` (`"chief_of_staff"`), `default_model_tier` (`"worker"`), `allow_at_levels` (`["L0", "L1", "L2", "L3"]`) |
 
-### Control Plane & Runtime Config Sections (Live in `v1.10.0`)
+### Control Plane & Runtime Config Sections (Live in `v1.11.0`)
 
 All six configuration sections below are schema-validated in `fractalpus.config.json` / `fractalpus.config.schema.json` and backed by live bundled modules in `scripts/` (`org_bus_supervisor.py`, `graveyard_graph.py`, `merge_train.py`, `routing_bandit.py`, `rsi_propose.py`, `org_vitals.py`, `ci_router.py`) and native CLI commands (`fractalpus top`, `fractalpus train`, `fractalpus crosscheck`, `fractalpus cul`, `fractalpus gear`, `fractalpus vitals`, `fractalpus watch`).
 
@@ -532,9 +541,10 @@ fractalpus models show --repo /path/to/your-repo --json
 
 ---
 
-## 11. Deep-Dive Docs (Flagship & Wave 16/17)
+## 11. Deep-Dive Docs (Flagship & Wave 16/17/20)
 
 - **Flagship Overview & Research:** [`../README.md`](../README.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`FRONTIER-RESEARCH.md`](FRONTIER-RESEARCH.md) · [`ORIGIN_AND_PHILOSOPHY.md`](ORIGIN_AND_PHILOSOPHY.md)
+- **Wave 20 (`v1.11.0` The Adaptive Organism):** [`EXPERIMENT-SCIENTIST.md`](EXPERIMENT-SCIENTIST.md) · [`ADAPTIVE-TOPOLOGY-ROUTER.md`](ADAPTIVE-TOPOLOGY-ROUTER.md) · [`INVENTION-SYNTHESIZER.md`](INVENTION-SYNTHESIZER.md) · [`BORAX-ZERO-SHELFWARE.md`](BORAX-ZERO-SHELFWARE.md)
 - **Wave 17 (`v1.9.0` Control Plane):** [`budget_ledger_and_resilience.md`](budget_ledger_and_resilience.md) · [`repo_graph_and_symbol_guard.md`](repo_graph_and_symbol_guard.md) · [`world_contract_pivot_quorum.md`](world_contract_pivot_quorum.md) · [`cul_element_store_and_bridge.md`](cul_element_store_and_bridge.md) · [`overlays_rollups_and_blind_review.md`](overlays_rollups_and_blind_review.md) · [`live_swarm_cockpit.md`](live_swarm_cockpit.md) · [`active_executable_tablets_j3.md`](active_executable_tablets_j3.md) · [`self_host_dogfood_loop.md`](self_host_dogfood_loop.md) · [`fractalwire_agent_comms.md`](fractalwire_agent_comms.md)
 - **Wave 16 (`v1.8.0` Evolution & Collective IQ):** [`shadow_evolution_f2.md`](shadow_evolution_f2.md) · [`federated_swarm_protocol_e2.md`](federated_swarm_protocol_e2.md) · [`modality_router_skill_compiler_g2.md`](modality_router_skill_compiler_g2.md) · [`cul_multi_agent_pool_b2.md`](cul_multi_agent_pool_b2.md) · [`blackboard_collective_iq.md`](blackboard_collective_iq.md) · [`boed_scientist_i1.md`](boed_scientist_i1.md) · [`topology_arena_l1.md`](topology_arena_l1.md) · [`mechanism_index_h1.md`](mechanism_index_h1.md) · [`cognitive_profiler_trace_jit.md`](cognitive_profiler_trace_jit.md) · [`alchemy_grid_lost_civilization.md`](alchemy_grid_lost_civilization.md) · [`second_order_recursion_k1.md`](second_order_recursion_k1.md)
 

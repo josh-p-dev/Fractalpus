@@ -546,6 +546,27 @@ def main(argv_in: Sequence[str] | None = None) -> int:
     if not args.effort:
         args.effort = str((config_loader.load_config(policy_root).get("models") or {}).get("peer_sniper_effort") or DEFAULT_EFFORT)
     caller_prompt = _load_prompt(args)
+    if args.mode in ("audit", "challenger") and not caller_prompt.strip():
+        if args.review_base:
+            caller_prompt = (
+                f"Audit the git diff `{args.review_base}...HEAD` for correctness, "
+                "regressions, security issues, and test gaps. Run `git diff "
+                f"{args.review_base}...HEAD` first and cite exact file:line evidence."
+            )
+        elif args.review_uncommitted:
+            caller_prompt = (
+                "Audit the uncommitted git diff (`git diff HEAD` and `git status -s`) "
+                "for correctness, regressions, security issues, and test gaps. "
+                "Cite exact file:line evidence."
+            )
+        else:
+            print(
+                f"Error: --mode {args.mode} requires a non-empty prompt "
+                "(use --prompt, --prompt-file, --prompt-stdin, or pass --base / --uncommitted).",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
     all_paths = [cwd, *args.images, *(p for p in (args.prompt_file, args.output, args.log, args.meta_json) if p is not None)]
     prompt_text = prepare_dispatch_prompt(
         caller_prompt=caller_prompt,
@@ -657,12 +678,12 @@ def main(argv_in: Sequence[str] | None = None) -> int:
     else:
         popen_kwargs["start_new_session"] = True
 
-    stdin_bytes = prompt_text.encode("utf-8") if prompt_text else None
+    stdin_bytes = prompt_text.encode("utf-8") if prompt_text else b""
     try:
         try:
             proc = subprocess.Popen(
                 cmd,
-                stdin=subprocess.PIPE if stdin_bytes is not None else None,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=str(cwd),

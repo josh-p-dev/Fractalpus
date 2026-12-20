@@ -25,6 +25,7 @@ responses and all other tools are immediately allowed (exit 0, <1ms).
 """
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
@@ -107,6 +108,90 @@ _HUMAN_DEST_KEYS = (
 )
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _HUMAN_PLATFORM_TOKENS = ("slack", "discord", "telegram", "teams", "whatsapp", "email", "mail")
+_UUID_LIKE_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+DEFAULT_SHIFTS_DIR = Path("shifts")
+
+
+def _extract_recipient(args: dict[str, Any]) -> str:
+    for key in ("Recipient", "recipient"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _check_recipient_uuid(
+    recipient: str,
+    payload: dict[str, Any],
+    shifts_dir: Path | None = None,
+) -> tuple[str | None, str]:
+    """Validate a UUID-like Recipient against shifts/*.json cards.
+
+    Returns (suggested_uuid_or_none, slot). Fails open if shifts dir is
+    missing/empty or recipient is valid / has no close conflict.
+    """
+    if not recipient or not _UUID_LIKE_RE.match(recipient):
+        return None, ""
+    target_dir = shifts_dir if shifts_dir is not None else DEFAULT_SHIFTS_DIR
+    if not target_dir.is_dir():
+        return None, ""
+    try:
+        card_files = list(target_dir.glob("*.json"))
+    except OSError:
+        return None, ""
+    if not card_files:
+        return None, ""
+
+    rec_low = recipient.lower()
+    caller_id = str(
+        payload.get("conversation_id")
+        or payload.get("session_id")
+        or payload.get("sender")
+        or ""
+    ).strip().lower()
+
+    known: dict[str, tuple[str, str]] = {}  # lower_uuid -> (exact_uuid, slot)
+    caller_parent: tuple[str, str] | None = None
+
+    for card_path in card_files:
+        try:
+            data = json.loads(card_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        slot = str(data.get("slot") or data.get("role") or card_path.stem)
+        conv_id = str(data.get("conversation_id") or data.get("uuid") or data.get("id") or "").strip()
+        parent_id = str(data.get("parent_conversation_id") or "").strip()
+        if conv_id and _UUID_LIKE_RE.match(conv_id):
+            known.setdefault(conv_id.lower(), (conv_id, slot))
+        if parent_id and _UUID_LIKE_RE.match(parent_id):
+            known.setdefault(parent_id.lower(), (parent_id, slot))
+            if caller_id and conv_id.lower() == caller_id:
+                caller_parent = (parent_id, slot)
+
+    if not known or rec_low in known:
+        return None, ""
+
+    # 1. Prefix match (first 8 hex chars).
+    prefix = rec_low[:8]
+    for k_low, (exact_uuid, slot) in known.items():
+        if k_low.startswith(prefix):
+            return exact_uuid, slot
+
+    # 2. Edit-distance / difflib close match.
+    matches = difflib.get_close_matches(rec_low, list(known.keys()), n=1, cutoff=0.75)
+    if matches:
+        exact_uuid, slot = known[matches[0]]
+        return exact_uuid, slot
+
+    # 3. Caller's own parent_conversation_id in its shift card.
+    if caller_parent is not None:
+        return caller_parent
+
+    return None, ""
 
 
 def _is_send_message_tool(raw_name: str) -> bool:
@@ -316,6 +401,53 @@ def evaluate_hook_payload(
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
             "reason": "human-directed destination; skipped",
         }
+
+    # PreToolUse(send_message): guard against typo'd UUID Recipient arguments.
+    if hook_event.lower() == "pretooluse":
+        recipient = _extract_recipient(args)
+        suggested_uuid, slot = _check_recipient_uuid(recipient, payload)
+        if suggested_uuid is not None:
+            reason = (
+                f"Recipient {recipient} not found in shifts index. "
+                f"Did you mean {suggested_uuid} (slot={slot})?"
+            )
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            audit_record = {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "mode": effective_mode,
+                "hook_event": hook_event,
+                "tool_name": tool_name,
+                "is_fwp": False,
+                "register": "n/a",
+                "prose_tokens": 0,
+                "wire_tokens": 0,
+                "estimated_savings_tokens": 0,
+                "generation_time_primed": False,
+                "gen2_shorthand_default": GEN2_SHORTHAND_DEFAULT,
+                "decision": "block",
+                "retry_overhead_tokens": 0,
+                "latency_ms": latency_ms,
+                "reason": reason,
+            }
+            _append_audit_record(audit_path, audit_record)
+            return {
+                "decision": "block",
+                "exit_code": 2,
+                "mode": effective_mode,
+                "tool_name": tool_name,
+                "is_fwp": False,
+                "register": "n/a",
+                "prose_tokens": 0,
+                "wire_tokens": 0,
+                "estimated_savings_tokens": 0,
+                "retry_overhead_tokens": 0,
+                "generation_time_primed": False,
+                "gen2_shorthand_default": GEN2_SHORTHAND_DEFAULT,
+                "latency_ms": latency_ms,
+                "reason": reason,
+                "example_wire": EXAMPLE_WIRE,
+                "suggestion": reason,
+            }
 
     text = _extract_message_text(args).strip()
     is_fwp_prefix = text.startswith(_FWP_PREFIXES)

@@ -1,0 +1,1 @@
+{"crate_name":"fractalpus-cul","crate_version":"0.1.0","command":"cargo test --offline -p fractalpus-cul --lib trace","clock_source":"monotonic_sim_us","metric_unit":"us","consent_class":"synthetic_fixture","source":"sim","run":"rust_stale_block_recover","event_count":7,"producer_git_rev":"fd7c38f","producer_branch":"feat/w11-n-rust-cul"}

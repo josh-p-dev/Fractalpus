@@ -1,0 +1,2 @@
+{"v":1,"run":"r1","seq":0,"t_us":10,"source":"sim","agent":"a","task":"t1","seat":0,"epoch":0,"scene":1,"target":"b901","branch":"main","approval":null,"kind":"observe","ref":null,"reason":null}
+{"v":1,"run":"r1","seq":1,"t_us":5,"source":"sim","agent":"a","task":"t1","seat":0,"epoch":0,"scene":1,"target":"b901","branch":"main","approval":null,"kind":"approve","ref":0,"reason":null}

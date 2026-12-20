@@ -1,0 +1,1340 @@
+"""Jev Visual Pyramid — Hierarchical coarse-to-fine vision search & Tier-0 write-back.
+
+Implements a budget-gated, fail-closed visual localization and defect-inspection
+pipeline with zero hard third-party dependencies:
+
+- Pure-stdlib PNG reader/cropper/writer (8-bit RGB & RGBA, all 5 PNG scanline filters)
+  with an automatic Pillow (``PIL.Image``) fast-path when installed.
+- Stage 0: Dirty-tile awareness (skip unchanged tiles at $0.00).
+- Stage 1: Overlapping coarse tile sweep batched into a single ``noul`` request
+  (or bounded chunks respecting ``MAX_BODY_BYTES`` and ``VisionSearchBudget``).
+- Stage 2: Targeted high-res zoom with ``box`` localization + companion ``noul``
+  abstention, full-frame projection, and deterministic IoU NMS.
+- Stage 3: Automatic Tier-3 -> Tier-0 compounding write-back into ``ElementStore``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import io
+import json
+import math
+import struct
+import sys
+import time
+import zlib
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+from fractalpus.cul.errors import BudgetExhaustedError, KillSwitchError
+
+MAX_BODY_BYTES: int = 32 * 1024 * 1024
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+try:
+    from PIL import Image as _PILImage  # type: ignore[import-not-found]
+except Exception:  # pragma: no cover - optional fast-path
+    _PILImage = None
+
+
+# ---------------------------------------------------------------------------
+# Public dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VisionSearchBudget:
+    """Resource and cost bounds for a single visual pyramid search."""
+
+    max_requests: int = 8
+    max_tiles: int = 32
+    max_cost_usd: float = 0.25
+    max_seconds: float = 30.0
+
+
+@dataclass(frozen=True)
+class VisualMatch:
+    """A localized visual match projected into full-frame coordinates."""
+
+    query: str
+    bbox_px: tuple[int, int, int, int]
+    bbox_norm: tuple[float, float, float, float]
+    confidence: float
+    noul: float
+    tile_id: str
+    severity: str | None = None
+    label: str | None = None
+
+
+@dataclass(frozen=True)
+class VisualPyramidResult:
+    """Outcome and telemetry of a :class:`JevVisualPyramid` run."""
+
+    matches: list[VisualMatch]
+    abstained: bool
+    abstain_reason: str | None
+    tiles_total: int
+    tiles_pruned: int
+    prune_ratio: float
+    requests_made: int
+    latency_ms: float
+    estimated_cost_usd: float
+    answered_model: str | None
+    cache_written: bool
+
+
+@dataclass(frozen=True)
+class _TileSpec:
+    tile_id: str
+    x: int
+    y: int
+    w: int
+    h: int
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib PNG reader / cropper / writer (+ optional Pillow fast-path)
+# ---------------------------------------------------------------------------
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _unfilter_scanlines(
+    raw: bytes,
+    width: int,
+    height: int,
+    channels: int,
+) -> bytearray:
+    """Undo PNG scanline filters (0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth)."""
+    stride = width * channels
+    expected_len = height * (stride + 1)
+    if len(raw) < expected_len:
+        raise ValueError(
+            f"Truncated PNG image data: got {len(raw)} bytes, expected at least {expected_len}"
+        )
+
+    out = bytearray(height * stride)
+    bpp = channels
+    src_pos = 0
+
+    for row in range(height):
+        filter_type = raw[src_pos]
+        src_pos += 1
+        row_start = row * stride
+        prev_start = (row - 1) * stride
+
+        if filter_type == 0:  # None
+            out[row_start : row_start + stride] = raw[src_pos : src_pos + stride]
+        elif filter_type == 1:  # Sub
+            for i in range(stride):
+                left = out[row_start + i - bpp] if i >= bpp else 0
+                out[row_start + i] = (raw[src_pos + i] + left) & 0xFF
+        elif filter_type == 2:  # Up
+            if row == 0:
+                out[row_start : row_start + stride] = raw[src_pos : src_pos + stride]
+            else:
+                for i in range(stride):
+                    up = out[prev_start + i]
+                    out[row_start + i] = (raw[src_pos + i] + up) & 0xFF
+        elif filter_type == 3:  # Average
+            for i in range(stride):
+                left = out[row_start + i - bpp] if i >= bpp else 0
+                up = out[prev_start + i] if row > 0 else 0
+                out[row_start + i] = (raw[src_pos + i] + ((left + up) >> 1)) & 0xFF
+        elif filter_type == 4:  # Paeth
+            for i in range(stride):
+                left = out[row_start + i - bpp] if i >= bpp else 0
+                up = out[prev_start + i] if row > 0 else 0
+                up_left = out[prev_start + i - bpp] if (row > 0 and i >= bpp) else 0
+                pred = _paeth_predictor(left, up, up_left)
+                out[row_start + i] = (raw[src_pos + i] + pred) & 0xFF
+        else:
+            raise ValueError(f"Unsupported PNG filter type: {filter_type}")
+
+        src_pos += stride
+
+    return out
+
+
+def _read_png_bytes(image: bytes | str | Path) -> bytes:
+    if isinstance(image, (bytes, bytearray)):
+        return bytes(image)
+    return Path(image).read_bytes()
+
+
+def _load_png_rgb_stdlib(data: bytes) -> tuple[int, int, bytes]:
+    if not data.startswith(_PNG_SIGNATURE):
+        raise ValueError("Invalid PNG signature")
+
+    pos = len(_PNG_SIGNATURE)
+    width = 0
+    height = 0
+    bit_depth = 0
+    color_type = 0
+    interlace = 0
+    idat_parts: list[bytes] = []
+
+    while pos + 8 <= len(data):
+        length, chunk_type = struct.unpack(">I4s", data[pos : pos + 8])
+        pos += 8
+        if pos + length + 4 > len(data):
+            raise ValueError(f"Truncated PNG chunk {chunk_type!r}")
+        chunk_data = data[pos : pos + length]
+        pos += length + 4  # skip CRC
+
+        if chunk_type == b"IHDR":
+            if length != 13:
+                raise ValueError(f"Invalid IHDR length: {length}")
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(
+                ">IIBBBBB", chunk_data
+            )
+        elif chunk_type == b"IDAT":
+            idat_parts.append(chunk_data)
+        elif chunk_type == b"IEND":
+            break
+
+    if width <= 0 or height <= 0:
+        raise ValueError("PNG missing valid IHDR chunk")
+    if bit_depth != 8:
+        raise ValueError(f"Unsupported PNG bit_depth={bit_depth}; only 8-bit is supported")
+    if color_type not in (2, 6):
+        raise ValueError(
+            f"Unsupported PNG color_type={color_type}; only RGB (2) and RGBA (6) are supported"
+        )
+    if interlace != 0:
+        raise ValueError("Interlaced PNGs are not supported by the pure-stdlib decoder")
+
+    channels = 3 if color_type == 2 else 4
+    raw = zlib.decompress(b"".join(idat_parts))
+    pixels = _unfilter_scanlines(raw, width, height, channels)
+
+    if channels == 3:
+        return width, height, bytes(pixels)
+
+    # Strip alpha channel (RGBA -> RGB)
+    rgb = bytearray(width * height * 3)
+    src = 0
+    dst = 0
+    total = width * height
+    for _ in range(total):
+        rgb[dst] = pixels[src]
+        rgb[dst + 1] = pixels[src + 1]
+        rgb[dst + 2] = pixels[src + 2]
+        src += 4
+        dst += 3
+    return width, height, bytes(rgb)
+
+
+def load_png_rgb(
+    image: bytes | str | Path,
+    *,
+    force_stdlib: bool = False,
+) -> tuple[int, int, bytes]:
+    """Load a PNG from path or bytes and return ``(width, height, rgb_bytes)``.
+
+    Uses Pillow when installed unless ``force_stdlib=True``.
+    """
+    data = _read_png_bytes(image)
+    if not force_stdlib and _PILImage is not None:
+        with _PILImage.open(io.BytesIO(data)) as im:
+            rgb_im = im.convert("RGB")
+            w, h = rgb_im.size
+            return w, h, rgb_im.tobytes()
+    return _load_png_rgb_stdlib(data)
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def encode_png_rgb(width: int, height: int, rgb_bytes: bytes) -> bytes:
+    """Encode packed 8-bit RGB bytes into a valid PNG byte string (pure stdlib)."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid PNG dimensions: {width}x{height}")
+    stride = width * 3
+    expected = height * stride
+    if len(rgb_bytes) != expected:
+        raise ValueError(f"Expected {expected} RGB bytes for {width}x{height}, got {len(rgb_bytes)}")
+
+    raw_rows = bytearray(height * (stride + 1))
+    dst = 0
+    for y in range(height):
+        raw_rows[dst] = 0  # Filter type 0 (None)
+        src = y * stride
+        raw_rows[dst + 1 : dst + 1 + stride] = rgb_bytes[src : src + stride]
+        dst += stride + 1
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_rows), level=6)
+    return (
+        _PNG_SIGNATURE
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def crop_png_bytes(
+    image: bytes | str | Path,
+    bbox_px: tuple[int, int, int, int],
+    *,
+    force_stdlib: bool = False,
+) -> bytes:
+    """Crop ``(x, y, w, h)`` from a PNG and return the cropped PNG bytes."""
+    x, y, w, h = bbox_px
+    data = _read_png_bytes(image)
+    if not force_stdlib and _PILImage is not None:
+        with _PILImage.open(io.BytesIO(data)) as im:
+            rgb_im = im.convert("RGB")
+            img_w, img_h = rgb_im.size
+            x0 = max(0, min(img_w - 1, int(x)))
+            y0 = max(0, min(img_h - 1, int(y)))
+            x1 = max(x0 + 1, min(img_w, int(x + w)))
+            y1 = max(y0 + 1, min(img_h, int(y + h)))
+            cropped = rgb_im.crop((x0, y0, x1, y1))
+            buf = io.BytesIO()
+            cropped.save(buf, format="PNG")
+            return buf.getvalue()
+
+    img_w, img_h, rgb = _load_png_rgb_stdlib(data)
+    x0 = max(0, min(img_w - 1, int(x)))
+    y0 = max(0, min(img_h - 1, int(y)))
+    x1 = max(x0 + 1, min(img_w, int(x + w)))
+    y1 = max(y0 + 1, min(img_h, int(y + h)))
+    crop_w = x1 - x0
+    crop_h = y1 - y0
+    src_stride = img_w * 3
+    dst_stride = crop_w * 3
+    out = bytearray(crop_h * dst_stride)
+    for row in range(crop_h):
+        src_start = (y0 + row) * src_stride + x0 * 3
+        dst_start = row * dst_stride
+        out[dst_start : dst_start + dst_stride] = rgb[src_start : src_start + dst_stride]
+    return encode_png_rgb(crop_w, crop_h, bytes(out))
+
+
+def pad_png_min_size(
+    png_bytes: bytes,
+    min_side: int = 512,
+    *,
+    fill_rgb: tuple[int, int, int] = (18, 22, 28),
+    force_stdlib: bool = False,
+) -> tuple[bytes, int, int]:
+    """Pad right/bottom edges of a PNG so both dimensions are at least ``min_side``.
+
+    Returns ``(padded_png_bytes, padded_width, padded_height)``.
+    """
+    w, h, rgb = load_png_rgb(png_bytes, force_stdlib=force_stdlib)
+    if min_side <= 0 or (w >= min_side and h >= min_side):
+        return png_bytes, w, h
+
+    new_w = max(w, int(min_side))
+    new_h = max(h, int(min_side))
+    r_fill, g_fill, b_fill = fill_rgb
+    row_pad = bytes((r_fill, g_fill, b_fill)) * (new_w - w)
+    full_pad_row = bytes((r_fill, g_fill, b_fill)) * new_w
+
+    src_stride = w * 3
+    out = bytearray(new_h * new_w * 3)
+    dst_stride = new_w * 3
+    for y in range(h):
+        src_start = y * src_stride
+        dst_start = y * dst_stride
+        out[dst_start : dst_start + src_stride] = rgb[src_start : src_start + src_stride]
+        if new_w > w:
+            out[dst_start + src_stride : dst_start + dst_stride] = row_pad
+    for y in range(h, new_h):
+        dst_start = y * dst_stride
+        out[dst_start : dst_start + dst_stride] = full_pad_row
+
+    return encode_png_rgb(new_w, new_h, bytes(out)), new_w, new_h
+
+
+# ---------------------------------------------------------------------------
+# Geometry, tiling, projection, IoU NMS
+# ---------------------------------------------------------------------------
+
+
+def _adaptive_coarse_grid(width: int, height: int) -> tuple[int, int]:
+    max_dim = max(width, height)
+    if max_dim <= 640:
+        return (2, 2)
+    if width >= height * 1.35:
+        return (2, 3)
+    return (3, 3)
+
+
+def generate_overlapping_tiles(
+    width: int,
+    height: int,
+    grid: tuple[int, int] | None = None,
+    overlap_ratio: float = 0.20,
+) -> list[tuple[str, int, int, int, int]]:
+    """Generate overlapping ``(tile_id, x, y, w, h)`` tiles covering ``width x height``."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid image dimensions: {width}x{height}")
+    rows, cols = grid if grid is not None else _adaptive_coarse_grid(width, height)
+    rows = max(1, int(rows))
+    cols = max(1, int(cols))
+    overlap = max(0.0, min(0.49, float(overlap_ratio)))
+
+    base_w = width / cols
+    base_h = height / rows
+    pad_w = base_w * overlap
+    pad_h = base_h * overlap
+
+    tiles: list[tuple[str, int, int, int, int]] = []
+    for r in range(rows):
+        y0 = max(0, int(math.floor(r * base_h - pad_h)))
+        y1 = min(height, int(math.ceil((r + 1) * base_h + pad_h)))
+        for c in range(cols):
+            x0 = max(0, int(math.floor(c * base_w - pad_w)))
+            x1 = min(width, int(math.ceil((c + 1) * base_w + pad_w)))
+            tw = max(1, x1 - x0)
+            th = max(1, y1 - y0)
+            tile_id = f"r{r}c{c}"
+            tiles.append((tile_id, x0, y0, tw, th))
+    return tiles
+
+
+def _rects_intersect(
+    a: tuple[int, int, int, int],
+    b: tuple[int, int, int, int],
+) -> bool:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    if aw <= 0 or ah <= 0 or bw <= 0 or bh <= 0:
+        return False
+    return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
+
+
+def project_bbox_to_full_frame(
+    local_box_norm: tuple[float, float, float, float],
+    tile_bbox_px: tuple[int, int, int, int],
+    frame_size: tuple[int, int],
+) -> tuple[tuple[int, int, int, int], tuple[float, float, float, float]]:
+    """Project tile-local normalized ``(top, bottom, left, right)`` to full-frame.
+
+    Returns ``(bbox_px, bbox_norm)`` where ``bbox_px`` is ``(x, y, w, h)`` clamped
+    to ``frame_size=(width, height)`` and ``bbox_norm`` is ``(top, bottom, left, right)``
+    in ``[0.0, 1.0]``.
+    """
+    top, bottom, left, right = local_box_norm
+    tx, ty, tw, th = tile_bbox_px
+    fw, fh = frame_size
+
+    t = max(0.0, min(1.0, float(top)))
+    b = max(0.0, min(1.0, float(bottom)))
+    l = max(0.0, min(1.0, float(left)))
+    r = max(0.0, min(1.0, float(right)))
+    if b < t:
+        t, b = b, t
+    if r < l:
+        l, r = r, l
+
+    x0 = max(0, min(fw - 1, int(round(tx + l * tw))))
+    y0 = max(0, min(fh - 1, int(round(ty + t * th))))
+    x1 = max(x0 + 1, min(fw, int(round(tx + r * tw))))
+    y1 = max(y0 + 1, min(fh, int(round(ty + b * th))))
+
+    bbox_px = (x0, y0, x1 - x0, y1 - y0)
+    bbox_norm = (
+        max(0.0, min(1.0, y0 / fh)),
+        max(0.0, min(1.0, y1 / fh)),
+        max(0.0, min(1.0, x0 / fw)),
+        max(0.0, min(1.0, x1 / fw)),
+    )
+    return bbox_px, bbox_norm
+
+
+def compute_iou(
+    box_a: tuple[int, int, int, int],
+    box_b: tuple[int, int, int, int],
+) -> float:
+    """Compute IoU between two ``(x, y, w, h)`` pixel boxes."""
+    ax, ay, aw, ah = box_a
+    bx, by, bw, bh = box_b
+    if aw <= 0 or ah <= 0 or bw <= 0 or bh <= 0:
+        return 0.0
+    ix0 = max(ax, bx)
+    iy0 = max(ay, by)
+    ix1 = min(ax + aw, bx + bw)
+    iy1 = min(ay + ah, by + bh)
+    iw = max(0, ix1 - ix0)
+    ih = max(0, iy1 - iy0)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    union = aw * ah + bw * bh - inter
+    if union <= 0:
+        return 0.0
+    return inter / union
+
+
+def nms_matches(
+    matches: Sequence[VisualMatch],
+    iou_threshold: float = 0.50,
+) -> list[VisualMatch]:
+    """Deterministic IoU NMS sorted by ``(-confidence, -noul, tile_id, bbox_px)``."""
+    ordered = sorted(
+        matches,
+        key=lambda m: (-m.confidence, -m.noul, m.tile_id, m.bbox_px),
+    )
+    kept: list[VisualMatch] = []
+    for candidate in ordered:
+        if all(compute_iou(candidate.bbox_px, existing.bbox_px) < iou_threshold for existing in kept):
+            kept.append(candidate)
+    return kept
+
+
+# ---------------------------------------------------------------------------
+# Defensive Jev response parsing
+# ---------------------------------------------------------------------------
+
+
+def _extract_noul(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return max(0.0, min(1.0, float(value)))
+    if isinstance(value, dict):
+        if "noul" in value:
+            return _extract_noul(value["noul"])
+        if "score" in value:
+            return _extract_noul(value["score"])
+        if "probability" in value:
+            return _extract_noul(value["probability"])
+    return None
+
+
+def _extract_box_dict(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    if all(k in value for k in ("top", "bottom", "left", "right")):
+        return dict(value)
+    if "box" in value and isinstance(value["box"], dict):
+        inner = _extract_box_dict(value["box"])
+        if inner is None:
+            return None
+        for sibling_key in ("confidence", "severity", "label"):
+            if sibling_key not in inner and sibling_key in value:
+                inner[sibling_key] = value[sibling_key]
+        return inner
+    if "boxes" in value and isinstance(value["boxes"], list) and value["boxes"]:
+        # Pick highest-confidence box when a list is returned.
+        candidates = [b for b in value["boxes"] if isinstance(b, dict)]
+        if candidates:
+            candidates.sort(key=lambda b: float(b.get("confidence", 0.0)), reverse=True)
+            inner = _extract_box_dict(candidates[0])
+            if inner is None:
+                return None
+            for sibling_key in ("confidence", "severity", "label"):
+                if sibling_key not in inner and sibling_key in value:
+                    inner[sibling_key] = value[sibling_key]
+            return inner
+    return None
+
+
+def _lazy_default_ask_pack(*args: Any, **kwargs: Any) -> Any:
+    from scripts.jev_adapter import ask_pack  # type: ignore[import-not-found]
+
+    return ask_pack(*args, **kwargs)
+
+
+def _derive_element_key(query: str, app_origin: str, route_pattern: str) -> str:
+    digest = hashlib.sha256(f"{app_origin}|{route_pattern}|{query}".encode("utf-8")).hexdigest()[:12]
+    slug = "".join(ch if ch.isalnum() else "_" for ch in query.lower()).strip("_")[:24] or "target"
+    return f"vis_{slug}_{digest}"
+
+
+def _encode_asset(png_bytes: bytes) -> dict[str, str]:
+    return {
+        "type": "image",
+        "format": "png",
+        "data_base64": base64.b64encode(png_bytes).decode("ascii"),
+    }
+
+
+def _estimate_assets_bytes(assets: Sequence[dict[str, str]]) -> int:
+    return sum(len(a.get("data_base64", "")) + 64 for a in assets)
+
+
+# ---------------------------------------------------------------------------
+# JevVisualPyramid
+# ---------------------------------------------------------------------------
+
+
+class JevVisualPyramid:
+    """Hierarchical coarse-to-fine Jev vision search with Tier-0 write-back."""
+
+    def __init__(
+        self,
+        *,
+        model: str = "jev-1.16.0",
+        base_url: str = "https://api.typesafe.ai",
+        coarse_grid: tuple[int, int] | None = None,
+        overlap_ratio: float = 0.20,
+        coarse_threshold: float = 0.35,
+        top_k: int = 3,
+        confirm_threshold: float = 0.50,
+        min_box_confidence: float = 0.40,
+        nms_iou_threshold: float = 0.50,
+        cost_per_request_usd: float = 0.005,
+        ask_pack_fn: Callable[..., Any] | None = None,
+        kill_switch_fn: Callable[[], bool] | None = None,
+        default_budget: VisionSearchBudget | None = None,
+        raise_on_budget: bool = False,
+        min_tile_side: int | None = None,
+    ) -> None:
+        self.model = model
+        self.base_url = base_url
+        self.coarse_grid = coarse_grid
+        self.overlap_ratio = overlap_ratio
+        self.coarse_threshold = coarse_threshold
+        self.top_k = max(1, int(top_k))
+        self.confirm_threshold = confirm_threshold
+        self.min_box_confidence = min_box_confidence
+        self.nms_iou_threshold = nms_iou_threshold
+        self.cost_per_request_usd = cost_per_request_usd
+        self._ask_pack_fn = ask_pack_fn if ask_pack_fn is not None else _lazy_default_ask_pack
+        self._kill_switch_fn = kill_switch_fn
+        self.default_budget = default_budget if default_budget is not None else VisionSearchBudget()
+        self.raise_on_budget = raise_on_budget
+        if min_tile_side is not None:
+            self.min_tile_side = max(0, int(min_tile_side))
+        else:
+            self.min_tile_side = 512 if ask_pack_fn is None else 0
+
+    def _check_kill_switch(self) -> None:
+        if self._kill_switch_fn is not None and bool(self._kill_switch_fn()):
+            raise KillSwitchError("Visual pyramid halted by kill switch")
+
+    def _check_budget(
+        self,
+        budget: VisionSearchBudget,
+        *,
+        requests_made: int,
+        tiles_processed: int,
+        estimated_cost_usd: float,
+        start_time: float,
+        next_requests: int = 1,
+        next_tiles: int = 0,
+    ) -> str | None:
+        elapsed = time.monotonic() - start_time
+        if elapsed > budget.max_seconds:
+            return f"max_seconds({budget.max_seconds})"
+        if requests_made + next_requests > budget.max_requests:
+            return f"max_requests({budget.max_requests})"
+        if tiles_processed + next_tiles > budget.max_tiles:
+            return f"max_tiles({budget.max_tiles})"
+        if estimated_cost_usd + next_requests * self.cost_per_request_usd > budget.max_cost_usd + 1e-12:
+            return f"max_cost_usd({budget.max_cost_usd})"
+        return None
+
+    def _call_ask_pack(
+        self,
+        state: dict[str, Any],
+        questions: list[dict[str, Any]],
+        assets: dict[str, dict[str, str]],
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        self._check_kill_switch()
+        call_kwargs: dict[str, Any] = {
+            "model": self.model,
+            "base_url": self.base_url,
+            "assets": assets,
+            "enable_images": True,
+            "max_retries": 0,
+        }
+        if timeout_s is not None:
+            call_kwargs["timeout_s"] = timeout_s
+        raw = self._ask_pack_fn(
+            state,
+            questions,
+            **call_kwargs,
+        )
+        # Unpack JevDecision objects returned by scripts.jev_adapter.ask_pack
+        if hasattr(raw, "answer") and hasattr(raw, "status"):
+            status = getattr(raw, "status", None)
+            answered_model = getattr(raw, "answered_model", None)
+            if status == "ok":
+                ans = getattr(raw, "answer", None)
+                if isinstance(ans, dict) and "answers" in ans:
+                    out = dict(ans)
+                    if answered_model is not None and not out.get("model"):
+                        out["model"] = answered_model
+                    out["status"] = status
+                    return out
+                return {
+                    "answers": dict(ans) if isinstance(ans, dict) else {},
+                    "model": answered_model,
+                    "status": status,
+                }
+            return {
+                "answers": {},
+                "model": answered_model,
+                "status": status,
+                "fallback_reason": getattr(raw, "fallback_reason", None),
+            }
+        if isinstance(raw, dict):
+            return raw
+        return {"answers": raw}
+
+    def _extract_answers_and_model(self, resp: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        answered_model = resp.get("model") or resp.get("answered_model")
+        if isinstance(answered_model, str):
+            model_out: str | None = answered_model
+        else:
+            model_out = None
+        if isinstance(resp.get("answers"), dict):
+            return resp["answers"], model_out
+        return resp, model_out
+
+    def _budget_fail_result(
+        self,
+        reason: str,
+        *,
+        tiles_total: int,
+        tiles_pruned: int,
+        requests_made: int,
+        start_time: float,
+        estimated_cost_usd: float,
+        answered_model: str | None,
+        raise_on_budget: bool,
+    ) -> VisualPyramidResult:
+        full_reason = f"budget_exhausted:{reason}"
+        if raise_on_budget:
+            raise BudgetExhaustedError(full_reason, details={"reason": reason})
+        prune_ratio = (tiles_pruned / tiles_total) if tiles_total > 0 else 0.0
+        return VisualPyramidResult(
+            matches=[],
+            abstained=True,
+            abstain_reason=full_reason,
+            tiles_total=tiles_total,
+            tiles_pruned=tiles_pruned,
+            prune_ratio=prune_ratio,
+            requests_made=requests_made,
+            latency_ms=(time.monotonic() - start_time) * 1000.0,
+            estimated_cost_usd=estimated_cost_usd,
+            answered_model=answered_model,
+            cache_written=False,
+        )
+
+    def _run_pipeline(
+        self,
+        image: bytes | str | Path,
+        query: str,
+        *,
+        mode: str,
+        dirty_rects: Sequence[tuple[int, int, int, int]] | None = None,
+        budget: VisionSearchBudget | None = None,
+        coarse_grid: tuple[int, int] | None = None,
+        force_stdlib: bool = False,
+        raise_on_budget: bool | None = None,
+        element_store: Any | None = None,
+        app_origin: str = "local://visual",
+        route_pattern: str = "/",
+        viewport_hash: str = "",
+        element_key: str | None = None,
+    ) -> VisualPyramidResult:
+        start_time = time.monotonic()
+        active_budget = budget if budget is not None else self.default_budget
+        should_raise = self.raise_on_budget if raise_on_budget is None else raise_on_budget
+
+        self._check_kill_switch()
+
+        raw_png = _read_png_bytes(image)
+        width, height, _rgb = load_png_rgb(raw_png, force_stdlib=force_stdlib)
+        grid = coarse_grid if coarse_grid is not None else self.coarse_grid
+        raw_tiles = generate_overlapping_tiles(width, height, grid=grid, overlap_ratio=self.overlap_ratio)
+        all_tiles = [_TileSpec(*t) for t in raw_tiles]
+        tiles_total = len(all_tiles)
+
+        # Stage 0: Dirty-tile awareness
+        if dirty_rects is not None:
+            active_tiles = [
+                t for t in all_tiles if any(_rects_intersect((t.x, t.y, t.w, t.h), dr) for dr in dirty_rects)
+            ]
+        else:
+            active_tiles = list(all_tiles)
+
+        tiles_pruned = tiles_total - len(active_tiles)
+        if not active_tiles:
+            return VisualPyramidResult(
+                matches=[],
+                abstained=True,
+                abstain_reason="no_dirty_tiles",
+                tiles_total=tiles_total,
+                tiles_pruned=tiles_pruned,
+                prune_ratio=(tiles_pruned / tiles_total) if tiles_total > 0 else 0.0,
+                requests_made=0,
+                latency_ms=(time.monotonic() - start_time) * 1000.0,
+                estimated_cost_usd=0.0,
+                answered_model=None,
+                cache_written=False,
+            )
+
+        requests_made = 0
+        tiles_processed = 0
+        estimated_cost_usd = 0.0
+        answered_model: str | None = None
+
+        # Crop active tiles once so Stage 1 and Stage 2 share PNG bytes.
+        # Optionally pad right/bottom edges to satisfy live API min dimensions.
+        tile_crops: dict[str, tuple[bytes, int, int]] = {}
+        for t in active_tiles:
+            cropped = crop_png_bytes(raw_png, (t.x, t.y, t.w, t.h), force_stdlib=force_stdlib)
+            if self.min_tile_side > 0:
+                padded, pw, ph = pad_png_min_size(
+                    cropped,
+                    min_side=self.min_tile_side,
+                    force_stdlib=force_stdlib,
+                )
+                tile_crops[t.tile_id] = (padded, pw, ph)
+            else:
+                tile_crops[t.tile_id] = (cropped, t.w, t.h)
+
+        # Stage 1: Overlapping coarse tile sweep (batched into minimal requests <= MAX_BODY_BYTES)
+        chunks: list[list[_TileSpec]] = []
+        current_chunk: list[_TileSpec] = []
+        current_bytes = 0
+        for t in active_tiles:
+            est_size = int(len(tile_crops[t.tile_id][0]) * 4 / 3) + 128
+            if current_chunk and current_bytes + est_size > MAX_BODY_BYTES:
+                chunks.append(current_chunk)
+                current_chunk = []
+                current_bytes = 0
+            current_chunk.append(t)
+            current_bytes += est_size
+        if current_chunk:
+            chunks.append(current_chunk)
+
+        hot_candidates: list[tuple[float, _TileSpec]] = []
+        for chunk in chunks:
+            reason = self._check_budget(
+                active_budget,
+                requests_made=requests_made,
+                tiles_processed=tiles_processed,
+                estimated_cost_usd=estimated_cost_usd,
+                start_time=start_time,
+                next_requests=1,
+                next_tiles=len(chunk),
+            )
+            if reason is not None:
+                return self._budget_fail_result(
+                    reason,
+                    tiles_total=tiles_total,
+                    tiles_pruned=tiles_pruned,
+                    requests_made=requests_made,
+                    start_time=start_time,
+                    estimated_cost_usd=estimated_cost_usd,
+                    answered_model=answered_model,
+                    raise_on_budget=should_raise,
+                )
+
+            assets: dict[str, dict[str, str]] = {}
+            questions: list[dict[str, Any]] = []
+            for t in chunk:
+                asset_key = f"tile_{t.tile_id}"
+                assets[asset_key] = _encode_asset(tile_crops[t.tile_id][0])
+                if mode == "defect":
+                    q_text = f"Does image {asset_key} contain a visual defect matching: {query}?"
+                else:
+                    q_text = f"Does image {asset_key} contain the target: {query}?"
+                questions.append(
+                    {
+                        "id": f"coarse_{t.tile_id}",
+                        "type": "noul",
+                        "instructions": q_text,
+                    }
+                )
+
+            state = {
+                "description": f"Coarse tile sweep for: {query}",
+                "images": list(assets.keys()),
+            }
+            remaining_s = max(0.001, active_budget.max_seconds - (time.monotonic() - start_time))
+            resp = self._call_ask_pack(state, questions, assets, timeout_s=remaining_s)
+            requests_made += 1
+            tiles_processed += len(chunk)
+            estimated_cost_usd += self.cost_per_request_usd
+            self._check_kill_switch()
+            answers, m_name = self._extract_answers_and_model(resp)
+            if m_name is not None:
+                answered_model = m_name
+
+            for t in chunk:
+                q_key = f"coarse_{t.tile_id}"
+                score = _extract_noul(answers.get(q_key))
+                if score is not None and score >= self.coarse_threshold:
+                    hot_candidates.append((score, t))
+                else:
+                    tiles_pruned += 1
+
+        if not hot_candidates:
+            prune_ratio = (tiles_pruned / tiles_total) if tiles_total > 0 else 0.0
+            return VisualPyramidResult(
+                matches=[],
+                abstained=True,
+                abstain_reason="no_hot_tiles",
+                tiles_total=tiles_total,
+                tiles_pruned=tiles_pruned,
+                prune_ratio=prune_ratio,
+                requests_made=requests_made,
+                latency_ms=(time.monotonic() - start_time) * 1000.0,
+                estimated_cost_usd=estimated_cost_usd,
+                answered_model=answered_model,
+                cache_written=False,
+            )
+
+        # Stage 2: Targeted high-res zoom + box localization + companion noul
+        hot_candidates.sort(key=lambda pair: (-pair[0], pair[1].tile_id))
+        top_tiles = hot_candidates[: self.top_k]
+        tiles_pruned += max(0, len(hot_candidates) - len(top_tiles))
+
+        raw_matches: list[VisualMatch] = []
+        last_abstain_reason: str | None = None
+
+        for _coarse_score, t in top_tiles:
+            reason = self._check_budget(
+                active_budget,
+                requests_made=requests_made,
+                tiles_processed=tiles_processed,
+                estimated_cost_usd=estimated_cost_usd,
+                start_time=start_time,
+                next_requests=1,
+                next_tiles=1,
+            )
+            if reason is not None:
+                return self._budget_fail_result(
+                    reason,
+                    tiles_total=tiles_total,
+                    tiles_pruned=tiles_pruned,
+                    requests_made=requests_made,
+                    start_time=start_time,
+                    estimated_cost_usd=estimated_cost_usd,
+                    answered_model=answered_model,
+                    raise_on_budget=should_raise,
+                )
+
+            asset_key = f"zoom_{t.tile_id}"
+            crop_bytes, padded_w, padded_h = tile_crops[t.tile_id]
+            zoom_assets = {asset_key: _encode_asset(crop_bytes)}
+            box_key = f"box_{t.tile_id}"
+            noul_key = f"confirm_{t.tile_id}"
+            questions = [
+                {
+                    "id": box_key,
+                    "type": "box",
+                    "instructions": (
+                        f"Locate the visual defect matching: {query} in image {asset_key}."
+                        if mode == "defect"
+                        else f"Locate the bounding box for: {query} in image {asset_key}."
+                    ),
+                },
+                {
+                    "id": noul_key,
+                    "type": "noul",
+                    "instructions": (
+                        f"Is there a confirmed visual defect matching: {query} in image {asset_key}?"
+                        if mode == "defect"
+                        else f"Is '{query}' clearly visible in image {asset_key}?"
+                    ),
+                },
+            ]
+            state = {
+                "description": f"Targeted zoom localization for: {query}",
+                "image": asset_key,
+            }
+
+            remaining_s = max(0.001, active_budget.max_seconds - (time.monotonic() - start_time))
+            resp = self._call_ask_pack(state, questions, zoom_assets, timeout_s=remaining_s)
+            requests_made += 1
+            tiles_processed += 1
+            estimated_cost_usd += self.cost_per_request_usd
+            self._check_kill_switch()
+            if time.monotonic() - start_time > active_budget.max_seconds:
+                return self._budget_fail_result(
+                    f"max_seconds({active_budget.max_seconds})",
+                    tiles_total=tiles_total,
+                    tiles_pruned=tiles_pruned,
+                    requests_made=requests_made,
+                    start_time=start_time,
+                    estimated_cost_usd=estimated_cost_usd,
+                    answered_model=answered_model,
+                    raise_on_budget=should_raise,
+                )
+            answers, m_name = self._extract_answers_and_model(resp)
+            if m_name is not None:
+                answered_model = m_name
+
+            confirm_noul = _extract_noul(answers.get(noul_key))
+            if confirm_noul is None or confirm_noul < self.confirm_threshold:
+                last_abstain_reason = "confirm_noul_below_threshold"
+                continue
+
+            box_dict = _extract_box_dict(answers.get(box_key))
+            if box_dict is None:
+                last_abstain_reason = "missing_box"
+                continue
+
+            raw_conf = box_dict.get("confidence")
+            if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
+                box_conf = max(0.0, min(1.0, float(raw_conf)))
+            else:
+                box_conf = confirm_noul
+
+            if box_conf < self.min_box_confidence:
+                last_abstain_reason = "box_confidence_below_threshold"
+                continue
+
+            local_norm = (
+                float(box_dict["top"]),
+                float(box_dict["bottom"]),
+                float(box_dict["left"]),
+                float(box_dict["right"]),
+            )
+            # Intersect un-clamped projected coordinates with unpadded tile bounds and full frame
+            top_n = max(0.0, min(1.0, local_norm[0]))
+            bot_n = max(0.0, min(1.0, local_norm[1]))
+            left_n = max(0.0, min(1.0, local_norm[2]))
+            right_n = max(0.0, min(1.0, local_norm[3]))
+            if bot_n < top_n:
+                top_n, bot_n = bot_n, top_n
+            if right_n < left_n:
+                left_n, right_n = right_n, left_n
+            rx0 = int(round(t.x + left_n * padded_w))
+            ry0 = int(round(t.y + top_n * padded_h))
+            rx1 = int(round(t.x + right_n * padded_w))
+            ry1 = int(round(t.y + bot_n * padded_h))
+            tile_x0 = max(0, t.x)
+            tile_y0 = max(0, t.y)
+            tile_x1 = min(width, t.x + t.w)
+            tile_y1 = min(height, t.y + t.h)
+            cx0 = max(tile_x0, rx0)
+            cy0 = max(tile_y0, ry0)
+            cx1 = min(tile_x1, rx1)
+            cy1 = min(tile_y1, ry1)
+            if cx1 <= cx0 or cy1 <= cy0:
+                last_abstain_reason = "bbox_outside_tile"
+                continue
+            bbox_px = (cx0, cy0, cx1 - cx0, cy1 - cy0)
+            bbox_norm = (
+                max(0.0, min(1.0, cy0 / height)),
+                max(0.0, min(1.0, (cy0 + bbox_px[3]) / height)),
+                max(0.0, min(1.0, cx0 / width)),
+                max(0.0, min(1.0, (cx0 + bbox_px[2]) / width)),
+            )
+            severity = box_dict.get("severity")
+            label = box_dict.get("label")
+            raw_matches.append(
+                VisualMatch(
+                    query=query,
+                    bbox_px=bbox_px,
+                    bbox_norm=bbox_norm,
+                    confidence=box_conf,
+                    noul=confirm_noul,
+                    tile_id=t.tile_id,
+                    severity=str(severity) if severity is not None else None,
+                    label=str(label) if label is not None else None,
+                )
+            )
+
+        self._check_kill_switch()
+        if time.monotonic() - start_time > active_budget.max_seconds:
+            return self._budget_fail_result(
+                f"max_seconds({active_budget.max_seconds})",
+                tiles_total=tiles_total,
+                tiles_pruned=tiles_pruned,
+                requests_made=requests_made,
+                start_time=start_time,
+                estimated_cost_usd=estimated_cost_usd,
+                answered_model=answered_model,
+                raise_on_budget=should_raise,
+            )
+
+        final_matches = nms_matches(raw_matches, iou_threshold=self.nms_iou_threshold)
+        abstained = len(final_matches) == 0
+        abstain_reason = None if not abstained else (last_abstain_reason or "no_confirmed_matches")
+
+        # Stage 3: Automatic Tier-3 -> Tier-0 compounding write-back
+        cache_written = False
+        if element_store is not None and not abstained and final_matches and mode == "find":
+            top_match = final_matches[0]
+            key = element_key or _derive_element_key(query, app_origin, route_pattern)
+            attrs_payload = json.dumps(
+                {
+                    "source": "jev_visual_pyramid",
+                    "query": query,
+                    "tile_id": top_match.tile_id,
+                    "confidence": top_match.confidence,
+                    "noul": top_match.noul,
+                    "model": answered_model or self.model,
+                },
+                sort_keys=True,
+            )
+            locator_payload = {
+                "source": "jev_visual_pyramid",
+                "bbox_px": list(top_match.bbox_px),
+                "bbox_norm": list(top_match.bbox_norm),
+                "tile_id": top_match.tile_id,
+            }
+            element_store.upsert(
+                app_origin,
+                route_pattern,
+                key,
+                role_tag="visual_target",
+                attrs=attrs_payload,
+                visible_text=query,
+                bbox=top_match.bbox_px,
+                viewport_hash=viewport_hash,
+                locator=locator_payload,
+            )
+            cache_written = True
+
+        prune_ratio = (tiles_pruned / tiles_total) if tiles_total > 0 else 0.0
+        return VisualPyramidResult(
+            matches=final_matches,
+            abstained=abstained,
+            abstain_reason=abstain_reason,
+            tiles_total=tiles_total,
+            tiles_pruned=tiles_pruned,
+            prune_ratio=prune_ratio,
+            requests_made=requests_made,
+            latency_ms=(time.monotonic() - start_time) * 1000.0,
+            estimated_cost_usd=estimated_cost_usd,
+            answered_model=answered_model,
+            cache_written=cache_written,
+        )
+
+    def find_target(
+        self,
+        image_path: bytes | str | Path,
+        query: str,
+        *,
+        element_store: Any | None = None,
+        app_origin: str = "local://visual",
+        route_pattern: str = "/",
+        viewport_hash: str = "",
+        dirty_rects: Sequence[tuple[int, int, int, int]] | None = None,
+        budget: VisionSearchBudget | None = None,
+        element_key: str | None = None,
+        coarse_grid: tuple[int, int] | None = None,
+        force_stdlib: bool = False,
+        raise_on_budget: bool | None = None,
+    ) -> VisualPyramidResult:
+        """Locate ``query`` inside ``image_path`` using the 3-stage visual pyramid."""
+        return self._run_pipeline(
+            image_path,
+            query,
+            mode="find",
+            dirty_rects=dirty_rects,
+            budget=budget,
+            coarse_grid=coarse_grid,
+            force_stdlib=force_stdlib,
+            raise_on_budget=raise_on_budget,
+            element_store=element_store,
+            app_origin=app_origin,
+            route_pattern=route_pattern,
+            viewport_hash=viewport_hash,
+            element_key=element_key,
+        )
+
+    def inspect_visual_defects(
+        self,
+        image_path: bytes | str | Path,
+        rubric: str,
+        *,
+        dirty_rects: Sequence[tuple[int, int, int, int]] | None = None,
+        budget: VisionSearchBudget | None = None,
+        coarse_grid: tuple[int, int] | None = None,
+        force_stdlib: bool = False,
+        raise_on_budget: bool | None = None,
+    ) -> VisualPyramidResult:
+        """Inspect ``image_path`` for visual defects described by ``rubric``."""
+        return self._run_pipeline(
+            image_path,
+            rubric,
+            mode="defect",
+            dirty_rects=dirty_rects,
+            budget=budget,
+            coarse_grid=coarse_grid,
+            force_stdlib=force_stdlib,
+            raise_on_budget=raise_on_budget,
+        )
+
+
+# ---------------------------------------------------------------------------
+# CulModalityRouter handler factory
+# ---------------------------------------------------------------------------
+
+
+def make_jev_vision_handler(
+    pyramid: JevVisualPyramid,
+    *,
+    element_store: Any | None = None,
+    default_image_path: bytes | str | Path | None = None,
+    raise_on_budget: bool = True,
+    writeback_tier0: bool = True,
+) -> Callable[[str, str, str, str, dict[str, Any]], dict[str, Any]]:
+    """Build a ``vision_handler`` callable compatible with ``CulModalityRouter``."""
+
+    def _handler(
+        query: str,
+        app_origin: str,
+        route_pattern: str,
+        viewport_hash: str,
+        params: dict[str, Any],
+    ) -> dict[str, Any]:
+        image_path = (
+            params.get("image_path")
+            or params.get("screenshot_path")
+            or default_image_path
+        )
+        if image_path is None:
+            raise ValueError("vision_handler requires image_path or screenshot_path")
+
+        dirty_rects = params.get("dirty_rects")
+        budget = params.get("budget")
+        element_key = params.get("element_key")
+        store = element_store if writeback_tier0 else None
+
+        result = pyramid.find_target(
+            image_path,
+            query,
+            element_store=store,
+            app_origin=app_origin,
+            route_pattern=route_pattern,
+            viewport_hash=viewport_hash,
+            dirty_rects=dirty_rects,
+            budget=budget,
+            element_key=element_key,
+            raise_on_budget=raise_on_budget,
+        )
+        return {
+            "matches": [asdict(m) for m in result.matches],
+            "bbox": list(result.matches[0].bbox_px) if result.matches else None,
+            "abstained": result.abstained,
+            "abstain_reason": result.abstain_reason,
+            "tiles_total": result.tiles_total,
+            "tiles_pruned": result.tiles_pruned,
+            "prune_ratio": result.prune_ratio,
+            "requests_made": result.requests_made,
+            "latency_ms": result.latency_ms,
+            "estimated_cost_usd": result.estimated_cost_usd,
+            "answered_model": result.answered_model,
+            "cache_written": result.cache_written,
+        }
+
+    return _handler
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fractalpus.cul.jev_vision_pyramid",
+        description="Hierarchical Jev Visual Pyramid CLI (dry-run by default).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_find = sub.add_parser("find", help="Find a visual target in a PNG screenshot.")
+    p_find.add_argument("--image", required=True, help="Path to PNG image.")
+    p_find.add_argument("--query", required=True, help="Target description to locate.")
+    p_find.add_argument("--db", default=None, help="Optional ElementStore SQLite path for Tier-0 write-back.")
+    p_find.add_argument("--app-origin", default="local://visual")
+    p_find.add_argument("--route", default="/")
+    p_find.add_argument("--viewport-hash", default="")
+    p_find.add_argument("--live", action="store_true", help="Send live Jev API requests (otherwise dry-run).")
+
+    p_inspect = sub.add_parser("inspect", help="Inspect a PNG screenshot for visual defects.")
+    p_inspect.add_argument("--image", required=True, help="Path to PNG image.")
+    p_inspect.add_argument(
+        "--rubric",
+        default="layout overlap, clipped text, broken alignment, or visual corruption",
+        help="Defect rubric to check.",
+    )
+    p_inspect.add_argument("--live", action="store_true", help="Send live Jev API requests (otherwise dry-run).")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_cli_parser()
+    args = parser.parse_args(argv)
+
+    def _dry_run_ask_pack(
+        _state: dict[str, Any],
+        questions: list[dict[str, Any]],
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        return {
+            "model": "dry-run",
+            "answers": {q["id"]: {"noul": 0.0} for q in questions},
+        }
+
+    pyramid = JevVisualPyramid(ask_pack_fn=None if args.live else _dry_run_ask_pack)
+
+    if args.command == "find":
+        store = None
+        if args.db:
+            from fractalpus.cul.element_store import ElementStore
+
+            store = ElementStore(args.db)
+        try:
+            result = pyramid.find_target(
+                args.image,
+                args.query,
+                element_store=store,
+                app_origin=args.app_origin,
+                route_pattern=args.route,
+                viewport_hash=args.viewport_hash,
+            )
+        finally:
+            if store is not None:
+                store.close()
+    else:
+        result = pyramid.inspect_visual_defects(args.image, args.rubric)
+
+    payload = asdict(result)
+    payload["dry_run"] = not args.live
+    sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    return 0
+
+
+__all__ = [
+    "MAX_BODY_BYTES",
+    "VisionSearchBudget",
+    "VisualMatch",
+    "VisualPyramidResult",
+    "JevVisualPyramid",
+    "make_jev_vision_handler",
+    "compute_iou",
+    "nms_matches",
+    "load_png_rgb",
+    "crop_png_bytes",
+    "pad_png_min_size",
+    "encode_png_rgb",
+    "generate_overlapping_tiles",
+    "project_bbox_to_full_frame",
+]
+
+if __name__ == "__main__":
+    raise SystemExit(main())

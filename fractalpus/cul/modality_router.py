@@ -6,6 +6,7 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+import math
 import threading
 import time
 from enum import IntEnum
@@ -160,6 +161,8 @@ class CulModalityRouter:
         a11y_handler: Callable[[str, str, str, str, dict[str, Any]], Any] | None = None,
         dom_handler: Callable[[str, str, str, str, dict[str, Any]], Any] | None = None,
         vision_handler: Callable[[str, str, str, str, dict[str, Any]], Any] | None = None,
+        vision_pyramid: Any | None = None,
+        enable_tier0_writeback: bool = True,
         default_min_confidence: float = 0.80,
         tier3_estimated_cost_usd: float = 0.01,
         worker_id_default: str = "cul-worker",
@@ -170,7 +173,18 @@ class CulModalityRouter:
         self.tier0_executor = tier0_executor
         self.a11y_handler = a11y_handler
         self.dom_handler = dom_handler
-        self.vision_handler = vision_handler
+        self.vision_pyramid = vision_pyramid
+        self.enable_tier0_writeback = bool(enable_tier0_writeback)
+        if vision_handler is None and vision_pyramid is not None:
+            from fractalpus.cul.jev_vision_pyramid import make_jev_vision_handler
+
+            self.vision_handler = make_jev_vision_handler(
+                vision_pyramid,
+                element_store=self.element_store,
+                writeback_tier0=self.enable_tier0_writeback,
+            )
+        else:
+            self.vision_handler = vision_handler
         self.default_min_confidence = float(default_min_confidence)
         self.tier3_estimated_cost_usd = float(tier3_estimated_cost_usd)
         self.worker_id_default = worker_id_default
@@ -522,10 +536,71 @@ class CulModalityRouter:
                     )
                 raise
             else:
-                stats.selected_tier = CulTier.VISION_FALLBACK
-                stats.estimated_cost_usd = cost
+                abstained = isinstance(value, dict) and bool(value.get("abstained", False))
+                if not abstained:
+                    stats.selected_tier = CulTier.VISION_FALLBACK
+                reported_cost = cost
+                if isinstance(value, dict):
+                    raw_cost = value.get("estimated_cost_usd")
+                    if (
+                        isinstance(raw_cost, (int, float))
+                        and not isinstance(raw_cost, bool)
+                        and math.isfinite(raw_cost)
+                        and raw_cost >= 0.0
+                    ):
+                        reported_cost = float(raw_cost)
+
+                    if (
+                        self.enable_tier0_writeback
+                        and not value.get("cache_written", False)
+                        and not value.get("abstained", False)
+                        and (value.get("tier0_writeback", False) or self.vision_pyramid is not None)
+                    ):
+                        bbox = value.get("bbox")
+                        if (
+                            isinstance(bbox, (tuple, list))
+                            and len(bbox) == 4
+                            and all(
+                                isinstance(coord, int) and not isinstance(coord, bool)
+                                for coord in bbox
+                            )
+                        ):
+                            try:
+                                raw_conf = value.get("confidence", min_conf)
+                                conf = (
+                                    float(raw_conf)
+                                    if isinstance(raw_conf, (int, float))
+                                    and not isinstance(raw_conf, bool)
+                                    and math.isfinite(raw_conf)
+                                    else min_conf
+                                )
+                                self.element_store.upsert(
+                                    app_origin=normalized_origin,
+                                    route_pattern=route_pattern,
+                                    viewport_hash=viewport_hash,
+                                    element_key=str(value.get("element_key") or query),
+                                    locator=str(value.get("locator") or ""),
+                                    bbox=(bbox[0], bbox[1], bbox[2], bbox[3]),
+                                    label=str(value.get("label") or query),
+                                    confidence=conf,
+                                )
+                            except Exception:
+                                pass
+
+                delta = reported_cost - cost
+                if (
+                    delta != 0.0
+                    and hasattr(self.pool_scheduler, "_budget_lock")
+                    and hasattr(self.pool_scheduler, "_paid_spent_usd")
+                ):
+                    with self.pool_scheduler._budget_lock:
+                        self.pool_scheduler._paid_spent_usd = max(
+                            0.0, self.pool_scheduler._paid_spent_usd + delta
+                        )
+
+                stats.estimated_cost_usd = reported_cost
                 return CulRouteResult(
-                    selected_tier=CulTier.VISION_FALLBACK,
+                    selected_tier=None if abstained else CulTier.VISION_FALLBACK,
                     value=value,
                     stats=stats,
                     element_hit=None,
@@ -770,6 +845,16 @@ def make_modality_router_adapters(
                 latency_ms=elapsed_ms,
                 cost_units=float(res.stats.estimated_cost_usd),
             )
+        if isinstance(res.value, dict) and bool(res.value.get("abstained", False)):
+            return ModalityAttemptResult(
+                tier=ModalityTier.CUL_DIRTY_TILE_VISION,
+                outcome=ModalityOutcome.DECLINED,
+                reason=str(res.value.get("abstain_reason") or "vision_abstained"),
+                error_type=type(res.error).__name__ if res.error is not None else None,
+                error_message=str(res.error) if res.error is not None else None,
+                latency_ms=elapsed_ms,
+                cost_units=float(res.stats.estimated_cost_usd),
+            )
         return ModalityAttemptResult(
             tier=ModalityTier.CUL_DIRTY_TILE_VISION,
             outcome=ModalityOutcome.DECLINED,
@@ -777,7 +862,7 @@ def make_modality_router_adapters(
             error_type=type(res.error).__name__ if res.error is not None else None,
             error_message=str(res.error) if res.error is not None else None,
             latency_ms=elapsed_ms,
-            cost_units=0.0,
+            cost_units=float(res.stats.estimated_cost_usd),
         )
 
     return {

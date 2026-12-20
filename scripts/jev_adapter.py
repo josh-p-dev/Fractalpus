@@ -8,6 +8,8 @@ and a dry-run-by-default CLI. Uses only the Python 3.10+ standard library.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 from collections.abc import Mapping, MutableMapping, Sequence
 import copy
 from dataclasses import dataclass
@@ -283,12 +285,20 @@ def compute_judgment_cache_key(
     rubric_version: str | None = None,
     evidence_id: str | None = None,
     region_revision: str | None = None,
+    assets: Mapping[str, Any] | None = None,
+    enable_images: bool = False,
 ) -> str:
     """Compute a versioned, order-preserving judgment cache key."""
     if state_digest is None:
         if state is None:
             raise ValueError("either state or state_digest must be provided")
         state_digest = compute_state_digest(state)
+    assets_copy: dict[str, Any] | None = None
+    if assets is not None:
+        if not isinstance(assets, Mapping):
+            raise TypeError("assets must be a mapping")
+        if assets:
+            assets_copy = copy.deepcopy(dict(assets))
     effective_scope = _DEFAULT_CALLER_SCOPE if caller_scope is None else str(caller_scope)
     q_entries: list[dict[str, Any]] = []
     if isinstance(questions, Mapping):
@@ -319,6 +329,10 @@ def compute_judgment_cache_key(
         "caller_scope": effective_scope,
         "questions": q_entries,
     }
+    if assets_copy:
+        key_material["assets"] = assets_copy
+    if bool(enable_images):
+        key_material["enable_images"] = True
     canonical = json.dumps(
         key_material,
         sort_keys=True,
@@ -330,9 +344,42 @@ def compute_judgment_cache_key(
     return f"jev:judgment:v2:{digest}"
 
 
+_VALID_IMAGE_FORMATS = frozenset({"png", "jpg", "jpeg"})
+_BOX_COORD_KEYS = ("top", "bottom", "left", "right")
+
+
+def _validate_assets_mapping(assets: Any) -> None:
+    """Validate multimodal image assets mapping without echoing raw base64 payloads."""
+    if not isinstance(assets, Mapping):
+        raise ValueError("assets must be a mapping")
+    for asset_id, asset_spec in assets.items():
+        if not isinstance(asset_id, str) or not asset_id.strip():
+            raise ValueError("asset id must be a non-empty string")
+        if not isinstance(asset_spec, Mapping):
+            raise ValueError(f"asset {asset_id!r} must be a mapping")
+        if asset_spec.get("type") != "image":
+            raise ValueError(f"asset {asset_id!r} must have type 'image'")
+        fmt = asset_spec.get("format")
+        if not isinstance(fmt, str) or fmt not in _VALID_IMAGE_FORMATS:
+            raise ValueError(f"asset {asset_id!r} format must be one of png, jpg, jpeg")
+        data_b64 = asset_spec.get("data_base64")
+        if not isinstance(data_b64, str) or not data_b64:
+            raise ValueError(f"asset {asset_id!r} data_base64 must be a non-empty string")
+        if data_b64.lstrip().lower().startswith("data:"):
+            raise ValueError(f"asset {asset_id!r} data_base64 must not include a data URI prefix")
+        if any(ch.isspace() for ch in data_b64):
+            raise ValueError(f"asset {asset_id!r} data_base64 must not contain whitespace")
+        try:
+            base64.b64decode(data_b64.encode("ascii"), validate=True)
+        except (UnicodeEncodeError, ValueError, binascii.Error):
+            raise ValueError(f"asset {asset_id!r} data_base64 is not valid base64") from None
+
+
 def validate_request_payload(payload: Mapping[str, Any]) -> bytes:
     """Validate request hygiene and return UTF-8 JSON bytes without BOM."""
     _check_depth_and_finiteness(payload, depth=0)
+    if "assets" in payload:
+        _validate_assets_mapping(payload["assets"])
     questions_node = payload.get("questions")
     if isinstance(questions_node, Mapping):
         for qid, q_body in questions_node.items():
@@ -367,11 +414,47 @@ def _validate_probability_range(value: Any, label: str) -> None:
         raise ValueError(f"{label} must be within [0.0, 1.0]")
 
 
+def _validate_box_mapping(box_obj: Any, label: str) -> None:
+    """Ensure a box answer mapping has valid normalized coordinates in [0.0, 1.0]."""
+    if not isinstance(box_obj, Mapping):
+        raise ValueError(f"{label} must be a mapping")
+    for key in _BOX_COORD_KEYS:
+        if key not in box_obj:
+            raise ValueError(f"{label} missing required key: {key}")
+        _validate_probability_range(box_obj[key], f"{label}.{key}")
+    if box_obj["top"] > box_obj["bottom"]:
+        raise ValueError(f"{label}.top must be <= {label}.bottom")
+    if box_obj["left"] > box_obj["right"]:
+        raise ValueError(f"{label}.left must be <= {label}.right")
+    if "confidence" in box_obj:
+        _validate_probability_range(box_obj["confidence"], f"{label}.confidence")
+
+
 def _validate_answers_node(node: Any) -> None:
-    """Recursively validate probability and noul ranges in response answers."""
+    """Recursively validate probability, noul, and box ranges in response answers."""
     if isinstance(node, Mapping):
+        if all(key in node for key in _BOX_COORD_KEYS):
+            _validate_box_mapping(node, "box")
+        if "box" in node and "confidence" in node:
+            _validate_probability_range(node["confidence"], "box.confidence")
         for k, v in node.items():
-            if k == "noul":
+            if k == "box":
+                if isinstance(v, Mapping):
+                    _validate_box_mapping(v, "box")
+                elif (
+                    isinstance(v, list)
+                    and len(v) == 4
+                    and all(
+                        isinstance(x, (int, float))
+                        and not isinstance(x, bool)
+                        and math.isfinite(x)
+                        for x in v
+                    )
+                ):
+                    pass
+                else:
+                    _validate_box_mapping(v, "box")
+            elif k == "noul":
                 _validate_probability_range(v, "noul")
             elif k == "probabilities" and isinstance(v, Mapping):
                 for opt, prob in v.items():
@@ -435,13 +518,18 @@ def _build_systemone_payload(
     model: str,
     state: Mapping[str, Any],
     normalized_questions: Mapping[str, Mapping[str, Any]],
+    *,
+    assets: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the System-1 wire payload preserving exact dict insertion order."""
-    return {
+    payload: dict[str, Any] = {
         "model": model,
         "state": copy.deepcopy(dict(state)),
         "questions": {str(qid): copy.deepcopy(dict(q_body)) for qid, q_body in normalized_questions.items()},
     }
+    if assets:
+        payload["assets"] = copy.deepcopy(dict(assets))
+    return payload
 
 
 def _normalize_questions_map(questions: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -639,6 +727,8 @@ def ask_pack(
     region_revision: str | None = None,
     isolate_cache: bool = False,
     require_scope: bool = False,
+    assets: Mapping[str, Any] | None = None,
+    enable_images: bool = False,
 ) -> JevDecision:
     """Send a single batched structured evaluation request.
 
@@ -657,6 +747,11 @@ def ask_pack(
     try:
         state_copy = copy.deepcopy(dict(state))
         questions_copy = copy.deepcopy(list(questions))
+        assets_copy: dict[str, Any] | None = None
+        if assets is not None:
+            if not isinstance(assets, Mapping):
+                raise TypeError("assets must be a mapping")
+            assets_copy = copy.deepcopy(dict(assets))
         state_digest = compute_state_digest(state_copy)
     except (TypeError, ValueError) as exc:
         env_key = _strip_key_value(os.environ.get("JEV_API_KEY", ""))
@@ -677,7 +772,7 @@ def ask_pack(
 
     questions_map = _normalize_questions_map(questions_copy)
     expected_qids = set(questions_map.keys())
-    payload = _build_systemone_payload(model, state_copy, questions_map)
+    payload = _build_systemone_payload(model, state_copy, questions_map, assets=assets_copy)
 
     try:
         body_bytes = validate_request_payload(payload)
@@ -709,6 +804,8 @@ def ask_pack(
         rubric_version=rubric_version,
         evidence_id=evidence_id,
         region_revision=region_revision,
+        assets=assets_copy,
+        enable_images=enable_images,
     )
 
     if cache is not None and not bypass_cache and judgment_key in cache:
@@ -768,6 +865,12 @@ def ask_pack(
     }
     if long_context:
         headers["TypeSafe-Danger-Zone-Long-Context"] = "true"
+    has_box_question = any(
+        isinstance(q, Mapping) and q.get("type") == "box"
+        for q in questions_map.values()
+    )
+    if bool(enable_images) or bool(assets_copy) or has_box_question:
+        headers["TypeSafe-Danger-Zone-Images"] = "true"
 
     validated, attempts, status, fallback_reason = _execute_post_with_retry(
         url=url,
@@ -834,7 +937,7 @@ def ask_pack(
             }
         elif did_rotate:
             rot_questions_map = _normalize_questions_map(rotated_questions)
-            rot_payload = _build_systemone_payload(model, state_copy, rot_questions_map)
+            rot_payload = _build_systemone_payload(model, state_copy, rot_questions_map, assets=assets_copy)
             try:
                 rot_bytes = validate_request_payload(rot_payload)
             except (TypeError, ValueError) as exc:
@@ -975,6 +1078,9 @@ def ask_pack(
     if can_cache and cache is not None:
         cache[judgment_key] = copy.deepcopy(decision)
     return decision
+
+
+evaluate = ask_pack
 
 
 def check_companion_noul(

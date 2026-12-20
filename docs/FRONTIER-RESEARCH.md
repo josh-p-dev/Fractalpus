@@ -210,6 +210,14 @@ These docs define the statistical harnesses, self-tests, and safety gates. Where
 
 *Note on `A–N` Mega-Epics:* All 14 Mega-Epics (`A–N`) are seeded & harmonized per [`../CHANGELOG.md`](../CHANGELOG.md) (line 68); individual deep-dive docs on disk cover `B-2`, `C-3`, `E-2`, `F-1/F-2`, `G-1/G-2`, `H-1`, `I-1`, `J-1/J-3`, `K-1`, `L-1`, and `M-1`, while `H-2`, `I-2`, `J-2`, `K-2`, `L-2`, and `M-2` live-LLM receipt tables remain `PENDING_RECEIPT`.
 
+### 4.1 Landing in Wave 5C (Historical Foundation)
+
+Wave 5C landed the foundational research-plan, Prior-Art Pyramid, and Borax anti-stub verification gates.
+
+### 4.2 Wave 6 Mechanical Roadmap (Historical Foundation)
+
+Wave 6 established mechanical topology enforcement, shift-rotation budgets, and deterministic CI test gates.
+
 ---
 
 ## 5. The 4 Unified Scientific Laws

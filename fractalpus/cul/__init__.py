@@ -25,6 +25,13 @@ from fractalpus.cul.errors import (
     is_retryable_error,
     is_terminal_error,
 )
+from fractalpus.cul.jev_vision_pyramid import (
+    JevVisualPyramid,
+    VisionSearchBudget,
+    VisualMatch,
+    VisualPyramidResult,
+    make_jev_vision_handler,
+)
 from fractalpus.cul.modality_router import (
     CulModalityRouter,
     CulRouteResult,
@@ -76,6 +83,12 @@ __all__ = [
     # pool_scheduler
     "TierLease",
     "PoolScheduler",
+    # jev_vision_pyramid
+    "JevVisualPyramid",
+    "VisionSearchBudget",
+    "VisualMatch",
+    "VisualPyramidResult",
+    "make_jev_vision_handler",
     # modality_router
     "CulTier",
     "CulRouteStats",

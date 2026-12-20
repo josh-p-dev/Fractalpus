@@ -1798,11 +1798,42 @@ def cmd_launch(args: argparse.Namespace) -> int:
         snap_proj_id = resolve_project_id(args.project_id, manifest=snap_manifest, cwd=resolved_cwd)
         snap_now = datetime.now(timezone.utc)
         snap_pruned = _prune_expired_reservations(_safe_list(snap_manifest.get("conversations")), now=snap_now)
-        _, _, snap_target_indices = _scan_manifest_entries(
+        _, snap_active_existing, snap_target_indices = _scan_manifest_entries(
             snap_pruned,
             target_slot=str(args.slot or ""),
             force_relaunch=force_relaunch,
         )
+
+        # Pre-check conflicts and strict topology before creating output dirs, reading briefs, or calling gh.
+        if _attempt == 0:
+            snap_candidates: list[dict[str, Any]] = []
+            for idx in snap_target_indices:
+                cand_entry = copy.deepcopy(snap_pruned[idx])
+                if cand_entry.get("sniper"):
+                    sfiles = validate_sniper_scope(list(cand_entry.get("sniper_files") or []))
+                    cand_entry["sniper_files"] = sfiles
+                    cand_entry["owned_globs"] = list(dict.fromkeys(list(cand_entry.get("owned_globs") or []) + sfiles))
+                elif cand_entry.get("owned_globs"):
+                    cand_entry["owned_globs"] = [
+                        normalize_owned_glob(str(g)) for g in cand_entry["owned_globs"] if str(g).strip()
+                    ]
+                cand_entry["status"] = "reserving"
+                snap_candidates.append(cand_entry)
+            _validate_reservation_conflicts(
+                snap_active_existing,
+                snap_candidates,
+                allow_overlap=allow_overlap,
+                reject_same_slot=False,
+                now=snap_now,
+            )
+            snap_topology_warnings = evaluate_manifest_topology({
+                "epic_issue": snap_manifest.get("epic_issue", ""),
+                "parent_issue": snap_manifest.get("parent_issue", ""),
+                "conversations": snap_active_existing + snap_candidates,
+            })
+            if snap_topology_warnings and strict_topology:
+                print(json.dumps({"topology_warnings": snap_topology_warnings}), file=sys.stderr, flush=True)
+                return 2
 
         # Phase 2: prepare candidate metadata and run GitHub binding/fairness checks OUTSIDE manifest lock.
         snap_parent_cid = str(

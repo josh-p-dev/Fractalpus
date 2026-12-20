@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -276,3 +277,76 @@ def test_ci_workflow_structure() -> None:
     assert '"3.13"' in content
     assert "full_matrix_required" in content
     assert "ci_router.py --select-tests" in content
+
+
+def _parse_job_blocks(content: str) -> dict[str, str]:
+    """Slice top-level `jobs:` entries by `  <job-id>:` headers."""
+    lines = content.splitlines()
+    jobs_start: int | None = None
+    for idx, line in enumerate(lines):
+        if line.rstrip() == "jobs:":
+            jobs_start = idx + 1
+            break
+    if jobs_start is None:
+        return {}
+
+    blocks: dict[str, list[str]] = {}
+    current_job: str | None = None
+    header_re = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$")
+    for line in lines[jobs_start:]:
+        if line and not line.startswith(" ") and not line.startswith("#"):
+            break
+        match = header_re.match(line)
+        if match:
+            current_job = match.group(1)
+            blocks[current_job] = []
+            continue
+        if current_job is not None:
+            blocks[current_job].append(line)
+    return {job_id: "\n".join(body) for job_id, body in blocks.items()}
+
+
+def test_ci_workflow_slim_job_gating_and_caching() -> None:
+    wf_path = ROOT / ".github" / "workflows" / "ci.yml"
+    content = wf_path.read_text(encoding="utf-8")
+    jobs = _parse_job_blocks(content)
+
+    # 1. Exact fast-gate job name preserved
+    assert "fast-gate" in jobs
+    assert "name: Fast gate (ubuntu-latest / Python 3.12)" in jobs["fast-gate"]
+
+    # 2. windows-fast-gate job contract
+    assert "windows-fast-gate" in jobs
+    win_gate = jobs["windows-fast-gate"]
+    assert "name: Windows fast gate (windows-latest / Python 3.12)" in win_gate
+    assert "runs-on: windows-latest" in win_gate
+    assert (
+        "if: github.event_name == 'pull_request' && needs.classify-risk.outputs.full_matrix_required == 'true'"
+        in win_gate
+    )
+
+    # 3. full-matrix strictly gated to workflow_dispatch or v* tags
+    assert "full-matrix" in jobs
+    full_matrix = jobs["full-matrix"]
+    assert (
+        "if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')"
+        in full_matrix
+    )
+    assert "github.event_name == 'push'" not in full_matrix
+    assert "full_matrix_required" not in full_matrix
+
+    # 4. push trigger includes tags: ['v*']
+    on_section = content.split("\njobs:", maxsplit=1)[0]
+    push_match = re.search(r"(?ms)^  push:\n(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", on_section)
+    assert push_match is not None
+    push_block = push_match.group(1)
+    assert "tags:" in push_block
+    assert "'v*'" in push_block or '"v*"' in push_block
+
+    # 5. No redundant pip self-upgrade
+    assert "pip install --upgrade pip" not in content
+
+    # 6. pip cache configured in each test job block
+    for job_id in ("fast-gate", "windows-fast-gate", "full-matrix"):
+        assert "cache: pip" in jobs[job_id], f"Missing cache: pip in {job_id}"
+

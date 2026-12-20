@@ -63,6 +63,23 @@ STANDARD_LABELS: tuple[tuple[str, str, str], ...] = (
     ("status:blocked-compute", "F9D0C4", "Awaiting external compute / GPU allocation"),
 )
 
+CONTAINER_ISSUE_LABELS: frozenset[str] = frozenset({
+    "type:epic",
+    "type:mega-epic",
+})
+
+
+def is_container_issue(labels: Any) -> bool:
+    """Return True if labels (iterable of str or GitHub label dicts) mark a container issue."""
+    if not labels:
+        return False
+    for lb in labels:
+        name = lb.get("name") if isinstance(lb, dict) else lb
+        if isinstance(name, str) and name.strip().lower() in CONTAINER_ISSUE_LABELS:
+            return True
+    return False
+
+
 VALID_STATUSES = frozenset({
     "ready",
     "in-progress",
@@ -97,8 +114,6 @@ def graphql(query: str, variables: dict[str, Any] | None = None) -> dict[str, An
     data = json.loads(out)
     if "errors" in data:
         msgs = "; ".join(str(e.get("message", "")) for e in data["errors"])
-        if "already has a parent" in msgs.lower() or "duplicate sub-issues" in msgs.lower():
-            return data
         raise RuntimeError(f"GraphQL error: {msgs}")
     return data
 
@@ -124,11 +139,17 @@ def compute_close_label_removals(existing_labels: list[str]) -> list[str]:
     return [lb for lb in existing_labels if lb.startswith("status:")]
 
 
-def build_add_subissue_mutation(parent_node_id: str, child_node_id: str) -> dict[str, Any]:
+def build_add_subissue_mutation(
+    parent_node_id: str,
+    child_node_id: str,
+    *,
+    replace_parent: bool = False,
+) -> dict[str, Any]:
+    replace_literal = "true" if replace_parent else "false"
     return {
         "query": (
             "mutation($parentId: ID!, $childId: ID!) {"
-            " addSubIssue(input: {issueId: $parentId, subIssueId: $childId, replaceParent: true}) {"
+            f" addSubIssue(input: {{issueId: $parentId, subIssueId: $childId, replaceParent: {replace_literal}}}) {{"
             " issue { number } subIssue { number } } }"
         ),
         "variables": {"parentId": parent_node_id, "childId": child_node_id},
@@ -171,13 +192,95 @@ def _get_issue_node(repo: str, num: int) -> dict[str, Any]:
     return json.loads(run_gh(["issue", "view", str(num), "-R", repo, "--json", "id,number,title,labels,url"]))
 
 
+def _is_subissue_parent_conflict_error(message: str) -> bool:
+    low = (message or "").lower()
+    return "already has a parent" in low or "duplicate sub-issues" in low
+
+
+def _fetch_child_parent_number(parent_node_id: str, child_node_id: str, *, gql=None) -> int | None:
+    run_gql = gql or graphql
+    query = (
+        "query($parentId: ID!, $childId: ID!) {"
+        " parentNode: node(id: $parentId) { ... on Issue { number } }"
+        " childNode: node(id: $childId) { ... on Issue { parent { number } } }"
+        " }"
+    )
+    try:
+        data = run_gql(query, {"parentId": parent_node_id, "childId": child_node_id})
+    except RuntimeError as exc:
+        if _is_subissue_parent_conflict_error(str(exc)):
+            return None
+        raise
+    if not isinstance(data, dict) or data.get("errors"):
+        return None
+    inner = data.get("data") or {}
+    if not isinstance(inner, dict):
+        return None
+    node = inner.get("childNode") or inner.get("node")
+    if not isinstance(node, dict):
+        return None
+    parent = node.get("parent")
+    if not isinstance(parent, dict):
+        return None
+    return _parse_positive_int(parent.get("number"))
+
+
+def link_subissue(
+    parent_node_id: str,
+    child_node_id: str,
+    *,
+    epic_number: int,
+    child_number: int,
+    replace_parent: bool = False,
+    gql=None,
+) -> dict[str, Any]:
+    """Link child to parent via addSubIssue, verifying parentage on conflict errors."""
+    run_gql = gql or graphql
+    mut = build_add_subissue_mutation(parent_node_id, child_node_id, replace_parent=replace_parent)
+    err_msg = ""
+    try:
+        resp = run_gql(mut["query"], mut["variables"])
+    except RuntimeError as exc:
+        err_msg = str(exc)
+        if replace_parent or not _is_subissue_parent_conflict_error(err_msg):
+            raise
+    else:
+        if isinstance(resp, dict) and resp.get("errors"):
+            err_msg = "; ".join(str(e.get("message", "")) for e in resp["errors"])
+            if replace_parent or not _is_subissue_parent_conflict_error(err_msg):
+                raise RuntimeError(f"GraphQL error: {err_msg}")
+        else:
+            return {"linked": True, "already_linked": False}
+
+    existing_parent = _fetch_child_parent_number(parent_node_id, child_node_id, gql=run_gql)
+    if existing_parent is not None and existing_parent != int(epic_number):
+        raise RuntimeError(
+            f"Issue #{child_number} already belongs to parent #{existing_parent} "
+            f"(requested #{epic_number}); pass --replace-parent to reparent."
+        )
+    return {"linked": True, "already_linked": True}
+
+
 def cmd_link(args: argparse.Namespace) -> int:
     repo = resolve_repo(args.repo)
     parent = _get_issue_node(repo, args.epic)
     child = _get_issue_node(repo, args.issue)
-    mut = build_add_subissue_mutation(parent["id"], child["id"])
-    graphql(mut["query"], mut["variables"])
-    print(json.dumps({"repo": repo, "epic": args.epic, "sub_issue": args.issue, "linked": True}))
+    link_res = link_subissue(
+        parent["id"],
+        child["id"],
+        epic_number=args.epic,
+        child_number=args.issue,
+        replace_parent=bool(getattr(args, "replace_parent", False)),
+    )
+    payload: dict[str, Any] = {
+        "repo": repo,
+        "epic": args.epic,
+        "sub_issue": args.issue,
+        "linked": True,
+    }
+    if link_res.get("already_linked"):
+        payload["already_linked"] = True
+    print(json.dumps(payload))
     return 0
 
 
@@ -196,8 +299,13 @@ def cmd_create(args: argparse.Namespace) -> int:
     info = _get_issue_node(repo, num)
     if args.epic:
         parent = _get_issue_node(repo, args.epic)
-        mut = build_add_subissue_mutation(parent["id"], info["id"])
-        graphql(mut["query"], mut["variables"])
+        link_subissue(
+            parent["id"],
+            info["id"],
+            epic_number=args.epic,
+            child_number=num,
+            replace_parent=False,
+        )
     print(json.dumps({"repo": repo, "number": num, "url": info["url"], "epic": args.epic or None}))
     return 0
 
@@ -808,11 +916,20 @@ def apply_wave_plan(
             if not (isinstance(sub_ex, int) and sub_ex > 0):
                 sub_spec["body"] = ensure_parent_epic_body(str(sub_spec.get("body") or ""), ep_num)
             s_num, s_info = _create_or_reuse(sub_spec)
-            mut = build_add_subissue_mutation(ep_info["id"], s_info["id"])
-            run_gql(mut["query"], mut["variables"])
+            link_res = link_subissue(
+                ep_info["id"],
+                s_info["id"],
+                epic_number=ep_num,
+                child_number=s_num,
+                replace_parent=False,
+                gql=run_gql,
+            )
             _maybe_transition(s_num, s_info, str(sub.get("status") or ""))
             id_map[sk] = s_num
-            subs_out.append({"key": sk, "number": s_num, "linked": True})
+            sub_entry: dict[str, Any] = {"key": sk, "number": s_num, "linked": True}
+            if link_res.get("already_linked"):
+                sub_entry["already_linked"] = True
+            subs_out.append(sub_entry)
         epics_out.append({"key": ek, "number": ep_num, "sub_issues": subs_out})
 
     for it in standalone_spec:
@@ -900,7 +1017,7 @@ def cmd_board(args: argparse.Namespace) -> int:
         owners = sorted(lb for lb in lbs if lb.startswith("owner:"))
         owner_badge = f" [{', '.join(owners)}]" if owners else ""
         line = f"- #{it['number']} {it['title']}{owner_badge}" + (f" (`{ms}`)" if ms else "")
-        if "type:epic" in lbs:
+        if is_container_issue(lbs):
             epics.append(line)
         elif "type:decision" in lbs or "status:blocked-decision" in lbs:
             decisions.append(line)
@@ -1490,6 +1607,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_link.add_argument("--repo", default="")
     p_link.add_argument("--epic", type=int, required=True)
     p_link.add_argument("--issue", type=int, required=True)
+    p_link.add_argument(
+        "--replace-parent",
+        action="store_true",
+        default=False,
+        help="Re-parent the child issue if it already belongs to another parent issue",
+    )
     p_link.set_defaults(func=cmd_link)
 
     p_tr = sub.add_parser("transition", help="Atomically transition status:* label and optional shift comment")
@@ -1559,6 +1682,63 @@ def _run_self_test() -> int:
         pass
     mut = build_add_subissue_mutation("I_parent123", "I_child456")
     assert "addSubIssue" in mut["query"] and mut["variables"]["parentId"] == "I_parent123"
+    assert "replaceParent: false" in mut["query"]
+    mut_rep = build_add_subissue_mutation("I_parent123", "I_child456", replace_parent=True)
+    assert "replaceParent: true" in mut_rep["query"]
+    # Self-test parent-conflict handling: same parent is idempotent; mismatched parent raises.
+    def _mock_gql_parent(existing_parent: int | None, *, raise_err: bool = False):
+        def _fn(query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+            if "addSubIssue" in query:
+                if raise_err:
+                    raise RuntimeError("GraphQL error: Sub issue already has a parent")
+                return {"errors": [{"message": "Sub issue already has a parent"}]}
+            if "node(id: $childId)" in query:
+                assert variables == {"parentId": "I_parent10", "childId": "I_child456"}
+                parent_val = {"number": existing_parent} if existing_parent is not None else None
+                return {"data": {"childNode": {"parent": parent_val}}}
+            raise AssertionError(f"Unexpected GraphQL query: {query}")
+        return _fn
+
+    same_res = link_subissue(
+        "I_parent10", "I_child456", epic_number=10, child_number=20,
+        gql=_mock_gql_parent(10, raise_err=True),
+    )
+    assert same_res == {"linked": True, "already_linked": True}, same_res
+    same_dict_res = link_subissue(
+        "I_parent10", "I_child456", epic_number=10, child_number=20,
+        gql=_mock_gql_parent(10, raise_err=False),
+    )
+    assert same_dict_res == {"linked": True, "already_linked": True}, same_dict_res
+    try:
+        link_subissue(
+            "I_parent10", "I_child456", epic_number=10, child_number=20,
+            gql=_mock_gql_parent(99, raise_err=True),
+        )
+        raise AssertionError("Expected RuntimeError on mismatched existing parent")
+    except RuntimeError as exc:
+        msg = str(exc)
+        assert "#20" in msg and "#99" in msg and "#10" in msg and "--replace-parent" in msg, msg
+    unverified_res = link_subissue(
+        "I_parent10", "I_child456", epic_number=10, child_number=20,
+        gql=_mock_gql_parent(None, raise_err=False),
+    )
+    assert unverified_res == {"linked": True, "already_linked": True}, unverified_res
+    # graphql() itself must NOT blindly swallow "already has a parent" errors.
+    orig_run_gh = globals()["run_gh"]
+    try:
+        globals()["run_gh"] = lambda args, stdin_text=None: json.dumps({"errors": [{"message": "Sub issue already has a parent"}]})
+        try:
+            graphql("mutation { other { id } }")
+            raise AssertionError("Expected graphql() to raise on 'already has a parent' error")
+        except RuntimeError as exc:
+            assert "already has a parent" in str(exc).lower()
+    finally:
+        globals()["run_gh"] = orig_run_gh
+    assert is_container_issue(["type:epic"]) is True
+    assert is_container_issue(["  TYPE:MEGA-EPIC "]) is True
+    assert is_container_issue([{"name": "type:mega-epic"}, {"name": None}, None, 42]) is True
+    assert is_container_issue(["type:feature", {"name": "status:ready"}]) is False
+    assert is_container_issue([]) is False
     assert compute_close_label_removals(["feature", "status:in-review", "level:L2"]) == ["status:in-review"]
     assert compute_close_label_removals(["feature", "status:in-review", "level:L3"]) == ["status:in-review"]
     sample_issues = [

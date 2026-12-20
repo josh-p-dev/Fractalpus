@@ -45,7 +45,7 @@ _SECRET_KV_PATTERN = re.compile(
 
 _EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 
-# Ordered so Windows forward-slash paths are matched before macOS /Users/...
+# Ordered so Windows forward-slash paths are matched before POSIX user-home paths
 _PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)[A-Z]:\\Users\\[^\\\s\"'<>|]+(?:\\[^\s\"'<>|]*)*"),
     re.compile(r"(?i)[A-Z]:/Users/[^/\s\"'<>|]+(?:/[^\s\"'<>|]*)*"),

@@ -79,7 +79,7 @@ def _read(rel_path: str) -> str:
 
 def test_pcp_engine_valid_levels_is_5x8_matrix() -> None:
     assert pcp_engine.VALID_LEVELS == ALL_LEVELS
-    assert len(pcp_engine.VALID_LEVELS) * len(pcp_engine.VALID_ROLES) == 40
+    assert len(pcp_engine.VALID_LEVELS) * len(pcp_engine.VALID_ROLES) == 45
 
 
 @pytest.mark.parametrize("level", ALL_LEVELS)

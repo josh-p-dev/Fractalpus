@@ -185,7 +185,7 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
     def test_composable_roles_and_model_routing(self) -> None:
         self.assertEqual(
             set(org_bus.COMPOSABLE_ROLES),
-            {"coordinator", "chief_of_staff", "researcher", "architect", "builder", "verifier", "integrator", "skeptic"},
+            {"coordinator", "chief_of_staff", "researcher", "mutation_verifier", "architect", "builder", "verifier", "integrator", "skeptic"},
         )
         with tempfile.TemporaryDirectory() as td:
             repo = pathlib.Path(td) / "repo"

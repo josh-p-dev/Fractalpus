@@ -1,0 +1,217 @@
+"""Tests for scripts/mutation_check.py (Wave 9 / Epic I / Issue #197)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPT_PATH = Path(__file__).resolve().parent.parent / "scripts" / "mutation_check.py"
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _invoke_mutation_check(
+    target_file: Path,
+    find_text: str,
+    replace_text: str,
+    cmd: str,
+    *,
+    replace_all: bool = False,
+    cwd: Path | None = None,
+) -> tuple[subprocess.CompletedProcess[str], dict]:
+    args = [
+        sys.executable,
+        str(SCRIPT_PATH),
+        "--file",
+        str(target_file),
+        "--find",
+        find_text,
+        "--replace",
+        replace_text,
+        "--cmd",
+        cmd,
+        "--json",
+    ]
+    if replace_all:
+        args.append("--replace-all")
+    if cwd is not None:
+        args.extend(["--cwd", str(cwd)])
+
+    proc = subprocess.run(args, capture_output=True, text=True)
+    payload = json.loads(proc.stdout)
+    return proc, payload
+
+
+def test_silent_fallback_survives_and_fails(tmp_path: Path) -> None:
+    """Test passes when a silent fallback masks a broken function -> survived=true, rc!=0."""
+    src = tmp_path / "service.py"
+    src.write_text(
+        "def compute_score(x: int) -> int:\n"
+        "    try:\n"
+        "        return x * 2\n"
+        "    except Exception:\n"
+        "        return 0\n",
+        encoding="utf-8",
+    )
+    test_file = tmp_path / "test_service.py"
+    test_file.write_text(
+        "from service import compute_score\n"
+        "def test_score_is_int():\n"
+        "    assert isinstance(compute_score(5), int)\n",
+        encoding="utf-8",
+    )
+    sha_orig = _sha256(src)
+    cmd = f'"{sys.executable}" -m pytest "{test_file}" -q'
+
+    proc, data = _invoke_mutation_check(
+        src,
+        "return x * 2",
+        "raise RuntimeError('boom')",
+        cmd,
+        cwd=tmp_path,
+    )
+
+    assert proc.returncode != 0
+    assert data["baseline_rc"] == 0
+    assert data["mutated_rc"] == 0
+    assert data["killed"] is False
+    assert data["survived"] is True
+    assert data["restored"] is True
+    assert data["sha256_before"] == sha_orig
+    assert data["sha256_after"] == sha_orig
+    assert _sha256(src) == sha_orig
+
+
+def test_swallowed_assertion_error_survives_and_fails(tmp_path: Path) -> None:
+    """Mock raises AssertionError inside `except Exception` -> survived=true, rc!=0."""
+    src = tmp_path / "guard.py"
+    src.write_text(
+        "def run_with_guard(fn):\n"
+        "    try:\n"
+        "        return fn()\n"
+        "    except Exception:\n"
+        "        return 'fallback'\n",
+        encoding="utf-8",
+    )
+    test_file = tmp_path / "test_guard.py"
+    test_file.write_text(
+        "from guard import run_with_guard\n"
+        "def fake_fn():\n"
+        "    raise AssertionError('contract violated')\n"
+        "def test_guard_returns_something():\n"
+        "    result = run_with_guard(fake_fn)\n"
+        "    assert result is not None\n",
+        encoding="utf-8",
+    )
+    sha_orig = _sha256(src)
+    cmd = f'"{sys.executable}" -m pytest "{test_file}" -q'
+
+    proc, data = _invoke_mutation_check(
+        src,
+        "return fn()",
+        "raise AssertionError('mutated contract violated')",
+        cmd,
+        cwd=tmp_path,
+    )
+
+    assert proc.returncode != 0
+    assert data["baseline_rc"] == 0
+    assert data["mutated_rc"] == 0
+    assert data["killed"] is False
+    assert data["survived"] is True
+    assert data["restored"] is True
+    assert data["sha256_before"] == sha_orig
+    assert data["sha256_after"] == sha_orig
+    assert _sha256(src) == sha_orig
+
+
+def test_good_test_kills_mutation_and_restores(tmp_path: Path) -> None:
+    """Strict test kills mutation -> killed=true, rc=0, original SHA-256 restored."""
+    src = tmp_path / "math_ops.py"
+    src.write_text(
+        "def add(a: int, b: int) -> int:\n"
+        "    return a + b\n",
+        encoding="utf-8",
+    )
+    test_file = tmp_path / "test_math_ops.py"
+    test_file.write_text(
+        "from math_ops import add\n"
+        "def test_add():\n"
+        "    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+    sha_orig = _sha256(src)
+    cmd = f'"{sys.executable}" -m pytest "{test_file}" -q'
+
+    proc, data = _invoke_mutation_check(
+        src,
+        "return a + b",
+        "return a - b",
+        cmd,
+        cwd=tmp_path,
+    )
+
+    assert proc.returncode == 0
+    assert data["baseline_rc"] == 0
+    assert data["mutated_rc"] != 0
+    assert data["killed"] is True
+    assert data["survived"] is False
+    assert data["restored"] is True
+    assert data["sha256_before"] == sha_orig
+    assert data["sha256_after"] == sha_orig
+    assert _sha256(src) == sha_orig
+
+
+def test_missing_pattern_exits_nonzero_and_leaves_file_unchanged(tmp_path: Path) -> None:
+    """Missing --find pattern fails cleanly without modifying the target file."""
+    src = tmp_path / "sample.py"
+    src.write_text("VALUE = 1\n", encoding="utf-8")
+    sha_orig = _sha256(src)
+    cmd = f'"{sys.executable}" -c "import sys; sys.exit(0)"'
+
+    proc, data = _invoke_mutation_check(
+        src,
+        "DOES_NOT_EXIST",
+        "MUTATED",
+        cmd,
+        cwd=tmp_path,
+    )
+
+    assert proc.returncode != 0
+    assert data["status"] == "pattern_not_found"
+    assert data["restored"] is True
+    assert data["sha256_before"] == sha_orig
+    assert data["sha256_after"] == sha_orig
+    assert _sha256(src) == sha_orig
+
+
+def test_baseline_failure_aborts_without_mutation(tmp_path: Path) -> None:
+    """If baseline command exits non-zero, abort cleanly without mutating file."""
+    src = tmp_path / "sample.py"
+    src.write_text("VALUE = 1\n", encoding="utf-8")
+    sha_orig = _sha256(src)
+    cmd = f'"{sys.executable}" -c "import sys; sys.exit(7)"'
+
+    proc, data = _invoke_mutation_check(
+        src,
+        "VALUE = 1",
+        "VALUE = 2",
+        cmd,
+        cwd=tmp_path,
+    )
+
+    assert proc.returncode != 0
+    assert data["status"] == "baseline_failed"
+    assert data["baseline_rc"] == 7
+    assert data["mutated_rc"] is None
+    assert data["restored"] is True
+    assert data["sha256_before"] == sha_orig
+    assert data["sha256_after"] == sha_orig
+    assert _sha256(src) == sha_orig

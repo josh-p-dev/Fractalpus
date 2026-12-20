@@ -45,6 +45,7 @@ VALID_ROLES: tuple[str, ...] = (
     "coordinator",
     "chief_of_staff",
     "researcher",
+    "mutation_verifier",
     "architect",
     "builder",
     "verifier",

@@ -122,7 +122,7 @@ fractalpus upgrade --all-repos
 ### DRY 5&times;8 (40-Pair) PCP Matrix (`scripts/pcp_engine.py`)
 Every conversation compiles `Base + Level + Role + Project + Pins` from:
 - **5 PCP Levels** (`pcp/levels/*.md`): `l0`, `l1`, `l2`, `l3`, `worker`
-- **8 PCP Roles** (`pcp/roles/*.md`): `architect`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `researcher`, `skeptic`, `verifier`
+- **9 PCP Roles** (`pcp/roles/*.md`): `architect`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `mutation_verifier`, `researcher`, `skeptic`, `verifier`
 
 Route cheap roles cleanly via `models.role_overrides` (default maps `chief_of_staff`, `researcher`, `skeptic`, and `verifier` to `worker`). Swap tiers anytime with `fractalpus models set ...`, inspect with `fractalpus models show`, or apply a preset with `fractalpus preset <name>`.
 

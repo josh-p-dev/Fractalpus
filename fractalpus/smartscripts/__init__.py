@@ -69,3 +69,34 @@ __all__ = [
     "RepairStrategy",
     "SelfHealingEngine",
 ]
+
+try:
+    from .fleet_ops import (
+        FLEET_SKILL_IDS,
+        FleetScriptSpec,
+        build_fleet_manifest,
+        build_fleet_repair_callback,
+        get_fleet_callable_registry,
+        get_fleet_catalog,
+        get_fleet_spec,
+        materialize_fleet_scripts,
+        materialize_fleet_skill,
+        run_fleet_script,
+    )
+
+    __all__.extend(
+        [
+            "FLEET_SKILL_IDS",
+            "FleetScriptSpec",
+            "get_fleet_catalog",
+            "get_fleet_spec",
+            "build_fleet_manifest",
+            "materialize_fleet_skill",
+            "materialize_fleet_scripts",
+            "get_fleet_callable_registry",
+            "build_fleet_repair_callback",
+            "run_fleet_script",
+        ]
+    )
+except ImportError:
+    pass

@@ -7,13 +7,15 @@ Pure Python 3.10+ stdlib implementation.
 
 from __future__ import annotations
 
+import argparse
 import copy
 import json
 import os
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from fractalpus.skill_compiler import _evaluate_condition, _utc_now_iso
 from fractalpus.smartscripts.compiler import (
@@ -32,6 +34,7 @@ __all__ = [
     "HealResult",
     "RepairStrategy",
     "SelfHealingEngine",
+    "main",
 ]
 
 _TIMEOUT_HINTS: tuple[str, ...] = ("timeout", "timed out", "timeoutexpired")
@@ -512,3 +515,163 @@ class SelfHealingEngine:
             step_outputs=step_outputs,
             outputs=aggregate_outputs,
         )
+
+
+def _parse_typed_value(raw: str) -> Any:
+    lowered = raw.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    try:
+        return int(raw)
+    except ValueError:
+        pass
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    return raw
+
+
+def _parse_inputs(pairs: Sequence[str] | None) -> dict[str, Any]:
+    inputs: dict[str, Any] = {}
+    if not pairs:
+        return inputs
+    for item in pairs:
+        if "=" not in item:
+            raise ValueError(f"Invalid --input {item!r}: expected key=value")
+        key, value = item.split("=", 1)
+        if not key:
+            raise ValueError(f"Invalid --input {item!r}: key cannot be empty")
+        inputs[key] = _parse_typed_value(value)
+    return inputs
+
+
+def _parse_flag_hints(pairs: Sequence[str] | None) -> dict[str, str]:
+    hints: dict[str, str] = {}
+    if not pairs:
+        return hints
+    for item in pairs:
+        if "=" not in item:
+            raise ValueError(f"Invalid --flag-hint {item!r}: expected OLD=NEW")
+        old, new = item.split("=", 1)
+        if not old:
+            raise ValueError(f"Invalid --flag-hint {item!r}: OLD cannot be empty")
+        hints[old] = new
+    return hints
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    from fractalpus.smartscripts.runtime import SmartScriptRuntime
+
+    parser = argparse.ArgumentParser(
+        prog="python -m fractalpus.smartscripts.healer",
+        description="Run a SmartScript with SelfHealingEngine enabled.",
+    )
+    parser.add_argument("skill_id", help="Skill ID to run and heal.")
+    parser.add_argument(
+        "--store-dir",
+        default=None,
+        help="SmartScript store directory (defaults to .ops/smartscripts or <sandbox>/.ops/smartscripts).",
+    )
+    parser.add_argument(
+        "--sandbox",
+        default=None,
+        help="Optional sandbox repo root path.",
+    )
+    parser.add_argument(
+        "--input",
+        action="append",
+        default=[],
+        metavar="K=V",
+        help="Input key=value pair (repeatable).",
+    )
+    parser.add_argument(
+        "--version",
+        type=int,
+        default=None,
+        help="Specific version number (defaults to active version).",
+    )
+    parser.add_argument(
+        "--flag-hint",
+        action="append",
+        default=[],
+        metavar="OLD=NEW",
+        help="Flag replacement hint OLD=NEW (repeatable).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit machine-readable JSON output.",
+    )
+
+    try:
+        args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+    except SystemExit as exc:
+        code = exc.code
+        return int(code) if isinstance(code, int) else 2
+
+    try:
+        inputs = _parse_inputs(args.input)
+        cli_hints = _parse_flag_hints(args.flag_hint)
+    except ValueError as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}, sort_keys=True))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.sandbox is not None:
+        sandbox_path = Path(args.sandbox)
+        inputs.setdefault("repo_root", str(sandbox_path.resolve()))
+        resolved_store_dir = (
+            args.store_dir
+            if args.store_dir is not None
+            else str(sandbox_path / ".ops" / "smartscripts")
+        )
+    else:
+        resolved_store_dir = (
+            args.store_dir if args.store_dir is not None else ".ops/smartscripts"
+        )
+
+    merged_hints: dict[str, str] = {}
+    from fractalpus.smartscripts.fleet_ops import (
+        build_fleet_repair_callback,
+        get_fleet_catalog,
+    )
+
+    catalog = get_fleet_catalog()
+    spec = catalog.get(args.skill_id)
+    if spec is not None:
+        merged_hints.update(spec.default_flag_hints)
+    merged_hints.update(cli_hints)
+    repair_callback: RepairStrategy | None = build_fleet_repair_callback(merged_hints)
+
+    engine = SelfHealingEngine(
+        flag_hints=merged_hints,
+        repair_callback=repair_callback,
+    )
+    runtime = SmartScriptRuntime(store_dir=resolved_store_dir, healer=engine)
+    receipt = runtime.run(
+        args.skill_id,
+        inputs,
+        version=args.version,
+        auto_heal=True,
+    )
+
+    if args.json:
+        print(json.dumps(receipt.to_dict(), indent=2, sort_keys=True, default=str))
+    else:
+        print(
+            f"heal skill_id={receipt.skill_id} version={receipt.version} "
+            f"success={receipt.success} healed={receipt.healed} "
+            f"latency_ms={receipt.latency_ms:.1f} tokens_used={receipt.tokens_used}"
+        )
+
+    return 0 if receipt.success else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

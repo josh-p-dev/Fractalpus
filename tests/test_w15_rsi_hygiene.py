@@ -486,3 +486,72 @@ def test_positive_integer_caps_remain_backward_compatible() -> None:
     assert "(max 6 per L3)" in l2_rem
     assert "(max 2 per L2)" in l2_rem
     assert "(max 2)" in guard._build_l2_pending_nudge({"edited_files": ["a.py"], "concern_buckets": ["code"]}, topo)
+
+
+# ---------------------------------------------------------------------------
+# Fix 6: Self-deadlock prevention & child_launches tracking (chief_s10 P0)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "level,launch_cmd",
+    [
+        ("L1", "fractalpus bus launch-one --level L2 --role builder --slot s2"),
+        ("L1", r"python D:\Fractalpus\scripts\fractalpus_cli.py bus launch-one --level L2 --role builder --slot s2"),
+        ("L1", "Set-Location D:\\repo; fractalpus bus launch-one --level L2 --role builder --slot s2"),
+        ("L1", "fractalpus bus launch --manifest m.json"),
+        ("L1", "fractalpus bus launch-sniper --slot sn1"),
+        ("L1", "fractalpus bus launch-one `\n  --level L2 `\n  --role builder --slot s_ml"),
+        ("L2", "fractalpus bus launch-one --level L3 --role builder --slot s3"),
+        ("L2", "fractalpus bus launch --manifest l3_manifest.json"),
+        ("L2", "fractalpus bus launch-one `\r\n  --level=L3 `\r\n  --role builder --slot s3_ml"),
+    ],
+)
+def test_legal_child_launch_never_deadlocks_after_10_shell_calls_and_tracks_counter(
+    tmp_path: Path, level: str, launch_cmd: str
+) -> None:
+    repo = tmp_path / "repo"
+    art = tmp_path / f"art_{level}"
+    _write_repo_cfg(repo)
+
+    # First 7 non-exempt calls allowed, 8-10 blocked (pre-launch).
+    for i in range(7):
+        res = guard.handle_payload(_cmd_payload(repo, art, level, f"echo step-{i}"))
+        assert res.get("decision") == "allow"
+    for i in range(7, 10):
+        res = guard.handle_payload(_cmd_payload(repo, art, level, f"echo step-{i}"))
+        assert res.get("decision") == "deny"
+        assert "zero child launches" in res["reason"]
+
+    # Legal child launch MUST NOT deadlock and MUST increment child_launches.
+    launch_res = guard.handle_payload(_cmd_payload(repo, art, level, launch_cmd))
+    assert launch_res.get("decision") != "deny", f"self-deadlock on {level} {launch_cmd!r}: {launch_res}"
+
+    state_file = art / "scratch" / ".topology_l2_state.json"
+    st = json.loads(state_file.read_text(encoding="utf-8"))
+    assert int(st.get("child_launches") or 0) >= 1, f"child_launches not incremented for {launch_cmd!r}: {st}"
+
+    # Subsequent non-exempt shell calls are no longer blocked as "zero child launches".
+    post_res = guard.handle_payload(_cmd_payload(repo, art, level, "echo after-launch"))
+    assert post_res.get("decision") == "allow", f"post-launch call still blocked: {post_res}"
+
+
+@pytest.mark.parametrize(
+    "level,illegal_cmd",
+    [
+        ("L1", "fractalpus bus launch-one --level L3 --role builder --slot bad"),
+        ("L1", "fractalpus bus launch-one `\n  --level L3 `\n  --role builder --slot bad_ml"),
+        ("L0", "fractalpus bus launch-one --level L2 --role builder --slot bad"),
+        ("L2", "fractalpus bus launch-one --level L4 --role builder --slot bad"),
+    ],
+)
+def test_illegal_tier_launch_still_blocked_after_10_shell_calls(
+    tmp_path: Path, level: str, illegal_cmd: str
+) -> None:
+    repo = tmp_path / "repo"
+    art = tmp_path / f"art_bad_{level}"
+    _write_repo_cfg(repo)
+    for i in range(10):
+        guard.handle_payload(_cmd_payload(repo, art, level, f"echo step-{i}"))
+    res = guard.handle_payload(_cmd_payload(repo, art, level, illegal_cmd))
+    assert res.get("decision") == "deny"

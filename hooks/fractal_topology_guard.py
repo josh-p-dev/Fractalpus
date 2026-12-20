@@ -825,10 +825,18 @@ def _is_non_exec_segment(stripped: str) -> bool:
     return False
 
 
+def _normalize_line_continuations(cmd_text: str) -> str:
+    """Join PowerShell (`` ` ``) and POSIX (``\\``) line continuations into single segments."""
+    if not cmd_text:
+        return ""
+    return re.sub(r"[`\\][ \t]*\r?\n", " ", cmd_text)
+
+
 def _iter_bus_launch_level_values(cmd_text: str) -> list[str]:
     """Extract `--level` argument values from `org_bus.py` / `fractalpus bus` launch segments."""
     if not cmd_text:
         return []
+    cmd_text = _normalize_line_continuations(cmd_text)
     scalar_vars, array_vars = _parse_ps_variables(cmd_text)
     values: list[str] = []
     for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
@@ -875,6 +883,7 @@ def _iter_bus_launch_events(cmd_text: str) -> list[dict[str, Any]]:
     """Extract launch/rotate-shift events (subcmd, level values, flags) from `org_bus` segments."""
     if not cmd_text:
         return []
+    cmd_text = _normalize_line_continuations(cmd_text)
     scalar_vars, array_vars = _parse_ps_variables(cmd_text)
     events: list[dict[str, Any]] = []
     for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
@@ -1026,6 +1035,7 @@ def _is_exempt_bus_control_cmd(cmd_text: str) -> bool:
     """Return True if all non-empty non-comment segments are exempt org_bus control commands."""
     if not cmd_text or not cmd_text.strip():
         return False
+    cmd_text = _normalize_line_continuations(cmd_text)
     saw_bus = False
     for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
         stripped = seg.strip()
@@ -1044,15 +1054,19 @@ def _count_launch_one_calls(cmd_text: str) -> int:
 
 
 def _is_legal_child_launch(caller_level: str, cmd_text: str) -> bool:
-    """Return True if `cmd_text` launches a legal direct child (`L1->L2` or `L2->L3` or `launch-sniper`)."""
+    """Return True if `cmd_text` launches a legal direct child (`L1->L2`, `L2->L3`, `launch-sniper`, or `launch --manifest`)."""
     caller = _normalize_level(caller_level)
     expected_num = 2 if caller == "L1" else (3 if caller == "L2" else None)
     if expected_num is None:
         return False
-    for ev in _iter_bus_launch_events(cmd_text):
+    norm_cmd = _normalize_line_continuations(cmd_text)
+    has_manifest_flag = bool(re.search(r"--manifest(?:=|\s+)", norm_cmd, re.IGNORECASE))
+    for ev in _iter_bus_launch_events(norm_cmd):
         if ev["is_rotate"]:
             continue
         if ev["is_sniper"] and not ev["levels"]:
+            return True
+        if ev["subcmd"] == "launch" and not ev["levels"] and has_manifest_flag:
             return True
         for raw_val in ev["levels"]:
             m = _DEPTH_LEVEL_RE.match(raw_val)
@@ -2842,6 +2856,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 track_unbranched = (
                     (level == "L1" or (level == "L2" and not is_l2_sniper))
                     and not is_exempt_bus
+                    and not is_child_launch
                 )
                 if n_launch_one > 0 or is_child_launch or l2_is_del or track_unbranched:
                     def _update_cmd_state(st: dict[str, Any]) -> tuple[bool, tuple[str | None, str]]:

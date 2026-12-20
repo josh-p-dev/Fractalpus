@@ -1528,6 +1528,18 @@ def resolve_jev_live_config(config_path: Path | None = None) -> dict[str, Any]:
             "model": model,
         }
 
+    try:
+        _jev = importlib.import_module("jev_adapter")
+        if callable(getattr(_jev, "is_configured", None)) and _jev.is_configured():
+            return {
+                "configured": True,
+                "source": "jev_adapter",
+                "endpoint": endpoint,
+                "model": model,
+            }
+    except Exception:
+        pass
+
     return {
         "configured": False,
         "source": "none",

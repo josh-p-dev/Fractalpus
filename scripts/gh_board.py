@@ -128,10 +128,19 @@ def resolve_repo(explicit: str = "", cwd: pathlib.Path | None = None) -> str:
     return str(data["nameWithOwner"])
 
 
-def compute_status_label_delta(existing_labels: list[str], target_status: str) -> tuple[str, list[str]]:
+def compute_status_label_delta(
+    existing_labels: list[str],
+    target_status: str,
+    *,
+    issue_number: int | None = None,
+) -> tuple[str, list[str]]:
     norm = target_status.strip().removeprefix("status:")
     if norm not in VALID_STATUSES:
-        raise ValueError(f"Invalid status {target_status!r}; expected one of {sorted(VALID_STATUSES)}")
+        msg = f"Invalid status {target_status!r}; expected one of {sorted(VALID_STATUSES)}"
+        if norm.lower() == "done":
+            issue_ref = str(issue_number) if issue_number is not None else "<N>"
+            msg = f"{msg}. To mark an issue complete, run: fractalpus board close --issue {issue_ref}"
+        raise ValueError(msg)
     add_label = f"status:{norm}"
     remove_labels = [lb for lb in existing_labels if lb.startswith("status:") and lb != add_label]
     return add_label, remove_labels
@@ -316,7 +325,7 @@ def cmd_transition(args: argparse.Namespace) -> int:
     repo = resolve_repo(args.repo)
     info = _get_issue_node(repo, args.issue)
     cur_labels = [lb["name"] for lb in info.get("labels", []) if isinstance(lb, dict) and "name" in lb]
-    add_lb, rem_lbs = compute_status_label_delta(cur_labels, args.status)
+    add_lb, rem_lbs = compute_status_label_delta(cur_labels, args.status, issue_number=args.issue)
     edit_cmd = ["issue", "edit", str(args.issue), "-R", repo, "--add-label", add_lb]
     for rlb in rem_lbs:
         edit_cmd.extend(["--remove-label", rlb])

@@ -598,7 +598,9 @@ def _count_non_empty_lines(path: Path) -> int:
 
 _RECEIPT_TS_FIELDS: tuple[str, ...] = (
     "ts",
+    "ts_utc",
     "timestamp",
+    "timestamp_utc",
     "recorded_at",
     "completed_utc",
     "created_utc",
@@ -632,6 +634,9 @@ _INVALID_JEV_SOURCES: frozenset[str] = frozenset(
         "failed",
         "skipped",
         "manual",
+        "fixture",
+        "jev_file",
+        "deterministic_fallback",
     }
 )
 _VALID_JEV_STATUSES: frozenset[str] = frozenset(
@@ -733,14 +738,23 @@ def _is_valid_jev_routing_row(
     status = str(rec.get("jev_status") or rec.get("status") or "").strip().lower()
     if status in _INVALID_JEV_STATUSES:
         return False
+    result_obj = rec.get("result") if isinstance(rec.get("result"), Mapping) else {}
+    nested_status = str(result_obj.get("jev_status") or result_obj.get("status") or "").strip().lower()
+    if nested_status in _INVALID_JEV_STATUSES:
+        return False
     source = str(rec.get("source") or "").strip().lower()
     if source in _INVALID_JEV_SOURCES:
         return False
+    ranking_source = str(rec.get("ranking_source") or "").strip().lower()
+    if ranking_source in _INVALID_JEV_SOURCES:
+        return False
     return (
         source == "jev"
+        or ranking_source == "jev_live"
         or rec.get("llm_used") is True
         or rec.get("live") is True
         or status in _VALID_JEV_STATUSES
+        or nested_status in _VALID_JEV_STATUSES
     )
 
 
@@ -2140,6 +2154,7 @@ def _check_cul_outcomes(
     count = len(records)
 
     success_count = 0
+    non_abstained_success_count = 0
     dirty_rect_hits = 0
     preemption_count = 0
     abstention_count = 0
@@ -2149,13 +2164,16 @@ def _check_cul_outcomes(
         success_val = rec.get("task_success")
         if success_val is None:
             success_val = rec.get("success")
+        abstained = rec.get("abstained") is True
         if success_val is True:
             success_count += 1
+            if not abstained:
+                non_abstained_success_count += 1
         if rec.get("dirty_rect_hit") is True:
             dirty_rect_hits += 1
         if rec.get("preempted") is True:
             preemption_count += 1
-        if rec.get("abstained") is True:
+        if abstained:
             abstention_count += 1
         lat = rec.get("action_latency_ms")
         if isinstance(lat, (int, float)) and not isinstance(lat, bool):
@@ -2175,20 +2193,36 @@ def _check_cul_outcomes(
     else:
         latency_p50 = None
 
-    status = "disabled" if (not enabled and count == 0) else ("no_opportunity" if count == 0 else "ok")
+    alarms: list[dict[str, str]] = []
+    if count == 0:
+        status = "disabled" if not enabled else "no_opportunity"
+    elif non_abstained_success_count >= 1:
+        status = "ok"
+    else:
+        status = "alarm"
+        alarms.append(
+            {
+                "code": "CUL_ALL_ABSTAINED" if abstention_count == count else "CUL_NO_LIVE_SUCCESS",
+                "severity": "alarm",
+                "detail": (
+                    f"CUL outcomes log has {count} row(s) but 0 non-abstained live successes "
+                    f"(task_success_rate={task_success_rate}, abstention_rate={abstention_rate})."
+                ),
+            }
+        )
     result: dict[str, Any] = {
         "status": status,
         "enabled": enabled,
         "outcomes_log_path": outcomes_rel,
         "outcomes_log_exists": exists,
         "cul_outcomes_count": count,
+        "cul_live_success_count": non_abstained_success_count,
         "cul_task_success_rate": task_success_rate,
         "cul_action_latency_ms_p50": latency_p50,
         "cul_dirty_rect_hit_rate": dirty_rect_hit_rate,
         "cul_preemption_count": preemption_count,
         "cul_abstention_rate": abstention_rate,
     }
-    alarms: list[dict[str, str]] = []
     return result, alarms
 
 
@@ -2200,6 +2234,7 @@ def _derive_health_state(
     config_keys_check: Mapping[str, Any],
     observer: Mapping[str, Any],
     topology_check: Mapping[str, Any] | None = None,
+    cul_check: Mapping[str, Any] | None = None,
 ) -> str:
     """Derive a single canonical health state from ``HEALTH_STATES``."""
     obs_state = str(observer.get("health_state", "no_opportunity"))
@@ -2209,6 +2244,8 @@ def _derive_health_state(
         return "degraded"
 
     if isinstance(topology_check, Mapping) and topology_check.get("status") == "alarm":
+        return "degraded"
+    if isinstance(cul_check, Mapping) and cul_check.get("status") == "alarm":
         return "degraded"
 
     any_required = bool(jev_live_check.get("required")) or bool(astra_check.get("required"))
@@ -2330,6 +2367,7 @@ def run_vitals(
         config_keys_check=config_keys_check,
         observer=observer,
         topology_check=topo_check,
+        cul_check=cul_check,
     )
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)

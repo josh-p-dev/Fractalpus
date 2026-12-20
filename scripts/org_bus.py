@@ -1440,6 +1440,15 @@ def _patch_written_shift_cards(written_cards: list[pathlib.Path], extra: dict[st
             pass
 
 
+class PostCreateVerificationError(RuntimeError):
+    """Raised when CreateConversation returned a conversation that failed post-create checks."""
+
+    def __init__(self, message: str, *, conversation_id: str = "", returned_model: str = "") -> None:
+        super().__init__(message)
+        self.conversation_id = str(conversation_id or "").strip()
+        self.returned_model = str(returned_model or "").strip()
+
+
 def _verify_returned_model(
     conv: dict[str, Any],
     requested: str,
@@ -1458,8 +1467,13 @@ def _verify_returned_model(
         return
     banned, _ = config_loader.is_model_banned(returned, allow_l0=allow_l0, cwd=cwd)
     if banned:
-        raise RuntimeError(
-            f"ConversationService returned banned model {returned!r} (requested {requested!r})."
+        cid = str(conv_d.get("id") or "").strip()
+        raise PostCreateVerificationError(
+            f"ConversationService returned banned model {returned!r} (requested {requested!r})"
+            + (f" (conversation_id={cid!r})" if cid else "")
+            + ".",
+            conversation_id=cid,
+            returned_model=returned,
         )
 
 
@@ -1764,6 +1778,12 @@ def _scan_manifest_entries(
                 raise ValueError(
                     f"Slot {slot_name!r} already has an active pending reservation."
                 )
+            if status_l == "failed_post_create" and not force_relaunch:
+                raise ValueError(
+                    f"Slot {slot_name!r} has an unreconciled post-create failure "
+                    f"(conversation_id={entry.get('conversation_id')!r}); reconcile/retire it "
+                    "or pass --force-relaunch before retrying."
+                )
             if entry.get("conversation_id") and not force_relaunch:
                 skipped_slots.append((slot_name, str(entry["conversation_id"])))
                 if status_l not in TERMINAL_SHIFT_STATUSES:
@@ -2044,9 +2064,24 @@ def cmd_launch(args: argparse.Namespace) -> int:
                     return 2
 
             if not prepared_lanes:
+                skipped_records = [
+                    {"slot": slot_name, "conversation_id": cid_val, "status": "skipped"}
+                    for slot_name, cid_val in skipped_slots
+                ]
                 for slot_name, cid_val in skipped_slots:
                     print(f"[skip] {slot_name} already active -> {cid_val}", flush=True)
                 print(f"[done] launched=0 manifest={spec_path}", flush=True)
+                summary_payload = {
+                    "ok": True,
+                    "manifest": str(spec_path),
+                    "launched_count": 0,
+                    "skipped_count": len(skipped_records),
+                    "failed_count": 0,
+                    "launched": [],
+                    "skipped": skipped_records,
+                    "failed": [],
+                }
+                print(json.dumps(summary_payload), flush=True)
                 return 0
 
             # Persist pending reservations atomically in original manifest order before releasing lock.
@@ -2097,7 +2132,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
             return lane, None, "", exc
 
     succeeded: list[tuple[dict[str, Any], dict[str, Any], str]] = []
-    failures: list[tuple[str, BaseException]] = []
+    failures: list[tuple[str, str, BaseException]] = []
 
     # Immediately persist each completed lane's conversation_id (or restore failed reservation)
     # in-place by reservation_token as soon as its RPC finishes, preserving manifest order.
@@ -2108,8 +2143,31 @@ def cmd_launch(args: argparse.Namespace) -> int:
             tok = lane["reservation_token"]
             entry = lane["entry"]
             if exc is not None or conv is None:
-                _remove_reservation_by_token_locked(spec_path, tok)
-                failures.append((entry["slot"], exc or RuntimeError(f"Launch failed for {entry['slot']}")))
+                failed_cid = str(getattr(exc, "conversation_id", "") or "").strip()
+                if failed_cid:
+                    quarantine_entry = _strip_reservation_metadata(entry)
+                    quarantine_entry["conversation_id"] = failed_cid
+                    quarantine_entry["status"] = "failed_post_create"
+                    quarantine_entry["error"] = str(exc)
+                    quarantine_entry["launch_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    returned_model = str(getattr(exc, "returned_model", "") or "").strip()
+                    if returned_model:
+                        quarantine_entry["returned_model"] = returned_model
+                    try:
+                        _commit_reservation_record_locked(
+                            spec_path,
+                            proj_id=proj_id,
+                            slot=entry["slot"],
+                            reservation_token=tok,
+                            rec=quarantine_entry,
+                        )
+                    except BaseException as commit_exc:
+                        failures.append((entry["slot"], failed_cid, commit_exc))
+                    else:
+                        failures.append((entry["slot"], failed_cid, exc or RuntimeError(f"Launch failed for {entry['slot']}")))
+                else:
+                    _remove_reservation_by_token_locked(spec_path, tok)
+                    failures.append((entry["slot"], "", exc or RuntimeError(f"Launch failed for {entry['slot']}")))
                 continue
 
             cid = str(conv["id"])
@@ -2147,12 +2205,17 @@ def cmd_launch(args: argparse.Namespace) -> int:
                     rec=entry,
                 )
             except BaseException as commit_exc:
-                failures.append((entry["slot"], commit_exc))
+                failures.append((entry["slot"], cid, commit_exc))
                 continue
 
             succeeded.append((lane, conv, used_model))
 
     succeeded.sort(key=lambda item: item[0]["idx"])
+    skipped_records = [
+        {"slot": slot_name, "conversation_id": cid_val, "status": "skipped"}
+        for slot_name, cid_val in skipped_slots
+    ]
+    launched_records: list[dict[str, Any]] = []
     launched = 0
     for lane, conv, used_model in succeeded:
         entry = lane["entry"]
@@ -2215,6 +2278,10 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 card_extra["parent_issue"] = parent_issue_val
             if no_gh:
                 card_extra["no_gh_issue"] = True
+            if entry.get("sniper"):
+                card_extra["sniper"] = True
+                if entry.get("sniper_files"):
+                    card_extra["sniper_files"] = list(entry["sniper_files"])
             _patch_written_shift_cards(written_cards, card_extra)
 
             entry.pop("pcp_card_error", None)
@@ -2231,6 +2298,15 @@ def cmd_launch(args: argparse.Namespace) -> int:
             )
             launched += 1
             run_state = _safe_dict(conv.get("state")).get("runState", "UNKNOWN")
+            launched_records.append({
+                "slot": entry["slot"],
+                "conversation_id": cid,
+                "model": used_model,
+                "level": pcp_level,
+                "role": pcp_role,
+                "run_state": run_state,
+                "status": "launched",
+            })
             print(
                 f"[launched] {entry['slot']} | id={cid} | model={used_model} | pcp={pcp_level}/{pcp_role} | runState={run_state}",
                 flush=True,
@@ -2248,15 +2324,35 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 )
             except Exception:
                 pass
-            failures.append((entry["slot"], RuntimeError(f"Shift card failed for {entry['slot']} (id={cid}): {card_exc}")))
+            failures.append((
+                entry["slot"],
+                cid,
+                RuntimeError(f"Shift card failed for {entry['slot']} (id={cid}): {card_exc}"),
+            ))
+
+    failed_records = [
+        {"slot": s, "conversation_id": fcid, "status": "failed", "error": str(e)}
+        for s, fcid, e in failures
+    ]
+    summary_payload = {
+        "ok": not failures,
+        "manifest": str(spec_path),
+        "launched_count": launched,
+        "skipped_count": len(skipped_records),
+        "failed_count": len(failed_records),
+        "launched": launched_records,
+        "skipped": skipped_records,
+        "failed": failed_records,
+    }
+    print(f"[done] launched={launched} manifest={spec_path}", flush=True)
+    print(json.dumps(summary_payload), flush=True)
 
     if failures:
         if len(failures) == 1:
-            raise failures[0][1]
-        summary = "; ".join(f"{s}: {e}" for s, e in failures)
+            raise failures[0][2]
+        summary = "; ".join(f"{s}: {e}" for s, _fcid, e in failures)
         raise RuntimeError(f"Batch launch failed for {len(failures)} lane(s): {summary}")
 
-    print(f"[done] launched={launched} manifest={spec_path}", flush=True)
     return 0
 
 
@@ -2474,6 +2570,10 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         card_extra["parent_issue"] = parent_issue_val
     if is_no_gh:
         card_extra["no_gh_issue"] = True
+    if is_sniper:
+        card_extra["sniper"] = True
+        if sniper_files:
+            card_extra["sniper_files"] = list(sniper_files)
     _patch_written_shift_cards(written_cards, card_extra)
 
     rec["pcp_level"] = pcp_level

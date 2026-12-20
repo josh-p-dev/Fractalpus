@@ -7,6 +7,13 @@ from .anomaly_and_synthesis import (
     ProposalSynthesizer,
     validate_identifier,
 )
+from .telemetry_miner import (
+    FrictionBottleneck,
+    MASTTag,
+    SanitizedTraceRecord,
+    TelemetryMiner,
+    TraceBundle,
+)
 
 __all__ = [
     "IDENTIFIER_RE",
@@ -14,4 +21,9 @@ __all__ = [
     "AnomalyEvent",
     "AdaptiveAnomalyDetector",
     "ProposalSynthesizer",
+    "MASTTag",
+    "SanitizedTraceRecord",
+    "FrictionBottleneck",
+    "TraceBundle",
+    "TelemetryMiner",
 ]

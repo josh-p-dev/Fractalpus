@@ -1,0 +1,525 @@
+"""Pure-stdlib Hierarchical CEGIS Library Compressor (DreamCoder-style anti-unification).
+
+Provides:
+1. Structural anti-unification (Plotkin LGG) over bounded pure-expression ASTs.
+2. Corpus compression extracting reusable CompressedPrimitive abstractions.
+3. Primitive expansion and hash-pinned InventionCapsule export.
+
+Zero external dependencies; ``python -I`` compatible.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+if __name__ == "__main__" and (__package__ is None or __package__ == ""):
+    _repo_root = str(Path(__file__).resolve().parent.parent)
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+
+from fractalpus.invention_synthesizer import (
+    ASTNode,
+    InventionCapsule,
+    MAX_AST_DEPTH,
+    _validate_ast_node,
+    ast_to_dict,
+    build_capsule,
+    verify_capsule_integrity,
+)
+from fractalpus.proof_verifier import (
+    Interval,
+    verify_ast_node_safety,
+)
+
+_HOLE_PREFIX = "_hole_"
+
+
+@dataclass(frozen=True)
+class CompressedPrimitive:
+    """Reusable parameterized AST abstraction extracted via anti-unification."""
+
+    primitive_id: str
+    name: str
+    arity: int
+    body: ASTNode
+    depth_saved: int
+    compression_utility: float
+    source_capsule_ids: tuple[str, ...]
+    certificate_sha256: str
+
+
+@dataclass(frozen=True)
+class CompressionReport:
+    """Summary metrics for a corpus compression pass."""
+
+    corpus_size: int
+    extracted_primitives: int
+    total_depth_saved: int
+    compression_ratio: float
+    original_max_depth: int
+    effective_max_depth: int
+    primitive_ids: tuple[str, ...] = ()
+
+
+def _ast_depth(node: ASTNode) -> int:
+    if node.op in ("CONST", "VAR"):
+        return 1
+    return 1 + max(_ast_depth(arg) for arg in node.args)
+
+
+def _ast_size(node: ASTNode) -> int:
+    if node.op in ("CONST", "VAR"):
+        return 1
+    return 1 + sum(_ast_size(arg) for arg in node.args)
+
+
+def _canonical_ast_json(node: ASTNode) -> str:
+    return json.dumps(ast_to_dict(node), sort_keys=True, separators=(",", ":"))
+
+
+def _canonical_sha256(payload: Mapping[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _collect_hole_vars(node: ASTNode) -> list[str]:
+    """Collect unique hole variables in deterministic pre-order."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    def _walk(n: ASTNode) -> None:
+        if n.op == "VAR":
+            name = n.args[0]
+            if isinstance(name, str) and name.startswith(_HOLE_PREFIX) and name not in seen:
+                seen.add(name)
+                ordered.append(name)
+            return
+        if n.op == "CONST":
+            return
+        for arg in n.args:
+            _walk(arg)
+
+    _walk(node)
+    return ordered
+
+
+def _collect_all_vars(node: ASTNode) -> tuple[str, ...]:
+    """Collect all unique VAR names in sorted order."""
+    found: set[str] = set()
+
+    def _walk(n: ASTNode) -> None:
+        if n.op == "VAR":
+            found.add(str(n.args[0]))
+            return
+        if n.op == "CONST":
+            return
+        for arg in n.args:
+            _walk(arg)
+
+    _walk(node)
+    return tuple(sorted(found))
+
+
+def _substitute_vars(node: ASTNode, env: Mapping[str, ASTNode]) -> ASTNode:
+    if node.op == "VAR":
+        name = node.args[0]
+        if name in env:
+            return env[name]
+        return node
+    if node.op == "CONST":
+        return node
+    return ASTNode(node.op, tuple(_substitute_vars(arg, env) for arg in node.args))
+
+
+def _match_pattern(pattern: ASTNode, target: ASTNode) -> dict[str, ASTNode] | None:
+    """Match a pattern AST (with _hole_* VARs) against a target AST."""
+    bindings: dict[str, ASTNode] = {}
+
+    def _walk(p: ASTNode, t: ASTNode) -> bool:
+        if p.op == "VAR" and isinstance(p.args[0], str) and p.args[0].startswith(_HOLE_PREFIX):
+            hole = p.args[0]
+            if hole in bindings:
+                return bindings[hole] == t
+            bindings[hole] = t
+            return True
+        if p.op != t.op or len(p.args) != len(t.args):
+            return False
+        if p.op in ("CONST", "VAR"):
+            return p.args == t.args
+        return all(_walk(pa, ta) for pa, ta in zip(p.args, t.args))
+
+    if _walk(pattern, target):
+        return bindings
+    return None
+
+
+def _effective_depth_with_patterns(
+    node: ASTNode,
+    patterns: Sequence[ASTNode],
+) -> int:
+    """Compute effective AST depth when matched subtrees collapse to depth 1 + arg depths."""
+    for pat in patterns:
+        bindings = _match_pattern(pat, node)
+        if bindings is not None:
+            if not bindings:
+                return 1
+            return 1 + max(_effective_depth_with_patterns(arg, patterns) for arg in bindings.values())
+    if node.op in ("CONST", "VAR"):
+        return 1
+    return 1 + max(_effective_depth_with_patterns(arg, patterns) for arg in node.args)
+
+
+def _iter_subtrees(node: ASTNode, min_depth: int = 2) -> list[ASTNode]:
+    """Return all subtrees of `node` with depth >= `min_depth`."""
+    out: list[ASTNode] = []
+
+    def _walk(n: ASTNode) -> int:
+        if n.op in ("CONST", "VAR"):
+            return 1
+        d = 1 + max(_walk(arg) for arg in n.args)
+        if d >= min_depth:
+            out.append(n)
+        return d
+
+    _walk(node)
+    return out
+
+
+class LibraryCompressor:
+    """DreamCoder-style anti-unification compressor for bounded AST corpora."""
+
+    def __init__(
+        self,
+        min_utility: float = 1.5,
+        max_primitives: int = 16,
+        max_arity: int = 4,
+    ) -> None:
+        if min_utility < 0:
+            raise ValueError("min_utility must be non-negative")
+        if max_primitives < 1:
+            raise ValueError("max_primitives must be >= 1")
+        if max_arity < 0:
+            raise ValueError("max_arity must be >= 0")
+        self.min_utility = float(min_utility)
+        self.max_primitives = int(max_primitives)
+        self.max_arity = int(max_arity)
+
+    def anti_unify(
+        self,
+        ast_a: ASTNode,
+        ast_b: ASTNode,
+    ) -> tuple[ASTNode, dict[str, ASTNode], dict[str, ASTNode]]:
+        """Compute least general generalization (anti-unifier) of two ASTNodes."""
+        _validate_ast_node(ast_a)
+        _validate_ast_node(ast_b)
+
+        subst_a: dict[str, ASTNode] = {}
+        subst_b: dict[str, ASTNode] = {}
+        memo: dict[tuple[str, str], str] = {}
+
+        def _lgg(a: ASTNode, b: ASTNode) -> ASTNode:
+            if a == b:
+                return a
+            if (
+                a.op == b.op
+                and len(a.args) == len(b.args)
+                and a.op not in ("CONST", "VAR")
+            ):
+                return ASTNode(a.op, tuple(_lgg(x, y) for x, y in zip(a.args, b.args)))
+
+            key = (_canonical_ast_json(a), _canonical_ast_json(b))
+            hole_name = memo.get(key)
+            if hole_name is None:
+                hole_name = f"{_HOLE_PREFIX}{len(memo)}"
+                memo[key] = hole_name
+                subst_a[hole_name] = a
+                subst_b[hole_name] = b
+            return ASTNode("VAR", (hole_name,))
+
+        pattern = _lgg(ast_a, ast_b)
+        _validate_ast_node(pattern)
+        return pattern, subst_a, subst_b
+
+    def expand_primitive(
+        self,
+        primitive: CompressedPrimitive,
+        args: Sequence[ASTNode],
+    ) -> ASTNode:
+        """Instantiate a CompressedPrimitive with concrete ASTNode arguments."""
+        if len(args) != primitive.arity:
+            raise ValueError(
+                f"Primitive {primitive.name!r} expects {primitive.arity} args, got {len(args)}"
+            )
+        for arg in args:
+            _validate_ast_node(arg)
+
+        holes = _collect_hole_vars(primitive.body)
+        if len(holes) != primitive.arity:
+            raise ValueError(
+                f"Primitive {primitive.name!r} body has {len(holes)} holes, expected {primitive.arity}"
+            )
+        env = dict(zip(holes, args))
+        expanded = _substitute_vars(primitive.body, env)
+        _validate_ast_node(expanded)
+        return expanded
+
+    def compress_corpus(
+        self,
+        programs: Sequence[ASTNode],
+        source_ids: Sequence[str] = (),
+        input_domains: Mapping[str, Any] | None = None,
+    ) -> tuple[list[CompressedPrimitive], CompressionReport]:
+        """Extract reusable primitives from a corpus of ASTNodes."""
+        if not programs:
+            return [], CompressionReport(
+                corpus_size=0,
+                extracted_primitives=0,
+                total_depth_saved=0,
+                compression_ratio=1.0,
+                original_max_depth=0,
+                effective_max_depth=0,
+                primitive_ids=(),
+            )
+
+        for prog in programs:
+            _validate_ast_node(prog)
+
+        if source_ids and len(source_ids) != len(programs):
+            raise ValueError("source_ids length must match programs length when provided")
+
+        resolved_ids = (
+            tuple(source_ids)
+            if source_ids
+            else tuple(f"prog_{idx}" for idx in range(len(programs)))
+        )
+
+        original_depths = [_ast_depth(p) for p in programs]
+        original_max_depth = max(original_depths)
+        original_total_size = sum(_ast_size(p) for p in programs)
+
+        # Normalize optional input_domains to Interval objects if provided.
+        intervals: dict[str, Interval] | None = None
+        if input_domains is not None:
+            intervals = {}
+            for k, v in input_domains.items():
+                if isinstance(v, Interval):
+                    intervals[k] = v
+                elif isinstance(v, (tuple, list)) and len(v) == 2:
+                    intervals[k] = Interval(float(v[0]), float(v[1]))
+                else:
+                    raise ValueError(f"Unsupported domain spec for {k!r}: {v!r}")
+
+        # Collect candidate subtrees (depth >= 2) per program.
+        prog_subtrees: list[list[ASTNode]] = [_iter_subtrees(p, min_depth=2) for p in programs]
+        candidates: dict[str, ASTNode] = {}
+
+        for i in range(len(programs)):
+            for j in range(i + 1, len(programs)):
+                for sub_a in prog_subtrees[i]:
+                    for sub_b in prog_subtrees[j]:
+                        if sub_a.op != sub_b.op:
+                            continue
+                        pat, _, _ = self.anti_unify(sub_a, sub_b)
+                        pat_depth = _ast_depth(pat)
+                        holes = _collect_hole_vars(pat)
+                        if pat_depth < 2 or len(holes) > self.max_arity:
+                            continue
+                        candidates[_canonical_ast_json(pat)] = pat
+
+        scored: list[tuple[float, int, ASTNode, tuple[str, ...]]] = []
+        for pat in candidates.values():
+            pat_depth = _ast_depth(pat)
+            pat_size = _ast_size(pat)
+            holes = _collect_hole_vars(pat)
+            arity = len(holes)
+            if pat_size <= arity + 1:
+                continue
+
+            matched_sources: list[str] = []
+            match_count = 0
+            for idx, subtrees in enumerate(prog_subtrees):
+                prog_matched = False
+                for sub in subtrees:
+                    if _match_pattern(pat, sub) is not None:
+                        match_count += 1
+                        prog_matched = True
+                if prog_matched:
+                    matched_sources.append(resolved_ids[idx])
+
+            if match_count < 2:
+                continue
+
+            depth_saved = max(1, pat_depth - 1)
+            utility = (match_count * (pat_size - 1)) / max(1, pat_size + arity)
+            if utility >= self.min_utility:
+                scored.append((utility, depth_saved, pat, tuple(matched_sources)))
+
+        # Sort deterministically by utility desc, depth_saved desc, canonical json asc.
+        scored.sort(key=lambda item: (-item[0], -item[1], _canonical_ast_json(item[2])))
+
+        primitives: list[CompressedPrimitive] = []
+        selected_patterns: list[ASTNode] = []
+        for idx, (utility, depth_saved, pat, src_ids) in enumerate(scored):
+            if len(primitives) >= self.max_primitives:
+                break
+            if intervals is not None:
+                # Verify safety on concrete/hole variables present in intervals.
+                safety_report = verify_ast_node_safety(pat, intervals)
+                if not safety_report.proved:
+                    continue
+
+            holes = _collect_hole_vars(pat)
+            prim_id = f"prim_{uuid.uuid4().hex[:12]}"
+            cert_sha = _canonical_sha256(
+                {
+                    "primitive_id": prim_id,
+                    "arity": len(holes),
+                    "body": ast_to_dict(pat),
+                    "source_capsule_ids": list(src_ids),
+                }
+            )
+            primitives.append(
+                CompressedPrimitive(
+                    primitive_id=prim_id,
+                    name=f"lib_prim_{idx}",
+                    arity=len(holes),
+                    body=pat,
+                    depth_saved=depth_saved,
+                    compression_utility=round(utility, 4),
+                    source_capsule_ids=src_ids,
+                    certificate_sha256=cert_sha,
+                )
+            )
+            selected_patterns.append(pat)
+
+        effective_depths = [
+            _effective_depth_with_patterns(p, selected_patterns) for p in programs
+        ]
+        effective_max_depth = max(effective_depths)
+        total_depth_saved = sum(
+            max(0, orig - eff) for orig, eff in zip(original_depths, effective_depths)
+        )
+        compressed_size_proxy = max(
+            1,
+            original_total_size - sum(p.depth_saved for p in primitives),
+        )
+        compression_ratio = round(original_total_size / compressed_size_proxy, 4)
+
+        report = CompressionReport(
+            corpus_size=len(programs),
+            extracted_primitives=len(primitives),
+            total_depth_saved=total_depth_saved,
+            compression_ratio=compression_ratio,
+            original_max_depth=original_max_depth,
+            effective_max_depth=effective_max_depth,
+            primitive_ids=tuple(p.primitive_id for p in primitives),
+        )
+        return primitives, report
+
+    def to_capsule(
+        self,
+        primitive: CompressedPrimitive,
+        *,
+        repo_id: str = "fractalpus",
+        domain_tags: Sequence[str] = ("compressed-primitive",),
+    ) -> InventionCapsule:
+        """Export a CompressedPrimitive as a hash-pinned InventionCapsule."""
+        input_vars = _collect_all_vars(primitive.body)
+        return build_capsule(
+            name=primitive.name,
+            program=primitive.body,
+            input_vars=input_vars,
+            repo_id=repo_id,
+            domain_tags=tuple(domain_tags),
+            parent_capsule_ids=primitive.source_capsule_ids,
+            verification_summary={
+                "primitive_id": primitive.primitive_id,
+                "arity": primitive.arity,
+                "depth_saved": primitive.depth_saved,
+                "compression_utility": primitive.compression_utility,
+                "certificate_sha256": primitive.certificate_sha256,
+            },
+        )
+
+
+def _run_self_test() -> int:
+    compressor = LibraryCompressor(min_utility=1.5, max_primitives=8, max_arity=4)
+
+    # 1. Anti-unification check
+    a = ASTNode("ADD", (ASTNode("MUL", (ASTNode("VAR", ("x",)), ASTNode("CONST", (2,)))), ASTNode("CONST", (1,))))
+    b = ASTNode("ADD", (ASTNode("MUL", (ASTNode("VAR", ("y",)), ASTNode("CONST", (2,)))), ASTNode("CONST", (5,))))
+    pat, subst_a, subst_b = compressor.anti_unify(a, b)
+    assert len(subst_a) == 2 and len(subst_b) == 2, f"Expected 2 holes, got {len(subst_a)}"
+    assert pat.op == "ADD"
+
+    # 2. Corpus compression check (depth 5-6 ASTs collapsing to effective depth <= 4)
+    def _shared_kernel(var_name: str, offset: int) -> ASTNode:
+        # Depth 4 shared kernel: ADD(MUL(ADD(VAR, CONST(1)), CONST(2)), CONST(offset))
+        return ASTNode(
+            "ADD",
+            (
+                ASTNode(
+                    "MUL",
+                    (
+                        ASTNode("ADD", (ASTNode("VAR", (var_name,)), ASTNode("CONST", (1,)))),
+                        ASTNode("CONST", (2,)),
+                    ),
+                ),
+                ASTNode("CONST", (offset,)),
+            ),
+        )
+
+    prog1 = ASTNode("SUB", (_shared_kernel("x", 3), ASTNode("CONST", (1,))))  # depth 5
+    prog2 = ASTNode("MOD", (_shared_kernel("y", 7), ASTNode("CONST", (5,))))  # depth 5
+    prog3 = ASTNode("ADD", (ASTNode("MUL", (_shared_kernel("z", 9), ASTNode("CONST", (3,)))), ASTNode("CONST", (2,))))  # depth 6
+
+    primitives, report = compressor.compress_corpus(
+        [prog1, prog2, prog3],
+        source_ids=["cap_1", "cap_2", "cap_3"],
+    )
+    assert report.extracted_primitives >= 1, "Expected at least 1 extracted primitive"
+    assert report.original_max_depth >= 5, f"Expected original_max_depth >= 5, got {report.original_max_depth}"
+    assert report.effective_max_depth <= 4, f"Expected effective_max_depth <= 4, got {report.effective_max_depth}"
+
+    # 3. Expansion & capsule roundtrip check
+    prim = primitives[0]
+    args = [ASTNode("CONST", (i + 1,)) for i in range(prim.arity)]
+    expanded = compressor.expand_primitive(prim, args)
+    _validate_ast_node(expanded)
+
+    capsule = compressor.to_capsule(prim)
+    assert verify_capsule_integrity(capsule) is True
+
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "extracted_primitives": report.extracted_primitives,
+                "original_max_depth": report.original_max_depth,
+                "effective_max_depth": report.effective_max_depth,
+                "capsule_id": capsule.capsule_id,
+            }
+        )
+    )
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Hierarchical CEGIS Library Compressor")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in self-test")
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return _run_self_test()
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

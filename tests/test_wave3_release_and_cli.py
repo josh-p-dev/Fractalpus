@@ -547,7 +547,7 @@ def test_all_skills_documented_in_core_docs() -> None:
 def test_all_pcp_roles_documented_in_core_docs() -> None:
     """Every DRY role in pcp/roles/*.md must be documented in llms.txt, README.md, and AGENT-SETUP.md."""
     role_names = sorted(p.stem for p in (REPO_ROOT / "pcp" / "roles").glob("*.md"))
-    assert len(role_names) == 8, f"Expected 8 PCP roles, found {len(role_names)}: {role_names}"
+    assert len(role_names) == 9, f"Expected 9 PCP roles, found {len(role_names)}: {role_names}"
 
     docs = _read_docs()
     for doc_name in ("llms.txt", "README.md", "docs/AGENT-SETUP.md"):

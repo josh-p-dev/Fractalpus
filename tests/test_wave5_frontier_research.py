@@ -26,6 +26,7 @@ EXPECTED_ROLES: tuple[str, ...] = (
     "chief_of_staff",
     "coordinator",
     "integrator",
+    "mutation_verifier",
     "researcher",
     "skeptic",
     "verifier",

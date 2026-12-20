@@ -180,7 +180,7 @@ def test_live_repo_doc_sync_parity_passes() -> None:
     assert doc_sync["checked"] is True
     assert doc_sync["ok"] is True
     assert len(doc_sync["cli_commands"]) == 14, doc_sync["cli_commands"]
-    assert len(doc_sync["pcp_roles"]) == 8, doc_sync["pcp_roles"]
+    assert len(doc_sync["pcp_roles"]) == 9, doc_sync["pcp_roles"]
     assert len(doc_sync["skills"]) == 14, doc_sync["skills"]
     assert len(doc_sync["docs_checked"]) == 4, doc_sync["docs_checked"]
     assert doc_sync["docs_checked"] == [*CORE_DOCS, CHANGELOG_DOC]
@@ -195,14 +195,14 @@ def test_cli_json_and_human_outputs_include_doc_sync() -> None:
     assert payload["doc_sync"]["checked"] is True
     assert payload["doc_sync"]["ok"] is True
     assert len(payload["doc_sync"]["cli_commands"]) == 14
-    assert len(payload["doc_sync"]["pcp_roles"]) == 8
+    assert len(payload["doc_sync"]["pcp_roles"]) == 9
     assert len(payload["doc_sync"]["skills"]) == 14
     assert len(payload["doc_sync"]["docs_checked"]) == 4
 
     human_proc = _run_hygiene_cli("--repo", str(REPO_ROOT))
     assert human_proc.returncode == 0, human_proc.stdout + human_proc.stderr
     assert "doc_sync:" in human_proc.stdout
-    assert "cli=14 roles=8 skills=14 docs=4" in human_proc.stdout
+    assert "cli=14 roles=9 skills=14 docs=4" in human_proc.stdout
 
 
 def test_doc_sync_detects_undocumented_cli_subcommand(tmp_path: Path) -> None:

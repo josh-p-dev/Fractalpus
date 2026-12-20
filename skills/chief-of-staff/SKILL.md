@@ -25,6 +25,7 @@ Read-only on tracked repo files; write only in `<output_dir>`/`<ops_dir>`. Never
 5. **Git:** `git status -sb`, `git worktree list`, `git rev-parse HEAD` under `paths.worktree_root`.
 6. **Briefs:** Disjoint briefs from `plan.md` + `issues_spec.md` (`--owned-glob`, test locks, `DONE.json`).
 7. **PR Prep:** `Closes #<M>`, `git diff --name-only`, SHAs, exit codes, open tensions.
+8. **Active Wave Watch:** When assigned to watch a wave, MUST actively run `scripts/ci_router.py` (or a `60-90s` `schedule` watch loop) until `open_prs == 0`; never yield silently with "standing by" or "ready to route".
 
 ## 4. Receipt & Closeout
 ```markdown

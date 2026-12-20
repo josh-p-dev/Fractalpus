@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-#[allow(unused_imports)]
-use super::snapshot::{BindingExpectation, PerceptionError, Rect, SurfaceSnapshot};
+use super::snapshot::{PerceptionError, Rect, SurfaceSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QueryKind {

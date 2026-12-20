@@ -18,7 +18,6 @@ struct AcquireSnapshot {
 }
 
 pub struct SeatArbiter {
-    #[allow(dead_code)]
     seat_id: usize,
     state: RuntimeState,
     scope: Option<FixtureScope>,
@@ -37,6 +36,10 @@ pub struct SeatArbiter {
 
 impl SeatArbiter {
     pub fn new(seat_id: usize) -> Self {
+        Self::with_journal(seat_id, EffectJournal::new())
+    }
+
+    pub fn with_journal(seat_id: usize, journal: EffectJournal) -> Self {
         Self {
             seat_id,
             state: RuntimeState::Stopped,
@@ -51,8 +54,28 @@ impl SeatArbiter {
             active_drag_owner: None,
             queued_count: 0,
             latest_observations: HashMap::new(),
-            journal: EffectJournal::new(),
+            journal,
         }
+    }
+
+    pub fn seat_id(&self) -> usize {
+        self.seat_id
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.queued_count
+    }
+
+    pub fn note_queued(&mut self) {
+        self.queued_count += 1;
+    }
+
+    pub fn note_dequeued(&mut self) {
+        self.queued_count = self.queued_count.saturating_sub(1);
+    }
+
+    pub fn set_queued_count(&mut self, count: usize) {
+        self.queued_count = count;
     }
 
     pub fn opt_in(&mut self, scope: FixtureScope, now_us: u64) -> Result<(), RejectReason> {
@@ -140,7 +163,7 @@ impl SeatArbiter {
             && !scope
                 .permitted_regions
                 .iter()
-                .any(|(surface_id, _, _, _, _)| surface_id == &proposal.surface_id)
+                .any(|(surface_id, _, _, w, h)| surface_id == &proposal.surface_id && *w > 0 && *h > 0)
         {
             return Err(RejectReason::OutOfScope);
         }
@@ -214,6 +237,36 @@ impl SeatArbiter {
             self.active_drag_owner = Some(lease);
         }
         Ok(())
+    }
+
+    pub fn try_acquire_in_region(
+        &mut self,
+        proposal: &Proposal,
+        target_point: (i32, i32),
+        now_us: u64,
+        tick_id: u64,
+    ) -> Result<(), RejectReason> {
+        let scope = self.scope.as_ref().ok_or(RejectReason::OutOfScope)?;
+        if !scope.permitted_regions.is_empty() {
+            let (px, py) = (target_point.0 as i64, target_point.1 as i64);
+            let in_bounds = scope
+                .permitted_regions
+                .iter()
+                .any(|(surface_id, rx, ry, rw, rh)| {
+                    if surface_id != &proposal.surface_id || *rw == 0 || *rh == 0 {
+                        return false;
+                    }
+                    let x0 = *rx as i64;
+                    let y0 = *ry as i64;
+                    let x1 = x0 + *rw as i64;
+                    let y1 = y0 + *rh as i64;
+                    px >= x0 && px < x1 && py >= y0 && py < y1
+                });
+            if !in_bounds {
+                return Err(RejectReason::OutOfScope);
+            }
+        }
+        self.try_acquire(proposal, now_us, tick_id)
     }
 
     pub fn release_seat_for_wait(&mut self, agent_id: &str, keep_object: &ObjectKey) -> bool {

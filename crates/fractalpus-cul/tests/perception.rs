@@ -8,10 +8,13 @@
 use std::sync::Arc;
 
 use fractalpus_cul::perception::{
-    benchmark_shared_vs_private, verify_hypothesis_for_action, AuthorizedVisit,
-    BindingExpectation, BudgetLimits, FeatureBank, InvalidationCause, PerceptionError, QueryKind,
-    QueryStatus, Rect, RemoteHypothesis, SnapshotStore, SubscriptionRequest, SurfaceSnapshot,
-    TileSubscriptionBatcher, Transform2D,
+    benchmark_shared_vs_private, dispatch_dirty_tile_batch, verify_hypothesis_for_action,
+    AuthorizedVisit, BindingExpectation, BudgetLimits, DirtyTileIndex, FeatureBank,
+    InvalidationCause, LayoutAnchor, LocalMockVisionClient, PerceptionError, QueryKind,
+    QueryStatus, Rect, RemoteHypothesis, SemanticTargetEntry, SemanticTargetKey,
+    SemanticTargetRegistry, SharedSnapshotStore, SnapshotStore, SubscriptionRequest,
+    SurfaceSnapshot, TileCoord, TileCrop, TileSubscriptionBatcher, Transform2D, VisionClient,
+    VisionQuery, VisionQueryStatus, VisionResult, VisionTaskKind,
 };
 
 fn base_transform() -> Transform2D {
@@ -833,5 +836,421 @@ fn verify_hypothesis_for_action_enforces_grant_binding_revision_and_invalidation
     assert_eq!(
         verify_hypothesis_for_action(&inv_snap, &valid_hyp, 42, true, 2_000),
         Err(PerceptionError::Invalidated(InvalidationCause::ModalOpened))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Concurrent SharedSnapshotStore + DirtyTileIndex zero-clone sharing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shared_snapshot_store_and_dirty_tiles_scale_across_threads() {
+    let store = SharedSnapshotStore::new(8);
+    let mut dirty = DirtyTileIndex::new(8).unwrap();
+
+    // 16x16 frame = 2x2 = 4 tiles of 8x8.
+    let mut pixels_v1 = vec![50u8; 16 * 16 * 4];
+    let snap_v1 = make_snapshot("app:shared", 1, 10, 16, 16, pixels_v1.clone());
+    let (arc_v1, epoch1) = store.publish(snap_v1);
+    let sum1 = dirty.index_snapshot(&arc_v1).unwrap();
+    assert_eq!(sum1.total_tiles, 4);
+    assert_eq!(sum1.dirty_tiles.len(), 4);
+    assert_eq!(sum1.skipped_tiles, 0);
+
+    // Mutate only a single pixel in tile (col=1, row=1).
+    set_pixel(&mut pixels_v1, 16, 12, 12, 250, 10, 10);
+    let snap_v2 = make_snapshot("app:shared", 2, 10, 16, 16, pixels_v1);
+    let (arc_v2, epoch2) = store.publish(snap_v2);
+    assert!(epoch2 > epoch1);
+    let sum2 = dirty.index_snapshot(&arc_v2).unwrap();
+    assert_eq!(sum2.total_tiles, 4);
+    assert_eq!(sum2.dirty_tiles, vec![TileCoord { col: 1, row: 1 }]);
+    assert_eq!(sum2.skipped_tiles, 3);
+    store.record_tile_skip(sum2.skipped_tiles as u64);
+
+    // Spawn 4 concurrent reader threads sharing the same Arc with zero full-frame clones.
+    let mut handles = Vec::new();
+    let expected_ptr = Arc::as_ptr(&arc_v2) as usize;
+    for _ in 0..4 {
+        let store_clone = store.clone();
+        handles.push(std::thread::spawn(move || {
+            let lease = store_clone.acquire_if_fresh("app:shared", epoch2).unwrap();
+            assert_eq!(lease.epoch(), epoch2);
+            assert!(store_clone.validate_lease(&lease));
+            assert_eq!(Arc::as_ptr(lease.snapshot()) as usize, expected_ptr);
+            lease.surface_revision
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.join().unwrap(), 2);
+    }
+
+    let metrics = store.metrics();
+    assert_eq!(metrics.hits, 4);
+    assert_eq!(metrics.skips, 3);
+    assert_eq!(metrics.publishes, 2);
+    assert_eq!(store.active_readers(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// 9. SemanticTargetRegistry lookup, TTL expiry, and epoch/version invalidation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn semantic_target_registry_handles_identity_ttl_and_invalidation() {
+    let registry = SemanticTargetRegistry::new();
+    let snap = Arc::new(make_snapshot(
+        "app:editor",
+        1,
+        1,
+        8,
+        8,
+        vec![128u8; 8 * 8 * 4],
+    ));
+    let crop = Rect {
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 4,
+    };
+    let bank = FeatureBank::build(&snap, &[crop]).unwrap();
+    let fp = bank.query(crop).unwrap().visual_fingerprint();
+
+    let key = SemanticTargetKey {
+        app_id: "app:editor".to_string(),
+        role: "button".to_string(),
+        name_hash: SemanticTargetKey::hash_name("Save"),
+        layout_anchor: LayoutAnchor {
+            x_milli: 100,
+            y_milli: 200,
+            width_milli: 80,
+            height_milli: 30,
+        },
+        visual_fingerprint: fp,
+    };
+
+    registry.upsert(SemanticTargetEntry {
+        key: key.clone(),
+        rect: crop,
+        confidence_milli: 910,
+        app_version: 3,
+        snapshot_epoch: 10,
+        inserted_at_ms: 1_000,
+        ttl_ms: 500,
+        label: Some("Save".to_string()),
+    });
+
+    // Fresh hit.
+    assert!(registry.lookup(&key, 1_200, 10, 3).is_some());
+    // Expired miss.
+    assert!(registry.lookup(&key, 1_500, 10, 3).is_none());
+    // Epoch mismatch miss.
+    assert!(registry.lookup(&key, 1_200, 11, 3).is_none());
+    // App version mismatch miss.
+    assert!(registry.lookup(&key, 1_200, 10, 4).is_none());
+
+    // Bulk epoch invalidation removes stale entries.
+    assert_eq!(registry.invalidate_epoch(11), 1);
+    assert!(registry.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 10. VisionClient dirty-tile resolution & confidence-gated abstention
+// ---------------------------------------------------------------------------
+
+#[test]
+fn vision_adapter_resolves_high_confidence_and_abstains_low_confidence() {
+    let snap = make_snapshot("app:vision", 7, 55, 16, 16, vec![200u8; 16 * 16 * 4]);
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 8,
+        height: 8,
+    };
+    let crop = TileCrop::from_snapshot(&snap, rect).unwrap();
+    let query = VisionQuery {
+        query_id: 1,
+        task: VisionTaskKind::Localize,
+        prompt: "submit button".to_string(),
+        crop,
+        confidence_threshold_milli: 800,
+        snapshot_revision: 7,
+        binding_id: 55,
+    };
+
+    let mut batcher = TileSubscriptionBatcher::new(BudgetLimits {
+        max_requests: 10,
+        max_units: 1_000,
+        max_bytes: 100_000,
+        max_in_flight: 10,
+    });
+
+    // High confidence resolves cleanly.
+    let high_client = LocalMockVisionClient::new("submit_btn", 920);
+    let resolved = dispatch_dirty_tile_batch(
+        &high_client,
+        &mut batcher,
+        &[query.clone()],
+        7,
+        "app:vision",
+        5_000,
+        1_500,
+    )
+    .unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].status, VisionQueryStatus::Resolved);
+    assert_eq!(resolved[0].label.as_deref(), Some("submit_btn"));
+    assert!(resolved[0].abstention_reason.is_none());
+
+    // Low confidence MUST abstain with a non-empty reason (never silently guess).
+    let low_client = LocalMockVisionClient::new("maybe_btn", 450);
+    let abstained = dispatch_dirty_tile_batch(
+        &low_client,
+        &mut batcher,
+        &[query],
+        7,
+        "app:vision",
+        5_000,
+        1_500,
+    )
+    .unwrap();
+    assert_eq!(abstained.len(), 1);
+    assert_eq!(abstained[0].status, VisionQueryStatus::Abstained);
+    assert!(abstained[0].label.is_none());
+    assert!(abstained[0]
+        .abstention_reason
+        .as_deref()
+        .is_some_and(|r| !r.is_empty()));
+}
+
+// ---------------------------------------------------------------------------
+// 11. Astra Pass-1 P1/P2 regression tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shared_snapshot_store_concurrent_invalidation_and_store_id_isolation() {
+    let store_a = SharedSnapshotStore::new(4);
+    let store_b = SharedSnapshotStore::new(4);
+    assert_ne!(store_a.store_id(), store_b.store_id());
+
+    let snap_a = make_snapshot("app:iso", 1, 1, 4, 4, vec![1u8; 4 * 4 * 4]);
+    let snap_b = make_snapshot("app:iso", 1, 1, 4, 4, vec![1u8; 4 * 4 * 4]);
+    store_a.publish(snap_a);
+    store_b.publish(snap_b);
+
+    let lease_b = store_b.acquire_reader("app:iso").unwrap();
+    assert!(store_b.validate_lease(&lease_b));
+    assert_eq!(lease_b.epoch(), store_a.epoch());
+    // Lease from store_b must NOT validate against store_a even at the same epoch.
+    assert!(!store_a.validate_lease(&lease_b));
+
+    let threads: Vec<_> = (0..8)
+        .map(|i| {
+            let s = store_a.clone();
+            std::thread::spawn(move || {
+                let cause = if i % 2 == 0 {
+                    InvalidationCause::FocusChanged
+                } else {
+                    InvalidationCause::ModalOpened
+                };
+                s.invalidate_latest(cause).unwrap();
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+
+    let final_lease = store_a.acquire_reader("app:iso").unwrap();
+    assert_eq!(final_lease.invalidation_causes.len(), 8);
+    assert_eq!(final_lease.surface_revision, 9);
+}
+
+struct UnfilteredReversingClient;
+
+impl VisionClient for UnfilteredReversingClient {
+    fn evaluate(&self, query: &VisionQuery) -> VisionResult {
+        // Deliberately returns Resolved with low confidence (bypassing apply_confidence_gate).
+        VisionResult {
+            query_id: query.query_id,
+            status: VisionQueryStatus::Resolved,
+            label: Some("raw_guess".into()),
+            localized_rect: Some(query.crop.rect),
+            confidence_milli: 100,
+            abstention_reason: None,
+        }
+    }
+
+    fn evaluate_batch(&self, queries: &[VisionQuery]) -> Vec<VisionResult> {
+        // Return in reversed order to verify query_id correlation (not positional zip).
+        queries
+            .iter()
+            .rev()
+            .map(|q| VisionResult {
+                query_id: q.query_id,
+                status: VisionQueryStatus::Resolved,
+                label: Some(format!("label_{}", q.query_id)),
+                localized_rect: Some(q.crop.rect),
+                confidence_milli: if q.query_id == 10 { 950 } else { 200 },
+                abstention_reason: None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn vision_adapter_rejects_stale_and_duplicate_enforces_gate_and_preserves_outcomes() {
+    let snap = make_snapshot("app:vision", 7, 55, 16, 16, vec![200u8; 16 * 16 * 4]);
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 8,
+        height: 8,
+    };
+    let crop = TileCrop::from_snapshot(&snap, rect).unwrap();
+    let client = UnfilteredReversingClient;
+
+    let mut batcher = TileSubscriptionBatcher::new(BudgetLimits {
+        max_requests: 10,
+        max_units: 100,
+        max_bytes: 100_000,
+        max_in_flight: 10,
+    });
+
+    // Reject stale snapshot_revision.
+    let stale_q = VisionQuery {
+        query_id: 1,
+        task: VisionTaskKind::Localize,
+        prompt: "stale".into(),
+        crop: crop.clone(),
+        confidence_threshold_milli: 500,
+        snapshot_revision: 6,
+        binding_id: 55,
+    };
+    assert_eq!(
+        dispatch_dirty_tile_batch(&client, &mut batcher, &[stale_q], 7, "app:vision", 5_000, 1_500),
+        Err(PerceptionError::BindingMismatch("snapshot_revision"))
+    );
+
+    // Reject duplicate query_id.
+    let dup_q = VisionQuery {
+        query_id: 10,
+        task: VisionTaskKind::Localize,
+        prompt: "a".into(),
+        crop: crop.clone(),
+        confidence_threshold_milli: 500,
+        snapshot_revision: 7,
+        binding_id: 55,
+    };
+    assert_eq!(
+        dispatch_dirty_tile_batch(
+            &client,
+            &mut batcher,
+            &[dup_q.clone(), dup_q],
+            7,
+            "app:vision",
+            5_000,
+            1_500,
+        ),
+        Err(PerceptionError::BindingMismatch("duplicate_query_id"))
+    );
+
+    // Pre-queue an unrelated subscription to verify isolation.
+    batcher
+        .enqueue(make_request(
+            999,
+            999,
+            QueryKind::Box,
+            7,
+            "app:other",
+            rect,
+            "other_model",
+            "v0",
+            5_000,
+            1,
+            16,
+        ))
+        .unwrap();
+
+    // Enforce confidence gate on raw client results & correlate out-of-order responses by query_id.
+    let q10 = VisionQuery {
+        query_id: 10,
+        task: VisionTaskKind::Localize,
+        prompt: "hi".into(),
+        crop: crop.clone(),
+        confidence_threshold_milli: 800,
+        snapshot_revision: 7,
+        binding_id: 55,
+    };
+    let q20 = VisionQuery {
+        query_id: 20,
+        task: VisionTaskKind::Localize,
+        prompt: "lo".into(),
+        crop: crop.clone(),
+        confidence_threshold_milli: 800,
+        snapshot_revision: 7,
+        binding_id: 55,
+    };
+    let results = dispatch_dirty_tile_batch(
+        &client,
+        &mut batcher,
+        &[q10.clone(), q20],
+        7,
+        "app:vision",
+        5_000,
+        1_500,
+    )
+    .unwrap();
+    assert_eq!(results.len(), 2);
+    let r10 = results.iter().find(|r| r.query_id == 10).unwrap();
+    let r20 = results.iter().find(|r| r.query_id == 20).unwrap();
+    assert_eq!(r10.status, VisionQueryStatus::Resolved);
+    assert_eq!(r10.label.as_deref(), Some("label_10"));
+    assert_eq!(r20.status, VisionQueryStatus::Abstained);
+    assert!(r20.label.is_none());
+
+    // Late result (now_us > deadline_us) becomes Abstained with deadline_exceeded.
+    let mut fresh_batcher = TileSubscriptionBatcher::new(BudgetLimits {
+        max_requests: 10,
+        max_units: 100,
+        max_bytes: 100_000,
+        max_in_flight: 10,
+    });
+    let late = dispatch_dirty_tile_batch(
+        &client,
+        &mut fresh_batcher,
+        &[q10.clone()],
+        7,
+        "app:vision",
+        1_000,
+        1_001,
+    )
+    .unwrap();
+    assert_eq!(late.len(), 1);
+    assert_eq!(late[0].status, VisionQueryStatus::Abstained);
+    assert_eq!(late[0].abstention_reason.as_deref(), Some("deadline_exceeded"));
+
+    // Budget exhaustion becomes Unavailable with budget_exhausted.
+    let mut tight_batcher = TileSubscriptionBatcher::new(BudgetLimits {
+        max_requests: 0,
+        max_units: 0,
+        max_bytes: 0,
+        max_in_flight: 0,
+    });
+    let exhausted = dispatch_dirty_tile_batch(
+        &client,
+        &mut tight_batcher,
+        &[q10],
+        7,
+        "app:vision",
+        5_000,
+        1_500,
+    )
+    .unwrap();
+    assert_eq!(exhausted.len(), 1);
+    assert_eq!(exhausted[0].status, VisionQueryStatus::Unavailable);
+    assert_eq!(
+        exhausted[0].abstention_reason.as_deref(),
+        Some("budget_exhausted")
     );
 }

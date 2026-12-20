@@ -90,8 +90,34 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bhf_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|.*)"
+        r"|-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        re.DOTALL,
+    ),
 )
+
+_STEP_KIND_ALIASES: dict[str, str] = {
+    "callable": "python_callable",
+    "python_callable": "python_callable",
+    "shell": "shell",
+    "cul_action": "cul_action",
+    "assertion": "assertion",
+}
+
+
+def _validate_public_value(value: Any, *, field_path: str = "root") -> None:
+    """Recursively validate that public artifact fields contain no secrets or local paths."""
+    if isinstance(value, str):
+        sanitize_public_text(value, strict=True)
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            if isinstance(k, str):
+                sanitize_public_text(k, strict=True)
+            _validate_public_value(v, field_path=f"{field_path}.{k}")
+    elif isinstance(value, (list, tuple)):
+        for i, item in enumerate(value):
+            _validate_public_value(item, field_path=f"{field_path}[{i}]")
 
 
 class LeakageError(ValueError):
@@ -157,7 +183,7 @@ class WorkflowStep:
     modality: str
     action: str
     params: dict[str, Any] = field(default_factory=dict)
-    step_kind: str = "callable"
+    step_kind: str = "python_callable"
     expected_exit_code: int = 0
     observation: str = ""
     success: bool = True
@@ -186,7 +212,7 @@ class WorkflowStep:
             modality=str(data.get("modality", "tool")),
             action=str(data["action"]),
             params=copy.deepcopy(dict(data.get("params") or {})),
-            step_kind=str(data.get("step_kind", "callable")),
+            step_kind=str(data.get("step_kind", "python_callable")),
             expected_exit_code=int(data.get("expected_exit_code", 0)),
             observation=str(data.get("observation", "")),
             success=bool(data.get("success", True)),
@@ -231,7 +257,7 @@ class FSMTransition:
     to_state: str
     modality: str
     action: str
-    step_kind: str = "callable"
+    step_kind: str = "python_callable"
     params: dict[str, Any] = field(default_factory=dict)
     guard: SkillCondition | None = None
     post_guard: SkillCondition | None = None
@@ -330,9 +356,14 @@ class CompiledFSMWorkflow:
             if state.is_terminal or not state.transitions:
                 break
             tr = state.transitions[0]
+            step_kind = _STEP_KIND_ALIASES.get(tr.step_kind)
+            if step_kind is None:
+                raise CompilationGateError(
+                    f"Unsupported step_kind {tr.step_kind!r} at step {idx}"
+                )
             step = SmartScriptStep(
                 step_index=idx,
-                step_kind=tr.step_kind if tr.step_kind in {"callable", "shell", "tool"} else "callable",
+                step_kind=step_kind,
                 modality=tr.modality,
                 action=tr.action,
                 params=copy.deepcopy(tr.params),
@@ -360,6 +391,20 @@ class CompiledFSMWorkflow:
             compiled_at_utc=self.compiled_at_utc,
             script_filename=script_filename,
             script_sha256=script_sha256,
+        )
+        _validate_public_value(
+            {
+                "skill_id": manifest.skill_id,
+                "workflow_name": manifest.workflow_name,
+                "provenance": manifest.provenance,
+                "script_filename": manifest.script_filename,
+                "source_trajectory_ids": manifest.source_trajectory_ids,
+                "input_schema": [p.to_dict() for p in manifest.input_schema],
+                "preconditions": [c.to_dict() for c in manifest.preconditions],
+                "postconditions": [c.to_dict() for c in manifest.postconditions],
+                "steps": [s.to_dict() for s in manifest.steps],
+            },
+            field_path="manifest",
         )
         manifest.manifest_sha256 = manifest.compute_sha256()
         return manifest
@@ -469,6 +514,12 @@ class TrajectoryMiner:
             sig_path = tuple(s.signature() for s in traj.steps)
             path_counts[sig_path] += 1
             path_examples[sig_path].append(traj)
+
+        if len(path_counts) > 1:
+            raise CompilationGateError(
+                f"divergent_workflow_paths: {len(path_counts)} distinct successful paths "
+                "cannot be represented by a single canonical FSM"
+            )
 
         canonical_sig, support_count = path_counts.most_common(1)[0]
         if support_count < self.min_support:
@@ -594,12 +645,21 @@ class TrajectoryMiner:
         trajs: list[WorkflowTrajectory],
     ) -> dict[str, Any]:
         base = copy.deepcopy(steps[0].params)
-        for k, v in list(base.items()):
-            for traj, step in zip(trajs, steps):
-                for in_key, in_val in traj.inputs.items():
-                    if _strict_equal(step.params.get(k), in_val):
-                        base[k] = f"{{{{{in_key}}}}}"
-                        break
+        if not steps or not trajs:
+            return base
+        pairs = list(zip(trajs, steps))
+        common_input_keys = set(pairs[0][0].inputs.keys())
+        for traj, _ in pairs[1:]:
+            common_input_keys &= set(traj.inputs.keys())
+        sorted_input_keys = sorted(common_input_keys)
+        for k in list(base.keys()):
+            for in_key in sorted_input_keys:
+                if all(
+                    k in step.params and _strict_equal(step.params[k], traj.inputs[in_key])
+                    for traj, step in pairs
+                ):
+                    base[k] = f"{{{{{in_key}}}}}"
+                    break
         return base
 
 
@@ -762,12 +822,23 @@ def execute_fsm(
             res = handler(rendered)
             if isinstance(res, dict):
                 exit_code = res.get("exit_code", chosen.expected_exit_code)
+                if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+                    raise RuntimeError(f"invalid exit_code type: {type(exit_code).__name__}")
                 if exit_code != chosen.expected_exit_code:
                     raise RuntimeError(f"exit_code={exit_code}")
+                if "success" in res and not bool(res["success"]):
+                    raise RuntimeError("handler reported success=False")
+                if "succeeded" in res and not bool(res["succeeded"]):
+                    raise RuntimeError("handler reported succeeded=False")
                 outputs.update(res)
-            elif isinstance(res, int) and not isinstance(res, bool):
+            elif isinstance(res, bool):
+                if not res or chosen.expected_exit_code != 0:
+                    raise RuntimeError(f"handler returned {res!r}")
+            elif isinstance(res, int):
                 if res != chosen.expected_exit_code:
                     raise RuntimeError(f"exit_code={res}")
+            else:
+                raise RuntimeError(f"unsupported handler result type: {type(res).__name__}")
         except Exception:
             if chosen.failure_fallback_state and chosen.failure_fallback_state in workflow.states:
                 curr = chosen.failure_fallback_state
@@ -1018,9 +1089,10 @@ class PheromoneBlackboard:
         )
 
     def sense(self, key: str, *, now: float | None = None) -> PheromoneSignal:
+        safe_key = sanitize_public_text(key, strict=True)
         ts = time.time() if now is None else float(now)
         entries = self._read_entries()
-        return self._sense_from_entries(entries, key, ts)
+        return self._sense_from_entries(entries, safe_key, ts)
 
     def claim_task(
         self,
@@ -1030,6 +1102,8 @@ class PheromoneBlackboard:
         ttl_s: float = 60.0,
         now: float | None = None,
     ) -> str | None:
+        safe_agent_id = sanitize_public_text(agent_id, strict=True)
+        safe_candidates = [sanitize_public_text(c, strict=True) for c in candidates]
         ts = time.time() if now is None else float(now)
         lock_fd = self._acquire_lock()
         try:
@@ -1037,10 +1111,10 @@ class PheromoneBlackboard:
             best_key: str | None = None
             best_score = -math.inf
 
-            for cand in candidates:
+            for cand in safe_candidates:
                 sig = self._sense_from_entries(entries, cand, ts)
                 claimed_by_other = any(
-                    c["agent_id"] != agent_id for c in sig.active_claims
+                    c["agent_id"] != safe_agent_id for c in sig.active_claims
                 )
                 if claimed_by_other:
                     continue
@@ -1055,11 +1129,11 @@ class PheromoneBlackboard:
 
             entries.append(
                 PheromoneEntry(
-                    key=sanitize_public_text(best_key),
+                    key=best_key,
                     kind="claim",
                     strength=1.0,
                     deposited_at=ts,
-                    agent_id=sanitize_public_text(agent_id),
+                    agent_id=safe_agent_id,
                     reason="task_claim",
                     ttl_s=float(ttl_s),
                 )
@@ -1076,6 +1150,8 @@ class PheromoneBlackboard:
         *,
         now: float | None = None,
     ) -> bool:
+        safe_agent_id = sanitize_public_text(agent_id, strict=True)
+        safe_key = sanitize_public_text(key, strict=True)
         ts = time.time() if now is None else float(now)
         lock_fd = self._acquire_lock()
         try:
@@ -1083,7 +1159,7 @@ class PheromoneBlackboard:
             new_entries = [
                 e
                 for e in entries
-                if not (e.key == key and e.kind == "claim" and e.agent_id == agent_id)
+                if not (e.key == safe_key and e.kind == "claim" and e.agent_id == safe_agent_id)
             ]
             removed = len(new_entries) != len(entries)
             if removed:

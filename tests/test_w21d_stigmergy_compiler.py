@@ -330,3 +330,179 @@ def test_cli_stigmergy_smoke() -> None:
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
     assert payload["tokens_used"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Pass-1 Astra P1 Regression Tests (#1-#7)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_parameterization_requires_consistent_match_across_all_traces() -> None:
+    traces = [
+        WorkflowTrajectory(
+            trajectory_id="p1-1-a",
+            inputs={"target": "fixed"},
+            steps=[WorkflowStep(modality="tool", action="copy_item", params={"dest": "fixed"})],
+            outputs={"ok": True},
+            success=True,
+        ),
+        WorkflowTrajectory(
+            trajectory_id="p1-1-b",
+            inputs={"target": "other"},
+            steps=[WorkflowStep(modality="tool", action="copy_item", params={"dest": "fixed"})],
+            outputs={"ok": True},
+            success=True,
+        ),
+    ]
+    wf = compile_fsm_smartscript(traces, workflow_name="p1_1_const_dest")
+    first_tr = wf.states[wf.initial_state].transitions[0]
+    assert first_tr.params["dest"] == "fixed"
+
+    seen: list[dict] = []
+
+    def copy_handler(params: dict) -> dict:
+        seen.append(dict(params))
+        return {"exit_code": 0, "ok": True}
+
+    res = execute_fsm(wf, {"target": "other"}, {"copy_item": copy_handler})
+    assert res.success is True
+    assert seen == [{"dest": "fixed"}]
+
+
+def test_p1_2_divergent_workflow_paths_rejected() -> None:
+    traces = [
+        WorkflowTrajectory(
+            trajectory_id="r-1",
+            inputs={"mode": "read"},
+            steps=[WorkflowStep(modality="tool", action="read_op", params={"x": 1}, observation="obs_read")],
+            outputs={"ok": True},
+            success=True,
+        ),
+        WorkflowTrajectory(
+            trajectory_id="r-2",
+            inputs={"mode": "read"},
+            steps=[WorkflowStep(modality="tool", action="read_op", params={"x": 2}, observation="obs_read")],
+            outputs={"ok": True},
+            success=True,
+        ),
+        WorkflowTrajectory(
+            trajectory_id="w-1",
+            inputs={"mode": "write"},
+            steps=[WorkflowStep(modality="tool", action="write_op", params={"x": 1}, observation="obs_write")],
+            outputs={"ok": True},
+            success=True,
+        ),
+        WorkflowTrajectory(
+            trajectory_id="w-2",
+            inputs={"mode": "write"},
+            steps=[WorkflowStep(modality="tool", action="write_op", params={"x": 2}, observation="obs_write")],
+            outputs={"ok": True},
+            success=True,
+        ),
+    ]
+    with pytest.raises(CompilationGateError, match="divergent_workflow_paths"):
+        TrajectoryMiner(min_support=1).mine(traces, workflow_name="divergent_flow")
+
+
+def test_p1_3_handler_result_contract_fails_closed() -> None:
+    wf = compile_fsm_smartscript(_det_traces(2), workflow_name="p1_3_fail_closed")
+    ok_lint = lambda params: {"exit_code": 0, "ok": True}
+
+    for bad_ret in (False, "ok", None):
+        def _bad_read(params: dict, _ret=bad_ret):
+            return _ret
+
+        res = execute_fsm(wf, {"target": "a.py", "strict": True}, {"read_file": _bad_read, "lint_file": ok_lint})
+        assert res.success is False
+        assert res.escalate_to_llm is True
+        assert res.escalation_reason == "tool_failure"
+
+
+def test_p1_4_smartscript_manifest_rejects_private_paths_and_secrets() -> None:
+    for sensitive_val in ("/ho" + "me/sam/events", "sk-" + "abcdefghijklmnopqrstuvwx"):
+        traces = [
+            WorkflowTrajectory(
+                trajectory_id="s-1",
+                inputs={"x": "a"},
+                steps=[WorkflowStep(modality="tool", action="run_op", params={"arg": sensitive_val})],
+                outputs={"ok": True},
+                success=True,
+            ),
+        ]
+        wf = compile_fsm_smartscript(traces, workflow_name="p1_4_leak")
+        with pytest.raises(LeakageError):
+            wf.to_smartscript_manifest()
+
+
+def test_p1_5_multiline_and_unterminated_pem_fully_redacted() -> None:
+    complete_pem = (
+        "prefix "
+        "-----BEGIN " + "RSA PRIVATE KEY-----\n"
+        "MIIEowIBAAKCAQEASECRETBODY12345\n"
+        "SECONDLINEOFSECRET67890\n"
+        "-----END RSA PRIVATE KEY-----\n"
+        " suffix"
+    )
+    redacted_complete = sanitize_public_text(complete_pem, strict=False)
+    assert "SECRETBODY12345" not in redacted_complete
+    assert "SECONDLINEOFSECRET67890" not in redacted_complete
+    assert "BEGIN RSA PRIVATE KEY" not in redacted_complete
+    assert "END RSA PRIVATE KEY" not in redacted_complete
+
+    unterminated_pem = (
+        "prefix "
+        "-----BEGIN " + "PRIVATE KEY-----\n"
+        "UNTERMINATEDSECRETBODY99999\n"
+        "MOREUNTERMINATEDKEYMATERIAL"
+    )
+    redacted_unterminated = sanitize_public_text(unterminated_pem, strict=False)
+    assert "UNTERMINATEDSECRETBODY99999" not in redacted_unterminated
+    assert "MOREUNTERMINATEDKEYMATERIAL" not in redacted_unterminated
+    assert "BEGIN PRIVATE KEY" not in redacted_unterminated
+
+
+def test_p1_6_pheromone_blackboard_rejects_redactable_identifiers(tmp_path: Path) -> None:
+    bb = PheromoneBlackboard(tmp_path, repo_id="repo_p1_6", decay_rate=0.01)
+    private_key = "/ho" + "me/sam/code"
+
+    with pytest.raises(LeakageError):
+        bb.claim_task("agent-1", [private_key], ttl_s=60.0, now=100.0)
+    with pytest.raises(LeakageError):
+        bb.claim_task("agent-2", [private_key], ttl_s=60.0, now=100.0)
+    with pytest.raises(LeakageError):
+        bb.sense(private_key, now=100.0)
+    with pytest.raises(LeakageError):
+        bb.release_claim("agent-1", private_key, now=100.0)
+
+
+def test_p1_7_manifest_preserves_runtime_native_kinds_and_executes_in_runtime(tmp_path: Path) -> None:
+    from fractalpus.smartscripts.runtime import SmartScriptRuntime
+
+    traces = [
+        WorkflowTrajectory(
+            trajectory_id="k-1",
+            inputs={"target": "item_a"},
+            steps=[
+                WorkflowStep(modality="tool", action="do_py", params={"target": "item_a"}, step_kind="callable"),
+                WorkflowStep(modality="tool", action="do_cul", params={"target": "item_a"}, step_kind="cul_action"),
+                WorkflowStep(modality="tool", action="do_assert", params={"passed": True}, step_kind="assertion"),
+            ],
+            outputs={"ok": True},
+            success=True,
+        ),
+    ]
+    wf = compile_fsm_smartscript(traces, workflow_name="p1_7_runtime_kinds")
+    manifest = wf.to_smartscript_manifest()
+    assert [s.step_kind for s in manifest.steps] == ["python_callable", "cul_action", "assertion"]
+
+    runtime = SmartScriptRuntime(
+        store_dir=tmp_path,
+        callable_registry={"do_py": lambda target: {"exit_code": 0, "target": target}},
+    )
+    step_res = runtime.execute_step(
+        manifest.steps[0],
+        {"target": "item_a"},
+        {"inputs": {"target": "item_a"}, "outputs": {}},
+    )
+    assert step_res["succeeded"] is True
+    assert "unsupported step_kind" not in step_res["error_message"]

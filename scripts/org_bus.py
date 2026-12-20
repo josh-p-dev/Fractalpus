@@ -440,7 +440,7 @@ def check_peer_swarm_fairness_from_issues(
                 pname = str(peer.get("name") or owner_lb)
                 raise ValueError(
                     f"Refusing to poach peer-swarm ticket #{t_num} (labeled {owner_lb!r} for {pname}) on slot {slot!r}! "
-                    "Leave peer feature lanes for the peer swarm, or pass `--allow-peer-takeover` ONLY after explicit Founder reassignment."
+                    "Leave peer feature lanes for the peer swarm, or pass `--allow-peer-takeover` ONLY after explicit operator reassignment."
                 )
     for rep in gh_board.evaluate_peer_swarm_lanes(open_issues, peer_swarms):
         if not rep["healthy"]:
@@ -2023,7 +2023,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             )
             if include_retired or (
                 not _is_retired_card(card)
-                and (not is_tree or not _is_stale_age_card(card, max_age_hours=max_age_hours, now_dt=now_dt))
+                and not _is_stale_age_card(card, max_age_hours=max_age_hours, now_dt=now_dt)
             )
         ]
         manifest["conversations"] = entries
@@ -2042,6 +2042,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     manifest_parent = str(
         manifest.get("parent_conversation_id") or manifest.get("parent_cid") or ""
     ).strip()
+    try:
+        status_budget_s = max(0.2, float(os.environ.get("FRACTALPUS_STATUS_TIMEOUT_S", "1.5")))
+    except (TypeError, ValueError):
+        status_budget_s = 1.5
+    status_deadline = time.monotonic() + status_budget_s
+    rpc_dead = False
     rows = []
     for e in _safe_list(manifest.get("conversations")):
         if not isinstance(e, dict):
@@ -2086,7 +2092,13 @@ def cmd_status(args: argparse.Namespace) -> int:
             status = str(card["status"])
             run_state = status
         elif cid:
-            run_state = get_conv_state(cid)
+            remaining_s = status_deadline - time.monotonic()
+            if rpc_dead or remaining_s <= 0.05:
+                run_state = "UNKNOWN"
+            else:
+                run_state = get_conv_state(cid, timeout=min(_status_cs_timeout_s(), remaining_s))
+                if run_state.startswith("ERR("):
+                    rpc_dead = True
             status = run_state
         else:
             run_state = "UNLAUNCHED"
@@ -2404,7 +2416,7 @@ def _validate_l3_telemetry_fields(data: dict[str, Any]) -> list[str]:
 
 
 def _validate_honesty_fields(data: dict[str, Any]) -> list[str]:
-    """Validate optional Founder v1.2.0 DONE.json honesty ladder and capability-accounting fields."""
+    """Validate optional v1.2.0 DONE.json honesty ladder and capability-accounting fields."""
     errs: list[str] = []
     if "verification_tier" in data and data["verification_tier"] is not None:
         vt = data["verification_tier"]
@@ -3286,7 +3298,7 @@ def main() -> int:
     p_launch.add_argument("--parent-cid", default="", help="Default parent conversation ID for manifest entries omitting parent_conversation_id")
     p_launch.add_argument("--force-relaunch", action="store_true")
     p_launch.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
-    p_launch.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after Founder reassignment")
+    p_launch.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after operator reassignment")
     p_launch.add_argument("--allow-glob-overlap", action="store_true", help="Bypass pre-flight owned_globs overlap rejection")
     p_launch.add_argument("--strict-topology", action="store_true", help="Fail closed (exit 2) when Brooks's Law topology warnings are detected")
     p_launch.set_defaults(func=cmd_launch)
@@ -3319,7 +3331,7 @@ def main() -> int:
     p_one.add_argument("--sniper-file", action="append", default=[], help=f"Target file for sniper mode (1..{MAX_SNIPER_FILES} files; repeatable)")
     p_one.add_argument("--allow-l0-model", action="store_true", help="Allow L0 model (gemini-4-neon-high) strictly for L0 shift rotation (--level L0 required)")
     p_one.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
-    p_one.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after Founder reassignment")
+    p_one.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after operator reassignment")
     p_one.set_defaults(func=cmd_launch_one)
 
     p_sniper = sub.add_parser("launch-sniper", allow_abbrev=False, help=f"Launch a direct <{MAX_SNIPER_FILES + 1}-file L2 sniper hotfix conversation (delegates to launch-one)")

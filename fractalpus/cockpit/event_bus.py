@@ -6,6 +6,7 @@ import contextvars
 from dataclasses import dataclass, field
 import gzip
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,8 @@ _CURRENT_ACTOR: contextvars.ContextVar[ActorContext | None] = contextvars.Contex
 )
 
 _ARCHIVE_PATTERN_TEMPLATE = r"^{stem}\.(\d+)\.(\d+)\.jsonl(\.gz)?$"
+
+logger = logging.getLogger(__name__)
 
 
 def _validate_cost_usd(cost_usd: Any) -> float | None:
@@ -300,10 +303,16 @@ class EventBus:
 
         self._writer_queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue()
         self._writer_task: asyncio.Task[None] | None = None
+        self._writer_error: BaseException | None = None
         self._flush_event: asyncio.Event = asyncio.Event()
         self._rotate_lock: asyncio.Lock = asyncio.Lock()
         self._fd: int | None = None
         self._bytes_written: int = 0
+
+        self.callback_errors: int = 0
+        self.last_callback_error: BaseException | None = None
+        self._callback_queue: asyncio.Queue[SwarmEvent | None] = asyncio.Queue()
+        self._callback_task: asyncio.Task[None] | None = None
 
         self._in_flight: dict[int, SwarmEvent] = {}
         self._subscribers: list[EventSubscriber] = []
@@ -407,53 +416,84 @@ class EventBus:
         for event_id, _ in batch:
             self._in_flight.pop(event_id, None)
 
+    def _ensure_callback_task(self) -> None:
+        if self.on_event is not None and (
+            self._callback_task is None or self._callback_task.done()
+        ):
+            self._callback_task = asyncio.create_task(self._callback_loop())
+
+    async def _callback_loop(self) -> None:
+        while True:
+            ev = await self._callback_queue.get()
+            if ev is None:
+                break
+            callback = self.on_event
+            if callback is None:
+                continue
+            try:
+                await asyncio.to_thread(callback, ev)
+            except Exception as exc:
+                self.callback_errors += 1
+                self.last_callback_error = exc
+                logger.exception(
+                    "EventBus on_event callback failed for event_id=%s",
+                    ev.event_id,
+                )
+
     async def _writer_loop(self) -> None:
         pending: list[tuple[int, bytes]] = []
         last_fsync = time.monotonic()
         stop_requested = False
 
-        while not stop_requested:
-            timeout = max(0.01, self.fsync_interval_s - (time.monotonic() - last_fsync))
-            try:
-                item = await asyncio.wait_for(self._writer_queue.get(), timeout=timeout)
-            except asyncio.TimeoutError:
-                item = None
-                if pending:
+        try:
+            while not stop_requested:
+                timeout = max(0.01, self.fsync_interval_s - (time.monotonic() - last_fsync))
+                try:
+                    item = await asyncio.wait_for(self._writer_queue.get(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    item = None
+                    if pending:
+                        self._flush_pending_batch(pending)
+                        pending.clear()
+                        last_fsync = time.monotonic()
+                    continue
+
+                if item is None:
+                    stop_requested = True
+                else:
+                    pending.append(item)
+
+                # Drain any already-queued items without blocking
+                while True:
+                    try:
+                        nxt = self._writer_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if nxt is None:
+                        stop_requested = True
+                        break
+                    pending.append(nxt)
+
+                now = time.monotonic()
+                if pending and (
+                    stop_requested
+                    or len(pending) >= self.fsync_every_lines
+                    or (now - last_fsync) >= self.fsync_interval_s
+                    or self._flush_event.is_set()
+                ):
                     self._flush_pending_batch(pending)
                     pending.clear()
-                    last_fsync = time.monotonic()
-                continue
+                    last_fsync = now
 
-            if item is None:
-                stop_requested = True
-            else:
-                pending.append(item)
-
-            # Drain any already-queued items without blocking
-            while True:
-                try:
-                    nxt = self._writer_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                if nxt is None:
-                    stop_requested = True
-                    break
-                pending.append(nxt)
-
-            now = time.monotonic()
-            if pending and (
-                stop_requested
-                or len(pending) >= self.fsync_every_lines
-                or (now - last_fsync) >= self.fsync_interval_s
-                or self._flush_event.is_set()
-            ):
+            if pending:
                 self._flush_pending_batch(pending)
                 pending.clear()
-                last_fsync = now
-
-        if pending:
-            self._flush_pending_batch(pending)
-            pending.clear()
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            self._writer_error = exc
+            self._running = False
+            raise
 
     async def start(self) -> None:
         """Idempotently initialize the ledger and start the background writer task."""
@@ -467,9 +507,11 @@ class EventBus:
         if archives:
             self._rotation_seq = max(self._rotation_seq, max(seq for _, seq, _ in archives))
         self._stopped = False
+        self._writer_error = None
         self._open_ledger_fd()
         self._running = True
         self._writer_task = asyncio.create_task(self._writer_loop())
+        self._ensure_callback_task()
 
     async def stop(self) -> None:
         """Idempotently drain all queued events, fsync, and close the ledger."""
@@ -483,6 +525,12 @@ class EventBus:
                 await self._writer_task
             finally:
                 self._writer_task = None
+        if self._callback_task is not None:
+            await self._callback_queue.put(None)
+            try:
+                await self._callback_task
+            finally:
+                self._callback_task = None
         self._close_ledger_fd()
 
     async def emit(
@@ -505,8 +553,14 @@ class EventBus:
 
         if self._stopped and not self._running:
             raise RuntimeError("EventBus has been stopped")
+        if self._writer_error is not None:
+            raise RuntimeError(
+                f"EventBus persistence failed: {self._writer_error}"
+            ) from self._writer_error
         if not self._running:
             await self.start()
+        if self._writer_task is None or self._writer_task.done():
+            raise RuntimeError("EventBus writer task is not running")
 
         event_id = self._next_event_id
         self._next_event_id += 1
@@ -546,10 +600,8 @@ class EventBus:
             sub.push(ev)
 
         if self.on_event is not None:
-            try:
-                self.on_event(ev)
-            except Exception:
-                pass
+            self._ensure_callback_task()
+            self._callback_queue.put_nowait(ev)
 
         return ev
 
@@ -578,30 +630,46 @@ class EventBus:
                 f"{self.ledger_path.stem}.{ts_ms}.{seq:06d}.jsonl"
             )
 
-            if self.ledger_path.exists():
-                os.replace(self.ledger_path, archive_jsonl)
-            else:
-                archive_jsonl.write_bytes(b"")
+            try:
+                if self.ledger_path.exists():
+                    os.replace(self.ledger_path, archive_jsonl)
+                else:
+                    archive_jsonl.write_bytes(b"")
 
-            final_archive = archive_jsonl
-            if self.rotate_gzip:
-                tmp_gz = archive_jsonl.with_suffix(".jsonl.gz.tmp")
-                gz_path = archive_jsonl.with_suffix(".jsonl.gz")
-                with open(archive_jsonl, "rb") as src, gzip.open(tmp_gz, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                with open(tmp_gz, "r+b") as fh:
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_gz, gz_path)
-                try:
-                    archive_jsonl.unlink()
-                except OSError:
-                    pass
-                final_archive = gz_path
+                final_archive = archive_jsonl
+                if self.rotate_gzip:
+                    tmp_gz = archive_jsonl.with_suffix(".jsonl.gz.tmp")
+                    gz_path = archive_jsonl.with_suffix(".jsonl.gz")
+                    with open(archive_jsonl, "rb") as src, gzip.open(tmp_gz, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    with open(tmp_gz, "r+b") as fh:
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp_gz, gz_path)
+                    try:
+                        archive_jsonl.unlink()
+                    except OSError:
+                        pass
+                    final_archive = gz_path
 
-            if was_running:
-                self._open_ledger_fd()
-                self._writer_task = asyncio.create_task(self._writer_loop())
+                if was_running:
+                    self._open_ledger_fd()
+                    self._writer_task = asyncio.create_task(self._writer_loop())
+            except BaseException as exc:
+                if was_running:
+                    try:
+                        if self._fd is None:
+                            self._open_ledger_fd()
+                        if self._writer_task is None or self._writer_task.done():
+                            self._writer_task = asyncio.create_task(self._writer_loop())
+                    except BaseException as recover_exc:
+                        self._running = False
+                        self._writer_error = exc
+                        logger.exception(
+                            "EventBus failed to recover writer after rotation failure: %s",
+                            recover_exc,
+                        )
+                raise
 
             return final_archive
 
@@ -653,6 +721,10 @@ class EventBus:
         offset = 0
         last_dev_ino: tuple[int, int] | None = None
         last_archives = tuple(p.name for _, _, p in self._list_archives())
+        stat_info = _file_stat_key(self.ledger_path)
+        if stat_info is not None:
+            last_dev_ino = (stat_info[0], stat_info[1])
+            offset = stat_info[2]
 
         # Initial catch-up across rotated archives + active ledger
         initial = self.read_events_since(last_seen_id)
@@ -660,11 +732,6 @@ class EventBus:
             if ev.event_id > last_seen_id:
                 last_seen_id = ev.event_id
                 yield ev
-
-        stat_info = _file_stat_key(self.ledger_path)
-        if stat_info is not None:
-            last_dev_ino = (stat_info[0], stat_info[1])
-            offset = stat_info[2]
 
         while True:
             await asyncio.sleep(poll_interval_s)
@@ -687,17 +754,17 @@ class EventBus:
             if rotated_or_truncated:
                 # Re-sync across archives + active ledger to guarantee 0 lost / 0 duplicate events
                 last_archives = current_archives
+                pre_stat = _file_stat_key(self.ledger_path)
+                if pre_stat is not None:
+                    last_dev_ino = (pre_stat[0], pre_stat[1])
+                    offset = pre_stat[2]
+                else:
+                    last_dev_ino = None
+                    offset = 0
                 for ev in self.read_events_since(last_seen_id):
                     if ev.event_id > last_seen_id:
                         last_seen_id = ev.event_id
                         yield ev
-                refreshed = _file_stat_key(self.ledger_path)
-                if refreshed is not None:
-                    last_dev_ino = (refreshed[0], refreshed[1])
-                    offset = refreshed[2]
-                else:
-                    last_dev_ino = None
-                    offset = 0
                 continue
 
             if stat_info is None or size <= offset:

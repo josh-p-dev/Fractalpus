@@ -12,6 +12,8 @@ Provides thread-safe, stdlib-only persistence for:
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
 import secrets
@@ -31,6 +33,140 @@ DEFAULT_THROTTLE: dict[str, Any] = {
     "actor": "system",
     "updated_at": None,
 }
+
+
+class LeaseStateError(RuntimeError):
+    """Raised when leases.json cannot be read, parsed, or validated."""
+
+
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[Path, threading.RLock] = {}
+_THREAD_LOCAL = threading.local()
+
+
+class _CrossProcessLock:
+    """Reentrant thread + cross-process lock backed by an OS file lock."""
+
+    def __init__(self, lock_path: Path, timeout_s: float = 10.0) -> None:
+        self.lock_path = lock_path.resolve()
+        self.timeout_s = float(timeout_s)
+
+    def _get_process_lock(self) -> threading.RLock:
+        with _PROCESS_LOCKS_GUARD:
+            lock = _PROCESS_LOCKS.get(self.lock_path)
+            if lock is None:
+                lock = threading.RLock()
+                _PROCESS_LOCKS[self.lock_path] = lock
+            return lock
+
+    def _acquire_file_lock(self) -> int:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                deadline = time.monotonic() + self.timeout_s
+                while True:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    try:
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if (
+                            exc.errno not in (errno.EACCES, errno.EDEADLK)
+                            or time.monotonic() >= deadline
+                        ):
+                            raise
+                        time.sleep(0.01)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _release_file_lock(self, fd: int) -> None:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def __enter__(self) -> _CrossProcessLock:
+        proc_lock = self._get_process_lock()
+        proc_lock.acquire()
+        try:
+            depths: dict[Path, int] | None = getattr(_THREAD_LOCAL, "depths", None)
+            if depths is None:
+                depths = {}
+                _THREAD_LOCAL.depths = depths
+            fds: dict[Path, int] | None = getattr(_THREAD_LOCAL, "fds", None)
+            if fds is None:
+                fds = {}
+                _THREAD_LOCAL.fds = fds
+
+            depth = depths.get(self.lock_path, 0)
+            if depth == 0:
+                fds[self.lock_path] = self._acquire_file_lock()
+            depths[self.lock_path] = depth + 1
+            return self
+        except BaseException:
+            proc_lock.release()
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        proc_lock = self._get_process_lock()
+        try:
+            depths: dict[Path, int] = _THREAD_LOCAL.depths
+            fds: dict[Path, int] = _THREAD_LOCAL.fds
+            depth = depths.get(self.lock_path, 1) - 1
+            if depth <= 0:
+                depths.pop(self.lock_path, None)
+                fd = fds.pop(self.lock_path, None)
+                if fd is not None:
+                    self._release_file_lock(fd)
+            else:
+                depths[self.lock_path] = depth
+        finally:
+            proc_lock.release()
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Write raw *data* atomically via temp file + fsync + ``os.replace``."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _atomic_write_json(target: Path, payload: Any) -> None:
@@ -93,7 +229,7 @@ class ControlPlane:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.event_bus = event_bus
         self.state_index = state_index
-        self._lock = threading.RLock()
+        self._lock = _CrossProcessLock(self.state_dir / ".control_plane.lock")
         self._preview_tokens: dict[str, str] = {}
 
         self._leases_path = self.state_dir / "leases.json"
@@ -102,17 +238,28 @@ class ControlPlane:
         self._checkpoints_path = self.state_dir / "checkpoints.json"
         self._rollbacks_path = self.state_dir / "rollbacks.jsonl"
         self._directives_path = self.state_dir / "directives.jsonl"
+        self._snapshots_dir = self.state_dir / "checkpoint_snapshots"
 
     # ------------------------------------------------------------------
     # Active worker leases (leases.json)
     # ------------------------------------------------------------------
 
     def _load_leases_unlocked(self) -> dict[str, dict[str, Any]]:
+        if not self._leases_path.exists():
+            return {}
         try:
             raw = _read_json(self._leases_path, {})
-        except (OSError, json.JSONDecodeError):
-            return {}
-        return raw if isinstance(raw, dict) else {}
+        except (OSError, json.JSONDecodeError) as exc:
+            raise LeaseStateError(f"Failed to read leases state: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise LeaseStateError("Leases state must be a JSON object")
+        for worker_id, record in raw.items():
+            if not isinstance(record, dict):
+                raise LeaseStateError(f"Malformed lease record for {worker_id!r}")
+            exp = record.get("expires_at")
+            if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+                raise LeaseStateError(f"Malformed lease record for {worker_id!r}")
+        return raw
 
     def _prune_expired_unlocked(
         self, leases: dict[str, dict[str, Any]], now: float
@@ -120,8 +267,7 @@ class ControlPlane:
         expired = [
             worker_id
             for worker_id, record in leases.items()
-            if not isinstance(record, dict)
-            or float(record.get("expires_at", 0.0)) <= now
+            if float(record["expires_at"]) <= now
         ]
         for worker_id in expired:
             del leases[worker_id]
@@ -270,14 +416,41 @@ class ControlPlane:
         files: list[str],
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Register a named rollback checkpoint."""
-        record: dict[str, Any] = {
-            "checkpoint_id": checkpoint_id,
-            "files": list(files),
-            "metadata": dict(metadata) if metadata is not None else {},
-            "created_at": time.time(),
-        }
+        """Register a named rollback checkpoint and capture file snapshots."""
+        cp_hash = hashlib.sha256(checkpoint_id.encode("utf-8")).hexdigest()[:16]
+        snap_dir = self._snapshots_dir / cp_hash
         with self._lock:
+            snapshots: list[dict[str, Any]] = []
+            for idx, raw_path in enumerate(files):
+                p = Path(raw_path)
+                if p.exists() and p.is_file():
+                    blob_path = snap_dir / f"{idx}.blob"
+                    _atomic_write_bytes(blob_path, p.read_bytes())
+                    snapshots.append(
+                        {
+                            "original_path": str(raw_path),
+                            "resolved_path": str(p.resolve()),
+                            "existed": True,
+                            "snapshot_file": str(blob_path.relative_to(self.state_dir)),
+                        }
+                    )
+                elif not p.exists():
+                    snapshots.append(
+                        {
+                            "original_path": str(raw_path),
+                            "resolved_path": str(p.resolve()),
+                            "existed": False,
+                            "snapshot_file": None,
+                        }
+                    )
+
+            record: dict[str, Any] = {
+                "checkpoint_id": checkpoint_id,
+                "files": list(files),
+                "snapshots": snapshots,
+                "metadata": dict(metadata) if metadata is not None else {},
+                "created_at": time.time(),
+            }
             checkpoints = self._load_checkpoints_unlocked()
             checkpoints[checkpoint_id] = record
             _atomic_write_json(self._checkpoints_path, checkpoints)
@@ -290,7 +463,18 @@ class ControlPlane:
             if target_checkpoint not in checkpoints:
                 raise KeyError(f"Unknown checkpoint: {target_checkpoint}")
             cp = checkpoints[target_checkpoint]
-            active = self.active_leases()
+            try:
+                active = self.active_leases()
+            except LeaseStateError as exc:
+                return {
+                    "preview_token": None,
+                    "target_checkpoint": target_checkpoint,
+                    "affected_files": list(cp.get("files", [])),
+                    "active_workers": [],
+                    "can_apply": False,
+                    "conflict_reason": "lease_state_corrupt",
+                    "lease_error": str(exc),
+                }
             token = secrets.token_hex(16)
             self._preview_tokens[token] = target_checkpoint
             return {
@@ -307,7 +491,17 @@ class ControlPlane:
     ) -> tuple[int, dict[str, Any]]:
         """Apply a rollback if no active worker leases conflict."""
         with self._lock:
-            active = self.active_leases()
+            try:
+                active = self.active_leases()
+            except LeaseStateError as exc:
+                return (
+                    409,
+                    {
+                        "error": "lease_state_corrupt",
+                        "detail": str(exc),
+                        "mutated": False,
+                    },
+                )
             if active:
                 return (
                     409,
@@ -338,9 +532,73 @@ class ControlPlane:
                             "mutated": False,
                         },
                     )
-                del self._preview_tokens[preview_token]
 
             cp = checkpoints[target_checkpoint]
+            if "snapshots" not in cp:
+                return (
+                    409,
+                    {
+                        "error": "checkpoint_has_no_snapshots",
+                        "target_checkpoint": target_checkpoint,
+                        "mutated": False,
+                    },
+                )
+
+            snapshots = cp["snapshots"]
+            pending_restores: list[tuple[dict[str, Any], bytes]] = []
+            for entry in snapshots:
+                if not entry.get("existed"):
+                    continue
+                snap_rel = entry.get("snapshot_file")
+                if not snap_rel:
+                    return (
+                        500,
+                        {
+                            "error": "checkpoint_snapshot_missing",
+                            "target_checkpoint": target_checkpoint,
+                            "mutated": False,
+                        },
+                    )
+                blob_path = self.state_dir / snap_rel
+                if not blob_path.exists() or not blob_path.is_file():
+                    return (
+                        500,
+                        {
+                            "error": "checkpoint_snapshot_missing",
+                            "target_checkpoint": target_checkpoint,
+                            "mutated": False,
+                        },
+                    )
+                try:
+                    blob_bytes = blob_path.read_bytes()
+                except OSError:
+                    return (
+                        500,
+                        {
+                            "error": "checkpoint_snapshot_missing",
+                            "target_checkpoint": target_checkpoint,
+                            "mutated": False,
+                        },
+                    )
+                pending_restores.append((entry, blob_bytes))
+
+            restored_files: list[str] = []
+            for entry, blob_bytes in pending_restores:
+                _atomic_write_bytes(Path(entry["resolved_path"]), blob_bytes)
+                restored_files.append(entry["original_path"])
+
+            removed_files: list[str] = []
+            for entry in snapshots:
+                if entry.get("existed"):
+                    continue
+                target_path = Path(entry["resolved_path"])
+                if target_path.exists() and target_path.is_file():
+                    target_path.unlink()
+                    removed_files.append(entry["original_path"])
+
+            if preview_token is not None:
+                self._preview_tokens.pop(preview_token, None)
+
             now = time.time()
             affected = list(cp.get("files", []))
             _append_jsonl(
@@ -348,17 +606,22 @@ class ControlPlane:
                 {
                     "target_checkpoint": target_checkpoint,
                     "affected_files": affected,
+                    "restored_files": restored_files,
+                    "removed_files": removed_files,
                     "rolled_back_at": now,
                     "preview_token_used": preview_token is not None,
                 },
             )
+            did_mutate = bool(restored_files or removed_files)
             return (
                 200,
                 {
-                    "status": "rolled_back",
+                    "status": "rolled_back" if did_mutate else "noop",
                     "target_checkpoint": target_checkpoint,
                     "affected_files": affected,
-                    "mutated": True,
+                    "restored_files": restored_files,
+                    "removed_files": removed_files,
+                    "mutated": did_mutate,
                     "rolled_back_at": now,
                 },
             )

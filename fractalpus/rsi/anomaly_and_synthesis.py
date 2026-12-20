@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import statistics
 import tempfile
 import time
@@ -203,12 +204,57 @@ class AdaptiveAnomalyDetector:
         }
 
 
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if *path* is a symlink or Windows junction/reparse point."""
+    if path.is_symlink():
+        return True
+    if hasattr(os.path, "isjunction") and os.path.isjunction(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return bool(file_attrs & reparse_flag)
+
+
 class ProposalSynthesizer:
     """Writes strictly advisory RSI proposal JSON files inside .ops/rsi_proposals/."""
 
     def __init__(self, repo_root: str | Path) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.proposals_dir = self.repo_root / ".ops" / "rsi_proposals"
+
+    def _resolve_and_verify_proposals_dir(self, *, create: bool) -> Path:
+        ops_dir = self.repo_root / ".ops"
+        for comp in (ops_dir, self.proposals_dir):
+            if _is_symlink_or_junction(comp):
+                raise ValueError(
+                    f"Refusing to use symlink/junction proposals path: {comp}"
+                )
+
+        if create:
+            self.proposals_dir.mkdir(parents=True, exist_ok=True)
+        elif not self.proposals_dir.exists():
+            return self.proposals_dir
+
+        for comp in (ops_dir, self.proposals_dir):
+            if _is_symlink_or_junction(comp):
+                raise ValueError(
+                    f"Refusing to use symlink/junction proposals path: {comp}"
+                )
+
+        proposals_root = self.proposals_dir.resolve()
+        expected = (self.repo_root / ".ops" / "rsi_proposals").resolve()
+        if (
+            not proposals_root.is_relative_to(self.repo_root)
+            or proposals_root != expected
+        ):
+            raise ValueError(
+                f"Proposals directory {proposals_root} escapes expected path {expected}"
+            )
+        return proposals_root
 
     def synthesize(
         self,
@@ -219,9 +265,8 @@ class ProposalSynthesizer:
     ) -> Path:
         validate_identifier(symbol)
 
-        self.proposals_dir.mkdir(parents=True, exist_ok=True)
+        proposals_root = self._resolve_and_verify_proposals_dir(create=True)
         filename = f"{symbol}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.json"
-        proposals_root = self.proposals_dir.resolve()
         target_path = (proposals_root / filename).resolve()
         if target_path.parent != proposals_root or not target_path.is_relative_to(
             proposals_root
@@ -262,13 +307,23 @@ class ProposalSynthesizer:
         return target_path
 
     def list_proposals(self) -> list[dict[str, Any]]:
-        if not self.proposals_dir.exists():
+        ops_dir = self.repo_root / ".ops"
+        if (
+            not self.proposals_dir.exists()
+            and not _is_symlink_or_junction(self.proposals_dir)
+            and not _is_symlink_or_junction(ops_dir)
+        ):
             return []
 
-        proposals_root = self.proposals_dir.resolve()
+        proposals_root = self._resolve_and_verify_proposals_dir(create=False)
+        if not proposals_root.exists():
+            return []
+
         items: list[tuple[float, dict[str, Any]]] = []
-        for entry in self.proposals_dir.iterdir():
+        for entry in proposals_root.iterdir():
             if entry.name.startswith(".") or not entry.name.endswith(".json"):
+                continue
+            if _is_symlink_or_junction(entry):
                 continue
             try:
                 resolved = entry.resolve()

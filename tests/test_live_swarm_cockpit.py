@@ -705,7 +705,13 @@ def test_rollback_409_and_loopback_403_and_live_http(tmp_path: Path) -> None:
             assert any(d["id"] == created["id"] for d in directives)
 
             # Two-phase rollback: 409 Conflict with active worker lease, zero rollbacks.jsonl
-            controls.register_checkpoint("cp-1", ["a.py", "b.py"])
+            target_a = tmp_path / "a.py"
+            target_b = tmp_path / "b.py"
+            target_a.write_text("alpha-v1\n", encoding="utf-8")
+            target_b.write_text("beta-v1\n", encoding="utf-8")
+            controls.register_checkpoint("cp-1", [str(target_a), str(target_b)])
+            target_a.write_text("alpha-v2\n", encoding="utf-8")
+            target_b.write_text("beta-v2\n", encoding="utf-8")
             controls.acquire_lease("worker-1", "lane-1", ttl_s=120.0)
 
             st, hdrs, body = await _http_request(
@@ -732,9 +738,10 @@ def test_rollback_409_and_loopback_403_and_live_http(tmp_path: Path) -> None:
             _assert_security_headers(hdrs)
             conflict = json.loads(body)
             assert conflict["mutated"] is False
+            assert target_a.read_text(encoding="utf-8") == "alpha-v2\n"
             assert not (tmp_path / "controls" / "rollbacks.jsonl").exists()
 
-            # Release lease -> 200 mutated=True
+            # Release lease -> 200 mutated=True and files restored to checkpoint bytes
             assert controls.release_lease("worker-1") is True
             st, hdrs, body = await _http_request(
                 port,
@@ -748,6 +755,9 @@ def test_rollback_409_and_loopback_403_and_live_http(tmp_path: Path) -> None:
             _assert_security_headers(hdrs)
             applied = json.loads(body)
             assert applied["mutated"] is True
+            assert applied["status"] == "rolled_back"
+            assert target_a.read_text(encoding="utf-8") == "alpha-v1\n"
+            assert target_b.read_text(encoding="utf-8") == "beta-v1\n"
             assert (tmp_path / "controls" / "rollbacks.jsonl").exists()
 
             # GET/POST /api/graph/impact
@@ -1001,3 +1011,387 @@ def test_cockpit_anomaly_monitor_auto_synthesize(tmp_path: Path) -> None:
     assert proposals[0]["advisory_only"] is True
     assert proposals[0]["auto_commit"] is False
     assert proposals[0]["symbol"] == "tool_timeout"
+
+
+# ---------------------------------------------------------------------------
+# 8. Pass-1 Astra P1 regression tests (Epic #418)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_rollback_restores_snapshot_and_removes_new_files(tmp_path: Path) -> None:
+    controls = ControlPlane(tmp_path / "controls")
+    existing = tmp_path / "existing.txt"
+    created_later = tmp_path / "created_later.txt"
+    existing.write_bytes(b"original-bytes\n")
+
+    controls.register_checkpoint("cp-real", [str(existing), str(created_later)])
+    existing.write_bytes(b"mutated-bytes\n")
+    created_later.write_bytes(b"should-be-removed\n")
+
+    preview = controls.rollback_preview("cp-real")
+    assert preview["can_apply"] is True
+    status, payload = controls.rollback_apply("cp-real", preview["preview_token"])
+    assert status == 200
+    assert payload["status"] == "rolled_back"
+    assert payload["mutated"] is True
+    assert existing.read_bytes() == b"original-bytes\n"
+    assert not created_later.exists()
+    assert str(existing.resolve()) in payload["restored_files"]
+    assert str(created_later.resolve()) in payload["removed_files"]
+
+    # Missing snapshot blob must fail with 500 and NOT consume preview token.
+    cp_records = json.loads((tmp_path / "controls" / "checkpoints.json").read_text("utf-8"))
+    blob_rel = cp_records["cp-real"]["snapshots"][0]["snapshot_file"]
+    (tmp_path / "controls" / blob_rel).unlink()
+    preview2 = controls.rollback_preview("cp-real")
+    tok2 = preview2["preview_token"]
+    status2, payload2 = controls.rollback_apply("cp-real", tok2)
+    assert status2 == 500
+    assert payload2["error"] == "checkpoint_snapshot_missing"
+    assert payload2["mutated"] is False
+
+    # Legacy checkpoint without snapshots must fail with 409.
+    cp_records["cp-legacy"] = {"checkpoint_id": "cp-legacy", "files": ["x.py"]}
+    (tmp_path / "controls" / "checkpoints.json").write_text(
+        json.dumps(cp_records), encoding="utf-8"
+    )
+    status3, payload3 = controls.rollback_apply("cp-legacy")
+    assert status3 == 409
+    assert payload3["error"] == "checkpoint_has_no_snapshots"
+    assert payload3["mutated"] is False
+
+    # Checkpoint with only non-existent files reports noop/mutated=False honestly.
+    never_existed = tmp_path / "never_existed.txt"
+    controls.register_checkpoint("cp-noop", [str(never_existed)])
+    status4, payload4 = controls.rollback_apply("cp-noop")
+    assert status4 == 200
+    assert payload4["status"] == "noop"
+    assert payload4["mutated"] is False
+
+
+def test_p1_lease_fail_closed_and_cross_instance_lock(tmp_path: Path) -> None:
+    import threading
+    from fractalpus.cockpit.controls import LeaseStateError
+
+    state_dir = tmp_path / "controls"
+    cp_a = ControlPlane(state_dir)
+    cp_b = ControlPlane(state_dir)
+    tracked = tmp_path / "tracked.txt"
+    tracked.write_text("v1\n", encoding="utf-8")
+    cp_a.register_checkpoint("cp-lock", [str(tracked)])
+    tracked.write_text("v2\n", encoding="utf-8")
+
+    # Malformed / corrupt / wrong-type leases.json must fail closed everywhere.
+    leases_path = state_dir / "leases.json"
+    for bad_content in (
+        "{not-json",
+        "[]",
+        json.dumps({"w1": {"expires_at": True}}),
+        json.dumps({"w1": "not-a-dict"}),
+    ):
+        leases_path.write_text(bad_content, encoding="utf-8")
+        with pytest.raises(LeaseStateError):
+            cp_a.active_leases()
+        with pytest.raises(LeaseStateError):
+            cp_a.acquire_lease("w2", "lane-1", ttl_s=60.0)
+        with pytest.raises(LeaseStateError):
+            cp_a.release_lease("w1")
+        preview = cp_a.rollback_preview("cp-lock")
+        assert preview["can_apply"] is False
+        assert preview["conflict_reason"] == "lease_state_corrupt"
+        status, payload = cp_a.rollback_apply("cp-lock")
+        assert status == 409
+        assert payload["error"] == "lease_state_corrupt"
+        assert payload["mutated"] is False
+        assert tracked.read_text(encoding="utf-8") == "v2\n"
+
+    # Cross-instance lock: while cp_a holds the lock, cp_b.acquire_lease blocks until release.
+    leases_path.unlink()
+    acquired_order: list[str] = []
+    b_started = threading.Event()
+    b_done = threading.Event()
+
+    def hold_a() -> None:
+        with cp_a._lock:
+            acquired_order.append("a_entered")
+            b_started.wait(timeout=2.0)
+            time.sleep(0.15)
+            acquired_order.append("a_leaving")
+
+    def run_b() -> None:
+        b_started.set()
+        cp_b.acquire_lease("worker-b", "lane-b", ttl_s=60.0)
+        acquired_order.append("b_acquired")
+        b_done.set()
+
+    t_a = threading.Thread(target=hold_a)
+    t_b = threading.Thread(target=run_b)
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=5.0)
+    t_b.join(timeout=5.0)
+    assert b_done.is_set()
+    assert acquired_order == ["a_entered", "a_leaving", "b_acquired"]
+
+    # Rollback on cp_a sees cp_b's lease and returns 409.
+    status, payload = cp_a.rollback_apply("cp-lock")
+    assert status == 409
+    assert payload["error"] == "active_worker_conflict"
+    assert payload["mutated"] is False
+
+
+def test_p1_tail_ledger_no_silent_skip_during_replay_suspension(tmp_path: Path) -> None:
+    async def run() -> None:
+        ledger = tmp_path / "tail_replay.jsonl"
+        bus = EventBus(ledger, fsync_every_lines=1, fsync_interval_s=0.05, rotate_gzip=False)
+        await bus.start()
+        try:
+            await bus.emit("ev.1", {"n": 1})
+            await bus.emit("ev.2", {"n": 2})
+            await asyncio.sleep(0.1)
+
+            # Initial catch-up: suspend consumer after ev.1, append ev.3 BEFORE resuming.
+            ait = bus.tail_ledger(last_event_id=0, poll_interval_s=0.01)
+            first = await asyncio.wait_for(ait.__anext__(), timeout=2.0)
+            assert first.event_id == 1
+
+            ev3 = await bus.emit("ev.3", {"n": 3})
+            await asyncio.sleep(0.1)
+
+            second = await asyncio.wait_for(ait.__anext__(), timeout=2.0)
+            third = await asyncio.wait_for(ait.__anext__(), timeout=2.0)
+            assert [first.event_id, second.event_id, third.event_id] == [1, 2, ev3.event_id]
+
+            # Rotation re-sync: rotate, emit ev.4 and ev.5, suspend after ev.4, emit ev.6.
+            await bus.rotate_ledger()
+            ev4 = await bus.emit("ev.4", {"n": 4})
+            ev5 = await bus.emit("ev.5", {"n": 5})
+            await asyncio.sleep(0.1)
+
+            fourth = await asyncio.wait_for(ait.__anext__(), timeout=2.0)
+            assert fourth.event_id == ev4.event_id
+
+            ev6 = await bus.emit("ev.6", {"n": 6})
+            await asyncio.sleep(0.1)
+
+            fifth = await asyncio.wait_for(ait.__anext__(), timeout=2.0)
+            sixth = await asyncio.wait_for(ait.__anext__(), timeout=2.0)
+            assert [fourth.event_id, fifth.event_id, sixth.event_id] == [
+                ev4.event_id,
+                ev5.event_id,
+                ev6.event_id,
+            ]
+            await ait.aclose()
+        finally:
+            await bus.stop()
+
+    asyncio.run(run())
+
+
+def test_p1_rotation_failure_surfaces_error_and_preserves_writer_health(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os as _os
+
+    async def run() -> None:
+        ledger = tmp_path / "rot_fail.jsonl"
+        bus = EventBus(ledger, fsync_every_lines=1, fsync_interval_s=0.05, rotate_gzip=False)
+        await bus.start()
+        try:
+            await bus.emit("before.fail", {"ok": True})
+            await asyncio.sleep(0.1)
+
+            real_replace = _os.replace
+
+            def fail_replace(src: Any, dst: Any) -> None:
+                raise OSError("simulated rename failure")
+
+            monkeypatch.setattr(_os, "replace", fail_replace)
+            with pytest.raises(OSError, match="simulated rename failure"):
+                await bus.rotate_ledger()
+            monkeypatch.setattr(_os, "replace", real_replace)
+
+            # Writer must either be recovered and durably persist, or raise explicitly.
+            assert bus._writer_task is not None and not bus._writer_task.done()
+            ev_after = await bus.emit("after.fail", {"recovered": True})
+            await bus.stop()
+            persisted_ids = [ev.event_id for ev in bus.read_events_since(0)]
+            assert ev_after.event_id in persisted_ids
+        finally:
+            await bus.stop()
+
+    asyncio.run(run())
+
+
+def test_p1_proposal_dir_symlink_or_junction_escape_rejected(tmp_path: Path) -> None:
+    import os as _os
+
+    repo_root = tmp_path / "repo"
+    outside_dir = tmp_path / "outside"
+    repo_root.mkdir()
+    outside_dir.mkdir()
+    ops_dir = repo_root / ".ops"
+    ops_dir.mkdir()
+    proposals_link = ops_dir / "rsi_proposals"
+
+    created_link = False
+    if _os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(proposals_link), str(outside_dir)],
+            capture_output=True,
+            text=True,
+        )
+        created_link = proc.returncode == 0
+    if not created_link:
+        try:
+            _os.symlink(outside_dir, proposals_link, target_is_directory=True)
+            created_link = True
+        except OSError:
+            pytest.skip("Unable to create symlink or junction in this environment")
+
+    synth = ProposalSynthesizer(repo_root)
+    sample_anomaly = {
+        "event_type": "err",
+        "count": 5,
+        "window_s": 60.0,
+        "baseline_mode": "fallback",
+        "score": 5.0,
+        "threshold": 5.0,
+        "timestamp": 1000.0,
+        "message": "spike",
+    }
+    with pytest.raises(ValueError):
+        synth.synthesize("valid_sym", sample_anomaly)
+    with pytest.raises(ValueError):
+        synth.list_proposals()
+    assert list(outside_dir.iterdir()) == []
+
+
+def test_p1_on_event_nonblocking_and_error_visibility(tmp_path: Path) -> None:
+    import threading
+
+    release = threading.Event()
+    seen: list[int] = []
+
+    def flaky_slow_cb(ev: SwarmEvent) -> None:
+        if ev.event_id == 1:
+            release.wait(timeout=2.0)
+            raise RuntimeError("sqlite busy boom")
+        seen.append(ev.event_id)
+
+    async def run() -> None:
+        bus = EventBus(
+            tmp_path / "cb.jsonl",
+            fsync_every_lines=10,
+            rotate_gzip=False,
+            on_event=flaky_slow_cb,
+        )
+        await bus.start()
+        try:
+            t0 = time.perf_counter()
+            await bus.emit("cb.one", {"n": 1})
+            await bus.emit("cb.two", {"n": 2})
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            # Event loop must NOT block on flaky_slow_cb waiting on release!
+            assert elapsed_ms < 250.0, f"emit() stalled event loop for {elapsed_ms:.1f} ms"
+            release.set()
+        finally:
+            await bus.stop()
+
+    asyncio.run(run())
+    # We need to inspect callback_errors via returning or closing over bus:
+    # Run a second quick check capturing bus reference cleanly.
+    bus_ref: list[EventBus] = []
+
+    async def run_check() -> None:
+        b = EventBus(
+            tmp_path / "cb2.jsonl",
+            fsync_every_lines=10,
+            rotate_gzip=False,
+            on_event=flaky_slow_cb,
+        )
+        bus_ref.append(b)
+        release.set()
+        await b.start()
+        try:
+            await b.emit("cb.one", {"n": 1})
+            await b.emit("cb.two", {"n": 2})
+        finally:
+            await b.stop()
+
+    seen.clear()
+    asyncio.run(run_check())
+    assert bus_ref[0].callback_errors == 1
+    assert isinstance(bus_ref[0].last_callback_error, RuntimeError)
+    assert seen == [2]
+
+
+def test_p1_concurrent_lane_accounting_no_lost_delta(tmp_path: Path) -> None:
+    import threading
+
+    db_path = tmp_path / "concurrent_lanes.db"
+    init_idx = StateIndex(db_path)
+    init_idx.close()
+
+    num_threads = 6
+    events_per_thread = 50
+    barrier = threading.Barrier(num_threads)
+    errors: list[BaseException] = []
+
+    def writer(tid: int) -> None:
+        idx = StateIndex(db_path, timeout=10.0)
+        try:
+            barrier.wait(timeout=5.0)
+            for i in range(events_per_thread):
+                eid = tid * 1000 + i + 1
+                idx.ingest_event(
+                    {
+                        "event_id": eid,
+                        "timestamp": 1000.0 + eid,
+                        "event_type": "work.step",
+                        "actor_id": f"actor-{tid}",
+                        "level": "L3",
+                        "role": "worker",
+                        "lane_id": "shared-lane",
+                        "task_id": f"task-{eid}",
+                        "correlation_id": f"corr-{eid}",
+                        "correlation_kind": "direct",
+                        "cost_usd": 0.5 if i % 3 == 0 else (0.0 if i % 3 == 1 else None),
+                        "status": "error" if i % 5 == 0 else "ok",
+                    }
+                )
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            idx.close()
+
+    threads = [threading.Thread(target=writer, args=(t,)) for t in range(num_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30.0)
+
+    assert errors == [], f"Unexpected concurrent write errors: {errors}"
+
+    verify = StateIndex(db_path)
+    try:
+        lanes = verify.get_lanes()
+        assert len(lanes) == 1
+        lane = lanes[0]
+        total_expected = num_threads * events_per_thread
+        expected_errors = num_threads * sum(1 for i in range(events_per_thread) if i % 5 == 0)
+        expected_measured = num_threads * sum(0.5 for i in range(events_per_thread) if i % 3 == 0)
+        expected_zero = num_threads * sum(1 for i in range(events_per_thread) if i % 3 == 1)
+        expected_unmeasured = num_threads * sum(1 for i in range(events_per_thread) if i % 3 == 2)
+
+        assert lane["total_events"] == total_expected
+        assert lane["error_count"] == expected_errors
+        assert lane["measured_cost_usd"] == pytest.approx(expected_measured)
+        assert lane["zero_cost_events"] == expected_zero
+        assert lane["unmeasured_cost_events"] == expected_unmeasured
+
+        vitals = verify.get_vitals()
+        assert vitals["total_events"] == total_expected
+        assert vitals["total_errors"] == expected_errors
+    finally:
+        verify.close()

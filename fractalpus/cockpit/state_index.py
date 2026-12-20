@@ -172,24 +172,25 @@ def _chunked(items: Sequence[Any], size: int) -> list[Sequence[Any]]:
 class StateIndex:
     """Thread-safe materialized SQLite WAL state index for swarm events."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, timeout: float = 5.0) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._closed = False
+        busy_ms = max(0, int(round(float(timeout) * 1000.0)))
         self._conn = sqlite3.connect(
             str(self._db_path),
-            timeout=5.0,
+            timeout=timeout,
             check_same_thread=False,
+            isolation_level=None,
         )
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA temp_store=MEMORY")
-            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute(f"PRAGMA busy_timeout={busy_ms}")
             self._conn.executescript(_SCHEMA_SQL)
-            self._conn.commit()
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -223,193 +224,195 @@ class StateIndex:
 
         with self._lock:
             self._ensure_open()
-            candidate_ids = [rec["event_id"] for rec in normalized]
-            existing_ids: set[int] = set()
-            for chunk in _chunked(candidate_ids, _ID_QUERY_CHUNK_SIZE):
-                placeholders = ",".join("?" for _ in chunk)
-                rows = self._conn.execute(
-                    f"SELECT event_id FROM event_log WHERE event_id IN ({placeholders})",
-                    chunk,
-                ).fetchall()
-                existing_ids.update(int(row[0]) for row in rows)
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                candidate_ids = [rec["event_id"] for rec in normalized]
+                existing_ids: set[int] = set()
+                for chunk in _chunked(candidate_ids, _ID_QUERY_CHUNK_SIZE):
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = self._conn.execute(
+                        f"SELECT event_id FROM event_log WHERE event_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    existing_ids.update(int(row[0]) for row in rows)
 
-            new_events = [
-                rec for rec in normalized if rec["event_id"] not in existing_ids
-            ]
-            if not new_events:
-                return 0
+                new_events = [
+                    rec for rec in normalized if rec["event_id"] not in existing_ids
+                ]
+                if not new_events:
+                    self._conn.execute("COMMIT")
+                    return 0
 
-            # Load existing state for lanes touched by this batch.
-            touched_lanes = list(
-                {rec["lane_id"] for rec in new_events if rec["lane_id"] is not None}
-            )
-            lane_states: dict[str, dict[str, Any]] = {}
-            for chunk in _chunked(touched_lanes, _ID_QUERY_CHUNK_SIZE):
-                placeholders = ",".join("?" for _ in chunk)
-                rows = self._conn.execute(
-                    f"SELECT * FROM lanes WHERE lane_id IN ({placeholders})",
-                    chunk,
-                ).fetchall()
-                for row in rows:
-                    lane_states[row["lane_id"]] = dict(row)
-
-            # Aggregate vitals deltas, lane states, and task states in Python.
-            total_events_delta = 0
-            total_errors_delta = 0
-            measured_cost_delta = 0.0
-            unmeasured_cost_delta = 0
-            zero_cost_delta = 0
-            direct_corr_delta = 0
-            inferred_corr_delta = 0
-            max_event_id = 0
-            max_updated_at = 0.0
-
-            event_log_rows: list[tuple[Any, ...]] = []
-            task_updates: dict[str, tuple[Any, ...]] = {}
-            dirty_lanes: set[str] = set()
-
-            for rec in new_events:
-                eid = rec["event_id"]
-                ts = rec["timestamp"]
-                cost = rec["cost_usd"]
-                status = rec["status"]
-                status_lower = status.lower() if status is not None else ""
-                is_error = status_lower in ERROR_STATUSES
-                is_reset = status_lower in RESET_STATUSES
-                corr_kind = rec["correlation_kind"]
-
-                event_log_rows.append(
-                    (
-                        eid,
-                        ts,
-                        rec["event_type"],
-                        rec["actor_id"],
-                        rec["level"],
-                        rec["role"],
-                        rec["lane_id"],
-                        rec["task_id"],
-                        rec["correlation_id"],
-                        corr_kind,
-                        cost,
-                        status,
-                    )
+                # Load existing state for lanes touched by this batch.
+                touched_lanes = list(
+                    {rec["lane_id"] for rec in new_events if rec["lane_id"] is not None}
                 )
+                lane_states: dict[str, dict[str, Any]] = {}
+                for chunk in _chunked(touched_lanes, _ID_QUERY_CHUNK_SIZE):
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = self._conn.execute(
+                        f"SELECT * FROM lanes WHERE lane_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for row in rows:
+                        lane_states[row["lane_id"]] = dict(row)
 
-                total_events_delta += 1
-                if is_error:
-                    total_errors_delta += 1
+                # Aggregate vitals deltas, lane states, and task states in Python.
+                total_events_delta = 0
+                total_errors_delta = 0
+                measured_cost_delta = 0.0
+                unmeasured_cost_delta = 0
+                zero_cost_delta = 0
+                direct_corr_delta = 0
+                inferred_corr_delta = 0
+                max_event_id = 0
+                max_updated_at = 0.0
 
-                if cost is None:
-                    unmeasured_cost_delta += 1
-                elif cost == 0.0:
-                    zero_cost_delta += 1
-                else:
-                    measured_cost_delta += cost
+                event_log_rows: list[tuple[Any, ...]] = []
+                task_updates: dict[str, tuple[Any, ...]] = {}
+                dirty_lanes: set[str] = set()
 
-                if corr_kind == "direct":
-                    direct_corr_delta += 1
-                elif corr_kind == "inferred":
-                    inferred_corr_delta += 1
+                for rec in new_events:
+                    eid = rec["event_id"]
+                    ts = rec["timestamp"]
+                    cost = rec["cost_usd"]
+                    status = rec["status"]
+                    status_lower = status.lower() if status is not None else ""
+                    is_error = status_lower in ERROR_STATUSES
+                    is_reset = status_lower in RESET_STATUSES
+                    corr_kind = rec["correlation_kind"]
 
-                if eid > max_event_id:
-                    max_event_id = eid
-                if ts > max_updated_at:
-                    max_updated_at = ts
+                    event_log_rows.append(
+                        (
+                            eid,
+                            ts,
+                            rec["event_type"],
+                            rec["actor_id"],
+                            rec["level"],
+                            rec["role"],
+                            rec["lane_id"],
+                            rec["task_id"],
+                            rec["correlation_id"],
+                            corr_kind,
+                            cost,
+                            status,
+                        )
+                    )
 
-                lane_id = rec["lane_id"]
-                if lane_id is not None:
-                    dirty_lanes.add(lane_id)
-                    state = lane_states.get(lane_id)
-                    if state is None:
-                        state = {
-                            "lane_id": lane_id,
-                            "actor_id": rec["actor_id"],
-                            "level": rec["level"],
-                            "role": rec["role"],
-                            "status": status,
-                            "task_id": rec["task_id"],
-                            "correlation_id": rec["correlation_id"],
-                            "correlation_kind": corr_kind,
-                            "total_events": 0,
-                            "error_count": 0,
-                            "failure_streak": 0,
-                            "measured_cost_usd": 0.0,
-                            "unmeasured_cost_events": 0,
-                            "zero_cost_events": 0,
-                            "last_event_id": 0,
-                            "updated_at": 0.0,
-                        }
-                        lane_states[lane_id] = state
-                    else:
-                        if rec["actor_id"] is not None:
-                            state["actor_id"] = rec["actor_id"]
-                        if rec["level"] is not None:
-                            state["level"] = rec["level"]
-                        if rec["role"] is not None:
-                            state["role"] = rec["role"]
-                        if status is not None:
-                            state["status"] = status
-                        if rec["task_id"] is not None:
-                            state["task_id"] = rec["task_id"]
-                        if rec["correlation_id"] is not None:
-                            state["correlation_id"] = rec["correlation_id"]
-                        if corr_kind is not None:
-                            state["correlation_kind"] = corr_kind
-
-                    state["total_events"] += 1
+                    total_events_delta += 1
                     if is_error:
-                        state["error_count"] += 1
-                        state["failure_streak"] += 1
-                    elif is_reset:
-                        state["failure_streak"] = 0
+                        total_errors_delta += 1
 
                     if cost is None:
-                        state["unmeasured_cost_events"] += 1
+                        unmeasured_cost_delta += 1
                     elif cost == 0.0:
-                        state["zero_cost_events"] += 1
+                        zero_cost_delta += 1
                     else:
-                        state["measured_cost_usd"] += cost
+                        measured_cost_delta += cost
 
-                    if eid > state["last_event_id"]:
-                        state["last_event_id"] = eid
-                    if ts > state["updated_at"]:
-                        state["updated_at"] = ts
+                    if corr_kind == "direct":
+                        direct_corr_delta += 1
+                    elif corr_kind == "inferred":
+                        inferred_corr_delta += 1
 
-                task_id = rec["task_id"]
-                if task_id is not None:
-                    task_updates[task_id] = (
-                        task_id,
-                        lane_id,
-                        rec["correlation_id"],
-                        corr_kind,
-                        status,
-                        ts,
+                    if eid > max_event_id:
+                        max_event_id = eid
+                    if ts > max_updated_at:
+                        max_updated_at = ts
+
+                    lane_id = rec["lane_id"]
+                    if lane_id is not None:
+                        dirty_lanes.add(lane_id)
+                        state = lane_states.get(lane_id)
+                        if state is None:
+                            state = {
+                                "lane_id": lane_id,
+                                "actor_id": rec["actor_id"],
+                                "level": rec["level"],
+                                "role": rec["role"],
+                                "status": status,
+                                "task_id": rec["task_id"],
+                                "correlation_id": rec["correlation_id"],
+                                "correlation_kind": corr_kind,
+                                "total_events": 0,
+                                "error_count": 0,
+                                "failure_streak": 0,
+                                "measured_cost_usd": 0.0,
+                                "unmeasured_cost_events": 0,
+                                "zero_cost_events": 0,
+                                "last_event_id": 0,
+                                "updated_at": 0.0,
+                            }
+                            lane_states[lane_id] = state
+                        else:
+                            if rec["actor_id"] is not None:
+                                state["actor_id"] = rec["actor_id"]
+                            if rec["level"] is not None:
+                                state["level"] = rec["level"]
+                            if rec["role"] is not None:
+                                state["role"] = rec["role"]
+                            if status is not None:
+                                state["status"] = status
+                            if rec["task_id"] is not None:
+                                state["task_id"] = rec["task_id"]
+                            if rec["correlation_id"] is not None:
+                                state["correlation_id"] = rec["correlation_id"]
+                            if corr_kind is not None:
+                                state["correlation_kind"] = corr_kind
+
+                        state["total_events"] += 1
+                        if is_error:
+                            state["error_count"] += 1
+                            state["failure_streak"] += 1
+                        elif is_reset:
+                            state["failure_streak"] = 0
+
+                        if cost is None:
+                            state["unmeasured_cost_events"] += 1
+                        elif cost == 0.0:
+                            state["zero_cost_events"] += 1
+                        else:
+                            state["measured_cost_usd"] += cost
+
+                        if eid > state["last_event_id"]:
+                            state["last_event_id"] = eid
+                        if ts > state["updated_at"]:
+                            state["updated_at"] = ts
+
+                    task_id = rec["task_id"]
+                    if task_id is not None:
+                        task_updates[task_id] = (
+                            task_id,
+                            lane_id,
+                            rec["correlation_id"],
+                            corr_kind,
+                            status,
+                            ts,
+                        )
+
+                lane_upsert_rows = [
+                    (
+                        s["lane_id"],
+                        s["actor_id"],
+                        s["level"],
+                        s["role"],
+                        s["status"],
+                        s["task_id"],
+                        s["correlation_id"],
+                        s["correlation_kind"],
+                        s["total_events"],
+                        s["error_count"],
+                        s["failure_streak"],
+                        s["measured_cost_usd"],
+                        s["unmeasured_cost_events"],
+                        s["zero_cost_events"],
+                        s["last_event_id"],
+                        s["updated_at"],
                     )
+                    for lid in dirty_lanes
+                    for s in (lane_states[lid],)
+                ]
 
-            lane_upsert_rows = [
-                (
-                    s["lane_id"],
-                    s["actor_id"],
-                    s["level"],
-                    s["role"],
-                    s["status"],
-                    s["task_id"],
-                    s["correlation_id"],
-                    s["correlation_kind"],
-                    s["total_events"],
-                    s["error_count"],
-                    s["failure_streak"],
-                    s["measured_cost_usd"],
-                    s["unmeasured_cost_events"],
-                    s["zero_cost_events"],
-                    s["last_event_id"],
-                    s["updated_at"],
-                )
-                for lid in dirty_lanes
-                for s in (lane_states[lid],)
-            ]
-
-            with self._conn:
                 self._conn.executemany(
                     """
                     INSERT INTO event_log (
@@ -519,7 +522,12 @@ class StateIndex:
                     ),
                 )
 
-            return len(new_events)
+                self._conn.execute("COMMIT")
+                return len(new_events)
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def get_vitals(self) -> dict[str, Any]:
         """Return materialized swarm vitals from the singleton counter row and lanes table."""

@@ -25,6 +25,7 @@ from fractalpus.cognitive_profiler import (
     CognitiveTraceLedger,
     CognitiveTraceRecord,
     canonical_digest,
+    safe_exc_str,
 )
 
 # ---------------------------------------------------------------------------
@@ -296,6 +297,18 @@ def range_guard(
     name: str | None = None,
 ) -> IRTGuard:
     """Guard checking a numeric value is within [min_value, max_value], rejecting bool."""
+    for bound_name, bound_val in (("min_value", min_value), ("max_value", max_value)):
+        if bound_val is None:
+            continue
+        if isinstance(bound_val, bool) or not isinstance(bound_val, (int, float)):
+            raise TypeError(f"{bound_name} must be a non-bool int or float")
+        if isinstance(bound_val, float) and (math.isnan(bound_val) or math.isinf(bound_val)):
+            raise ValueError(f"{bound_name} must be finite, got {bound_val!r}")
+    if min_value is not None and max_value is not None and min_value > max_value:
+        raise ValueError(
+            f"min_value ({min_value!r}) must be <= max_value ({max_value!r})"
+        )
+
     guard_name = name or f"range:{key}"
 
     def _check(state: dict[str, Any]) -> bool:
@@ -433,9 +446,9 @@ class GuardedTrace:
         for step_index, step in enumerate(self.steps):
             for guard in step.guards:
                 try:
-                    ok = bool(guard.predicate(state))
+                    ok = bool(guard.predicate(copy.deepcopy(state)))
                 except Exception as exc:
-                    observed = f"<EXCEPTION: {type(exc).__name__}: {exc}>"
+                    observed = f"<EXCEPTION: {safe_exc_str(exc)}>"
                     bailout = SnapBailout(
                         step_index=step_index,
                         guard_name=guard.name,
@@ -461,14 +474,23 @@ class GuardedTrace:
                     )
 
                 if not ok:
+                    raw_observed: Any = None
+                    obs_called = False
                     try:
-                        observed = (
-                            guard.observe_fn(state)
-                            if guard.observe_fn is not None
-                            else "<GUARD_FALSE>"
-                        )
+                        if guard.observe_fn is not None:
+                            raw_observed = guard.observe_fn(copy.deepcopy(state))
+                            obs_called = True
+                            observed = copy.deepcopy(raw_observed)
+                        else:
+                            observed = "<GUARD_FALSE>"
                     except Exception as obs_exc:
-                        observed = f"<OBSERVE_ERROR: {type(obs_exc).__name__}: {obs_exc}>"
+                        if obs_called:
+                            try:
+                                observed = repr(raw_observed)
+                            except Exception:
+                                observed = f"<unserializable:{type(raw_observed).__name__}>"
+                        else:
+                            observed = f"<OBSERVE_ERROR: {safe_exc_str(obs_exc)}>"
                     bailout = SnapBailout(
                         step_index=step_index,
                         guard_name=guard.name,
@@ -693,7 +715,9 @@ def _run_ablation_with_ledger(
             memo.set_input("value", c["value"])
             memo.set_input("factor", c["factor"])
             res_val = memo.get("scaled_result")
-            if res_val == exp:
+            trace_val = res.final_state.get("result")
+            is_correct = trace_val == exp and res_val == exp
+            if is_correct:
                 c2_id_correct += 1
             c2_id_tokens += res.tokens_used
             ledger.record_safely(
@@ -713,7 +737,7 @@ def _run_ablation_with_ledger(
                     tokens_in=res.tokens_used,
                     tokens_out=0,
                     wall_clock_ms=res.wall_clock_ms,
-                    outcome_verified=(res_val == exp),
+                    outcome_verified=is_correct,
                 )
             )
             continue

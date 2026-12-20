@@ -603,3 +603,184 @@ class TestStackDescentAblation:
         assert report_a.c2_ood_bailout_rate > 0.0
         assert report_a.c2_id_bailout_rate < 0.10
         assert report_a.passed is True
+
+    def test_ablation_detects_wrong_guarded_trace_output(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from fractalpus import trace_jit
+
+        orig_execute = trace_jit.GuardedTrace.execute
+
+        def _corrupt_execute(self: GuardedTrace, initial_state: dict[str, Any], *args: Any, **kwargs: Any):
+            res = orig_execute(self, initial_state, *args, **kwargs)
+            if self.name == "scale_fast_path" and res.guard_result == "pass":
+                bad_state = dict(res.final_state)
+                bad_state["result"] = -999999
+                return trace_jit.TraceExecutionResult(
+                    succeeded=res.succeeded,
+                    final_state=bad_state,
+                    steps_executed=res.steps_executed,
+                    guard_result=res.guard_result,
+                    bailout=res.bailout,
+                    tokens_used=res.tokens_used,
+                    wall_clock_ms=res.wall_clock_ms,
+                )
+            return res
+
+        monkeypatch.setattr(trace_jit.GuardedTrace, "execute", _corrupt_execute)
+        report = run_stack_descent_ablation(ledger_path=tmp_path / "corrupt_ablation.jsonl", seed=42)
+        assert report.c2_guarded_jit.id_accuracy == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 9. Astra Audit Regression Tests (M1 1-Pass Fixes)
+# ---------------------------------------------------------------------------
+
+
+class TestAstraAuditRegressions:
+    def test_snap_captures_unmutated_state_when_predicate_and_observer_mutate(self) -> None:
+        def _mutating_pred(s: dict[str, Any]) -> bool:
+            s["x"] = 2
+            s["y"] = 3
+            return False
+
+        def _mutating_obs(s: dict[str, Any]) -> Any:
+            s["x"] = 99
+            s["z"] = "mutated"
+            return s["x"]
+
+        trace = GuardedTrace(
+            name="mutate-guard",
+            steps=[
+                TraceStep(
+                    "s1",
+                    [IRTGuard("mut", _mutating_pred, "must not mutate", observe_fn=_mutating_obs)],
+                    lambda s: s,
+                )
+            ],
+        )
+        seen_by_fallback: list[dict[str, Any]] = []
+
+        def _fallback(b: SnapBailout) -> dict[str, Any]:
+            seen_by_fallback.append(b.snapshot_state)
+            return {"recovered": True, "snap": b.snapshot_state}
+
+        res = trace.execute({"x": 1}, fallback_t4=_fallback, fallback_tokens=10)
+        assert res.guard_result == "bailout"
+        assert res.bailout is not None
+        assert res.bailout.snapshot_state == {"x": 1}
+        assert seen_by_fallback == [{"x": 1}]
+        assert res.final_state == {"recovered": True, "snap": {"x": 1}}
+
+    def test_observer_generator_and_broken_exc_str_do_not_escape(self, tmp_path: Path) -> None:
+        # 1) observe_fn returning an uncopyable generator does not break bailout or fallback_t4.
+        trace = GuardedTrace(
+            name="gen-obs",
+            steps=[
+                TraceStep(
+                    "s1",
+                    [
+                        IRTGuard(
+                            "fail_gen",
+                            lambda _s: False,
+                            "always fail",
+                            observe_fn=lambda _s: (x for x in range(3)),
+                        )
+                    ],
+                    lambda s: s,
+                )
+            ],
+        )
+        res = trace.execute(
+            {"x": 1},
+            fallback_t4=lambda b: {"ok": True, "snap": b.snapshot_state},
+            fallback_tokens=5,
+        )
+        assert res.succeeded is True
+        assert res.guard_result == "bailout"
+        assert res.bailout is not None
+        assert res.bailout.snapshot_state == {"x": 1}
+        assert isinstance(res.bailout.observed, str)
+        assert res.final_state == {"ok": True, "snap": {"x": 1}}
+
+        # 2) Exception whose __str__ raises does not escape record_safely, observe_safely, or GuardedTrace.
+        class _BrokenStrError(RuntimeError):
+            def __str__(self) -> str:
+                raise RuntimeError("str exploded")
+
+        ledger = CognitiveTraceLedger(tmp_path)  # directory path forces append error
+        rec = _make_record()
+        obs_out = CognitiveTraceLedger.observe_safely(
+            lambda _r: (_ for _ in ()).throw(_BrokenStrError("inner")),
+            rec,
+        )
+        assert obs_out.recorded is False
+        assert "_BrokenStrError" in (obs_out.error or "")
+
+        def _broken_append(_rec: CognitiveTraceRecord) -> None:
+            raise _BrokenStrError("append boom")
+
+        ledger.append = _broken_append  # type: ignore[method-assign]
+        rec_out = ledger.record_safely(rec)
+        assert rec_out.recorded is False
+        assert "_BrokenStrError" in (rec_out.error or "")
+
+        def _broken_pred(_s: dict[str, Any]) -> bool:
+            raise _BrokenStrError("pred boom")
+
+        exc_trace = GuardedTrace(
+            name="broken-exc",
+            steps=[TraceStep("s1", [IRTGuard("g", _broken_pred, "ok")], lambda s: s)],
+        )
+        exc_res = exc_trace.execute({"x": 1})
+        assert exc_res.guard_result == "bailout"
+        assert exc_res.bailout is not None
+        assert "_BrokenStrError" in str(exc_res.bailout.observed)
+
+    def test_range_guard_rejects_non_finite_and_invalid_bounds(self) -> None:
+        for kwargs in (
+            {"max_value": float("nan")},
+            {"min_value": float("nan")},
+            {"max_value": float("inf")},
+            {"min_value": float("-inf")},
+            {"min_value": 10, "max_value": 5},
+        ):
+            with pytest.raises(ValueError):
+                range_guard("x", **kwargs)
+
+        with pytest.raises(TypeError):
+            range_guard("x", min_value=True)  # type: ignore[arg-type]
+
+        rg = range_guard("x", min_value=0, max_value=10)
+        assert rg.predicate({"x": float("nan")}) is False
+        assert rg.predicate({"x": float("inf")}) is False
+        assert rg.predicate({"x": float("-inf")}) is False
+
+        ran = False
+
+        def _action(s: dict[str, Any]) -> dict[str, Any]:
+            nonlocal ran
+            ran = True
+            return s
+
+        trace = GuardedTrace("rg-trace", [TraceStep("s1", [rg], _action)])
+        assert trace.execute({"x": float("nan")}).guard_result == "bailout"
+        assert ran is False
+
+    def test_typed_canonical_digest_prevents_salsa_collisions(self) -> None:
+        assert canonical_digest({1: 5}) != canonical_digest({"1": 5})
+        assert canonical_digest(True) != canonical_digest(1)
+        assert canonical_digest((1, 2)) != canonical_digest([1, 2])
+
+        g = ReadSetMemoGraph()
+        g.set_input("raw", {1: 5})
+        g.define_node("mid", ["raw"], lambda snap: snap["raw"])
+        g.define_node("down", ["mid"], lambda snap: snap["mid"].get(1, 0))
+
+        assert g.get("down") == 5
+        assert g.recompute_count("down") == 1
+
+        # Changing int key 1 -> str key "1" MUST NOT collide or trigger false early-cutoff.
+        assert g.set_input("raw", {"1": 5}) is True
+        assert g.get("down") == 0
+        assert g.recompute_count("down") == 2

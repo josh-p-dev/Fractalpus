@@ -36,9 +36,63 @@ def canonical_json(payload: Any) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+def _canonical_type_encode(value: Any) -> Any:
+    """Recursively tag Python values so distinct types never collide in digests."""
+    if value is None:
+        return ["N"]
+    if isinstance(value, bool):
+        return ["B", value]
+    if isinstance(value, int):
+        return ["I", value]
+    if isinstance(value, float):
+        if math.isnan(value):
+            return ["F", "nan"]
+        if math.isinf(value):
+            return ["F", "inf" if value > 0 else "-inf"]
+        return ["F", value.hex()]
+    if isinstance(value, str):
+        return ["S", value]
+    if isinstance(value, bytes):
+        return ["Y", value.hex()]
+    if isinstance(value, list):
+        return ["L", [_canonical_type_encode(v) for v in value]]
+    if isinstance(value, tuple):
+        return ["T", [_canonical_type_encode(v) for v in value]]
+    if isinstance(value, (set, frozenset)):
+        tag = "SET" if isinstance(value, set) else "FSET"
+        encoded_items = []
+        for v in value:
+            ev = _canonical_type_encode(v)
+            encoded_items.append([canonical_json(ev), ev])
+        encoded_items.sort(key=lambda item: item[0])
+        return [tag, encoded_items]
+    if isinstance(value, dict):
+        encoded_pairs = []
+        for k, v in value.items():
+            ek = _canonical_type_encode(k)
+            encoded_pairs.append([canonical_json(ek), ek, _canonical_type_encode(v)])
+        encoded_pairs.sort(key=lambda item: item[0])
+        return ["D", encoded_pairs]
+    return value
+
+
 def canonical_digest(payload: Any) -> str:
-    """Return lowercase SHA-256 hex digest of UTF-8 encoded canonical JSON."""
-    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+    """Return lowercase SHA-256 hex digest of type-tagged canonical JSON."""
+    encoded = canonical_json(_canonical_type_encode(payload))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def safe_exc_str(exc: BaseException) -> str:
+    """Format *exc* without allowing broken __str__/__repr__ to escape."""
+    exc_type = type(exc).__name__
+    try:
+        return f"{exc_type}: {exc}"
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return f"{exc_type}: {repr(exc)}"
+    except Exception:  # noqa: BLE001
+        return exc_type
 
 
 def utc_now_iso() -> str:
@@ -285,7 +339,7 @@ class CognitiveTraceLedger:
             self.append(record)
             return ObserverOutcome(recorded=True, error=None)
         except Exception as exc:  # noqa: BLE001
-            return ObserverOutcome(recorded=False, error=f"{type(exc).__name__}: {exc}")
+            return ObserverOutcome(recorded=False, error=safe_exc_str(exc))
 
     @staticmethod
     def observe_safely(
@@ -297,7 +351,7 @@ class CognitiveTraceLedger:
             callback(record)
             return ObserverOutcome(recorded=True, error=None)
         except Exception as exc:  # noqa: BLE001
-            return ObserverOutcome(recorded=False, error=f"{type(exc).__name__}: {exc}")
+            return ObserverOutcome(recorded=False, error=safe_exc_str(exc))
 
     def read_records_with_diagnostics(self) -> ReadResult:
         """Read all valid records from the ledger, skipping malformed lines."""

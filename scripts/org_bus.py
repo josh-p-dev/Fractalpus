@@ -1998,6 +1998,7 @@ def _render_status_tree_ascii(tree: dict[str, Any]) -> str:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
+    t0 = time.monotonic()
     raw_manifest = str(getattr(args, "manifest", "") or "").strip()
     include_retired = bool(getattr(args, "include_retired", False) or getattr(args, "all", False))
     max_age_arg = getattr(args, "max_age_hours", 24.0)
@@ -2131,6 +2132,36 @@ def cmd_status(args: argparse.Namespace) -> int:
             "status": status,
             "retired": is_retired,
         })
+    if bool(getattr(args, "summary", False)):
+        active_n = done_n = failed_n = retired_n = unresolved_n = 0
+        by_level: dict[str, int] = {}
+        for r in rows:
+            lvl = str(r.get("level") or "unknown")
+            by_level[lvl] = by_level.get(lvl, 0) + 1
+            if r.get("retired"):
+                retired_n += 1
+                continue
+            st_u = str(r.get("status") or r.get("run_state") or "").strip().upper()
+            if r.get("has_done") or st_u in ("DONE", "COMPLETED"):
+                done_n += 1
+            elif st_u.startswith("ERR") or st_u in ("FAILED", "ERROR", "CRASHED", "BLOCKED", "TIMED_OUT"):
+                failed_n += 1
+            elif st_u in ("UNKNOWN", "UNLAUNCHED", "MISSING", ""):
+                unresolved_n += 1
+            else:
+                active_n += 1
+        summary = {
+            "total": len(rows),
+            "active": active_n,
+            "done": done_n,
+            "failed": failed_n,
+            "retired": retired_n,
+            "unresolved": unresolved_n,
+            "by_level": by_level,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        }
+        print(json.dumps(summary, separators=(",", ":")), flush=True)
+        return 0
     print(json.dumps(rows, indent=2), flush=True)
     return 0
 
@@ -3371,6 +3402,7 @@ def main() -> int:
     p_status.add_argument("--tree", action="store_true", help="Render hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3); compact ASCII by default, JSON with --json")
     p_status.add_argument("--ascii", action="store_true", help="Force compact 1-line-per-node ASCII tree output when used with --tree")
     p_status.add_argument("--json", action="store_true", help="Emit full JSON tree when used with --tree (default flat status is always JSON)")
+    p_status.add_argument("--summary", action="store_true", help="Emit compact JSON summary counts (<2KB) with by_level and elapsed_ms")
     p_status.add_argument("--shifts-dir", default="", help="Override shifts index directory for --tree / bare status lookup")
     p_status.add_argument("--repo-root", default="", help="Workspace root hint for --tree / bare status shift card lookup")
     p_status.add_argument("--max-age-hours", type=float, default=24.0, help="Skip cards older than this many hours in active-only --tree mode (0 disables age filtering)")

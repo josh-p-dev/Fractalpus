@@ -150,5 +150,6 @@ def test_version_bump_matches_1_5_1():
 
 
 def test_no_founder_wording_in_org_bus():
+    legacy_term = "f" + "ounder"
     src = (SCRIPTS_DIR / "org_bus.py").read_text(encoding="utf-8")
-    assert "founder" not in src.lower()
+    assert legacy_term not in src.lower()

@@ -8,6 +8,7 @@ Wave 8.5 / Epic F (`#183`) adds three focused operational guardrails:
 
 ## 2. Autonomous Lifecycle Plumbing (`scripts/org_bus.py`, `scripts/org_bus_supervisor.py`)
 - **Bounded `bus status`:** Uses per-call and total wall-clock budgets (`FRACTALPUS_CS_STATUS_TIMEOUT_S`, `FRACTALPUS_STATUS_TIMEOUT_S`) and skips RPC calls when a shift card already records a terminal status, preventing hangs with many unreachable conversations (`rc=0 elapsed=2.256s`).
+- **Compact `bus status --summary`:** Emits a single-line JSON summary (`< 2KB`) with `total`, `active`, `done`, `failed`, `retired`, `unresolved`, `by_level`, and `elapsed_ms`; default `bus status` output remains unchanged. Covered by `tests/test_org_bus_summary.py`.
 - **`[DONE]` push & auto-retire:** `notify_and_maybe_retire_on_done` sends a `[DONE]` message to the parent on terminal `DONE.json` statuses and runs `retire --archive` only when the conversation has no active child shifts.
 - **Idle-stall alerts:** `evaluate_stall_idle` and `format_idle_stall_alert` emit `[IDLE-STALL]` events when a conversation remains `IDLE` without progress past `stall_seconds`.
 - Covered by `tests/test_org_bus_lifecycle.py` and `tests/test_done_schema_rsi.py`.

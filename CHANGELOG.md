@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-20
+
+Minor release ("The Adaptive Organism") shipping Wave 20 adaptive topology routing, AST EVOLVE-BLOCK shadow RSI, CEGIS/SyGuS invention synthesis, and 6-hour stall upstream immunity with zero shelfware.
+
+### Added
+- **Adaptive Topology Gearing Router & L-5 Heterogeneous Arena (`#576`):** Added adaptive topology gearing router and L-5 heterogeneous arena.
+- **AST EVOLVE-BLOCK Shadow RSI v2 & Experiment Scientist (`#575`):** Added AST EVOLVE-BLOCK shadow RSI v2 and experiment scientist.
+- **CEGIS/SyGuS Invention Synthesizer & Hash-Pinned Capsules (`#574`):** Added CEGIS/SyGuS invention synthesizer and hash-pinned capsules.
+
+### Fixed
+- **6-Hour Stall Upstream Immunity & Zero Shelfware (`#573` / `#565`, `#571`, `#572`):** Shipped fail-closed `--parent-cid`, `wire_lexicon_guard` `send_message` UUID guard, CoS ops exemption, `invoke_astra_portable` empty-prompt fast-fail, `tool_output_spooled_filter` hook wiring, True `50/50 WIRED_LIVE` `0 P0 / 0 P1` Borax, `script <subcommand> --help` fix, `org_vitals.py -I` fix, and cold-consumer `dogfood run` fix.
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `1.10.0` to `1.11.0`.
+
 ## [1.10.0] - 2026-12-20
 
 Minor release ("The Zero-Stub Singularity") shipping Wave 18 live control-plane wiring, `jev-1.16.0` coarse-to-fine visual pyramid, self-healing SmartScripts, mechanical anti-stub enforcement, consumer auto-upgrade, and 2nd-gen Grand Experiment receipts.

@@ -965,7 +965,9 @@ def _run_stage_modality_and_skill_compiler(repo_root: Path, ops_dir: Path, live_
 
     def _cli_ops_adapter(req: ModalityRouteRequest) -> ModalityAttemptResult:
         if req.action == "check_hygiene_presence":
-            script_exists = (repo_root / "scripts" / "check_public_hygiene.py").is_file()
+            script_exists = (repo_root / "scripts" / "check_public_hygiene.py").is_file() or (
+                (repo_root / ".ops" / "fractalpus.json").is_file() and (repo_root / "AGENTS.md").is_file()
+            )
             return ModalityAttemptResult(
                 tier=ModalityTier.CLI_API,
                 outcome=ModalityOutcome.SUCCESS if script_exists else ModalityOutcome.FAILURE,
@@ -975,11 +977,17 @@ def _run_stage_modality_and_skill_compiler(repo_root: Path, ops_dir: Path, live_
                 cost_units=0.1,
             )
         if req.action == "check_pr_closeout_checklist":
-            required_checks = (
-                ("pyproject.toml", (repo_root / "pyproject.toml").is_file()),
-                ("scripts/check_public_hygiene.py", (repo_root / "scripts" / "check_public_hygiene.py").is_file()),
-                ("tests", (repo_root / "tests").is_dir()),
-            )
+            if (repo_root / "scripts" / "check_public_hygiene.py").is_file():
+                required_checks = (
+                    ("pyproject.toml", (repo_root / "pyproject.toml").is_file()),
+                    ("scripts/check_public_hygiene.py", True),
+                    ("tests", (repo_root / "tests").is_dir()),
+                )
+            else:
+                required_checks = (
+                    (".ops/fractalpus.json", (repo_root / ".ops" / "fractalpus.json").is_file()),
+                    ("AGENTS.md", (repo_root / "AGENTS.md").is_file()),
+                )
             missing = [label for label, present in required_checks if not present]
             checklist_ready = len(missing) == 0
             return ModalityAttemptResult(

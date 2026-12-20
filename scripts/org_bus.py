@@ -18,6 +18,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import copy
+import difflib
 import json
 import math
 import os
@@ -2270,10 +2271,88 @@ def _scan_manifest_entries(
     return skipped_slots, active_existing, target_indices
 
 
+def _resolve_env_parent_cid() -> str:
+    """Resolve parent conversation ID from standard Antigravity/Fractalpus env vars."""
+    return str(
+        os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or os.environ.get("FRACTALPUS_CONVERSATION_ID")
+        or ""
+    ).strip()
+
+
+def _collect_live_parent_cids(shifts_dir: pathlib.Path | None) -> set[str]:
+    """Collect active (non-retired) conversation IDs from shifts_dir/*.json."""
+    cids: set[str] = set()
+    if shifts_dir is None or not shifts_dir.is_dir():
+        return cids
+    for p in shifts_dir.glob("*.json"):
+        data = _read_json_dict_quiet(p)
+        if not data:
+            continue
+        if data.get("retired") is True or data.get("active") is False:
+            continue
+        cid = str(data.get("conversation_id") or "").strip()
+        if cid:
+            cids.add(cid)
+    return cids
+
+
+def _validate_explicit_parent_cid(
+    explicit_parent: str,
+    *,
+    shifts_dir: pathlib.Path | None,
+    allow_unverified: bool = False,
+) -> tuple[bool, str]:
+    """Validate an explicitly supplied --parent-cid against live shifts/ and ConversationService.
+
+    Returns (ok, error_message). Fails closed when not found unless allow_unverified=True.
+    """
+    parent = str(explicit_parent or "").strip()
+    if not parent or parent.lower() == "human" or allow_unverified:
+        return True, ""
+    live_cids = _collect_live_parent_cids(shifts_dir)
+    if parent in live_cids:
+        return True, ""
+    try:
+        st = get_conv_state(parent, timeout=5.0)
+        if _is_live_conv_state(st):
+            return True, ""
+    except Exception:
+        pass
+    sorted_cids = sorted(live_cids)
+    closest = ""
+    for cand in sorted_cids:
+        if cand.startswith(parent[:8]) and len(parent) >= 4:
+            closest = cand
+            break
+    if not closest and sorted_cids:
+        matches = difflib.get_close_matches(parent, sorted_cids, n=1, cutoff=0.4)
+        if matches:
+            closest = matches[0]
+    if closest:
+        return False, f"Invalid --parent-cid {parent}; did you mean {closest}?"
+    return False, f"Invalid --parent-cid {parent}; no matching live conversation found in shifts/ or ConversationService."
+
+
 def cmd_launch(args: argparse.Namespace) -> int:
     spec_path = pathlib.Path(args.manifest).resolve()
     resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
     cli_parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
+    allow_unverified_parent = bool(getattr(args, "allow_unverified_parent", False))
+    if cli_parent_cid and cli_parent_cid.lower() != "human":
+        _repo_root = str(getattr(args, "repo_root", "") or "").strip()
+        _val_shifts_dir = pcp_engine.resolve_shifts_dir(
+            ws_root=pathlib.Path(_repo_root) if _repo_root else None,
+            explicit_shifts_dir=str(getattr(args, "shifts_dir", "") or "") or None,
+        )
+        _ok_p, _err_p = _validate_explicit_parent_cid(
+            cli_parent_cid,
+            shifts_dir=_val_shifts_dir,
+            allow_unverified=allow_unverified_parent,
+        )
+        if not _ok_p:
+            print(_err_p, file=sys.stderr, flush=True)
+            return 2
     allow_overlap = bool(getattr(args, "allow_glob_overlap", False))
     force_relaunch = bool(getattr(args, "force_relaunch", False))
     strict_topology = bool(getattr(args, "strict_topology", False))
@@ -2676,7 +2755,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
                     or entry.get("parent_cid")
                     or cli_parent_cid
                     or lane["manifest_parent_cid"]
-                    or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+                    or _resolve_env_parent_cid()
                 )
                 entry = _strip_reservation_metadata(entry)
                 for stale_key in ("pcp_card_path", "pcp_card_indices", "pcp_card_error"):
@@ -2866,6 +2945,22 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
 def cmd_launch_one(args: argparse.Namespace) -> int:
     resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
+    cli_parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
+    allow_unverified_parent = bool(getattr(args, "allow_unverified_parent", False))
+    if cli_parent_cid and cli_parent_cid.lower() != "human":
+        _repo_root = str(getattr(args, "repo_root", "") or "").strip()
+        _val_shifts_dir = pcp_engine.resolve_shifts_dir(
+            ws_root=pathlib.Path(_repo_root) if _repo_root else None,
+            explicit_shifts_dir=str(getattr(args, "shifts_dir", "") or "") or None,
+        )
+        _ok_p, _err_p = _validate_explicit_parent_cid(
+            cli_parent_cid,
+            shifts_dir=_val_shifts_dir,
+            allow_unverified=allow_unverified_parent,
+        )
+        if not _ok_p:
+            print(_err_p, file=sys.stderr, flush=True)
+            return 2
     proj_id = resolve_project_id(args.project_id, cwd=resolved_cwd)
     out_dir = pathlib.Path(args.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3043,7 +3138,7 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
                 pass
 
     # Persist conversation_id into registry_json IMMEDIATELY before shift-card minting (Astra P1 #11!)
-    pcp_parent = str(args.parent_cid or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
+    pcp_parent = str(args.parent_cid or _resolve_env_parent_cid()).strip()
     launch_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     rec: dict[str, Any] = {
         "status": "launched",
@@ -3778,7 +3873,111 @@ def _check_matching_done_sentinel_with_inbox(
     return done, reason
 
 
+_RECIPIENT_NOT_FOUND_RE = re.compile(r'recipient\s+"[^"]+"\s+not\s+found', re.IGNORECASE)
+
+
+def _detect_delivery_failure(cid: str, done_path: pathlib.Path | None = None) -> str | None:
+    """Detect transcript delivery failure (`recipient "..." not found`) or missing DONE.json."""
+    if cid:
+        brain_root = pathlib.Path.home() / ".gemini" / "antigravity" / "brain" / cid
+        transcript = brain_root / ".system_generated" / "logs" / "transcript.jsonl"
+        if transcript.is_file():
+            try:
+                size = transcript.stat().st_size
+                with open(transcript, "rb") as fh:
+                    if size > 65536:
+                        fh.seek(size - 65536)
+                    tail = fh.read().decode("utf-8", errors="ignore")
+                if _RECIPIENT_NOT_FOUND_RE.search(tail):
+                    return "recipient_not_found"
+            except OSError:
+                pass
+    if done_path is not None and not done_path.is_file():
+        return "missing_done_json"
+    return None
+
+
+def _watch_parent_cid(args: argparse.Namespace) -> int:
+    """Watch all active child conversations of --parent-cid without requiring a manifest."""
+    parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
+    _repo_root = str(getattr(args, "repo_root", "") or "").strip()
+    shifts_dir = pcp_engine.resolve_shifts_dir(
+        ws_root=pathlib.Path(_repo_root) if _repo_root else None,
+        explicit_shifts_dir=str(getattr(args, "shifts_dir", "") or "") or None,
+    )
+    poll_interval = float(getattr(args, "poll_interval", 15.0) or 15.0)
+    max_wait = float(getattr(args, "max_wait", 300.0) or 300.0)
+    deadline = time.monotonic() + max(0.0, max_wait)
+
+    def _load_children() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if shifts_dir is None or not shifts_dir.is_dir():
+            return out
+        for p in shifts_dir.glob("*.json"):
+            data = _read_json_dict_quiet(p)
+            if not data:
+                continue
+            if data.get("retired") is True or data.get("active") is False:
+                continue
+            if str(data.get("parent_conversation_id") or "").strip() == parent_cid:
+                out.append(data)
+        return out
+
+    children = _load_children()
+    if not children:
+        print(json.dumps({"event": "NO_ACTIVE_CHILDREN", "parent_cid": parent_cid}), flush=True)
+        return 0
+
+    while True:
+        children = _load_children()
+        all_done = True
+        for card in children:
+            cid = str(card.get("conversation_id") or "").strip()
+            slot = str(card.get("slot") or cid).strip()
+            done_str = str(card.get("done_sentinel") or "").strip()
+            done_path = pathlib.Path(done_str) if done_str else None
+            if done_path is not None:
+                is_done, _ = _check_matching_done_sentinel(
+                    done_path,
+                    expected_cid=cid,
+                    expected_slot=slot,
+                )
+                if is_done:
+                    continue
+            all_done = False
+            try:
+                state = str(get_conv_state(cid) or "")
+            except Exception:
+                state = ""
+            if "IDLE" in state.upper():
+                failure = _detect_delivery_failure(cid, done_path)
+                if failure:
+                    print(
+                        json.dumps(
+                            {
+                                "event": "STALL_DELIVERY_FAILURE",
+                                "parent_cid": parent_cid,
+                                "child_cid": cid,
+                                "slot": slot,
+                                "state": state,
+                                "reason": failure,
+                            }
+                        ),
+                        flush=True,
+                    )
+                    return 1
+        if all_done:
+            print(json.dumps({"event": "ALL_DONE", "parent_cid": parent_cid, "count": len(children)}), flush=True)
+            return 0
+        if time.monotonic() >= deadline:
+            print(json.dumps({"event": "TIMEOUT", "parent_cid": parent_cid, "count": len(children)}), flush=True)
+            return 0
+        time.sleep(min(poll_interval, max(0.05, deadline - time.monotonic())))
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
+    if str(getattr(args, "parent_cid", "") or "").strip() and not str(getattr(args, "manifest", "") or "").strip():
+        return _watch_parent_cid(args)
     return org_bus_supervisor.cmd_watch(
         args,
         get_conv_state_fn=get_conv_state,
@@ -5421,6 +5620,7 @@ def main() -> int:
     p_launch.add_argument("--repo-root", default="")
     p_launch.add_argument("--shifts-dir", default="")
     p_launch.add_argument("--parent-cid", default="", help="Default parent conversation ID for manifest entries omitting parent_conversation_id")
+    p_launch.add_argument("--allow-unverified-parent", action="store_true", help="Skip fail-closed validation of explicit --parent-cid (for unit tests/offline bootstrapping)")
     p_launch.add_argument("--force-relaunch", action="store_true")
     p_launch.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
     p_launch.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after operator reassignment")
@@ -5440,6 +5640,7 @@ def main() -> int:
     p_one.add_argument("--level", default="", help="PCP level (L0|L1|L2|L3|worker); inferred from slot/tags if omitted")
     p_one.add_argument("--role", default="", help=f"PCP role ({'|'.join(COMPOSABLE_ROLES)}); inferred if omitted")
     p_one.add_argument("--parent-cid", default="", help="Parent conversation ID for shift card")
+    p_one.add_argument("--allow-unverified-parent", action="store_true", help="Skip fail-closed validation of explicit --parent-cid (for unit tests/offline bootstrapping)")
     p_one.add_argument("--child-manifest", default="", help="Child manifest path recorded in PCP shift card")
     p_one.add_argument("--handoff-file", default="", help="Incoming shift handoff path recorded in PCP shift card")
     p_one.add_argument("--epic", default="", help="GitHub Epic number recorded in PCP shift card")
@@ -5471,6 +5672,7 @@ def main() -> int:
     p_sniper.add_argument("--level", default="L2")
     p_sniper.add_argument("--role", default="builder")
     p_sniper.add_argument("--parent-cid", default="")
+    p_sniper.add_argument("--allow-unverified-parent", action="store_true", help="Skip fail-closed validation of explicit --parent-cid")
     p_sniper.add_argument("--child-manifest", default="")
     p_sniper.add_argument("--handoff-file", default="")
     p_sniper.add_argument("--epic", default="")
@@ -5510,6 +5712,7 @@ def main() -> int:
 
     p_watch = sub.add_parser("watch", allow_abbrev=False)
     org_bus_supervisor.add_watch_cli_args(p_watch)
+    p_watch.add_argument("--parent-cid", default="", help="Watch all active children of a parent conversation ID without a manifest")
     p_watch.add_argument("--timeout", dest="max_wait", type=float, default=argparse.SUPPRESS, help="Alias for --max-wait")
     p_watch.set_defaults(func=cmd_watch)
 

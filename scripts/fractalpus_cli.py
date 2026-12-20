@@ -4070,6 +4070,8 @@ _PASSTHROUGH_DISPATCH = {
     "crosscheck": _dispatch_crosscheck,
     "vitals": _dispatch_vitals,
     "shadow-rsi": lambda argv: cmd_shadow_rsi(argparse.Namespace(shadow_rsi_args=argv)),
+    "experiment-scientist": lambda argv: cmd_experiment_scientist(argparse.Namespace(experiment_scientist_args=argv)),
+    "topology": lambda argv: cmd_topology(argparse.Namespace(topology_args=argv)),
 }
 
 
@@ -4110,6 +4112,35 @@ def cmd_shadow_rsi(args: argparse.Namespace) -> int:
     from fractalpus.shadow_rsi_daemon import main as shadow_rsi_main
 
     return int(shadow_rsi_main(list(getattr(args, "shadow_rsi_args", []) or [])))
+
+
+def cmd_experiment_scientist(args: argparse.Namespace) -> int:
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    forwarded = list(getattr(args, "experiment_scientist_args", []) or [])
+    from fractalpus.experiment_scientist import main as experiment_scientist_main
+
+    if "--self-test" in forwarded:
+        print(json.dumps({"ok": True, "module": "fractalpus.experiment_scientist", "callable": callable(experiment_scientist_main)}))
+        return 0
+    try:
+        return _normalize_exit_code(experiment_scientist_main(forwarded))
+    except SystemExit as exc:
+        return _normalize_exit_code(exc.code)
+
+
+def cmd_topology(args: argparse.Namespace) -> int:
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    forwarded = list(getattr(args, "topology_args", []) or [])
+    from fractalpus.topology_router import main as topology_main
+
+    try:
+        return _normalize_exit_code(topology_main(forwarded))
+    except SystemExit as exc:
+        return _normalize_exit_code(exc.code)
 
 
 def cmd_quorum(args: argparse.Namespace) -> int:
@@ -5923,6 +5954,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_shadow_rsi.add_argument("shadow_rsi_args", nargs=argparse.REMAINDER)
     p_shadow_rsi.set_defaults(func=cmd_shadow_rsi)
 
+    p_experiment_scientist = sub.add_parser("experiment-scientist", add_help=False, help="Forward commands to fractalpus.experiment_scientist.")
+    p_experiment_scientist.add_argument("experiment_scientist_args", nargs=argparse.REMAINDER)
+    p_experiment_scientist.set_defaults(func=cmd_experiment_scientist)
+
+    p_topology = sub.add_parser("topology", add_help=False, help="Forward commands to fractalpus.topology_router.")
+    p_topology.add_argument("topology_args", nargs=argparse.REMAINDER)
+    p_topology.set_defaults(func=cmd_topology)
+
     return parser
 
 
@@ -5932,6 +5971,8 @@ def main(argv: list[str] | None = None) -> int:
         return _PASSTHROUGH_DISPATCH[raw_argv[0]](raw_argv[1:])
     if len(raw_argv) >= 2 and raw_argv[0] == "cul" and raw_argv[1] == "cockpit-qa":
         return cmd_cul_cockpit_qa(argparse.Namespace(cockpit_qa_args=raw_argv[2:]))
+    if len(raw_argv) >= 2 and raw_argv[0] == "script" and not raw_argv[1].startswith("-"):
+        return cmd_script(argparse.Namespace(script_command=raw_argv[1], script_args=raw_argv[2:]))
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     return int(args.func(args))

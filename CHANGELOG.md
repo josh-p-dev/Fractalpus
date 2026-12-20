@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-20
+
+Minor release ("The Agent-Native Control Plane") shipping **11 PRs (`#450`–`#461`)** since `v1.8.0`: durable SQLite-WAL budget ledgers & 3-class circuit breakers, bare-metal incremental AST call graphs & BM25F clarity search, immutable world-physics governance contracts, zero-stealth CUL `ElementStore`/`NativeBridge`, pure `RoleOverlay` & `O(1)`-delta bounded memory rollups, a zero-bloat localhost live SSE Swarm Cockpit, live self-hosting dogfood wiring of all 6 `v1.8.0` engines, and 4-generation `FractalWire`.
+
+### Added
+- **Durable SQLite-WAL `BudgetLedger` & 3-Class Circuit Breakers (`#458`, `#413`, `M-3`):** Added `Reserve -> Commit / Rollback` ledger and lock-safe `TRANSIENT` / `RATE_LIMIT` / `PERMANENT` circuit breakers.
+- **Incremental AST Call Graph, BM25F Clarity Search, Symbol Guard & Fact Cards (`#459`, `#414`, `C-2`):** Added `repo_graph.py`, BM25F + `sqrt(gap_top2)` clarity index, `<15ms` pre-edit `symbol_guard.py` (`6.593ms` warm median), and grounded `fact_card.py`.
+- **World-Physics Governance Contract & Pivot FSM (`#452`, `#415`, `F-3`):** Added immutable `OrgPhysicsContract` vs mutable `OrgRuntimeBounds`, overwrite-proof `PivotController` FSM, diverse `QuorumBallot`, non-bypassable `PolicyGate`, and `CalibrationStore`.
+- **CUL `ElementStore`, `NativeBridge`, `PoolScheduler` & `CulModalityRouter` (`#456`, `#416`, `B-3`):** Added authorized, zero-stealth SQLite-WAL FTS5/BM25F `ElementStore`, framed stdio `NativeBridge`, tier-isolated `PoolScheduler`, and `CulModalityRouter` (`0 SQLITE_BUSY`, p99 `0.919ms`).
+- **Pure `RoleOverlay`, `O(1)`-Delta `MemoryRollup`, LOO `BaselineScorer` & `BlindExcerpt` (`#454`, `#417`, `G-3`):** Added bounded memory rollups, leave-one-out scoring, and evidence-safe blind excerpts.
+- **Zero-Bloat Localhost Live SSE Swarm Cockpit & Warm-Up Adaptive RSI Anomaly Detector (`#461`, `#418`, `A-2`):** Added `7,678 B` gzipped UI, loopback-only HTTP/SSE, snapshot-backed rollback, and `1.016ms` p95 at 100k events.
+- **Active Executable Tablets (`C5` + BOED EIG) Harness (`#450`, `#419`, `J-3`):** Added harness and honest `NEGATIVE` live trial (`1/24=4.17%`, Double Premature Closure + `6/12` budget cannibalization discovery).
+- **Live Self-Hosting Dogfood Loop (`#457`, `#440`, `A-3`):** Wired all 6 `v1.8.0` engines + `1.093ms` fail-open telemetry/graveyard hook (`6/6` stages `ok`, `live_verified: true`).
+- **4-Generation `FractalWire` (`FWP`) & 5-Arm Benchmark (`#460`, `#447`, `C-3`):** Added `!FWP1`/`!FWP1T`/`!FWP3`, `SidecarDecoderSentinel` + `SpookyAlert`, `ConceptRegistry`, `EventSubscriptionBus`, `wire_lexicon_guard.py`, and honest 5-arm deterministic benchmark (`C3` Gen 3/4 `+90.4%` primed vs `B1` Compact JSON `+31.3%` vs Gen-2 `C1`/`C2` losing under codebook/retry tax, `live_llm_mode=false`).
+
+### Fixed
+- **Consumer UX, Board Audit, Cognitive Profiler/JIT Polish & Dynamic `__version__` (`#455`, `#420`, `D-2`):** Cleared `fractalpus board audit` (`0 P0`, `0 mega_epic_orphan`) and switched version reporting to dynamic `__version__`.
+- **Vitals Retired-Card Filtering & Newest-First `PortableAstraReceipt` Discovery (`#453`, `#451`):** Updated `org_vitals.py` to clear `SUBSYSTEM_DORMANT` and `HOLLOW_TELEPHONE_CHAIN`.
+
+### Honesty Ladder (`v1.8.0` Wave 16 + `v1.9.0` Wave 17)
+- `A-3` (`#457`): `live_verified: true` (`6/6` stages `ok`, `1.093ms` fail-open hook).
+- `J-3` (`#450`): `NEGATIVE` live trial (`1/24=4.17%`; exposed Double Premature Closure + `6/12` budget cannibalization).
+- `C-3` (`#460`): `unit_verified` deterministic benchmark (`live_llm_mode=false`; Gen 3/4 `+90.4%` primed vs `B1` `+31.3%`; Gen-2 `C1`/`C2` lost under codebook/retry tax).
+- Wave 16 Core (`#382`, `#390`, `#391`, `#407`, `#408`, `#410`, `#411`, `#412`): `unit_verified` in `v1.8.0`, wired for live self-hosting in `A-3` (`#457`).
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `1.8.0` to `1.9.0` in `pyproject.toml`, `plugin.json`, docs, and tests.
+
 ## [1.8.0] - 2026-12-20
 
 Minor release shipping Wave 15 + Wave 16 Core autonomous evolution, isolated multi-agent CUL pool, modality routing & WAL skill compiler, stigmergic blackboard & bi-temporal graveyard, BOED active-inference loop, and organizational/isomorphism benchmarks.

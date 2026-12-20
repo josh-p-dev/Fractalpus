@@ -347,7 +347,7 @@ _BENCHMARK_CASES: list[tuple[str, str, str, str]] = [
     ("flake_runner_latency", "ci/build", "FAILURE", "fatal: unable to access 'https://github.com/': OpenSSL SSL_read: Connection reset by peer"),
     ("flake_runner_latency", "ci/lint", "FAILURE", "HTTP 503 Service Unavailable - API rate limit exceeded on runner"),
     ("public_hygiene", "public-hygiene", "FAILURE", "python scripts/check_public_hygiene.py\nERROR: leaked username in docs/guide.md:14"),
-    ("public_hygiene", "ci/hygiene", "FAILURE", "check_public_hygiene.py failed: leaked path /home/runner/work/secret_dir in src/app.py:8"),
+    ("public_hygiene", "ci/hygiene", "FAILURE", "check_public_hygiene.py failed: leaked path /opt/runner/work/secret_dir in src/app.py:8"),
     ("public_hygiene", "ci/parity", "FAILURE", "Version/schema parity mismatch between package.json and fractalpus.config.json"),
     ("borax_p0_stub", "borax-audit", "FAILURE", "python scripts/borax_stub_audit.py\nP0 stub alarm in scripts/new_mod.py:42"),
     ("borax_p0_stub", "ci/unit", "FAILURE", 'File "scripts/engine.py", line 88, in run\n    raise NotImplementedError("TODO stub")'),

@@ -1,0 +1,1219 @@
+"""Pure-stdlib SQLite FTS5 repository code graph with incremental updates and BM25F search.
+
+Stores index data under ``<repo_root>/.ops/cache/code_graph.db`` by default.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+from collections import deque
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+from typing import Iterable
+
+IGNORED_DIRS: frozenset[str] = frozenset(
+    {".git", ".ops", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
+)
+
+_THRESHOLD_KEYWORDS: tuple[str, ...] = (
+    "threshold",
+    "cutoff",
+    "epsilon",
+    "margin",
+    "min_score",
+    "confidence_min",
+    "gate",
+)
+_LIMIT_KEYWORDS: tuple[str, ...] = (
+    "limit",
+    "max_",
+    "min_",
+    "cap",
+    "budget",
+    "timeout",
+    "retries",
+    "depth",
+    "quota",
+    "ttl",
+)
+_CONFIG_KEYWORDS: tuple[str, ...] = (
+    "config",
+    "cfg",
+    "setting",
+    "option",
+    "default",
+    "env",
+    "flag",
+    "param",
+    "schema",
+)
+_MODEL_KEYWORDS: tuple[str, ...] = (
+    "model",
+    "llm",
+    "tier",
+    "embed",
+    "token",
+    "prompt",
+    "weight",
+    "bm25",
+    "rank",
+    "score",
+)
+
+_CONST_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_MAX_SIGNATURE_LEN = 160
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    """Single ranked symbol match returned by :meth:`RepoGraph.search_bm25f`."""
+
+    qual_id: str
+    bm25_raw: float
+    normalized: float
+    gap_top2: float
+    confidence: float
+    rel_path: str = ""
+    name: str = ""
+    kind: str = ""
+    line: int = 0
+    clarity: float = 0.0
+
+
+@dataclass(frozen=True)
+class _ParsedSymbol:
+    qual_id: str
+    rel_path: str
+    name: str
+    kind: str
+    line: int
+    end_line: int
+    ast_hash: str
+    signature: str
+    semantic_role: str
+
+
+@dataclass(frozen=True)
+class _RawEdge:
+    from_qual: str
+    to_name: str
+    kind: str
+    line: int
+
+
+@dataclass(frozen=True)
+class _ParsedFile:
+    rel_path: str
+    mtime_ns: int
+    content_sha256: str
+    ast_sha256: str
+    symbols: tuple[_ParsedSymbol, ...]
+    edges: tuple[_RawEdge, ...]
+    import_aliases: dict[str, dict[str, tuple[str, str]]]  # scope_qual -> {local_name: (raw_target, kind)}
+
+
+def classify_semantic_role(name: str, kind: str = "") -> str:
+    """Classify a symbol name into the 5-value semantic role taxonomy."""
+    del kind  # reserved for signature compatibility with sibling modules
+    lower = name.lower()
+    if any(kw in lower for kw in _THRESHOLD_KEYWORDS):
+        return "threshold"
+    if any(kw in lower for kw in _LIMIT_KEYWORDS):
+        return "limit"
+    if any(kw in lower for kw in _CONFIG_KEYWORDS):
+        return "config"
+    if any(kw in lower for kw in _MODEL_KEYWORDS):
+        return "model"
+    return "internal"
+
+
+def compute_ast_sha256(node: ast.AST) -> str:
+    """Return canonical SHA-256 hex digest of an AST node dump."""
+    dumped = ast.dump(node, annotate_fields=True, include_attributes=False)
+    return hashlib.sha256(dumped.encode("utf-8")).hexdigest()
+
+
+def _truncate(text: str, limit: int = _MAX_SIGNATURE_LEN) -> str:
+    single_line = " ".join(text.split())
+    if len(single_line) <= limit:
+        return single_line
+    return single_line[: limit - 3] + "..."
+
+
+def _safe_unparse(node: ast.AST | None) -> str:
+    if node is None:
+        return ""
+    try:
+        return ast.unparse(node)
+    except Exception:
+        return ""
+
+
+def _func_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+    args_str = _safe_unparse(node.args)
+    sig = f"{prefix} {node.name}({args_str})"
+    if node.returns is not None:
+        ret_str = _safe_unparse(node.returns)
+        if ret_str:
+            sig = f"{sig} -> {ret_str}"
+    return _truncate(sig)
+
+
+def _class_signature(node: ast.ClassDef) -> str:
+    if node.bases:
+        bases = ", ".join(_safe_unparse(b) for b in node.bases if _safe_unparse(b))
+        if bases:
+            return _truncate(f"class {node.name}({bases})")
+    return _truncate(f"class {node.name}")
+
+
+def _assign_signature(name: str, value: ast.AST | None, annotation: ast.AST | None) -> str:
+    parts = [name]
+    if annotation is not None:
+        ann = _safe_unparse(annotation)
+        if ann:
+            parts[0] = f"{name}: {ann}"
+    if value is not None:
+        val = _safe_unparse(value)
+        if val:
+            parts.append(f"= {val}")
+    return _truncate(" ".join(parts))
+
+
+def _iter_target_names(target: ast.AST) -> Iterable[str]:
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            yield from _iter_target_names(elt)
+
+
+def _callee_dotted_name(node: ast.AST) -> str | None:
+    parts: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return ".".join(parts)
+    return None
+
+
+def _collect_import_aliases_in_body(
+    nodes: Iterable[ast.AST],
+) -> dict[str, tuple[str, str]]:
+    """Collect import aliases within a scope in source order without descending into nested defs/classes."""
+    aliases: dict[str, tuple[str, str]] = {}
+    stack: list[ast.AST] = list(reversed(list(nodes)))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                aliases[local] = (alias.name, "module")
+        elif isinstance(node, ast.ImportFrom):
+            prefix = "." * node.level + (node.module or "")
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                if node.module:
+                    to_name = f"{prefix}.{alias.name}"
+                else:
+                    to_name = f"{prefix}{alias.name}"
+                aliases[local] = (to_name, "symbol_or_module")
+        else:
+            stack.extend(reversed(list(ast.iter_child_nodes(node))))
+    return aliases
+
+
+def _collect_scoped_import_aliases(
+    tree: ast.Module,
+    rel_path: str,
+) -> dict[str, dict[str, tuple[str, str]]]:
+    """Collect import aliases keyed by scope qual_id."""
+    scoped: dict[str, dict[str, tuple[str, str]]] = {}
+    mod_aliases = _collect_import_aliases_in_body(tree.body)
+    if mod_aliases:
+        scoped[f"{rel_path}::<module>"] = mod_aliases
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_aliases = _collect_import_aliases_in_body(node.body)
+            if fn_aliases:
+                scoped[f"{rel_path}::{node.name}"] = fn_aliases
+        elif isinstance(node, ast.ClassDef):
+            cls_aliases = _collect_import_aliases_in_body(node.body)
+            if cls_aliases:
+                scoped[f"{rel_path}::{node.name}"] = cls_aliases
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    m_aliases = _collect_import_aliases_in_body(item.body)
+                    if m_aliases:
+                        scoped[f"{rel_path}::{node.name}.{item.name}"] = m_aliases
+    return scoped
+
+
+def _collect_calls_in_body(
+    nodes: Iterable[ast.AST],
+    from_qual: str,
+    edges_out: list[_RawEdge],
+    seen: set[tuple[str, str, str, int]],
+) -> None:
+    """Walk statements inside a scope without descending into nested defs/classes."""
+    stack: list[ast.AST] = list(nodes)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Call):
+            dotted = _callee_dotted_name(node.func)
+            if dotted:
+                key = (from_qual, dotted, "call", getattr(node, "lineno", 1))
+                if key not in seen:
+                    seen.add(key)
+                    edges_out.append(_RawEdge(*key))
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _collect_imports_in_body(
+    nodes: Iterable[ast.AST],
+    from_qual: str,
+    edges_out: list[_RawEdge],
+    seen: set[tuple[str, str, str, int]],
+) -> None:
+    """Walk statements inside a scope for imports without descending into nested defs/classes."""
+    stack: list[ast.AST] = list(nodes)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Import):
+            lineno = getattr(node, "lineno", 1)
+            for alias in node.names:
+                key = (from_qual, alias.name, "import", lineno)
+                if key not in seen:
+                    seen.add(key)
+                    edges_out.append(_RawEdge(*key))
+        elif isinstance(node, ast.ImportFrom):
+            lineno = getattr(node, "lineno", 1)
+            prefix = "." * node.level + (node.module or "")
+            for alias in node.names:
+                if alias.name == "*":
+                    to_name = prefix
+                elif node.module:
+                    to_name = f"{prefix}.{alias.name}"
+                else:
+                    to_name = f"{prefix}{alias.name}"
+                if to_name:
+                    key = (from_qual, to_name, "import", lineno)
+                    if key not in seen:
+                        seen.add(key)
+                        edges_out.append(_RawEdge(*key))
+        else:
+            stack.extend(ast.iter_child_nodes(node))
+
+
+def _parse_python_file(full_path: Path, rel_path: str) -> _ParsedFile | None:
+    """Parse a Python source file into symbols, raw edges, and metadata."""
+    try:
+        stat = full_path.stat()
+        raw_bytes = full_path.read_bytes()
+        source = raw_bytes.decode("utf-8")
+        tree = ast.parse(source, filename=rel_path)
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return None
+
+    content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    ast_sha256 = compute_ast_sha256(tree)
+    module_qual = f"{rel_path}::<module>"
+
+    symbols: list[_ParsedSymbol] = []
+    edges: list[_RawEdge] = []
+    seen_edges: set[tuple[str, str, str, int]] = set()
+    seen_symbols: set[str] = set()
+
+    def add_symbol(
+        qual_id: str,
+        name: str,
+        kind: str,
+        node: ast.AST,
+        signature: str,
+    ) -> None:
+        if qual_id in seen_symbols:
+            return
+        seen_symbols.add(qual_id)
+        line = getattr(node, "lineno", 1)
+        end_line = getattr(node, "end_lineno", None) or line
+        symbols.append(
+            _ParsedSymbol(
+                qual_id=qual_id,
+                rel_path=rel_path,
+                name=name,
+                kind=kind,
+                line=line,
+                end_line=end_line,
+                ast_hash=compute_ast_sha256(node),
+                signature=signature,
+                semantic_role=classify_semantic_role(name, kind),
+            )
+        )
+
+    _collect_imports_in_body(tree.body, module_qual, edges, seen_edges)
+    _collect_calls_in_body(tree.body, module_qual, edges, seen_edges)
+
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            qual_id = f"{rel_path}::{node.name}"
+            add_symbol(qual_id, node.name, "function", node, _func_signature(node))
+            _collect_imports_in_body(node.body, qual_id, edges, seen_edges)
+            _collect_calls_in_body(node.body, qual_id, edges, seen_edges)
+        elif isinstance(node, ast.AsyncFunctionDef):
+            qual_id = f"{rel_path}::{node.name}"
+            add_symbol(qual_id, node.name, "async_function", node, _func_signature(node))
+            _collect_imports_in_body(node.body, qual_id, edges, seen_edges)
+            _collect_calls_in_body(node.body, qual_id, edges, seen_edges)
+        elif isinstance(node, ast.ClassDef):
+            cls_qual = f"{rel_path}::{node.name}"
+            add_symbol(cls_qual, node.name, "class", node, _class_signature(node))
+            _collect_imports_in_body(node.body, cls_qual, edges, seen_edges)
+            _collect_calls_in_body(node.body, cls_qual, edges, seen_edges)
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef):
+                    m_qual = f"{rel_path}::{node.name}.{item.name}"
+                    add_symbol(m_qual, item.name, "method", item, _func_signature(item))
+                    _collect_imports_in_body(item.body, m_qual, edges, seen_edges)
+                    _collect_calls_in_body(item.body, m_qual, edges, seen_edges)
+                elif isinstance(item, ast.AsyncFunctionDef):
+                    m_qual = f"{rel_path}::{node.name}.{item.name}"
+                    add_symbol(m_qual, item.name, "async_method", item, _func_signature(item))
+                    _collect_imports_in_body(item.body, m_qual, edges, seen_edges)
+                    _collect_calls_in_body(item.body, m_qual, edges, seen_edges)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                for name in _iter_target_names(target):
+                    if name.startswith("__") and name.endswith("__"):
+                        continue
+                    kind = "constant" if _CONST_RE.fullmatch(name) else "variable"
+                    qual_id = f"{rel_path}::{name}"
+                    add_symbol(qual_id, name, kind, node, _assign_signature(name, node.value, None))
+        elif isinstance(node, ast.AnnAssign):
+            for name in _iter_target_names(node.target):
+                if name.startswith("__") and name.endswith("__"):
+                    continue
+                kind = "constant" if _CONST_RE.fullmatch(name) else "variable"
+                qual_id = f"{rel_path}::{name}"
+                add_symbol(
+                    qual_id,
+                    name,
+                    kind,
+                    node,
+                    _assign_signature(name, node.value, node.annotation),
+                )
+
+    edges.sort(key=lambda e: (e.from_qual, e.kind, e.line, e.to_name))
+    import_aliases = _collect_scoped_import_aliases(tree, rel_path)
+
+    return _ParsedFile(
+        rel_path=rel_path,
+        mtime_ns=stat.st_mtime_ns,
+        content_sha256=content_sha256,
+        ast_sha256=ast_sha256,
+        symbols=tuple(symbols),
+        edges=tuple(edges),
+        import_aliases=import_aliases,
+    )
+
+
+def _read_import_aliases_from_disk(
+    full_path: Path, rel_path: str
+) -> dict[str, dict[str, tuple[str, str]]]:
+    """Lightweight AST read to recover scoped import aliases for call re-resolution."""
+    try:
+        source = full_path.read_bytes().decode("utf-8")
+        tree = ast.parse(source, filename=str(full_path))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return {}
+    return _collect_scoped_import_aliases(tree, rel_path)
+
+
+def _to_posix_rel(path: Path | str, repo_root: Path) -> str | None:
+    """Normalize a path to POSIX rel_path under repo_root, or None if outside/ignored."""
+    raw = Path(path)
+    if raw.is_absolute():
+        candidate = raw.resolve()
+    else:
+        candidate = (repo_root / raw).resolve()
+    try:
+        rel = candidate.relative_to(repo_root)
+    except ValueError:
+        return None
+    parts = rel.parts
+    if not parts:
+        return None
+    if any(part in IGNORED_DIRS for part in parts[:-1]):
+        return None
+    if parts[-1] in IGNORED_DIRS:
+        return None
+    return "/".join(parts)
+
+
+def _walk_python_files(repo_root: Path) -> list[str]:
+    """Return sorted POSIX relative paths for all Python files under repo_root."""
+    results: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        for fname in sorted(filenames):
+            if not fname.endswith(".py"):
+                continue
+            full = Path(dirpath) / fname
+            try:
+                rel = full.relative_to(repo_root)
+            except ValueError:
+                continue
+            results.append("/".join(rel.parts))
+    results.sort()
+    return results
+
+
+def _resolve_module_parts(
+    from_rel: str,
+    level: int,
+    parts: list[str],
+    file_set: set[str],
+) -> str | None:
+    """Resolve dotted module parts (with optional relative import level) to a rel_path."""
+    if level > 0:
+        from_parts = from_rel.split("/")
+        # Base directory is parent of from_rel; level=1 stays in that directory.
+        base_parts = from_parts[:-1]
+        up = level - 1
+        if up > len(base_parts):
+            return None
+        prefix_parts = base_parts[: len(base_parts) - up] if up > 0 else base_parts
+        target_parts = prefix_parts + parts
+    else:
+        target_parts = parts
+
+    if not target_parts:
+        return None
+
+    rel_py = "/".join(target_parts) + ".py"
+    if rel_py in file_set:
+        return rel_py
+    rel_init = "/".join(target_parts) + "/__init__.py"
+    if rel_init in file_set:
+        return rel_init
+    return None
+
+
+def _resolve_import_target(
+    from_rel: str,
+    to_name: str,
+    file_set: set[str],
+    symbols_by_file: dict[str, dict[str, str]],
+) -> str | None:
+    """Resolve an import target string to a file rel_path or file::symbol qual_id."""
+    if not to_name:
+        return None
+    stripped = to_name.lstrip(".")
+    level = len(to_name) - len(stripped)
+    parts = [p for p in stripped.split(".") if p]
+    if not parts:
+        return None
+
+    # 1. Whole target is a module (e.g. import a.b, from pkg import submod, from . import b)
+    mod_rel = _resolve_module_parts(from_rel, level, parts, file_set)
+    if mod_rel is not None:
+        return mod_rel
+
+    # 2. Target is module.symbol (e.g. from pkg.mod import func, from .mod import Cls)
+    if len(parts) >= 2:
+        parent_mod = _resolve_module_parts(from_rel, level, parts[:-1], file_set)
+        if parent_mod is not None:
+            sym_name = parts[-1]
+            sym_qual = symbols_by_file.get(parent_mod, {}).get(sym_name)
+            if sym_qual is not None:
+                return sym_qual
+            return parent_mod
+    elif level > 0:
+        # e.g. from . import sym_name (defined in __init__.py)
+        pkg_init = _resolve_module_parts(from_rel, level, [], file_set)
+        if pkg_init is not None:
+            sym_qual = symbols_by_file.get(pkg_init, {}).get(parts[0])
+            if sym_qual is not None:
+                return sym_qual
+
+    return None
+
+
+class RepoGraph:
+    """SQLite WAL + FTS5 BM25F code graph for Python repositories."""
+
+    def __init__(self, db_path: Path | str, repo_root: Path | str | None = None) -> None:
+        self.db_path = Path(db_path).resolve()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if repo_root is None:
+            if (
+                self.db_path.parent.name == "cache"
+                and self.db_path.parent.parent.name == ".ops"
+            ):
+                self.repo_root = self.db_path.parent.parent.parent.resolve()
+            else:
+                self.repo_root = self.db_path.parent.resolve()
+        else:
+            self.repo_root = Path(repo_root).resolve()
+
+        self._conn = sqlite3.connect(str(self.db_path))
+        try:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._init_schema()
+        except Exception:
+            self.close()
+            raise
+
+    @classmethod
+    def for_repo(cls, repo_root: Path | str) -> "RepoGraph":
+        """Open or create ``<repo_root>/.ops/cache/code_graph.db``."""
+        root = Path(repo_root).resolve()
+        db_path = root / ".ops" / "cache" / "code_graph.db"
+        return cls(db_path=db_path, repo_root=root)
+
+    def _init_schema(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS files (
+                rel_path TEXT PRIMARY KEY,
+                mtime_ns INTEGER NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                ast_sha256 TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS symbols (
+                qual_id TEXT PRIMARY KEY,
+                rel_path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                ast_hash TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                semantic_role TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS edges (
+                from_qual TEXT NOT NULL,
+                to_name TEXT NOT NULL,
+                to_qual TEXT,
+                kind TEXT NOT NULL,
+                line INTEGER NOT NULL,
+                resolved INTEGER NOT NULL
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
+                name,
+                rel_path,
+                signature,
+                kind,
+                tokenize="unicode61 tokenchars '_'"
+            );
+            """
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection."""
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None  # type: ignore[assignment]
+
+    def __enter__(self) -> "RepoGraph":
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def _delete_file_rows(self, rel_path: str) -> None:
+        cur = self._conn.cursor()
+        rowids = [
+            row[0]
+            for row in cur.execute(
+                "SELECT rowid FROM symbols WHERE rel_path = ?", (rel_path,)
+            ).fetchall()
+        ]
+        if rowids:
+            placeholders = ",".join("?" for _ in rowids)
+            cur.execute(
+                f"DELETE FROM symbols_fts WHERE rowid IN ({placeholders})", rowids
+            )
+        cur.execute("DELETE FROM symbols WHERE rel_path = ?", (rel_path,))
+        cur.execute("DELETE FROM files WHERE rel_path = ?", (rel_path,))
+        cur.execute(
+            "DELETE FROM edges WHERE instr(from_qual, ?) = 1",
+            (f"{rel_path}::",),
+        )
+
+    def _insert_parsed_file(self, parsed: _ParsedFile) -> None:
+        cur = self._conn.cursor()
+        cur.execute(
+            "INSERT INTO files (rel_path, mtime_ns, content_sha256, ast_sha256) VALUES (?, ?, ?, ?)",
+            (parsed.rel_path, parsed.mtime_ns, parsed.content_sha256, parsed.ast_sha256),
+        )
+        for sym in parsed.symbols:
+            cur.execute(
+                """
+                INSERT INTO symbols
+                    (qual_id, rel_path, name, kind, line, end_line, ast_hash, signature, semantic_role)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sym.qual_id,
+                    sym.rel_path,
+                    sym.name,
+                    sym.kind,
+                    sym.line,
+                    sym.end_line,
+                    sym.ast_hash,
+                    sym.signature,
+                    sym.semantic_role,
+                ),
+            )
+            rowid = cur.lastrowid
+            cur.execute(
+                "INSERT INTO symbols_fts (rowid, name, rel_path, signature, kind) VALUES (?, ?, ?, ?, ?)",
+                (rowid, sym.name, sym.rel_path, sym.signature, sym.kind),
+            )
+        for edge in parsed.edges:
+            cur.execute(
+                "INSERT INTO edges (from_qual, to_name, to_qual, kind, line, resolved) VALUES (?, ?, NULL, ?, ?, 0)",
+                (edge.from_qual, edge.to_name, edge.kind, edge.line),
+            )
+
+    def _load_resolution_index(
+        self,
+    ) -> tuple[set[str], dict[str, dict[str, str]], dict[str, str | None]]:
+        """Build file_set, symbols_by_file, and unique_symbol lookup from SQLite."""
+        cur = self._conn.cursor()
+        file_set = {row[0] for row in cur.execute("SELECT rel_path FROM files").fetchall()}
+        symbols_by_file: dict[str, dict[str, str]] = {}
+        name_counts: dict[str, list[str]] = {}
+        for qual_id, rel_path, name in cur.execute(
+            "SELECT qual_id, rel_path, name FROM symbols"
+        ).fetchall():
+            file_syms = symbols_by_file.setdefault(rel_path, {})
+            # Prefer top-level symbols over class methods for bare name lookup
+            sym_part = qual_id.split("::", 1)[1]
+            if "." not in sym_part or name not in file_syms:
+                file_syms[name] = qual_id
+            if "." in sym_part:
+                file_syms[sym_part] = qual_id
+            name_counts.setdefault(name, []).append(qual_id)
+        unique_symbols: dict[str, str | None] = {
+            name: (quals[0] if len(quals) == 1 else None)
+            for name, quals in name_counts.items()
+        }
+        return file_set, symbols_by_file, unique_symbols
+
+    def _resolve_single_edge(
+        self,
+        from_qual: str,
+        to_name: str,
+        kind: str,
+        file_set: set[str],
+        symbols_by_file: dict[str, dict[str, str]],
+        unique_symbols: dict[str, str | None],
+        import_aliases: dict[str, tuple[str, str]],
+        local_aliases: dict[str, tuple[str, str]] | None = None,
+    ) -> str | None:
+        from_rel = from_qual.split("::", 1)[0]
+        from_sym = from_qual.split("::", 1)[1] if "::" in from_qual else ""
+
+        if kind == "import":
+            return _resolve_import_target(from_rel, to_name, file_set, symbols_by_file)
+
+        # kind == "call"
+        parts = to_name.split(".")
+        first = parts[0]
+
+        def _resolve_alias_entry(alias_entry: tuple[str, str]) -> str | None:
+            raw_target, _alias_kind = alias_entry
+            if len(parts) == 1:
+                return _resolve_import_target(
+                    from_rel, raw_target, file_set, symbols_by_file
+                )
+            # e.g. import pkg.mod as m; m.foo() -> target pkg.mod.foo
+            combined = f"{raw_target}.{'.'.join(parts[1:])}"
+            resolved = _resolve_import_target(
+                from_rel, combined, file_set, symbols_by_file
+            )
+            if resolved is not None:
+                return resolved
+            # Fallback: resolve module itself if attr not indexed
+            mod_resolved = _resolve_import_target(
+                from_rel, raw_target, file_set, symbols_by_file
+            )
+            if mod_resolved is not None and "::" not in mod_resolved:
+                sym_qual = symbols_by_file.get(mod_resolved, {}).get(parts[1])
+                if sym_qual is not None:
+                    return sym_qual
+                return mod_resolved
+            return None
+
+        # 1. self.method / cls.method inside a class method
+        if first in ("self", "cls") and len(parts) == 2 and "." in from_sym:
+            cls_name = from_sym.split(".", 1)[0]
+            candidate = symbols_by_file.get(from_rel, {}).get(f"{cls_name}.{parts[1]}")
+            if candidate is not None:
+                return candidate
+
+        # 1b. Local import alias explicitly shadowing a same-file symbol
+        if local_aliases and first in local_aliases:
+            local_resolved = _resolve_alias_entry(local_aliases[first])
+            if local_resolved is not None:
+                return local_resolved
+
+        # 2. Same-file symbol (exact dotted Class.method or top-level name)
+        file_syms = symbols_by_file.get(from_rel, {})
+        if to_name in file_syms:
+            return file_syms[to_name]
+
+        # 3. Imported alias or module
+        alias_entry = import_aliases.get(first)
+        if alias_entry is not None:
+            resolved = _resolve_alias_entry(alias_entry)
+            if resolved is not None:
+                return resolved
+
+        # 4. Unique repo-wide symbol name (bare call only)
+        if len(parts) == 1:
+            unique_qual = unique_symbols.get(first)
+            if unique_qual is not None:
+                return unique_qual
+
+        return None
+
+    def _resolve_edges(
+        self,
+        alias_cache: dict[str, dict[str, dict[str, tuple[str, str]]]],
+        rowids_to_resolve: list[int] | None = None,
+    ) -> None:
+        file_set, symbols_by_file, unique_symbols = self._load_resolution_index()
+        cur = self._conn.cursor()
+
+        if rowids_to_resolve is None:
+            rows = cur.execute(
+                "SELECT rowid, from_qual, to_name, kind FROM edges"
+            ).fetchall()
+        elif not rowids_to_resolve:
+            return
+        else:
+            unique_ids = sorted(set(rowids_to_resolve))
+            rows = []
+            # Chunk to stay well under SQLite SQLITE_MAX_VARIABLE_NUMBER (999)
+            for idx in range(0, len(unique_ids), 500):
+                chunk = unique_ids[idx : idx + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(
+                    cur.execute(
+                        f"SELECT rowid, from_qual, to_name, kind FROM edges WHERE rowid IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                )
+
+        updates: list[tuple[str | None, int, int]] = []
+        for rowid, from_qual, to_name, kind in rows:
+            from_rel = from_qual.split("::", 1)[0]
+            if kind == "call" and from_rel not in alias_cache:
+                alias_cache[from_rel] = _read_import_aliases_from_disk(
+                    self.repo_root / from_rel, from_rel
+                )
+            scoped = alias_cache.get(from_rel, {})
+            module_qual = f"{from_rel}::<module>"
+            module_aliases = scoped.get(module_qual, {})
+            local_aliases = scoped.get(from_qual, {}) if from_qual != module_qual else {}
+            aliases = {**module_aliases, **local_aliases} if local_aliases else module_aliases
+            to_qual = self._resolve_single_edge(
+                from_qual,
+                to_name,
+                kind,
+                file_set,
+                symbols_by_file,
+                unique_symbols,
+                aliases,
+                local_aliases=local_aliases,
+            )
+            resolved = 1 if to_qual is not None else 0
+            updates.append((to_qual, resolved, rowid))
+
+        if updates:
+            cur.executemany(
+                "UPDATE edges SET to_qual = ?, resolved = ? WHERE rowid = ?",
+                updates,
+            )
+
+    def build(self, repo_root: Path | str | None = None) -> int:
+        """Clean rebuild of all Python files under ``repo_root``."""
+        root = Path(repo_root).resolve() if repo_root is not None else self.repo_root
+        self.repo_root = root
+
+        cur = self._conn.cursor()
+        cur.execute("DELETE FROM symbols_fts")
+        cur.execute("DELETE FROM edges")
+        cur.execute("DELETE FROM symbols")
+        cur.execute("DELETE FROM files")
+
+        alias_cache: dict[str, dict[str, dict[str, tuple[str, str]]]] = {}
+        parsed_count = 0
+        for rel_path in _walk_python_files(root):
+            parsed = _parse_python_file(root / rel_path, rel_path)
+            if parsed is None:
+                continue
+            self._insert_parsed_file(parsed)
+            alias_cache[rel_path] = parsed.import_aliases
+            parsed_count += 1
+
+        self._resolve_edges(alias_cache, rowids_to_resolve=None)
+        self._conn.commit()
+        return parsed_count
+
+    def update_incremental(
+        self,
+        changed_paths: Iterable[str | Path],
+        repo_root: Path | str | None = None,
+    ) -> int:
+        """Incrementally update modified, new, or deleted files and re-resolve touched edges."""
+        root = Path(repo_root).resolve() if repo_root is not None else self.repo_root
+        self.repo_root = root
+
+        normalized: list[str] = []
+        seen_norm: set[str] = set()
+        for raw_path in changed_paths:
+            rel = _to_posix_rel(raw_path, root)
+            if rel is None or not rel.endswith(".py") or rel in seen_norm:
+                continue
+            seen_norm.add(rel)
+            normalized.append(rel)
+
+        if not normalized:
+            return 0
+
+        cur = self._conn.cursor()
+        existing_meta = {
+            row[0]: (row[1], row[2])
+            for row in cur.execute(
+                "SELECT rel_path, mtime_ns, content_sha256 FROM files"
+            ).fetchall()
+        }
+
+        alias_cache: dict[str, dict[str, dict[str, tuple[str, str]]]] = {}
+        touched_files: set[str] = set()
+        changed_sym_names: set[str] = set()
+        changed_mod_stems: set[str] = set()
+        parsed_count = 0
+
+        for rel in normalized:
+            full = root / rel
+            if not full.is_file():
+                if rel in existing_meta:
+                    for (name,) in cur.execute(
+                        "SELECT name FROM symbols WHERE rel_path = ?", (rel,)
+                    ).fetchall():
+                        changed_sym_names.add(name)
+                    self._delete_file_rows(rel)
+                    touched_files.add(rel)
+                    changed_mod_stems.add(Path(rel).stem)
+                continue
+
+            try:
+                stat = full.stat()
+                raw_bytes = full.read_bytes()
+            except OSError:
+                continue
+
+            content_sha = hashlib.sha256(raw_bytes).hexdigest()
+            prev = existing_meta.get(rel)
+            if prev is not None and prev == (stat.st_mtime_ns, content_sha):
+                continue
+
+            # Collect old symbol names before deleting
+            for (name,) in cur.execute(
+                "SELECT name FROM symbols WHERE rel_path = ?", (rel,)
+            ).fetchall():
+                changed_sym_names.add(name)
+
+            self._delete_file_rows(rel)
+            parsed = _parse_python_file(full, rel)
+            if parsed is not None:
+                self._insert_parsed_file(parsed)
+                alias_cache[rel] = parsed.import_aliases
+                for sym in parsed.symbols:
+                    changed_sym_names.add(sym.name)
+                parsed_count += 1
+            touched_files.add(rel)
+            changed_mod_stems.add(Path(rel).stem)
+
+        if not touched_files:
+            return 0
+
+        # Collect rowids of all edges that could be affected by touched_files
+        rowids_to_resolve: set[int] = set()
+        affected_importers: set[str] = set()
+        all_edges = cur.execute(
+            "SELECT rowid, from_qual, to_name, to_qual, kind, resolved FROM edges"
+        ).fetchall()
+
+        for rowid, from_qual, to_name, to_qual, kind, resolved in all_edges:
+            from_rel = from_qual.split("::", 1)[0]
+            if from_rel in touched_files or resolved == 0:
+                rowids_to_resolve.add(rowid)
+                if kind == "import":
+                    affected_importers.add(from_rel)
+                continue
+            if to_qual is not None:
+                target_file = to_qual.split("::", 1)[0]
+                if target_file in touched_files:
+                    rowids_to_resolve.add(rowid)
+                    if kind == "import":
+                        affected_importers.add(from_rel)
+                    continue
+            # Also catch edges whose to_name references a changed module stem or symbol name
+            tokens = to_name.lstrip(".").split(".")
+            if any(tok in changed_mod_stems or tok in changed_sym_names for tok in tokens):
+                rowids_to_resolve.add(rowid)
+                if kind == "import":
+                    affected_importers.add(from_rel)
+
+        # If a file's import edge changed target, re-resolve its outgoing call edges too
+        if affected_importers:
+            for rowid, from_qual, _to_name, _to_qual, kind, _resolved in all_edges:
+                if kind == "call" and from_qual.split("::", 1)[0] in affected_importers:
+                    rowids_to_resolve.add(rowid)
+
+        self._resolve_edges(alias_cache, rowids_to_resolve=list(rowids_to_resolve))
+        self._conn.commit()
+        return parsed_count
+
+    def search_bm25f(self, query: str, limit: int = 10) -> list[SearchHit]:
+        """Search indexed symbols using weighted FTS5 BM25F with confidence scoring."""
+        tokens = _TOKEN_RE.findall(query)
+        if not tokens or limit <= 0:
+            return []
+
+        quoted = [f'"{tok}"' for tok in tokens]
+        sql = """
+            SELECT s.qual_id, s.rel_path, s.name, s.kind, s.line,
+                   bm25(symbols_fts, 10.0, 2.0, 3.0, 1.0) AS bm25_raw
+            FROM symbols_fts
+            JOIN symbols s ON s.rowid = symbols_fts.rowid
+            WHERE symbols_fts MATCH ?
+        """
+        cur = self._conn.cursor()
+        and_expr = " ".join(quoted)
+        rows = cur.execute(sql, (and_expr,)).fetchall()
+        if not rows and len(quoted) > 1:
+            or_expr = " OR ".join(quoted)
+            rows = cur.execute(sql, (or_expr,)).fetchall()
+        if not rows:
+            return []
+
+        query_lower = query.strip().lower()
+        scored: list[tuple[float, str, str, str, str, int, float]] = []
+        for qual_id, rel_path, name, kind, line, bm25_raw in rows:
+            raw_val = float(bm25_raw)
+            pos_score = max(1e-9, -raw_val)
+            if name.lower() == query_lower:
+                pos_score *= 1.03
+            if kind == "class":
+                pos_score *= 1.01
+            scored.append((pos_score, qual_id, rel_path, name, kind, int(line), raw_val))
+
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        top1_score = scored[0][0]
+        if len(scored) == 1:
+            gap_top2 = 1.0
+        else:
+            top2_score = scored[1][0]
+            gap_top2 = max(0.0, (top1_score - top2_score) / top1_score)
+
+        clarity = max(0.0, min(30.0, math.sqrt(gap_top2) * 40.0 - 8.0))
+        hits: list[SearchHit] = []
+        for boosted, qual_id, rel_path, name, kind, line, raw_val in scored[:limit]:
+            normalized = boosted / top1_score
+            confidence = round(min(100.0, normalized * 70.0 + clarity), 2)
+            hits.append(
+                SearchHit(
+                    qual_id=qual_id,
+                    bm25_raw=raw_val,
+                    normalized=normalized,
+                    gap_top2=gap_top2,
+                    confidence=confidence,
+                    rel_path=rel_path,
+                    name=name,
+                    kind=kind,
+                    line=line,
+                    clarity=clarity,
+                )
+            )
+        return hits
+
+    def _resolve_symbol_arg(self, sym: str) -> str:
+        cur = self._conn.cursor()
+        row = cur.execute(
+            "SELECT qual_id FROM symbols WHERE qual_id = ?", (sym,)
+        ).fetchone()
+        if row is not None:
+            return str(row[0])
+        matches = cur.execute(
+            "SELECT qual_id FROM symbols WHERE name = ?", (sym,)
+        ).fetchall()
+        if len(matches) == 1:
+            return str(matches[0][0])
+        return sym
+
+    def callers(self, sym: str) -> list[str]:
+        """Return sorted unique ``from_qual`` values of resolved edges targeting ``sym``."""
+        target = self._resolve_symbol_arg(sym)
+        rows = self._conn.execute(
+            "SELECT DISTINCT from_qual FROM edges WHERE resolved = 1 AND to_qual = ? ORDER BY from_qual",
+            (target,),
+        ).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def callees(self, sym: str) -> list[str]:
+        """Return sorted unique ``to_qual`` values of resolved edges originating from ``sym``."""
+        source = self._resolve_symbol_arg(sym)
+        rows = self._conn.execute(
+            "SELECT DISTINCT to_qual FROM edges WHERE resolved = 1 AND from_qual = ? AND to_qual IS NOT NULL ORDER BY to_qual",
+            (source,),
+        ).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def impact(self, rel_paths: Iterable[str | Path], max_depth: int = 3) -> set[str]:
+        """Compute transitive reverse-dependency file impact set up to ``max_depth`` hops."""
+        seeds: list[str] = []
+        visited: set[str] = set()
+        for raw_path in rel_paths:
+            rel = _to_posix_rel(raw_path, self.repo_root)
+            if rel is None:
+                fallback = str(raw_path).replace("\\", "/").lstrip("./")
+                if fallback:
+                    rel = fallback
+            if rel and rel not in visited:
+                visited.add(rel)
+                seeds.append(rel)
+
+        if not seeds or max_depth <= 0:
+            return visited
+
+        reverse_adj: dict[str, set[str]] = {}
+        rows = self._conn.execute(
+            "SELECT from_qual, to_qual FROM edges WHERE resolved = 1 AND kind IN ('call', 'import') AND to_qual IS NOT NULL"
+        ).fetchall()
+        for from_qual, to_qual in rows:
+            from_file = str(from_qual).split("::", 1)[0]
+            to_file = str(to_qual).split("::", 1)[0]
+            if from_file != to_file:
+                reverse_adj.setdefault(to_file, set()).add(from_file)
+
+        queue: deque[tuple[str, int]] = deque((s, 0) for s in seeds)
+        while queue:
+            current, depth = queue.popleft()
+            if depth >= max_depth:
+                continue
+            for dependent in sorted(reverse_adj.get(current, ())):
+                if dependent not in visited:
+                    visited.add(dependent)
+                    queue.append((dependent, depth + 1))
+
+        return visited
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Build and query the SQLite FTS5 repository code graph."
+    )
+    parser.add_argument("--repo", default=".", help="Repository root path (default: .)")
+    parser.add_argument(
+        "--db",
+        default=None,
+        help="Optional SQLite DB path (default: <repo>/.ops/cache/code_graph.db)",
+    )
+    parser.add_argument("--build", action="store_true", help="Perform a clean rebuild")
+    parser.add_argument("--search", default=None, help="BM25F symbol search query")
+    parser.add_argument(
+        "--impact",
+        nargs="+",
+        default=None,
+        help="Relative file paths for reverse-dependency impact",
+    )
+    parser.add_argument("--callers", default=None, help="List callers for symbol")
+    parser.add_argument("--callees", default=None, help="List callees for symbol")
+    parser.add_argument("--limit", type=int, default=10, help="Search result limit")
+    parser.add_argument("--max-depth", type=int, default=3, help="Impact BFS max depth")
+    parser.add_argument("--json", action="store_true", help="Output results as JSON")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for building and querying :class:`RepoGraph`."""
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+    repo_root = Path(args.repo).resolve()
+    graph = (
+        RepoGraph(args.db, repo_root=repo_root)
+        if args.db
+        else RepoGraph.for_repo(repo_root)
+    )
+    with graph:
+        output: dict[str, object] = {}
+        if args.build:
+            output["built_files"] = graph.build(repo_root)
+        if args.search is not None:
+            hits = graph.search_bm25f(args.search, limit=args.limit)
+            output["search"] = [
+                {
+                    "qual_id": h.qual_id,
+                    "bm25_raw": h.bm25_raw,
+                    "normalized": h.normalized,
+                    "gap_top2": h.gap_top2,
+                    "confidence": h.confidence,
+                    "rel_path": h.rel_path,
+                    "name": h.name,
+                    "kind": h.kind,
+                    "line": h.line,
+                    "clarity": h.clarity,
+                }
+                for h in hits
+            ]
+        if args.impact is not None:
+            output["impact"] = sorted(graph.impact(args.impact, max_depth=args.max_depth))
+        if args.callers is not None:
+            output["callers"] = graph.callers(args.callers)
+        if args.callees is not None:
+            output["callees"] = graph.callees(args.callees)
+
+        if not output:
+            parser.print_help()
+            return 1
+
+        if args.json:
+            print(json.dumps(output, indent=2))
+        else:
+            for key, val in output.items():
+                print(f"{key}: {val}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

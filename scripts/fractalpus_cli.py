@@ -1263,36 +1263,45 @@ def cmd_init(args: argparse.Namespace) -> int:
             print("error: repo profiler module (scripts/repo_profiler.py) is unavailable", file=sys.stderr)
             return 1
         auto_profile = profiler_mod.profile_repo(repo_dir)
-        mono = auto_profile.get("monorepo") if isinstance(auto_profile.get("monorepo"), dict) else {}
-        cmds = auto_profile.get("commands") if isinstance(auto_profile.get("commands"), dict) else {}
-        auto_summary = {
-            "primary_stack": str(auto_profile.get("primary_stack") or "Generic"),
-            "languages": list(auto_profile.get("languages") or []),
-            "frameworks": list(auto_profile.get("frameworks") or []),
-            "package_managers": list(auto_profile.get("package_managers") or []),
-            "commands": {
-                "build": list(cmds.get("build") or []),
-                "test": list(cmds.get("test") or []),
-                "lint": list(cmds.get("lint") or []),
-                "typecheck": list(cmds.get("typecheck") or []),
-            },
-            "monorepo": {
-                "is_monorepo": bool(mono.get("is_monorepo", False)),
-                "tool": str(mono.get("tool") or ""),
-                "workspaces": list(mono.get("workspaces") or []),
-            },
-        }
+        compact_fn = getattr(profiler_mod, "compact_profile_summary", None)
+        if callable(compact_fn):
+            auto_summary = compact_fn(auto_profile)
+        else:
+            mono = auto_profile.get("monorepo") if isinstance(auto_profile.get("monorepo"), dict) else {}
+            cmds = auto_profile.get("commands") if isinstance(auto_profile.get("commands"), dict) else {}
+            auto_summary = {
+                "primary_stack": str(auto_profile.get("primary_stack") or "Generic"),
+                "languages": list(auto_profile.get("languages") or []),
+                "frameworks": list(auto_profile.get("frameworks") or []),
+                "package_managers": list(auto_profile.get("package_managers") or []),
+                "commands": {
+                    "build": list(cmds.get("build") or []),
+                    "test": list(cmds.get("test") or []),
+                    "lint": list(cmds.get("lint") or []),
+                    "typecheck": list(cmds.get("typecheck") or []),
+                },
+                "monorepo": {
+                    "is_monorepo": bool(mono.get("is_monorepo", False)),
+                    "tool": str(mono.get("tool") or ""),
+                    "workspaces": list(mono.get("workspaces") or []),
+                },
+                "packages": list(auto_profile.get("packages") or []),
+                "risk_globs": list(auto_profile.get("risk_globs") or []),
+            }
 
     # 1. .ops/fractalpus.json (kept portable — never receives machine-local path overrides)
     cfg_target = ops_dir / "fractalpus.json"
     if preset_name:
         preset_path = _resolve_preset_path(plugin_root, preset_name)
-        cfg = _deep_merge(_load_base_config(plugin_root), _read_json(preset_path))
+        preset_data = _read_json(preset_path)
+        cfg = _deep_merge(_load_base_config(plugin_root), preset_data)
     else:
+        preset_data = {}
         cfg = _load_base_config(plugin_root)
 
     existing_cfg: dict[str, Any] | None = None
     existing_gh: dict[str, Any] = {}
+    existing_mt: dict[str, Any] = {}
     auto_detected_applied = False
 
     if args.force or not cfg_target.is_file():
@@ -1306,8 +1315,42 @@ def cmd_init(args: argparse.Namespace) -> int:
                     existing_cfg = loaded_existing
                     if isinstance(existing_cfg.get("github"), dict):
                         existing_gh = existing_cfg["github"]
+                    if isinstance(existing_cfg.get("merge_train"), dict):
+                        existing_mt = existing_cfg["merge_train"]
                     cfg = _deep_merge(cfg, existing_cfg)
             cfg["repo_profile"] = auto_summary
+
+            # Wire merge_train.default_test_cmd and merge_train.high_risk_globs from auto_profile
+            mt_section = cfg.get("merge_train")
+            if not isinstance(mt_section, dict):
+                mt_section = dict(_FALLBACK_DEFAULT_CONFIG.get("merge_train", {}))
+            else:
+                mt_section = dict(mt_section)
+            prof_cmds = auto_profile.get("commands") if isinstance(auto_profile, dict) and isinstance(auto_profile.get("commands"), dict) else {}
+            test_cmds = [str(c).strip() for c in (prof_cmds.get("test") or []) if str(c).strip()]
+            langs = set((auto_profile.get("languages") or []) if isinstance(auto_profile, dict) else [])
+            existing_test_cmd = existing_mt.get("default_test_cmd")
+            has_custom_test_cmd = (
+                existing_test_cmd is not None
+                and str(existing_test_cmd).strip() not in ("", "python -B -m pytest -q")
+            )
+            if not has_custom_test_cmd:
+                if test_cmds:
+                    mt_section["default_test_cmd"] = (
+                        test_cmds[0] if len(test_cmds) == 1 else " && ".join(test_cmds)
+                    )
+                elif "python" not in langs:
+                    mt_section["default_test_cmd"] = ""
+            prof_risk_globs = (auto_profile.get("risk_globs") or []) if isinstance(auto_profile, dict) else []
+            existing_risk_globs = existing_mt.get("high_risk_globs")
+            has_custom_risk_globs = (
+                isinstance(existing_risk_globs, list)
+                and len(existing_risk_globs) > 0
+                and not preset_name
+            )
+            if prof_risk_globs and not has_custom_risk_globs:
+                mt_section["high_risk_globs"] = list(prof_risk_globs)
+            cfg["merge_train"] = mt_section
 
         gh_section = cfg.get("github")
         if not isinstance(gh_section, dict):
@@ -1325,6 +1368,13 @@ def cmd_init(args: argparse.Namespace) -> int:
                     gh_section.setdefault(gh_flag, True)
                 elif gh_flag not in existing_gh:
                     gh_section[gh_flag] = True
+        elif not str(gh_section.get("repo") or "").strip():
+            # Local-first repo (no GitHub repo configured)
+            preset_gh = preset_data.get("github") if isinstance(preset_data.get("github"), dict) else {}
+            if "enforce_issue_binding" not in preset_gh and "enforce_issue_binding" not in existing_gh:
+                gh_section["enforce_issue_binding"] = False
+            if "require_sub_issues_per_wave" not in preset_gh and "require_sub_issues_per_wave" not in existing_gh:
+                gh_section["require_sub_issues_per_wave"] = False
         cfg["github"] = gh_section
 
         _atomic_write_json(cfg_target, cfg)
@@ -3536,8 +3586,140 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
         else:
             add_check(rel, "WARN", f"missing ({p})")
 
+    # 8. Detected repo toolchains (advisory PASS/WARN — never FAIL)
+    repo_profile_for_doctor: dict[str, Any] | None = None
+    if eff_cfg_for_checks is not None and isinstance(eff_cfg_for_checks.get("repo_profile"), dict):
+        repo_profile_for_doctor = eff_cfg_for_checks["repo_profile"]
+    else:
+        profiler_mod = _try_load_profiler_module()
+        if profiler_mod is not None and callable(getattr(profiler_mod, "profile_repo", None)):
+            try:
+                repo_profile_for_doctor = profiler_mod.profile_repo(repo_dir)
+            except Exception:
+                repo_profile_for_doctor = None
+
+    raw_cmds: list[str] = []
+    if isinstance(repo_profile_for_doctor, dict):
+        prof_cmds = repo_profile_for_doctor.get("commands")
+        if isinstance(prof_cmds, dict):
+            for key in ("test", "lint", "typecheck", "build"):
+                vals = prof_cmds.get(key)
+                if isinstance(vals, list):
+                    raw_cmds.extend(str(v).strip() for v in vals if str(v).strip())
+        pkgs = repo_profile_for_doctor.get("packages")
+        if isinstance(pkgs, list):
+            for pkg in pkgs:
+                if not isinstance(pkg, dict):
+                    continue
+                for val in pkg.values():
+                    if isinstance(val, str) and val.strip():
+                        raw_cmds.append(val.strip())
+                    elif isinstance(val, list):
+                        raw_cmds.extend(str(v).strip() for v in val if isinstance(v, str) and v.strip())
+
+    detected_bins_set: set[str] = set()
+    for cmd_str in raw_cmds:
+        s = cmd_str.strip()
+        if not s or s.startswith("(") or s.startswith("cd "):
+            continue
+        parts = s.split()
+        if not parts:
+            continue
+        head = parts[0]
+        if head in ("uv", "poetry") and len(parts) >= 2 and parts[1] == "run":
+            detected_bins_set.add(head)
+        else:
+            detected_bins_set.add(head)
+
+    detected_bins = sorted(detected_bins_set)
+    found_bins: list[str] = []
+    missing_bins: list[str] = []
+    for bin_name in detected_bins:
+        if bin_name.startswith("./") or bin_name.startswith(".\\"):
+            if (repo_dir / bin_name).is_file():
+                found_bins.append(bin_name)
+            else:
+                missing_bins.append(bin_name)
+        elif shutil.which(bin_name) is not None:
+            found_bins.append(bin_name)
+        else:
+            missing_bins.append(bin_name)
+
+    repo_toolchains_summary: dict[str, list[str]] = {
+        "detected": detected_bins,
+        "found": found_bins,
+        "missing": missing_bins,
+    }
+    if not detected_bins:
+        add_check("repo_toolchains", "PASS", "no repo toolchain commands detected")
+    elif not missing_bins:
+        add_check("repo_toolchains", "PASS", f"all detected toolchains available ({', '.join(found_bins)})")
+    else:
+        add_check(
+            "repo_toolchains",
+            "WARN",
+            f"missing optional toolchain(s): {', '.join(missing_bins)} (found: {', '.join(found_bins) or 'none'})",
+        )
+
+    # 9. Optional accelerators: JEV & Astra (advisory PASS/WARN — never FAIL, never leak secrets)
+    jev_status = "degraded_offline_safe"
+    jev_detail = "JEV_API_KEY not configured (offline-safe)"
+    jev_mod = _load_script_module("jev_adapter", plugin_root=plugin_root)
+    jev_key_present = False
+    if jev_mod is not None and callable(getattr(jev_mod, "resolve_api_key", None)):
+        try:
+            _jev_key, jev_src = jev_mod.resolve_api_key()
+            jev_key_present = bool(_jev_key)
+            if jev_key_present:
+                jev_detail = f"configured via {jev_src}"
+        except Exception:
+            jev_key_present = bool(os.environ.get("JEV_API_KEY", "").strip())
+            if jev_key_present:
+                jev_detail = "configured via env"
+    else:
+        jev_key_present = bool(os.environ.get("JEV_API_KEY", "").strip())
+        if jev_key_present:
+            jev_detail = "configured via env"
+    if jev_key_present:
+        jev_status = "ready"
+
+    astra_status = "degraded_offline_safe"
+    astra_detail = "codex executable not found (offline-safe)"
+    astra_mod = _load_script_module("invoke_astra_portable", plugin_root=plugin_root)
+    codex_found = False
+    if astra_mod is not None and callable(getattr(astra_mod, "discover_codex_exe", None)):
+        try:
+            codex_path = astra_mod.discover_codex_exe()
+            if codex_path:
+                codex_found = True
+                astra_detail = "codex executable available"
+        except Exception:
+            codex_found = False
+    else:
+        if shutil.which("codex") is not None:
+            codex_found = True
+            astra_detail = "codex executable available on PATH"
+    if codex_found:
+        astra_status = "ready"
+
+    accelerators_summary: dict[str, dict[str, str]] = {
+        "jev": {"status": jev_status, "detail": jev_detail},
+        "astra": {"status": astra_status, "detail": astra_detail},
+    }
+    accel_check_status = "PASS" if (jev_status == "ready" and astra_status == "ready") else "WARN"
+    add_check(
+        "accelerators",
+        accel_check_status,
+        f"jev={jev_status}, astra={astra_status} (optional; offline-safe)",
+    )
+
     has_fail = any(c["status"] == "FAIL" for c in checks)
-    return {"ok": not has_fail, "checks": checks}
+    return {
+        "ok": not has_fail,
+        "checks": checks,
+        "repo_toolchains": repo_toolchains_summary,
+        "accelerators": accelerators_summary,
+    }
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:

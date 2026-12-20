@@ -75,12 +75,25 @@ _PYTHON_FRAMEWORK_MAP: dict[str, str] = {
 }
 
 _JS_FRAMEWORK_MAP: dict[str, str] = {
+    "@biomejs/biome": "biome",
+    "@cloudflare/vitest-pool-workers": "cloudflare-workers",
+    "@cloudflare/workers-types": "cloudflare-workers",
     "@docusaurus/core": "docusaurus",
+    "@playwright/test": "playwright",
+    "@sveltejs/kit": "sveltekit",
+    "astro": "astro",
     "docusaurus": "docusaurus",
+    "eslint": "eslint",
+    "hono": "hono",
+    "jest": "jest",
+    "miniflare": "cloudflare-workers",
     "next": "nextjs",
+    "playwright": "playwright",
     "react": "react",
     "vite": "vite",
+    "vitest": "vitest",
     "vue": "vue",
+    "wrangler": "cloudflare-workers",
 }
 
 _ML_FRAMEWORKS: frozenset[str] = frozenset({
@@ -98,22 +111,45 @@ _DOCS_FRAMEWORKS: frozenset[str] = frozenset({
 })
 
 _FRAMEWORK_DISPLAY: dict[str, str] = {
+    "astro": "Astro",
+    "biome": "Biome",
+    "cloudflare-workers": "Cloudflare Workers",
     "django": "Django",
     "docusaurus": "Docusaurus",
+    "eslint": "ESLint",
     "fastapi": "FastAPI",
     "flask": "Flask",
+    "hono": "Hono",
     "jax": "JAX",
+    "jest": "Jest",
     "mkdocs": "MkDocs",
     "nextjs": "Next.js",
+    "playwright": "Playwright",
     "pytorch": "PyTorch",
     "react": "React",
     "scikit-learn": "scikit-learn",
     "sphinx": "Sphinx",
+    "sveltekit": "SvelteKit",
     "tensorflow": "TensorFlow",
     "transformers": "Transformers",
     "vite": "Vite",
+    "vitest": "Vitest",
     "vue": "Vue",
 }
+
+_WRANGLER_FILES: frozenset[str] = frozenset({"wrangler.toml", "wrangler.jsonc", "wrangler.json"})
+
+_MODERN_CONFIG_FRAMEWORK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^wrangler\.(?:toml|jsonc|json)$"), "cloudflare-workers"),
+    (re.compile(r"^astro\.config\.(?:js|mjs|cjs|ts)$"), "astro"),
+    (re.compile(r"^svelte\.config\.(?:js|mjs|cjs|ts)$"), "sveltekit"),
+    (re.compile(r"^vitest\.config\.(?:js|mjs|cjs|ts|mts|cts)$"), "vitest"),
+    (re.compile(r"^jest\.config\.(?:js|mjs|cjs|ts|mts|cts)$"), "jest"),
+    (re.compile(r"^playwright\.config\.(?:js|mjs|cjs|ts|mts|cts)$"), "playwright"),
+    (re.compile(r"^biome\.jsonc?$"), "biome"),
+    (re.compile(r"^eslint\.config\.(?:js|mjs|cjs|ts|mts|cts)$"), "eslint"),
+    (re.compile(r"^\.eslintrc"), "eslint"),
+)
 
 _TS_EXTS: frozenset[str] = frozenset({".ts", ".tsx", ".mts", ".cts"})
 _JS_EXTS: frozenset[str] = frozenset({".js", ".jsx", ".mjs", ".cjs"})
@@ -603,6 +639,377 @@ def _build_suggested_rules(
     return rules
 
 
+def _strip_jsonc_comments(text: str) -> str:
+    """Strip // and /* */ comments outside JSON strings (lightweight stdlib helper)."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    escaped = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _read_wrangler_name(pkg_dir: Path) -> str:
+    for fname in ("wrangler.toml", "wrangler.jsonc", "wrangler.json"):
+        fpath = pkg_dir / fname
+        if not fpath.is_file():
+            continue
+        if fname.endswith(".toml"):
+            data = _load_toml(fpath)
+            name = data.get("name")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+        else:
+            raw = _read_text_safe(fpath)
+            if not raw.strip():
+                continue
+            try:
+                data = json.loads(_strip_jsonc_comments(raw))
+                if isinstance(data, dict):
+                    name = data.get("name")
+                    if isinstance(name, str) and name.strip():
+                        return name.strip()
+            except (json.JSONDecodeError, ValueError):
+                continue
+    return ""
+
+
+def _parse_go_mod_name(path: Path) -> str:
+    for raw in _read_text_safe(path).splitlines():
+        line = raw.split("//", 1)[0].strip()
+        m = re.match(r"^module\s+(\S+)", line)
+        if m:
+            mod_path = m.group(1).strip().strip('"').strip("'")
+            if mod_path:
+                return mod_path.rsplit("/", 1)[-1]
+    return ""
+
+
+def _detect_modern_config_frameworks(filename: str) -> set[str]:
+    found: set[str] = set()
+    for pat, fw in _MODERN_CONFIG_FRAMEWORK_PATTERNS:
+        if pat.match(filename):
+            found.add(fw)
+    return found
+
+
+def _build_nested_js_cmds(
+    rel_dir: str,
+    js_pm: str,
+    scripts: dict[str, Any],
+    has_tsconfig: bool,
+) -> tuple[str, str, str, str]:
+    if js_pm == "pnpm":
+        flag = f"pnpm --dir {rel_dir}"
+        run_prefix = f"{flag} run"
+        tsc_fallback = f"{flag} exec tsc --noEmit"
+    elif js_pm == "yarn":
+        flag = f"yarn --cwd {rel_dir}"
+        run_prefix = flag
+        tsc_fallback = f"{flag} tsc --noEmit"
+    elif js_pm == "bun":
+        flag = f"bun --cwd {rel_dir}"
+        run_prefix = f"{flag} run"
+        tsc_fallback = f"{flag} tsc --noEmit"
+    else:
+        flag = f"npm --prefix {rel_dir}"
+        run_prefix = f"{flag} run"
+        tsc_fallback = f"{flag} exec -- tsc --noEmit"
+
+    test_cmd = f"{flag} test" if isinstance(scripts.get("test"), str) and scripts["test"].strip() else ""
+    lint_cmd = f"{run_prefix} lint" if isinstance(scripts.get("lint"), str) and scripts["lint"].strip() else ""
+    build_cmd = f"{run_prefix} build" if isinstance(scripts.get("build"), str) and scripts["build"].strip() else ""
+    typecheck_cmd = ""
+    for tc_key in ("typecheck", "type-check", "check-types"):
+        if isinstance(scripts.get(tc_key), str) and scripts[tc_key].strip():
+            typecheck_cmd = f"{run_prefix} {tc_key}"
+            break
+    if not typecheck_cmd and has_tsconfig:
+        typecheck_cmd = tsc_fallback
+    return test_cmd, lint_cmd, typecheck_cmd, build_cmd
+
+
+def _detect_nested_packages(
+    root: Path,
+    rel_files: list[str],
+    root_js_pm: str,
+) -> tuple[list[dict[str, str]], set[str], set[str], set[str]]:
+    """Scan nested manifests at depth 1..max_depth and return (packages, langs, pms, frameworks)."""
+    dir_files: dict[str, set[str]] = {}
+    for rel in rel_files:
+        if "/" not in rel:
+            continue
+        parent, fname = rel.rsplit("/", 1)
+        dir_files.setdefault(parent, set()).add(fname)
+
+    packages: list[dict[str, str]] = []
+    extra_langs: set[str] = set()
+    extra_pms: set[str] = set()
+    extra_fws: set[str] = set()
+
+    for rel_dir in sorted(dir_files):
+        files = dir_files[rel_dir]
+        pkg_dir = root / rel_dir
+        dir_base = rel_dir.rsplit("/", 1)[-1]
+        has_wrangler = bool(files & _WRANGLER_FILES)
+        if has_wrangler:
+            extra_fws.add("cloudflare-workers")
+
+        for fname in files:
+            extra_fws.update(_detect_modern_config_frameworks(fname))
+
+        has_pkg_json = "package.json" in files
+        if has_pkg_json:
+            pkg_json = _read_json_safe(pkg_dir / "package.json") or {}
+            raw_name = pkg_json.get("name")
+            name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else dir_base
+
+            all_deps: set[str] = set()
+            for dep_key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+                sec = pkg_json.get(dep_key)
+                if isinstance(sec, dict):
+                    all_deps.update(str(k).lower() for k in sec.keys())
+            for dep_name in all_deps:
+                mapped = _JS_FRAMEWORK_MAP.get(dep_name)
+                if mapped:
+                    extra_fws.add(mapped)
+
+            has_tsconfig = any(
+                f == "tsconfig.json" or (f.startswith("tsconfig.") and f.endswith(".json"))
+                for f in files
+            )
+            prefix = f"{rel_dir}/"
+            has_ts_under = any(
+                r.startswith(prefix) and Path(r).suffix.lower() in _TS_EXTS
+                for r in rel_files
+            )
+            lang = "typescript" if (has_tsconfig or has_ts_under or "typescript" in all_deps) else "javascript"
+
+            js_pm = ""
+            raw_pm = pkg_json.get("packageManager")
+            if isinstance(raw_pm, str):
+                pm_head = raw_pm.split("@", 1)[0].strip().lower()
+                if pm_head in ("pnpm", "yarn", "bun", "npm"):
+                    js_pm = pm_head
+            if not js_pm:
+                if "pnpm-lock.yaml" in files or "pnpm-workspace.yaml" in files:
+                    js_pm = "pnpm"
+                elif "yarn.lock" in files:
+                    js_pm = "yarn"
+                elif "bun.lockb" in files or "bun.lock" in files:
+                    js_pm = "bun"
+                elif "package-lock.json" in files:
+                    js_pm = "npm"
+                elif root_js_pm:
+                    js_pm = root_js_pm
+                else:
+                    js_pm = "npm"
+
+            scripts = pkg_json.get("scripts") if isinstance(pkg_json.get("scripts"), dict) else {}
+            test_cmd, lint_cmd, typecheck_cmd, build_cmd = _build_nested_js_cmds(
+                rel_dir, js_pm, scripts, has_tsconfig,
+            )
+            packages.append({
+                "name": name,
+                "path": rel_dir,
+                "language": lang,
+                "package_manager": js_pm,
+                "test_cmd": test_cmd,
+                "lint_cmd": lint_cmd,
+                "typecheck_cmd": typecheck_cmd,
+                "build_cmd": build_cmd,
+            })
+            extra_langs.add(lang)
+            extra_pms.add(js_pm)
+        elif has_wrangler:
+            # Standalone Cloudflare Workers package without package.json
+            w_name = _read_wrangler_name(pkg_dir) or dir_base
+            prefix = f"{rel_dir}/"
+            has_ts_under = any(
+                r.startswith(prefix) and Path(r).suffix.lower() in _TS_EXTS
+                for r in rel_files
+            )
+            lang = "typescript" if has_ts_under else "javascript"
+            js_pm = root_js_pm or "npm"
+            packages.append({
+                "name": w_name,
+                "path": rel_dir,
+                "language": lang,
+                "package_manager": js_pm,
+                "test_cmd": "",
+                "lint_cmd": "",
+                "typecheck_cmd": "",
+                "build_cmd": "",
+            })
+            extra_langs.add(lang)
+            extra_pms.add(js_pm)
+
+        if "Cargo.toml" in files:
+            cargo_data = _load_toml(pkg_dir / "Cargo.toml")
+            pkg_sec = cargo_data.get("package")
+            raw_name = pkg_sec.get("name") if isinstance(pkg_sec, dict) else None
+            name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else dir_base
+            manifest_path = f"{rel_dir}/Cargo.toml"
+            packages.append({
+                "name": name,
+                "path": rel_dir,
+                "language": "rust",
+                "package_manager": "cargo",
+                "test_cmd": f"cargo test --manifest-path {manifest_path}",
+                "lint_cmd": f"cargo clippy --manifest-path {manifest_path} --all-targets",
+                "typecheck_cmd": f"cargo check --manifest-path {manifest_path}",
+                "build_cmd": f"cargo build --manifest-path {manifest_path}",
+            })
+            extra_langs.add("rust")
+            extra_pms.add("cargo")
+
+        if "go.mod" in files:
+            name = _parse_go_mod_name(pkg_dir / "go.mod") or dir_base
+            packages.append({
+                "name": name,
+                "path": rel_dir,
+                "language": "go",
+                "package_manager": "go",
+                "test_cmd": f"go -C {rel_dir} test ./...",
+                "lint_cmd": f"go -C {rel_dir} vet ./...",
+                "typecheck_cmd": "",
+                "build_cmd": f"go -C {rel_dir} build ./...",
+            })
+            extra_langs.add("go")
+            extra_pms.add("go")
+
+        if "pyproject.toml" in files:
+            py_data = _load_toml(pkg_dir / "pyproject.toml")
+            proj_sec = py_data.get("project")
+            raw_name = proj_sec.get("name") if isinstance(proj_sec, dict) else None
+            name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else dir_base
+            py_deps = _collect_python_deps_from_pyproject(py_data)
+            py_tool = py_data.get("tool") if isinstance(py_data.get("tool"), dict) else {}
+            for dep in py_deps:
+                mapped = _PYTHON_FRAMEWORK_MAP.get(dep)
+                if mapped:
+                    extra_fws.add(mapped)
+
+            if "uv.lock" in files or "uv" in py_tool:
+                py_pm = "uv"
+                py_prefix = "uv run "
+            elif "poetry.lock" in files or "poetry" in py_tool:
+                py_pm = "poetry"
+                py_prefix = "poetry run "
+            else:
+                py_pm = "pip"
+                py_prefix = ""
+
+            prefix = f"{rel_dir}/"
+            has_py_tests_under = any(
+                r.startswith(prefix) and _PY_TEST_FILE_RE.match(r.rsplit("/", 1)[-1])
+                for r in rel_files
+            )
+            has_pytest = (
+                "pytest" in py_deps
+                or "pytest" in py_tool
+                or "pytest.ini" in files
+                or "conftest.py" in files
+                or has_py_tests_under
+            )
+            test_cmd = f"{py_prefix}pytest {rel_dir}" if has_pytest else ""
+            lint_cmd = (
+                f"{py_prefix}ruff check {rel_dir}"
+                if ("ruff" in py_deps or "ruff" in py_tool or "ruff.toml" in files or ".ruff.toml" in files)
+                else ""
+            )
+            if "mypy" in py_deps or "mypy" in py_tool or "mypy.ini" in files or ".mypy.ini" in files:
+                typecheck_cmd = f"{py_prefix}mypy {rel_dir}"
+            elif "pyright" in py_deps or "pyright" in py_tool or "pyrightconfig.json" in files:
+                typecheck_cmd = f"{py_prefix}pyright {rel_dir}"
+            else:
+                typecheck_cmd = ""
+
+            packages.append({
+                "name": name,
+                "path": rel_dir,
+                "language": "python",
+                "package_manager": py_pm,
+                "test_cmd": test_cmd,
+                "lint_cmd": lint_cmd,
+                "typecheck_cmd": typecheck_cmd,
+                "build_cmd": "",
+            })
+            extra_langs.add("python")
+            extra_pms.add(py_pm)
+
+    packages.sort(key=lambda p: (p["path"], p["language"], p["name"]))
+    return packages, extra_langs, extra_pms, extra_fws
+
+
+def _build_risk_globs(
+    rel_files: list[str],
+    frameworks: set[str],
+    root: Path | None = None,
+) -> list[str]:
+    globs: set[str] = {
+        "**/migrations/**",
+        "**/auth/**",
+        ".github/workflows/**",
+    }
+    basenames = {r.rsplit("/", 1)[-1] for r in rel_files}
+    if "cloudflare-workers" in frameworks or bool(basenames & _WRANGLER_FILES):
+        globs.update({"wrangler.*", "**/wrangler.*"})
+    if "package.json" in basenames:
+        globs.update({"package.json", "**/package.json"})
+    if "Cargo.toml" in basenames:
+        globs.update({"Cargo.toml", "**/Cargo.toml"})
+    if "go.mod" in basenames:
+        globs.update({"go.mod", "**/go.mod"})
+    if "pyproject.toml" in basenames:
+        globs.update({"pyproject.toml", "**/pyproject.toml"})
+    if root is not None:
+        if (root / "hooks").is_dir():
+            globs.add("hooks/**")
+        if (root / "contract.sha256").is_file():
+            globs.add("contract.sha256")
+        for rel in (
+            "scripts/fractalpus_cli.py",
+            "scripts/org_bus.py",
+            "scripts/config_loader.py",
+            "scripts/pcp_engine.py",
+            "scripts/invoke_astra_portable.py",
+            "scripts/merge_train.py",
+            "scripts/rsi_propose.py",
+        ):
+            if (root / rel).is_file():
+                globs.add(rel)
+    return sorted(globs)
+
+
 def profile_repo(repo_root: str | Path, *, max_depth: int = 3) -> dict[str, Any]:
     """Profile a repository directory using pure stdlib inspection.
 
@@ -844,6 +1251,7 @@ def profile_repo(repo_root: str | Path, *, max_depth: int = 3) -> dict[str, Any]
             cmds_typecheck.add("npx tsc --noEmit")
 
     for p in root_files:
+        frameworks.update(_detect_modern_config_frameworks(p))
         if re.match(r"^next\.config\.(?:js|mjs|cjs|ts)$", p):
             frameworks.add("nextjs")
         elif re.match(r"^vite\.config\.(?:js|mjs|cjs|ts)$", p):
@@ -975,6 +1383,25 @@ def profile_repo(repo_root: str | Path, *, max_depth: int = 3) -> dict[str, Any]
         "files": sorted(docker_files),
     }
 
+    # Nested manifest scan (depth 1..max_depth)
+    packages, nested_langs, nested_pms, nested_fws = _detect_nested_packages(
+        root, rel_files, js_pm,
+    )
+    languages.update(nested_langs)
+    package_managers.update(nested_pms)
+    frameworks.update(nested_fws)
+    for pkg in packages:
+        if pkg["test_cmd"]:
+            cmds_test.add(pkg["test_cmd"])
+        if pkg["lint_cmd"]:
+            cmds_lint.add(pkg["lint_cmd"])
+        if pkg["typecheck_cmd"]:
+            cmds_typecheck.add(pkg["typecheck_cmd"])
+        if pkg["build_cmd"]:
+            cmds_build.add(pkg["build_cmd"])
+
+    risk_globs = _build_risk_globs(rel_files, frameworks, root=root)
+
     ci = _detect_ci(root)
 
     sorted_languages = sorted(languages)
@@ -1013,6 +1440,8 @@ def profile_repo(repo_root: str | Path, *, max_depth: int = 3) -> dict[str, Any]
         "docker": docker,
         "ci": ci,
         "commands": commands,
+        "packages": packages,
+        "risk_globs": risk_globs,
         "primary_stack": primary_stack,
         "suggested_rules": suggested_rules,
     }
@@ -1038,6 +1467,8 @@ def compact_profile_summary(profile: dict[str, Any]) -> dict[str, Any]:
             "tool": str(mono.get("tool") or ""),
             "workspaces": list(mono.get("workspaces") or []),
         },
+        "packages": [dict(p) for p in (profile.get("packages") or []) if isinstance(p, dict)],
+        "risk_globs": list(profile.get("risk_globs") or []),
     }
 
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -25,10 +26,13 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _run_cmd(cmd: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return subprocess.run(
         cmd,
         shell=True,
         cwd=str(cwd) if cwd else None,
+        env=env,
         capture_output=True,
         text=True,
     )

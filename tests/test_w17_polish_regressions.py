@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -61,7 +62,8 @@ def _read_pyproject_version(path: Path) -> str:
 
 def test_version_matches_pyproject() -> None:
     expected = _read_pyproject_version(REPO_ROOT / "pyproject.toml")
-    assert expected == "1.8.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.]+)?", expected)
+    assert tuple(int(x) for x in expected.split(".")[:2]) >= (1, 8)
     assert fractalpus.__version__ == expected
 
 

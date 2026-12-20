@@ -1,0 +1,941 @@
+"""SmartScripts Compiler: compiles recorded live trajectories into standalone,
+SHA-256-sealed, versioned Python scripts and manifests.
+
+Pure Python 3.10+ stdlib implementation.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import pprint
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+from fractalpus.skill_compiler import (
+    CompilationGateError,
+    InputParamSpec,
+    SkillCondition,
+    _infer_type_name,
+    _slugify,
+    _strict_equal,
+)
+
+__all__ = [
+    "SmartScriptStep",
+    "SmartScriptManifest",
+    "validate_step_safety",
+    "generate_script_source",
+    "mint_patched_version",
+    "SmartScriptCompiler",
+]
+
+_FORBIDDEN_ACTION_RE = re.compile(r"\b(eval|exec)\s*\(")
+_DEFAULT_CUL_FALLBACK_TIERS: list[str] = [
+    "tier1_direct_api",
+    "tier2_dom_accessibility",
+    "tier3_vision_fallback",
+]
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _canonical_json(payload: Any) -> str:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def _sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SmartScriptStep:
+    step_index: int
+    step_kind: str
+    modality: str
+    action: str
+    params: dict[str, Any] = field(default_factory=dict)
+    expected_exit_code: int = 0
+    timeout_s: float = 60.0
+    retry_max: int = 0
+    retry_backoff_s: float = 0.25
+    optional: bool = False
+    when: SkillCondition | None = None
+    cul_fallback_tiers: list[str] = field(default_factory=list)
+    avg_latency_ms: float = 0.0
+    avg_tokens_used: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_index": int(self.step_index),
+            "step_kind": str(self.step_kind),
+            "modality": str(self.modality),
+            "action": str(self.action),
+            "params": copy.deepcopy(self.params),
+            "expected_exit_code": int(self.expected_exit_code),
+            "timeout_s": float(self.timeout_s),
+            "retry_max": int(self.retry_max),
+            "retry_backoff_s": float(self.retry_backoff_s),
+            "optional": bool(self.optional),
+            "when": self.when.to_dict() if self.when is not None else None,
+            "cul_fallback_tiers": [str(t) for t in self.cul_fallback_tiers],
+            "avg_latency_ms": float(self.avg_latency_ms),
+            "avg_tokens_used": int(self.avg_tokens_used),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SmartScriptStep:
+        if not isinstance(data, dict):
+            raise ValueError("SmartScriptStep must be a dict")
+        raw_when = data.get("when")
+        when = SkillCondition.from_dict(raw_when) if isinstance(raw_when, dict) else None
+        raw_exit = data.get("expected_exit_code", 0)
+        if type(raw_exit) is not int:
+            raise ValueError(
+                f"SmartScriptStep.expected_exit_code must be an exact int (non-bool), got {raw_exit!r}"
+            )
+        return cls(
+            step_index=int(data["step_index"]),
+            step_kind=str(data["step_kind"]),
+            modality=str(data["modality"]),
+            action=str(data["action"]),
+            params=copy.deepcopy(data.get("params") or {}),
+            expected_exit_code=raw_exit,
+            timeout_s=float(data.get("timeout_s", 60.0)),
+            retry_max=int(data.get("retry_max", 0)),
+            retry_backoff_s=float(data.get("retry_backoff_s", 0.25)),
+            optional=bool(data.get("optional", False)),
+            when=when,
+            cul_fallback_tiers=[str(t) for t in data.get("cul_fallback_tiers") or []],
+            avg_latency_ms=float(data.get("avg_latency_ms", 0.0)),
+            avg_tokens_used=int(data.get("avg_tokens_used", 0)),
+        )
+
+
+@dataclass
+class SmartScriptManifest:
+    skill_id: str
+    workflow_name: str
+    version: int
+    parent_version: int | None = None
+    heal_reason: str = ""
+    heal_patch: dict[str, Any] | None = None
+    schema_version: str = "2.0"
+    input_schema: list[InputParamSpec] = field(default_factory=list)
+    input_patterns: dict[str, str] = field(default_factory=dict)
+    preconditions: list[SkillCondition] = field(default_factory=list)
+    steps: list[SmartScriptStep] = field(default_factory=list)
+    postconditions: list[SkillCondition] = field(default_factory=list)
+    source_trajectory_ids: list[str] = field(default_factory=list)
+    provenance: str = "live_execution"
+    verified_run_count: int = 0
+    enabled: bool = True
+    rollback_disabled: bool = False
+    rollback_reason: str = ""
+    degraded: bool = False
+    consecutive_failures: int = 0
+    compiled_at_utc: str = ""
+    script_filename: str = ""
+    script_sha256: str = ""
+    manifest_sha256: str = ""
+
+    def compute_sha256(self) -> str:
+        content = {
+            "skill_id": self.skill_id,
+            "workflow_name": self.workflow_name,
+            "version": int(self.version),
+            "parent_version": self.parent_version,
+            "heal_reason": self.heal_reason,
+            "heal_patch": self.heal_patch,
+            "schema_version": self.schema_version,
+            "input_schema": [s.to_dict() for s in self.input_schema],
+            "input_patterns": dict(sorted(self.input_patterns.items())),
+            "preconditions": [c.to_dict() for c in self.preconditions],
+            "steps": [s.to_dict() for s in self.steps],
+            "postconditions": [c.to_dict() for c in self.postconditions],
+            "source_trajectory_ids": list(self.source_trajectory_ids),
+            "provenance": self.provenance,
+            "verified_run_count": int(self.verified_run_count),
+            "script_filename": self.script_filename,
+            "script_sha256": self.script_sha256,
+        }
+        return _sha256_hex(_canonical_json(content))
+
+    def verify_integrity(self, script_path: Path | str | None = None) -> tuple[bool, str]:
+        expected_manifest_sha = self.compute_sha256()
+        if not self.manifest_sha256:
+            return False, "manifest_sha256 is empty"
+        if self.manifest_sha256 != expected_manifest_sha:
+            return (
+                False,
+                f"manifest_sha256 mismatch: expected {expected_manifest_sha}, got {self.manifest_sha256}",
+            )
+        if script_path is not None:
+            sp = Path(script_path)
+            if not sp.is_file():
+                return False, f"script file not found: {sp}"
+            actual_script_sha = _sha256_hex(sp.read_text(encoding="utf-8"))
+            if not self.script_sha256:
+                return False, "script_sha256 is empty"
+            if actual_script_sha != self.script_sha256:
+                return (
+                    False,
+                    f"script_sha256 mismatch: expected {self.script_sha256}, got {actual_script_sha}",
+                )
+        return True, "ok"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "skill_id": str(self.skill_id),
+            "workflow_name": str(self.workflow_name),
+            "version": int(self.version),
+            "parent_version": int(self.parent_version) if self.parent_version is not None else None,
+            "heal_reason": str(self.heal_reason),
+            "heal_patch": copy.deepcopy(self.heal_patch),
+            "schema_version": str(self.schema_version),
+            "input_schema": [s.to_dict() for s in self.input_schema],
+            "input_patterns": dict(self.input_patterns),
+            "preconditions": [c.to_dict() for c in self.preconditions],
+            "steps": [s.to_dict() for s in self.steps],
+            "postconditions": [c.to_dict() for c in self.postconditions],
+            "source_trajectory_ids": [str(t) for t in self.source_trajectory_ids],
+            "provenance": str(self.provenance),
+            "verified_run_count": int(self.verified_run_count),
+            "enabled": bool(self.enabled),
+            "rollback_disabled": bool(self.rollback_disabled),
+            "rollback_reason": str(self.rollback_reason),
+            "degraded": bool(self.degraded),
+            "consecutive_failures": int(self.consecutive_failures),
+            "compiled_at_utc": str(self.compiled_at_utc),
+            "script_filename": str(self.script_filename),
+            "script_sha256": str(self.script_sha256),
+            "manifest_sha256": str(self.manifest_sha256),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SmartScriptManifest:
+        if not isinstance(data, dict):
+            raise ValueError("SmartScriptManifest must be a dict")
+        raw_parent = data.get("parent_version")
+        return cls(
+            skill_id=str(data["skill_id"]),
+            workflow_name=str(data["workflow_name"]),
+            version=int(data["version"]),
+            parent_version=int(raw_parent) if raw_parent is not None else None,
+            heal_reason=str(data.get("heal_reason", "")),
+            heal_patch=copy.deepcopy(data.get("heal_patch")),
+            schema_version=str(data.get("schema_version", "2.0")),
+            input_schema=[InputParamSpec.from_dict(s) for s in data.get("input_schema") or []],
+            input_patterns={str(k): str(v) for k, v in (data.get("input_patterns") or {}).items()},
+            preconditions=[SkillCondition.from_dict(c) for c in data.get("preconditions") or []],
+            steps=[SmartScriptStep.from_dict(s) for s in data.get("steps") or []],
+            postconditions=[SkillCondition.from_dict(c) for c in data.get("postconditions") or []],
+            source_trajectory_ids=[str(t) for t in data.get("source_trajectory_ids") or []],
+            provenance=str(data.get("provenance", "live_execution")),
+            verified_run_count=int(data.get("verified_run_count", 0)),
+            enabled=bool(data.get("enabled", True)),
+            rollback_disabled=bool(data.get("rollback_disabled", False)),
+            rollback_reason=str(data.get("rollback_reason", "")),
+            degraded=bool(data.get("degraded", False)),
+            consecutive_failures=int(data.get("consecutive_failures", 0)),
+            compiled_at_utc=str(data.get("compiled_at_utc", "")),
+            script_filename=str(data.get("script_filename", "")),
+            script_sha256=str(data.get("script_sha256", "")),
+            manifest_sha256=str(data.get("manifest_sha256", "")),
+        )
+
+    def save(self, path: Path | str) -> Path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        return target
+
+    @classmethod
+    def load(cls, path: Path | str) -> SmartScriptManifest:
+        target = Path(path)
+        return cls.from_dict(json.loads(target.read_text(encoding="utf-8")))
+
+
+# ---------------------------------------------------------------------------
+# Safety validation & standalone script generation
+# ---------------------------------------------------------------------------
+
+
+def validate_step_safety(step: SmartScriptStep) -> tuple[bool, str]:
+    """Validate that a SmartScriptStep does not use unsafe execution constructs."""
+    params = step.params or {}
+    if params.get("shell") is True:
+        return False, f"step {step.step_index}: shell=True is forbidden"
+    if _FORBIDDEN_ACTION_RE.search(step.action or ""):
+        return False, f"step {step.step_index}: eval/exec in action is forbidden"
+    for key in ("command", "code", "expr", "script"):
+        val = params.get(key)
+        if isinstance(val, str) and _FORBIDDEN_ACTION_RE.search(val):
+            return False, f"step {step.step_index}: eval/exec in params[{key!r}] is forbidden"
+    if step.step_kind == "shell":
+        argv = params.get("argv")
+        if not isinstance(argv, list) or len(argv) == 0:
+            return False, f"step {step.step_index}: shell step requires non-empty argv list"
+        for i, elem in enumerate(argv):
+            if not isinstance(elem, str):
+                return (
+                    False,
+                    f"step {step.step_index}: argv[{i}] must be str, got {type(elem).__name__}",
+                )
+    return True, "ok"
+
+
+def generate_script_source(manifest: SmartScriptManifest) -> str:
+    """Emit a readable, standalone, auditable Python module for the manifest."""
+    for step in manifest.steps:
+        ok, reason = validate_step_safety(step)
+        if not ok:
+            raise CompilationGateError(f"Unsafe step detected: {reason}")
+
+    manifest_meta = {
+        "skill_id": manifest.skill_id,
+        "workflow_name": manifest.workflow_name,
+        "version": int(manifest.version),
+        "parent_version": manifest.parent_version,
+        "schema_version": manifest.schema_version,
+        "provenance": manifest.provenance,
+        "verified_run_count": int(manifest.verified_run_count),
+        "source_trajectory_ids": list(manifest.source_trajectory_ids),
+        "compiled_at_utc": manifest.compiled_at_utc,
+        "heal_reason": manifest.heal_reason,
+    }
+    input_schema = [s.to_dict() for s in manifest.input_schema]
+    preconditions = [c.to_dict() for c in manifest.preconditions]
+    steps = [s.to_dict() for s in manifest.steps]
+    postconditions = [c.to_dict() for c in manifest.postconditions]
+
+    cul_tiers: list[str] = []
+    for step in manifest.steps:
+        for tier in step.cul_fallback_tiers:
+            if tier not in cul_tiers:
+                cul_tiers.append(tier)
+    if not cul_tiers:
+        cul_tiers = list(_DEFAULT_CUL_FALLBACK_TIERS)
+
+    lines = [
+        f'"""Auto-generated SmartScript for workflow {manifest.workflow_name!r} (v{manifest.version}).',
+        "",
+        "Generated by fractalpus.smartscripts.compiler.",
+        "Pure Python 3.10+ stdlib; explicit argv lists; zero dynamic code evaluation.",
+        '"""',
+        "",
+        "from __future__ import annotations",
+        "",
+        "from typing import Any",
+        "",
+        f"SKILL_ID: str = {manifest.skill_id!r}",
+        f"VERSION: int = {int(manifest.version)}",
+        f"MANIFEST_META: dict[str, Any] = {pprint.pformat(manifest_meta, sort_dicts=True)}",
+        f"INPUT_SCHEMA: list[dict[str, Any]] = {pprint.pformat(input_schema, sort_dicts=True)}",
+        f"PRECONDITIONS: list[dict[str, Any]] = {pprint.pformat(preconditions, sort_dicts=True)}",
+        f"STEPS: list[dict[str, Any]] = {pprint.pformat(steps, sort_dicts=True)}",
+        f"POSTCONDITIONS: list[dict[str, Any]] = {pprint.pformat(postconditions, sort_dicts=True)}",
+        f"CUL_FALLBACK_TIERS: list[str] = {pprint.pformat(cul_tiers)}",
+        "",
+        "",
+        "def run(inputs: dict[str, Any], *, runtime: Any = None) -> dict[str, Any]:",
+        '    """Execute this SmartScript using the provided SmartScriptRuntime or default."""',
+        "    if runtime is None:",
+        "        from fractalpus.smartscripts.runtime import SmartScriptRuntime",
+        "",
+        "        runtime = SmartScriptRuntime()",
+        "    receipt = runtime.run(SKILL_ID, inputs, version=VERSION)",
+        "    return receipt.to_dict()",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# On-disk persistence & immutable version minting
+# ---------------------------------------------------------------------------
+
+
+def _update_active_json(
+    skill_dir: Path,
+    skill_id: str,
+    new_version: int,
+    *,
+    reason: str = "compiled",
+    parent_version: int | None = None,
+) -> Path:
+    active_path = skill_dir / "active.json"
+    if active_path.is_file():
+        data = json.loads(active_path.read_text(encoding="utf-8"))
+        versions: list[int] = sorted(set(int(v) for v in data.get("versions") or []) | {int(new_version)})
+        history: list[dict[str, Any]] = list(data.get("history") or [])
+    else:
+        versions = [int(new_version)]
+        history = []
+
+    history.append(
+        {
+            "version": int(new_version),
+            "parent_version": int(parent_version) if parent_version is not None else None,
+            "reason": str(reason),
+            "timestamp_utc": _utc_now_iso(),
+        }
+    )
+    payload = {
+        "skill_id": str(skill_id),
+        "active_version": int(new_version),
+        "versions": versions,
+        "history": history,
+    }
+    active_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return active_path
+
+
+def _write_version_artifacts(
+    out_dir: Path,
+    manifest: SmartScriptManifest,
+    script_source: str,
+    *,
+    active_reason: str = "compiled",
+) -> tuple[Path, Path]:
+    skill_dir = out_dir / manifest.skill_id
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    # Allocate next unused version on collision so recompilation/healing never overwrites.
+    used_versions: set[int] = set()
+    for p in skill_dir.glob("v*.manifest.json"):
+        stem = p.name[1:].split(".", 1)[0]
+        if stem.isdigit():
+            used_versions.add(int(stem))
+    active_file = skill_dir / "active.json"
+    if active_file.exists():
+        try:
+            active_data = json.loads(active_file.read_text(encoding="utf-8"))
+            for v in active_data.get("versions", []):
+                if isinstance(v, int):
+                    used_versions.add(v)
+        except Exception:
+            pass
+    if manifest.version in used_versions:
+        manifest.version = max(used_versions) + 1
+    script_filename = f"v{manifest.version}_script.py"
+    manifest_filename = f"v{manifest.version}.manifest.json"
+    script_path = skill_dir / script_filename
+    manifest_path = skill_dir / manifest_filename
+
+    manifest.script_filename = script_filename
+    manifest.script_sha256 = _sha256_hex(script_source)
+    manifest.manifest_sha256 = manifest.compute_sha256()
+
+    script_path.write_text(script_source, encoding="utf-8")
+    manifest.save(manifest_path)
+    _update_active_json(
+        skill_dir,
+        manifest.skill_id,
+        manifest.version,
+        reason=active_reason,
+        parent_version=manifest.parent_version,
+    )
+    return script_path, manifest_path
+
+
+def mint_patched_version(
+    manifest: SmartScriptManifest,
+    patched_steps: list[SmartScriptStep],
+    *,
+    out_dir: Path | str,
+    heal_reason: str,
+    heal_patch: dict[str, Any],
+) -> tuple[SmartScriptManifest, Path, Path]:
+    """Mint immutable v(N+1)_script.py + v(N+1).manifest.json and update active.json."""
+    for step in patched_steps:
+        ok, reason = validate_step_safety(step)
+        if not ok:
+            raise CompilationGateError(f"Patched step failed safety check: {reason}")
+
+    next_version = int(manifest.version) + 1
+    new_manifest = SmartScriptManifest(
+        skill_id=manifest.skill_id,
+        workflow_name=manifest.workflow_name,
+        version=next_version,
+        parent_version=int(manifest.version),
+        heal_reason=str(heal_reason),
+        heal_patch=copy.deepcopy(heal_patch),
+        schema_version=manifest.schema_version,
+        input_schema=copy.deepcopy(manifest.input_schema),
+        input_patterns=copy.deepcopy(manifest.input_patterns),
+        preconditions=copy.deepcopy(manifest.preconditions),
+        steps=[copy.deepcopy(s) for s in patched_steps],
+        postconditions=copy.deepcopy(manifest.postconditions),
+        source_trajectory_ids=list(manifest.source_trajectory_ids),
+        provenance=manifest.provenance,
+        verified_run_count=manifest.verified_run_count,
+        enabled=True,
+        rollback_disabled=False,
+        rollback_reason="",
+        degraded=False,
+        consecutive_failures=0,
+        compiled_at_utc=_utc_now_iso(),
+        script_filename=f"v{next_version}_script.py",
+    )
+    script_source = generate_script_source(new_manifest)
+    script_path, manifest_path = _write_version_artifacts(
+        Path(out_dir),
+        new_manifest,
+        script_source,
+        active_reason=f"healed: {heal_reason}" if heal_reason else "healed",
+    )
+    return new_manifest, script_path, manifest_path
+
+
+# ---------------------------------------------------------------------------
+# Alignment, schema inference, and parameterization helpers
+# ---------------------------------------------------------------------------
+
+
+def _step_sig(step: Any) -> tuple[str, str]:
+    return (str(step.modality), str(step.action))
+
+
+def _lcs_indices(seq_a: list[tuple[str, str]], seq_b: list[tuple[str, str]]) -> list[tuple[int, int]]:
+    """Return LCS matching index pairs (i_in_a, j_in_b)."""
+    m, n = len(seq_a), len(seq_b)
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(m - 1, -1, -1):
+        for j in range(n - 1, -1, -1):
+            if seq_a[i] == seq_b[j]:
+                dp[i][j] = dp[i + 1][j + 1] + 1
+            else:
+                dp[i][j] = dp[i + 1][j] if dp[i + 1][j] >= dp[i][j + 1] else dp[i][j + 1]
+    pairs: list[tuple[int, int]] = []
+    i = j = 0
+    while i < m and j < n:
+        if seq_a[i] == seq_b[j]:
+            pairs.append((i, j))
+            i += 1
+            j += 1
+        elif dp[i + 1][j] >= dp[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return pairs
+
+
+def _infer_string_pattern(values: list[str]) -> str | None:
+    if len(values) < 2 or not all(isinstance(v, str) and v for v in values):
+        return None
+    prefix = os.path.commonprefix(values)
+    if len(prefix) >= 2:
+        return f"^{re.escape(prefix)}.*$"
+    return None
+
+
+def _infer_when_condition(
+    trajectories: Sequence[Any],
+    present_flags: list[bool],
+) -> SkillCondition | None:
+    """Infer a simple equality guard ``inputs.<key> == True/False/val`` if perfectly correlated."""
+    if all(present_flags) or not any(present_flags):
+        return None
+    common_keys = set(trajectories[0].inputs.keys())
+    for traj in trajectories[1:]:
+        common_keys &= set(traj.inputs.keys())
+    for key in sorted(common_keys):
+        true_vals = [trajectories[i].inputs[key] for i, p in enumerate(present_flags) if p]
+        false_vals = [trajectories[i].inputs[key] for i, p in enumerate(present_flags) if not p]
+        if not true_vals or not false_vals:
+            continue
+        target = true_vals[0]
+        if all(_strict_equal(v, target) for v in true_vals[1:]) and not any(
+            _strict_equal(v, target) for v in false_vals
+        ):
+            return SkillCondition(
+                name=f"when_{key}_{target}",
+                field_path=f"inputs.{key}",
+                operator="equals",
+                expected=copy.deepcopy(target),
+            )
+    return None
+
+
+def _collect_prior_output_candidates(
+    trajectories: Sequence[Any],
+    step_idx_in_traj: list[int],
+) -> list[tuple[str, list[Any]]]:
+    """Return list of ``(placeholder_expr, [val_per_traj])`` for prior step outputs."""
+    candidates: list[tuple[str, list[Any]]] = []
+    min_len = min(step_idx_in_traj)
+    for prev_idx in range(min_len):
+        per_traj_outputs: list[dict[str, Any]] = []
+        for t_i, traj in enumerate(trajectories):
+            prev_step = traj.steps[prev_idx]
+            outs = getattr(prev_step, "outputs", None)
+            if not isinstance(outs, dict):
+                per_traj_outputs.append({})
+            else:
+                per_traj_outputs.append(outs)
+        common_fields = set(per_traj_outputs[0].keys())
+        for d in per_traj_outputs[1:]:
+            common_fields &= set(d.keys())
+        for field_name in sorted(common_fields):
+            vals = [d[field_name] for d in per_traj_outputs]
+            if all(v is not None and v != "" for v in vals):
+                candidates.append((f"{{{{steps.{prev_idx}.outputs.{field_name}}}}}", vals))
+    return candidates
+
+
+def _parameterize_value_v2(
+    values: list[Any],
+    trajectories: Sequence[Any],
+    prior_outputs: list[tuple[str, list[Any]]],
+) -> Any:
+    """Parameterize values using constants, top-level ``{{input}}``, or ``{{steps.i.outputs.f}}``."""
+    first = values[0]
+    if all(_strict_equal(v, first) for v in values[1:]):
+        return copy.deepcopy(first)
+
+    # Check step-to-step exact output binding first.
+    for expr, out_vals in prior_outputs:
+        if all(_strict_equal(v, o) for v, o in zip(values, out_vals)):
+            return expr
+
+    # Check exact top-level input key match.
+    common_keys = set(trajectories[0].inputs.keys())
+    for traj in trajectories[1:]:
+        common_keys &= set(traj.inputs.keys())
+    for key in sorted(common_keys):
+        if all(_strict_equal(val, traj.inputs[key]) for val, traj in zip(values, trajectories)):
+            return f"{{{{{key}}}}}"
+
+    # Recurse into dicts.
+    if all(isinstance(v, dict) for v in values):
+        first_keys = set(first.keys())
+        if all(set(v.keys()) == first_keys for v in values[1:]):
+            return {
+                k: _parameterize_value_v2([v[k] for v in values], trajectories, prior_outputs)
+                for k in sorted(first_keys)
+            }
+
+    # Recurse into lists.
+    if all(isinstance(v, list) for v in values):
+        first_len = len(first)
+        if all(len(v) == first_len for v in values[1:]):
+            return [
+                _parameterize_value_v2([v[i] for v in values], trajectories, prior_outputs)
+                for i in range(first_len)
+            ]
+
+    # String interpolation (inputs and prior outputs).
+    if all(isinstance(v, str) for v in values):
+        for expr, out_vals in prior_outputs:
+            if all(isinstance(o, str) and o and o in v for v, o in zip(values, out_vals)):
+                templated = [v.replace(o, expr) for v, o in zip(values, out_vals)]
+                if all(t == templated[0] for t in templated[1:]):
+                    return templated[0]
+        for key in sorted(common_keys):
+            raw_vals = [traj.inputs[key] for traj in trajectories]
+            if any(isinstance(r, (bool, dict, list)) or r is None or not str(r) for r in raw_vals):
+                continue
+            templated = [
+                v.replace(str(r), f"{{{{{key}}}}}") for v, r in zip(values, raw_vals)
+            ]
+            if all(t == templated[0] for t in templated[1:]):
+                return templated[0]
+
+    # Fallback: reject unresolved parameter variation instead of freezing run 1.
+    raise CompilationGateError(
+        f"Unresolved parameter variation across trajectories: {values!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# SmartScriptCompiler
+# ---------------------------------------------------------------------------
+
+
+class SmartScriptCompiler:
+    """Compiles verified RecordedTrajectory objects into standalone SmartScripts."""
+
+    def __init__(
+        self,
+        min_verified_runs: int = 2,
+        require_live_provenance: bool = True,
+    ) -> None:
+        if type(min_verified_runs) is bool or not isinstance(min_verified_runs, int) or min_verified_runs < 1:
+            raise ValueError(
+                f"min_verified_runs must be an integer >= 1, got {min_verified_runs!r}"
+            )
+        self.min_verified_runs = min_verified_runs
+        self.require_live_provenance = bool(require_live_provenance)
+
+    def prune_noise_steps(self, steps: Sequence[Any]) -> list[Any]:
+        """Prune transient failed-then-retried noise steps before alignment."""
+        last_success_index: dict[tuple[str, str], int] = {}
+        for idx, step in enumerate(steps):
+            if getattr(step, "succeeded", True):
+                last_success_index[_step_sig(step)] = idx
+        pruned: list[Any] = []
+        for idx, step in enumerate(steps):
+            succeeded = getattr(step, "succeeded", True)
+            sig = _step_sig(step)
+            if not succeeded and sig in last_success_index and last_success_index[sig] > idx:
+                continue
+            pruned.append(step)
+        return pruned
+
+    def _infer_input_schema(
+        self,
+        workflow_name: str,
+        trajectories: Sequence[Any],
+    ) -> tuple[list[InputParamSpec], dict[str, str]]:
+        all_keys: set[str] = set()
+        for traj in trajectories:
+            all_keys.update(traj.inputs.keys())
+
+        specs: list[InputParamSpec] = []
+        patterns: dict[str, str] = {}
+        n = len(trajectories)
+
+        for key in sorted(all_keys):
+            present_vals = [t.inputs[key] for t in trajectories if key in t.inputs]
+            required = len(present_vals) == n
+            inferred_types = {_infer_type_name(v) for v in present_vals}
+            inferred_types.discard(None)
+            if len(inferred_types) == 1:
+                param_type = next(iter(inferred_types))
+            elif inferred_types == {"int", "float"}:
+                param_type = "float"
+            elif not inferred_types:
+                param_type = "str"
+            else:
+                raise CompilationGateError(
+                    f"Workflow {workflow_name!r} input {key!r} has incompatible types: "
+                    f"{sorted(inferred_types)}"
+                )
+            default_val = None if required else copy.deepcopy(present_vals[0])
+            specs.append(
+                InputParamSpec(
+                    name=key,
+                    param_type=param_type,
+                    required=required,
+                    default=default_val,
+                )
+            )
+            if param_type == "str":
+                pat = _infer_string_pattern([str(v) for v in present_vals])
+                if pat is not None:
+                    patterns[key] = pat
+        return specs, patterns
+
+    def _align_and_compile_steps(
+        self,
+        trajectories: Sequence[Any],
+    ) -> list[SmartScriptStep]:
+        pruned_runs = [self.prune_noise_steps(t.steps) for t in trajectories]
+        base_steps = pruned_runs[0]
+        base_sigs = [_step_sig(s) for s in base_steps]
+
+        # Build mapping: base_idx -> list[Optional[step]] across all trajectories
+        aligned_by_base: dict[int, list[Any | None]] = {
+            i: [base_steps[i]] for i in range(len(base_steps))
+        }
+        extra_steps_by_sig: dict[tuple[str, str], list[Any | None]] = {}
+        for run_idx, run_steps in enumerate(pruned_runs[1:], start=1):
+            run_sigs = [_step_sig(s) for s in run_steps]
+            pairs = _lcs_indices(base_sigs, run_sigs)
+            matched = {b_idx: r_idx for b_idx, r_idx in pairs}
+            matched_r = set(matched.values())
+            for b_idx in range(len(base_steps)):
+                if b_idx in matched:
+                    aligned_by_base[b_idx].append(run_steps[matched[b_idx]])
+                else:
+                    aligned_by_base[b_idx].append(None)
+            for r_idx, r_step in enumerate(run_steps):
+                if r_idx not in matched_r:
+                    sig = _step_sig(r_step)
+                    if sig not in extra_steps_by_sig:
+                        extra_steps_by_sig[sig] = [None] * len(trajectories)
+                    extra_steps_by_sig[sig][run_idx] = r_step
+
+        compiled_steps: list[SmartScriptStep] = []
+        for out_idx, b_idx in enumerate(range(len(base_steps))):
+            group = aligned_by_base[b_idx]
+            present_flags = [s is not None for s in group]
+            present_steps = [s for s in group if s is not None]
+            ref = present_steps[0]
+            optional = not all(present_flags)
+            when_cond = _infer_when_condition(trajectories, present_flags) if optional else None
+
+            if not optional and len(present_steps) == len(trajectories):
+                # Parameterize params across all runs
+                step_indices = [
+                    next(
+                        (i for i, orig in enumerate(t.steps) if orig is s),
+                        b_idx,
+                    )
+                    for t, s in zip(trajectories, present_steps)
+                ]
+                prior_outputs = _collect_prior_output_candidates(trajectories, step_indices)
+                param_keys = set(present_steps[0].params.keys())
+                for s in present_steps[1:]:
+                    param_keys &= set(s.params.keys())
+                compiled_params: dict[str, Any] = {}
+                for pk in sorted(param_keys):
+                    compiled_params[pk] = _parameterize_value_v2(
+                        [s.params[pk] for s in present_steps],
+                        trajectories,
+                        prior_outputs,
+                    )
+                for pk in sorted(set(ref.params.keys()) - param_keys):
+                    compiled_params[pk] = copy.deepcopy(ref.params[pk])
+            else:
+                compiled_params = copy.deepcopy(ref.params)
+
+            avg_latency = sum(float(getattr(s, "latency_ms", 0.0)) for s in present_steps) / len(present_steps)
+            avg_tokens = int(
+                round(sum(int(getattr(s, "tokens_used", 0)) for s in present_steps) / len(present_steps))
+            )
+            step_kind = str(getattr(ref, "step_kind", getattr(ref, "modality", "shell")))
+            modality = str(getattr(ref, "modality", step_kind))
+            cul_tiers = list(_DEFAULT_CUL_FALLBACK_TIERS) if step_kind == "cul_action" else []
+
+            compiled = SmartScriptStep(
+                step_index=out_idx,
+                step_kind=step_kind,
+                modality=modality,
+                action=str(ref.action),
+                params=compiled_params,
+                expected_exit_code=int(getattr(ref, "expected_exit_code", 0)),
+                timeout_s=float(getattr(ref, "timeout_s", 60.0)),
+                retry_max=0,
+                retry_backoff_s=0.25,
+                optional=optional,
+                when=when_cond,
+                cul_fallback_tiers=cul_tiers,
+                avg_latency_ms=avg_latency,
+                avg_tokens_used=avg_tokens,
+            )
+            ok, reason = validate_step_safety(compiled)
+            if not ok:
+                raise CompilationGateError(f"Workflow failed step safety check: {reason}")
+            compiled_steps.append(compiled)
+
+        return compiled_steps
+
+    def compile(
+        self,
+        workflow_name: str,
+        trajectories: Sequence[Any],
+        *,
+        out_dir: Path | str | None = None,
+        preconditions: list[SkillCondition] | None = None,
+        postconditions: list[SkillCondition] | None = None,
+        version: int = 1,
+        parent_version: int | None = None,
+        heal_reason: str = "",
+        heal_patch: dict[str, Any] | None = None,
+    ) -> tuple[SmartScriptManifest, str]:
+        matching = [t for t in trajectories if t.workflow_name == workflow_name]
+        seen_ids: set[str] = set()
+        verified: list[Any] = []
+        for traj in matching:
+            tid = str(getattr(traj, "trajectory_id", ""))
+            if tid and tid in seen_ids:
+                raise CompilationGateError(
+                    f"Workflow {workflow_name!r} rejected duplicate trajectory_id {tid!r}"
+                )
+            seen_ids.add(tid)
+            prov = str(getattr(traj, "provenance", "") or "")
+            if self.require_live_provenance and prov != "live_execution":
+                raise CompilationGateError(
+                    f"Workflow {workflow_name!r} rejected trajectory {tid!r}: "
+                    f"provenance {prov!r} is not allowed when require_live_provenance=True"
+                )
+            if traj.verification.is_deterministically_verified():
+                verified.append(traj)
+
+        if len(verified) < self.min_verified_runs:
+            raise CompilationGateError(
+                f"Workflow {workflow_name!r} failed compilation gate: "
+                f"verified={len(verified)}, required={self.min_verified_runs}"
+            )
+
+        input_schema, input_patterns = self._infer_input_schema(workflow_name, verified)
+        compiled_steps = self._align_and_compile_steps(verified)
+        skill_id = _slugify(workflow_name)
+        provenance = str(getattr(verified[0], "provenance", "live_execution"))
+
+        manifest = SmartScriptManifest(
+            skill_id=skill_id,
+            workflow_name=workflow_name,
+            version=int(version),
+            parent_version=int(parent_version) if parent_version is not None else None,
+            heal_reason=str(heal_reason),
+            heal_patch=copy.deepcopy(heal_patch),
+            schema_version="2.0",
+            input_schema=input_schema,
+            input_patterns=input_patterns,
+            preconditions=copy.deepcopy(preconditions) if preconditions else [],
+            steps=compiled_steps,
+            postconditions=copy.deepcopy(postconditions) if postconditions else [],
+            source_trajectory_ids=[str(t.trajectory_id) for t in verified],
+            provenance=provenance,
+            verified_run_count=len(verified),
+            enabled=True,
+            rollback_disabled=False,
+            rollback_reason="",
+            degraded=False,
+            consecutive_failures=0,
+            compiled_at_utc=_utc_now_iso(),
+            script_filename=f"v{int(version)}_script.py",
+        )
+        script_source = generate_script_source(manifest)
+        manifest.script_sha256 = _sha256_hex(script_source)
+        manifest.manifest_sha256 = manifest.compute_sha256()
+
+        if out_dir is not None:
+            _write_version_artifacts(
+                Path(out_dir),
+                manifest,
+                script_source,
+                active_reason=f"healed: {heal_reason}" if heal_reason else "compiled",
+            )
+        return manifest, script_source
+
+    def compile_from_wal(
+        self,
+        wal_path: Path | str,
+        workflow_name: str,
+        *,
+        out_dir: Path | str | None = None,
+        preconditions: list[SkillCondition] | None = None,
+        postconditions: list[SkillCondition] | None = None,
+    ) -> tuple[SmartScriptManifest, str]:
+        from fractalpus.smartscripts.recorder import load_wal
+
+        trajectories = load_wal(wal_path)
+        return self.compile(
+            workflow_name,
+            trajectories,
+            out_dir=out_dir,
+            preconditions=preconditions,
+            postconditions=postconditions,
+        )

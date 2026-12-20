@@ -100,6 +100,7 @@ class _ParsedSymbol:
     ast_hash: str
     signature: str
     semantic_role: str
+    full_signature: str = ""
 
 
 @dataclass(frozen=True)
@@ -158,7 +159,7 @@ def _safe_unparse(node: ast.AST | None) -> str:
         return ""
 
 
-def _func_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+def _func_full_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
     args_str = _safe_unparse(node.args)
     sig = f"{prefix} {node.name}({args_str})"
@@ -166,18 +167,26 @@ def _func_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
         ret_str = _safe_unparse(node.returns)
         if ret_str:
             sig = f"{sig} -> {ret_str}"
-    return _truncate(sig)
+    return " ".join(sig.split())
 
 
-def _class_signature(node: ast.ClassDef) -> str:
+def _func_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    return _truncate(_func_full_signature(node))
+
+
+def _class_full_signature(node: ast.ClassDef) -> str:
     if node.bases:
         bases = ", ".join(_safe_unparse(b) for b in node.bases if _safe_unparse(b))
         if bases:
-            return _truncate(f"class {node.name}({bases})")
-    return _truncate(f"class {node.name}")
+            return " ".join(f"class {node.name}({bases})".split())
+    return " ".join(f"class {node.name}".split())
 
 
-def _assign_signature(name: str, value: ast.AST | None, annotation: ast.AST | None) -> str:
+def _class_signature(node: ast.ClassDef) -> str:
+    return _truncate(_class_full_signature(node))
+
+
+def _assign_full_signature(name: str, value: ast.AST | None, annotation: ast.AST | None) -> str:
     parts = [name]
     if annotation is not None:
         ann = _safe_unparse(annotation)
@@ -187,7 +196,11 @@ def _assign_signature(name: str, value: ast.AST | None, annotation: ast.AST | No
         val = _safe_unparse(value)
         if val:
             parts.append(f"= {val}")
-    return _truncate(" ".join(parts))
+    return " ".join(" ".join(parts).split())
+
+
+def _assign_signature(name: str, value: ast.AST | None, annotation: ast.AST | None) -> str:
+    return _truncate(_assign_full_signature(name, value, annotation))
 
 
 def _iter_target_names(target: ast.AST) -> Iterable[str]:
@@ -327,11 +340,19 @@ def _collect_imports_in_body(
             stack.extend(ast.iter_child_nodes(node))
 
 
-def _parse_python_file(full_path: Path, rel_path: str) -> _ParsedFile | None:
+def _parse_python_file(
+    full_path: Path,
+    rel_path: str,
+    *,
+    raw_bytes: bytes | None = None,
+    mtime_ns: int | None = None,
+) -> _ParsedFile | None:
     """Parse a Python source file into symbols, raw edges, and metadata."""
     try:
-        stat = full_path.stat()
-        raw_bytes = full_path.read_bytes()
+        if mtime_ns is None:
+            mtime_ns = full_path.stat().st_mtime_ns
+        if raw_bytes is None:
+            raw_bytes = full_path.read_bytes()
         source = raw_bytes.decode("utf-8")
         tree = ast.parse(source, filename=rel_path)
     except (OSError, UnicodeDecodeError, SyntaxError):
@@ -352,6 +373,7 @@ def _parse_python_file(full_path: Path, rel_path: str) -> _ParsedFile | None:
         kind: str,
         node: ast.AST,
         signature: str,
+        full_signature: str = "",
     ) -> None:
         if qual_id in seen_symbols:
             return
@@ -369,6 +391,7 @@ def _parse_python_file(full_path: Path, rel_path: str) -> _ParsedFile | None:
                 ast_hash=compute_ast_sha256(node),
                 signature=signature,
                 semantic_role=classify_semantic_role(name, kind),
+                full_signature=full_signature or signature,
             )
         )
 
@@ -378,28 +401,33 @@ def _parse_python_file(full_path: Path, rel_path: str) -> _ParsedFile | None:
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
             qual_id = f"{rel_path}::{node.name}"
-            add_symbol(qual_id, node.name, "function", node, _func_signature(node))
+            full_sig = _func_full_signature(node)
+            add_symbol(qual_id, node.name, "function", node, _truncate(full_sig), full_sig)
             _collect_imports_in_body(node.body, qual_id, edges, seen_edges)
             _collect_calls_in_body(node.body, qual_id, edges, seen_edges)
         elif isinstance(node, ast.AsyncFunctionDef):
             qual_id = f"{rel_path}::{node.name}"
-            add_symbol(qual_id, node.name, "async_function", node, _func_signature(node))
+            full_sig = _func_full_signature(node)
+            add_symbol(qual_id, node.name, "async_function", node, _truncate(full_sig), full_sig)
             _collect_imports_in_body(node.body, qual_id, edges, seen_edges)
             _collect_calls_in_body(node.body, qual_id, edges, seen_edges)
         elif isinstance(node, ast.ClassDef):
             cls_qual = f"{rel_path}::{node.name}"
-            add_symbol(cls_qual, node.name, "class", node, _class_signature(node))
+            full_sig = _class_full_signature(node)
+            add_symbol(cls_qual, node.name, "class", node, _truncate(full_sig), full_sig)
             _collect_imports_in_body(node.body, cls_qual, edges, seen_edges)
             _collect_calls_in_body(node.body, cls_qual, edges, seen_edges)
             for item in node.body:
                 if isinstance(item, ast.FunctionDef):
                     m_qual = f"{rel_path}::{node.name}.{item.name}"
-                    add_symbol(m_qual, item.name, "method", item, _func_signature(item))
+                    m_full_sig = _func_full_signature(item)
+                    add_symbol(m_qual, item.name, "method", item, _truncate(m_full_sig), m_full_sig)
                     _collect_imports_in_body(item.body, m_qual, edges, seen_edges)
                     _collect_calls_in_body(item.body, m_qual, edges, seen_edges)
                 elif isinstance(item, ast.AsyncFunctionDef):
                     m_qual = f"{rel_path}::{node.name}.{item.name}"
-                    add_symbol(m_qual, item.name, "async_method", item, _func_signature(item))
+                    m_full_sig = _func_full_signature(item)
+                    add_symbol(m_qual, item.name, "async_method", item, _truncate(m_full_sig), m_full_sig)
                     _collect_imports_in_body(item.body, m_qual, edges, seen_edges)
                     _collect_calls_in_body(item.body, m_qual, edges, seen_edges)
         elif isinstance(node, ast.Assign):
@@ -409,19 +437,22 @@ def _parse_python_file(full_path: Path, rel_path: str) -> _ParsedFile | None:
                         continue
                     kind = "constant" if _CONST_RE.fullmatch(name) else "variable"
                     qual_id = f"{rel_path}::{name}"
-                    add_symbol(qual_id, name, kind, node, _assign_signature(name, node.value, None))
+                    full_sig = _assign_full_signature(name, node.value, None)
+                    add_symbol(qual_id, name, kind, node, _truncate(full_sig), full_sig)
         elif isinstance(node, ast.AnnAssign):
             for name in _iter_target_names(node.target):
                 if name.startswith("__") and name.endswith("__"):
                     continue
                 kind = "constant" if _CONST_RE.fullmatch(name) else "variable"
                 qual_id = f"{rel_path}::{name}"
+                full_sig = _assign_full_signature(name, node.value, node.annotation)
                 add_symbol(
                     qual_id,
                     name,
                     kind,
                     node,
-                    _assign_signature(name, node.value, node.annotation),
+                    _truncate(full_sig),
+                    full_sig,
                 )
 
     edges.sort(key=lambda e: (e.from_qual, e.kind, e.line, e.to_name))
@@ -429,7 +460,7 @@ def _parse_python_file(full_path: Path, rel_path: str) -> _ParsedFile | None:
 
     return _ParsedFile(
         rel_path=rel_path,
-        mtime_ns=stat.st_mtime_ns,
+        mtime_ns=mtime_ns,
         content_sha256=content_sha256,
         ast_sha256=ast_sha256,
         symbols=tuple(symbols),
@@ -579,7 +610,9 @@ class RepoGraph:
 
         self._conn = sqlite3.connect(str(self.db_path))
         try:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
+            row = self._conn.execute("PRAGMA journal_mode;").fetchone()
+            if not row or str(row[0]).lower() != "wal":
+                self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._init_schema()
         except Exception:
@@ -594,6 +627,31 @@ class RepoGraph:
         return cls(db_path=db_path, repo_root=root)
 
     def _init_schema(self) -> None:
+        existing_objs = {
+            row[0]
+            for row in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'index')"
+            ).fetchall()
+        }
+        required_tables = {
+            "files",
+            "symbols",
+            "symbol_signatures",
+            "graph_meta",
+            "edges",
+            "symbols_fts",
+        }
+        required_indexes = {
+            "idx_edges_resolved_to_qual",
+            "idx_edges_from_qual",
+            "idx_symbols_rel_path",
+            "idx_symbols_name",
+        }
+        if required_tables.issubset(existing_objs) and required_indexes.issubset(
+            existing_objs
+        ):
+            return
+
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS files (
@@ -613,6 +671,14 @@ class RepoGraph:
                 signature TEXT NOT NULL,
                 semantic_role TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS symbol_signatures (
+                qual_id TEXT PRIMARY KEY,
+                full_sig TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS graph_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS edges (
                 from_qual TEXT NOT NULL,
                 to_name TEXT NOT NULL,
@@ -628,6 +694,14 @@ class RepoGraph:
                 kind,
                 tokenize="unicode61 tokenchars '_'"
             );
+            CREATE INDEX IF NOT EXISTS idx_edges_resolved_to_qual
+                ON edges(resolved, to_qual, from_qual, kind);
+            CREATE INDEX IF NOT EXISTS idx_edges_from_qual
+                ON edges(from_qual, resolved, kind, to_qual);
+            CREATE INDEX IF NOT EXISTS idx_symbols_rel_path
+                ON symbols(rel_path);
+            CREATE INDEX IF NOT EXISTS idx_symbols_name
+                ON symbols(name);
             """
         )
         self._conn.commit()
@@ -657,11 +731,15 @@ class RepoGraph:
             cur.execute(
                 f"DELETE FROM symbols_fts WHERE rowid IN ({placeholders})", rowids
             )
+        cur.execute(
+            "DELETE FROM symbol_signatures WHERE qual_id IN (SELECT qual_id FROM symbols WHERE rel_path = ?)",
+            (rel_path,),
+        )
         cur.execute("DELETE FROM symbols WHERE rel_path = ?", (rel_path,))
         cur.execute("DELETE FROM files WHERE rel_path = ?", (rel_path,))
         cur.execute(
-            "DELETE FROM edges WHERE instr(from_qual, ?) = 1",
-            (f"{rel_path}::",),
+            "DELETE FROM edges WHERE from_qual >= ? AND from_qual < ?",
+            (f"{rel_path}::", f"{rel_path}:;"),
         )
 
     def _insert_parsed_file(self, parsed: _ParsedFile) -> None:
@@ -690,6 +768,10 @@ class RepoGraph:
                 ),
             )
             rowid = cur.lastrowid
+            cur.execute(
+                "INSERT OR REPLACE INTO symbol_signatures (qual_id, full_sig) VALUES (?, ?)",
+                (sym.qual_id, sym.full_signature or sym.signature),
+            )
             cur.execute(
                 "INSERT INTO symbols_fts (rowid, name, rel_path, signature, kind) VALUES (?, ?, ?, ?, ?)",
                 (rowid, sym.name, sym.rel_path, sym.signature, sym.kind),
@@ -868,8 +950,10 @@ class RepoGraph:
         self.repo_root = root
 
         cur = self._conn.cursor()
+        cur.execute("DELETE FROM graph_meta WHERE key = 'build_complete'")
         cur.execute("DELETE FROM symbols_fts")
         cur.execute("DELETE FROM edges")
+        cur.execute("DELETE FROM symbol_signatures")
         cur.execute("DELETE FROM symbols")
         cur.execute("DELETE FROM files")
 
@@ -884,8 +968,21 @@ class RepoGraph:
             parsed_count += 1
 
         self._resolve_edges(alias_cache, rowids_to_resolve=None)
+        cur.execute(
+            "INSERT OR REPLACE INTO graph_meta (key, value) VALUES ('build_complete', '1')"
+        )
         self._conn.commit()
         return parsed_count
+
+    def is_build_complete(self) -> bool:
+        """Return True iff the last full build committed cleanly."""
+        try:
+            row = self._conn.execute(
+                "SELECT value FROM graph_meta WHERE key = 'build_complete'"
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        return row is not None and str(row[0]) == "1"
 
     def update_incremental(
         self,
@@ -909,17 +1006,20 @@ class RepoGraph:
             return 0
 
         cur = self._conn.cursor()
-        existing_meta = {
-            row[0]: (row[1], row[2])
+        existing_meta: dict[str, tuple[int, str]] = {}
+        for idx in range(0, len(normalized), 500):
+            chunk = normalized[idx : idx + 500]
+            placeholders = ",".join("?" for _ in chunk)
             for row in cur.execute(
-                "SELECT rel_path, mtime_ns, content_sha256 FROM files"
-            ).fetchall()
-        }
+                f"SELECT rel_path, mtime_ns, content_sha256 FROM files WHERE rel_path IN ({placeholders})",
+                chunk,
+            ).fetchall():
+                existing_meta[row[0]] = (row[1], row[2])
 
         alias_cache: dict[str, dict[str, dict[str, tuple[str, str]]]] = {}
         touched_files: set[str] = set()
-        changed_sym_names: set[str] = set()
-        changed_mod_stems: set[str] = set()
+        delta_sym_names: set[str] = set()
+        added_or_deleted_stems: set[str] = set()
         parsed_count = 0
 
         for rel in normalized:
@@ -929,10 +1029,13 @@ class RepoGraph:
                     for (name,) in cur.execute(
                         "SELECT name FROM symbols WHERE rel_path = ?", (rel,)
                     ).fetchall():
-                        changed_sym_names.add(name)
+                        delta_sym_names.add(name)
                     self._delete_file_rows(rel)
                     touched_files.add(rel)
-                    changed_mod_stems.add(Path(rel).stem)
+                    p = Path(rel)
+                    added_or_deleted_stems.add(p.stem)
+                    if p.name == "__init__.py" and p.parent.name:
+                        added_or_deleted_stems.add(p.parent.name)
                 continue
 
             try:
@@ -946,22 +1049,37 @@ class RepoGraph:
             if prev is not None and prev == (stat.st_mtime_ns, content_sha):
                 continue
 
-            # Collect old symbol names before deleting
-            for (name,) in cur.execute(
-                "SELECT name FROM symbols WHERE rel_path = ?", (rel,)
-            ).fetchall():
-                changed_sym_names.add(name)
+            # Collect old (name, qual_id) pairs before deleting
+            old_syms = set(
+                cur.execute(
+                    "SELECT name, qual_id FROM symbols WHERE rel_path = ?", (rel,)
+                ).fetchall()
+            )
+            if prev is None:
+                p = Path(rel)
+                added_or_deleted_stems.add(p.stem)
+                if p.name == "__init__.py" and p.parent.name:
+                    added_or_deleted_stems.add(p.parent.name)
 
             self._delete_file_rows(rel)
-            parsed = _parse_python_file(full, rel)
+            parsed = _parse_python_file(
+                full, rel, raw_bytes=raw_bytes, mtime_ns=stat.st_mtime_ns
+            )
+            new_syms: set[tuple[str, str]] = set()
             if parsed is not None:
                 self._insert_parsed_file(parsed)
                 alias_cache[rel] = parsed.import_aliases
-                for sym in parsed.symbols:
-                    changed_sym_names.add(sym.name)
+                new_syms = {(sym.name, sym.qual_id) for sym in parsed.symbols}
                 parsed_count += 1
+            elif prev is not None:
+                p = Path(rel)
+                added_or_deleted_stems.add(p.stem)
+                if p.name == "__init__.py" and p.parent.name:
+                    added_or_deleted_stems.add(p.parent.name)
+
+            for name, _qid in old_syms ^ new_syms:
+                delta_sym_names.add(name)
             touched_files.add(rel)
-            changed_mod_stems.add(Path(rel).stem)
 
         if not touched_files:
             return 0
@@ -969,36 +1087,53 @@ class RepoGraph:
         # Collect rowids of all edges that could be affected by touched_files
         rowids_to_resolve: set[int] = set()
         affected_importers: set[str] = set()
-        all_edges = cur.execute(
-            "SELECT rowid, from_qual, to_name, to_qual, kind, resolved FROM edges"
-        ).fetchall()
 
-        for rowid, from_qual, to_name, to_qual, kind, resolved in all_edges:
-            from_rel = from_qual.split("::", 1)[0]
-            if from_rel in touched_files or resolved == 0:
+        for tf in touched_files:
+            prefix_lo = f"{tf}::"
+            prefix_hi = f"{tf}:;"
+            # Outgoing edges from touched file (newly inserted, need resolution)
+            for (rowid,) in cur.execute(
+                "SELECT rowid FROM edges WHERE from_qual >= ? AND from_qual < ?",
+                (prefix_lo, prefix_hi),
+            ).fetchall():
+                rowids_to_resolve.add(rowid)
+            # Incoming resolved edges pointing to touched file (UNION ALL forces covering-index seeks)
+            for rowid, from_qual, kind in cur.execute(
+                "SELECT rowid, from_qual, kind FROM edges "
+                "WHERE resolved = 1 AND to_qual = ? "
+                "UNION ALL "
+                "SELECT rowid, from_qual, kind FROM edges "
+                "WHERE resolved = 1 AND to_qual >= ? AND to_qual < ?",
+                (tf, prefix_lo, prefix_hi),
+            ).fetchall():
                 rowids_to_resolve.add(rowid)
                 if kind == "import":
-                    affected_importers.add(from_rel)
-                continue
-            if to_qual is not None:
-                target_file = to_qual.split("::", 1)[0]
-                if target_file in touched_files:
+                    affected_importers.add(from_qual.split("::", 1)[0])
+
+        # Only scan other edges if symbols were added/removed/re-qualified or modules were added/deleted
+        target_tokens = delta_sym_names | added_or_deleted_stems
+        if target_tokens:
+            for rowid, from_qual, to_name, kind in cur.execute(
+                "SELECT rowid, from_qual, to_name, kind FROM edges"
+            ).fetchall():
+                if rowid in rowids_to_resolve:
+                    continue
+                tokens = to_name.lstrip(".").split(".")
+                if any(tok in target_tokens for tok in tokens):
                     rowids_to_resolve.add(rowid)
                     if kind == "import":
-                        affected_importers.add(from_rel)
-                    continue
-            # Also catch edges whose to_name references a changed module stem or symbol name
-            tokens = to_name.lstrip(".").split(".")
-            if any(tok in changed_mod_stems or tok in changed_sym_names for tok in tokens):
-                rowids_to_resolve.add(rowid)
-                if kind == "import":
-                    affected_importers.add(from_rel)
+                        affected_importers.add(from_qual.split("::", 1)[0])
 
         # If a file's import edge changed target, re-resolve its outgoing call edges too
-        if affected_importers:
-            for rowid, from_qual, _to_name, _to_qual, kind, _resolved in all_edges:
-                if kind == "call" and from_qual.split("::", 1)[0] in affected_importers:
-                    rowids_to_resolve.add(rowid)
+        for imp_rel in affected_importers:
+            if imp_rel in touched_files:
+                continue
+            for (rowid,) in cur.execute(
+                "SELECT rowid FROM edges "
+                "WHERE from_qual >= ? AND from_qual < ? AND kind = 'call'",
+                (f"{imp_rel}::", f"{imp_rel}:;"),
+            ).fetchall():
+                rowids_to_resolve.add(rowid)
 
         self._resolve_edges(alias_cache, rowids_to_resolve=list(rowids_to_resolve))
         self._conn.commit()
@@ -1116,22 +1251,25 @@ class RepoGraph:
         if not seeds or max_depth <= 0:
             return visited
 
-        reverse_adj: dict[str, set[str]] = {}
-        rows = self._conn.execute(
-            "SELECT from_qual, to_qual FROM edges WHERE resolved = 1 AND kind IN ('call', 'import') AND to_qual IS NOT NULL"
-        ).fetchall()
-        for from_qual, to_qual in rows:
-            from_file = str(from_qual).split("::", 1)[0]
-            to_file = str(to_qual).split("::", 1)[0]
-            if from_file != to_file:
-                reverse_adj.setdefault(to_file, set()).add(from_file)
-
+        cur = self._conn.cursor()
         queue: deque[tuple[str, int]] = deque((s, 0) for s in seeds)
         while queue:
             current, depth = queue.popleft()
             if depth >= max_depth:
                 continue
-            for dependent in sorted(reverse_adj.get(current, ())):
+            rows = cur.execute(
+                "SELECT from_qual FROM edges "
+                "WHERE resolved = 1 AND to_qual = ? AND kind IN ('call', 'import') "
+                "UNION ALL "
+                "SELECT from_qual FROM edges "
+                "WHERE resolved = 1 AND to_qual >= ? AND to_qual < ? AND kind IN ('call', 'import')",
+                (current, f"{current}::", f"{current}:;"),
+            ).fetchall()
+            dependents = {
+                str(r[0]).split("::", 1)[0] for r in rows
+            }
+            dependents.discard(current)
+            for dependent in sorted(dependents):
                 if dependent not in visited:
                     visited.add(dependent)
                     queue.append((dependent, depth + 1))

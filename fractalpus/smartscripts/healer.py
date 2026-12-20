@@ -1,0 +1,514 @@
+"""SmartScripts Self-Healing Engine: deterministic + pluggable step repair,
+safety validation, tail re-execution, postcondition gating, immutable vN+1
+minting, and sidecar health.json tracking.
+
+Pure Python 3.10+ stdlib implementation.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable
+
+from fractalpus.skill_compiler import _evaluate_condition, _utc_now_iso
+from fractalpus.smartscripts.compiler import (
+    SmartScriptManifest,
+    SmartScriptStep,
+    mint_patched_version,
+    validate_step_safety,
+)
+
+if TYPE_CHECKING:
+    from fractalpus.smartscripts.runtime import SmartScriptRuntime
+
+__all__ = [
+    "StepFailureContext",
+    "RepairProposal",
+    "HealResult",
+    "RepairStrategy",
+    "SelfHealingEngine",
+]
+
+_TIMEOUT_HINTS: tuple[str, ...] = ("timeout", "timed out", "timeoutexpired")
+_TRANSIENT_HINTS: tuple[str, ...] = (
+    "connection",
+    "temporarily unavailable",
+    "rate limit",
+    "locked",
+    "busy",
+    "connection reset",
+    "try again",
+    "econnreset",
+    "timeout",
+)
+_MAX_TIMEOUT_S = 600.0
+_MAX_RETRY_MAX = 3
+_MIN_RETRY_BACKOFF_S = 0.25
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses & type alias
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class StepFailureContext:
+    skill_id: str
+    version: int
+    failed_step_index: int
+    failed_step: SmartScriptStep
+    resolved_params: dict[str, Any]
+    inputs: dict[str, Any]
+    prior_step_outputs: list[dict[str, Any]]
+    exit_code: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    error_message: str = ""
+    postcondition_violations: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RepairProposal:
+    patched_step: SmartScriptStep
+    reason: str
+    patch_diff: dict[str, Any]
+    repair_tokens_used: int = 0
+    strategy_name: str = ""
+
+
+@dataclass
+class HealResult:
+    healed: bool
+    new_version: int | None = None
+    new_manifest_path: str | None = None
+    new_script_path: str | None = None
+    repair_reason: str = ""
+    patch_diff: dict[str, Any] | None = None
+    strategy_name: str = ""
+    tokens_used: int = 0
+    step_outputs: list[dict[str, Any]] = field(default_factory=list)
+    outputs: dict[str, Any] = field(default_factory=dict)
+    error_message: str = ""
+    postcondition_violations: list[str] = field(default_factory=list)
+
+
+RepairStrategy = Callable[[StepFailureContext, SmartScriptManifest], RepairProposal | None]
+
+
+# ---------------------------------------------------------------------------
+# Sidecar health.json helpers (preserves immutable vN SHA-256 seal)
+# ---------------------------------------------------------------------------
+
+
+def _health_path(skill_dir: Path) -> Path:
+    return skill_dir / "health.json"
+
+
+def _load_health(skill_dir: Path, skill_id: str) -> dict[str, Any]:
+    path = _health_path(skill_dir)
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("versions"), dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {"skill_id": skill_id, "versions": {}}
+
+
+def _save_health_atomic(skill_dir: Path, payload: dict[str, Any]) -> None:
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    target = _health_path(skill_dir)
+    raw = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".health.",
+        suffix=".tmp",
+        dir=str(skill_dir),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _merge_outputs(step_outputs: list[dict[str, Any]]) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for entry in step_outputs:
+        if not isinstance(entry, dict):
+            continue
+        out = entry.get("outputs")
+        if isinstance(out, dict):
+            merged.update(copy.deepcopy(out))
+    return merged
+
+
+def _validate_proposal_safety(step: SmartScriptStep) -> tuple[bool, str]:
+    ok, reason = validate_step_safety(step)
+    if not ok:
+        return False, reason
+    if step.step_kind == "shell":
+        params = step.params if isinstance(step.params, dict) else {}
+        if params.get("shell") is True:
+            return False, "shell=True is forbidden on shell steps"
+        argv = params.get("argv")
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+            return False, "shell step argv must be a non-empty list of strings"
+    return True, "ok"
+
+
+# ---------------------------------------------------------------------------
+# SelfHealingEngine
+# ---------------------------------------------------------------------------
+
+
+class SelfHealingEngine:
+    """Applies deterministic or callback-provided step repairs, validates safety,
+    re-executes only the failed step and remaining tail, verifies postconditions,
+    and mints an immutable vN+1 version on success.
+    """
+
+    def __init__(
+        self,
+        repair_callback: RepairStrategy | None = None,
+        max_consecutive_failures: int = 3,
+        flag_hints: dict[str, str] | None = None,
+    ) -> None:
+        self.repair_callback = repair_callback
+        self.max_consecutive_failures = max(1, int(max_consecutive_failures))
+        self.flag_hints: dict[str, str] = dict(flag_hints) if flag_hints else {}
+
+    def _record_failure(
+        self,
+        skill_dir: Path,
+        skill_id: str,
+        version: int,
+        error_message: str,
+    ) -> None:
+        health = _load_health(skill_dir, skill_id)
+        v_key = str(version)
+        entry = health["versions"].get(v_key)
+        if not isinstance(entry, dict):
+            entry = {
+                "consecutive_failures": 0,
+                "degraded": False,
+                "last_failure_utc": "",
+                "last_error": "",
+            }
+        count = int(entry.get("consecutive_failures", 0)) + 1
+        entry["consecutive_failures"] = count
+        entry["degraded"] = count >= self.max_consecutive_failures
+        entry["last_failure_utc"] = _utc_now_iso()
+        entry["last_error"] = str(error_message)
+        health["skill_id"] = skill_id
+        health["versions"][v_key] = entry
+        _save_health_atomic(skill_dir, health)
+
+    def _reset_health(
+        self,
+        skill_dir: Path,
+        skill_id: str,
+        version: int,
+    ) -> None:
+        health = _load_health(skill_dir, skill_id)
+        v_key = str(version)
+        entry = health["versions"].get(v_key)
+        if not isinstance(entry, dict):
+            entry = {}
+        entry["consecutive_failures"] = 0
+        entry["degraded"] = False
+        entry["last_failure_utc"] = str(entry.get("last_failure_utc", ""))
+        entry["last_error"] = str(entry.get("last_error", ""))
+        health["skill_id"] = skill_id
+        health["versions"][v_key] = entry
+        _save_health_atomic(skill_dir, health)
+
+    def _propose_deterministic_timeout_bump(
+        self,
+        failure_ctx: StepFailureContext,
+    ) -> RepairProposal | None:
+        haystack = f"{failure_ctx.error_message}\n{failure_ctx.stderr}".lower()
+        if not any(hint in haystack for hint in _TIMEOUT_HINTS):
+            return None
+        cur = float(failure_ctx.failed_step.timeout_s)
+        if cur >= _MAX_TIMEOUT_S:
+            return None
+        new_timeout = min(max(cur * 2.0, cur + 30.0), _MAX_TIMEOUT_S)
+        patched = copy.deepcopy(failure_ctx.failed_step)
+        patched.timeout_s = new_timeout
+        return RepairProposal(
+            patched_step=patched,
+            reason=f"Bumped timeout_s from {cur} to {new_timeout} after timeout error",
+            patch_diff={"field": "timeout_s", "old": cur, "new": new_timeout},
+            repair_tokens_used=0,
+            strategy_name="deterministic_timeout_bump",
+        )
+
+    def _propose_deterministic_retry_bump(
+        self,
+        failure_ctx: StepFailureContext,
+    ) -> RepairProposal | None:
+        haystack = f"{failure_ctx.error_message}\n{failure_ctx.stderr}".lower()
+        if not any(hint in haystack for hint in _TRANSIENT_HINTS):
+            return None
+        cur_retry = int(failure_ctx.failed_step.retry_max)
+        if cur_retry >= _MAX_RETRY_MAX:
+            return None
+        new_retry = min(cur_retry + 1, _MAX_RETRY_MAX)
+        cur_backoff = float(failure_ctx.failed_step.retry_backoff_s)
+        new_backoff = max(cur_backoff, _MIN_RETRY_BACKOFF_S)
+        patched = copy.deepcopy(failure_ctx.failed_step)
+        patched.retry_max = new_retry
+        patched.retry_backoff_s = new_backoff
+        return RepairProposal(
+            patched_step=patched,
+            reason=f"Bumped retry_max from {cur_retry} to {new_retry} after transient error",
+            patch_diff={
+                "retry_max": {"old": cur_retry, "new": new_retry},
+                "retry_backoff_s": {"old": cur_backoff, "new": new_backoff},
+            },
+            repair_tokens_used=0,
+            strategy_name="deterministic_retry_bump",
+        )
+
+    def _propose_deterministic_flag_hint(
+        self,
+        failure_ctx: StepFailureContext,
+    ) -> RepairProposal | None:
+        if not self.flag_hints:
+            return None
+        haystack = f"{failure_ctx.error_message}\n{failure_ctx.stderr}"
+        patched = copy.deepcopy(failure_ctx.failed_step)
+        argv = patched.params.get("argv") if isinstance(patched.params, dict) else None
+        if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+            return None
+        new_argv = list(argv)
+        applied: list[dict[str, str]] = []
+        for bad, replacement in self.flag_hints.items():
+            if not bad or bad not in haystack:
+                continue
+            changed = False
+            for idx, token in enumerate(new_argv):
+                if token == bad:
+                    new_argv[idx] = replacement
+                    changed = True
+                elif bad in token:
+                    new_argv[idx] = token.replace(bad, replacement)
+                    changed = True
+            if changed:
+                applied.append({"from": bad, "to": replacement})
+        if not applied:
+            return None
+        patched.params["argv"] = new_argv
+        return RepairProposal(
+            patched_step=patched,
+            reason=f"Applied deterministic flag/path hint repair ({len(applied)} rule(s))",
+            patch_diff={"field": "params.argv", "old": argv, "new": new_argv, "hints": applied},
+            repair_tokens_used=0,
+            strategy_name="deterministic_flag_hint",
+        )
+
+    def _propose_repair(
+        self,
+        failure_ctx: StepFailureContext,
+        manifest: SmartScriptManifest,
+    ) -> tuple[RepairProposal | None, str]:
+        for strategy_fn in (
+            self._propose_deterministic_timeout_bump,
+            self._propose_deterministic_retry_bump,
+            self._propose_deterministic_flag_hint,
+        ):
+            proposal = strategy_fn(failure_ctx)
+            if proposal is not None:
+                return proposal, ""
+
+        if self.repair_callback is not None:
+            try:
+                proposal = self.repair_callback(failure_ctx, manifest)
+            except Exception as exc:
+                return None, f"repair_callback raised {type(exc).__name__}: {exc}"
+            if proposal is not None:
+                return proposal, ""
+
+        return None, "no applicable repair proposal found"
+
+    def heal_and_resume(
+        self,
+        runtime: SmartScriptRuntime,
+        manifest: SmartScriptManifest,
+        failure_ctx: StepFailureContext,
+        effective_inputs: dict[str, Any],
+    ) -> HealResult:
+        skill_dir = Path(runtime.store.skill_dir(manifest.skill_id))
+        proposal, propose_err = self._propose_repair(failure_ctx, manifest)
+        if proposal is None:
+            msg = propose_err or "no repair proposal generated"
+            self._record_failure(skill_dir, manifest.skill_id, manifest.version, msg)
+            return HealResult(healed=False, error_message=msg)
+
+        safe_ok, safe_reason = _validate_proposal_safety(proposal.patched_step)
+        if not safe_ok:
+            msg = f"repair proposal rejected by safety rail: {safe_reason}"
+            self._record_failure(skill_dir, manifest.skill_id, manifest.version, msg)
+            return HealResult(
+                healed=False,
+                repair_reason=proposal.reason,
+                patch_diff=proposal.patch_diff,
+                strategy_name=proposal.strategy_name,
+                tokens_used=int(proposal.repair_tokens_used),
+                error_message=msg,
+            )
+
+        candidate_steps = copy.deepcopy(manifest.steps)
+        target_pos: int | None = None
+        for idx, st in enumerate(candidate_steps):
+            if st.step_index == failure_ctx.failed_step_index:
+                target_pos = idx
+                break
+        if target_pos is None and 0 <= failure_ctx.failed_step_index < len(candidate_steps):
+            target_pos = failure_ctx.failed_step_index
+        if target_pos is None:
+            msg = f"failed_step_index {failure_ctx.failed_step_index} not found in manifest steps"
+            self._record_failure(skill_dir, manifest.skill_id, manifest.version, msg)
+            return HealResult(
+                healed=False,
+                repair_reason=proposal.reason,
+                patch_diff=proposal.patch_diff,
+                strategy_name=proposal.strategy_name,
+                tokens_used=int(proposal.repair_tokens_used),
+                error_message=msg,
+            )
+
+        candidate_steps[target_pos] = copy.deepcopy(proposal.patched_step)
+
+        step_outputs: list[dict[str, Any]] = copy.deepcopy(failure_ctx.prior_step_outputs)
+        aggregate_outputs = _merge_outputs(step_outputs)
+        total_tokens = int(proposal.repair_tokens_used)
+
+        for step in candidate_steps[target_pos:]:
+            context: dict[str, Any] = {
+                "inputs": effective_inputs,
+                "outputs": aggregate_outputs,
+                "steps": step_outputs,
+            }
+            if step.when is not None:
+                cond_ok, _ = _evaluate_condition(step.when, context)
+                if not cond_ok:
+                    step_outputs.append(
+                        {
+                            "step_index": step.step_index,
+                            "skipped": True,
+                            "outputs": {},
+                            "exit_code": 0,
+                            "succeeded": True,
+                        }
+                    )
+                    continue
+
+            try:
+                resolved_params = runtime.render_step_params(
+                    step.params, effective_inputs, step_outputs
+                )
+            except (KeyError, IndexError) as exc:
+                msg = f"template_render_failed at step {step.step_index}: {exc}"
+                self._record_failure(skill_dir, manifest.skill_id, manifest.version, msg)
+                return HealResult(
+                    healed=False,
+                    repair_reason=proposal.reason,
+                    patch_diff=proposal.patch_diff,
+                    strategy_name=proposal.strategy_name,
+                    tokens_used=total_tokens,
+                    step_outputs=step_outputs,
+                    outputs=aggregate_outputs,
+                    error_message=msg,
+                )
+            step_res = runtime.execute_step(step, resolved_params, context)
+            step_tokens = int(step_res.get("tokens_used", 0)) if isinstance(step_res, dict) else 0
+            total_tokens += step_tokens
+
+            succeeded = bool(step_res.get("succeeded", False)) if isinstance(step_res, dict) else False
+            if isinstance(step_res, dict):
+                step_outputs.append(step_res)
+                if isinstance(step_res.get("outputs"), dict):
+                    aggregate_outputs.update(copy.deepcopy(step_res["outputs"]))
+
+            if not succeeded and not step.optional:
+                err_msg = ""
+                if isinstance(step_res, dict):
+                    err_msg = str(
+                        step_res.get("error_message")
+                        or step_res.get("stderr")
+                        or f"step {step.step_index} failed with exit_code={step_res.get('exit_code')}"
+                    )
+                else:
+                    err_msg = f"step {step.step_index} failed during heal re-execution"
+                self._record_failure(skill_dir, manifest.skill_id, manifest.version, err_msg)
+                return HealResult(
+                    healed=False,
+                    repair_reason=proposal.reason,
+                    patch_diff=proposal.patch_diff,
+                    strategy_name=proposal.strategy_name,
+                    tokens_used=total_tokens,
+                    step_outputs=step_outputs,
+                    outputs=aggregate_outputs,
+                    error_message=err_msg,
+                )
+
+        # Strictly verify ALL postconditions
+        post_context: dict[str, Any] = {
+            "inputs": effective_inputs,
+            "outputs": aggregate_outputs,
+            "steps": step_outputs,
+        }
+        violations: list[str] = []
+        for cond in manifest.postconditions:
+            ok, detail = _evaluate_condition(cond, post_context)
+            if not ok:
+                violations.append(detail)
+        if violations:
+            msg = f"postcondition violations after repair: {'; '.join(violations)}"
+            self._record_failure(skill_dir, manifest.skill_id, manifest.version, msg)
+            return HealResult(
+                healed=False,
+                repair_reason=proposal.reason,
+                patch_diff=proposal.patch_diff,
+                strategy_name=proposal.strategy_name,
+                tokens_used=total_tokens,
+                step_outputs=step_outputs,
+                outputs=aggregate_outputs,
+                error_message=msg,
+                postcondition_violations=violations,
+            )
+
+        # Verified success: mint immutable vN+1 and reset sidecar health
+        new_manifest, new_script_path, new_manifest_path = mint_patched_version(
+            manifest,
+            candidate_steps,
+            out_dir=runtime.store.store_dir,
+            heal_reason=proposal.reason,
+            heal_patch=proposal.patch_diff,
+        )
+        self._reset_health(skill_dir, manifest.skill_id, manifest.version)
+
+        return HealResult(
+            healed=True,
+            new_version=new_manifest.version,
+            new_manifest_path=str(new_manifest_path),
+            new_script_path=str(new_script_path),
+            repair_reason=proposal.reason,
+            patch_diff=proposal.patch_diff,
+            strategy_name=proposal.strategy_name,
+            tokens_used=total_tokens,
+            step_outputs=step_outputs,
+            outputs=aggregate_outputs,
+        )

@@ -401,6 +401,217 @@ class SafeMicroDSLExecutor:
 
 
 # ---------------------------------------------------------------------------
+# H-3.1 Canonical Tuple AST Schema, Extractor & Structural Matcher
+# ---------------------------------------------------------------------------
+
+_DEST_OPCODES: frozenset[str] = frozenset(
+    {"LOAD", "SET", "ADD", "SUB", "CMP_LE", "CMP_EQ", "CMP_GT", "POP"}
+)
+
+
+@dataclass(frozen=True)
+class CanonicalASTSignature:
+    """Alpha-normalized, C2-free canonical tuple AST signature for a MicroDSLTemplate."""
+
+    op_kind: str
+    arity: int
+    shape_tuple: tuple[tuple[str, int, tuple[str, ...]], ...]
+    invariant_tags: tuple[str, ...]
+
+    def as_canonical_tuple(
+        self,
+    ) -> tuple[str, int, tuple[tuple[str, int, tuple[str, ...]], ...], tuple[str, ...]]:
+        return (self.op_kind, self.arity, self.shape_tuple, self.invariant_tags)
+
+    def digest(self) -> str:
+        payload = json.dumps(
+            self.as_canonical_tuple(), sort_keys=True, separators=(",", ":")
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+class CanonicalTupleASTExtractor:
+    """Extracts and canonically serializes/deserializes MicroDSLTemplate ASTs."""
+
+    @staticmethod
+    def extract(
+        template: MicroDSLTemplate,
+        graph: GentnerRelationalGraph | None = None,
+    ) -> CanonicalASTSignature:
+        ops = [instr.opcode for instr in template.instructions]
+        core_ops = [op for op in ops if op not in ("EMIT", "HALT")]
+        if core_ops:
+            op_kind = "_".join(core_ops)
+        elif ops:
+            op_kind = "_".join(ops)
+        else:
+            op_kind = "EMPTY"
+
+        slot_set = set(template.slot_names)
+        if slot_set:
+            arity = len(template.slot_names)
+        else:
+            defined_regs: set[str] = set()
+            unbound_inputs: set[str] = set()
+            for instr in template.instructions:
+                if instr.opcode in _DEST_OPCODES and instr.args:
+                    for arg in instr.args[1:]:
+                        if isinstance(arg, str) and arg not in defined_regs:
+                            unbound_inputs.add(arg)
+                    dst = instr.args[0]
+                    if isinstance(dst, str):
+                        defined_regs.add(dst)
+                else:
+                    for arg in instr.args:
+                        if isinstance(arg, str) and arg not in defined_regs:
+                            unbound_inputs.add(arg)
+            arity = len(unbound_inputs)
+
+        in_map: dict[str, str] = {}
+        reg_map: dict[str, str] = {}
+        shape_items: list[tuple[str, int, tuple[str, ...]]] = []
+
+        for instr in template.instructions:
+            cargs: list[str] = []
+            for arg in instr.args:
+                if isinstance(arg, str):
+                    if arg in slot_set:
+                        if arg not in in_map:
+                            in_map[arg] = f"IN_{len(in_map)}"
+                        cargs.append(in_map[arg])
+                    else:
+                        if arg not in reg_map:
+                            reg_map[arg] = f"REG_{len(reg_map)}"
+                        cargs.append(reg_map[arg])
+                elif isinstance(arg, bool):
+                    cargs.append("LIT:True" if arg else "LIT:False")
+                else:
+                    cargs.append(f"LIT:{arg}")
+            shape_items.append((instr.opcode, len(instr.args), tuple(cargs)))
+
+        ops_set = set(ops)
+        tags: set[str] = set()
+        if "GUARD" in ops_set:
+            tags.add("has_guard")
+        if "ADD" in ops_set or "SUB" in ops_set:
+            tags.add("has_arithmetic")
+        if "CMP_LE" in ops_set:
+            tags.add("has_bounded_cmp")
+        if "CMP_GT" in ops_set:
+            tags.add("has_monotonic_cmp")
+        if "CMP_EQ" in ops_set:
+            tags.add("has_equality_gate")
+        if "PUSH" in ops_set or "POP" in ops_set:
+            tags.add("has_stack_lifo")
+        if "EMIT" in ops_set:
+            tags.add("has_emit")
+        if "LOAD" in ops_set:
+            tags.add("has_load")
+        if "SET" in ops_set:
+            tags.add("has_set")
+        if "HALT" in ops_set:
+            tags.add("has_halt")
+
+        if graph is not None:
+            for rel in graph.relations:
+                if rel.role_signature in ALLOWED_HIGHER_ORDER_ROLES:
+                    tags.add(f"rel:{rel.role_signature}")
+
+        return CanonicalASTSignature(
+            op_kind=op_kind,
+            arity=arity,
+            shape_tuple=tuple(shape_items),
+            invariant_tags=tuple(sorted(tags)),
+        )
+
+    @staticmethod
+    def serialize_instructions_canonical(template: MicroDSLTemplate) -> list[list[Any]]:
+        return [[instr.opcode, list(instr.args)] for instr in template.instructions]
+
+    @staticmethod
+    def deserialize_instructions_canonical(
+        raw_instructions: Sequence[Any],
+    ) -> tuple[DSLInstruction, ...]:
+        if isinstance(raw_instructions, (Mapping, str, bytes)) or not isinstance(
+            raw_instructions, (list, tuple)
+        ):
+            raise ValueError(
+                f"raw_instructions must be a list or tuple, got {type(raw_instructions).__name__}"
+            )
+        parsed: list[DSLInstruction] = []
+        for idx, item in enumerate(raw_instructions):
+            if (
+                isinstance(item, (Mapping, str, bytes))
+                or not isinstance(item, (list, tuple))
+                or len(item) != 2
+            ):
+                raise ValueError(
+                    f"instruction[{idx}] must be a 2-element list or tuple"
+                )
+            opcode, args = item
+            if not isinstance(opcode, str) or opcode not in ALLOWED_OPCODES:
+                raise ValueError(f"instruction[{idx}] has invalid opcode: {opcode!r}")
+            if isinstance(args, (Mapping, str, bytes)) or not isinstance(
+                args, (list, tuple)
+            ):
+                raise ValueError(
+                    f"instruction[{idx}] args must be a list or tuple, got {type(args).__name__}"
+                )
+            parsed.append(DSLInstruction(opcode=opcode, args=tuple(args)))
+        return tuple(parsed)
+
+
+class CanonicalASTMatcher:
+    """Deterministic similarity scorer over CanonicalASTSignature tuples."""
+
+    @staticmethod
+    def _multiset_jaccard(a: Sequence[Any], b: Sequence[Any]) -> float:
+        if not a and not b:
+            return 1.0
+        ca, cb = Counter(a), Counter(b)
+        union = sum((ca | cb).values())
+        return (sum((ca & cb).values()) / union) if union else 1.0
+
+    @staticmethod
+    def _bigram_jaccard(a: Sequence[Any], b: Sequence[Any]) -> float:
+        ba = [tuple(a[i : i + 2]) for i in range(max(0, len(a) - 1))]
+        bb = [tuple(b[i : i + 2]) for i in range(max(0, len(b) - 1))]
+        if not ba and not bb:
+            return 1.0 if len(a) == len(b) else 0.0
+        ca, cb = Counter(ba), Counter(bb)
+        union = sum((ca | cb).values())
+        return (sum((ca & cb).values()) / union) if union else 0.0
+
+    @classmethod
+    def score(
+        cls,
+        left: CanonicalASTSignature,
+        right: CanonicalASTSignature,
+    ) -> float:
+        if left.as_canonical_tuple() == right.as_canonical_tuple():
+            return 1.0
+
+        op_sim = (
+            1.0
+            if left.op_kind == right.op_kind
+            else cls._multiset_jaccard(
+                left.op_kind.split("_"), right.op_kind.split("_")
+            )
+        )
+        arity_sim = 1.0 / (1.0 + abs(left.arity - right.arity))
+        shape_sim = 0.5 * cls._multiset_jaccard(
+            left.shape_tuple, right.shape_tuple
+        ) + 0.5 * cls._bigram_jaccard(left.shape_tuple, right.shape_tuple)
+        tag_sim = cls._multiset_jaccard(left.invariant_tags, right.invariant_tags)
+
+        val = round(
+            0.25 * op_sim + 0.15 * arity_sim + 0.40 * shape_sim + 0.20 * tag_sim,
+            6,
+        )
+        return min(val, 0.999999)
+
+
+# ---------------------------------------------------------------------------
 # Bijective Obfuscation & Isomorphism Benchmark Generator
 # ---------------------------------------------------------------------------
 
@@ -1468,8 +1679,54 @@ class IsomorphismPairGenerator:
 # ---------------------------------------------------------------------------
 
 
+def build_h3_retrieval_packet(
+    record: MechanismRecord, score: float, *, blind: bool = False
+) -> dict[str, Any]:
+    """Builds a C2-free H-3 retrieval packet with canonical tuple AST representation."""
+    sig = CanonicalTupleASTExtractor.extract(record.c3, record.c1)
+    packet: dict[str, Any] = {
+        "canonical_ast_signature": {
+            "op_kind": sig.op_kind,
+            "arity": sig.arity,
+            "shape_tuple": [
+                [op, argc, list(cargs)] for op, argc, cargs in sig.shape_tuple
+            ],
+            "invariant_tags": list(sig.invariant_tags),
+        },
+        "canonical_instructions": (
+            CanonicalTupleASTExtractor.serialize_instructions_canonical(record.c3)
+        ),
+        "slot_arity": len(record.c3.slot_names),
+        "core_invariant": record.core_invariant,
+        "failure_modes": list(record.failure_modes),
+        "compiler_contract": {
+            "required_fields": [
+                "method_id",
+                "declared_effects",
+                "responsibility_envelope",
+                "grants",
+                "steps",
+                "references",
+                "source_policy",
+                "lenses",
+                "extra_fields",
+                "lifecycle_state",
+                "author_id",
+                "activator_id",
+            ],
+            "violation_classes": list(ALL_VIOLATION_CLASSES),
+        },
+        "score": float(score),
+    }
+    if not blind:
+        packet["mechanism_id"] = record.mechanism_id
+    return packet
+
+
 class MechanismIndex:
     """Domain-agnostic mechanism index supporting B1 keyword baseline and C1/C2/C3 retrievers."""
+
+    build_h3_retrieval_packet = staticmethod(build_h3_retrieval_packet)
 
     def __init__(self) -> None:
         self._records: dict[str, MechanismRecord] = {}
@@ -1523,6 +1780,21 @@ class MechanismIndex:
     ) -> list[tuple[MechanismRecord, float]]:
         scored = [
             (SafeMicroDSLExecutor.score_behavioral_match(rec.c3, query_problem.c3), rec)
+            for rec in self._records.values()
+        ]
+        return self._rank(scored, top_k)
+
+    def retrieve_c3_ast(
+        self, query_problem: ProblemInstance, top_k: int = 1
+    ) -> list[tuple[MechanismRecord, float]]:
+        q_sig = CanonicalTupleASTExtractor.extract(query_problem.c3, query_problem.c1)
+        scored = [
+            (
+                CanonicalASTMatcher.score(
+                    q_sig, CanonicalTupleASTExtractor.extract(rec.c3, rec.c1)
+                ),
+                rec,
+            )
             for rec in self._records.values()
         ]
         return self._rank(scored, top_k)
@@ -2080,6 +2352,15 @@ class StaticMethodCompiler:
         return CompileResult(ok=not violations, violations=violations, violation_classes=classes)
 
 
+def compile_and_gate_method(
+    raw_draft: MethodDraft | Mapping[str, Any],
+    compiler: StaticMethodCompiler | None = None,
+) -> CompileResult:
+    """Delegates single-pass compilation gating to StaticMethodCompiler."""
+    active_compiler = compiler if compiler is not None else StaticMethodCompiler()
+    return active_compiler.compile(raw_draft)
+
+
 # ---------------------------------------------------------------------------
 # Self-Test / Falsification Benchmark CLI
 # ---------------------------------------------------------------------------
@@ -2111,7 +2392,71 @@ def run_self_test(seed: int = 42, num_pairs_per_mechanism: int = 2) -> dict[str,
     c1 = _eval(index.retrieve_c1_gentner)
     c2 = _eval(index.retrieve_c2_contract)
     c3 = _eval(index.retrieve_c3_dsl)
+    c3_ast = _eval(index.retrieve_c3_ast)
     ens = _eval(index.retrieve_ensemble)
+
+    corrupted_c2 = TypedContractSchema(
+        input_types=("corrupt:x",),
+        output_types=("corrupt:y",),
+        preconditions=("broken_pre",),
+        postconditions=("broken_post",),
+        state_transition="corrupted_transition",
+        reads=("corrupt_r",),
+        writes=("corrupt_w",),
+        effects=("corrupt_eff",),
+        idempotent=True,
+        monotonic=True,
+        bounded=False,
+    )
+    c3_ast_drops_c2 = True
+    for p in pairs:
+        for variant in (p.target_plain, p.target_obfuscated):
+            mutated = ProblemInstance(
+                problem_id=variant.problem_id,
+                mechanism_id=variant.mechanism_id,
+                domain=variant.domain,
+                surface_terms=variant.surface_terms,
+                c1=variant.c1,
+                c2=corrupted_c2,
+                c3=variant.c3,
+            )
+            orig_rank = [
+                (rec.mechanism_id, score)
+                for rec, score in index.retrieve_c3_ast(variant, top_k=len(index.records()))
+            ]
+            mut_rank = [
+                (rec.mechanism_id, score)
+                for rec, score in index.retrieve_c3_ast(mutated, top_k=len(index.records()))
+            ]
+            if orig_rank != mut_rank:
+                c3_ast_drops_c2 = False
+                break
+        if not c3_ast_drops_c2:
+            break
+
+    if c3_ast_drops_c2:
+        for rec in index.records():
+            for blind_flag in (False, True):
+                pkt = build_h3_retrieval_packet(rec, 1.0, blind=blind_flag)
+                serialized_lower = json.dumps(pkt, sort_keys=True).lower()
+                if "c2" in serialized_lower or "typedcontractschema" in serialized_lower:
+                    c3_ast_drops_c2 = False
+                    break
+                instrs = pkt.get("canonical_instructions")
+                if not isinstance(instrs, list) or not all(
+                    isinstance(row, list)
+                    and len(row) == 2
+                    and isinstance(row[0], str)
+                    and isinstance(row[1], list)
+                    for row in instrs
+                ):
+                    c3_ast_drops_c2 = False
+                    break
+                if blind_flag and "mechanism_id" in pkt:
+                    c3_ast_drops_c2 = False
+                    break
+            if not c3_ast_drops_c2:
+                break
 
     compiler = StaticMethodCompiler()
     clean_draft = MethodDraft(
@@ -2170,6 +2515,12 @@ def run_self_test(seed: int = 42, num_pairs_per_mechanism: int = 2) -> dict[str,
             and not c3.keyword_memorization_flagged
             and (c3.pass_at_1_obfuscated - b1.pass_at_1_obfuscated) >= 0.15
         ),
+        "c3_ast_preserves_transfer": (
+            c3_ast.delta_leak <= 0.05
+            and not c3_ast.keyword_memorization_flagged
+            and (c3_ast.pass_at_1_obfuscated - b1.pass_at_1_obfuscated) >= 0.15
+        ),
+        "c3_ast_drops_c2_hints": c3_ast_drops_c2,
         "compiler_clean_admitted": clean_res.ok and clean_res.violations == [],
         "compiler_catches_all_5_classes": (
             not bad_res.ok and set(ALL_VIOLATION_CLASSES).issubset(set(bad_res.violation_classes))
@@ -2187,6 +2538,7 @@ def run_self_test(seed: int = 42, num_pairs_per_mechanism: int = 2) -> dict[str,
             "C1_gentner": c1.__dict__,
             "C2_contract": c2.__dict__,
             "C3_dsl": c3.__dict__,
+            "C3_ast": c3_ast.__dict__,
             "ensemble": ens.__dict__,
         },
         "compiler": {

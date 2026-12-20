@@ -478,6 +478,7 @@ class WorkflowTrajectory:
     total_latency_ms: float = 0.0
     total_tokens: int = 0
     timestamp_utc: str = ""
+    provenance: str = "live_execution"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -491,6 +492,7 @@ class WorkflowTrajectory:
             "total_latency_ms": float(self.total_latency_ms),
             "total_tokens": int(self.total_tokens),
             "timestamp_utc": str(self.timestamp_utc),
+            "provenance": str(self.provenance),
         }
 
     @classmethod
@@ -508,6 +510,7 @@ class WorkflowTrajectory:
             total_latency_ms=float(data.get("total_latency_ms", 0.0)),
             total_tokens=int(data.get("total_tokens", 0)),
             timestamp_utc=str(data.get("timestamp_utc", "")),
+            provenance=str(data.get("provenance", "live_execution")),
         )
 
 
@@ -699,12 +702,17 @@ def _rejection_reason(receipt: VerificationReceipt) -> str:
 class SkillCompiler:
     """Compiles deterministically verified WAL trajectories into skill manifests."""
 
-    def __init__(self, min_verified_runs: int = 2) -> None:
+    def __init__(
+        self,
+        min_verified_runs: int = 2,
+        require_live_provenance: bool = False,
+    ) -> None:
         if type(min_verified_runs) is bool or not isinstance(min_verified_runs, int) or min_verified_runs < 2:
             raise ValueError(
                 f"min_verified_runs must be an integer >= 2, got {min_verified_runs!r}"
             )
         self.min_verified_runs = min_verified_runs
+        self.require_live_provenance = bool(require_live_provenance)
 
     def ingest_wal_jsonl(self, wal_path: Path | str) -> list[WorkflowTrajectory]:
         path = Path(wal_path)
@@ -737,6 +745,14 @@ class SkillCompiler:
         verified: list[WorkflowTrajectory] = []
         rejected: list[str] = []
         for traj in matching:
+            if (
+                self.require_live_provenance
+                and getattr(traj, "provenance", "live_execution") == "synthetic_test"
+            ):
+                raise CompilationGateError(
+                    f"Workflow {workflow_name!r} rejected trajectory {traj.trajectory_id!r}: "
+                    f"synthetic_test provenance is not allowed when require_live_provenance=True"
+                )
             if traj.verification.is_deterministically_verified():
                 verified.append(traj)
             else:

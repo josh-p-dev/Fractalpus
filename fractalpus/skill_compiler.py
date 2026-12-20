@@ -191,7 +191,7 @@ def _evaluate_condition(cond: SkillCondition, context: dict[str, Any]) -> tuple[
                 return True, ""
             return False, f"{cond.field_path!r}={value!r} not in {expected!r}"
         if isinstance(expected, dict):
-            if value in expected:
+            if any(_strict_equal(value, k) for k in expected.keys()):
                 return True, ""
             return False, f"{cond.field_path!r}={value!r} not in dict keys"
         return False, f"operator 'in' expected container, got {type(expected).__name__}"
@@ -261,6 +261,10 @@ def _parameterize_string(values: list[str], trajectories: Sequence[WorkflowTraje
             else:
                 templated.append(val)
         if matched_any and all(t == templated[0] for t in templated[1:]):
+            if templated[0] == token and any(
+                not isinstance(traj.inputs[key], str) for traj in trajectories
+            ):
+                continue
             return templated[0]
 
     # Multi-key consistent interpolation fallback (longest needle in run 0 first).
@@ -285,7 +289,13 @@ def _parameterize_string(values: list[str], trajectories: Sequence[WorkflowTraje
                 ]
                 substituted_any = True
         if substituted_any and all(t == templated[0] for t in templated[1:]):
-            return templated[0]
+            bare_non_str = any(
+                templated[0] == f"{{{{{key}}}}}"
+                and any(not isinstance(traj.inputs[key], str) for traj in trajectories)
+                for key in ordered
+            )
+            if not bare_non_str:
+                return templated[0]
 
     return None
 
@@ -326,7 +336,9 @@ def _parameterize_value(values: list[Any], trajectories: Sequence[WorkflowTrajec
         if template is not None:
             return template
 
-    return copy.deepcopy(first)
+    raise CompilationGateError(
+        f"Cannot parameterize incompatible varying values across trajectories: {values!r}"
+    )
 
 
 def _render_value(value: Any, inputs: dict[str, Any]) -> Any:
@@ -390,12 +402,18 @@ class TrajectoryStep:
     def from_dict(cls, data: dict[str, Any]) -> TrajectoryStep:
         if not isinstance(data, dict):
             raise ValueError("TrajectoryStep must be a dict")
+        raw_exit_code = data.get("expected_exit_code", 0)
+        if type(raw_exit_code) is not int:
+            raise ValueError(
+                f"TrajectoryStep.expected_exit_code must be an exact int (non-bool), "
+                f"got {raw_exit_code!r}"
+            )
         return cls(
             step_index=int(data["step_index"]),
             modality=str(data["modality"]),
             action=str(data["action"]),
             params=copy.deepcopy(data.get("params") or {}),
-            expected_exit_code=int(data.get("expected_exit_code", 0)),
+            expected_exit_code=raw_exit_code,
             latency_ms=float(data.get("latency_ms", 0.0)),
             tokens_used=int(data.get("tokens_used", 0)),
         )
@@ -732,6 +750,15 @@ class SkillCompiler:
                 f"required={self.min_verified_runs} ({detail})"
             )
 
+        seen_ids: set[str] = set()
+        for traj in verified:
+            if traj.trajectory_id in seen_ids:
+                raise CompilationGateError(
+                    f"Workflow {workflow_name!r} has duplicate verified trajectory_id "
+                    f"{traj.trajectory_id!r}"
+                )
+            seen_ids.add(traj.trajectory_id)
+
         self._validate_step_signatures(workflow_name, verified)
         input_schema = self._infer_input_schema(workflow_name, verified)
         compiled_steps = self._parameterize_steps(verified)
@@ -777,6 +804,10 @@ class SkillCompiler:
     ) -> None:
         base = verified[0]
         base_len = len(base.steps)
+        if base_len == 0:
+            raise CompilationGateError(
+                f"Workflow {workflow_name!r} cannot be compiled with empty steps"
+            )
         for traj in verified[1:]:
             if len(traj.steps) != base_len:
                 raise CompilationGateError(
@@ -785,6 +816,14 @@ class SkillCompiler:
                     f"{traj.trajectory_id} has {len(traj.steps)} steps"
                 )
             for idx, (b_step, t_step) in enumerate(zip(base.steps, traj.steps)):
+                if (
+                    type(b_step.expected_exit_code) is not int
+                    or type(t_step.expected_exit_code) is not int
+                ):
+                    raise CompilationGateError(
+                        f"Workflow {workflow_name!r} step {idx} expected_exit_code must be "
+                        f"an exact int (non-bool)"
+                    )
                 b_sig = (b_step.modality, b_step.action, b_step.expected_exit_code)
                 t_sig = (t_step.modality, t_step.action, t_step.expected_exit_code)
                 if b_sig != t_sig:
@@ -854,6 +893,20 @@ class SkillCompiler:
                 key: _parameterize_value([p[key] for p in aligned_params], verified)
                 for key in sorted(base_step.params.keys())
             }
+            for traj in verified:
+                try:
+                    rendered = _render_value(parameterized_params, traj.inputs)
+                except Exception as exc:
+                    raise CompilationGateError(
+                        f"Workflow {base.workflow_name!r} step {idx} failed render-back "
+                        f"for trajectory {traj.trajectory_id!r}: {exc}"
+                    ) from exc
+                if not _strict_equal(rendered, traj.steps[idx].params):
+                    raise CompilationGateError(
+                        f"Workflow {base.workflow_name!r} step {idx} failed strict "
+                        f"render-back equivalence for trajectory {traj.trajectory_id!r}: "
+                        f"rendered={rendered!r} != actual={traj.steps[idx].params!r}"
+                    )
             avg_latency = sum(t.steps[idx].latency_ms for t in verified) / len(verified)
             avg_tokens = round(sum(t.steps[idx].tokens_used for t in verified) / len(verified))
             compiled_steps.append(
@@ -974,6 +1027,24 @@ class SkillExecutor:
                 tokens_used=0,
             )
 
+        # 2b. Manifest integrity verification
+        computed_sha256 = manifest.compute_sha256()
+        if not manifest.manifest_sha256 or manifest.manifest_sha256 != computed_sha256:
+            return self._fallback(
+                manifest=manifest,
+                raw_inputs=raw_inputs,
+                receipt_id=receipt_id,
+                timestamp_utc=timestamp_utc,
+                start=start,
+                fallback_reason="runtime_error",
+                error_details={
+                    "stage": "manifest_integrity",
+                    "expected_sha256": manifest.manifest_sha256,
+                    "computed_sha256": computed_sha256,
+                },
+                tokens_used=0,
+            )
+
         # 3. Input schema validation
         effective_inputs, schema_errors = self._validate_inputs(manifest, inputs)
         if schema_errors:
@@ -1008,6 +1079,23 @@ class SkillExecutor:
         outputs: dict[str, Any] = {}
         tokens_used = 0
         for step in manifest.steps:
+            if type(step.expected_exit_code) is not int:
+                return self._fallback(
+                    manifest=manifest,
+                    raw_inputs=raw_inputs,
+                    receipt_id=receipt_id,
+                    timestamp_utc=timestamp_utc,
+                    start=start,
+                    fallback_reason="runtime_error",
+                    error_details={
+                        "step_index": step.step_index,
+                        "action": step.action,
+                        "stage": "expected_exit_code",
+                        "expected_exit_code": step.expected_exit_code,
+                    },
+                    tokens_used=tokens_used,
+                )
+
             try:
                 resolved_params = _render_value(step.params, effective_inputs)
             except Exception as exc:
@@ -1068,6 +1156,10 @@ class SkillExecutor:
                     tokens_used=tokens_used,
                 )
 
+            step_tokens = result.get("tokens_used")
+            if isinstance(step_tokens, int) and not isinstance(step_tokens, bool):
+                tokens_used += step_tokens
+
             if "exit_code" in result:
                 exit_code = result["exit_code"]
                 if type(exit_code) is not int or exit_code != step.expected_exit_code:
@@ -1088,9 +1180,6 @@ class SkillExecutor:
                         tokens_used=tokens_used,
                     )
 
-            step_tokens = result.get("tokens_used")
-            if isinstance(step_tokens, int) and not isinstance(step_tokens, bool):
-                tokens_used += step_tokens
             outputs.update(copy.deepcopy(result))
 
         # 6. Postconditions check
@@ -1149,9 +1238,11 @@ class SkillExecutor:
                     errors.append(
                         {"field": spec.name, "error": "missing required parameter"}
                     )
-                elif spec.default is not None:
+                    continue
+                if spec.default is not None:
                     effective[spec.name] = copy.deepcopy(spec.default)
-                continue
+                else:
+                    continue
 
             value = effective[spec.name]
             if not _matches_param_type(value, spec.param_type):
@@ -1231,12 +1322,23 @@ class SkillExecutor:
                 }
             else:
                 if isinstance(fb_result, dict):
-                    success = True
-                    hit_or_miss = "fallback_hit"
-                    outputs = copy.deepcopy(fb_result)
                     fb_tokens = fb_result.get("tokens_used")
                     if isinstance(fb_tokens, int) and not isinstance(fb_tokens, bool):
                         tokens_used += fb_tokens
+                    if "exit_code" in fb_result and (
+                        type(fb_result["exit_code"]) is not int or fb_result["exit_code"] != 0
+                    ):
+                        details["fallback_error"] = {
+                            "error_type": "FallbackExitCodeError",
+                            "error_message": (
+                                f"system2_fallback returned non-zero or non-int "
+                                f"exit_code {fb_result['exit_code']!r}"
+                            ),
+                        }
+                    else:
+                        success = True
+                        hit_or_miss = "fallback_hit"
+                        outputs = copy.deepcopy(fb_result)
                 else:
                     details["fallback_error"] = {
                         "error_type": "TypeError",

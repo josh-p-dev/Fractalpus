@@ -32,7 +32,12 @@ def _validate_non_negative_finite(value: Any, name: str) -> float:
     """Validate that *value* is a finite, non-negative, non-bool number."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
-    numeric = float(value)
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{name} must be a finite non-negative number, got {value!r}"
+        ) from exc
     if not math.isfinite(numeric) or numeric < 0.0:
         raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
     return numeric
@@ -269,6 +274,11 @@ class ModalityRouter:
         )
 
     def route(self, request: ModalityRouteRequest) -> ModalityRouteReceipt:
+        if type(request.allow_system2_fallback) is not bool:
+            raise ValueError(
+                f"allow_system2_fallback must be a bool, got {request.allow_system2_fallback!r}"
+            )
+        allow_system2_fallback = request.allow_system2_fallback
         max_total_cost: float | None = None
         if request.max_total_cost_units is not None:
             max_total_cost = _validate_non_negative_finite(
@@ -309,7 +319,7 @@ class ModalityRouter:
             errors.append(dict(step_dict))
 
         for tier in DEFAULT_MODALITY_ORDER:
-            if tier == ModalityTier.SYSTEM2_LLM and not request.allow_system2_fallback:
+            if tier == ModalityTier.SYSTEM2_LLM and not allow_system2_fallback:
                 record_failure(
                     tier=tier,
                     outcome=ModalityOutcome.DISABLED,
@@ -382,34 +392,6 @@ class ModalityRouter:
                 )
                 continue
 
-            if result.tier != tier:
-                record_failure(
-                    tier=tier,
-                    outcome=ModalityOutcome.ERROR,
-                    reason=(
-                        f"adapter returned mismatched tier {result.tier!r} "
-                        f"for requested tier '{tier.value}'"
-                    ),
-                    latency_ms=measured_ms,
-                    error_type="TierMismatchError",
-                    error_message=f"expected {tier.value}, got {result.tier!r}",
-                )
-                continue
-
-            if not isinstance(result.outcome, ModalityOutcome):
-                record_failure(
-                    tier=tier,
-                    outcome=ModalityOutcome.ERROR,
-                    reason=(
-                        f"adapter for tier '{tier.value}' returned invalid outcome "
-                        f"{result.outcome!r}"
-                    ),
-                    latency_ms=measured_ms,
-                    error_type="MalformedAdapterResult",
-                    error_message=f"invalid outcome {result.outcome!r}",
-                )
-                continue
-
             try:
                 reported_latency_ms = _validate_non_negative_finite(
                     result.latency_ms, "result.latency_ms"
@@ -428,6 +410,39 @@ class ModalityRouter:
                 )
                 continue
 
+            effective_latency_ms = max(measured_ms, reported_latency_ms)
+            cumulative_cost += tier_cost
+
+            if not (isinstance(result.tier, ModalityTier) and result.tier is tier):
+                record_failure(
+                    tier=tier,
+                    outcome=ModalityOutcome.ERROR,
+                    reason=(
+                        f"adapter returned mismatched tier {result.tier!r} "
+                        f"for requested tier '{tier.value}'"
+                    ),
+                    latency_ms=effective_latency_ms,
+                    cost_units=tier_cost,
+                    error_type="TierMismatchError",
+                    error_message=f"expected {tier.value}, got {result.tier!r}",
+                )
+                continue
+
+            if not isinstance(result.outcome, ModalityOutcome):
+                record_failure(
+                    tier=tier,
+                    outcome=ModalityOutcome.ERROR,
+                    reason=(
+                        f"adapter for tier '{tier.value}' returned invalid outcome "
+                        f"{result.outcome!r}"
+                    ),
+                    latency_ms=effective_latency_ms,
+                    cost_units=tier_cost,
+                    error_type="MalformedAdapterResult",
+                    error_message=f"invalid outcome {result.outcome!r}",
+                )
+                continue
+
             if result.payload is not None and not isinstance(result.payload, dict):
                 record_failure(
                     tier=tier,
@@ -436,14 +451,12 @@ class ModalityRouter:
                         f"adapter for tier '{tier.value}' returned payload of type "
                         f"{type(result.payload).__name__}, expected dict or None"
                     ),
-                    latency_ms=measured_ms,
+                    latency_ms=effective_latency_ms,
+                    cost_units=tier_cost,
                     error_type="MalformedAdapterResult",
                     error_message=f"invalid payload type {type(result.payload).__name__}",
                 )
                 continue
-
-            effective_latency_ms = max(measured_ms, reported_latency_ms)
-            cumulative_cost += tier_cost
 
             if effective_latency_ms > budget.max_latency_ms:
                 record_failure(

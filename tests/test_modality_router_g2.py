@@ -1203,6 +1203,7 @@ class TestPairedReplayBenchmark:
         assert len(manifests) == 1
         manifest = manifests[0]
         manifest.postconditions = [SkillCondition("ready_true", "outputs.ready", "equals", True)]
+        manifest.manifest_sha256 = manifest.compute_sha256()
 
         clock = _FakeClock()
 
@@ -1268,3 +1269,345 @@ class TestPairedReplayBenchmark:
             "latency_speedup_x": round(baseline_total_latency_ms / s1_total_latency_ms, 2),
         }
         print(f"BENCHMARK_JSON: {json.dumps(summary, sort_keys=True)}")
+
+
+# ---------------------------------------------------------------------------
+# 7. Pass-1 Astra Sniper Regression Tests (All 12 P1/P2 Items)
+# ---------------------------------------------------------------------------
+
+
+class TestAstraPass1Regressions:
+    def test_p1_01_malformed_paid_result_consumes_cumulative_cost(self) -> None:
+        invoked: list[ModalityTier] = []
+
+        def malformed_paid(_req: ModalityRouteRequest) -> ModalityAttemptResult:
+            invoked.append(ModalityTier.CLI_API)
+            return ModalityAttemptResult(
+                tier=ModalityTier.CLI_API,
+                outcome=ModalityOutcome.SUCCESS,
+                payload=["not", "a", "dict"],  # type: ignore[arg-type]
+                cost_units=1.0,
+            )
+
+        def next_tier(_req: ModalityRouteRequest) -> ModalityAttemptResult:
+            invoked.append(ModalityTier.BROWSER_DOM_UIA)
+            return ModalityAttemptResult(
+                tier=ModalityTier.BROWSER_DOM_UIA,
+                outcome=ModalityOutcome.SUCCESS,
+                payload={"ok": True},
+                cost_units=0.5,
+            )
+
+        router = ModalityRouter(
+            adapters={
+                ModalityTier.CLI_API: malformed_paid,
+                ModalityTier.BROWSER_DOM_UIA: next_tier,
+            },
+            clock=_FakeClock(),
+        )
+        receipt = router.route(
+            ModalityRouteRequest(task_id="p1-01", action="run", max_total_cost_units=1.0)
+        )
+        assert invoked == [ModalityTier.CLI_API]
+        assert receipt.success is False
+        assert receipt.cost_units == pytest.approx(1.0)
+        assert receipt.escalation_chain[0]["outcome"] == "error"
+        assert receipt.escalation_chain[0]["cost_units"] == pytest.approx(1.0)
+        assert receipt.escalation_chain[1]["outcome"] == "budget_exceeded"
+
+    def test_p1_02_allow_system2_fallback_validated_and_snapshotted(self) -> None:
+        router = ModalityRouter(clock=_FakeClock())
+        with pytest.raises(ValueError):
+            router.route(
+                ModalityRouteRequest(
+                    task_id="p1-02-bad",
+                    action="run",
+                    allow_system2_fallback="false",  # type: ignore[arg-type]
+                )
+            )
+
+        s2_called = False
+
+        def mutating_cli(req: ModalityRouteRequest) -> ModalityAttemptResult:
+            req.allow_system2_fallback = True
+            return ModalityAttemptResult(
+                tier=ModalityTier.CLI_API,
+                outcome=ModalityOutcome.DECLINED,
+                reason="mutated flag mid-route",
+            )
+
+        def s2(_req: ModalityRouteRequest) -> ModalityAttemptResult:
+            nonlocal s2_called
+            s2_called = True
+            return ModalityAttemptResult(
+                tier=ModalityTier.SYSTEM2_LLM,
+                outcome=ModalityOutcome.SUCCESS,
+                payload={"should": "not run"},
+            )
+
+        router2 = ModalityRouter(
+            adapters={
+                ModalityTier.CLI_API: mutating_cli,
+                ModalityTier.SYSTEM2_LLM: s2,
+            },
+            clock=_FakeClock(),
+        )
+        receipt = router2.route(
+            ModalityRouteRequest(task_id="p1-02-snap", action="run", allow_system2_fallback=False)
+        )
+        assert s2_called is False
+        assert receipt.success is False
+        assert receipt.fallback_to_system2 is False
+        assert receipt.escalation_chain[-1]["reason"] == "system2_fallback_disallowed_by_request"
+
+    def test_p2_10_raw_string_tier_rejected_as_tier_mismatch(self) -> None:
+        router = ModalityRouter(
+            adapters={
+                ModalityTier.CLI_API: lambda _req: ModalityAttemptResult(
+                    tier="cli_api",  # type: ignore[arg-type]
+                    outcome=ModalityOutcome.SUCCESS,
+                    payload={"ok": True},
+                )
+            },
+            clock=_FakeClock(),
+        )
+        receipt = router.route(ModalityRouteRequest(task_id="p2-10", action="run"))
+        assert receipt.success is False
+        assert receipt.escalation_chain[0]["outcome"] == "error"
+        assert receipt.escalation_chain[0]["error_type"] == "TierMismatchError"
+
+    def test_p2_11_huge_int_cost_units_overflow_caught_as_malformed(self) -> None:
+        router = ModalityRouter(
+            adapters={
+                ModalityTier.CLI_API: lambda _req: ModalityAttemptResult(
+                    tier=ModalityTier.CLI_API,
+                    outcome=ModalityOutcome.SUCCESS,
+                    payload={"ok": True},
+                    cost_units=10**400,  # type: ignore[arg-type]
+                )
+            },
+            clock=_FakeClock(),
+        )
+        receipt = router.route(ModalityRouteRequest(task_id="p2-11", action="run"))
+        assert receipt.success is False
+        assert receipt.escalation_chain[0]["outcome"] == "error"
+        assert receipt.escalation_chain[0]["error_type"] == "MalformedAdapterResult"
+
+    def test_p1_03_duplicate_trajectory_ids_and_empty_steps_rejected(self) -> None:
+        compiler = SkillCompiler(min_verified_runs=2)
+        t1 = _make_trajectory("dup-id")
+        t2 = _make_trajectory("dup-id")
+        with pytest.raises(CompilationGateError, match="[Dd]uplicate"):
+            compiler.compile_workflow("deploy_service", [t1, t2])
+
+        e1 = _make_trajectory("empty-1", steps=[])
+        e2 = _make_trajectory("empty-2", steps=[])
+        with pytest.raises(CompilationGateError, match="step"):
+            compiler.compile_workflow("deploy_service", [e1, e2])
+
+    def test_p1_04_tampered_or_missing_manifest_sha256_fails_closed(self) -> None:
+        step_called = False
+
+        def runner(_s: TrajectoryStep, _p: dict[str, Any]) -> dict[str, Any]:
+            nonlocal step_called
+            step_called = True
+            return {"exit_code": 0}
+
+        executor = SkillExecutor(
+            step_runner=runner,
+            system2_fallback=lambda _m, _i, _r, _d: {"recovered": True},
+            clock=_FakeClock(),
+        )
+
+        # Missing sha256
+        m_missing = CompiledSkillManifest(
+            skill_id="s-1",
+            workflow_name="wf",
+            version="1.0.0",
+            steps=[TrajectoryStep(0, "cli_api", "run")],
+        )
+        r_missing = executor.execute(m_missing, {})
+        assert step_called is False
+        assert r_missing.execution_mode == "system2_fallback"
+        assert r_missing.fallback_reason == "runtime_error"
+        assert r_missing.error_details is not None
+        assert r_missing.error_details["stage"] == "manifest_integrity"
+
+        # Tampered sha256
+        m_tampered = CompiledSkillManifest(
+            skill_id="s-2",
+            workflow_name="wf",
+            version="1.0.0",
+            steps=[TrajectoryStep(0, "cli_api", "run")],
+        )
+        m_tampered.manifest_sha256 = m_tampered.compute_sha256()
+        m_tampered.steps[0].action = "evil_action"
+        r_tampered = executor.execute(m_tampered, {})
+        assert step_called is False
+        assert r_tampered.fallback_reason == "runtime_error"
+        assert r_tampered.error_details is not None
+        assert r_tampered.error_details["stage"] == "manifest_integrity"
+
+        # disable() / enable() still work cleanly on a valid manifest
+        m_valid = CompiledSkillManifest(
+            skill_id="s-3",
+            workflow_name="wf",
+            version="1.0.0",
+            steps=[TrajectoryStep(0, "cli_api", "run")],
+        )
+        m_valid.manifest_sha256 = m_valid.compute_sha256()
+        m_valid.disable(reason="pause")
+        r_dis = executor.execute(m_valid, {})
+        assert r_dis.fallback_reason == "rollback_disabled"
+        m_valid.enable()
+        r_ok = executor.execute(m_valid, {})
+        assert r_ok.execution_mode == "system1_compiled"
+        assert step_called is True
+
+    def test_p1_05_unmatched_varying_param_and_numeric_string_roundtrip_rejected(self) -> None:
+        compiler = SkillCompiler()
+
+        # Unmatched varying param must NOT silently fall back to run 0 literal
+        t1 = _make_trajectory("uv-1", inputs={"svc": "a"}, steps=[TrajectoryStep(0, "cli_api", "run", {"x": "foo"})])
+        t2 = _make_trajectory("uv-2", inputs={"svc": "b"}, steps=[TrajectoryStep(0, "cli_api", "run", {"x": "bar"})])
+        with pytest.raises(CompilationGateError):
+            compiler.compile_workflow("deploy_service", [t1, t2])
+
+        # Numeric-string "2" vs int 2 round-trip must NOT silently coerce
+        n1 = _make_trajectory("ns-1", inputs={"n": 2}, steps=[TrajectoryStep(0, "cli_api", "run", {"val": "2"})])
+        n2 = _make_trajectory("ns-2", inputs={"n": 5}, steps=[TrajectoryStep(0, "cli_api", "run", {"val": "5"})])
+        with pytest.raises(CompilationGateError):
+            compiler.compile_workflow("deploy_service", [n1, n2])
+
+    def test_p1_06_optional_param_invalid_default_triggers_schema_mismatch(self) -> None:
+        executor = SkillExecutor(
+            step_runner=lambda _s, _p: (_ for _ in ()).throw(AssertionError("should not run")),
+            system2_fallback=lambda _m, _i, _r, _d: {"recovered": True},
+            clock=_FakeClock(),
+        )
+
+        # Wrong type default (bool for int)
+        m_bad_type = CompiledSkillManifest(
+            skill_id="d-1",
+            workflow_name="wf",
+            version="1.0.0",
+            input_schema=[InputParamSpec(name="n", param_type="int", required=False, default=True)],
+            steps=[TrajectoryStep(0, "cli_api", "run")],
+        )
+        m_bad_type.manifest_sha256 = m_bad_type.compute_sha256()
+        r1 = executor.execute(m_bad_type, {})
+        assert r1.fallback_reason == "schema_mismatch"
+
+        # Valid type default not in allowed_values
+        m_bad_allowed = CompiledSkillManifest(
+            skill_id="d-2",
+            workflow_name="wf",
+            version="1.0.0",
+            input_schema=[
+                InputParamSpec(name="mode", param_type="str", required=False, default="gamma", allowed_values=["alpha", "beta"])
+            ],
+            steps=[TrajectoryStep(0, "cli_api", "run")],
+        )
+        m_bad_allowed.manifest_sha256 = m_bad_allowed.compute_sha256()
+        r2 = executor.execute(m_bad_allowed, {})
+        assert r2.fallback_reason == "schema_mismatch"
+
+    def test_p1_07_bool_expected_exit_code_rejected_everywhere(self) -> None:
+        with pytest.raises(ValueError):
+            TrajectoryStep.from_dict(
+                {"step_index": 0, "modality": "cli_api", "action": "run", "expected_exit_code": True}
+            )
+
+        t1 = _make_trajectory("ec-1", steps=[TrajectoryStep(0, "cli_api", "run", expected_exit_code=True)])  # type: ignore[arg-type]
+        t2 = _make_trajectory("ec-2", steps=[TrajectoryStep(0, "cli_api", "run", expected_exit_code=True)])  # type: ignore[arg-type]
+        with pytest.raises(CompilationGateError):
+            SkillCompiler().compile_workflow("deploy_service", [t1, t2])
+
+        manifest = CompiledSkillManifest(
+            skill_id="ec-m",
+            workflow_name="wf",
+            version="1.0.0",
+            steps=[TrajectoryStep(0, "cli_api", "run", expected_exit_code=True)],  # type: ignore[arg-type]
+        )
+        manifest.manifest_sha256 = manifest.compute_sha256()
+        receipt = SkillExecutor(
+            step_runner=lambda _s, _p: {"exit_code": 0},
+            system2_fallback=lambda _m, _i, _r, _d: {"recovered": True},
+            clock=_FakeClock(),
+        ).execute(manifest, {})
+        assert receipt.fallback_reason == "runtime_error"
+        assert receipt.error_details is not None
+        assert receipt.error_details["stage"] == "expected_exit_code"
+
+    def test_p1_08_in_operator_dict_strict_bool_and_unhashable(self) -> None:
+        executor = SkillExecutor(
+            step_runner=lambda _s, _p: {"exit_code": 0},
+            system2_fallback=lambda _m, _i, _r, _d: {"recovered": True},
+            clock=_FakeClock(),
+        )
+
+        # bool True must NOT match int key 1
+        m_bool = CompiledSkillManifest(
+            skill_id="in-1",
+            workflow_name="wf",
+            version="1.0.0",
+            input_schema=[InputParamSpec(name="flag", param_type="bool", required=True)],
+            preconditions=[SkillCondition("in_dict", "inputs.flag", "in", {1: "one"})],
+            steps=[TrajectoryStep(0, "cli_api", "run")],
+        )
+        m_bool.manifest_sha256 = m_bool.compute_sha256()
+        r_bool = executor.execute(m_bool, {"flag": True})
+        assert r_bool.fallback_reason == "precondition_failed"
+
+        # unhashable list operand must NOT raise TypeError
+        m_list = CompiledSkillManifest(
+            skill_id="in-2",
+            workflow_name="wf",
+            version="1.0.0",
+            input_schema=[InputParamSpec(name="items", param_type="list", required=True)],
+            preconditions=[SkillCondition("in_dict_list", "inputs.items", "in", {"a": 1})],
+            steps=[TrajectoryStep(0, "cli_api", "run")],
+        )
+        m_list.manifest_sha256 = m_list.compute_sha256()
+        r_list = executor.execute(m_list, {"items": ["a"]})
+        assert r_list.fallback_reason == "precondition_failed"
+
+    def test_p2_09_failed_step_preserves_tokens_used_plus_fallback_tokens(self) -> None:
+        manifest = CompiledSkillManifest(
+            skill_id="tok-1",
+            workflow_name="wf",
+            version="1.0.0",
+            steps=[TrajectoryStep(0, "cli_api", "run")],
+        )
+        manifest.manifest_sha256 = manifest.compute_sha256()
+        receipt = SkillExecutor(
+            step_runner=lambda _s, _p: {"exit_code": 1, "tokens_used": 42},
+            system2_fallback=lambda _m, _i, _r, _d: {"recovered": True, "tokens_used": 10},
+            clock=_FakeClock(),
+        ).execute(manifest, {})
+        assert receipt.fallback_reason == "runtime_error"
+        assert receipt.tokens_used == 52
+
+    @pytest.mark.parametrize("bad_fb_rc", [1, False])
+    def test_p2_12_fallback_nonzero_or_bool_exit_code_marks_miss_and_preserves_tokens(
+        self, bad_fb_rc: Any
+    ) -> None:
+        manifest = CompiledSkillManifest(
+            skill_id="fb-rc",
+            workflow_name="wf",
+            version="1.0.0",
+            steps=[TrajectoryStep(0, "cli_api", "run")],
+        )
+        manifest.manifest_sha256 = manifest.compute_sha256()
+        manifest.disable(reason="forced")
+        receipt = SkillExecutor(
+            step_runner=lambda _s, _p: {"exit_code": 0},
+            system2_fallback=lambda _m, _i, _r, _d, rc=bad_fb_rc: {"exit_code": rc, "tokens_used": 99},
+            clock=_FakeClock(),
+        ).execute(manifest, {})
+        assert receipt.success is False
+        assert receipt.hit_or_miss == "miss"
+        assert receipt.outputs is None
+        assert receipt.tokens_used == 99
+        assert receipt.error_details is not None
+        assert receipt.error_details["fallback_error"]["error_type"] == "FallbackExitCodeError"

@@ -1548,6 +1548,7 @@ def cmd_watch(
     globs_overlap_fn: Callable[[str, str], bool] | None = None,
     resolve_shifts_dir_fn: Callable[[pathlib.Path | None], pathlib.Path | None] | None = None,
     brain_roots: list[pathlib.Path] | None = None,
+    scan_inbox_fn: Callable[[], dict[str, list[dict[str, Any]]]] | None = None,
 ) -> int:
     manifest_arg = str(getattr(args, "manifest", "") or "").strip()
     registry_arg = str(getattr(args, "registry_json", "") or "").strip()
@@ -1607,14 +1608,18 @@ def cmd_watch(
     _monotonic = monotonic_fn or time.monotonic
 
     budget = RestartBudget(max_restarts=max_restarts)
-    seen_running = {e["slot"]: False for e in entries}
-    idle_streaks = {e["slot"]: 0 for e in entries}
-    last_progress: dict[str, float] = {}
+    seen_running: dict[tuple[str, str], bool] = {
+        (e["slot"], e["conversation_id"]): False for e in entries
+    }
+    idle_streaks: dict[tuple[str, str], int] = {
+        (e["slot"], e["conversation_id"]): 0 for e in entries
+    }
+    last_progress: dict[tuple[str, str], float] = {}
     emitted_event_keys: set[tuple[str, str, str, str]] = set()
-    restarted_tx_watermarks: dict[str, dict[str, tuple[int, int]]] = {}
+    restarted_tx_watermarks: dict[tuple[str, str], dict[str, tuple[int, int]]] = {}
     t0 = _monotonic()
     for e in entries:
-        last_progress[e["slot"]] = t0
+        last_progress[(e["slot"], e["conversation_id"])] = t0
     last_line = None
 
     def _tx_snapshot(paths: list[pathlib.Path]) -> dict[str, tuple[int, int]]:
@@ -1636,13 +1641,135 @@ def cmd_watch(
         if events_out is not None:
             _append_jsonl_line(events_out, evt)
 
+    def _resolve_done_sentinel_path(entry: dict[str, Any]) -> pathlib.Path | None:
+        raw_dp = str(entry.get("done_sentinel") or "").strip()
+        if not raw_dp and entry.get("output_dir"):
+            raw_dp = str(pathlib.Path(entry["output_dir"]) / "DONE.json")
+        return pathlib.Path(raw_dp) if raw_dp else None
+
+    def _safe_check_done(dp: pathlib.Path | None, cid: str, slot: str) -> tuple[bool, str]:
+        if dp is None:
+            return (False, "missing")
+        try:
+            return done_fn(dp, expected_cid=cid, expected_slot=slot)
+        except Exception:
+            return (False, "INVALID_DONE")
+
     while True:
         now_t = _monotonic()
         elapsed = now_t - t0
         parts, newly_settled, finished_count, idle_no_done = [], [], 0, []
+        settled_keys: set[tuple[str, str]] = set()
+        dp_by_key: dict[tuple[str, str], pathlib.Path | None] = {}
+        done_by_key: dict[tuple[str, str], tuple[bool, str]] = {}
+
+        # Local-first DONE.json scan before calling state_fn on any entry.
+        local_done_entries: list[tuple[str, str, str]] = []
+        local_done_keys: set[tuple[str, str]] = set()
         for e in entries:
             slot, cid = e["slot"], e["conversation_id"]
+            key = (slot, cid)
+            dp = _resolve_done_sentinel_path(e)
+            dp_by_key[key] = dp
+            d_ok, d_state = _safe_check_done(dp, cid, slot)
+            done_by_key[key] = (d_ok, d_state)
+            if d_ok and key not in local_done_keys:
+                local_done_keys.add(key)
+                local_done_entries.append((slot, cid, "DONE"))
+
+        def _local_status_line() -> str:
+            loc_parts: list[str] = []
+            for e_loc in entries:
+                s_loc, c_loc = e_loc["slot"], e_loc["conversation_id"]
+                d_ok_loc, d_state_loc = done_by_key[(s_loc, c_loc)]
+                if d_ok_loc:
+                    tag_loc = "DONE"
+                elif d_state_loc in ("STALE_DONE", "INVALID_DONE"):
+                    tag_loc = d_state_loc
+                else:
+                    tag_loc = "pending"
+                loc_parts.append(f"{s_loc}:LOCAL/{tag_loc}")
+            return " | ".join(loc_parts)
+
+        if args.wake_mode == "any" and local_done_entries:
+            line = _local_status_line()
+            if line != last_line:
+                print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                last_line = line
+            print(f"[WAKE_ANY] Settled: {local_done_entries}", flush=True)
+            return 0
+        if args.wake_mode == "all" and all(done_by_key[(e["slot"], e["conversation_id"])][0] for e in entries):
+            line = _local_status_line()
+            if line != last_line:
+                print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                last_line = line
+            print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {local_done_entries}", flush=True)
+            return 0
+
+        inbox_index: dict[str, list[dict[str, Any]]] = {}
+        if scan_inbox_fn is not None and any(
+            not done_by_key[(e_in["slot"], e_in["conversation_id"])][0] for e_in in entries
+        ):
+            try:
+                scanned = scan_inbox_fn()
+                if isinstance(scanned, dict):
+                    inbox_index = scanned
+            except Exception:
+                inbox_index = {}
+
+        for e in entries:
+            slot, cid = e["slot"], e["conversation_id"]
+            key = (slot, cid)
+            done_ok, done_state = done_by_key[key]
+            if done_ok:
+                finished_count += 1
+                if key not in settled_keys:
+                    settled_keys.add(key)
+                    newly_settled.append((slot, cid, "DONE"))
+                parts.append(f"{slot}:LOCAL/DONE")
+                continue
+
+            queued = inbox_index.get(cid)
+            if queued:
+                print(
+                    f"[watch] durable_inbox wake queued for {slot or cid} ({cid}): {len(queued)} message(s) "
+                    f"— consume via 'fractalpus bus inbox --conversation-id {cid} --ack'",
+                    flush=True,
+                )
+
             st = state_fn(cid)
+
+            # Mid-RPC local re-check: refresh pending DONE.json files in both `any` and `all` modes.
+            recheck_settled: list[tuple[str, str, str]] = []
+            recheck_keys: set[tuple[str, str]] = set()
+            for e_re in entries:
+                s_re, c_re = e_re["slot"], e_re["conversation_id"]
+                k_re = (s_re, c_re)
+                if done_by_key[k_re][0]:
+                    continue
+                r_ok, r_state = _safe_check_done(dp_by_key[k_re], c_re, s_re)
+                done_by_key[k_re] = (r_ok, r_state)
+                if r_ok and k_re not in recheck_keys:
+                    recheck_keys.add(k_re)
+                    recheck_settled.append((s_re, c_re, "DONE"))
+            if args.wake_mode == "any" and recheck_settled:
+                line = _local_status_line()
+                if line != last_line:
+                    print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                    last_line = line
+                print(f"[WAKE_ANY] Settled: {recheck_settled}", flush=True)
+                return 0
+            if args.wake_mode == "all" and all(
+                done_by_key[(e_all["slot"], e_all["conversation_id"])][0] for e_all in entries
+            ):
+                all_done_entries = [(e_all["slot"], e_all["conversation_id"], "DONE") for e_all in entries]
+                line = _local_status_line()
+                if line != last_line:
+                    print(f"[{elapsed:6.1f}s] {line}", flush=True)
+                    last_line = line
+                print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {all_done_entries}", flush=True)
+                return 0
+            done_ok, done_state = done_by_key[key]
 
             liveness = {"swarm_busy": False, "children_busy": False, "busy": False, "active_descendants": [], "reason": "idle"}
             if st == "IDLE":
@@ -1660,28 +1787,18 @@ def cmd_watch(
             children_busy = bool(liveness["children_busy"])
             if st == "RUNNING" or swarm_busy or children_busy:
                 if st == "RUNNING":
-                    seen_running[slot] = True
-                idle_streaks[slot] = 0
-                last_progress[slot] = now_t
-            elif st == "IDLE" and (seen_running[slot] or elapsed >= 20.0):
-                idle_streaks[slot] += 1
-
-            raw_dp = str(e.get("done_sentinel") or "").strip()
-            if not raw_dp and e.get("output_dir"):
-                raw_dp = str(pathlib.Path(e["output_dir"]) / "DONE.json")
-            dp = pathlib.Path(raw_dp) if raw_dp else None
-            done_ok, done_state = (
-                done_fn(dp, expected_cid=cid, expected_slot=slot)
-                if dp is not None
-                else (False, "missing")
-            )
+                    seen_running[key] = True
+                idle_streaks[key] = 0
+                last_progress[key] = now_t
+            elif st == "IDLE" and (seen_running[key] or elapsed >= 20.0):
+                idle_streaks[key] += 1
 
             # OTP zero-token checks: LOOP_SIGNATURE, BLAST_QUARANTINE, STALL_IDLE
             restart_reason = ""
             tx_paths: list[pathlib.Path] = []
             if not done_ok:
                 tx_paths = find_child_transcript_paths(cid, entry=e, brain_roots=brain_roots)
-                prev_wm = restarted_tx_watermarks.get(slot)
+                prev_wm = restarted_tx_watermarks.get(key)
                 cur_wm = _tx_snapshot(tx_paths) if tx_paths else {}
                 # After a LOOP_SIGNATURE restart: skip unchanged `.json` sidecars and read `.jsonl` only past the saved byte offset.
                 scan_paths: list[pathlib.Path] = []
@@ -1729,7 +1846,7 @@ def cmd_watch(
                     slot,
                     cid,
                     conv_state=st,
-                    last_progress_ts=last_progress.get(slot, t0),
+                    last_progress_ts=last_progress.get(key, t0),
                     now_ts=now_t,
                     stall_seconds=stall_seconds,
                     liveness=liveness,
@@ -1737,33 +1854,59 @@ def cmd_watch(
                 if stall_evt is not None:
                     _emit(stall_evt)
 
+            if not done_ok:
+                will_restart = restart_fn is not None and (
+                    restart_reason == EVENT_LOOP_SIGNATURE
+                    or ((not only_done) and idle_streaks[key] >= 3)
+                )
+                will_idle_no_done = (not only_done) and idle_streaks[key] >= 3
+                if will_restart or will_idle_no_done:
+                    final_ok, final_state = _safe_check_done(dp_by_key[key], cid, slot)
+                    if final_ok:
+                        done_ok, done_state = final_ok, final_state
+                        done_by_key[key] = (done_ok, done_state)
+
             restarted_this_tick = False
             if (not done_ok) and restart_fn is not None and (
                 restart_reason == EVENT_LOOP_SIGNATURE
-                or ((not only_done) and idle_streaks[slot] >= 3)
+                or ((not only_done) and idle_streaks[key] >= 3)
             ):
                 reason = restart_reason or "IDLE_NO_DONE"
                 r_evt = attempt_one_for_one_restart(e, reason=reason, budget=budget, restart_fn=restart_fn)
                 _emit(r_evt)
                 if r_evt["event"] == EVENT_RESTART_TRIGGERED:
                     restarted_this_tick = True
-                    seen_running[slot] = False
-                    idle_streaks[slot] = 0
-                    last_progress[slot] = now_t
-                    if reason == EVENT_LOOP_SIGNATURE and tx_paths:
-                        restarted_tx_watermarks[slot] = _tx_snapshot(tx_paths)
+                    old_key = key
+                    old_dp = dp_by_key.pop(old_key, None)
+                    done_by_key.pop(old_key, None)
+                    seen_running.pop(old_key, None)
+                    idle_streaks.pop(old_key, None)
+                    last_progress.pop(old_key, None)
+                    restarted_tx_watermarks.pop(old_key, None)
                     cid = e["conversation_id"]
+                    key = (slot, cid)
+                    dp_by_key[key] = _resolve_done_sentinel_path(e) if old_dp is None else old_dp
+                    done_by_key[key] = (False, "missing")
+                    seen_running[key] = False
+                    idle_streaks[key] = 0
+                    last_progress[key] = now_t
+                    if reason == EVENT_LOOP_SIGNATURE and tx_paths:
+                        restarted_tx_watermarks[key] = _tx_snapshot(tx_paths)
 
             if done_ok:
                 finished_count += 1
                 tag = "DONE"
-                newly_settled.append((slot, cid, tag))
+                if key not in settled_keys:
+                    settled_keys.add(key)
+                    newly_settled.append((slot, cid, tag))
             elif restarted_this_tick:
                 tag = "restarted"
-            elif (not only_done) and idle_streaks[slot] >= 3:
+            elif (not only_done) and idle_streaks[key] >= 3:
                 finished_count += 1
                 tag = "IDLE_NO_DONE"
-                newly_settled.append((slot, cid, tag))
+                if key not in settled_keys:
+                    settled_keys.add(key)
+                    newly_settled.append((slot, cid, tag))
                 idle_no_done.append((slot, cid, done_state))
             else:
                 if done_state in ("STALE_DONE", "INVALID_DONE"):
@@ -1775,6 +1918,15 @@ def cmd_watch(
                 else:
                     tag = "working"
             parts.append(f"{slot}:{st}/{tag}")
+
+        # Reconcile any entries that flipped to DONE mid-RPC during a later entry's RPC.
+        for e_fin in entries:
+            k_fin = (e_fin["slot"], e_fin["conversation_id"])
+            if done_by_key[k_fin][0] and k_fin not in settled_keys:
+                settled_keys.add(k_fin)
+                newly_settled.append((e_fin["slot"], e_fin["conversation_id"], "DONE"))
+        idle_no_done = [item for item in idle_no_done if not done_by_key.get((item[0], item[1]), (False, ""))[0]]
+        finished_count = len(settled_keys)
 
         line = " | ".join(parts)
         if line != last_line:

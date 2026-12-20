@@ -13,8 +13,9 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -150,6 +151,15 @@ class TileSearchResult:
     requests_used: int
     tokens_used: int
     abstained: bool
+    tiles_failed: int = 0
+    tiles_succeeded: int = 0
+    failed_reasons: list[str] = field(default_factory=list)
+    partial_coverage: bool = False
+
+    @property
+    def failure_reasons(self) -> list[str]:
+        """Canonical alias for ``failed_reasons`` shared with consumers."""
+        return list(self.failed_reasons)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +173,11 @@ class TileSearchResult:
             "requests_used": self.requests_used,
             "tokens_used": self.tokens_used,
             "abstained": self.abstained,
+            "tiles_failed": self.tiles_failed,
+            "tiles_succeeded": self.tiles_succeeded,
+            "failed_reasons": list(self.failed_reasons),
+            "failure_reasons": list(self.failed_reasons),
+            "partial_coverage": self.partial_coverage,
         }
 
 
@@ -324,6 +339,26 @@ def extract_deterministic_matches(
     return citations
 
 
+def _has_valid_noul_answer(answer: Any, qid: str) -> bool:
+    """Return True iff ``answer`` has a non-empty ``answers`` map and a finite
+    numeric (non-bool) ``noul`` score in ``[0.0, 1.0]`` for ``qid``.
+    """
+    if not isinstance(answer, Mapping):
+        return False
+    answers = answer.get("answers")
+    if not isinstance(answers, Mapping) or not answers:
+        return False
+    node = answers.get(qid)
+    if isinstance(node, Mapping):
+        val = node.get("noul")
+    else:
+        val = node
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    fval = float(val)
+    return math.isfinite(fval) and 0.0 <= fval <= 1.0
+
+
 def _extract_noul_value(answer: Mapping[str, Any] | None, qid: str, default: float = 0.0) -> float:
     if not isinstance(answer, Mapping):
         return default
@@ -403,6 +438,8 @@ def _screen_tile(
     budget.record_tokens(decision.input_tokens)
     if decision.status != "ok" or decision.answer is None:
         return tile, 0.0, False, decision.fallback_reason or decision.status
+    if not _has_valid_noul_answer(decision.answer, "has_relevant_match"):
+        return tile, 0.0, False, "invalid_response"
 
     rel_score = _extract_noul_value(decision.answer, "has_relevant_match", 0.0)
     noise_score = _extract_noul_value(decision.answer, "is_noise_only", 0.0)
@@ -470,6 +507,9 @@ def search_haystack(
     stage1_hits: list[tuple[Tile, float]] = []
     budget_exhausted = False
     fallback_reason: str | None = None
+    tiles_failed = 0
+    tiles_succeeded = 0
+    failed_reasons: list[str] = []
 
     max_workers = min(4, max(1, len(tiles)))
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -490,11 +530,23 @@ def search_haystack(
             tile, score, exhausted, err = fut.result()
             if exhausted:
                 budget_exhausted = True
-                fallback_reason = err or "budget_exhausted"
-            elif err is not None and fallback_reason is None:
-                fallback_reason = err
+                reason = err or "budget_exhausted"
+                if fallback_reason is None:
+                    fallback_reason = reason
+                tiles_failed += 1
+                if reason not in failed_reasons:
+                    failed_reasons.append(reason)
+            elif err is not None:
+                if fallback_reason is None:
+                    fallback_reason = err
+                tiles_failed += 1
+                if err not in failed_reasons:
+                    failed_reasons.append(err)
             else:
+                tiles_succeeded += 1
                 stage1_hits.append((tile, score))
+
+    partial_coverage = tiles_failed > 0 and tiles_succeeded > 0
 
     if budget_exhausted and not stage1_hits:
         det = extract_deterministic_matches(text, query, path=path, top_k=top_k)
@@ -509,6 +561,10 @@ def search_haystack(
             requests_used=active_budget.requests_used,
             tokens_used=active_budget.tokens_used,
             abstained=not bool(det),
+            tiles_failed=tiles_failed,
+            tiles_succeeded=tiles_succeeded,
+            failed_reasons=list(failed_reasons),
+            partial_coverage=partial_coverage,
         )
 
     if not stage1_hits:
@@ -524,13 +580,36 @@ def search_haystack(
             requests_used=active_budget.requests_used,
             tokens_used=active_budget.tokens_used,
             abstained=not bool(det),
+            tiles_failed=tiles_failed,
+            tiles_succeeded=tiles_succeeded,
+            failed_reasons=list(failed_reasons),
+            partial_coverage=partial_coverage,
         )
 
     stage1_hits.sort(key=lambda item: (-item[1], item[0].start_line))
     best_score = stage1_hits[0][1]
 
     # Companion noul abstention: fail closed when nothing clears abstention_threshold.
+    # Never report clean abstention when one or more tiles failed.
     if best_score < abstention_threshold:
+        if tiles_failed > 0:
+            det = extract_deterministic_matches(text, query, path=path, top_k=top_k)
+            return TileSearchResult(
+                status="fallback" if det else "no_match",
+                query=query,
+                citations=det,
+                tiles_scanned=len(tiles),
+                tiles_zoomed=0,
+                budget_exhausted=budget_exhausted,
+                fallback_reason=fallback_reason or "jev_unavailable",
+                requests_used=active_budget.requests_used,
+                tokens_used=active_budget.tokens_used,
+                abstained=not bool(det),
+                tiles_failed=tiles_failed,
+                tiles_succeeded=tiles_succeeded,
+                failed_reasons=list(failed_reasons),
+                partial_coverage=partial_coverage,
+            )
         return TileSearchResult(
             status="no_match",
             query=query,
@@ -542,6 +621,10 @@ def search_haystack(
             requests_used=active_budget.requests_used,
             tokens_used=active_budget.tokens_used,
             abstained=True,
+            tiles_failed=tiles_failed,
+            tiles_succeeded=tiles_succeeded,
+            failed_reasons=list(failed_reasons),
+            partial_coverage=partial_coverage,
         )
 
     # Stage 2: zoom into top Stage-1 hits above threshold.
@@ -592,9 +675,22 @@ def search_haystack(
             tiles_zoomed += 1
             if exhausted:
                 budget_exhausted = True
-                fallback_reason = err or "budget_exhausted"
+                reason = err or "budget_exhausted"
+                if fallback_reason is None:
+                    fallback_reason = reason
+                tiles_failed += 1
+                if reason not in failed_reasons:
+                    failed_reasons.append(reason)
                 break
-            if err is None and s2_score >= abstention_threshold:
+            if err is not None:
+                if fallback_reason is None:
+                    fallback_reason = err
+                tiles_failed += 1
+                if err not in failed_reasons:
+                    failed_reasons.append(err)
+                continue
+            tiles_succeeded += 1
+            if s2_score >= abstention_threshold:
                 snippet = sub.text.strip().splitlines()[0][:200] if sub.text.strip() else ""
                 citations.append(
                     Citation(
@@ -623,6 +719,7 @@ def search_haystack(
             )
         )
 
+    partial_coverage = tiles_failed > 0 and tiles_succeeded > 0
     citations.sort(key=lambda c: (-c.score, c.start_line))
     return TileSearchResult(
         status="ok",
@@ -635,6 +732,10 @@ def search_haystack(
         requests_used=active_budget.requests_used,
         tokens_used=active_budget.tokens_used,
         abstained=False,
+        tiles_failed=tiles_failed,
+        tiles_succeeded=tiles_succeeded,
+        failed_reasons=list(failed_reasons),
+        partial_coverage=partial_coverage,
     )
 
 

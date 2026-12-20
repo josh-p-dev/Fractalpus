@@ -386,7 +386,7 @@ class TestOrgBusRebind(unittest.TestCase):
             fx = self._build_fixture(pathlib.Path(td))
             calls: list[tuple[str, dict[str, Any]]] = []
 
-            def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+            def fake_call_cs(method: str, payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
                 calls.append((method, payload))
                 if payload.get("conversationId") == "cid-b":
                     raise RuntimeError("transient RPC failure")

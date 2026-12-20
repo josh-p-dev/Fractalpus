@@ -528,24 +528,209 @@ def call_cs(method: str, payload: dict[str, Any], *, timeout: float = 30.0) -> d
         raise RuntimeError(f"ConversationService/{method} HTTP {exc.code}: {body}") from exc
 
 
-def send_conversation_message(cid: str, text: str) -> dict[str, Any]:
+_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
+
+
+def _resolve_bus_inbox_dir(inbox_dir: pathlib.Path | str | None = None) -> pathlib.Path:
+    if inbox_dir is not None and str(inbox_dir).strip():
+        return pathlib.Path(inbox_dir)
+    env_dir = os.environ.get("FRACTALPUS_BUS_INBOX_DIR", "").strip()
+    if env_dir:
+        return pathlib.Path(env_dir)
+    return pathlib.Path(".ops") / "bus_inbox"
+
+
+def _parse_http_status(error_text: str) -> int | None:
+    m = _HTTP_STATUS_RE.search(str(error_text or ""))
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except ValueError:
+        return None
+
+
+def write_durable_inbox_sentinel(
+    cid: str,
+    text: str,
+    *,
+    error: str,
+    http_status: int | None = 404,
+    inbox_dir: pathlib.Path | str | None = None,
+) -> pathlib.Path:
+    """Persist an undelivered bus message to the durable file inbox atomically."""
+    clean_cid = str(cid or "").strip()
+    if not clean_cid:
+        raise ValueError("conversation_id must be a non-empty string.")
+    target_dir = _resolve_bus_inbox_dir(inbox_dir)
+    safe_cid = re.sub(r"[^A-Za-z0-9._-]+", "_", clean_cid)[:64] or "default"
+    ts_ns = time.time_ns()
+    rand_hex = os.urandom(4).hex()
+    sentinel_path = target_dir / f"{safe_cid}_{ts_ns}_{rand_hex}.json"
+    payload = {
+        "conversation_id": clean_cid,
+        "message": str(text),
+        "ts_utc": _utc_now_iso(),
+        "transport": "durable_inbox",
+        "http_status": http_status,
+        "error": str(error),
+        "status": "queued",
+    }
+    _atomic_write_json(sentinel_path, payload)
+    return sentinel_path
+
+
+def read_durable_inbox(
+    cid: str,
+    *,
+    inbox_dir: pathlib.Path | str | None = None,
+    mark_seen: bool = False,
+) -> list[dict[str, Any]]:
+    """Read queued durable inbox sentinels for `cid` (sorted by filename)."""
+    clean_cid = str(cid or "").strip()
+    if not clean_cid:
+        return []
+    target_dir = _resolve_bus_inbox_dir(inbox_dir)
+    if not target_dir.is_dir():
+        return []
+    messages: list[dict[str, Any]] = []
+    for p in sorted(target_dir.glob("*.json")):
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if str(data.get("conversation_id") or "").strip() != clean_cid:
+            continue
+        if str(data.get("status") or "").strip().lower() != "queued":
+            continue
+        entry = dict(data)
+        entry["inbox_path"] = str(p)
+        messages.append(entry)
+        if mark_seen:
+            updated = dict(data)
+            updated["status"] = "delivered"
+            try:
+                _atomic_write_json(p, updated)
+            except OSError:
+                pass
+    return messages
+
+
+def check_durable_inbox_wake(
+    cid: str,
+    *,
+    inbox_dir: pathlib.Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Peek queued durable inbox wake sentinels for `cid` without mutating them."""
+    return read_durable_inbox(cid, inbox_dir=inbox_dir, mark_seen=False)
+
+
+def scan_durable_inbox(
+    *,
+    inbox_dir: pathlib.Path | str | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Scan durable inbox directory once and group queued entries by conversation_id."""
+    target_dir = _resolve_bus_inbox_dir(inbox_dir)
+    if not target_dir.is_dir():
+        return {}
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    try:
+        entries = sorted(target_dir.glob("*.json"))
+    except OSError:
+        return {}
+    for p in entries:
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if str(data.get("status") or "").strip().lower() != "queued":
+            continue
+        cid = str(data.get("conversation_id") or "").strip()
+        if not cid:
+            continue
+        entry = dict(data)
+        entry["inbox_path"] = str(p)
+        grouped.setdefault(cid, []).append(entry)
+    return grouped
+
+
+def consume_durable_inbox(
+    cid: str,
+    *,
+    inbox_dir: pathlib.Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Read and acknowledge queued durable inbox sentinels for `cid` as delivered."""
+    return read_durable_inbox(cid, inbox_dir=inbox_dir, mark_seen=True)
+
+
+def send_conversation_message(
+    cid: str,
+    text: str,
+    *,
+    timeout: float = 5.0,
+    inbox_dir: pathlib.Path | str | None = None,
+) -> dict[str, Any]:
     """Send a single message to an active conversation via ConversationService.
 
-    Note: Verify the live host RPC method name (`SendMessage`) before relying
-    on live cross-conversation notifications; unit tests mock `call_cs` or this helper.
+    On HTTP 404 (host RPC endpoint missing), persists the message to the durable
+    file inbox and returns a structured receipt with `sent=False`,
+    `transport='durable_inbox'`, `http_status=404`, `fallback_used=True`,
+    and `queued=True`. Any other exception is re-raised.
     """
     clean_cid = str(cid or "").strip()
     if not clean_cid:
         raise ValueError("conversation_id must be a non-empty string.")
     if not _is_nonempty_str(text):
         raise ValueError("message text must be a non-empty string.")
-    return call_cs(
-        "SendMessage",
-        {
-            "conversationId": clean_cid,
-            "message": [{"text": str(text)}],
-        },
-    )
+    try:
+        resp = call_cs(
+            "SendMessage",
+            {
+                "conversationId": clean_cid,
+                "message": [{"text": str(text)}],
+            },
+            timeout=timeout,
+        )
+    except Exception as exc:
+        err_text = str(exc)
+        if "HTTP 404" in err_text:
+            sentinel_path = write_durable_inbox_sentinel(
+                clean_cid,
+                text,
+                error=err_text,
+                http_status=404,
+                inbox_dir=inbox_dir,
+            )
+            return {
+                "conversation_id": clean_cid,
+                "sent": False,
+                "transport": "durable_inbox",
+                "http_status": 404,
+                "fallback_used": True,
+                "queued": True,
+                "error": err_text,
+                "inbox_path": str(sentinel_path),
+                "response": {},
+            }
+        raise
+    return {
+        "conversation_id": clean_cid,
+        "sent": True,
+        "transport": "rpc:SendMessage",
+        "http_status": 200,
+        "fallback_used": False,
+        "queued": False,
+        "error": None,
+        "response": resp,
+    }
 
 
 def resolve_default_model(
@@ -2175,6 +2360,31 @@ def _active_child_conversations(parent_cid: str, shifts_dir: pathlib.Path | None
     )
 
 
+def _check_matching_done_sentinel_with_inbox(
+    dp: pathlib.Path,
+    *,
+    expected_cid: str,
+    expected_slot: str,
+) -> tuple[bool, str]:
+    done, reason = _check_matching_done_sentinel(
+        dp,
+        expected_cid=expected_cid,
+        expected_slot=expected_slot,
+    )
+    if not done:
+        try:
+            queued = check_durable_inbox_wake(expected_cid)
+            if queued:
+                print(
+                    f"[watch] durable_inbox wake queued for {expected_slot or expected_cid} "
+                    f"({expected_cid}): {len(queued)} message(s)",
+                    flush=True,
+                )
+        except Exception:
+            pass
+    return done, reason
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     return org_bus_supervisor.cmd_watch(
         args,
@@ -2182,6 +2392,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         has_recent_activity_fn=_has_recent_brain_or_swarm_activity,
         active_children_fn=_active_child_conversations,
         check_done_fn=_check_matching_done_sentinel,
+        scan_inbox_fn=scan_durable_inbox,
         sleep_fn=time.sleep,
         monotonic_fn=time.monotonic,
         normalize_glob_fn=normalize_owned_glob,
@@ -2326,6 +2537,32 @@ def _is_l0_record(entry: dict[str, Any], card: dict[str, Any] | None = None) -> 
     )
 
 
+def _enrich_rebind_receipts(
+    result: dict[str, Any],
+    receipts: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    if not isinstance(result, dict) or not receipts:
+        return result
+    for key in ("rebound", "notify_errors"):
+        items = result.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("conversation_id") or "").strip()
+            receipt = receipts.get(cid)
+            if not isinstance(receipt, dict):
+                continue
+            for field in ("transport", "http_status", "fallback_used"):
+                if field in receipt:
+                    item[field] = receipt[field]
+            for opt_field in ("queued", "inbox_path"):
+                if opt_field in receipt:
+                    item[opt_field] = receipt[opt_field]
+    return result
+
+
 def rebind_children(
     *,
     manifest_path: str | pathlib.Path = "",
@@ -2340,7 +2577,27 @@ def rebind_children(
     repo_root: str = "",
     slot: str = "",
 ) -> tuple[dict[str, Any], int]:
-    return org_bus_supervisor.rebind_children(
+    receipts: dict[str, dict[str, Any]] = {}
+
+    def _wrapped_send_msg(cid: str, text: str) -> dict[str, Any]:
+        try:
+            receipt = send_conversation_message(cid, text)
+        except Exception as exc:
+            receipts[str(cid or "").strip()] = {
+                "transport": "rpc:SendMessage",
+                "http_status": _parse_http_status(str(exc)),
+                "fallback_used": False,
+                "queued": False,
+                "error": str(exc),
+            }
+            raise
+        if isinstance(receipt, dict):
+            receipts[str(cid or "").strip()] = receipt
+            if receipt.get("sent") is False:
+                raise RuntimeError(str(receipt.get("error") or "send failed"))
+        return receipt
+
+    result, rc = org_bus_supervisor.rebind_children(
         manifest_path=manifest_path,
         new_parent_cid=new_parent_cid,
         from_parent_cid=from_parent_cid,
@@ -2356,25 +2613,65 @@ def rebind_children(
         is_retired_card_fn=_is_retired_card,
         check_done_fn=_check_matching_done_sentinel,
         get_conv_state_fn=get_conv_state,
-        send_msg_fn=send_conversation_message,
+        send_msg_fn=_wrapped_send_msg,
         normalize_bus_level_fn=normalize_bus_level,
         resolve_project_id_fn=resolve_project_id,
         atomic_write_json_fn=_atomic_write_json,
     )
+    return _enrich_rebind_receipts(result, receipts), rc
 
 
 def cmd_rebind(args: argparse.Namespace) -> int:
-    return org_bus_supervisor.cmd_rebind(
-        args,
-        resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
-        is_retired_card_fn=_is_retired_card,
-        check_done_fn=_check_matching_done_sentinel,
-        get_conv_state_fn=get_conv_state,
-        send_msg_fn=send_conversation_message,
-        normalize_bus_level_fn=normalize_bus_level,
-        resolve_project_id_fn=resolve_project_id,
-        atomic_write_json_fn=_atomic_write_json,
+    to_parent = (
+        str(getattr(args, "to_parent", "") or "").strip()
+        or str(getattr(args, "parent_cid", "") or "").strip()
     )
+    result, rc = rebind_children(
+        manifest_path=str(getattr(args, "manifest", "") or ""),
+        new_parent_cid=to_parent,
+        from_parent_cid=str(getattr(args, "from_parent", "") or ""),
+        out_manifest_path=str(getattr(args, "out_manifest", "") or ""),
+        dry_run=bool(args.dry_run),
+        no_notify=bool(args.no_notify),
+        only_live=bool(getattr(args, "only_live", False)),
+        exclude_cids=list(getattr(args, "exclude", None) or []),
+        shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+        repo_root=str(getattr(args, "repo_root", "") or ""),
+        slot=str(getattr(args, "slot", "") or ""),
+    )
+    stream = sys.stderr if rc == 2 else sys.stdout
+    print(json.dumps(result, indent=2), file=stream, flush=True)
+    return rc
+
+
+def cmd_inbox(args: argparse.Namespace) -> int:
+    """Read or acknowledge queued durable inbox messages for a conversation."""
+    cid = str(getattr(args, "conversation_id", "") or "").strip()
+    if not cid:
+        print(
+            json.dumps({"error": "Provide a non-empty --conversation-id."}),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    ack = bool(getattr(args, "ack", False))
+    inbox_dir = str(getattr(args, "inbox_dir", "") or "").strip() or None
+    if ack:
+        messages = consume_durable_inbox(cid, inbox_dir=inbox_dir)
+    else:
+        messages = read_durable_inbox(cid, inbox_dir=inbox_dir, mark_seen=False)
+    print(
+        json.dumps(
+            {
+                "conversation_id": cid,
+                "count": len(messages),
+                "acked": ack,
+                "messages": messages,
+            }
+        ),
+        flush=True,
+    )
+    return 0
 
 
 def cmd_send(args: argparse.Namespace) -> int:
@@ -2415,16 +2712,49 @@ def cmd_send(args: argparse.Namespace) -> int:
         return 2
     if bool(getattr(args, "dry_run", False)):
         print(
-            json.dumps({"conversation_id": cid, "message": text, "dry_run": True, "sent": False}),
+            json.dumps(
+                {
+                    "conversation_id": cid,
+                    "message": text,
+                    "dry_run": True,
+                    "sent": False,
+                    "transport": "dry_run",
+                    "http_status": None,
+                    "fallback_used": False,
+                    "error": None,
+                }
+            ),
             flush=True,
         )
         return 0
     try:
-        resp = send_conversation_message(cid, text)
+        receipt = send_conversation_message(cid, text)
     except Exception as exc:
-        print(json.dumps({"conversation_id": cid, "sent": False, "error": str(exc)}), file=sys.stderr, flush=True)
+        err_text = str(exc)
+        http_status = _parse_http_status(err_text)
+        print(
+            json.dumps(
+                {
+                    "conversation_id": cid,
+                    "sent": False,
+                    "transport": "rpc:SendMessage",
+                    "http_status": http_status,
+                    "fallback_used": False,
+                    "queued": False,
+                    "error": err_text,
+                }
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
         return 1
-    print(json.dumps({"conversation_id": cid, "sent": True, "response": resp}), flush=True)
+    if isinstance(receipt, dict) and receipt.get("sent") is True:
+        print(json.dumps(receipt), flush=True)
+        return 0
+    if isinstance(receipt, dict) and receipt.get("sent") is False:
+        print(json.dumps(receipt), file=sys.stderr, flush=True)
+        return 1
+    print(json.dumps({"conversation_id": cid, "sent": True, "response": receipt}), flush=True)
     return 0
 
 
@@ -3216,7 +3546,7 @@ def _maybe_run_jev_done_audit(
             "event": "jev_done_audit",
             "file": str(path),
             "result": result,
-            "ts_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
         }
         with ledger_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry) + "\n")
@@ -3568,6 +3898,12 @@ def main() -> int:
     p_send.add_argument("--message", default="", help="Alias for --msg")
     p_send.add_argument("--dry-run", action="store_true", help="Validate arguments and print payload without sending")
     p_send.set_defaults(func=cmd_send)
+
+    p_inbox = sub.add_parser("inbox", allow_abbrev=False, help="Read or acknowledge queued durable inbox messages")
+    p_inbox.add_argument("--conversation-id", required=True, help="Target conversation ID")
+    p_inbox.add_argument("--ack", action="store_true", help="Mark queued entries as delivered")
+    p_inbox.add_argument("--inbox-dir", default="", help="Override durable inbox directory")
+    p_inbox.set_defaults(func=cmd_inbox)
 
     p_val = sub.add_parser("validate", allow_abbrev=False)
     p_val.add_argument("--kind", choices=["done", "handoff"], required=True)

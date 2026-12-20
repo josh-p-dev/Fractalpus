@@ -399,3 +399,491 @@ def test_hooks_json_post_tool_use_schema_and_matchers() -> None:
     timeout = hook.get("timeout")
     assert isinstance(timeout, (int, float)) and not isinstance(timeout, bool)
     assert 0 < timeout <= 10
+
+
+def test_write_spool_uses_atomic_os_replace(tmp_path: Path, monkeypatch) -> None:
+    """Mutant M261-2: write_spool writes temp file then atomically renames via os.replace."""
+    import os
+
+    replace_calls: list[tuple[str, str]] = []
+    orig_replace = os.replace
+
+    def _spy_replace(src, dst) -> None:
+        replace_calls.append((str(src), str(dst)))
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _spy_replace)
+    payload = "atomic spool content " * 200
+    spool_dir = tmp_path / "spools"
+    p, _digest = spool.write_spool(payload, spool_dir=spool_dir)
+
+    assert len(replace_calls) == 1
+    assert replace_calls[0][1] == str(p)
+    assert p.read_text(encoding="utf-8") == payload
+    assert list(spool_dir.glob("*.tmp")) == []
+
+
+def test_handle_post_tool_use_respects_raw_spool_threshold_1500(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mutant M261-2: handle_post_tool_use honors jev.spool_threshold_bytes=1500 from raw config."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("USERPROFILE", str(home_dir))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home_dir / ".config"))
+    monkeypatch.delenv("JEV_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps({"jev": {"enabled": False, "spool_threshold_bytes": 1500}}),
+        encoding="utf-8",
+    )
+
+    # Simulate config_loader stripping spool_threshold_bytes.
+    _patch_config(monkeypatch, {"jev": {"enabled": False}})
+    _patch_jev_adapter(monkeypatch, is_configured=False, has_cache_key_fn=True)
+
+    calls: list[dict] = []
+    orig_filter = spool.filter_tool_output
+
+    def _spy_filter(raw_text: str, **kwargs):
+        calls.append(dict(kwargs))
+        kwargs.setdefault("spool_dir", tmp_path / "spools")
+        kwargs.setdefault("ledger_path", tmp_path / "ledger.jsonl")
+        return orig_filter(raw_text, **kwargs)
+
+    monkeypatch.setattr(spool, "filter_tool_output", _spy_filter)
+
+    # Below 1500 bytes -> skipped (None).
+    assert spool.handle_post_tool_use({"tool_name": "run_command", "tool_output": "a" * 1000}) is None
+    assert calls == []
+
+    # Between 1500 and 4096 bytes -> spooled because threshold_bytes=1500.
+    res = spool.handle_post_tool_use({"tool_name": "run_command", "tool_output": "b" * 2000})
+    assert res is not None
+    assert res["spooled"] is True
+    assert res["threshold_bytes"] == 1500
+    assert res["spool_bytes"] == 2000
+    assert res["verdict"] == res["action"]
+    assert len(calls) == 1
+    assert calls[0]["threshold_bytes"] == 1500
+
+
+def test_post_tool_use_filter_alias_enables_live(tmp_path: Path, monkeypatch) -> None:
+    """Mutant #2: post_tool_use_filter alias in raw config enables live=True."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("USERPROFILE", str(home_dir))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home_dir / ".config"))
+    monkeypatch.setenv("JEV_API_KEY", _SENTINEL_KEY)
+    monkeypatch.chdir(tmp_path)
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps(
+            {
+                "jev": {
+                    "enabled": True,
+                    "live_hooks": {"post_tool_use_filter": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Simulate config_loader stripping unknown/alias key post_tool_use_filter.
+    _patch_config(monkeypatch, {"jev": {"enabled": True, "live_hooks": {}}})
+    _patch_jev_adapter(monkeypatch, is_configured=True, has_cache_key_fn=True)
+
+    calls: list[dict] = []
+    orig_filter = spool.filter_tool_output
+
+    def _spy_filter(raw_text: str, **kwargs):
+        calls.append(dict(kwargs))
+        inner_kw = dict(kwargs)
+        inner_kw["live"] = False
+        inner_kw.setdefault("spool_dir", tmp_path / "spools")
+        inner_kw.setdefault("ledger_path", tmp_path / "ledger.jsonl")
+        return orig_filter(raw_text, **inner_kw)
+
+    monkeypatch.setattr(spool, "filter_tool_output", _spy_filter)
+
+    res = spool.handle_post_tool_use(_oversized_payload("alias-live"))
+    assert res is not None
+    assert len(calls) == 1
+    assert calls[0]["live"] is True
+
+
+# ---------------------------------------------------------------------------
+# P0-A tests: tile coverage, total timeout vs partial failure vs abstention
+# ---------------------------------------------------------------------------
+
+
+def _make_fake_search_result(**kwargs):
+    from types import SimpleNamespace
+
+    defaults = {
+        "status": "ok",
+        "fallback_reason": None,
+        "tiles_total": 2,
+        "tiles_succeeded": 2,
+        "tiles_failed": 0,
+        "partial_coverage": False,
+        "failure_reasons": [],
+        "citations": [],
+        "abstained": False,
+    }
+    defaults.update(kwargs)
+    return SimpleNamespace(**defaults)
+
+
+def test_p0a_total_timeout_never_jev_never_evicted(tmp_path: Path, monkeypatch) -> None:
+    """P0-A: tiles_failed=2, tiles_succeeded=0 -> source != 'jev', action != 'evict_to_graveyard'."""
+    fake_res = _make_fake_search_result(
+        status="ok",
+        fallback_reason="timeout",
+        tiles_total=2,
+        tiles_succeeded=0,
+        tiles_failed=2,
+        partial_coverage=False,
+        failure_reasons=["tile-0:timeout", "tile-1:timeout"],
+        citations=[],
+    )
+    monkeypatch.setattr(spool.jev_tile_search, "search_haystack", lambda *a, **kw: fake_res)
+
+    raw = ("INFO normal log\n" * 300) + "Command exited with code 0\n"
+    res = spool.filter_tool_output(
+        raw,
+        spool_dir=tmp_path / "spools",
+        ledger_path=tmp_path / "ledger.jsonl",
+        live=True,
+    )
+    assert res["source"] != "jev"
+    assert res["action"] != "evict_to_graveyard"
+    assert res["coverage"]["tiles_failed"] == 2
+    assert res["coverage"]["tiles_succeeded"] == 0
+    assert res["failure_reasons"] == ["tile-0:timeout", "tile-1:timeout"]
+
+
+def test_p0a_partial_coverage_failing_cmd_never_evicted(tmp_path: Path, monkeypatch) -> None:
+    """P0-A: partial_coverage on failing command -> action != 'evict_to_graveyard'."""
+    fake_res = _make_fake_search_result(
+        status="ok",
+        fallback_reason=None,
+        tiles_total=2,
+        tiles_succeeded=1,
+        tiles_failed=1,
+        partial_coverage=True,
+        failure_reasons=["tile-1:http_529"],
+        citations=[],
+    )
+    monkeypatch.setattr(spool.jev_tile_search, "search_haystack", lambda *a, **kw: fake_res)
+
+    raw = ("INFO build output\n" * 300) + "Command exited with code 1\nAssertionError: failed\n"
+    res = spool.filter_tool_output(
+        raw,
+        spool_dir=tmp_path / "spools",
+        ledger_path=tmp_path / "ledger.jsonl",
+        live=True,
+    )
+    assert res["action"] != "evict_to_graveyard"
+    assert res["coverage"]["partial_coverage"] is True
+    assert res["coverage"]["tiles_failed"] == 1
+    assert res["coverage"]["tiles_succeeded"] == 1
+    assert "tile-1:http_529" in res["failure_reasons"]
+
+
+def test_p0a_genuine_abstention_allows_evict_to_graveyard(tmp_path: Path, monkeypatch) -> None:
+    """P0-A: 0 failed tiles, all succeeded, abstained_low_relevance -> allows evict_to_graveyard."""
+    fake_res = _make_fake_search_result(
+        status="ok",
+        fallback_reason="abstained_low_relevance",
+        tiles_total=2,
+        tiles_succeeded=2,
+        tiles_failed=0,
+        partial_coverage=False,
+        failure_reasons=[],
+        citations=[],
+        abstained=True,
+    )
+    monkeypatch.setattr(spool.jev_tile_search, "search_haystack", lambda *a, **kw: fake_res)
+
+    raw = ("INFO harmless routine log line\n" * 220)
+    res = spool.filter_tool_output(
+        raw,
+        spool_dir=tmp_path / "spools",
+        ledger_path=tmp_path / "ledger.jsonl",
+        live=True,
+    )
+    assert res["source"] == "jev"
+    assert res["action"] == "evict_to_graveyard"
+    assert res["coverage"]["tiles_failed"] == 0
+    assert res["coverage"]["partial_coverage"] is False
+
+
+# ---------------------------------------------------------------------------
+# Finding #11, #14 (producer), #28, #29 killing regression tests
+# ---------------------------------------------------------------------------
+
+
+def _isolate_home_and_env(monkeypatch, tmp_path: Path) -> Path:
+    home_dir = tmp_path / "home"
+    home_dir.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("USERPROFILE", str(home_dir))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home_dir / ".config"))
+    monkeypatch.delenv("FRACTALPUS_USER_CONFIG", raising=False)
+    monkeypatch.delenv("FRACTALPUS_CONFIG", raising=False)
+    monkeypatch.setenv("JEV_API_KEY", _SENTINEL_KEY)
+    monkeypatch.chdir(tmp_path)
+    return home_dir
+
+
+def test_string_false_in_hook_flags_does_not_enable_live(tmp_path: Path, monkeypatch) -> None:
+    """#11: string 'false'/'true' in tool_output_filter or post_tool_use_filter never enables live."""
+    _isolate_home_and_env(monkeypatch, tmp_path)
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    _patch_config(monkeypatch, {"jev": {"enabled": True, "live_hooks": {}}})
+    _patch_jev_adapter(monkeypatch, is_configured=True, has_cache_key_fn=True)
+
+    for bad_val in ("false", "true", 1):
+        (ops_dir / "fractalpus.json").write_text(
+            json.dumps(
+                {
+                    "jev": {
+                        "enabled": True,
+                        "live_hooks": {
+                            "tool_output_filter": bad_val,
+                            "post_tool_use_filter": bad_val,
+                        },
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        settings = spool._resolve_live_filter_settings(repo_root=tmp_path)
+        assert settings["live"] is False
+        assert settings["reason"] == "hook_disabled"
+
+
+def test_higher_priority_canonical_false_overrides_lower_true(tmp_path: Path, monkeypatch) -> None:
+    """#11: higher-priority tool_output_filter=False overrides lower True; canonical wins same layer."""
+    home_dir = _isolate_home_and_env(monkeypatch, tmp_path)
+    user_cfg = home_dir / ".config" / "fractalpus" / "config.json"
+    user_cfg.parent.mkdir(parents=True, exist_ok=True)
+    user_cfg.write_text(
+        json.dumps(
+            {
+                "jev": {
+                    "enabled": True,
+                    "live_hooks": {"tool_output_filter": True, "post_tool_use_filter": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps({"jev": {"live_hooks": {"tool_output_filter": False}}}),
+        encoding="utf-8",
+    )
+    _patch_config(monkeypatch, {"jev": {"enabled": True, "live_hooks": {"tool_output_filter": True}}})
+    _patch_jev_adapter(monkeypatch, is_configured=True, has_cache_key_fn=True)
+
+    settings = spool._resolve_live_filter_settings(repo_root=tmp_path)
+    assert settings["live"] is False
+    assert settings["reason"] == "hook_disabled"
+
+    # Same-layer canonical False beats alias True.
+    (ops_dir / "fractalpus.local.json").write_text(
+        json.dumps(
+            {
+                "jev": {
+                    "live_hooks": {"tool_output_filter": False, "post_tool_use_filter": True}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    settings_same = spool._resolve_live_filter_settings(repo_root=tmp_path)
+    assert settings_same["live"] is False
+    assert settings_same["reason"] == "hook_disabled"
+
+
+def test_fractalpus_user_config_env_precedence(tmp_path: Path, monkeypatch) -> None:
+    """#11: FRACTALPUS_USER_CONFIG alone replaces default ~/.config and ~/.fractalpus files."""
+    home_dir = _isolate_home_and_env(monkeypatch, tmp_path)
+    default_user = home_dir / ".fractalpus" / "config.json"
+    default_user.parent.mkdir(parents=True, exist_ok=True)
+    default_user.write_text(
+        json.dumps({"jev": {"enabled": True, "live_hooks": {"tool_output_filter": True}}}),
+        encoding="utf-8",
+    )
+    env_user = tmp_path / "custom_user_config.json"
+    env_user.write_text(json.dumps({"jev": {"enabled": True, "live_hooks": {}}}), encoding="utf-8")
+    monkeypatch.setenv("FRACTALPUS_USER_CONFIG", str(env_user))
+
+    _patch_config(monkeypatch, {"jev": {"enabled": True, "live_hooks": {}}})
+    _patch_jev_adapter(monkeypatch, is_configured=True, has_cache_key_fn=True)
+
+    settings = spool._resolve_live_filter_settings(repo_root=tmp_path)
+    assert settings["live"] is False
+    assert settings["reason"] == "hook_disabled"
+
+
+def test_higher_priority_jev_enabled_false_overrides_lower_hook_true(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#11: jev.enabled=False in higher-priority overlay overrides tool_output_filter=True below."""
+    _isolate_home_and_env(monkeypatch, tmp_path)
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps({"jev": {"enabled": True, "live_hooks": {"tool_output_filter": True}}}),
+        encoding="utf-8",
+    )
+    (ops_dir / "fractalpus.local.json").write_text(
+        json.dumps({"jev": {"enabled": False}}),
+        encoding="utf-8",
+    )
+    _patch_config(monkeypatch, {"jev": {"enabled": True, "live_hooks": {"tool_output_filter": True}}})
+    _patch_jev_adapter(monkeypatch, is_configured=True, has_cache_key_fn=True)
+
+    settings = spool._resolve_live_filter_settings(repo_root=tmp_path)
+    assert settings["live"] is False
+    assert settings["reason"] == "jev_disabled"
+
+
+def test_observer_expected_and_witnessed_only_on_jev_source(tmp_path: Path, monkeypatch) -> None:
+    """#14: observer_expected.jsonl written on live call; witnessed ONLY when source=='jev'."""
+    witnessed_calls: list[dict] = []
+
+    def _fake_witness(event_id, **kwargs):
+        ops_dir = Path(kwargs["ops_dir"])
+        entry = {"event_id": event_id, **kwargs}
+        witnessed_calls.append(entry)
+        with (ops_dir / "observer_witnessed.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, default=str) + "\n")
+        return entry
+
+    monkeypatch.setattr(spool.org_vitals, "record_witnessed_event", _fake_witness, raising=False)
+
+    # Case 1: live Jev success -> both expected and witnessed written.
+    ok_res = _make_fake_search_result(
+        status="ok",
+        fallback_reason=None,
+        tiles_total=1,
+        tiles_succeeded=1,
+        tiles_failed=0,
+        partial_coverage=False,
+        failure_reasons=[],
+        citations=[],
+        abstained=True,
+    )
+    monkeypatch.setattr(spool.jev_tile_search, "search_haystack", lambda *a, **kw: ok_res)
+    ops_ok = tmp_path / "ok_ops"
+    raw = "INFO harmless line\n" * 260
+    res_ok = spool.filter_tool_output(
+        raw,
+        spool_dir=ops_ok / "spools",
+        ledger_path=ops_ok / "routing_ledger.jsonl",
+        live=True,
+    )
+    assert res_ok["source"] == "jev"
+    expected_ok = [
+        json.loads(line)
+        for line in (ops_ok / "observer_expected.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(expected_ok) == 1
+    assert expected_ok[0]["event_id"] == f"tool_output_filter:{res_ok['sha256']}"
+    assert (ops_ok / "observer_witnessed.jsonl").is_file()
+    assert len(witnessed_calls) == 1
+
+    # Case 2: outage / offline_deterministic -> expected written, witnessed NOT written.
+    fail_res = _make_fake_search_result(
+        status="fallback",
+        fallback_reason="timeout",
+        tiles_total=2,
+        tiles_succeeded=0,
+        tiles_failed=2,
+        partial_coverage=False,
+        failure_reasons=["timeout"],
+        citations=[],
+    )
+    monkeypatch.setattr(spool.jev_tile_search, "search_haystack", lambda *a, **kw: fail_res)
+    ops_fail = tmp_path / "fail_ops"
+    res_fail = spool.filter_tool_output(
+        raw,
+        spool_dir=ops_fail / "spools",
+        ledger_path=ops_fail / "routing_ledger.jsonl",
+        live=True,
+    )
+    assert res_fail["source"] == "offline_deterministic"
+    assert (ops_fail / "observer_expected.jsonl").is_file()
+    assert not (ops_fail / "observer_witnessed.jsonl").exists()
+    assert len(witnessed_calls) == 1
+
+
+def test_real_jev_tile_search_timeout_reasons_propagate(tmp_path: Path, monkeypatch) -> None:
+    """#28: real jev_tile_search TileSearchResult timeout reasons propagate without vanishing."""
+    monkeypatch.setenv("JEV_API_KEY", _SENTINEL_KEY)
+
+    def _timeout_opener(req, timeout=5.0):
+        raise TimeoutError("timed out")
+
+    raw = ("INFO build step\n" * 300) + "Command exited with code 1\nAssertionError: boom\n"
+    ledger = tmp_path / "ledger.jsonl"
+    res = spool.filter_tool_output(
+        raw,
+        spool_dir=tmp_path / "spools",
+        ledger_path=ledger,
+        opener=_timeout_opener,
+        live=True,
+    )
+    assert res["source"] == "offline_deterministic"
+    assert res["action"] != "evict_to_graveyard"
+    assert res["failure_reasons"], "expected real jev_tile_search failure_reasons to propagate"
+    ledger_entry = json.loads(ledger.read_text(encoding="utf-8").strip())
+    assert ledger_entry["failure_reasons"] == res["failure_reasons"]
+
+
+def test_partial_live_success_retains_jev_source_and_partial_coverage(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#29: 4 live successes + 1 timeout with citation score 0.9262 stays source=='jev'."""
+    from types import SimpleNamespace
+
+    cit = SimpleNamespace(score=0.9262, format=lambda: "cmd.log:L10-L12")
+    fake_res = _make_fake_search_result(
+        status="ok",
+        fallback_reason="timeout",
+        tiles_total=5,
+        tiles_succeeded=4,
+        tiles_failed=1,
+        partial_coverage=True,
+        failure_reasons=["timeout"],
+        citations=[cit],
+        abstained=False,
+    )
+    monkeypatch.setattr(spool.jev_tile_search, "search_haystack", lambda *a, **kw: fake_res)
+
+    raw = ("INFO routine output\n" * 300) + "Command exited with code 0\n"
+    res = spool.filter_tool_output(
+        raw,
+        spool_dir=tmp_path / "spools",
+        ledger_path=tmp_path / "ledger.jsonl",
+        live=True,
+    )
+    assert res["source"] == "jev"
+    assert res["coverage"]["partial_coverage"] is True
+    assert res["coverage"]["tiles_succeeded"] == 4
+    assert res["coverage"]["tiles_failed"] == 1
+    assert res["failure_reasons"] == ["timeout"]
+    assert res["action"] != "evict_to_graveyard"

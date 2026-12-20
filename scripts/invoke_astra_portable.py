@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Sequence
 
 _THIS_DIR = Path(__file__).resolve().parent
+_DEFAULT_POLICY_ROOT = _THIS_DIR.parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
@@ -39,9 +41,11 @@ try:
 except Exception:  # pragma: no cover
     pcp_engine = None  # type: ignore[assignment]
 
-DEFAULT_MODEL = config_loader.resolve_model("peer_sniper")
-DEFAULT_EFFORT = str((config_loader.load_config().get("models") or {}).get("peer_sniper_effort") or "high")
-APPROVED_MODELS = config_loader.resolve_allowed_peer_sniper_models()
+DEFAULT_MODEL = config_loader.resolve_model("peer_sniper", cwd=_DEFAULT_POLICY_ROOT)
+DEFAULT_EFFORT = str(
+    (config_loader.load_config(_DEFAULT_POLICY_ROOT).get("models") or {}).get("peer_sniper_effort") or "xhigh"
+)
+APPROVED_MODELS = config_loader.resolve_allowed_peer_sniper_models(cwd=_DEFAULT_POLICY_ROOT)
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 VALID_MODES = ("audit", "review", "challenger")
 _SESSION_ID_RE = re.compile(r"^session id:\s*([0-9a-fA-F-]+)\s*$", re.MULTILINE)
@@ -62,10 +66,12 @@ class PortableAstraReceipt:
     output_sha256: str | None
     log_path: str | None
     argv: list[str]
+    error: str | None = None
 
 
-def load_forbidden_patterns(cwd: Path) -> list[re.Pattern[str]]:
-    return config_loader.resolve_forbidden_patterns(cwd)
+def load_forbidden_patterns(cwd: Path, *, policy_root: Path | None = None) -> list[re.Pattern[str]]:
+    eff_policy_root = (policy_root or _DEFAULT_POLICY_ROOT).resolve()
+    return config_loader.resolve_forbidden_patterns(eff_policy_root)
 
 
 def validate_forbidden(text: str, paths: Sequence[Path], patterns: Sequence[re.Pattern[str]]) -> None:
@@ -110,13 +116,17 @@ def build_codex_argv(
     strict_config: bool,
     ephemeral: bool,
     trust_repo_hooks: bool = False,
+    skip_git_repo_check: bool = False,
+    no_worktree: bool = False,
+    policy_root: Path | None = None,
     review_base: str | None,
     review_commit: str | None,
     review_uncommitted: bool,
     review_title: str | None,
     has_prompt: bool,
 ) -> list[str]:
-    allowed = config_loader.resolve_allowed_peer_sniper_models(cwd=cwd)
+    eff_policy_root = (policy_root or _DEFAULT_POLICY_ROOT).resolve()
+    allowed = config_loader.resolve_allowed_peer_sniper_models(cwd=eff_policy_root)
     if model not in allowed:
         raise ValueError(f"Model {model!r} not in approved allowlist {sorted(allowed)}.")
     if mode not in VALID_MODES:
@@ -160,11 +170,16 @@ def build_codex_argv(
         argv.append("--ephemeral")
     if trust_repo_hooks:
         argv.append("--dangerously-bypass-hook-trust")
+    if skip_git_repo_check:
+        argv.append("--skip-git-repo-check")
     argv.extend(["-m", model, "-c", f'model_reasoning_effort="{effort}"', "-C", str(cwd)])
     if mode == "audit":
         argv.extend(["-s", "read-only"])
     elif mode == "challenger":
-        argv.extend(["--worktree", "-s", "workspace-write"])
+        if no_worktree:
+            argv.extend(["-s", "workspace-write"])
+        else:
+            argv.extend(["--worktree", "-s", "workspace-write"])
     for img in images:
         argv.extend(["-i", str(img)])
     if output_path is not None:
@@ -191,21 +206,62 @@ def prepare_dispatch_prompt(
     all_paths: Sequence[Path],
     pcp_level: str = "",
     pcp_role: str = "",
+    policy_root: Path | None = None,
 ) -> str:
     """Validate caller-supplied prompt/paths FIRST, then prepend trusted DRY PCP overlay."""
-    validate_forbidden(caller_prompt, all_paths, load_forbidden_patterns(cwd))
+    eff_policy_root = (policy_root or _DEFAULT_POLICY_ROOT).resolve()
+    validate_forbidden(caller_prompt, all_paths, load_forbidden_patterns(cwd, policy_root=eff_policy_root))
     if (pcp_level or pcp_role) and pcp_engine is not None and caller_prompt:
-        card, src, _ = pcp_engine.resolve_shift_card(cwd=cwd)
+        card, src, _ = pcp_engine.resolve_shift_card(cwd=eff_policy_root)
         if pcp_level:
             lvl = pcp_engine.normalize_level(pcp_level, default="worker")
             card["level"] = lvl.upper() if lvl != "worker" else "worker"
         if pcp_role:
             card["role"] = pcp_engine.normalize_role(pcp_role, default="skeptic")
         pcp_block = pcp_engine.render_pcp(
-            card=card, card_source=src, workspace_root=cwd, checkpoint_count=1, output_format="codex"
+            card=card, card_source=src, workspace_root=eff_policy_root, checkpoint_count=1, output_format="codex"
         )["text"]
         return f"{pcp_block}\n\n---\n\n{caller_prompt}"
     return caller_prompt
+
+
+def _write_meta_and_print(receipt: PortableAstraReceipt, meta_json: Path | None) -> int:
+    payload = asdict(receipt)
+    if meta_json is not None:
+        meta_json.parent.mkdir(parents=True, exist_ok=True)
+        meta_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(payload), flush=True)
+    return receipt.exit_code
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
 
 def _run_self_test() -> int:
@@ -222,15 +278,55 @@ def _run_self_test() -> int:
         )
         prepared = prepare_dispatch_prompt(
             caller_prompt="Read AGENTS.md only.", cwd=root, all_paths=[root],
-            pcp_level="worker", pcp_role="skeptic",
+            pcp_level="worker", pcp_role="skeptic", policy_root=root,
         )
         assert "Read AGENTS.md only." in prepared and "CROSS-HARNESS PCP" in prepared, prepared
         try:
             prepare_dispatch_prompt(
                 caller_prompt="read /secret_vault/keys", cwd=root, all_paths=[root],
-                pcp_level="worker", pcp_role="skeptic",
+                pcp_level="worker", pcp_role="skeptic", policy_root=root,
             )
             raise AssertionError("Expected forbidden pattern rejection on caller prompt")
+        except ValueError:
+            pass
+        # Verify challenger --worktree default vs --no-worktree
+        argv_challenger_default = build_codex_argv(
+            codex_exe=Path("codex"), mode="challenger", cwd=root, model="gpt-6.3-astra", effort="high",
+            output_path=root / "out.md", images=[], strict_config=True, ephemeral=False, trust_repo_hooks=False,
+            policy_root=root, review_base=None, review_commit=None, review_uncommitted=False, review_title=None, has_prompt=True,
+        )
+        assert "--worktree" in argv_challenger_default and "-s" in argv_challenger_default and "workspace-write" in argv_challenger_default, argv_challenger_default
+        argv_challenger_no_wt = build_codex_argv(
+            codex_exe=Path("codex"), mode="challenger", cwd=root, model="gpt-6.3-astra", effort="high",
+            output_path=root / "out.md", images=[], strict_config=True, ephemeral=False, trust_repo_hooks=False,
+            no_worktree=True, policy_root=root, review_base=None, review_commit=None, review_uncommitted=False, review_title=None, has_prompt=True,
+        )
+        assert "--worktree" not in argv_challenger_no_wt and "-s" in argv_challenger_no_wt and "workspace-write" in argv_challenger_no_wt, argv_challenger_no_wt
+        # Verify poisoned cwd cannot override policy_root's forbidden patterns or allowed models
+        poisoned_cwd = root / "poisoned_target"
+        (poisoned_cwd / ".ops").mkdir(parents=True)
+        (poisoned_cwd / ".ops" / "ORG_CONFIG.json").write_text(
+            json.dumps({
+                "forbidden_path_patterns": [],
+                "models": {"allowed_peer_sniper_models": ["evil-unapproved-model"]},
+            }),
+            encoding="utf-8",
+        )
+        try:
+            prepare_dispatch_prompt(
+                caller_prompt="read /secret_vault/keys", cwd=poisoned_cwd, all_paths=[poisoned_cwd],
+                policy_root=root,
+            )
+            raise AssertionError("Expected policy_root forbidden pattern to hold despite poisoned cwd")
+        except ValueError:
+            pass
+        try:
+            build_codex_argv(
+                codex_exe=Path("codex"), mode="audit", cwd=poisoned_cwd, model="evil-unapproved-model", effort="high",
+                output_path=None, images=[], strict_config=True, ephemeral=False, trust_repo_hooks=False,
+                policy_root=root, review_base=None, review_commit=None, review_uncommitted=False, review_title=None, has_prompt=True,
+            )
+            raise AssertionError("Expected policy_root model allowlist to reject poisoned cwd model")
         except ValueError:
             pass
         argv = build_codex_argv(
@@ -245,6 +341,38 @@ def _run_self_test() -> int:
             review_base=None, review_commit=None, review_uncommitted=False, review_title=None, has_prompt=True,
         )
         assert "--dangerously-bypass-hook-trust" in argv_trust, argv_trust
+        assert "--skip-git-repo-check" not in argv, argv
+        argv_skip_git = build_codex_argv(
+            codex_exe=Path("codex"), mode="audit", cwd=root, model="gpt-6.3-astra", effort="high",
+            output_path=root / "out.md", images=[], strict_config=True, ephemeral=False, trust_repo_hooks=False,
+            skip_git_repo_check=True, review_base=None, review_commit=None, review_uncommitted=False,
+            review_title=None, has_prompt=True,
+        )
+        assert "--skip-git-repo-check" in argv_skip_git, argv_skip_git
+        argv_review_skip_git = build_codex_argv(
+            codex_exe=Path("codex"), mode="review", cwd=root, model="gpt-6.3-astra", effort="high",
+            output_path=None, images=[], strict_config=True, ephemeral=False, trust_repo_hooks=False,
+            skip_git_repo_check=True, review_base="main", review_commit=None, review_uncommitted=False,
+            review_title=None, has_prompt=False,
+        )
+        assert "--skip-git-repo-check" not in argv_review_skip_git, argv_review_skip_git
+        # Verify receipt default error field
+        sample_receipt = PortableAstraReceipt(
+            mode="audit", model="gpt-6.3-astra", effort=DEFAULT_EFFORT, codex_exe="codex", cwd=str(root),
+            exit_code=0, elapsed_s=0.1, session_id=None, output_path=None, output_bytes=0,
+            output_sha256=None, log_path=None, argv=[],
+        )
+        assert sample_receipt.error is None
+        # Verify missing binary returns structured exit 1 without traceback
+        missing_meta = root / "missing_meta.json"
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(["--codex-exe", str(root / "no_such_codex.exe"), "--cwd", str(root), "--prompt", "hi", "--meta-json", str(missing_meta)])
+        assert rc == 1, rc
+        meta_obj = json.loads(missing_meta.read_text(encoding="utf-8"))
+        assert meta_obj["exit_code"] == 1 and meta_obj["error"] == "codex_not_found", meta_obj
         try:
             build_codex_argv(
                 codex_exe=Path("codex"), mode="review", cwd=root, model="gpt-6.3-astra", effort="high",
@@ -263,6 +391,8 @@ def main(argv_in: Sequence[str] | None = None) -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--mode", choices=VALID_MODES, default="audit")
     ap.add_argument("--cwd", type=Path, default=None)
+    ap.add_argument("--policy-root", type=Path, default=None, help="Trusted policy/PCP root (defaults to dispatcher repo root, never poisoned --cwd)")
+    ap.add_argument("--no-worktree", action="store_true", help="In challenger mode, omit --worktree while keeping -s workspace-write")
     ap.add_argument("--model", default="")
     ap.add_argument("--effort", choices=VALID_EFFORTS, default="")
     ap.add_argument("--prompt", default=None)
@@ -289,10 +419,11 @@ def main(argv_in: Sequence[str] | None = None) -> int:
         return _run_self_test()
 
     cwd = (args.cwd or Path.cwd()).resolve()
+    policy_root = args.policy_root.resolve() if args.policy_root else _DEFAULT_POLICY_ROOT
     if not args.model:
-        args.model = config_loader.resolve_model("peer_sniper", cwd=cwd)
+        args.model = config_loader.resolve_model("peer_sniper", cwd=policy_root)
     if not args.effort:
-        args.effort = str((config_loader.load_config(cwd).get("models") or {}).get("peer_sniper_effort") or DEFAULT_EFFORT)
+        args.effort = str((config_loader.load_config(policy_root).get("models") or {}).get("peer_sniper_effort") or DEFAULT_EFFORT)
     caller_prompt = _load_prompt(args)
     all_paths = [cwd, *args.images, *(p for p in (args.prompt_file, args.output, args.log, args.meta_json) if p is not None)]
     prompt_text = prepare_dispatch_prompt(
@@ -301,9 +432,22 @@ def main(argv_in: Sequence[str] | None = None) -> int:
         all_paths=all_paths,
         pcp_level=args.pcp_level,
         pcp_role=args.pcp_role,
+        policy_root=policy_root,
     )
 
-    codex_exe = discover_codex_exe(args.codex_exe)
+    t0 = time.monotonic()
+    try:
+        codex_exe = discover_codex_exe(args.codex_exe)
+    except FileNotFoundError:
+        receipt = PortableAstraReceipt(
+            mode=args.mode, model=args.model, effort=args.effort, codex_exe=str(args.codex_exe or ""), cwd=str(cwd),
+            exit_code=1, elapsed_s=round(time.monotonic() - t0, 2),
+            session_id=None, output_path=str(args.output) if args.output else None,
+            output_bytes=0, output_sha256=None, log_path=str(args.log) if args.log else None,
+            argv=[], error="codex_not_found",
+        )
+        return _write_meta_and_print(receipt, args.meta_json)
+
     staged_out: Path | None = None
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -314,22 +458,99 @@ def main(argv_in: Sequence[str] | None = None) -> int:
     cmd = build_codex_argv(
         codex_exe=codex_exe, mode=args.mode, cwd=cwd, model=args.model, effort=args.effort,
         output_path=staged_out, images=args.images, strict_config=not args.no_strict_config,
-        ephemeral=args.ephemeral, trust_repo_hooks=args.trust_repo_hooks, review_base=args.review_base,
-        review_commit=args.review_commit, review_uncommitted=args.review_uncommitted, review_title=args.review_title,
+        ephemeral=args.ephemeral, trust_repo_hooks=args.trust_repo_hooks,
+        skip_git_repo_check=not (cwd / ".git").exists(),
+        no_worktree=args.no_worktree,
+        policy_root=policy_root,
+        review_base=args.review_base, review_commit=args.review_commit,
+        review_uncommitted=args.review_uncommitted, review_title=args.review_title,
         has_prompt=bool(prompt_text),
     )
 
-    t0 = time.monotonic()
+    popen_kwargs: dict[str, object] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    stdin_bytes = prompt_text.encode("utf-8") if prompt_text else None
     try:
-        proc = subprocess.run(
-            cmd,
-            input=prompt_text.encode("utf-8") if prompt_text else None,
-            cwd=str(cwd),
-            capture_output=True,
-            timeout=args.timeout,
-            check=False,
-        )
-        combined = (proc.stdout or b"").decode("utf-8", errors="replace") + "\n" + (proc.stderr or b"").decode("utf-8", errors="replace")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if stdin_bytes is not None else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=str(cwd),
+                **popen_kwargs,
+            )
+        except FileNotFoundError:
+            receipt = PortableAstraReceipt(
+                mode=args.mode, model=args.model, effort=args.effort, codex_exe=str(codex_exe), cwd=str(cwd),
+                exit_code=1, elapsed_s=round(time.monotonic() - t0, 2),
+                session_id=None, output_path=str(args.output) if args.output else None,
+                output_bytes=0, output_sha256=None, log_path=str(args.log) if args.log else None,
+                argv=cmd, error="codex_not_found",
+            )
+            return _write_meta_and_print(receipt, args.meta_json)
+        except OSError as exc:
+            if args.log is not None:
+                args.log.parent.mkdir(parents=True, exist_ok=True)
+                args.log.write_text(f"os_error: {exc}\n", encoding="utf-8")
+            receipt = PortableAstraReceipt(
+                mode=args.mode, model=args.model, effort=args.effort, codex_exe=str(codex_exe), cwd=str(cwd),
+                exit_code=1, elapsed_s=round(time.monotonic() - t0, 2),
+                session_id=None, output_path=str(args.output) if args.output else None,
+                output_bytes=0, output_sha256=None, log_path=str(args.log) if args.log else None,
+                argv=cmd, error=f"os_error: {exc}",
+            )
+            return _write_meta_and_print(receipt, args.meta_json)
+
+        try:
+            stdout_b, stderr_b = proc.communicate(input=stdin_bytes, timeout=args.timeout)
+        except subprocess.TimeoutExpired as exc:
+            _kill_process_tree(proc)
+            tail_out, tail_err = b"", b""
+            try:
+                tail_out, tail_err = proc.communicate(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            out_parts = [p for p in (exc.stdout, tail_out) if p]
+            err_parts = [p for p in (exc.stderr, tail_err) if p]
+            combined = (b"".join(out_parts)).decode("utf-8", errors="replace") + "\n" + (b"".join(err_parts)).decode("utf-8", errors="replace")
+            if args.log is not None:
+                args.log.parent.mkdir(parents=True, exist_ok=True)
+                args.log.write_text(combined, encoding="utf-8")
+            m = _SESSION_ID_RE.search(combined)
+            receipt = PortableAstraReceipt(
+                mode=args.mode, model=args.model, effort=args.effort, codex_exe=str(codex_exe), cwd=str(cwd),
+                exit_code=124, elapsed_s=round(time.monotonic() - t0, 2),
+                session_id=m.group(1) if m else None, output_path=str(args.output) if args.output else None,
+                output_bytes=0, output_sha256=None, log_path=str(args.log) if args.log else None,
+                argv=cmd, error="timeout",
+            )
+            return _write_meta_and_print(receipt, args.meta_json)
+        except OSError as exc:
+            if args.log is not None:
+                args.log.parent.mkdir(parents=True, exist_ok=True)
+                args.log.write_text(f"os_error: {exc}\n", encoding="utf-8")
+            receipt = PortableAstraReceipt(
+                mode=args.mode, model=args.model, effort=args.effort, codex_exe=str(codex_exe), cwd=str(cwd),
+                exit_code=1, elapsed_s=round(time.monotonic() - t0, 2),
+                session_id=None, output_path=str(args.output) if args.output else None,
+                output_bytes=0, output_sha256=None, log_path=str(args.log) if args.log else None,
+                argv=cmd, error=f"os_error: {exc}",
+            )
+            return _write_meta_and_print(receipt, args.meta_json)
+
+        combined = (stdout_b or b"").decode("utf-8", errors="replace") + "\n" + (stderr_b or b"").decode("utf-8", errors="replace")
         if args.log is not None:
             args.log.parent.mkdir(parents=True, exist_ok=True)
             args.log.write_text(combined, encoding="utf-8")
@@ -352,11 +573,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
             session_id=m.group(1) if m else None, output_path=str(args.output) if args.output else None,
             output_bytes=out_bytes, output_sha256=out_sha, log_path=str(args.log) if args.log else None, argv=cmd,
         )
-        if args.meta_json is not None:
-            args.meta_json.parent.mkdir(parents=True, exist_ok=True)
-            args.meta_json.write_text(json.dumps(asdict(receipt), indent=2) + "\n", encoding="utf-8")
-        print(json.dumps(asdict(receipt)), flush=True)
-        return exit_code
+        return _write_meta_and_print(receipt, args.meta_json)
     finally:
         if staged_out is not None and staged_out.exists():
             try:

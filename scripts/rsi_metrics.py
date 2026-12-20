@@ -27,7 +27,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 # Step count pattern found in SHIFT_HANDOFF.json trigger_reasons (e.g. "steps=163 >= 160").
 _STEPS_REASON_RE = re.compile(r"\bsteps\s*=\s*(\d+)\b", re.IGNORECASE)
@@ -372,6 +372,7 @@ def _new_record(cid: str) -> dict[str, Any]:
         "status": "",
         "parent_conversation_id": "",
         "epic_issue": "",
+        "goal_id": "",
         "ticket_issue": "",
         "issues": [],
         "has_done": False,
@@ -399,6 +400,13 @@ def _new_record(cid: str) -> dict[str, Any]:
         "ci_caught": None,
         "ci_failed": None,
         "ci_passed": None,
+        "accepted": None,
+        "verification_passed": None,
+        "verified": None,
+        "verification_status": "",
+        "wrong_effects": None,
+        "reopens": None,
+        "human_interventions": None,
         "open_tensions": [],
         "unresolved_tensions": [],
         "verified_receipts": [],
@@ -480,6 +488,75 @@ def _merge_mast_buckets(target: dict[str, int], data: dict[str, Any]) -> None:
             target[key] = target.get(key, 1)
 
 
+def _parse_nonneg_int_strict(value: Any) -> int | None:
+    """Parse a non-negative integer while strictly rejecting booleans."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value >= 0 and value.is_integer():
+        return int(value)
+    return None
+
+
+def _canonicalize_goal_id(raw: Any) -> str:
+    """Canonicalize issue/epic/goal identifiers so aliases deduplicate to one goal key."""
+    if isinstance(raw, bool) or raw is None:
+        return ""
+    rem = str(raw).strip().lower()
+    while rem:
+        if rem.startswith("issue:"):
+            rem = rem[6:].strip()
+        elif rem.startswith("epic:"):
+            rem = rem[5:].strip()
+        elif rem.startswith("goal:"):
+            rem = rem[5:].strip()
+        elif rem.startswith("#"):
+            rem = rem[1:].strip()
+        else:
+            break
+    if not rem:
+        return ""
+    if rem.isdigit():
+        return f"goal:{int(rem)}"
+    return f"goal:{rem}"
+
+
+def _is_accepted_goal_record(rec: Mapping[str, Any]) -> bool:
+    """Return True only when a record is a completed DONE without negative acceptance signals."""
+    if not rec.get("has_done"):
+        return False
+    status = str(rec.get("status") or "").strip().lower()
+    if status not in _COMPLETED_STATUSES:
+        return False
+    if rec.get("ci_passed") is False:
+        return False
+    if rec.get("accepted") is False:
+        return False
+    if rec.get("verification_passed") is False:
+        return False
+    if rec.get("verified") is False:
+        return False
+    ver_status = str(rec.get("verification_status") or "").strip().lower()
+    if ver_status in {"fail", "failed", "error", "rejected", "blocked", "skipped", "unverified"}:
+        return False
+    return True
+
+
+def _extract_canonical_goals(rec: Mapping[str, Any]) -> set[str]:
+    """Extract canonicalized goal keys from issues, falling back to goal_id or epic_issue."""
+    issues = rec.get("issues") or []
+    if issues:
+        return {g for item in issues if (g := _canonicalize_goal_id(item))}
+    goal_key = _canonicalize_goal_id(rec.get("goal_id"))
+    if goal_key:
+        return {goal_key}
+    epic_key = _canonicalize_goal_id(rec.get("epic_issue"))
+    if epic_key:
+        return {epic_key}
+    return set()
+
+
 def _apply_optional_telemetry(rec: dict[str, Any], data: dict[str, Any]) -> None:
     if _is_finite_nonneg_number(data.get("steps")) and rec["step_source"] != "explicit":
         val = float(data["steps"])
@@ -515,6 +592,30 @@ def _apply_optional_telemetry(rec: dict[str, Any], data: dict[str, Any]) -> None
         rec["ci_failed"] = data["ci_failed"]
     if isinstance(data.get("ci_passed"), bool) and rec["ci_passed"] is None:
         rec["ci_passed"] = data["ci_passed"]
+
+    if isinstance(data.get("goal_id"), str) and data["goal_id"].strip() and not rec.get("goal_id"):
+        rec["goal_id"] = data["goal_id"].strip()
+
+    for plural_key, singular_key in (
+        ("wrong_effects", "wrong_effect"),
+        ("reopens", "reopened"),
+        ("human_interventions", "human_intervention"),
+    ):
+        parsed_cnt = _parse_nonneg_int_strict(data.get(plural_key))
+        if parsed_cnt is not None:
+            prev = rec.get(plural_key)
+            rec[plural_key] = max(prev, parsed_cnt) if isinstance(prev, int) and not isinstance(prev, bool) else parsed_cnt
+        elif isinstance(data.get(singular_key), bool):
+            flag_val = 1 if data[singular_key] else 0
+            prev = rec.get(plural_key)
+            rec[plural_key] = max(prev, flag_val) if isinstance(prev, int) and not isinstance(prev, bool) else flag_val
+
+    for acc_key in ("accepted", "verification_passed", "verified"):
+        if isinstance(data.get(acc_key), bool) and rec.get(acc_key) is None:
+            rec[acc_key] = data[acc_key]
+    ver_status = data.get("verification_status")
+    if isinstance(ver_status, str) and ver_status.strip() and not rec.get("verification_status"):
+        rec["verification_status"] = ver_status.strip().lower()
 
     for count_key in ("l3_children_count", "l3_subagents_count"):
         raw_cnt = data.get(count_key)
@@ -586,10 +687,12 @@ def _merge_records(dst: dict[str, Any], src: dict[str, Any]) -> None:
         "composable_role",
         "parent_conversation_id",
         "epic_issue",
+        "goal_id",
         "ticket_issue",
         "pr_url",
         "trigger_level",
         "delegation_mode",
+        "verification_status",
     ):
         if not dst.get(key) and src.get(key):
             dst[key] = src[key]
@@ -642,18 +745,28 @@ def _merge_records(dst: dict[str, Any], src: dict[str, Any]) -> None:
         dst["token_estimate"] = src["token_estimate"]
         dst["token_estimate_source"] = src.get("token_estimate_source") or "none"
 
-    for bool_key in ("gh_issue_updated", "ci_caught", "ci_failed", "ci_passed", "tier_escalated", "role_override_applied"):
+    for bool_key in (
+        "gh_issue_updated",
+        "ci_caught",
+        "ci_failed",
+        "ci_passed",
+        "accepted",
+        "verification_passed",
+        "verified",
+        "tier_escalated",
+        "role_override_applied",
+    ):
         if dst.get(bool_key) is None and isinstance(src.get(bool_key), bool):
             dst[bool_key] = src[bool_key]
     if isinstance(src.get("independent_verifier_used"), bool):
         if dst.get("independent_verifier_used") is None or src["independent_verifier_used"]:
             dst["independent_verifier_used"] = src["independent_verifier_used"]
 
-    for cnt_key in ("l3_children_count", "l3_subagents_count"):
+    for cnt_key in ("l3_children_count", "l3_subagents_count", "wrong_effects", "reopens", "human_interventions"):
         s_val = src.get(cnt_key)
         d_val = dst.get(cnt_key)
-        if isinstance(s_val, int):
-            dst[cnt_key] = max(d_val, s_val) if isinstance(d_val, int) else s_val
+        if isinstance(s_val, int) and not isinstance(s_val, bool):
+            dst[cnt_key] = max(d_val, s_val) if isinstance(d_val, int) and not isinstance(d_val, bool) else s_val
 
     for bkey, bval in (src.get("mast_failure_buckets") or {}).items():
         if isinstance(bval, int) and bval > 0:
@@ -1469,6 +1582,29 @@ def _tier_cost_unit(rec: dict[str, Any]) -> int:
     return 1
 
 
+_PLURAL_COUNTER_KEYS: frozenset[str] = frozenset({"wrong_effects", "reopens", "human_interventions"})
+
+
+def _count_flag_or_int(rec: dict[str, Any], *keys: str) -> int:
+    """Extract a non-negative integer count from the first present bool/int record field."""
+    for key in keys:
+        val = rec.get(key)
+        if val is None:
+            continue
+        if key in _PLURAL_COUNTER_KEYS:
+            parsed = _parse_nonneg_int_strict(val)
+            if parsed is not None:
+                return parsed
+            continue
+        if isinstance(val, bool):
+            return 1 if val else 0
+        if isinstance(val, int) and val >= 0:
+            return val
+        if isinstance(val, float) and math.isfinite(val) and val >= 0:
+            return int(val)
+    return 0
+
+
 def _compute_depth_telemetry(
     recs: list[dict[str, Any]],
     *,
@@ -1505,6 +1641,13 @@ def _compute_depth_telemetry(
     total_cost_units = 0
     l3_children_total = 0
     l3_subagents_total = 0
+    accepted_goal_keys: set[str] = set()
+    any_completed_declares_goal = False
+    wrong_effects = 0
+    reopens = 0
+    human_interventions = 0
+    accepted_ts_starts: list[_dt.datetime] = []
+    accepted_ts_ends: list[_dt.datetime] = []
 
     delegation_modes: dict[str, int] = {}
     delegation_mode_recorded = 0
@@ -1520,6 +1663,23 @@ def _compute_depth_telemetry(
         status = str(rec.get("status") or "").strip().lower()
         is_completed = bool(rec.get("has_done")) and status in _COMPLETED_STATUSES
         total_cost_units += _tier_cost_unit(rec)
+        wrong_effects += _count_flag_or_int(rec, "wrong_effects", "wrong_effect")
+        reopens += _count_flag_or_int(rec, "reopens", "reopened")
+        human_interventions += _count_flag_or_int(rec, "human_interventions", "human_intervention")
+
+        if is_completed:
+            rec_goals = _extract_canonical_goals(rec)
+            if rec_goals:
+                any_completed_declares_goal = True
+            if rec_goals and _is_accepted_goal_record(rec):
+                accepted_goal_keys.update(rec_goals)
+                start_dt, _ = _record_start(rec)
+                end_dt, _ = _record_end(rec)
+                if not (start_dt is not None and end_dt is not None and end_dt < start_dt):
+                    if start_dt is not None:
+                        accepted_ts_starts.append(start_dt)
+                    if end_dt is not None:
+                        accepted_ts_ends.append(end_dt)
 
         rec_l3_children = rec.get("l3_children_count")
         rec_l3_subagents = rec.get("l3_subagents_count")
@@ -1571,7 +1731,23 @@ def _compute_depth_telemetry(
         if completed_l2_l3_count > 0
         else 0.0
     )
-    cost_per_verified_slice = round(total_cost_units / completed_done, 4) if completed_done > 0 else None
+    unique_accepted_goals = len(accepted_goal_keys)
+    cost_per_accepted_goal = (
+        round(total_cost_units / unique_accepted_goals, 4)
+        if unique_accepted_goals > 0
+        else None
+    )
+    if unique_accepted_goals > 0:
+        cost_per_verified_slice = cost_per_accepted_goal
+    elif not any_completed_declares_goal and completed_done > 0:
+        cost_per_verified_slice = round(total_cost_units / completed_done, 4)
+    else:
+        cost_per_verified_slice = None
+    verified_goals_per_hour: float | None = None
+    if unique_accepted_goals > 0 and accepted_ts_starts and accepted_ts_ends:
+        span_seconds = (max(accepted_ts_ends) - min(accepted_ts_starts)).total_seconds()
+        if span_seconds > 0:
+            verified_goals_per_hour = round(unique_accepted_goals / (span_seconds / 3600.0), 4)
     tier_escalation_rate = (
         round(tier_escalated_count / tier_escalation_recorded, 4)
         if tier_escalation_recorded > 0
@@ -1597,7 +1773,13 @@ def _compute_depth_telemetry(
         "completed_l2_l3_count": completed_l2_l3_count,
         "verifier_separation_rate": verifier_separation_rate,
         "total_tier_cost_units": total_cost_units,
+        "unique_accepted_goals": unique_accepted_goals,
+        "cost_per_accepted_goal": cost_per_accepted_goal,
         "cost_per_verified_slice": cost_per_verified_slice,
+        "verified_goals_per_hour": verified_goals_per_hour,
+        "wrong_effects": wrong_effects,
+        "reopens": reopens,
+        "human_interventions": human_interventions,
         "delegation_modes": dict(sorted(delegation_modes.items())),
         "delegation_mode_recorded_count": delegation_mode_recorded,
         "tier_escalation_rate": tier_escalation_rate,
@@ -1833,6 +2015,12 @@ def _compute_group_metrics(
         "by_status": dict(sorted(by_status.items())),
         "completed_done_count": completed_done,
         "completed_issue_ids_count": len(completed_issue_ids),
+        "unique_accepted_goals": depth_telemetry["unique_accepted_goals"],
+        "cost_per_accepted_goal": depth_telemetry["cost_per_accepted_goal"],
+        "verified_goals_per_hour": depth_telemetry["verified_goals_per_hour"],
+        "wrong_effects": depth_telemetry["wrong_effects"],
+        "reopens": depth_telemetry["reopens"],
+        "human_interventions": depth_telemetry["human_interventions"],
         "window_start_utc": window_start_utc,
         "window_end_utc": window_end_utc,
         "wall_clock_seconds": wall_clock_seconds,

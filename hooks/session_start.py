@@ -29,6 +29,11 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import config_loader  # noqa: E402
 import pcp_engine  # noqa: E402
 
+try:
+    import org_vitals  # noqa: E402
+except Exception:  # noqa: BLE001
+    org_vitals = None  # type: ignore[assignment]
+
 MAX_CURRENT_CHARS = 4096
 _SEMVER_RE = re.compile(
     r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
@@ -163,6 +168,14 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     update_banner = read_cached_update_banner(ws_root, plugin_root=Path(plugin_root))
     if update_banner:
         header_bits.append(update_banner)
+    if org_vitals is not None:
+        try:
+            vitals_report = org_vitals.run_vitals(repo_root=ws_root, fast_local_only=True)
+            vitals_banner = org_vitals.format_vitals_banner(vitals_report)
+            if vitals_banner:
+                header_bits.append(vitals_banner)
+        except Exception:  # noqa: BLE001
+            pass
     header_prefix = "\n".join(header_bits)
 
     # Fail closed if `.ops/MISSION.json` is missing or unreadable!

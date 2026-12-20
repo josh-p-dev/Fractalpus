@@ -1645,6 +1645,115 @@ def run_self_test() -> dict[str, Any]:
         }
 
 
+_PRIORITY_WEIGHT: dict[str, float] = {"P0": 3.0, "P1": 2.0, "P2": 1.0}
+
+
+def triage_scars(
+    scars: list[dict[str, Any]],
+    *,
+    ledger_path: str | Path | None = None,
+    live: bool = False,
+    transport: Any = None,
+    outcomes: dict[str, bool | int | float] | None = None,
+) -> list[dict[str, Any]]:
+    """Deterministically deduplicate, ROI-rank, and optionally Jev-triage RSI scars.
+
+    Defaults to dry-run (zero network). When ``outcomes`` maps a scar signature
+    or ``id`` to a ground-truth outcome, logs Brier calibration entries to
+    ``.ops/routing_ledger.jsonl`` (or ``ledger_path``) via ``jev_gates``.
+    """
+    deduped: dict[str, dict[str, Any]] = {}
+    for raw in scars:
+        if not isinstance(raw, dict):
+            continue
+        sig = str(raw.get("signature") or raw.get("id") or raw.get("title") or "").strip()
+        if not sig:
+            continue
+        norm_key = _slugify(sig, max_len=64)
+        freq = int(raw.get("frequency") or 1) if _is_int(raw.get("frequency")) else 1
+        sev = str(raw.get("severity") or raw.get("priority") or "P1").upper()
+        if norm_key not in deduped:
+            entry = dict(raw)
+            entry["dedup_key"] = norm_key
+            entry["frequency"] = max(1, freq)
+            entry["severity"] = sev if sev in _PRIORITY_WEIGHT else "P1"
+            deduped[norm_key] = entry
+        else:
+            existing = deduped[norm_key]
+            existing["frequency"] = int(existing["frequency"]) + max(1, freq)
+            if _PRIORITY_WEIGHT.get(sev, 0.0) > _PRIORITY_WEIGHT.get(existing["severity"], 0.0):
+                existing["severity"] = sev
+
+    ranked: list[dict[str, Any]] = []
+    for entry in deduped.values():
+        freq = int(entry["frequency"])
+        sev_w = _PRIORITY_WEIGHT.get(entry["severity"], 1.0)
+        roi_score = round(freq * sev_w, 4)
+        entry["roi_score"] = roi_score
+        pred_prob = min(0.95, round(0.4 + 0.1 * roi_score, 4))
+        entry["predicted_actionable_prob"] = pred_prob
+        entry["jev_invoked"] = False
+        entry["jev_status"] = "unavailable"
+        entry["fallback_reason"] = "dry_run" if not live and transport is None else None
+        ranked.append(entry)
+
+    ranked.sort(key=lambda s: (-float(s["roi_score"]), -int(s["frequency"]), s["dedup_key"]))
+
+    if (live or transport is not None) and ranked:
+        try:
+            scripts_dir = str(Path(__file__).resolve().parent)
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import jev_adapter  # type: ignore[import-not-found]
+
+            res = jev_adapter.shadow_judge(
+                {"task": "rsi_scar_triage", "scar_count": len(ranked), "top_scars": [s["dedup_key"] for s in ranked[:10]]},
+                kind="recommend",
+                live=live,
+                transport=transport,
+            )
+            for entry in ranked:
+                entry["jev_invoked"] = bool(res.get("jev_invoked", False))
+                entry["jev_status"] = str(res.get("jev_status", "unavailable"))
+                entry["fallback_reason"] = res.get("fallback_reason")
+        except Exception as exc:
+            for entry in ranked:
+                entry["jev_invoked"] = False
+                entry["jev_status"] = "unavailable"
+                entry["fallback_reason"] = f"jev_adapter error: {exc}"
+
+    if outcomes:
+        try:
+            scripts_dir = str(Path(__file__).resolve().parent)
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import jev_gates  # type: ignore[import-not-found]
+
+            for entry in ranked:
+                key = entry["dedup_key"]
+                raw_id = str(entry.get("id") or "")
+                raw_sig = str(entry.get("signature") or "")
+                if key in outcomes:
+                    y = outcomes[key]
+                elif raw_id in outcomes:
+                    y = outcomes[raw_id]
+                elif raw_sig in outcomes:
+                    y = outcomes[raw_sig]
+                else:
+                    continue
+                jev_gates.log_brier_calibration(
+                    ledger_path,
+                    gate="rsi_scar_triage",
+                    question_id=key,
+                    predicted_prob=float(entry["predicted_actionable_prob"]),
+                    outcome=y,
+                )
+        except Exception:
+            pass
+
+    return ranked
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Deterministic post-wave RSI forensics miner and disjoint wave-plan proposer.",

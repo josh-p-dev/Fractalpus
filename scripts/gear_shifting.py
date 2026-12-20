@@ -1,0 +1,472 @@
+"""Automatic Transmission Gear Shifting for Fractalpus.
+
+Implements Epic E / Sub-Issue #181:
+- Gear ladder schema: ``eco``, ``cruise``, ``high``, ``overdrive``.
+- Deterministic precedence:
+  1. Explicit human/CLI override (may adjust ``[min_gear, max_gear]`` envelope).
+  2. Narrowest matching scope: ``slot:`` > ``epic:`` > ``path:`` > ``org``.
+  3. Autonomous agent / Jev System-1 shift clamped to ``[min_gear, max_gear]``.
+  4. Hard safety clamp: ``banned_models`` always wins.
+- Audit receipt logging to ``.ops/routing_ledger.jsonl``.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import fnmatch
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+GEAR_ORDER: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
+GEAR_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(GEAR_ORDER)}
+MODEL_TIERS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "worker", "peer_sniper")
+
+DEFAULT_GEARS: dict[str, dict[str, Any]] = {
+    "eco": {
+        "models": {
+            "l0": ["gemini-helium-medium"],
+            "l1": ["gemini-helium-low"],
+            "l2": ["gemini-helium-low"],
+            "l3": ["gemini-helium-low"],
+            "worker": ["gemini-helium-low"],
+            "peer_sniper": ["gpt-6.3-astra"],
+        },
+        "intelligence_range": ["low", "medium"],
+        "shift_up_when": {
+            "noul_min": 0.80,
+            "score_min": 0.80,
+            "risk_globs": ["hooks/**", "*secret*", "*contract*"],
+            "repeated_errors_min": 2,
+        },
+        "shift_down_when": {
+            "mechanical_globs": ["docs/**", "*.md", "tests/**"],
+            "confidence_min": 0.85,
+        },
+        "max_escalation_pct": 5,
+        "rationale": "Quota-stretch default: keep children on helium-low and escalate only critical hooks/secrets/contracts (<5%) to peer_sniper.",
+    },
+    "cruise": {
+        "models": {
+            "l0": ["gemini-helium-medium"],
+            "l1": ["gemini-helium-medium"],
+            "l2": ["gemini-helium-low", "gemini-helium-medium"],
+            "l3": ["gemini-helium-low", "gemini-helium-medium"],
+            "worker": ["gemini-helium-low"],
+            "peer_sniper": ["gpt-6.3-astra"],
+        },
+        "intelligence_range": ["low", "medium"],
+        "shift_up_when": {
+            "noul_min": 0.50,
+            "score_min": 0.50,
+            "risk_globs": ["scripts/**", "hooks/**"],
+            "repeated_errors_min": 2,
+        },
+        "shift_down_when": {
+            "mechanical_globs": ["docs/**", "*.md"],
+            "confidence_min": 0.80,
+        },
+        "max_escalation_pct": 15,
+        "rationale": "Balanced default: L0/L1 on helium-medium, L2/L3/worker on helium-low with auto-shift up on elevated 0.50-0.79 risk or repeated failures.",
+    },
+    "high": {
+        "models": {
+            "l0": ["gemini-4-neon-high", "gemini-helium-medium"],
+            "l1": ["gemini-4-neon-medium", "gemini-helium-medium"],
+            "l2": ["gemini-helium-high", "gemini-helium-medium"],
+            "l3": ["gemini-helium-medium"],
+            "worker": ["gemini-helium-low", "gemini-helium-medium"],
+            "peer_sniper": ["gpt-6.3-astra"],
+        },
+        "intelligence_range": ["medium", "high"],
+        "shift_up_when": {
+            "noul_min": 0.35,
+            "score_min": 0.40,
+            "risk_globs": ["scripts/**", "hooks/**", "src/**"],
+            "repeated_errors_min": 1,
+        },
+        "shift_down_when": {
+            "mechanical_globs": ["docs/**", "*.md"],
+            "confidence_min": 0.90,
+        },
+        "max_escalation_pct": 35,
+        "rationale": "High-velocity complex work: upper bucket on L1/L2, tighter Jev PR/receipt gates, and proactive peer_sniper audits on core changes.",
+    },
+    "overdrive": {
+        "models": {
+            "l0": ["gemini-4-neon-high"],
+            "l1": ["gemini-4-neon-medium"],
+            "l2": ["gemini-helium-high"],
+            "l3": ["gemini-helium-high", "gemini-helium-medium"],
+            "worker": ["gemini-helium-medium"],
+            "peer_sniper": ["gpt-6.3-astra"],
+        },
+        "intelligence_range": ["high", "high"],
+        "shift_up_when": {
+            "noul_min": 0.0,
+            "score_min": 0.0,
+            "risk_globs": ["**"],
+            "repeated_errors_min": 1,
+        },
+        "shift_down_when": {
+            "mechanical_globs": [],
+            "confidence_min": 1.0,
+        },
+        "max_escalation_pct": 100,
+        "rationale": "Max capability within banned_models for hardest architecture/proof sprints (explicit human opt-in).",
+    },
+}
+
+DEFAULT_GEAR_STATE: dict[str, Any] = {
+    "default": "cruise",
+    "min_gear": "eco",
+    "max_gear": "high",
+    "scopes": {},
+}
+
+_SCOPE_PREFIX_RANK: dict[str, int] = {
+    "org": 0,
+    "path": 1,
+    "epic": 2,
+    "slot": 3,
+}
+
+
+def validate_gear_name(name: str) -> str:
+    """Normalize and validate a gear name."""
+    norm = str(name or "").strip().lower()
+    if norm not in GEAR_INDEX:
+        raise ValueError(f"invalid gear {name!r}; expected one of: {', '.join(GEAR_ORDER)}")
+    return norm
+
+
+def normalize_scope(scope: str | None) -> str:
+    """Validate and normalize a gear scope string."""
+    raw = str(scope or "org").strip()
+    if not raw or raw.lower() == "org":
+        return "org"
+    if ":" not in raw:
+        raise ValueError(
+            f"invalid scope {scope!r}; expected 'org', 'epic:<N>', 'slot:<name>', or 'path:<glob>'"
+        )
+    prefix, value = raw.split(":", 1)
+    prefix_l = prefix.strip().lower()
+    value_s = value.strip()
+    if prefix_l not in ("epic", "slot", "path") or not value_s:
+        raise ValueError(
+            f"invalid scope {scope!r}; expected 'org', 'epic:<N>', 'slot:<name>', or 'path:<glob>'"
+        )
+    return f"{prefix_l}:{value_s}"
+
+
+def clamp_gear(gear: str, min_gear: str = "eco", max_gear: str = "overdrive") -> str:
+    """Clamp *gear* inclusively inside ``[min_gear, max_gear]``."""
+    g = validate_gear_name(gear)
+    lo = validate_gear_name(min_gear)
+    hi = validate_gear_name(max_gear)
+    if GEAR_INDEX[lo] > GEAR_INDEX[hi]:
+        raise ValueError(f"invalid gear envelope: min_gear={lo!r} > max_gear={hi!r}")
+    if GEAR_INDEX[g] < GEAR_INDEX[lo]:
+        return lo
+    if GEAR_INDEX[g] > GEAR_INDEX[hi]:
+        return hi
+    return g
+
+
+def get_gears_catalog(cfg: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    """Return the effective gear definitions merged with ``DEFAULT_GEARS``."""
+    raw = (cfg or {}).get("gears")
+    catalog: dict[str, dict[str, Any]] = {}
+    for name in GEAR_ORDER:
+        base = json.loads(json.dumps(DEFAULT_GEARS[name]))
+        if isinstance(raw, dict) and isinstance(raw.get(name), dict):
+            override = raw[name]
+            for key, val in override.items():
+                if key == "models" and isinstance(val, dict):
+                    base_models = base.get("models", {})
+                    for tier, mval in val.items():
+                        base_models[str(tier)] = list(mval) if isinstance(mval, list) else [str(mval)]
+                    base["models"] = base_models
+                else:
+                    base[key] = val
+        catalog[name] = base
+    return catalog
+
+
+def get_gear_state(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Extract normalized ``gear_state`` from config."""
+    raw = (cfg or {}).get("gear_state")
+    state: dict[str, Any] = {
+        "default": DEFAULT_GEAR_STATE["default"],
+        "min_gear": DEFAULT_GEAR_STATE["min_gear"],
+        "max_gear": DEFAULT_GEAR_STATE["max_gear"],
+        "scopes": {},
+    }
+    if isinstance(raw, dict):
+        if raw.get("default"):
+            state["default"] = validate_gear_name(raw["default"])
+        if raw.get("min_gear"):
+            state["min_gear"] = validate_gear_name(raw["min_gear"])
+        if raw.get("max_gear"):
+            state["max_gear"] = validate_gear_name(raw["max_gear"])
+        if isinstance(raw.get("scopes"), dict):
+            state["scopes"] = dict(raw["scopes"])
+    return state
+
+
+def find_banned_substring(
+    model: str,
+    cfg: dict[str, Any] | None = None,
+    *,
+    allow_l0: bool = False,
+) -> str | None:
+    """Return the first matching banned substring for *model*, or ``None``."""
+    model_l = str(model or "").strip().lower()
+    if not model_l:
+        return None
+    bm = (cfg or {}).get("banned_models")
+    if not isinstance(bm, dict):
+        return None
+    universal = bm.get("universal_substrings") or []
+    for sub in universal:
+        s = str(sub).strip().lower()
+        if s and s in model_l:
+            return str(sub)
+    if not allow_l0:
+        child_only = bm.get("child_only_substrings") or []
+        for sub in child_only:
+            s = str(sub).strip().lower()
+            if s and s in model_l:
+                return str(sub)
+    return None
+
+
+def filter_models_for_tier(
+    candidates: list[str],
+    tier: str,
+    cfg: dict[str, Any] | None = None,
+) -> list[str]:
+    """Filter model candidates against ``banned_models`` hard safety clamp."""
+    allow_l0 = str(tier).strip().lower() in ("l0", "peer_sniper")
+    allowed: list[str] = []
+    for model in candidates:
+        if find_banned_substring(model, cfg, allow_l0=allow_l0) is None:
+            allowed.append(model)
+    return allowed
+
+
+def _scope_matches(
+    scope_key: str,
+    *,
+    slot: str | None = None,
+    epic: str | int | None = None,
+    path: str | None = None,
+) -> tuple[bool, int, int]:
+    """Return ``(matches, prefix_rank, specificity)`` for *scope_key*."""
+    norm = normalize_scope(scope_key)
+    if norm == "org":
+        return True, _SCOPE_PREFIX_RANK["org"], 0
+    prefix, val = norm.split(":", 1)
+    if prefix == "slot":
+        if slot and str(slot).strip() == val:
+            return True, _SCOPE_PREFIX_RANK["slot"], len(val)
+        return False, -1, 0
+    if prefix == "epic":
+        if epic is not None and str(epic).strip().lstrip("#") == val.lstrip("#"):
+            return True, _SCOPE_PREFIX_RANK["epic"], len(val)
+        return False, -1, 0
+    if prefix == "path":
+        if path and fnmatch.fnmatch(str(path).replace("\\", "/"), val.replace("\\", "/")):
+            return True, _SCOPE_PREFIX_RANK["path"], len(val)
+        return False, -1, 0
+    return False, -1, 0
+
+
+def resolve_gear(
+    cfg: dict[str, Any] | None = None,
+    *,
+    slot: str | None = None,
+    epic: str | int | None = None,
+    path: str | None = None,
+    requested_gear: str | None = None,
+    override: bool = False,
+) -> dict[str, Any]:
+    """Resolve the active gear and safe model buckets using deterministic precedence.
+
+    Precedence:
+      1. Explicit human/CLI override (bypasses ``[min_gear, max_gear]`` clamp).
+      2. Narrowest matching scope: ``slot:`` > ``epic:`` > ``path:`` > ``org``.
+      3. Autonomous agent / Jev shift request clamped to ``[min_gear, max_gear]``.
+      4. Hard safety clamp: ``banned_models`` always wins.
+    """
+    cfg = cfg or {}
+    state = get_gear_state(cfg)
+    catalog = get_gears_catalog(cfg)
+
+    matched_scope = "org"
+    base_gear = state["default"]
+    min_gear = state["min_gear"]
+    max_gear = state["max_gear"]
+    best_rank = (-1, -1)
+
+    for scope_key, entry in state["scopes"].items():
+        if not isinstance(entry, dict):
+            continue
+        ok, rank, spec = _scope_matches(scope_key, slot=slot, epic=epic, path=path)
+        if not ok:
+            continue
+        if (rank, spec) > best_rank:
+            best_rank = (rank, spec)
+            matched_scope = normalize_scope(scope_key)
+            if entry.get("gear"):
+                base_gear = validate_gear_name(entry["gear"])
+            min_gear = validate_gear_name(entry.get("min_gear", state["min_gear"]))
+            max_gear = validate_gear_name(entry.get("max_gear", state["max_gear"]))
+
+    clamped = False
+    reason = f"scope:{matched_scope}"
+    if requested_gear is not None:
+        req = validate_gear_name(requested_gear)
+        if override:
+            effective_gear = req
+            reason = "explicit_override"
+        else:
+            effective_gear = clamp_gear(req, min_gear=min_gear, max_gear=max_gear)
+            clamped = effective_gear != req
+            reason = "autonomous_shift_clamped" if clamped else "autonomous_shift"
+    else:
+        effective_gear = base_gear
+
+    gear_def = catalog[effective_gear]
+    raw_models = gear_def.get("models") or {}
+    safe_models: dict[str, list[str]] = {}
+    dropped_banned: dict[str, list[str]] = {}
+    for tier in MODEL_TIERS:
+        candidates = raw_models.get(tier) or []
+        if not isinstance(candidates, list):
+            candidates = [str(candidates)]
+        allowed = filter_models_for_tier(candidates, tier, cfg)
+        dropped = [m for m in candidates if m not in allowed]
+        safe_models[tier] = allowed
+        if dropped:
+            dropped_banned[tier] = dropped
+
+    return {
+        "gear": effective_gear,
+        "scope": matched_scope,
+        "min_gear": min_gear,
+        "max_gear": max_gear,
+        "clamped": clamped,
+        "override": bool(override and requested_gear is not None),
+        "reason": reason,
+        "models": safe_models,
+        "dropped_banned": dropped_banned,
+        "rationale": gear_def.get("rationale", ""),
+    }
+
+
+def append_gear_ledger_entry(
+    ledger_path: Path | str,
+    *,
+    actor_slot: str,
+    scope: str,
+    from_gear: str | None,
+    to_gear: str,
+    reason: str,
+    jev_status: str = "manual",
+    confidence: float | None = None,
+) -> dict[str, Any]:
+    """Append a compact gear-shift audit receipt to ``routing_ledger.jsonl``."""
+    entry: dict[str, Any] = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "event": "gear_shift",
+        "actor_slot": str(actor_slot or "human"),
+        "scope": normalize_scope(scope),
+        "from_gear": validate_gear_name(from_gear) if from_gear else None,
+        "to_gear": validate_gear_name(to_gear),
+        "reason": str(reason or ""),
+        "jev_status": str(jev_status or "manual"),
+        "confidence": float(confidence) if confidence is not None else None,
+    }
+    p = Path(ledger_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(entry, sort_keys=True) + "\n"
+    with open(p, "a", encoding="utf-8") as fh:
+        fh.write(line)
+        fh.flush()
+    return entry
+
+
+def apply_gear_set(
+    cfg: dict[str, Any],
+    *,
+    gear: str,
+    scope: str = "org",
+    min_gear: str | None = None,
+    max_gear: str | None = None,
+    override: bool = False,
+    actor_slot: str = "human",
+    reason: str = "cli gear set",
+    ledger_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Mutate *cfg* in memory to set a gear/envelope for *scope* and return a receipt."""
+    norm_scope = normalize_scope(scope)
+    target_gear = validate_gear_name(gear)
+    state = get_gear_state(cfg)
+
+    if norm_scope == "org":
+        old_gear = state["default"]
+        new_min = validate_gear_name(min_gear) if min_gear else state["min_gear"]
+        new_max = validate_gear_name(max_gear) if max_gear else state["max_gear"]
+        if override:
+            if GEAR_INDEX[target_gear] < GEAR_INDEX[new_min]:
+                new_min = target_gear
+            if GEAR_INDEX[target_gear] > GEAR_INDEX[new_max]:
+                new_max = target_gear
+        final_gear = target_gear if override else clamp_gear(target_gear, new_min, new_max)
+        state["default"] = final_gear
+        state["min_gear"] = new_min
+        state["max_gear"] = new_max
+    else:
+        existing = state["scopes"].get(norm_scope) if isinstance(state["scopes"].get(norm_scope), dict) else {}
+        old_gear = existing.get("gear") or state["default"]
+        new_min = validate_gear_name(min_gear) if min_gear else existing.get("min_gear", state["min_gear"])
+        new_max = validate_gear_name(max_gear) if max_gear else existing.get("max_gear", state["max_gear"])
+        if override:
+            if GEAR_INDEX[target_gear] < GEAR_INDEX[new_min]:
+                new_min = target_gear
+            if GEAR_INDEX[target_gear] > GEAR_INDEX[new_max]:
+                new_max = target_gear
+        final_gear = target_gear if override else clamp_gear(target_gear, new_min, new_max)
+        state["scopes"][norm_scope] = {
+            "gear": final_gear,
+            "min_gear": new_min,
+            "max_gear": new_max,
+            "override": bool(override),
+        }
+
+    cfg["gear_state"] = state
+    if "gears" not in cfg:
+        cfg["gears"] = json.loads(json.dumps(DEFAULT_GEARS))
+
+    receipt = {
+        "scope": norm_scope,
+        "from_gear": old_gear,
+        "to_gear": final_gear,
+        "min_gear": new_min,
+        "max_gear": new_max,
+        "override": bool(override),
+        "clamped": (final_gear != target_gear),
+    }
+    if ledger_path is not None:
+        append_gear_ledger_entry(
+            ledger_path,
+            actor_slot=actor_slot,
+            scope=norm_scope,
+            from_gear=old_gear,
+            to_gear=final_gear,
+            reason=reason,
+            jev_status="override" if override else "manual",
+        )
+    return receipt

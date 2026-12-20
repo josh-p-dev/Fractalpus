@@ -159,5 +159,105 @@
     "high_risk_threshold": 0.7,
     "min_samples_for_rec": 5
   },
+  "gear_state": {
+    "default": "cruise",
+    "min_gear": "eco",
+    "max_gear": "high",
+    "scopes": {}
+  },
+  "gears": {
+    "eco": {
+      "models": {
+        "l0": ["gemini-helium-medium"],
+        "l1": ["gemini-helium-low"],
+        "l2": ["gemini-helium-low"],
+        "l3": ["gemini-helium-low"],
+        "worker": ["gemini-helium-low"],
+        "peer_sniper": ["gpt-6.3-astra"]
+      },
+      "intelligence_range": ["low", "medium"],
+      "shift_up_when": {
+        "noul_min": 0.8,
+        "score_min": 0.8,
+        "risk_globs": ["hooks/**", "*secret*", "*contract*"],
+        "repeated_errors_min": 2
+      },
+      "shift_down_when": {
+        "mechanical_globs": ["docs/**", "*.md", "tests/**"],
+        "confidence_min": 0.85
+      },
+      "max_escalation_pct": 5,
+      "rationale": "Quota-stretch default: keep children on helium-low and escalate only critical hooks/secrets/contracts (<5%) to peer_sniper."
+    },
+    "cruise": {
+      "models": {
+        "l0": ["gemini-helium-medium"],
+        "l1": ["gemini-helium-medium"],
+        "l2": ["gemini-helium-low", "gemini-helium-medium"],
+        "l3": ["gemini-helium-low", "gemini-helium-medium"],
+        "worker": ["gemini-helium-low"],
+        "peer_sniper": ["gpt-6.3-astra"]
+      },
+      "intelligence_range": ["low", "medium"],
+      "shift_up_when": {
+        "noul_min": 0.5,
+        "score_min": 0.5,
+        "risk_globs": ["scripts/**", "hooks/**"],
+        "repeated_errors_min": 2
+      },
+      "shift_down_when": {
+        "mechanical_globs": ["docs/**", "*.md"],
+        "confidence_min": 0.8
+      },
+      "max_escalation_pct": 15,
+      "rationale": "Balanced default: L0/L1 on helium-medium, L2/L3/worker on helium-low with auto-shift up on elevated 0.50-0.79 risk or repeated failures."
+    },
+    "high": {
+      "models": {
+        "l0": ["gemini-4-neon-high", "gemini-helium-medium"],
+        "l1": ["gemini-4-neon-medium", "gemini-helium-medium"],
+        "l2": ["gemini-helium-high", "gemini-helium-medium"],
+        "l3": ["gemini-helium-medium"],
+        "worker": ["gemini-helium-low", "gemini-helium-medium"],
+        "peer_sniper": ["gpt-6.3-astra"]
+      },
+      "intelligence_range": ["medium", "high"],
+      "shift_up_when": {
+        "noul_min": 0.35,
+        "score_min": 0.4,
+        "risk_globs": ["scripts/**", "hooks/**", "src/**"],
+        "repeated_errors_min": 1
+      },
+      "shift_down_when": {
+        "mechanical_globs": ["docs/**", "*.md"],
+        "confidence_min": 0.9
+      },
+      "max_escalation_pct": 35,
+      "rationale": "High-velocity complex work: upper bucket on L1/L2, tighter Jev PR/receipt gates, and proactive peer_sniper audits on core changes."
+    },
+    "overdrive": {
+      "models": {
+        "l0": ["gemini-4-neon-high"],
+        "l1": ["gemini-4-neon-medium"],
+        "l2": ["gemini-helium-high"],
+        "l3": ["gemini-helium-high", "gemini-helium-medium"],
+        "worker": ["gemini-helium-medium"],
+        "peer_sniper": ["gpt-6.3-astra"]
+      },
+      "intelligence_range": ["high", "high"],
+      "shift_up_when": {
+        "noul_min": 0.0,
+        "score_min": 0.0,
+        "risk_globs": ["**"],
+        "repeated_errors_min": 1
+      },
+      "shift_down_when": {
+        "mechanical_globs": [],
+        "confidence_min": 1.0
+      },
+      "max_escalation_pct": 100,
+      "rationale": "Max capability within banned_models for hardest architecture/proof sprints (explicit human opt-in)."
+    }
+  },
   "antigravity_project_id": ""
 }

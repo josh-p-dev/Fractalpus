@@ -2994,6 +2994,100 @@ def cmd_preset(args: argparse.Namespace) -> int:
     return 0
 
 
+def _import_gear_shifting() -> Any:
+    """Import ``scripts/gear_shifting.py`` via sibling path."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import gear_shifting  # type: ignore[import-not-found]
+
+    return gear_shifting
+
+
+def _resolve_gear_ledger_path(repo_arg: str | None, target: Path, cfg: dict[str, Any]) -> Path:
+    ar = cfg.get("adaptive_routing")
+    rel = ".ops/routing_ledger.jsonl"
+    if isinstance(ar, dict) and ar.get("ledger_path"):
+        rel = str(ar["ledger_path"])
+    base_dir = Path(repo_arg).resolve() if repo_arg else (
+        target.parent.parent if target.parent.name == ".ops" else target.parent
+    )
+    p = Path(rel)
+    return p if p.is_absolute() else (base_dir / p)
+
+
+def cmd_gear_show(args: argparse.Namespace) -> int:
+    """Show the active transmission gear, envelope, and safe model buckets."""
+    gs = _import_gear_shifting()
+    target = _resolve_target_config_path(
+        config_arg=args.config,
+        repo_arg=args.repo,
+        create_if_missing=False,
+    )
+    cfg = _read_json(target) if target.is_file() else _load_effective_config(
+        repo_dir=Path(args.repo).resolve() if args.repo else None
+    )
+    scope = gs.normalize_scope(args.scope)
+    slot = epic = path = None
+    if scope.startswith("slot:"):
+        slot = scope.split(":", 1)[1]
+    elif scope.startswith("epic:"):
+        epic = scope.split(":", 1)[1]
+    elif scope.startswith("path:"):
+        path = scope.split(":", 1)[1]
+    resolved = gs.resolve_gear(cfg, slot=slot, epic=epic, path=path)
+    if args.json:
+        print(json.dumps(resolved, indent=2, sort_keys=True))
+        return 0
+    print(f"gear: {resolved['gear']} (scope={resolved['scope']}, envelope=[{resolved['min_gear']}, {resolved['max_gear']}])")
+    print(f"reason: {resolved['reason']}")
+    if resolved.get("rationale"):
+        print(f"rationale: {resolved['rationale']}")
+    for tier, models in resolved["models"].items():
+        print(f"  {tier:12s}: {', '.join(models) if models else '(none allowed)'}")
+    if resolved.get("dropped_banned"):
+        print(f"banned_dropped: {json.dumps(resolved['dropped_banned'], sort_keys=True)}")
+    return 0
+
+
+def cmd_gear_set(args: argparse.Namespace) -> int:
+    """Set the transmission gear and/or ``[min_gear, max_gear]`` envelope."""
+    gs = _import_gear_shifting()
+    plugin_root = find_plugin_root()
+    target = _resolve_target_config_path(
+        config_arg=args.config,
+        repo_arg=args.repo,
+        create_if_missing=bool(args.repo or args.config),
+    )
+    cfg = _read_json(target) if target.is_file() else _load_base_config(plugin_root)
+    ledger_path = _resolve_gear_ledger_path(args.repo, target, cfg)
+    try:
+        receipt = gs.apply_gear_set(
+            cfg,
+            gear=args.gear,
+            scope=args.scope,
+            min_gear=args.min_gear,
+            max_gear=args.max_gear,
+            override=bool(args.override),
+            actor_slot="human" if args.override else "cli",
+            reason="explicit human override" if args.override else "cli gear set",
+            ledger_path=ledger_path,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    _atomic_write_json(target, cfg)
+    if args.json:
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+        return 0
+    print(
+        f"set gear {receipt['to_gear']} for scope={receipt['scope']} "
+        f"(from={receipt['from_gear']}, envelope=[{receipt['min_gear']}, {receipt['max_gear']}], "
+        f"override={receipt['override']}, clamped={receipt['clamped']}) -> {target}"
+    )
+    return 0
+
+
 def _run_tool_version(cmd: list[str]) -> tuple[bool, str]:
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
@@ -3979,6 +4073,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_preset.add_argument("--repo", help="Target repository directory.")
     p_preset.add_argument("--config", help="Explicit target config JSON path.")
     p_preset.set_defaults(func=cmd_preset)
+
+    # gear
+    p_gear = sub.add_parser("gear", help="Inspect or set automatic transmission gears (eco/cruise/high/overdrive).")
+    gear_sub = p_gear.add_subparsers(dest="gear_command", required=True)
+
+    p_g_show = gear_sub.add_parser("show", help="Show effective gear, envelope, and safe model buckets.")
+    p_g_show.add_argument("--scope", default="org", help="Scope: org, epic:<N>, slot:<name>, or path:<glob>.")
+    p_g_show.add_argument("--repo", help="Repository directory to read .ops/fractalpus.json from.")
+    p_g_show.add_argument("--config", help="Explicit config JSON path.")
+    p_g_show.add_argument("--json", action="store_true", help="Output JSON.")
+    p_g_show.set_defaults(func=cmd_gear_show)
+
+    p_g_set = gear_sub.add_parser("set", help="Set transmission gear and/or [min_gear, max_gear] envelope.")
+    p_g_set.add_argument("gear", choices=("eco", "cruise", "high", "overdrive"), help="Target gear.")
+    p_g_set.add_argument("--scope", default="org", help="Scope: org, epic:<N>, slot:<name>, or path:<glob>.")
+    p_g_set.add_argument("--min-gear", dest="min_gear", choices=("eco", "cruise", "high", "overdrive"), help="Minimum gear bound.")
+    p_g_set.add_argument("--max-gear", dest="max_gear", choices=("eco", "cruise", "high", "overdrive"), help="Maximum gear bound.")
+    p_g_set.add_argument("--override", action="store_true", help="Explicit human override (may expand envelope).")
+    p_g_set.add_argument("--repo", help="Repository directory whose .ops/fractalpus.json should be updated.")
+    p_g_set.add_argument("--config", help="Explicit target config JSON path.")
+    p_g_set.add_argument("--json", action="store_true", help="Output JSON.")
+    p_g_set.set_defaults(func=cmd_gear_set)
 
     # doctor
     p_doctor = sub.add_parser("doctor", help="Validate config, git, gh CLI, hooks, and repo state.")

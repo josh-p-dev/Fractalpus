@@ -68,11 +68,30 @@ def _read_key_file(file_path: str | os.PathLike[str]) -> str | None:
         return None
 
 
+def _read_winreg_key(name: str = "JEV_API_KEY") -> str | None:
+    """Safely read a user-scope environment variable from HKCU\\Environment on Windows."""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment") as key:
+            value, _reg_type = winreg.QueryValueEx(key, name)
+        if isinstance(value, str):
+            cleaned = _strip_key_value(value)
+            return cleaned if cleaned else None
+    except OSError:
+        return None
+    return None
+
+
 def resolve_api_key(
     *,
     local_config_path: str | os.PathLike[str] = LOCAL_CONFIG_PATH,
-) -> tuple[str | None, Literal["env", "env_file", "local_config", "none"]]:
-    """Resolve JEV_API_KEY in priority order: env > env_file > local_config > none."""
+) -> tuple[str | None, Literal["env", "env_file", "local_config", "winreg", "none"]]:
+    """Resolve JEV_API_KEY in priority order: env > env_file > local_config > winreg > none."""
     env_key = _strip_key_value(os.environ.get("JEV_API_KEY", ""))
     if env_key:
         return env_key, "env"
@@ -95,6 +114,10 @@ def resolve_api_key(
                         return local_key, "local_config"
         except (OSError, json.JSONDecodeError, ValueError):
             pass
+
+    reg_key = _read_winreg_key("JEV_API_KEY")
+    if reg_key:
+        return reg_key, "winreg"
 
     return None, "none"
 
@@ -419,10 +442,15 @@ def ask_pack(
         )
 
     secret = _get_api_key()
+    questions_map: dict[str, dict[str, Any]] = {}
+    for idx, q in enumerate(questions):
+        q_copy = dict(q)
+        qid = str(q_copy.pop("id", f"q_{idx}"))
+        questions_map[qid] = q_copy
     payload: dict[str, Any] = {
         "model": model,
         "state": dict(state),
-        "questions": [dict(q) for q in questions],
+        "questions": questions_map,
     }
 
     try:
@@ -628,6 +656,201 @@ def classify_routing_fallback(
     if decision.answer.get("review_needed"):
         merged["review_needed"] = True
     return merged
+
+
+def _build_shadow_questions(kind: str) -> list[dict[str, Any]]:
+    """Build anchored System-1 questions for routing or diff-risk shadow calls."""
+    if kind == "recommend":
+        return [
+            {
+                "id": "needs_escalation",
+                "type": "noul",
+                "instructions": "Does this task warrant escalating above the cheapest worker tier?",
+            },
+            {
+                "id": "recommended_tier",
+                "type": "choice",
+                "instructions": "Select the safest minimal model tier for this task.",
+                "criteria": {
+                    "worker": "Routine, bounded edit with clear tests and low blast radius.",
+                    "l2": "Elevated complexity, schema/config change, or multi-file contract.",
+                    "peer_sniper": "Critical hooks, auth/secrets, safety rails, or high-risk change.",
+                },
+            },
+        ]
+    return [
+        {
+            "id": "is_high_risk",
+            "type": "noul",
+            "instructions": "Does this diff pose elevated or critical risk requiring extra review?",
+        },
+        {
+            "id": "risk_band",
+            "type": "choice",
+            "instructions": "Classify the diff risk band.",
+            "criteria": {
+                "routine": "Docs, tests, or small isolated changes with low blast radius.",
+                "elevated": "Schemas, config, packaging, or bus/orchestration changes.",
+                "critical": "Hooks, secrets/auth, security boundaries, or core safety contracts.",
+            },
+        },
+    ]
+
+
+def _decision_to_shadow_dict(
+    decision: JevDecision,
+    *,
+    kind: str,
+    jev_invoked: bool,
+) -> dict[str, Any]:
+    """Convert a JevDecision into a normalized shadow telemetry dict."""
+    return {
+        "kind": kind,
+        "status": decision.status,
+        "jev_invoked": jev_invoked,
+        "jev_status": decision.status,
+        "fallback_reason": decision.fallback_reason,
+        "reason": decision.fallback_reason,
+        "requested_model": decision.requested_model,
+        "answered_model": decision.answered_model,
+        "state_digest": decision.state_digest,
+        "latency_ms": decision.latency_ms,
+        "attempts": decision.attempts,
+        "input_tokens": decision.input_tokens,
+        "answer": decision.answer,
+    }
+
+
+def shadow_judge(
+    payload: Mapping[str, Any],
+    *,
+    kind: str = "recommend",
+    live: bool | None = None,
+    transport: Callable[..., Any] | None = None,
+    model: str = DEFAULT_MODEL,
+    base_url: str = DEFAULT_BASE_URL,
+    timeout_s: float = 5.0,
+    max_retries: int = 1,
+    cache: MutableMapping[str, JevDecision] | None = None,
+    long_context: bool = False,
+    verify_order: bool = False,
+) -> dict[str, Any]:
+    """Evaluate a routing or diff-risk payload in shadow mode with explicit telemetry.
+
+    When ``live`` is ``False``, no network call or key read is attempted and
+    ``jev_invoked=False`` is returned. When ``live`` is ``True`` (or ``transport``
+    is provided), ``ask_pack`` is invoked with the given transport opener.
+    """
+    normalized_kind = "recommend" if kind == "recommend" else "diff_risk"
+    if not isinstance(payload, Mapping):
+        return {
+            "kind": normalized_kind,
+            "status": "invalid",
+            "jev_invoked": False,
+            "jev_status": "invalid",
+            "fallback_reason": f"invalid_payload: expected mapping, got {type(payload).__name__}",
+            "reason": f"invalid_payload: expected mapping, got {type(payload).__name__}",
+            "requested_model": model,
+            "answered_model": None,
+            "state_digest": "",
+            "latency_ms": 0,
+            "attempts": 0,
+            "input_tokens": None,
+            "answer": None,
+        }
+
+    should_call = bool(live) if live is not None else (transport is not None or is_configured())
+    if not should_call:
+        reason = "dry_run" if live is False else "missing_api_key"
+        return {
+            "kind": normalized_kind,
+            "status": "unavailable",
+            "jev_invoked": False,
+            "jev_status": "unavailable",
+            "fallback_reason": reason,
+            "reason": reason,
+            "requested_model": model,
+            "answered_model": None,
+            "state_digest": "",
+            "latency_ms": 0,
+            "attempts": 0,
+            "input_tokens": None,
+            "answer": None,
+        }
+
+    questions = _build_shadow_questions(normalized_kind)
+    decision = ask_pack(
+        payload,
+        questions,
+        model=model,
+        base_url=base_url,
+        timeout_s=timeout_s,
+        max_retries=max_retries,
+        cache=cache,
+        long_context=long_context,
+        verify_order=verify_order,
+        opener=transport,
+    )
+    invoked = decision.attempts > 0
+    return _decision_to_shadow_dict(decision, kind=normalized_kind, jev_invoked=invoked)
+
+
+def judge_routing(
+    payload: Mapping[str, Any],
+    *,
+    live: bool | None = None,
+    transport: Callable[..., Any] | None = None,
+    model: str = DEFAULT_MODEL,
+    base_url: str = DEFAULT_BASE_URL,
+    timeout_s: float = 5.0,
+    max_retries: int = 1,
+    cache: MutableMapping[str, JevDecision] | None = None,
+    long_context: bool = False,
+    verify_order: bool = False,
+) -> dict[str, Any]:
+    """Shadow-judge a routing recommendation payload via ``shadow_judge``."""
+    return shadow_judge(
+        payload,
+        kind="recommend",
+        live=live,
+        transport=transport,
+        model=model,
+        base_url=base_url,
+        timeout_s=timeout_s,
+        max_retries=max_retries,
+        cache=cache,
+        long_context=long_context,
+        verify_order=verify_order,
+    )
+
+
+def judge_diff_risk(
+    payload: Mapping[str, Any],
+    *,
+    live: bool | None = None,
+    transport: Callable[..., Any] | None = None,
+    model: str = DEFAULT_MODEL,
+    base_url: str = DEFAULT_BASE_URL,
+    timeout_s: float = 5.0,
+    max_retries: int = 1,
+    cache: MutableMapping[str, JevDecision] | None = None,
+    long_context: bool = False,
+    verify_order: bool = False,
+) -> dict[str, Any]:
+    """Shadow-judge a diff-risk payload via ``shadow_judge``."""
+    return shadow_judge(
+        payload,
+        kind="diff_risk",
+        live=live,
+        transport=transport,
+        model=model,
+        base_url=base_url,
+        timeout_s=timeout_s,
+        max_retries=max_retries,
+        cache=cache,
+        long_context=long_context,
+        verify_order=verify_order,
+    )
 
 
 def _cmd_status(*, local_config_path: str | os.PathLike[str] = LOCAL_CONFIG_PATH) -> int:

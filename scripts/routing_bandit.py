@@ -174,44 +174,93 @@ def reset_engine_limits() -> None:
     _ENGINE_LIMIT_TRACKER.reset()
 
 
-def _maybe_run_jev_shadow(kind: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+def _maybe_run_jev_shadow(
+    kind: str,
+    payload: Mapping[str, Any],
+    *,
+    live: bool | None = None,
+    transport: Any = None,
+) -> dict[str, Any]:
     """Lazily invoke ``jev_adapter`` in fail-safe shadow mode.
 
     Never raises and never alters the deterministic local routing result.
+    Always propagates explicit fallback telemetry: ``jev_invoked``,
+    ``jev_status`` (``ok|unavailable|invalid|stale``), and ``fallback_reason``.
     """
     try:
         import jev_adapter  # type: ignore[import-not-found]
     except Exception as exc:
+        reason = f"jev_adapter import failed: {exc}"
         return {
             "status": "unavailable",
-            "reason": f"jev_adapter import failed: {exc}",
+            "jev_invoked": False,
+            "jev_status": "unavailable",
+            "fallback_reason": reason,
+            "reason": reason,
         }
 
     fn_name = "judge_routing" if kind == "recommend" else "judge_diff_risk"
-    fn = getattr(jev_adapter, fn_name, None) or getattr(jev_adapter, "shadow_judge", None)
+    fn = getattr(jev_adapter, fn_name, None)
+    use_shadow_fallback = False
     if not callable(fn):
+        fn = getattr(jev_adapter, "shadow_judge", None)
+        use_shadow_fallback = callable(fn)
+    if not callable(fn):
+        reason = f"jev_adapter.{fn_name} not found"
         return {
             "status": "unavailable",
-            "reason": f"jev_adapter.{fn_name} not found",
+            "jev_invoked": False,
+            "jev_status": "unavailable",
+            "fallback_reason": reason,
+            "reason": reason,
         }
 
+    kwargs: dict[str, Any] = {}
+    if use_shadow_fallback:
+        kwargs["kind"] = kind
+    if live is not None:
+        kwargs["live"] = live
+    if transport is not None:
+        kwargs["transport"] = transport
+
     try:
-        raw = fn(dict(payload))
+        raw = fn(dict(payload), **kwargs) if kwargs else fn(dict(payload))
     except Exception as exc:
+        reason = f"jev_adapter error: {exc}"
         return {
             "status": "unavailable",
-            "reason": f"jev_adapter error: {exc}",
+            "jev_invoked": False,
+            "jev_status": "unavailable",
+            "fallback_reason": reason,
+            "reason": reason,
         }
 
     if not isinstance(raw, Mapping):
+        reason = f"expected mapping from jev_adapter, got {type(raw).__name__}"
         return {
             "status": "invalid",
-            "reason": f"expected mapping from jev_adapter, got {type(raw).__name__}",
+            "jev_invoked": False,
+            "jev_status": "invalid",
+            "fallback_reason": reason,
+            "reason": reason,
         }
-    status = raw.get("status", "ok")
-    if status in ("unavailable", "invalid"):
-        return dict(raw)
-    return dict(raw)
+
+    result = dict(raw)
+    raw_status = str(result.get("jev_status") or result.get("status") or "ok")
+    if raw_status not in ("ok", "unavailable", "invalid", "stale"):
+        raw_status = "invalid"
+    fallback_reason = result.get("fallback_reason")
+    if fallback_reason is None and raw_status != "ok":
+        fallback_reason = result.get("reason")
+    jev_invoked = bool(result.get("jev_invoked", raw_status == "ok"))
+
+    result["status"] = raw_status
+    result["jev_status"] = raw_status
+    result["jev_invoked"] = jev_invoked
+    result["fallback_reason"] = str(fallback_reason) if fallback_reason is not None else None
+    if "reason" not in result:
+        result["reason"] = result["fallback_reason"]
+    return result
 
 
 # Risk calibration thresholds (strictly in [0.0, 1.0]).

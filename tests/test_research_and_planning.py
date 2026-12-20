@@ -117,7 +117,7 @@ def _make_active_repo(
         "status": "active",
         "scope_repo": ".",
         "revision": 2,
-        "authorized_by": "founder",
+        "authorized_by": "human",
         "superseded_by": None,
         "updated_utc": "2026-12-19T00:00:00Z",
     }
@@ -286,8 +286,8 @@ def test_upgraded_level_skills_reference_new_workflows(skill_name: str) -> None:
         assert re.search(r"(?:no|never|zero|forbid\w*)[^.\n]{0,40}(?:ad-hoc|native\s+`?/swarm`?\s+worker)", text, re.IGNORECASE)
 
 
-def test_founder_hard_topology_lock(tmp_path: Path) -> None:
-    """Verify Founder Hard Topology Lock across L0/L1 levels, skills, and chief-of-staff."""
+def test_human_hard_topology_lock(tmp_path: Path) -> None:
+    """Verify Human Hard Topology Lock across L0/L1 levels, skills, and chief-of-staff."""
     forbid_native_worker_re = re.compile(
         r"(?:no|never|zero|forbid\w*|prohibit\w*)[^.\n]{0,50}(?:ad-hoc\s+)?native\s+`?/swarm`?\s+worker",
         re.IGNORECASE,
@@ -305,7 +305,7 @@ def test_founder_hard_topology_lock(tmp_path: Path) -> None:
     for rel_path, required_needles in locked_files:
         text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
         for needle in required_needles:
-            assert needle in text, f"{rel_path}: missing Founder Topology Lock requirement {needle!r}"
+            assert needle in text, f"{rel_path}: missing Human Topology Lock requirement {needle!r}"
         assert forbid_native_worker_re.search(text), (
             f"{rel_path}: must explicitly forbid native /swarm workers at L0/L1"
         )

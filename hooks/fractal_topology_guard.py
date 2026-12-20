@@ -1934,6 +1934,105 @@ def evaluate_impulse_gate(
     return str(decision.get("message") or "")
 
 
+_L0_OPS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("gh run view", re.compile(r"\bgh\s+run\s+view\b", re.IGNORECASE)),
+    ("gh api .../logs", re.compile(r"\bgh\s+api\b[^\r\n;&|]*/logs\b", re.IGNORECASE)),
+    ("gh pr merge", re.compile(r"\bgh\s+pr\s+merge\b", re.IGNORECASE)),
+    ("pytest", re.compile(r"(?:^|[;&|\r\n]\s*)(?:(?:python3?|py)\s+(?:-\S+\s+)*-m\s+)?pytest\b", re.IGNORECASE)),
+    ("git commit", re.compile(r"\bgit\s+commit\b", re.IGNORECASE)),
+    ("git push", re.compile(r"\bgit\s+push\b", re.IGNORECASE)),
+    ("bus retire", re.compile(r"\bbus\s+retire\b", re.IGNORECASE)),
+    ("polling loop", re.compile(r"\b(?:while|for|foreach)\b[\s\S]*?\b(?:sleep|Start-Sleep)\b", re.IGNORECASE)),
+    (
+        "gh pr checks loop",
+        re.compile(
+            r"(?:\b(?:while|for|foreach)\b[\s\S]*?\bgh\s+pr\s+checks\b|\bgh\s+pr\s+checks\b[\s\S]*?\bgh\s+pr\s+checks\b)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_L0_OPS_STATE: dict[str, int] = {}
+
+
+def reset_l0_ops_guard_state(session_id: str | None = None) -> None:
+    """Clear in-memory L0 ops-surface guard escalation counts."""
+    if session_id is None:
+        _L0_OPS_STATE.clear()
+    else:
+        _L0_OPS_STATE.pop(str(session_id), None)
+
+
+def _match_l0_ops_surface(cmd_text: str) -> str:
+    """Return the matched ops/scraping command label at L0, or empty string if allowed."""
+    if not cmd_text or not cmd_text.strip():
+        return ""
+    for label, pat in _L0_OPS_PATTERNS:
+        if pat.search(cmd_text):
+            return label
+    return ""
+
+
+def _record_l0_ops_hit(session_id: str, state_path: Path | None = None) -> tuple[int, str]:
+    """Increment per-session L0 ops-surface hit counter and return (count, escalation_level)."""
+    sid = str(session_id or "default")
+    if state_path is not None:
+        data: dict[str, int] = {}
+        try:
+            if state_path.is_file():
+                loaded = json.loads(state_path.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded, dict):
+                    data = {str(k): int(v) for k, v in loaded.items()}
+        except Exception:
+            data = {}
+        count = int(data.get(sid) or 0) + 1
+        data[sid] = count
+        try:
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+    else:
+        count = int(_L0_OPS_STATE.get(sid) or 0) + 1
+        _L0_OPS_STATE[sid] = count
+
+    if count >= 3:
+        return count, "block"
+    if count == 2:
+        return count, "yell"
+    return count, "whisper"
+
+
+def _format_l0_ops_guard(reason: str, *, escalation_level: str, count: int) -> str:
+    """Format a 1-line L0 ops-surface redirect to chief_of_staff."""
+    return (
+        f"[L0-OPS GUARD] [{escalation_level.upper()} ({count}x)] `{reason}` belongs to "
+        f"`chief_of_staff`; delegate it via `fractalpus bus launch-one --level L1 --role chief_of_staff`."
+    )
+
+
+def l0_ops_guard_decision(
+    cmd_text: str,
+    *,
+    session_id: str | None = None,
+    state_path: Path | None = None,
+) -> dict[str, Any]:
+    """Evaluate stateful whisper -> yell -> block L0 ops-surface guard for a shell command."""
+    matched_reason = _match_l0_ops_surface(cmd_text)
+    if not matched_reason:
+        return {"level": "allow", "signature": "", "count": 0, "message": "", "block": False}
+    sid = session_id if session_id is not None else "default"
+    count, esc_level = _record_l0_ops_hit(sid, state_path=state_path)
+    msg = _format_l0_ops_guard(matched_reason, escalation_level=esc_level, count=count)
+    return {
+        "level": esc_level,
+        "signature": matched_reason,
+        "count": count,
+        "message": msg,
+        "block": esc_level == "block",
+    }
+
+
 def build_compact_preinvocation_reminder(
     level: str,
     *,
@@ -1990,6 +2089,27 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             blocked_lvl = _detect_forbidden_depth_launch(cmd_text)
             if blocked_lvl is not None:
                 return _deny_response(_build_l4_block_message(blocked_lvl), harness)
+            if level == "L0":
+                sid = str(
+                    payload.get("conversationId")
+                    or payload.get("session_id")
+                    or payload.get("sessionId")
+                    or "default"
+                ).strip() or "default"
+                art_dir = payload.get("artifactDirectoryPath")
+                ops_state_path = (
+                    Path(art_dir) / "l0_ops_guard_state.json"
+                    if isinstance(art_dir, str) and art_dir.strip()
+                    else None
+                )
+                ops_dec = l0_ops_guard_decision(cmd_text, session_id=sid, state_path=ops_state_path)
+                if ops_dec["block"]:
+                    return _deny_response(ops_dec["message"], harness)
+                if ops_dec["message"]:
+                    return {
+                        "injectSteps": [{"systemMessage": {"systemMessage": ops_dec["message"]}}],
+                        "terminationBehavior": "",
+                    }
 
         is_direct_edit = tool_name.strip().lower() in _DIRECT_EDIT_TOOLS_LOWER
         if is_direct_edit:

@@ -41,7 +41,7 @@ import config_loader  # noqa: E402
 
 STANDARD_LABELS: tuple[tuple[str, str, str], ...] = (
     ("type:epic", "5319E7", "L1-owned multi-ticket Epic with native GitHub sub-issues"),
-    ("type:decision", "FBCA04", "Board / Founder architectural or spend decision gate"),
+    ("type:decision", "FBCA04", "Board / human architectural or spend decision gate"),
     ("type:bug", "D73A4A", "Verified defect or broken seam with file:line receipt"),
     ("type:feature", "0E8A16", "New capability or architectural wiring"),
     ("type:hygiene", "BFD4F2", "Dead-code deletion, doc sync, or worktree/CI cleanup"),
@@ -59,7 +59,7 @@ STANDARD_LABELS: tuple[tuple[str, str, str], ...] = (
     ("status:in-progress", "1D76DB", "Actively claimed by a live shift"),
     ("status:in-review", "5319E7", "PR open and undergoing @skeptic / Astra audit"),
     ("status:blocked", "D93F0B", "Blocked on external dependency or decision"),
-    ("status:blocked-decision", "E99695", "Awaiting explicit Founder / Board decision"),
+    ("status:blocked-decision", "E99695", "Awaiting explicit human / Board decision"),
     ("status:blocked-compute", "F9D0C4", "Awaiting external compute / GPU allocation"),
 )
 
@@ -931,7 +931,7 @@ def cmd_board(args: argparse.Namespace) -> int:
         sections.append(hdr + "\n" + "\n".join(body_lines))
     sections.extend([
         f"## Active Epics (`{len(epics)}`)\n" + ("\n".join(epics) or "- *(none)*"),
-        f"## Board / Founder Decision Gates (`{len(decisions)}`)\n" + ("\n".join(decisions) or "- *(none)*"),
+        f"## Board / Human Decision Gates (`{len(decisions)}`)\n" + ("\n".join(decisions) or "- *(none)*"),
         f"## In Progress / In Review (`{len(active)}`)\n" + ("\n".join(active) or "- *(none)*"),
         f"## Ready Queue (`{len(ready)}`)\n" + ("\n".join(ready) or "- *(none)*"),
         f"## Blocked on GPU / Compute (`{len(blocked)}`)\n" + ("\n".join(blocked) or "- *(none)*"),

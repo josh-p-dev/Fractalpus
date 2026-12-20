@@ -130,10 +130,13 @@ def test_cmd_status_skips_rpc_when_card_has_status(tmp_path: pathlib.Path, monke
     }
     (shifts_dir / "cid-known.json").write_text(json.dumps(card), encoding="utf-8")
 
-    def boom_call_cs(*args, **kwargs):
-        raise AssertionError("call_cs should not be invoked when status is already known")
+    calls: list[tuple[tuple, dict]] = []
 
-    monkeypatch.setattr(org_bus, "call_cs", boom_call_cs)
+    def tracking_call_cs(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {}
+
+    monkeypatch.setattr(org_bus, "call_cs", tracking_call_cs)
     args = argparse.Namespace(
         manifest="",
         shifts_dir=str(shifts_dir),
@@ -147,5 +150,8 @@ def test_cmd_status_skips_rpc_when_card_has_status(tmp_path: pathlib.Path, monke
     )
     rc = org_bus.cmd_status(args)
     assert rc == 0
-    out = capsys.readouterr().out
-    assert "cid-known" in out
+    assert len(calls) == 0, f"call_cs should not be invoked when status is already known, got {calls}"
+    rows = json.loads(capsys.readouterr().out)
+    assert len(rows) == 1
+    assert rows[0]["conversation_id"] == "cid-known"
+    assert rows[0]["run_state"] == "completed"

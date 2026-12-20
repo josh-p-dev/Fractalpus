@@ -60,7 +60,7 @@ def _make_record(
 
 def _populate_sample_ops_dir(ops_dir: pathlib.Path) -> None:
     """Create a realistic multi-wave L0 -> L1 -> L2 -> L3 ops tree with anomalies."""
-    # Root L0 shift (external parent label "founder" must NOT trigger anomaly).
+    # Root L0 shift (external parent label "human" must NOT trigger anomaly).
     _write_json(
         ops_dir / "shifts" / "cid-l0-root.json",
         {
@@ -69,7 +69,7 @@ def _populate_sample_ops_dir(ops_dir: pathlib.Path) -> None:
             "pcp_level": "L0",
             "pcp_role": "coordinator",
             "effective_model_arg": "gemini-4-neon-high",
-            "parent_conversation_id": "founder",
+            "parent_conversation_id": "human",
             "created_utc": "2026-12-18T09:00:00Z",
         },
     )
@@ -509,7 +509,7 @@ class TestWave7ParentCIDAnomaliesAndLevenshtein(unittest.TestCase):
         target = "11111111-2222-3333-4444-555555555555"
         records = {
             target: _make_record(target, level="L1", parent="root-l0"),
-            "root-l0": _make_record("root-l0", level="L0", parent="founder"),
+            "root-l0": _make_record("root-l0", level="L0", parent="human"),
             "d1": _make_record("d1", level="L2", parent="11111111-2222-3333-4444-55555555555x"),
             "d2": _make_record("d2", level="L2", parent="11111111-2222-3333-4444-5555555555xx"),
             "d3": _make_record("d3", level="L2", parent="11111111-2222-3333-4444-555555555xxx"),
@@ -550,7 +550,7 @@ class TestWave7ASCIITreeRenderer(unittest.TestCase):
 
     def test_four_tier_ascii_connectors_dict_and_list(self) -> None:
         recs_list = [
-            _make_record("c0", slot="exec", level="L0", role="coordinator", model="neon-high", parent="founder", status="in_progress"),
+            _make_record("c0", slot="exec", level="L0", role="coordinator", model="neon-high", parent="human", status="in_progress"),
             _make_record("c1a", slot="dom_a", level="L1", role="coordinator", model="neon-medium", parent="c0", status="completed"),
             _make_record("c1b", slot="dom_b", level="L1", role="chief_of_staff", model="neon-low", parent="c0", status="completed"),
             _make_record("c2a", slot="feat_a", level="L2", role="builder", model="helium-high", parent="c1a", status="completed"),

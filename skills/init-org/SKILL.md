@@ -20,7 +20,7 @@ fractalpus models set --l0 gemini-4-neon-high --l1 gemini-4-neon-medium --l2 gem
 ### Step 1: Discover Repo Ground Truth
 1. Inspect `git rev-parse --show-toplevel`, `AGENTS.md`, `GEMINI.md`, `.ops/`, `.codex/`, build/test manifests.
 2. Note `$ANTIGRAVITY_PROJECT_ID` for `.ops/fractalpus.json` and `fractalpus bus`.
-3. Ask Founder only for missing facts: 1-2 sentence vision, active milestone, `safety_rails.forbidden_path_patterns`.
+3. Ask the user only for missing facts: 1-2 sentence vision, active milestone, `safety_rails.forbidden_path_patterns`.
 
 ### Step 2: Stamp the 5 Cartridge Files
 Never silently delete existing `AGENTS.md` safety rules; migrate and verify coverage first.
@@ -28,7 +28,7 @@ Never silently delete existing `AGENTS.md` safety rules; migrate and verify cove
 1. **`<repo>/AGENTS.md` (`<= 4.5 KB`):** Compact Cross-Harness Org Kernel (Codex does not expand `@include`) pointing to `pcp/base.md`, `rules/AGENTS.md`, and `.ops/fractalpus.json` tiers (`models.l0,l1,l2,l3,l3_subagent,worker,subagent,peer_sniper`).
 2. **`<repo>/.ops/fractalpus.json`:** Minimal overlay inheriting plugin `fractalpus.config.json` (project ID, `github.repo`, `github.peer_swarms`, `worktree_root`, `models`, `banned_models`, `shift_budgets`, `safety_rails`).
 3. **`.ops/MISSION.json`, `.ops/CURRENT.md`, `.ops/pcp/project.md`, `.ops/.gitignore`:**
-   - `MISSION.json`: `status: "active"`, `scope_repo: "."`, `revision: 1`, `authorized_by: "founder"`, `superseded_by: null`.
+   - `MISSION.json`: `status: "active"`, `scope_repo: "."`, `revision: 1`, `authorized_by: "human"`, `superseded_by: null`.
    - `CURRENT.md` (`<= 80` lines): Goal, Active Fronts, Recent Landings, Blockers, Next Decision.
    - `pcp/project.md` (`<= 1.5 KB`): Overlay for `/pcp` `5x8` matrix (`l0,l1,l2,l3,worker` x 8 roles).
    - `.gitignore`: Ignore `shifts/` and `worktrees/`.

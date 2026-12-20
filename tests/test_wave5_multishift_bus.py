@@ -1,16 +1,16 @@
-"""End-to-end tests for Wave 5 Epic #67 & Founder v1.2.0 deliverables.
+"""End-to-end tests for Wave 5 Epic #67 & Human v1.2.0 deliverables.
 
 Exercises real CLI/hook subprocess stdin/stdout execution alongside focused
 direct-API tests for network/RPC boundaries (`call_cs`, `gh`, `os.replace`).
 
 Covers:
   1. #68 `org_bus.py rebind`
-  2. #69(a) Merge-train-aware `[PORTFOLIO PULSE]` + Founder v1.2.0 Impulse-Gate
+  2. #69(a) Merge-train-aware `[PORTFOLIO PULSE]` + Human v1.2.0 Impulse-Gate
   3. #69(b) Offline cached SemVer update banner (`hooks/session_start.py`)
   4. #70 `rsi_metrics.py` per-role scorecards & banned-model-safe `role_overrides`
   5. #70 Typed schema-validated blackboard (`board-post` / `board-read`)
-  6. Founder v1.2.0 `DONE.json` honesty ladder & Brooks's Law topology check
-  7. Founder v1.2.0 `gh_board.py apply-plan` label pre-flight & legacy compat
+  6. Human v1.2.0 `DONE.json` honesty ladder & Brooks's Law topology check
+  7. Human v1.2.0 `gh_board.py apply-plan` label pre-flight & legacy compat
 """
 from __future__ import annotations
 
@@ -575,7 +575,7 @@ class TestSessionStartOfflineUpdateBanner(unittest.TestCase):
                 "status": "active",
                 "scope_repo": ".",
                 "revision": 1,
-                "authorized_by": "founder",
+                "authorized_by": "human",
                 "superseded_by": None,
                 "updated_utc": "2026-12-19T00:00:00Z",
             },
@@ -1030,7 +1030,7 @@ class TestTypedBlackboardCli(unittest.TestCase):
 
 
 class TestHonestyLadderAndBrooksTopology(unittest.TestCase):
-    """Founder v1.2.0: `DONE.json` honesty ladder + Brooks's Law topology checks."""
+    """Human v1.2.0: `DONE.json` honesty ladder + Brooks's Law topology checks."""
 
     def test_done_honesty_ladder_subprocess(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1221,7 +1221,7 @@ class TestHonestyLadderAndBrooksTopology(unittest.TestCase):
 
 
 class TestGhBoardApplyPlanPreflight(unittest.TestCase):
-    """Founder v1.2.0: `gh_board.py apply-plan` label pre-flight & legacy mock compat."""
+    """Human v1.2.0: `gh_board.py apply-plan` label pre-flight & legacy mock compat."""
 
     def _sample_plan(self) -> dict[str, Any]:
         return {

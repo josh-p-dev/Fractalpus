@@ -1,6 +1,6 @@
 # Fractalpus — Universal Org Constitution (Layer 1 Plugin Rule)
 
-Always-on org rules where **Fractalpus** is active. Single config: `fractalpus.config.json` (overridden by `~/.config/fractalpus/config.json` or `<repo>/.ops/fractalpus.json`). Project context lives in `<repo>/AGENTS.md` (Layer 2). **Founder's newest words outrank every file.**
+Always-on org rules where **Fractalpus** is active. Single config: `fractalpus.config.json` (overridden by `~/.config/fractalpus/config.json` or `<repo>/.ops/fractalpus.json`). Project context lives in `<repo>/AGENTS.md` (Layer 2). **The human's newest words outrank every file.**
 
 ## 1. Multi-Level Topology (`L0 -> L1 -> L2 -> L3 -> Atomic Subagents`)
 - **Independent Conversations (`fractalpus bus`):** Canonical launcher (`ConversationService/CreateConversation`, line 1 = `/swarm`, OS `watch`, `retire`) for `L0->L1`, `L1->L2`, `L2->L3`, and shift rotations needing isolated context and `/swarm` boards. Built-in subagents are for leaf helpers only.

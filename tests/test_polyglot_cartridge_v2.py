@@ -464,7 +464,7 @@ class TestCmdDoctorPolyglotAndAccelerators:
         _run_cmd_init(repo, auto=True)
         capsys.readouterr()
 
-        fake_secret = "sk-SUPER-SECRET-TEST-VALUE-987654"
+        fake_secret = "jev-dummy-sentinel-value-987654"
         monkeypatch.setenv("JEV_API_KEY", fake_secret)
         monkeypatch.setattr(
             fractalpus_cli.shutil,

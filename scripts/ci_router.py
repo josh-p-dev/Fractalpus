@@ -19,6 +19,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -105,6 +106,285 @@ def extract_failure_excerpt(
     if len(excerpt) > max_chars:
         excerpt = excerpt[-max_chars:]
     return excerpt
+
+
+CI_FAILURE_CATEGORIES = (
+    "flake_runner_latency",
+    "public_hygiene",
+    "borax_p0_stub",
+    "python_unit_regression",
+    "rust_compile_or_test",
+    "dependency_env",
+)
+
+_PY_TRACEBACK_RE = re.compile(r'File "([^"]+\.py)", line (\d+)(?:, in ([A-Za-z_][A-Za-z0-9_]*))?')
+_PYTEST_FAILED_RE = re.compile(r'FAILED\s+([^\s:]+\.py)::([^\s]+)')
+_RUST_LOC_RE = re.compile(r'-->\s+([^\s:]+\.rs):(\d+):\d+')
+_RUST_ERR_RE = re.compile(r'error\[(E\d+)\]:')
+_RUST_TEST_FAIL_RE = re.compile(r'test\s+([A-Za-z0-9_:]+)\s+\.\.\.\s+FAILED')
+_GENERIC_FILE_LINE_RE = re.compile(r'([A-Za-z0-9_./\\-]+\.(?:py|rs|toml|json|md|yml|yaml|ts|js)):(\d+)')
+
+
+def _extract_pinpoint(log_text: str) -> dict[str, Any]:
+    """Extract file, line, symbol, and test_id from raw CI logs."""
+    file_path: str | None = None
+    line_num: int | None = None
+    symbol: str | None = None
+    test_id: str | None = None
+
+    pytest_m = _PYTEST_FAILED_RE.search(log_text)
+    if pytest_m:
+        file_path = pytest_m.group(1)
+        test_id = f"{pytest_m.group(1)}::{pytest_m.group(2)}"
+        symbol = pytest_m.group(2).split("[")[0]
+
+    tb_matches = _PY_TRACEBACK_RE.findall(log_text)
+    if tb_matches:
+        last_file, last_line, last_sym = tb_matches[-1]
+        if not file_path:
+            file_path = last_file
+        line_num = int(last_line)
+        if not symbol and last_sym:
+            symbol = last_sym
+
+    rust_loc = _RUST_LOC_RE.search(log_text)
+    if rust_loc and not file_path:
+        file_path = rust_loc.group(1)
+        line_num = int(rust_loc.group(2))
+
+    rust_test = _RUST_TEST_FAIL_RE.search(log_text)
+    if rust_test and not test_id:
+        test_id = rust_test.group(1)
+        if not symbol:
+            symbol = rust_test.group(1).split("::")[-1]
+
+    if not file_path:
+        gen_m = _GENERIC_FILE_LINE_RE.search(log_text)
+        if gen_m:
+            file_path = gen_m.group(1)
+            line_num = int(gen_m.group(2))
+
+    return {
+        "file": file_path,
+        "line": line_num,
+        "symbol": symbol,
+        "test_id": test_id,
+    }
+
+
+def _build_remediation(
+    category: str,
+    pinpoint: dict[str, Any],
+    *,
+    is_transient_dep: bool = False,
+) -> dict[str, Any]:
+    """Build structured remediation payload for a classified CI failure."""
+    target_files: list[str] = []
+    if pinpoint.get("file"):
+        target_files.append(str(pinpoint["file"]))
+
+    if category == "flake_runner_latency" or (category == "dependency_env" and is_transient_dep):
+        action = "rerun_job"
+        suggested_cmd = "gh run rerun <run_id> --failed"
+        reason = (
+            "Transient runner/network/rate-limit failure detected; rerun failed job."
+            if category == "flake_runner_latency"
+            else "Transient dependency fetch/registry hiccup detected; rerun failed job."
+        )
+    else:
+        action = "launch_sniper"
+        files_arg = " ".join(target_files) if target_files else "<target_files>"
+        suggested_cmd = f"fractalpus bus launch-sniper --files {files_arg}"
+        reason = f"Deterministic {category} failure requires targeted code/config fix."
+
+    return {
+        "action": action,
+        "target_files": target_files,
+        "suggested_cmd": suggested_cmd,
+        "reason": reason,
+    }
+
+
+def _deterministic_classify(
+    log_text: str,
+    check_name: str = "",
+    conclusion: str = "",
+) -> tuple[str, float, bool]:
+    """Classify CI failure deterministically into one of CI_FAILURE_CATEGORIES.
+
+    Returns (category, confidence, is_transient_dep).
+    """
+    text = log_text or ""
+    lower = text.lower()
+    check_lower = (check_name or "").lower()
+    conc_upper = _norm_state(conclusion)
+
+    # 1. public_hygiene
+    if (
+        "check_public_hygiene.py" in lower
+        or "public hygiene" in check_lower
+        or "leaked path" in lower
+        or "leaked username" in lower
+        or "leaked secret" in lower
+        or "version/schema parity" in lower
+        or "schema parity mismatch" in lower
+        or "hygiene violation" in lower
+    ):
+        return "public_hygiene", 0.96, False
+
+    # 2. borax_p0_stub
+    if (
+        "borax_stub_audit.py" in lower
+        or "borax" in check_lower
+        or "notimplementederror" in lower
+        or "hollow/unwired" in lower
+        or "p0 stub" in lower
+        or "p1 stub" in lower
+        or re.search(r'\b(todo|fixme)\b.*stub', lower)
+    ):
+        return "borax_p0_stub", 0.95, False
+
+    # 3. rust_compile_or_test
+    if (
+        _RUST_ERR_RE.search(text)
+        or _RUST_TEST_FAIL_RE.search(text)
+        or "cargo test" in lower
+        or "cargo check" in lower
+        or "rustc" in lower
+        or (".rs:" in lower and "error" in lower)
+    ):
+        return "rust_compile_or_test", 0.95, False
+
+    # 4. dependency_env
+    if (
+        "modulenotfounderror" in lower
+        or "no module named" in lower
+        or "could not find a version that satisfies" in lower
+        or "uv pip" in lower and ("failed" in lower or "error" in lower)
+        or "npm err!" in lower
+        or "cargo" in lower and "failed to select a version" in lower
+        or "command not found" in lower
+        or "is not recognized as an internal or external command" in lower
+    ):
+        is_transient = any(
+            tok in lower for tok in ("connection reset", "timed out", "502", "503", "504", "temporary failure")
+        )
+        return "dependency_env", 0.92, is_transient
+
+    # 5. python_unit_regression
+    if (
+        _PYTEST_FAILED_RE.search(text)
+        or "assertionerror" in lower
+        or "importerror" in lower
+        or "syntaxerror" in lower
+        or ("traceback (most recent call last)" in lower and ".py" in lower)
+        or ("pytest" in lower and "failed" in lower)
+    ):
+        return "python_unit_regression", 0.94, False
+
+    # 6. flake_runner_latency
+    if (
+        conc_upper == "TIMED_OUT"
+        or "timed out" in lower
+        or "runner" in lower and "lost communication" in lower
+        or "connection reset by peer" in lower
+        or "api rate limit exceeded" in lower
+        or "rate limit" in lower
+        or re.search(r'\b50[234]\b', lower)
+        or "the hosted runner encountered an error" in lower
+    ):
+        return "flake_runner_latency", 0.90, False
+
+    # Fallback when ambiguous
+    return "flake_runner_latency", 0.45, False
+
+
+def classify_ci_failure(
+    log_text: str,
+    *,
+    check_name: str = "",
+    conclusion: str = "",
+    live: bool = False,
+) -> dict[str, Any]:
+    """Classify a CI failure log into canonical categories with pinpoint & remediation."""
+    category, confidence, is_transient_dep = _deterministic_classify(
+        log_text, check_name=check_name, conclusion=conclusion
+    )
+    excerpt = extract_failure_excerpt(log_text)
+
+    if live and confidence < 0.75:
+        try:
+            import jev_adapter  # type: ignore[import-not-found]
+
+            prompt = (
+                f"Classify CI failure into one of {CI_FAILURE_CATEGORIES}.\n"
+                f"Check: {check_name}\nConclusion: {conclusion}\nExcerpt:\n{excerpt}"
+            )
+            resp = jev_adapter.ask_pack(prompt)
+            if isinstance(resp, dict):
+                cand = str(resp.get("category") or "").strip()
+                if cand in CI_FAILURE_CATEGORIES:
+                    category = cand
+                    confidence = max(confidence, float(resp.get("confidence", 0.8)))
+        except Exception:
+            pass
+
+    pinpoint = _extract_pinpoint(log_text)
+    remediation = _build_remediation(category, pinpoint, is_transient_dep=is_transient_dep)
+
+    return {
+        "category": category,
+        "confidence": float(confidence),
+        "pinpoint": pinpoint,
+        "remediation": remediation,
+        "excerpt": excerpt,
+    }
+
+
+_BENCHMARK_CASES: list[tuple[str, str, str, str]] = [
+    # (expected_category, check_name, conclusion, log_text)
+    ("flake_runner_latency", "ci/test", "TIMED_OUT", "Error: The operation was canceled. TIMED_OUT waiting for runner."),
+    ("flake_runner_latency", "ci/build", "FAILURE", "fatal: unable to access 'https://github.com/': OpenSSL SSL_read: Connection reset by peer"),
+    ("flake_runner_latency", "ci/lint", "FAILURE", "HTTP 503 Service Unavailable - API rate limit exceeded on runner"),
+    ("public_hygiene", "public-hygiene", "FAILURE", "python scripts/check_public_hygiene.py\nERROR: leaked username in docs/guide.md:14"),
+    ("public_hygiene", "ci/hygiene", "FAILURE", "check_public_hygiene.py failed: leaked path /home/runner/work/secret_dir in src/app.py:8"),
+    ("public_hygiene", "ci/parity", "FAILURE", "Version/schema parity mismatch between package.json and fractalpus.config.json"),
+    ("borax_p0_stub", "borax-audit", "FAILURE", "python scripts/borax_stub_audit.py\nP0 stub alarm in scripts/new_mod.py:42"),
+    ("borax_p0_stub", "ci/unit", "FAILURE", 'File "scripts/engine.py", line 88, in run\n    raise NotImplementedError("TODO stub")'),
+    ("borax_p0_stub", "ci/audit", "FAILURE", "borax_stub_audit.py: hollow/unwired module detected in scripts/router_v2.py:10"),
+    ("python_unit_regression", "pytest", "FAILURE", 'FAILED tests/test_ci_router.py::test_route_basic - AssertionError: assert 1 == 2'),
+    ("python_unit_regression", "pytest", "FAILURE", 'Traceback (most recent call last):\n  File "scripts/ci_router.py", line 55, in foo\nImportError: cannot import name bar'),
+    ("python_unit_regression", "pytest", "FAILURE", '  File "scripts/parser.py", line 12\n    def broken(:\nSyntaxError: invalid syntax'),
+    ("rust_compile_or_test", "cargo-test", "FAILURE", "error[E0425]: cannot find value `x` in this scope\n --> src/main.rs:42:13"),
+    ("rust_compile_or_test", "cargo-test", "FAILURE", "test engine::tests::test_parse ... FAILED\ncargo test exited with code 101"),
+    ("rust_compile_or_test", "cargo-check", "FAILURE", "Running cargo check\nerror[E0308]: mismatched types\n --> crates/core/src/lib.rs:19:5"),
+    ("dependency_env", "pytest", "FAILURE", "ModuleNotFoundError: No module named 'pydantic_core'"),
+    ("dependency_env", "setup-env", "FAILURE", "uv pip install -r requirements.txt failed: Could not find a version that satisfies the requirement foo==9.9.9"),
+    ("dependency_env", "node-build", "FAILURE", "npm ERR! code ERESOLVE\nnpm ERR! ERESOLVE unable to resolve dependency tree"),
+]
+
+
+def run_benchmark_triage() -> dict[str, Any]:
+    """Run deterministic multi-category triage benchmark and return summary."""
+    start = time.perf_counter()
+    correct = 0
+    results: list[dict[str, Any]] = []
+    for expected, check_name, conclusion, log_text in _BENCHMARK_CASES:
+        triage = classify_ci_failure(log_text, check_name=check_name, conclusion=conclusion, live=False)
+        ok = triage["category"] == expected
+        if ok:
+            correct += 1
+        results.append({"expected": expected, "actual": triage["category"], "ok": ok})
+    elapsed = time.perf_counter() - start
+    total = len(_BENCHMARK_CASES)
+    accuracy = correct / total if total else 0.0
+    return {
+        "total": total,
+        "correct": correct,
+        "accuracy": round(accuracy, 4),
+        "elapsed_seconds": round(elapsed, 6),
+        "passed": elapsed < 5.0 and accuracy >= 0.90,
+    }
 
 
 def load_manifest(path: Path) -> dict[str, Any]:
@@ -317,6 +597,11 @@ def route_wave_ci(
                 raw_log = str(check.get("output") or check.get("description") or "")
 
             excerpt = extract_failure_excerpt(raw_log)
+            triage = classify_ci_failure(
+                raw_log,
+                check_name=check_name,
+                conclusion=_norm_state(check.get("conclusion")),
+            )
             route_payload = {
                 "target": owner_l1,
                 "wave": wave,
@@ -328,6 +613,7 @@ def route_wave_ci(
                 "attempt_fingerprint": attempt_fingerprint,
                 "strike_count": strike_count,
                 "excerpt": excerpt,
+                "triage": triage,
             }
             l1_routes.append(route_payload)
 
@@ -344,6 +630,7 @@ def route_wave_ci(
                         "attempt_fingerprint": attempt_fingerprint,
                         "strike_count": strike_count,
                         "excerpt": excerpt,
+                        "triage": triage,
                     }
                 )
 
@@ -895,12 +1182,35 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Optional GitHub Actions output file to append full_matrix_required and pytest_targets.",
     )
+    parser.add_argument(
+        "--triage-log",
+        help="Path to raw CI failure log file (or '-' for stdin) to classify and exit.",
+    )
+    parser.add_argument(
+        "--benchmark-triage",
+        action="store_true",
+        help="Run deterministic multi-category CI triage benchmark and exit.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.benchmark_triage:
+        summary = run_benchmark_triage()
+        print(json.dumps(summary, indent=2))
+        return 0 if summary["passed"] else 1
+
+    if args.triage_log is not None:
+        if args.triage_log == "-":
+            raw_log = sys.stdin.read()
+        else:
+            raw_log = Path(args.triage_log).read_text(encoding="utf-8")
+        triage = classify_ci_failure(raw_log)
+        print(json.dumps(triage, indent=2))
+        return 0
 
     if args.select_tests:
         if args.changed_files is not None:

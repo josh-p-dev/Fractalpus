@@ -87,7 +87,11 @@ __all__ = [
     "DEFAULT_TRACE_PATH",
     "ESTIMATED_VISION_TOKENS_PER_CALL",
     "VisualQaEngine",
+    "VisualRepairEngine",
+    "VisualRepairResult",
     "run_visual_qa",
+    "run_visual_repair",
+    "run_visual_repair_demo",
     "run_element_index",
     "run_cul_pool_batch",
     "verify_kill_switch_fail_closed",
@@ -1476,6 +1480,28 @@ class VisualQaEngine:
 
         return result
 
+    def repair_target(
+        self,
+        target: str | Path,
+        *,
+        sandbox_dir: str | Path,
+        rubric: str | None = None,
+        max_iterations: int = 3,
+        force_stdlib: bool = False,
+    ) -> VisualRepairResult:
+        """Run bounded Tier-3 visual defect repair on ``target`` inside ``sandbox_dir``."""
+        _assert_kill_switch_clear(self.kill_switch_path)
+        kwargs: dict[str, Any] = {
+            "sandbox_dir": sandbox_dir,
+            "max_iterations": max_iterations,
+            "pyramid": self.vision_pyramid,
+            "kill_switch_path": self.kill_switch_path,
+            "force_stdlib": force_stdlib,
+        }
+        if rubric is not None:
+            kwargs["rubric"] = rubric
+        return run_visual_repair(target, **kwargs)
+
 
 def run_visual_qa(
     target: str | Path,
@@ -1710,3 +1736,11 @@ def run_cul_pool_batch(
         "sqlite_busy_count": sqlite_busy_count,
         "results": results,
     }
+
+
+from fractalpus.cul.visual_repair import (  # noqa: E402
+    VisualRepairEngine,
+    VisualRepairResult,
+    run_visual_repair,
+    run_visual_repair_demo,
+)

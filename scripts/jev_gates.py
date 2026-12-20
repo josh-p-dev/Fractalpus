@@ -39,6 +39,14 @@ def estimate_usd_cost(
     return round((int(input_tokens) / 1_000_000.0) * float(usd_per_mtok), 8)
 
 VALID_EFFORT_TIERS: tuple[str, ...] = ("skip", "low", "medium", "high", "xhigh")
+VALID_TOPOLOGIES: tuple[str, ...] = ("sniper_1hop", "l2_l3_single", "multi_l1_epic")
+VALID_TIERS: tuple[str, ...] = ("sniper", "L3", "L2", "L1", "L0")
+VALID_GEARS: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
+_TOPOLOGY_TO_TIER: dict[str, str] = {
+    "sniper_1hop": "sniper",
+    "l2_l3_single": "L2",
+    "multi_l1_epic": "L1",
+}
 CONCRETE_CODEX_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 EFFORT_RANK: dict[str, int] = {"skip": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
 RISK_GLOBS: tuple[str, ...] = ("hooks/**", "*secret*", "*auth*", "scripts/org_bus*.py", "crates/**/arbiter.rs")
@@ -908,6 +916,407 @@ def log_brier_calibration(
 
 
 # ---------------------------------------------------------------------------
+# Ticket Topology Router (System-1) & Benchmark
+# ---------------------------------------------------------------------------
+
+
+def build_ticket_routing_questions() -> list[dict[str, Any]]:
+    """Return the System-1 question pack for ticket topology & gear routing."""
+    return [
+        choice_question(
+            "topology",
+            "Classify the ticket into the most appropriate execution topology.",
+            {
+                "sniper_1hop": "1-3 files, single domain, no risk globs or epic scope; 1-hop sniper.",
+                "l2_l3_single": "4-8 files or single-domain feature/bugfix; L2/L3 lane.",
+                "multi_l1_epic": ">8 files, multiple top-level domains, or epic/multi-lane/cross-repo.",
+            },
+        ),
+        noul_question(
+            "companion_noul",
+            "Is the ticket scope clear and unambiguous enough for automated topology routing?",
+        ),
+        choice_question(
+            "recommended_gear",
+            "Select the recommended Fractalpus gear for this ticket.",
+            {
+                "eco": "Mechanical, docs, or trivial 1-file change.",
+                "cruise": "Standard single-domain feature or bugfix.",
+                "high": "Complex, risky, or multi-domain work.",
+                "overdrive": "Urgent, high-risk, or cross-repo epic.",
+            },
+        ),
+    ]
+
+
+def _local_ticket_topology_heuristic(
+    title: str,
+    body: str = "",
+    files: Sequence[str] = (),
+    labels: Sequence[str] = (),
+    active_gear: str | None = None,
+    cfg: Mapping[str, Any] | None = None,
+    cwd: str | Path | None = None,
+) -> dict[str, Any]:
+    """Deterministic offline fallback for ticket topology and Astra effort."""
+    norm_files = [_normalize_posix_path(f) for f in files if str(f).strip()]
+    norm_labels = {str(lbl).strip().lower() for lbl in labels if str(lbl).strip()}
+    epic_labels = {"epic", "multi-lane", "cross-repo", "multi_l1_epic", "l1-epic"}
+    has_epic_label = bool(norm_labels & epic_labels)
+    risk_hit = any(match_glob(f, g) for f in norm_files for g in RISK_GLOBS)
+    top_domains = {f.split("/", 1)[0] for f in norm_files if "/" in f}
+    non_test_domains = {d for d in top_domains if d not in {"tests", "docs"}}
+
+    if len(norm_files) > 8 or has_epic_label or len(non_test_domains) >= 2:
+        topology = "multi_l1_epic"
+    elif (
+        1 <= len(norm_files) <= 3
+        and not risk_hit
+        and not has_epic_label
+        and len(non_test_domains) <= 1
+        and "epic" not in title.lower()
+    ):
+        topology = "sniper_1hop"
+    else:
+        topology = "l2_l3_single"
+
+    effort_res = resolve_proportional_sniper_effort(
+        files=norm_files,
+        diff_text=body,
+        issue_contract=f"{title}\n{body}".strip(),
+        active_gear=active_gear,
+        cfg=cfg,
+        cwd=cwd,
+        ledger_path=None,
+    )
+    astra_effort = str(effort_res.get("effort", "medium"))
+    if active_gear in VALID_GEARS:
+        gear = str(active_gear)
+    elif topology == "multi_l1_epic":
+        gear = "high"
+    elif topology == "sniper_1hop" and astra_effort == "skip":
+        gear = "eco"
+    else:
+        gear = "cruise"
+
+    confidence = 0.85 if norm_files else 0.65
+    return {
+        "topology": topology,
+        "tier": _TOPOLOGY_TO_TIER[topology],
+        "gear": gear,
+        "astra_effort": astra_effort,
+        "confidence": confidence,
+        "escalate": confidence < 0.70,
+        "risk_hit": risk_hit,
+        "file_count": len(norm_files),
+        "has_epic_label": has_epic_label,
+        "non_test_domain_count": len(non_test_domains),
+    }
+
+
+def classify_ticket_topology(
+    title: str,
+    body: str = "",
+    files: Sequence[str] = (),
+    labels: Sequence[str] = (),
+    active_gear: str | None = None,
+    cfg: Mapping[str, Any] | None = None,
+    cwd: str | Path | None = None,
+    live: bool = False,
+    transport: Callable[..., Any] | None = None,
+    model: str = jev_adapter.DEFAULT_MODEL,
+    base_url: str = jev_adapter.DEFAULT_BASE_URL,
+    ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
+) -> dict[str, Any]:
+    """Classify a ticket's execution topology, tier, gear, and Astra effort."""
+    state = build_evidence_slice(
+        task="ticket_route",
+        files=files,
+        issue_contract=f"{title}\n{body}".strip(),
+    )
+    state_digest = jev_adapter.compute_state_digest(state)
+    questions = build_ticket_routing_questions()
+    heuristic = _local_ticket_topology_heuristic(
+        title=title,
+        body=body,
+        files=files,
+        labels=labels,
+        active_gear=active_gear,
+        cfg=cfg,
+        cwd=cwd,
+    )
+
+    if not live and transport is None:
+        return {
+            "gate": "ticket_route",
+            "mode": "dry_run",
+            "jev_invoked": False,
+            "jev_status": "unavailable",
+            "fallback_reason": "dry_run",
+            "requested_model": model,
+            "answered_model": None,
+            "topology": heuristic["topology"],
+            "tier": heuristic["tier"],
+            "gear": heuristic["gear"],
+            "astra_effort": heuristic["astra_effort"],
+            "escalate": heuristic["escalate"],
+            "confidence": heuristic["confidence"],
+            "latency_ms": 0,
+            "input_tokens": None,
+            "estimated_usd_cost": 0.0,
+            "state_digest": state_digest,
+            "ledger_written": False,
+        }
+
+    decision = jev_adapter.ask_pack(
+        state,
+        questions,
+        model=model,
+        base_url=base_url,
+        opener=transport,
+    )
+    invoked = decision.attempts > 0
+    usd_cost = estimate_usd_cost(decision.input_tokens)
+    mode = "live" if live else "transport"
+
+    if decision.status != "ok" or decision.answer is None:
+        return {
+            "gate": "ticket_route",
+            "mode": mode,
+            "jev_invoked": invoked,
+            "jev_status": decision.status,
+            "fallback_reason": decision.fallback_reason,
+            "requested_model": decision.requested_model,
+            "answered_model": decision.answered_model,
+            "topology": heuristic["topology"],
+            "tier": heuristic["tier"],
+            "gear": heuristic["gear"],
+            "astra_effort": heuristic["astra_effort"],
+            "escalate": heuristic["escalate"],
+            "confidence": heuristic["confidence"],
+            "latency_ms": decision.latency_ms,
+            "input_tokens": decision.input_tokens,
+            "estimated_usd_cost": usd_cost,
+            "state_digest": decision.state_digest,
+            "ledger_written": False,
+        }
+
+    answers = _extract_answer_map(decision.answer)
+    topo_ans = answers.get("topology", {})
+    raw_topo = str(topo_ans.get("choice", "")).strip()
+    topology = raw_topo if raw_topo in VALID_TOPOLOGIES else heuristic["topology"]
+
+    # Deterministic safety floor: never allow System-1 to downgrade risk/epic/multi-file tickets.
+    topology_rank = {"sniper_1hop": 0, "l2_l3_single": 1, "multi_l1_epic": 2}
+    floor_topology = "sniper_1hop"
+    if heuristic["topology"] == "multi_l1_epic":
+        floor_topology = "multi_l1_epic"
+    elif (
+        heuristic.get("risk_hit")
+        or int(heuristic.get("file_count", 0)) > 3
+        or heuristic.get("has_epic_label")
+        or int(heuristic.get("non_test_domain_count", 0)) >= 2
+        or "epic" in title.lower()
+    ):
+        floor_topology = "l2_l3_single"
+    if topology_rank[topology] < topology_rank[floor_topology]:
+        topology = floor_topology
+
+    gear_ans = answers.get("recommended_gear", {})
+    raw_gear = str(gear_ans.get("choice", "")).strip()
+    gear = raw_gear if raw_gear in VALID_GEARS else heuristic["gear"]
+
+    noul_entry = answers.get("companion_noul")
+    noul_failed = not isinstance(noul_entry, Mapping) or "noul" not in noul_entry
+    raw_noul = noul_entry.get("noul") if isinstance(noul_entry, Mapping) else None
+    try:
+        companion_noul = float(raw_noul)
+        if not (0.0 <= companion_noul <= 1.0):
+            noul_failed = True
+            companion_noul = max(0.0, min(1.0, companion_noul))
+    except (TypeError, ValueError):
+        noul_failed = True
+        companion_noul = float(heuristic["confidence"])
+
+    topo_probs = topo_ans.get("probabilities") if isinstance(topo_ans.get("probabilities"), Mapping) else None
+    gate_comp = compose_gate_decision(
+        companion_noul=companion_noul,
+        choice_probabilities=topo_probs,
+    )
+    escalate = (
+        bool(gate_comp["escalate"])
+        or noul_failed
+        or companion_noul < 0.50
+        or gate_comp["companion_band"] != "yes"
+    )
+    tier = _TOPOLOGY_TO_TIER[topology]
+    astra_effort = heuristic["astra_effort"]
+    answered_model = decision.answered_model or decision.requested_model
+
+    ledger_written = False
+    if live and ledger_path is not None:
+        _append_routing_ledger_record(
+            ledger_path,
+            {
+                "timestamp": _utc_now_iso(),
+                "record_type": "jev_gate_call",
+                "gate": "ticket_route",
+                "mode": "live",
+                "jev_status": "ok",
+                "source": "jev",
+                "live": True,
+                "llm_used": True,
+                "model": answered_model,
+                "latency_ms": decision.latency_ms,
+                "input_tokens": decision.input_tokens,
+                "estimated_usd_cost": usd_cost,
+                "topology": topology,
+                "gear": gear,
+                "astra_effort": astra_effort,
+                "state_digest": decision.state_digest,
+            },
+        )
+        ledger_written = True
+
+    return {
+        "gate": "ticket_route",
+        "mode": mode,
+        "jev_invoked": invoked,
+        "jev_status": "ok",
+        "fallback_reason": None,
+        "requested_model": decision.requested_model,
+        "answered_model": decision.answered_model,
+        "topology": topology,
+        "tier": tier,
+        "gear": gear,
+        "astra_effort": astra_effort,
+        "escalate": escalate,
+        "confidence": companion_noul,
+        "latency_ms": decision.latency_ms,
+        "input_tokens": decision.input_tokens,
+        "estimated_usd_cost": usd_cost,
+        "state_digest": decision.state_digest,
+        "ledger_written": ledger_written,
+    }
+
+
+DEFAULT_TICKET_BENCHMARK: tuple[dict[str, Any], ...] = (
+    {"title": "Fix typo in README", "body": "Update badge link.", "files": ["README.md"], "labels": ["docs"], "active_gear": "eco", "topology": "sniper_1hop", "astra_effort": "skip"},
+    {"title": "Update architecture doc", "body": "Clarify diagram.", "files": ["docs/ARCHITECTURE.md"], "labels": ["docs"], "active_gear": "eco", "topology": "sniper_1hop", "astra_effort": "skip"},
+    {"title": "Refresh SVG banner", "body": "Minor asset tweak.", "files": ["assets/banner.svg"], "labels": ["docs"], "active_gear": "eco", "topology": "sniper_1hop", "astra_effort": "skip"},
+    {"title": "Small helper in utils", "body": "Add string trim helper.", "files": ["scripts/utils.py"], "labels": ["enhancement"], "active_gear": "cruise", "topology": "sniper_1hop", "astra_effort": "low"},
+    {"title": "Fix CLI flag default", "body": "Default --verbose to false.", "files": ["scripts/cli.py", "tests/test_cli.py"], "labels": ["bug"], "active_gear": "cruise", "topology": "sniper_1hop", "astra_effort": "low"},
+    {"title": "Add unit test for parser", "body": "Cover edge case.", "files": ["tests/test_parser.py"], "labels": ["test"], "active_gear": "eco", "topology": "sniper_1hop", "astra_effort": "low"},
+    {"title": "Tighten JSON schema check", "body": "Validate required keys.", "files": ["scripts/schema.py"], "labels": ["bug"], "active_gear": "cruise", "topology": "sniper_1hop", "astra_effort": "low"},
+    {"title": "Add ticket router feature", "body": "Implement routing module.", "files": ["scripts/router.py", "scripts/config.py", "scripts/cli.py", "scripts/models.py", "tests/test_router.py"], "labels": ["feature"], "active_gear": "cruise", "topology": "l2_l3_single", "astra_effort": "medium"},
+    {"title": "Refactor telemetry exporter", "body": "Batch metrics cleanly.", "files": ["scripts/telemetry.py", "scripts/metrics.py", "scripts/export.py", "scripts/format.py"], "labels": ["refactor"], "active_gear": "cruise", "topology": "l2_l3_single", "astra_effort": "medium"},
+    {"title": "Update auth middleware", "body": "Harden token validation.", "files": ["scripts/auth_middleware.py"], "labels": ["security"], "active_gear": "high", "topology": "l2_l3_single", "astra_effort": "high"},
+    {"title": "Fix secret scanner hook", "body": "Prevent false negatives.", "files": ["hooks/pre_commit_secret_scan.py"], "labels": ["security"], "active_gear": "high", "topology": "l2_l3_single", "astra_effort": "high"},
+    {"title": "Harden org_bus dispatcher", "body": "Fix race condition.", "files": ["scripts/org_bus_dispatch.py", "tests/test_org_bus.py"], "labels": ["bug", "security"], "active_gear": "high", "topology": "l2_l3_single", "astra_effort": "high"},
+    {"title": "Arbiter crate lock fix", "body": "Prevent deadlock.", "files": ["crates/core/src/arbiter.rs"], "labels": ["bug", "rust"], "active_gear": "overdrive", "topology": "l2_l3_single", "astra_effort": "xhigh"},
+    {"title": "Overdrive auth + hook audit", "body": "Critical security patch.", "files": ["hooks/auth_guard.py", "scripts/auth_tokens.py", "scripts/session.py", "scripts/audit.py"], "labels": ["security"], "active_gear": "overdrive", "topology": "l2_l3_single", "astra_effort": "xhigh"},
+    {"title": "Multi-lane telemetry epic", "body": "Cross-domain rollout.", "files": ["scripts/telemetry.py", "fractalpus/core.py", "crates/core/src/lib.rs"], "labels": ["epic"], "active_gear": "high", "topology": "multi_l1_epic", "astra_effort": "high"},
+    {"title": "Cross-repo protocol v2", "body": "Update all layers.", "files": ["scripts/proto.py", "fractalpus/proto.py"], "labels": ["cross-repo", "epic"], "active_gear": "overdrive", "topology": "multi_l1_epic", "astra_effort": "high"},
+    {"title": "Large 10-file cleanup", "body": "Standardize error types.", "files": [f"scripts/mod_{i}.py" for i in range(10)], "labels": ["refactor"], "active_gear": "cruise", "topology": "multi_l1_epic", "astra_effort": "medium"},
+    {"title": "Multi-lane auth overhaul", "body": "End-to-end auth.", "files": ["hooks/auth.py", "scripts/org_bus.py", "crates/core/src/arbiter.rs"], "labels": ["multi-lane", "security"], "active_gear": "overdrive", "topology": "multi_l1_epic", "astra_effort": "xhigh"},
+    {"title": "Cross-crate + Python sync", "body": "Align state structs.", "files": ["scripts/state.py", "fractalpus/state.py", "crates/core/src/state.rs"], "labels": ["feature"], "active_gear": "high", "topology": "multi_l1_epic", "astra_effort": "medium"},
+    {"title": "Epic docs + scripts sweep", "body": "12-file migration.", "files": [f"scripts/s_{i}.py" for i in range(9)] + ["docs/MIGRATION.md"], "labels": ["epic"], "active_gear": "eco", "topology": "multi_l1_epic", "astra_effort": "medium"},
+    {"title": "Full-stack arbiter & bus", "body": "Wire arbiter to bus.", "files": ["scripts/org_bus.py", "crates/core/src/arbiter.rs", "fractalpus/bus.py"], "labels": ["epic", "multi-lane"], "active_gear": "overdrive", "topology": "multi_l1_epic", "astra_effort": "xhigh"},
+)
+
+
+def benchmark_ticket_routing(
+    tickets: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    live: bool = False,
+    transport: Callable[..., Any] | None = None,
+    model: str = jev_adapter.DEFAULT_MODEL,
+    base_url: str = jev_adapter.DEFAULT_BASE_URL,
+    ledger_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run ticket routing over a benchmark suite and compute accuracy/latency/Brier."""
+    suite = list(tickets) if tickets is not None else list(DEFAULT_TICKET_BENCHMARK)
+    results: list[dict[str, Any]] = []
+    topo_hits = 0
+    effort_hits = 0
+    agree_hits = 0
+    brier_scores: list[float] = []
+    latencies: list[int] = []
+    abstentions = 0
+    fallbacks = 0
+    total_cost = 0.0
+    models_used: set[str] = set()
+
+    for item in suite:
+        expected_topo = str(item.get("topology", ""))
+        expected_effort = str(item.get("astra_effort", item.get("effort", "")))
+        res = classify_ticket_topology(
+            title=str(item.get("title", "")),
+            body=str(item.get("body", "")),
+            files=item.get("files", ()),
+            labels=item.get("labels", ()),
+            active_gear=item.get("active_gear"),
+            live=live,
+            transport=transport,
+            model=model,
+            base_url=base_url,
+            ledger_path=ledger_path,
+        )
+        topo_ok = res["topology"] == expected_topo
+        effort_ok = res["astra_effort"] == expected_effort
+        if topo_ok:
+            topo_hits += 1
+        if effort_ok:
+            effort_hits += 1
+        if topo_ok and effort_ok:
+            agree_hits += 1
+        if res["escalate"]:
+            abstentions += 1
+        if res["jev_status"] != "ok":
+            fallbacks += 1
+        brier_scores.append(compute_brier_score(float(res["confidence"]), topo_ok))
+        latencies.append(int(res["latency_ms"]))
+        total_cost += float(res["estimated_usd_cost"])
+        if res.get("answered_model"):
+            models_used.add(str(res["answered_model"]))
+        results.append({
+            "title": item.get("title", ""),
+            "expected_topology": expected_topo,
+            "predicted_topology": res["topology"],
+            "expected_effort": expected_effort,
+            "predicted_effort": res["astra_effort"],
+            "topology_match": topo_ok,
+            "effort_match": effort_ok,
+            "escalate": res["escalate"],
+            "jev_status": res["jev_status"],
+            "latency_ms": res["latency_ms"],
+        })
+
+    n = len(suite)
+    sorted_lat = sorted(latencies) if latencies else [0]
+    p50_idx = int(0.50 * (len(sorted_lat) - 1))
+    p95_idx = int(0.95 * (len(sorted_lat) - 1))
+
+    live_coverage_ok = (not live) or (n > 0 and fallbacks < n and bool(models_used))
+
+    return {
+        "passed": live_coverage_ok,
+        "total_tickets": n,
+        "topology_accuracy": round(topo_hits / n, 4) if n else 0.0,
+        "effort_accuracy": round(effort_hits / n, 4) if n else 0.0,
+        "agreement_rate": round(agree_hits / n, 4) if n else 0.0,
+        "mean_brier": round(sum(brier_scores) / n, 4) if n else 0.0,
+        "p50_latency_ms": sorted_lat[p50_idx],
+        "p95_latency_ms": sorted_lat[p95_idx],
+        "abstention_count": abstentions,
+        "fallback_count": fallbacks,
+        "total_estimated_usd_cost": round(total_cost, 8),
+        "models_used": sorted(models_used),
+        "results": results,
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -930,6 +1339,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
     done = sub.add_parser("audit-done", help="Audit a DONE.json file.")
     done.add_argument("--file", required=True, help="Path to DONE.json.")
+
+    route = sub.add_parser("route-ticket", help="Classify ticket topology, gear, and Astra effort.")
+    route.add_argument("--title", required=True, help="Ticket title.")
+    route.add_argument("--body", default="", help="Ticket body.")
+    route.add_argument("--files", nargs="*", default=[], help="Candidate file paths.")
+    route.add_argument("--labels", nargs="*", default=[], help="Ticket labels.")
+
+    bench = sub.add_parser("benchmark-tickets", help="Benchmark ticket routing accuracy.")
+    bench.add_argument("--tickets-file", default="", help="Optional JSON file with benchmark tickets.")
+    bench.add_argument("--min-accuracy", type=float, default=0.85, help="Minimum topology accuracy threshold.")
 
     sub.add_parser("smoke", help="Run a minimal non-secret System-1 gate smoke check.")
     return parser
@@ -964,6 +1383,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0 if (not args.live or result["jev_status"] == "ok") else 1
+
+    if args.command == "route-ticket":
+        result = classify_ticket_topology(
+            title=args.title,
+            body=args.body,
+            files=args.files,
+            labels=args.labels,
+            live=bool(args.live),
+            model=args.model,
+            base_url=args.base_url,
+        )
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if (not args.live or result["jev_status"] == "ok") else 1
+
+    if args.command == "benchmark-tickets":
+        tickets_data = None
+        if args.tickets_file:
+            tickets_data = json.loads(Path(args.tickets_file).read_text(encoding="utf-8-sig"))
+        result = benchmark_ticket_routing(
+            tickets=tickets_data,
+            live=bool(args.live),
+            model=args.model,
+            base_url=args.base_url,
+        )
+        accuracy_ok = result["topology_accuracy"] >= float(args.min_accuracy)
+        if not accuracy_ok:
+            result["passed"] = False
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if (result["passed"] and accuracy_ok) else 1
 
     # Default or "smoke"
     result = evaluate_pr_gate(

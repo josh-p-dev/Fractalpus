@@ -200,3 +200,116 @@ def test_gear_safety_clamp_invariant_and_fallback_reason(
     assert "(none allowed)" not in stdout
     assert "fallback_reason:" in stdout
     assert "gemini-helium-low" in stdout
+
+
+def _custom_full_effort_cfg() -> dict:
+    cfg = _base_cfg()
+    cfg["gears"]["full-effort"] = {
+        "rank": 50,
+        "models": {
+            "l0": ["gemini-4-neon-high"],
+            "l1": ["gemini-4-neon-high"],
+            "l2": ["gemini-4-neon-medium"],
+            "l3": ["gemini-4-neon-medium"],
+            "worker": ["gemini-helium-high"],
+            "peer_sniper": ["gpt-6.3-astra"],
+        },
+        "ratios": {
+            "l0": 1.0,
+            "l1": 1.0,
+            "l2": 1.0,
+            "l3": 1.0,
+            "worker": 1.0,
+            "peer_sniper": 1.0,
+        },
+        "intelligence_range": ["high", "high"],
+        "shift_up_when": {
+            "noul_min": 0.0,
+            "score_min": 0.0,
+            "risk_globs": ["**"],
+            "repeated_errors_min": 1,
+        },
+        "shift_down_when": {
+            "mechanical_globs": [],
+            "confidence_min": 1.0,
+        },
+        "max_escalation_pct": 100,
+        "rationale": "Canonical full-effort custom gear above overdrive.",
+    }
+    return cfg
+
+
+def test_custom_full_effort_gear_catalog_and_resolve() -> None:
+    cfg = _custom_full_effort_cfg()
+    cfg["banned_models"]["allow_overrides"] = ["gemini-4-neon-high", "gemini-4-neon-medium"]
+
+    catalog = gs.get_gears_catalog(cfg)
+    assert "full-effort" in catalog
+    assert catalog["full-effort"]["rank"] == 50
+    assert catalog["full-effort"]["ratios"]["worker"] == 1.0
+    assert catalog["full-effort"]["models"]["l0"] == ["gemini-4-neon-high"]
+
+    resolved = gs.resolve_gear(cfg, requested_gear="full-effort", override=True)
+    assert resolved["gear"] == "full-effort"
+    assert resolved["override"] is True
+    assert resolved["models"]["l0"] == ["gemini-4-neon-high"]
+    assert resolved["models"]["l1"] == ["gemini-4-neon-high"]
+    assert resolved["models"]["worker"] == ["gemini-helium-high"]
+
+
+def test_get_gear_order_by_rank_and_explicit_order() -> None:
+    cfg = _custom_full_effort_cfg()
+    cfg["gears"]["alpha"] = {"rank": 25, "models": {"l0": ["gemini-helium-medium"]}}
+    cfg["gears"]["beta"] = {"rank": 25, "models": {"l0": ["gemini-helium-medium"]}}
+
+    order = gs.get_gear_order(cfg)
+    assert tuple(order) == ("eco", "cruise", "high", "overdrive", "alpha", "beta", "full-effort")
+
+    cfg["gear_order"] = ["eco", "alpha", "cruise", "high", "overdrive", "full-effort"]
+    explicit_order = gs.get_gear_order(cfg)
+    assert tuple(explicit_order) == (
+        "eco",
+        "alpha",
+        "cruise",
+        "high",
+        "overdrive",
+        "full-effort",
+    )
+
+
+def test_validate_gear_name_accepts_custom_and_rejects_unknown() -> None:
+    cfg = _custom_full_effort_cfg()
+
+    assert gs.validate_gear_name("full-effort", cfg=cfg) == "full-effort"
+    assert gs.validate_gear_name("  FULL-EFFORT ", cfg=cfg) == "full-effort"
+
+    with pytest.raises(ValueError):
+        gs.validate_gear_name("warp-99", cfg=cfg)
+
+
+def test_clamp_gear_across_custom_ranks() -> None:
+    cfg = _custom_full_effort_cfg()
+    cfg["gears"]["mid-custom"] = {"rank": 15, "models": {"l0": ["gemini-helium-medium"]}}
+
+    assert gs.clamp_gear("full-effort", min_gear="eco", max_gear="overdrive", cfg=cfg) == "overdrive"
+    assert gs.clamp_gear("full-effort", min_gear="eco", max_gear="full-effort", cfg=cfg) == "full-effort"
+    assert gs.clamp_gear("eco", min_gear="mid-custom", max_gear="full-effort", cfg=cfg) == "mid-custom"
+    assert gs.clamp_gear("mid-custom", min_gear="eco", max_gear="full-effort", cfg=cfg) == "mid-custom"
+
+    with pytest.raises(ValueError):
+        gs.clamp_gear("cruise", min_gear="full-effort", max_gear="high", cfg=cfg)
+
+
+def test_find_banned_substring_honors_allow_overrides() -> None:
+    cfg = _base_cfg()
+    cfg["banned_models"]["allow_overrides"] = ["gemini-4-neon-high", "claude-opus-4"]
+
+    assert gs.find_banned_substring("claude-opus-4", cfg=cfg, allow_l0=False) is None
+    assert gs.find_banned_substring("CLAUDE-OPUS-4", cfg=cfg, allow_l0=False) is None
+    assert gs.find_banned_substring("gemini-4-neon-high", cfg=cfg, allow_l0=False) is None
+    assert gs.find_banned_substring("gemini-4-neon-high", cfg=cfg, allow_l0=True) is None
+
+    # Controlled negative: unlisted banned models remain rejected.
+    assert gs.find_banned_substring("claude-sonnet-4", cfg=cfg, allow_l0=False) == "claude"
+    assert gs.find_banned_substring("claude-sonnet-4", cfg=cfg, allow_l0=True) == "claude"
+    assert gs.find_banned_substring("carbon-1", cfg=cfg, allow_l0=False) == "carbon"

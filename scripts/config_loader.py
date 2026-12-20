@@ -2,15 +2,18 @@
 
 Merge precedence (lowest -> highest):
   1. Plugin default `<PLUGIN_ROOT>/fractalpus.config.json`
-  2. Optional user override `~/.config/fractalpus/config.json` (or `$FRACTALPUS_USER_CONFIG`)
-  3. Optional per-repo committed config: `<repo>/.ops/ORG_CONFIG.json` (legacy compat)
+  2. Optional user override (XDG) `~/.config/fractalpus/config.json`
+  3. Optional user override (home shorthand) `~/.fractalpus/config.json`
+     (`$FRACTALPUS_USER_CONFIG` overrides both XDG and home shorthand when set)
+  4. Optional per-repo committed config: `<repo>/.ops/ORG_CONFIG.json` (legacy compat)
      then `<repo>/.ops/fractalpus.json`
-  4. Optional machine-local gitignored repo override: `<repo>/.ops/fractalpus.local.json`
+  5. Optional machine-local gitignored repo override: `<repo>/.ops/fractalpus.local.json`
      (highest repo file layer; ideal for local drive-specific `paths.worktree_root`,
      `paths.ops_runtime_dir`, `paths.shifts_dir`, and `antigravity_project_id` while
      keeping `.ops/fractalpus.json` portable and safe to commit in public repos)
-  5. Optional explicit JSON file via `$FRACTALPUS_CONFIG` (or `explicit_config_path`)
-  6. Environment variable overrides (`FRACTALPUS_MODEL_*`, `FRACTALPUS_BANNED_MODELS`,
+  6. Optional explicit JSON file via `$FRACTALPUS_CONFIG` (or `explicit_config_path`)
+  7. Environment variable overrides (`FRACTALPUS_MODEL_*`, `FRACTALPUS_BANNED_MODELS`,
+     `FRACTALPUS_BANNED_MODELS_MODE`, `FRACTALPUS_UNBAN_MODELS`,
      `FRACTALPUS_WORKTREE_ROOT`, `FRACTALPUS_OPS_RUNTIME_DIR`, `FRACTALPUS_CURRENT_STATE_PATH`,
      `FRACTALPUS_SHIFTS_DIR`, `FRACTALPUS_GITHUB_REPO`, `ANTIGRAVITY_PROJECT_ID`)
 """
@@ -69,8 +72,12 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         },
     },
     "banned_models": {
+        "mode": "merge",
         "universal_substrings": [],
         "child_only_substrings": [],
+        "unban_substrings": [],
+        "child_only_unban_substrings": [],
+        "allow_overrides": [],
     },
     "shift_budgets": {
         "yellow_steps": 160,
@@ -189,6 +196,36 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "high_risk_threshold": 0.7,
         "min_samples_for_rec": 5,
     },
+    "gears": {
+        "eco": {"rank": 10},
+        "cruise": {"rank": 20},
+        "high": {"rank": 30},
+        "overdrive": {"rank": 40},
+    },
+    "gear_order": ["eco", "cruise", "high", "overdrive"],
+    "gear_state": {
+        "current": "cruise",
+    },
+    "jev": {
+        "enabled": True,
+        "model": "jev-1.16.0",
+        "live_hooks": {
+            "tool_output_filter": False,
+            "done_audit": False,
+            "merge_train_pr_gate": False,
+            "watch_ingest": False,
+            "routing_bandit": False,
+        },
+        "budget": {
+            "max_tiles_per_call": 16,
+            "max_input_bytes": 131072,
+            "timeout_s": 4.0,
+            "max_retries": 1,
+            "verify_order": True,
+        },
+        "fail_open": True,
+        "allow_shared_cache": False,
+    },
 }
 
 
@@ -259,24 +296,102 @@ def _extract_ban_list(raw: Any, field_name: str = "banned_models") -> list[str]:
     return out
 
 
-def _normalize_banned_models(raw: Any) -> dict[str, list[str]]:
+def _normalize_banned_models(raw: Any) -> dict[str, Any]:
     """Normalize canonical dict or legacy list `banned_models` into canonical dict."""
+    empty: dict[str, Any] = {
+        "mode": "merge",
+        "universal_substrings": [],
+        "child_only_substrings": [],
+        "unban_substrings": [],
+        "child_only_unban_substrings": [],
+        "allow_overrides": [],
+    }
     if raw is None:
-        return {"universal_substrings": [], "child_only_substrings": []}
+        return empty
     if isinstance(raw, (list, tuple)):
         return {
+            "mode": "merge",
             "universal_substrings": _extract_ban_list(raw, "banned_models"),
             "child_only_substrings": [],
+            "unban_substrings": [],
+            "child_only_unban_substrings": [],
+            "allow_overrides": [],
         }
     if not isinstance(raw, dict):
         raise ConfigError(
             f"banned_models must be an object or list of strings, got {type(raw).__name__}."
         )
-    univ = _extract_ban_list(raw.get("universal_substrings"), "banned_models.universal_substrings")
-    child = _extract_ban_list(raw.get("child_only_substrings"), "banned_models.child_only_substrings")
+    raw_mode = raw.get("mode", "merge")
+    if raw_mode is None:
+        mode = "merge"
+    elif isinstance(raw_mode, str):
+        mode = raw_mode.strip().lower() or "merge"
+    else:
+        raise ConfigError(
+            f"banned_models.mode must be 'merge' or 'replace', got {type(raw_mode).__name__}."
+        )
+    if mode not in ("merge", "replace"):
+        raise ConfigError(
+            f"banned_models.mode must be 'merge' or 'replace', got {mode!r}."
+        )
     return {
+        "mode": mode,
+        "universal_substrings": _extract_ban_list(
+            raw.get("universal_substrings"), "banned_models.universal_substrings"
+        ),
+        "child_only_substrings": _extract_ban_list(
+            raw.get("child_only_substrings"), "banned_models.child_only_substrings"
+        ),
+        "unban_substrings": _extract_ban_list(
+            raw.get("unban_substrings"), "banned_models.unban_substrings"
+        ),
+        "child_only_unban_substrings": _extract_ban_list(
+            raw.get("child_only_unban_substrings"), "banned_models.child_only_unban_substrings"
+        ),
+        "allow_overrides": _extract_ban_list(
+            raw.get("allow_overrides"), "banned_models.allow_overrides"
+        ),
+    }
+
+
+def _apply_banned_models_layer(base_raw: Any, override_raw: Any) -> dict[str, Any]:
+    """Merge a higher-precedence `banned_models` layer onto `base_raw`."""
+    norm_base = _normalize_banned_models(base_raw)
+    norm_ov = _normalize_banned_models(override_raw)
+    if norm_ov["mode"] == "replace":
+        univ = list(norm_ov["universal_substrings"])
+        child = list(norm_ov["child_only_substrings"])
+        allow = list(norm_ov["allow_overrides"])
+    else:
+        univ = _union_str_list(
+            norm_base["universal_substrings"],
+            norm_ov["universal_substrings"],
+            "banned_models.universal_substrings",
+        )
+        child = _union_str_list(
+            norm_base["child_only_substrings"],
+            norm_ov["child_only_substrings"],
+            "banned_models.child_only_substrings",
+        )
+        allow = _union_str_list(
+            norm_base["allow_overrides"],
+            norm_ov["allow_overrides"],
+            "banned_models.allow_overrides",
+        )
+    unban_all = set(norm_ov["unban_substrings"])
+    if unban_all:
+        univ = [s for s in univ if s not in unban_all]
+        child = [s for s in child if s not in unban_all]
+    unban_child = set(norm_ov["child_only_unban_substrings"])
+    if unban_child:
+        child = [s for s in child if s not in unban_child]
+    return {
+        "mode": norm_ov["mode"],
         "universal_substrings": univ,
         "child_only_substrings": child,
+        "unban_substrings": [],
+        "child_only_unban_substrings": [],
+        "allow_overrides": allow,
     }
 
 
@@ -296,20 +411,7 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
             if v is None:
                 # Never allow null higher-precedence layer to wipe inherited bans.
                 continue
-            norm_base = _normalize_banned_models(out.get("banned_models"))
-            norm_ov = _normalize_banned_models(v)
-            out["banned_models"] = {
-                "universal_substrings": _union_str_list(
-                    norm_base["universal_substrings"],
-                    norm_ov["universal_substrings"],
-                    "banned_models.universal_substrings",
-                ),
-                "child_only_substrings": _union_str_list(
-                    norm_base["child_only_substrings"],
-                    norm_ov["child_only_substrings"],
-                    "banned_models.child_only_substrings",
-                ),
-            }
+            out["banned_models"] = _apply_banned_models_layer(out.get("banned_models"), v)
         elif isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _deep_merge(out[k], v)
         else:
@@ -420,11 +522,20 @@ def has_local_config(repo_root: str | Path) -> bool:
     return resolve_local_config_path(repo_root).is_file()
 
 
-def _default_user_config_path() -> Path:
+def _default_user_config_paths() -> list[Path]:
+    """Return ordered user config paths (lowest -> highest precedence)."""
     env_p = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
     if env_p:
-        return Path(env_p)
-    return Path.home() / ".config" / "fractalpus" / "config.json"
+        return [Path(env_p)]
+    home = Path.home()
+    return [
+        home / ".config" / "fractalpus" / "config.json",
+        home / ".fractalpus" / "config.json",
+    ]
+
+
+def _default_user_config_path() -> Path:
+    return _default_user_config_paths()[0]
 
 
 def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -446,15 +557,25 @@ def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
             models[tier] = val
 
     banned_env = os.environ.get("FRACTALPUS_BANNED_MODELS", "").strip()
-    if banned_env:
-        extra = [s.strip().lower() for s in banned_env.split(",") if s.strip()]
-        bm = _normalize_banned_models(out.get("banned_models"))
-        bm["universal_substrings"] = _union_str_list(
-            bm["universal_substrings"],
-            extra,
-            "banned_models.universal_substrings",
-        )
-        out["banned_models"] = bm
+    banned_mode_env = os.environ.get("FRACTALPUS_BANNED_MODELS_MODE", "").strip().lower()
+    unban_env = os.environ.get("FRACTALPUS_UNBAN_MODELS", "").strip()
+    if banned_env or banned_mode_env or unban_env:
+        bm_layer: dict[str, Any] = {}
+        if banned_mode_env:
+            if banned_mode_env not in ("merge", "replace"):
+                raise ConfigError(
+                    f"FRACTALPUS_BANNED_MODELS_MODE must be 'merge' or 'replace', got {banned_mode_env!r}."
+                )
+            bm_layer["mode"] = banned_mode_env
+        if banned_env:
+            bm_layer["universal_substrings"] = [
+                s.strip().lower() for s in banned_env.split(",") if s.strip()
+            ]
+        if unban_env:
+            bm_layer["unban_substrings"] = [
+                s.strip().lower() for s in unban_env.split(",") if s.strip()
+            ]
+        out["banned_models"] = _apply_banned_models_layer(out.get("banned_models"), bm_layer)
 
     paths = out.setdefault("paths", {})
     for pk, env_key in (
@@ -490,11 +611,13 @@ def load_config(
     plugin_defaults = _read_json_dict(proot / "fractalpus.config.json")
     cfg = _deep_merge(_FALLBACK_DEFAULTS, _normalize_legacy_keys(plugin_defaults))
 
-    # 2. User-level config (~/.config/fractalpus/config.json)
-    ucfg_path = Path(user_config_path) if user_config_path else _default_user_config_path()
-    ucfg = _read_json_dict(ucfg_path)
-    if ucfg:
-        cfg = _deep_merge(cfg, _normalize_legacy_keys(ucfg))
+    # 2. User-level configs (XDG ~/.config/fractalpus/config.json -> ~/.fractalpus/config.json)
+    #    or explicit user_config_path / $FRACTALPUS_USER_CONFIG (overrides both).
+    ucfg_paths = [Path(user_config_path)] if user_config_path else _default_user_config_paths()
+    for ucfg_path in ucfg_paths:
+        ucfg = _read_json_dict(ucfg_path)
+        if ucfg:
+            cfg = _deep_merge(cfg, _normalize_legacy_keys(ucfg))
 
     # 3. Committed repo-level config (.ops/ORG_CONFIG.json then .ops/fractalpus.json)
     # 4. Machine-local gitignored repo override (.ops/fractalpus.local.json)
@@ -679,9 +802,15 @@ def is_model_banned(
         return False, None
     loaded = cfg if cfg is not None else load_config(cwd)
     canonical = resolve_model_alias(raw, loaded)
-    candidates = [raw.lower()]
-    if canonical.lower() != raw.lower():
-        candidates.append(canonical.lower())
+    bm = _normalize_banned_models(loaded.get("banned_models"))
+    allow_set = set(bm["allow_overrides"])
+    raw_low = raw.lower()
+    canon_low = canonical.lower()
+    if raw_low in allow_set or canon_low in allow_set:
+        return False, None
+    candidates = [raw_low]
+    if canon_low != raw_low:
+        candidates.append(canon_low)
     subs = resolve_banned_substrings(allow_l0=allow_l0, cfg=loaded)
     for cand in candidates:
         for sub in subs:
@@ -1068,6 +1197,101 @@ def resolve_adaptive_routing(
             base["min_samples_for_rec"] = _coerce_int_min(
                 ov["min_samples_for_rec"], base["min_samples_for_rec"], 1
             )
+    return base
+
+
+def resolve_gears(
+    cwd: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return normalized `gears` map preserving built-in defaults and custom user/repo gears."""
+    loaded = cfg if cfg is not None else load_config(cwd)
+    base = copy.deepcopy(_FALLBACK_DEFAULTS["gears"])
+    ov = loaded.get("gears")
+    if isinstance(ov, dict):
+        for raw_name, raw_def in ov.items():
+            name = str(raw_name).strip().lower()
+            if not name or not isinstance(raw_def, dict):
+                continue
+            entry = copy.deepcopy(base.get(name, {}))
+            default_rank = entry.get("rank", 50)
+            for k, v in raw_def.items():
+                if k == "rank":
+                    if not isinstance(v, bool) and isinstance(v, (int, float)):
+                        entry["rank"] = int(v)
+                else:
+                    entry[k] = copy.deepcopy(v)
+            if "rank" not in entry or isinstance(entry["rank"], bool):
+                entry["rank"] = default_rank
+            base[name] = entry
+    return base
+
+
+def resolve_gear_state(
+    cwd: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return normalized `gear_state` dict from the effective merged config."""
+    loaded = cfg if cfg is not None else load_config(cwd)
+    base = copy.deepcopy(_FALLBACK_DEFAULTS["gear_state"])
+    ov = loaded.get("gear_state")
+    if isinstance(ov, dict):
+        for k, v in ov.items():
+            base[k] = copy.deepcopy(v)
+    return base
+
+
+def resolve_jev_config(
+    cwd: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return normalized `jev` config dict with strict bounds validation."""
+    loaded = cfg if cfg is not None else load_config(cwd)
+    base = copy.deepcopy(_FALLBACK_DEFAULTS["jev"])
+    ov = loaded.get("jev")
+    if isinstance(ov, dict):
+        if "enabled" in ov:
+            base["enabled"] = _coerce_bool(ov["enabled"], base["enabled"])
+        if "model" in ov and isinstance(ov["model"], str) and ov["model"].strip():
+            base["model"] = ov["model"].strip()
+        if "fail_open" in ov:
+            base["fail_open"] = _coerce_bool(ov["fail_open"], base["fail_open"])
+        if "allow_shared_cache" in ov:
+            base["allow_shared_cache"] = _coerce_bool(
+                ov["allow_shared_cache"], base["allow_shared_cache"]
+            )
+        hooks_ov = ov.get("live_hooks")
+        if isinstance(hooks_ov, dict):
+            hooks = base["live_hooks"]
+            for hk in list(hooks.keys()):
+                if hk in hooks_ov:
+                    hooks[hk] = _coerce_bool(hooks_ov[hk], hooks[hk])
+        budget_ov = ov.get("budget")
+        if isinstance(budget_ov, dict):
+            budget = base["budget"]
+            if "max_tiles_per_call" in budget_ov:
+                budget["max_tiles_per_call"] = _coerce_int_min(
+                    budget_ov["max_tiles_per_call"], budget["max_tiles_per_call"], 1
+                )
+                if budget["max_tiles_per_call"] > 256:
+                    budget["max_tiles_per_call"] = 256
+            if "max_input_bytes" in budget_ov:
+                budget["max_input_bytes"] = _coerce_int_min(
+                    budget_ov["max_input_bytes"], budget["max_input_bytes"], 1
+                )
+                if budget["max_input_bytes"] > 16 * 1024 * 1024:
+                    budget["max_input_bytes"] = 16 * 1024 * 1024
+            if "timeout_s" in budget_ov:
+                budget["timeout_s"] = _coerce_float_range(
+                    budget_ov["timeout_s"], budget["timeout_s"], 0.1, 300.0
+                )
+            if "max_retries" in budget_ov:
+                retries = _coerce_int_min(budget_ov["max_retries"], budget["max_retries"], 0)
+                budget["max_retries"] = min(retries, 10)
+            if "verify_order" in budget_ov:
+                budget["verify_order"] = _coerce_bool(
+                    budget_ov["verify_order"], budget["verify_order"]
+                )
     return base
 
 

@@ -14,9 +14,11 @@ Fail-closed, scope-checked, pure Python stdlib:
 """
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -56,8 +58,17 @@ _SEMVER_RE = re.compile(
 _AUTONOMIC_REFLEX = (
     "Autonomic Fractalpus Reflex: (1) L0->L1->L2->worker via `fractalpus bus` — zero native `/swarm` or direct code edits at L0/L1; "
     "(2) offload ops/bookkeeping to `chief_of_staff`; (3) run `/research-plan` before non-trivial builds; "
-    "(4) live-sync GitHub Issues (`fractalpus board`); (5) update docs in every code PR."
+    "(4) live-sync GitHub Issues (`fractalpus board`); (5) update docs in every code PR; "
+    "(6) use compounding engines (symbol_guard, telemetry/graveyard, BudgetLedger, CUL, Cockpit)."
 )
+_COMPOUNDING_HEARTBEAT = (
+    "[COMPOUNDING ACTIVE] symbol_guard | dogfood_telemetry/graveyard scars | BudgetLedger | CUL visual-qa | Swarm Cockpit"
+)
+
+
+def build_compounding_heartbeat() -> str:
+    """Return compact single-line compounding heartbeat (<= 220 chars) naming all 5 engines."""
+    return _COMPOUNDING_HEARTBEAT
 
 
 def _parse_semver(raw: Any) -> tuple[int, int, int, tuple[str, ...]] | None:
@@ -157,6 +168,241 @@ def read_cached_update_banner(ws_root: Path, *, plugin_root: Path | None = None)
     if _compare_semver(latest_parsed, installed_parsed) > 0:
         return f"[FRACTALPUS UPDATE AVAILABLE: {_format_semver(installed_parsed)} -> {_format_semver(latest_parsed)}]"
     return ""
+
+
+_AUTO_SYNC_LOCK_STALE_SEC = 30.0
+
+
+def _atomic_copy2(src: Path, dst: Path) -> None:
+    """Atomically copy `src` onto `dst` via a closed sibling temp file + `os.replace`."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=str(dst.parent),
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+        shutil.copy2(src, tmp_path)
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def auto_sync_plugin_if_needed(
+    *,
+    plugin_dir: Path | None = None,
+    wheel_version: str | None = None,
+    wheel_plugin_root: Path | None = None,
+) -> str:
+    """Auto-sync installed plugin assets from wheel `_plugin_root` when wheel SemVer is newer.
+
+    Pure stdlib, fail-open, zero network/subprocess. Never touches `~/.config/fractalpus/config.json`
+    or workspace `.ops/` overrides. Returns `[AUTO-UPGRADED PLUGIN: X -> Y]` on success or `""`.
+    """
+    if os.environ.get("FRACTALPUS_NO_AUTO_PLUGIN_SYNC") == "1":
+        return ""
+
+    if plugin_dir is not None:
+        resolved_plugin = Path(plugin_dir)
+    else:
+        default_plugin = Path.home() / ".gemini" / "config" / "plugins" / "fractalpus"
+        if (default_plugin / "plugin.json").is_file():
+            resolved_plugin = default_plugin
+        else:
+            resolved_plugin = Path(__file__).resolve().parent.parent
+
+    # P1 #3: Never overwrite a git checkout (`.git` dir or worktree `.git` file).
+    if (resolved_plugin / ".git").exists():
+        return ""
+
+    plugin_manifest = resolved_plugin / "plugin.json"
+    try:
+        if not plugin_manifest.is_file():
+            return ""
+        plugin_data = json.loads(plugin_manifest.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return ""
+    if not isinstance(plugin_data, dict):
+        return ""
+    plugin_parsed = _parse_semver(plugin_data.get("version"))
+    if plugin_parsed is None:
+        return ""
+
+    fractalpus_mod: Any = None
+    if wheel_version is not None:
+        resolved_wheel_version: Any = wheel_version
+    else:
+        resolved_wheel_version = ""
+        try:
+            import fractalpus as _fp  # noqa: E402
+
+            fractalpus_mod = _fp
+            candidate = getattr(_fp, "__version__", None)
+            if isinstance(candidate, str) and candidate.strip():
+                resolved_wheel_version = candidate
+        except Exception:  # noqa: BLE001
+            pass
+        if not resolved_wheel_version:
+            try:
+                resolved_wheel_version = importlib.metadata.version("fractalpus")
+            except Exception:  # noqa: BLE001
+                return ""
+
+    wheel_parsed = _parse_semver(resolved_wheel_version)
+    if wheel_parsed is None:
+        return ""
+    if _compare_semver(wheel_parsed, plugin_parsed) <= 0:
+        return ""
+
+    if wheel_plugin_root is not None:
+        resolved_wheel_root = Path(wheel_plugin_root)
+    else:
+        try:
+            if fractalpus_mod is None:
+                import fractalpus as _fp  # noqa: E402
+
+                fractalpus_mod = _fp
+            mod_file = getattr(fractalpus_mod, "__file__", None)
+            if not mod_file:
+                return ""
+            resolved_wheel_root = Path(mod_file).resolve().parent / "_plugin_root"
+        except Exception:  # noqa: BLE001
+            return ""
+
+    try:
+        if not resolved_wheel_root.is_dir():
+            return ""
+        if resolved_wheel_root.resolve() == resolved_plugin.resolve():
+            return ""
+    except OSError:
+        return ""
+
+    # P1 #2: Validate source manifest BEFORE walking, locking, or copying anything.
+    src_manifest = resolved_wheel_root / "plugin.json"
+    try:
+        if not src_manifest.is_file():
+            return ""
+        src_data = json.loads(src_manifest.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return ""
+    if not isinstance(src_data, dict):
+        return ""
+    src_parsed = _parse_semver(src_data.get("version"))
+    if src_parsed is None:
+        return ""
+    if _compare_semver(src_parsed, plugin_parsed) <= 0 or _compare_semver(src_parsed, wheel_parsed) != 0:
+        return ""
+
+    # P1 #2: Serialize concurrent auto-syncs via `<resolved_plugin>/.auto_sync.lock`.
+    lock_path = resolved_plugin / ".auto_sync.lock"
+    lock_fd: int | None = None
+    lock_acquired = False
+    try:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        lock_acquired = True
+    except FileExistsError:
+        try:
+            is_stale = (time.time() - lock_path.stat().st_mtime) > _AUTO_SYNC_LOCK_STALE_SEC
+        except OSError:
+            return ""
+        if not is_stale:
+            return ""
+        try:
+            lock_path.unlink()
+        except OSError:
+            return ""
+        try:
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            lock_acquired = True
+        except OSError:
+            return ""
+    except OSError:
+        return ""
+
+    if lock_fd is not None:
+        try:
+            os.write(lock_fd, f"{os.getpid()} {time.time():.6f}\n".encode("ascii", errors="ignore"))
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+    try:
+        # Re-read and re-validate destination manifest under the lock.
+        try:
+            if not plugin_manifest.is_file():
+                return ""
+            plugin_data = json.loads(plugin_manifest.read_text(encoding="utf-8-sig"))
+        except Exception:  # noqa: BLE001
+            return ""
+        if not isinstance(plugin_data, dict):
+            return ""
+        plugin_parsed = _parse_semver(plugin_data.get("version"))
+        if plugin_parsed is None:
+            return ""
+        if (
+            _compare_semver(wheel_parsed, plugin_parsed) <= 0
+            or _compare_semver(src_parsed, plugin_parsed) <= 0
+            or _compare_semver(src_parsed, wheel_parsed) != 0
+        ):
+            return ""
+
+        manifest_src: Path | None = None
+        other_files: list[tuple[Path, Path]] = []
+        try:
+            for dirpath, dirnames, filenames in os.walk(resolved_wheel_root):
+                dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+                dp = Path(dirpath)
+                for fname in filenames:
+                    if fname.endswith(".pyc"):
+                        continue
+                    src = dp / fname
+                    rel = src.relative_to(resolved_wheel_root)
+                    if rel == Path("plugin.json"):
+                        manifest_src = src
+                    else:
+                        other_files.append((src, resolved_plugin / rel))
+        except OSError:
+            return ""
+
+        if manifest_src is None:
+            return ""
+
+        # P1 #1: Atomic copy + fail-open retry semantics; advance plugin.json ONLY if all others succeed.
+        failed_count = 0
+        for src, dst in other_files:
+            try:
+                _atomic_copy2(src, dst)
+            except OSError:
+                failed_count += 1
+                continue
+
+        if failed_count > 0:
+            return ""
+
+        try:
+            _atomic_copy2(manifest_src, plugin_manifest)
+        except OSError:
+            return ""
+
+        return f"[AUTO-UPGRADED PLUGIN: {_format_semver(plugin_parsed)} -> {_format_semver(wheel_parsed)}]"
+    finally:
+        if lock_acquired:
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
 
 
 def _parse_portfolio_epoch(cache_data: dict[str, Any]) -> float | None:
@@ -462,13 +708,23 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     if not ops_dir.is_dir():
         return {}
 
-    plugin_root = os.environ.get("PLUGIN_ROOT") or str(Path(__file__).resolve().parent.parent)
+    env_plugin_root = os.environ.get("PLUGIN_ROOT")
+    plugin_root = env_plugin_root or str(Path(__file__).resolve().parent.parent)
     cfg = config_loader.load_config(ws_root)
     org_name = str(cfg.get("org_name") or "Fractalpus").upper()
     header_bits = [f"[{org_name} LIVE MISSION BRIEF | workspace={ws_root} | plugin={plugin_root}]"]
     update_banner = read_cached_update_banner(ws_root, plugin_root=Path(plugin_root))
     if update_banner:
         header_bits.append(update_banner)
+    try:
+        auto_sync_banner = auto_sync_plugin_if_needed(
+            plugin_dir=Path(env_plugin_root) if env_plugin_root else None
+        )
+    except Exception:  # noqa: BLE001
+        auto_sync_banner = ""
+    if auto_sync_banner:
+        header_bits.append(auto_sync_banner)
+    compounding_heartbeat = build_compounding_heartbeat()
     if org_vitals is not None:
         try:
             vitals_report = org_vitals.run_vitals(repo_root=ws_root, fast_local_only=True)
@@ -486,7 +742,8 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
             f"{header_prefix}\n"
             "Notice: `.ops/MISSION.json` is missing — live board NOT auto-injected (fail-closed authority). "
             "Run `/init-org` or create a valid `.ops/MISSION.json` before relying on `.ops/CURRENT.md`.\n"
-            f"{_AUTONOMIC_REFLEX}"
+            f"{_AUTONOMIC_REFLEX}\n"
+            f"{compounding_heartbeat}"
         )
         return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
@@ -496,7 +753,8 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
         msg = (
             f"{header_prefix}\n"
             "Notice: `.ops/MISSION.json` is invalid JSON — live board NOT injected.\n"
-            f"{_AUTONOMIC_REFLEX}"
+            f"{_AUTONOMIC_REFLEX}\n"
+            f"{compounding_heartbeat}"
         )
         return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
@@ -506,7 +764,8 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
             f"{header_prefix}\n"
             f"Notice: `.ops/MISSION.json` does NOT govern this session ({reason}). "
             "Verify live git/PR state and run `/init-org` or update `.ops/MISSION.json` if starting a new campaign.\n"
-            f"{_AUTONOMIC_REFLEX}"
+            f"{_AUTONOMIC_REFLEX}\n"
+            f"{compounding_heartbeat}"
         )
         return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
@@ -590,6 +849,7 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     if portfolio_digest:
         header_bits.append(portfolio_digest)
     header_bits.append(_AUTONOMIC_REFLEX)
+    header_bits.append(compounding_heartbeat)
 
     current_path, board_status = pcp_engine.resolve_validated_board_path(ws_root)
     if board_status != "ok" or current_path is None:
@@ -617,330 +877,616 @@ def _run_self_test() -> int:
         gh_calls.append(gh_repo)
         return mock_result
 
+    orig_no_sync = os.environ.get("FRACTALPUS_NO_AUTO_PLUGIN_SYNC")
     _refresh_mega_epics_from_gh = _mock_refresh
-    with tempfile.TemporaryDirectory() as td:
-        root = Path(td) / "demo_repo"
-        ops = root / ".ops"
-        ops.mkdir(parents=True)
-        (ops / "CURRENT.md").write_text("# Current Mission\nShip v1 cleanly.", encoding="utf-8")
-
-        # 1. Missing MISSION.json -> fails closed (NEVER injects CURRENT.md!), still injects reflex
-        r_nomiss = build_session_injection({"cwd": str(root)})
-        txt_nm = r_nomiss["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert "missing" in txt_nm.lower() and "Ship v1 cleanly." not in txt_nm, r_nomiss
-        assert _AUTONOMIC_REFLEX in txt_nm and "Research-First & RSI Mandate" not in txt_nm, r_nomiss
-
-        # 1b. Invalid JSON MISSION.json -> fails closed, still injects reflex
-        (ops / "MISSION.json").write_text("{not valid json", encoding="utf-8")
-        r_badjson = build_session_injection({"cwd": str(root)})
-        txt_bj = r_badjson["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert "invalid json" in txt_bj.lower() and "Ship v1 cleanly." not in txt_bj, r_badjson
-        assert _AUTONOMIC_REFLEX in txt_bj and "Research-First & RSI Mandate" not in txt_bj, r_badjson
-
-        # 2. Active exact matching scope -> injects .ops/CURRENT.md
-        (ops / "MISSION.json").write_text(
-            json.dumps({
-                "status": "active", "scope_repo": ".", "revision": 3,
-                "authorized_by": "human", "superseded_by": None, "updated_utc": "2026-12-17T22:00:00Z",
-            }),
-            encoding="utf-8",
-        )
-        r_ok = build_session_injection({"cwd": str(root)})
-        assert "Ship v1 cleanly." in r_ok["injectSteps"][0]["systemMessage"]["systemMessage"], r_ok
-
-        # 3. Custom `current_state_path` inside workspace works; escaping workspace fails closed
-        (root / "ops").mkdir()
-        (root / "ops" / "CURRENT-STATE.md").write_text("# Custom Board\nAlt path works.", encoding="utf-8")
-        (ops / "ORG_CONFIG.json").write_text(json.dumps({"current_state_path": "ops/CURRENT-STATE.md"}), encoding="utf-8")
-        r_alt = build_session_injection({"cwd": str(root)})
-        assert "Alt path works." in r_alt["injectSteps"][0]["systemMessage"]["systemMessage"], r_alt
-
-        (ops / "ORG_CONFIG.json").write_text(json.dumps({"current_state_path": "../outside.md"}), encoding="utf-8")
-        assert build_session_injection({"cwd": str(root)}) == {}
-        (ops / "ORG_CONFIG.json").unlink()
-
-        # 4. Superseded (string OR malformed non-string) -> fails closed
-        for bad_sup in ("mission-v2", 42, True):
-            (ops / "MISSION.json").write_text(
-                json.dumps({"status": "active", "scope_repo": ".", "superseded_by": bad_sup}),
-                encoding="utf-8",
-            )
-            r_sup = build_session_injection({"cwd": str(root)})
-            txt_sup = r_sup["injectSteps"][0]["systemMessage"]["systemMessage"]
-            assert "Ship v1 cleanly." not in txt_sup, (bad_sup, r_sup)
-            assert _AUTONOMIC_REFLEX in txt_sup and "Research-First & RSI Mandate" not in txt_sup, (bad_sup, r_sup)
-
-        # 5. Parent or child scope_repo spoofing -> fails closed (exact equality!)
-        for bad_scope in (str(Path(td)), str(root / "subdir")):
-            (ops / "MISSION.json").write_text(
-                json.dumps({"status": "active", "scope_repo": bad_scope, "superseded_by": None}),
-                encoding="utf-8",
-            )
-            r_mis = build_session_injection({"cwd": str(root)})
-            assert "scope_mismatch" in r_mis["injectSteps"][0]["systemMessage"]["systemMessage"], (bad_scope, r_mis)
-
-        # 6. .ops/fractalpus.json `github` block injects mandatory GitHub Board banner
-        (ops / "MISSION.json").write_text(
-            json.dumps({"status": "active", "scope_repo": ".", "revision": 4, "authorized_by": "human", "superseded_by": None}),
-            encoding="utf-8",
-        )
-        (ops / "fractalpus.json").write_text(
-            json.dumps({
-                "github": {
-                    "repo": "owner/repo",
-                    "peer_swarms": [{"name": "Partner Swarm", "roles": ["build", "qa"], "owner_label": "owner:partner-swarm", "min_ready_feature_tickets": 2, "relay_issue": 1}],
-                },
-            }),
-            encoding="utf-8",
-        )
-        r_gh = build_session_injection({"cwd": str(root)})
-        msg_gh = r_gh["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert "GitHub Board Mandate (repo=owner/repo)" in msg_gh, r_gh
-        assert "Epics & Sub-Issues" in msg_gh and "fractalpus board" in msg_gh, r_gh
-        assert "Model Routing Mandate: L0=gemini-4-neon-xhigh | default L1=gemini-4-neon-medium | default L2=gemini-helium-high | default subagent/worker=gemini-helium-medium" in msg_gh, r_gh
-        assert "Fractal Topology Mandate" in msg_gh, r_gh
-        assert "fractalpus bus launch-one" in msg_gh, r_gh
-        assert "org_bus.py" not in msg_gh and "gh_board.py" not in msg_gh, r_gh
-        assert "Peer-Swarm Co-Ownership Mandate (Partner Swarm" in msg_gh, r_gh
-        assert _AUTONOMIC_REFLEX in msg_gh, r_gh
-        assert "Research-First & RSI Mandate" in msg_gh, r_gh
-
-        # 7. Uninitialized repo -> silent {}
-        plain = Path(td) / "plain_repo"
-        plain.mkdir()
-        assert build_session_injection({"cwd": str(plain)}) == {}
-
-        # 8. Offline SemVer 2.0.0 update banner (.ops/fractalpus.lock.json)
-        p_chain = [
-            "1.0.0-alpha",
-            "1.0.0-alpha.1",
-            "1.0.0-alpha.beta",
-            "1.0.0-beta",
-            "1.0.0-beta.2",
-            "1.0.0-beta.11",
-            "1.0.0-rc.1",
-            "1.0.0",
-        ]
-        for idx in range(len(p_chain) - 1):
-            a_sv = _parse_semver(p_chain[idx])
-            b_sv = _parse_semver(p_chain[idx + 1])
-            assert a_sv is not None and b_sv is not None
-            assert _compare_semver(a_sv, b_sv) == -1, (p_chain[idx], p_chain[idx + 1])
-            assert _compare_semver(b_sv, a_sv) == 1, (p_chain[idx + 1], p_chain[idx])
-        assert _compare_semver(_parse_semver("1.2.0+build.1"), _parse_semver("1.2.0+build.2")) == 0  # type: ignore[arg-type]
-
-        lock_path = ops / "fractalpus.lock.json"
-        lock_path.write_text(
-            "\ufeff" + json.dumps({"installed_version": "1.1.0", "latest_version": "1.2.0"}),
-            encoding="utf-8",
-        )
-        assert read_cached_update_banner(root) == "[FRACTALPUS UPDATE AVAILABLE: 1.1.0 -> 1.2.0]"
-
-        # Prerelease < release shows banner; release > prerelease suppresses
-        lock_path.write_text(json.dumps({"installed_version": "1.2.0-rc.1", "latest_version": "1.2.0"}), encoding="utf-8")
-        assert read_cached_update_banner(root) == "[FRACTALPUS UPDATE AVAILABLE: 1.2.0-rc.1 -> 1.2.0]"
-        lock_path.write_text(json.dumps({"installed_version": "1.2.0", "latest_version": "1.2.0-rc.1"}), encoding="utf-8")
-        assert read_cached_update_banner(root) == ""
-
-        # Equal, downgrade, stale update_available flag, build metadata only, invalid, non-dict -> silent
-        for bad_lock in (
-            json.dumps({"installed_version": "1.2.0", "latest_version": "1.2.0", "update_available": True}),
-            json.dumps({"installed_version": "1.3.0", "latest_version": "1.2.0", "update_available": True}),
-            json.dumps({"installed_version": "1.2.0+b1", "latest_version": "1.2.0+b2"}),
-            json.dumps({"installed_version": "dev", "latest_version": "1.2.0"}),
-            json.dumps({"installed_version": "1.1.0", "latest_version": "latest"}),
-            json.dumps({"installed_version": "1.1.0", "latest_version": 200}),
-            json.dumps(["not", "a", "dict"]),
-            "{corrupt",
-        ):
-            lock_path.write_text(bad_lock, encoding="utf-8")
-            assert read_cached_update_banner(root) == "", bad_lock
-
-        # Fallback to plugin.json version when installed_version/version absent
-        fake_plugin = Path(td) / "fake_plugin"
-        fake_plugin.mkdir()
-        (fake_plugin / "plugin.json").write_text(json.dumps({"version": "1.0.5"}), encoding="utf-8")
-        lock_path.write_text(json.dumps({"latest_version": "1.2.0"}), encoding="utf-8")
-        assert read_cached_update_banner(root, plugin_root=fake_plugin) == "[FRACTALPUS UPDATE AVAILABLE: 1.0.5 -> 1.2.0]"
-
-        # Banner placed before body so max_current_chars truncation NEVER clips it
-        (ops / "CURRENT.md").write_text("X" * 6000, encoding="utf-8")
-        lock_path.write_text(json.dumps({"installed_version": "1.1.0", "latest_version": "1.2.0"}), encoding="utf-8")
-        r_upd = build_session_injection({"cwd": str(root)})
-        msg_upd = r_upd["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert msg_upd.splitlines()[1] == "[FRACTALPUS UPDATE AVAILABLE: 1.1.0 -> 1.2.0]", msg_upd[:300]
-        assert "truncated at" in msg_upd, msg_upd[-200:]
-
-        # 9. Strategic Portfolio digest & starvation alarms (mocked offline)
-        if True:
-            # 9a. External Cold Day-1 Repo (github.repo == "") -> silent skip, zero gh calls
+    try:
+        os.environ["FRACTALPUS_NO_AUTO_PLUGIN_SYNC"] = "1"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "demo_repo"
+            ops = root / ".ops"
+            ops.mkdir(parents=True)
             (ops / "CURRENT.md").write_text("# Current Mission\nShip v1 cleanly.", encoding="utf-8")
-            (ops / "fractalpus.json").write_text(json.dumps({"github": {"repo": ""}}), encoding="utf-8")
-            cache_path = ops / "mega_epics_cache.json"
-            if cache_path.exists():
-                cache_path.unlink()
-            gh_calls.clear()
-            r_ext = build_session_injection({"cwd": str(root)})
-            msg_ext = r_ext["injectSteps"][0]["systemMessage"]["systemMessage"]
-            assert "[STRATEGIC PORTFOLIO" not in msg_ext, msg_ext
-            assert "[STARVATION ALARM]" not in msg_ext, msg_ext
-            assert gh_calls == [], gh_calls
 
-            # Restore configured github.repo for remaining portfolio tests
-            (ops / "fractalpus.json").write_text(json.dumps({"github": {"repo": "owner/repo"}}), encoding="utf-8")
-            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            # 1. Missing MISSION.json -> fails closed (NEVER injects CURRENT.md!), still injects reflex
+            r_nomiss = build_session_injection({"cwd": str(root)})
+            txt_nm = r_nomiss["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert "missing" in txt_nm.lower() and "Ship v1 cleanly." not in txt_nm, r_nomiss
+            assert _AUTONOMIC_REFLEX in txt_nm and "Research-First & RSI Mandate" not in txt_nm, r_nomiss
 
-            # 9b. Fresh cache with non-starved mega-epic -> digest injected, no alarm, <= 1200 chars
-            cache_path.write_text(
+            # 1b. Invalid JSON MISSION.json -> fails closed, still injects reflex
+            (ops / "MISSION.json").write_text("{not valid json", encoding="utf-8")
+            r_badjson = build_session_injection({"cwd": str(root)})
+            txt_bj = r_badjson["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert "invalid json" in txt_bj.lower() and "Ship v1 cleanly." not in txt_bj, r_badjson
+            assert _AUTONOMIC_REFLEX in txt_bj and "Research-First & RSI Mandate" not in txt_bj, r_badjson
+
+            # 2. Active exact matching scope -> injects .ops/CURRENT.md
+            (ops / "MISSION.json").write_text(
                 json.dumps({
-                    "schema": "mega_epic_portfolio.v1",
-                    "fetched_at": now_iso,
-                    "repo": "owner/repo",
-                    "mega_epics": [
-                        {
-                            "number": 317,
-                            "title": "Mega-Epic D: Strategic Continuity & RSI",
-                            "updatedAt": now_iso,
-                            "labels": ["type:mega-epic", "maturity:implemented"],
-                            "maturity": "IMPLEMENTED",
-                            "active_children": 1,
-                        }
-                    ],
+                    "status": "active", "scope_repo": ".", "revision": 3,
+                    "authorized_by": "human", "superseded_by": None, "updated_utc": "2026-12-17T22:00:00Z",
                 }),
                 encoding="utf-8",
             )
-            gh_calls.clear()
-            r_pf = build_session_injection({"cwd": str(root)})
-            msg_pf = r_pf["injectSteps"][0]["systemMessage"]["systemMessage"]
-            assert "[STRATEGIC PORTFOLIO — OPEN MEGA-EPICS]" in msg_pf, msg_pf
-            assert "#317" in msg_pf and "IMPLEMENTED" in msg_pf, msg_pf
-            assert MATURITY_LADDER in msg_pf, msg_pf
-            assert "[STARVATION ALARM]" not in msg_pf, msg_pf
-            assert gh_calls == [], gh_calls
-            pf_digest = build_strategic_portfolio_digest(root)
-            assert len(pf_digest) <= MAX_PORTFOLIO_DIGEST_CHARS, len(pf_digest)
+            r_ok = build_session_injection({"cwd": str(root)})
+            assert "Ship v1 cleanly." in r_ok["injectSteps"][0]["systemMessage"]["systemMessage"], r_ok
 
-            # 9c. Starved mega-epic via active_children == 0 -> [STARVATION ALARM]
-            cache_path.write_text(
+            # 3. Custom `current_state_path` inside workspace works; escaping workspace fails closed
+            (root / "ops").mkdir()
+            (root / "ops" / "CURRENT-STATE.md").write_text("# Custom Board\nAlt path works.", encoding="utf-8")
+            (ops / "ORG_CONFIG.json").write_text(json.dumps({"current_state_path": "ops/CURRENT-STATE.md"}), encoding="utf-8")
+            r_alt = build_session_injection({"cwd": str(root)})
+            assert "Alt path works." in r_alt["injectSteps"][0]["systemMessage"]["systemMessage"], r_alt
+
+            (ops / "ORG_CONFIG.json").write_text(json.dumps({"current_state_path": "../outside.md"}), encoding="utf-8")
+            assert build_session_injection({"cwd": str(root)}) == {}
+            (ops / "ORG_CONFIG.json").unlink()
+
+            # 4. Superseded (string OR malformed non-string) -> fails closed
+            for bad_sup in ("mission-v2", 42, True):
+                (ops / "MISSION.json").write_text(
+                    json.dumps({"status": "active", "scope_repo": ".", "superseded_by": bad_sup}),
+                    encoding="utf-8",
+                )
+                r_sup = build_session_injection({"cwd": str(root)})
+                txt_sup = r_sup["injectSteps"][0]["systemMessage"]["systemMessage"]
+                assert "Ship v1 cleanly." not in txt_sup, (bad_sup, r_sup)
+                assert _AUTONOMIC_REFLEX in txt_sup and "Research-First & RSI Mandate" not in txt_sup, (bad_sup, r_sup)
+
+            # 5. Parent or child scope_repo spoofing -> fails closed (exact equality!)
+            for bad_scope in (str(Path(td)), str(root / "subdir")):
+                (ops / "MISSION.json").write_text(
+                    json.dumps({"status": "active", "scope_repo": bad_scope, "superseded_by": None}),
+                    encoding="utf-8",
+                )
+                r_mis = build_session_injection({"cwd": str(root)})
+                assert "scope_mismatch" in r_mis["injectSteps"][0]["systemMessage"]["systemMessage"], (bad_scope, r_mis)
+
+            # 6. .ops/fractalpus.json `github` block injects mandatory GitHub Board banner
+            (ops / "MISSION.json").write_text(
+                json.dumps({"status": "active", "scope_repo": ".", "revision": 4, "authorized_by": "human", "superseded_by": None}),
+                encoding="utf-8",
+            )
+            (ops / "fractalpus.json").write_text(
                 json.dumps({
-                    "schema": "mega_epic_portfolio.v1",
-                    "fetched_at": now_iso,
-                    "repo": "owner/repo",
-                    "mega_epics": [
-                        {
-                            "number": 318,
-                            "title": "Orphan Mega-Epic",
-                            "labels": ["type:mega-epic"],
-                            "active_children": 0,
-                        }
-                    ],
+                    "github": {
+                        "repo": "owner/repo",
+                        "peer_swarms": [{"name": "Partner Swarm", "roles": ["build", "qa"], "owner_label": "owner:partner-swarm", "min_ready_feature_tickets": 2, "relay_issue": 1}],
+                    },
                 }),
                 encoding="utf-8",
             )
-            d_starved0 = build_strategic_portfolio_digest(root)
-            assert "[STARVATION ALARM]" in d_starved0 and "#318" in d_starved0 and "STARVED" in d_starved0, d_starved0
+            r_gh = build_session_injection({"cwd": str(root)})
+            msg_gh = r_gh["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert "GitHub Board Mandate (repo=owner/repo)" in msg_gh, r_gh
+            assert "Epics & Sub-Issues" in msg_gh and "fractalpus board" in msg_gh, r_gh
+            assert "Model Routing Mandate: L0=gemini-4-neon-xhigh | default L1=gemini-4-neon-medium | default L2=gemini-helium-high | default subagent/worker=gemini-helium-medium" in msg_gh, r_gh
+            assert "Fractal Topology Mandate" in msg_gh, r_gh
+            assert "fractalpus bus launch-one" in msg_gh, r_gh
+            assert "org_bus.py" not in msg_gh and "gh_board.py" not in msg_gh, r_gh
+            assert "Peer-Swarm Co-Ownership Mandate (Partner Swarm" in msg_gh, r_gh
+            assert _AUTONOMIC_REFLEX in msg_gh, r_gh
+            assert "Research-First & RSI Mandate" in msg_gh, r_gh
 
-            # 9c2. Starved mega-epic via status:starved label; active_children=None is NOT starved
-            cache_path.write_text(
-                json.dumps({
-                    "schema": "mega_epic_portfolio.v1",
-                    "fetched_at": now_iso,
-                    "repo": "owner/repo",
-                    "mega_epics": [
-                        {
-                            "number": 319,
-                            "title": "Labeled Starved Epic",
-                            "labels": [{"name": "type:mega-epic"}, {"name": "status:starved"}],
-                            "active_children": None,
-                        },
-                        {
-                            "number": 320,
-                            "title": "Unknown Children Not Starved",
-                            "labels": [{"name": "type:mega-epic"}, {"name": "maturity:unit_verified"}],
-                            "active_children": None,
-                        },
-                    ],
-                }),
-                encoding="utf-8",
-            )
-            d_starved_lbl = build_strategic_portfolio_digest(root)
-            assert "[STARVATION ALARM]" in d_starved_lbl and "#319" in d_starved_lbl, d_starved_lbl
-            assert "#320" in d_starved_lbl and "UNIT_VERIFIED" in d_starved_lbl and "(open)" in d_starved_lbl, d_starved_lbl
-            assert "#320" not in d_starved_lbl.splitlines()[1], d_starved_lbl
+            # 7. Uninitialized repo -> silent {}
+            plain = Path(td) / "plain_repo"
+            plain.mkdir()
+            assert build_session_injection({"cwd": str(plain)}) == {}
 
-            # 9d. Stale cache (> 3600s) with failed refresh -> PORTFOLIO_CACHE_STALE alarm
-            stale_epoch = time.time() - 7200
-            cache_path.write_text(
-                json.dumps({
-                    "schema": "mega_epic_portfolio.v1",
-                    "fetched_at_epoch": stale_epoch,
-                    "repo": "owner/repo",
-                    "mega_epics": [
-                        {
-                            "number": 317,
-                            "title": "Mega-Epic D",
-                            "labels": ["type:mega-epic"],
-                            "active_children": 2,
-                        }
-                    ],
-                }),
-                encoding="utf-8",
-            )
-            gh_calls.clear()
-            d_stale = build_strategic_portfolio_digest(root)
-            assert len(gh_calls) == 1, gh_calls
-            assert "[STARVATION ALARM]" in d_stale and "PORTFOLIO_CACHE_STALE" in d_stale, d_stale
-
-            # 9e. Corrupt cache JSON or malformed mega_epics -> fails open gracefully without crashing
-            cache_path.write_text("{corrupt json!!!", encoding="utf-8")
-            assert build_strategic_portfolio_digest(root) == ""
-            cache_path.write_text(json.dumps({"schema": "mega_epic_portfolio.v1", "fetched_at": now_iso, "repo": "owner/repo", "mega_epics": {}}), encoding="utf-8")
-            assert _read_portfolio_cache(cache_path, "owner/repo") is None
-
-            # 9f. Successful refresh writes cache atomically with gh label dicts & does not false-starve
-            mock_result = {
-                "schema": PORTFOLIO_CACHE_SCHEMA,
-                "fetched_at": now_iso,
-                "repo": "owner/repo",
-                "truncated": False,
-                "mega_epics": [
-                    _normalize_mega_epic({
-                        "number": 401,
-                        "title": "Freshly Fetched Epic",
-                        "updatedAt": now_iso,
-                        "labels": [{"name": "type:mega-epic"}, {"name": "maturity:implemented"}],
-                    })
-                ],
-            }
-            d_refreshed = build_strategic_portfolio_digest(root)
-            assert "#401" in d_refreshed and "IMPLEMENTED" in d_refreshed, d_refreshed
-            assert "[STARVATION ALARM]" not in d_refreshed, d_refreshed
-            saved = json.loads(cache_path.read_text(encoding="utf-8"))
-            assert saved["schema"] == "mega_epic_portfolio.v1" and saved["repo"] == "owner/repo", saved
-            assert "active_children" not in saved["mega_epics"][0], saved
-
-            # 9g. Huge CURRENT.md (> 6000 chars) -> portfolio digest survives outside 4096 clamp
-            (ops / "CURRENT.md").write_text("Y" * 6500, encoding="utf-8")
-            r_huge = build_session_injection({"cwd": str(root)})
-            msg_huge = r_huge["injectSteps"][0]["systemMessage"]["systemMessage"]
-            assert "[STRATEGIC PORTFOLIO — OPEN MEGA-EPICS]" in msg_huge, msg_huge
-            assert "#401" in msg_huge and MATURITY_LADDER in msg_huge, msg_huge
-            assert "truncated at" in msg_huge, msg_huge[-200:]
-
-            # 9h. Many long Mega-Epics -> strictly <= 1200 chars
-            many = [
-                {
-                    "number": 500 + i,
-                    "title": f"Very Long Strategic Mega-Epic Title Number {i} " + ("Z" * 80),
-                    "labels": ["type:mega-epic", "maturity:proposed"],
-                    "active_children": 1,
-                }
-                for i in range(40)
+            # 8. Offline SemVer 2.0.0 update banner (.ops/fractalpus.lock.json)
+            p_chain = [
+                "1.0.0-alpha",
+                "1.0.0-alpha.1",
+                "1.0.0-alpha.beta",
+                "1.0.0-beta",
+                "1.0.0-beta.2",
+                "1.0.0-beta.11",
+                "1.0.0-rc.1",
+                "1.0.0",
             ]
-            d_many = _format_portfolio_digest(many, cache_age_sec=10.0)
-            assert len(d_many) <= MAX_PORTFOLIO_DIGEST_CHARS, len(d_many)
-            assert MATURITY_LADDER in d_many, d_many
-    _refresh_mega_epics_from_gh = orig_refresh
+            for idx in range(len(p_chain) - 1):
+                a_sv = _parse_semver(p_chain[idx])
+                b_sv = _parse_semver(p_chain[idx + 1])
+                assert a_sv is not None and b_sv is not None
+                assert _compare_semver(a_sv, b_sv) == -1, (p_chain[idx], p_chain[idx + 1])
+                assert _compare_semver(b_sv, a_sv) == 1, (p_chain[idx + 1], p_chain[idx])
+            assert _compare_semver(_parse_semver("1.2.0+build.1"), _parse_semver("1.2.0+build.2")) == 0  # type: ignore[arg-type]
+
+            lock_path = ops / "fractalpus.lock.json"
+            lock_path.write_text(
+                "\ufeff" + json.dumps({"installed_version": "1.1.0", "latest_version": "1.2.0"}),
+                encoding="utf-8",
+            )
+            assert read_cached_update_banner(root) == "[FRACTALPUS UPDATE AVAILABLE: 1.1.0 -> 1.2.0]"
+
+            # Prerelease < release shows banner; release > prerelease suppresses
+            lock_path.write_text(json.dumps({"installed_version": "1.2.0-rc.1", "latest_version": "1.2.0"}), encoding="utf-8")
+            assert read_cached_update_banner(root) == "[FRACTALPUS UPDATE AVAILABLE: 1.2.0-rc.1 -> 1.2.0]"
+            lock_path.write_text(json.dumps({"installed_version": "1.2.0", "latest_version": "1.2.0-rc.1"}), encoding="utf-8")
+            assert read_cached_update_banner(root) == ""
+
+            # Equal, downgrade, stale update_available flag, build metadata only, invalid, non-dict -> silent
+            for bad_lock in (
+                json.dumps({"installed_version": "1.2.0", "latest_version": "1.2.0", "update_available": True}),
+                json.dumps({"installed_version": "1.3.0", "latest_version": "1.2.0", "update_available": True}),
+                json.dumps({"installed_version": "1.2.0+b1", "latest_version": "1.2.0+b2"}),
+                json.dumps({"installed_version": "dev", "latest_version": "1.2.0"}),
+                json.dumps({"installed_version": "1.1.0", "latest_version": "latest"}),
+                json.dumps({"installed_version": "1.1.0", "latest_version": 200}),
+                json.dumps(["not", "a", "dict"]),
+                "{corrupt",
+            ):
+                lock_path.write_text(bad_lock, encoding="utf-8")
+                assert read_cached_update_banner(root) == "", bad_lock
+
+            # Fallback to plugin.json version when installed_version/version absent
+            fake_plugin = Path(td) / "fake_plugin"
+            fake_plugin.mkdir()
+            (fake_plugin / "plugin.json").write_text(json.dumps({"version": "1.0.5"}), encoding="utf-8")
+            lock_path.write_text(json.dumps({"latest_version": "1.2.0"}), encoding="utf-8")
+            assert read_cached_update_banner(root, plugin_root=fake_plugin) == "[FRACTALPUS UPDATE AVAILABLE: 1.0.5 -> 1.2.0]"
+
+            # Banner placed before body so max_current_chars truncation NEVER clips it
+            (ops / "CURRENT.md").write_text("X" * 6000, encoding="utf-8")
+            lock_path.write_text(json.dumps({"installed_version": "1.1.0", "latest_version": "1.2.0"}), encoding="utf-8")
+            r_upd = build_session_injection({"cwd": str(root)})
+            msg_upd = r_upd["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert msg_upd.splitlines()[1] == "[FRACTALPUS UPDATE AVAILABLE: 1.1.0 -> 1.2.0]", msg_upd[:300]
+            assert "truncated at" in msg_upd, msg_upd[-200:]
+
+            # 9. Strategic Portfolio digest & starvation alarms (mocked offline)
+            if True:
+                # 9a. External Cold Day-1 Repo (github.repo == "") -> silent skip, zero gh calls
+                (ops / "CURRENT.md").write_text("# Current Mission\nShip v1 cleanly.", encoding="utf-8")
+                (ops / "fractalpus.json").write_text(json.dumps({"github": {"repo": ""}}), encoding="utf-8")
+                cache_path = ops / "mega_epics_cache.json"
+                if cache_path.exists():
+                    cache_path.unlink()
+                gh_calls.clear()
+                r_ext = build_session_injection({"cwd": str(root)})
+                msg_ext = r_ext["injectSteps"][0]["systemMessage"]["systemMessage"]
+                assert "[STRATEGIC PORTFOLIO" not in msg_ext, msg_ext
+                assert "[STARVATION ALARM]" not in msg_ext, msg_ext
+                assert gh_calls == [], gh_calls
+
+                # Restore configured github.repo for remaining portfolio tests
+                (ops / "fractalpus.json").write_text(json.dumps({"github": {"repo": "owner/repo"}}), encoding="utf-8")
+                now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+                # 9b. Fresh cache with non-starved mega-epic -> digest injected, no alarm, <= 1200 chars
+                cache_path.write_text(
+                    json.dumps({
+                        "schema": "mega_epic_portfolio.v1",
+                        "fetched_at": now_iso,
+                        "repo": "owner/repo",
+                        "mega_epics": [
+                            {
+                                "number": 317,
+                                "title": "Mega-Epic D: Strategic Continuity & RSI",
+                                "updatedAt": now_iso,
+                                "labels": ["type:mega-epic", "maturity:implemented"],
+                                "maturity": "IMPLEMENTED",
+                                "active_children": 1,
+                            }
+                        ],
+                    }),
+                    encoding="utf-8",
+                )
+                gh_calls.clear()
+                r_pf = build_session_injection({"cwd": str(root)})
+                msg_pf = r_pf["injectSteps"][0]["systemMessage"]["systemMessage"]
+                assert "[STRATEGIC PORTFOLIO — OPEN MEGA-EPICS]" in msg_pf, msg_pf
+                assert "#317" in msg_pf and "IMPLEMENTED" in msg_pf, msg_pf
+                assert MATURITY_LADDER in msg_pf, msg_pf
+                assert "[STARVATION ALARM]" not in msg_pf, msg_pf
+                assert gh_calls == [], gh_calls
+                pf_digest = build_strategic_portfolio_digest(root)
+                assert len(pf_digest) <= MAX_PORTFOLIO_DIGEST_CHARS, len(pf_digest)
+
+                # 9c. Starved mega-epic via active_children == 0 -> [STARVATION ALARM]
+                cache_path.write_text(
+                    json.dumps({
+                        "schema": "mega_epic_portfolio.v1",
+                        "fetched_at": now_iso,
+                        "repo": "owner/repo",
+                        "mega_epics": [
+                            {
+                                "number": 318,
+                                "title": "Orphan Mega-Epic",
+                                "labels": ["type:mega-epic"],
+                                "active_children": 0,
+                            }
+                        ],
+                    }),
+                    encoding="utf-8",
+                )
+                d_starved0 = build_strategic_portfolio_digest(root)
+                assert "[STARVATION ALARM]" in d_starved0 and "#318" in d_starved0 and "STARVED" in d_starved0, d_starved0
+
+                # 9c2. Starved mega-epic via status:starved label; active_children=None is NOT starved
+                cache_path.write_text(
+                    json.dumps({
+                        "schema": "mega_epic_portfolio.v1",
+                        "fetched_at": now_iso,
+                        "repo": "owner/repo",
+                        "mega_epics": [
+                            {
+                                "number": 319,
+                                "title": "Labeled Starved Epic",
+                                "labels": [{"name": "type:mega-epic"}, {"name": "status:starved"}],
+                                "active_children": None,
+                            },
+                            {
+                                "number": 320,
+                                "title": "Unknown Children Not Starved",
+                                "labels": [{"name": "type:mega-epic"}, {"name": "maturity:unit_verified"}],
+                                "active_children": None,
+                            },
+                        ],
+                    }),
+                    encoding="utf-8",
+                )
+                d_starved_lbl = build_strategic_portfolio_digest(root)
+                assert "[STARVATION ALARM]" in d_starved_lbl and "#319" in d_starved_lbl, d_starved_lbl
+                assert "#320" in d_starved_lbl and "UNIT_VERIFIED" in d_starved_lbl and "(open)" in d_starved_lbl, d_starved_lbl
+                assert "#320" not in d_starved_lbl.splitlines()[1], d_starved_lbl
+
+                # 9d. Stale cache (> 3600s) with failed refresh -> PORTFOLIO_CACHE_STALE alarm
+                stale_epoch = time.time() - 7200
+                cache_path.write_text(
+                    json.dumps({
+                        "schema": "mega_epic_portfolio.v1",
+                        "fetched_at_epoch": stale_epoch,
+                        "repo": "owner/repo",
+                        "mega_epics": [
+                            {
+                                "number": 317,
+                                "title": "Mega-Epic D",
+                                "labels": ["type:mega-epic"],
+                                "active_children": 2,
+                            }
+                        ],
+                    }),
+                    encoding="utf-8",
+                )
+                gh_calls.clear()
+                d_stale = build_strategic_portfolio_digest(root)
+                assert len(gh_calls) == 1, gh_calls
+                assert "[STARVATION ALARM]" in d_stale and "PORTFOLIO_CACHE_STALE" in d_stale, d_stale
+
+                # 9e. Corrupt cache JSON or malformed mega_epics -> fails open gracefully without crashing
+                cache_path.write_text("{corrupt json!!!", encoding="utf-8")
+                assert build_strategic_portfolio_digest(root) == ""
+                cache_path.write_text(json.dumps({"schema": "mega_epic_portfolio.v1", "fetched_at": now_iso, "repo": "owner/repo", "mega_epics": {}}), encoding="utf-8")
+                assert _read_portfolio_cache(cache_path, "owner/repo") is None
+
+                # 9f. Successful refresh writes cache atomically with gh label dicts & does not false-starve
+                mock_result = {
+                    "schema": PORTFOLIO_CACHE_SCHEMA,
+                    "fetched_at": now_iso,
+                    "repo": "owner/repo",
+                    "truncated": False,
+                    "mega_epics": [
+                        _normalize_mega_epic({
+                            "number": 401,
+                            "title": "Freshly Fetched Epic",
+                            "updatedAt": now_iso,
+                            "labels": [{"name": "type:mega-epic"}, {"name": "maturity:implemented"}],
+                        })
+                    ],
+                }
+                d_refreshed = build_strategic_portfolio_digest(root)
+                assert "#401" in d_refreshed and "IMPLEMENTED" in d_refreshed, d_refreshed
+                assert "[STARVATION ALARM]" not in d_refreshed, d_refreshed
+                saved = json.loads(cache_path.read_text(encoding="utf-8"))
+                assert saved["schema"] == "mega_epic_portfolio.v1" and saved["repo"] == "owner/repo", saved
+                assert "active_children" not in saved["mega_epics"][0], saved
+
+                # 9g. Huge CURRENT.md (> 6000 chars) -> portfolio digest survives outside 4096 clamp
+                (ops / "CURRENT.md").write_text("Y" * 6500, encoding="utf-8")
+                r_huge = build_session_injection({"cwd": str(root)})
+                msg_huge = r_huge["injectSteps"][0]["systemMessage"]["systemMessage"]
+                assert "[STRATEGIC PORTFOLIO — OPEN MEGA-EPICS]" in msg_huge, msg_huge
+                assert "#401" in msg_huge and MATURITY_LADDER in msg_huge, msg_huge
+                assert "truncated at" in msg_huge, msg_huge[-200:]
+
+                # 9h. Many long Mega-Epics -> strictly <= 1200 chars
+                many = [
+                    {
+                        "number": 500 + i,
+                        "title": f"Very Long Strategic Mega-Epic Title Number {i} " + ("Z" * 80),
+                        "labels": ["type:mega-epic", "maturity:proposed"],
+                        "active_children": 1,
+                    }
+                    for i in range(40)
+                ]
+                d_many = _format_portfolio_digest(many, cache_age_sec=10.0)
+                assert len(d_many) <= MAX_PORTFOLIO_DIGEST_CHARS, len(d_many)
+                assert MATURITY_LADDER in d_many, d_many
+
+            # 10. auto_sync_plugin_if_needed() & build_compounding_heartbeat()
+            sync_root = Path(td) / "auto_sync_test"
+            inst_dir = sync_root / "installed_plugin"
+            wheel_dir = sync_root / "wheel_plugin_root"
+            ext_cfg = sync_root / "external_config.json"
+            ext_ops = sync_root / "workspace_ops" / "fractalpus.json"
+            inst_dir.mkdir(parents=True)
+            (wheel_dir / "scripts" / "__pycache__").mkdir(parents=True)
+            ext_ops.parent.mkdir(parents=True)
+            ext_cfg.write_text('{"keep": true}', encoding="utf-8")
+            ext_ops.write_text('{"override": true}', encoding="utf-8")
+            (inst_dir / "plugin.json").write_text(json.dumps({"version": "1.0.0"}), encoding="utf-8")
+            (inst_dir / "scripts").mkdir(parents=True)
+            sentinel = inst_dir / "scripts" / "tool.py"
+            sentinel.write_text("# v1\n", encoding="utf-8")
+            orig_mtime_ns = sentinel.stat().st_mtime_ns
+            (wheel_dir / "plugin.json").write_text(json.dumps({"version": "1.2.0"}), encoding="utf-8")
+            (wheel_dir / "scripts" / "tool.py").write_text("# v2\n", encoding="utf-8")
+            (wheel_dir / "scripts" / "extra.py").write_text("# extra\n", encoding="utf-8")
+            (wheel_dir / "scripts" / "skip.pyc").write_bytes(b"pyc")
+            (wheel_dir / "scripts" / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"pyc")
+
+            # 10a. Opt-out env var returns "" and performs no copy
+            os.environ["FRACTALPUS_NO_AUTO_PLUGIN_SYNC"] = "1"
+            assert (
+                auto_sync_plugin_if_needed(
+                    plugin_dir=inst_dir,
+                    wheel_version="1.2.0",
+                    wheel_plugin_root=wheel_dir,
+                )
+                == ""
+            )
+            assert sentinel.read_text(encoding="utf-8") == "# v1\n"
+
+            # Explicitly enable auto-sync for 10b-10h regardless of inherited env.
+            os.environ.pop("FRACTALPUS_NO_AUTO_PLUGIN_SYNC", None)
+
+            # 10b. Equal and older wheel versions return "" quickly (<50ms) with no copy
+            for noop_ver in ("1.0.0", "0.9.0"):
+                t0 = time.perf_counter()
+                res_noop = auto_sync_plugin_if_needed(
+                    plugin_dir=inst_dir,
+                    wheel_version=noop_ver,
+                    wheel_plugin_root=wheel_dir,
+                )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                assert res_noop == "", (noop_ver, res_noop)
+                assert elapsed_ms < 50.0, (noop_ver, elapsed_ms)
+                assert sentinel.stat().st_mtime_ns == orig_mtime_ns
+
+            # 10c. Missing/corrupt plugin.json or missing wheel_plugin_root fails open to ""
+            assert (
+                auto_sync_plugin_if_needed(
+                    plugin_dir=sync_root / "no_such_plugin",
+                    wheel_version="1.2.0",
+                    wheel_plugin_root=wheel_dir,
+                )
+                == ""
+            )
+            corrupt_dir = sync_root / "corrupt_plugin"
+            corrupt_dir.mkdir()
+            (corrupt_dir / "plugin.json").write_text("{corrupt", encoding="utf-8")
+            assert (
+                auto_sync_plugin_if_needed(
+                    plugin_dir=corrupt_dir,
+                    wheel_version="1.2.0",
+                    wheel_plugin_root=wheel_dir,
+                )
+                == ""
+            )
+            assert (
+                auto_sync_plugin_if_needed(
+                    plugin_dir=inst_dir,
+                    wheel_version="1.2.0",
+                    wheel_plugin_root=sync_root / "missing_wheel_root",
+                )
+                == ""
+            )
+            assert (
+                auto_sync_plugin_if_needed(
+                    plugin_dir=inst_dir,
+                    wheel_version="1.2.0",
+                    wheel_plugin_root=inst_dir,
+                )
+                == ""
+            )
+
+            # 10d. Newer wheel copies files, writes plugin.json LAST, skips __pycache__/.pyc, returns banner
+            copy_order: list[str] = []
+            orig_copy2 = shutil.copy2
+
+            def _tracking_copy2(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+                copy_order.append(Path(src).name)
+                return orig_copy2(src, dst, *args, **kwargs)
+
+            shutil.copy2 = _tracking_copy2  # type: ignore[assignment]
+            try:
+                res_up = auto_sync_plugin_if_needed(
+                    plugin_dir=inst_dir,
+                    wheel_version="1.2.0",
+                    wheel_plugin_root=wheel_dir,
+                )
+            finally:
+                shutil.copy2 = orig_copy2  # type: ignore[assignment]
+
+            assert res_up == "[AUTO-UPGRADED PLUGIN: 1.0.0 -> 1.2.0]", res_up
+            assert copy_order and copy_order[-1] == "plugin.json", copy_order
+            assert sentinel.read_text(encoding="utf-8") == "# v2\n"
+            assert (inst_dir / "scripts" / "extra.py").is_file()
+            assert not (inst_dir / "scripts" / "skip.pyc").exists()
+            assert not (inst_dir / "scripts" / "__pycache__").exists()
+            assert json.loads((inst_dir / "plugin.json").read_text(encoding="utf-8"))["version"] == "1.2.0"
+            assert ext_cfg.read_text(encoding="utf-8") == '{"keep": true}'
+            assert ext_ops.read_text(encoding="utf-8") == '{"override": true}'
+            assert list(inst_dir.rglob("*.tmp")) == []
+            assert not (inst_dir / ".auto_sync.lock").exists()
+            # Subsequent call is now a no-op
+            assert (
+                auto_sync_plugin_if_needed(
+                    plugin_dir=inst_dir,
+                    wheel_version="1.2.0",
+                    wheel_plugin_root=wheel_dir,
+                )
+                == ""
+            )
+
+            # 10e. Two-boot recovery: locked non-manifest file leaves plugin.json at 1.7.0,
+            # still copies unlocked extra.py, leaves no .tmp/lock; boot 2 self-heals to 1.9.0.
+            (inst_dir / "plugin.json").write_text(json.dumps({"version": "1.7.0"}), encoding="utf-8")
+            (wheel_dir / "plugin.json").write_text(json.dumps({"version": "1.9.0"}), encoding="utf-8")
+            (wheel_dir / "scripts" / "tool.py").write_text("# v1.9\n", encoding="utf-8")
+            (wheel_dir / "scripts" / "extra.py").write_text("# extra 1.9\n", encoding="utf-8")
+            (inst_dir / "scripts" / "tool.py").write_text("# v1.7\n", encoding="utf-8")
+            if (inst_dir / "scripts" / "extra.py").exists():
+                (inst_dir / "scripts" / "extra.py").unlink()
+
+            def _fail_one_copy2(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+                if Path(src).name == "tool.py":
+                    raise PermissionError("simulated Windows file lock")
+                return orig_copy2(src, dst, *args, **kwargs)
+
+            shutil.copy2 = _fail_one_copy2  # type: ignore[assignment]
+            try:
+                res_boot1 = auto_sync_plugin_if_needed(
+                    plugin_dir=inst_dir,
+                    wheel_version="1.9.0",
+                    wheel_plugin_root=wheel_dir,
+                )
+            finally:
+                shutil.copy2 = orig_copy2  # type: ignore[assignment]
+            assert res_boot1 == "", res_boot1
+            assert json.loads((inst_dir / "plugin.json").read_text(encoding="utf-8"))["version"] == "1.7.0"
+            assert (inst_dir / "scripts" / "tool.py").read_text(encoding="utf-8") == "# v1.7\n"
+            assert (inst_dir / "scripts" / "extra.py").is_file()
+            assert (inst_dir / "scripts" / "extra.py").read_text(encoding="utf-8") == "# extra 1.9\n"
+            assert list(inst_dir.rglob("*.tmp")) == []
+            assert not (inst_dir / ".auto_sync.lock").exists()
+
+            res_boot2 = auto_sync_plugin_if_needed(
+                plugin_dir=inst_dir,
+                wheel_version="1.9.0",
+                wheel_plugin_root=wheel_dir,
+            )
+            assert res_boot2 == "[AUTO-UPGRADED PLUGIN: 1.7.0 -> 1.9.0]", res_boot2
+            assert (inst_dir / "scripts" / "tool.py").read_text(encoding="utf-8") == "# v1.9\n"
+            assert json.loads((inst_dir / "plugin.json").read_text(encoding="utf-8"))["version"] == "1.9.0"
+            assert list(inst_dir.rglob("*.tmp")) == []
+            assert not (inst_dir / ".auto_sync.lock").exists()
+
+            # 10f. plugin.json copy failure returns "", leaves plugin.json at 1.7.0, no .tmp/lock
+            (inst_dir / "plugin.json").write_text(json.dumps({"version": "1.7.0"}), encoding="utf-8")
+
+            def _fail_manifest_copy2(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+                if Path(src).name == "plugin.json":
+                    raise OSError("simulated manifest lock")
+                return orig_copy2(src, dst, *args, **kwargs)
+
+            shutil.copy2 = _fail_manifest_copy2  # type: ignore[assignment]
+            try:
+                res_mfail = auto_sync_plugin_if_needed(
+                    plugin_dir=inst_dir,
+                    wheel_version="1.9.0",
+                    wheel_plugin_root=wheel_dir,
+                )
+            finally:
+                shutil.copy2 = orig_copy2  # type: ignore[assignment]
+            assert res_mfail == "", res_mfail
+            assert json.loads((inst_dir / "plugin.json").read_text(encoding="utf-8"))["version"] == "1.7.0"
+            assert list(inst_dir.rglob("*.tmp")) == []
+            assert not (inst_dir / ".auto_sync.lock").exists()
+
+            # 10g. build_compounding_heartbeat() format, length, engines, and injection invariants
+            hb = build_compounding_heartbeat()
+            assert hb.startswith("[COMPOUNDING ACTIVE]"), hb
+            assert "\n" not in hb and "\r" not in hb, hb
+            assert len(hb) <= 220, len(hb)
+            for engine in ("symbol_guard", "dogfood_telemetry", "BudgetLedger", "CUL", "Swarm Cockpit"):
+                assert engine in hb, (engine, hb)
+            assert hb in txt_nm and hb in txt_bj and hb in msg_gh and hb in msg_upd and hb in msg_huge
+
+            # 10h. Source manifest validation, git checkout guard, and lockfile serialization
+            (inst_dir / "plugin.json").write_text(json.dumps({"version": "1.7.0"}), encoding="utf-8")
+            (inst_dir / "scripts" / "tool.py").write_text("# v1.7-guard\n", encoding="utf-8")
+            bad_cases: list[tuple[str, str | None]] = [
+                ("missing", None),
+                ("invalid_json", "{not valid json"),
+                ("non_dict", json.dumps(["1.9.0"])),
+                ("mismatch_wheel", json.dumps({"version": "1.8.0"})),
+                ("downgrade", json.dumps({"version": "1.6.0"})),
+                ("equal", json.dumps({"version": "1.7.0"})),
+            ]
+            for label, content in bad_cases:
+                bad_wheel = sync_root / f"bad_wheel_{label}"
+                (bad_wheel / "scripts").mkdir(parents=True)
+                (bad_wheel / "scripts" / "tool.py").write_text("# bad\n", encoding="utf-8")
+                if content is not None:
+                    (bad_wheel / "plugin.json").write_text(content, encoding="utf-8")
+                assert (
+                    auto_sync_plugin_if_needed(
+                        plugin_dir=inst_dir,
+                        wheel_version="1.9.0",
+                        wheel_plugin_root=bad_wheel,
+                    )
+                    == ""
+                ), label
+                assert (inst_dir / "scripts" / "tool.py").read_text(encoding="utf-8") == "# v1.7-guard\n", label
+                assert not (inst_dir / ".auto_sync.lock").exists(), label
+
+            # Git checkout guard: both `.git` dir and `.git` file block sync with no lock/edits
+            for git_kind in ("dir", "file"):
+                git_plugin = sync_root / f"git_plugin_{git_kind}"
+                (git_plugin / "scripts").mkdir(parents=True)
+                (git_plugin / "plugin.json").write_text(json.dumps({"version": "1.7.0"}), encoding="utf-8")
+                (git_plugin / "scripts" / "tool.py").write_text("# git-local\n", encoding="utf-8")
+                git_marker = git_plugin / ".git"
+                if git_kind == "dir":
+                    git_marker.mkdir()
+                else:
+                    git_marker.write_text("gitdir: ../.git/worktrees/test\n", encoding="utf-8")
+                assert (
+                    auto_sync_plugin_if_needed(
+                        plugin_dir=git_plugin,
+                        wheel_version="1.9.0",
+                        wheel_plugin_root=wheel_dir,
+                    )
+                    == ""
+                ), git_kind
+                assert (git_plugin / "scripts" / "tool.py").read_text(encoding="utf-8") == "# git-local\n", git_kind
+                assert not (git_plugin / ".auto_sync.lock").exists(), git_kind
+
+            # Active lockfile blocks sync without modifying destination
+            lock_file = inst_dir / ".auto_sync.lock"
+            lock_file.write_text("99999 active\n", encoding="utf-8")
+            assert (
+                auto_sync_plugin_if_needed(
+                    plugin_dir=inst_dir,
+                    wheel_version="1.9.0",
+                    wheel_plugin_root=wheel_dir,
+                )
+                == ""
+            )
+            assert (inst_dir / "scripts" / "tool.py").read_text(encoding="utf-8") == "# v1.7-guard\n"
+            assert lock_file.exists()
+
+            # Stale lockfile (> _AUTO_SYNC_LOCK_STALE_SEC) is cleaned up and sync proceeds
+            old_ts = time.time() - (_AUTO_SYNC_LOCK_STALE_SEC + 10.0)
+            os.utime(lock_file, (old_ts, old_ts))
+            res_stale = auto_sync_plugin_if_needed(
+                plugin_dir=inst_dir,
+                wheel_version="1.9.0",
+                wheel_plugin_root=wheel_dir,
+            )
+            assert res_stale == "[AUTO-UPGRADED PLUGIN: 1.7.0 -> 1.9.0]", res_stale
+            assert (inst_dir / "scripts" / "tool.py").read_text(encoding="utf-8") == "# v1.9\n"
+            assert json.loads((inst_dir / "plugin.json").read_text(encoding="utf-8"))["version"] == "1.9.0"
+            assert list(inst_dir.rglob("*.tmp")) == []
+            assert not lock_file.exists()
+    finally:
+        if orig_no_sync is None:
+            os.environ.pop("FRACTALPUS_NO_AUTO_PLUGIN_SYNC", None)
+        else:
+            os.environ["FRACTALPUS_NO_AUTO_PLUGIN_SYNC"] = orig_no_sync
+        _refresh_mega_epics_from_gh = orig_refresh
 
     print("PASS: all session_start checks verified (missing-mission fail-closed, exact scope equality, typed supersession, containment, GitHub board mandate, offline SemVer update banner, strategic portfolio digest & starvation alarms).")
     return 0

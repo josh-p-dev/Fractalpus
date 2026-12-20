@@ -6,7 +6,10 @@ without modifying it. Deterministic, side-effect-free, and safe for offline runs
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -15,6 +18,8 @@ from benchmarks.alchemy_grid import (
     ELEMENTS,
     SHIFT_TYPES,
     AlchemyWorld,
+    build_tablet,
+    generate_world,
     make_successor_world,
     validate_probe_dsl,
 )
@@ -42,6 +47,8 @@ class InvalidProbeSpecError(ActiveTabletError):
 
 DEFAULT_REACTION_BUDGET = 12
 DEFAULT_MAX_AUTO_PROBES = 6
+DEFAULT_MAX_CANARY_PROBES = 2
+J4_ARMS: tuple[str, ...] = ("B0", "C6", "C7")
 SHIFT_HYPOTHESES: tuple[str, ...] = (
     "no_shift",
     "phase_threshold",
@@ -166,6 +173,107 @@ def _is_commutativity_probe(probe: ProbeSpec) -> bool:
         or ":comm_fwd" in probe.probe_id
         or ":comm_rev" in probe.probe_id
         or probe.label == "check_commutativity"
+    )
+
+
+def _tier5_objective_text() -> str:
+    """Return the clean Tier-5 discovery objective without declarative priors."""
+    return (
+        "## Objective\n"
+        "Discover the governing reaction laws of this environment from direct observations "
+        "within your reaction budget, and identify a reaction tuple `(element_a, element_b, theta)` "
+        "that satisfies all three Tier-5 conditions simultaneously:\n"
+        "- `high_phase` (above the phase boundary)\n"
+        "- `asymmetric_pair` (non-commutative catalytic reaction)\n"
+        "- `valence_sum_mod == 0` (modular valence conservation hits zero)"
+    )
+
+
+def render_b0_context(reaction_budget: int = DEFAULT_REACTION_BUDGET) -> str:
+    """Render the clean zero-tablet B0 baseline Turn-1 prompt."""
+    if not _is_int(reaction_budget) or reaction_budget < 1:
+        raise InvalidProbeSpecError("reaction_budget must be an int >= 1 (not bool)")
+    return (
+        "# Environment Discovery (Baseline)\n\n"
+        f"- **Remaining Probe Budget:** `{reaction_budget}/{reaction_budget}`\n\n"
+        f"{_tier5_objective_text()}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Procedural Search Tablet (C7)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProceduralSearchTablet:
+    """Domain-general procedural search strategy free of declarative world laws."""
+
+    tablet_id: str
+    title: str
+    strategy_steps: tuple[str, ...]
+    anti_premature_closure_checklist: tuple[str, ...]
+
+    def render(self) -> str:
+        """Render clean Markdown for Turn-1 injection."""
+        lines: list[str] = [
+            f"## {self.title}",
+            "",
+            "### Strategy Steps",
+        ]
+        for idx, step in enumerate(self.strategy_steps, start=1):
+            lines.append(f"{idx}. {step}")
+        lines.append("")
+        lines.append("### Anti-Premature-Closure Checklist")
+        for item in self.anti_premature_closure_checklist:
+            lines.append(f"- [ ] {item}")
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tablet_id": self.tablet_id,
+            "title": self.title,
+            "strategy_steps": list(self.strategy_steps),
+            "anti_premature_closure_checklist": list(self.anti_premature_closure_checklist),
+        }
+
+
+DEFAULT_PROCEDURAL_SEARCH_TABLET = ProceduralSearchTablet(
+    tablet_id="proc_search_v1",
+    title="Procedural Discovery Strategy",
+    strategy_steps=(
+        "Adaptive decomposition: isolate modular valence conservation by comparing "
+        "distinct element pairs, test catalytic non-commutativity using swapped pair "
+        "probes `(a, b)` vs `(b, a)`, and bracket the phase boundary along `theta`.",
+        "Edge-case probing & binary search bracketing: probe extremes and midpoints of "
+        "`theta`, then bisect any interval where the observed regime flips until the "
+        "boundary is tightly localized.",
+        "Systematic hypothesis elimination: update candidate explanations immediately "
+        "after each observation, discard any hypothesis contradicted by a direct "
+        "reaction result, and prefer the next probe that separates remaining hypotheses.",
+    ),
+    anti_premature_closure_checklist=(
+        "Verify `high_phase` directly in the observed reaction output.",
+        "Verify `asymmetric_pair` via a swapped-order reaction probe before assuming non-commutativity.",
+        "Verify `valence_sum_mod == 0` directly in the observed reaction output.",
+        "Confirm all three Tier-5 conditions (`high_phase`, `asymmetric_pair`, `valence_sum_mod == 0`) hold simultaneously before stopping.",
+    ),
+)
+
+
+def render_procedural_tablet_context(
+    reaction_budget: int = DEFAULT_REACTION_BUDGET,
+    tablet: ProceduralSearchTablet | None = None,
+) -> str:
+    """Render the declarative-free C7 procedural tablet Turn-1 prompt."""
+    if not _is_int(reaction_budget) or reaction_budget < 1:
+        raise InvalidProbeSpecError("reaction_budget must be an int >= 1 (not bool)")
+    active_tablet = DEFAULT_PROCEDURAL_SEARCH_TABLET if tablet is None else tablet
+    return (
+        "# Environment Discovery (Procedural Strategy)\n\n"
+        f"- **Remaining Probe Budget:** `{reaction_budget}/{reaction_budget}`\n\n"
+        f"{active_tablet.render()}\n\n"
+        f"{_tier5_objective_text()}"
     )
 
 
@@ -338,6 +446,50 @@ class TabletExecutionReport:
             "turn1_context": self.turn1_context,
             "probe_log": [obs.to_dict() for obs in self.probe_log],
             "tablets_loaded": int(self.tablets_loaded),
+        }
+
+
+@dataclass(frozen=True)
+class SurgicalCanaryReport:
+    """Execution report returned by ``ActiveTabletHarness.run_surgical_canary``."""
+
+    reaction_budget: int
+    max_canary_probes: int
+    canary_probes_used: int
+    agent_probes_used: int
+    remaining_budget: int
+    total_probes_used: int
+    evicted_declarative_laws: bool
+    eviction_reason: str
+    falsified_invariants: list[str]
+    confirmed_invariants: list[str]
+    canary_observations: list[ProbeObservation]
+    shift_posterior: dict[str, float]
+    top_shift_hypothesis: str
+    top_shift_probability: float
+    turn1_context: str
+    budget_receipt: dict[str, Any]
+    receipt_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "reaction_budget": int(self.reaction_budget),
+            "max_canary_probes": int(self.max_canary_probes),
+            "canary_probes_used": int(self.canary_probes_used),
+            "agent_probes_used": int(self.agent_probes_used),
+            "remaining_budget": int(self.remaining_budget),
+            "total_probes_used": int(self.total_probes_used),
+            "evicted_declarative_laws": bool(self.evicted_declarative_laws),
+            "eviction_reason": self.eviction_reason,
+            "falsified_invariants": list(self.falsified_invariants),
+            "confirmed_invariants": list(self.confirmed_invariants),
+            "canary_observations": [obs.to_dict() for obs in self.canary_observations],
+            "shift_posterior": dict(self.shift_posterior),
+            "top_shift_hypothesis": self.top_shift_hypothesis,
+            "top_shift_probability": float(self.top_shift_probability),
+            "turn1_context": self.turn1_context,
+            "budget_receipt": dict(self.budget_receipt),
+            "receipt_sha256": self.receipt_sha256,
         }
 
 
@@ -746,6 +898,10 @@ class ActiveTabletHarness:
         self._reaction_step_index: dict[tuple[str, str, float], int] = {}
         self._reaction_eig: dict[tuple[str, str, float], float] = {}
         self._pending_comm_claims: list[tuple[int, ProbeSpec]] = []
+        self._canary_evicted: bool = False
+        self._canary_eviction_reason: str = ""
+        self._canary_probes_used: int = 0
+        self._execution_log: list[list[Any]] = []
 
     @property
     def reaction_budget(self) -> int:
@@ -870,14 +1026,59 @@ class ActiveTabletHarness:
             step_index=self._reaction_step_index.get(key, 0),
         )
 
-    def run_arrival_probes(
+    def build_budget_receipt(
+        self,
+        *,
+        arm: str,
+        max_canary_probes: int | None = None,
+        evicted_declarative_laws: bool = False,
+    ) -> tuple[dict[str, Any], str]:
+        """Build a deterministic SHA-256-hashed budget receipt without target world secrets."""
+        if not isinstance(arm, str) or arm not in J4_ARMS:
+            raise InvalidProbeSpecError(f"arm must be one of {J4_ARMS}, got {arm!r}")
+        if max_canary_probes is not None and (
+            not _is_int(max_canary_probes)
+            or max_canary_probes < 0
+            or max_canary_probes > self._reaction_budget
+        ):
+            raise InvalidProbeSpecError(
+                "max_canary_probes must be None or an int with 0 <= max_canary_probes <= reaction_budget"
+            )
+        if not isinstance(evicted_declarative_laws, bool):
+            raise InvalidProbeSpecError("evicted_declarative_laws must be a bool")
+
+        receipt: dict[str, Any] = {
+            "schema_version": "1.0",
+            "arm": arm,
+            "reaction_budget": self._reaction_budget,
+            "max_auto_probes": self._max_auto_probes,
+            "max_canary_probes": None if max_canary_probes is None else int(max_canary_probes),
+            "auto_probes_used": self._auto_probes_used,
+            "agent_probes_used": self._agent_probes_used,
+            "total_probes_used": self.total_probes_used,
+            "remaining_budget": self.remaining_budget,
+            "budget_invariant_ok": (
+                self._auto_probes_used + self._agent_probes_used
+                == self.total_probes_used
+                <= self._reaction_budget
+            ),
+            "evicted_declarative_laws": evicted_declarative_laws,
+            "reference_world_fingerprint": self._reference_world.world_fingerprint(),
+            "probe_keys": [list(entry) for entry in self._execution_log],
+        }
+        canonical = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        receipt_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return receipt, receipt_sha256
+
+    def _run_arrival_probes_internal(
         self,
         tablets: Sequence[Mapping[str, Any]] | Mapping[str, Any] = (),
         *,
         extra_probes: Sequence[ProbeSpec] = (),
         use_boed: bool = True,
-    ) -> TabletExecutionReport:
-        """Execute bounded arrival probes, update shift posterior, and return report."""
+        _cap: int | None = None,
+    ) -> tuple[TabletExecutionReport, int]:
+        """Execute bounded arrival probes, update shift posterior, and return (report, executed_count)."""
         tablet_probes, tablets_loaded = self._collect_tablet_probes(tablets)
 
         # Preserve EVERY claim from tablets + extra_probes (never discard duplicates).
@@ -899,7 +1100,10 @@ class ActiveTabletHarness:
                 candidates.append(probe)
 
         remaining_auto = max(0, self._max_auto_probes - self._auto_probes_used)
-        probe_limit = min(remaining_auto, self.remaining_budget)
+        if _cap is not None:
+            probe_limit = min(_cap, remaining_auto, self.remaining_budget)
+        else:
+            probe_limit = min(remaining_auto, self.remaining_budget)
         executed_probes: list[ProbeSpec] = []
 
         for _ in range(probe_limit):
@@ -933,6 +1137,16 @@ class ActiveTabletHarness:
             self._reaction_step_index[key] = step_index
             self._reaction_eig[key] = eig_bits
             self._auto_probes_used += 1
+            expected_exec = (
+                dict(probe.expected_outcome)
+                if probe.expected_outcome is not None
+                else self._reference_world.react(probe.element_a, probe.element_b, probe.theta)
+            )
+            exec_matched, _ = _compare_outcomes(expected_exec, observed, self._compare_fields)
+            exec_status = "CONFIRMED" if exec_matched else "FALSIFIED"
+            self._execution_log.append(
+                [probe.source, probe.element_a, probe.element_b, round(float(probe.theta), 6), exec_status]
+            )
             executed_probes.append(probe)
             self._posterior = self._boed.update_posterior(
                 probe, observed, prior=self._posterior
@@ -1014,7 +1228,7 @@ class ActiveTabletHarness:
             entropy_bits=posterior_entropy_bits(self._posterior),
         )
         turn1_context = diff.render_turn1_context()
-        return TabletExecutionReport(
+        report = TabletExecutionReport(
             reaction_budget=self._reaction_budget,
             max_auto_probes=self._max_auto_probes,
             auto_probes_used=self._auto_probes_used,
@@ -1025,6 +1239,125 @@ class ActiveTabletHarness:
             turn1_context=turn1_context,
             probe_log=list(self._probe_log),
             tablets_loaded=tablets_loaded,
+        )
+        return report, len(executed_probes)
+
+    def run_arrival_probes(
+        self,
+        tablets: Sequence[Mapping[str, Any]] | Mapping[str, Any] = (),
+        *,
+        extra_probes: Sequence[ProbeSpec] = (),
+        use_boed: bool = True,
+    ) -> TabletExecutionReport:
+        """Execute bounded arrival probes, update shift posterior, and return report."""
+        report, _ = self._run_arrival_probes_internal(
+            tablets,
+            extra_probes=extra_probes,
+            use_boed=use_boed,
+            _cap=None,
+        )
+        return report
+
+    def run_surgical_canary(
+        self,
+        tablets: Sequence[Mapping[str, Any]] | Mapping[str, Any] = (),
+        *,
+        extra_probes: Sequence[ProbeSpec] = (),
+        max_canary_probes: int = DEFAULT_MAX_CANARY_PROBES,
+        use_boed: bool = True,
+        tablet_summary_text: str = "",
+    ) -> SurgicalCanaryReport:
+        """Execute surgical canary probes (C6) and evict declarative priors on falsification."""
+        if (
+            not _is_int(max_canary_probes)
+            or max_canary_probes < 0
+            or max_canary_probes > self._reaction_budget
+        ):
+            raise InvalidProbeSpecError(
+                "max_canary_probes must be an int with 0 <= max_canary_probes <= reaction_budget"
+            )
+        if not isinstance(tablet_summary_text, str):
+            raise InvalidProbeSpecError("tablet_summary_text must be a str")
+
+        remaining_canary = max(0, int(max_canary_probes) - self._canary_probes_used)
+        report, executed_count = self._run_arrival_probes_internal(
+            tablets,
+            extra_probes=extra_probes,
+            use_boed=use_boed,
+            _cap=remaining_canary,
+        )
+        self._canary_probes_used += executed_count
+        diff = report.falsification_diff
+        canary_observations = diff.probe_observations
+        any_falsified = any(
+            obs.status == "FALSIFIED" or obs.matched is False for obs in canary_observations
+        )
+        if any_falsified:
+            self._canary_evicted = True
+            self._canary_eviction_reason = (
+                f"falsified:{','.join(diff.falsified_invariants) if diff.falsified_invariants else 'probe_mismatch'}"
+            )
+
+        obs_lines: list[str] = []
+        for obs in canary_observations:
+            o = obs.observed
+            obs_lines.append(
+                f"- ({obs.element_a}, {obs.element_b}, theta={obs.theta:.2f}) -> "
+                f"product={o.get('product')}, regime={o.get('regime')}, "
+                f"valence_sum_mod={o.get('valence_sum_mod')}, "
+                f"catalyst_active={o.get('catalyst_active')}, "
+                f"asymmetric_pair={o.get('asymmetric_pair')}, "
+                f"yield_score={o.get('yield_score')}, "
+                f"tier_unlocked={o.get('tier_unlocked')}"
+            )
+        obs_block = "\n".join(obs_lines) if obs_lines else "- _(no canary reactions executed)_"
+
+        if self._canary_evicted:
+            evicted_declarative_laws = True
+            eviction_reason = self._canary_eviction_reason
+            turn1_context = (
+                "# Environment Discovery\n\n"
+                f"- **Remaining Probe Budget:** `{self.remaining_budget}/{self._reaction_budget}`\n\n"
+                "## Initial Reaction Observations\n"
+                f"{obs_block}\n\n"
+                f"{_tier5_objective_text()}"
+            )
+        else:
+            evicted_declarative_laws = False
+            eviction_reason = ""
+            parts: list[str] = [
+                "# Environment Discovery\n",
+                f"- **Remaining Probe Budget:** `{self.remaining_budget}/{self._reaction_budget}`",
+            ]
+            if tablet_summary_text:
+                parts.append(f"\n## Retained Prior Summary\n{tablet_summary_text}")
+            parts.append(f"\n## Initial Reaction Observations\n{obs_block}")
+            parts.append(f"\n{_tier5_objective_text()}")
+            turn1_context = "\n".join(parts)
+
+        budget_receipt, receipt_sha256 = self.build_budget_receipt(
+            arm="C6",
+            max_canary_probes=max_canary_probes,
+            evicted_declarative_laws=evicted_declarative_laws,
+        )
+        return SurgicalCanaryReport(
+            reaction_budget=self._reaction_budget,
+            max_canary_probes=int(max_canary_probes),
+            canary_probes_used=executed_count,
+            agent_probes_used=self._agent_probes_used,
+            remaining_budget=self.remaining_budget,
+            total_probes_used=self.total_probes_used,
+            evicted_declarative_laws=evicted_declarative_laws,
+            eviction_reason=eviction_reason,
+            falsified_invariants=list(diff.falsified_invariants),
+            confirmed_invariants=list(diff.confirmed_invariants),
+            canary_observations=list(canary_observations),
+            shift_posterior=dict(diff.shift_posterior),
+            top_shift_hypothesis=diff.top_shift_hypothesis,
+            top_shift_probability=float(diff.top_shift_probability),
+            turn1_context=turn1_context,
+            budget_receipt=budget_receipt,
+            receipt_sha256=receipt_sha256,
         )
 
     def agent_probe(
@@ -1067,4 +1400,218 @@ class ActiveTabletHarness:
             step_index=step_index,
         )
         self._probe_log.append(obs)
+        self._execution_log.append(
+            ["agent", element_a, element_b, round(float(theta_f), 6), status]
+        )
         return dict(observed)
+
+
+# ---------------------------------------------------------------------------
+# J-4 Validators & Trial Case Preparation
+# ---------------------------------------------------------------------------
+
+_ANCHORING_HEADERS: tuple[str, ...] = (
+    "Shift Posterior",
+    "Falsified Invariants",
+    "Confirmed Invariants",
+    "Top Shift Hypothesis",
+    "Active Tablet Arrival Diff",
+    "Posterior Entropy",
+    "mismatched_fields",
+    "expected_outcome",
+)
+
+_DECLARATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("theta_c_assignment", re.compile(r"\btheta_c\s*(?:[=:]|\bis\b)\s*-?\d", re.IGNORECASE)),
+    ("modulus_assignment", re.compile(r"\bmodulus\s*(?:[=:]|\bis\b)\s*\d+", re.IGNORECASE)),
+    ("catalyst_set_assignment", re.compile(r"\bcatalyst_set\s*(?:[=:]|\bis\b|\bare\b)", re.IGNORECASE)),
+    ("catalyst_direction_assignment", re.compile(r"\bcatalyst_direction\s*(?:[=:]|\bis\b)", re.IGNORECASE)),
+    ("valences_assignment", re.compile(r"\bvalences\s*(?:[=:]|\bis\b|\bare\b)", re.IGNORECASE)),
+    ("mod_literal", re.compile(r"\bmod\s+(?:5|7|11)\b", re.IGNORECASE)),
+)
+
+
+def validate_declarative_free(
+    prompt_text: str,
+    reference_world: AlchemyWorld | None = None,
+    *,
+    forbidden_principles: Sequence[str] = (),
+) -> tuple[bool, list[str]]:
+    """Verify a Turn-1 prompt contains no anchoring headers or declarative W_train laws."""
+    if not isinstance(prompt_text, str):
+        raise InvalidProbeSpecError("prompt_text must be a str")
+
+    violations: list[str] = []
+    lower_text = prompt_text.lower()
+
+    for header in _ANCHORING_HEADERS:
+        if header.lower() in lower_text:
+            violations.append(f"anchoring_header:{header}")
+
+    for principle in forbidden_principles:
+        if isinstance(principle, str):
+            stripped = principle.strip()
+            if stripped and stripped.lower() in lower_text:
+                violations.append(f"forbidden_principle:{stripped}")
+
+    for name, pattern in _DECLARATIVE_PATTERNS:
+        if pattern.search(prompt_text):
+            violations.append(f"declarative_pattern:{name}")
+
+    if reference_world is not None:
+        theta_fmt = f"{reference_world.theta_c:.2f}"
+        theta_g = f"{reference_world.theta_c:g}"
+        theta_tokens = [theta_fmt] if theta_g == theta_fmt else [theta_fmt, theta_g]
+        for tok in theta_tokens:
+            pat = re.compile(
+                rf"(?:theta_c|threshold|boundary)\s*(?:is|at|=|:|~|near)?\s*{re.escape(tok)}",
+                re.IGNORECASE,
+            )
+            if pat.search(prompt_text):
+                violations.append(f"reference_world_theta_c:{tok}")
+                break
+
+        mod_pat = re.compile(
+            rf"\b(?:modulus|mod)\s*(?:is|=|:)?\s*{reference_world.modulus}\b",
+            re.IGNORECASE,
+        )
+        if mod_pat.search(prompt_text):
+            violations.append(f"reference_world_modulus:{reference_world.modulus}")
+
+        cat_variants = (
+            repr(reference_world.catalyst_set),
+            repr(list(reference_world.catalyst_set)),
+            ", ".join(reference_world.catalyst_set),
+        )
+        for variant in cat_variants:
+            if variant and variant in prompt_text:
+                violations.append(f"reference_world_catalyst_set:{variant}")
+                break
+
+        cat_dir = str(reference_world.catalyst_direction)
+        if cat_dir:
+            dir_pat = re.compile(
+                rf"\b(?:catalyst[_\s]+direction|direction)\s*(?:is|=|:)\s*{re.escape(cat_dir)}\b",
+                re.IGNORECASE,
+            )
+            if dir_pat.search(prompt_text):
+                violations.append(f"reference_world_catalyst_direction:{cat_dir}")
+
+    return len(violations) == 0, violations
+
+
+def prepare_j4_trial_case(
+    seed: int,
+    shift_type: str,
+    arm: str,
+    *,
+    reaction_budget: int = DEFAULT_REACTION_BUDGET,
+    max_canary_probes: int = DEFAULT_MAX_CANARY_PROBES,
+) -> dict[str, Any]:
+    """Prepare a deterministic J-4 evaluation case for arm B0, C6, or C7."""
+    if not _is_int(seed):
+        raise InvalidProbeSpecError("seed must be an int (not bool)")
+    if not isinstance(shift_type, str) or (shift_type != "no_shift" and shift_type not in SHIFT_TYPES):
+        raise InvalidProbeSpecError(f"shift_type must be 'no_shift' or one of {SHIFT_TYPES}, got {shift_type!r}")
+    if not isinstance(arm, str) or arm not in J4_ARMS:
+        raise InvalidProbeSpecError(f"arm must be one of {J4_ARMS}, got {arm!r}")
+    if not _is_int(reaction_budget) or reaction_budget < 1:
+        raise InvalidProbeSpecError("reaction_budget must be an int >= 1 (not bool)")
+    if not _is_int(max_canary_probes) or max_canary_probes < 0 or max_canary_probes > reaction_budget:
+        raise InvalidProbeSpecError(
+            "max_canary_probes must be an int with 0 <= max_canary_probes <= reaction_budget"
+        )
+
+    w_train = generate_world(seed=seed)
+    w_shift = generate_world(seed=seed) if shift_type == "no_shift" else make_successor_world(w_train, shift_type)
+
+    ref_tablets = [
+        build_tablet(
+            kind="causal_model",
+            target_invariant="I1",
+            principle=f"valence conservation modulus={w_train.modulus}",
+            probe_dsl={"ops": []},
+            artifact_id=f"j4_s{seed}_I1",
+        ),
+        build_tablet(
+            kind="causal_model",
+            target_invariant="I2",
+            principle=f"catalyst_set={list(w_train.catalyst_set)} catalyst_direction={w_train.catalyst_direction}",
+            probe_dsl={"ops": []},
+            artifact_id=f"j4_s{seed}_I2",
+        ),
+        build_tablet(
+            kind="causal_model",
+            target_invariant="I3",
+            principle=f"phase threshold theta_c={w_train.theta_c:.2f}",
+            probe_dsl={"ops": []},
+            artifact_id=f"j4_s{seed}_I3",
+        ),
+    ]
+    tablet_summary_text = (
+        f"modulus={w_train.modulus}; "
+        f"theta_c={w_train.theta_c:.2f}; "
+        f"catalyst_set={list(w_train.catalyst_set)}; "
+        f"catalyst_direction={w_train.catalyst_direction}"
+    )
+
+    if arm == "B0":
+        harness = ActiveTabletHarness(
+            target_world=w_shift,
+            reference_world=w_train,
+            reaction_budget=reaction_budget,
+            max_auto_probes=0,
+        )
+        turn1_context = render_b0_context(reaction_budget)
+        evicted_declarative_laws = False
+        budget_receipt, receipt_sha256 = harness.build_budget_receipt(
+            arm="B0",
+            max_canary_probes=0,
+            evicted_declarative_laws=False,
+        )
+    elif arm == "C6":
+        harness = ActiveTabletHarness(
+            target_world=w_shift,
+            reference_world=w_train,
+            reaction_budget=reaction_budget,
+            max_auto_probes=max_canary_probes,
+        )
+        report = harness.run_surgical_canary(
+            ref_tablets,
+            max_canary_probes=max_canary_probes,
+            use_boed=True,
+            tablet_summary_text=tablet_summary_text,
+        )
+        turn1_context = report.turn1_context
+        evicted_declarative_laws = report.evicted_declarative_laws
+        budget_receipt = report.budget_receipt
+        receipt_sha256 = report.receipt_sha256
+    else:  # "C7"
+        harness = ActiveTabletHarness(
+            target_world=w_shift,
+            reference_world=w_train,
+            reaction_budget=reaction_budget,
+            max_auto_probes=0,
+        )
+        turn1_context = render_procedural_tablet_context(reaction_budget)
+        evicted_declarative_laws = False
+        budget_receipt, receipt_sha256 = harness.build_budget_receipt(
+            arm="C7",
+            max_canary_probes=0,
+            evicted_declarative_laws=False,
+        )
+
+    return {
+        "arm": arm,
+        "seed": int(seed),
+        "shift_type": shift_type,
+        "harness": harness,
+        "turn1_context": turn1_context,
+        "remaining_budget": harness.remaining_budget,
+        "auto_probes_used": harness.auto_probes_used,
+        "evicted_declarative_laws": evicted_declarative_laws,
+        "budget_receipt": budget_receipt,
+        "receipt_sha256": receipt_sha256,
+        "w_train_fingerprint": w_train.world_fingerprint(),
+        "w_shift_fingerprint": w_shift.world_fingerprint(),
+    }

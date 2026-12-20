@@ -293,19 +293,15 @@ class StigmergicBlackboard:
         key = (artifact_id, consumer_id)
         existing = self._deliveries.get(key)
         if existing is None:
-            record = DeliveryRecord(
-                artifact_id=artifact_id,
-                consumer_id=consumer_id,
-                delivered_at=ts,
-                consumed_at=ts,
+            raise ValueError(
+                f"Cannot acknowledge undelivered artifact {artifact_id!r} for consumer {consumer_id!r}"
             )
-        else:
-            record = DeliveryRecord(
-                artifact_id=artifact_id,
-                consumer_id=consumer_id,
-                delivered_at=existing.delivered_at,
-                consumed_at=ts,
-            )
+        record = DeliveryRecord(
+            artifact_id=artifact_id,
+            consumer_id=consumer_id,
+            delivered_at=existing.delivered_at,
+            consumed_at=ts,
+        )
         self._deliveries[key] = record
         if self.path is not None:
             self.save()
@@ -603,7 +599,7 @@ class CausalGraveyard:
             scar.e_value *= fp_mult
             scar.false_alarm_count += 1
         else:
-            scar.e_value = max(0.05, scar.e_value * tp_mult)
+            scar.e_value *= tp_mult
             scar.true_prevent_count += 1
 
         if scar.e_value >= self.quarantine_threshold and scar.status == "active":
@@ -620,17 +616,13 @@ class CausalGraveyard:
         scope_tags: Iterable[str] | None = None,
         include_quarantined: bool = False,
     ) -> list[CausalScar]:
-        ts = None if at_time is None else _require_finite_float(at_time, "at_time")
+        ts = time.time() if at_time is None else _require_finite_float(at_time, "at_time")
         scope_filter = frozenset(scope_tags) if scope_tags is not None else None
 
         results: list[CausalScar] = []
         for scar in self._scars.values():
-            if ts is not None:
-                if not self.is_valid_at(scar, ts):
-                    continue
-            else:
-                if scar.status == "invalidated":
-                    continue
+            if not self.is_valid_at(scar, ts):
+                continue
             if scar.status == "quarantined" and not include_quarantined:
                 continue
             if scope_filter is not None and not (scope_filter & frozenset(scar.scope_tags)):
@@ -825,6 +817,20 @@ class PlanCrossoverEngine:
             )
         if not branches:
             raise ValueError("branches must not be empty")
+        if not probe_inputs:
+            raise ValueError("probe_inputs must not be empty")
+
+        seen_branch_ids: set[str] = set()
+        for branch in branches:
+            if branch.branch_id in seen_branch_ids:
+                raise ValueError(f"Duplicate branch_id: {branch.branch_id!r}")
+            seen_branch_ids.add(branch.branch_id)
+
+        seen_input_ids: set[str] = set()
+        for probe in probe_inputs:
+            if probe.input_id in seen_input_ids:
+                raise ValueError(f"Duplicate input_id: {probe.input_id!r}")
+            seen_input_ids.add(probe.input_id)
 
         canonical_branches = sorted(branches, key=lambda b: b.branch_id)
         canonical_inputs = sorted(probe_inputs, key=lambda i: i.input_id)
@@ -1008,7 +1014,15 @@ class PeerReputationLedger:
             raise ValueError(
                 f"initial_reputation ({init_rep}) must be within [{min_rep}, {max_rep}]"
             )
-        max_audits = _require_positive_int(max_audits_per_pr, "max_audits_per_pr")
+        if (
+            isinstance(max_audits_per_pr, bool)
+            or not isinstance(max_audits_per_pr, int)
+            or max_audits_per_pr != 1
+        ):
+            raise ValueError(
+                f"max_audits_per_pr must be strictly 1 (1-pass audit cap), got {max_audits_per_pr!r}"
+            )
+        max_audits = max_audits_per_pr
         base_b = _require_finite_float(base_bounty, "base_bounty")
         if base_b < 0.0:
             raise ValueError(f"base_bounty must be >= 0, got {base_b}")

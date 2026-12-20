@@ -221,6 +221,17 @@ class TestStigmergicBlackboard:
         pending_b_after = [e.artifact_id for e in bb.pending_for_consumer("consumer_b", now=35.0)]
         assert set(pending_b_after) == {"art_1", "art_2"}
 
+    def test_acknowledge_without_delivery_rejected(self) -> None:
+        bb = StigmergicBlackboard()
+        bb.publish(_make_entry("art_undelivered", created_at=10.0, ttl_seconds=500.0))
+
+        with pytest.raises(ValueError, match="undelivered"):
+            bb.acknowledge_consumed("art_undelivered", "consumer_x", now=15.0)
+
+        # Pending queue must remain intact and no delivery record manufactured
+        pending = [e.artifact_id for e in bb.pending_for_consumer("consumer_x", now=15.0)]
+        assert pending == ["art_undelivered"]
+
     def test_render_injection_strictly_under_800_chars(self) -> None:
         bb = StigmergicBlackboard(max_injection_chars=799)
         for i in range(15):
@@ -322,6 +333,15 @@ class TestCausalGraveyard:
         at_50 = {s.scar_id for s in gy.query_active(at_time=50.0)}
         assert at_50 == set()
 
+    def test_query_active_default_time_excludes_expired_and_future_scars(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        gy = CausalGraveyard()
+        gy.record_scar(CausalScar(scar_id="expired", signature="s1", summary="expired", valid_at=10.0, invalid_at=50.0))
+        gy.record_scar(CausalScar(scar_id="live", signature="s2", summary="live", valid_at=100.0, invalid_at=200.0))
+        gy.record_scar(CausalScar(scar_id="future", signature="s3", summary="future", valid_at=300.0))
+
+        monkeypatch.setattr("fractalpus.blackboard_g1.time.time", lambda: 150.0)
+        assert {s.scar_id for s in gy.query_active()} == {"live"}
+
     def test_causal_ancestry_and_descendants(self) -> None:
         gy = CausalGraveyard()
         gy.record_scar(CausalScar(scar_id="root", signature="r", summary="root", valid_at=1.0))
@@ -364,12 +384,26 @@ class TestCausalGraveyard:
         all_ids = {s.scar_id for s in gy.query_active(include_quarantined=True)}
         assert "noisy" in all_ids
 
-        # Repeated true prevents stay active and floor e_value at 0.05
+        # Repeated true prevents stay active with unfloored sequential e-value
         for _ in range(10):
             sc_solid = gy.update_guard_e_value("solid", false_positive=False, lr_tp=0.5)
         assert sc_solid.status == "active"
         assert sc_solid.true_prevent_count == 10
-        assert sc_solid.e_value == pytest.approx(0.05)
+        assert sc_solid.e_value == pytest.approx(0.5 ** 10)
+
+    def test_e_value_unfloored_preserves_anytime_valid_guarantee(self) -> None:
+        gy = CausalGraveyard(quarantine_threshold=20.0)
+        gy.record_scar(CausalScar(scar_id="guarded", signature="tp_fp", summary="guard", valid_at=1.0))
+
+        # 5 true prevents (0.5^5 = 0.03125) then 7 false positives (2.5^7 = 610.3515625)
+        for _ in range(5):
+            gy.update_guard_e_value("guarded", false_positive=False, lr_tp=0.5)
+        for _ in range(7):
+            sc = gy.update_guard_e_value("guarded", false_positive=True, lr_fp=2.5)
+
+        assert sc.e_value == pytest.approx((0.5 ** 5) * (2.5 ** 7))
+        assert sc.e_value < 20.0
+        assert sc.status == "active"
 
     def test_graveyard_atomic_save_and_load_round_trip(self, tmp_path: Path) -> None:
         path = tmp_path / "graveyard.json"
@@ -534,6 +568,26 @@ class TestPlanCrossoverEngine:
         for bad_rounds in (0, 2, 5):
             with pytest.raises(ValueError):
                 engine.evaluate_and_crossover([branch], [probe], max_colmad_rounds=bad_rounds)
+
+    def test_rejects_duplicate_branch_and_probe_ids(self) -> None:
+        engine = PlanCrossoverEngine()
+        a_fail = PlanBranch("a", "fail", ("m1",), lambda _x: 0)
+        a_pass = PlanBranch("a", "pass", ("m2",), lambda _x: 1)
+        b_pass = PlanBranch("b", "pass", ("m3",), lambda _x: 1)
+        probe = DistinguishingInput("p1", 1, lambda r: r == 1)
+
+        with pytest.raises(ValueError, match="Duplicate branch_id"):
+            engine.evaluate_and_crossover([a_fail, a_pass, b_pass], [probe])
+
+        with pytest.raises(ValueError, match="Duplicate input_id"):
+            engine.evaluate_and_crossover([a_pass, b_pass], [probe, probe])
+
+    def test_rejects_empty_probe_inputs(self) -> None:
+        engine = PlanCrossoverEngine()
+        branch = PlanBranch("b1", "simple identity", ("id",), lambda x: x)
+
+        with pytest.raises(ValueError, match="probe_inputs must not be empty"):
+            engine.evaluate_and_crossover([branch], [])
 
 
 # ---------------------------------------------------------------------------
@@ -740,3 +794,20 @@ class TestPeerReputationLedger:
         assert loaded.reputation("rev_ok") == pytest.approx(ledger.reputation("rev_ok"))
         assert loaded.mean_brier_score("rev_ok") == pytest.approx(ledger.mean_brier_score("rev_ok"))
         assert loaded.effective_vote_weight("rev_ok") == pytest.approx(ledger.effective_vote_weight("rev_ok"))
+
+    def test_rejects_max_audits_per_pr_not_equal_to_one(self, tmp_path: Path) -> None:
+        for bad_cap in (0, -1, 2, 5, True):
+            with pytest.raises(ValueError, match="max_audits_per_pr must be strictly 1"):
+                PeerReputationLedger(max_audits_per_pr=bad_cap)  # type: ignore[arg-type]
+
+        tampered = tmp_path / "tampered_ledger.json"
+        ledger = PeerReputationLedger(path=tampered)
+        ledger.save()
+        import json
+
+        data = json.loads(tampered.read_text(encoding="utf-8"))
+        data["max_audits_per_pr"] = 2
+        tampered.write_text(json.dumps(data), encoding="utf-8")
+
+        with pytest.raises(ValueError, match="max_audits_per_pr must be strictly 1"):
+            PeerReputationLedger.load(tampered)

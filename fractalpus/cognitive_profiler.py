@@ -207,6 +207,7 @@ class CognitiveTraceRecord:
     outcome_verified: bool = False
     timestamp_utc: str = field(default_factory=utc_now_iso)
     schema_version: str = SCHEMA_VERSION
+    mast_tags: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.trace_signature_hash, "trace_signature_hash")
@@ -234,6 +235,8 @@ class CognitiveTraceRecord:
             raise TypeError("outcome_verified must be a bool")
         _require_non_empty_str(self.timestamp_utc, "timestamp_utc")
         _require_non_empty_str(self.schema_version, "schema_version")
+        mast_tuple = tuple(_require_str_list(self.mast_tags, "mast_tags"))
+        object.__setattr__(self, "mast_tags", mast_tuple)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to a JSON-serializable dictionary."""
@@ -252,6 +255,7 @@ class CognitiveTraceRecord:
             "outcome_verified": self.outcome_verified,
             "timestamp_utc": self.timestamp_utc,
             "schema_version": self.schema_version,
+            "mast_tags": list(self.mast_tags),
         }
 
     @classmethod
@@ -280,6 +284,7 @@ class CognitiveTraceRecord:
             outcome_verified=data.get("outcome_verified", False),
             timestamp_utc=data.get("timestamp_utc", utc_now_iso()),
             schema_version=data.get("schema_version", SCHEMA_VERSION),
+            mast_tags=tuple(data.get("mast_tags", ())),
         )
 
 
@@ -700,3 +705,50 @@ class CognitiveProfiler:
             for summary in self.summarize(records).values()
             if summary.tier2_demotion_triggered
         ]
+
+    def mine_mast_bottlenecks(
+        self,
+        records: Sequence[CognitiveTraceRecord] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Aggregate MAST friction summaries over cognitive trace records."""
+        resolved = self._resolve_records(records)
+        grouped: dict[str, list[CognitiveTraceRecord]] = defaultdict(list)
+        for rec in resolved:
+            tags = list(rec.mast_tags)
+            if not tags:
+                if rec.guard_result == "bailout" or rec.bailout_reason:
+                    tags.append("guard_bailout")
+                if rec.wall_clock_ms >= 5000.0:
+                    tags.append("high_latency")
+            for tag in tags:
+                if tag and tag != "none":
+                    grouped[tag].append(rec)
+
+        summaries: list[dict[str, Any]] = []
+        for tag, tag_records in grouped.items():
+            total_tokens = sum(r.tokens_in + r.tokens_out for r in tag_records)
+            total_wall_ms = sum(r.wall_clock_ms for r in tag_records)
+            bailout_count = sum(1 for r in tag_records if r.guard_result == "bailout")
+            bailout_reasons = sorted(
+                {r.bailout_reason for r in tag_records if r.bailout_reason}
+            )
+            summaries.append(
+                {
+                    "mast_tag": tag,
+                    "occurrence_count": len(tag_records),
+                    "total_tokens": total_tokens,
+                    "total_wall_clock_ms": round(total_wall_ms, 3),
+                    "bailout_count": bailout_count,
+                    "bailout_reasons": bailout_reasons,
+                    "sample_signatures": [r.trace_signature_hash for r in tag_records[:5]],
+                }
+            )
+
+        summaries.sort(
+            key=lambda item: (
+                -item["occurrence_count"],
+                -item["total_tokens"],
+                item["mast_tag"],
+            )
+        )
+        return summaries

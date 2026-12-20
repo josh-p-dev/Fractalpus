@@ -7,7 +7,7 @@ Reuses primitives from ``fractalpus.eval_firewall``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import math
@@ -40,7 +40,13 @@ from fractalpus.eval_firewall import (
 # 1. Constants
 # ---------------------------------------------------------------------------
 
-ALLOWED_TARGET_SURFACES: tuple[str, ...] = ("routing", "prompts", "memory", "cul_heuristics")
+ALLOWED_TARGET_SURFACES: tuple[str, ...] = (
+    "routing",
+    "prompts",
+    "memory",
+    "cul_heuristics",
+    "control_plane_policy",
+)
 ALLOWED_RISK_TIERS: tuple[str, ...] = ("low", "medium", "high")
 MAX_PATCH_KEYS: int = 8
 MAX_PATCH_BYTES: int = 8192
@@ -1559,13 +1565,116 @@ def run_auto_prune(
     }
 
 
+# ---------------------------------------------------------------------------
+# 10. 3D MAP-Elites Archive
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ArchiveEntry3D:
+    """Single candidate entry stored in a 3D MAP-Elites archive cell."""
+
+    program_id: str
+    surface: str
+    cell: tuple[int, int, int]
+    fitness: float
+    quality_lift: float
+    cost_efficiency: float
+    complexity_parsimony: float
+    parent_id: str | None = None
+    generation: int = 0
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "program_id": self.program_id,
+            "surface": self.surface,
+            "cell": list(self.cell),
+            "fitness": float(self.fitness),
+            "quality_lift": float(self.quality_lift),
+            "cost_efficiency": float(self.cost_efficiency),
+            "complexity_parsimony": float(self.complexity_parsimony),
+            "parent_id": self.parent_id,
+            "generation": int(self.generation),
+            "metadata": dict(self.metadata),
+        }
+
+
+class MapElitesArchive3D:
+    """3D MAP-Elites archive indexed over (quality_lift, cost_efficiency, complexity_parsimony)."""
+
+    def __init__(self, bins_per_axis: int = 4) -> None:
+        if not _is_strict_int(bins_per_axis) or bins_per_axis < 1:
+            raise ValueError(f"bins_per_axis must be an int >= 1, got {bins_per_axis!r}")
+        self.bins_per_axis: int = int(bins_per_axis)
+        self._cells: dict[tuple[int, int, int], ArchiveEntry3D] = {}
+        self.total_attempts: int = 0
+
+    def _axis_bin(self, value: float) -> int:
+        clamped = max(0.0, min(1.0, float(value)))
+        idx = int(clamped * self.bins_per_axis)
+        return min(idx, self.bins_per_axis - 1)
+
+    def cell_for(
+        self,
+        quality_lift: float,
+        cost_efficiency: float,
+        complexity_parsimony: float,
+    ) -> tuple[int, int, int]:
+        return (
+            self._axis_bin(quality_lift),
+            self._axis_bin(cost_efficiency),
+            self._axis_bin(complexity_parsimony),
+        )
+
+    def insert(self, entry: ArchiveEntry3D) -> bool:
+        self.total_attempts += 1
+        existing = self._cells.get(entry.cell)
+        if existing is None or entry.fitness > existing.fitness:
+            self._cells[entry.cell] = entry
+            return True
+        return False
+
+    def best_entries(self, n: int = 5) -> list[ArchiveEntry3D]:
+        if n <= 0:
+            return []
+        return sorted(
+            self._cells.values(),
+            key=lambda e: e.fitness,
+            reverse=True,
+        )[:n]
+
+    def occupancy(self) -> dict[str, Any]:
+        total_cells = self.bins_per_axis ** 3
+        filled_cells = len(self._cells)
+        coverage = float(filled_cells) / float(total_cells) if total_cells > 0 else 0.0
+        return {
+            "filled_cells": filled_cells,
+            "total_cells": total_cells,
+            "coverage": coverage,
+            "total_attempts": self.total_attempts,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bins_per_axis": self.bins_per_axis,
+            "occupancy": self.occupancy(),
+            "entries": [
+                entry.to_dict()
+                for _, entry in sorted(self._cells.items(), key=lambda kv: kv[0])
+            ],
+        }
+
+
 __all__ = [
     "ALLOWED_RISK_TIERS",
     "ALLOWED_TARGET_SURFACES",
+    "ArchiveEntry3D",
     "HeldOutSplitSpec",
     "MAX_PATCH_BYTES",
     "MAX_PATCH_FILES",
     "MAX_PATCH_KEYS",
+    "MapElitesArchive3D",
     "MutationManifest",
     "MutationProposal",
     "NegativeResultLedger",

@@ -1,0 +1,489 @@
+"""Telemetry miner for Fractalpus run directories and MAST bottleneck attribution.
+
+Parses run artifacts (DONE.json, pcp_card.json, manifest_telemetry_*.json, and
+optional budget/vitals snapshots) into sanitized, deterministic trace records
+and ranked MAST friction bottlenecks. Uses only the Python standard library.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import Enum
+import hashlib
+import json
+from pathlib import Path
+import re
+from typing import Any, Mapping, Sequence
+
+
+class MASTTag(str, Enum):
+    """MAST friction taxonomy tags for agent execution traces."""
+
+    WATCH_STALL = "watch_stall"
+    WASTED_RETRY = "wasted_retry"
+    GEAR_MISMATCH = "gear_mismatch"
+    STEP_BUDGET_SPIKE = "step_budget_spike"
+    COMPACTION_CHURN = "compaction_churn"
+    CI_FAILURE = "ci_failure"
+    NONE = "none"
+
+
+_WIN_HOME_RE = re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\\/\s]+", re.IGNORECASE)
+_POSIX_HOME_RE = re.compile(r"/(?:home|Users)/[^/\s]+")
+_WORKSPACE_RE = re.compile(r"[A-Za-z]:[\\/]Fractalpus[^\s\"']*", re.IGNORECASE)
+_TOKEN_RE = re.compile(
+    r"(?:gh[pous]_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]+)",
+    re.IGNORECASE,
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(token|api_key|apikey|secret|password|passwd)\s*([=:])\s*([^\s,;\"']+)"
+)
+_PRIVATE_REPO_RE = re.compile(r"\bjosh-p-dev/Fractalpus(?:-[A-Za-z0-9_.-]+)?\b", re.IGNORECASE)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return default
+    return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return default
+    return default
+
+
+def _read_json_safe(path: Path) -> dict[str, Any]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+
+
+@dataclass(frozen=True)
+class SanitizedTraceRecord:
+    """Sanitized, deterministic execution trace record."""
+
+    trace_id: str
+    wave: str
+    level: str
+    role: str
+    model_tier: str
+    steps: int
+    ops_steps: int
+    strategy_steps: int
+    compactions: int
+    ci_passed: int
+    ci_failed: int
+    duration_s: float
+    status: str
+    pr_merged: bool
+    mast_tags: tuple[MASTTag, ...]
+    stall_seconds: float
+    retry_count: int
+    gear: str
+    budget_utilization: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "trace_id": self.trace_id,
+            "wave": self.wave,
+            "level": self.level,
+            "role": self.role,
+            "model_tier": self.model_tier,
+            "steps": self.steps,
+            "ops_steps": self.ops_steps,
+            "strategy_steps": self.strategy_steps,
+            "compactions": self.compactions,
+            "ci_passed": self.ci_passed,
+            "ci_failed": self.ci_failed,
+            "duration_s": self.duration_s,
+            "status": self.status,
+            "pr_merged": self.pr_merged,
+            "mast_tags": [tag.value for tag in self.mast_tags],
+            "stall_seconds": self.stall_seconds,
+            "retry_count": self.retry_count,
+            "gear": self.gear,
+            "budget_utilization": self.budget_utilization,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SanitizedTraceRecord:
+        tags_raw = data.get("mast_tags", ())
+        tags = tuple(
+            tag if isinstance(tag, MASTTag) else MASTTag(str(tag))
+            for tag in tags_raw
+        )
+        return cls(
+            trace_id=str(data["trace_id"]),
+            wave=str(data.get("wave", "")),
+            level=str(data.get("level", "")),
+            role=str(data.get("role", "")),
+            model_tier=str(data.get("model_tier", "")),
+            steps=_safe_int(data.get("steps", 0)),
+            ops_steps=_safe_int(data.get("ops_steps", 0)),
+            strategy_steps=_safe_int(data.get("strategy_steps", 0)),
+            compactions=_safe_int(data.get("compactions", 0)),
+            ci_passed=_safe_int(data.get("ci_passed", 0)),
+            ci_failed=_safe_int(data.get("ci_failed", 0)),
+            duration_s=_safe_float(data.get("duration_s", 0.0)),
+            status=str(data.get("status", "")),
+            pr_merged=bool(data.get("pr_merged", False)),
+            mast_tags=tags,
+            stall_seconds=_safe_float(data.get("stall_seconds", 0.0)),
+            retry_count=_safe_int(data.get("retry_count", 0)),
+            gear=str(data.get("gear", "")),
+            budget_utilization=_safe_float(data.get("budget_utilization", 0.0)),
+        )
+
+
+@dataclass(frozen=True)
+class FrictionBottleneck:
+    """Aggregated MAST friction bottleneck across trace records."""
+
+    mast_tag: MASTTag
+    occurrence_count: int
+    total_cost_impact: float
+    mean_severity: float
+    sample_trace_ids: tuple[str, ...]
+    attribution_summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mast_tag": self.mast_tag.value,
+            "occurrence_count": self.occurrence_count,
+            "total_cost_impact": self.total_cost_impact,
+            "mean_severity": self.mean_severity,
+            "sample_trace_ids": list(self.sample_trace_ids),
+            "attribution_summary": self.attribution_summary,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FrictionBottleneck:
+        tag_raw = data["mast_tag"]
+        tag = tag_raw if isinstance(tag_raw, MASTTag) else MASTTag(str(tag_raw))
+        return cls(
+            mast_tag=tag,
+            occurrence_count=_safe_int(data.get("occurrence_count", 0)),
+            total_cost_impact=_safe_float(data.get("total_cost_impact", 0.0)),
+            mean_severity=_safe_float(data.get("mean_severity", 0.0)),
+            sample_trace_ids=tuple(str(x) for x in data.get("sample_trace_ids", ())),
+            attribution_summary=str(data.get("attribution_summary", "")),
+        )
+
+
+@dataclass(frozen=True)
+class TraceBundle:
+    """Sanitized bundle of mined trace records and ranked MAST bottlenecks."""
+
+    bundle_id: str
+    source_run_ids: tuple[str, ...]
+    records: tuple[SanitizedTraceRecord, ...]
+    bottlenecks: tuple[FrictionBottleneck, ...]
+    created_utc: str
+    sanitized: bool = True
+
+    def __post_init__(self) -> None:
+        if self.sanitized is not True:
+            raise ValueError("TraceBundle.sanitized must be True")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bundle_id": self.bundle_id,
+            "source_run_ids": list(self.source_run_ids),
+            "records": [r.to_dict() for r in self.records],
+            "bottlenecks": [b.to_dict() for b in self.bottlenecks],
+            "created_utc": self.created_utc,
+            "sanitized": self.sanitized,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TraceBundle:
+        return cls(
+            bundle_id=str(data["bundle_id"]),
+            source_run_ids=tuple(str(x) for x in data.get("source_run_ids", ())),
+            records=tuple(
+                r if isinstance(r, SanitizedTraceRecord) else SanitizedTraceRecord.from_dict(r)
+                for r in data.get("records", ())
+            ),
+            bottlenecks=tuple(
+                b if isinstance(b, FrictionBottleneck) else FrictionBottleneck.from_dict(b)
+                for b in data.get("bottlenecks", ())
+            ),
+            created_utc=str(data.get("created_utc", _utc_now_iso())),
+            sanitized=bool(data.get("sanitized", True)),
+        )
+
+
+class TelemetryMiner:
+    """Mines Fractalpus run directories into sanitized trace bundles."""
+
+    @staticmethod
+    def sanitize_text(text: str) -> str:
+        """Strip home paths, workspace paths, tokens/secrets, and private repo names."""
+        if not text:
+            return ""
+        cleaned = _WIN_HOME_RE.sub("<HOME>", text)
+        cleaned = _POSIX_HOME_RE.sub("<HOME>", cleaned)
+        cleaned = _WORKSPACE_RE.sub("<WORKSPACE>", cleaned)
+        cleaned = _TOKEN_RE.sub("<REDACTED>", cleaned)
+        cleaned = _KV_SECRET_RE.sub(r"\1\2<REDACTED>", cleaned)
+        cleaned = _PRIVATE_REPO_RE.sub("<REPO>", cleaned)
+        return cleaned
+
+    @classmethod
+    def _assign_mast_tags(
+        cls,
+        *,
+        level: str,
+        role: str,
+        model_tier: str,
+        steps: int,
+        ops_steps: int,
+        strategy_steps: int,
+        compactions: int,
+        ci_failed: int,
+        duration_s: float,
+        stall_seconds: float,
+        retry_count: int,
+        budget_utilization: float,
+    ) -> tuple[MASTTag, ...]:
+        tags: list[MASTTag] = []
+        if stall_seconds >= 60.0 or (duration_s >= 1800.0 and steps <= 5):
+            tags.append(MASTTag.WATCH_STALL)
+        if retry_count >= 2:
+            tags.append(MASTTag.WASTED_RETRY)
+        if ci_failed > 0:
+            tags.append(MASTTag.CI_FAILURE)
+        if (
+            level.upper() == "L3"
+            and role.lower() in {"builder", "worker", "impl", "verifier"}
+            and any(tier in model_tier.lower() for tier in ("high", "medium"))
+        ) or (ops_steps >= 10 and ops_steps > strategy_steps * 2):
+            tags.append(MASTTag.GEAR_MISMATCH)
+        if budget_utilization >= 0.85 or steps >= 80:
+            tags.append(MASTTag.STEP_BUDGET_SPIKE)
+        if compactions >= 2:
+            tags.append(MASTTag.COMPACTION_CHURN)
+        if not tags:
+            tags.append(MASTTag.NONE)
+        return tuple(tags)
+
+    @classmethod
+    def _tag_severity(cls, tag: MASTTag, record: SanitizedTraceRecord) -> tuple[float, float]:
+        """Return (cost_impact, severity_score) for a record's MAST tag."""
+        if tag == MASTTag.WATCH_STALL:
+            sev = min(1.0, max(0.2, record.stall_seconds / 600.0))
+            return (round(record.stall_seconds + record.duration_s * 0.1, 3), round(sev, 4))
+        if tag == MASTTag.WASTED_RETRY:
+            sev = min(1.0, max(0.25, record.retry_count / 5.0))
+            return (round(float(record.retry_count * 10 + record.ops_steps), 3), round(sev, 4))
+        if tag == MASTTag.CI_FAILURE:
+            sev = min(1.0, max(0.3, record.ci_failed / 3.0))
+            return (round(float(record.ci_failed * 15 + record.steps * 0.2), 3), round(sev, 4))
+        if tag == MASTTag.GEAR_MISMATCH:
+            sev = min(1.0, max(0.2, record.ops_steps / max(1, record.steps)))
+            return (round(float(record.ops_steps * 1.5), 3), round(sev, 4))
+        if tag == MASTTag.STEP_BUDGET_SPIKE:
+            sev = min(1.0, max(0.3, record.budget_utilization or (record.steps / 100.0)))
+            return (round(float(record.steps) + record.budget_utilization * 50.0, 3), round(sev, 4))
+        if tag == MASTTag.COMPACTION_CHURN:
+            sev = min(1.0, max(0.3, record.compactions / 4.0))
+            return (round(float(record.compactions * 20 + record.steps * 0.25), 3), round(sev, 4))
+        return (0.0, 0.0)
+
+    def _mine_leaf_dir(self, leaf_dir: Path, wave_name: str) -> SanitizedTraceRecord | None:
+        done_data = _read_json_safe(leaf_dir / "DONE.json") if (leaf_dir / "DONE.json").is_file() else {}
+        pcp_data = _read_json_safe(leaf_dir / "pcp_card.json") if (leaf_dir / "pcp_card.json").is_file() else {}
+
+        telemetry_files = sorted(leaf_dir.glob("manifest_telemetry_*.json"))
+        telemetry_data = _read_json_safe(telemetry_files[0]) if telemetry_files else {}
+
+        if not done_data and not pcp_data and not telemetry_data:
+            return None
+
+        conv_entry: dict[str, Any] = {}
+        convs = telemetry_data.get("conversations")
+        if isinstance(convs, list) and convs and isinstance(convs[0], dict):
+            conv_entry = convs[0]
+
+        conv_id = (
+            done_data.get("conversation_id")
+            or pcp_data.get("conversation_id")
+            or conv_entry.get("conversation_id")
+            or leaf_dir.name
+        )
+        trace_id = self.sanitize_text(str(conv_id))
+        wave = self.sanitize_text(wave_name)
+        level = self.sanitize_text(str(done_data.get("level") or pcp_data.get("level") or "unknown"))
+        role = self.sanitize_text(str(done_data.get("role") or pcp_data.get("role") or "unknown"))
+        model_tier = self.sanitize_text(str(done_data.get("model") or pcp_data.get("model") or "unknown"))
+        status = self.sanitize_text(str(done_data.get("status") or "unknown"))
+        gear = self.sanitize_text(str(done_data.get("gear") or pcp_data.get("gear") or "default"))
+
+        steps = _safe_int(conv_entry.get("steps", done_data.get("steps", 0)))
+        ops_steps = _safe_int(conv_entry.get("ops_steps", done_data.get("ops_steps", 0)))
+        strategy_steps = _safe_int(conv_entry.get("strategy_steps", done_data.get("strategy_steps", 0)))
+        compactions = _safe_int(conv_entry.get("compactions", done_data.get("compactions", 0)))
+
+        ci_passed = _safe_int(done_data.get("ci_passed", 0))
+        ci_failed = _safe_int(done_data.get("ci_failed", 0))
+        pr_merged = bool(done_data.get("pr_merged", False))
+        stall_seconds = _safe_float(done_data.get("stall_seconds", 0.0))
+        retry_count = _safe_int(done_data.get("retry_count", 0))
+        budget_utilization = _safe_float(done_data.get("budget_utilization", 0.0))
+
+        duration_s = _safe_float(done_data.get("duration_s", 0.0))
+        if duration_s <= 0.0:
+            start_dt = _parse_iso_utc(pcp_data.get("launch_utc"))
+            end_dt = _parse_iso_utc(done_data.get("completed_utc"))
+            if start_dt is not None and end_dt is not None:
+                duration_s = max(0.0, (end_dt - start_dt).total_seconds())
+
+        mast_tags = self._assign_mast_tags(
+            level=level,
+            role=role,
+            model_tier=model_tier,
+            steps=steps,
+            ops_steps=ops_steps,
+            strategy_steps=strategy_steps,
+            compactions=compactions,
+            ci_failed=ci_failed,
+            duration_s=duration_s,
+            stall_seconds=stall_seconds,
+            retry_count=retry_count,
+            budget_utilization=budget_utilization,
+        )
+
+        return SanitizedTraceRecord(
+            trace_id=trace_id,
+            wave=wave,
+            level=level,
+            role=role,
+            model_tier=model_tier,
+            steps=steps,
+            ops_steps=ops_steps,
+            strategy_steps=strategy_steps,
+            compactions=compactions,
+            ci_passed=ci_passed,
+            ci_failed=ci_failed,
+            duration_s=round(duration_s, 3),
+            status=status,
+            pr_merged=pr_merged,
+            mast_tags=mast_tags,
+            stall_seconds=round(stall_seconds, 3),
+            retry_count=retry_count,
+            gear=gear,
+            budget_utilization=round(budget_utilization, 4),
+        )
+
+    def mine_run_dirs(
+        self,
+        run_dirs: Sequence[Path],
+        *,
+        max_records: int = 500,
+    ) -> TraceBundle:
+        """Mine run directories into a deterministic, sanitized TraceBundle."""
+        records: list[SanitizedTraceRecord] = []
+        source_run_ids: list[str] = []
+
+        for raw_dir in sorted((Path(d) for d in run_dirs), key=lambda p: p.name):
+            if not raw_dir.is_dir():
+                continue
+            source_run_ids.append(self.sanitize_text(raw_dir.name))
+            candidate_dirs: set[Path] = set()
+            for pattern in ("DONE.json", "pcp_card.json", "manifest_telemetry_*.json"):
+                for match in raw_dir.rglob(pattern):
+                    if match.is_file():
+                        candidate_dirs.add(match.parent)
+
+            for leaf_dir in sorted(candidate_dirs, key=lambda p: str(p)):
+                if len(records) >= max_records:
+                    break
+                rec = self._mine_leaf_dir(leaf_dir, raw_dir.name)
+                if rec is not None:
+                    records.append(rec)
+            if len(records) >= max_records:
+                break
+
+        grouped: dict[MASTTag, list[SanitizedTraceRecord]] = defaultdict(list)
+        for rec in records:
+            for tag in rec.mast_tags:
+                if tag != MASTTag.NONE:
+                    grouped[tag].append(rec)
+
+        bottlenecks: list[FrictionBottleneck] = []
+        for tag, tag_records in grouped.items():
+            impacts = [self._tag_severity(tag, r) for r in tag_records]
+            total_cost = round(sum(c for c, _ in impacts), 3)
+            mean_sev = round(sum(s for _, s in impacts) / len(impacts), 4)
+            sample_ids = tuple(r.trace_id for r in tag_records[:5])
+            summary = (
+                f"{tag.value}: {len(tag_records)} trace(s), "
+                f"total_cost_impact={total_cost}, mean_severity={mean_sev}"
+            )
+            bottlenecks.append(
+                FrictionBottleneck(
+                    mast_tag=tag,
+                    occurrence_count=len(tag_records),
+                    total_cost_impact=total_cost,
+                    mean_severity=mean_sev,
+                    sample_trace_ids=sample_ids,
+                    attribution_summary=self.sanitize_text(summary),
+                )
+            )
+
+        bottlenecks.sort(
+            key=lambda b: (-b.total_cost_impact, -b.occurrence_count, b.mast_tag.value)
+        )
+
+        digest_input = "|".join(source_run_ids) + f":{len(records)}"
+        bundle_id = "bundle_" + hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:12]
+
+        return TraceBundle(
+            bundle_id=bundle_id,
+            source_run_ids=tuple(source_run_ids),
+            records=tuple(records),
+            bottlenecks=tuple(bottlenecks),
+            created_utc=_utc_now_iso(),
+            sanitized=True,
+        )

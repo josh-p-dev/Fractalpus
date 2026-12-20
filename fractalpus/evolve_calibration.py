@@ -18,15 +18,20 @@ import os
 from pathlib import Path
 import re
 import threading
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 import warnings
+
+from fractalpus.eval_firewall import SymmetricEProcess
 
 __all__ = [
     "CalibrationRecord",
     "CalibrationStatus",
     "CalibrationStore",
+    "EProcessVerdict",
     "OutcomeLabel",
+    "SymmetricEProcess",
     "ThresholdUpdateResult",
+    "evaluate_paired_eprocess",
 ]
 
 _ISO_UTC_RE = re.compile(
@@ -407,3 +412,85 @@ class CalibrationStore:
             min_samples=self.min_samples,
             reason=f"calibrated_f1={best_f1:.4f}_youden={best_j:.4f}",
         )
+
+
+@dataclass(frozen=True)
+class EProcessVerdict:
+    """Anytime-valid sequential e-process verdict for paired policy evaluation."""
+
+    verdict: str
+    e_value: float
+    demotion_e_value: float
+    p_anytime: float
+    wins: int
+    losses: int
+    ties: int
+    effect_size: float
+    ci_95: tuple[float, float]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize verdict to a JSON-compatible dictionary."""
+        return {
+            "verdict": self.verdict,
+            "e_value": self.e_value,
+            "demotion_e_value": self.demotion_e_value,
+            "p_anytime": self.p_anytime,
+            "wins": self.wins,
+            "losses": self.losses,
+            "ties": self.ties,
+            "effect_size": self.effect_size,
+            "ci_95": [self.ci_95[0], self.ci_95[1]],
+        }
+
+
+def _wilson_ci_95(wins: int, losses: int) -> tuple[float, float]:
+    """Compute the 95% Wilson score confidence interval on win-rate among decisive pairs."""
+    n = wins + losses
+    if n <= 0:
+        return (0.0, 1.0)
+    z = 1.959963984540054
+    z2 = z * z
+    p_hat = wins / n
+    denom = 1.0 + z2 / n
+    center = (p_hat + z2 / (2.0 * n)) / denom
+    half = (z * math.sqrt((p_hat * (1.0 - p_hat) + z2 / (4.0 * n)) / n)) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+def evaluate_paired_eprocess(
+    outcomes: Sequence[tuple[bool, bool, bool]],
+    *,
+    alpha: float = 0.05,
+    p1: float = 0.75,
+) -> EProcessVerdict:
+    """Evaluate paired ``(win, loss, tie)`` outcomes using ``SymmetricEProcess``."""
+    proc = SymmetricEProcess(alpha=alpha, p1=p1)
+    for win, loss, tie in outcomes:
+        proc.update(wins=int(bool(win)), losses=int(bool(loss)), ties=int(bool(tie)))
+
+    e_value = proc.promotion_e_value
+    demotion_e_value = proc.demotion_e_value
+    p_anytime = min(1.0, 2.0 / max(max(e_value, demotion_e_value), 1e-12))
+
+    if proc.promote_ready and not proc.demote_ready:
+        verdict = "PROMOTE"
+    elif proc.demote_ready:
+        verdict = "REJECT"
+    else:
+        verdict = "INCONCLUSIVE"
+
+    decisive = proc.wins + proc.losses
+    effect_size = (proc.wins - proc.losses) / max(decisive, 1)
+    ci_95 = _wilson_ci_95(proc.wins, proc.losses)
+
+    return EProcessVerdict(
+        verdict=verdict,
+        e_value=e_value,
+        demotion_e_value=demotion_e_value,
+        p_anytime=p_anytime,
+        wins=proc.wins,
+        losses=proc.losses,
+        ties=proc.ties,
+        effect_size=effect_size,
+        ci_95=ci_95,
+    )

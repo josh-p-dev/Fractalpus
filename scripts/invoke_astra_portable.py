@@ -41,12 +41,18 @@ try:
 except Exception:  # pragma: no cover
     pcp_engine = None  # type: ignore[assignment]
 
+try:
+    import jev_gates  # noqa: E402
+except Exception:  # pragma: no cover
+    jev_gates = None  # type: ignore[assignment]
+
 DEFAULT_MODEL = config_loader.resolve_model("peer_sniper", cwd=_DEFAULT_POLICY_ROOT)
 DEFAULT_EFFORT = str(
     (config_loader.load_config(_DEFAULT_POLICY_ROOT).get("models") or {}).get("peer_sniper_effort") or "xhigh"
 )
 APPROVED_MODELS = config_loader.resolve_allowed_peer_sniper_models(cwd=_DEFAULT_POLICY_ROOT)
-VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CONCRETE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+VALID_EFFORTS = ("auto",) + CONCRETE_EFFORTS
 VALID_MODES = ("audit", "review", "challenger")
 _SESSION_ID_RE = re.compile(r"^session id:\s*([0-9a-fA-F-]+)\s*$", re.MULTILINE)
 
@@ -67,6 +73,8 @@ class PortableAstraReceipt:
     log_path: str | None
     argv: list[str]
     error: str | None = None
+    skipped: bool = False
+    effort_reason: str | None = None
 
 
 def load_forbidden_patterns(cwd: Path, *, policy_root: Path | None = None) -> list[re.Pattern[str]]:
@@ -131,8 +139,8 @@ def build_codex_argv(
         raise ValueError(f"Model {model!r} not in approved allowlist {sorted(allowed)}.")
     if mode not in VALID_MODES:
         raise ValueError(f"Unsupported mode {mode!r}; expected {VALID_MODES}.")
-    if effort not in VALID_EFFORTS:
-        raise ValueError(f"Unsupported effort {effort!r}; expected {VALID_EFFORTS}.")
+    if effort not in CONCRETE_EFFORTS:
+        raise ValueError(f"Unsupported effort {effort!r}; expected {CONCRETE_EFFORTS}.")
 
     if mode == "review":
         selectors = sum((review_base is not None, review_commit is not None, bool(review_uncommitted), bool(has_prompt)))
@@ -223,6 +231,85 @@ def prepare_dispatch_prompt(
         )["text"]
         return f"{pcp_block}\n\n---\n\n{caller_prompt}"
     return caller_prompt
+
+
+def _collect_git_diff(
+    cwd: Path,
+    *,
+    base: str | None = None,
+    commit: str | None = None,
+) -> tuple[list[str], str]:
+    """Collect changed file paths and unified diff from git with safe empty fallback."""
+    if not (cwd / ".git").exists():
+        return [], ""
+
+    def _run_git(git_args: list[str]) -> subprocess.CompletedProcess[str] | None:
+        try:
+            return subprocess.run(
+                ["git", *git_args],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    if commit:
+        names_res = _run_git(["show", "--name-only", "--pretty=", commit])
+        diff_res = _run_git(["show", commit])
+    elif base:
+        names_res = _run_git(["diff", "--name-only", f"{base}...HEAD"])
+        diff_res = _run_git(["diff", f"{base}...HEAD"])
+    else:
+        names_res = _run_git(["diff", "--name-only", "HEAD"])
+        diff_res = _run_git(["diff", "HEAD"])
+        if names_res is None or names_res.returncode != 0:
+            names_res = _run_git(["diff", "--name-only"])
+            diff_res = _run_git(["diff"])
+
+    files = [
+        line.strip()
+        for line in ((names_res.stdout if names_res and names_res.returncode == 0 else "") or "").splitlines()
+        if line.strip()
+    ]
+    diff_text = (diff_res.stdout if diff_res and diff_res.returncode == 0 else "") or ""
+    return files, diff_text
+
+
+def _write_skip_receipt(
+    output_path: Path,
+    *,
+    reason: str,
+    pass_index: int,
+    active_gear: str,
+    diff_loc: int,
+) -> tuple[int, str]:
+    """Atomically write a markdown skip receipt and return ``(byte_len, sha256)``."""
+    content = (
+        "[SKIPPED BY JEV PROPORTIONAL EFFORT GATE]\n\n"
+        f"- **reason:** `{reason}`\n"
+        f"- **pass_index:** `{pass_index}`\n"
+        f"- **active_gear:** `{active_gear}`\n"
+        f"- **diff_loc:** `{diff_loc}`\n"
+    )
+    raw = content.encode("utf-8")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{output_path.name}.", suffix=".tmp", dir=str(output_path.parent))
+    tmp_path = Path(tmp)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        os.replace(str(tmp_path), str(output_path))
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    return len(raw), hashlib.sha256(raw).hexdigest()
 
 
 def _write_meta_and_print(receipt: PortableAstraReceipt, meta_json: Path | None) -> int:
@@ -382,7 +469,38 @@ def _run_self_test() -> int:
             raise AssertionError("Expected mutually exclusive review selector error")
         except ValueError:
             pass
-    print("PASS: portable invoke_astra_portable self-test verified (PCP+forbidden regression, argv, trust flag, review selector lock).")
+        # Verify build_codex_argv rejects non-concrete efforts "auto" and "skip"
+        for bad_effort in ("auto", "skip"):
+            try:
+                build_codex_argv(
+                    codex_exe=Path("codex"), mode="audit", cwd=root, model="gpt-6.3-astra", effort=bad_effort,
+                    output_path=None, images=[], strict_config=True, ephemeral=False, trust_repo_hooks=False,
+                    review_base=None, review_commit=None, review_uncommitted=False, review_title=None, has_prompt=True,
+                )
+                raise AssertionError(f"Expected build_codex_argv to reject effort={bad_effort!r}")
+            except ValueError:
+                pass
+        # Verify pass-decay skip with nonexistent codex-exe exits 0 and writes skip receipt
+        skip_out = root / "skip_report.md"
+        skip_meta = root / "skip_meta.json"
+        skip_buf = io.StringIO()
+        with redirect_stdout(skip_buf):
+            rc_skip = main([
+                "--codex-exe", str(root / "no_such_codex.exe"),
+                "--cwd", str(root),
+                "--effort", "auto",
+                "--pass-index", "2",
+                "--deterministic-green",
+                "--prompt", "re-check diff",
+                "--output", str(skip_out),
+                "--meta-json", str(skip_meta),
+            ])
+        assert rc_skip == 0, rc_skip
+        skip_meta_obj = json.loads(skip_meta.read_text(encoding="utf-8"))
+        assert skip_meta_obj["effort"] == "skip" and skip_meta_obj["skipped"] is True, skip_meta_obj
+        skip_text = skip_out.read_text(encoding="utf-8")
+        assert "[SKIPPED BY JEV PROPORTIONAL EFFORT GATE]" in skip_text, skip_text
+    print("PASS: portable invoke_astra_portable self-test verified (PCP+forbidden regression, argv, trust flag, review selector lock, proportional skip).")
     return 0
 
 
@@ -395,6 +513,9 @@ def main(argv_in: Sequence[str] | None = None) -> int:
     ap.add_argument("--no-worktree", action="store_true", help="In challenger mode, omit --worktree while keeping -s workspace-write")
     ap.add_argument("--model", default="")
     ap.add_argument("--effort", choices=VALID_EFFORTS, default="")
+    ap.add_argument("--pass-index", type=int, default=1, help="Audit pass index (1=initial; >=2 eligible for pass-decay skip)")
+    ap.add_argument("--deterministic-green", action="store_true", help="Mark deterministic local checks green for pass-decay skip logic")
+    ap.add_argument("--force-effort", choices=CONCRETE_EFFORTS, default=None, help="Explicitly override proportional effort routing and pass-decay")
     ap.add_argument("--prompt", default=None)
     ap.add_argument("--prompt-file", type=Path, default=None)
     ap.add_argument("--prompt-stdin", action="store_true")
@@ -436,6 +557,69 @@ def main(argv_in: Sequence[str] | None = None) -> int:
     )
 
     t0 = time.monotonic()
+    active_gear = "cruise"
+    diff_loc = 0
+    if args.force_effort:
+        resolved_effort = args.force_effort
+        effort_reason = "force_effort_override"
+    elif args.pass_index >= 2 and args.deterministic_green:
+        resolved_effort = "skip"
+        effort_reason = "pass_decay_deterministic_green"
+    elif args.effort == "auto":
+        if jev_gates is not None:
+            git_files, git_diff = _collect_git_diff(cwd, base=args.review_base, commit=args.review_commit)
+            route = jev_gates.resolve_proportional_sniper_effort(
+                files=git_files,
+                diff_text=git_diff,
+                pass_index=args.pass_index,
+                deterministic_green=args.deterministic_green,
+                cwd=cwd,
+                ledger_path=cwd / ".ops" / "routing_ledger.jsonl",
+                live=False,
+            )
+            resolved_effort = str(route["effort"])
+            effort_reason = str(route["reason"])
+            active_gear = str(route.get("active_gear") or "cruise")
+            diff_loc = int(route.get("diff_loc") or 0)
+        else:
+            resolved_effort = DEFAULT_EFFORT
+            effort_reason = "jev_gates_unavailable"
+    else:
+        resolved_effort = args.effort
+        effort_reason = "explicit"
+
+    args.effort = resolved_effort
+
+    if resolved_effort == "skip":
+        out_bytes = 0
+        out_sha: str | None = None
+        if args.output is not None:
+            out_bytes, out_sha = _write_skip_receipt(
+                args.output,
+                reason=effort_reason,
+                pass_index=args.pass_index,
+                active_gear=active_gear,
+                diff_loc=diff_loc,
+            )
+        receipt = PortableAstraReceipt(
+            mode=args.mode,
+            model=args.model,
+            effort="skip",
+            codex_exe="",
+            cwd=str(cwd),
+            exit_code=0,
+            elapsed_s=round(time.monotonic() - t0, 2),
+            session_id=None,
+            output_path=str(args.output) if args.output else None,
+            output_bytes=out_bytes,
+            output_sha256=out_sha,
+            log_path=str(args.log) if args.log else None,
+            argv=[],
+            skipped=True,
+            effort_reason=effort_reason,
+        )
+        return _write_meta_and_print(receipt, args.meta_json)
+
     try:
         codex_exe = discover_codex_exe(args.codex_exe)
     except FileNotFoundError:
@@ -444,7 +628,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
             exit_code=1, elapsed_s=round(time.monotonic() - t0, 2),
             session_id=None, output_path=str(args.output) if args.output else None,
             output_bytes=0, output_sha256=None, log_path=str(args.log) if args.log else None,
-            argv=[], error="codex_not_found",
+            argv=[], error="codex_not_found", effort_reason=effort_reason,
         )
         return _write_meta_and_print(receipt, args.meta_json)
 
@@ -572,6 +756,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
             exit_code=exit_code, elapsed_s=round(time.monotonic() - t0, 2),
             session_id=m.group(1) if m else None, output_path=str(args.output) if args.output else None,
             output_bytes=out_bytes, output_sha256=out_sha, log_path=str(args.log) if args.log else None, argv=cmd,
+            effort_reason=effort_reason,
         )
         return _write_meta_and_print(receipt, args.meta_json)
     finally:

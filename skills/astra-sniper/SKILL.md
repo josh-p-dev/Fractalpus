@@ -24,7 +24,7 @@ Auto-discovers `codex` on `PATH`/standard dirs (zero hardcoded paths).
 ### A. Forensic Audit (`--mode audit`)
 ```bash
 python -X utf8 "<PLUGIN_ROOT>/scripts/invoke_astra_portable.py" \
-  --mode audit --effort high --cwd "<repo_root>" \
+  --mode audit --effort auto --cwd "<repo_root>" \
   --prompt "Audit git diff main...HEAD for races, fallbacks, shortcuts, missing tests. PASS/FAIL, file:line, smallest fix (<= 60 lines)." \
   --output "<ops_runtime_dir>/sniper_audit.md" \
   --meta-json "<ops_runtime_dir>/sniper_audit.meta.json"
@@ -34,7 +34,7 @@ python -X utf8 "<PLUGIN_ROOT>/scripts/invoke_astra_portable.py" \
 Use **one** selector (`--base`, `--commit`, `--uncommitted`, or custom prompt):
 ```bash
 python -X utf8 "<PLUGIN_ROOT>/scripts/invoke_astra_portable.py" \
-  --mode review --effort high --cwd "<repo_root>" --base main \
+  --mode review --effort auto --cwd "<repo_root>" --base main \
   --title "Adversarial PR Red-Team" \
   --output "<ops_runtime_dir>/sniper_review.md"
 ```
@@ -43,8 +43,8 @@ python -X utf8 "<PLUGIN_ROOT>/scripts/invoke_astra_portable.py" \
 Run 2-3 audits as background tasks (`WaitMsBeforeAsync=500`, `NotificationTimeoutSeconds=600`). Wait reactively; never poll `~/.codex/`.
 
 ## 3. Guardrails
-1. **1-round cap** per PR (re-audit only on P0 rewrite); fix P0/P1 with tests, defer P2/P3.
+1. **1-pass cap:** Pass `--pass-index <n>` and `--deterministic-green` when applicable; pass-decay skips redundant passes and writes `[SKIPPED BY JEV PROPORTIONAL EFFORT GATE]`. Fix P0/P1 with tests, defer P2/P3.
 2. **No full suites** in `-s read-only`; pass local receipt, inspect diffs directly.
 3. **Privacy:** Exclude credentials, PII, `safety_rails.forbidden_path_patterns`.
 4. **Verify citations:** Check `file:line` and rerun targeted local tests.
-5. **Effort:** `low` (sanity), `medium`/`high` (PR/multimodal), `xhigh` (deep forensics).
+5. **Effort Routing (`--effort auto`):** Jev System-1 routes proportionally (`skip`/`low`/`medium`/`high`/`xhigh`), clamped by active gear (`eco` max `medium`, `cruise` max `high`, `high`/`overdrive` max `xhigh`). Override with `--force-effort <low|medium|high|xhigh|max>` to bypass pass-decay and gear clamp.

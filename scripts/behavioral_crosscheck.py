@@ -43,7 +43,15 @@ _GIT_ID_ARGS = (
     "user.email=crosscheck@local.invalid",
 )
 _VARIANTS = ("base", "a", "b", "ab")
-_EXIT_ENV_OR_TOOL = frozenset({2, 124, 127})
+_EXIT_ENV_OR_TOOL = frozenset({2, 124, 126, 127})  # usage/arg, timeout, not executable, not found
+
+
+def _is_timeout_run(raw_run: dict[str, Any]) -> bool:
+    return bool(raw_run.get("timed_out")) or raw_run.get("rc") == 124
+
+
+def _is_env_or_tool_error(raw_run: dict[str, Any]) -> bool:
+    return _is_timeout_run(raw_run) or raw_run.get("rc") in _EXIT_ENV_OR_TOOL
 
 
 @dataclass(frozen=True)
@@ -549,12 +557,14 @@ def run_crosscheck(
         if inconclusive_reason is None:
             scrubbed_env = _build_scrubbed_env()
             saw_env_error = False
+            saw_timeout = False
             saw_flaky = False
             saw_already_broken = False
 
             for spec in ordered_probes:
                 eff_timeout = spec.timeout_s if spec.timeout_s > 0 else timeout_s
                 runs: dict[str, dict[str, Any]] = {}
+                probe_env_error = False
                 for name in _VARIANTS:
                     raw_run = _run_probe_cmd(
                         spec.cmd,
@@ -563,8 +573,11 @@ def run_crosscheck(
                         scrubbed_env,
                     )
                     runs[name] = {"rc": raw_run["rc"], "pass": bool(raw_run["pass"])}
-                    if raw_run["rc"] in _EXIT_ENV_OR_TOOL or raw_run["timed_out"]:
+                    if _is_env_or_tool_error(raw_run):
+                        probe_env_error = True
                         saw_env_error = True
+                        if _is_timeout_run(raw_run):
+                            saw_timeout = True
                         detail = raw_run["stderr"] or f"rc={raw_run['rc']}"
                         env_errors.append(f"{spec.probe_id}/{name}: {detail}")
 
@@ -573,16 +586,33 @@ def run_crosscheck(
                 a_pass = runs["a"]["pass"]
                 b_pass = runs["b"]["pass"]
                 ab_pass = runs["ab"]["pass"]
-                interaction_only = base_pass and a_pass and b_pass and (not ab_pass)
+                interaction_only = (
+                    base_pass
+                    and a_pass
+                    and b_pass
+                    and (not ab_pass)
+                    and (not probe_env_error)
+                )
 
-                if interaction_only and not saw_env_error:
+                if interaction_only:
                     recheck_base = _run_probe_cmd(
                         spec.cmd, variants["base"]["path"], eff_timeout, scrubbed_env
                     )
                     recheck_ab = _run_probe_cmd(
                         spec.cmd, variants["ab"]["path"], eff_timeout, scrubbed_env
                     )
-                    if not recheck_base["pass"] or recheck_ab["pass"]:
+                    recheck_env_error = False
+                    for name, recheck in (("base", recheck_base), ("ab", recheck_ab)):
+                        if _is_env_or_tool_error(recheck):
+                            recheck_env_error = True
+                            if _is_timeout_run(recheck):
+                                saw_timeout = True
+                            detail = recheck.get("stderr") or f"rc={recheck['rc']}"
+                            env_errors.append(f"{spec.probe_id}/{name}(recheck): {detail}")
+                    if recheck_env_error:
+                        interaction_only = False
+                        saw_env_error = True
+                    elif not recheck_base["pass"] or recheck_ab["pass"]:
                         interaction_only = False
                         saw_flaky = True
                         env_errors.append(
@@ -616,7 +646,9 @@ def run_crosscheck(
 
             if saw_env_error:
                 verdict = "inconclusive_env_error"
-                inconclusive_reason = "probe_env_error"
+                inconclusive_reason = (
+                    "inconclusive_timeout" if saw_timeout else "probe_env_error"
+                )
             elif saw_flaky:
                 verdict = "inconclusive_env_error"
                 inconclusive_reason = "flaky_probe"

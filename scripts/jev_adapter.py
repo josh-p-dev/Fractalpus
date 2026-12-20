@@ -12,10 +12,12 @@ from collections.abc import Mapping, MutableMapping, Sequence
 import copy
 from dataclasses import dataclass
 import hashlib
+import http.client
 import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -67,6 +69,28 @@ class JevDecision:
     caller_scope: str | None = None
     verification_detail: dict[str, Any] | None = None
 
+    def __repr__(self) -> str:
+        env_key = _strip_key_value(os.environ.get("JEV_API_KEY", ""))
+        raw = (
+            f"JevDecision("
+            f"status={self.status!r}, "
+            f"answer={self.answer!r}, "
+            f"requested_model={self.requested_model!r}, "
+            f"answered_model={self.answered_model!r}, "
+            f"state_digest={self.state_digest!r}, "
+            f"latency_ms={self.latency_ms!r}, "
+            f"attempts={self.attempts!r}, "
+            f"input_tokens={self.input_tokens!r}, "
+            f"fallback_reason={self.fallback_reason!r}, "
+            f"verification_state={self.verification_state!r}, "
+            f"judgment_key={self.judgment_key!r}, "
+            f"cache_hit={self.cache_hit!r}, "
+            f"caller_scope={self.caller_scope!r}, "
+            f"verification_detail={self.verification_detail!r}"
+            f")"
+        )
+        return _redact_secrets(raw, extra_secrets=(env_key,) if env_key else ())
+
 
 LOCAL_CONFIG_PATH = Path(".ops") / "fractalpus.local.json"
 
@@ -112,9 +136,12 @@ def resolve_api_key(
     local_config_path: str | os.PathLike[str] = LOCAL_CONFIG_PATH,
 ) -> tuple[str | None, Literal["env", "env_file", "local_config", "winreg", "none"]]:
     """Resolve JEV_API_KEY in priority order: env > env_file > local_config > winreg > none."""
-    env_key = _strip_key_value(os.environ.get("JEV_API_KEY", ""))
-    if env_key:
-        return env_key, "env"
+    raw_env_key = os.environ.get("JEV_API_KEY", "")
+    if raw_env_key != "":
+        env_key = _strip_key_value(raw_env_key)
+        if env_key:
+            return env_key, "env"
+        return None, "none"
 
     env_file = _strip_key_value(os.environ.get("JEV_API_KEY_FILE", ""))
     if env_file:
@@ -154,21 +181,37 @@ def is_configured() -> bool:
     return key is not None
 
 
+_AUTH_HEADER_RE = re.compile(r"(?i)authorization\s*(?::|%3a)[^\r\n]*")
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bbearer(?:\s+|%20|\+)[^\s\"'&;,\]\)]+")
+
+
+def _redact_secrets(text: str, *, extra_secrets: Sequence[str] = ()) -> str:
+    """Redact raw/URL-encoded secrets, Authorization headers, and Bearer tokens."""
+    redacted = text
+    variants: list[str] = []
+    seen: set[str] = set()
+    for secret in extra_secrets:
+        if not secret:
+            continue
+        for candidate in (
+            secret,
+            urllib.parse.quote(secret, safe=""),
+            urllib.parse.quote_plus(secret),
+        ):
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                variants.append(candidate)
+    variants.sort(key=len, reverse=True)
+    for variant in variants:
+        redacted = redacted.replace(variant, "[REDACTED]")
+    redacted = _AUTH_HEADER_RE.sub("[REDACTED AUTH HEADER]", redacted)
+    redacted = _BEARER_TOKEN_RE.sub("Bearer [REDACTED]", redacted)
+    return redacted
+
+
 def _redact_secret(text: str, secret: str) -> str:
     """Redact any occurrence of the API key or Bearer header from text."""
-    redacted = text
-    if secret:
-        redacted = redacted.replace(secret, "[REDACTED]")
-    if "authorization" in redacted.lower() or "bearer " in redacted.lower():
-        lines = []
-        for line in redacted.splitlines():
-            lower = line.lower()
-            if "authorization" in lower or "bearer " in lower:
-                lines.append("[REDACTED AUTH HEADER]")
-            else:
-                lines.append(line)
-        redacted = "\n".join(lines)
-    return redacted
+    return _redact_secrets(text, extra_secrets=(secret,) if secret else ())
 
 
 def _check_depth_and_finiteness(obj: Any, depth: int = 0) -> None:
@@ -541,7 +584,8 @@ def _execute_post_with_retry(
 ) -> tuple[dict[str, Any] | None, int, DecisionStatus, str | None]:
     """POST JSON payload with retry/backoff rules for 429 and 529."""
     attempts = 0
-    max_attempts = max(1, max_retries + 1)
+    max_attempts = max(1, max(0, int(max_retries)) + 1)
+    extra = (secret,) if secret else ()
 
     while attempts < max_attempts:
         attempts += 1
@@ -553,7 +597,7 @@ def _execute_post_with_retry(
         except urllib.error.HTTPError as exc:
             code = getattr(exc, "code", 0)
             if code in _NON_RETRYABLE_INVALID_STATUSES:
-                return None, attempts, "invalid", f"http_{code}"
+                return None, attempts, "invalid", _redact_secrets(f"http_{code}", extra_secrets=extra)
             if code == 401:
                 return None, attempts, "unavailable", "auth_failed"
             if code in _RETRYABLE_STATUSES:
@@ -563,13 +607,16 @@ def _execute_post_with_retry(
                     if backoff > 0:
                         time.sleep(backoff)
                     continue
-                return None, attempts, "unavailable", f"http_{code}"
-            return None, attempts, "unavailable", f"http_{code}"
-        except (TimeoutError, urllib.error.URLError, OSError):
+                return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra)
+            return None, attempts, "unavailable", _redact_secrets(f"http_{code}", extra_secrets=extra)
+        except (TimeoutError, urllib.error.URLError, OSError, http.client.HTTPException):
             return None, attempts, "unavailable", "network_error"
         except (ValueError, json.JSONDecodeError) as exc:
-            reason = _redact_secret(str(exc), secret)
-            return None, attempts, "invalid", f"invalid_response: {reason[:120]}"
+            reason = _redact_secrets(str(exc), extra_secrets=extra)
+            return None, attempts, "invalid", _redact_secrets(
+                f"invalid_response: {reason[:120]}",
+                extra_secrets=extra,
+            )
 
     return None, attempts, "unavailable", "retry_exhausted"
 
@@ -601,6 +648,7 @@ def ask_pack(
     rotated criteria.
     """
     t0 = time.monotonic()
+    max_retries = max(0, int(max_retries))
     effective_scope = _DEFAULT_CALLER_SCOPE if caller_scope is None else str(caller_scope)
     bypass_cache = bool(isolate_cache) or (
         bool(require_scope) and (caller_scope is None or not str(caller_scope).strip())
@@ -611,6 +659,8 @@ def ask_pack(
         questions_copy = copy.deepcopy(list(questions))
         state_digest = compute_state_digest(state_copy)
     except (TypeError, ValueError) as exc:
+        env_key = _strip_key_value(os.environ.get("JEV_API_KEY", ""))
+        redacted_exc = _redact_secrets(str(exc), extra_secrets=(env_key,) if env_key else ())
         elapsed = int((time.monotonic() - t0) * 1000)
         return JevDecision(
             status="invalid",
@@ -621,7 +671,7 @@ def ask_pack(
             latency_ms=elapsed,
             attempts=0,
             input_tokens=None,
-            fallback_reason=f"invalid_state: {str(exc)[:120]}",
+            fallback_reason=f"invalid_state: {redacted_exc[:120]}",
             caller_scope=effective_scope,
         )
 
@@ -632,7 +682,8 @@ def ask_pack(
     try:
         body_bytes = validate_request_payload(payload)
     except (TypeError, ValueError) as exc:
-        secret = _get_api_key()
+        env_key = _strip_key_value(os.environ.get("JEV_API_KEY", ""))
+        redacted_exc = _redact_secrets(str(exc), extra_secrets=(env_key,) if env_key else ())
         elapsed = int((time.monotonic() - t0) * 1000)
         return JevDecision(
             status="invalid",
@@ -643,7 +694,7 @@ def ask_pack(
             latency_ms=elapsed,
             attempts=0,
             input_tokens=None,
-            fallback_reason=f"invalid_request: {_redact_secret(str(exc), secret)[:120]}",
+            fallback_reason=f"invalid_request: {redacted_exc[:120]}",
             caller_scope=effective_scope,
         )
 
@@ -730,6 +781,11 @@ def ask_pack(
 
     if status != "ok" or validated is None:
         elapsed = int((time.monotonic() - t0) * 1000)
+        safe_fallback = (
+            _redact_secrets(fallback_reason, extra_secrets=(secret,) if secret else ())
+            if fallback_reason is not None
+            else None
+        )
         return JevDecision(
             status=status,
             answer=None,
@@ -739,7 +795,7 @@ def ask_pack(
             latency_ms=elapsed,
             attempts=attempts,
             input_tokens=None,
-            fallback_reason=fallback_reason,
+            fallback_reason=safe_fallback,
             judgment_key=judgment_key,
             caller_scope=effective_scope,
         )
@@ -785,7 +841,12 @@ def ask_pack(
                 verification_state = "second_response_invalid"
                 answer_dict["review_needed"] = True
                 answer_dict["verification_state"] = verification_state
-                decision_fallback_reason = f"second_response_invalid: {_redact_secret(str(exc), secret)[:120]}"
+                extra = (secret,) if secret else ()
+                redacted_exc = _redact_secrets(str(exc), extra_secrets=extra)
+                decision_fallback_reason = _redact_secrets(
+                    f"second_response_invalid: {redacted_exc[:120]}",
+                    extra_secrets=extra,
+                )
                 verification_detail = {
                     "passes_sent": 1,
                     "wire_orders_distinct": False,
@@ -859,7 +920,11 @@ def ask_pack(
                     "pass1_tokens": pass1_tokens,
                     "pass2_tokens": rot_tokens,
                     "second_status": rot_status,
-                    "second_fallback_reason": rot_err,
+                    "second_fallback_reason": (
+                        _redact_secrets(rot_err, extra_secrets=(secret,) if secret else ())
+                        if rot_err is not None
+                        else None
+                    ),
                 }
         else:
             verification_state = "not_requested"
@@ -874,6 +939,11 @@ def ask_pack(
                 "second_fallback_reason": None,
             }
 
+    safe_decision_fallback = (
+        _redact_secrets(decision_fallback_reason, extra_secrets=(secret,) if secret else ())
+        if decision_fallback_reason is not None
+        else None
+    )
     elapsed = int((time.monotonic() - t0) * 1000)
     decision = JevDecision(
         status="ok",
@@ -884,7 +954,7 @@ def ask_pack(
         latency_ms=elapsed,
         attempts=total_attempts,
         input_tokens=total_tokens,
-        fallback_reason=decision_fallback_reason,
+        fallback_reason=safe_decision_fallback,
         verification_state=verification_state,
         judgment_key=judgment_key,
         cache_hit=False,

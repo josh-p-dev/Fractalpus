@@ -2074,13 +2074,80 @@ def fetch_native_parent_links(
     return parents
 
 
+def fetch_native_subissues(
+    repo: str,
+    issue_numbers: list[int],
+    *,
+    runner=None,
+) -> dict[int, list[dict[str, Any]]]:
+    """Batch-resolve GitHub native sub-issues via GraphQL with graceful fallback."""
+    parts = [p.strip() for p in str(repo or "").split("/")]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        return {}
+    owner, name = parts
+    nums = sorted({n for n in (_parse_positive_int(x) for x in issue_numbers) if n is not None})
+    if not nums:
+        return {}
+    run = runner or run_gh
+    subissues_by_issue: dict[int, list[dict[str, Any]]] = {}
+    for start in range(0, len(nums), 50):
+        chunk = nums[start:start + 50]
+        fields = " ".join(
+            f"i_{n}: issue(number: {n}) {{ subIssues(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ number state }} }} }}"
+            for n in chunk
+        )
+        query = f"query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) {{ {fields} }} }}"
+        payload = json.dumps({"query": query, "variables": {"owner": owner, "name": name}})
+        try:
+            raw = run(["api", "graphql", "--input", "-"], stdin_text=payload)
+            data = json.loads(raw) if raw else {}
+        except Exception:
+            # Fail soft when offline, on older gh, or with mock runners that only stub list commands.
+            continue
+        repo_node = (data.get("data") or {}).get("repository") if isinstance(data, dict) else None
+        if not isinstance(repo_node, dict):
+            continue
+        for n in chunk:
+            node = repo_node.get(f"i_{n}")
+            if not isinstance(node, dict):
+                continue
+            conn = node.get("subIssues")
+            if not isinstance(conn, dict):
+                continue
+            page_info = conn.get("pageInfo") if isinstance(conn.get("pageInfo"), dict) else {}
+            raw_nodes = conn.get("nodes") if isinstance(conn.get("nodes"), list) else []
+            normalized: list[dict[str, Any]] = []
+            seen: set[int] = set()
+            for sn in raw_nodes:
+                if not isinstance(sn, dict):
+                    continue
+                snum = _parse_positive_int(sn.get("number"))
+                if snum is None or snum in seen:
+                    continue
+                seen.add(snum)
+                normalized.append({
+                    "number": snum,
+                    "state": str(sn.get("state") or "OPEN").strip().upper(),
+                })
+            if page_info.get("hasNextPage") and runner is None:
+                try:
+                    full_list = fetch_paginated_subissues(repo, n)
+                    if full_list:
+                        normalized = full_list
+                except Exception:
+                    pass
+            if normalized:
+                subissues_by_issue[n] = normalized
+    return subissues_by_issue
+
+
 def _enrich_native_parent_links(
     repo: str,
     issues: list[dict[str, Any]],
     *,
     runner=None,
 ) -> list[dict[str, Any]]:
-    """Attach native GitHub parent numbers for open L2 leaves and (when mega-epics exist) open type:epic issues."""
+    """Attach native GitHub parent numbers for open L2 leaves/epics and subIssues for open mega-epics."""
     has_open_mega_epic = any(
         isinstance(issue, dict)
         and str(issue.get("state") or "OPEN").strip().upper() == "OPEN"
@@ -2088,6 +2155,7 @@ def _enrich_native_parent_links(
         for issue in issues
     )
     candidate_nums: list[int] = []
+    mega_nums: list[int] = []
     for issue in issues:
         if not isinstance(issue, dict):
             continue
@@ -2095,7 +2163,10 @@ def _enrich_native_parent_links(
         if state != "OPEN":
             continue
         lower_set = {lb.lower() for lb in _label_names(issue)}
+        num = _parse_positive_int(issue.get("number"))
         if "type:mega-epic" in lower_set:
+            if num is not None and not issue.get("subIssues"):
+                mega_nums.append(num)
             continue
         is_l2_leaf = "level:l2" in lower_set and not is_container_issue(lower_set)
         is_epic_for_mega = has_open_mega_epic and "type:epic" in lower_set
@@ -2105,21 +2176,27 @@ def _enrich_native_parent_links(
             pass
         else:
             continue
-        num = _parse_positive_int(issue.get("number"))
         if num is not None:
             candidate_nums.append(num)
-    if not candidate_nums:
+    if not candidate_nums and not mega_nums:
         return issues
-    parent_map = fetch_native_parent_links(repo, candidate_nums, runner=runner)
-    if not parent_map:
+    parent_map = fetch_native_parent_links(repo, candidate_nums, runner=runner) if candidate_nums else {}
+    subissues_map = fetch_native_subissues(repo, mega_nums, runner=runner) if mega_nums else {}
+    if not parent_map and not subissues_map:
         return issues
     enriched: list[dict[str, Any]] = []
     for issue in issues:
         if isinstance(issue, dict):
             num = _parse_positive_int(issue.get("number"))
+            copy = None
             if num is not None and num in parent_map and _extract_issue_parent_number(issue) is None:
                 copy = dict(issue)
                 copy["parent"] = {"number": parent_map[num]}
+            if num is not None and num in subissues_map and not issue.get("subIssues"):
+                if copy is None:
+                    copy = dict(issue)
+                copy["subIssues"] = subissues_map[num]
+            if copy is not None:
                 enriched.append(copy)
                 continue
         enriched.append(issue)
@@ -2440,11 +2517,11 @@ def _build_parser() -> argparse.ArgumentParser:
         aliases=["bootstrap-labels"],
         help="Idempotently stamp Jira-style labels on GitHub repo",
     )
-    p_boot.add_argument("--repo", default="")
+    p_boot.add_argument("-R", "--repo", default="")
     p_boot.set_defaults(func=cmd_bootstrap)
 
     p_create = sub.add_parser("create", help="Create Epic or Ticket and optionally link as native sub-issue")
-    p_create.add_argument("--repo", default="")
+    p_create.add_argument("-R", "--repo", default="")
     p_create.add_argument("--title", required=True)
     p_create.add_argument("--body", default="")
     p_create.add_argument("--body-file", default="")
@@ -2454,7 +2531,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_create.set_defaults(func=cmd_create)
 
     p_link = sub.add_parser("link", help="Link existing issue as native sub-issue of an Epic")
-    p_link.add_argument("--repo", default="")
+    p_link.add_argument("-R", "--repo", default="")
     p_link.add_argument("--epic", type=int, required=True)
     p_link.add_argument("--issue", type=int, required=True)
     p_link.add_argument(
@@ -2466,21 +2543,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_link.set_defaults(func=cmd_link)
 
     p_tr = sub.add_parser("transition", help="Atomically transition status:* label and optional shift comment")
-    p_tr.add_argument("--repo", default="")
+    p_tr.add_argument("-R", "--repo", default="")
     p_tr.add_argument("--issue", type=int, required=True)
     p_tr.add_argument("--status", required=True)
     p_tr.add_argument("--comment", default="")
     p_tr.set_defaults(func=cmd_transition)
 
     p_cm = sub.add_parser("comment", help="Post a receipt or status comment on a GitHub issue")
-    p_cm.add_argument("--repo", default="")
+    p_cm.add_argument("-R", "--repo", default="")
     p_cm.add_argument("--issue", type=int, required=True)
     p_cm.add_argument("--body", default="")
     p_cm.add_argument("--body-file", default="")
     p_cm.set_defaults(func=cmd_comment)
 
     p_cl = sub.add_parser("close", help="Strip status:* labels, post merged SHA receipt comment, and close issue")
-    p_cl.add_argument("--repo", default="")
+    p_cl.add_argument("-R", "--repo", default="")
     p_cl.add_argument("--issue", type=int, required=True)
     p_cl.add_argument("--comment", required=True)
     p_cl.add_argument(
@@ -2498,7 +2575,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cl.set_defaults(func=cmd_close)
 
     p_rel = sub.add_parser("relate", help="Record a cross-issue relation comment and optional native sub-issue link")
-    p_rel.add_argument("--repo", default="")
+    p_rel.add_argument("-R", "--repo", default="")
     p_rel.add_argument("--from", dest="from_issue", type=int, required=True)
     p_rel.add_argument("--to", dest="to_issue", type=int, required=True)
     p_rel.add_argument("--kind", choices=sorted(VALID_RELATION_KINDS), required=True)
@@ -2507,12 +2584,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rel.set_defaults(func=cmd_relate)
 
     p_bd = sub.add_parser("board", help="Render high-SNR Epic/Decision/Queue summary")
-    p_bd.add_argument("--repo", default="")
+    p_bd.add_argument("-R", "--repo", default="")
     p_bd.add_argument("--format", choices=["markdown", "json"], default="markdown")
     p_bd.set_defaults(func=cmd_board)
 
     p_au = sub.add_parser("audit", help="Audit board drift & orphans with actionable remediation")
-    p_au.add_argument("--repo", default="", help="Override GitHub repo (owner/name)")
+    p_au.add_argument("-R", "--repo", default="", help="Override GitHub repo (owner/name)")
     p_au.add_argument("--ops-dir", default="", help="Optional ops directory containing pcp_card.json shift cards")
     p_au.add_argument("--stale-hours", type=int, default=24, help="Age threshold in hours for stale status:in-progress issues")
     p_au.add_argument("--json", action="store_true", help="Emit structured JSON report instead of Markdown")
@@ -2521,7 +2598,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_ap = sub.add_parser("apply-plan", help="Declaratively batch-create Epics, native Sub-Issues, labels, and status transitions")
     p_ap.add_argument("--file", required=True, help="Path to wave plan JSON file, or '-' for stdin (UTF-8-sig / BOM safe)")
-    p_ap.add_argument("--repo", default="", help="Override GitHub repo (owner/name)")
+    p_ap.add_argument("-R", "--repo", default="", help="Override GitHub repo (owner/name)")
     p_ap.add_argument("--dry-run", action="store_true", help="Validate plan and print planned ops + placeholder id_map with zero gh mutations")
     p_ap.add_argument(
         "--no-auto-create-labels",
@@ -2951,8 +3028,9 @@ def _run_self_test() -> int:
     def _mock_parent_runner(args: list[str], stdin_text: str | None = None) -> str:
         payload = json.loads(stdin_text or "{}")
         q = str(payload.get("query") or "")
-        for m in re.finditer(r"issue\(number:\s*(\d+)\)", q):
-            queried_nums.append(int(m.group(1)))
+        if "parent" in q:
+            for m in re.finditer(r"issue\(number:\s*(\d+)\)", q):
+                queried_nums.append(int(m.group(1)))
         return json.dumps({"data": {"repository": {"i_401": {"parent": {"number": 400}}}}})
     enriched_epics = _enrich_native_parent_links(
         "acme/demo",

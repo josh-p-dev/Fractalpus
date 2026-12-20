@@ -1210,6 +1210,41 @@ def resolve_merge_train(
     return base
 
 
+def chain_shell_commands(
+    cmds: list[str] | tuple[str, ...],
+    *,
+    is_windows: bool | None = None,
+    shell: str = "auto",
+) -> str:
+    """Join shell commands with short-circuit failure propagation.
+
+    - Single non-empty command: returns that command stripped.
+    - Empty input: returns "".
+    - ``shell="powershell"`` (aliases: ``"pwsh"``, ``"ps"``, ``"ps51"``): joins with
+      ``"; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; "`` for Windows PowerShell 5.1.
+    - ``shell="cmd"``, ``"posix"``, ``"sh"``, ``"bash"``: joins with ``" && "``.
+    - ``shell="auto"`` (default): returns ``" && "`` because Python's
+      ``subprocess.Popen(..., shell=True)`` (used by ``scripts/merge_train.py``)
+      invokes ``cmd.exe`` on Windows and ``/bin/sh`` on POSIX — both of which
+      support ``&&`` short-circuiting, whereas ``$LASTEXITCODE`` is a syntax error
+      in ``cmd.exe``. Pass ``shell="powershell"`` explicitly when generating
+      commands intended for Windows PowerShell 5.1.
+    """
+    cleaned = [str(c).strip() for c in cmds if str(c).strip()]
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1:
+        return cleaned[0]
+    norm_shell = (shell or "auto").strip().lower()
+    if norm_shell in ("powershell", "pwsh", "ps", "ps51"):
+        return "; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ".join(cleaned)
+    if norm_shell in ("cmd", "posix", "sh", "bash"):
+        return " && ".join(cleaned)
+    # Default "auto": safe for subprocess shell=True (cmd.exe on Windows, /bin/sh on POSIX).
+    _ = os.name == "nt" if is_windows is None else bool(is_windows)
+    return " && ".join(cleaned)
+
+
 def resolve_adaptive_routing(
     cwd: str | Path | None = None,
     cfg: dict[str, Any] | None = None,

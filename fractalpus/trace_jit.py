@@ -742,8 +742,30 @@ def _run_ablation_with_ledger(
             )
             continue
         c2_id_tokens += res.tokens_used
-        if res.final_state.get("result") == exp:
+        is_bailout_correct = res.final_state.get("result") == exp
+        if is_bailout_correct:
             c2_id_correct += 1
+        ledger.record_safely(
+            CognitiveTraceRecord(
+                trace_signature_hash=guarded_trace.trace_signature_hash,
+                tier="T4",
+                perception_input_hash=canonical_digest(c),
+                perception_diff_bytes=len(str(c).encode("utf-8")),
+                read_set_keys=("value", "factor"),
+                binding_classification=BindingClassification(
+                    constants=["factor"],
+                    inputs=["value"],
+                    transforms=["scale_fast_path"],
+                    residual_llm_slots=1,
+                ),
+                guard_result=res.guard_result,
+                bailout_reason=(res.bailout.guard_name if res.bailout else None),
+                tokens_in=res.tokens_used,
+                tokens_out=0,
+                wall_clock_ms=res.wall_clock_ms,
+                outcome_verified=is_bailout_correct,
+            )
+        )
 
     for c, exp in zip(ood_cases, expected_ood):
         res = guarded_trace.execute(c, fallback_t4=_fallback_t4, fallback_tokens=t4_tokens_per_call)

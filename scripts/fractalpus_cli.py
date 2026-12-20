@@ -1346,9 +1346,21 @@ def cmd_init(args: argparse.Namespace) -> int:
             )
             if not has_custom_test_cmd:
                 if test_cmds:
-                    mt_section["default_test_cmd"] = (
-                        test_cmds[0] if len(test_cmds) == 1 else " && ".join(test_cmds)
+                    config_loader_mod = _load_script_module("config_loader", plugin_root=plugin_root)
+                    chain_fn = (
+                        getattr(config_loader_mod, "chain_shell_commands", None)
+                        if config_loader_mod is not None
+                        else None
                     )
+                    if callable(chain_fn):
+                        mt_section["default_test_cmd"] = chain_fn(test_cmds, shell="auto")
+                    else:
+                        cleaned_cmds = [str(c).strip() for c in test_cmds if str(c).strip()]
+                        mt_section["default_test_cmd"] = (
+                            ""
+                            if not cleaned_cmds
+                            else (cleaned_cmds[0] if len(cleaned_cmds) == 1 else " && ".join(cleaned_cmds))
+                        )
                 elif "python" not in langs:
                     mt_section["default_test_cmd"] = ""
             prof_risk_globs = (auto_profile.get("risk_globs") or []) if isinstance(auto_profile, dict) else []
@@ -2441,6 +2453,11 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
                 f"Summary: total={s['total']}, upgraded={s['upgraded']}, "
                 f"unchanged={s['unchanged']}, missing={s['missing']}, errors={s['errors']}"
             )
+            if s["missing"] > 0:
+                print(
+                    f"  Hint: prune {s['missing']} missing fleet entry(ies) with "
+                    "'fractalpus fleet remove <name|path>'"
+                )
         return 1 if has_all_error else 0
 
     mig_report: dict[str, Any] | None = None
@@ -2702,6 +2719,11 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             f"Summary: total={s['total']}, upgraded={s['upgraded']}, "
             f"unchanged={s['unchanged']}, missing={s['missing']}, errors={s['errors']}"
         )
+        if s["missing"] > 0:
+            print(
+                f"  Hint: prune {s['missing']} missing fleet entry(ies) with "
+                "'fractalpus fleet remove <name|path>'"
+            )
         print(f"  {MIGRATION_NOTE_V1_2}")
         planned_changes = bool(plugin_report.get("changed") or upgraded_count > 0)
         print("Result:", "ERROR" if has_all_error else ("CHANGES PLANNED" if (args.dry_run and planned_changes) else "OK"))
@@ -2855,17 +2877,34 @@ def cmd_fleet_list(args: argparse.Namespace) -> int:
         else:
             print(f"error: {exc}", file=sys.stderr)
         return 1
-    if args.json:
-        print(json.dumps(data, indent=2))
-        return 0
     repos = data.get("repos") or []
-    print(f"Fleet Registry ({data['registry_path']}): {len(repos)} repo(s)")
+    active_repos = [r for r in repos if r.get("exists")]
+    stale_repos = [r for r in repos if not r.get("exists")]
+    if args.json:
+        payload = dict(data)
+        payload["active_count"] = len(active_repos)
+        payload["missing_count"] = len(stale_repos)
+        print(json.dumps(payload, indent=2))
+        return 0
     if not repos:
+        print(f"Fleet Registry ({data['registry_path']}): 0 repo(s)")
         print("  (no repositories registered)")
         return 0
-    for item in repos:
-        state = "ok" if item.get("exists") else "missing"
-        print(f"  - {item.get('name', '')}  {item.get('path', '')}  [{state}]")
+    print(
+        f"Fleet Registry ({data['registry_path']}): "
+        f"{len(active_repos)} active, {len(stale_repos)} missing ({len(repos)} total)"
+    )
+    for item in active_repos:
+        print(f"  - {item.get('name', '')}  {item.get('path', '')}  [ok]")
+    if stale_repos:
+        print(f"Missing / Stale ({len(stale_repos)}):")
+        show_all = bool(getattr(args, "all", False))
+        shown_stale = stale_repos if show_all else stale_repos[:5]
+        for item in shown_stale:
+            print(f"  - {item.get('name', '')}  {item.get('path', '')}  [missing]")
+        if not show_all and len(stale_repos) > 5:
+            print(f"  ... and {len(stale_repos) - 5} more missing (use --all to show all)")
+        print("  Hint: prune stale entries with 'fractalpus fleet remove <name|path>'")
     return 0
 
 
@@ -4811,6 +4850,17 @@ def cmd_cul_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cul_status_is_unhealthy(parsed: dict[str, Any]) -> bool:
+    return (
+        parsed.get("ok") is False
+        or parsed.get("kill_switch_engaged") is True
+        or parsed.get("available") is False
+        or parsed.get("ready") is False
+        or parsed.get("healthy") is False
+        or parsed.get("enabled") is False
+    )
+
+
 def _cul_run_native(args: argparse.Namespace, command: str) -> int:
     ctx = _cul_load_context(args)
     ks_path: Path = ctx["kill_switch_path"]
@@ -4936,6 +4986,29 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
         return 2
 
     stdout_text = proc.stdout or ""
+    if command == "status":
+        parsed = _cul_parse_json_stdout(stdout_text)
+        unhealthy = parsed is not None and _cul_status_is_unhealthy(parsed)
+        if as_json:
+            if stdout_text:
+                sys.stdout.write(stdout_text if stdout_text.endswith("\n") else stdout_text + "\n")
+            elif proc.stderr:
+                sys.stderr.write(proc.stderr)
+        elif parsed is not None:
+            print(f"status: {'unhealthy' if unhealthy or proc.returncode != 0 else 'healthy'}")
+            for key in ("available", "kill_switch_engaged", "enabled", "ready", "reason"):
+                if key in parsed and parsed[key] is not None and not isinstance(parsed[key], (dict, list)):
+                    print(f"  {key}: {parsed[key]}")
+        else:
+            if stdout_text:
+                sys.stdout.write(stdout_text if stdout_text.endswith("\n") else stdout_text + "\n")
+            elif proc.stderr:
+                sys.stderr.write(proc.stderr)
+        if proc.returncode != 0:
+            return int(proc.returncode)
+        if unhealthy:
+            return 1
+        return 0
     if command in _CUL_TELEMETRY_COMMANDS:
         parsed = _cul_parse_json_stdout(stdout_text)
         if parsed is None:
@@ -5081,6 +5154,7 @@ def build_parser() -> argparse.ArgumentParser:
     fleet_sub = p_fleet.add_subparsers(dest="fleet_command", required=True)
 
     p_f_list = fleet_sub.add_parser("list", help="List registered repositories.")
+    p_f_list.add_argument("--all", action="store_true", help="Show all missing/stale entries without truncation.")
     p_f_list.add_argument("--json", action="store_true", help="Output JSON.")
     p_f_list.set_defaults(func=cmd_fleet_list)
 
@@ -5202,7 +5276,19 @@ def build_parser() -> argparse.ArgumentParser:
     _add_cul_common_args(p_cul, suppress_defaults=False)
     cul_sub = p_cul.add_subparsers(dest="cul_command", required=True)
 
-    p_cul_status = cul_sub.add_parser("status", help="Query cul_cli backend and kill-switch status.")
+    p_cul_status = cul_sub.add_parser(
+        "status",
+        help="Query cul_cli backend and kill-switch status.",
+        description="Query cul_cli backend and kill-switch status (read-only inspection).",
+        epilog=(
+            "Exit codes:\n"
+            "  0  Healthy / ready (read-only inspection).\n"
+            "  1  Backend reported unhealthy state (ok: false, kill_switch_engaged: true,\n"
+            "     available: false, ready: false, healthy: false, enabled: false, or non-zero native exit).\n"
+            "  2  cul_cli binary not found, exec error/timeout, or policy gate abstention."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     _add_cul_common_args(p_cul_status, suppress_defaults=True)
     p_cul_status.set_defaults(func=cmd_cul_status)
 

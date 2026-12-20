@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-20
+
+Minor release shipping P1 Polyglot discovery/routing, first-class Windows CUL CLI, live Jev `gate_p0` crosscheck enforcement, mechanical Mega-Epic hooks, and harmonized portfolio epics (`6bd8cc5`).
+
+### Added
+- **Real Windows CUL CLI (`#369`, `c7308e25`, closes `#343`):** Shipped first-class `fractalpus cul` CLI, Rust `cul_cli` binary, safety hook, vitals, and agent adoption.
+- **Live Jev `gate_p0` Crosscheck Gate (`#370`, `6bd8cc57`, closes `#344`):** Enforced non-advisory `gate_p0` crosscheck gate in `merge-train` and live Jev adoption.
+- **Mechanical Mega-Epic Hooks (`#342`, `8045e03`):** Added cold-start and compaction continuity hooks for Mega-Epics (`#326`).
+- **Portfolio Mega-Epics (`A–N`):** Seeded and harmonized all 14 Mega-Epics (`A–N`) on the project board.
+
+### Fixed
+- **P1 Polyglot `4/4 PASS` (`#354`, `612d4ab`):** Discovered nested polyglot monorepos (`FRIC-03`) and routed polyglot checks and high-risk globs in `ci_router` (`FRIC-04`, refs `#304`).
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `1.6.1` to `1.7.0` in `pyproject.toml`, `plugin.json`, docs, and tests.
+
 ## [1.6.1] - 2026-12-20
 
 Patch release cutting `v1.6.1` cleanly past the immutable `v1.6.0` tag (`GH013`), shipping Wave 12 + Wave 13 landed capabilities on `main` (`92ec991`).

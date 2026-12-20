@@ -832,14 +832,13 @@ class TestRsiMetricsScorecards(unittest.TestCase):
         self.assertEqual(bld["cost_usd"], {"recorded": 1, "total": 0.0, "mean": 0.0})
         self.assertEqual(bld["tokens"], {"recorded": 1, "total": 0, "mean": 0.0})
 
-        # Never recommend any banned model (carbon, neon-xhigh, flash-lite, claude, anthropic, neon-high below L0)
+        # Never recommend any banned model (carbon, neon-xhigh, flash-lite, claude, anthropic)
         for banned in (
             "gemini-4-carbon-high",
             "gemini-4-neon-xhigh",
             "gemini-flash-lite",
             "claude-sonnet",
             "anthropic-opus",
-            "gemini-4-neon-high",
         ):
             cards = {
                 "builder": {

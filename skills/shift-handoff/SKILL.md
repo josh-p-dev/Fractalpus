@@ -19,6 +19,8 @@ Override in `.ops/fractalpus.json` or `fractalpus preset <name>`.
 
 Never rotate in GREEN to save quota or dodge a bug.
 
+**Automatic Rotation Policy:** On the **yellow threshold** (`shift_budgets`), rotate shifts **automatically** via `fractalpus bus launch-one --level L0` (for L0 shifts) or the parent tier's `fractalpus bus launch-one`. Never ask the human to copy-paste a boot prompt to rotate shifts.
+
 ## 2. Packet (BOTH Files)
 `<shift_dir>/SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` with 6 sections:
 1. **Intent (Verbatim):** Exact directive + immutable constraints.

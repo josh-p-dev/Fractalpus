@@ -34,8 +34,58 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
+_REPO_ROOT_DIR = _THIS_DIR.parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
+if str(_REPO_ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT_DIR))
+
+try:
+    from fractalpus.budget.ledger import BudgetLedger, InsufficientBudgetError
+except Exception:
+    BudgetLedger = None  # type: ignore[assignment]
+    InsufficientBudgetError = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.infra.resilience import (
+        CircuitConfig,
+        CircuitOpenError,
+        CircuitRegistry,
+        ErrorClass,
+        classify_error,
+    )
+except Exception:
+    CircuitConfig = None  # type: ignore[assignment]
+    CircuitOpenError = None  # type: ignore[assignment]
+    CircuitRegistry = None  # type: ignore[assignment]
+    ErrorClass = None  # type: ignore[assignment]
+    classify_error = None  # type: ignore[assignment]
+
+try:
+    from scripts.memory_rollup import (
+        append_episode as _mr_append_episode,
+        compact_incremental as _mr_compact_incremental,
+        recall_budgeted as _mr_recall_budgeted,
+    )
+except Exception:
+    try:
+        from memory_rollup import (  # type: ignore[import-not-found]
+            append_episode as _mr_append_episode,
+            compact_incremental as _mr_compact_incremental,
+            recall_budgeted as _mr_recall_budgeted,
+        )
+    except Exception:
+        _mr_append_episode = None  # type: ignore[assignment]
+        _mr_compact_incremental = None  # type: ignore[assignment]
+        _mr_recall_budgeted = None  # type: ignore[assignment]
+
+try:
+    from scripts.blind_excerpt import create_blind_excerpt as _be_create_blind_excerpt
+except Exception:
+    try:
+        from blind_excerpt import create_blind_excerpt as _be_create_blind_excerpt  # type: ignore[import-not-found]
+    except Exception:
+        _be_create_blind_excerpt = None  # type: ignore[assignment]
 
 import config_loader  # noqa: E402
 import pcp_engine  # noqa: E402
@@ -532,6 +582,333 @@ def resolve_project_id(explicit: str = "", manifest: dict[str, Any] | None = Non
     )
 
 
+_CS_CIRCUIT_NAME = "conversation_service"
+_CS_CIRCUIT_REGISTRY: Any | None = None
+if CircuitRegistry is not None and CircuitConfig is not None:
+    _CS_CIRCUIT_REGISTRY = CircuitRegistry()
+    _CS_CIRCUIT_REGISTRY.register(
+        _CS_CIRCUIT_NAME,
+        CircuitConfig.for_operation(
+            failure_threshold=5,
+            timeout_s=30.0,
+            half_open_max_calls=2,
+            permanent_threshold=10,
+            rate_limit_base_backoff_s=1.0,
+            rate_limit_max_backoff_s=60.0,
+        ),
+    )
+
+
+def resolve_budget_ledger_path(ops_runtime_dir: pathlib.Path | str | None = None) -> pathlib.Path:
+    """Resolve the SQLite-WAL BudgetLedger database path."""
+    env_path = os.environ.get("FRACTALPUS_BUDGET_LEDGER_DB", "").strip()
+    if env_path:
+        return pathlib.Path(env_path)
+    if ops_runtime_dir is not None and str(ops_runtime_dir).strip():
+        return pathlib.Path(ops_runtime_dir) / "budget_ledger.db"
+    return pathlib.Path(".ops") / "budget_ledger.db"
+
+
+def get_budget_ledger(
+    ops_runtime_dir: pathlib.Path | str | None = None,
+    *,
+    default_cap_usd: float = 100.0,
+) -> Any | None:
+    """Open or create the SQLite-WAL BudgetLedger (fail-open returning None on error)."""
+    if BudgetLedger is None:
+        return None
+    try:
+        db_path = resolve_budget_ledger_path(ops_runtime_dir)
+        return BudgetLedger(db_path, default_cap_usd=default_cap_usd)
+    except Exception:
+        return None
+
+
+def budget_reserve_launch(
+    agent_id: str,
+    *,
+    scope_key: str = "org_bus",
+    estimated_usd: float = 0.05,
+    lease_ttl_s: float = 300.0,
+    ops_runtime_dir: pathlib.Path | str | None = None,
+    ledger: Any | None = None,
+) -> tuple[Any | None, Any | None]:
+    """Reserve a budget lease before launching a conversation.
+
+    Fail-open on infrastructure errors (returning ``(ledger_or_None, None)``),
+    but re-raises :class:`InsufficientBudgetError` when an explicit cap is exceeded.
+    """
+    active_ledger = ledger if ledger is not None else get_budget_ledger(ops_runtime_dir)
+    if active_ledger is None:
+        return None, None
+    try:
+        handle = active_ledger.reserve(
+            str(agent_id or "org_bus"),
+            str(scope_key or "org_bus"),
+            float(estimated_usd),
+            float(lease_ttl_s),
+        )
+        return active_ledger, handle
+    except Exception as exc:
+        if (
+            (InsufficientBudgetError is not None and isinstance(exc, InsufficientBudgetError))
+            or type(exc).__name__ == "InsufficientBudgetError"
+        ):
+            raise
+        return active_ledger, None
+
+
+def budget_finalize_launch(
+    ledger: Any | None,
+    handle: Any | None,
+    *,
+    ok: bool,
+    actual_usd: float | None = None,
+    reason: str = "",
+) -> dict[str, Any] | None:
+    """Commit or roll back a budget reservation lease.
+
+    Accepts a ``ReservationHandle``, a raw ``reservation_id`` string, or ``None``.
+    Returns a JSON-safe receipt dict or ``None`` (fail-open on unexpected errors).
+    """
+    if ledger is None or handle is None:
+        return None
+    if isinstance(handle, str):
+        res_id = handle.strip()
+        default_est = 0.0
+    else:
+        res_id = str(getattr(handle, "reservation_id", "") or "").strip()
+        default_est = float(getattr(handle, "estimated_usd", 0.0) or 0.0)
+    if not res_id:
+        return None
+    try:
+        if ok:
+            eff_actual = float(actual_usd) if actual_usd is not None else default_est
+            receipt = ledger.commit(res_id, eff_actual)
+            return {
+                "action": "commit",
+                "reservation_id": str(getattr(receipt, "reservation_id", res_id)),
+                "scope_key": str(getattr(receipt, "scope_key", "")),
+                "estimated_usd": float(getattr(receipt, "estimated_usd", default_est)),
+                "actual_usd": float(getattr(receipt, "actual_usd", eff_actual)),
+                "overage_usd": float(getattr(receipt, "overage_usd", 0.0)),
+                "refund_usd": float(getattr(receipt, "refund_usd", 0.0)),
+                "spent_usd_after": float(getattr(receipt, "spent_usd_after", 0.0)),
+                "window_id": str(getattr(receipt, "window_id", "")),
+            }
+        rolled_back = bool(ledger.rollback(res_id, reason=str(reason or "")))
+        return {
+            "action": "rollback",
+            "reservation_id": res_id,
+            "rolled_back": rolled_back,
+            "reason": str(reason or ""),
+        }
+    except Exception:
+        return None
+
+
+def get_budget_ledger_summary(
+    ops_runtime_dir: pathlib.Path | str | None = None,
+    *,
+    scope_key: str = "org_bus",
+    ledger: Any | None = None,
+) -> dict[str, Any]:
+    """Return a JSON-safe snapshot dict of the BudgetLedger state."""
+    db_path = resolve_budget_ledger_path(ops_runtime_dir)
+    owns_ledger = False
+    active_ledger = ledger
+    if active_ledger is None:
+        active_ledger = get_budget_ledger(ops_runtime_dir)
+        owns_ledger = active_ledger is not None
+    if active_ledger is None:
+        return {
+            "available": False,
+            "db_path": str(db_path),
+            "scope_key": scope_key,
+            "error": "BudgetLedger unavailable",
+        }
+    try:
+        snap = active_ledger.snapshot(scope_key)
+        return {
+            "available": True,
+            "db_path": str(db_path),
+            "scope_key": str(getattr(snap, "scope_key", scope_key)),
+            "window_id": str(getattr(snap, "window_id", "")),
+            "cap_usd": float(getattr(snap, "cap_usd", 0.0)),
+            "spent_usd": float(getattr(snap, "spent_usd", 0.0)),
+            "active_reserved_usd": float(getattr(snap, "active_reserved_usd", 0.0)),
+            "available_usd": float(getattr(snap, "available_usd", 0.0)),
+        }
+    except Exception as exc:
+        return {
+            "available": False,
+            "db_path": str(db_path),
+            "scope_key": scope_key,
+            "error": str(exc),
+        }
+    finally:
+        if owns_ledger and active_ledger is not None:
+            try:
+                active_ledger.close()
+            except Exception:
+                pass
+
+
+def get_cs_circuit_registry() -> Any | None:
+    """Return the module-level ConversationService CircuitRegistry."""
+    return _CS_CIRCUIT_REGISTRY
+
+
+def reset_cs_circuit_registry() -> None:
+    """Reset the ConversationService circuit breaker state back to CLOSED."""
+    if _CS_CIRCUIT_REGISTRY is not None:
+        _CS_CIRCUIT_REGISTRY.reset(_CS_CIRCUIT_NAME)
+
+
+def get_cs_circuit_summary() -> dict[str, Any]:
+    """Return a JSON-safe snapshot of the ConversationService circuit breaker."""
+    if _CS_CIRCUIT_REGISTRY is None:
+        return {
+            "available": False,
+            "name": _CS_CIRCUIT_NAME,
+            "state": "unavailable",
+            "consecutive_failures": 0,
+            "half_open_in_flight": 0,
+            "permanently_failed": False,
+            "cooldown_remaining_s": 0.0,
+            "key_states": {},
+        }
+    try:
+        snap = _CS_CIRCUIT_REGISTRY.snapshot(_CS_CIRCUIT_NAME)
+        state_val = getattr(snap, "state", "unknown")
+        state_str = state_val.value if hasattr(state_val, "value") else str(state_val)
+        return {
+            "available": True,
+            "name": str(getattr(snap, "name", _CS_CIRCUIT_NAME)),
+            "state": state_str,
+            "consecutive_failures": int(getattr(snap, "consecutive_failures", 0)),
+            "half_open_in_flight": int(getattr(snap, "half_open_in_flight", 0)),
+            "permanently_failed": bool(getattr(snap, "permanently_failed", False)),
+            "cooldown_remaining_s": float(getattr(snap, "cooldown_remaining_s", 0.0)),
+            "key_states": dict(getattr(snap, "key_states", {}) or {}),
+        }
+    except Exception as exc:
+        return {
+            "available": False,
+            "name": _CS_CIRCUIT_NAME,
+            "error": str(exc),
+        }
+
+
+def _parse_retry_after_header(exc: urllib.error.HTTPError) -> float | None:
+    """Extract a numeric Retry-After header (in seconds) from an HTTPError if present."""
+    headers = getattr(exc, "headers", None)
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Retry-After")
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+def _sanitize_rollup_scope_id(scope_id: str) -> str:
+    raw = str(scope_id or "").strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+    if not cleaned or cleaned == ".":
+        return "shift"
+    cleaned = cleaned.replace("..", "_")
+    return cleaned or "shift"
+
+
+def emit_shift_memory_rollup(
+    scope_id: str,
+    episode: dict[str, Any],
+    *,
+    base_dir: pathlib.Path | str | None = None,
+) -> dict[str, Any]:
+    """Append an episode and incrementally compact it into the O(1) memory rollup."""
+    if _mr_append_episode is None or _mr_compact_incremental is None:
+        return {"available": False, "error": "memory_rollup unavailable"}
+    try:
+        safe_scope = _sanitize_rollup_scope_id(scope_id)
+        eff_base = pathlib.Path(base_dir) if (base_dir is not None and str(base_dir).strip()) else (pathlib.Path(".ops") / "memory_rollups")
+        _mr_append_episode(safe_scope, episode, base_dir=eff_base)
+        comp = _mr_compact_incremental(safe_scope, base_dir=eff_base)
+        return {
+            "available": True,
+            "scope_id": str(comp.get("scope_id", safe_scope)),
+            "bytes_read": int(comp.get("bytes_read", 0)),
+            "new_records": int(comp.get("new_records", 0)),
+            "byte_offset": int(comp.get("byte_offset", 0)),
+            "daily_count": int(comp.get("daily_count", 0)),
+            "weekly_count": int(comp.get("weekly_count", 0)),
+            "rollup_bytes": int(comp.get("rollup_bytes", 0)),
+        }
+    except Exception as exc:
+        return {"available": False, "error": str(exc)}
+
+
+def recall_shift_memory(
+    scope_id: str,
+    query: str,
+    *,
+    max_chars: int = 700,
+    limit: int = 5,
+    base_dir: pathlib.Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Recall budgeted memory rollup entries for a shift scope (fail-open returning [])."""
+    if _mr_recall_budgeted is None:
+        return []
+    try:
+        safe_scope = _sanitize_rollup_scope_id(scope_id)
+        eff_base = pathlib.Path(base_dir) if (base_dir is not None and str(base_dir).strip()) else (pathlib.Path(".ops") / "memory_rollups")
+        return list(
+            _mr_recall_budgeted(
+                safe_scope,
+                query,
+                max_chars=max_chars,
+                limit=limit,
+                base_dir=eff_base,
+            )
+        )
+    except Exception:
+        return []
+
+
+def export_blind_excerpt_packet(
+    excerpt_text: str,
+    *,
+    queue_path: pathlib.Path | str,
+    review_id: str | None = None,
+    ttl_seconds: int = 3600,
+    max_chars: int = 2000,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Redact and enqueue a blind excerpt packet for review."""
+    if _be_create_blind_excerpt is None:
+        return {"available": False, "error": "blind_excerpt unavailable"}
+    return _be_create_blind_excerpt(
+        excerpt_text,
+        queue_path=queue_path,
+        review_id=review_id,
+        ttl_seconds=ttl_seconds,
+        max_chars=max_chars,
+        metadata=metadata,
+    )
+
+
 def call_cs(method: str, payload: dict[str, Any], *, timeout: float = 30.0) -> dict[str, Any]:
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
@@ -549,12 +926,50 @@ def call_cs(method: str, payload: dict[str, Any], *, timeout: float = 30.0) -> d
         method="POST",
     )
     eff_timeout = max(0.1, float(timeout))
+    registry = get_cs_circuit_registry()
+    permit = registry.acquire(_CS_CIRCUIT_NAME, key=method) if registry is not None else None
+    outcome_recorded = False
     try:
         with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            parsed = json.loads(resp.read().decode("utf-8"))
+        if registry is not None:
+            registry.record_success(_CS_CIRCUIT_NAME, key=method, permit=permit)
+            outcome_recorded = True
+        return parsed
     except urllib.error.HTTPError as exc:
+        if registry is not None and classify_error is not None:
+            if exc.code == 404:
+                # Expected entity-level 404 (e.g., SendMessage target gone) must not trip
+                # the shared ConversationService circuit breaker.
+                if permit is not None:
+                    registry.release_without_outcome(permit)
+                    outcome_recorded = True
+            else:
+                retry_after_s = _parse_retry_after_header(exc)
+                err_class = classify_error(exc, status_code=exc.code)
+                registry.record_failure(
+                    _CS_CIRCUIT_NAME,
+                    err_class,
+                    key=method,
+                    retry_after_s=retry_after_s,
+                    permit=permit,
+                )
+                outcome_recorded = True
         body = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"ConversationService/{method} HTTP {exc.code}: {body}") from exc
+    except (TimeoutError, urllib.error.URLError, OSError):
+        if registry is not None and ErrorClass is not None:
+            registry.record_failure(
+                _CS_CIRCUIT_NAME,
+                ErrorClass.TRANSIENT,
+                key=method,
+                permit=permit,
+            )
+            outcome_recorded = True
+        raise
+    finally:
+        if registry is not None and permit is not None and not outcome_recorded:
+            registry.release_without_outcome(permit)
 
 
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
@@ -1547,14 +1962,22 @@ def create_full_conversation(
         )
         cid = str(conv.get("id") or "").strip()
         if cid:
-            _apply_conversation_pin(
-                cid,
-                pinned=pin,
-                archived=False,
-                title=title,
-                tags=tags,
-                call_cs_fn=call_cs,
-            )
+            try:
+                _apply_conversation_pin(
+                    cid,
+                    pinned=pin,
+                    archived=False,
+                    title=title,
+                    tags=tags,
+                    call_cs_fn=call_cs,
+                )
+            except BaseException as pin_exc:
+                if not getattr(pin_exc, "conversation_id", ""):
+                    try:
+                        setattr(pin_exc, "conversation_id", cid)
+                    except Exception:
+                        pass
+                raise
     return conv, model
 
 
@@ -2108,6 +2531,13 @@ def cmd_launch(args: argparse.Namespace) -> int:
     def _run_lane_rpc(lane: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, str, BaseException | None]:
         entry = lane["entry"]
         try:
+            active_ledger, b_handle = budget_reserve_launch(
+                entry["slot"],
+                ops_runtime_dir=budget_ops_dir,
+                ledger=budget_ledger,
+            )
+            lane["budget_ledger"] = active_ledger
+            lane["budget_handle"] = b_handle
             conv, used_model = create_full_conversation(
                 project_id=proj_id,
                 title=entry["title"],
@@ -2134,81 +2564,110 @@ def cmd_launch(args: argparse.Namespace) -> int:
     succeeded: list[tuple[dict[str, Any], dict[str, Any], str]] = []
     failures: list[tuple[str, str, BaseException]] = []
 
-    # Immediately persist each completed lane's conversation_id (or restore failed reservation)
-    # in-place by reservation_token as soon as its RPC finishes, preserving manifest order.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        futures = [executor.submit(_run_lane_rpc, lane) for lane in prepared_lanes]
-        for fut in concurrent.futures.as_completed(futures):
-            lane, conv, used_model, exc = fut.result()
-            tok = lane["reservation_token"]
-            entry = lane["entry"]
-            if exc is not None or conv is None:
-                failed_cid = str(getattr(exc, "conversation_id", "") or "").strip()
-                if failed_cid:
-                    quarantine_entry = _strip_reservation_metadata(entry)
-                    quarantine_entry["conversation_id"] = failed_cid
-                    quarantine_entry["status"] = "failed_post_create"
-                    quarantine_entry["error"] = str(exc)
-                    quarantine_entry["launch_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    returned_model = str(getattr(exc, "returned_model", "") or "").strip()
-                    if returned_model:
-                        quarantine_entry["returned_model"] = returned_model
-                    try:
-                        _commit_reservation_record_locked(
-                            spec_path,
-                            proj_id=proj_id,
-                            slot=entry["slot"],
-                            reservation_token=tok,
-                            rec=quarantine_entry,
-                        )
-                    except BaseException as commit_exc:
-                        failures.append((entry["slot"], failed_cid, commit_exc))
+    budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
+    budget_ledger = get_budget_ledger(budget_ops_dir)
+    try:
+        # Reserve each lane's budget lease inside _run_lane_rpc immediately before dispatch
+        # so queued lanes never expire before RPC execution (P1 #3).
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(_run_lane_rpc, lane) for lane in prepared_lanes]
+            for fut in concurrent.futures.as_completed(futures):
+                lane, conv, used_model, exc = fut.result()
+                tok = lane["reservation_token"]
+                entry = lane["entry"]
+                lane_ledger = lane.get("budget_ledger") or budget_ledger
+                b_handle = lane.get("budget_handle")
+                b_res_id = str(getattr(b_handle, "reservation_id", "") or "").strip() if b_handle is not None else ""
+                if exc is not None or conv is None:
+                    failed_cid = str(getattr(exc, "conversation_id", "") or "").strip()
+                    if failed_cid:
+                        # Live conversation exists — keep its budget lease reserved for retire settlement.
+                        quarantine_entry = _strip_reservation_metadata(entry)
+                        quarantine_entry["conversation_id"] = failed_cid
+                        quarantine_entry["status"] = "failed_post_create"
+                        quarantine_entry["error"] = str(exc)
+                        quarantine_entry["launch_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        if b_res_id:
+                            quarantine_entry["budget_reservation_id"] = b_res_id
+                        returned_model = str(getattr(exc, "returned_model", "") or "").strip()
+                        if returned_model:
+                            quarantine_entry["returned_model"] = returned_model
+                        try:
+                            _commit_reservation_record_locked(
+                                spec_path,
+                                proj_id=proj_id,
+                                slot=entry["slot"],
+                                reservation_token=tok,
+                                rec=quarantine_entry,
+                            )
+                        except BaseException as commit_exc:
+                            failures.append((entry["slot"], failed_cid, commit_exc))
+                        else:
+                            failures.append((entry["slot"], failed_cid, exc or RuntimeError(f"Launch failed for {entry['slot']}")))
                     else:
-                        failures.append((entry["slot"], failed_cid, exc or RuntimeError(f"Launch failed for {entry['slot']}")))
-                else:
-                    _remove_reservation_by_token_locked(spec_path, tok)
-                    failures.append((entry["slot"], "", exc or RuntimeError(f"Launch failed for {entry['slot']}")))
-                continue
+                        budget_finalize_launch(lane_ledger, b_handle, ok=False, reason=str(exc or "launch_failed"))
+                        _remove_reservation_by_token_locked(spec_path, tok)
+                        failures.append((entry["slot"], "", exc or RuntimeError(f"Launch failed for {entry['slot']}")))
+                    if lane_ledger is not None and lane_ledger is not budget_ledger:
+                        try:
+                            lane_ledger.close()
+                        except Exception:
+                            pass
+                    continue
 
-            cid = str(conv["id"])
-            pcp_parent = str(
-                entry.get("parent_conversation_id")
-                or entry.get("parent_cid")
-                or cli_parent_cid
-                or lane["manifest_parent_cid"]
-                or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
-            )
-            entry = _strip_reservation_metadata(entry)
-            for stale_key in ("pcp_card_path", "pcp_card_indices", "pcp_card_error"):
-                entry.pop(stale_key, None)
-            entry["conversation_id"] = cid
-            entry["effective_model_arg"] = used_model
-            entry["launch_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            entry["status"] = "launched"
-            if lane["ticket_val"]:
-                entry["ticket_issue"] = lane["ticket_val"]
-            if pcp_parent:
-                entry["parent_conversation_id"] = pcp_parent
-            if lane["parent_issue_val"]:
-                entry["parent_issue"] = lane["parent_issue_val"]
-            if lane["no_gh"]:
-                entry["no_gh_issue"] = True
-            lane["entry"] = entry
-            lane["pcp_parent"] = pcp_parent
-
-            try:
-                _commit_reservation_record_locked(
-                    spec_path,
-                    proj_id=proj_id,
-                    slot=entry["slot"],
-                    reservation_token=tok,
-                    rec=entry,
+                if lane_ledger is not None and lane_ledger is not budget_ledger:
+                    try:
+                        lane_ledger.close()
+                    except Exception:
+                        pass
+                # Leave reservation lease OPEN at launch so cmd_retire can settle (--actual-usd / --rollback-budget).
+                cid = str(conv["id"])
+                pcp_parent = str(
+                    entry.get("parent_conversation_id")
+                    or entry.get("parent_cid")
+                    or cli_parent_cid
+                    or lane["manifest_parent_cid"]
+                    or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
                 )
-            except BaseException as commit_exc:
-                failures.append((entry["slot"], cid, commit_exc))
-                continue
+                entry = _strip_reservation_metadata(entry)
+                for stale_key in ("pcp_card_path", "pcp_card_indices", "pcp_card_error"):
+                    entry.pop(stale_key, None)
+                entry["conversation_id"] = cid
+                entry["effective_model_arg"] = used_model
+                entry["launch_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                entry["status"] = "launched"
+                if b_res_id:
+                    entry["budget_reservation_id"] = b_res_id
+                if lane["ticket_val"]:
+                    entry["ticket_issue"] = lane["ticket_val"]
+                if pcp_parent:
+                    entry["parent_conversation_id"] = pcp_parent
+                if lane["parent_issue_val"]:
+                    entry["parent_issue"] = lane["parent_issue_val"]
+                if lane["no_gh"]:
+                    entry["no_gh_issue"] = True
+                lane["entry"] = entry
+                lane["pcp_parent"] = pcp_parent
 
-            succeeded.append((lane, conv, used_model))
+                try:
+                    _commit_reservation_record_locked(
+                        spec_path,
+                        proj_id=proj_id,
+                        slot=entry["slot"],
+                        reservation_token=tok,
+                        rec=entry,
+                    )
+                except BaseException as commit_exc:
+                    failures.append((entry["slot"], cid, commit_exc))
+                    continue
+
+                succeeded.append((lane, conv, used_model))
+    finally:
+        if budget_ledger is not None:
+            try:
+                budget_ledger.close()
+            except Exception:
+                pass
 
     succeeded.sort(key=lambda item: item[0]["idx"])
     skipped_records = [
@@ -2467,25 +2926,72 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
             reg["conversations"] = convs
             _atomic_write_json(reg_path, reg)
 
+    budget_ops_dir = (resolved_cwd / ".ops") if resolved_cwd is not None else None
+    budget_ledger = get_budget_ledger(budget_ops_dir)
+    budget_handle: Any | None = None
+    budget_receipt: dict[str, Any] | None = None
     try:
-        conv, used_model = create_full_conversation(
-            project_id=proj_id,
-            title=args.title,
-            model=resolved_model,
-            tags=tags,
-            prompt_text=brief_text,
-            allow_l0=(bool(args.allow_l0_model) or norm_bus_lvl == "l0"),
-            cwd=resolved_cwd,
-            level=pcp_level,
-            is_sniper=is_sniper,
-        )
-        cid = conv.get("id")
-        if not cid:
-            raise RuntimeError(f"CreateConversation returned no id: {conv}")
-    except BaseException:
-        if reg_path is not None and reservation_token:
-            _remove_reservation_by_token_locked(reg_path, reservation_token)
-        raise
+        try:
+            active_ledger, budget_handle = budget_reserve_launch(
+                args.slot,
+                ops_runtime_dir=budget_ops_dir,
+                ledger=budget_ledger,
+            )
+            if active_ledger is not None and active_ledger is not budget_ledger:
+                budget_ledger = active_ledger
+            conv, used_model = create_full_conversation(
+                project_id=proj_id,
+                title=args.title,
+                model=resolved_model,
+                tags=tags,
+                prompt_text=brief_text,
+                allow_l0=(bool(args.allow_l0_model) or norm_bus_lvl == "l0"),
+                cwd=resolved_cwd,
+                level=pcp_level,
+                is_sniper=is_sniper,
+            )
+            cid = conv.get("id")
+            if not cid:
+                raise RuntimeError(f"CreateConversation returned no id: {conv}")
+        except BaseException as exc:
+            failed_cid = str(getattr(exc, "conversation_id", "") or "").strip()
+            b_res_id = str(getattr(budget_handle, "reservation_id", "") or "").strip() if budget_handle is not None else ""
+            if failed_cid:
+                if reg_path is not None and reservation_token:
+                    quarantine_rec: dict[str, Any] = {
+                        "status": "failed_post_create",
+                        "slot": args.slot,
+                        "title": args.title,
+                        "conversation_id": failed_cid,
+                        "error": str(exc),
+                        "launch_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    }
+                    if b_res_id:
+                        quarantine_rec["budget_reservation_id"] = b_res_id
+                    try:
+                        _commit_reservation_record_locked(
+                            reg_path,
+                            proj_id=proj_id,
+                            slot=args.slot,
+                            reservation_token=reservation_token,
+                            rec=quarantine_rec,
+                        )
+                    except Exception:
+                        pass
+            else:
+                budget_finalize_launch(budget_ledger, budget_handle, ok=False, reason=str(exc))
+                if reg_path is not None and reservation_token:
+                    _remove_reservation_by_token_locked(reg_path, reservation_token)
+            raise
+        b_res_id = str(getattr(budget_handle, "reservation_id", "") or "").strip() if budget_handle is not None else ""
+        # Leave reservation lease OPEN at launch so cmd_retire can settle (--actual-usd / --rollback-budget).
+        budget_receipt = {"reservation_id": b_res_id} if b_res_id else None
+    finally:
+        if budget_ledger is not None:
+            try:
+                budget_ledger.close()
+            except Exception:
+                pass
 
     # Persist conversation_id into registry_json IMMEDIATELY before shift-card minting (Astra P1 #11!)
     pcp_parent = str(args.parent_cid or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")).strip()
@@ -2504,6 +3010,8 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         "deliverable_path": str(out_dir / "deliverable.md"),
         "launch_utc": launch_utc,
     }
+    if budget_receipt and budget_receipt.get("reservation_id"):
+        rec["budget_reservation_id"] = budget_receipt["reservation_id"]
     if pcp_parent:
         rec["parent_conversation_id"] = pcp_parent
     if owned_globs:
@@ -3045,7 +3553,12 @@ def cmd_status(args: argparse.Namespace) -> int:
             max_age_hours=max_age_hours,
         )
         if bool(getattr(args, "json", False)) and not bool(getattr(args, "ascii", False)):
-            print(json.dumps(tree, indent=2), flush=True)
+            tree_payload = dict(tree)
+            tree_payload["control_plane"] = {
+                "budget_ledger": get_budget_ledger_summary(),
+                "circuit_breakers": get_cs_circuit_summary(),
+            }
+            print(json.dumps(tree_payload, indent=2), flush=True)
         else:
             print(_render_status_tree_ascii(tree), flush=True)
         return 0
@@ -3168,6 +3681,10 @@ def cmd_status(args: argparse.Namespace) -> int:
             "unresolved": unresolved_n,
             "by_level": by_level,
             "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            "control_plane": {
+                "budget_ledger": get_budget_ledger_summary(),
+                "circuit_breakers": get_cs_circuit_summary(),
+            },
         }
         print(json.dumps(summary, separators=(",", ":")), flush=True)
         return 0
@@ -3300,17 +3817,78 @@ def retire_conversation_tree(
 
 
 def cmd_retire(args: argparse.Namespace) -> int:
+    shifts_dir_arg = str(getattr(args, "shifts_dir", "") or "")
+    repo_root_arg = str(getattr(args, "repo_root", "") or "")
     result = retire_conversation_tree(
         args.conversation_id,
         archive=bool(getattr(args, "archive", True)),
         recursive=bool(getattr(args, "recursive", True)),
         prefix=args.prefix or "[SHIFT-ENDED]",
-        shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
-        repo_root=str(getattr(args, "repo_root", "") or ""),
+        shifts_dir=shifts_dir_arg,
+        repo_root=repo_root_arg,
         manifest_path=str(getattr(args, "manifest", "") or ""),
     )
+    ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip() or None
+    res_id = str(getattr(args, "budget_reservation_id", "") or "").strip()
+    if not res_id:
+        try:
+            s_dir = _resolve_shifts_dir_for_manifest({}, shifts_dir=shifts_dir_arg, repo_root=repo_root_arg)
+            if s_dir is not None:
+                cards = _load_shift_cards_map(s_dir)
+                card = _safe_dict(cards.get(str(args.conversation_id or "").strip()))
+                res_id = str(card.get("budget_reservation_id") or "").strip()
+        except Exception:
+            res_id = ""
+    budget_ledger = get_budget_ledger(ops_dir_arg)
+    if budget_ledger is not None:
+        try:
+            if res_id:
+                rollback_flag = bool(getattr(args, "rollback_budget", False))
+                budget_finalize_launch(
+                    budget_ledger,
+                    res_id,
+                    ok=not rollback_flag,
+                    actual_usd=getattr(args, "actual_usd", None),
+                    reason="retired" if rollback_flag else "",
+                )
+            try:
+                budget_ledger.reap_expired()
+            except Exception:
+                pass
+        finally:
+            try:
+                budget_ledger.close()
+            except Exception:
+                pass
     print(json.dumps(result), flush=True)
     return 1 if result.get("descendant_errors") else 0
+
+
+def cmd_metrics(args: argparse.Namespace) -> int:
+    scope_key = str(getattr(args, "scope_key", "org_bus") or "org_bus").strip() or "org_bus"
+    ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip() or None
+    payload = {
+        "budget_ledger": get_budget_ledger_summary(ops_dir_arg, scope_key=scope_key),
+        "circuit_breakers": get_cs_circuit_summary(),
+    }
+    print(json.dumps(payload, indent=2), flush=True)
+    return 0
+
+
+def cmd_blind_excerpt(args: argparse.Namespace) -> int:
+    text = str(getattr(args, "text", "") or "")
+    file_arg = str(getattr(args, "file", "") or "").strip()
+    if file_arg:
+        text = pathlib.Path(file_arg).read_text(encoding="utf-8", errors="replace")
+    entry = export_blind_excerpt_packet(
+        text,
+        queue_path=args.queue_path,
+        review_id=getattr(args, "review_id", None) or None,
+        ttl_seconds=int(getattr(args, "ttl_seconds", 3600)),
+        max_chars=int(getattr(args, "max_chars", 2000)),
+    )
+    print(json.dumps(entry, indent=2), flush=True)
+    return 0 if entry.get("available", True) is not False else 1
 
 
 def _resolve_shifts_dir_for_manifest(
@@ -4287,7 +4865,7 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
 
 
 def cmd_rotate_shift(args: argparse.Namespace) -> int:
-    return org_bus_supervisor.cmd_rotate_shift(
+    rc = org_bus_supervisor.cmd_rotate_shift(
         args,
         normalize_bus_level_fn=normalize_bus_level,
         format_level_display_fn=_format_level_display,
@@ -4299,6 +4877,56 @@ def cmd_rotate_shift(args: argparse.Namespace) -> int:
         resolve_shift_budgets_fn=config_loader.resolve_shift_budgets,
         resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
     )
+    if rc == 0 and not bool(getattr(args, "dry_run", False)):
+        ops_dir_raw = str(getattr(args, "ops_dir", "") or "").strip()
+        rollup_dir_raw = str(getattr(args, "rollup_dir", "") or "").strip()
+        rollup_base: pathlib.Path | str | None = (
+            rollup_dir_raw
+            if rollup_dir_raw
+            else (pathlib.Path(ops_dir_raw) / "memory_rollups" if ops_dir_raw else None)
+        )
+        shift_id = str(getattr(args, "shift_id", "") or "shift").strip() or "shift"
+        intent = str(getattr(args, "intent", "") or "").strip()
+        reasons = [str(r) for r in _safe_list(getattr(args, "trigger_reason", [])) if str(r).strip()]
+        next_moves = [str(m) for m in _safe_list(getattr(args, "next_move", [])) if str(m).strip()]
+        summary_parts = [f"Rotated shift {shift_id}"]
+        if intent:
+            summary_parts.append(f"intent={intent}")
+        if reasons:
+            summary_parts.append(f"reasons={', '.join(reasons)}")
+        if next_moves:
+            summary_parts.append(f"next={'; '.join(next_moves[:3])}")
+        episode_summary = " | ".join(summary_parts)
+        try:
+            emit_shift_memory_rollup(
+                shift_id,
+                {
+                    "summary": episode_summary,
+                    "tags": [
+                        "rotate_shift",
+                        str(getattr(args, "role_level", "L0") or "L0"),
+                        str(getattr(args, "trigger_level", "yellow") or "yellow"),
+                    ],
+                },
+                base_dir=rollup_base,
+            )
+        except Exception:
+            pass
+        blind_queue = str(getattr(args, "blind_excerpt_queue", "") or "").strip()
+        if blind_queue:
+            try:
+                export_blind_excerpt_packet(
+                    episode_summary,
+                    queue_path=blind_queue,
+                    metadata={
+                        "shift_id": shift_id,
+                        "role_level": str(getattr(args, "role_level", "L0") or "L0"),
+                        "trigger_level": str(getattr(args, "trigger_level", "yellow") or "yellow"),
+                    },
+                )
+            except Exception:
+                pass
+    return rc
 
 
 def _maybe_run_jev_done_audit(
@@ -4694,6 +5322,10 @@ def main() -> int:
     p_retire.add_argument("--repo-root", default="", help="Optional repository root hint for locating shift cards")
     p_retire.add_argument("--shifts-dir", default="", help="Optional override shifts index directory")
     p_retire.add_argument("--manifest", default="", help="Optional manifest JSON path for locating linked shift cards")
+    p_retire.add_argument("--budget-reservation-id", default="", help="Optional BudgetLedger reservation ID to settle on retire")
+    p_retire.add_argument("--actual-usd", type=float, default=None, help="Optional actual USD spend to commit on retire")
+    p_retire.add_argument("--rollback-budget", action="store_true", help="Roll back the budget reservation instead of committing")
+    p_retire.add_argument("--ops-dir", default="", help="Optional .ops runtime directory for BudgetLedger resolution")
     p_retire.set_defaults(func=cmd_retire, archive=True, recursive=True)
 
     p_rebind = sub.add_parser("rebind", allow_abbrev=False, help="Atomically rebind active child conversations and shift cards to a new parent CID")
@@ -4827,8 +5459,24 @@ def main() -> int:
     p_rs.add_argument("--no-archive", dest="archive", action="store_false")
     p_rs.add_argument("--recursive", dest="recursive", action="store_true")
     p_rs.add_argument("--no-recursive", dest="recursive", action="store_false")
+    p_rs.add_argument("--blind-excerpt-queue", default="", help="Optional JSON queue path for emitting a redacted blind excerpt packet on rotation")
+    p_rs.add_argument("--rollup-dir", default="", help="Optional override directory for O(1) memory rollup storage")
     _add_telemetry_cli_args(p_rs)
     p_rs.set_defaults(func=cmd_rotate_shift, archive=True, recursive=True)
+
+    p_metrics = sub.add_parser("metrics", allow_abbrev=False, help="Emit JSON control-plane metrics for BudgetLedger and CircuitRegistry")
+    p_metrics.add_argument("--scope-key", default="org_bus", help="BudgetLedger scope_key to snapshot")
+    p_metrics.add_argument("--ops-dir", default="", help="Optional .ops runtime directory for BudgetLedger resolution")
+    p_metrics.set_defaults(func=cmd_metrics)
+
+    p_be = sub.add_parser("blind-excerpt", allow_abbrev=False, help="Redact and enqueue a blind excerpt review packet")
+    p_be.add_argument("--text", default="", help="Raw excerpt text to redact and enqueue")
+    p_be.add_argument("--file", default="", help="Optional file path whose text will be redacted and enqueued")
+    p_be.add_argument("--queue-path", required=True, help="JSON queue file path for the blind excerpt entry")
+    p_be.add_argument("--review-id", default=None, help="Optional explicit review_id")
+    p_be.add_argument("--ttl-seconds", type=int, default=3600, help="TTL in seconds before excerpt payload expiry")
+    p_be.add_argument("--max-chars", type=int, default=2000, help="Maximum characters retained after redaction")
+    p_be.set_defaults(func=cmd_blind_excerpt)
 
     args = ap.parse_args()
     if args.self_test:

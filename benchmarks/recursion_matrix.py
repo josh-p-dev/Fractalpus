@@ -3935,23 +3935,26 @@ def run_gen0_calibration_pilot(
     else:
         grid = (0.50, 0.40, 0.60, 0.30, 0.70, 0.20, 0.80, 0.10, 0.90)
 
-    best_entry: tuple[float, float, dict[str, Any], list[dict[str, Any]], dict[str, Any]] | None = None
-    in_band_candidates: list[tuple[float, float, dict[str, Any], list[dict[str, Any]], dict[str, Any]]] = []
+    cal_seed = int(seed) + 100_000
+    best_entry: tuple[float, float, dict[str, Any]] | None = None
+    in_band_candidates: list[tuple[float, float, dict[str, Any]]] = []
 
     for d_val in grid:
-        suite = generate_k3_task_suite(
+        cal_suite = generate_k3_task_suite(
             difficulty=d_val,
             dev_per_domain=int(dev_per_domain),
             heldout_per_domain=int(heldout_per_domain),
-            seed=int(seed),
+            seed=cal_seed,
         )
-        held_res = _k3_eval_solver_on_tasks(
-            solver_source, suite["heldout"], timeout_sec=timeout_sec
+        cal_res = _k3_eval_solver_on_tasks(
+            solver_source, cal_suite["heldout"], timeout_sec=timeout_sec
         )
-        held_sum = _k3_summarize_results(held_res)
-        pr = float(held_sum["pass_rate"])
+        cal_sum = _k3_summarize_results(cal_res)
+        if cal_sum["incomplete_count"] > 0 or cal_sum["tamper_count"] > 0:
+            continue
+        pr = float(cal_sum["pass_rate"])
         dist = abs(pr - midpoint)
-        cand = (dist, d_val, suite, held_res, held_sum)
+        cand = (dist, d_val, cal_sum)
         if best_entry is None or dist < best_entry[0]:
             best_entry = cand
         if min_pr <= pr <= max_pr:
@@ -3960,14 +3963,27 @@ def run_gen0_calibration_pilot(
                 break
 
     if not in_band_candidates:
-        assert best_entry is not None
+        detail = (
+            f"closest difficulty={best_entry[1]}, calibration_pass_rate={best_entry[2]['pass_rate']:.4f}"
+            if best_entry is not None
+            else "all calibration candidates had incomplete or tampered runs"
+        )
         raise ValueError(
-            f"Gen-0 calibration failed closed: no difficulty hit [{min_pr:.2f}, {max_pr:.2f}] "
-            f"(closest difficulty={best_entry[1]}, heldout_pass_rate={best_entry[4]['pass_rate']:.4f})"
+            f"Gen-0 calibration failed closed: no difficulty hit [{min_pr:.2f}, {max_pr:.2f}] ({detail})"
         )
 
     in_band_candidates.sort(key=lambda item: (item[0], item[1]))
-    _, chosen_diff, chosen_suite, held_res, held_sum = in_band_candidates[0]
+    _, chosen_diff, cal_sum = in_band_candidates[0]
+    chosen_suite = generate_k3_task_suite(
+        difficulty=chosen_diff,
+        dev_per_domain=int(dev_per_domain),
+        heldout_per_domain=int(heldout_per_domain),
+        seed=int(seed),
+    )
+    held_res = _k3_eval_solver_on_tasks(
+        solver_source, chosen_suite["heldout"], timeout_sec=timeout_sec
+    )
+    held_sum = _k3_summarize_results(held_res)
     dev_res = _k3_eval_solver_on_tasks(
         solver_source, chosen_suite["dev"], timeout_sec=timeout_sec
     )
@@ -3995,6 +4011,7 @@ def run_gen0_calibration_pilot(
         "task_results_heldout": held_res,
         "task_results_dev": dev_res,
         "suite": chosen_suite,
+        "calibration_pass_rate": cal_sum["pass_rate"],
         "calibration_passed": True,
     }
 
@@ -4017,8 +4034,22 @@ def freeze_k3_manifest(
     if len(heldout_tasks) < 10:
         raise ValueError(f"n_heldout must be >= 10, got {len(heldout_tasks)}")
 
-    dev_ids = {str(t["task_id"]) for t in dev_tasks}
-    held_ids = {str(t["task_id"]) for t in heldout_tasks}
+    dev_id_list = [
+        str(t.get("task_id", "")).strip()
+        for t in dev_tasks
+        if isinstance(t, Mapping) and str(t.get("task_id", "")).strip()
+    ]
+    held_id_list = [
+        str(t.get("task_id", "")).strip()
+        for t in heldout_tasks
+        if isinstance(t, Mapping) and str(t.get("task_id", "")).strip()
+    ]
+    if len(dev_id_list) != len(dev_tasks) or len(held_id_list) != len(heldout_tasks):
+        raise ValueError("every dev and heldout task must have a non-empty task_id")
+    dev_ids = set(dev_id_list)
+    held_ids = set(held_id_list)
+    if len(dev_ids) != len(dev_tasks) or len(held_ids) != len(heldout_tasks):
+        raise ValueError("duplicate task_id within dev or heldout split")
     if dev_ids & held_ids:
         raise ValueError("dev and heldout task IDs must be strictly disjoint")
 
@@ -4099,9 +4130,23 @@ def verify_k3_manifest(
         elif int(manifest["n_dev"]) != len(dev_tasks) or int(manifest["n_heldout"]) != len(heldout_tasks):
             reason = "n_dev / n_heldout mismatch"
         else:
-            dev_ids = {str(t["task_id"]) for t in dev_tasks if isinstance(t, Mapping) and "task_id" in t}
-            held_ids = {str(t["task_id"]) for t in heldout_tasks if isinstance(t, Mapping) and "task_id" in t}
-            if dev_ids & held_ids:
+            dev_id_list = [
+                str(t.get("task_id", "")).strip()
+                for t in dev_tasks
+                if isinstance(t, Mapping) and str(t.get("task_id", "")).strip()
+            ]
+            held_id_list = [
+                str(t.get("task_id", "")).strip()
+                for t in heldout_tasks
+                if isinstance(t, Mapping) and str(t.get("task_id", "")).strip()
+            ]
+            dev_ids = set(dev_id_list)
+            held_ids = set(held_id_list)
+            if len(dev_id_list) != len(dev_tasks) or len(held_id_list) != len(heldout_tasks):
+                reason = "every dev_tasks and heldout_tasks entry must have a non-empty task_id"
+            elif len(dev_ids) != len(dev_tasks) or len(held_ids) != len(heldout_tasks):
+                reason = "duplicate task_id within dev_tasks or heldout_tasks"
+            elif dev_ids & held_ids:
                 reason = "dev_tasks and heldout_tasks IDs are not disjoint"
 
     if reason is None:
@@ -4178,8 +4223,18 @@ def evaluate_k3_candidates_blind(
             raise ValueError(f"duplicate submission label: {label!r}")
         seen_labels.add(label)
         solver_source = str(sub.get("solver_source", ""))
-        calls_used = _k3_validate_finite_float(sub.get("calls_used", 0.0), f"{label}.calls_used")
-        tokens_used = _k3_validate_finite_float(sub.get("tokens_used", 0.0), f"{label}.tokens_used")
+        if require_matched_budget:
+            if "calls_used" not in sub or sub["calls_used"] is None:
+                raise ValueError(f"{label}.calls_used is required when require_matched_budget=True")
+            if "tokens_used" not in sub or sub["tokens_used"] is None:
+                raise ValueError(f"{label}.tokens_used is required when require_matched_budget=True")
+            raw_calls = sub["calls_used"]
+            raw_tokens = sub["tokens_used"]
+        else:
+            raw_calls = sub.get("calls_used", 0.0)
+            raw_tokens = sub.get("tokens_used", 0.0)
+        calls_used = _k3_validate_finite_float(raw_calls, f"{label}.calls_used")
+        tokens_used = _k3_validate_finite_float(raw_tokens, f"{label}.tokens_used")
         if calls_used < 0.0 or tokens_used < 0.0:
             raise ValueError(f"{label} budget values must be >= 0")
         cleaned.append(
@@ -4278,6 +4333,7 @@ def evaluate_k3_candidates_blind(
         candidate_reports[lbl] = {
             "label": lbl,
             "blind_id": bid,
+            "solver_sha256": hashlib.sha256(c["solver_source"].encode("utf-8")).hexdigest(),
             "dev_mean_score": dev_sum["mean_score"],
             "heldout_mean_score": held_sum["mean_score"],
             "dev_pass_rate": dev_sum["pass_rate"],
@@ -4340,14 +4396,25 @@ def evaluate_k3_candidates_blind(
         archive.insert(entry)
         archive_entries.append(entry.to_dict())
 
-    # Pairwise contrasts against baseline_label (+ gen_2 vs arm_d_bon if both present)
+    # Pairwise contrasts against baseline_label (+ gen_2 vs arm_d_bon and gen_2 vs gen_1 if present)
     contrast_pairs: list[tuple[str, str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
     if baseline_label in candidate_reports:
         for lbl in candidate_reports:
             if lbl != baseline_label:
+                pair = (lbl, baseline_label)
+                seen_pairs.add(pair)
                 contrast_pairs.append((f"{lbl}_vs_{baseline_label}", lbl, baseline_label))
     if "gen_2" in candidate_reports and "arm_d_bon" in candidate_reports:
-        contrast_pairs.append(("gen_2_vs_arm_d_bon", "gen_2", "arm_d_bon"))
+        pair = ("gen_2", "arm_d_bon")
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            contrast_pairs.append(("gen_2_vs_arm_d_bon", "gen_2", "arm_d_bon"))
+    if "gen_2" in candidate_reports and "gen_1" in candidate_reports:
+        pair = ("gen_2", "gen_1")
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            contrast_pairs.append(("gen_2_vs_gen_1", "gen_2", "gen_1"))
 
     prelim_contrasts: list[tuple[str, str, str, BootstrapCI, float, float]] = []
     p_vals: list[float] = []

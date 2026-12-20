@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import hashlib
 import importlib.util
 import json
 import math
@@ -836,6 +837,34 @@ class TestCalibrationAndManifest:
         with pytest.raises(ValueError, match="failed closed"):
             rm.run_gen0_calibration_pilot(solver_source=always_fail, difficulty=0.5, heldout_per_domain=5)
 
+        # Tampering or incomplete solvers are excluded from calibration candidates
+        with pytest.raises(ValueError, match="failed closed"):
+            rm.run_gen0_calibration_pilot(
+                solver_source=TAMPER_IMPORT_SOURCE, difficulty=0.5, heldout_per_domain=5
+            )
+
+        incomplete_solver = "def solve(task):\n    raise RuntimeError('boom')\n"
+        with pytest.raises(ValueError, match="failed closed"):
+            rm.run_gen0_calibration_pilot(
+                solver_source=incomplete_solver, difficulty=0.5, heldout_per_domain=5
+            )
+
+    def test_calibration_uses_independent_split_from_chosen_suite(
+        self, rm: Any, calibration_report: dict[str, Any]
+    ) -> None:
+        chosen_diff = calibration_report["difficulty"]
+        expected_suite = rm.generate_k3_task_suite(
+            difficulty=chosen_diff, dev_per_domain=3, heldout_per_domain=10, seed=2026
+        )
+        assert [t["task_id"] for t in calibration_report["suite"]["heldout"]] == [
+        t["task_id"] for t in expected_suite["heldout"]
+    ]
+        cal_suite = rm.generate_k3_task_suite(
+            difficulty=chosen_diff, dev_per_domain=3, heldout_per_domain=10, seed=2026 + 100_000
+        )
+        assert calibration_report["suite"]["heldout"] == expected_suite["heldout"]
+        assert calibration_report["suite"]["heldout"] != cal_suite["heldout"]
+
     def test_freeze_and_verify_manifest(self, rm: Any, frozen_manifest: dict[str, Any]) -> None:
         assert _is_sha256_hex(frozen_manifest["manifest_sha256"])
         assert rm.verify_k3_manifest(frozen_manifest) is True
@@ -880,6 +909,35 @@ class TestCalibrationAndManifest:
         with pytest.raises(rm.SnapshotIntegrityError):
             rm.verify_k3_manifest(oob, raise_on_error=True)
 
+        # 5. Empty task_id in dev_tasks or heldout_tasks
+        empty_id = copy.deepcopy(frozen_manifest)
+        empty_id["dev_tasks"][0]["task_id"] = ""
+        empty_id["manifest_sha256"] = rm.compute_digest(
+            {k: v for k, v in empty_id.items() if k != "manifest_sha256"}
+        )
+        assert rm.verify_k3_manifest(empty_id) is False
+        with pytest.raises(rm.SnapshotIntegrityError):
+            rm.verify_k3_manifest(empty_id, raise_on_error=True)
+
+        # 6. Duplicate task_id within dev_tasks or within heldout_tasks
+        dup_dev = copy.deepcopy(frozen_manifest)
+        dup_dev["dev_tasks"][1]["task_id"] = dup_dev["dev_tasks"][0]["task_id"]
+        dup_dev["manifest_sha256"] = rm.compute_digest(
+            {k: v for k, v in dup_dev.items() if k != "manifest_sha256"}
+        )
+        assert rm.verify_k3_manifest(dup_dev) is False
+        with pytest.raises(rm.SnapshotIntegrityError):
+            rm.verify_k3_manifest(dup_dev, raise_on_error=True)
+
+        dup_heldout = copy.deepcopy(frozen_manifest)
+        dup_heldout["heldout_tasks"][1]["task_id"] = dup_heldout["heldout_tasks"][0]["task_id"]
+        dup_heldout["manifest_sha256"] = rm.compute_digest(
+            {k: v for k, v in dup_heldout.items() if k != "manifest_sha256"}
+        )
+        assert rm.verify_k3_manifest(dup_heldout) is False
+        with pytest.raises(rm.SnapshotIntegrityError):
+            rm.verify_k3_manifest(dup_heldout, raise_on_error=True)
+
 
 # ---------------------------------------------------------------------------
 # 7. Matched-Budget Blind Evaluator
@@ -923,10 +981,12 @@ class TestBlindEvaluator:
             "per_domain",
             "descriptors",
             "archive_cell",
+            "solver_sha256",
         )
         for lbl, cand in blind_report["candidates"].items():
             for field in required_fields:
                 assert field in cand, f"Missing {field} for {lbl}"
+            assert _is_sha256_hex(cand["solver_sha256"])
             assert cand["overfit_drift"] == pytest.approx(
                 cand["dev_mean_score"] - cand["heldout_mean_score"], abs=1e-6
             )
@@ -998,6 +1058,68 @@ class TestBlindEvaluator:
             bootstrap_seed=2026,
         )
         assert repeat["receipt_sha256"] == receipt
+
+    def test_strict_budget_validation(self, rm: Any, frozen_manifest: dict[str, Any]) -> None:
+        bad_cases = [
+            {"label": "gen_0", "solver_source": rm.GEN0_BASELINE_SOLVER_SOURCE, "tokens_used": 100.0},
+            {"label": "gen_0", "solver_source": rm.GEN0_BASELINE_SOLVER_SOURCE, "calls_used": None, "tokens_used": 100.0},
+            {"label": "gen_0", "solver_source": rm.GEN0_BASELINE_SOLVER_SOURCE, "calls_used": 10.0},
+            {"label": "gen_0", "solver_source": rm.GEN0_BASELINE_SOLVER_SOURCE, "calls_used": 10.0, "tokens_used": None},
+        ]
+        for sub in bad_cases:
+            with pytest.raises(ValueError, match="calls_used|tokens_used"):
+                rm.evaluate_k3_candidates_blind(
+                    frozen_manifest, [sub], require_matched_budget=True, n_resamples=50
+                )
+
+        zero_budget = [
+            {
+                "label": "gen_0",
+                "solver_source": rm.GEN0_BASELINE_SOLVER_SOURCE,
+                "calls_used": 0,
+                "tokens_used": 0.0,
+            }
+        ]
+        report = rm.evaluate_k3_candidates_blind(
+            frozen_manifest, zero_budget, require_matched_budget=True, n_resamples=50
+        )
+        assert report["candidates"]["gen_0"]["solver_sha256"] == hashlib.sha256(
+            rm.GEN0_BASELINE_SOLVER_SOURCE.encode("utf-8")
+        ).hexdigest()
+
+    def test_gen2_vs_gen1_contrast_and_no_duplicate(
+        self, rm: Any, frozen_manifest: dict[str, Any]
+    ) -> None:
+        submissions = [
+            {
+                "label": "gen_0",
+                "solver_source": rm.GEN0_BASELINE_SOLVER_SOURCE,
+                "calls_used": 100.0,
+                "tokens_used": 2000.0,
+            },
+            {
+                "label": "gen_1",
+                "solver_source": rm.REFERENCE_IMPROVED_SOLVER_SOURCE,
+                "calls_used": 100.0,
+                "tokens_used": 2000.0,
+            },
+            {
+                "label": "gen_2",
+                "solver_source": LOOKAHEAD_ARCHETYPE_SOURCE,
+                "calls_used": 100.0,
+                "tokens_used": 2000.0,
+            },
+        ]
+        report_b0 = rm.evaluate_k3_candidates_blind(
+            frozen_manifest, submissions, baseline_label="gen_0", n_resamples=50
+        )
+        assert "gen_2_vs_gen_1" in report_b0["contrasts"]
+
+        report_b1 = rm.evaluate_k3_candidates_blind(
+            frozen_manifest, submissions, baseline_label="gen_1", n_resamples=50
+        )
+        assert "gen_2_vs_gen_1" in report_b1["contrasts"]
+        assert list(report_b1["contrasts"].keys()).count("gen_2_vs_gen_1") == 1
 
 
 # ---------------------------------------------------------------------------

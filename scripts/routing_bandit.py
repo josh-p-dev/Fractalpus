@@ -45,6 +45,7 @@ import argparse
 import fnmatch
 import json
 import math
+import os
 import re
 import sys
 import tempfile
@@ -561,6 +562,8 @@ def read_ledger(ledger_path: str | Path | None) -> tuple[list[dict[str, Any]], i
                     stripped,
                     parse_constant=_reject_json_constant,
                 )
+                if isinstance(decoded, dict) and decoded.get("record_type") == "dispatch_outcome":
+                    continue
                 validated = _validate_record_dict(decoded)
             except (json.JSONDecodeError, ValueError, TypeError):
                 skipped_lines += 1
@@ -1067,6 +1070,859 @@ def format_summary_text(summary: Mapping[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 4b. Dispatch Outcome Ledger & Ops Harvester (Shadow Mode)
+# ---------------------------------------------------------------------------
+
+_DISPATCH_OUTCOME_CANONICAL_KEYS: frozenset[str] = frozenset({
+    "record_type",
+    "recorded_utc",
+    "mode",
+    "slot",
+    "level",
+    "model",
+    "files_count",
+    "wall_sec",
+    "steps",
+    "status",
+    "ci_bounces",
+    "run_id",
+    "conversation_id",
+    "owned_files",
+    "risk_score",
+    "source_path",
+})
+
+_TERMINAL_VERIFIED_STATUSES: frozenset[str] = frozenset({
+    "completed",
+    "complete",
+    "passed",
+    "success",
+    "done",
+    "merged",
+    "verified",
+})
+
+_FAST_GATE_CAP_SEC: float = 90.0
+_PROMOTION_GATE_MIN_ROWS: int = 30
+
+_WALL_SEC_FIELDS: tuple[str, ...] = (
+    "wall_sec",
+    "duration_sec",
+    "elapsed_sec",
+    "duration_s",
+    "total_wall_sec",
+    "elapsed_s",
+)
+
+_OWNED_FILE_LIST_FIELDS: tuple[str, ...] = (
+    "owned_files",
+    "files_modified",
+    "changed_files",
+    "files_changed",
+    "owned_files_modified",
+    "owned_files_changed",
+)
+
+
+def _validate_non_negative_float(value: Any, name: str) -> float:
+    """Validate that ``value`` is a finite non-negative float or int (rejects bool/NaN/Inf)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a non-negative float, got {type(value).__name__} ({value!r})")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if result < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {result}")
+    return result
+
+
+def _validate_risk_score(value: Any) -> float | None:
+    """Validate that ``risk_score`` is ``None`` or a finite float in ``[0.0, 1.0]``."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"risk_score must be a finite float in [0.0, 1.0] or None, got {type(value).__name__}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"risk_score must be finite, got {value!r}")
+    if result < 0.0 or result > 1.0:
+        raise ValueError(f"risk_score must be in [0.0, 1.0], got {result}")
+    return result
+
+
+def _validate_owned_files(owned_files: Sequence[str] | Iterable[str] | None) -> list[str]:
+    """Normalize an iterable of file paths to sorted unique POSIX strings."""
+    if owned_files is None:
+        return []
+    if isinstance(owned_files, (str, bytes, Path)):
+        raise ValueError("owned_files must be a sequence/iterable of strings, not a single string/Path")
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for item in owned_files:
+        norm = _normalize_path(item)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        normalized.append(norm)
+    normalized.sort()
+    return normalized
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    """Safely parse an ISO-8601 UTC timestamp string (``Z`` or offset)."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text via temp file + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+            handle.flush()
+        os.replace(str(tmp_path), str(path))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _coerce_non_neg_int(value: Any) -> int | None:
+    """Return strict non-negative int or ``None``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+def _coerce_non_neg_float(value: Any) -> float | None:
+    """Return finite non-negative float or ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+def _extract_str_field(obj: Mapping[str, Any], *keys: str) -> str:
+    for key in keys:
+        val = obj.get(key)
+        if isinstance(val, str):
+            stripped = val.strip()
+            if stripped:
+                return stripped
+    return ""
+
+
+def _extract_file_list(obj: Mapping[str, Any]) -> tuple[list[str], bool]:
+    """Extract normalized POSIX paths from known list fields in a run artifact."""
+    paths: set[str] = set()
+    found_list = False
+    for key in _OWNED_FILE_LIST_FIELDS:
+        val = obj.get(key)
+        if isinstance(val, list):
+            found_list = True
+            for item in val:
+                if isinstance(item, str):
+                    norm = _normalize_path(item)
+                    if norm:
+                        paths.add(norm)
+    return sorted(paths), found_list
+
+
+def _validate_dispatch_outcome_dict(obj: Any) -> dict[str, Any]:
+    """Validate a decoded ``dispatch_outcome`` JSONL record."""
+    if not isinstance(obj, dict):
+        raise ValueError("dispatch_outcome record must be a JSON object")
+    if obj.get("record_type") != "dispatch_outcome":
+        raise ValueError("record_type must be 'dispatch_outcome'")
+
+    slot = obj.get("slot")
+    if not isinstance(slot, str) or not slot.strip():
+        raise ValueError("slot must be a non-empty string")
+    for field in ("level", "model", "status", "mode"):
+        if not isinstance(obj.get(field, ""), str):
+            raise ValueError(f"{field} must be a string")
+
+    _validate_non_negative_int(obj.get("files_count"), "files_count")
+    _validate_non_negative_float(obj.get("wall_sec"), "wall_sec")
+    _validate_non_negative_int(obj.get("steps"), "steps")
+    _validate_non_negative_int(obj.get("ci_bounces", 0), "ci_bounces")
+    _validate_risk_score(obj.get("risk_score"))
+    owned_raw = obj.get("owned_files", [])
+    if not isinstance(owned_raw, list) or not all(isinstance(p, str) for p in owned_raw):
+        raise ValueError("owned_files must be a list of strings")
+
+    return dict(obj)
+
+
+def record_dispatch_outcome(
+    ledger_path: str | Path | None,
+    *,
+    slot: str,
+    level: str,
+    model: str,
+    files_count: int,
+    wall_sec: float,
+    steps: int,
+    status: str,
+    ci_bounces: int = 0,
+    run_id: str = "",
+    conversation_id: str = "",
+    owned_files: Sequence[str] | None = None,
+    risk_score: float | None = None,
+    mode: str = "shadow",
+    source_path: str = "",
+    **extra: Any,
+) -> dict[str, Any]:
+    """Validate and append one ``dispatch_outcome`` row to the JSONL ledger."""
+    path = _resolve_ledger_path(ledger_path)
+
+    for name, val in (
+        ("slot", slot),
+        ("level", level),
+        ("model", model),
+        ("status", status),
+        ("mode", mode),
+        ("run_id", run_id),
+        ("conversation_id", conversation_id),
+        ("source_path", source_path),
+    ):
+        if not isinstance(val, str):
+            raise ValueError(f"{name} must be a str, got {type(val).__name__}")
+
+    clean_slot = slot.strip()
+    if not clean_slot:
+        raise ValueError("slot must be a non-empty string")
+
+    validated_files_count = _validate_non_negative_int(files_count, "files_count")
+    validated_wall_sec = _validate_non_negative_float(wall_sec, "wall_sec")
+    validated_steps = _validate_non_negative_int(steps, "steps")
+    validated_ci_bounces = _validate_non_negative_int(ci_bounces, "ci_bounces")
+    validated_risk = _validate_risk_score(risk_score)
+    normalized_owned = _validate_owned_files(owned_files)
+
+    record: dict[str, Any] = {
+        "record_type": "dispatch_outcome",
+        "recorded_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "mode": mode.strip() or "shadow",
+        "slot": clean_slot,
+        "level": level.strip(),
+        "model": model.strip(),
+        "files_count": validated_files_count,
+        "wall_sec": round(validated_wall_sec, 4),
+        "steps": validated_steps,
+        "status": status.strip(),
+        "ci_bounces": validated_ci_bounces,
+        "run_id": run_id.strip(),
+        "conversation_id": conversation_id.strip(),
+        "owned_files": normalized_owned,
+        "risk_score": validated_risk,
+        "source_path": source_path.strip(),
+    }
+
+    for key in sorted(extra.keys()):
+        if key in _DISPATCH_OUTCOME_CANONICAL_KEYS:
+            continue
+        record[key] = _validate_finite_scalar(extra[key], key)
+
+    line = json.dumps(record, allow_nan=False, sort_keys=True) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(line)
+        handle.flush()
+
+    return record
+
+
+def read_dispatch_outcomes(
+    ledger_path: str | Path | None,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Read only ``record_type == 'dispatch_outcome'`` rows from the JSONL ledger.
+
+    Legacy routing records and blank lines are skipped cleanly without
+    incrementing ``skipped_lines``. Returns ``(outcomes, skipped_lines, exists)``.
+    """
+    path = _resolve_ledger_path(ledger_path)
+    if not path.exists():
+        return [], 0, False
+
+    outcomes: list[dict[str, Any]] = []
+    skipped_lines = 0
+
+    with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+        for raw_line in handle:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                decoded = json.loads(stripped, parse_constant=_reject_json_constant)
+            except (json.JSONDecodeError, ValueError, TypeError):
+                skipped_lines += 1
+                continue
+            if not isinstance(decoded, dict):
+                skipped_lines += 1
+                continue
+            if decoded.get("record_type") != "dispatch_outcome":
+                continue
+            try:
+                validated = _validate_dispatch_outcome_dict(decoded)
+            except (ValueError, TypeError):
+                skipped_lines += 1
+                continue
+            outcomes.append(validated)
+
+    return outcomes, skipped_lines, True
+
+
+def _derive_run_id(file_path: Path, runs_root_path: Path) -> str:
+    rel = file_path.relative_to(runs_root_path)
+    if len(rel.parts) >= 2:
+        return rel.parts[0]
+    return runs_root_path.name
+
+
+def _index_manifest_entries(
+    obj: Any,
+    run_id: str,
+    by_cid: dict[str, dict[str, Any]],
+    by_run_slot: dict[tuple[str, str], dict[str, Any]],
+) -> None:
+    """Recursively harvest lane/slot metadata from manifest/registry JSON."""
+    if isinstance(obj, list):
+        for item in obj:
+            _index_manifest_entries(item, run_id, by_cid, by_run_slot)
+        return
+    if not isinstance(obj, dict):
+        return
+
+    slot = _extract_str_field(obj, "slot", "lane", "name")
+    cid = _extract_str_field(obj, "conversation_id", "cid")
+    level = _extract_str_field(obj, "level", "tier")
+    model = _extract_str_field(obj, "model", "effective_model_arg", "requested_model")
+    launch_utc = _extract_str_field(obj, "launch_utc", "started_utc", "created_utc")
+    status = _extract_str_field(obj, "status")
+    owned_files, _found = _extract_file_list(obj)
+
+    if (slot or cid) and (level or model or launch_utc or owned_files or status):
+        info = {
+            "slot": slot,
+            "conversation_id": cid,
+            "level": level,
+            "model": model,
+            "launch_utc": launch_utc,
+            "status": status,
+            "owned_files": owned_files,
+        }
+        if cid:
+            existing = by_cid.setdefault(cid, {})
+            for k, v in info.items():
+                if v and not existing.get(k):
+                    existing[k] = v
+        if slot:
+            existing_rs = by_run_slot.setdefault((run_id, slot), {})
+            for k, v in info.items():
+                if v and not existing_rs.get(k):
+                    existing_rs[k] = v
+
+    for val in obj.values():
+        if isinstance(val, (dict, list)):
+            _index_manifest_entries(val, run_id, by_cid, by_run_slot)
+
+
+def _merge_outcome_rows(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Deterministically merge two harvested rows sharing the same dedup key."""
+    merged = dict(existing)
+
+    def _is_known_str(val: Any) -> bool:
+        return isinstance(val, str) and bool(val.strip()) and val.strip().lower() != "unknown"
+
+    # Prefer DONE.json provenance over manifest_telemetry when merging.
+    ex_is_done = merged.get("source_path", "").endswith("DONE.json")
+    in_is_done = incoming.get("source_path", "").endswith("DONE.json")
+    if in_is_done and not ex_is_done:
+        merged["source_path"] = incoming["source_path"]
+
+    # Prefer known status, favoring DONE.json status when available.
+    ex_status = merged.get("status", "")
+    in_status = incoming.get("status", "")
+    if (_is_known_str(in_status) and not _is_known_str(ex_status)) or (in_is_done and not ex_is_done and _is_known_str(in_status)):
+        merged["status"] = in_status
+
+    for field in ("level", "model", "launch_utc", "completed_utc"):
+        if _is_known_str(incoming.get(field)) and not _is_known_str(merged.get(field)):
+            merged[field] = incoming[field]
+
+    # Merge owned files as sorted unique union.
+    owned_union = sorted(set(merged.get("owned_files", [])) | set(incoming.get("owned_files", [])))
+    merged["owned_files"] = owned_union
+
+    ex_fc_known = bool(merged.get("files_count_known"))
+    in_fc_known = bool(incoming.get("files_count_known"))
+    ex_fc = int(merged.get("files_count", 0))
+    in_fc = int(incoming.get("files_count", 0))
+    if in_fc_known and not ex_fc_known:
+        merged["files_count"] = max(in_fc, len(owned_union))
+        merged["files_count_known"] = True
+    elif ex_fc_known and in_fc_known:
+        merged["files_count"] = max(ex_fc, in_fc, len(owned_union))
+        merged["files_count_known"] = True
+    elif owned_union:
+        merged["files_count"] = max(ex_fc, len(owned_union))
+        merged["files_count_known"] = True
+
+    # Wall time: prefer measured positive duration; never overwrite positive with 0.
+    ex_wm = bool(merged.get("wall_sec_measured"))
+    in_wm = bool(incoming.get("wall_sec_measured"))
+    ex_ws = float(merged.get("wall_sec", 0.0))
+    in_ws = float(incoming.get("wall_sec", 0.0))
+    if (in_wm and in_ws > 0.0 and not (ex_wm and ex_ws > 0.0)) or (in_wm and not ex_wm):
+        merged["wall_sec"] = in_ws
+        merged["wall_sec_measured"] = True
+    elif ex_wm and in_wm and in_is_done and not ex_is_done and in_ws > 0.0:
+        merged["wall_sec"] = in_ws
+        merged["wall_sec_measured"] = True
+
+    merged["steps"] = max(int(merged.get("steps", 0)), int(incoming.get("steps", 0)))
+    merged["ci_bounces"] = max(int(merged.get("ci_bounces", 0)), int(incoming.get("ci_bounces", 0)))
+    return merged
+
+
+def harvest_ops_outcomes(runs_root: str | Path, ledger_path: str | Path) -> dict[str, Any]:
+    """Harvest real ops telemetry under ``runs_root`` into an idempotent shadow ledger.
+
+    Scans ``DONE.json`` and ``manifest_telemetry_*.json`` enriched by
+    ``pcp_card.json``, ``l2_registry.json``, and ``MANIFEST_*.json``. Writes a
+    deduplicated JSONL shadow ledger atomically to ``ledger_path`` and returns
+    an empirical counterfactual replay report (always ``mode: "shadow"``).
+    """
+    runs_root_path = Path(runs_root)
+    if not runs_root_path.is_dir():
+        raise ValueError(f"runs_root is not an existing directory: {runs_root}")
+
+    out_ledger = Path(ledger_path)
+    files_scanned: dict[str, int] = {
+        "done_json": 0,
+        "manifest_telemetry": 0,
+        "skipped_errors": 0,
+    }
+
+    pcp_by_cid: dict[str, dict[str, Any]] = {}
+    pcp_by_run_slot: dict[tuple[str, str], dict[str, Any]] = {}
+    pcp_by_dir: dict[str, dict[str, Any]] = {}
+    manifest_by_cid: dict[str, dict[str, Any]] = {}
+    manifest_by_run_slot: dict[tuple[str, str], dict[str, Any]] = {}
+
+    done_files: list[Path] = []
+    telemetry_files: list[Path] = []
+
+    all_paths = sorted(
+        (p for p in runs_root_path.rglob("*") if p.is_file()),
+        key=lambda p: p.relative_to(runs_root_path).as_posix(),
+    )
+
+    for path in all_paths:
+        name = path.name
+        if name == "DONE.json":
+            done_files.append(path)
+        elif name.startswith("manifest_telemetry_") and name.endswith(".json"):
+            telemetry_files.append(path)
+        elif name == "pcp_card.json":
+            try:
+                data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            run_id = _derive_run_id(path, runs_root_path)
+            cid = _extract_str_field(data, "conversation_id")
+            slot = _extract_str_field(data, "slot")
+            if cid:
+                pcp_by_cid[cid] = data
+            if slot:
+                pcp_by_run_slot[(run_id, slot)] = data
+            pcp_by_dir[str(path.parent)] = data
+        elif name == "l2_registry.json" or (name.startswith("MANIFEST_") and name.endswith(".json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                continue
+            run_id = _derive_run_id(path, runs_root_path)
+            _index_manifest_entries(data, run_id, manifest_by_cid, manifest_by_run_slot)
+
+    def _enrich(run_id: str, slot: str, cid: str, dir_key: str) -> dict[str, Any]:
+        merged_meta: dict[str, Any] = {}
+        sources = (
+            manifest_by_run_slot.get((run_id, slot)) if slot else None,
+            manifest_by_cid.get(cid) if cid else None,
+            pcp_by_dir.get(dir_key),
+            pcp_by_run_slot.get((run_id, slot)) if slot else None,
+            pcp_by_cid.get(cid) if cid else None,
+        )
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            for key in ("slot", "conversation_id", "level", "model", "effective_model_arg", "requested_model", "launch_utc", "retired_utc", "status"):
+                val = src.get(key)
+                if isinstance(val, str) and val.strip() and not merged_meta.get(key):
+                    merged_meta[key] = val.strip()
+            src_owned = src.get("owned_files")
+            if isinstance(src_owned, list) and src_owned:
+                cur = list(merged_meta.get("owned_files", []))
+                cur.extend(str(p) for p in src_owned if isinstance(p, str))
+                merged_meta["owned_files"] = sorted(set(_normalize_path(p) for p in cur if _normalize_path(p)))
+        return merged_meta
+
+    dedup: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def _upsert(row: dict[str, Any]) -> None:
+        key = (row["run_id"], row["slot"], row["conversation_id"])
+        if key in dedup:
+            dedup[key] = _merge_outcome_rows(dedup[key], row)
+        else:
+            dedup[key] = row
+
+    # Parse DONE.json artifacts
+    for path in done_files:
+        files_scanned["done_json"] += 1
+        rel_posix = path.relative_to(runs_root_path).as_posix()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+            if not isinstance(data, dict):
+                files_scanned["skipped_errors"] += 1
+                continue
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            files_scanned["skipped_errors"] += 1
+            continue
+
+        run_id = _derive_run_id(path, runs_root_path)
+        cid = _extract_str_field(data, "conversation_id")
+        slot = _extract_str_field(data, "slot", "lane")
+        meta = _enrich(run_id, slot, cid, str(path.parent))
+
+        if not slot:
+            slot = _extract_str_field(meta, "slot") or path.parent.name or path.stem
+        if not cid:
+            cid = _extract_str_field(meta, "conversation_id")
+        level = _extract_str_field(data, "level") or _extract_str_field(meta, "level") or "unknown"
+        model = (
+            _extract_str_field(data, "model", "effective_model_arg")
+            or _extract_str_field(meta, "model", "effective_model_arg", "requested_model")
+            or "unknown"
+        )
+        status = (_extract_str_field(data, "status") or _extract_str_field(meta, "status") or "unknown").lower()
+
+        owned_files, found_list = _extract_file_list(data)
+        if not owned_files and isinstance(meta.get("owned_files"), list):
+            owned_files = list(meta["owned_files"])
+            if owned_files:
+                found_list = True
+
+        explicit_fc = _coerce_non_neg_int(data.get("files_count"))
+        if explicit_fc is None:
+            explicit_fc = _coerce_non_neg_int(data.get("files_changed"))
+        if explicit_fc is not None:
+            files_count = max(explicit_fc, len(owned_files))
+            files_count_known = True
+        elif owned_files:
+            files_count = len(owned_files)
+            files_count_known = True
+        elif found_list:
+            files_count = 0
+            files_count_known = True
+        else:
+            files_count = 0
+            files_count_known = False
+
+        steps = _coerce_non_neg_int(data.get("steps"))
+        if steps is None:
+            steps = 0
+
+        ci_bounces = _coerce_non_neg_int(data.get("ci_bounces"))
+        if ci_bounces is None:
+            ci_bounces = _coerce_non_neg_int(data.get("ci_failed"))
+        if ci_bounces is None:
+            ci_bounces = 0
+
+        launch_utc = _extract_str_field(data, "launch_utc", "started_utc") or _extract_str_field(meta, "launch_utc")
+        completed_utc = _extract_str_field(data, "completed_utc")
+        retired_utc = _extract_str_field(data, "retired_utc") or _extract_str_field(meta, "retired_utc")
+
+        wall_sec = 0.0
+        wall_sec_measured = False
+        for wkey in _WALL_SEC_FIELDS:
+            candidate_w = _coerce_non_neg_float(data.get(wkey))
+            if candidate_w is not None:
+                wall_sec = candidate_w
+                wall_sec_measured = True
+                break
+        if not wall_sec_measured and launch_utc:
+            dt_start = _parse_iso_utc(launch_utc)
+            dt_end = _parse_iso_utc(completed_utc) or _parse_iso_utc(retired_utc)
+            if dt_start is not None and dt_end is not None:
+                delta = (dt_end - dt_start).total_seconds()
+                if math.isfinite(delta) and delta >= 0.0:
+                    wall_sec = delta
+                    wall_sec_measured = True
+
+        _upsert({
+            "run_id": run_id,
+            "slot": slot,
+            "conversation_id": cid,
+            "level": level.lower() if level != "unknown" else "unknown",
+            "model": model,
+            "status": status,
+            "files_count": files_count,
+            "files_count_known": files_count_known,
+            "owned_files": owned_files,
+            "wall_sec": round(wall_sec, 4),
+            "wall_sec_measured": wall_sec_measured,
+            "steps": steps,
+            "ci_bounces": ci_bounces,
+            "launch_utc": launch_utc,
+            "completed_utc": completed_utc,
+            "source_path": rel_posix,
+        })
+
+    # Parse manifest_telemetry_*.json artifacts
+    for path in telemetry_files:
+        files_scanned["manifest_telemetry"] += 1
+        rel_posix = path.relative_to(runs_root_path).as_posix()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+            if not isinstance(data, dict):
+                files_scanned["skipped_errors"] += 1
+                continue
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            files_scanned["skipped_errors"] += 1
+            continue
+
+        run_id = _derive_run_id(path, runs_root_path)
+        conversations = data.get("conversations")
+        if not isinstance(conversations, list):
+            continue
+
+        for conv in conversations:
+            if not isinstance(conv, dict):
+                continue
+            cid = _extract_str_field(conv, "conversation_id")
+            slot = _extract_str_field(conv, "slot")
+            meta = _enrich(run_id, slot, cid, str(path.parent))
+            if not slot:
+                slot = _extract_str_field(meta, "slot") or (cid if cid else path.stem)
+            level = _extract_str_field(meta, "level") or "unknown"
+            model = _extract_str_field(meta, "model", "effective_model_arg", "requested_model") or "unknown"
+            status = (_extract_str_field(meta, "status") or "unknown").lower()
+            owned_files = list(meta.get("owned_files", [])) if isinstance(meta.get("owned_files"), list) else []
+
+            steps = _coerce_non_neg_int(conv.get("steps"))
+            if steps is None:
+                steps = 0
+
+            launch_utc = _extract_str_field(meta, "launch_utc")
+            retired_utc = _extract_str_field(meta, "retired_utc")
+            wall_sec = 0.0
+            wall_sec_measured = False
+            if launch_utc and retired_utc:
+                dt_start = _parse_iso_utc(launch_utc)
+                dt_end = _parse_iso_utc(retired_utc)
+                if dt_start is not None and dt_end is not None:
+                    delta = (dt_end - dt_start).total_seconds()
+                    if math.isfinite(delta) and delta >= 0.0:
+                        wall_sec = delta
+                        wall_sec_measured = True
+
+            _upsert({
+                "run_id": run_id,
+                "slot": slot,
+                "conversation_id": cid,
+                "level": level.lower() if level != "unknown" else "unknown",
+                "model": model,
+                "status": status,
+                "files_count": len(owned_files),
+                "files_count_known": bool(owned_files),
+                "owned_files": owned_files,
+                "wall_sec": round(wall_sec, 4),
+                "wall_sec_measured": wall_sec_measured,
+                "steps": steps,
+                "ci_bounces": 0,
+                "launch_utc": launch_utc,
+                "completed_utc": "",
+                "source_path": rel_posix,
+            })
+
+    harvested_at_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    sorted_keys = sorted(dedup.keys())
+    rows: list[dict[str, Any]] = []
+    jsonl_lines: list[str] = []
+
+    for key in sorted_keys:
+        row = dedup[key]
+        owned = row.get("owned_files", [])
+        risk_info = score_diff_risk(owned) if owned else None
+        risk_score = risk_info["risk_score"] if risk_info is not None else None
+        row["risk_score"] = risk_score
+        row["_risk_escalate"] = bool(risk_info["escalate"]) if risk_info is not None else True
+        rows.append(row)
+
+        record: dict[str, Any] = {
+            "record_type": "dispatch_outcome",
+            "recorded_utc": harvested_at_utc,
+            "mode": "shadow",
+            "slot": row["slot"],
+            "level": row["level"],
+            "model": row["model"],
+            "files_count": int(row["files_count"]),
+            "wall_sec": round(float(row["wall_sec"]), 4),
+            "steps": int(row["steps"]),
+            "status": row["status"],
+            "ci_bounces": int(row["ci_bounces"]),
+            "run_id": row["run_id"],
+            "conversation_id": row["conversation_id"],
+            "owned_files": owned,
+            "risk_score": risk_score,
+            "source_path": row["source_path"],
+            "wall_sec_measured": bool(row["wall_sec_measured"]),
+            "files_count_known": bool(row["files_count_known"]),
+        }
+        if row.get("launch_utc"):
+            record["launch_utc"] = row["launch_utc"]
+        if row.get("completed_utc"):
+            record["completed_utc"] = row["completed_utc"]
+        jsonl_lines.append(json.dumps(record, allow_nan=False, sort_keys=True))
+
+    ledger_content = ("\n".join(jsonl_lines) + "\n") if jsonl_lines else ""
+    _atomic_write_text(out_ledger, ledger_content)
+
+    # Empirical Counterfactual Replay (ALWAYS shadow mode)
+    measured_wall_rows = [r for r in rows if r["wall_sec_measured"] and r["wall_sec"] > 0.0]
+    verified_rows = [
+        r
+        for r in rows
+        if r["status"].lower() in _TERMINAL_VERIFIED_STATUSES
+        and r["wall_sec_measured"]
+        and r["wall_sec"] > 0.0
+    ]
+
+    sniper_eligible_count = 0
+    observed_total = 0.0
+    counterfactual_total = 0.0
+    sniper_keys: set[tuple[str, str, str]] = set()
+
+    for r in verified_rows:
+        obs_w = float(r["wall_sec"])
+        observed_total += obs_w
+        is_eligible = (
+            bool(r["files_count_known"])
+            and 0 < int(r["files_count"]) <= 3
+            and bool(r["owned_files"])
+            and not bool(r["_risk_escalate"])
+        )
+        if is_eligible:
+            sniper_eligible_count += 1
+            sniper_keys.add((r["run_id"], r["slot"], r["conversation_id"]))
+            cf_w = min(obs_w, _FAST_GATE_CAP_SEC)
+        else:
+            cf_w = obs_w
+        counterfactual_total += cf_w
+
+    observed_total_wall_sec = round(observed_total, 2)
+    counterfactual_total_wall_sec = round(counterfactual_total, 2)
+    estimated_time_saved_sec = round(max(0.0, observed_total_wall_sec - counterfactual_total_wall_sec), 2)
+    estimated_time_saved_pct = (
+        round((estimated_time_saved_sec / observed_total_wall_sec) * 100.0, 2)
+        if observed_total_wall_sec > 0.0
+        else 0.0
+    )
+
+    verified_count = len(verified_rows)
+    counterfactual_beats_static = bool(verified_count > 0 and estimated_time_saved_sec > 0.0)
+    autonomous_promotion_eligible = bool(
+        verified_count >= _PROMOTION_GATE_MIN_ROWS and counterfactual_beats_static
+    )
+
+    def _build_breakdown(field: str) -> dict[str, dict[str, Any]]:
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            buckets.setdefault(str(r.get(field) or "unknown"), []).append(r)
+        out: dict[str, dict[str, Any]] = {}
+        for k in sorted(buckets.keys()):
+            items = buckets[k]
+            v_cnt = sum(
+                1
+                for i in items
+                if i["status"].lower() in _TERMINAL_VERIFIED_STATUSES
+                and i["wall_sec_measured"]
+                and i["wall_sec"] > 0.0
+            )
+            m_cnt = sum(1 for i in items if i["wall_sec_measured"] and i["wall_sec"] > 0.0)
+            w_sum = round(sum(float(i["wall_sec"]) for i in items if i["wall_sec_measured"] and i["wall_sec"] > 0.0), 2)
+            s_avg = round(sum(int(i["steps"]) for i in items) / len(items), 2) if items else 0.0
+            sn_cnt = sum(1 for i in items if (i["run_id"], i["slot"], i["conversation_id"]) in sniper_keys)
+            out[k] = {
+                "count": len(items),
+                "verified_rows": v_cnt,
+                "measured_wall_rows": m_cnt,
+                "total_wall_sec": w_sum,
+                "avg_steps": s_avg,
+                "sniper_eligible_rows": sn_cnt,
+            }
+        return out
+
+    return {
+        "runs_root": str(runs_root_path),
+        "ledger_path": str(out_ledger),
+        "harvested_at_utc": harvested_at_utc,
+        "files_scanned": files_scanned,
+        "total_harvested_rows": len(rows),
+        "verified_rows": verified_count,
+        "measured_wall_rows": len(measured_wall_rows),
+        "sniper_eligible_rows": sniper_eligible_count,
+        "observed_total_wall_sec": observed_total_wall_sec,
+        "counterfactual_total_wall_sec": counterfactual_total_wall_sec,
+        "estimated_time_saved_sec": estimated_time_saved_sec,
+        "estimated_time_saved_pct": estimated_time_saved_pct,
+        "mode": "shadow",
+        "promotion_gate_min_rows": _PROMOTION_GATE_MIN_ROWS,
+        "counterfactual_beats_static": counterfactual_beats_static,
+        "autonomous_promotion_eligible": autonomous_promotion_eligible,
+        "counterfactual_assumptions": {
+            "fast_gate_cap_sec": _FAST_GATE_CAP_SEC,
+            "sniper_eligibility": (
+                "verified terminal status with wall_sec_measured=True and wall_sec>0, "
+                "files_count_known=True, 0 < files_count <= 3, non-empty owned_files, "
+                "and score_diff_risk(owned_files)['escalate'] is False"
+            ),
+            "rule": (
+                "sniper-eligible rows with wall_sec > fast_gate_cap_sec are capped at "
+                "fast_gate_cap_sec; all unknown, unmeasured, >3-file, or escalated rows "
+                "remain at their observed wall time"
+            ),
+            "terminal_verified_statuses": sorted(_TERMINAL_VERIFIED_STATUSES),
+        },
+        "by_level": _build_breakdown("level"),
+        "by_model": _build_breakdown("model"),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Built-in self-test
 # ---------------------------------------------------------------------------
 
@@ -1126,7 +1982,84 @@ def _run_self_test() -> int:
             r_crit = score_diff_risk(["hooks/pre_tool.py"])
             assert r_crit["escalate"] is True and r_crit["escalation_target"] == "peer_sniper"
 
-        print("PASS: routing_bandit self-test succeeded (ledger, router, risk gate, summary).")
+            # Dispatch outcome recording + legacy read_ledger compatibility
+            record_dispatch_outcome(
+                ledger,
+                slot="l3_demo",
+                level="l3",
+                model="helium-low",
+                files_count=2,
+                wall_sec=120.5,
+                steps=14,
+                status="completed",
+                ci_bounces=0,
+                run_id="run_test",
+                conversation_id="cid_demo",
+                owned_files=["docs/guide.md", "tests/test_guide.py"],
+                risk_score=0.03,
+            )
+            legacy_summary = summarize_ledger(ledger)
+            assert legacy_summary["valid_records"] == 12
+            assert legacy_summary["skipped_lines"] == 2
+            dispatches, d_skipped, d_exists = read_dispatch_outcomes(ledger)
+            assert d_exists is True and d_skipped == 2 and len(dispatches) == 1, (d_exists, d_skipped, dispatches)
+            assert dispatches[0]["slot"] == "l3_demo"
+
+            # Ops harvester: malformed JSON resilience, timestamp delta, dedup, shadow gate
+            runs_dir = Path(tmp) / "runs"
+            run_a = runs_dir / "run_alpha"
+            lane_dir = run_a / "lane_1"
+            lane_dir.mkdir(parents=True)
+            (lane_dir / "pcp_card.json").write_text(
+                json.dumps({
+                    "conversation_id": "cid_1",
+                    "slot": "l3_alpha",
+                    "level": "L3",
+                    "model": "helium-low",
+                    "launch_utc": "2026-12-01T00:00:00Z",
+                }),
+                encoding="utf-8",
+            )
+            (lane_dir / "DONE.json").write_text(
+                json.dumps({
+                    "conversation_id": "cid_1",
+                    "slot": "l3_alpha",
+                    "status": "completed",
+                    "completed_utc": "2026-12-01T00:03:00Z",
+                    "steps": 10,
+                    "owned_files": ["docs/a.md", "docs/b.md"],
+                }),
+                encoding="utf-8",
+            )
+            (run_a / "manifest_telemetry_cid_1.json").write_text(
+                json.dumps({
+                    "schema_version": "1.0",
+                    "conversations": [{"conversation_id": "cid_1", "steps": 15, "compactions": 0}],
+                }),
+                encoding="utf-8",
+            )
+            bad_dir = run_a / "bad"
+            bad_dir.mkdir()
+            (bad_dir / "DONE.json").write_text("{not valid json", encoding="utf-8")
+
+            shadow_ledger = Path(tmp) / "shadow.jsonl"
+            report1 = harvest_ops_outcomes(runs_dir, shadow_ledger)
+            report2 = harvest_ops_outcomes(runs_dir, shadow_ledger)
+            assert report1["mode"] == "shadow"
+            assert report1["files_scanned"]["skipped_errors"] == 1
+            assert report1["total_harvested_rows"] == 1
+            assert report1["verified_rows"] == 1
+            assert report1["sniper_eligible_rows"] == 1
+            assert report1["observed_total_wall_sec"] == 180.0
+            assert report1["counterfactual_total_wall_sec"] == 90.0
+            assert report1["estimated_time_saved_sec"] == 90.0
+            assert report1["counterfactual_beats_static"] is True
+            assert report1["autonomous_promotion_eligible"] is False
+            assert report2["total_harvested_rows"] == 1
+            h_rows, h_skip, _ = read_dispatch_outcomes(shadow_ledger)
+            assert h_skip == 0 and len(h_rows) == 1 and h_rows[0]["steps"] == 15
+
+        print("PASS: routing_bandit self-test succeeded (ledger, router, risk gate, summary, harvester).")
         return 0
     except AssertionError as exc:
         print(f"FAIL: routing_bandit self-test assertion failed: {exc}", file=sys.stderr)
@@ -1168,6 +2101,27 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run built-in assertions in a temporary directory and exit.",
     )
+    parser.add_argument(
+        "--harvest-runs",
+        default=None,
+        dest="harvest_runs",
+        help="Harvest DONE.json / manifest_telemetry_*.json under this directory into a shadow ledger.",
+    )
+    parser.add_argument(
+        "--ledger",
+        default=None,
+        help="Path to routing_ledger.jsonl (used with --harvest-runs).",
+    )
+    parser.add_argument(
+        "--out",
+        default=None,
+        help="Optional path to write JSON harvest report atomically.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output JSON to stdout (used with --harvest-runs).",
+    )
 
     subparsers = parser.add_subparsers(dest="command")
 
@@ -1206,7 +2160,34 @@ def _build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--jev", action="store_true", help="Attach optional Jev shadow judgment if available.")
     p_diff.add_argument("--json", action="store_true", help="Output risk assessment as JSON.")
 
+    # harvest-runs
+    p_harv = subparsers.add_parser("harvest-runs", help="Harvest ops runs into an idempotent shadow ledger.")
+    p_harv.add_argument("--runs-root", default=None, dest="runs_root", help="Root directory containing run outputs.")
+    p_harv.add_argument("--harvest-runs", default=None, dest="harvest_runs", help="Alias for --runs-root.")
+    p_harv.add_argument("--ledger", default=DEFAULT_LEDGER_REL, help="Path to output shadow JSONL ledger.")
+    p_harv.add_argument("--out", default=None, help="Optional path to write JSON harvest report atomically.")
+    p_harv.add_argument("--json", action="store_true", help="Output harvest report as JSON.")
+
     return parser
+
+
+def _handle_harvest_runs(runs_root: str, ledger: str | None, out_path: str | None, as_json: bool) -> int:
+    target_ledger = ledger if ledger is not None else DEFAULT_LEDGER_REL
+    report = harvest_ops_outcomes(runs_root, target_ledger)
+    rendered = json.dumps(report, indent=2, sort_keys=True, allow_nan=False)
+    if out_path is not None:
+        _atomic_write_text(Path(out_path), rendered + "\n")
+    if as_json:
+        print(rendered)
+    else:
+        print(
+            f"Harvested {report['total_harvested_rows']} rows "
+            f"(verified={report['verified_rows']}, sniper_eligible={report['sniper_eligible_rows']}, "
+            f"saved={report['estimated_time_saved_sec']}s / {report['estimated_time_saved_pct']}%, "
+            f"mode={report['mode']}, promotion_eligible={report['autonomous_promotion_eligible']}) "
+            f"-> {report['ledger_path']}"
+        )
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1220,6 +2201,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.self_test:
         return _run_self_test()
+
+    if args.harvest_runs and not args.command:
+        try:
+            return _handle_harvest_runs(args.harvest_runs, args.ledger, args.out, bool(args.json))
+        except (ValueError, json.JSONDecodeError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
     if not args.command:
         parser.print_help(sys.stderr)
@@ -1306,6 +2294,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"target={risk['escalation_target']}\nReason: {risk['reason']}"
                 )
             return 0
+
+        if args.command == "harvest-runs":
+            runs_root = args.runs_root or args.harvest_runs
+            if not runs_root:
+                raise ValueError("harvest-runs requires --runs-root or --harvest-runs")
+            return _handle_harvest_runs(runs_root, args.ledger, args.out, bool(args.json))
 
         parser.print_help(sys.stderr)
         return 2

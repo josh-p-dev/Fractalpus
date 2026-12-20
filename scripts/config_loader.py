@@ -22,6 +22,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
@@ -202,17 +203,23 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "high": {"rank": 30},
         "overdrive": {"rank": 40},
     },
-    "gear_order": ["eco", "cruise", "high", "overdrive"],
     "gear_state": {
-        "current": "cruise",
+        "default": "cruise",
+        "min_gear": "eco",
+        "max_gear": "high",
+        "scopes": {},
     },
     "jev": {
         "enabled": True,
         "model": "jev-1.16.0",
+        "spool_threshold_bytes": 4096,
         "live_hooks": {
             "tool_output_filter": False,
+            "post_tool_use_filter": False,
             "done_audit": False,
             "merge_train_pr_gate": False,
+            "pr_risk": False,
+            "watch": False,
             "watch_ingest": False,
             "routing_bandit": False,
         },
@@ -404,6 +411,10 @@ def _union_str_list(base: Any, extra: Any, field_name: str) -> list[str]:
     return merged
 
 
+def _normalize_live_hooks_dict(d: dict[str, Any]) -> dict[str, Any]:
+    return {str(hk).strip(): copy.deepcopy(hv) for hk, hv in d.items() if str(hk).strip()}
+
+
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     out = copy.deepcopy(base)
     for k, v in override.items():
@@ -412,6 +423,23 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
                 # Never allow null higher-precedence layer to wipe inherited bans.
                 continue
             out["banned_models"] = _apply_banned_models_layer(out.get("banned_models"), v)
+        elif k == "gear_state" and isinstance(v, dict) and isinstance(out.get(k), dict):
+            merged_gs = _deep_merge(out[k], v)
+            ov_has_active = isinstance(v.get("active_gear"), str) and bool(v["active_gear"].strip())
+            ov_has_default = isinstance(v.get("default"), str) and bool(v["default"].strip())
+            if ov_has_active:
+                merged_gs["default"] = merged_gs["active_gear"]
+            elif ov_has_default:
+                merged_gs["active_gear"] = merged_gs["default"]
+            out["gear_state"] = merged_gs
+        elif k == "live_hooks" and isinstance(v, dict):
+            norm_v = _normalize_live_hooks_dict(v)
+            if isinstance(out.get(k), dict):
+                merged_hooks = _normalize_live_hooks_dict(out[k])
+                merged_hooks.update(norm_v)
+                out[k] = merged_hooks
+            else:
+                out[k] = norm_v
         elif isinstance(v, dict) and isinstance(out.get(k), dict):
             out[k] = _deep_merge(out[k], v)
         else:
@@ -762,10 +790,22 @@ def resolve_model(
         if override:
             return override
     models = loaded.get("models") or {}
-    val = str(models.get(key) or models.get("l2") or "").strip()
-    if not val:
-        fb_models = _FALLBACK_DEFAULTS["models"]
-        val = str(fb_models.get(key) or fb_models.get("l2") or "").strip()
+    if key == "peer_sniper":
+        raw_ps = (
+            models.get("peer_sniper")
+            if "peer_sniper" in models
+            else _FALLBACK_DEFAULTS["models"].get("peer_sniper")
+        )
+        val = str(raw_ps).strip() if raw_ps is not None else ""
+        if not val:
+            raise ValueError(
+                "No available model for tier 'peer_sniper' (explicitly disabled or empty; refusing L2 fallback)."
+            )
+    else:
+        val = str(models.get(key) or models.get("l2") or "").strip()
+        if not val:
+            fb_models = _FALLBACK_DEFAULTS["models"]
+            val = str(fb_models.get(key) or fb_models.get("l2") or "").strip()
     resolved = resolve_model_alias(val, loaded)
     banned, sub = is_model_banned(resolved, allow_l0=allow_l0, cfg=loaded)
     if banned:
@@ -1217,8 +1257,11 @@ def resolve_gears(
             default_rank = entry.get("rank", 50)
             for k, v in raw_def.items():
                 if k == "rank":
-                    if not isinstance(v, bool) and isinstance(v, (int, float)):
-                        entry["rank"] = int(v)
+                    if not isinstance(v, bool):
+                        if isinstance(v, int):
+                            entry["rank"] = v
+                        elif isinstance(v, float) and math.isfinite(v):
+                            entry["rank"] = v
                 else:
                     entry[k] = copy.deepcopy(v)
             if "rank" not in entry or isinstance(entry["rank"], bool):
@@ -1238,6 +1281,12 @@ def resolve_gear_state(
     if isinstance(ov, dict):
         for k, v in ov.items():
             base[k] = copy.deepcopy(v)
+        has_active = "active_gear" in ov and isinstance(ov["active_gear"], str) and bool(ov["active_gear"].strip())
+        has_default = "default" in ov and isinstance(ov["default"], str) and bool(ov["default"].strip())
+        if has_active:
+            base["default"] = base["active_gear"]
+        elif has_default:
+            base["active_gear"] = base["default"]
     return base
 
 
@@ -1254,6 +1303,13 @@ def resolve_jev_config(
             base["enabled"] = _coerce_bool(ov["enabled"], base["enabled"])
         if "model" in ov and isinstance(ov["model"], str) and ov["model"].strip():
             base["model"] = ov["model"].strip()
+        if "spool_threshold_bytes" in ov:
+            raw_spool = ov["spool_threshold_bytes"]
+            if isinstance(raw_spool, bool) or not isinstance(raw_spool, int) or raw_spool <= 0:
+                raise ConfigError(
+                    f"jev.spool_threshold_bytes must be a positive integer, got {raw_spool!r}."
+                )
+            base["spool_threshold_bytes"] = raw_spool
         if "fail_open" in ov:
             base["fail_open"] = _coerce_bool(ov["fail_open"], base["fail_open"])
         if "allow_shared_cache" in ov:
@@ -1263,9 +1319,10 @@ def resolve_jev_config(
         hooks_ov = ov.get("live_hooks")
         if isinstance(hooks_ov, dict):
             hooks = base["live_hooks"]
-            for hk in list(hooks.keys()):
-                if hk in hooks_ov:
-                    hooks[hk] = _coerce_bool(hooks_ov[hk], hooks[hk])
+            for hk, hv in hooks_ov.items():
+                key = str(hk).strip()
+                if key:
+                    hooks[key] = _coerce_bool(hv, hooks.get(key, False))
         budget_ov = ov.get("budget")
         if isinstance(budget_ov, dict):
             budget = base["budget"]
@@ -1339,3 +1396,124 @@ def render_template_vars(
         return text
     mapping = template_vars(cwd=cwd, cfg=cfg)
     return _TEMPLATE_TOKEN_RE.sub(lambda m: mapping.get(m.group(1), m.group(0)), text)
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def assert_not_plugin_config_path(
+    target_path: str | Path,
+    *,
+    cwd: str | Path | None = None,
+    plugin_root: Path | None = None,
+) -> Path:
+    """Reject mutations to the installed plugin config or `.ops/` from outside the plugin repo."""
+    target = Path(target_path).expanduser().resolve()
+    proot = resolve_plugin_root(plugin_root).resolve()
+    cur = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd().resolve()
+    plugin_cfg = (proot / "fractalpus.config.json").resolve()
+    plugin_ops = (proot / ".ops").resolve()
+    if (target == plugin_cfg or _is_within(target, plugin_ops)) and not _is_within(cur, proot):
+        raise ConfigError(
+            f"Refusing to mutate installed plugin path '{target}' from outside the plugin repo ('{cur}'). "
+            "Run 'fractalpus init' in your repo to create '.ops/fractalpus.json', "
+            "or pass '--config ~/.fractalpus/config.json' (user override)."
+        )
+    return target
+
+
+def resolve_writable_config_path(
+    *,
+    config_path: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    user_config: bool = False,
+    cwd: str | Path | None = None,
+    plugin_root: Path | None = None,
+) -> Path:
+    """Resolve a writable config target path, failing closed instead of mutating plugin defaults."""
+    caller_cwd = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd().resolve()
+    if config_path:
+        return assert_not_plugin_config_path(
+            config_path,
+            cwd=caller_cwd,
+            plugin_root=plugin_root,
+        )
+    if user_config:
+        return Path.home() / ".fractalpus" / "config.json"
+    base = (
+        Path(repo_root).expanduser().resolve()
+        if repo_root is not None
+        else caller_cwd
+    )
+    for fname in ("fractalpus.json", "ORG_CONFIG.json"):
+        cand = base / ".ops" / fname
+        if cand.is_file():
+            return assert_not_plugin_config_path(cand, cwd=caller_cwd, plugin_root=plugin_root)
+    if repo_root is not None:
+        return assert_not_plugin_config_path(
+            base / ".ops" / "fractalpus.json",
+            cwd=caller_cwd,
+            plugin_root=plugin_root,
+        )
+    raise ConfigError(
+        f"No initialized Fractalpus config found under '{base}'. "
+        "Run 'fractalpus init' in your repo to create '.ops/fractalpus.json', "
+        "or target your user override at '~/.fractalpus/config.json' (--user / --config)."
+    )
+
+
+def resolve_active_gear_models(
+    cwd: str | Path | None = None,
+    *,
+    cfg: dict[str, Any] | None = None,
+    plugin_root: Path | None = None,
+    slot: str | None = None,
+    epic: str | int | None = None,
+    path: str | None = None,
+) -> dict[str, Any]:
+    """Resolve active gear metadata and primary model per tier via `gear_shifting.resolve_gear`."""
+    loaded = cfg if cfg is not None else load_config(cwd=cwd, plugin_root=plugin_root)
+    try:
+        import gear_shifting  # type: ignore[import-not-found]
+    except ImportError:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        try:
+            import gear_shifting  # type: ignore[import-not-found]
+        except ImportError:
+            tiers = ("l0", "l1", "l2", "l3", "worker", "peer_sniper")
+            primary = {t: resolve_model(t, cfg=loaded) for t in tiers}
+            primary["l3_subagent"] = primary.get("l3", "")
+            primary["subagent"] = primary.get("worker", "")
+            return {
+                "gear": "",
+                "scope": "fallback",
+                "models": primary,
+                "model_buckets": {},
+            }
+
+    res = gear_shifting.resolve_gear(loaded, slot=slot, epic=epic, path=path)
+    buckets = res.get("models") if isinstance(res.get("models"), dict) else {}
+    primary: dict[str, str] = {}
+    for tier in ("l0", "l1", "l2", "l3", "worker", "peer_sniper"):
+        bucket = buckets.get(tier)
+        if isinstance(bucket, list) and bucket and isinstance(bucket[0], str) and bucket[0].strip():
+            primary[tier] = bucket[0].strip()
+        elif tier == "peer_sniper":
+            primary[tier] = ""
+        else:
+            primary[tier] = resolve_model(tier, cfg=loaded)
+    primary["l3_subagent"] = primary.get("l3", "")
+    primary["subagent"] = primary.get("worker", "")
+    return {
+        "gear": res["gear"],
+        "scope": res["scope"],
+        "models": primary,
+        "model_buckets": res["models"],
+    }

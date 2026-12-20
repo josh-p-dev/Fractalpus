@@ -5,6 +5,7 @@ Uses only stdlib unittest + unittest.mock. Zero network, zero real API keys.
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import math
@@ -16,6 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 from urllib import error as urllib_error
+from urllib import parse as urllib_parse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -71,7 +73,27 @@ def _ok_systemone_payload(model: str = "jev-1.16.0", answers: list | None = None
     }
 
 
-class TestIsConfigured(unittest.TestCase):
+class _IsolatedEnvTestCase(unittest.TestCase):
+    """Base test case that blocks Windows registry and local config key leakage."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._tmp_home = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp_home.cleanup)
+        self._tmp_home_path = Path(self._tmp_home.name)
+        winreg_patcher = mock.patch.object(jev_adapter, "_read_winreg_key", return_value=None)
+        self._mock_winreg = winreg_patcher.start()
+        self.addCleanup(winreg_patcher.stop)
+        local_cfg_patcher = mock.patch.object(
+            jev_adapter,
+            "LOCAL_CONFIG_PATH",
+            self._tmp_home_path / ".ops" / "fractalpus.local.json",
+        )
+        local_cfg_patcher.start()
+        self.addCleanup(local_cfg_patcher.stop)
+
+
+class TestIsConfigured(_IsolatedEnvTestCase):
     def test_unset(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertFalse(jev_adapter.is_configured())
@@ -101,7 +123,7 @@ class TestStateDigest(unittest.TestCase):
         self.assertNotEqual(jev_adapter.compute_state_digest(a), jev_adapter.compute_state_digest(b))
 
 
-class TestRequestHygiene(unittest.TestCase):
+class TestRequestHygiene(_IsolatedEnvTestCase):
     def _validate(self, payload):
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
             with mock.patch("urllib.request.urlopen") as m_open:
@@ -134,7 +156,7 @@ class TestRequestHygiene(unittest.TestCase):
         self.assertEqual(res.status, "invalid")
 
 
-class TestAskPackHappyPathAndCache(unittest.TestCase):
+class TestAskPackHappyPathAndCache(_IsolatedEnvTestCase):
     def test_happy_path_and_digest_cache_hit(self):
         seen_requests = []
         cache: dict = {}
@@ -169,7 +191,7 @@ class TestAskPackHappyPathAndCache(unittest.TestCase):
         self.assertEqual(r2.state_digest, r1.state_digest)
 
 
-class TestMissingApiKey(unittest.TestCase):
+class TestMissingApiKey(_IsolatedEnvTestCase):
     def test_missing_api_key(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             with mock.patch("urllib.request.urlopen") as m_open:
@@ -179,7 +201,7 @@ class TestMissingApiKey(unittest.TestCase):
         self.assertEqual(res.fallback_reason, "missing_api_key")
 
 
-class TestHTTPErrorsAndRetries(unittest.TestCase):
+class TestHTTPErrorsAndRetries(_IsolatedEnvTestCase):
     def _run_with_side_effect(self, side_effect, **kwargs):
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
             with mock.patch("time.sleep") as m_sleep:
@@ -225,8 +247,33 @@ class TestHTTPErrorsAndRetries(unittest.TestCase):
                 res, _, _ = self._run_with_side_effect([exc, exc, exc, exc, exc])
                 self.assertEqual(res.status, "unavailable")
 
+    def test_incomplete_read_returns_unavailable(self):
+        exc = http.client.IncompleteRead(b"partial")
+        res, calls, _ = self._run_with_side_effect([exc])
+        self.assertEqual(calls, 1)
+        self.assertEqual(res.status, "unavailable")
+        self.assertEqual(res.fallback_reason, "network_error")
 
-class TestResponseValidation(unittest.TestCase):
+    def test_max_retries_zero_makes_strictly_one_call_on_429(self):
+        err = _make_http_error(429, headers={"Retry-After": "1"})
+        res, calls, sleeps = self._run_with_side_effect([err, err, err], max_retries=0)
+        self.assertEqual(calls, 1)
+        self.assertEqual(res.attempts, 1)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(res.status, "unavailable")
+        self.assertEqual(res.fallback_reason, "http_429")
+
+    def test_negative_max_retries_clamps_to_zero_on_429(self):
+        err = _make_http_error(429, headers={"Retry-After": "1"})
+        res, calls, sleeps = self._run_with_side_effect([err, err, err], max_retries=-2)
+        self.assertEqual(calls, 1)
+        self.assertEqual(res.attempts, 1)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(res.status, "unavailable")
+        self.assertEqual(res.fallback_reason, "http_429")
+
+
+class TestResponseValidation(_IsolatedEnvTestCase):
     def _ask_with_raw(self, raw_body: str):
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
             with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(raw_body)):
@@ -251,7 +298,7 @@ class TestResponseValidation(unittest.TestCase):
                 self.assertEqual(res.status, "invalid")
 
 
-class TestAgentNativeHelpers(unittest.TestCase):
+class TestAgentNativeHelpers(_IsolatedEnvTestCase):
     def test_check_companion_noul(self):
         self.assertEqual(jev_adapter.check_companion_noul(0.85), "yes")
         self.assertEqual(jev_adapter.check_companion_noul(0.15), "no")
@@ -303,7 +350,7 @@ class TestAgentNativeHelpers(unittest.TestCase):
         self.assertTrue(res.answer.get("review_needed"))
 
 
-class TestListModels(unittest.TestCase):
+class TestListModels(_IsolatedEnvTestCase):
     def test_list_models_mocked_get(self):
         seen = []
 
@@ -357,14 +404,17 @@ class TestClassifyRoutingFallback(unittest.TestCase):
         self.assertEqual(fell_back.get("routing_source"), "local")
 
 
-class TestCLIDryRun(unittest.TestCase):
+class TestCLIDryRun(_IsolatedEnvTestCase):
     def test_cli_dry_run_default_no_network(self):
         script = SCRIPTS_DIR / "jev_adapter.py"
-        env = {k: v for k, v in os.environ.items() if k != "JEV_API_KEY"}
+        env = {k: v for k, v in os.environ.items() if k not in ("JEV_API_KEY", "JEV_API_KEY_FILE")}
+        env["HOME"] = str(self._tmp_home_path)
+        env["USERPROFILE"] = str(self._tmp_home_path)
         proc = subprocess.run(
             [sys.executable, str(script), "--dry-run"],
             capture_output=True,
             text=True,
+            cwd=str(self._tmp_home_path),
             env=env,
             timeout=15,
         )
@@ -372,7 +422,7 @@ class TestCLIDryRun(unittest.TestCase):
         self.assertIn("dry", (proc.stdout + proc.stderr).lower())
 
 
-class TestKeyResolutionAndCLI(unittest.TestCase):
+class TestKeyResolutionAndCLI(_IsolatedEnvTestCase):
     def test_key_resolution_priority_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -417,7 +467,7 @@ class TestKeyResolutionAndCLI(unittest.TestCase):
             local_cfg.unlink()
             with mock.patch.dict(os.environ, {}, clear=True):
                 key, source = jev_adapter.resolve_api_key(local_config_path=local_cfg)
-                self.assertIsNone(key)
+                self.assertTrue(key is None, "expected no resolved API key")
                 self.assertEqual(source, "none")
 
     def test_configure_key_from_file_does_not_leak_secret(self):
@@ -429,6 +479,8 @@ class TestKeyResolutionAndCLI(unittest.TestCase):
             key_file.write_text(f"\ufeff{secret_value}\n", encoding="utf-8")
 
             env = {k: v for k, v in os.environ.items() if k not in ("JEV_API_KEY", "JEV_API_KEY_FILE")}
+            env["HOME"] = str(tmp_path)
+            env["USERPROFILE"] = str(tmp_path)
             proc = subprocess.run(
                 [sys.executable, str(script), "configure-key", "--from-file", str(key_file)],
                 capture_output=True,
@@ -447,10 +499,13 @@ class TestKeyResolutionAndCLI(unittest.TestCase):
         script = SCRIPTS_DIR / "jev_adapter.py"
         env = {k: v for k, v in os.environ.items() if k != "JEV_API_KEY_FILE"}
         env["JEV_API_KEY"] = secret_value
+        env["HOME"] = str(self._tmp_home_path)
+        env["USERPROFILE"] = str(self._tmp_home_path)
         proc = subprocess.run(
             [sys.executable, str(script), "status"],
             capture_output=True,
             text=True,
+            cwd=str(self._tmp_home_path),
             env=env,
             timeout=15,
         )
@@ -476,7 +531,7 @@ class _FakeDoneAuditResponse:
         return False
 
 
-class TestDoneAuditCalibration(unittest.TestCase):
+class TestDoneAuditCalibration(_IsolatedEnvTestCase):
     def test_build_done_audit_questions(self):
         qs = jev_adapter.build_done_audit_questions()
         ids = {q["id"] for q in qs}
@@ -574,6 +629,136 @@ class TestDoneAuditCalibration(unittest.TestCase):
         self.assertEqual(len(seen_bodies), 2)
         self.assertIsInstance(seen_bodies[1]["questions"], dict)
         self.assertEqual(seen_bodies[1]["questions"]["route"]["criteria"], ["escalate", "local"])
+
+
+class TestSyntheticCanaryZeroLeak(_IsolatedEnvTestCase):
+    """Regression suite proving zero leak of synthetic canary keys across failure/CLI paths."""
+
+    ENV_CANARY = "SYNTHETIC_CANARY_NEVER_PRINT_9911"
+    WINREG_CANARY = "SYNTHETIC_CANARY_WINREG_9911"
+
+    def _assert_no_canary(self, text: str) -> None:
+        self.assertNotIn(self.ENV_CANARY, text)
+        self.assertNotIn(self.WINREG_CANARY, text)
+        self.assertNotIn(urllib_parse.quote(self.ENV_CANARY, safe=""), text)
+        self.assertNotIn(urllib_parse.quote_plus(self.ENV_CANARY), text)
+
+    def test_whitespace_and_bom_env_does_not_fallback_to_winreg(self):
+        with mock.patch.object(jev_adapter, "_read_winreg_key", return_value=self.WINREG_CANARY) as m_winreg:
+            for blank in ("   \t\n  ", "\ufeff\ufeff   "):
+                with self.subTest(blank=repr(blank)):
+                    with mock.patch.dict(os.environ, {"JEV_API_KEY": blank}, clear=True):
+                        key, source = jev_adapter.resolve_api_key()
+                        self.assertTrue(key is None, "expected no resolved API key")
+                        self.assertEqual(source, "none")
+                        self.assertFalse(jev_adapter.is_configured())
+            m_winreg.assert_not_called()
+
+    def test_redact_secrets_scrubs_raw_url_encoded_bearer_and_auth_header(self):
+        special_canary = "CANARY+a/b=c 9911"
+        quoted = urllib_parse.quote(special_canary, safe="")
+        quoted_plus = urllib_parse.quote_plus(special_canary)
+        samples = [
+            f"raw={special_canary}",
+            f"q={quoted}",
+            f"qp={quoted_plus}",
+            f"using bearer {self.ENV_CANARY} in request",
+            f"hdr=bearer%20{self.ENV_CANARY}&ok=1",
+            f"hdr=BEARER+{self.ENV_CANARY}&ok=1",
+            f"Authorization: Bearer {self.ENV_CANARY}\nnext_line=ok",
+            f"prefix authorization%3a%20Bearer%20{self.ENV_CANARY}",
+        ]
+        for sample in samples:
+            with self.subTest(sample=sample[:24]):
+                out = jev_adapter._redact_secrets(
+                    sample,
+                    extra_secrets=(special_canary, self.ENV_CANARY, self.WINREG_CANARY),
+                )
+                self._assert_no_canary(out)
+                self.assertNotIn(special_canary, out)
+                self.assertNotIn(quoted, out)
+                self.assertNotIn(quoted_plus, out)
+
+    def test_ask_pack_failure_paths_and_repr_zero_leak(self):
+        failures = [
+            ("value_error", ValueError(f"bad token {self.ENV_CANARY} Authorization: Bearer {self.WINREG_CANARY}")),
+            ("json_error", json.JSONDecodeError(f"err bearer%20{self.ENV_CANARY}", "doc", 0)),
+            ("url_error", urllib_error.URLError(f"dns {self.ENV_CANARY}")),
+            ("timeout", TimeoutError(f"timeout {self.ENV_CANARY}")),
+            ("incomplete_read", http.client.IncompleteRead(self.ENV_CANARY.encode("utf-8"))),
+            ("http_429", _make_http_error(429, body=f"Authorization: Bearer {self.ENV_CANARY}")),
+            ("http_500", _make_http_error(500, body=f"bearer+{self.WINREG_CANARY}")),
+        ]
+        with mock.patch.object(jev_adapter, "_read_winreg_key", return_value=self.WINREG_CANARY):
+            with mock.patch.dict(os.environ, {"JEV_API_KEY": self.ENV_CANARY}, clear=True):
+                with mock.patch("time.sleep"):
+                    for name, exc in failures:
+                        with self.subTest(failure=name):
+                            with mock.patch("urllib.request.urlopen", side_effect=exc):
+                                decision = jev_adapter.ask_pack(
+                                    {"case": name},
+                                    questions=[{"id": "q1", "type": "noul", "prompt": "?"}],
+                                    max_retries=0,
+                                )
+                            receipt = json.dumps(
+                                {
+                                    "status": decision.status,
+                                    "fallback_reason": decision.fallback_reason,
+                                    "verification_detail": decision.verification_detail,
+                                }
+                            )
+                            self._assert_no_canary(decision.fallback_reason or "")
+                            self._assert_no_canary(repr(decision))
+                            self._assert_no_canary(receipt)
+
+    def test_repr_redacts_env_canary_without_winreg(self):
+        with mock.patch.object(jev_adapter, "_read_winreg_key", side_effect=AssertionError("winreg forbidden in repr")):
+            with mock.patch.dict(os.environ, {"JEV_API_KEY": self.ENV_CANARY}, clear=True):
+                decision = jev_adapter.JevDecision(
+                    status="invalid",
+                    answer=None,
+                    requested_model="jev-1.16.0",
+                    answered_model=None,
+                    state_digest="abc",
+                    latency_ms=1,
+                    attempts=1,
+                    input_tokens=None,
+                    fallback_reason=f"err {self.ENV_CANARY} Authorization: Bearer {self.WINREG_CANARY}",
+                )
+                rendered = repr(decision)
+                self._assert_no_canary(rendered)
+
+    def test_cli_status_configure_key_dry_run_zero_leak(self):
+        script = SCRIPTS_DIR / "jev_adapter.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            key_file = tmp_path / "canary.txt"
+            key_file.write_text(f"\ufeff{self.ENV_CANARY}\n", encoding="utf-8")
+
+            base_env = {
+                k: v for k, v in os.environ.items() if k not in ("JEV_API_KEY", "JEV_API_KEY_FILE")
+            }
+            base_env["HOME"] = str(tmp_path)
+            base_env["USERPROFILE"] = str(tmp_path)
+            base_env["JEV_API_KEY"] = self.ENV_CANARY
+
+            for args in (
+                ["status"],
+                ["configure-key", "--from-file", str(key_file)],
+                ["--dry-run"],
+            ):
+                with self.subTest(args=args):
+                    proc = subprocess.run(
+                        [sys.executable, str(script), *args],
+                        capture_output=True,
+                        text=True,
+                        cwd=str(tmp_path),
+                        env=base_env,
+                        timeout=15,
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    self._assert_no_canary(proc.stdout)
+                    self._assert_no_canary(proc.stderr)
 
 
 if __name__ == "__main__":

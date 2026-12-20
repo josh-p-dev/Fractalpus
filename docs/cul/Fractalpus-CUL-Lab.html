@@ -526,16 +526,19 @@ aside,.surface,article,.panel{background:var(--paper);border:1px solid var(--lin
       }
       prevTs = ev.t_us;
 
-      if (!currentSeatEpoch.has(ev.seat)) {
-        currentSeatEpoch.set(ev.seat, 0);
-      }
-      const seatEpoch = currentSeatEpoch.get(ev.seat);
       seats.add(ev.seat);
       agents.add(ev.agent);
 
       if (ev.kind === 'observe') {
         if (ev.ref !== null || ev.approval !== null || ev.reason !== null) {
           return makeFail(ev.seq, 'observe at seq ' + ev.seq + ' must have ref=null, approval=null, reason=null', events, stats, streamSource, streamRun);
+        }
+        if (!currentSeatEpoch.has(ev.seat)) {
+          currentSeatEpoch.set(ev.seat, ev.epoch);
+        } else if (ev.epoch < currentSeatEpoch.get(ev.seat)) {
+          return makeFail(ev.seq, 'observe at seq ' + ev.seq + ' epoch=' + ev.epoch + ' is behind current seat epoch ' + currentSeatEpoch.get(ev.seat), events, stats, streamSource, streamRun);
+        } else if (ev.epoch > currentSeatEpoch.get(ev.seat)) {
+          currentSeatEpoch.set(ev.seat, ev.epoch);
         }
         latestObserve.set(latestObsKey(ev.task, ev.seat, ev.epoch), ev.seq);
       } else if (ev.kind === 'approve') {
@@ -552,8 +555,8 @@ aside,.surface,article,.panel{background:var(--paper);border:1px solid var(--lin
         if (!sameBinding(ev, obs)) {
           return makeFail(ev.seq, 'approve at seq ' + ev.seq + ' binding mismatch with observe ' + ev.ref, events, stats, streamSource, streamRun);
         }
-        if (ev.epoch !== seatEpoch) {
-          return makeFail(ev.seq, 'approve at seq ' + ev.seq + ' epoch=' + ev.epoch + ' != current seat epoch ' + seatEpoch, events, stats, streamSource, streamRun);
+        if (!currentSeatEpoch.has(ev.seat) || ev.epoch !== currentSeatEpoch.get(ev.seat)) {
+          return makeFail(ev.seq, 'approve at seq ' + ev.seq + ' epoch=' + ev.epoch + ' != current seat epoch ' + currentSeatEpoch.get(ev.seat), events, stats, streamSource, streamRun);
         }
         if (latestObserve.get(latestObsKey(ev.task, ev.seat, ev.epoch)) !== ev.ref) {
           return makeFail(ev.seq, 'approve at seq ' + ev.seq + ' ref=' + ev.ref + ' is not the latest observe for (task,seat,epoch)', events, stats, streamSource, streamRun);
@@ -589,8 +592,8 @@ aside,.surface,article,.panel{background:var(--paper);border:1px solid var(--lin
         if (!sameBinding(ev, obs) || !sameBinding(ev, app)) {
           return makeFail(ev.seq, 'dispatch at seq ' + ev.seq + ' binding mismatch with observe/approve', events, stats, streamSource, streamRun);
         }
-        if (ev.epoch !== seatEpoch) {
-          return makeFail(ev.seq, 'dispatch at seq ' + ev.seq + ' epoch=' + ev.epoch + ' != current seat epoch ' + seatEpoch, events, stats, streamSource, streamRun);
+        if (!currentSeatEpoch.has(ev.seat) || ev.epoch !== currentSeatEpoch.get(ev.seat)) {
+          return makeFail(ev.seq, 'dispatch at seq ' + ev.seq + ' epoch=' + ev.epoch + ' != current seat epoch ' + currentSeatEpoch.get(ev.seat), events, stats, streamSource, streamRun);
         }
         if (latestObserve.get(latestObsKey(ev.task, ev.seat, ev.epoch)) !== ev.ref) {
           return makeFail(ev.seq, 'dispatch at seq ' + ev.seq + ' ref=' + ev.ref + ' is not the latest observe for (task,seat,epoch)', events, stats, streamSource, streamRun);
@@ -639,8 +642,8 @@ aside,.surface,article,.panel{background:var(--paper);border:1px solid var(--lin
         if (ev.ref !== null || ev.approval !== null || ev.reason !== null) {
           return makeFail(ev.seq, 'yield at seq ' + ev.seq + ' must have ref=null, approval=null, reason=null', events, stats, streamSource, streamRun);
         }
-        if (ev.epoch <= seatEpoch) {
-          return makeFail(ev.seq, 'yield at seq ' + ev.seq + ' must advance seat ' + ev.seat + ' epoch (' + ev.epoch + ' <= ' + seatEpoch + ')', events, stats, streamSource, streamRun);
+        if (currentSeatEpoch.has(ev.seat) && ev.epoch <= currentSeatEpoch.get(ev.seat)) {
+          return makeFail(ev.seq, 'yield at seq ' + ev.seq + ' must advance seat ' + ev.seat + ' epoch (' + ev.epoch + ' <= ' + currentSeatEpoch.get(ev.seat) + ')', events, stats, streamSource, streamRun);
         }
         for (const [appSeq, appEv] of unusedApprovals.entries()) {
           if (appEv.seat === ev.seat && appEv.epoch < ev.epoch) {

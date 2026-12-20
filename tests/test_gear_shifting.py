@@ -263,7 +263,7 @@ def test_get_gear_order_by_rank_and_explicit_order() -> None:
     cfg["gears"]["beta"] = {"rank": 25, "models": {"l0": ["gemini-helium-medium"]}}
 
     order = gs.get_gear_order(cfg)
-    assert tuple(order) == ("eco", "cruise", "high", "overdrive", "alpha", "beta", "full-effort")
+    assert tuple(order) == ("eco", "cruise", "alpha", "beta", "high", "overdrive", "full-effort")
 
     cfg["gear_order"] = ["eco", "alpha", "cruise", "high", "overdrive", "full-effort"]
     explicit_order = gs.get_gear_order(cfg)

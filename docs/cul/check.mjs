@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const MAX_SAFE_UINT = 9007199254740991n;
@@ -474,6 +475,12 @@ export function validateTraceBytes(bytes) {
       }
       if (!seatEpoch.has(ev.seat)) {
         seatEpoch.set(ev.seat, ev.epoch);
+      } else if (ev.epoch < seatEpoch.get(ev.seat)) {
+        report.first_offending_seq = i;
+        report.reason = 'observe_stale_epoch';
+        return report;
+      } else if (ev.epoch > seatEpoch.get(ev.seat)) {
+        seatEpoch.set(ev.seat, ev.epoch);
       }
       latestObserve.set(obsKey, ev.seq);
     } else if (ev.kind === 'approve') {
@@ -556,6 +563,11 @@ export function validateTraceBytes(bytes) {
       if (!sameTuple(ev, refEv) || !sameTuple(ev, grant.event)) {
         report.first_offending_seq = i;
         report.reason = 'dispatch_tuple_mismatch';
+        return report;
+      }
+      if (!seatEpoch.has(ev.seat) || seatEpoch.get(ev.seat) !== ev.epoch) {
+        report.first_offending_seq = i;
+        report.reason = 'dispatch_stale_epoch';
         return report;
       }
       if (latestObserve.get(obsKey) !== ev.ref) {
@@ -923,8 +935,109 @@ function runSelfTest() {
   );
   check('reject_dup_choice_branch', validatePredictBytes(dupBranchPredict), 'reject', 'duplicate_choice_branch');
 
-  // Optional manifest fixtures
+  // Initial-epoch parity self-tests (check.mjs <-> Fractalpus-CUL-Lab.html)
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  const labHtmlPath = path.join(scriptDir, 'Fractalpus-CUL-Lab.html');
+  const labHtml = fs.readFileSync(labHtmlPath, 'utf8');
+  const engineMatch = labHtml.match(/<script\b[^>]*\bid=["']cul-replay-engine["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (!engineMatch) {
+    failures.push('FAIL parity_lab_engine_extract: missing <script id="cul-replay-engine">');
+  } else {
+    const sandbox = {
+      TextDecoder,
+      Uint8Array,
+      JSON,
+      RegExp,
+      Set,
+      Map,
+      Math,
+      Number,
+      Array,
+      Object,
+      String,
+      Boolean,
+      Error,
+    };
+    sandbox.globalThis = sandbox;
+    const ctx = vm.createContext(sandbox);
+    vm.runInContext(engineMatch[1], ctx, { filename: 'cul-replay-engine.js', timeout: 5000 });
+    const labEngine = sandbox.CulReplayEngine;
+
+    const epochTrace = (ep) =>
+      Buffer.from(
+        [
+          { v: 1, run: 'run-ep', seq: 0, t_us: 0, source: 'sim', agent: 'agent-a', task: 'task-1', seat: 0, epoch: ep, scene: 1, target: 'btn-ok', branch: 'branch-a', approval: null, kind: 'observe', ref: null, reason: null },
+          { v: 1, run: 'run-ep', seq: 1, t_us: 1, source: 'sim', agent: 'agent-a', task: 'task-1', seat: 0, epoch: ep, scene: 1, target: 'btn-ok', branch: 'branch-a', approval: null, kind: 'approve', ref: 0, reason: null },
+          { v: 1, run: 'run-ep', seq: 2, t_us: 2, source: 'sim', agent: 'agent-a', task: 'task-1', seat: 0, epoch: ep, scene: 1, target: 'btn-ok', branch: 'branch-a', approval: 1, kind: 'dispatch', ref: 0, reason: null },
+          { v: 1, run: 'run-ep', seq: 3, t_us: 3, source: 'sim', agent: 'agent-a', task: 'task-1', seat: 0, epoch: ep, scene: 1, target: 'btn-ok', branch: 'branch-a', approval: null, kind: 'verify', ref: 2, reason: null },
+        ]
+          .map((e) => JSON.stringify(e))
+          .join('\n') + '\n',
+        'utf8',
+      );
+    const staleObserveTrace = Buffer.from(
+      [
+        { v: 1, run: 'run-ep-stale', seq: 0, t_us: 0, source: 'sim', agent: 'agent-a', task: 'task-1', seat: 0, epoch: 1, scene: 1, target: 'btn-ok', branch: 'branch-a', approval: null, kind: 'observe', ref: null, reason: null },
+        { v: 1, run: 'run-ep-stale', seq: 1, t_us: 1, source: 'sim', agent: 'agent-a', task: 'task-1', seat: 0, epoch: 0, scene: 1, target: 'btn-ok', branch: 'branch-a', approval: null, kind: 'observe', ref: null, reason: null },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    const ep0Bytes = epochTrace(0);
+    const ep1Bytes = epochTrace(1);
+    check('parity_epoch_1_check_mjs_pass', validateTraceBytes(ep1Bytes), 'pass', null);
+    check('parity_epoch_0_check_mjs_pass', validateTraceBytes(ep0Bytes), 'pass', null);
+    check('parity_stale_observe_after_epoch_1_check_mjs_reject', validateTraceBytes(staleObserveTrace), 'reject', 'observe_stale_epoch');
+
+    const labEp1 = labEngine.validateTraceBytes(ep1Bytes);
+    if (labEp1 && labEp1.ok === true && labEp1.parseValid !== false && labEp1.gatePass !== false) {
+      passed += 1;
+    } else {
+      failures.push(`FAIL parity_epoch_1_lab_pass: ${JSON.stringify(labEp1)}`);
+    }
+    const labEp0 = labEngine.validateTraceBytes(ep0Bytes);
+    if (labEp0 && labEp0.ok === true && labEp0.parseValid !== false && labEp0.gatePass !== false) {
+      passed += 1;
+    } else {
+      failures.push(`FAIL parity_epoch_0_lab_pass: ${JSON.stringify(labEp0)}`);
+    }
+    const labStale = labEngine.validateTraceBytes(staleObserveTrace);
+    if (labStale && labStale.ok === false && labStale.firstErrorSeq === 1) {
+      passed += 1;
+    } else {
+      failures.push(`FAIL parity_stale_observe_after_epoch_1_lab_reject: ${JSON.stringify(labStale)}`);
+    }
+
+    const staleDispatchEpochTrace = Buffer.from(
+      [
+        { v: 1, run: 'run-ep-stale-dispatch', seq: 0, t_us: 0, source: 'sim', agent: 'agent-a', task: 'task-1', seat: 0, epoch: 0, scene: 1, target: 'btn-ok', branch: 'branch-a', approval: null, kind: 'observe', ref: null, reason: null },
+        { v: 1, run: 'run-ep-stale-dispatch', seq: 1, t_us: 1, source: 'sim', agent: 'agent-a', task: 'task-1', seat: 0, epoch: 0, scene: 1, target: 'btn-ok', branch: 'branch-a', approval: null, kind: 'approve', ref: 0, reason: null },
+        { v: 1, run: 'run-ep-stale-dispatch', seq: 2, t_us: 2, source: 'sim', agent: 'agent-a', task: 'task-1', seat: 0, epoch: 1, scene: 1, target: 'btn-ok', branch: 'branch-a', approval: null, kind: 'observe', ref: null, reason: null },
+        { v: 1, run: 'run-ep-stale-dispatch', seq: 3, t_us: 3, source: 'sim', agent: 'agent-a', task: 'task-1', seat: 0, epoch: 0, scene: 1, target: 'btn-ok', branch: 'branch-a', approval: 1, kind: 'dispatch', ref: 0, reason: null },
+        { v: 1, run: 'run-ep-stale-dispatch', seq: 4, t_us: 4, source: 'sim', agent: 'agent-a', task: 'task-1', seat: 0, epoch: 0, scene: 1, target: 'btn-ok', branch: 'branch-a', approval: null, kind: 'verify', ref: 3, reason: null },
+      ]
+        .map((e) => JSON.stringify(e))
+        .join('\n') + '\n',
+      'utf8',
+    );
+    const staleDispatchRes = validateTraceBytes(staleDispatchEpochTrace);
+    check('parity_stale_dispatch_epoch_check_mjs_reject', staleDispatchRes, 'reject', 'dispatch_stale_epoch');
+    if (staleDispatchRes.first_offending_seq === 3) {
+      passed += 1;
+    } else {
+      failures.push(`FAIL parity_stale_dispatch_epoch_check_mjs_seq: got ${staleDispatchRes.first_offending_seq}, expected 3`);
+    }
+    const labStaleDispatch = labEngine.validateTraceBytes(staleDispatchEpochTrace);
+    if (labStaleDispatch && labStaleDispatch.ok === false && labStaleDispatch.firstErrorSeq === 3) {
+      passed += 1;
+    } else {
+      failures.push(`FAIL parity_stale_dispatch_epoch_lab_reject: ${JSON.stringify(labStaleDispatch)}`);
+    }
+  }
+
+  // Optional manifest fixtures
   const manifestPath = path.join(scriptDir, 'fixtures', 'manifest.json');
   if (fs.existsSync(manifestPath)) {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));

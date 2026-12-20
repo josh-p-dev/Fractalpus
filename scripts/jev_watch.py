@@ -19,6 +19,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
@@ -59,6 +60,55 @@ WatchOutcome = Literal[
 
 DEFAULT_DEADLINE_BUCKET_SECONDS = 60
 DEFAULT_STATE_VERSION = 1
+
+_FAILED_VERIFICATION_STATES = frozenset({
+    "disagreed",
+    "second_transport_failed",
+    "second_response_invalid",
+    "missing_choice",
+    "unverifiable_single_choice",
+    "timeout_or_budget",
+    "unverified",
+})
+_UNAVAILABLE_VERIFICATION_STATES = frozenset({
+    "second_transport_failed",
+    "timeout_or_budget",
+})
+_NO_DISPATCH_STATES = frozenset({
+    "offline",
+    "live_hook_disabled",
+    "adapter_missing_cache_key",
+    "adapter_unavailable",
+})
+_BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_AUTH_HEADER_RE = re.compile(r"Authorization\s*:\s*[^\r\n,;\"']+", re.IGNORECASE)
+
+
+def _redact_text(text: str, *, extra_secrets: Sequence[str] = ()) -> str:
+    """Redact API keys, Bearer tokens, and Authorization headers from text."""
+    raw = str(text)
+    secrets: list[str] = []
+    for item in extra_secrets:
+        if item and isinstance(item, str):
+            secrets.append(item.strip())
+    env_key = os.environ.get("JEV_API_KEY", "").strip()
+    if env_key:
+        secrets.append(env_key)
+
+    adapter_redact = getattr(jev_adapter, "_redact_secrets", None)
+    if callable(adapter_redact):
+        try:
+            return str(adapter_redact(raw, extra_secrets=tuple(secrets)))
+        except Exception:
+            pass
+
+    redacted = raw
+    for secret in secrets:
+        if secret:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    redacted = _BEARER_RE.sub("Bearer [REDACTED]", redacted)
+    redacted = _AUTH_HEADER_RE.sub("Authorization: [REDACTED]", redacted)
+    return redacted
 
 
 @dataclass(frozen=True)
@@ -107,6 +157,17 @@ class WakeDelivery:
     verification_state: str
     acked: bool
     created_utc: str
+
+    def __repr__(self) -> str:
+        raw = (
+            f"WakeDelivery(delivery_id={self.delivery_id!r}, watch_id={self.watch_id!r}, "
+            f"subscriber={self.subscriber!r}, evidence_ref={self.evidence_ref!r}, "
+            f"evidence_revision={self.evidence_revision!r}, outcome={self.outcome!r}, "
+            f"transition={self.transition!r}, answer={self.answer!r}, "
+            f"verification_state={self.verification_state!r}, acked={self.acked!r}, "
+            f"created_utc={self.created_utc!r})"
+        )
+        return _redact_text(raw)
 
 
 def _utc_now() -> datetime:
@@ -260,6 +321,143 @@ def _check_authority(watch: Mapping[str, Any], event: Mapping[str, Any]) -> bool
     return True
 
 
+def _normalize_ask_pack_response(
+    resp: Any,
+    *,
+    default_state: str = "live",
+) -> tuple[dict[str, Any] | None, str]:
+    """Normalize a mapping or JevDecision-like response from ``ask_pack``."""
+    if resp is None:
+        return None, _redact_text(default_state)
+    if isinstance(resp, Mapping):
+        return dict(resp), _redact_text(default_state)
+    if hasattr(resp, "status") and hasattr(resp, "answer"):
+        status = getattr(resp, "status", None)
+        ver_state = _redact_text(str(getattr(resp, "verification_state", None) or default_state))
+        fallback_reason = getattr(resp, "fallback_reason", None)
+        redacted_fallback = _redact_text(str(fallback_reason)) if fallback_reason is not None else None
+        if status is not None and status != "ok":
+            return None, _redact_text(str(redacted_fallback or status))
+        answer = getattr(resp, "answer", None)
+        if answer is None:
+            return {"status": str(status or "ok"), "verification_state": ver_state}, ver_state
+        if isinstance(answer, Mapping):
+            normalized = dict(answer)
+            normalized.setdefault("status", str(status or "ok"))
+            answered_model = getattr(resp, "answered_model", None)
+            if answered_model is not None:
+                normalized.setdefault("answered_model", answered_model)
+            input_tokens = getattr(resp, "input_tokens", None)
+            if input_tokens is not None:
+                normalized.setdefault("input_tokens", input_tokens)
+            normalized.setdefault("verification_state", ver_state)
+            if redacted_fallback is not None:
+                normalized.setdefault("fallback_reason", redacted_fallback)
+            return normalized, ver_state
+        return {"answers": answer, "verification_state": ver_state}, ver_state
+    return {"answers": resp}, _redact_text(default_state)
+
+
+def _extract_raw_answers(resp: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract an {wire_id: value} mapping from mapping or list-form answers."""
+    ans_node = resp.get("answers")
+    if isinstance(ans_node, Mapping):
+        return dict(ans_node)
+    if isinstance(ans_node, list):
+        out: dict[str, Any] = {}
+        for item in ans_node:
+            if isinstance(item, Mapping) and "id" in item:
+                out[str(item["id"])] = item
+        return out
+    return dict(resp)
+
+
+def _build_wire_pack(
+    subgroup: Sequence[tuple[dict[str, Any], int, int, list[Any], bool]],
+) -> tuple[list[dict[str, Any]], dict[str, tuple[int, str]]]:
+    """Build coalesced question pack with collision-free wire IDs and exact reverse map."""
+    prefixes = [f"{watch['watch_id']}__" for watch, _, _, _, _ in subgroup]
+    prefix_free = True
+    for i, p_i in enumerate(prefixes):
+        for j, p_j in enumerate(prefixes):
+            if i != j and p_j.startswith(p_i):
+                prefix_free = False
+                break
+        if not prefix_free:
+            break
+
+    unique_ids = True
+    if prefix_free:
+        seen_ids: set[str] = set()
+        for watch, _, _, _, _ in subgroup:
+            wid = str(watch["watch_id"])
+            for q in watch.get("question_pack", []):
+                orig_id = str(q.get("id") or "q")
+                cid = f"{wid}__{orig_id}"
+                if cid in seen_ids:
+                    unique_ids = False
+                    break
+                seen_ids.add(cid)
+            if not unique_ids:
+                break
+
+    use_named = prefix_free and unique_ids
+    questions: list[dict[str, Any]] = []
+    wire_to_owner: dict[str, tuple[int, str]] = {}
+    for w_idx, (watch, _, _, _, _) in enumerate(subgroup):
+        wid = str(watch["watch_id"])
+        for q_idx, q in enumerate(watch.get("question_pack", [])):
+            q_copy = dict(q)
+            orig_id = str(q_copy.get("id") or "q")
+            wire_id = f"{wid}__{orig_id}" if use_named else f"w{w_idx}_q{q_idx}"
+            q_copy["id"] = wire_id
+            questions.append(q_copy)
+            wire_to_owner[wire_id] = (w_idx, orig_id)
+    return questions, wire_to_owner
+
+
+def _resolve_watch_primary_answer(
+    watch: Mapping[str, Any],
+    watch_answers: dict[str, Any],
+) -> tuple[dict[str, Any] | None, bool]:
+    """Select the predicate-bound answer deterministically regardless of response order.
+
+    Returns ``(primary_answer, missing_requested_field)``.
+    """
+    if not watch_answers:
+        return None, False
+    pred = watch.get("wake_predicate") or {}
+    req_field: Any = None
+    if isinstance(pred, Mapping):
+        req_field = pred.get("field")
+        if req_field is None:
+            req_field = pred.get("qid")
+
+    if isinstance(req_field, str) and req_field.strip():
+        field_key = req_field.strip()
+        if field_key not in watch_answers:
+            return {"answers": watch_answers}, True
+        selected_val = watch_answers[field_key]
+    else:
+        selected_key: str | None = None
+        for q in watch.get("question_pack", []):
+            qid = str(q.get("id") or "q")
+            if qid in watch_answers:
+                selected_key = qid
+                break
+        if selected_key is None:
+            selected_key = next(iter(watch_answers.keys()))
+        selected_val = watch_answers[selected_key]
+
+    if isinstance(selected_val, Mapping):
+        primary_answer = dict(selected_val)
+    else:
+        primary_answer = {"value": selected_val}
+    if len(watch_answers) > 1:
+        primary_answer["answers"] = watch_answers
+    return primary_answer, False
+
+
 def _eval_wake_predicate(predicate: Mapping[str, Any], answer: Mapping[str, Any] | None) -> tuple[WatchOutcome, str]:
     if not answer:
         return "abstain", "no_answer"
@@ -338,10 +536,12 @@ class WatchService:
         jev_cfg = cfg.get("jev") if isinstance(cfg.get("jev"), Mapping) else cfg
         if not isinstance(jev_cfg, Mapping):
             return False
+        if jev_cfg.get("enabled") is not True:
+            return False
         hooks = jev_cfg.get("live_hooks")
         if not isinstance(hooks, Mapping):
             return False
-        return bool(hooks.get("watch_ingest", False))
+        return bool(hooks.get("watch_ingest", False) or hooks.get("watch", False))
 
     def register(self, spec: WatchSpec) -> dict[str, Any]:
         if not spec.watch_id or not spec.principal:
@@ -456,6 +656,30 @@ class WatchService:
         global_used["retries"] += retries
         return True
 
+    def _refund_reservation(
+        self,
+        watch_id: str,
+        *,
+        requests: int = 0,
+        input_units: int = 0,
+        nbytes: int = 0,
+        in_flight: int = 0,
+    ) -> None:
+        usage = self._state["usage"].setdefault(watch_id, _zero_usage())
+        global_used = self._state["metrics"]["budget_used"]
+        req_r = max(0, int(requests))
+        units_r = max(0, int(input_units))
+        bytes_r = max(0, int(nbytes))
+        inf_r = max(0, int(in_flight))
+        usage["requests"] = max(0, usage["requests"] - req_r)
+        usage["input_units"] = max(0, usage["input_units"] - units_r)
+        usage["bytes"] = max(0, usage["bytes"] - bytes_r)
+        usage["in_flight"] = max(0, usage["in_flight"] - inf_r)
+        global_used["requests"] = max(0, global_used["requests"] - req_r)
+        global_used["input_units"] = max(0, global_used["input_units"] - units_r)
+        global_used["bytes"] = max(0, global_used["bytes"] - bytes_r)
+        global_used["in_flight"] = max(0, global_used["in_flight"] - inf_r)
+
     def _reconcile_budget(
         self,
         watch_id: str,
@@ -464,6 +688,8 @@ class WatchService:
         in_flight_release: int = 1,
         actual_input_units: int | None = None,
         reserved_input_units: int = 0,
+        extra_requests: int = 0,
+        actual_retries: int = 0,
     ) -> None:
         usage = self._state["usage"].setdefault(watch_id, _zero_usage())
         usage["in_flight"] = max(0, usage["in_flight"] - in_flight_release)
@@ -471,6 +697,12 @@ class WatchService:
         global_used = self._state["metrics"]["budget_used"]
         global_used["in_flight"] = max(0, global_used["in_flight"] - in_flight_release)
         global_used["elapsed_ms"] += max(0, elapsed_ms)
+        if extra_requests > 0:
+            usage["requests"] += int(extra_requests)
+            global_used["requests"] += int(extra_requests)
+        if actual_retries > 0:
+            usage["retries"] += int(actual_retries)
+            global_used["retries"] += int(actual_retries)
         if actual_input_units is not None:
             delta = int(actual_input_units) - int(reserved_input_units)
             usage["input_units"] = max(0, usage["input_units"] + delta)
@@ -513,7 +745,7 @@ class WatchService:
             self._state["watches"][watch_id]["last_cursor"] = cursor
         return _delivery_from_record(rec)
 
-    def _invoke_ask_pack(
+    def _invoke_ask_pack_with_meta(
         self,
         *,
         text: str,
@@ -524,8 +756,15 @@ class WatchService:
         caller_scope: str,
         transport: Callable[..., Any] | None,
         live: bool,
-    ) -> tuple[dict[str, Any] | None, str]:
-        """Dispatch a coalesced ask_pack call via transport or gated live adapter."""
+        max_retries: int | None = None,
+    ) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
+        """Dispatch a coalesced ask_pack call and return (normalized_resp, ver_state, meta)."""
+        meta: dict[str, Any] = {
+            "attempts": 0,
+            "input_tokens": None,
+            "retries": 0,
+            "review_needed": False,
+        }
         if transport is not None:
             sig = inspect.signature(transport)
             params = list(sig.parameters.values())
@@ -538,6 +777,8 @@ class WatchService:
                 "rubric_version": rubric_version,
                 "caller_scope": caller_scope,
             }
+            if max_retries is not None:
+                payload["max_retries"] = max_retries
             if (
                 ("text" not in param_names and "questions" not in param_names)
                 and (
@@ -565,28 +806,103 @@ class WatchService:
                     kwargs["rubric_version"] = rubric_version
                 if "caller_scope" in sig.parameters:
                     kwargs["caller_scope"] = caller_scope
+                if max_retries is not None and "max_retries" in sig.parameters:
+                    kwargs["max_retries"] = max_retries
                 resp = transport(**kwargs)
-            return (dict(resp) if isinstance(resp, Mapping) else {"answers": resp}), "transport"
+            meta["attempts"] = 1
+            if isinstance(resp, Mapping):
+                norm = dict(resp)
+                meta["review_needed"] = bool(norm.get("review_needed") is True)
+                return norm, "transport", meta
+            return {"answers": resp}, "transport", meta
 
         if not live:
-            return None, "offline"
+            return None, "offline", meta
         if not self._live_hook_enabled():
-            return None, "live_hook_disabled"
+            return None, "live_hook_disabled", meta
         if not hasattr(jev_adapter, "compute_judgment_cache_key"):
-            return None, "adapter_missing_cache_key"
+            return None, "adapter_missing_cache_key", meta
         ask_fn = getattr(jev_adapter, "ask_pack", None)
         if not callable(ask_fn):
-            return None, "adapter_unavailable"
+            return None, "adapter_unavailable", meta
         sig = inspect.signature(ask_fn)
-        kwargs = {"text": text, "questions": questions, "model": model}
+        if "state" in sig.parameters:
+            kwargs = {"state": {"text": text}, "questions": questions, "model": model}
+        else:
+            kwargs = {"text": text, "questions": questions, "model": model}
         if "caller_scope" in sig.parameters:
             kwargs["caller_scope"] = caller_scope
         if "verify_order" in sig.parameters:
             kwargs["verify_order"] = verify_order
         if "rubric_version" in sig.parameters:
             kwargs["rubric_version"] = rubric_version
-        resp = ask_fn(**kwargs)
-        return (dict(resp) if isinstance(resp, Mapping) else {"answers": resp}), "live"
+        if max_retries is not None and "max_retries" in sig.parameters:
+            kwargs["max_retries"] = max_retries
+
+        try:
+            resp = ask_fn(**kwargs)
+        except Exception as exc:
+            err_msg = _redact_text(str(exc))[:160]
+            meta["attempts"] = 1
+            return None, f"transport_error:{err_msg}", meta
+
+        norm_resp, ver_state = _normalize_ask_pack_response(resp, default_state="live")
+        attempts_val = getattr(resp, "attempts", None)
+        if isinstance(attempts_val, int) and not isinstance(attempts_val, bool):
+            meta["attempts"] = max(0, attempts_val)
+        else:
+            meta["attempts"] = 1 if norm_resp is not None else 0
+        input_tokens_val = getattr(resp, "input_tokens", None)
+        if isinstance(input_tokens_val, int) and not isinstance(input_tokens_val, bool):
+            meta["input_tokens"] = input_tokens_val
+        ver_detail = getattr(resp, "verification_detail", None)
+        if isinstance(ver_detail, Mapping):
+            p1_att = int(ver_detail.get("pass1_attempts") or 0)
+            p2_att = int(ver_detail.get("pass2_attempts") or 0)
+            passes = int(ver_detail.get("passes_sent") or 0)
+            if passes > 0:
+                meta["retries"] = max(0, p1_att + p2_att - passes)
+            else:
+                base_calls = 2 if (verify_order and ver_state == "verified") else 1
+                meta["retries"] = max(0, meta["attempts"] - base_calls)
+        else:
+            base_calls = 2 if (verify_order and ver_state == "verified") else 1
+            meta["retries"] = max(0, meta["attempts"] - base_calls)
+        review_needed = False
+        if isinstance(norm_resp, Mapping) and norm_resp.get("review_needed") is True:
+            review_needed = True
+        ans_attr = getattr(resp, "answer", None)
+        if isinstance(ans_attr, Mapping) and ans_attr.get("review_needed") is True:
+            review_needed = True
+        meta["review_needed"] = review_needed
+        return norm_resp, _redact_text(ver_state), meta
+
+    def _invoke_ask_pack(
+        self,
+        *,
+        text: str,
+        questions: list[dict[str, Any]],
+        model: str,
+        verify_order: bool,
+        rubric_version: str | None,
+        caller_scope: str,
+        transport: Callable[..., Any] | None,
+        live: bool,
+        max_retries: int | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Dispatch a coalesced ask_pack call via transport or gated live adapter."""
+        norm_resp, ver_state, _meta = self._invoke_ask_pack_with_meta(
+            text=text,
+            questions=questions,
+            model=model,
+            verify_order=verify_order,
+            rubric_version=rubric_version,
+            caller_scope=caller_scope,
+            transport=transport,
+            live=live,
+            max_retries=max_retries,
+        )
+        return norm_resp, ver_state
 
     def ingest_event(
         self,
@@ -645,6 +961,7 @@ class WatchService:
                         deliveries_to_emit.append(d)
                     continue
                 key = (
+                    str(watch.get("principal") or ""),
                     evidence_revision,
                     str(watch.get("scope") or ""),
                     str(watch.get("model") or ""),
@@ -655,9 +972,8 @@ class WatchService:
                 batches.setdefault(key, []).append(watch)
 
             for key, group in batches.items():
-                _, scope_group, model, verify_order, rubric_version, _ = key
-                admitted: list[tuple[dict[str, Any], int, list[Any], bool]] = []
-                est_bytes = len(text.encode("utf-8"))
+                _, _, scope_group, model, verify_order, rubric_version, _ = key
+                admitted: list[tuple[dict[str, Any], int, int, list[Any], bool]] = []
                 for watch in group:
                     budget = watch["budget"]
                     max_units = int(budget["max_input_units"])
@@ -670,13 +986,14 @@ class WatchService:
                         max_bytes = int(budget["max_bytes"])
                         for tile in tiles:
                             tu = _estimate_input_units(tile.text)
+                            sep_bytes = 1 if kept else 0
                             tb = len(tile.text.encode("utf-8"))
-                            if (acc_units + tu > max_units or acc_bytes + tb > max_bytes):
+                            if acc_units + tu > max_units or acc_bytes + sep_bytes + tb > max_bytes:
                                 is_partial = True
                                 break
                             kept.append(tile)
                             acc_units += tu
-                            acc_bytes += tb
+                            acc_bytes += sep_bytes + tb
                         selected_tiles = kept
                         if len(selected_tiles) < len(tiles):
                             is_partial = True
@@ -708,7 +1025,7 @@ class WatchService:
                         budget,
                         requests=1,
                         input_units=est_units,
-                        nbytes=min(est_bytes, eval_bytes) if eval_bytes else est_bytes,
+                        nbytes=eval_bytes,
                     )
                     if not ok:
                         d = self._record_delivery(
@@ -724,134 +1041,271 @@ class WatchService:
                         if d is not None:
                             deliveries_to_emit.append(d)
                         continue
-                    admitted.append((watch, est_units, selected_tiles, is_partial))
+                    admitted.append((watch, est_units, eval_bytes, selected_tiles, is_partial))
 
                 if not admitted:
                     continue
 
-                # Build ONE coalesced question pack with namespaced IDs preserving criteria order.
-                questions: list[dict[str, Any]] = []
-                for watch, _, _, _ in admitted:
-                    wid = str(watch["watch_id"])
-                    for q in watch.get("question_pack", []):
-                        q_copy = dict(q)
-                        orig_id = str(q_copy.get("id") or "q")
-                        q_copy["id"] = f"{wid}__{orig_id}"
-                        questions.append(q_copy)
-
-                combined_tiles = admitted[0][2]
-                payload_text = "\n".join(t.text for t in combined_tiles) if combined_tiles else text
-                caller_scope = f"watch:{admitted[0][0]['watch_id']}:{admitted[0][0]['principal']}"
-
-                start_mono = time.monotonic()
-                resp, ver_state = self._invoke_ask_pack(
-                    text=payload_text,
-                    questions=questions,
-                    model=model,
-                    verify_order=verify_order,
-                    rubric_version=rubric_version,
-                    caller_scope=caller_scope,
-                    transport=transport,
-                    live=live,
-                )
-                elapsed_ms = int((time.monotonic() - start_mono) * 1000)
-                if resp is not None:
-                    self._state["metrics"]["batches_dispatched"] += 1
-                    self._state["metrics"]["model_calls"] += 1
-                    self._state["metrics"]["coalesced_watches"] += len(admitted)
-
-                raw_answers: dict[str, Any] = {}
-                if isinstance(resp, Mapping):
-                    ans_map = resp.get("answers")
-                    if isinstance(ans_map, Mapping):
-                        raw_answers = dict(ans_map)
-                    else:
-                        raw_answers = dict(resp)
-
-                post_now = _utc_now()
-                for watch, est_units, sel_tiles, is_partial in admitted:
-                    wid = str(watch["watch_id"])
-                    self._reconcile_budget(wid, elapsed_ms=elapsed_ms, reserved_input_units=est_units)
-
-                    # Re-check expiry AFTER response arrives — drop delayed responses.
-                    if _is_expired(str(watch.get("expires_utc") or ""), now=post_now):
-                        d = self._record_delivery(
-                            watch=watch,
-                            evidence_ref=evidence_ref,
-                            evidence_revision=evidence_revision,
-                            outcome="expired",
-                            transition="expired_after_dispatch",
-                            answer=None,
-                            verification_state="expired",
-                            cursor=event_id,
+                unreleased: dict[int, tuple[str, int, int]] = {
+                    id(entry): (str(entry[0]["watch_id"]), entry[1], entry[2])
+                    for entry in admitted
+                }
+                try:
+                    # Partition admitted watches by exact selected tile sequence so
+                    # registration order never changes the evaluated evidence slice.
+                    subgroups: dict[tuple[Any, ...], list[tuple[dict[str, Any], int, int, list[Any], bool]]] = {}
+                    for entry in admitted:
+                        sel_tiles_entry = entry[3]
+                        tile_key = tuple(
+                            (
+                                getattr(t, "path", ""),
+                                getattr(t, "start_line", None),
+                                getattr(t, "end_line", None),
+                                getattr(t, "text", ""),
+                            )
+                            for t in sel_tiles_entry
                         )
-                        if d is not None:
-                            deliveries_to_emit.append(d)
-                        continue
+                        subgroups.setdefault(tile_key, []).append(entry)
 
-                    if resp is None:
-                        d = self._record_delivery(
-                            watch=watch,
-                            evidence_ref=evidence_ref,
-                            evidence_revision=evidence_revision,
-                            outcome="unavailable",
-                            transition=f"unavailable:{ver_state}",
-                            answer=None,
-                            verification_state=ver_state,
-                            cursor=event_id,
+                    for subgroup in subgroups.values():
+                        # Recheck expiry immediately before building/dispatching this subgroup.
+                        pre_now = _utc_now()
+                        active_subgroup: list[tuple[dict[str, Any], int, int, list[Any], bool]] = []
+                        for entry in subgroup:
+                            watch, est_units, reserved_bytes, _sel_tiles, _is_partial = entry
+                            wid = str(watch["watch_id"])
+                            if _is_expired(str(watch.get("expires_utc") or ""), now=pre_now):
+                                self._refund_reservation(
+                                    wid,
+                                    requests=1,
+                                    input_units=est_units,
+                                    nbytes=reserved_bytes,
+                                    in_flight=1,
+                                )
+                                unreleased.pop(id(entry), None)
+                                d = self._record_delivery(
+                                    watch=watch,
+                                    evidence_ref=evidence_ref,
+                                    evidence_revision=evidence_revision,
+                                    outcome="expired",
+                                    transition="expired_before_dispatch",
+                                    answer=None,
+                                    verification_state="expired",
+                                    cursor=event_id,
+                                )
+                                if d is not None:
+                                    deliveries_to_emit.append(d)
+                                continue
+                            active_subgroup.append(entry)
+
+                        if not active_subgroup:
+                            continue
+
+                        # Build ONE coalesced question pack with collision-free wire IDs.
+                        questions, wire_to_owner = _build_wire_pack(active_subgroup)
+                        combined_tiles = active_subgroup[0][3]
+                        payload_text = "\n".join(t.text for t in combined_tiles) if combined_tiles else text
+                        caller_scope = f"watch:{active_subgroup[0][0]['watch_id']}:{active_subgroup[0][0]['principal']}"
+
+                        min_rem_req = min(
+                            max(
+                                0,
+                                int(w["budget"]["max_requests"])
+                                - self._state["usage"][str(w["watch_id"])]["requests"],
+                            )
+                            for w, _, _, _, _ in active_subgroup
                         )
-                        if d is not None:
-                            deliveries_to_emit.append(d)
-                        continue
-
-                    # Demultiplex privately: only this watch's namespaced answers.
-                    prefix = f"{wid}__"
-                    watch_answers = {
-                        k[len(prefix):]: v
-                        for k, v in raw_answers.items()
-                        if isinstance(k, str) and k.startswith(prefix)
-                    }
-                    primary_answer: dict[str, Any] | None = None
-                    if watch_answers:
-                        first_val = next(iter(watch_answers.values()))
-                        if isinstance(first_val, Mapping):
-                            primary_answer = dict(first_val)
-                        else:
-                            primary_answer = {"value": first_val}
-                        if len(watch_answers) > 1:
-                            primary_answer["answers"] = watch_answers
-
-                    if is_partial:
-                        outcome: WatchOutcome = "partial"
-                        transition = "partial_coverage"
-                        coverage = {
-                            "covered_tiles": len(sel_tiles),
-                            "total_tiles": total_tiles,
-                            "source_refs": [
-                                f"{t.path}:L{t.start_line}-L{t.end_line}" for t in sel_tiles
-                            ],
-                        }
-                        if primary_answer is None:
-                            primary_answer = {"coverage": coverage}
-                        else:
-                            primary_answer["coverage"] = coverage
-                    else:
-                        outcome, transition = _eval_wake_predicate(
-                            watch.get("wake_predicate") or {}, primary_answer
+                        max_allowed_retries = min(
+                            min(int(w["budget"].get("max_retries", 1)) for w, _, _, _, _ in active_subgroup),
+                            min_rem_req,
                         )
 
-                    d = self._record_delivery(
-                        watch=watch,
-                        evidence_ref=evidence_ref,
-                        evidence_revision=evidence_revision,
-                        outcome=outcome,
-                        transition=transition,
-                        answer=primary_answer,
-                        verification_state=ver_state,
-                        cursor=event_id,
-                    )
-                    if d is not None:
-                        deliveries_to_emit.append(d)
+                        start_mono = time.monotonic()
+                        try:
+                            resp, ver_state, meta = self._invoke_ask_pack_with_meta(
+                                text=payload_text,
+                                questions=questions,
+                                model=model,
+                                verify_order=verify_order,
+                                rubric_version=rubric_version,
+                                caller_scope=caller_scope,
+                                transport=transport,
+                                live=live,
+                                max_retries=max_allowed_retries,
+                            )
+                        except Exception as exc:
+                            err_msg = _redact_text(str(exc))[:160]
+                            resp = None
+                            ver_state = f"transport_error:{err_msg}"
+                            meta = {
+                                "attempts": 1,
+                                "input_tokens": None,
+                                "retries": 0,
+                                "review_needed": False,
+                            }
+                        elapsed_ms = int((time.monotonic() - start_mono) * 1000)
+                        ver_state = _redact_text(ver_state)
+                        actual_attempts = int(meta.get("attempts") or 0)
+                        actual_retries = int(meta.get("retries") or 0)
+                        actual_input_tokens = meta.get("input_tokens")
+                        no_dispatch = resp is None and actual_attempts == 0 and ver_state in _NO_DISPATCH_STATES
+
+                        if resp is not None:
+                            self._state["metrics"]["batches_dispatched"] += 1
+                            self._state["metrics"]["model_calls"] += actual_attempts if actual_attempts > 0 else 1
+                            self._state["metrics"]["coalesced_watches"] += len(active_subgroup)
+                        elif not no_dispatch and actual_attempts > 0:
+                            self._state["metrics"]["model_calls"] += actual_attempts
+
+                        raw_answers: dict[str, Any] = (
+                            _extract_raw_answers(resp) if isinstance(resp, Mapping) else {}
+                        )
+                        per_watch_answers: list[dict[str, Any]] = [{} for _ in active_subgroup]
+                        for wire_id, val in raw_answers.items():
+                            if isinstance(wire_id, str) and wire_id in wire_to_owner:
+                                owner_idx, orig_qid = wire_to_owner[wire_id]
+                                per_watch_answers[owner_idx][orig_qid] = val
+
+                        resp_review_needed = bool(meta.get("review_needed"))
+                        if isinstance(resp, Mapping):
+                            if resp.get("review_needed") is True:
+                                resp_review_needed = True
+                            inner_ans = resp.get("answer")
+                            if isinstance(inner_ans, Mapping) and inner_ans.get("review_needed") is True:
+                                resp_review_needed = True
+
+                        post_now = _utc_now()
+                        for w_idx, entry in enumerate(active_subgroup):
+                            watch, est_units, reserved_bytes, sel_tiles, is_partial = entry
+                            wid = str(watch["watch_id"])
+                            if no_dispatch:
+                                self._refund_reservation(
+                                    wid,
+                                    requests=1,
+                                    input_units=est_units,
+                                    nbytes=reserved_bytes,
+                                    in_flight=1,
+                                )
+                            else:
+                                extra_req = max(0, actual_attempts - 1) if actual_attempts > 0 else 0
+                                self._reconcile_budget(
+                                    wid,
+                                    elapsed_ms=elapsed_ms,
+                                    in_flight_release=1,
+                                    actual_input_units=(
+                                        actual_input_tokens
+                                        if isinstance(actual_input_tokens, int)
+                                        else None
+                                    ),
+                                    reserved_input_units=est_units,
+                                    extra_requests=extra_req,
+                                    actual_retries=actual_retries,
+                                )
+                            unreleased.pop(id(entry), None)
+
+                            # Re-check expiry AFTER response arrives — drop delayed responses.
+                            if _is_expired(str(watch.get("expires_utc") or ""), now=post_now):
+                                d = self._record_delivery(
+                                    watch=watch,
+                                    evidence_ref=evidence_ref,
+                                    evidence_revision=evidence_revision,
+                                    outcome="expired",
+                                    transition="expired_after_dispatch",
+                                    answer=None,
+                                    verification_state="expired",
+                                    cursor=event_id,
+                                )
+                                if d is not None:
+                                    deliveries_to_emit.append(d)
+                                continue
+
+                            if resp is None:
+                                d = self._record_delivery(
+                                    watch=watch,
+                                    evidence_ref=evidence_ref,
+                                    evidence_revision=evidence_revision,
+                                    outcome="unavailable",
+                                    transition=_redact_text(f"unavailable:{ver_state}"),
+                                    answer=None,
+                                    verification_state=ver_state,
+                                    cursor=event_id,
+                                )
+                                if d is not None:
+                                    deliveries_to_emit.append(d)
+                                continue
+
+                            # Demultiplex strictly via wire_to_owner reverse mapping.
+                            watch_answers = per_watch_answers[w_idx]
+                            primary_answer, missing_field = _resolve_watch_primary_answer(
+                                watch, watch_answers
+                            )
+
+                            review_needed = resp_review_needed or (
+                                isinstance(primary_answer, Mapping)
+                                and primary_answer.get("review_needed") is True
+                            )
+                            verification_failed = (
+                                review_needed
+                                or ver_state in _FAILED_VERIFICATION_STATES
+                                or (verify_order and ver_state != "verified")
+                            )
+
+                            if verification_failed:
+                                if ver_state in _UNAVAILABLE_VERIFICATION_STATES:
+                                    outcome: WatchOutcome = "unavailable"
+                                    transition = f"verification_{ver_state}"
+                                elif ver_state in _FAILED_VERIFICATION_STATES or (
+                                    verify_order and ver_state != "verified"
+                                ):
+                                    outcome = "abstain"
+                                    transition = f"verification_{ver_state}"
+                                else:
+                                    outcome = "abstain"
+                                    transition = "review_needed"
+                            elif is_partial:
+                                outcome = "partial"
+                                transition = "partial_coverage"
+                                coverage = {
+                                    "covered_tiles": len(sel_tiles),
+                                    "total_tiles": total_tiles,
+                                    "source_refs": [
+                                        f"{t.path}:L{t.start_line}-L{t.end_line}" for t in sel_tiles
+                                    ],
+                                }
+                                if primary_answer is None:
+                                    primary_answer = {"coverage": coverage}
+                                else:
+                                    primary_answer["coverage"] = coverage
+                            elif missing_field:
+                                outcome = "abstain"
+                                transition = "missing_field"
+                            else:
+                                outcome, transition = _eval_wake_predicate(
+                                    watch.get("wake_predicate") or {}, primary_answer
+                                )
+
+                            d = self._record_delivery(
+                                watch=watch,
+                                evidence_ref=evidence_ref,
+                                evidence_revision=evidence_revision,
+                                outcome=outcome,
+                                transition=_redact_text(transition),
+                                answer=primary_answer,
+                                verification_state=ver_state,
+                                cursor=event_id,
+                            )
+                            if d is not None:
+                                deliveries_to_emit.append(d)
+                finally:
+                    for rem_wid, rem_units, rem_bytes in list(unreleased.values()):
+                        self._refund_reservation(
+                            rem_wid,
+                            requests=1,
+                            input_units=rem_units,
+                            nbytes=rem_bytes,
+                            in_flight=1,
+                        )
+                    unreleased.clear()
 
             # Persist event cursor + pending deliveries BEFORE invoking wake_callback.
             self._persist()
@@ -1013,7 +1467,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps([asdict(d) for d in deliveries], indent=2))
             return 0
     except (KeyError, PermissionError, ValueError, json.JSONDecodeError) as exc:
-        print(json.dumps({"error": str(exc)}))
+        print(json.dumps({"error": _redact_text(str(exc))}))
         return 1
     return 2
 

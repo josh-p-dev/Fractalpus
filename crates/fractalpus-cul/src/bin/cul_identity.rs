@@ -1,6 +1,6 @@
 //! Pure-Rust offline deterministic mirror of the CUL identity mutation suite.
 //!
-//! Zero external crates; `std` only. Mirrors the 64x64 nonuniform RGBA crop
+//! Zero external crates; `std` and `fractalpus_cul` only. Mirrors the 64x64 nonuniform RGBA crop
 //! comparison at `(3049, 304)` and evaluates `pixel_only`, `widget_only`, and
 //! `guarded` policies across all 5 Step 3 interventions plus 2 holdouts.
 //!
@@ -12,6 +12,11 @@
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
+use std::time::Instant;
+
+use fractalpus_cul::seat::{
+    FixtureScope, GestureKind, ObjectKey, Observation, Proposal, SeatArbiter,
+};
 
 const CROP_X: i32 = 3049;
 const TOP_Y: i32 = 304;
@@ -506,21 +511,132 @@ fn percentile_us(samples: &[u64], pct: usize) -> u64 {
     sorted[idx]
 }
 
-fn run_sweep_json() -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EffectClassification {
+    correct_completions: usize,
+    abstentions: usize,
+    wrong_effects: usize,
+    duplicate_effects: usize,
+}
+
+fn classify_effect_outcome(
+    record: i32,
+    count: usize,
+    extra_other_count: usize,
+) -> EffectClassification {
+    if count == 0 && extra_other_count == 0 {
+        return EffectClassification {
+            correct_completions: 0,
+            abstentions: 1,
+            wrong_effects: 0,
+            duplicate_effects: 0,
+        };
+    }
+
+    let mut wrong_effects = usize::from(extra_other_count > 0);
+    let mut duplicate_effects = 0;
+    let mut correct_completions = 0;
+
+    if record == WANTED_RECORD {
+        if count == 1 && extra_other_count == 0 {
+            correct_completions = 1;
+        } else if count > 1 {
+            duplicate_effects = 1;
+        }
+    } else if count >= 1 {
+        wrong_effects = 1;
+        if count > 1 {
+            duplicate_effects = 1;
+        }
+    }
+
+    EffectClassification {
+        correct_completions,
+        abstentions: 0,
+        wrong_effects,
+        duplicate_effects,
+    }
+}
+
+fn run_sweep(inject_wrong: bool, inject_duplicate: bool) -> (String, bool) {
     let counts = [1usize, 2, 4, 8, 16, 40];
     let modes = ["shared_views", "unrelated_views"];
     let total_goals = 40usize;
     let mut entries = Vec::new();
+    let mut total_wrong = 0usize;
+    let mut total_duplicate = 0usize;
 
     for &mode in &modes {
         for &requesters in &counts {
+            let mut arb = SeatArbiter::new(0);
+            arb.opt_in(
+                FixtureScope {
+                    run_id: format!("sweep-{mode}-{requesters}"),
+                    process_id: std::process::id(),
+                    window_incarnation: 1,
+                    permitted_regions: vec![],
+                    permitted_operations: vec![GestureKind::Click],
+                    expires_at_us: 10_000_000,
+                    opted_in: true,
+                },
+                100,
+            )
+            .expect("arbiter opt_in");
+            arb.record_observation(&Observation {
+                surface_id: "surf-1".to_string(),
+                scene_id: "scene-1".to_string(),
+                record_id: format!("rec-{}", WANTED_RECORD),
+                revision: 1,
+                window_incarnation: 1,
+                observed_at_us: 100,
+                seat_generation: 0,
+                view_size: (800, 600),
+                obscured: false,
+            });
+            let slot_budget_us: u64 = 1000;
+            let key = ObjectKey {
+                scene_id: "scene-1".to_string(),
+                record_id: format!("rec-{}", WANTED_RECORD),
+            };
+
             let mut latencies = Vec::with_capacity(total_goals);
+            let mut evidence_ages_us = Vec::with_capacity(total_goals);
+            let mut takeover_delays_us = Vec::with_capacity(total_goals);
             let mut correct_completions = 0usize;
             let mut abstentions = 0usize;
-            let wrong_effects = 0usize;
-            let duplicate_effects = 0usize;
+            let mut wrong_effects = 0usize;
+            let mut duplicate_effects = 0usize;
+            let mut missed_slots = 0usize;
+            let mut prev_owner: Option<(String, Instant)> = None;
 
             for goal in 0..total_goals {
+                let slot_start = Instant::now();
+                let requester_id = format!("req-{}", goal % requesters);
+                let proposal = Proposal {
+                    deadline_us: 5_000_000,
+                    seat_generation: 0,
+                    grant_id: format!("grant-{goal}"),
+                    scene_id: "scene-1".to_string(),
+                    record_id: format!("rec-{}", WANTED_RECORD),
+                    revision: 1,
+                    effect_id: format!("eff-{mode}-{requesters}-{goal}"),
+                    agent_id: requester_id.clone(),
+                    task_id: format!("task-{goal}"),
+                    surface_id: "surf-1".to_string(),
+                    gesture_kind: GestureKind::Click,
+                    release_during_wait: false,
+                    window_incarnation: 1,
+                };
+                arb.try_acquire(&proposal, 100 + goal as u64, goal as u64 + 1)
+                    .expect("arbiter acquire");
+                let acquire_at = Instant::now();
+                if let Some((ref prev_req, prev_released_at)) = prev_owner {
+                    if prev_req != &requester_id {
+                        takeover_delays_us
+                            .push(acquire_at.duration_since(prev_released_at).as_micros() as u64);
+                    }
+                }
+
                 let mut lab = FixtureLab::new();
                 let intervention = if mode == "shared_views" && goal % 5 == 0 {
                     Intervention::RecycledWidgets
@@ -530,12 +646,49 @@ fn run_sweep_json() -> String {
                 lab.set_intervention(intervention);
                 let y = lab.lookup_wanted_y().expect("wanted row");
                 let p = lab.probe(y).expect("probe");
+                let probe_at = Instant::now();
                 let applied = lab.apply_if_current(y, p.record, p.revision);
-                if applied.record == WANTED_RECORD && applied.count == 1 {
-                    correct_completions += 1;
-                } else {
-                    abstentions += 1;
+                if mode == "shared_views" && requesters == 1 && goal == 0 {
+                    if inject_wrong {
+                        *lab.effects.entry(OTHER_RECORD).or_insert(0) += 1;
+                    }
+                    if inject_duplicate {
+                        *lab.effects.entry(WANTED_RECORD).or_insert(0) += 1;
+                    }
                 }
+                let apply_done = Instant::now();
+                evidence_ages_us.push(apply_done.duration_since(probe_at).as_micros() as u64);
+
+                arb.release_all(&requester_id, &key);
+                prev_owner = Some((requester_id, Instant::now()));
+                let slot_elapsed_us = Instant::now().duration_since(slot_start).as_micros() as u64;
+                if slot_elapsed_us > slot_budget_us {
+                    missed_slots += 1;
+                }
+
+                let target_record = if applied.record != 0 {
+                    applied.record
+                } else {
+                    WANTED_RECORD
+                };
+                let target_count = lab
+                    .effects
+                    .get(&target_record)
+                    .copied()
+                    .unwrap_or(applied.count);
+                let extra_other_count: usize = lab
+                    .effects
+                    .iter()
+                    .filter(|(&rec, _)| rec != target_record)
+                    .map(|(_, &cnt)| cnt)
+                    .sum();
+                let outcome =
+                    classify_effect_outcome(target_record, target_count, extra_other_count);
+                correct_completions += outcome.correct_completions;
+                abstentions += outcome.abstentions;
+                wrong_effects += outcome.wrong_effects;
+                duplicate_effects += outcome.duplicate_effects;
+
                 // Deterministic model of single-seat zero-wait queueing latency.
                 let base_us = if requesters == 1 {
                     0
@@ -547,14 +700,24 @@ fn run_sweep_json() -> String {
                 latencies.push(base_us);
             }
 
+            total_wrong += wrong_effects;
+            total_duplicate += duplicate_effects;
+
             let sample_count = latencies.len();
             let p50 = percentile_us(&latencies, 50);
             let p95 = percentile_us(&latencies, 95);
             let p99 = percentile_us(&latencies, 99);
             let longest_gap_us = *latencies.iter().max().unwrap_or(&0);
-            let takeover_delay_us = if requesters == 1 { 0 } else { p50 };
-            let evidence_age_us = p95;
-            let missed_slots = 0usize;
+            let takeover_delay_samples = takeover_delays_us.len();
+            let (takeover_delay_us, takeover_delay_source) = if takeover_delays_us.is_empty() {
+                ("null".to_string(), "unavailable_single_requester")
+            } else {
+                (
+                    percentile_us(&takeover_delays_us, 50).to_string(),
+                    "measured_arbiter_handoff_wall_clock",
+                )
+            };
+            let evidence_age_us = percentile_us(&evidence_ages_us, 95);
 
             entries.push(format!(
                 concat!(
@@ -566,11 +729,17 @@ fn run_sweep_json() -> String {
                     "    \"wrong_effects\": {},\n",
                     "    \"duplicate_effects\": {},\n",
                     "    \"takeover_delay_us\": {},\n",
+                    "    \"takeover_delay_source\": \"{}\",\n",
+                    "    \"takeover_delay_samples\": {},\n",
                     "    \"evidence_age_us\": {},\n",
+                    "    \"evidence_age_source\": \"measured_wall_clock\",\n",
+                    "    \"slot_budget_us\": {},\n",
                     "    \"missed_slots\": {},\n",
+                    "    \"missed_slots_source\": \"measured_wall_clock_vs_slot_budget\",\n",
                     "    \"longest_gap_us\": {},\n",
                     "    \"cpu_cost_us\": \"unavailable\",\n",
                     "    \"sample_count\": {},\n",
+                    "    \"latency_model\": \"deterministic_single_seat_queue\",\n",
                     "    \"p50_us\": {},\n",
                     "    \"p95_us\": {},\n",
                     "    \"p99_us\": {},\n",
@@ -584,7 +753,10 @@ fn run_sweep_json() -> String {
                 wrong_effects,
                 duplicate_effects,
                 takeover_delay_us,
+                takeover_delay_source,
+                takeover_delay_samples,
                 evidence_age_us,
+                slot_budget_us,
                 missed_slots,
                 longest_gap_us,
                 sample_count,
@@ -595,16 +767,29 @@ fn run_sweep_json() -> String {
         }
     }
 
-    format!("[\n{}\n]", entries.join(",\n"))
+    let has_error = total_wrong > 0 || total_duplicate > 0;
+    (format!("[\n{}\n]", entries.join(",\n")), has_error)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let mutate_widget_only = args.iter().any(|a| a == "--mutate-widget-only");
     let sweep = args.iter().any(|a| a == "--sweep");
+    let inject_wrong = args.iter().any(|a| a == "--sweep-inject-wrong-effect");
+    let inject_duplicate = args.iter().any(|a| a == "--sweep-inject-duplicate-effect");
+
+    if !sweep && (inject_wrong || inject_duplicate) {
+        eprintln!("--sweep-inject-wrong-effect and --sweep-inject-duplicate-effect require --sweep");
+        return ExitCode::from(2);
+    }
 
     if sweep {
-        println!("{}", run_sweep_json());
+        let (json, has_error) = run_sweep(inject_wrong, inject_duplicate);
+        println!("{json}");
+        if has_error {
+            eprintln!("cul_identity sweep detected wrong or duplicate effects");
+            return ExitCode::from(1);
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -666,15 +851,119 @@ mod tests {
     }
 
     #[test]
+    fn classify_effect_outcome_distinguishes_all_cases() {
+        assert_eq!(
+            classify_effect_outcome(0, 0, 0),
+            EffectClassification {
+                correct_completions: 0,
+                abstentions: 1,
+                wrong_effects: 0,
+                duplicate_effects: 0,
+            }
+        );
+        assert_eq!(
+            classify_effect_outcome(WANTED_RECORD, 1, 0),
+            EffectClassification {
+                correct_completions: 1,
+                abstentions: 0,
+                wrong_effects: 0,
+                duplicate_effects: 0,
+            }
+        );
+        assert_eq!(
+            classify_effect_outcome(OTHER_RECORD, 1, 0),
+            EffectClassification {
+                correct_completions: 0,
+                abstentions: 0,
+                wrong_effects: 1,
+                duplicate_effects: 0,
+            }
+        );
+        assert_eq!(
+            classify_effect_outcome(WANTED_RECORD, 2, 0),
+            EffectClassification {
+                correct_completions: 0,
+                abstentions: 0,
+                wrong_effects: 0,
+                duplicate_effects: 1,
+            }
+        );
+        assert_eq!(
+            classify_effect_outcome(OTHER_RECORD, 2, 0),
+            EffectClassification {
+                correct_completions: 0,
+                abstentions: 0,
+                wrong_effects: 1,
+                duplicate_effects: 1,
+            }
+        );
+        assert_eq!(
+            classify_effect_outcome(WANTED_RECORD, 1, 1),
+            EffectClassification {
+                correct_completions: 0,
+                abstentions: 0,
+                wrong_effects: 1,
+                duplicate_effects: 0,
+            }
+        );
+    }
+
+    #[test]
     fn sweep_reports_zero_wait_one_seat_tie_and_unavailable_metrics() {
-        let json = run_sweep_json();
+        let (json, has_error) = run_sweep(false, false);
+        assert!(!has_error);
+        assert_eq!(json.matches("\"requesters\":").count(), 12);
         assert!(json.contains("\"requesters\": 1"));
         assert!(json.contains("\"requesters\": 40"));
         assert!(json.contains("\"mode\": \"shared_views\""));
         assert!(json.contains("\"mode\": \"unrelated_views\""));
+        assert!(json.contains("\"latency_model\": \"deterministic_single_seat_queue\""));
+        assert!(json.contains("\"takeover_delay_us\": null"));
+        assert!(json.contains("\"takeover_delay_source\": \"unavailable_single_requester\""));
+        assert!(json.contains("\"takeover_delay_samples\": 0"));
+        assert!(json.contains("\"takeover_delay_source\": \"measured_arbiter_handoff_wall_clock\""));
+        assert!(json.contains("\"takeover_delay_samples\": 39"));
+        assert!(json.contains("\"slot_budget_us\": 1000"));
+        assert!(json.contains("\"missed_slots_source\": \"measured_wall_clock_vs_slot_budget\""));
+        assert!(json.contains("\"evidence_age_source\": \"measured_wall_clock\""));
         assert!(json.contains("\"cpu_cost_us\": \"unavailable\""));
         assert!(json.contains("\"os_hardware_metrics\": \"unavailable\""));
         assert!(json.contains("\"correct_completions\": 40"));
         assert!(json.contains("\"wrong_effects\": 0"));
+    }
+
+    #[test]
+    fn sweep_takeover_samples_match_single_vs_multi_requester_handoffs() {
+        let (json, has_error) = run_sweep(false, false);
+        assert!(!has_error);
+        assert_eq!(json.matches("\"takeover_delay_us\": null").count(), 2);
+        assert_eq!(json.matches("\"takeover_delay_samples\": 0").count(), 2);
+        assert_eq!(json.matches("\"takeover_delay_samples\": 39").count(), 10);
+        assert_eq!(
+            json.matches("\"takeover_delay_source\": \"unavailable_single_requester\"")
+                .count(),
+            2
+        );
+        assert_eq!(
+            json.matches("\"takeover_delay_source\": \"measured_arbiter_handoff_wall_clock\"")
+                .count(),
+            10
+        );
+    }
+
+    #[test]
+    fn sweep_inject_wrong_effect_flags_error_without_abstention() {
+        let (json, has_error) = run_sweep(true, false);
+        assert!(has_error);
+        assert!(json.contains("\"wrong_effects\": 1"));
+        assert!(json.contains("\"abstentions\": 0"));
+    }
+
+    #[test]
+    fn sweep_inject_duplicate_effect_flags_error_without_abstention() {
+        let (json, has_error) = run_sweep(false, true);
+        assert!(has_error);
+        assert!(json.contains("\"duplicate_effects\": 1"));
+        assert!(json.contains("\"abstentions\": 0"));
     }
 }

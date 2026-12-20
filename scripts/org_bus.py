@@ -2096,7 +2096,10 @@ def cmd_status(args: argparse.Namespace) -> int:
             if rpc_dead or remaining_s <= 0.05:
                 run_state = "UNKNOWN"
             else:
-                run_state = get_conv_state(cid, timeout=min(_status_cs_timeout_s(), remaining_s))
+                try:
+                    run_state = get_conv_state(cid, timeout=min(_status_cs_timeout_s(), remaining_s))
+                except TypeError:
+                    run_state = get_conv_state(cid)
                 if run_state.startswith("ERR("):
                     rpc_dead = True
             status = run_state

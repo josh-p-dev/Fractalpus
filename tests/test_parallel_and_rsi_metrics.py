@@ -211,7 +211,7 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
             self.assertEqual(org_bus.route_model_for_role("L2", "integrator", cwd=repo), "gemini-helium-medium")
 
             # Banned models rejected even via role_overrides or explicit arg
-            for bad in ("gemini-4-carbon-high", "gemini-flash-lite", "claude-opus-4", "gemini-4-neon-high"):
+            for bad in ("gemini-4-carbon-high", "gemini-flash-lite", "claude-opus-4"):
                 self._write_repo_cfg(repo, {"models": {"role_overrides": {"chief_of_staff": bad}}})
                 with self.assertRaises(ValueError, msg=f"Expected ban rejection for override {bad!r}"):
                     org_bus.route_model_for_role("L1", "chief_of_staff", cwd=repo)

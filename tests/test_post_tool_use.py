@@ -162,3 +162,42 @@ def test_hooks_json_registers_post_tool_use() -> None:
     for item in post_hooks:
         cmds = [h["command"] for h in item["hooks"]]
         assert "python ./hooks/post_tool_use.py" in cmds
+
+
+def test_dispatches_tool_output_spooled_filter(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    hooks_dir = str(REPO_ROOT / "hooks")
+    if hooks_dir not in sys.path:
+        sys.path.insert(0, hooks_dir)
+    import tool_output_spooled_filter
+
+    assert callable(getattr(tool_output_spooled_filter, "handle_post_tool_use", None))
+
+    captured: list[dict] = []
+    monkeypatch.setattr(
+        tool_output_spooled_filter,
+        "handle_post_tool_use",
+        lambda payload: captured.append(payload),
+    )
+
+    payload = {
+        "tool_name": "run_command",
+        "tool_output": "x" * 5000,
+    }
+    fired = post_tool_use.handle_post_tool_use(payload)
+    assert fired is False
+    assert len(captured) == 1
+    assert captured[0] == payload
+
+    # Also verify DONE.json wake-up still works alongside the wired filter.
+    done = tmp_path / "DONE.json"
+    done.write_text(json.dumps({"parent_conversation_id": "parent-1"}), encoding="utf-8")
+    calls: list[tuple[str, str]] = []
+    fired_done = post_tool_use.handle_post_tool_use(
+        {"tool_name": "write_file", "tool_input": {"Path": str(done)}},
+        notify_fn=lambda cid, msg: calls.append((cid, msg)),
+    )
+    assert fired_done is True
+    assert len(calls) == 1
+    assert calls[0][0] == "parent-1"

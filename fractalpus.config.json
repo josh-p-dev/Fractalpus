@@ -13,9 +13,14 @@
     "peer_sniper": "gpt-6.3-astra",
     "peer_sniper_effort": "high",
     "allowed_l0_models": [
-      "gemini-4-neon-high"
+      "gemini-4-carbon-high",
+      "gemini-carbon-high",
+      "gemini-4-neon-high",
+      "gemini-helium-medium",
+      "gemini-helium-low"
     ],
     "allowed_child_models": [
+      "gemini-4-neon-high",
       "gemini-4-neon-medium",
       "gemini-4-neon-low",
       "gemini-helium-high",
@@ -35,7 +40,6 @@
   },
   "banned_models": {
     "universal_substrings": [
-      "carbon",
       "neon-xhigh",
       "flash_lite",
       "flash-lite",
@@ -46,7 +50,7 @@
       "haiku"
     ],
     "child_only_substrings": [
-      "neon-high"
+      "carbon"
     ]
   },
   "shift_budgets": {

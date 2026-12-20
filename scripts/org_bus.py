@@ -3153,23 +3153,28 @@ def cmd_rotate_shift(args: argparse.Namespace) -> int:
 
 
 def _run_self_test() -> int:
-    # 1. Model policy enforcement & level defaults
-    validate_child_model("gemini-4-neon-high", allow_l0=True)
-    validate_child_model("gemini-4-neon-medium")
-    validate_child_model("gemini-helium-high")
-    validate_child_model("gemini-helium-medium")
-    for bad in ("gemini-4-carbon-high", "gemini-4-neon-xhigh", "gemini-4-neon-high", "flash_lite", "claude-opus-4"):
-        try:
-            validate_child_model(bad)
-            raise AssertionError(f"Expected child rejection for {bad}")
-        except ValueError:
-            pass
-    for bad_l0 in ("gemini-4-carbon-high", "gemini-4-neon-xhigh", "flash_lite", "claude-opus-4"):
-        try:
-            validate_child_model(bad_l0, allow_l0=True)
-            raise AssertionError(f"Expected L0 rejection for {bad_l0}")
-        except ValueError:
-            pass
+    # 1. Model policy enforcement & level defaults (isolated from ambient .ops/fractalpus.json)
+    with tempfile.TemporaryDirectory() as _model_td:
+        _canonical_cwd = pathlib.Path(_model_td) / "canonical"
+        _canonical_cwd.mkdir(parents=True)
+        validate_child_model("gemini-4-carbon-high", allow_l0=True, cwd=_canonical_cwd)
+        validate_child_model("gemini-4-neon-high", allow_l0=True, cwd=_canonical_cwd)
+        validate_child_model("gemini-4-neon-high", cwd=_canonical_cwd)
+        validate_child_model("gemini-4-neon-medium", cwd=_canonical_cwd)
+        validate_child_model("gemini-helium-high", cwd=_canonical_cwd)
+        validate_child_model("gemini-helium-medium", cwd=_canonical_cwd)
+        for bad in ("gemini-4-carbon-high", "gemini-4-neon-xhigh", "flash_lite", "claude-opus-4"):
+            try:
+                validate_child_model(bad, cwd=_canonical_cwd)
+                raise AssertionError(f"Expected child rejection for {bad}")
+            except ValueError:
+                pass
+        for bad_l0 in ("gemini-4-neon-xhigh", "flash_lite", "claude-opus-4"):
+            try:
+                validate_child_model(bad_l0, allow_l0=True, cwd=_canonical_cwd)
+                raise AssertionError(f"Expected L0 rejection for {bad_l0}")
+            except ValueError:
+                pass
     # 2. Project ID & default model resolution from legacy .ops/ORG_CONFIG.json + peer-swarm anti-hogging gate
     with tempfile.TemporaryDirectory() as td:
         empty_dir = pathlib.Path(td) / "empty"

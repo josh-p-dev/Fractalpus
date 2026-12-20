@@ -60,16 +60,26 @@ Frozen dataclass summarizing a full `ShadowRSIDaemon.run_cycle(...)` execution:
 - `to_dict() -> dict[str, Any]`
 
 When `output_dir` is provided to `ShadowRSIDaemon.run_cycle(...)`, it writes:
-- `shadow_cycle_report.json`
+- `shadow_cycle_report.json` (backward-compatible v1 report)
+- `shadow_v2_cycle_report.json` (v2 report with `version: "2.0"`, `e_threshold`, `genealogy`, and `promotion_diagnosis`)
 - `trace_bundle.json`
 - `proposals/<proposal_id>.json`
+
+## Shadow RSI v2 (Multi-Generation DGM Loop)
+
+`ShadowRSIDaemon.run_cycle(...)` defaults to `generations=5` (configurable) and runs a Darwin Godel Machine (DGM) stepping-stone loop:
+1. **Diverse Stepping-Stone Sampling:** Samples elites from `MapElitesArchive3D` across generations (`best_entries` / diverse cells) as parents and optional crossover partners.
+2. **Bottleneck-Guided & Structural Mutation:** Passes mined bottlenecks and optional partner to `PolicyMutator.mutate(...)` (using `inspect.signature` for backward compatibility).
+3. **Continuous Anytime-Valid Peeking:** Evaluates candidate generations sequentially with `SymmetricEProcess(alpha=alpha)` without Type-I error inflation.
+4. **Stepping-Stone Genealogy:** Tracks `program_id`, `parent_id`, `secondary_parent_id`, `generation`, `mutation_op`, and `e_value` in `shadow_v2_cycle_report.json`.
+5. **Honest Promotion Diagnosis:** When 0 candidates exceed `e >= 1/alpha`, reports `promoted_count: 0` honestly alongside `promotion_diagnosis` (`e_threshold`, `max_e_value`, `record_count`, `candidate_count`, `reason`).
 
 ## CLI Usage
 
 ```bash
 python -I -m fractalpus.shadow_rsi_daemon \
-  --runs-dir D:\Fractalpus-ops\runs \
-  --output-dir D:\Fractalpus-ops\runs\w19c_receipts \
-  --generations 3 \
+  --runs-dir <ops_dir>/runs \
+  --output-dir <ops_dir>/runs/w19c_receipts \
+  --generations 5 \
   --alpha 0.05
 ```

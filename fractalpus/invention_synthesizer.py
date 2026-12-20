@@ -699,3 +699,29 @@ class CEGISSynthesizer:
             counterexamples_checked=counterexamples_checked,
             composed_from=(),
         )
+
+
+def get_library_compressor(*args: Any, **kwargs: Any) -> Any:
+    """Lazily import and instantiate LibraryCompressor."""
+    from fractalpus.library_compressor import LibraryCompressor
+
+    return LibraryCompressor(*args, **kwargs)
+
+
+def get_hierarchical_cegis_synthesizer(*args: Any, **kwargs: Any) -> Any:
+    """Lazily import and instantiate HierarchicalCEGISSynthesizer."""
+    from fractalpus.hierarchical_cegis import HierarchicalCEGISSynthesizer
+
+    return HierarchicalCEGISSynthesizer(*args, **kwargs)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "LibraryCompressor":
+        from fractalpus.library_compressor import LibraryCompressor
+
+        return LibraryCompressor
+    if name == "HierarchicalCEGISSynthesizer":
+        from fractalpus.hierarchical_cegis import HierarchicalCEGISSynthesizer
+
+        return HierarchicalCEGISSynthesizer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

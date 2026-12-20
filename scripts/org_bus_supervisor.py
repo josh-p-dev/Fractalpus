@@ -25,6 +25,7 @@ import argparse
 import collections
 import fnmatch
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -190,6 +191,11 @@ __all__ = [
     "render_shift_handoff_md",
     "update_current_md",
     "_retire_conversation_quiet",
+    "_is_not_found_error",
+    "_should_auto_pin_level",
+    "_apply_conversation_pin",
+    "discover_descendant_cids",
+    "retire_conversation_tree",
     "_run_lifecycle_action",
     "cmd_close_wave",
     "cmd_rotate_shift",
@@ -2126,10 +2132,48 @@ def update_current_md(
     return {"path": str(current_path), "chars": len(text), "truncated": truncated}
 
 
+def _is_not_found_error(exc: BaseException) -> bool:
+    """Return True if an exception indicates a missing/404 conversation."""
+    msg = str(exc or "").lower()
+    return "http 404" in msg or "not_found" in msg or "not found" in msg
+
+
+def _should_auto_pin_level(
+    level: str,
+    *,
+    is_sniper: bool = False,
+    ephemeral: bool = False,
+) -> bool:
+    """Auto-pin only active L0/L1 non-sniper, non-ephemeral conversations."""
+    if is_sniper or ephemeral:
+        return False
+    return _normalize_bus_level(level, default="") in ("l0", "l1")
+
+
+def _apply_conversation_pin(
+    cid: str,
+    *,
+    pinned: bool,
+    archived: bool = False,
+    title: str = "",
+    tags: list[str] | None = None,
+    call_cs_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Apply pinned/archived annotations to a conversation via ConversationService."""
+    if call_cs_fn is None:
+        raise RuntimeError("call_cs_fn is required to update conversation pin state.")
+    ann: dict[str, Any] = {"pinned": bool(pinned), "archived": bool(archived)}
+    if title:
+        ann["title"] = title
+    if tags is not None:
+        ann["tags"] = list(tags)
+    return call_cs_fn("UpdateConversation", {"conversationId": cid, "annotations": ann})
+
+
 def _retire_conversation_quiet(
     cid: str,
     *,
-    archive: bool = False,
+    archive: bool = True,
     prefix: str = "[SHIFT-ENDED]",
     call_cs_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -2161,6 +2205,291 @@ def _retire_conversation_quiet(
     return {"retired": cid, "new_title": new_title, "archived": effective_archived}
 
 
+_DESCENDANT_FILE_PATTERNS: tuple[str, ...] = (
+    "l2*.json",
+    "l3*.json",
+    "*registry*.json",
+    "*manifest*.json",
+)
+_DESCENDANT_EXCLUDE_NAMES: frozenset[str] = frozenset({
+    "pcp_card.json",
+    "done.json",
+})
+
+
+def _is_descendant_registry_file(path: pathlib.Path) -> bool:
+    name = path.name.lower()
+    if name in _DESCENDANT_EXCLUDE_NAMES or name.startswith("manifest_telemetry_"):
+        return False
+    return any(fnmatch.fnmatchcase(name, pat) for pat in _DESCENDANT_FILE_PATTERNS)
+
+
+def _extract_child_entries(data: Any) -> list[dict[str, Any]]:
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if isinstance(data, dict):
+        convs = data.get("conversations")
+        if isinstance(convs, list):
+            return [item for item in convs if isinstance(item, dict)]
+        out: list[dict[str, Any]] = []
+        for val in data.values():
+            if isinstance(val, dict) and str(val.get("conversation_id") or "").strip():
+                out.append(val)
+        return out
+    return []
+
+
+def _read_json_any_quiet(path: pathlib.Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def discover_descendant_cids(
+    root_cid: str,
+    *,
+    shifts_dir: str = "",
+    repo_root: str = "",
+    manifest_path: str = "",
+    manifest: dict[str, Any] | None = None,
+    resolve_shifts_dir_fn: Callable[..., pathlib.Path | None] | None = None,
+) -> list[str]:
+    """Cycle-safe BFS discovery of descendant conversation IDs for `root_cid`.
+
+    Checks three sources:
+      1. Shift cards in `shifts_dir` matching `parent_conversation_id` / `parent_cid`.
+      2. Child manifests (`child_manifest`, `manifest_path`) and registry/manifest JSON files
+         under a node's `output_dir`.
+      3. Provided `manifest` entries matching `parent_conversation_id` / `parent_cid`.
+    """
+    clean_root = str(root_cid or "").strip()
+    if not clean_root:
+        return []
+
+    loaded_manifest: dict[str, Any] = dict(manifest) if isinstance(manifest, dict) else {}
+    if not loaded_manifest and str(manifest_path or "").strip():
+        mp = pathlib.Path(str(manifest_path)).resolve()
+        if mp.is_file():
+            loaded = _read_json_dict_quiet(mp)
+            if isinstance(loaded, dict):
+                loaded_manifest = loaded
+
+    rshifts = resolve_shifts_dir_fn or _resolve_shifts_dir_for_manifest
+    resolved_shifts_dir = rshifts(
+        loaded_manifest,
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
+    )
+
+    cards_by_cid: dict[str, list[dict[str, Any]]] = {}
+    cards_by_parent: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    if resolved_shifts_dir is not None and resolved_shifts_dir.is_dir():
+        try:
+            card_paths = sorted(resolved_shifts_dir.glob("*.json"))
+        except OSError:
+            card_paths = []
+        for cp in card_paths:
+            card = _read_json_dict_quiet(cp)
+            if card is None:
+                continue
+            c_cid = str(card.get("conversation_id") or "").strip()
+            if c_cid:
+                cards_by_cid.setdefault(c_cid, []).append(card)
+            p_cid = str(card.get("parent_conversation_id") or card.get("parent_cid") or "").strip()
+            if p_cid and c_cid:
+                cards_by_parent.setdefault(p_cid, []).append((c_cid, card))
+
+    manifest_entries_by_cid: dict[str, list[dict[str, Any]]] = {}
+    manifest_entries_by_parent: dict[str, list[str]] = {}
+    for entry in _extract_child_entries(loaded_manifest):
+        e_cid = str(entry.get("conversation_id") or "").strip()
+        if e_cid:
+            manifest_entries_by_cid.setdefault(e_cid, []).append(entry)
+        e_parent = str(entry.get("parent_conversation_id") or entry.get("parent_cid") or "").strip()
+        if e_parent and e_cid:
+            manifest_entries_by_parent.setdefault(e_parent, []).append(e_cid)
+
+    # Track discovered metadata for descendants found via registries/child manifests
+    extra_records_by_cid: dict[str, list[dict[str, Any]]] = {}
+
+    visited: set[str] = {clean_root}
+    queue: collections.deque[str] = collections.deque([clean_root])
+    descendants: list[str] = []
+
+    def _enqueue_child(child_cid: str, record: dict[str, Any] | None = None) -> None:
+        cc = str(child_cid or "").strip()
+        if not cc:
+            return
+        if isinstance(record, dict):
+            extra_records_by_cid.setdefault(cc, []).append(record)
+        if cc in visited:
+            return
+        visited.add(cc)
+        descendants.append(cc)
+        queue.append(cc)
+
+    while queue:
+        cur_cid = queue.popleft()
+
+        # (a) Shift cards pointing to cur_cid
+        for child_cid, card in cards_by_parent.get(cur_cid, []):
+            _enqueue_child(child_cid, card)
+
+        # (c) Provided manifest entries pointing to cur_cid
+        for child_cid in manifest_entries_by_parent.get(cur_cid, []):
+            _enqueue_child(child_cid)
+
+        # (b) Child manifests & registry files under cur_cid's records
+        cur_records = (
+            cards_by_cid.get(cur_cid, [])
+            + manifest_entries_by_cid.get(cur_cid, [])
+            + extra_records_by_cid.get(cur_cid, [])
+        )
+        candidate_files: list[pathlib.Path] = []
+        seen_files: set[str] = set()
+
+        def _add_file(raw_path: Any) -> None:
+            raw_str = str(raw_path or "").strip()
+            if not raw_str:
+                return
+            p = pathlib.Path(raw_str)
+            if not p.is_file():
+                return
+            key = _norm_dedup_path_key(p)
+            if key not in seen_files:
+                seen_files.add(key)
+                candidate_files.append(p)
+
+        for rec in cur_records:
+            _add_file(rec.get("child_manifest"))
+            _add_file(rec.get("manifest_path"))
+            raw_out = str(rec.get("output_dir") or "").strip()
+            if raw_out:
+                out_p = pathlib.Path(raw_out)
+                if out_p.is_dir():
+                    try:
+                        for child_p in sorted(out_p.iterdir()):
+                            if child_p.is_file() and _is_descendant_registry_file(child_p):
+                                _add_file(child_p)
+                    except OSError:
+                        pass
+
+        for reg_file in candidate_files:
+            raw_data = _read_json_any_quiet(reg_file)
+            if raw_data is None:
+                continue
+            for entry in _extract_child_entries(raw_data):
+                e_cid = str(entry.get("conversation_id") or "").strip()
+                if not e_cid:
+                    continue
+                e_parent = str(entry.get("parent_conversation_id") or entry.get("parent_cid") or "").strip()
+                if e_parent == cur_cid or not e_parent:
+                    _enqueue_child(e_cid, entry)
+
+    return descendants
+
+
+def retire_conversation_tree(
+    root_cid: str,
+    *,
+    archive: bool = True,
+    recursive: bool = True,
+    prefix: str = "[SHIFT-ENDED]",
+    shifts_dir: str = "",
+    repo_root: str = "",
+    manifest_path: str = "",
+    manifest: dict[str, Any] | None = None,
+    now_utc: str = "",
+    call_cs_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    resolve_shifts_dir_fn: Callable[..., pathlib.Path | None] | None = None,
+    atomic_write_json_fn: Callable[[pathlib.Path, Any], None] | None = None,
+) -> dict[str, Any]:
+    """Retire `root_cid` (unpin + archive by default) and optionally its descendant subtree."""
+    ts = now_utc or _utc_now_iso()
+    root_rec = _retire_conversation_quiet(
+        root_cid,
+        archive=archive,
+        prefix=prefix,
+        call_cs_fn=call_cs_fn,
+    )
+    cards_updated = _stamp_retired_shift_cards(
+        root_cid,
+        archived=bool(root_rec["archived"]),
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
+        manifest_path=manifest_path,
+        now_utc=ts,
+        resolve_shifts_dir_fn=resolve_shifts_dir_fn,
+        atomic_write_json_fn=atomic_write_json_fn,
+    )
+    result: dict[str, Any] = {
+        "retired": root_cid,
+        "new_title": root_rec["new_title"],
+        "archived": bool(root_rec["archived"]),
+        "cards_updated": cards_updated,
+        "retired_utc": ts,
+    }
+    if not recursive:
+        return result
+
+    desc_cids = discover_descendant_cids(
+        root_cid,
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
+        manifest_path=manifest_path,
+        manifest=manifest,
+        resolve_shifts_dir_fn=resolve_shifts_dir_fn,
+    )
+    descendants_retired: list[dict[str, Any]] = []
+    descendants_skipped_404: list[str] = []
+    descendant_errors: list[dict[str, Any]] = []
+
+    for desc_cid in desc_cids:
+        try:
+            d_rec = _retire_conversation_quiet(
+                desc_cid,
+                archive=archive,
+                prefix=prefix,
+                call_cs_fn=call_cs_fn,
+            )
+        except Exception as exc:
+            if _is_not_found_error(exc):
+                descendants_skipped_404.append(desc_cid)
+                _stamp_retired_shift_cards(
+                    desc_cid,
+                    archived=bool(archive),
+                    shifts_dir=shifts_dir,
+                    repo_root=repo_root,
+                    manifest_path=manifest_path,
+                    now_utc=ts,
+                    resolve_shifts_dir_fn=resolve_shifts_dir_fn,
+                    atomic_write_json_fn=atomic_write_json_fn,
+                )
+            else:
+                descendant_errors.append({"conversation_id": desc_cid, "error": str(exc)})
+            continue
+        d_cards = _stamp_retired_shift_cards(
+            desc_cid,
+            archived=bool(d_rec["archived"]),
+            shifts_dir=shifts_dir,
+            repo_root=repo_root,
+            manifest_path=manifest_path,
+            now_utc=ts,
+            resolve_shifts_dir_fn=resolve_shifts_dir_fn,
+            atomic_write_json_fn=atomic_write_json_fn,
+        )
+        descendants_retired.append({**d_rec, "cards_updated": d_cards})
+
+    if descendants_retired:
+        result["descendants_retired"] = descendants_retired
+    if descendants_skipped_404:
+        result["descendants_skipped_404"] = descendants_skipped_404
+    if descendant_errors:
+        result["descendant_errors"] = descendant_errors
+    return result
+
+
 def _default_validate_handoff_minimal(path: pathlib.Path, _kind: str) -> list[str]:
     data = _read_json_dict_quiet(path)
     if data is None:
@@ -2187,7 +2516,10 @@ def _run_lifecycle_action(
     handoff_out_arg: str,
     no_retire: bool,
     dry_run: bool,
-    archive: bool,
+    archive: bool = True,
+    recursive: bool = True,
+    new_conversation_id: str = "",
+    shifts_dir_arg: str = "",
     artifact_dir: str = "",
     telemetry_overrides: dict[str, Any] | None = None,
     snapshot_fn: Callable[..., dict[str, Any]] | None = None,
@@ -2197,6 +2529,7 @@ def _run_lifecycle_action(
     load_config_fn: Callable[[pathlib.Path], dict[str, Any]] | None = None,
     resolve_paths_fn: Callable[..., dict[str, Any]] | None = None,
     resolve_shift_budgets_fn: Callable[..., dict[str, Any]] | None = None,
+    resolve_shifts_dir_fn: Callable[..., pathlib.Path | None] | None = None,
 ) -> int:
     safe_id = _sanitize_scope_segment(shift_id, label="shift_id")
     repo_root = pathlib.Path(repo_root_arg).resolve() if repo_root_arg else pathlib.Path.cwd().resolve()
@@ -2342,20 +2675,80 @@ def _run_lifecycle_action(
         handoff_errors = val_fn(handoff_json_path, "handoff")
 
     retired: list[dict[str, Any]] = []
+    retired_cids: set[str] = set()
     would_retire: list[str] = []
     retire_errors: list[dict[str, Any]] = []
-    _retire = retire_fn or (
-        lambda cid, *, archive=False: _retire_conversation_quiet(cid, archive=archive, call_cs_fn=call_cs_fn)
-    )
+
+    def _retire_one(target_cid: str) -> dict[str, Any]:
+        if retire_fn is not None:
+            try:
+                sig = inspect.signature(retire_fn)
+                accepts_recursive = "recursive" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_recursive = False
+            if accepts_recursive:
+                return retire_fn(target_cid, archive=archive, recursive=recursive)
+            return retire_fn(target_cid, archive=archive)
+        if recursive:
+            return retire_conversation_tree(
+                target_cid,
+                archive=archive,
+                recursive=True,
+                shifts_dir=shifts_dir_arg,
+                repo_root=str(repo_root),
+                manifest_path=str(manifest_path) if manifest_path else "",
+                now_utc=now_utc,
+                call_cs_fn=call_cs_fn,
+                resolve_shifts_dir_fn=resolve_shifts_dir_fn,
+            )
+        return _retire_conversation_quiet(target_cid, archive=archive, call_cs_fn=call_cs_fn)
+
     for c in done_children:
         cid = str(c["conversation_id"])
         if dry_run or no_retire:
             would_retire.append(cid)
             continue
         try:
-            retired.append(_retire(cid, archive=archive))
+            retired.append(_retire_one(cid))
+            retired_cids.add(cid)
         except Exception as exc:
             retire_errors.append({"conversation_id": cid, "error": str(exc)})
+
+    explicit_old_cid = str(conversation_id or "").strip()
+    if (
+        action == "rotate-shift"
+        and explicit_old_cid
+        and not explicit_old_cid.endswith("-local")
+        and explicit_old_cid not in retired_cids
+    ):
+        if dry_run or no_retire:
+            if explicit_old_cid not in would_retire:
+                would_retire.append(explicit_old_cid)
+        else:
+            try:
+                retired.append(_retire_one(explicit_old_cid))
+                retired_cids.add(explicit_old_cid)
+            except Exception as exc:
+                retire_errors.append({"conversation_id": explicit_old_cid, "error": str(exc)})
+
+    pinned_new: dict[str, Any] | None = None
+    pin_error: dict[str, Any] | None = None
+    clean_new_cid = str(new_conversation_id or "").strip()
+    if action == "rotate-shift" and clean_new_cid and not dry_run:
+        should_pin = _should_auto_pin_level(role_level)
+        if call_cs_fn is not None:
+            try:
+                _apply_conversation_pin(
+                    clean_new_cid,
+                    pinned=should_pin,
+                    archived=False,
+                    call_cs_fn=call_cs_fn,
+                )
+                pinned_new = {"conversation_id": clean_new_cid, "pinned": should_pin}
+            except Exception as exc:
+                pin_error = {"conversation_id": clean_new_cid, "error": str(exc)}
 
     current_md_info: dict[str, Any] = {"path": str(current_md_path), "updated": False}
     if not dry_run:
@@ -2394,6 +2787,10 @@ def _run_lifecycle_action(
         "telemetry": tel_out,
         "snapshot": snapshot,
     }
+    if pinned_new is not None:
+        receipt["pinned_new"] = pinned_new
+    if pin_error is not None:
+        receipt["pin_error"] = pin_error
     print(json.dumps(receipt, indent=2), flush=True)
     return 0 if (receipt["handoff_valid"] and not retire_errors) else 1
 
@@ -2416,7 +2813,9 @@ def cmd_close_wave(args: argparse.Namespace, **deps: Any) -> int:
         handoff_out_arg=args.handoff_out,
         no_retire=bool(args.no_retire),
         dry_run=bool(args.dry_run),
-        archive=bool(args.archive),
+        archive=bool(getattr(args, "archive", True)),
+        recursive=bool(getattr(args, "recursive", True)),
+        shifts_dir_arg=str(getattr(args, "shifts_dir", "") or ""),
         artifact_dir=str(getattr(args, "artifact_dir", "") or ""),
         telemetry_overrides=_extract_telemetry_overrides(args),
         **deps,
@@ -2450,7 +2849,10 @@ def cmd_rotate_shift(
         handoff_out_arg=args.handoff_out,
         no_retire=bool(args.no_retire),
         dry_run=bool(args.dry_run),
-        archive=bool(args.archive),
+        archive=bool(getattr(args, "archive", True)),
+        recursive=bool(getattr(args, "recursive", True)),
+        new_conversation_id=str(getattr(args, "new_conversation_id", "") or ""),
+        shifts_dir_arg=str(getattr(args, "shifts_dir", "") or ""),
         artifact_dir=str(getattr(args, "artifact_dir", "") or ""),
         telemetry_overrides=_extract_telemetry_overrides(args),
         **deps,

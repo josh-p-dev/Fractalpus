@@ -111,6 +111,8 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
             calls: list[dict[str, Any]] = []
 
             def fake_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+                if method == "UpdateConversation":
+                    return {"ok": True}
                 calls.append(payload)
                 return {"conversation": {"id": f"cid-{len(calls)}", "model": payload["model"], "state": {"runState": "RUNNING"}}}
 
@@ -156,6 +158,8 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
             calls: list[dict[str, Any]] = []
 
             def fake_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+                if method == "UpdateConversation":
+                    return {"ok": True}
                 calls.append(payload)
                 return {"conversation": {"id": "cid-ok", "model": payload["model"]}}
 
@@ -259,6 +263,8 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
             captured: list[dict[str, Any]] = []
 
             def fake_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+                if method == "UpdateConversation":
+                    return {"ok": True}
                 captured.append(payload)
                 return {"conversation": {"id": "cid-cos-1", "model": payload["model"]}}
 
@@ -339,6 +345,8 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
             buf = io.StringIO()
 
             def fake_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+                if method == "UpdateConversation":
+                    return {"ok": True}
                 return {"conversation": {"id": "cid-sniper-1", "model": payload["model"]}}
 
             with mock.patch.object(org_bus, "call_cs", fake_cs), mock.patch.object(
@@ -1141,10 +1149,11 @@ class TestBlackboardWorktreeAndLifecycle(unittest.TestCase):
 
             rec = json.loads(out.getvalue())
             self.assertTrue(rec["handoff_valid"])
-            self.assertEqual([r["retired"] for r in rec["retired"]], ["cid-ok"])
-            self.assertTrue(rec["retired"][0]["archived"])
-            self.assertEqual(len(cs_calls), 2)
+            self.assertEqual([r["retired"] for r in rec["retired"]], ["cid-ok", "cid-l0-2"])
+            self.assertTrue(all(r["archived"] for r in rec["retired"]))
+            self.assertEqual(len(cs_calls), 4)
             self.assertEqual(cs_calls[0][1]["conversationId"], "cid-ok")
+            self.assertEqual(cs_calls[2][1]["conversationId"], "cid-l0-2")
             hf_data = json.loads(pathlib.Path(rec["handoff_json"]).read_text(encoding="utf-8"))
             self.assertEqual(hf_data["trigger_reasons"], ["steps=165 >= 160"])
             self.assertEqual(len(hf_data["unresolved_tensions"]), 2)

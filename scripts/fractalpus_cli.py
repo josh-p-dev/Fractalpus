@@ -1473,9 +1473,10 @@ def cmd_init(args: argparse.Namespace) -> int:
             else:
                 print(f"kept  {dst} (use --force to overwrite)")
 
-    lock_path, lockfile_written = _sync_repo_lockfile(repo_dir, plugin_root)
-    if lockfile_written:
-        print(f"wrote {lock_path}")
+    if getattr(args, "auto", False):
+        lock_path, lockfile_written = _sync_repo_lockfile(repo_dir, plugin_root)
+        if lockfile_written:
+            print(f"wrote {lock_path}")
 
     _mig = _try_load_migrations_module()
     if _mig is not None and callable(getattr(_mig, "register_fleet_repo", None)):

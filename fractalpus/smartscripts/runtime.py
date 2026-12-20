@@ -985,7 +985,7 @@ class SmartScriptRuntime:
                     failed_step=last_step,
                     resolved_params=last_step.params,
                     inputs=effective_inputs,
-                    prior_step_outputs=list(step_outputs),
+                    prior_step_outputs=list(step_outputs[:-1]),
                     exit_code=0,
                     stdout="",
                     stderr="; ".join(violations),

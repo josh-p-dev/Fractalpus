@@ -419,6 +419,23 @@ def _write_version_artifacts(
 ) -> tuple[Path, Path]:
     skill_dir = out_dir / manifest.skill_id
     skill_dir.mkdir(parents=True, exist_ok=True)
+    # Allocate next unused version on collision so recompilation/healing never overwrites.
+    used_versions: set[int] = set()
+    for p in skill_dir.glob("v*.manifest.json"):
+        stem = p.name[1:].split(".", 1)[0]
+        if stem.isdigit():
+            used_versions.add(int(stem))
+    active_file = skill_dir / "active.json"
+    if active_file.exists():
+        try:
+            active_data = json.loads(active_file.read_text(encoding="utf-8"))
+            for v in active_data.get("versions", []):
+                if isinstance(v, int):
+                    used_versions.add(v)
+        except Exception:
+            pass
+    if manifest.version in used_versions:
+        manifest.version = max(used_versions) + 1
     script_filename = f"v{manifest.version}_script.py"
     manifest_filename = f"v{manifest.version}.manifest.json"
     script_path = skill_dir / script_filename
@@ -643,8 +660,10 @@ def _parameterize_value_v2(
             if all(t == templated[0] for t in templated[1:]):
                 return templated[0]
 
-    # Fallback: keep first value as a safe representative default.
-    return copy.deepcopy(first)
+    # Fallback: reject unresolved parameter variation instead of freezing run 1.
+    raise CompilationGateError(
+        f"Unresolved parameter variation across trajectories: {values!r}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -738,15 +757,23 @@ class SmartScriptCompiler:
         aligned_by_base: dict[int, list[Any | None]] = {
             i: [base_steps[i]] for i in range(len(base_steps))
         }
-        for run_steps in pruned_runs[1:]:
+        extra_steps_by_sig: dict[tuple[str, str], list[Any | None]] = {}
+        for run_idx, run_steps in enumerate(pruned_runs[1:], start=1):
             run_sigs = [_step_sig(s) for s in run_steps]
             pairs = _lcs_indices(base_sigs, run_sigs)
             matched = {b_idx: r_idx for b_idx, r_idx in pairs}
+            matched_r = set(matched.values())
             for b_idx in range(len(base_steps)):
                 if b_idx in matched:
                     aligned_by_base[b_idx].append(run_steps[matched[b_idx]])
                 else:
                     aligned_by_base[b_idx].append(None)
+            for r_idx, r_step in enumerate(run_steps):
+                if r_idx not in matched_r:
+                    sig = _step_sig(r_step)
+                    if sig not in extra_steps_by_sig:
+                        extra_steps_by_sig[sig] = [None] * len(trajectories)
+                    extra_steps_by_sig[sig][run_idx] = r_step
 
         compiled_steps: list[SmartScriptStep] = []
         for out_idx, b_idx in enumerate(range(len(base_steps))):
@@ -827,13 +854,20 @@ class SmartScriptCompiler:
         heal_patch: dict[str, Any] | None = None,
     ) -> tuple[SmartScriptManifest, str]:
         matching = [t for t in trajectories if t.workflow_name == workflow_name]
+        seen_ids: set[str] = set()
         verified: list[Any] = []
         for traj in matching:
-            prov = str(getattr(traj, "provenance", "live_execution"))
-            if self.require_live_provenance and prov == "synthetic_test":
+            tid = str(getattr(traj, "trajectory_id", ""))
+            if tid and tid in seen_ids:
                 raise CompilationGateError(
-                    f"Workflow {workflow_name!r} rejected trajectory {traj.trajectory_id!r}: "
-                    f"synthetic_test provenance is not allowed when require_live_provenance=True"
+                    f"Workflow {workflow_name!r} rejected duplicate trajectory_id {tid!r}"
+                )
+            seen_ids.add(tid)
+            prov = str(getattr(traj, "provenance", "") or "")
+            if self.require_live_provenance and prov != "live_execution":
+                raise CompilationGateError(
+                    f"Workflow {workflow_name!r} rejected trajectory {tid!r}: "
+                    f"provenance {prov!r} is not allowed when require_live_provenance=True"
                 )
             if traj.verification.is_deterministically_verified():
                 verified.append(traj)

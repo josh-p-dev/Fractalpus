@@ -267,7 +267,7 @@ class RecordedTrajectory:
             steps=[RecordedStep.from_dict(s) for s in data.get("steps") or []],
             outputs=copy.deepcopy(data.get("outputs") or {}),
             verification=VerificationReceipt.from_dict(data["verification"]),
-            provenance=str(data.get("provenance", PROVENANCE_LIVE)),
+            provenance=str(data.get("provenance", "")),
             source_tier=str(data.get("source_tier", "system2_llm")),
             started_at_utc=str(data.get("started_at_utc", "")),
             ended_at_utc=str(data.get("ended_at_utc", "")),
@@ -420,7 +420,7 @@ class TrajectoryRecorder:
                 parsed_outputs = {"parse_error": str(parse_exc)}
                 succeeded = False
 
-        params: dict[str, Any] = {"argv": argv_list}
+        params: dict[str, Any] = {"argv": argv_list, "timeout_s": float(timeout_s)}
         if cwd is not None:
             params["cwd"] = str(cwd)
 
@@ -549,7 +549,11 @@ class TrajectoryRecorder:
             step_kind="assertion",
             modality="assertion",
             action=str(name),
-            params={},
+            params={
+                "name": str(name),
+                "passed": ok,
+                "details": copy.deepcopy(details) if details is not None else {},
+            },
             exit_code=0 if ok else 1,
             expected_exit_code=0,
             started_at_utc=now,

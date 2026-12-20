@@ -404,11 +404,34 @@ class SelfHealingEngine:
             if step.when is not None:
                 cond_ok, _ = _evaluate_condition(step.when, context)
                 if not cond_ok:
+                    step_outputs.append(
+                        {
+                            "step_index": step.step_index,
+                            "skipped": True,
+                            "outputs": {},
+                            "exit_code": 0,
+                            "succeeded": True,
+                        }
+                    )
                     continue
 
-            resolved_params = runtime.render_step_params(
-                step.params, effective_inputs, step_outputs
-            )
+            try:
+                resolved_params = runtime.render_step_params(
+                    step.params, effective_inputs, step_outputs
+                )
+            except (KeyError, IndexError) as exc:
+                msg = f"template_render_failed at step {step.step_index}: {exc}"
+                self._record_failure(skill_dir, manifest.skill_id, manifest.version, msg)
+                return HealResult(
+                    healed=False,
+                    repair_reason=proposal.reason,
+                    patch_diff=proposal.patch_diff,
+                    strategy_name=proposal.strategy_name,
+                    tokens_used=total_tokens,
+                    step_outputs=step_outputs,
+                    outputs=aggregate_outputs,
+                    error_message=msg,
+                )
             step_res = runtime.execute_step(step, resolved_params, context)
             step_tokens = int(step_res.get("tokens_used", 0)) if isinstance(step_res, dict) else 0
             total_tokens += step_tokens

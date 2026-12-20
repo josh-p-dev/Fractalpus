@@ -247,7 +247,7 @@ def test_bus_send_404_diagnostic_vs_file_inbox_fallback(
         fp=None,
     )
 
-    with mock.patch("urllib.request.urlopen", side_effect=err_404):
+    with mock.patch.object(org_bus, "call_cs", side_effect=err_404):
         monkeypatch.setattr(
             sys, "argv", ["org_bus.py", "send", "--cid", "cid-404", "--message", "ping"]
         )

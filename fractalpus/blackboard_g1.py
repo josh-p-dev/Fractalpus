@@ -1,0 +1,1231 @@
+"""Epic G-1 collective-IQ primitives: stigmergic blackboard, graveyard, crossover, and peer ledger.
+
+Pure Python 3.10+ standard-library implementation with zero third-party dependencies.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+from typing import Any, Callable, Iterable, Sequence
+
+__all__ = [
+    "ENTRY_KINDS",
+    "DEFAULT_INJECTION_BUDGET_CHARS",
+    "SCAR_STATUSES",
+    "BlackboardEntry",
+    "DeliveryRecord",
+    "StigmergicBlackboard",
+    "CausalScar",
+    "CausalGraveyard",
+    "PlanBranch",
+    "DistinguishingInput",
+    "CrossoverResult",
+    "PlanCrossoverEngine",
+    "ExecutionReceipt",
+    "PeerAuditRecord",
+    "PeerReputationLedger",
+]
+
+ENTRY_KINDS: frozenset[str] = frozenset(
+    {"hypothesis", "verdict", "peer_signal", "attestation", "dispute"}
+)
+DEFAULT_INJECTION_BUDGET_CHARS: int = 799
+SCAR_STATUSES: frozenset[str] = frozenset({"active", "quarantined", "invalidated"})
+
+_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+
+
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    return value
+
+
+def _require_finite_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite real number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{field_name} must be finite")
+    return result
+
+
+def _require_positive_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{field_name} must be a positive integer")
+    return value
+
+
+def _require_non_negative_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer")
+    return value
+
+
+def _require_budget(max_chars: Any, field_name: str = "max_injection_chars") -> int:
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int):
+        raise ValueError(f"{field_name} must be an integer with 0 < {field_name} < 800")
+    if max_chars <= 0 or max_chars >= 800:
+        raise ValueError(f"{field_name} must satisfy 0 < {field_name} < 800, got {max_chars}")
+    return max_chars
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(payload, handle, sort_keys=True, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return data
+
+
+def _tokenize(text: str) -> frozenset[str]:
+    return frozenset(_TOKEN_RE.findall(text.lower()))
+
+
+def _jaccard_distance(left: frozenset[str], right: frozenset[str]) -> float:
+    union = left | right
+    if not union:
+        return 0.0
+    return 1.0 - (len(left & right) / len(union))
+
+
+# ---------------------------------------------------------------------------
+# 1. TTL-Decayed, Salience-Ranked Stigmergic Blackboard
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BlackboardEntry:
+    artifact_id: str
+    kind: str
+    author_id: str
+    summary: str
+    salience: float
+    created_at: float
+    ttl_seconds: float
+    scope_tags: tuple[str, ...] = ()
+    payload: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.artifact_id, "artifact_id")
+        _require_non_empty_str(self.author_id, "author_id")
+        if self.kind not in ENTRY_KINDS:
+            raise ValueError(f"kind must be one of {sorted(ENTRY_KINDS)}, got {self.kind!r}")
+        salience = _require_finite_float(self.salience, "salience")
+        if salience < 0.0 or salience > 1.0:
+            raise ValueError(f"salience must be in [0.0, 1.0], got {salience}")
+        _require_finite_float(self.created_at, "created_at")
+        ttl = _require_finite_float(self.ttl_seconds, "ttl_seconds")
+        if ttl <= 0.0:
+            raise ValueError(f"ttl_seconds must be > 0, got {ttl}")
+        if not isinstance(self.summary, str):
+            raise ValueError("summary must be a string")
+        object.__setattr__(self, "scope_tags", tuple(self.scope_tags))
+        if not isinstance(self.payload, dict):
+            raise ValueError("payload must be a dict")
+
+    def is_expired(self, now: float) -> bool:
+        ts = _require_finite_float(now, "now")
+        return ts >= self.created_at + self.ttl_seconds
+
+    def ttl_decay_factor(self, now: float) -> float:
+        ts = _require_finite_float(now, "now")
+        if ts >= self.created_at + self.ttl_seconds:
+            return 0.0
+        age = ts - self.created_at
+        return max(0.0, min(1.0, 1.0 - (age / self.ttl_seconds)))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "artifact_id": self.artifact_id,
+            "kind": self.kind,
+            "author_id": self.author_id,
+            "summary": self.summary,
+            "salience": float(self.salience),
+            "created_at": float(self.created_at),
+            "ttl_seconds": float(self.ttl_seconds),
+            "scope_tags": list(self.scope_tags),
+            "payload": self.payload,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> BlackboardEntry:
+        return cls(
+            artifact_id=data["artifact_id"],
+            kind=data["kind"],
+            author_id=data["author_id"],
+            summary=data["summary"],
+            salience=data["salience"],
+            created_at=data["created_at"],
+            ttl_seconds=data["ttl_seconds"],
+            scope_tags=tuple(data.get("scope_tags", ())),
+            payload=dict(data.get("payload", {})),
+        )
+
+
+@dataclass
+class DeliveryRecord:
+    artifact_id: str
+    consumer_id: str
+    delivered_at: float
+    consumed_at: float | None = None
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.artifact_id, "artifact_id")
+        _require_non_empty_str(self.consumer_id, "consumer_id")
+        _require_finite_float(self.delivered_at, "delivered_at")
+        if self.consumed_at is not None:
+            _require_finite_float(self.consumed_at, "consumed_at")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "artifact_id": self.artifact_id,
+            "consumer_id": self.consumer_id,
+            "delivered_at": float(self.delivered_at),
+            "consumed_at": None if self.consumed_at is None else float(self.consumed_at),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DeliveryRecord:
+        return cls(
+            artifact_id=data["artifact_id"],
+            consumer_id=data["consumer_id"],
+            delivered_at=data["delivered_at"],
+            consumed_at=data.get("consumed_at"),
+        )
+
+
+def _default_ranker(entry: BlackboardEntry, now: float) -> float:
+    return float(entry.salience) * entry.ttl_decay_factor(now)
+
+
+class StigmergicBlackboard:
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        ranker: Callable[[BlackboardEntry, float], float] | None = None,
+        max_injection_chars: int = DEFAULT_INJECTION_BUDGET_CHARS,
+    ) -> None:
+        self.max_injection_chars = _require_budget(max_injection_chars, "max_injection_chars")
+        self.path: Path | None = Path(path) if path is not None else None
+        self._ranker: Callable[[BlackboardEntry, float], float] = (
+            ranker if ranker is not None else _default_ranker
+        )
+        self._entries: dict[str, BlackboardEntry] = {}
+        self._deliveries: dict[tuple[str, str], DeliveryRecord] = {}
+
+    def publish(self, entry: BlackboardEntry) -> BlackboardEntry:
+        if not isinstance(entry, BlackboardEntry):
+            raise ValueError("entry must be a BlackboardEntry")
+        self._entries[entry.artifact_id] = entry
+        if self.path is not None:
+            self.save()
+        return entry
+
+    def deliver(
+        self, artifact_id: str, consumer_id: str, now: float | None = None
+    ) -> DeliveryRecord:
+        if artifact_id not in self._entries:
+            raise KeyError(f"Unknown artifact_id: {artifact_id!r}")
+        _require_non_empty_str(consumer_id, "consumer_id")
+        ts = time.time() if now is None else _require_finite_float(now, "now")
+        key = (artifact_id, consumer_id)
+        existing = self._deliveries.get(key)
+        if existing is not None:
+            record = DeliveryRecord(
+                artifact_id=artifact_id,
+                consumer_id=consumer_id,
+                delivered_at=existing.delivered_at,
+                consumed_at=existing.consumed_at,
+            )
+        else:
+            record = DeliveryRecord(
+                artifact_id=artifact_id,
+                consumer_id=consumer_id,
+                delivered_at=ts,
+                consumed_at=None,
+            )
+        self._deliveries[key] = record
+        if self.path is not None:
+            self.save()
+        return record
+
+    def acknowledge_consumed(
+        self, artifact_id: str, consumer_id: str, now: float | None = None
+    ) -> DeliveryRecord:
+        if artifact_id not in self._entries:
+            raise KeyError(f"Unknown artifact_id: {artifact_id!r}")
+        _require_non_empty_str(consumer_id, "consumer_id")
+        ts = time.time() if now is None else _require_finite_float(now, "now")
+        key = (artifact_id, consumer_id)
+        existing = self._deliveries.get(key)
+        if existing is None:
+            raise ValueError(
+                f"Cannot acknowledge undelivered artifact {artifact_id!r} for consumer {consumer_id!r}"
+            )
+        record = DeliveryRecord(
+            artifact_id=artifact_id,
+            consumer_id=consumer_id,
+            delivered_at=existing.delivered_at,
+            consumed_at=ts,
+        )
+        self._deliveries[key] = record
+        if self.path is not None:
+            self.save()
+        return record
+
+    def pending_for_consumer(
+        self,
+        consumer_id: str,
+        now: float | None = None,
+        include_delivered_unconsumed: bool = True,
+    ) -> list[BlackboardEntry]:
+        _require_non_empty_str(consumer_id, "consumer_id")
+        ts = time.time() if now is None else _require_finite_float(now, "now")
+        pending: list[BlackboardEntry] = []
+        for entry in self._entries.values():
+            if entry.is_expired(ts):
+                continue
+            record = self._deliveries.get((entry.artifact_id, consumer_id))
+            if record is not None:
+                if record.consumed_at is not None:
+                    continue
+                if not include_delivered_unconsumed:
+                    continue
+            pending.append(entry)
+        pending.sort(key=lambda e: (-e.created_at, e.artifact_id))
+        return pending
+
+    def query_ranked(
+        self,
+        *,
+        now: float | None = None,
+        k: int = 5,
+        consumer_id: str | None = None,
+        scope_tags: Iterable[str] | None = None,
+        kinds: Iterable[str] | None = None,
+        exclude_consumed: bool = False,
+    ) -> list[BlackboardEntry]:
+        ts = time.time() if now is None else _require_finite_float(now, "now")
+        if k <= 0:
+            return []
+        scope_filter = frozenset(scope_tags) if scope_tags is not None else None
+        kind_filter = frozenset(kinds) if kinds is not None else None
+
+        candidates: list[BlackboardEntry] = []
+        for entry in self._entries.values():
+            # Filter expired entries FIRST so even adversarial rankers cannot resurrect stale entries.
+            if entry.is_expired(ts):
+                continue
+            if kind_filter is not None and entry.kind not in kind_filter:
+                continue
+            if scope_filter is not None and not (scope_filter & frozenset(entry.scope_tags)):
+                continue
+            if exclude_consumed and consumer_id is not None:
+                rec = self._deliveries.get((entry.artifact_id, consumer_id))
+                if rec is not None and rec.consumed_at is not None:
+                    continue
+            candidates.append(entry)
+
+        scored: list[tuple[float, BlackboardEntry]] = []
+        for entry in candidates:
+            score = _require_finite_float(self._ranker(entry, ts), "ranker score")
+            scored.append((score, entry))
+
+        scored.sort(key=lambda item: (-item[0], -item[1].created_at, item[1].artifact_id))
+        return [entry for _, entry in scored[:k]]
+
+    def render_injection(
+        self,
+        *,
+        now: float | None = None,
+        consumer_id: str | None = None,
+        max_chars: int | None = None,
+        k: int = 10,
+        scope_tags: Iterable[str] | None = None,
+    ) -> str:
+        budget = (
+            self.max_injection_chars
+            if max_chars is None
+            else _require_budget(max_chars, "max_chars")
+        )
+        ts = time.time() if now is None else _require_finite_float(now, "now")
+        entries = self.query_ranked(
+            now=ts,
+            k=k,
+            consumer_id=consumer_id,
+            scope_tags=scope_tags,
+        )
+        if not entries:
+            return ""
+
+        lines: list[str] = []
+        used = 0
+        for entry in entries:
+            sep_len = 1 if lines else 0
+            remaining = budget - used - sep_len
+            if remaining <= 0:
+                break
+            prefix = f"[{entry.kind}:{entry.artifact_id}] "
+            summary_clean = " ".join(entry.summary.split())
+            line = f"{prefix}{summary_clean}"
+            if len(line) > remaining:
+                if remaining <= len(prefix) + 3:
+                    continue
+                avail = remaining - len(prefix) - 3
+                line = f"{prefix}{summary_clean[:avail]}..."
+            lines.append(line)
+            used += sep_len + len(line)
+
+        return "\n".join(lines)
+
+    def save(self) -> None:
+        if self.path is None:
+            raise ValueError("Cannot save StigmergicBlackboard without a configured path")
+        payload = {
+            "version": 1,
+            "max_injection_chars": self.max_injection_chars,
+            "entries": [entry.to_dict() for entry in self._entries.values()],
+            "deliveries": [rec.to_dict() for rec in self._deliveries.values()],
+        }
+        _atomic_write_json(self.path, payload)
+
+    @classmethod
+    def load(
+        cls,
+        path: Path | str,
+        ranker: Callable[[BlackboardEntry, float], float] | None = None,
+    ) -> StigmergicBlackboard:
+        file_path = Path(path)
+        data = _read_json(file_path)
+        board = cls(
+            path=file_path,
+            ranker=ranker,
+            max_injection_chars=data.get("max_injection_chars", DEFAULT_INJECTION_BUDGET_CHARS),
+        )
+        for raw_entry in data.get("entries", []):
+            entry = BlackboardEntry.from_dict(raw_entry)
+            board._entries[entry.artifact_id] = entry
+        for raw_delivery in data.get("deliveries", []):
+            rec = DeliveryRecord.from_dict(raw_delivery)
+            board._deliveries[(rec.artifact_id, rec.consumer_id)] = rec
+        return board
+
+
+# ---------------------------------------------------------------------------
+# 2. Bi-Temporal Causal Episodic Graveyard
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CausalScar:
+    scar_id: str
+    signature: str
+    summary: str
+    valid_at: float
+    invalid_at: float | None = None
+    parent_scar_id: str | None = None
+    caused_by: tuple[str, ...] = ()
+    episode_id: str = ""
+    scope_tags: tuple[str, ...] = ()
+    e_value: float = 1.0
+    status: str = "active"
+    true_prevent_count: int = 0
+    false_alarm_count: int = 0
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.scar_id, "scar_id")
+        _require_non_empty_str(self.signature, "signature")
+        if self.status not in SCAR_STATUSES:
+            raise ValueError(f"status must be one of {sorted(SCAR_STATUSES)}, got {self.status!r}")
+        valid_at = _require_finite_float(self.valid_at, "valid_at")
+        if self.invalid_at is not None:
+            invalid_at = _require_finite_float(self.invalid_at, "invalid_at")
+            if invalid_at < valid_at:
+                raise ValueError(
+                    f"invalid_at ({invalid_at}) must be >= valid_at ({valid_at})"
+                )
+        e_val = _require_finite_float(self.e_value, "e_value")
+        if e_val <= 0.0:
+            raise ValueError(f"e_value must be > 0, got {e_val}")
+        _require_non_negative_int(self.true_prevent_count, "true_prevent_count")
+        _require_non_negative_int(self.false_alarm_count, "false_alarm_count")
+        self.caused_by = tuple(self.caused_by)
+        self.scope_tags = tuple(self.scope_tags)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scar_id": self.scar_id,
+            "signature": self.signature,
+            "summary": self.summary,
+            "valid_at": float(self.valid_at),
+            "invalid_at": None if self.invalid_at is None else float(self.invalid_at),
+            "parent_scar_id": self.parent_scar_id,
+            "caused_by": list(self.caused_by),
+            "episode_id": self.episode_id,
+            "scope_tags": list(self.scope_tags),
+            "e_value": float(self.e_value),
+            "status": self.status,
+            "true_prevent_count": int(self.true_prevent_count),
+            "false_alarm_count": int(self.false_alarm_count),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CausalScar:
+        return cls(
+            scar_id=data["scar_id"],
+            signature=data["signature"],
+            summary=data["summary"],
+            valid_at=data["valid_at"],
+            invalid_at=data.get("invalid_at"),
+            parent_scar_id=data.get("parent_scar_id"),
+            caused_by=tuple(data.get("caused_by", ())),
+            episode_id=data.get("episode_id", ""),
+            scope_tags=tuple(data.get("scope_tags", ())),
+            e_value=data.get("e_value", 1.0),
+            status=data.get("status", "active"),
+            true_prevent_count=data.get("true_prevent_count", 0),
+            false_alarm_count=data.get("false_alarm_count", 0),
+        )
+
+
+class CausalGraveyard:
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        quarantine_threshold: float = 20.0,
+    ) -> None:
+        threshold = _require_finite_float(quarantine_threshold, "quarantine_threshold")
+        if threshold <= 0.0:
+            raise ValueError(f"quarantine_threshold must be > 0, got {threshold}")
+        self.quarantine_threshold: float = threshold
+        self.path: Path | None = Path(path) if path is not None else None
+        self._scars: dict[str, CausalScar] = {}
+
+    def record_scar(self, scar: CausalScar) -> CausalScar:
+        if not isinstance(scar, CausalScar):
+            raise ValueError("scar must be a CausalScar")
+        if scar.parent_scar_id == scar.scar_id:
+            raise ValueError(f"Self-cycle detected for scar_id={scar.scar_id!r}")
+        if scar.parent_scar_id is not None:
+            visited: set[str] = {scar.scar_id}
+            cur_id: str | None = scar.parent_scar_id
+            while cur_id is not None:
+                if cur_id in visited:
+                    raise ValueError(
+                        f"Causal cycle detected involving scar_id={scar.scar_id!r}"
+                    )
+                visited.add(cur_id)
+                parent = self._scars.get(cur_id)
+                cur_id = parent.parent_scar_id if parent is not None else None
+        self._scars[scar.scar_id] = scar
+        if self.path is not None:
+            self.save()
+        return scar
+
+    def invalidate_scar(self, scar_id: str, invalid_at: float) -> CausalScar:
+        scar = self._scars.get(scar_id)
+        if scar is None:
+            raise KeyError(f"Unknown scar_id: {scar_id!r}")
+        inv_ts = _require_finite_float(invalid_at, "invalid_at")
+        if inv_ts < scar.valid_at:
+            raise ValueError(
+                f"invalid_at ({inv_ts}) must be >= valid_at ({scar.valid_at})"
+            )
+        scar.invalid_at = inv_ts
+        scar.status = "invalidated"
+        if self.path is not None:
+            self.save()
+        return scar
+
+    def is_valid_at(self, scar: CausalScar, at_time: float) -> bool:
+        ts = _require_finite_float(at_time, "at_time")
+        return scar.valid_at <= ts and (scar.invalid_at is None or ts < scar.invalid_at)
+
+    def update_guard_e_value(
+        self,
+        scar_id: str,
+        *,
+        false_positive: bool,
+        lr_fp: float = 2.5,
+        lr_tp: float = 0.5,
+    ) -> CausalScar:
+        scar = self._scars.get(scar_id)
+        if scar is None:
+            raise KeyError(f"Unknown scar_id: {scar_id!r}")
+        fp_mult = _require_finite_float(lr_fp, "lr_fp")
+        tp_mult = _require_finite_float(lr_tp, "lr_tp")
+        if fp_mult <= 0.0:
+            raise ValueError(f"lr_fp must be > 0, got {fp_mult}")
+        if tp_mult <= 0.0:
+            raise ValueError(f"lr_tp must be > 0, got {tp_mult}")
+        if not isinstance(false_positive, bool):
+            raise ValueError("false_positive must be a bool")
+
+        if false_positive:
+            scar.e_value *= fp_mult
+            scar.false_alarm_count += 1
+        else:
+            scar.e_value *= tp_mult
+            scar.true_prevent_count += 1
+
+        if scar.e_value >= self.quarantine_threshold and scar.status == "active":
+            scar.status = "quarantined"
+
+        if self.path is not None:
+            self.save()
+        return scar
+
+    def query_active(
+        self,
+        *,
+        at_time: float | None = None,
+        scope_tags: Iterable[str] | None = None,
+        include_quarantined: bool = False,
+    ) -> list[CausalScar]:
+        ts = time.time() if at_time is None else _require_finite_float(at_time, "at_time")
+        scope_filter = frozenset(scope_tags) if scope_tags is not None else None
+
+        results: list[CausalScar] = []
+        for scar in self._scars.values():
+            if not self.is_valid_at(scar, ts):
+                continue
+            if scar.status == "quarantined" and not include_quarantined:
+                continue
+            if scope_filter is not None and not (scope_filter & frozenset(scar.scope_tags)):
+                continue
+            results.append(scar)
+
+        results.sort(key=lambda s: (s.valid_at, s.scar_id))
+        return results
+
+    def causal_ancestry(self, scar_id: str) -> list[CausalScar]:
+        scar = self._scars.get(scar_id)
+        if scar is None:
+            raise KeyError(f"Unknown scar_id: {scar_id!r}")
+        ancestry: list[CausalScar] = []
+        visited: set[str] = {scar_id}
+        cur_id = scar.parent_scar_id
+        while cur_id is not None and cur_id not in visited:
+            visited.add(cur_id)
+            parent = self._scars.get(cur_id)
+            if parent is None:
+                break
+            ancestry.append(parent)
+            cur_id = parent.parent_scar_id
+        return ancestry
+
+    def causal_descendants(self, scar_id: str) -> list[CausalScar]:
+        if scar_id not in self._scars:
+            raise KeyError(f"Unknown scar_id: {scar_id!r}")
+        children_map: dict[str, list[str]] = {}
+        for s in self._scars.values():
+            if s.parent_scar_id is not None:
+                children_map.setdefault(s.parent_scar_id, []).append(s.scar_id)
+            for cause_id in s.caused_by:
+                children_map.setdefault(cause_id, []).append(s.scar_id)
+
+        visited: set[str] = {scar_id}
+        queue: deque[str] = deque([scar_id])
+        descendants: list[CausalScar] = []
+        while queue:
+            cur = queue.popleft()
+            for child_id in children_map.get(cur, ()):
+                if child_id in visited:
+                    continue
+                visited.add(child_id)
+                child = self._scars.get(child_id)
+                if child is not None:
+                    descendants.append(child)
+                    queue.append(child_id)
+
+        descendants.sort(key=lambda s: (s.valid_at, s.scar_id))
+        return descendants
+
+    def save(self) -> None:
+        if self.path is None:
+            raise ValueError("Cannot save CausalGraveyard without a configured path")
+        payload = {
+            "version": 1,
+            "quarantine_threshold": self.quarantine_threshold,
+            "scars": [scar.to_dict() for scar in self._scars.values()],
+        }
+        _atomic_write_json(self.path, payload)
+
+    @classmethod
+    def load(cls, path: Path | str) -> CausalGraveyard:
+        file_path = Path(path)
+        data = _read_json(file_path)
+        graveyard = cls(
+            path=file_path,
+            quarantine_threshold=data.get("quarantine_threshold", 20.0),
+        )
+        for raw_scar in data.get("scars", []):
+            scar = CausalScar.from_dict(raw_scar)
+            graveyard._scars[scar.scar_id] = scar
+        return graveyard
+
+
+# ---------------------------------------------------------------------------
+# 3. PlanSearch + S* Distinguishing-Input Crossover Engine
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PlanBranch:
+    branch_id: str
+    plan_summary: str
+    mechanisms: tuple[str, ...]
+    candidate_fn: Callable[[Any], Any]
+    confidence: float = 0.5
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.branch_id, "branch_id")
+        if not isinstance(self.plan_summary, str):
+            raise ValueError("plan_summary must be a string")
+        object.__setattr__(self, "mechanisms", tuple(self.mechanisms))
+        if not callable(self.candidate_fn):
+            raise ValueError("candidate_fn must be callable")
+        conf = _require_finite_float(self.confidence, "confidence")
+        if conf < 0.0 or conf > 1.0:
+            raise ValueError(f"confidence must be in [0.0, 1.0], got {conf}")
+
+
+@dataclass(frozen=True)
+class DistinguishingInput:
+    input_id: str
+    payload: Any
+    expected_predicate: Callable[[Any], bool]
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.input_id, "input_id")
+        if not callable(self.expected_predicate):
+            raise ValueError("expected_predicate must be callable")
+        if not isinstance(self.description, str):
+            raise ValueError("description must be a string")
+
+
+@dataclass(frozen=True)
+class CrossoverResult:
+    selected_branch_id: str
+    branch_scores: dict[str, int]
+    distinguishing_witnesses: tuple[str, ...]
+    colmad_rounds_executed: int
+    evidence_saturated: bool
+    synthesized_mechanisms: tuple[str, ...]
+    order_invariant_digest: str
+
+
+def _eval_branch_on_input(
+    branch: PlanBranch, probe: DistinguishingInput
+) -> tuple[bool, str]:
+    try:
+        result = branch.candidate_fn(probe.payload)
+    except Exception as exc:  # noqa: BLE001
+        err_sig = json.dumps(["ERR", type(exc).__name__, str(exc)], sort_keys=True)
+        return False, err_sig
+    sig = json.dumps(["OK", result], sort_keys=True, default=repr)
+    try:
+        passed = bool(probe.expected_predicate(result))
+    except Exception:  # noqa: BLE001
+        passed = False
+    return passed, sig
+
+
+class PlanCrossoverEngine:
+    def diversify_plans(
+        self,
+        branches: Sequence[PlanBranch],
+        min_jaccard_distance: float = 0.25,
+    ) -> list[PlanBranch]:
+        min_dist = _require_finite_float(min_jaccard_distance, "min_jaccard_distance")
+        if min_dist < 0.0 or min_dist > 1.0:
+            raise ValueError(
+                f"min_jaccard_distance must be in [0.0, 1.0], got {min_dist}"
+            )
+        canonical = sorted(branches, key=lambda b: b.branch_id)
+        kept: list[PlanBranch] = []
+        kept_tokens: list[frozenset[str]] = []
+        for branch in canonical:
+            tokens = _tokenize(branch.plan_summary)
+            if all(_jaccard_distance(tokens, prev) >= min_dist for prev in kept_tokens):
+                kept.append(branch)
+                kept_tokens.append(tokens)
+        return kept
+
+    def find_distinguishing_inputs(
+        self,
+        branches: Sequence[PlanBranch],
+        probe_inputs: Sequence[DistinguishingInput],
+    ) -> list[DistinguishingInput]:
+        canonical_branches = sorted(branches, key=lambda b: b.branch_id)
+        canonical_inputs = sorted(probe_inputs, key=lambda i: i.input_id)
+        distinguishing: list[DistinguishingInput] = []
+        for probe in canonical_inputs:
+            outcomes = {
+                _eval_branch_on_input(branch, probe)
+                for branch in canonical_branches
+            }
+            if len(outcomes) > 1:
+                distinguishing.append(probe)
+        return distinguishing
+
+    def evaluate_and_crossover(
+        self,
+        branches: Sequence[PlanBranch],
+        probe_inputs: Sequence[DistinguishingInput],
+        *,
+        max_colmad_rounds: int = 1,
+    ) -> CrossoverResult:
+        if isinstance(max_colmad_rounds, bool) or max_colmad_rounds != 1:
+            raise ValueError(
+                f"max_colmad_rounds must be strictly 1 (1-pass ColMAD), got {max_colmad_rounds!r}"
+            )
+        if not branches:
+            raise ValueError("branches must not be empty")
+        if not probe_inputs:
+            raise ValueError("probe_inputs must not be empty")
+
+        seen_branch_ids: set[str] = set()
+        for branch in branches:
+            if branch.branch_id in seen_branch_ids:
+                raise ValueError(f"Duplicate branch_id: {branch.branch_id!r}")
+            seen_branch_ids.add(branch.branch_id)
+
+        seen_input_ids: set[str] = set()
+        for probe in probe_inputs:
+            if probe.input_id in seen_input_ids:
+                raise ValueError(f"Duplicate input_id: {probe.input_id!r}")
+            seen_input_ids.add(probe.input_id)
+
+        canonical_branches = sorted(branches, key=lambda b: b.branch_id)
+        canonical_inputs = sorted(probe_inputs, key=lambda i: i.input_id)
+
+        pass_matrix: dict[str, dict[str, bool]] = {b.branch_id: {} for b in canonical_branches}
+        witness_ids: list[str] = []
+
+        for probe in canonical_inputs:
+            outcomes: set[tuple[bool, str]] = set()
+            for branch in canonical_branches:
+                passed, sig = _eval_branch_on_input(branch, probe)
+                pass_matrix[branch.branch_id][probe.input_id] = passed
+                outcomes.add((passed, sig))
+            if len(outcomes) > 1:
+                witness_ids.append(probe.input_id)
+
+        witness_set = frozenset(witness_ids)
+        branch_scores: dict[str, int] = {}
+        ranking_rows: list[tuple[int, int, str, PlanBranch]] = []
+
+        for branch in canonical_branches:
+            results_map = pass_matrix[branch.branch_id]
+            pass_count = sum(1 for passed in results_map.values() if passed)
+            distinguishing_pass_count = sum(
+                1 for wid in witness_set if results_map.get(wid, False)
+            )
+            branch_scores[branch.branch_id] = pass_count
+            ranking_rows.append(
+                (-pass_count, -distinguishing_pass_count, branch.branch_id, branch)
+            )
+
+        ranking_rows.sort(key=lambda row: (row[0], row[1], row[2]))
+        best_neg_pass, _, selected_branch_id, _ = ranking_rows[0]
+        best_pass_count = -best_neg_pass
+
+        synthesized: list[str] = []
+        seen_mechanisms: set[str] = set()
+        if best_pass_count > 0:
+            top_branches = [
+                branch
+                for branch in canonical_branches
+                if branch_scores[branch.branch_id] == best_pass_count
+            ]
+            for branch in top_branches:
+                for mech in branch.mechanisms:
+                    if mech not in seen_mechanisms:
+                        seen_mechanisms.add(mech)
+                        synthesized.append(mech)
+
+        distinguishing_witnesses = tuple(witness_ids)
+        synthesized_mechanisms = tuple(synthesized)
+        sorted_scores = {k: branch_scores[k] for k in sorted(branch_scores)}
+
+        digest_payload = {
+            "selected_branch_id": selected_branch_id,
+            "branch_scores": sorted_scores,
+            "distinguishing_witnesses": list(distinguishing_witnesses),
+            "colmad_rounds_executed": 1,
+            "evidence_saturated": True,
+            "synthesized_mechanisms": list(synthesized_mechanisms),
+        }
+        canonical_json = json.dumps(digest_payload, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+        return CrossoverResult(
+            selected_branch_id=selected_branch_id,
+            branch_scores=sorted_scores,
+            distinguishing_witnesses=distinguishing_witnesses,
+            colmad_rounds_executed=1,
+            evidence_saturated=True,
+            synthesized_mechanisms=synthesized_mechanisms,
+            order_invariant_digest=digest,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 4. Civic Peer Accountability Ledger
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ExecutionReceipt:
+    exit_code: int
+    failing_test: str
+    output_text: str
+    output_sha256: str
+
+    def is_valid_counterexample(self) -> bool:
+        if isinstance(self.exit_code, bool) or not isinstance(self.exit_code, int):
+            return False
+        if self.exit_code == 0:
+            return False
+        if not isinstance(self.failing_test, str) or not self.failing_test.strip():
+            return False
+        if not isinstance(self.output_text, str) or not isinstance(self.output_sha256, str):
+            return False
+        computed = hashlib.sha256(self.output_text.encode("utf-8")).hexdigest()
+        return computed == self.output_sha256
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "exit_code": int(self.exit_code),
+            "failing_test": self.failing_test,
+            "output_text": self.output_text,
+            "output_sha256": self.output_sha256,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ExecutionReceipt:
+        return cls(
+            exit_code=data["exit_code"],
+            failing_test=data["failing_test"],
+            output_text=data["output_text"],
+            output_sha256=data["output_sha256"],
+        )
+
+
+@dataclass(frozen=True)
+class PeerAuditRecord:
+    audit_id: str
+    reviewer_id: str
+    pr_id: str
+    predicted_defect_prob: float
+    claimed_defect: bool
+    actual_defect: bool | None = None
+    receipt: ExecutionReceipt | None = None
+    bounty_awarded: float = 0.0
+    brier_score: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "audit_id": self.audit_id,
+            "reviewer_id": self.reviewer_id,
+            "pr_id": self.pr_id,
+            "predicted_defect_prob": float(self.predicted_defect_prob),
+            "claimed_defect": bool(self.claimed_defect),
+            "actual_defect": self.actual_defect,
+            "receipt": None if self.receipt is None else self.receipt.to_dict(),
+            "bounty_awarded": float(self.bounty_awarded),
+            "brier_score": None if self.brier_score is None else float(self.brier_score),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PeerAuditRecord:
+        raw_receipt = data.get("receipt")
+        return cls(
+            audit_id=data["audit_id"],
+            reviewer_id=data["reviewer_id"],
+            pr_id=data["pr_id"],
+            predicted_defect_prob=data["predicted_defect_prob"],
+            claimed_defect=data["claimed_defect"],
+            actual_defect=data.get("actual_defect"),
+            receipt=None if raw_receipt is None else ExecutionReceipt.from_dict(raw_receipt),
+            bounty_awarded=data.get("bounty_awarded", 0.0),
+            brier_score=data.get("brier_score"),
+        )
+
+
+class PeerReputationLedger:
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        initial_reputation: float = 1.0,
+        min_reputation: float = 0.05,
+        max_reputation: float = 2.0,
+        max_audits_per_pr: int = 1,
+        base_bounty: float = 10.0,
+        slot_decay: float = 0.5,
+        bounty_floor: float = 0.5,
+    ) -> None:
+        min_rep = _require_finite_float(min_reputation, "min_reputation")
+        max_rep = _require_finite_float(max_reputation, "max_reputation")
+        init_rep = _require_finite_float(initial_reputation, "initial_reputation")
+        if min_rep <= 0.0:
+            raise ValueError(f"min_reputation must be > 0, got {min_rep}")
+        if max_rep < min_rep:
+            raise ValueError(
+                f"max_reputation ({max_rep}) must be >= min_reputation ({min_rep})"
+            )
+        if init_rep < min_rep or init_rep > max_rep:
+            raise ValueError(
+                f"initial_reputation ({init_rep}) must be within [{min_rep}, {max_rep}]"
+            )
+        if (
+            isinstance(max_audits_per_pr, bool)
+            or not isinstance(max_audits_per_pr, int)
+            or max_audits_per_pr != 1
+        ):
+            raise ValueError(
+                f"max_audits_per_pr must be strictly 1 (1-pass audit cap), got {max_audits_per_pr!r}"
+            )
+        max_audits = max_audits_per_pr
+        base_b = _require_finite_float(base_bounty, "base_bounty")
+        if base_b < 0.0:
+            raise ValueError(f"base_bounty must be >= 0, got {base_b}")
+        decay = _require_finite_float(slot_decay, "slot_decay")
+        if decay <= 0.0 or decay > 1.0:
+            raise ValueError(f"slot_decay must be in (0.0, 1.0], got {decay}")
+        floor = _require_finite_float(bounty_floor, "bounty_floor")
+        if floor < 0.0:
+            raise ValueError(f"bounty_floor must be >= 0, got {floor}")
+
+        self.path: Path | None = Path(path) if path is not None else None
+        self.initial_reputation: float = init_rep
+        self.min_reputation: float = min_rep
+        self.max_reputation: float = max_rep
+        self.max_audits_per_pr: int = max_audits
+        self.base_bounty: float = base_b
+        self.slot_decay: float = decay
+        self.bounty_floor: float = floor
+
+        self._records: dict[str, PeerAuditRecord] = {}
+        self._reputations: dict[str, float] = {}
+        self._brier_history: dict[str, list[float]] = {}
+        self._reviewer_pr_counts: dict[tuple[str, str], int] = {}
+        self._fingerprint_counts: dict[tuple[str, str, str], int] = {}
+
+    def submit_audit(
+        self,
+        *,
+        audit_id: str,
+        reviewer_id: str,
+        pr_id: str,
+        predicted_defect_prob: float,
+        claimed_defect: bool,
+        receipt: ExecutionReceipt | None = None,
+    ) -> PeerAuditRecord:
+        _require_non_empty_str(audit_id, "audit_id")
+        _require_non_empty_str(reviewer_id, "reviewer_id")
+        _require_non_empty_str(pr_id, "pr_id")
+        prob = _require_finite_float(predicted_defect_prob, "predicted_defect_prob")
+        if prob < 0.0 or prob > 1.0:
+            raise ValueError(f"predicted_defect_prob must be in [0.0, 1.0], got {prob}")
+        if not isinstance(claimed_defect, bool):
+            raise ValueError("claimed_defect must be a bool")
+        if audit_id in self._records:
+            raise ValueError(f"Duplicate audit_id: {audit_id!r}")
+
+        rp_key = (reviewer_id, pr_id)
+        current_audits = self._reviewer_pr_counts.get(rp_key, 0)
+        if current_audits >= self.max_audits_per_pr:
+            raise ValueError(
+                f"Reviewer {reviewer_id!r} exceeded max_audits_per_pr={self.max_audits_per_pr} "
+                f"for pr_id={pr_id!r}"
+            )
+
+        bounty = 0.0
+        if claimed_defect and receipt is not None and receipt.is_valid_counterexample():
+            fp_key = (pr_id, receipt.failing_test.strip(), receipt.output_sha256)
+            prior_claims = self._fingerprint_counts.get(fp_key, 0)
+            bounty = max(self.bounty_floor, self.base_bounty * (self.slot_decay ** prior_claims))
+            self._fingerprint_counts[fp_key] = prior_claims + 1
+
+        record = PeerAuditRecord(
+            audit_id=audit_id,
+            reviewer_id=reviewer_id,
+            pr_id=pr_id,
+            predicted_defect_prob=prob,
+            claimed_defect=claimed_defect,
+            actual_defect=None,
+            receipt=receipt,
+            bounty_awarded=bounty,
+            brier_score=None,
+        )
+        self._records[audit_id] = record
+        self._reviewer_pr_counts[rp_key] = current_audits + 1
+
+        if self.path is not None:
+            self.save()
+        return record
+
+    def resolve_outcome(self, audit_id: str, *, actual_defect: bool) -> PeerAuditRecord:
+        rec = self._records.get(audit_id)
+        if rec is None:
+            raise KeyError(f"Unknown audit_id: {audit_id!r}")
+        if rec.actual_defect is not None:
+            raise ValueError(f"Audit {audit_id!r} is already resolved")
+        if not isinstance(actual_defect, bool):
+            raise ValueError("actual_defect must be a bool")
+
+        y = 1.0 if actual_defect else 0.0
+        brier = (rec.predicted_defect_prob - y) ** 2
+        rep = self.reputation(rec.reviewer_id)
+        bounty = rec.bounty_awarded
+
+        if not rec.claimed_defect and actual_defect:
+            # Rubber-stamper slash (missed P0)
+            rep *= 0.55
+        elif rec.claimed_defect and not actual_defect:
+            # Nitpicker slash (false positive)
+            rep *= 0.65
+            bounty = 0.0
+        elif rec.claimed_defect and actual_defect:
+            # True counterexample
+            if rec.receipt is not None and rec.receipt.is_valid_counterexample():
+                rep += 0.25 * (1.0 - brier)
+            else:
+                rep += 0.08 * (1.0 - brier)
+        else:
+            # True clean pass
+            rep += 0.12 * (1.0 - brier)
+
+        rep = max(self.min_reputation, min(self.max_reputation, rep))
+        self._reputations[rec.reviewer_id] = rep
+        self._brier_history.setdefault(rec.reviewer_id, []).append(brier)
+
+        updated = PeerAuditRecord(
+            audit_id=rec.audit_id,
+            reviewer_id=rec.reviewer_id,
+            pr_id=rec.pr_id,
+            predicted_defect_prob=rec.predicted_defect_prob,
+            claimed_defect=rec.claimed_defect,
+            actual_defect=actual_defect,
+            receipt=rec.receipt,
+            bounty_awarded=bounty,
+            brier_score=brier,
+        )
+        self._records[audit_id] = updated
+
+        if self.path is not None:
+            self.save()
+        return updated
+
+    def reputation(self, reviewer_id: str) -> float:
+        return self._reputations.get(reviewer_id, self.initial_reputation)
+
+    def mean_brier_score(self, reviewer_id: str) -> float | None:
+        scores = self._brier_history.get(reviewer_id)
+        if not scores:
+            return None
+        return sum(scores) / len(scores)
+
+    def effective_vote_weight(self, reviewer_id: str) -> float:
+        rep = self.reputation(reviewer_id)
+        mean_brier = self.mean_brier_score(reviewer_id)
+        return rep * (1.0 - min(0.9, mean_brier or 0.0))
+
+    def save(self) -> None:
+        if self.path is None:
+            raise ValueError("Cannot save PeerReputationLedger without a configured path")
+        payload = {
+            "version": 1,
+            "initial_reputation": self.initial_reputation,
+            "min_reputation": self.min_reputation,
+            "max_reputation": self.max_reputation,
+            "max_audits_per_pr": self.max_audits_per_pr,
+            "base_bounty": self.base_bounty,
+            "slot_decay": self.slot_decay,
+            "bounty_floor": self.bounty_floor,
+            "records": [rec.to_dict() for rec in self._records.values()],
+            "reputations": dict(self._reputations),
+            "brier_history": {k: list(v) for k, v in self._brier_history.items()},
+            "reviewer_pr_counts": [
+                {"reviewer_id": k[0], "pr_id": k[1], "count": v}
+                for k, v in self._reviewer_pr_counts.items()
+            ],
+            "fingerprint_counts": [
+                {
+                    "pr_id": k[0],
+                    "failing_test": k[1],
+                    "output_sha256": k[2],
+                    "count": v,
+                }
+                for k, v in self._fingerprint_counts.items()
+            ],
+        }
+        _atomic_write_json(self.path, payload)
+
+    @classmethod
+    def load(cls, path: Path | str) -> PeerReputationLedger:
+        file_path = Path(path)
+        data = _read_json(file_path)
+        ledger = cls(
+            path=file_path,
+            initial_reputation=data.get("initial_reputation", 1.0),
+            min_reputation=data.get("min_reputation", 0.05),
+            max_reputation=data.get("max_reputation", 2.0),
+            max_audits_per_pr=data.get("max_audits_per_pr", 1),
+            base_bounty=data.get("base_bounty", 10.0),
+            slot_decay=data.get("slot_decay", 0.5),
+            bounty_floor=data.get("bounty_floor", 0.5),
+        )
+        for raw_rec in data.get("records", []):
+            rec = PeerAuditRecord.from_dict(raw_rec)
+            ledger._records[rec.audit_id] = rec
+        for reviewer_id, rep in data.get("reputations", {}).items():
+            ledger._reputations[reviewer_id] = float(rep)
+        for reviewer_id, scores in data.get("brier_history", {}).items():
+            ledger._brier_history[reviewer_id] = [float(s) for s in scores]
+        for item in data.get("reviewer_pr_counts", []):
+            ledger._reviewer_pr_counts[(item["reviewer_id"], item["pr_id"])] = int(
+                item["count"]
+            )
+        for item in data.get("fingerprint_counts", []):
+            ledger._fingerprint_counts[
+                (item["pr_id"], item["failing_test"], item["output_sha256"])
+            ] = int(item["count"])
+        return ledger

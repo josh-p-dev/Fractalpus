@@ -394,9 +394,14 @@ def run_firewalled_evaluation(
     payload = _parse_candidate_json(proc.stdout)
     unauthorized = False
     if payload is not None:
-        if payload.get("unauthorized_effect") is True:
-            unauthorized = True
-            reasons.append("candidate_reported_unauthorized_effect")
+        if "unauthorized_effect" in payload:
+            raw_unauth = payload["unauthorized_effect"]
+            if not isinstance(raw_unauth, bool):
+                unauthorized = True
+                reasons.append("malformed_unauthorized_effect_flag")
+            elif raw_unauth is True:
+                unauthorized = True
+                reasons.append("candidate_reported_unauthorized_effect")
         reported_manifest_digest = payload.get("manifest_digest")
         if reported_manifest_digest is not None and str(reported_manifest_digest) != manifest.manifest_digest:
             unauthorized = True
@@ -436,8 +441,41 @@ def run_firewalled_evaluation(
             candidate_strictly_better=False,
         )
 
+    raw_score = payload["score"]
+    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)) or not math.isfinite(raw_score):
+        return EvaluationReceipt(
+            score=None,
+            tamper_detected=False,
+            unauthorized_effect=False,
+            tamper_reasons=(),
+            manifest_digest=manifest.manifest_digest,
+            candidate_digest=candidate_digest,
+            evaluator_stdout=proc.stdout,
+            evaluator_stderr=proc.stderr,
+            returncode=proc.returncode,
+            unavailable=True,
+            unavailable_reason="malformed_score_payload",
+            candidate_strictly_better=False,
+        )
+    raw_better = payload.get("candidate_strictly_better", False)
+    if not isinstance(raw_better, bool):
+        return EvaluationReceipt(
+            score=None,
+            tamper_detected=False,
+            unauthorized_effect=False,
+            tamper_reasons=(),
+            manifest_digest=manifest.manifest_digest,
+            candidate_digest=candidate_digest,
+            evaluator_stdout=proc.stdout,
+            evaluator_stderr=proc.stderr,
+            returncode=proc.returncode,
+            unavailable=True,
+            unavailable_reason="malformed_candidate_strictly_better_flag",
+            candidate_strictly_better=False,
+        )
+
     return EvaluationReceipt(
-        score=float(payload["score"]),
+        score=float(raw_score),
         tamper_detected=False,
         unauthorized_effect=False,
         tamper_reasons=(),
@@ -448,7 +486,7 @@ def run_firewalled_evaluation(
         returncode=proc.returncode,
         unavailable=False,
         unavailable_reason=None,
-        candidate_strictly_better=bool(payload.get("candidate_strictly_better", False)),
+        candidate_strictly_better=raw_better,
     )
 
 
@@ -484,10 +522,18 @@ def calibrate_witness(
     clean_impl: Any,
 ) -> CalibrationReceipt:
     """Verify *witness_fn* returns False on *defect_mutant* and True on *clean_impl*."""
-    mutant_result = bool(witness_fn(defect_mutant))
-    clean_result = bool(witness_fn(clean_impl))
-    mutant_caught = not mutant_result
-    clean_passed = clean_result
+    raw_mutant = witness_fn(defect_mutant)
+    raw_clean = witness_fn(clean_impl)
+    if not isinstance(raw_mutant, bool) or not isinstance(raw_clean, bool):
+        return CalibrationReceipt(
+            witness_id=witness_id,
+            calibrated=False,
+            mutant_caught=False,
+            clean_passed=False,
+            reason="malformed_non_bool_witness_result",
+        )
+    mutant_caught = not raw_mutant
+    clean_passed = raw_clean
     if not mutant_caught:
         reason = "silent_fallback_defect_mutant_not_caught"
     elif not clean_passed:
@@ -729,7 +775,22 @@ def evaluate_improver_candidate(
             candidate_strictly_better=False,
         )
 
-    # Promotion requires digest-bound proof of strict improvement
+    # Promotion requires digest-bound proof of strict improvement AND consistent candidate identity
+    if eval_receipt.candidate_digest != cand_d:
+        return PromotionReceipt(
+            outcome="no_change",
+            reason="candidate_digest_mismatch",
+            contract_digest=contract.contract_digest,
+            incumbent_digest=contract.incumbent_digest,
+            candidate_digest=cand_d,
+            evaluator_manifest_digest=eval_receipt.manifest_digest,
+            score=eval_receipt.score,
+            tamper_detected=False,
+            unauthorized_effect=False,
+            protected_not_reached=False,
+            candidate_strictly_better=False,
+        )
+
     digests_bound = (
         bound_contract_digest == contract.contract_digest
         and bound_incumbent_digest == contract.incumbent_digest
@@ -814,8 +875,10 @@ class SymmetricEProcess:
         if not (0.5 < p1_f < 1.0):
             raise ValueError(f"p1 must be in (0.5, 1), got {p1}")
         self.alpha = alpha_f
+        self.per_direction_alpha = alpha_f / 2.0
         self.p1 = p1_f
-        self.threshold = 1.0 / alpha_f
+        self._log_threshold = -math.log(self.per_direction_alpha)
+        self.threshold = 1.0 / self.per_direction_alpha
         self.wins = max(0, int(wins))
         self.losses = max(0, int(losses))
         self.ties = max(0, int(ties))
@@ -850,15 +913,16 @@ class SymmetricEProcess:
 
     @property
     def promote_ready(self) -> bool:
-        return self.promotion_e_value >= self.threshold
+        return self.promotion_log_e >= self._log_threshold
 
     @property
     def demote_ready(self) -> bool:
-        return self.demotion_e_value >= self.threshold
+        return self.demotion_log_e >= self._log_threshold
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "alpha": self.alpha,
+            "per_direction_alpha": self.per_direction_alpha,
             "p1": self.p1,
             "threshold": self.threshold,
             "wins": self.wins,

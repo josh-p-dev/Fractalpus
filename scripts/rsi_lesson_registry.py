@@ -15,25 +15,25 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-try:
-    from fractalpus.eval_firewall import (
-        RuleEval,
-        SymmetricEProcess,
-        loo_mdl_prune,
-    )
-except ModuleNotFoundError:
-    import importlib.util as _importlib_util
 
-    _ef_path = Path(__file__).resolve().parent.parent / "fractalpus" / "eval_firewall.py"
-    _ef_spec = _importlib_util.spec_from_file_location("_fractalpus_eval_firewall", _ef_path)
-    if _ef_spec is None or _ef_spec.loader is None:
-        raise
-    _ef_mod = _importlib_util.module_from_spec(_ef_spec)
-    sys.modules[_ef_spec.name] = _ef_mod
-    _ef_spec.loader.exec_module(_ef_mod)
-    RuleEval = _ef_mod.RuleEval
-    SymmetricEProcess = _ef_mod.SymmetricEProcess
-    loo_mdl_prune = _ef_mod.loo_mdl_prune
+def _load_eval_firewall() -> Any:
+    """Lazily import ``fractalpus.eval_firewall`` with local file fallback."""
+    try:
+        from fractalpus import eval_firewall as _ef
+        return _ef
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("fractalpus", "fractalpus.eval_firewall"):
+            raise
+        import importlib.util as _importlib_util
+
+        _ef_path = Path(__file__).resolve().parent.parent / "fractalpus" / "eval_firewall.py"
+        _ef_spec = _importlib_util.spec_from_file_location("_fractalpus_eval_firewall", _ef_path)
+        if _ef_spec is None or _ef_spec.loader is None:
+            raise
+        _ef_mod = _importlib_util.module_from_spec(_ef_spec)
+        sys.modules[_ef_spec.name] = _ef_mod
+        _ef_spec.loader.exec_module(_ef_mod)
+        return _ef_mod
 
 SCHEMA_VERSION = "1.0"
 RETAINED_PRINCIPLE_ID = "principle_v1_abstract_caution"
@@ -185,58 +185,113 @@ def update_symmetric_sequential_evidence(
     p1: float = DEFAULT_E_PROCESS_P1,
 ) -> dict[str, Any]:
     """Update both demotion (existing fields) and promotion e-process evidence in place."""
+    ef = _load_eval_firewall()
     alpha = float(seq.get("demotion_alpha", DEFAULT_DEMOTION_ALPHA))
-    eproc = SymmetricEProcess(
+    prev_wins = max(0, int(seq.get("wins", 0)))
+    prev_losses = max(0, int(seq.get("losses", 0)))
+    prev_ties = max(0, int(seq.get("ties", 0)))
+    prev_demo_log = float(seq.get("log_e_value", 0.0))
+
+    if "promotion_log_e_value" in seq and seq["promotion_log_e_value"] is not None:
+        prev_promo_log = float(seq["promotion_log_e_value"])
+    else:
+        hist_p1 = float(seq.get("e_process_p1", p1))
+        expected_demo_log = (
+            prev_losses * math.log(2.0 * hist_p1)
+            + prev_wins * math.log(2.0 * (1.0 - hist_p1))
+        )
+        if not math.isclose(prev_demo_log, expected_demo_log, rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(
+                f"Ambiguous legacy sequential evidence history: log_e_value={prev_demo_log} "
+                f"does not match reconstructed {expected_demo_log} for wins={prev_wins}, losses={prev_losses}, p1={hist_p1}"
+            )
+        prev_promo_log = (
+            prev_wins * math.log(2.0 * hist_p1)
+            + prev_losses * math.log(2.0 * (1.0 - hist_p1))
+        )
+
+    eproc = ef.SymmetricEProcess(
         alpha=alpha,
         p1=p1,
-        wins=int(seq.get("wins", 0)),
-        losses=int(seq.get("losses", 0)),
-        ties=int(seq.get("ties", 0)),
-        promotion_log_e=float(seq.get("promotion_log_e_value", 0.0)),
-        demotion_log_e=float(seq.get("log_e_value", 0.0)),
+        wins=prev_wins,
+        losses=prev_losses,
+        ties=prev_ties,
+        promotion_log_e=prev_promo_log,
+        demotion_log_e=prev_demo_log,
     )
     eproc.update(wins=wins, losses=losses, ties=ties)
     seq["live_receipt_count"] = int(seq.get("live_receipt_count", 0)) + 1
     seq["wins"] = eproc.wins
     seq["losses"] = eproc.losses
     seq["ties"] = eproc.ties
+    seq["e_process_p1"] = eproc.p1
     seq["log_e_value"] = eproc.demotion_log_e
     seq["e_value"] = eproc.demotion_e_value
     seq["promotion_log_e_value"] = eproc.promotion_log_e
     seq["promotion_e_value"] = eproc.promotion_e_value
     seq["promotion_threshold"] = eproc.threshold
     seq["promote_ready"] = eproc.promote_ready
+    seq["demote_ready"] = eproc.demote_ready
     return seq
 
 
 def prune_registry_rules_mdl(
     registry: dict[str, Any],
     full_loss: float,
-    rule_evals: list[dict[str, Any]] | list[RuleEval],
+    rule_evals: list[dict[str, Any]] | list[Any],
     lambda_tokens: float = 0.001,
 ) -> list[dict[str, Any]]:
-    """Run LOO + MDL pruning via ``eval_firewall.loo_mdl_prune`` and quarantine net-negative rules."""
+    """Run LOO + MDL pruning via ``eval_firewall.loo_mdl_prune`` with lifecycle invariants."""
+    ef = _load_eval_firewall()
     eval_objs = [
-        r if isinstance(r, RuleEval) else RuleEval(
+        r if isinstance(r, ef.RuleEval) else ef.RuleEval(
             rule_id=str(r["rule_id"]),
             tokens=int(r["tokens"]),
             loss_without_rule=float(r["loss_without_rule"]),
         )
         for r in rule_evals
     ]
-    decisions = loo_mdl_prune(full_loss=full_loss, rules=eval_objs, lambda_tokens=lambda_tokens)
+    decisions = ef.loo_mdl_prune(full_loss=full_loss, rules=eval_objs, lambda_tokens=lambda_tokens)
     lessons = registry.get("lessons", {})
+    history = registry.setdefault("history", [])
     quarantined_any = False
+    out_decisions: list[dict[str, Any]] = []
     for decision in decisions:
+        d_dict = decision.to_dict()
+        if decision.rule_id == INCUMBENT_LESSON_ID and decision.action == "quarantine":
+            d_dict["action"] = "keep"
+            d_dict["reason"] = "protected_incumbent"
+            out_decisions.append(d_dict)
+            continue
         if decision.action == "quarantine" and decision.rule_id in lessons:
             entry = lessons[decision.rule_id]
+            if entry.get("status") == "quarantined":
+                d_dict["action"] = "already_quarantined"
+                d_dict["reason"] = "idempotent_skip"
+                out_decisions.append(d_dict)
+                continue
+            new_rev = int(registry.get("policy_revision", 1)) + 1
+            registry["policy_revision"] = new_rev
+            new_epoch = int(entry.get("verdict_epoch", 0)) + 1
             entry["status"] = "quarantined"
             entry["eval_only_archived"] = True
             entry["exclusion_reason"] = "loo_mdl_prune"
+            entry["policy_revision"] = new_rev
+            entry["verdict_epoch"] = new_epoch
+            history.append(
+                {
+                    "lesson_id": decision.rule_id,
+                    "action": "quarantine",
+                    "reason": "loo_mdl_prune",
+                    "policy_revision": new_rev,
+                    "verdict_epoch": new_epoch,
+                    "marginal_delta": decision.marginal_delta,
+                }
+            )
             quarantined_any = True
-    if quarantined_any:
-        registry["policy_revision"] = int(registry.get("policy_revision", 1)) + 1
-    return [d.to_dict() for d in decisions]
+        out_decisions.append(d_dict)
+    _ = quarantined_any
+    return out_decisions
 
 
 def _extract_paired_counts(data: dict[str, Any]) -> tuple[int, int, int] | None:

@@ -36,11 +36,13 @@ the Python 3.10+ standard library.
 ## 3. Statistical Gates & LOO/MDL Rule Pruning
 
 - **`SymmetricEProcess`:**
-  Anytime-valid sequential e-process for both promotion and demotion (`alpha = 0.05`,
-  `p1 = 0.75`, threshold `1 / alpha = 20.0`). Under `H0: p = 0.5`, each discordant observation
-  has expected likelihood ratio `1.0`, guaranteeing `P(exists t: E_t >= 1/alpha) <= alpha` by
-  Ville's inequality under arbitrary sequential peeking. Uses log-space accumulation clamped at
-  `exp(700.0)`.
+  Anytime-valid sequential e-process for both promotion and demotion allocating
+  `per_direction_alpha = alpha / 2.0` (so `threshold = 2 / alpha = 40.0` at `alpha = 0.05`).
+  Under `H0: p = 0.5`, each discordant observation has expected likelihood ratio `1.0`,
+  guaranteeing joint either-direction `P(exists t: promo_E_t >= 2/alpha or demo_E_t >= 2/alpha) <= alpha`
+  by Ville's inequality + union bound under arbitrary sequential peeking. Readiness compares
+  `log_e >= -math.log(per_direction_alpha)` directly; `math.exp(min(log_e, 700.0))` is strictly
+  for float display.
 - **`exact_mcnemar_test(wins, losses)`:**
   Exact two-sided binomial p-value on discordant pairs with `math.lgamma` overflow safety for
   `wins + losses > 1000`.

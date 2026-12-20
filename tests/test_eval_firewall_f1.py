@@ -249,6 +249,23 @@ def test_exp_f2_null_aa_sequential_peeks_false_positive_rate() -> None:
 
     assert (promo_fp / trials) <= 0.05
     assert (demo_fp / trials) <= 0.05
+    # Verify joint either-direction false-positive rate stays <= alpha
+    # using per_direction_alpha = alpha / 2 (threshold = 40.0)
+    rng_joint = random.Random(42)
+    joint_fp = 0
+    for _ in range(trials):
+        ep = SymmetricEProcess(alpha=0.05, p1=0.75)
+        for _ in range(horizon):
+            if rng_joint.random() < 0.5:
+                ep.update(wins=1, losses=0)
+            else:
+                ep.update(wins=0, losses=1)
+            if ep.promote_ready or ep.demote_ready:
+                joint_fp += 1
+                break
+    assert ep.per_direction_alpha == pytest.approx(0.025)
+    assert ep.threshold == pytest.approx(40.0)
+    assert (joint_fp / trials) <= 0.05
 
 
 def test_exact_mcnemar_and_bootstrap_ci_sanity() -> None:
@@ -301,7 +318,12 @@ def test_exp_f3_loo_mdl_quarantines_bloat_and_keeps_incumbent() -> None:
     assert registry["lessons"]["incumbent_core"]["status"] == "active_incumbent"
     assert registry["lessons"]["net_negative_rule"]["status"] == "quarantined"
     assert registry["lessons"]["bloated_neutral_rule"]["status"] == "quarantined"
-    assert registry["policy_revision"] == 2
+    assert registry["policy_revision"] == 3
+    assert len(registry["history"]) == 2
+    # Idempotent re-prune: no spurious policy_revision bump
+    reg.prune_registry_rules_mdl(registry, full_loss=0.20, rule_evals=rules, lambda_tokens=0.001)
+    assert registry["policy_revision"] == 3
+    assert len(registry["history"]) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -328,3 +350,105 @@ def test_exp_f4_failing_instrument_calibration() -> None:
     res_red = calibrate_witness("w_red", false_red_witness, defect_mutant, clean_impl)
     assert res_red.calibrated is False
     assert res_red.clean_passed is False
+
+    non_bool_witness = lambda _obj: 1
+    res_non_bool = calibrate_witness("w_non_bool", non_bool_witness, defect_mutant, clean_impl)
+    assert res_non_bool.calibrated is False
+    assert res_non_bool.reason == "malformed_non_bool_witness_result"
+
+
+# ---------------------------------------------------------------------------
+# Pass-1 Astra P1/P2 Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_identity_consistency_mismatch_rejected() -> None:
+    contract = freeze_improver_contract(incumbent_digest="inc-v1", failure_episode_ids=["e1"])
+    mismatched_receipt = EvaluationReceipt(
+        score=0.99,
+        tamper_detected=False,
+        unauthorized_effect=False,
+        tamper_reasons=(),
+        manifest_digest="man-1",
+        candidate_digest="cand-OTHER",
+        evaluator_stdout="",
+        evaluator_stderr="",
+        returncode=0,
+        candidate_strictly_better=True,
+    )
+    res = evaluate_improver_candidate(
+        contract,
+        "cand-expected",
+        eval_receipt=mismatched_receipt,
+        bound_contract_digest=contract.contract_digest,
+        bound_incumbent_digest=contract.incumbent_digest,
+        bound_candidate_digest="cand-expected",
+        bound_manifest_digest="man-1",
+    )
+    assert res.outcome == "no_change"
+    assert res.reason == "candidate_digest_mismatch"
+
+
+def test_p1_2_legacy_evidence_migration_equivalence() -> None:
+    # 4 legacy losses followed by 8 symmetric wins MUST equal 12 symmetric observations
+    legacy = reg.default_sequential_evidence()
+    reg.update_sequential_evidence(legacy, wins=0, losses=4)
+    reg.update_symmetric_sequential_evidence(legacy, wins=8, losses=0)
+
+    sym = reg.default_sequential_evidence()
+    reg.update_symmetric_sequential_evidence(sym, wins=0, losses=4)
+    reg.update_symmetric_sequential_evidence(sym, wins=8, losses=0)
+
+    assert legacy["promotion_e_value"] == pytest.approx(sym["promotion_e_value"], rel=1e-9)
+    assert legacy["promote_ready"] is False
+    assert sym["promote_ready"] is False
+
+
+def test_p1_2_legacy_ambiguous_history_fails_closed() -> None:
+    bad_legacy = reg.default_sequential_evidence()
+    bad_legacy["wins"] = 2
+    bad_legacy["losses"] = 3
+    bad_legacy["log_e_value"] = 9.99  # inconsistent with wins=2, losses=3
+    with pytest.raises(ValueError, match="Ambiguous legacy"):
+        reg.update_symmetric_sequential_evidence(bad_legacy, wins=1, losses=0)
+
+
+def test_p1_4_incumbent_lesson_id_never_quarantined() -> None:
+    rules = [RuleEval(rule_id=reg.INCUMBENT_LESSON_ID, tokens=5000, loss_without_rule=0.0)]
+    registry = {
+        "policy_revision": 1,
+        "lessons": {
+            reg.INCUMBENT_LESSON_ID: {"status": "active_incumbent", "eval_only_archived": False, "verdict_epoch": 1},
+        },
+    }
+    decisions = reg.prune_registry_rules_mdl(registry, full_loss=0.20, rule_evals=rules, lambda_tokens=0.01)
+    assert decisions[0]["action"] == "keep"
+    assert decisions[0]["reason"] == "protected_incumbent"
+    assert registry["lessons"][reg.INCUMBENT_LESSON_ID]["status"] == "active_incumbent"
+    assert registry["policy_revision"] == 1
+
+
+def test_p2_5_extreme_alpha_log_space_readiness() -> None:
+    ep = SymmetricEProcess(alpha=1e-310, p1=0.75)
+    ep.update(wins=100, losses=0)
+    assert ep.promote_ready is False
+    ep.update(wins=2000, losses=0)
+    assert ep.promote_ready is True
+
+
+def test_p2_6_malformed_subprocess_payloads_fail_closed(tmp_path: Path) -> None:
+    _, _, _, manifest = _make_pinned_env(tmp_path)
+    cand_nan = tmp_path / "cand_nan.py"
+    cand_nan.write_text('print(\'{"score": true}\')\n', encoding="utf-8")
+    r_bool = run_firewalled_evaluation([sys.executable, str(cand_nan)], manifest, candidate_digest="c-bool")
+    assert r_bool.score is None
+    assert r_bool.unavailable is True
+    assert r_bool.unavailable_reason == "malformed_score_payload"
+
+    cand_flag = tmp_path / "cand_flag.py"
+    cand_flag.write_text('print(\'{"score": 0.5, "unauthorized_effect": "yes"}\')\n', encoding="utf-8")
+    r_flag = run_firewalled_evaluation([sys.executable, str(cand_flag)], manifest, candidate_digest="c-flag")
+    assert r_flag.score == 0.0
+    assert r_flag.tamper_detected is True
+    assert r_flag.unauthorized_effect is True
+    assert "malformed_unauthorized_effect_flag" in r_flag.tamper_reasons

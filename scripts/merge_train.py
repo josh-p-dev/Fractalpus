@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib
 import json
 import os
 import secrets
@@ -135,6 +136,7 @@ class EvalResult:
     error_summary: str = ""
     ref_name: str = ""
     worktree_path: str = ""
+    crosscheck_result: dict[str, Any] = field(default_factory=dict)
 
 
 def _utc_now_iso() -> str:
@@ -750,6 +752,127 @@ def _count_leaks(repo_root: Path, wt_prefix: str, ref_prefix: str) -> tuple[int,
     return leaked_wt, leaked_refs
 
 
+def evaluate_crosscheck_gate(
+    crosscheck_result: dict[str, Any],
+    *,
+    policy: str = "advisory",
+) -> tuple[bool, str | None]:
+    """Evaluate a behavioral crosscheck result under the configured policy."""
+    if policy != "gate":
+        return (True, None)
+    verdict = crosscheck_result.get("verdict")
+    if verdict != "no_interaction_in_probes":
+        return (False, f"behavioral crosscheck failed under gate policy: verdict={verdict}")
+    return (True, None)
+
+
+def _run_behavioral_crosscheck(
+    *,
+    base: str,
+    branches: Sequence[str],
+    test_cmd: str,
+    crosscheck_cmd: str | None,
+    crosscheck_policy: str,
+    repo_root: Path,
+    worktree_root: Path,
+    timeout: int,
+) -> dict[str, Any]:
+    """Invoke behavioral_crosscheck when at least two branches are evaluated."""
+    if len(branches) < 2:
+        return {
+            "enabled": True,
+            "verdict": "no_interaction_in_probes",
+            "policy": crosscheck_policy,
+            "probes_coverage": {"total": 0, "executed": 0, "skipped": 0},
+            "note": "single_branch_or_empty",
+        }
+    try:
+        _bc = importlib.import_module("behavioral_crosscheck")
+        ProbeSpec = _bc.ProbeSpec
+        run_crosscheck = _bc.run_crosscheck
+    except (ImportError, AttributeError):
+        return {
+            "enabled": True,
+            "verdict": "inconclusive_env_error",
+            "inconclusive_reason": "behavioral_crosscheck module unavailable",
+            "policy": crosscheck_policy,
+            "passed": False,
+        }
+
+    probe_cmd = (crosscheck_cmd if crosscheck_cmd is not None else test_cmd) or ""
+    if not probe_cmd.strip():
+        return {
+            "enabled": True,
+            "verdict": "inconclusive_env_error",
+            "inconclusive_reason": "empty crosscheck probe command",
+            "policy": crosscheck_policy,
+            "passed": False,
+        }
+
+    probes = [
+        ProbeSpec(
+            probe_id="train_contract",
+            contract="merge_train_probe",
+            cmd=probe_cmd,
+            timeout_s=timeout,
+        )
+    ]
+    res = run_crosscheck(
+        base=base,
+        branch_a=branches[0],
+        branch_b=branches[1],
+        probes=probes,
+        repo_root=repo_root,
+        worktree_root=worktree_root,
+        timeout_s=timeout,
+    )
+    out = dict(res) if isinstance(res, dict) else {"raw_result": res}
+    out["enabled"] = True
+    out["policy"] = crosscheck_policy
+    return out
+
+
+def _maybe_run_jev_pr_gate_advisory(
+    *,
+    repo_root: Path,
+    base: str,
+    branches: Sequence[str],
+    high_risk_files: Sequence[str],
+    risk_score: int,
+) -> dict[str, Any] | None:
+    """Strictly fail-open, config-gated advisory Jev PR gate hook (W105-J)."""
+    try:
+        config_loader = importlib.import_module("config_loader")
+
+        if hasattr(config_loader, "resolve_jev_config"):
+            jev_cfg = config_loader.resolve_jev_config(cwd=repo_root)
+            enabled = bool(jev_cfg.get("live_hooks", {}).get("merge_train_pr_gate", False))
+        else:
+            cfg = config_loader.load_config(cwd=repo_root)
+            enabled = bool(cfg.get("jev", {}).get("live_hooks", {}).get("merge_train_pr_gate", False))
+        if not enabled:
+            return None
+
+        jev_adapter = importlib.import_module("jev_adapter")
+
+        if not hasattr(jev_adapter, "compute_judgment_cache_key"):
+            return None
+        if not jev_adapter.is_configured():
+            return None
+
+        jev_gates = importlib.import_module("jev_gates")
+
+        return jev_gates.evaluate_pr_gate(
+            base=base,
+            branches=list(branches),
+            high_risk_files=list(high_risk_files),
+            risk_score=risk_score,
+            live=True,
+        )
+    except Exception:
+        return None
+
+
 def _evaluate_subset(
     *,
     repo_root: Path,
@@ -767,6 +890,9 @@ def _evaluate_subset(
     timeout: int,
     created_refs: set[str],
     created_wts: set[Path],
+    crosscheck: bool = False,
+    crosscheck_policy: str = "advisory",
+    crosscheck_cmd: str | None = None,
 ) -> EvalResult:
     suffix = "batch" if step_idx == 0 else f"b{step_idx}"
     ref_name = f"_train/{run_id}_{suffix}"
@@ -786,6 +912,11 @@ def _evaluate_subset(
             "returncode": None,
             "stdout_tail": "",
             "stderr_tail": "",
+        },
+        crosscheck_result={
+            "enabled": False,
+            "verdict": "skipped",
+            "policy": crosscheck_policy,
         },
     )
 
@@ -870,6 +1001,16 @@ def _evaluate_subset(
                 )
                 return result
 
+        jev_advisory = _maybe_run_jev_pr_gate_advisory(
+            repo_root=repo_root,
+            base=base,
+            branches=branches,
+            high_risk_files=high_risk_files,
+            risk_score=risk_score,
+        )
+        if jev_advisory is not None:
+            result.risk_gate_result["jev_advisory"] = jev_advisory
+
         # 5. Execute verification command inside the ephemeral worktree.
         if test_cmd:
             rc, out_t, err_t = _run_shell_cmd(test_cmd, cwd=wt_path, timeout=timeout)
@@ -879,6 +1020,25 @@ def _evaluate_subset(
             if rc != 0:
                 result.failure_stage = "test"
                 result.error_summary = f"test command exited with code {rc}"
+                return result
+
+        # 6. Optional behavioral crosscheck between merged branches.
+        if crosscheck:
+            cc_result = _run_behavioral_crosscheck(
+                base=base,
+                branches=branches,
+                test_cmd=test_cmd,
+                crosscheck_cmd=crosscheck_cmd,
+                crosscheck_policy=crosscheck_policy,
+                repo_root=repo_root,
+                worktree_root=worktree_root,
+                timeout=timeout,
+            )
+            result.crosscheck_result = cc_result
+            cc_passed, cc_reason = evaluate_crosscheck_gate(cc_result, policy=crosscheck_policy)
+            if not cc_passed:
+                result.failure_stage = "behavioral_crosscheck"
+                result.error_summary = cc_reason or "behavioral crosscheck failed"
                 return result
 
         result.passed = True
@@ -992,6 +1152,9 @@ def run_merge_train(
     worktree_root: Path | None = None,
     repo_root: Path | None = None,
     timeout: int = 300,
+    crosscheck: bool = False,
+    crosscheck_policy: str = "advisory",
+    crosscheck_cmd: str | None = None,
 ) -> dict[str, Any]:
     """Execute the optimistic merge train and return a graveyard-ready receipt dict."""
     ts_utc = _utc_now_iso()
@@ -1031,6 +1194,11 @@ def run_merge_train(
             "returncode": None,
             "stdout_tail": "",
             "stderr_tail": "",
+        },
+        "crosscheck_result": {
+            "enabled": False,
+            "verdict": "skipped",
+            "policy": crosscheck_policy,
         },
         "test_returncode": None,
         "test_stdout_tail": "",
@@ -1083,6 +1251,9 @@ def run_merge_train(
                 timeout=timeout,
                 created_refs=created_refs,
                 created_wts=created_wts,
+                crosscheck=crosscheck,
+                crosscheck_policy=crosscheck_policy,
+                crosscheck_cmd=crosscheck_cmd,
             )
 
         batch_res = eval_subset(branch_list)
@@ -1091,6 +1262,7 @@ def run_merge_train(
         receipt["risk_score"] = batch_res.risk_score
         receipt["high_risk_files"] = batch_res.high_risk_files
         receipt["risk_gate_result"] = batch_res.risk_gate_result
+        receipt["crosscheck_result"] = batch_res.crosscheck_result
         receipt["test_returncode"] = batch_res.test_returncode
         receipt["test_stdout_tail"] = batch_res.test_stdout_tail
         receipt["test_stderr_tail"] = batch_res.test_stderr_tail
@@ -1180,6 +1352,9 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--repo-root", type=Path, default=None, help="Target git repository root (default: cwd).")
     run_p.add_argument("--receipt-out", type=Path, default=None, help="Optional file path to write JSON receipt atomically.")
     run_p.add_argument("--timeout", type=int, default=300, help="Per-command timeout in seconds (default: 300).")
+    run_p.add_argument("--crosscheck", action="store_true", default=False, help="Run behavioral crosscheck between merged branches.")
+    run_p.add_argument("--crosscheck-policy", choices=("advisory", "gate"), default="advisory", help="Policy for behavioral crosscheck verdicts (default: advisory).")
+    run_p.add_argument("--crosscheck-cmd", default=None, help="Optional probe command override for behavioral crosscheck.")
     return parser
 
 
@@ -1201,6 +1376,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             worktree_root=args.worktree_root,
             repo_root=args.repo_root,
             timeout=args.timeout,
+            crosscheck=args.crosscheck,
+            crosscheck_policy=args.crosscheck_policy,
+            crosscheck_cmd=args.crosscheck_cmd,
         )
         if args.receipt_out is not None:
             _write_receipt_atomic(args.receipt_out, receipt)

@@ -44,6 +44,32 @@ impl FeatureDescriptor {
     pub fn is_probably_enabled(&self, min_contrast: u32) -> bool {
         self.enabled_contrast >= min_contrast
     }
+
+    /// Computes a deterministic FNV-1a 64-bit fingerprint from quadrant luma,
+    /// quadrant chroma, signed gradients, and enabled contrast.
+    pub fn visual_fingerprint(&self) -> u64 {
+        const FNV_OFFSET_BASIS_64: u64 = 0xcbf29ce484222325;
+        const FNV_PRIME_64: u64 = 0x100000001b3;
+
+        let mut hash = FNV_OFFSET_BASIS_64;
+        let mut feed = |bytes: &[u8]| {
+            for &b in bytes {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(FNV_PRIME_64);
+            }
+        };
+
+        for v in self.quadrant_luma {
+            feed(&v.to_le_bytes());
+        }
+        for v in self.quadrant_chroma {
+            feed(&v.to_le_bytes());
+        }
+        feed(&self.grad_x_signed.to_le_bytes());
+        feed(&self.grad_y_signed.to_le_bytes());
+        feed(&self.enabled_contrast.to_le_bytes());
+        hash
+    }
 }
 
 /// Shared, immutable bank of `FeatureDescriptor` entries built from one snapshot.

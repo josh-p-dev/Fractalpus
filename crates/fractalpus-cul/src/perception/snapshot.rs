@@ -4,8 +4,8 @@
 
 use std::fmt;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// 2D coordinate transform for a captured surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -324,6 +324,239 @@ impl SnapshotStore {
         next.surface_revision = next.surface_revision.saturating_add(1);
         next.invalidation_causes.push(cause);
         Some(self.publish(next))
+    }
+}
+
+/// Metrics snapshot for `SharedSnapshotStore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedSnapshotMetrics {
+    pub hits: u64,
+    pub skips: u64,
+    pub publishes: u64,
+    pub stale_lease_rejections: u64,
+    pub epoch: u64,
+}
+
+/// Thread-safe bounded lease keeping a shared snapshot alive and holding one
+/// reader slot until dropped.
+#[derive(Debug)]
+pub struct SharedSnapshotLease {
+    store_id: u64,
+    snapshot: Arc<SurfaceSnapshot>,
+    epoch: u64,
+    active_counter: Arc<AtomicUsize>,
+}
+
+impl SharedSnapshotLease {
+    /// Returns the ID of the [`SharedSnapshotStore`] that issued this lease.
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
+    /// Returns a reference to the leased snapshot `Arc`.
+    pub fn snapshot(&self) -> &Arc<SurfaceSnapshot> {
+        &self.snapshot
+    }
+
+    /// Returns the store epoch at which this lease was acquired.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Returns `true` if this lease's epoch matches `current_epoch`.
+    pub fn is_fresh(&self, current_epoch: u64) -> bool {
+        self.epoch == current_epoch
+    }
+}
+
+impl Deref for SharedSnapshotLease {
+    type Target = SurfaceSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        self.snapshot.as_ref()
+    }
+}
+
+impl Drop for SharedSnapshotLease {
+    fn drop(&mut self) {
+        self.active_counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Cloneable, `Send + Sync` snapshot store supporting shared readers, epoch
+/// freshness checks, and atomic hit/skip/publish/stale-rejection metrics.
+#[derive(Debug, Clone)]
+pub struct SharedSnapshotStore {
+    store_id: u64,
+    latest: Arc<RwLock<Option<Arc<SurfaceSnapshot>>>>,
+    epoch: Arc<AtomicU64>,
+    active_readers: Arc<AtomicUsize>,
+    max_readers: usize,
+    hits: Arc<AtomicU64>,
+    skips: Arc<AtomicU64>,
+    publishes: Arc<AtomicU64>,
+    stale_lease_rejections: Arc<AtomicU64>,
+}
+
+impl SharedSnapshotStore {
+    /// Creates a new empty shared store allowing at most `max_readers` concurrent leases.
+    pub fn new(max_readers: usize) -> Self {
+        Self {
+            store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
+            latest: Arc::new(RwLock::new(None)),
+            epoch: Arc::new(AtomicU64::new(0)),
+            active_readers: Arc::new(AtomicUsize::new(0)),
+            max_readers,
+            hits: Arc::new(AtomicU64::new(0)),
+            skips: Arc::new(AtomicU64::new(0)),
+            publishes: Arc::new(AtomicU64::new(0)),
+            stale_lease_rejections: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Returns the unique identifier of this store instance.
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
+    /// Publishes a new snapshot, advances the epoch, and returns `(handle, new_epoch)`.
+    pub fn publish(&self, snapshot: SurfaceSnapshot) -> (Arc<SurfaceSnapshot>, u64) {
+        let arc = Arc::new(snapshot);
+        let mut guard = self
+            .latest
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(Arc::clone(&arc));
+        let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        self.publishes.fetch_add(1, Ordering::Relaxed);
+        (arc, new_epoch)
+    }
+
+    /// Returns the current store epoch/generation counter.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Acquires a bounded shared reader lease for the latest snapshot if the
+    /// scope matches and a reader slot is available.
+    pub fn acquire_reader(
+        &self,
+        requester_scope: &str,
+    ) -> Result<SharedSnapshotLease, PerceptionError> {
+        let (snapshot, epoch) = {
+            let guard = self
+                .latest
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(latest) = guard.as_ref() else {
+                return Err(PerceptionError::Unavailable("no_snapshot"));
+            };
+            if latest.permitted_scope != requester_scope {
+                return Err(PerceptionError::ScopeDenied);
+            }
+            (Arc::clone(latest), self.epoch.load(Ordering::Acquire))
+        };
+
+        self.acquire_slot()?;
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Ok(SharedSnapshotLease {
+            store_id: self.store_id,
+            snapshot,
+            epoch,
+            active_counter: Arc::clone(&self.active_readers),
+        })
+    }
+
+    /// Acquires a bounded shared reader lease only if the current store epoch is
+    /// at least `min_epoch`; otherwise increments `stale_lease_rejections` and
+    /// returns `Err(PerceptionError::Expired)`.
+    pub fn acquire_if_fresh(
+        &self,
+        requester_scope: &str,
+        min_epoch: u64,
+    ) -> Result<SharedSnapshotLease, PerceptionError> {
+        let current_epoch = self.epoch.load(Ordering::Acquire);
+        if current_epoch < min_epoch {
+            self.stale_lease_rejections.fetch_add(1, Ordering::Relaxed);
+            return Err(PerceptionError::Expired);
+        }
+        self.acquire_reader(requester_scope)
+    }
+
+    /// Returns `true` if `lease` belongs to this store and is still at its current epoch.
+    pub fn validate_lease(&self, lease: &SharedSnapshotLease) -> bool {
+        lease.store_id == self.store_id && lease.is_fresh(self.epoch.load(Ordering::Acquire))
+    }
+
+    /// Records `skipped` unchanged tiles in store metrics.
+    pub fn record_tile_skip(&self, skipped: u64) {
+        self.skips.fetch_add(skipped, Ordering::Relaxed);
+    }
+
+    /// Returns a point-in-time snapshot of the store's metrics.
+    pub fn metrics(&self) -> SharedSnapshotMetrics {
+        SharedSnapshotMetrics {
+            hits: self.hits.load(Ordering::Relaxed),
+            skips: self.skips.load(Ordering::Relaxed),
+            publishes: self.publishes.load(Ordering::Relaxed),
+            stale_lease_rejections: self.stale_lease_rejections.load(Ordering::Relaxed),
+            epoch: self.epoch.load(Ordering::Acquire),
+        }
+    }
+
+    /// Returns the number of currently active shared reader leases.
+    pub fn active_readers(&self) -> usize {
+        self.active_readers.load(Ordering::Acquire)
+    }
+
+    /// Returns the `surface_revision` of the latest published snapshot, if any.
+    pub fn latest_revision(&self) -> Option<u64> {
+        let guard = self
+            .latest
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.as_ref().map(|s| s.surface_revision)
+    }
+
+    /// Clones the latest snapshot with an incremented `surface_revision`, appends
+    /// `cause`, publishes it as the new epoch, and returns `(handle, new_epoch)`.
+    ///
+    /// Performs read-modify-publish under a single write lock so concurrent
+    /// invalidations cannot lose causes or overwrite newer captures.
+    pub fn invalidate_latest(
+        &self,
+        cause: InvalidationCause,
+    ) -> Option<(Arc<SurfaceSnapshot>, u64)> {
+        let mut guard = self
+            .latest
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut next = guard.as_ref()?.as_ref().clone();
+        next.surface_revision = next.surface_revision.saturating_add(1);
+        next.invalidation_causes.push(cause);
+        let arc = Arc::new(next);
+        *guard = Some(Arc::clone(&arc));
+        let new_epoch = self.epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        self.publishes.fetch_add(1, Ordering::Relaxed);
+        Some((arc, new_epoch))
+    }
+
+    fn acquire_slot(&self) -> Result<(), PerceptionError> {
+        loop {
+            let current = self.active_readers.load(Ordering::Acquire);
+            if current >= self.max_readers {
+                return Err(PerceptionError::ReaderCapacityExhausted);
+            }
+            if self
+                .active_readers
+                .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
     }
 }
 

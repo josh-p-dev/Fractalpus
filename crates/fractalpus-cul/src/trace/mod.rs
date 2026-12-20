@@ -2,10 +2,15 @@
 //!
 //! Pure `std` Rust 2021 implementation with zero external crates.
 
+pub mod decoder;
 pub mod interop;
 pub mod model;
 pub mod verifier;
 
+pub use decoder::{
+    decode_line, decode_line_with_mode, decode_ndjson, decode_ndjson_with_mode, decode_reader,
+    decode_reader_with_mode, LiveTraceEmitter, TraceDecodeError, TraceMode,
+};
 pub use interop::{
     generate_provenance, generate_rust_rejection_trace,
     generate_rust_stale_approval_invalid_trace, generate_rust_stale_block_recover_trace,

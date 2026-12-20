@@ -60,7 +60,7 @@ fn push_opt_str(out: &mut String, value: Option<&str>) {
     }
 }
 
-fn check_safe_uint(seq: Option<u64>, field: &str, value: u64) -> Result<(), TraceError> {
+pub(crate) fn check_safe_uint(seq: Option<u64>, field: &str, value: u64) -> Result<(), TraceError> {
     if value > MAX_SAFE_UINT {
         return Err(TraceError::new(
             seq,
@@ -71,7 +71,7 @@ fn check_safe_uint(seq: Option<u64>, field: &str, value: u64) -> Result<(), Trac
     Ok(())
 }
 
-fn check_slug(seq: Option<u64>, field: &str, value: &str) -> Result<(), TraceError> {
+pub(crate) fn check_slug(seq: Option<u64>, field: &str, value: &str) -> Result<(), TraceError> {
     if !is_valid_slug(value) {
         return Err(TraceError::new(
             seq,

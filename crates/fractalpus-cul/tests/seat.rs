@@ -1010,3 +1010,424 @@ fn query_live_topology_runs_read_only_with_win_fixture() {
     let res = query_live_topology();
     assert!(res.is_ok());
 }
+
+// --- Concurrent SeatActor, region bounds enforcement & durable NDJSON WAL ---
+
+#[test]
+fn seat_actor_serializes_concurrent_planners_and_tracks_queued() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let fixture = InMemoryFixture::with_four_4k_views("run-actor", 42);
+    let obs = fixture.observe("view-0").unwrap();
+    let actor = SeatActor::new(7);
+    let handle = actor.handle();
+
+    assert_eq!(handle.status().unwrap().seat_id, 7);
+    handle
+        .opt_in(base_scope("run-actor", 42, 10_000_000), 1_000)
+        .unwrap();
+    handle.record_observation(obs.clone()).unwrap();
+
+    // 8 concurrent planners race to acquire the same seat on generation 0.
+    // Exactly 1 must succeed and 7 must be rejected with SeatBusy.
+    let n = 8usize;
+    let barrier = Arc::new(Barrier::new(n));
+    let mut threads = Vec::with_capacity(n);
+    for i in 0..n {
+        let h = handle.clone();
+        let b = Arc::clone(&barrier);
+        let obs_c = obs.clone();
+        threads.push(thread::spawn(move || {
+            let p = make_proposal(
+                0,
+                &format!("planner-{i}"),
+                "view-0",
+                &obs_c.scene_id,
+                &obs_c.record_id,
+                obs_c.revision,
+                &format!("eff-actor-{i}"),
+                GestureKind::Click,
+                42,
+                5_000_000,
+            );
+            b.wait();
+            h.try_acquire(p, 1_100, 1)
+        }));
+    }
+
+    let mut winners = 0usize;
+    let mut busy = 0usize;
+    for t in threads {
+        match t.join().unwrap() {
+            Ok(()) => winners += 1,
+            Err(RejectReason::SeatBusy) => busy += 1,
+            Err(other) => panic!("unexpected reject reason: {other:?}"),
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(busy, n - 1);
+
+    // Track queued planners accurately and confirm interrupt reports suppressed_queued.
+    assert_eq!(handle.note_queued().unwrap(), 1);
+    assert_eq!(handle.note_queued().unwrap(), 2);
+    assert_eq!(handle.note_queued().unwrap(), 3);
+    assert_eq!(handle.note_dequeued().unwrap(), 2);
+    assert_eq!(handle.status().unwrap().queued_count, 2);
+
+    let receipt = handle.interrupt(InterruptEvent::HumanTakeover).unwrap();
+    assert_eq!(receipt.suppressed_queued, 2);
+    assert_eq!(handle.status().unwrap().queued_count, 0);
+
+    actor.shutdown();
+}
+
+#[test]
+fn permitted_regions_bounds_enforced() {
+    let fixture = InMemoryFixture::with_four_4k_views("run-bounds", 9);
+    let obs = fixture.observe("view-0").unwrap();
+    let mut arbiter = SeatArbiter::new(3);
+    let mut scope = base_scope("run-bounds", 9, 10_000_000);
+    scope.permitted_regions = vec![("view-0".to_string(), 100, 200, 300, 400)];
+    arbiter.opt_in(scope, 1_000).unwrap();
+    arbiter.record_observation(&obs);
+
+    let p = make_proposal(
+        arbiter.generation(),
+        "agent-a",
+        "view-0",
+        &obs.scene_id,
+        &obs.record_id,
+        obs.revision,
+        "eff-b1",
+        GestureKind::Click,
+        9,
+        5_000_000,
+    );
+
+    // Out-of-bounds: left, top, right edge (exclusive), bottom edge (exclusive).
+    assert_eq!(
+        arbiter.try_acquire_in_region(&p, (99, 200), 1_100, 1),
+        Err(RejectReason::OutOfScope)
+    );
+    assert_eq!(
+        arbiter.try_acquire_in_region(&p, (100, 199), 1_100, 1),
+        Err(RejectReason::OutOfScope)
+    );
+    assert_eq!(
+        arbiter.try_acquire_in_region(&p, (400, 200), 1_100, 1),
+        Err(RejectReason::OutOfScope)
+    );
+    assert_eq!(
+        arbiter.try_acquire_in_region(&p, (100, 600), 1_100, 1),
+        Err(RejectReason::OutOfScope)
+    );
+
+    // In-bounds: inclusive min corner and last valid pixel.
+    assert_eq!(arbiter.try_acquire_in_region(&p, (100, 200), 1_100, 1), Ok(()));
+    let key = ObjectKey {
+        scene_id: obs.scene_id.clone(),
+        record_id: obs.record_id.clone(),
+    };
+    arbiter.release_all("agent-a", &key);
+    assert_eq!(arbiter.try_acquire_in_region(&p, (399, 599), 1_200, 2), Ok(()));
+
+    // Zero-area permitted region is rejected even by try_acquire.
+    let mut zero_arb = SeatArbiter::new(4);
+    let mut zero_scope = base_scope("run-bounds", 9, 10_000_000);
+    zero_scope.permitted_regions = vec![("view-0".to_string(), 0, 0, 0, 400)];
+    zero_arb.opt_in(zero_scope, 1_000).unwrap();
+    zero_arb.record_observation(&obs);
+    assert_eq!(
+        zero_arb.try_acquire(&p, 1_100, 1),
+        Err(RejectReason::OutOfScope)
+    );
+}
+
+#[test]
+fn effect_journal_wal_replay_and_fail_closed() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("fractalpus_cul_wal_{nonce}"));
+    let wal_path = base.join("effects.ndjson");
+
+    // 1. Write records, drop journal, reopen WAL, verify full state replay.
+    {
+        let mut j = EffectJournal::open_wal(&wal_path).unwrap();
+        let req1 = ApplyRequest {
+            effect_id: "eff-wal-1".to_string(),
+            grant_id: "grant-1".to_string(),
+            seat_generation: 2,
+            scene_id: "scene-1".to_string(),
+            record_id: "rec-1".to_string(),
+            expected_revision: 5,
+            window_incarnation: 11,
+            surface_id: "view-0".to_string(),
+            agent_id: "agent-a".to_string(),
+            gesture_kind: GestureKind::Click,
+        };
+        j.prepare(&req1).unwrap();
+        j.mark_dispatched("eff-wal-1");
+        j.mark_confirmed("eff-wal-1", 6);
+
+        let req2 = ApplyRequest {
+            effect_id: "eff-wal-2".to_string(),
+            grant_id: "grant-2".to_string(),
+            seat_generation: 2,
+            scene_id: "scene-1".to_string(),
+            record_id: "rec-2".to_string(),
+            expected_revision: 7,
+            window_incarnation: 11,
+            surface_id: "view-0".to_string(),
+            agent_id: "agent-b".to_string(),
+            gesture_kind: GestureKind::DragStart,
+        };
+        j.prepare(&req2).unwrap();
+        j.mark_rejected("eff-wal-2", RejectReason::StaleRevision);
+    }
+
+    let replayed = EffectJournal::open_wal(&wal_path).unwrap();
+    let r1 = replayed.get("eff-wal-1").unwrap();
+    assert_eq!(r1.state, EffectState::Confirmed);
+    assert_eq!(r1.revision, 6);
+    assert_eq!(r1.reject_reason, None);
+    let r2 = replayed.get("eff-wal-2").unwrap();
+    assert_eq!(r2.state, EffectState::Rejected);
+    assert_eq!(r2.reject_reason, Some(RejectReason::StaleRevision));
+
+    // 2. Truncated trailing line (no newline) -> TruncatedTail.
+    let trunc_path = base.join("truncated.ndjson");
+    fs::write(&trunc_path, "{\"effect_id\":\"eff-cut\"").unwrap();
+    assert!(matches!(
+        EffectJournal::open_wal(&trunc_path),
+        Err(JournalWalError::TruncatedTail { line_number: 1 })
+    ));
+
+    // 3. Corrupt JSON line -> CorruptLine.
+    let corrupt_path = base.join("corrupt.ndjson");
+    fs::write(&corrupt_path, "not-json\n").unwrap();
+    assert!(matches!(
+        EffectJournal::open_wal(&corrupt_path),
+        Err(JournalWalError::CorruptLine { line_number: 1, .. })
+    ));
+
+    // 4. Missing required field -> MissingField.
+    let missing_path = base.join("missing.ndjson");
+    fs::write(
+        &missing_path,
+        "{\"effect_id\":\"eff-m\",\"state\":\"Prepared\"}\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        EffectJournal::open_wal(&missing_path),
+        Err(JournalWalError::MissingField { line_number: 1, .. })
+    ));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wal_replay_dispatched_becomes_unknown_and_rejects_prepare() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("fractalpus_cul_wal_disp_{nonce}"));
+    let wal_path = base.join("dispatched.ndjson");
+
+    let req = ApplyRequest {
+        effect_id: "eff-crash".to_string(),
+        grant_id: "grant-crash".to_string(),
+        seat_generation: 1,
+        scene_id: "scene-1".to_string(),
+        record_id: "rec-1".to_string(),
+        expected_revision: 3,
+        window_incarnation: 11,
+        surface_id: "view-0".to_string(),
+        agent_id: "agent-a".to_string(),
+        gesture_kind: GestureKind::Click,
+    };
+
+    {
+        let mut j = EffectJournal::open_wal(&wal_path).unwrap();
+        j.prepare(&req).unwrap();
+        j.mark_dispatched("eff-crash");
+        // Drop without confirming or rejecting (simulates crash mid-dispatch).
+    }
+
+    let mut replayed = EffectJournal::open_wal(&wal_path).unwrap();
+    let rec = replayed.get("eff-crash").unwrap();
+    assert_eq!(rec.state, EffectState::Unknown);
+    assert_eq!(
+        replayed.prepare(&req),
+        Err(RejectReason::BlockedUnknownEffect)
+    );
+
+    drop(replayed);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wal_clones_share_state_and_reject_duplicate_open_wal() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("fractalpus_cul_wal_shared_{nonce}"));
+    let wal_path = base.join("shared.ndjson");
+
+    let mut j1 = EffectJournal::open_wal(&wal_path).unwrap();
+    let mut j2 = j1.clone();
+
+    // Independent open_wal on the same path fails closed while any clone is alive.
+    assert!(matches!(
+        EffectJournal::open_wal(&wal_path),
+        Err(JournalWalError::AlreadyOpen { .. })
+    ));
+
+    let req = ApplyRequest {
+        effect_id: "eff-shared".to_string(),
+        grant_id: "grant-shared".to_string(),
+        seat_generation: 0,
+        scene_id: "scene-1".to_string(),
+        record_id: "rec-1".to_string(),
+        expected_revision: 1,
+        window_incarnation: 1,
+        surface_id: "view-0".to_string(),
+        agent_id: "agent-a".to_string(),
+        gesture_kind: GestureKind::Click,
+    };
+
+    // Transitions via j1 are immediately visible through j2.
+    j1.prepare(&req).unwrap();
+    assert_eq!(j2.get("eff-shared").unwrap().state, EffectState::Prepared);
+    j2.mark_confirmed("eff-shared", 2);
+    assert_eq!(j1.get("eff-shared").unwrap().state, EffectState::Confirmed);
+    assert_eq!(
+        j1.prepare(&req),
+        Err(RejectReason::DuplicateConfirmedEffect)
+    );
+
+    // Dropping only one clone keeps the WAL registered as open.
+    drop(j1);
+    assert!(matches!(
+        EffectJournal::open_wal(&wal_path),
+        Err(JournalWalError::AlreadyOpen { .. })
+    ));
+
+    // Dropping the last clone releases the path so it can be reopened.
+    drop(j2);
+    let reopened = EffectJournal::open_wal(&wal_path).unwrap();
+    assert_eq!(
+        reopened.get("eff-shared").unwrap().state,
+        EffectState::Confirmed
+    );
+
+    drop(reopened);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wal_rejects_duplicate_json_fields() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("fractalpus_cul_wal_dup_{nonce}"));
+    fs::create_dir_all(&base).unwrap();
+    let dup_path = base.join("dup.ndjson");
+
+    let line = "{\"effect_id\":\"eff-1\",\"state\":\"Confirmed\",\"state\":\"Rejected\",\"seat_generation\":0,\"scene_id\":\"s\",\"record_id\":\"r\",\"revision\":1,\"grant_id\":\"g\",\"agent_id\":\"a\",\"reject_reason\":null}\n";
+    fs::write(&dup_path, line).unwrap();
+
+    assert!(matches!(
+        EffectJournal::open_wal(&dup_path),
+        Err(JournalWalError::CorruptLine { line_number: 1, .. })
+    ));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn seat_actor_epoch_bound_releases_do_not_clear_newer_acquisition() {
+    let fixture = InMemoryFixture::with_four_4k_views("run-actor-epoch", 5);
+    let obs = fixture.observe("view-0").unwrap();
+    let key = ObjectKey {
+        scene_id: obs.scene_id.clone(),
+        record_id: obs.record_id.clone(),
+    };
+
+    let actor = SeatActor::new(9);
+    let handle = actor.handle();
+    handle
+        .opt_in(base_scope("run-actor-epoch", 5, 10_000_000), 1_000)
+        .unwrap();
+    handle.record_observation(obs.clone()).unwrap();
+
+    let p1 = make_proposal(
+        0,
+        "agent-a",
+        "view-0",
+        &obs.scene_id,
+        &obs.record_id,
+        obs.revision,
+        "eff-ep-1",
+        GestureKind::Click,
+        5,
+        5_000_000,
+    );
+    let epoch1 = handle.try_acquire_with_epoch(p1, 1_100, 1).unwrap();
+
+    let p2 = make_proposal(
+        0,
+        "agent-a",
+        "view-0",
+        &obs.scene_id,
+        &obs.record_id,
+        obs.revision,
+        "eff-ep-2",
+        GestureKind::DragStart,
+        5,
+        5_000_000,
+    );
+    let epoch2 = handle
+        .try_acquire_in_region_with_epoch(p2, (10, 10), 1_200, 2)
+        .unwrap();
+    assert_ne!(epoch1, epoch2);
+    assert!(handle.status().unwrap().seat_held);
+    assert_eq!(
+        handle.status().unwrap().active_drag_owner.as_deref(),
+        Some("agent-a")
+    );
+
+    // Delayed release using stale epoch1 must NOT clear epoch2's seat or drag.
+    assert!(!handle.release_seat_for_wait_for_epoch("agent-a", &key, epoch1));
+    handle.release_all_for_epoch("agent-a", &key, epoch1);
+    let status = handle.status().unwrap();
+    assert!(status.seat_held);
+    assert_eq!(status.active_drag_owner.as_deref(), Some("agent-a"));
+
+    // Release using current epoch2 succeeds and clears both seat and drag.
+    assert!(handle.release_seat_for_wait_for_epoch("agent-a", &key, epoch2));
+    assert!(!handle.status().unwrap().seat_held);
+    handle.release_all_for_epoch("agent-a", &key, epoch2);
+    let final_status = handle.status().unwrap();
+    assert!(!final_status.seat_held);
+    assert_eq!(final_status.active_drag_owner, None);
+
+    actor.shutdown();
+}

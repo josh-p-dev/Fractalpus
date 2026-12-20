@@ -5,7 +5,7 @@ use std::error::Error;
 use std::fmt;
 
 use crate::trace::model::{
-    is_valid_slug, PredictSidecar, TraceEvent, TraceKind, MAX_SAFE_UINT, TRACE_SCHEMA_VERSION,
+    check_safe_uint, check_slug, PredictSidecar, TraceEvent, TraceKind, TRACE_SCHEMA_VERSION,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,28 +54,6 @@ struct ApprovalState {
     epoch: u64,
     used: bool,
     revoked: bool,
-}
-
-fn check_slug(seq: Option<u64>, field: &str, value: &str) -> Result<(), TraceError> {
-    if !is_valid_slug(value) {
-        return Err(TraceError::new(
-            seq,
-            "invalid_slug",
-            format!("field '{field}' is not a valid slug: '{value}'"),
-        ));
-    }
-    Ok(())
-}
-
-fn check_safe_uint(seq: Option<u64>, field: &str, value: u64) -> Result<(), TraceError> {
-    if value > MAX_SAFE_UINT {
-        return Err(TraceError::new(
-            seq,
-            "unsafe_uint",
-            format!("field '{field}' exceeds MAX_SAFE_UINT: {value}"),
-        ));
-    }
-    Ok(())
 }
 
 fn same_seven_tuple(a: &TraceEvent, b: &TraceEvent) -> bool {

@@ -1,5 +1,6 @@
 //! Pure `std` Rust 2021 interop trace, sidecar, and provenance generators.
 
+use std::env;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -119,8 +120,38 @@ pub fn generate_rust_success_predict() -> PredictSidecar {
     }
 }
 
-/// Generates the companion provenance metadata record for a trace fixture.
-pub fn generate_provenance(run: &str, source: TraceSource, event_count: usize) -> ProvenanceRecord {
+/// Producer VCS metadata recorded alongside generated trace provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProducerMetadata {
+    pub producer_git_rev: String,
+    pub producer_branch: String,
+}
+
+impl ProducerMetadata {
+    /// Reads `FRACTALPUS_GIT_REV` and `FRACTALPUS_GIT_BRANCH`, falling back to `"unknown"` when unset or empty.
+    pub fn from_env() -> Self {
+        let producer_git_rev = env::var("FRACTALPUS_GIT_REV")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        let producer_branch = env::var("FRACTALPUS_GIT_BRANCH")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        Self {
+            producer_git_rev,
+            producer_branch,
+        }
+    }
+}
+
+/// Generates the companion provenance metadata record for a trace fixture using explicit producer metadata.
+pub fn generate_provenance_with_metadata(
+    run: &str,
+    source: TraceSource,
+    event_count: usize,
+    metadata: &ProducerMetadata,
+) -> ProvenanceRecord {
     ProvenanceRecord {
         crate_name: "fractalpus-cul".to_string(),
         crate_version: "0.1.0".to_string(),
@@ -131,9 +162,14 @@ pub fn generate_provenance(run: &str, source: TraceSource, event_count: usize) -
         source,
         run: run.to_string(),
         event_count,
-        producer_git_rev: "fd7c38f".to_string(),
-        producer_branch: "feat/w11-n-rust-cul".to_string(),
+        producer_git_rev: metadata.producer_git_rev.clone(),
+        producer_branch: metadata.producer_branch.clone(),
     }
+}
+
+/// Generates the companion provenance metadata record for a trace fixture.
+pub fn generate_provenance(run: &str, source: TraceSource, event_count: usize) -> ProvenanceRecord {
+    generate_provenance_with_metadata(run, source, event_count, &ProducerMetadata::from_env())
 }
 
 fn write_trace_pair(out_dir: &Path, run: &str, events: &[TraceEvent]) -> Result<(), io::Error> {

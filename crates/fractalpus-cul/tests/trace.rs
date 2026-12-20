@@ -3,14 +3,19 @@
 //! Pure `std` Rust 2021 with zero external crates and zero hardcoded local paths.
 
 use std::fs;
+use std::io::Cursor;
 use std::path::PathBuf;
 
+use fractalpus_cul::trace::interop::{
+    generate_provenance, generate_provenance_with_metadata, ProducerMetadata,
+};
 use fractalpus_cul::trace::{
+    decode_line, decode_line_with_mode, decode_ndjson, decode_ndjson_with_mode, decode_reader,
     encode_ndjson, generate_rust_rejection_trace, generate_rust_stale_approval_invalid_trace,
     generate_rust_stale_block_recover_trace, generate_rust_success_predict,
     generate_rust_success_trace, is_valid_slug, validate_predict, validate_stream,
-    write_interop_bundle, PredictChoice, PredictSidecar, TraceEvent, TraceKind, TraceSource,
-    MAX_SAFE_UINT, TRACE_SCHEMA_VERSION,
+    write_interop_bundle, LiveTraceEmitter, PredictChoice, PredictSidecar, TraceEvent, TraceKind,
+    TraceMode, TraceSource, MAX_SAFE_UINT, TRACE_SCHEMA_VERSION,
 };
 
 const EXPECTED_KEYS: [&str; 16] = [
@@ -392,4 +397,263 @@ fn export_interop_traces_for_w11_o() {
     let stale_err =
         validate_stream(&stale_invalid).expect_err("stale approval invalid trace must fail");
     assert_eq!(stale_err.seq, Some(3));
+}
+
+fn all_variants_trace(source: TraceSource) -> Vec<TraceEvent> {
+    let mut observe = base_event(0, 100, TraceKind::Observe);
+    observe.source = source;
+
+    let mut approve = base_event(1, 200, TraceKind::Approve);
+    approve.source = source;
+    approve.reference = Some(0);
+
+    let mut dispatch = base_event(2, 300, TraceKind::Dispatch);
+    dispatch.source = source;
+    dispatch.approval = Some(1);
+    dispatch.reference = Some(0);
+
+    let mut verify = base_event(3, 400, TraceKind::Verify);
+    verify.source = source;
+    verify.reference = Some(2);
+
+    let mut block = base_event(4, 500, TraceKind::Block);
+    block.source = source;
+    block.reference = Some(0);
+    block.reason = Some("stale_binding".to_string());
+
+    let mut yld = base_event(5, 600, TraceKind::Yield);
+    yld.source = source;
+    yld.epoch = 1;
+
+    let mut transfer = base_event(6, 700, TraceKind::Transfer);
+    transfer.source = source;
+    transfer.epoch = 1;
+    transfer.agent = "agent_b".to_string();
+    transfer.reference = Some(0);
+
+    vec![observe, approve, dispatch, verify, block, yld, transfer]
+}
+
+#[test]
+fn round_trip_all_variants_ndjson_line_reader() {
+    let events = all_variants_trace(TraceSource::Sim);
+    let ndjson = encode_ndjson(&events).expect("encode should succeed");
+
+    let decoded_ndjson = decode_ndjson(&ndjson).expect("decode_ndjson should succeed");
+    assert_eq!(decoded_ndjson, events);
+
+    let decoded_reader =
+        decode_reader(Cursor::new(ndjson.as_bytes())).expect("decode_reader should succeed");
+    assert_eq!(decoded_reader, events);
+
+    for (expected, line) in events.iter().zip(ndjson.lines()) {
+        let decoded_line = decode_line(line).expect("decode_line should succeed");
+        assert_eq!(&decoded_line, expected);
+    }
+}
+
+#[test]
+fn round_trip_live_trace_emitter_all_variants_qt() {
+    let events = all_variants_trace(TraceSource::Qt);
+    let mut emitter = LiveTraceEmitter::with_mode(Vec::<u8>::new(), TraceMode::Live);
+
+    for ev in &events {
+        let seq = emitter.push(ev.clone()).expect("live Qt push should succeed");
+        assert_eq!(seq, ev.seq);
+    }
+    emitter.flush().expect("flush should succeed");
+
+    assert_eq!(emitter.events(), events.as_slice());
+
+    let bytes = emitter.into_inner();
+    let text = String::from_utf8(bytes).expect("emitted bytes must be valid UTF-8");
+    let decoded = decode_ndjson_with_mode(&text, TraceMode::Live)
+        .expect("decode_ndjson_with_mode(Live) should succeed for Qt source");
+    assert_eq!(decoded, events);
+
+    let decoded_reader =
+        decode_reader(Cursor::new(text.as_bytes())).expect("decode_reader should succeed");
+    assert_eq!(decoded_reader, events);
+}
+
+#[test]
+fn negative_decode_corrupt_and_truncated_json() {
+    let err = decode_line("{not json").expect_err("corrupt JSON must fail");
+    assert!(!err.code.is_empty());
+
+    let valid = base_event(0, 10, TraceKind::Observe)
+        .to_json_line()
+        .expect("valid line");
+    let trailing = format!("{valid} garbage");
+    assert!(decode_line(&trailing).is_err(), "trailing garbage must fail");
+
+    let truncated = &valid[..valid.len() / 2];
+    assert!(
+        decode_line(truncated).is_err(),
+        "truncated JSON line must fail"
+    );
+
+    let truncated_ndjson = format!("{valid}\n{truncated}\n");
+    assert!(
+        decode_ndjson(&truncated_ndjson).is_err(),
+        "truncated NDJSON line must fail"
+    );
+}
+
+#[test]
+fn negative_decode_missing_invalid_duplicate_and_unknown_fields() {
+    let valid = base_event(0, 10, TraceKind::Observe)
+        .to_json_line()
+        .expect("valid line");
+
+    // Missing required field ("target")
+    let missing_target = valid.replace("\"target\":\"b901\",", "");
+    assert!(
+        decode_line(&missing_target).is_err(),
+        "missing required field must fail"
+    );
+
+    // String where u64 expected
+    let string_seq = valid.replace("\"seq\":0", "\"seq\":\"0\"");
+    assert!(
+        decode_line(&string_seq).is_err(),
+        "string where u64 expected must fail"
+    );
+
+    // Negative number where u64 expected
+    let negative_t_us = valid.replace("\"t_us\":10", "\"t_us\":-1");
+    assert!(
+        decode_line(&negative_t_us).is_err(),
+        "negative number where u64 expected must fail"
+    );
+
+    // Float number where u64 expected
+    let float_scene = valid.replace("\"scene\":1", "\"scene\":1.5");
+    assert!(
+        decode_line(&float_scene).is_err(),
+        "float number where u64 expected must fail"
+    );
+
+    // Unknown source
+    let unknown_source = valid.replace("\"source\":\"sim\"", "\"source\":\"bogus\"");
+    assert!(
+        decode_line(&unknown_source).is_err(),
+        "unknown source must fail"
+    );
+
+    // Unknown kind
+    let unknown_kind = valid.replace("\"kind\":\"observe\"", "\"kind\":\"telepathy\"");
+    assert!(
+        decode_line(&unknown_kind).is_err(),
+        "unknown kind must fail"
+    );
+
+    // Duplicate field
+    let duplicate_field = valid.replace("\"v\":1,", "\"v\":1,\"v\":1,");
+    assert!(
+        decode_line(&duplicate_field).is_err(),
+        "duplicate field must fail"
+    );
+
+    // Unknown field
+    let unknown_field = valid.replace("\"reason\":null}", "\"reason\":null,\"extra\":1}");
+    assert!(
+        decode_line(&unknown_field).is_err(),
+        "unknown field must fail"
+    );
+}
+
+#[test]
+fn negative_sim_source_rejected_in_live_mode() {
+    let sim_ev = base_event(0, 10, TraceKind::Observe);
+    let line = sim_ev.to_json_line().expect("encode sim event");
+
+    let err_line = decode_line_with_mode(&line, TraceMode::Live)
+        .expect_err("sim source must be rejected in Live mode");
+    assert_eq!(err_line.code, "sim_source_in_live_mode");
+
+    let err_ndjson = decode_ndjson_with_mode(&format!("{line}\n"), TraceMode::Live)
+        .expect_err("sim source in NDJSON must be rejected in Live mode");
+    assert_eq!(err_ndjson.code, "sim_source_in_live_mode");
+
+    let mut emitter = LiveTraceEmitter::with_mode(Vec::<u8>::new(), TraceMode::Live);
+    let err_emit = emitter
+        .push(sim_ev)
+        .expect_err("LiveTraceEmitter must reject sim source in Live mode");
+    assert_eq!(err_emit.code, "sim_source_in_live_mode");
+}
+
+#[test]
+fn interop_provenance_runtime_metadata_injection() {
+    let custom = ProducerMetadata {
+        producer_git_rev: "abc1234deadbeef".to_string(),
+        producer_branch: "feat/runtime-meta-test".to_string(),
+    };
+    let prov = generate_provenance_with_metadata("custom_run", TraceSource::Qt, 7, &custom);
+    assert_eq!(prov.producer_git_rev, "abc1234deadbeef");
+    assert_eq!(prov.producer_branch, "feat/runtime-meta-test");
+    assert_eq!(prov.run, "custom_run");
+    assert_eq!(prov.source, TraceSource::Qt);
+    assert_eq!(prov.event_count, 7);
+
+    let expected_git_rev = std::env::var("FRACTALPUS_GIT_REV")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let expected_branch = std::env::var("FRACTALPUS_BRANCH")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let default_prov = generate_provenance("default_run", TraceSource::Sim, 4);
+    assert_eq!(default_prov.producer_git_rev, expected_git_rev);
+    assert_eq!(default_prov.producer_branch, expected_branch);
+    let json = default_prov.to_json();
+    assert!(json.contains(&format!("\"producer_git_rev\":\"{expected_git_rev}\"")));
+    assert!(json.contains(&format!("\"producer_branch\":\"{expected_branch}\"")));
+}
+
+#[test]
+fn live_trace_emitter_poisons_after_sink_write_error() {
+    use std::io::{Error, ErrorKind, Write};
+
+    struct FailOnceWriter {
+        failed: bool,
+        writes: usize,
+    }
+
+    impl Write for FailOnceWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            if !self.failed {
+                self.failed = true;
+                return Err(Error::new(ErrorKind::BrokenPipe, "simulated partial write"));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let writer = FailOnceWriter {
+        failed: false,
+        writes: 0,
+    };
+    let mut emitter = LiveTraceEmitter::with_mode(writer, TraceMode::Live);
+
+    let mut ev0 = base_event(0, 10, TraceKind::Observe);
+    ev0.source = TraceSource::Qt;
+    let err1 = emitter
+        .push(ev0.clone())
+        .expect_err("first push should fail on sink write error");
+    assert_eq!(err1.code, "io_error");
+    assert!(emitter.events().is_empty());
+
+    let err2 = emitter
+        .push(ev0)
+        .expect_err("subsequent push must fail closed after emitter is poisoned");
+    assert_eq!(err2.code, "emitter_poisoned");
+    assert!(emitter.events().is_empty());
 }

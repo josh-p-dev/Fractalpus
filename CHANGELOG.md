@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-20
+
+Minor release shipping Wave 15 + Wave 16 Core autonomous evolution, isolated multi-agent CUL pool, modality routing & WAL skill compiler, stigmergic blackboard & bi-temporal graveyard, BOED active-inference loop, and organizational/isomorphism benchmarks.
+
+### Added
+- **Autonomous Shadow-Evolution RSI Engine (`#408`, `a93618b`, closes `#348`):** Added `fractalpus evolve` with shadow evolution and auto-pruning gate (`F-2`).
+- **Zero-Trust Federated Open-Source Swarm Protocol (`#411`, `47e3cea`, `E-2`):** Added federated tablets for zero-trust cross-swarm collaboration.
+- **Unified Cost-Aware Modality Router & WAL Skill Compiler (`#412`, `501453f`, closes `#351`):** Added cost-aware modality routing and WAL-backed skill compilation (`G-2`).
+- **Multi-Agent Isolated Computer-Use Pool (`#410`, `49cadb4`):** Added `cul_pool` for isolated multi-agent computer-use sessions (`B-2`).
+- **Stigmergic Blackboard, Bi-Temporal Graveyard & PlanSearch+S* Crossover (`#407`, `09afc56`):** Added stigmergic blackboard, bi-temporal causal graveyard, PlanSearch+S* crossover, and civic peer reputation ledger (`G-1`).
+- **5-Topology Organizational Arena & Brier/BTS Calibrator (`#391`, `83946ae`):** Added 5-topology organizational arena and Brier/BTS peer-audit calibrator (`L-1`).
+- **BOED Active-Inference Scientist (`#390`, `6aef802`, closes `#358`):** Added pragmatic Lindley-EIG active-inference loop and decoupled calibrator (`I-1`).
+- **Domain-Agnostic Mechanism Index (`#382`, `35224dd`):** Added obfuscated isomorphism benchmark and mechanism index (`H-1`).
+- **Cognitive Profiler & Trace-JIT (`M-1`, `#377`) + `AlchemyGrid-N` Benchmark (`J-1`, `#378`) + 2nd-Order Recursion Matrix (`K-1`, `#379`):** Shipped in Wave 15 alongside live receipt follow-ups (`M-2`, `J-2`).
+
+### Fixed
+- **Vitals/Merge-Train Honesty & Jev Config Fallback (`#381`, `2102a08`):** Enforced CUL/Jev honesty and `jev_adapter` config fallback.
+- **README Auto-Detect & `logo.svg` Wheel Note (`#409`, `7ce16ad`):** Restored auto-detect wording and `logo.svg` wheel note (`#380` regression).
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `1.7.0` to `1.8.0` in `pyproject.toml`, `plugin.json`, docs, and tests.
+
 ## [1.7.0] - 2026-12-20
 
 Minor release shipping P1 Polyglot discovery/routing, first-class Windows CUL CLI, live Jev `gate_p0` crosscheck enforcement, mechanical Mega-Epic hooks, and harmonized portfolio epics (`6bd8cc5`).

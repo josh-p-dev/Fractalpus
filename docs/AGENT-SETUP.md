@@ -1,6 +1,6 @@
-# Fractalpus (`v1.7.0`) — Agent-Native Setup & Configuration Reference
+# Fractalpus (`v1.8.0`) — Agent-Native Setup & Configuration Reference
 
-This guide is designed for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v1.7.0`** (*Octopus fractalis agenticus*).
+This guide is designed for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v1.8.0`** (*Octopus fractalis agenticus*).
 
 > Looking for the ultra-compact machine manifest? Read [`../llms.txt`](../llms.txt).
 
@@ -21,10 +21,10 @@ This guide is designed for both human maintainers and autonomous AI agents (Anti
 
 Fractalpus packages a collision-free `fractalpus/` Python namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin tree bundled inside `fractalpus/_plugin_root/` via the in-tree PEP 517 backend (`fractalpus/_build_backend.py`) and wheel data files including `share/fractalpus/assets/logo.svg` (sourced from `assets/logo.svg`). Top-level `scripts/` and `hooks/` packages are never installed into downstream `site-packages/`.
 
-**Option A — Pinned `v1.7.0` Release Wheel (One-Liner):**
+**Option A — Pinned `v1.8.0` Release Wheel (One-Liner):**
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.7.0/fractalpus-1.7.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.8.0/fractalpus-1.8.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus doctor --repo /path/to/your-repo
 ```
@@ -108,7 +108,16 @@ Files stamped by `fractalpus init`:
 - **Polyglot profiling (`init --auto`):** Zero-config discovery across root and nested monorepo package manifests (**Python / TS / Rust / Go**), auto-wiring `merge_train.default_test_cmd` with the detected test runner(s) (never falling back to `pytest` on non-Python repositories) and seeding `merge_train.high_risk_globs` routed through `scripts/ci_router.py` and consumed by `merge_train.assess_risk`. When `git remote get-url origin` resolves to a GitHub `owner/repo` (SSH or HTTPS), `github.repo` is populated with `github.enforce_issue_binding: true` and `require_sub_issues_per_wave: true`; when `github.repo` is empty/unconfigured, both flags default to `false` for local-first operation.
 - **Offline-safe diagnostics (`fractalpus doctor`):** Reports detected repository binaries on `PATH` under `repo_toolchains` (`PASS`/`WARN`) and surfaces optional accelerators (`jev`, `astra`) under `accelerators` as `ready` or `degraded_offline_safe` (advisory only — never `FAIL`).
 
-### What Shipped in `v1.7.0`
+### What Shipped in `v1.8.0`
+
+- **Autonomous Shadow-Evolution RSI Engine (`fractalpus evolve`, `#408`, `F-2`):** Shadow evolution and auto-pruning gate.
+- **Multi-Agent Isolated Computer-Use Pool (`cul_pool`, `#410`, `B-2`):** Isolated multi-agent computer-use sessions.
+- **Unified Cost-Aware Modality Router & WAL Skill Compiler (`#412`, `G-2`):** Cost-aware modality routing and WAL-backed skill compilation.
+- **Stigmergic Blackboard, Bi-Temporal Graveyard & PlanSearch+S* Crossover (`#407`, `G-1`):** Plus civic peer reputation ledger.
+- **BOED Active-Inference Loop (`#390`, `I-1`), 5-Topology Organizational Arena (`#391`, `L-1`), Domain-Agnostic Mechanism Index (`#382`, `H-1`), Cognitive Profiler & Trace-JIT (`M-1`, `#377`), `AlchemyGrid-N` Benchmark (`J-1`, `#378`), and 2nd-Order Recursion Matrix (`K-1`, `#379`).**
+- **Zero-Trust Federated Open-Source Swarm Protocol (`E-2`, `#411`):** Federated tablets for zero-trust cross-swarm collaboration.
+
+### Previously in `v1.7.0`
 
 - **Zero-config polyglot monorepo auto-discovery:** Nested `Python / TS / Rust / Go` package detection via `fractalpus init --auto` (`scripts/repo_profiler.py`) and polyglot check/high-risk glob routing in `scripts/ci_router.py`.
 - **First-class `fractalpus cul`:** Computer Use Layer CLI wrapper, safety hook, optional Rust `cul_cli` binary, owned-window perception, and fail-closed kill-switch (`skills/cul/SKILL.md`, `docs/cul/README.md`).

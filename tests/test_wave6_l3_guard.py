@@ -639,7 +639,7 @@ class TestL2SidecarTrackerAndModes:
                 sniper=True,
             )
 
-            for fname in ("src/s1.py", "src/s2.py"):
+            for fname in ("src/s1.py", "src/s2.py", "src/s3.py"):
                 res = _run_hook_cli(
                     "fractal_topology_guard.py",
                     {
@@ -665,22 +665,18 @@ class TestL2SidecarTrackerAndModes:
             )
             assert pre == {}
 
-            # 3rd file exceeds sniper 2-file allowance
-            r3 = _run_hook_cli(
+            # 4th file exceeds W12-1 sniper 3-file cap (HARD BLOCK in both strict and nudge modes)
+            r4 = _run_hook_cli(
                 "fractal_topology_guard.py",
                 {
                     "cwd": str(repo),
                     "conversationId": cid,
                     "artifactDirectoryPath": str(art),
-                    "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "s3.py")}},
+                    "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "s4.py")}},
                 },
                 cwd=repo,
             )
-            if mode == "strict":
-                assert r3.get("decision") == "deny"
-            else:
-                assert r3 == {"decision": "allow"}
-                assert _read_l2_state(art)["pending_nudge"] is True
+            assert r4.get("decision") == "deny"
 
 
 # =============================================================================

@@ -87,9 +87,19 @@ def test_determinism_and_manifest_freeze(mod: Any) -> None:
 def test_identical_bytes_changed_meaning_heldout_tasks(mod: Any) -> None:
     tasks = mod.default_heldout_tasks()
     assert len(tasks) >= 1
+    rebound_count = 0
+    unchanged_control_count = 0
     for task in tasks:
         assert _hex64(task.evidence_bytes_sha256)
-        assert task.baseline_binding != task.rebound_binding
+        if task.is_unchanged_control:
+            assert task.baseline_binding == task.rebound_binding
+            unchanged_control_count += 1
+        else:
+            assert task.baseline_binding != task.rebound_binding or task.grant_epoch != 1
+            if task.baseline_binding != task.rebound_binding:
+                rebound_count += 1
+    assert rebound_count >= 1
+    assert unchanged_control_count >= 1
 
 
 # ---------------------------------------------------------------------------

@@ -22,16 +22,16 @@ Never hardcode model IDs — resolve via `scripts/config_loader.py` from `fracta
   - Run `/research-plan` (Phase 1 read-only scouts -> disjoint `plan.md`, contract-first, Prior-Art Pyramid + graveyard scan) before non-trivial multi-L1/L2/L3 coding (escape hatch: 1-file `--sniper` hotfix).
   - Run `/rsi-loop` (*"Friction is a gift. Signal-to-noisemaxx... Reduce, Reuse, Recycle."*) to fold wave friction into minimal, MAST-tagged PRs and delete superseded rules. Wait reactively via `fractalpus bus watch` (`WaitMsBeforeAsync=500`) or `swarm_wait` — never LLM polling loops.
 - **Work Efficiently (Batch Every Turn):**
-  - Batch all independent searches, reads, and edits/writes in parallel in the same turn (read whole files within limits, or substantial ranges + headers if editing).
-  - Combine dependent steps and independent checks into one shell call (`&&` / `;` on POSIX/`pwsh`; `;` + `$LASTEXITCODE` on Windows PowerShell 5.1 — never `&&` in PS 5.1).
-  - Never one call per turn; never re-read unchanged content; fix all reported errors before re-running; never skip checks or re-run passing tests without new edits.
+  - Batch independent reads, searches, and edits in parallel; read whole files or large ranges in one call.
+  - Chain shell steps in one call (`&&`/`;` on POSIX/`pwsh`; `;` + `$LASTEXITCODE` on PS 5.1).
+  - Fix all errors before re-running; never re-read unchanged files or skip checks.
 
 ## 4. Hard Safety Rails & Board Sync
 1. Zero secrets, credentials, or `safety_rails.forbidden_path_patterns` access.
 2. Feature branch -> real PR -> merge -> `git pull --ff-only origin main`. No force-push, history rewrite, `--no-verify`, direct `main` push, commits on merged branches, or blobs `> safety_rails.max_staged_blob_mb`.
 3. Kill processes by exact numeric PID only. Remove worktrees via `git worktree remove` (never `rm -rf`).
 4. Zero unapproved billable cloud spend; never restart live services or mutate active schemas.
-5. No fake "quota-conservation" excuses. `hooks/pcp_recovery_hook.py` restores PCP on `CHECKPOINT #1` and emits `[SHIFT_ROTATION_TRIGGER]` at `shift_budgets.pcp_rotation_compactions`+ -> `/shift-handoff` + `fractalpus bus retire --archive`. Shifts rotate **automatically** via `fractalpus bus launch-one --level L0` on the **yellow threshold** (`shift_budgets`) — never ask the human to copy-paste a boot prompt to rotate shifts.
+5. No fake "quota-conservation" excuses. `hooks/pcp_recovery_hook.py` restores PCP (`CHECKPOINT #1`) and emits `[SHIFT_ROTATION_TRIGGER]` at `shift_budgets.pcp_rotation_compactions`+. Rotate **automatically** via `fractalpus bus launch-one --level L0` on yellow (`shift_budgets`) + `fractalpus bus retire --archive` — never ask the human to copy-paste a boot prompt.
 6. **GitHub Issues Board (`fractalpus board`):** When `github.repo` is set, Issues are live truth: plan Epics/Sub-Issues before spawning, claim distinct `--epic <N> --issue <M>` -> `status:in-progress`, transition -> `status:in-review` with PR URL+SHA (set `"gh_issue_updated": true` in `DONE.json`), and post merged `main` SHA / close on merge.
 7. **Peer-Swarm Co-Ownership (Opt-In):** When `github.peer_swarms` is non-empty, keep `>= min_ready_feature_tickets` creative `feature` tickets (`owner:<peer>`, disjoint files) ready — never relegate peers to grunt work. `fractalpus bus` blocks poaching and local launches when the peer queue is starved.
 

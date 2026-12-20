@@ -10,6 +10,18 @@ fn main() {
         return;
     }
 
+    let is_windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    if is_windows && env::var_os("QTDIR").is_none() {
+        let has_qt = Command::new("pkg-config")
+            .args(["--exists", "Qt5Widgets"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_qt {
+            return;
+        }
+    }
+
     let cxx = env::var("CXX").unwrap_or_else(|_| "g++".to_owned());
     let mut qt_cflags: Vec<String> = Vec::new();
     let libs = if let Some(prefix) = env::var_os("QTDIR") {

@@ -298,10 +298,18 @@ impl TopologyResolver for MockTopologyResolver {
     }
 }
 
-/// Query the live OS display topology using read-only Win32 calls when `win_fixture` is enabled.
-#[cfg(all(windows, feature = "win_fixture"))]
+/// Query the live OS display topology using read-only Win32 calls when `win_fixture` or `windows_live` is enabled.
+#[cfg(all(windows, any(feature = "win_fixture", feature = "windows_live")))]
 pub fn query_live_topology() -> Result<Vec<MonitorInfo>, PlatformError> {
     use std::ffi::c_void;
+
+    #[cfg(feature = "windows_live")]
+    unsafe {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -366,6 +374,32 @@ pub fn query_live_topology() -> Result<Vec<MonitorInfo>, PlatformError> {
                 .position(|&c| c == 0)
                 .unwrap_or(info.sz_device.len());
             let id = String::from_utf16_lossy(&info.sz_device[..end]);
+            let is_primary = (info.dw_flags & 1) != 0;
+            let _work = info.rc_work;
+
+            #[cfg(feature = "windows_live")]
+            let dpi = {
+                use windows::Win32::Graphics::Gdi::HMONITOR;
+                use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+                let mut dpi_x: u32 = 96;
+                let mut dpi_y: u32 = 96;
+                if GetDpiForMonitor(
+                    HMONITOR(hmonitor),
+                    MDT_EFFECTIVE_DPI,
+                    &mut dpi_x,
+                    &mut dpi_y,
+                )
+                .is_ok()
+                    && dpi_x > 0
+                {
+                    dpi_x
+                } else {
+                    96
+                }
+            };
+            #[cfg(not(feature = "windows_live"))]
+            let dpi = 96;
+
             out.push(MonitorInfo {
                 label: id.clone(),
                 id,
@@ -376,7 +410,7 @@ pub fn query_live_topology() -> Result<Vec<MonitorInfo>, PlatformError> {
                     right: info.rc_monitor.right,
                     bottom: info.rc_monitor.bottom,
                 },
-                dpi: 96,
+                dpi,
                 status: DisplayStatus::Active,
             });
         }
@@ -398,8 +432,8 @@ pub fn query_live_topology() -> Result<Vec<MonitorInfo>, PlatformError> {
     Ok(monitors)
 }
 
-/// Fail-closed stub when `win_fixture` is not enabled or not running on Windows.
-#[cfg(not(all(windows, feature = "win_fixture")))]
+/// Fail-closed stub when neither `win_fixture` nor `windows_live` is enabled or not running on Windows.
+#[cfg(not(all(windows, any(feature = "win_fixture", feature = "windows_live"))))]
 pub fn query_live_topology() -> Result<Vec<MonitorInfo>, PlatformError> {
     Err(PlatformError::BackendUnavailable(
         "win_fixture_feature_disabled",

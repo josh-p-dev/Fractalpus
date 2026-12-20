@@ -3,6 +3,13 @@ pub mod human_interrupt;
 pub mod input_boundary;
 pub mod topology;
 
+#[cfg(all(windows, feature = "windows_live"))]
+pub mod dxgi_win;
+#[cfg(all(windows, feature = "windows_live"))]
+pub mod input_win;
+#[cfg(all(windows, feature = "windows_live"))]
+pub mod interrupt_win;
+
 use std::error::Error;
 use std::fmt;
 
@@ -12,6 +19,13 @@ pub use human_interrupt::{
 };
 pub use input_boundary::{InputBoundary, InputCommand, ModifierState, OwnedWindowInputAdapter};
 pub use topology::*;
+
+#[cfg(all(windows, feature = "windows_live"))]
+pub use dxgi_win::{CaptureBackendKind, DirtyRect, PixelCaptureFrame, WinDxgiDuplicationSource};
+#[cfg(all(windows, feature = "windows_live"))]
+pub use input_win::{WinInputAction, WinInputLease, WinSendInputAdapter};
+#[cfg(all(windows, feature = "windows_live"))]
+pub use interrupt_win::{WinHumanInterruptSource, WinInterruptConfig};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlatformError {
@@ -27,6 +41,12 @@ pub enum PlatformError {
     ObscuredTarget,
     InvalidDpi(u32),
     DisplayGrantForbidden,
+    CaptureLost,
+    AccessLost,
+    SendInputFailed(u32),
+    OutOfBounds,
+    KillSwitchActive,
+    HumanPreempted,
 }
 
 impl fmt::Display for PlatformError {
@@ -56,6 +76,14 @@ impl fmt::Display for PlatformError {
             PlatformError::ObscuredTarget => write!(f, "obscured target"),
             PlatformError::InvalidDpi(dpi) => write!(f, "invalid dpi: {}", dpi),
             PlatformError::DisplayGrantForbidden => write!(f, "display grant forbidden"),
+            PlatformError::CaptureLost => write!(f, "capture lost"),
+            PlatformError::AccessLost => write!(f, "access lost"),
+            PlatformError::SendInputFailed(code) => {
+                write!(f, "send input failed: win32 error {}", code)
+            }
+            PlatformError::OutOfBounds => write!(f, "input coordinates out of bounds"),
+            PlatformError::KillSwitchActive => write!(f, "emergency kill switch active"),
+            PlatformError::HumanPreempted => write!(f, "human preemption detected"),
         }
     }
 }

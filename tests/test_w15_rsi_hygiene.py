@@ -555,3 +555,115 @@ def test_illegal_tier_launch_still_blocked_after_10_shell_calls(
         guard.handle_payload(_cmd_payload(repo, art, level, f"echo step-{i}"))
     res = guard.handle_payload(_cmd_payload(repo, art, level, illegal_cmd))
     assert res.get("decision") == "deny"
+
+
+# ---------------------------------------------------------------------------
+# Astra Audit P1 Regression Tests (4 findings)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_spoofed_manifest_and_help_do_not_count_as_child_launch(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    art = tmp_path / "art_spoof"
+    _write_repo_cfg(repo)
+
+    # Spoofed --manifest in a separate chained segment + --help
+    assert guard._is_legal_child_launch("L1", "fractalpus bus launch --help; echo --manifest fake") is False
+    # Missing operand for --manifest
+    assert guard._is_legal_child_launch("L1", "fractalpus bus launch --manifest") is False
+    # Valid manifest in same launch segment still counts
+    assert guard._is_legal_child_launch("L1", "fractalpus bus launch --manifest m.json") is True
+    assert guard._is_legal_child_launch("L1", 'fractalpus bus launch --manifest="D:/ops/m.json"') is True
+
+    # End-to-end: after 7 calls, spoofed command is NOT treated as a child launch
+    for i in range(7):
+        assert guard.handle_payload(_cmd_payload(repo, art, "L1", f"echo {i}")).get("decision") == "allow"
+    spoof = guard.handle_payload(
+        _cmd_payload(repo, art, "L1", "fractalpus bus launch --help; echo --manifest fake")
+    )
+    assert spoof.get("decision") == "deny"
+    assert "zero child launches" in spoof["reason"]
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "python -m pytest # fractalpus_cli.py bus status",
+        "pytest -q # fractalpus bus retire --slot s1",
+        "echo hi # fractalpus bus status",
+    ],
+)
+def test_p1_inline_comments_do_not_exempt_non_bus_commands(cmd: str) -> None:
+    assert guard._is_exempt_bus_control_cmd(cmd) is False
+    assert guard._match_l1_execution_surface(cmd) != "" or cmd.startswith("echo ")
+
+
+def test_p1_inline_comment_after_real_bus_cmd_and_quoted_hash_preserved() -> None:
+    assert guard._is_exempt_bus_control_cmd("fractalpus bus status # check health") is True
+    assert guard._is_legal_child_launch("L1", 'fractalpus bus launch-one --level L2 --title "fix #371"') is True
+
+
+def test_p1_posix_continuation_does_not_bypass_forbidden_depth_detection(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    art = tmp_path / "art_posix"
+    _write_repo_cfg(repo)
+
+    posix_cmd = "python fractalpus_cli.py bus launch-one --lev\\\nel L4"
+    res = guard.handle_payload(_cmd_payload(repo, art, "L1", posix_cmd))
+    assert res.get("decision") == "deny"
+    assert "l4" in res["reason"].lower()
+
+    ps_split_cmd = "python fractalpus_cli.py bus launch-one --lev`\nel L4"
+    res_ps = guard.handle_payload(_cmd_payload(repo, art, "L1", ps_split_cmd))
+    assert res_ps.get("decision") == "deny"
+    assert "l4" in res_ps["reason"].lower()
+
+
+def test_p1_post_create_banned_model_preserves_cid_and_blocks_duplicate_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest_path = _write_two_slot_manifest(tmp_path)
+    create_calls: list[str] = []
+
+    def fake_call_cs(method: str, payload: dict[str, Any]):
+        if method == "CreateConversation":
+            title = str(payload.get("title") or "")
+            create_calls.append(title)
+            if "Slot A" in title:
+                return {"conversation": {"id": "cid-a-ok", "model": "gemini-helium-low", "state": {"runState": "RUNNING"}}}
+            return {"conversation": {"id": "cid-b-banned", "model": "claude-opus-4", "state": {"runState": "RUNNING"}}}
+        return {}
+
+    monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
+    monkeypatch.setattr(org_bus, "route_model_for_role", lambda *a, **k: "gemini-helium-low")
+    monkeypatch.setattr(org_bus, "validate_child_model", lambda *a, **k: None)
+    monkeypatch.setattr(org_bus, "_enforce_gh_issue_binding", lambda **k: None)
+    monkeypatch.setattr(org_bus, "_enforce_peer_swarm_fairness", lambda **k: None)
+    monkeypatch.setattr(
+        org_bus.config_loader,
+        "is_model_banned",
+        lambda m, allow_l0=False, cwd=None, **kwargs: ("claude" in str(m).lower(), "banned"),
+    )
+
+    with pytest.raises(org_bus.PostCreateVerificationError, match="cid-b-banned"):
+        org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path))
+
+    out = capsys.readouterr().out
+    summary = _parse_last_json_line(out)
+    assert summary["ok"] is False
+    assert summary["launched_count"] == 1
+    assert summary["failed_count"] == 1
+    assert summary["failed"][0]["slot"] == "slot-b"
+    assert summary["failed"][0]["conversation_id"] == "cid-b-banned"
+
+    # Durable quarantine record persisted in manifest
+    manifest_after = json.loads(manifest_path.read_text(encoding="utf-8"))
+    by_slot = {c["slot"]: c for c in manifest_after["conversations"]}
+    assert by_slot["slot-b"]["conversation_id"] == "cid-b-banned"
+    assert by_slot["slot-b"]["status"] == "failed_post_create"
+
+    # Retry MUST NOT spawn a duplicate child
+    calls_before_retry = len(create_calls)
+    with pytest.raises(ValueError, match="unreconciled post-create failure.*cid-b-banned"):
+        org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path))
+    assert len(create_calls) == calls_before_retry

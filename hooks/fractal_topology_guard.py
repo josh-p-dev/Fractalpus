@@ -826,10 +826,36 @@ def _is_non_exec_segment(stripped: str) -> bool:
 
 
 def _normalize_line_continuations(cmd_text: str) -> str:
-    """Join PowerShell (`` ` ``) and POSIX (``\\``) line continuations into single segments."""
+    """Join POSIX (``\\``) and PowerShell (`` ` ``) line continuations without inserting whitespace."""
     if not cmd_text:
         return ""
-    return re.sub(r"[`\\][ \t]*\r?\n", " ", cmd_text)
+    return re.sub(r"[`\\][ \t]*\r?\n", "", cmd_text)
+
+
+def _strip_unquoted_shell_comment(segment: str) -> str:
+    """Strip an unquoted `# ...` comment from a single shell command segment."""
+    if not segment or "#" not in segment:
+        return segment
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(segment):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_single:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if ch == "#" and not in_single and not in_double:
+            if idx == 0 or segment[idx - 1].isspace():
+                return segment[:idx].rstrip()
+    return segment
 
 
 def _iter_bus_launch_level_values(cmd_text: str) -> list[str]:
@@ -840,7 +866,7 @@ def _iter_bus_launch_level_values(cmd_text: str) -> list[str]:
     scalar_vars, array_vars = _parse_ps_variables(cmd_text)
     values: list[str] = []
     for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
-        stripped = seg.strip()
+        stripped = _strip_unquoted_shell_comment(seg.strip())
         if not stripped or _is_non_exec_segment(stripped):
             continue
         if not _ORG_BUS_CMD_RE.search(stripped):
@@ -887,7 +913,7 @@ def _iter_bus_launch_events(cmd_text: str) -> list[dict[str, Any]]:
     scalar_vars, array_vars = _parse_ps_variables(cmd_text)
     events: list[dict[str, Any]] = []
     for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
-        stripped = seg.strip()
+        stripped = _strip_unquoted_shell_comment(seg.strip())
         if not stripped or _is_non_exec_segment(stripped):
             continue
         if not _ORG_BUS_CMD_RE.search(stripped):
@@ -900,6 +926,8 @@ def _iter_bus_launch_events(cmd_text: str) -> list[dict[str, Any]]:
         matched_subcmd = ""
         is_rotate = False
         is_sniper = False
+        is_help = False
+        has_manifest = False
         levels: list[str] = []
         seen_levels: set[str] = set()
         for cand in candidates:
@@ -913,6 +941,14 @@ def _iter_bus_launch_events(cmd_text: str) -> list[dict[str, Any]]:
                 is_rotate = True
             if _LAUNCH_SNIPER_RE.search(cand):
                 is_sniper = True
+            if re.search(r"(?:^|\s)(?:--help|-h)(?:\s|$)", cand):
+                is_help = True
+            if re.search(
+                r"(?:^|\s)--manifest(?:=|\s+)(?:\"[^\"]+\"|'[^']+'|[^\s;|&\"'-][^\s;|&]*)",
+                cand,
+                re.IGNORECASE,
+            ):
+                has_manifest = True
             for match in _LEVEL_FLAG_RE.finditer(cand):
                 raw_val = match.group("val").strip().strip("\"'")
                 if not raw_val:
@@ -931,6 +967,8 @@ def _iter_bus_launch_events(cmd_text: str) -> list[dict[str, Any]]:
                 "levels": levels,
                 "is_rotate": is_rotate,
                 "is_sniper": is_sniper,
+                "is_help": is_help,
+                "has_manifest": has_manifest,
             })
     return events
 
@@ -1038,8 +1076,8 @@ def _is_exempt_bus_control_cmd(cmd_text: str) -> bool:
     cmd_text = _normalize_line_continuations(cmd_text)
     saw_bus = False
     for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
-        stripped = seg.strip()
-        if not stripped or stripped.startswith("#"):
+        stripped = _strip_unquoted_shell_comment(seg.strip())
+        if not stripped:
             continue
         if _ORG_BUS_CMD_RE.search(stripped) and _BUS_CONTROL_SUBCMD_RE.search(stripped):
             saw_bus = True
@@ -1059,14 +1097,12 @@ def _is_legal_child_launch(caller_level: str, cmd_text: str) -> bool:
     expected_num = 2 if caller == "L1" else (3 if caller == "L2" else None)
     if expected_num is None:
         return False
-    norm_cmd = _normalize_line_continuations(cmd_text)
-    has_manifest_flag = bool(re.search(r"--manifest(?:=|\s+)", norm_cmd, re.IGNORECASE))
-    for ev in _iter_bus_launch_events(norm_cmd):
-        if ev["is_rotate"]:
+    for ev in _iter_bus_launch_events(cmd_text):
+        if ev["is_rotate"] or ev.get("is_help"):
             continue
         if ev["is_sniper"] and not ev["levels"]:
             return True
-        if ev["subcmd"] == "launch" and not ev["levels"] and has_manifest_flag:
+        if ev["subcmd"] == "launch" and not ev["levels"] and ev.get("has_manifest"):
             return True
         for raw_val in ev["levels"]:
             m = _DEPTH_LEVEL_RE.match(raw_val)

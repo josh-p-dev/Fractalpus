@@ -1440,6 +1440,15 @@ def _patch_written_shift_cards(written_cards: list[pathlib.Path], extra: dict[st
             pass
 
 
+class PostCreateVerificationError(RuntimeError):
+    """Raised when CreateConversation returned a conversation that failed post-create checks."""
+
+    def __init__(self, message: str, *, conversation_id: str = "", returned_model: str = "") -> None:
+        super().__init__(message)
+        self.conversation_id = str(conversation_id or "").strip()
+        self.returned_model = str(returned_model or "").strip()
+
+
 def _verify_returned_model(
     conv: dict[str, Any],
     requested: str,
@@ -1458,8 +1467,13 @@ def _verify_returned_model(
         return
     banned, _ = config_loader.is_model_banned(returned, allow_l0=allow_l0, cwd=cwd)
     if banned:
-        raise RuntimeError(
-            f"ConversationService returned banned model {returned!r} (requested {requested!r})."
+        cid = str(conv_d.get("id") or "").strip()
+        raise PostCreateVerificationError(
+            f"ConversationService returned banned model {returned!r} (requested {requested!r})"
+            + (f" (conversation_id={cid!r})" if cid else "")
+            + ".",
+            conversation_id=cid,
+            returned_model=returned,
         )
 
 
@@ -1763,6 +1777,12 @@ def _scan_manifest_entries(
             if status_l == "reserving":
                 raise ValueError(
                     f"Slot {slot_name!r} already has an active pending reservation."
+                )
+            if status_l == "failed_post_create" and not force_relaunch:
+                raise ValueError(
+                    f"Slot {slot_name!r} has an unreconciled post-create failure "
+                    f"(conversation_id={entry.get('conversation_id')!r}); reconcile/retire it "
+                    "or pass --force-relaunch before retrying."
                 )
             if entry.get("conversation_id") and not force_relaunch:
                 skipped_slots.append((slot_name, str(entry["conversation_id"])))
@@ -2123,8 +2143,31 @@ def cmd_launch(args: argparse.Namespace) -> int:
             tok = lane["reservation_token"]
             entry = lane["entry"]
             if exc is not None or conv is None:
-                _remove_reservation_by_token_locked(spec_path, tok)
-                failures.append((entry["slot"], "", exc or RuntimeError(f"Launch failed for {entry['slot']}")))
+                failed_cid = str(getattr(exc, "conversation_id", "") or "").strip()
+                if failed_cid:
+                    quarantine_entry = _strip_reservation_metadata(entry)
+                    quarantine_entry["conversation_id"] = failed_cid
+                    quarantine_entry["status"] = "failed_post_create"
+                    quarantine_entry["error"] = str(exc)
+                    quarantine_entry["launch_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    returned_model = str(getattr(exc, "returned_model", "") or "").strip()
+                    if returned_model:
+                        quarantine_entry["returned_model"] = returned_model
+                    try:
+                        _commit_reservation_record_locked(
+                            spec_path,
+                            proj_id=proj_id,
+                            slot=entry["slot"],
+                            reservation_token=tok,
+                            rec=quarantine_entry,
+                        )
+                    except BaseException as commit_exc:
+                        failures.append((entry["slot"], failed_cid, commit_exc))
+                    else:
+                        failures.append((entry["slot"], failed_cid, exc or RuntimeError(f"Launch failed for {entry['slot']}")))
+                else:
+                    _remove_reservation_by_token_locked(spec_path, tok)
+                    failures.append((entry["slot"], "", exc or RuntimeError(f"Launch failed for {entry['slot']}")))
                 continue
 
             cid = str(conv["id"])

@@ -341,6 +341,35 @@ def filter_tool_output(
     }
 
 
+def handle_post_tool_use(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    """PostToolUse hook entrypoint called by ``hooks/post_tool_use.py``.
+
+    Extracts text from common tool-response payload keys, skips payloads below
+    ``DEFAULT_THRESHOLD_BYTES``, and runs ``filter_tool_output`` in offline mode
+    when oversized. Never raises (fail-open).
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    raw_output: Any = None
+    for key in ("tool_output", "tool_response", "output", "result", "response"):
+        val = payload.get(key)
+        if val is not None:
+            raw_output = val
+            break
+    if raw_output is None:
+        return None
+    if isinstance(raw_output, str):
+        raw_text = raw_output
+    else:
+        try:
+            raw_text = json.dumps(raw_output, ensure_ascii=False)
+        except (TypeError, ValueError):
+            raw_text = str(raw_output)
+    if len(raw_text.encode("utf-8")) <= DEFAULT_THRESHOLD_BYTES:
+        return None
+    return filter_tool_output(raw_text, live=False)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tool_output_spooled_filter",

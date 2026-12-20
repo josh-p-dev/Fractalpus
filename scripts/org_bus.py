@@ -3154,17 +3154,19 @@ def cmd_rotate_shift(args: argparse.Namespace) -> int:
 
 def _run_self_test() -> int:
     # 1. Model policy enforcement & level defaults
+    validate_child_model("gemini-4-carbon-high", allow_l0=True)
     validate_child_model("gemini-4-neon-high", allow_l0=True)
+    validate_child_model("gemini-4-neon-high")
     validate_child_model("gemini-4-neon-medium")
     validate_child_model("gemini-helium-high")
     validate_child_model("gemini-helium-medium")
-    for bad in ("gemini-4-carbon-high", "gemini-4-neon-xhigh", "gemini-4-neon-high", "flash_lite", "claude-opus-4"):
+    for bad in ("gemini-4-carbon-high", "gemini-4-neon-xhigh", "flash_lite", "claude-opus-4"):
         try:
             validate_child_model(bad)
             raise AssertionError(f"Expected child rejection for {bad}")
         except ValueError:
             pass
-    for bad_l0 in ("gemini-4-carbon-high", "gemini-4-neon-xhigh", "flash_lite", "claude-opus-4"):
+    for bad_l0 in ("gemini-4-neon-xhigh", "flash_lite", "claude-opus-4"):
         try:
             validate_child_model(bad_l0, allow_l0=True)
             raise AssertionError(f"Expected L0 rejection for {bad_l0}")

@@ -15,6 +15,7 @@ import argparse
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import re
@@ -32,6 +33,22 @@ try:
     from scripts import jev_tile_search
 except ImportError:
     import jev_tile_search  # type: ignore[no-redef]
+
+try:
+    from scripts import jev_adapter
+except ImportError:
+    try:
+        import jev_adapter  # type: ignore[no-redef]
+    except ImportError:
+        jev_adapter = None  # type: ignore[assignment]
+
+try:
+    from scripts import config_loader
+except ImportError:
+    try:
+        import config_loader  # type: ignore[no-redef]
+    except ImportError:
+        config_loader = None  # type: ignore[assignment]
 
 DEFAULT_THRESHOLD_BYTES = 4096
 DEFAULT_SPOOL_DIR = Path(".ops") / "tool_spools"
@@ -129,6 +146,106 @@ def extract_deterministic_receipts(raw_text: str) -> dict[str, Any]:
     }
 
 
+def _resolve_live_filter_settings(*, transport: Any | None = None) -> dict[str, Any]:
+    """Resolve effective config-controlled live Jev filter settings.
+
+    Fail-closed: ``live`` is True only when config explicitly enables
+    ``jev.live_hooks.tool_output_filter``, Jev is configured (or a transport
+    is injected), and the W105-J ``compute_judgment_cache_key`` gate passes.
+    """
+    jev_cfg: dict[str, Any] = {}
+    if config_loader is not None:
+        try:
+            resolve_fn = getattr(config_loader, "resolve_jev_config", None)
+            if callable(resolve_fn):
+                loaded = resolve_fn()
+                if isinstance(loaded, Mapping):
+                    jev_cfg = dict(loaded)
+            else:
+                load_fn = getattr(config_loader, "load_config", None)
+                if callable(load_fn):
+                    loaded = load_fn()
+                    if isinstance(loaded, Mapping) and isinstance(loaded.get("jev"), Mapping):
+                        jev_cfg = dict(loaded["jev"])
+        except Exception:
+            jev_cfg = {}
+
+    enabled = bool(jev_cfg.get("enabled", True))
+    live_hooks = jev_cfg.get("live_hooks") if isinstance(jev_cfg.get("live_hooks"), Mapping) else {}
+    hook_enabled = bool(live_hooks.get("tool_output_filter", False))
+
+    configured = (
+        transport is not None
+        or (
+            jev_adapter is not None
+            and callable(getattr(jev_adapter, "is_configured", None))
+            and bool(jev_adapter.is_configured())
+        )
+    )
+    w105j_ok = (
+        transport is not None
+        or (jev_adapter is not None and hasattr(jev_adapter, "compute_judgment_cache_key"))
+    )
+
+    if not enabled:
+        live, reason = False, "jev_disabled"
+    elif not hook_enabled:
+        live, reason = False, "hook_disabled"
+    elif not configured:
+        live, reason = False, "jev_not_configured"
+    elif not w105j_ok:
+        live, reason = False, "w105j_gate_missing"
+    else:
+        live, reason = True, "live_enabled"
+
+    budget_cfg = jev_cfg.get("budget") if isinstance(jev_cfg.get("budget"), Mapping) else {}
+    max_tiles = min(16, max(1, int(budget_cfg.get("max_tiles_per_call", 16))))
+    max_input_bytes = min(131072, max(1, int(budget_cfg.get("max_input_bytes", 131072))))
+    timeout_s = min(4.0, max(0.1, float(budget_cfg.get("timeout_s", 4.0))))
+    model = str(jev_cfg.get("model") or budget_cfg.get("model") or "jev-1.16.0")
+
+    budget: Any | None = None
+    budget_cls = getattr(jev_tile_search, "SearchBudget", None)
+    if budget_cls is not None:
+        try:
+            sig = inspect.signature(budget_cls)
+            params = sig.parameters
+            kwargs: dict[str, Any] = {}
+            if "max_tiles_per_call" in params:
+                kwargs["max_tiles_per_call"] = max_tiles
+            elif "max_requests" in params:
+                kwargs["max_requests"] = max_tiles
+            if "max_input_bytes" in params:
+                kwargs["max_input_bytes"] = max_input_bytes
+            elif "max_tokens" in params:
+                kwargs["max_tokens"] = min(64000, max_input_bytes)
+            if "timeout_s" in params:
+                kwargs["timeout_s"] = timeout_s
+            elif "max_seconds" in params:
+                kwargs["max_seconds"] = timeout_s
+            if "max_retries" in params and "max_retries" in budget_cfg:
+                kwargs["max_retries"] = int(budget_cfg["max_retries"])
+            if "verify_order" in params and "verify_order" in budget_cfg:
+                kwargs["verify_order"] = bool(budget_cfg["verify_order"])
+            budget = budget_cls(**kwargs)
+            if not hasattr(budget, "max_tiles_per_call"):
+                setattr(budget, "max_tiles_per_call", max_tiles)
+            if not hasattr(budget, "max_input_bytes"):
+                setattr(budget, "max_input_bytes", max_input_bytes)
+            if not hasattr(budget, "timeout_s"):
+                setattr(budget, "timeout_s", timeout_s)
+        except Exception:
+            budget = None
+
+    return {
+        "live": live,
+        "budget": budget,
+        "model": model,
+        "caller_scope": "hook:tool_output_filter",
+        "reason": reason,
+    }
+
+
 def classify_keep_filter(
     raw_text: str,
     *,
@@ -137,6 +254,9 @@ def classify_keep_filter(
     opener: Callable[..., Any] | None = None,
     live: bool | None = None,
     budget: Any | None = None,
+    model: str | None = None,
+    transport: Any | None = None,
+    caller_scope: str | None = None,
 ) -> dict[str, Any]:
     """Stage-1 System-1 keep-filter reusing ``jev_tile_search.search_haystack``."""
     criteria_map = {
@@ -146,20 +266,42 @@ def classify_keep_filter(
         "security_or_secret_risk": "Does this text reveal a security issue or leaked secret?",
     }
     query = " ".join(DEFAULT_KEEP_CRITERIA)
-    search_res = jev_tile_search.search_haystack(
-        raw_text,
-        query,
-        path=spool_path,
-        criteria=criteria_map,
-        budget=budget,
-        opener=opener,
-        live=live,
-        top_k=3,
-    )
+    search_kwargs: dict[str, Any] = {
+        "path": spool_path,
+        "criteria": criteria_map,
+        "budget": budget,
+        "opener": opener,
+        "live": live,
+        "top_k": 3,
+    }
+    try:
+        search_params = inspect.signature(jev_tile_search.search_haystack).parameters
+    except (TypeError, ValueError):
+        search_params = {}
+    if model is not None and "model" in search_params:
+        search_kwargs["model"] = model
+    if transport is not None and "transport" in search_params:
+        search_kwargs["transport"] = transport
+    if caller_scope is not None and "caller_scope" in search_params:
+        search_kwargs["caller_scope"] = caller_scope
+    search_res = jev_tile_search.search_haystack(raw_text, query, **search_kwargs)
 
     citations = [c.format() for c in search_res.citations]
     top_score = search_res.citations[0].score if search_res.citations else 0.0
-    is_offline = search_res.fallback_reason in ("offline_deterministic", "jev_unavailable", "missing_api_key")
+    fallback_reason = getattr(search_res, "fallback_reason", None)
+    status = getattr(search_res, "status", None)
+    is_offline = (
+        status == "fallback"
+        or fallback_reason in (
+            "offline_deterministic",
+            "jev_unavailable",
+            "missing_api_key",
+            "timeout",
+            "unavailable",
+            "budget_exhausted",
+        )
+        or (status == "no_match" and fallback_reason not in (None, "abstained_low_relevance"))
+    )
     source = "offline_deterministic" if is_offline else "jev"
 
     has_failure = bool(receipts.get("failing_assertions")) or (
@@ -271,6 +413,10 @@ def filter_tool_output(
     ledger_path: str | Path = DEFAULT_LEDGER_PATH,
     opener: Callable[..., Any] | None = None,
     live: bool | None = None,
+    budget: Any | None = None,
+    model: str | None = None,
+    transport: Any | None = None,
+    caller_scope: str | None = None,
     llm_summarizer: Callable[[str, Mapping[str, Any]], str] | None = None,
     log_ledger: bool = True,
 ) -> dict[str, Any]:
@@ -291,6 +437,10 @@ def filter_tool_output(
         receipts=receipts,
         opener=opener,
         live=live,
+        budget=budget,
+        model=model,
+        transport=transport,
+        caller_scope=caller_scope,
     )
     action = keep["action"]
 
@@ -367,7 +517,17 @@ def handle_post_tool_use(payload: Mapping[str, Any]) -> dict[str, Any] | None:
             raw_text = str(raw_output)
     if len(raw_text.encode("utf-8")) <= DEFAULT_THRESHOLD_BYTES:
         return None
-    return filter_tool_output(raw_text, live=False)
+    try:
+        settings = _resolve_live_filter_settings()
+        return filter_tool_output(
+            raw_text,
+            live=settings["live"],
+            budget=settings["budget"],
+            model=settings["model"],
+            caller_scope=settings["caller_scope"],
+        )
+    except Exception:
+        return None
 
 
 def _build_parser() -> argparse.ArgumentParser:

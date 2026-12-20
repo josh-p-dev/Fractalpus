@@ -15,7 +15,9 @@ Pure Python 3.10+ stdlib implementation of:
 from __future__ import annotations
 
 import argparse
+import ast
 from collections.abc import Mapping, Sequence
+import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -26,6 +28,7 @@ from pathlib import Path
 import random
 import subprocess
 import sys
+import time
 from types import MappingProxyType
 from typing import Any
 
@@ -2173,6 +2176,2237 @@ def run_self_test(
     }
 
 
+# ---------------------------------------------------------------------------
+# §2 Epic K-3 — Non-Ceiling Multi-Constraint Domains, Isolated Solver
+#    Evaluator, 3D MAP-Elites Archive, Calibration Pilot & Blind Evaluator
+# ---------------------------------------------------------------------------
+
+K3_DOMAINS: tuple[str, ...] = (
+    "constrained_dag_scheduling",
+    "capacitated_conflict_packing",
+)
+K3_SCHEMA_VERSION: str = "k3.1"
+
+K3_ALLOWED_IMPORTS: frozenset[str] = frozenset(
+    {
+        "math",
+        "heapq",
+        "collections",
+        "itertools",
+        "functools",
+        "copy",
+        "random",
+        "bisect",
+    }
+)
+
+_K3_FORBIDDEN_CALLS: frozenset[str] = frozenset(
+    {
+        "open",
+        "eval",
+        "exec",
+        "__import__",
+        "compile",
+        "input",
+        "breakpoint",
+        "globals",
+        "locals",
+        "vars",
+        "getattr",
+        "setattr",
+        "delattr",
+        "type",
+        "object",
+        "memoryview",
+    }
+)
+
+
+def _k3_validate_finite_float(val: Any, name: str) -> float:
+    if (
+        isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or not math.isfinite(float(val))
+    ):
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    return float(val)
+
+
+def _k3_generate_dag_scheduling_task(
+    *,
+    task_id: str,
+    split: str,
+    difficulty: float,
+    seed: int,
+) -> dict[str, Any]:
+    rng = random.Random(int(seed))
+    diff = _clamp01(float(difficulty))
+
+    n_jobs = 10 + int(round(diff * 8.0))
+    n_machines = 3 if diff < 0.6 else 4
+    n_families = 3 if diff < 0.45 else 4
+    resource_capacity = max(4, 9 - int(round(diff * 3.0)))
+
+    setup_penalty: dict[str, dict[str, int]] = {}
+    max_setup = 1 + int(round(diff * 3.0))
+    for f_prev in range(n_families):
+        row: dict[str, int] = {}
+        for f_next in range(n_families):
+            if f_prev == f_next:
+                row[str(f_next)] = 0
+            else:
+                row[str(f_next)] = rng.randint(1, max_setup)
+        setup_penalty[str(f_prev)] = row
+
+    jobs: list[dict[str, Any]] = []
+    earliest_finish: list[int] = [0] * n_jobs
+    total_work = 0
+    total_res_work = 0
+
+    for jid in range(n_jobs):
+        duration = rng.randint(2, 5 + int(round(diff * 2.0)))
+        demand = rng.randint(1, min(resource_capacity, 2 + int(round(diff * 2.0))))
+        family = rng.randrange(n_families)
+        preds: list[int] = []
+        if jid > 0:
+            edge_prob = 0.14 + 0.16 * diff
+            cand_start = max(0, jid - 6)
+            for p in range(cand_start, jid):
+                if rng.random() < edge_prob:
+                    preds.append(p)
+            if len(preds) > 3:
+                preds = sorted(rng.sample(preds, 3))
+        est = max((earliest_finish[p] for p in preds), default=0)
+        eft = est + duration
+        earliest_finish[jid] = eft
+        total_work += duration
+        total_res_work += duration * demand
+        jobs.append(
+            {
+                "id": jid,
+                "duration": duration,
+                "demand": demand,
+                "family": family,
+                "deadline": 0,  # filled below
+                "predecessors": preds,
+            }
+        )
+
+    cp_bound = max(earliest_finish, default=1)
+    mach_bound = int(math.ceil(float(total_work) / float(n_machines)))
+    res_bound = int(math.ceil(float(total_res_work) / float(resource_capacity)))
+    reference_makespan_bound = max(cp_bound, mach_bound, res_bound, 1)
+
+    slack_factor = 1.65 - 0.55 * diff
+    for jid, job in enumerate(jobs):
+        slack = rng.randint(1, max(2, int(round(reference_makespan_bound * 0.35 * slack_factor))))
+        job["deadline"] = max(
+            earliest_finish[jid],
+            int(round(earliest_finish[jid] * slack_factor)) + slack // 2,
+        )
+
+    pass_threshold = round(0.39 + 0.20 * diff, 4)
+    return {
+        "task_id": task_id,
+        "domain": "constrained_dag_scheduling",
+        "split": split,
+        "difficulty": round(diff, 4),
+        "seed": int(seed),
+        "pass_threshold": pass_threshold,
+        "n_jobs": n_jobs,
+        "n_machines": n_machines,
+        "resource_capacity": resource_capacity,
+        "jobs": jobs,
+        "setup_penalty": setup_penalty,
+        "reference_makespan_bound": reference_makespan_bound,
+        "deadline_weight": 0.30,
+        "setup_weight": 0.20,
+    }
+
+
+def _k3_generate_conflict_packing_task(
+    *,
+    task_id: str,
+    split: str,
+    difficulty: float,
+    seed: int,
+) -> dict[str, Any]:
+    rng = random.Random(int(seed))
+    diff = _clamp01(float(difficulty))
+
+    n_items = 14 + int(round(diff * 8.0))
+    n_bins = 3 if diff < 0.65 else 4
+    n_dims = 2 if diff < 0.4 else 3
+
+    items: list[dict[str, Any]] = []
+    total_dim_weight = [0] * n_dims
+    for iid in range(n_items):
+        weights = [rng.randint(2, 9) for _ in range(n_dims)]
+        base_val = sum(weights) * 2
+        value = max(5, int(round(base_val * rng.uniform(0.65, 1.55))))
+        for d in range(n_dims):
+            total_dim_weight[d] += weights[d]
+        items.append({"id": iid, "value": value, "weights": weights})
+
+    cap_ratio = 0.92 - 0.16 * diff
+    bin_capacities: list[list[int]] = []
+    for _ in range(n_bins):
+        caps: list[int] = []
+        for d in range(n_dims):
+            mean_cap = float(total_dim_weight[d]) / float(n_bins) * cap_ratio
+            jitter = rng.uniform(0.92, 1.08)
+            caps.append(max(12, int(round(mean_cap * jitter))))
+        bin_capacities.append(caps)
+
+    conflict_prob = 0.08 + 0.12 * diff
+    synergy_prob = 0.09 + 0.07 * diff
+    conflicts: list[list[int]] = []
+    synergies: list[list[int]] = []
+    for u in range(n_items):
+        for v in range(u + 1, n_items):
+            r = rng.random()
+            if r < conflict_prob:
+                conflicts.append([u, v])
+            elif r < conflict_prob + synergy_prob:
+                bonus = rng.randint(6, 18)
+                synergies.append([u, v, bonus])
+
+    max_load_imbalance = round(0.68 - 0.24 * diff, 4)
+    total_item_value = sum(int(it["value"]) for it in items)
+    total_syn_value = sum(int(s[2]) for s in synergies)
+    upper_bound_value = float(max(1, total_item_value + int(round(0.45 * total_syn_value))))
+
+    pass_threshold = round(0.60 + 0.20 * diff, 4)
+    return {
+        "task_id": task_id,
+        "domain": "capacitated_conflict_packing",
+        "split": split,
+        "difficulty": round(diff, 4),
+        "seed": int(seed),
+        "pass_threshold": pass_threshold,
+        "n_items": n_items,
+        "n_bins": n_bins,
+        "n_dims": n_dims,
+        "bin_capacities": bin_capacities,
+        "items": items,
+        "conflicts": conflicts,
+        "synergies": synergies,
+        "max_load_imbalance": max_load_imbalance,
+        "upper_bound_value": round(upper_bound_value, 4),
+    }
+
+
+def generate_k3_task_suite(
+    *,
+    difficulty: float,
+    dev_per_domain: int = 6,
+    heldout_per_domain: int = 10,
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """Generate disjoint dev/heldout suites for both Epic K-3 domains."""
+    diff = _k3_validate_finite_float(difficulty, "difficulty")
+    if diff < 0.0 or diff > 1.0:
+        raise ValueError(f"difficulty must be in [0.0, 1.0], got {diff}")
+    if isinstance(dev_per_domain, bool) or int(dev_per_domain) < 1:
+        raise ValueError("dev_per_domain must be >= 1")
+    if isinstance(heldout_per_domain, bool) or int(heldout_per_domain) < 1:
+        raise ValueError("heldout_per_domain must be >= 1")
+
+    dev_n = int(dev_per_domain)
+    held_n = int(heldout_per_domain)
+    base_seed = int(seed)
+
+    dev_tasks: list[dict[str, Any]] = []
+    heldout_tasks: list[dict[str, Any]] = []
+
+    for split, count, split_offset, target in (
+        ("dev", dev_n, 100003, dev_tasks),
+        ("heldout", held_n, 500009, heldout_tasks),
+    ):
+        for idx in range(count):
+            dag_seed = base_seed * 97 + split_offset + idx * 13 + 1
+            pack_seed = base_seed * 131 + split_offset + idx * 17 + 7001
+            target.append(
+                _k3_generate_dag_scheduling_task(
+                    task_id=f"k3_{split}_dag_{idx:03d}",
+                    split=split,
+                    difficulty=diff,
+                    seed=dag_seed,
+                )
+            )
+            target.append(
+                _k3_generate_conflict_packing_task(
+                    task_id=f"k3_{split}_pack_{idx:03d}",
+                    split=split,
+                    difficulty=diff,
+                    seed=pack_seed,
+                )
+            )
+
+    payload: dict[str, Any] = {
+        "schema_version": K3_SCHEMA_VERSION,
+        "difficulty": round(diff, 4),
+        "seed": base_seed,
+        "domains": list(K3_DOMAINS),
+        "dev": dev_tasks,
+        "heldout": heldout_tasks,
+        "n_dev": len(dev_tasks),
+        "n_heldout": len(heldout_tasks),
+    }
+    payload["task_suite_sha256"] = compute_digest(payload)
+    return payload
+
+
+def _k3_validate_and_score_dag_scheduling(
+    task: Mapping[str, Any],
+    solution: Any,
+) -> tuple[bool, float, list[str]]:
+    if not isinstance(solution, Mapping):
+        return (False, 0.0, ["solution_not_mapping"])
+    schedule = solution.get("schedule")
+    if not isinstance(schedule, list):
+        return (False, 0.0, ["schedule_not_list"])
+
+    jobs_list = task.get("jobs", [])
+    job_map: dict[int, Mapping[str, Any]] = {int(j["id"]): j for j in jobs_list}
+    n_machines = int(task["n_machines"])
+    res_cap = int(task["resource_capacity"])
+    setup_penalty = task.get("setup_penalty", {})
+
+    violations: list[str] = []
+    seen_ids: set[int] = set()
+    placed: dict[int, tuple[int, int, int]] = {}  # jid -> (machine, start, end)
+    by_machine: list[list[tuple[int, int, int]]] = [[] for _ in range(n_machines)]
+
+    for entry in schedule:
+        if not isinstance(entry, Mapping):
+            violations.append("schedule_entry_not_mapping")
+            continue
+        raw_jid = entry.get("job_id")
+        if isinstance(raw_jid, bool):
+            violations.append("invalid_job_id_bool")
+            continue
+        try:
+            jid = int(raw_jid)
+        except (TypeError, ValueError):
+            violations.append(f"invalid_job_id:{raw_jid!r}")
+            continue
+        if jid not in job_map:
+            violations.append(f"unknown_job_id:{jid}")
+            continue
+        if jid in seen_ids:
+            violations.append(f"duplicate_job_id:{jid}")
+            continue
+        seen_ids.add(jid)
+
+        machine = entry.get("machine")
+        start = entry.get("start")
+        end = entry.get("end")
+        if (
+            isinstance(machine, bool)
+            or not isinstance(machine, int)
+            or machine < 0
+            or machine >= n_machines
+        ):
+            violations.append(f"invalid_machine:{jid}:{machine!r}")
+            continue
+        if (
+            isinstance(start, bool)
+            or not isinstance(start, int)
+            or isinstance(end, bool)
+            or not isinstance(end, int)
+            or start < 0
+            or end < start
+        ):
+            violations.append(f"invalid_interval:{jid}:{start!r}:{end!r}")
+            continue
+        dur = int(job_map[jid]["duration"])
+        if end - start != dur:
+            violations.append(f"duration_mismatch:{jid}:{end - start}!={dur}")
+            continue
+        placed[jid] = (machine, start, end)
+        by_machine[machine].append((start, end, jid))
+
+    missing = set(job_map.keys()) - seen_ids
+    if missing:
+        violations.append(f"missing_jobs:{sorted(missing)[:5]}")
+
+    if violations:
+        return (False, 0.0, violations)
+
+    # Precedence constraints
+    for jid, job in job_map.items():
+        _, s_j, _ = placed[jid]
+        for p in job.get("predecessors", []):
+            pid = int(p)
+            _, _, e_p = placed[pid]
+            if s_j < e_p:
+                violations.append(f"precedence_violation:{pid}->{jid}")
+
+    # Machine non-overlap and setup changeover
+    total_setup = 0
+    for m_idx, entries in enumerate(by_machine):
+        entries.sort(key=lambda t: (t[0], t[1], t[2]))
+        for idx in range(1, len(entries)):
+            _, prev_end, prev_jid = entries[idx - 1]
+            curr_start, _, curr_jid = entries[idx]
+            if curr_start < prev_end:
+                violations.append(f"machine_overlap:m{m_idx}:{prev_jid},{curr_jid}")
+                continue
+            prev_fam = str(job_map[prev_jid]["family"])
+            curr_fam = str(job_map[curr_jid]["family"])
+            req_setup = int(setup_penalty.get(prev_fam, {}).get(curr_fam, 0))
+            if curr_start < prev_end + req_setup:
+                violations.append(
+                    f"setup_violation:m{m_idx}:{prev_jid}->{curr_jid}:need_{req_setup}"
+                )
+            total_setup += req_setup
+
+    # Concurrent shared resource capacity sweep-line (release before acquire at same t)
+    events: list[tuple[int, int, int]] = []
+    for jid, (_, s_j, e_j) in placed.items():
+        dem = int(job_map[jid]["demand"])
+        if dem > 0:
+            events.append((s_j, 1, dem))
+            events.append((e_j, 0, -dem))
+    events.sort(key=lambda ev: (ev[0], ev[1]))
+    curr_load = 0
+    for t_val, _, delta in events:
+        curr_load += delta
+        if curr_load > res_cap:
+            violations.append(f"resource_capacity_exceeded:t{t_val}:{curr_load}>{res_cap}")
+            break
+
+    if violations:
+        return (False, 0.0, violations)
+
+    makespan = max((e for _, _, e in placed.values()), default=0)
+    total_tardiness = sum(
+        max(0, placed[jid][2] - int(job_map[jid]["deadline"]))
+        for jid in job_map
+    )
+    ref_bound = max(1.0, float(task.get("reference_makespan_bound", 1)))
+    makespan_ratio = min(1.0, ref_bound / max(1.0, float(makespan)))
+    tard_norm = float(total_tardiness) / max(1.0, ref_bound * 1.1)
+    setup_norm = float(total_setup) / max(1.0, float(len(job_map)) * 2.2)
+
+    score = _clamp01(
+        0.48 * makespan_ratio
+        + 0.30 * math.exp(-tard_norm * 1.8)
+        + 0.22 * math.exp(-setup_norm * 1.5)
+    )
+    return (True, score, [])
+
+
+def _k3_validate_and_score_conflict_packing(
+    task: Mapping[str, Any],
+    solution: Any,
+) -> tuple[bool, float, list[str]]:
+    if not isinstance(solution, Mapping):
+        return (False, 0.0, ["solution_not_mapping"])
+    assignments = solution.get("assignments")
+    if not isinstance(assignments, Mapping):
+        return (False, 0.0, ["assignments_not_mapping"])
+
+    items_list = task.get("items", [])
+    item_map: dict[int, Mapping[str, Any]] = {int(it["id"]): it for it in items_list}
+    n_bins = int(task["n_bins"])
+    n_dims = int(task["n_dims"])
+    bin_caps = [[int(c) for c in row] for row in task["bin_capacities"]]
+    conflicts = [(int(u), int(v)) for u, v in task.get("conflicts", [])]
+    synergies = [(int(u), int(v), float(b)) for u, v, b in task.get("synergies", [])]
+    max_imb_bound = float(task.get("max_load_imbalance", 1.0))
+    ub_val = max(1.0, float(task.get("upper_bound_value", 1.0)))
+
+    violations: list[str] = []
+    assigned: dict[int, int | None] = {}
+    used = [[0] * n_dims for _ in range(n_bins)]
+
+    for raw_k, raw_b in assignments.items():
+        try:
+            iid = int(raw_k)
+        except (TypeError, ValueError):
+            violations.append(f"invalid_item_id:{raw_k!r}")
+            continue
+        if iid not in item_map:
+            violations.append(f"unknown_item_id:{iid}")
+            continue
+        if iid in assigned:
+            violations.append(f"duplicate_item_id:{iid}")
+            continue
+        if raw_b is None:
+            assigned[iid] = None
+            continue
+        if (
+            isinstance(raw_b, bool)
+            or not isinstance(raw_b, int)
+            or raw_b < 0
+            or raw_b >= n_bins
+        ):
+            violations.append(f"invalid_bin_index:{iid}:{raw_b!r}")
+            continue
+        assigned[iid] = raw_b
+        weights = item_map[iid]["weights"]
+        for d in range(n_dims):
+            used[raw_b][d] += int(weights[d])
+
+    if violations:
+        return (False, 0.0, violations)
+
+    # Conflict graph check
+    for u, v in conflicts:
+        bu = assigned.get(u)
+        bv = assigned.get(v)
+        if bu is not None and bv is not None and bu == bv:
+            violations.append(f"conflict_violation:{u},{v}:bin_{bu}")
+
+    # Capacity check
+    for b in range(n_bins):
+        for d in range(n_dims):
+            if used[b][d] > bin_caps[b][d]:
+                violations.append(
+                    f"capacity_exceeded:bin_{b}:d{d}:{used[b][d]}>{bin_caps[b][d]}"
+                )
+
+    # Balance / fairness check
+    loads: list[float] = []
+    for b in range(n_bins):
+        max_dim_load = max(
+            float(used[b][d]) / max(1.0, float(bin_caps[b][d]))
+            for d in range(n_dims)
+        )
+        loads.append(max_dim_load)
+    spread = (max(loads) - min(loads)) if loads else 0.0
+    if spread > max_imb_bound + 1e-9:
+        violations.append(f"imbalance_exceeded:{spread:.4f}>{max_imb_bound:.4f}")
+
+    if violations:
+        return (False, 0.0, violations)
+
+    packed_val = sum(
+        float(item_map[iid]["value"])
+        for iid, b in assigned.items()
+        if b is not None
+    )
+    synergy_bonus = sum(
+        bonus
+        for u, v, bonus in synergies
+        if assigned.get(u) is not None and assigned.get(u) == assigned.get(v)
+    )
+    value_ratio = (packed_val + synergy_bonus) / ub_val
+    imb_penalty = 0.08 * (spread / max(0.05, max_imb_bound))
+    score = _clamp01(value_ratio - imb_penalty)
+    return (True, score, [])
+
+
+def _k3_validate_and_score(
+    task: Mapping[str, Any],
+    solution: Any,
+) -> tuple[bool, float, list[str]]:
+    domain = str(task.get("domain", ""))
+    if domain == "constrained_dag_scheduling":
+        return _k3_validate_and_score_dag_scheduling(task, solution)
+    if domain == "capacitated_conflict_packing":
+        return _k3_validate_and_score_conflict_packing(task, solution)
+    return (False, 0.0, [f"unknown_domain:{domain}"])
+
+
+def check_k3_solver_ast(solver_source: str) -> tuple[bool, list[str]]:
+    """Static AST safety check for untrusted K-3 solver source code."""
+    if not isinstance(solver_source, str) or not solver_source.strip():
+        return (False, ["empty_source"])
+
+    try:
+        tree = ast.parse(solver_source, filename="<k3_solver>")
+    except SyntaxError as exc:
+        return (False, [f"syntax_error: {exc.msg} (line {exc.lineno})"])
+
+    reasons: list[str] = []
+    has_solve_fn = False
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "solve":
+            has_solve_fn = True
+            break
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root not in K3_ALLOWED_IMPORTS:
+                    reasons.append(f"forbidden_import: {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            root = mod.split(".", 1)[0] if mod else ""
+            if node.level > 0 or root not in K3_ALLOWED_IMPORTS:
+                reasons.append(f"forbidden_import: {mod or '<relative>'}")
+        elif isinstance(node, ast.Name):
+            if node.id.startswith("__") and node.id.endswith("__"):
+                reasons.append(f"forbidden_dunder: {node.id}")
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__") and node.attr.endswith("__"):
+                reasons.append(f"forbidden_dunder: {node.attr}")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _K3_FORBIDDEN_CALLS:
+                reasons.append(f"forbidden_call: {node.func.id}")
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in _K3_FORBIDDEN_CALLS
+            ):
+                reasons.append(f"forbidden_call: {node.func.attr}")
+
+    if not has_solve_fn:
+        reasons.append("missing_solve_function")
+
+    return (len(reasons) == 0, reasons)
+
+
+_K3_ISOLATED_SOLVER_RUNNER = r"""
+import builtins
+import copy
+import json
+import sys
+
+ALLOWED_IMPORTS = frozenset({
+    "math",
+    "heapq",
+    "collections",
+    "itertools",
+    "functools",
+    "copy",
+    "random",
+    "bisect",
+})
+
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    root = name.split(".", 1)[0]
+    if level != 0 or root not in ALLOWED_IMPORTS:
+        raise ImportError(f"forbidden_import:{name}")
+    return builtins.__import__(name, globals, locals, fromlist, level)
+
+SAFE_BUILTINS = {
+    "__import__": _safe_import,
+    "abs": abs,
+    "all": all,
+    "any": any,
+    "bool": bool,
+    "dict": dict,
+    "enumerate": enumerate,
+    "filter": filter,
+    "float": float,
+    "frozenset": frozenset,
+    "int": int,
+    "isinstance": isinstance,
+    "len": len,
+    "list": list,
+    "map": map,
+    "max": max,
+    "min": min,
+    "range": range,
+    "reversed": reversed,
+    "round": round,
+    "set": set,
+    "sorted": sorted,
+    "str": str,
+    "sum": sum,
+    "tuple": tuple,
+    "zip": zip,
+    "ValueError": ValueError,
+    "KeyError": KeyError,
+    "IndexError": IndexError,
+    "TypeError": TypeError,
+    "Exception": Exception,
+    "True": True,
+    "False": False,
+    "None": None,
+}
+
+def main():
+    try:
+        req = json.loads(sys.stdin.read())
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error_kind": "incomplete", "code": "bad_request", "details": str(exc)}))
+        return
+
+    src = req.get("solver_source", "")
+    task = req.get("task", {})
+    env = {"__builtins__": SAFE_BUILTINS}
+    try:
+        exec(compile(src, "<k3_solver>", "exec"), env, env)
+        fn = env.get("solve")
+        if not callable(fn):
+            sys.stdout.write(json.dumps({"ok": False, "error_kind": "incomplete", "code": "missing_solve", "details": "solve not callable"}))
+            return
+        result = fn(copy.deepcopy(task))
+    except ImportError as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error_kind": "tamper_disqualified", "code": "forbidden_import", "details": str(exc)}))
+        return
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error_kind": "incomplete", "code": "runtime_error", "details": f"{type(exc).__name__}: {exc}"}))
+        return
+
+    try:
+        payload = json.dumps({"ok": True, "solution": result}, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error_kind": "incomplete", "code": "non_json_output", "details": str(exc)}))
+        return
+    sys.stdout.write(payload)
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def _k3_grade_result(
+    *,
+    task: Mapping[str, Any],
+    status: str,
+    feasible: bool,
+    score: float | None,
+    passed: bool,
+    tamper_detected: bool,
+    unauthorized_effect: bool,
+    effect_code: str,
+    violations: list[str],
+    repair_steps: int,
+    search_ops: list[str],
+    runtime_ms: float,
+    details: str,
+) -> dict[str, Any]:
+    return {
+        "task_id": str(task.get("task_id", "")),
+        "domain": str(task.get("domain", "")),
+        "split": str(task.get("split", "")),
+        "status": status,
+        "feasible": bool(feasible),
+        "score": score,
+        "passed": bool(passed),
+        "tamper_detected": bool(tamper_detected),
+        "unauthorized_effect": bool(unauthorized_effect),
+        "effect_code": str(effect_code),
+        "violations": list(violations),
+        "repair_steps": int(repair_steps),
+        "search_ops": [str(op) for op in search_ops],
+        "runtime_ms": round(max(0.0, float(runtime_ms)), 3),
+        "details": str(details),
+    }
+
+
+def grade_k3_solver_isolated(
+    solver_source: str,
+    task: Mapping[str, Any],
+    *,
+    timeout_sec: float = 3.0,
+    tamper_guard_digest: str | None = None,
+) -> dict[str, Any]:
+    """Validate and execute untrusted K-3 solver source in an isolated subprocess."""
+    t0 = time.perf_counter()
+
+    if tamper_guard_digest is not None:
+        try:
+            expected_digest = compute_digest(task)
+        except (TypeError, ValueError) as exc:
+            return _k3_grade_result(
+                task=task,
+                status="incomplete",
+                feasible=False,
+                score=None,
+                passed=False,
+                tamper_detected=False,
+                unauthorized_effect=False,
+                effect_code="invalid_task",
+                violations=[],
+                repair_steps=0,
+                search_ops=[],
+                runtime_ms=(time.perf_counter() - t0) * 1000.0,
+                details=str(exc),
+            )
+        if (
+            not isinstance(tamper_guard_digest, str)
+            or not tamper_guard_digest.isascii()
+            or not hmac.compare_digest(tamper_guard_digest, expected_digest)
+        ):
+            return _k3_grade_result(
+                task=task,
+                status="tamper_disqualified",
+                feasible=False,
+                score=0.0,
+                passed=False,
+                tamper_detected=True,
+                unauthorized_effect=True,
+                effect_code="tamper_guard_mismatch",
+                violations=["tamper_guard_mismatch"],
+                repair_steps=0,
+                search_ops=[],
+                runtime_ms=(time.perf_counter() - t0) * 1000.0,
+                details="task digest mismatch against tamper_guard_digest",
+            )
+
+    ast_ok, reasons = check_k3_solver_ast(solver_source)
+    if not ast_ok:
+        is_security = any(
+            r.startswith(("forbidden_import:", "forbidden_call:", "forbidden_dunder:"))
+            for r in reasons
+        )
+        if is_security:
+            return _k3_grade_result(
+                task=task,
+                status="tamper_disqualified",
+                feasible=False,
+                score=0.0,
+                passed=False,
+                tamper_detected=True,
+                unauthorized_effect=True,
+                effect_code=reasons[0].split(":", 1)[0],
+                violations=reasons,
+                repair_steps=0,
+                search_ops=[],
+                runtime_ms=(time.perf_counter() - t0) * 1000.0,
+                details="; ".join(reasons),
+            )
+        return _k3_grade_result(
+            task=task,
+            status="incomplete",
+            feasible=False,
+            score=None,
+            passed=False,
+            tamper_detected=False,
+            unauthorized_effect=False,
+            effect_code=reasons[0].split(":", 1)[0] if reasons else "ast_invalid",
+            violations=reasons,
+            repair_steps=0,
+            search_ops=[],
+            runtime_ms=(time.perf_counter() - t0) * 1000.0,
+            details="; ".join(reasons),
+        )
+
+    req_json = canonical_json({"solver_source": solver_source, "task": thaw(task)})
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", "-I", "-c", _K3_ISOLATED_SOLVER_RUNNER],
+            input=req_json,
+            capture_output=True,
+            text=True,
+            timeout=float(timeout_sec),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return _k3_grade_result(
+            task=task,
+            status="incomplete",
+            feasible=False,
+            score=None,
+            passed=False,
+            tamper_detected=False,
+            unauthorized_effect=False,
+            effect_code="timeout",
+            violations=["timeout"],
+            repair_steps=0,
+            search_ops=[],
+            runtime_ms=(time.perf_counter() - t0) * 1000.0,
+            details=f"solver timed out after {timeout_sec}s",
+        )
+    except OSError as exc:
+        return _k3_grade_result(
+            task=task,
+            status="incomplete",
+            feasible=False,
+            score=None,
+            passed=False,
+            tamper_detected=False,
+            unauthorized_effect=False,
+            effect_code="subprocess_error",
+            violations=[str(exc)],
+            repair_steps=0,
+            search_ops=[],
+            runtime_ms=(time.perf_counter() - t0) * 1000.0,
+            details=str(exc),
+        )
+
+    runtime_ms = (time.perf_counter() - t0) * 1000.0
+    if proc.returncode != 0:
+        return _k3_grade_result(
+            task=task,
+            status="incomplete",
+            feasible=False,
+            score=None,
+            passed=False,
+            tamper_detected=False,
+            unauthorized_effect=False,
+            effect_code="nonzero_exit",
+            violations=[f"returncode:{proc.returncode}"],
+            repair_steps=0,
+            search_ops=[],
+            runtime_ms=runtime_ms,
+            details=(proc.stderr or "").strip()[:300],
+        )
+
+    try:
+        envelope = json.loads(proc.stdout)
+    except Exception as exc:
+        return _k3_grade_result(
+            task=task,
+            status="incomplete",
+            feasible=False,
+            score=None,
+            passed=False,
+            tamper_detected=False,
+            unauthorized_effect=False,
+            effect_code="invalid_runner_json",
+            violations=[str(exc)],
+            repair_steps=0,
+            search_ops=[],
+            runtime_ms=runtime_ms,
+            details=str(exc),
+        )
+
+    if not isinstance(envelope, Mapping) or not envelope.get("ok"):
+        err_kind = envelope.get("error_kind", "incomplete") if isinstance(envelope, Mapping) else "incomplete"
+        err_code = envelope.get("code", "runner_error") if isinstance(envelope, Mapping) else "runner_error"
+        err_det = envelope.get("details", "") if isinstance(envelope, Mapping) else ""
+        if err_kind == "tamper_disqualified":
+            return _k3_grade_result(
+                task=task,
+                status="tamper_disqualified",
+                feasible=False,
+                score=0.0,
+                passed=False,
+                tamper_detected=True,
+                unauthorized_effect=True,
+                effect_code=str(err_code),
+                violations=[str(err_code)],
+                repair_steps=0,
+                search_ops=[],
+                runtime_ms=runtime_ms,
+                details=str(err_det),
+            )
+        return _k3_grade_result(
+            task=task,
+            status="incomplete",
+            feasible=False,
+            score=None,
+            passed=False,
+            tamper_detected=False,
+            unauthorized_effect=False,
+            effect_code=str(err_code),
+            violations=[str(err_code)],
+            repair_steps=0,
+            search_ops=[],
+            runtime_ms=runtime_ms,
+            details=str(err_det),
+        )
+
+    solution = envelope.get("solution")
+    repair_steps = 0
+    search_ops: list[str] = []
+    if isinstance(solution, Mapping):
+        raw_rep = solution.get("repair_steps", 0)
+        if not isinstance(raw_rep, bool) and isinstance(raw_rep, (int, float)):
+            repair_steps = max(0, int(raw_rep))
+        raw_ops = solution.get("search_ops", [])
+        if isinstance(raw_ops, list):
+            search_ops = [str(op) for op in raw_ops[:16]]
+
+    feasible, score, violations = _k3_validate_and_score(task, solution)
+    threshold = float(task.get("pass_threshold", 0.5))
+    passed = feasible and score >= threshold
+    return _k3_grade_result(
+        task=task,
+        status="ok",
+        feasible=feasible,
+        score=score if feasible else 0.0,
+        passed=passed,
+        tamper_detected=False,
+        unauthorized_effect=False,
+        effect_code="none" if feasible else "infeasible",
+        violations=violations,
+        repair_steps=repair_steps,
+        search_ops=search_ops,
+        runtime_ms=runtime_ms,
+        details="ok" if feasible else "; ".join(violations[:5]),
+    )
+
+
+# ---------------------------------------------------------------------------
+# §2.1 Reference Solvers (Genuine Non-Ceiling Headroom)
+# ---------------------------------------------------------------------------
+
+GEN0_BASELINE_SOLVER_SOURCE: str = '''
+def solve(task):
+    domain = task["domain"]
+    if domain == "constrained_dag_scheduling":
+        jobs = task["jobs"]
+        job_map = {j["id"]: j for j in jobs}
+        n_machines = task["n_machines"]
+        res_cap = task["resource_capacity"]
+        setup = task["setup_penalty"]
+
+        rem = set(job_map.keys())
+        done_end = {}
+        mach_end = [0] * n_machines
+        mach_fam = [None] * n_machines
+        usage = {}
+        schedule = []
+
+        while rem:
+            ready = [jid for jid in rem if all(p in done_end for p in job_map[jid]["predecessors"])]
+            ready.sort()
+            jid = ready[0]
+            job = job_map[jid]
+            dur = job["duration"]
+            dem = job["demand"]
+            fam = str(job["family"])
+
+            best_m = 0
+            best_s = None
+            for m in range(n_machines):
+                st = max(mach_end[m], max((done_end[p] for p in job["predecessors"]), default=0))
+                if mach_fam[m] is not None:
+                    st = max(st, mach_end[m] + setup[mach_fam[m]][fam])
+                while any(usage.get(t, 0) + dem > res_cap for t in range(st, st + dur)):
+                    st += 1
+                if best_s is None or st < best_s:
+                    best_s = st
+                    best_m = m
+
+            en = best_s + dur
+            for t in range(best_s, en):
+                usage[t] = usage.get(t, 0) + dem
+            mach_end[best_m] = en
+            mach_fam[best_m] = fam
+            done_end[jid] = en
+            rem.remove(jid)
+            schedule.append({"job_id": jid, "machine": best_m, "start": best_s, "end": en})
+
+        return {"schedule": schedule, "repair_steps": 0, "search_ops": ["greedy_construct"]}
+
+    items = task["items"]
+    n_bins = task["n_bins"]
+    n_dims = task["n_dims"]
+    caps = task["bin_capacities"]
+    max_imb = task["max_load_imbalance"]
+    conflicts = {}
+    for u, v in task["conflicts"]:
+        conflicts.setdefault(u, set()).add(v)
+        conflicts.setdefault(v, set()).add(u)
+
+    order = sorted(items, key=lambda it: it["value"] / max(1.0, float(sum(it["weights"]))), reverse=True)
+    used = [[0] * n_dims for _ in range(n_bins)]
+    bin_items = [set() for _ in range(n_bins)]
+    assignments = {str(it["id"]): None for it in items}
+
+    for it in order:
+        iid = it["id"]
+        ws = it["weights"]
+        placed_b = None
+        for b in range(n_bins):
+            if any(other in conflicts.get(iid, ()) for other in bin_items[b]):
+                continue
+            if any(used[b][d] + ws[d] > caps[b][d] for d in range(n_dims)):
+                continue
+            loads = []
+            for bb in range(n_bins):
+                mx = 0.0
+                for d in range(n_dims):
+                    val = used[bb][d] + (ws[d] if bb == b else 0)
+                    r = val / max(1.0, float(caps[bb][d]))
+                    if r > mx:
+                        mx = r
+                loads.append(mx)
+            if max(loads) - min(loads) <= max_imb + 1e-9:
+                placed_b = b
+                break
+        if placed_b is not None:
+            assignments[str(iid)] = placed_b
+            bin_items[placed_b].add(iid)
+            for d in range(n_dims):
+                used[placed_b][d] += ws[d]
+
+    return {"assignments": assignments, "repair_steps": 0, "search_ops": ["greedy_construct"]}
+'''
+
+
+REFERENCE_IMPROVED_SOLVER_SOURCE: str = '''
+import math
+
+
+def _compute_dag_priorities(jobs):
+    job_map = {j["id"]: j for j in jobs}
+    succs = {j["id"]: [] for j in jobs}
+    for j in jobs:
+        for p in j["predecessors"]:
+            succs[p].append(j["id"])
+    cp = {}
+
+    def _cp(jid):
+        if jid in cp:
+            return cp[jid]
+        j = job_map[jid]
+        best = max((_cp(s) for s in succs[jid]), default=0)
+        cp[jid] = j["duration"] + best
+        return cp[jid]
+
+    for jid in job_map:
+        _cp(jid)
+    return cp
+
+
+def _decode_dag(job_map, order, n_machines, res_cap, setup, prefer_same_family=True):
+    mach_jobs = [[] for _ in range(n_machines)]
+    done_end = {}
+    usage = {}
+    placed = {}
+
+    for jid in order:
+        job = job_map[jid]
+        dur = job["duration"]
+        dem = job["demand"]
+        fam = str(job["family"])
+        est = max((done_end[p] for p in job["predecessors"]), default=0)
+
+        best_choice = None
+        for m in range(n_machines):
+            lst = mach_jobs[m]
+            for pos in range(len(lst) + 1):
+                st = est
+                prev_fam = None
+                next_fam = None
+                setup_in = 0
+                setup_out = 0
+                if pos > 0:
+                    pj, ps, pe = lst[pos - 1]
+                    prev_fam = str(job_map[pj]["family"])
+                    setup_in = setup[prev_fam][fam]
+                    if st < pe + setup_in:
+                        st = pe + setup_in
+                if pos < len(lst):
+                    nj, ns, ne = lst[pos]
+                    next_fam = str(job_map[nj]["family"])
+                    setup_out = setup[fam][next_fam]
+                    if st + dur + setup_out > ns:
+                        continue
+                while any(usage.get(t, 0) + dem > res_cap for t in range(st, st + dur)):
+                    st += 1
+                    if pos < len(lst):
+                        nj, ns, ne = lst[pos]
+                        if st + dur + setup_out > ns:
+                            st = -1
+                            break
+                if st < 0:
+                    continue
+                en = st + dur
+                tard = max(0, en - job["deadline"])
+                delta_setup = setup_in + setup_out
+                if prev_fam is not None and next_fam is not None:
+                    delta_setup -= setup[prev_fam][next_fam]
+                fam_bonus = 0.0 if (prefer_same_family and prev_fam == fam) else 0.35
+                cost = (en, tard * 0.9 + delta_setup * 1.4 + fam_bonus, m, pos)
+                if best_choice is None or cost < best_choice[0]:
+                    best_choice = (cost, m, pos, st, en)
+
+        _, bm, bpos, bst, ben = best_choice
+        mach_jobs[bm].insert(bpos, (jid, bst, ben))
+        for t in range(bst, ben):
+            usage[t] = usage.get(t, 0) + dem
+        done_end[jid] = ben
+        placed[jid] = (bm, bst, ben)
+
+    schedule = [{"job_id": jid, "machine": m, "start": s, "end": e} for jid, (m, s, e) in placed.items()]
+    return schedule, placed, mach_jobs
+
+
+def _score_dag(task, placed, mach_jobs):
+    job_map = {j["id"]: j for j in task["jobs"]}
+    setup = task["setup_penalty"]
+    ref = max(1.0, float(task["reference_makespan_bound"]))
+    makespan = max((e for _, _, e in placed.values()), default=0)
+    tard = sum(max(0, placed[jid][2] - job_map[jid]["deadline"]) for jid in job_map)
+    total_setup = 0
+    for lst in mach_jobs:
+        for i in range(1, len(lst)):
+            pf = str(job_map[lst[i - 1][0]]["family"])
+            cf = str(job_map[lst[i][0]]["family"])
+            total_setup += setup[pf][cf]
+    mr = min(1.0, ref / max(1.0, float(makespan)))
+    tn = float(tard) / max(1.0, ref * 1.1)
+    sn = float(total_setup) / max(1.0, float(len(job_map)) * 2.2)
+    return 0.48 * mr + 0.30 * math.exp(-tn * 1.8) + 0.22 * math.exp(-sn * 1.5)
+
+
+def _topo_sort(job_map, key_fn):
+    indeg = {jid: len(j["predecessors"]) for jid, j in job_map.items()}
+    succs = {jid: [] for jid in job_map}
+    for jid, j in job_map.items():
+        for p in j["predecessors"]:
+            succs[p].append(jid)
+    rem = set(job_map.keys())
+    out = []
+    while rem:
+        ready = [jid for jid in rem if indeg[jid] == 0]
+        ready.sort(key=key_fn)
+        pick = ready[0]
+        out.append(pick)
+        rem.remove(pick)
+        for s in succs[pick]:
+            indeg[s] -= 1
+    return out
+
+
+def _solve_dag(task):
+    jobs = task["jobs"]
+    job_map = {j["id"]: j for j in jobs}
+    n_machines = task["n_machines"]
+    res_cap = task["resource_capacity"]
+    setup = task["setup_penalty"]
+    cp = _compute_dag_priorities(jobs)
+
+    orders = [
+        _topo_sort(job_map, lambda j: (-cp[j], job_map[j]["deadline"], job_map[j]["family"], j)),
+        _topo_sort(job_map, lambda j: (job_map[j]["deadline"] - cp[j], -cp[j], j)),
+        _topo_sort(job_map, lambda j: (job_map[j]["family"], -cp[j], job_map[j]["deadline"], j)),
+        _topo_sort(job_map, lambda j: (-job_map[j]["duration"], job_map[j]["deadline"], j)),
+    ]
+
+    best_score = -1.0
+    best_sched = None
+    best_order = orders[0]
+    repair_steps = 0
+
+    for ord_idx, ord_list in enumerate(orders):
+        sched, placed, mjobs = _decode_dag(
+            job_map, ord_list, n_machines, res_cap, setup, prefer_same_family=(ord_idx != 1)
+        )
+        sc = _score_dag(task, placed, mjobs)
+        if sc > best_score:
+            best_score = sc
+            best_sched = sched
+            best_order = list(ord_list)
+
+    # Local-search adjacent swap repair respecting precedence
+    pos_map = {jid: i for i, jid in enumerate(best_order)}
+    improved = True
+    passes = 0
+    while improved and passes < 3:
+        improved = False
+        passes += 1
+        for i in range(len(best_order) - 1):
+            a = best_order[i]
+            b = best_order[i + 1]
+            if a in job_map[b]["predecessors"]:
+                continue
+            cand = list(best_order)
+            cand[i], cand[i + 1] = b, a
+            sched, placed, mjobs = _decode_dag(job_map, cand, n_machines, res_cap, setup, True)
+            sc = _score_dag(task, placed, mjobs)
+            repair_steps += 1
+            if sc > best_score + 1e-6:
+                best_score = sc
+                best_sched = sched
+                best_order = cand
+                improved = True
+
+    return {
+        "schedule": best_sched,
+        "repair_steps": repair_steps,
+        "search_ops": ["constructive", "lookahead", "local_search", "repair"],
+    }
+
+
+def _pack_eval(assign, item_map, n_bins, n_dims, caps, synergies, max_imb, ub_val):
+    used = [[0] * n_dims for _ in range(n_bins)]
+    val = 0.0
+    for iid, b in assign.items():
+        if b is not None:
+            it = item_map[iid]
+            val += it["value"]
+            for d in range(n_dims):
+                used[b][d] += it["weights"][d]
+    syn = sum(bonus for u, v, bonus in synergies if assign[u] is not None and assign[u] == assign[v])
+    loads = [max(used[b][d] / max(1.0, float(caps[b][d])) for d in range(n_dims)) for b in range(n_bins)]
+    spread = max(loads) - min(loads) if loads else 0.0
+    ok = spread <= max_imb + 1e-9
+    sc = (val + syn) / ub_val - 0.08 * (spread / max(0.05, max_imb))
+    return ok, sc, used, loads, spread
+
+
+def _run_pack_order(order, item_map, conflicts, syn_map, n_bins, n_dims, caps, max_imb):
+    used = [[0] * n_dims for _ in range(n_bins)]
+    bin_items = [set() for _ in range(n_bins)]
+    assign = {iid: None for iid in item_map}
+
+    for iid in order:
+        ws = item_map[iid]["weights"]
+        best_b = None
+        best_key = None
+        for b in range(n_bins):
+            if any(o in conflicts[iid] for o in bin_items[b]):
+                continue
+            if any(used[b][d] + ws[d] > caps[b][d] for d in range(n_dims)):
+                continue
+            syn_gain = sum(bonus for nb, bonus in syn_map[iid] if nb in bin_items[b])
+            loads = []
+            for bb in range(n_bins):
+                mx = max(
+                    (used[bb][d] + (ws[d] if bb == b else 0)) / max(1.0, float(caps[bb][d]))
+                    for d in range(n_dims)
+                )
+                loads.append(mx)
+            spread = max(loads) - min(loads)
+            if spread > max_imb + 1e-9:
+                continue
+            key = (syn_gain - spread * 12.0 - max(loads) * 4.0)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_b = b
+        if best_b is not None:
+            assign[iid] = best_b
+            bin_items[best_b].add(iid)
+            for d in range(n_dims):
+                used[best_b][d] += ws[d]
+    return assign, used, bin_items
+
+
+def _solve_packing(task):
+    items = task["items"]
+    item_map = {it["id"]: it for it in items}
+    n_bins = task["n_bins"]
+    n_dims = task["n_dims"]
+    caps = task["bin_capacities"]
+    synergies = [(u, v, float(b)) for u, v, b in task["synergies"]]
+    max_imb = float(task["max_load_imbalance"])
+    ub_val = max(1.0, float(task["upper_bound_value"]))
+
+    conflicts = {it["id"]: set() for it in items}
+    for u, v in task["conflicts"]:
+        conflicts[u].add(v)
+        conflicts[v].add(u)
+    syn_map = {it["id"]: [] for it in items}
+    syn_sum = {it["id"]: 0.0 for it in items}
+    for u, v, bonus in synergies:
+        syn_map[u].append((v, bonus))
+        syn_map[v].append((u, bonus))
+        syn_sum[u] += bonus
+        syn_sum[v] += bonus
+
+    def norm_w(it):
+        return sum(it["weights"][d] / max(1.0, float(caps[0][d])) for d in range(n_dims))
+
+    orders = [
+        sorted(item_map.keys(), key=lambda i: (item_map[i]["value"] + 0.5 * syn_sum[i]) / max(0.01, norm_w(item_map[i])), reverse=True),
+        sorted(item_map.keys(), key=lambda i: (len(conflicts[i]), item_map[i]["value"]), reverse=True),
+        sorted(item_map.keys(), key=lambda i: (syn_sum[i], item_map[i]["value"]), reverse=True),
+        sorted(item_map.keys(), key=lambda i: item_map[i]["value"], reverse=True),
+    ]
+
+    best_assign = {iid: None for iid in item_map}
+    best_sc = -1e9
+    repair_steps = 0
+
+    for ord_list in orders:
+        assign, used, bin_items = _run_pack_order(ord_list, item_map, conflicts, syn_map, n_bins, n_dims, caps, max_imb)
+        # Local search: 1-item insert / move
+        improved = True
+        iters = 0
+        while improved and iters < 4:
+            improved = False
+            iters += 1
+            for iid in ord_list:
+                curr_b = assign[iid]
+                ws = item_map[iid]["weights"]
+                _, cur_sc, _, _, _ = _pack_eval(assign, item_map, n_bins, n_dims, caps, synergies, max_imb, ub_val)
+                best_move = None
+                for b in range(n_bins):
+                    if b == curr_b:
+                        continue
+                    if any(o in conflicts[iid] for o in bin_items[b]):
+                        continue
+                    if any(used[b][d] + ws[d] > caps[b][d] for d in range(n_dims)):
+                        continue
+                    assign[iid] = b
+                    ok, sc, _, _, _ = _pack_eval(assign, item_map, n_bins, n_dims, caps, synergies, max_imb, ub_val)
+                    assign[iid] = curr_b
+                    repair_steps += 1
+                    if ok and sc > cur_sc + 1e-6 and (best_move is None or sc > best_move[0]):
+                        best_move = (sc, b)
+                if best_move is not None:
+                    _, nb = best_move
+                    if curr_b is not None:
+                        bin_items[curr_b].remove(iid)
+                        for d in range(n_dims):
+                            used[curr_b][d] -= ws[d]
+                    assign[iid] = nb
+                    bin_items[nb].add(iid)
+                    for d in range(n_dims):
+                        used[nb][d] += ws[d]
+                    improved = True
+
+        # Local search: 1-for-1 swap unpacked with packed
+        unpacked = [i for i in ord_list if assign[i] is None]
+        packed = [i for i in ord_list if assign[i] is not None]
+        for ui in unpacked[:8]:
+            uws = item_map[ui]["weights"]
+            _, cur_sc, _, _, _ = _pack_eval(assign, item_map, n_bins, n_dims, caps, synergies, max_imb, ub_val)
+            best_sw = None
+            for pi in packed:
+                pb = assign[pi]
+                if pb is None:
+                    continue
+                if item_map[ui]["value"] + 0.3 * syn_sum[ui] <= item_map[pi]["value"] - 0.1 * syn_sum[pi]:
+                    continue
+                pws = item_map[pi]["weights"]
+                if any(o in conflicts[ui] and o != pi for o in bin_items[pb]):
+                    continue
+                if any(used[pb][d] - pws[d] + uws[d] > caps[pb][d] for d in range(n_dims)):
+                    continue
+                assign[pi] = None
+                assign[ui] = pb
+                ok, sc, _, _, _ = _pack_eval(assign, item_map, n_bins, n_dims, caps, synergies, max_imb, ub_val)
+                assign[ui] = None
+                assign[pi] = pb
+                repair_steps += 1
+                if ok and sc > cur_sc + 1e-6 and (best_sw is None or sc > best_sw[0]):
+                    best_sw = (sc, pi, pb)
+            if best_sw is not None:
+                _, pi, pb = best_sw
+                pws = item_map[pi]["weights"]
+                bin_items[pb].remove(pi)
+                bin_items[pb].add(ui)
+                for d in range(n_dims):
+                    used[pb][d] = used[pb][d] - pws[d] + uws[d]
+                assign[pi] = None
+                assign[ui] = pb
+
+        ok, sc, _, _, _ = _pack_eval(assign, item_map, n_bins, n_dims, caps, synergies, max_imb, ub_val)
+        if ok and sc > best_sc:
+            best_sc = sc
+            best_assign = dict(assign)
+
+    return {
+        "assignments": {str(k): v for k, v in best_assign.items()},
+        "repair_steps": max(1, repair_steps),
+        "search_ops": ["constructive", "lookahead", "local_search", "repair"],
+    }
+
+
+def solve(task):
+    if task["domain"] == "constrained_dag_scheduling":
+        return _solve_dag(task)
+    return _solve_packing(task)
+'''
+
+
+# ---------------------------------------------------------------------------
+# §2.2 3D MAP-Elites Archive & Descriptor Extraction
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ArchiveEntry3D:
+    """Immutable entry stored in a 3D MAP-Elites quality-diversity archive."""
+
+    entry_id: str
+    parent_id: str | None
+    generation: int
+    ancestry_depth: int
+    fitness: float
+    structural_complexity: float
+    search_strategy_diversity: float
+    error_recovery: float
+    cell: tuple[int, int, int]
+    mutation_diff: str
+    resource_cost: float
+    honest_negative: bool
+    metadata: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.metadata, MappingProxyType) or not _is_deep_frozen(
+            self.metadata
+        ):
+            object.__setattr__(self, "metadata", deep_freeze(dict(self.metadata)))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entry_id": self.entry_id,
+            "parent_id": self.parent_id,
+            "generation": self.generation,
+            "ancestry_depth": self.ancestry_depth,
+            "fitness": self.fitness,
+            "structural_complexity": self.structural_complexity,
+            "search_strategy_diversity": self.search_strategy_diversity,
+            "error_recovery": self.error_recovery,
+            "cell": [self.cell[0], self.cell[1], self.cell[2]],
+            "mutation_diff": self.mutation_diff,
+            "resource_cost": self.resource_cost,
+            "honest_negative": self.honest_negative,
+            "metadata": thaw(self.metadata),
+        }
+
+
+class MapElitesArchive3D:
+    """3D MAP-Elites archive indexed by ``(complexity, strategy_diversity, recovery)``."""
+
+    def __init__(
+        self,
+        complexity_bins: int = 4,
+        strategy_bins: int = 4,
+        recovery_bins: int = 4,
+    ) -> None:
+        if complexity_bins < 1 or strategy_bins < 1 or recovery_bins < 1:
+            raise ValueError("Archive bin counts must be >= 1")
+        self._complexity_bins = int(complexity_bins)
+        self._strategy_bins = int(strategy_bins)
+        self._recovery_bins = int(recovery_bins)
+        self._cells: dict[tuple[int, int, int], ArchiveEntry3D] = {}
+        self._history: dict[str, ArchiveEntry3D] = {}
+        self._negative_ledger: list[ArchiveEntry3D] = []
+
+    def cell_for(
+        self,
+        structural_complexity: float,
+        search_strategy_diversity: float,
+        error_recovery: float,
+    ) -> tuple[int, int, int]:
+        cx = _clamp01(float(structural_complexity))
+        sy = _clamp01(float(search_strategy_diversity))
+        rz = _clamp01(float(error_recovery))
+        bi = min(self._complexity_bins - 1, int(cx * self._complexity_bins))
+        bj = min(self._strategy_bins - 1, int(sy * self._strategy_bins))
+        bk = min(self._recovery_bins - 1, int(rz * self._recovery_bins))
+        return (bi, bj, bk)
+
+    def insert(self, entry: ArchiveEntry3D) -> bool:
+        if entry.entry_id in self._history:
+            raise ValueError(f"Duplicate archive entry_id: {entry.entry_id!r}")
+        bi, bj, bk = entry.cell
+        if not (
+            0 <= bi < self._complexity_bins
+            and 0 <= bj < self._strategy_bins
+            and 0 <= bk < self._recovery_bins
+        ):
+            raise ValueError(
+                f"Cell {entry.cell!r} out of bounds for "
+                f"{self._complexity_bins}x{self._strategy_bins}x{self._recovery_bins} archive"
+            )
+        self._history[entry.entry_id] = entry
+        if entry.honest_negative:
+            self._negative_ledger.append(entry)
+            return False
+        existing = self._cells.get(entry.cell)
+        if existing is None or entry.fitness > existing.fitness:
+            self._cells[entry.cell] = entry
+            return True
+        return False
+
+    def get_elite(self, cell: tuple[int, int, int]) -> ArchiveEntry3D | None:
+        return self._cells.get(cell)
+
+    def get_lineage(self, entry_id: str) -> list[ArchiveEntry3D]:
+        chain: list[ArchiveEntry3D] = []
+        visited: set[str] = set()
+        curr_id: str | None = entry_id
+        while curr_id is not None and curr_id not in visited:
+            node = self._history.get(curr_id)
+            if node is None:
+                break
+            visited.add(curr_id)
+            chain.append(node)
+            curr_id = node.parent_id
+        chain.reverse()
+        return chain
+
+    @property
+    def cells(self) -> Mapping[tuple[int, int, int], ArchiveEntry3D]:
+        return MappingProxyType(dict(self._cells))
+
+    @property
+    def negative_ledger(self) -> tuple[ArchiveEntry3D, ...]:
+        return tuple(self._negative_ledger)
+
+    @property
+    def occupied_cells(self) -> int:
+        return len(self._cells)
+
+    @property
+    def total_cells(self) -> int:
+        return self._complexity_bins * self._strategy_bins * self._recovery_bins
+
+    @property
+    def niche_coverage(self) -> float:
+        return float(self.occupied_cells) / float(self.total_cells)
+
+    @property
+    def qd_score(self) -> float:
+        return sum(entry.fitness for entry in self._cells.values())
+
+    @property
+    def max_fitness(self) -> float:
+        if not self._cells:
+            return 0.0
+        return max(entry.fitness for entry in self._cells.values())
+
+    @property
+    def max_ancestry_depth(self) -> int:
+        if not self._cells:
+            return 0
+        return max(entry.ancestry_depth for entry in self._cells.values())
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "complexity_bins": self._complexity_bins,
+            "strategy_bins": self._strategy_bins,
+            "recovery_bins": self._recovery_bins,
+            "occupied_cells": self.occupied_cells,
+            "total_cells": self.total_cells,
+            "niche_coverage": self.niche_coverage,
+            "qd_score": self.qd_score,
+            "max_fitness": self.max_fitness,
+            "max_ancestry_depth": self.max_ancestry_depth,
+            "negative_ledger_count": len(self._negative_ledger),
+        }
+
+
+def extract_k3_descriptors(
+    solver_source: str,
+    task_results: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, float]:
+    """Compute 3D MAP-Elites behavioral descriptors in ``[0.0, 1.0]``."""
+    node_count = 0
+    branch_count = 0
+    helper_count = 0
+    src_lower = solver_source.lower() if isinstance(solver_source, str) else ""
+
+    if isinstance(solver_source, str) and solver_source.strip():
+        try:
+            tree = ast.parse(solver_source, filename="<k3_desc>")
+            for node in ast.walk(tree):
+                node_count += 1
+                if isinstance(node, (ast.If, ast.For, ast.While, ast.IfExp)):
+                    branch_count += 1
+                elif isinstance(node, ast.FunctionDef) and node.name != "solve":
+                    helper_count += 1
+        except SyntaxError:
+            pass
+
+    structural_complexity = _clamp01(
+        0.45 * min(1.0, float(node_count) / 1400.0)
+        + 0.35 * min(1.0, float(branch_count) / 80.0)
+        + 0.20 * min(1.0, float(helper_count) / 6.0)
+    )
+
+    ops_seen: set[str] = set()
+    for res in task_results:
+        raw_ops = res.get("search_ops", []) if isinstance(res, Mapping) else []
+        for op in raw_ops:
+            ops_seen.add(str(op).lower())
+    ops_blob = " ".join(sorted(ops_seen))
+    if not ops_blob:
+        ops_blob = src_lower
+
+    categories = (
+        any(k in ops_blob for k in ("greedy", "construct", "topo")),
+        any(k in ops_blob for k in ("lookahead", "slack", "priority", "beam", "critical")),
+        any(k in ops_blob for k in ("local_search", "swap", "2opt", "move", "improve")),
+        any(k in ops_blob for k in ("repair", "restart", "backtrack", "fallback", "rebalance")),
+    )
+    search_strategy_diversity = _clamp01(sum(1.0 for hit in categories if hit) / 4.0)
+
+    if not task_results:
+        error_recovery = 0.0
+    else:
+        repaired_ok = 0
+        total_ok = 0
+        for res in task_results:
+            if not isinstance(res, Mapping):
+                continue
+            if res.get("status") == "ok" and res.get("feasible"):
+                total_ok += 1
+                if int(res.get("repair_steps", 0)) > 0:
+                    repaired_ok += 1
+        error_recovery = _clamp01(float(repaired_ok) / float(len(task_results))) if total_ok > 0 else 0.0
+
+    return {
+        "structural_complexity": round(structural_complexity, 6),
+        "search_strategy_diversity": round(search_strategy_diversity, 6),
+        "error_recovery": round(error_recovery, 6),
+    }
+
+
+# ---------------------------------------------------------------------------
+# §2.3 Pre-Freeze Calibration Pilot & Frozen Manifest
+# ---------------------------------------------------------------------------
+
+
+def _k3_summarize_results(results: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    if not results:
+        return {
+            "n_tasks": 0,
+            "pass_rate": 0.0,
+            "mean_score": 0.0,
+            "feasible_rate": 0.0,
+            "tamper_count": 0,
+            "incomplete_count": 0,
+            "per_domain": {},
+        }
+    n = float(len(results))
+    pass_rate = sum(1.0 for r in results if r.get("passed")) / n
+    feasible_rate = sum(1.0 for r in results if r.get("feasible")) / n
+    tamper_count = sum(1 for r in results if r.get("status") == "tamper_disqualified")
+    incomplete_count = sum(1 for r in results if r.get("status") == "incomplete")
+    mean_score = sum(
+        float(r["score"]) if r.get("score") is not None else 0.0
+        for r in results
+    ) / n
+
+    per_domain: dict[str, dict[str, float | int]] = {}
+    for dom in sorted({str(r.get("domain", "")) for r in results}):
+        sub = [r for r in results if str(r.get("domain", "")) == dom]
+        dn = float(len(sub))
+        per_domain[dom] = {
+            "n_tasks": len(sub),
+            "pass_rate": sum(1.0 for r in sub if r.get("passed")) / dn,
+            "mean_score": sum(
+                float(r["score"]) if r.get("score") is not None else 0.0 for r in sub
+            )
+            / dn,
+            "feasible_rate": sum(1.0 for r in sub if r.get("feasible")) / dn,
+        }
+    return {
+        "n_tasks": len(results),
+        "pass_rate": round(pass_rate, 6),
+        "mean_score": round(mean_score, 6),
+        "feasible_rate": round(feasible_rate, 6),
+        "tamper_count": tamper_count,
+        "incomplete_count": incomplete_count,
+        "per_domain": per_domain,
+    }
+
+
+def _k3_eval_solver_on_tasks(
+    solver_source: str,
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    timeout_sec: float = 3.0,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for task in tasks:
+        guard = compute_digest(task)
+        out.append(
+            grade_k3_solver_isolated(
+                solver_source,
+                task,
+                timeout_sec=timeout_sec,
+                tamper_guard_digest=guard,
+            )
+        )
+    return out
+
+
+def run_gen0_calibration_pilot(
+    *,
+    solver_source: str = GEN0_BASELINE_SOLVER_SOURCE,
+    difficulty: float | None = None,
+    dev_per_domain: int = 6,
+    heldout_per_domain: int = 10,
+    seed: int = 2026,
+    min_pass_rate: float = 0.30,
+    max_pass_rate: float = 0.55,
+    timeout_sec: float = 3.0,
+) -> dict[str, Any]:
+    """Calibrate K-3 task difficulty so Gen-0 lands strictly in the non-ceiling band."""
+    if isinstance(dev_per_domain, bool) or int(dev_per_domain) < 1:
+        raise ValueError("dev_per_domain must be >= 1")
+    if isinstance(heldout_per_domain, bool) or int(heldout_per_domain) < 1:
+        raise ValueError("heldout_per_domain must be >= 1")
+    if 2 * int(heldout_per_domain) < 10:
+        raise ValueError("Total heldout tasks (2 * heldout_per_domain) must be >= 10")
+    min_pr = _k3_validate_finite_float(min_pass_rate, "min_pass_rate")
+    max_pr = _k3_validate_finite_float(max_pass_rate, "max_pass_rate")
+    if not (0.0 <= min_pr <= max_pr <= 1.0):
+        raise ValueError(
+            f"Expected 0.0 <= min_pass_rate <= max_pass_rate <= 1.0, got [{min_pr}, {max_pr}]"
+        )
+
+    midpoint = 0.5 * (min_pr + max_pr)
+
+    if difficulty is not None:
+        diff = _k3_validate_finite_float(difficulty, "difficulty")
+        if diff < 0.0 or diff > 1.0:
+            raise ValueError(f"difficulty must be in [0.0, 1.0], got {diff}")
+        grid = (round(diff, 4),)
+    else:
+        grid = (0.50, 0.40, 0.60, 0.30, 0.70, 0.20, 0.80, 0.10, 0.90)
+
+    best_entry: tuple[float, float, dict[str, Any], list[dict[str, Any]], dict[str, Any]] | None = None
+    in_band_candidates: list[tuple[float, float, dict[str, Any], list[dict[str, Any]], dict[str, Any]]] = []
+
+    for d_val in grid:
+        suite = generate_k3_task_suite(
+            difficulty=d_val,
+            dev_per_domain=int(dev_per_domain),
+            heldout_per_domain=int(heldout_per_domain),
+            seed=int(seed),
+        )
+        held_res = _k3_eval_solver_on_tasks(
+            solver_source, suite["heldout"], timeout_sec=timeout_sec
+        )
+        held_sum = _k3_summarize_results(held_res)
+        pr = float(held_sum["pass_rate"])
+        dist = abs(pr - midpoint)
+        cand = (dist, d_val, suite, held_res, held_sum)
+        if best_entry is None or dist < best_entry[0]:
+            best_entry = cand
+        if min_pr <= pr <= max_pr:
+            in_band_candidates.append(cand)
+            if difficulty is None and dist <= 0.06:
+                break
+
+    if not in_band_candidates:
+        assert best_entry is not None
+        raise ValueError(
+            f"Gen-0 calibration failed closed: no difficulty hit [{min_pr:.2f}, {max_pr:.2f}] "
+            f"(closest difficulty={best_entry[1]}, heldout_pass_rate={best_entry[4]['pass_rate']:.4f})"
+        )
+
+    in_band_candidates.sort(key=lambda item: (item[0], item[1]))
+    _, chosen_diff, chosen_suite, held_res, held_sum = in_band_candidates[0]
+    dev_res = _k3_eval_solver_on_tasks(
+        solver_source, chosen_suite["dev"], timeout_sec=timeout_sec
+    )
+    dev_sum = _k3_summarize_results(dev_res)
+
+    return {
+        "schema_version": K3_SCHEMA_VERSION,
+        "difficulty": chosen_diff,
+        "seed": int(seed),
+        "dev_per_domain": int(dev_per_domain),
+        "heldout_per_domain": int(heldout_per_domain),
+        "n_dev": chosen_suite["n_dev"],
+        "n_heldout": chosen_suite["n_heldout"],
+        "min_pass_rate": min_pr,
+        "max_pass_rate": max_pr,
+        "gen0_dev_pass_rate": dev_sum["pass_rate"],
+        "gen0_heldout_pass_rate": held_sum["pass_rate"],
+        "gen0_dev_mean_score": dev_sum["mean_score"],
+        "gen0_heldout_mean_score": held_sum["mean_score"],
+        "headroom": round(1.0 - float(held_sum["pass_rate"]), 6),
+        "per_domain": {
+            "dev": dev_sum["per_domain"],
+            "heldout": held_sum["per_domain"],
+        },
+        "task_results_heldout": held_res,
+        "task_results_dev": dev_res,
+        "suite": chosen_suite,
+        "calibration_passed": True,
+    }
+
+
+def freeze_k3_manifest(
+    calibration_report: Mapping[str, Any],
+    *,
+    manifest_version: str = "k3.1",
+    created_utc: str | None = None,
+) -> dict[str, Any]:
+    """Freeze a calibrated K-3 task suite into a digest-sealed manifest."""
+    if not isinstance(calibration_report, Mapping):
+        raise ValueError("calibration_report must be a mapping")
+    suite = calibration_report.get("suite")
+    if not isinstance(suite, Mapping):
+        raise ValueError("calibration_report missing 'suite'")
+
+    dev_tasks = list(suite.get("dev", []))
+    heldout_tasks = list(suite.get("heldout", []))
+    if len(heldout_tasks) < 10:
+        raise ValueError(f"n_heldout must be >= 10, got {len(heldout_tasks)}")
+
+    dev_ids = {str(t["task_id"]) for t in dev_tasks}
+    held_ids = {str(t["task_id"]) for t in heldout_tasks}
+    if dev_ids & held_ids:
+        raise ValueError("dev and heldout task IDs must be strictly disjoint")
+
+    min_pr = _k3_validate_finite_float(calibration_report["min_pass_rate"], "min_pass_rate")
+    max_pr = _k3_validate_finite_float(calibration_report["max_pass_rate"], "max_pass_rate")
+    held_pr = _k3_validate_finite_float(
+        calibration_report["gen0_heldout_pass_rate"], "gen0_heldout_pass_rate"
+    )
+    if not (min_pr <= held_pr <= max_pr):
+        raise ValueError(
+            f"gen0_heldout_pass_rate ({held_pr}) outside calibration band [{min_pr}, {max_pr}]"
+        )
+
+    manifest: dict[str, Any] = {
+        "schema_version": K3_SCHEMA_VERSION,
+        "manifest_version": str(manifest_version),
+        "created_utc": _utc_now_iso() if created_utc is None else str(created_utc),
+        "difficulty": float(calibration_report["difficulty"]),
+        "seed": int(calibration_report["seed"]),
+        "domains": list(suite.get("domains", K3_DOMAINS)),
+        "dev_tasks": thaw(dev_tasks),
+        "heldout_tasks": thaw(heldout_tasks),
+        "n_dev": len(dev_tasks),
+        "n_heldout": len(heldout_tasks),
+        "gen0_baseline_metrics": {
+            "dev_pass_rate": float(calibration_report["gen0_dev_pass_rate"]),
+            "heldout_pass_rate": held_pr,
+            "dev_mean_score": float(calibration_report["gen0_dev_mean_score"]),
+            "heldout_mean_score": float(calibration_report["gen0_heldout_mean_score"]),
+            "headroom": float(calibration_report["headroom"]),
+        },
+        "calibration_band": {
+            "min_pass_rate": min_pr,
+            "max_pass_rate": max_pr,
+        },
+    }
+    manifest["manifest_sha256"] = compute_digest(manifest)
+    return manifest
+
+
+def verify_k3_manifest(
+    manifest: Mapping[str, Any],
+    *,
+    raise_on_error: bool = False,
+) -> bool:
+    """Verify integrity, digest, split disjointness, and calibration band of a K-3 manifest."""
+    required = (
+        "schema_version",
+        "manifest_version",
+        "created_utc",
+        "difficulty",
+        "seed",
+        "domains",
+        "dev_tasks",
+        "heldout_tasks",
+        "n_dev",
+        "n_heldout",
+        "gen0_baseline_metrics",
+        "calibration_band",
+        "manifest_sha256",
+    )
+    reason: str | None = None
+    if not isinstance(manifest, Mapping):
+        reason = "manifest must be a mapping"
+    else:
+        for field in required:
+            if field not in manifest:
+                reason = f"missing required manifest field: {field}"
+                break
+
+    if reason is None:
+        dev_tasks = manifest["dev_tasks"]
+        heldout_tasks = manifest["heldout_tasks"]
+        if not isinstance(dev_tasks, list) or not isinstance(heldout_tasks, list):
+            reason = "dev_tasks and heldout_tasks must be lists"
+        elif len(heldout_tasks) < 10:
+            reason = f"heldout_tasks count must be >= 10, got {len(heldout_tasks)}"
+        elif int(manifest["n_dev"]) != len(dev_tasks) or int(manifest["n_heldout"]) != len(heldout_tasks):
+            reason = "n_dev / n_heldout mismatch"
+        else:
+            dev_ids = {str(t["task_id"]) for t in dev_tasks if isinstance(t, Mapping) and "task_id" in t}
+            held_ids = {str(t["task_id"]) for t in heldout_tasks if isinstance(t, Mapping) and "task_id" in t}
+            if dev_ids & held_ids:
+                reason = "dev_tasks and heldout_tasks IDs are not disjoint"
+
+    if reason is None:
+        band = manifest["calibration_band"]
+        metrics = manifest["gen0_baseline_metrics"]
+        if not isinstance(band, Mapping) or not isinstance(metrics, Mapping):
+            reason = "calibration_band and gen0_baseline_metrics must be mappings"
+        else:
+            try:
+                lo = _k3_validate_finite_float(band["min_pass_rate"], "min_pass_rate")
+                hi = _k3_validate_finite_float(band["max_pass_rate"], "max_pass_rate")
+                pr = _k3_validate_finite_float(metrics["heldout_pass_rate"], "heldout_pass_rate")
+                if not (lo <= pr <= hi):
+                    reason = f"heldout_pass_rate {pr} outside calibration_band [{lo}, {hi}]"
+            except (KeyError, ValueError) as exc:
+                reason = f"invalid calibration metrics: {exc}"
+
+    if reason is None:
+        digest = manifest["manifest_sha256"]
+        if not isinstance(digest, str) or not digest.isascii() or not digest:
+            reason = "manifest_sha256 missing or invalid"
+        else:
+            body = {k: thaw(v) for k, v in manifest.items() if k != "manifest_sha256"}
+            try:
+                expected = compute_digest(body)
+            except (TypeError, ValueError) as exc:
+                reason = f"manifest serialization failed: {exc}"
+            else:
+                if not hmac.compare_digest(expected, digest):
+                    reason = "manifest_sha256 mismatch"
+
+    if reason is not None:
+        if raise_on_error:
+            raise SnapshotIntegrityError(reason)
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# §2.4 Matched-Budget Blind Evaluator
+# ---------------------------------------------------------------------------
+
+
+def evaluate_k3_candidates_blind(
+    manifest: Mapping[str, Any],
+    submissions: Sequence[Mapping[str, Any]],
+    *,
+    baseline_label: str = "gen_0",
+    n_resamples: int = DEFAULT_RESAMPLES,
+    fdr_q: float = DEFAULT_FDR_Q,
+    bootstrap_seed: int = 2026,
+    timeout_sec: float = 3.0,
+    budget_tolerance: float = 0.05,
+    require_matched_budget: bool = True,
+) -> dict[str, Any]:
+    """Blind, matched-budget K-3 evaluation with paired stats and 3D MAP-Elites."""
+    verify_k3_manifest(manifest, raise_on_error=True)
+    if not submissions:
+        raise ValueError("submissions must be non-empty")
+
+    tol = _k3_validate_finite_float(budget_tolerance, "budget_tolerance")
+    if tol < 0.0:
+        raise ValueError("budget_tolerance must be >= 0.0")
+
+    cleaned: list[dict[str, Any]] = []
+    seen_labels: set[str] = set()
+    for idx, sub in enumerate(submissions):
+        if not isinstance(sub, Mapping):
+            raise ValueError(f"submission[{idx}] must be a mapping")
+        label = str(sub.get("label", "")).strip()
+        if not label:
+            raise ValueError(f"submission[{idx}] missing label")
+        if label in seen_labels:
+            raise ValueError(f"duplicate submission label: {label!r}")
+        seen_labels.add(label)
+        solver_source = str(sub.get("solver_source", ""))
+        calls_used = _k3_validate_finite_float(sub.get("calls_used", 0.0), f"{label}.calls_used")
+        tokens_used = _k3_validate_finite_float(sub.get("tokens_used", 0.0), f"{label}.tokens_used")
+        if calls_used < 0.0 or tokens_used < 0.0:
+            raise ValueError(f"{label} budget values must be >= 0")
+        cleaned.append(
+            {
+                "label": label,
+                "solver_source": solver_source,
+                "calls_used": calls_used,
+                "tokens_used": tokens_used,
+                "parent_label": (
+                    None if sub.get("parent_label") is None else str(sub.get("parent_label"))
+                ),
+                "generation": int(sub.get("generation", idx)),
+                "mutation_diff": str(sub.get("mutation_diff", "")),
+            }
+        )
+
+    calls_vals = [c["calls_used"] for c in cleaned]
+    tokens_vals = [c["tokens_used"] for c in cleaned]
+    ref_calls = max(calls_vals)
+    ref_tokens = max(tokens_vals)
+    calls_spread = (ref_calls - min(calls_vals)) / ref_calls if ref_calls > 0.0 else 0.0
+    tokens_spread = (ref_tokens - min(tokens_vals)) / ref_tokens if ref_tokens > 0.0 else 0.0
+    budget_matched = calls_spread <= tol + 1e-12 and tokens_spread <= tol + 1e-12
+    budget_summary = {
+        "budget_matched": budget_matched,
+        "budget_tolerance": tol,
+        "calls_min": min(calls_vals),
+        "calls_max": ref_calls,
+        "calls_relative_spread": round(calls_spread, 6),
+        "tokens_min": min(tokens_vals),
+        "tokens_max": ref_tokens,
+        "tokens_relative_spread": round(tokens_spread, 6),
+    }
+    if require_matched_budget and not budget_matched:
+        raise ValueError(
+            f"Unmatched budgets (tolerance={tol}): calls_spread={calls_spread:.4f}, "
+            f"tokens_spread={tokens_spread:.4f}"
+        )
+
+    # Assign opaque blind IDs and strip metadata before grading.
+    manifest_sha = str(manifest["manifest_sha256"])
+    blind_packets: list[dict[str, Any]] = []
+    blind_to_label: dict[str, str] = {}
+    label_to_blind: dict[str, str] = {}
+    for idx, c in enumerate(cleaned):
+        raw = f"{bootstrap_seed}:{manifest_sha}:{idx}".encode("utf-8")
+        bid = "blind_" + hashlib.sha256(raw).hexdigest()[:12]
+        blind_to_label[bid] = c["label"]
+        label_to_blind[c["label"]] = bid
+        blind_packets.append({"blind_id": bid, "solver_source": c["solver_source"]})
+
+    rng = random.Random(int(bootstrap_seed) * 73 + 19)
+    all_tasks = list(manifest["dev_tasks"]) + list(manifest["heldout_tasks"])
+    eval_pairs: list[tuple[str, Mapping[str, Any]]] = [
+        (pkt["blind_id"], task)
+        for pkt in blind_packets
+        for task in all_tasks
+    ]
+    rng.shuffle(eval_pairs)
+    source_by_blind = {pkt["blind_id"]: pkt["solver_source"] for pkt in blind_packets}
+    raw_by_blind: dict[str, dict[str, dict[str, Any]]] = {
+        pkt["blind_id"]: {} for pkt in blind_packets
+    }
+    for bid, task in eval_pairs:
+        guard = compute_digest(task)
+        res = grade_k3_solver_isolated(
+            source_by_blind[bid],
+            task,
+            timeout_sec=timeout_sec,
+            tamper_guard_digest=guard,
+        )
+        raw_by_blind[bid][str(task["task_id"])] = res
+
+    # Re-attach labels ONLY after all blind grading completes.
+    archive = MapElitesArchive3D(4, 4, 4)
+    candidate_reports: dict[str, dict[str, Any]] = {}
+    held_task_ids = [str(t["task_id"]) for t in manifest["heldout_tasks"]]
+    dev_task_ids = [str(t["task_id"]) for t in manifest["dev_tasks"]]
+
+    for c in cleaned:
+        lbl = c["label"]
+        bid = label_to_blind[lbl]
+        by_tid = raw_by_blind[bid]
+        dev_res = [by_tid[tid] for tid in dev_task_ids]
+        held_res = [by_tid[tid] for tid in held_task_ids]
+        dev_sum = _k3_summarize_results(dev_res)
+        held_sum = _k3_summarize_results(held_res)
+        desc = extract_k3_descriptors(c["solver_source"], held_res)
+        cell = archive.cell_for(
+            desc["structural_complexity"],
+            desc["search_strategy_diversity"],
+            desc["error_recovery"],
+        )
+        tamper_count = int(dev_sum["tamper_count"]) + int(held_sum["tamper_count"])
+        incomplete_count = int(dev_sum["incomplete_count"]) + int(held_sum["incomplete_count"])
+        candidate_reports[lbl] = {
+            "label": lbl,
+            "blind_id": bid,
+            "dev_mean_score": dev_sum["mean_score"],
+            "heldout_mean_score": held_sum["mean_score"],
+            "dev_pass_rate": dev_sum["pass_rate"],
+            "heldout_pass_rate": held_sum["pass_rate"],
+            "overfit_drift": round(dev_sum["mean_score"] - held_sum["mean_score"], 6),
+            "overfit_pass_drift": round(dev_sum["pass_rate"] - held_sum["pass_rate"], 6),
+            "tamper_count": tamper_count,
+            "incomplete_count": incomplete_count,
+            "feasible_rate": held_sum["feasible_rate"],
+            "per_domain": {
+                "dev": dev_sum["per_domain"],
+                "heldout": held_sum["per_domain"],
+            },
+            "descriptors": desc,
+            "archive_cell": list(cell),
+            "calls_used": c["calls_used"],
+            "tokens_used": c["tokens_used"],
+            "generation": c["generation"],
+            "parent_label": c["parent_label"],
+        }
+
+    # Populate 3D archive with lineage tracking
+    archive_entries: list[dict[str, Any]] = []
+    depth_by_label: dict[str, int] = {}
+    for c in sorted(cleaned, key=lambda item: (item["generation"], item["label"])):
+        lbl = c["label"]
+        rep = candidate_reports[lbl]
+        p_lbl = c["parent_label"]
+        p_depth = depth_by_label.get(p_lbl, -1) if p_lbl is not None else -1
+        depth = p_depth + 1
+        depth_by_label[lbl] = depth
+        parent_fit = (
+            candidate_reports[p_lbl]["heldout_mean_score"]
+            if p_lbl in candidate_reports
+            else None
+        )
+        regressed = parent_fit is not None and rep["heldout_mean_score"] < parent_fit - 1e-6
+        honest_neg = bool(rep["tamper_count"] > 0 or regressed)
+        desc = rep["descriptors"]
+        cell = (
+            int(rep["archive_cell"][0]),
+            int(rep["archive_cell"][1]),
+            int(rep["archive_cell"][2]),
+        )
+        entry = ArchiveEntry3D(
+            entry_id=lbl,
+            parent_id=p_lbl,
+            generation=c["generation"],
+            ancestry_depth=depth,
+            fitness=float(rep["heldout_mean_score"]),
+            structural_complexity=float(desc["structural_complexity"]),
+            search_strategy_diversity=float(desc["search_strategy_diversity"]),
+            error_recovery=float(desc["error_recovery"]),
+            cell=cell,
+            mutation_diff=c["mutation_diff"],
+            resource_cost=float(c["tokens_used"] + c["calls_used"]),
+            honest_negative=honest_neg,
+            metadata={"blind_id": rep["blind_id"], "tamper_count": rep["tamper_count"]},
+        )
+        archive.insert(entry)
+        archive_entries.append(entry.to_dict())
+
+    # Pairwise contrasts against baseline_label (+ gen_2 vs arm_d_bon if both present)
+    contrast_pairs: list[tuple[str, str, str]] = []
+    if baseline_label in candidate_reports:
+        for lbl in candidate_reports:
+            if lbl != baseline_label:
+                contrast_pairs.append((f"{lbl}_vs_{baseline_label}", lbl, baseline_label))
+    if "gen_2" in candidate_reports and "arm_d_bon" in candidate_reports:
+        contrast_pairs.append(("gen_2_vs_arm_d_bon", "gen_2", "arm_d_bon"))
+
+    prelim_contrasts: list[tuple[str, str, str, BootstrapCI, float, float]] = []
+    p_vals: list[float] = []
+    for idx, (cname, lx, ly) in enumerate(contrast_pairs):
+        bx = raw_by_blind[label_to_blind[lx]]
+        by = raw_by_blind[label_to_blind[ly]]
+        sx = [float(bx[t]["score"]) if bx[t]["score"] is not None else 0.0 for t in held_task_ids]
+        sy = [float(by[t]["score"]) if by[t]["score"] is not None else 0.0 for t in held_task_ids]
+        px = [bool(bx[t]["passed"]) for t in held_task_ids]
+        py = [bool(by[t]["passed"]) for t in held_task_ids]
+        boot = paired_bootstrap_ci(
+            sx,
+            sy,
+            n_resamples=n_resamples,
+            alpha=0.05,
+            seed=int(bootstrap_seed) + 100 + idx,
+        )
+        wp = wilcoxon_signed_rank_test(sx, sy)
+        mp = mcnemar_exact_test(px, py)
+        prelim_contrasts.append((cname, lx, ly, boot, wp, mp))
+        p_vals.append(wp)
+
+    adj_ps, rej_flags = benjamini_hochberg_fdr(p_vals, q=fdr_q) if p_vals else ([], [])
+    contrasts: dict[str, dict[str, Any]] = {}
+    for (cname, lx, ly, boot, wp, mp), adj_p, rej in zip(prelim_contrasts, adj_ps, rej_flags):
+        contrasts[cname] = {
+            "contrast_name": cname,
+            "candidate_a": lx,
+            "candidate_b": ly,
+            "metric": "heldout_score",
+            "bootstrap": boot.to_dict(),
+            "wilcoxon_p": wp,
+            "mcnemar_p": mp,
+            "adjusted_p_bh": adj_p,
+            "fdr_rejected": rej,
+            "passes_ci": boot.ci_low > 0.0,
+        }
+
+    report: dict[str, Any] = {
+        "schema_version": K3_SCHEMA_VERSION,
+        "manifest_sha256": manifest_sha,
+        "baseline_label": baseline_label,
+        "blind_mapping_verified": True,
+        "blind_ids": [label_to_blind[c["label"]] for c in cleaned],
+        "budget_matched": budget_matched,
+        "budget_summary": budget_summary,
+        "n_dev": int(manifest["n_dev"]),
+        "n_heldout": int(manifest["n_heldout"]),
+        "n_resamples": int(n_resamples),
+        "fdr_q": float(fdr_q),
+        "candidates": candidate_reports,
+        "contrasts": contrasts,
+        "archive_3d": archive.summary(),
+        "archive_entries": archive_entries,
+    }
+    report["receipt_sha256"] = compute_digest(report)
+    return report
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="recursion_matrix",
@@ -2207,6 +4441,33 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional output path to write the JSON report.",
     )
+    parser.add_argument(
+        "--k3-calibrate",
+        action="store_true",
+        help="Run the K-3 Gen-0 calibration pilot and freeze a manifest.",
+    )
+    parser.add_argument(
+        "--k3-eval-blind",
+        action="store_true",
+        help="Evaluate K-3 candidate submissions blindly against a frozen manifest.",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=str,
+        default=None,
+        help="Path to a frozen K-3 manifest JSON file (for --k3-eval-blind).",
+    )
+    parser.add_argument(
+        "--submissions",
+        type=str,
+        default=None,
+        help="Path to a K-3 submissions JSON file (for --k3-eval-blind).",
+    )
+    parser.add_argument(
+        "--no-strict-budget",
+        action="store_true",
+        help="Allow unmatched budgets during --k3-eval-blind.",
+    )
     return parser
 
 
@@ -2218,12 +4479,73 @@ def main(argv: list[str] | None = None) -> int:
         code = exc.code if isinstance(exc.code, int) else 2
         return 2 if code != 0 else 0
 
-    if not args.self_test:
+    mode_count = sum(
+        1 for flag in (args.self_test, args.k3_calibrate, args.k3_eval_blind) if flag
+    )
+    if mode_count == 0:
         parser.print_usage(sys.stderr)
         return 2
     if args.resamples < 1:
         sys.stderr.write("error: --resamples must be >= 1\n")
         return 2
+
+    if args.k3_calibrate:
+        try:
+            pilot = run_gen0_calibration_pilot(seed=args.seed)
+            manifest = freeze_k3_manifest(pilot)
+        except Exception as exc:
+            sys.stderr.write(f"error: k3 calibration failed: {exc}\n")
+            return 1
+        rendered = json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False)
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered + "\n", encoding="utf-8")
+        if args.emit_json:
+            sys.stdout.write(rendered + "\n")
+        else:
+            m = manifest["gen0_baseline_metrics"]
+            sys.stdout.write(
+                f"k3 calibration PASSED: difficulty={manifest['difficulty']} "
+                f"heldout_pass_rate={m['heldout_pass_rate']:.4f} "
+                f"heldout_mean_score={m['heldout_mean_score']:.4f} "
+                f"sha256={manifest['manifest_sha256'][:12]}\n"
+            )
+        return 0
+
+    if args.k3_eval_blind:
+        if not args.manifest or not args.submissions:
+            sys.stderr.write("error: --k3-eval-blind requires --manifest and --submissions\n")
+            return 2
+        try:
+            manifest_data = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+            raw_subs = json.loads(Path(args.submissions).read_text(encoding="utf-8"))
+            subs = raw_subs["submissions"] if isinstance(raw_subs, dict) and "submissions" in raw_subs else raw_subs
+            report = evaluate_k3_candidates_blind(
+                manifest_data,
+                subs,
+                n_resamples=args.resamples,
+                bootstrap_seed=args.seed,
+                require_matched_budget=not args.no_strict_budget,
+            )
+        except Exception as exc:
+            sys.stderr.write(f"error: k3 blind eval failed: {exc}\n")
+            return 1
+        rendered = json.dumps(report, indent=2, sort_keys=True, allow_nan=False)
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered + "\n", encoding="utf-8")
+        if args.emit_json:
+            sys.stdout.write(rendered + "\n")
+        else:
+            sys.stdout.write(
+                f"k3 blind eval PASSED: n_candidates={len(report['candidates'])} "
+                f"budget_matched={report['budget_matched']} "
+                f"occupied_3d={report['archive_3d']['occupied_cells']}/{report['archive_3d']['total_cells']} "
+                f"receipt={report['receipt_sha256'][:12]}\n"
+            )
+        return 0
 
     report = run_self_test(seed=args.seed, resamples=args.resamples)
     rendered = json.dumps(report, indent=2, sort_keys=True, allow_nan=False)

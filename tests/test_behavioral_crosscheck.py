@@ -29,6 +29,7 @@ EXPECTED_TOP_KEYS = {
     "merge_order",
     "variant_trees",
     "ranking_source",
+    "ranking_fallback_reason",
     "probes_coverage",
     "witnesses",
     "probes",
@@ -750,3 +751,379 @@ def test_cli_exit_codes_and_json_schema(tmp_path: Path, capsys: pytest.CaptureFi
     code, payload = _run_cli("conf-a", "conf-b")
     assert code == 3
     assert payload["verdict"] == "inconclusive_merge_conflict"
+
+
+# ---------------------------------------------------------------------------
+# 12. Seam 3: Live Jev auto-wiring, fallback reasons, --require-live-ranking, ledger
+# ---------------------------------------------------------------------------
+
+
+def _setup_two_probe_repo(tmp_path: Path, name: str) -> tuple[Path, Path, Path]:
+    repo = tmp_path / f"repo_{name}"
+    wt_root = tmp_path / f"wt_{name}"
+    base_sha = _init_repo(
+        repo,
+        {
+            "producer.py": "def make_event(pos):\n    return {'id': pos + 1}\n",
+            "watcher.py": "def has_id(event):\n    return 'id' in event and event['id'] is not None\n",
+        },
+    )
+    _commit_branch(
+        repo,
+        "branch-a",
+        base_sha,
+        {"producer.py": "def make_event(pos):\n    return {'id': pos + 2}\n"},
+        "clean a",
+    )
+    _commit_branch(
+        repo,
+        "branch-b",
+        base_sha,
+        {"watcher.py": "def has_id(event):\n    return event.get('id') is not None\n"},
+        "clean b",
+    )
+    py = sys.executable
+    probes_file = tmp_path / f"probes_{name}.json"
+    probes_file.write_text(
+        json.dumps(
+            [
+                {
+                    "probe_id": "p_low",
+                    "contract": "id=0 accepted",
+                    "cmd": f'"{py}" -c "import producer, watcher; assert watcher.has_id(producer.make_event(0))"',
+                },
+                {
+                    "probe_id": "p_high",
+                    "contract": "id=1 accepted",
+                    "cmd": f'"{py}" -c "import producer, watcher; assert watcher.has_id(producer.make_event(1))"',
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return repo, wt_root, probes_file
+
+
+def test_cli_auto_wires_live_jev_transport_and_writes_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import jev_adapter
+
+    repo, wt_root, probes_file = _setup_two_probe_repo(tmp_path, "live_wire")
+    ledger_path = tmp_path / "ops" / "routing_ledger.jsonl"
+    monkeypatch.setenv("JEV_API_KEY", "test-dummy-key")
+    monkeypatch.setattr(jev_adapter, "is_configured", lambda: True)
+
+    calls: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+
+    def _fake_ask_pack(state: dict[str, Any], questions: list[dict[str, Any]], **kwargs: Any) -> jev_adapter.JevDecision:
+        calls.append((state, questions))
+        return jev_adapter.JevDecision(
+            status="ok",
+            answer={
+                "model": "jev-1.16.0",
+                "answers": {
+                    "p_low": {"type": "noul", "noul": 0.1},
+                    "p_high": {"type": "noul", "noul": 0.9},
+                },
+                "usage": {"input_tokens": 123, "estimated_usd_cost": 0.000123},
+            },
+            requested_model="jev-1.16.0",
+            answered_model="jev-1.16.0",
+            state_digest="abc123",
+            latency_ms=42,
+            attempts=1,
+            input_tokens=123,
+            fallback_reason=None,
+        )
+
+    monkeypatch.setattr(jev_adapter, "ask_pack", _fake_ask_pack)
+
+    code = main(
+        [
+            "--base",
+            "main",
+            "--a",
+            "branch-a",
+            "--b",
+            "branch-b",
+            "--probes-file",
+            str(probes_file),
+            "--repo-root",
+            str(repo),
+            "--worktree-root",
+            str(wt_root),
+            "--jev-rank",
+            "--ledger-path",
+            str(ledger_path),
+            "--json",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    _assert_common_schema(payload)
+    assert code == 0
+    assert len(calls) == 1
+    _state, sent_questions = calls[0]
+    assert sent_questions
+    for q in sent_questions:
+        assert "instructions" in q and q["instructions"]
+        assert "question" not in q
+    assert payload["ranking_source"] == "jev_live"
+    assert payload["ranking_fallback_reason"] is None
+    assert payload["probes"][0]["probe_id"] == "p_high"
+
+    assert ledger_path.is_file()
+    rows = [json.loads(line) for line in ledger_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 1
+    receipt = rows[0]
+    assert receipt["event"] == "jev_crosscheck_rank"
+    assert receipt["ranking_source"] == "jev_live"
+    assert receipt["ranking_fallback_reason"] is None
+    assert receipt["latency_ms"] == 42
+    assert receipt["input_tokens"] == 123
+    assert receipt["estimated_usd_cost"] == pytest.approx(0.000123)
+    assert receipt["model"] == "jev-1.16.0"
+    assert receipt["timestamp_utc"]
+
+
+def test_cli_explicit_jev_answers_is_jev_file(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, wt_root, probes_file = _setup_two_probe_repo(tmp_path, "jev_file_mode")
+    ledger_path = tmp_path / "ops" / "routing_ledger.jsonl"
+    answers_file = tmp_path / "answers.json"
+    answers_file.write_text(json.dumps({"scores": {"p_high": 0.95, "p_low": 0.05}}), encoding="utf-8")
+
+    code = main(
+        [
+            "--base",
+            "main",
+            "--a",
+            "branch-a",
+            "--b",
+            "branch-b",
+            "--probes-file",
+            str(probes_file),
+            "--repo-root",
+            str(repo),
+            "--worktree-root",
+            str(wt_root),
+            "--jev-rank",
+            "--jev-answers",
+            str(answers_file),
+            "--ledger-path",
+            str(ledger_path),
+            "--json",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    _assert_common_schema(payload)
+    assert code == 0
+    assert payload["ranking_source"] == "jev_file"
+    assert payload["ranking_fallback_reason"] is None
+    assert payload["probes"][0]["probe_id"] == "p_high"
+
+
+def test_cli_jev_rank_missing_api_key_falls_back_with_reason(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import jev_adapter
+
+    repo, wt_root, probes_file = _setup_two_probe_repo(tmp_path, "missing_key")
+    ledger_path = tmp_path / "ops" / "routing_ledger.jsonl"
+    monkeypatch.delenv("JEV_API_KEY", raising=False)
+    monkeypatch.setattr(jev_adapter, "is_configured", lambda: False)
+
+    code = main(
+        [
+            "--base",
+            "main",
+            "--a",
+            "branch-a",
+            "--b",
+            "branch-b",
+            "--probes-file",
+            str(probes_file),
+            "--repo-root",
+            str(repo),
+            "--worktree-root",
+            str(wt_root),
+            "--jev-rank",
+            "--ledger-path",
+            str(ledger_path),
+            "--json",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    _assert_common_schema(payload)
+    assert code == 0
+    assert payload["ranking_source"] == "fixture"
+    assert payload["ranking_fallback_reason"] == "jev_api_key_missing"
+
+
+def test_cli_require_live_ranking_fails_closed_exit_3(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import jev_adapter
+
+    repo, wt_root, probes_file = _setup_two_probe_repo(tmp_path, "fail_closed")
+    ledger_path = tmp_path / "ops" / "routing_ledger.jsonl"
+    monkeypatch.delenv("JEV_API_KEY", raising=False)
+    monkeypatch.setattr(jev_adapter, "is_configured", lambda: False)
+
+    code = main(
+        [
+            "--base",
+            "main",
+            "--a",
+            "branch-a",
+            "--b",
+            "branch-b",
+            "--probes-file",
+            str(probes_file),
+            "--repo-root",
+            str(repo),
+            "--worktree-root",
+            str(wt_root),
+            "--jev-rank",
+            "--require-live-ranking",
+            "--advisory",
+            "--ledger-path",
+            str(ledger_path),
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    _assert_common_schema(payload)
+    assert code == 3
+    assert payload["verdict"] == "inconclusive_env_error"
+    assert payload["inconclusive_reason"] == "live_ranking_required"
+    assert payload["ranking_source"] == "fixture"
+    assert payload["ranking_fallback_reason"] == "jev_api_key_missing"
+    assert "live Jev ranking required" in captured.err
+
+    # Also verify empty live score set fails closed with exit 3
+    monkeypatch.setattr(jev_adapter, "is_configured", lambda: True)
+    monkeypatch.setattr(
+        jev_adapter,
+        "ask_pack",
+        lambda state, questions, **kwargs: jev_adapter.JevDecision(
+            status="ok",
+            answer={"model": "jev-1.16.0", "answers": {}},
+            requested_model="jev-1.16.0",
+            answered_model="jev-1.16.0",
+            state_digest="empty123",
+            latency_ms=12,
+            attempts=1,
+            input_tokens=50,
+            fallback_reason=None,
+        ),
+    )
+    code_empty = main(
+        [
+            "--base",
+            "main",
+            "--a",
+            "branch-a",
+            "--b",
+            "branch-b",
+            "--probes-file",
+            str(probes_file),
+            "--repo-root",
+            str(repo),
+            "--worktree-root",
+            str(wt_root),
+            "--jev-rank",
+            "--require-live-ranking",
+            "--advisory",
+            "--ledger-path",
+            str(ledger_path),
+            "--json",
+        ]
+    )
+    empty_payload = json.loads(capsys.readouterr().out)
+    assert code_empty == 3
+    assert empty_payload["verdict"] == "inconclusive_env_error"
+    assert empty_payload["inconclusive_reason"] == "live_ranking_required"
+    assert empty_payload["ranking_source"] == "fixture"
+    assert empty_payload["ranking_fallback_reason"] == "empty_live_scores"
+
+    # Also verify --require-live-ranking with --jev-answers fails closed with exit 3
+    answers_file = tmp_path / "saved_answers.json"
+    answers_file.write_text(
+        json.dumps({"answers": {"p_low": {"type": "noul", "noul": 0.1}, "p_high": {"type": "noul", "noul": 0.9}}}),
+        encoding="utf-8",
+    )
+    code_file = main(
+        [
+            "--base",
+            "main",
+            "--a",
+            "branch-a",
+            "--b",
+            "branch-b",
+            "--probes-file",
+            str(probes_file),
+            "--repo-root",
+            str(repo),
+            "--worktree-root",
+            str(wt_root),
+            "--jev-answers",
+            str(answers_file),
+            "--require-live-ranking",
+            "--ledger-path",
+            str(ledger_path),
+            "--json",
+        ]
+    )
+    file_payload = json.loads(capsys.readouterr().out)
+    assert code_file == 3
+    assert file_payload["verdict"] == "inconclusive_env_error"
+    assert file_payload["inconclusive_reason"] == "live_ranking_required"
+    assert file_payload["ranking_source"] == "jev_file"
+
+    # Also verify transport error fails closed with exit 3
+    monkeypatch.setattr(jev_adapter, "is_configured", lambda: True)
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(jev_adapter, "ask_pack", _boom)
+
+    code2 = main(
+        [
+            "--base",
+            "main",
+            "--a",
+            "branch-a",
+            "--b",
+            "branch-b",
+            "--probes-file",
+            str(probes_file),
+            "--repo-root",
+            str(repo),
+            "--worktree-root",
+            str(wt_root),
+            "--jev-rank",
+            "--require-live-ranking",
+            "--ledger-path",
+            str(ledger_path),
+            "--json",
+        ]
+    )
+    captured2 = capsys.readouterr()
+    payload2 = json.loads(captured2.out)
+    _assert_common_schema(payload2)
+    assert code2 == 3
+    assert payload2["verdict"] == "inconclusive_env_error"
+    assert payload2["inconclusive_reason"] == "live_ranking_required"
+    assert payload2["ranking_source"] == "fixture"
+    assert payload2["ranking_fallback_reason"].startswith("transport_error: RuntimeError:")

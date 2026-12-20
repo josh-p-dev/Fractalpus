@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
@@ -130,24 +131,169 @@ def _parse_jev_scores(raw: str | dict[str, Any], probe_ids: Sequence[str]) -> di
     return scores
 
 
+def _load_jev_adapter() -> Any | None:
+    try:
+        from scripts import jev_adapter  # type: ignore[import-not-found]
+        return jev_adapter
+    except ImportError:
+        try:
+            import jev_adapter  # type: ignore[import-not-found,no-redef]
+            return jev_adapter
+        except ImportError:
+            return None
+
+
+def _build_jev_transport(
+    jev_adapter_mod: Any,
+    *,
+    base_sha: str,
+    a_sha: str,
+    b_sha: str,
+    merge_order: MergeOrder,
+    timeout_s: float = 5.0,
+) -> Callable[[Sequence[ProbeSpec]], Any]:
+    def _transport(probes: Sequence[ProbeSpec]) -> Any:
+        state = {
+            "base_sha": base_sha,
+            "a_sha": a_sha,
+            "b_sha": b_sha,
+            "merge_order": merge_order,
+            "probes": [
+                {"probe_id": p.probe_id, "contract": p.contract, "required": p.required}
+                for p in probes
+            ],
+        }
+        questions = [
+            {
+                "id": p.probe_id,
+                "type": "noul",
+                "instructions": (
+                    f"Rate likelihood (0..1) that probe {p.probe_id!r} ({p.contract}) "
+                    "detects a behavioral interaction between branch A and branch B."
+                ),
+            }
+            for p in probes
+        ]
+        return jev_adapter_mod.ask_pack(state, questions, timeout_s=timeout_s)
+
+    return _transport
+
+
+def _extract_estimated_cost_usd(raw_decision: Any) -> float | None:
+    answer = getattr(raw_decision, "answer", None)
+    if isinstance(answer, dict):
+        usage = answer.get("usage")
+        if isinstance(usage, dict):
+            val = usage.get("estimated_usd_cost")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                return float(val)
+    return None
+
+
+def _append_routing_ledger(ledger_path: Path, entry: dict[str, Any]) -> None:
+    try:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, allow_nan=False) + "\n")
+    except OSError:
+        return
+
+
 def _order_probes(
     probes: Sequence[ProbeSpec],
     *,
     jev_rank: bool = False,
     jev_answers_path: Path | None = None,
     transport: Callable[..., Any] | None = None,
-) -> tuple[list[ProbeSpec], dict[str, float | None], RankingSource]:
+    fallback_reason_hint: str | None = None,
+) -> tuple[
+    list[ProbeSpec],
+    dict[str, float | None],
+    RankingSource,
+    str | None,
+    dict[str, Any],
+]:
     probe_ids = [p.probe_id for p in probes]
+    meta: dict[str, Any] = {
+        "latency_ms": None,
+        "input_tokens": None,
+        "estimated_usd_cost": None,
+        "model": None,
+    }
     if jev_answers_path is not None:
         raw = Path(jev_answers_path).read_text(encoding="utf-8-sig")
         parsed = _parse_jev_scores(raw, probe_ids)
         mode: RankingSource = "jev_file"
+        fallback_reason: str | None = None
     elif jev_rank and transport is not None:
-        raw = transport(probes)
-        parsed = _parse_jev_scores(raw, probe_ids)
+        t0 = time.monotonic()
+        try:
+            raw_res = transport(probes)
+        except Exception as exc:  # noqa: BLE001
+            meta["latency_ms"] = int((time.monotonic() - t0) * 1000)
+            return (
+                list(probes),
+                {pid: None for pid in probe_ids},
+                "fixture",
+                f"transport_error: {type(exc).__name__}: {str(exc)[:160]}",
+                meta,
+            )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if hasattr(raw_res, "status") and hasattr(raw_res, "answer"):
+            meta["latency_ms"] = getattr(raw_res, "latency_ms", elapsed_ms)
+            meta["input_tokens"] = getattr(raw_res, "input_tokens", None)
+            meta["estimated_usd_cost"] = _extract_estimated_cost_usd(raw_res)
+            meta["model"] = (
+                getattr(raw_res, "answered_model", None)
+                or getattr(raw_res, "requested_model", None)
+            )
+            if raw_res.status != "ok" or raw_res.answer is None:
+                reason = (
+                    getattr(raw_res, "fallback_reason", None)
+                    or f"transport_status_{raw_res.status}"
+                )
+                return (
+                    list(probes),
+                    {pid: None for pid in probe_ids},
+                    "fixture",
+                    str(reason),
+                    meta,
+                )
+            try:
+                parsed = _parse_jev_scores(raw_res.answer, probe_ids)
+            except ValueError as exc:
+                return (
+                    list(probes),
+                    {pid: None for pid in probe_ids},
+                    "fixture",
+                    f"transport_error: {exc}",
+                    meta,
+                )
+        else:
+            meta["latency_ms"] = elapsed_ms
+            try:
+                parsed = _parse_jev_scores(raw_res, probe_ids)
+            except ValueError as exc:
+                return (
+                    list(probes),
+                    {pid: None for pid in probe_ids},
+                    "fixture",
+                    f"transport_error: {exc}",
+                    meta,
+                )
+        if not parsed:
+            return (
+                list(probes),
+                {pid: None for pid in probe_ids},
+                "fixture",
+                "empty_live_scores",
+                meta,
+            )
         mode = "jev_live"
+        fallback_reason = None
     else:
-        return list(probes), {pid: None for pid in probe_ids}, "fixture"
+        reason = fallback_reason_hint or ("transport_unavailable" if jev_rank else None)
+        return list(probes), {pid: None for pid in probe_ids}, "fixture", reason, meta
 
     score_map: dict[str, float | None] = {pid: parsed.get(pid) for pid in probe_ids}
     ordered = [
@@ -161,7 +307,7 @@ def _order_probes(
             ),
         )
     ]
-    return ordered, score_map, mode
+    return ordered, score_map, mode, fallback_reason, meta
 
 
 def _resolve_commit_sha(repo_root: Path, ref: str) -> str:
@@ -409,6 +555,7 @@ def _base_result(
     merge_order: MergeOrder,
     variant_trees: dict[str, str | None],
     ranking_source: RankingSource,
+    ranking_fallback_reason: str | None = None,
     total_probes: int,
     executed_probes: int,
     witnesses: list[dict[str, Any]],
@@ -429,6 +576,7 @@ def _base_result(
         "merge_order": merge_order,
         "variant_trees": variant_trees,
         "ranking_source": ranking_source,
+        "ranking_fallback_reason": ranking_fallback_reason,
         "probes_coverage": {
             "total": total_probes,
             "executed": executed_probes,
@@ -456,9 +604,14 @@ def run_crosscheck(
     jev_rank: bool = False,
     jev_answers_path: Path | None = None,
     transport: Callable[..., Any] | None = None,
+    require_live_ranking: bool = False,
+    ledger_path: Path | None = None,
     timeout_s: int = 120,
 ) -> dict[str, Any]:
     repo = Path(repo_root) if repo_root is not None else Path.cwd()
+    effective_ledger = (
+        Path(ledger_path) if ledger_path is not None else repo / ".ops" / "routing_ledger.jsonl"
+    )
     empty_trees: dict[str, str | None] = {v: None for v in _VARIANTS}
     env_errors: list[str] = []
 
@@ -476,6 +629,7 @@ def run_crosscheck(
             merge_order=merge_order,
             variant_trees=empty_trees,
             ranking_source="fixture",
+            ranking_fallback_reason="ref_resolution_failed" if jev_rank else None,
             total_probes=len(probes),
             executed_probes=0,
             witnesses=[],
@@ -486,12 +640,30 @@ def run_crosscheck(
             leaked_refs=0,
         )
 
+    effective_transport = transport
+    fallback_reason_hint: str | None = None
+    if jev_rank and jev_answers_path is None and effective_transport is None:
+        jev_adapter_mod = _load_jev_adapter()
+        if jev_adapter_mod is None:
+            fallback_reason_hint = "transport_unavailable"
+        elif not jev_adapter_mod.is_configured():
+            fallback_reason_hint = "jev_api_key_missing"
+        else:
+            effective_transport = _build_jev_transport(
+                jev_adapter_mod,
+                base_sha=base_sha,
+                a_sha=a_sha,
+                b_sha=b_sha,
+                merge_order=merge_order,
+            )
+
     try:
-        ordered_probes, score_map, ranking_source = _order_probes(
+        ordered_probes, score_map, ranking_source, ranking_fallback_reason, rank_meta = _order_probes(
             probes,
             jev_rank=jev_rank,
             jev_answers_path=jev_answers_path,
-            transport=transport,
+            transport=effective_transport,
+            fallback_reason_hint=fallback_reason_hint,
         )
     except OSError as exc:
         env_errors.append(str(exc))
@@ -503,11 +675,49 @@ def run_crosscheck(
             merge_order=merge_order,
             variant_trees=empty_trees,
             ranking_source="jev_file" if jev_answers_path is not None else "fixture",
+            ranking_fallback_reason=f"transport_error: {exc}" if jev_rank else None,
             total_probes=len(probes),
             executed_probes=0,
             witnesses=[],
             probe_rows=[],
             inconclusive_reason="ranking_error",
+            env_errors=env_errors,
+            leaked_worktrees=0,
+            leaked_refs=0,
+        )
+
+    if jev_rank or jev_answers_path is not None:
+        _append_routing_ledger(
+            effective_ledger,
+            {
+                "timestamp_utc": _utc_now_iso(),
+                "event": "jev_crosscheck_rank",
+                "ranking_source": ranking_source,
+                "ranking_fallback_reason": ranking_fallback_reason,
+                "latency_ms": rank_meta.get("latency_ms"),
+                "input_tokens": rank_meta.get("input_tokens"),
+                "estimated_usd_cost": rank_meta.get("estimated_usd_cost"),
+                "model": rank_meta.get("model"),
+            },
+        )
+
+    if require_live_ranking and ranking_source != "jev_live":
+        reason = ranking_fallback_reason or "transport_unavailable"
+        env_errors.append(f"live Jev ranking required but unavailable: {reason}")
+        return _base_result(
+            verdict="inconclusive_env_error",
+            base_sha=base_sha,
+            a_sha=a_sha,
+            b_sha=b_sha,
+            merge_order=merge_order,
+            variant_trees=empty_trees,
+            ranking_source=ranking_source,
+            ranking_fallback_reason=reason,
+            total_probes=len(probes),
+            executed_probes=0,
+            witnesses=[],
+            probe_rows=[],
+            inconclusive_reason="live_ranking_required",
             env_errors=env_errors,
             leaked_worktrees=0,
             leaked_refs=0,
@@ -670,6 +880,7 @@ def run_crosscheck(
         merge_order=merge_order,
         variant_trees=variant_trees,
         ranking_source=ranking_source,
+        ranking_fallback_reason=ranking_fallback_reason,
         total_probes=len(probes),
         executed_probes=executed,
         witnesses=witnesses,
@@ -749,6 +960,8 @@ def _render_text(result: dict[str, Any]) -> str:
         cells = " ".join(f"{v}={'PASS' if row['runs'][v]['pass'] else 'FAIL'}" for v in _VARIANTS)
         marker = "  <-- interaction" if row["interaction_only"] else ""
         lines.append(f"  {row['probe_id']}: {cells}{marker}")
+    if result.get("ranking_fallback_reason"):
+        lines.append(f"Ranking fallback: {result['ranking_fallback_reason']}")
     if result["inconclusive_reason"]:
         lines.append(f"Inconclusive reason: {result['inconclusive_reason']}")
     for err in result["env_errors"]:
@@ -776,6 +989,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout-s", type=int, default=120, help="Per-probe timeout in seconds")
     parser.add_argument("--jev-rank", action="store_true", help="Enable Jev ranking (reordering only)")
     parser.add_argument("--jev-answers", type=Path, default=None, help="Path to saved Jev response JSON")
+    parser.add_argument(
+        "--require-live-ranking",
+        action="store_true",
+        help="Fail closed (exit 3) if live Jev ranking is unavailable or fails",
+    )
+    parser.add_argument(
+        "--ledger-path",
+        type=Path,
+        default=None,
+        help="Optional override path for routing_ledger.jsonl receipts",
+    )
     parser.add_argument("--advisory", action="store_true", help="Return exit 0 on completed runs")
     parser.add_argument("--json", action="store_true", help="Print structured JSON verdict")
     return parser
@@ -809,6 +1033,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             merge_order=args.merge_order,
             jev_rank=args.jev_rank,
             jev_answers_path=args.jev_answers,
+            require_live_ranking=args.require_live_ranking,
+            ledger_path=args.ledger_path,
             timeout_s=args.timeout_s,
         )
     except ValueError as exc:
@@ -821,6 +1047,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(_render_text(result))
 
     verdict = result["verdict"]
+    if args.require_live_ranking and result.get("inconclusive_reason") == "live_ranking_required":
+        print(
+            f"Error: live Jev ranking required but fell back ({result.get('ranking_fallback_reason')})",
+            file=sys.stderr,
+        )
+        return 3
     if args.advisory or verdict == "no_interaction_in_probes":
         return 0
     if verdict in ("interaction_found", "branch_already_broken"):

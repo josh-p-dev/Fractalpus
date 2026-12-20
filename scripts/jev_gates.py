@@ -25,6 +25,18 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import jev_adapter  # noqa: E402
 
 DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
+DEFAULT_INPUT_USD_PER_MTOK = 0.04
+
+
+def estimate_usd_cost(
+    input_tokens: int | None,
+    *,
+    usd_per_mtok: float = DEFAULT_INPUT_USD_PER_MTOK,
+) -> float:
+    """Deterministically estimate USD input cost for a Jev call."""
+    if input_tokens is None or isinstance(input_tokens, bool) or input_tokens <= 0:
+        return 0.0
+    return round((int(input_tokens) / 1_000_000.0) * float(usd_per_mtok), 8)
 
 VALID_EFFORT_TIERS: tuple[str, ...] = ("skip", "low", "medium", "high", "xhigh")
 CONCRETE_CODEX_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
@@ -80,19 +92,41 @@ def build_evidence_slice(
     receipts: Mapping[str, Any] | None = None,
     max_diff_chars: int = 4000,
     max_contract_chars: int = 1200,
+    max_files: int = 50,
 ) -> dict[str, Any]:
-    """Build a minimal sufficient evidence slice for System-1 evaluation."""
-    bounded_diff = diff_chunk[:max(0, max_diff_chars)]
-    bounded_contract = issue_contract[:max(0, max_contract_chars)]
+    """Build a minimal sufficient evidence slice for System-1 evaluation.
+
+    Surfaces explicit truncation metadata for every bounded field so callers
+    never experience silent drops.
+    """
+    diff_limit = max(0, int(max_diff_chars))
+    contract_limit = max(0, int(max_contract_chars))
+    files_limit = max(0, int(max_files))
+
+    all_files = [str(f).replace("\\", "/") for f in files]
+    bounded_files = all_files[:files_limit]
+    files_omitted_count = max(0, len(all_files) - len(bounded_files))
+
+    bounded_diff = diff_chunk[:diff_limit]
+    diff_omitted_chars = max(0, len(diff_chunk) - len(bounded_diff))
+
+    bounded_contract = issue_contract[:contract_limit]
+    contract_omitted_chars = max(0, len(issue_contract) - len(bounded_contract))
+
     state: dict[str, Any] = {
         "task": str(task).strip(),
-        "files": [str(f).replace("\\", "/") for f in files][:50],
+        "files": bounded_files,
+        "files_truncated": files_omitted_count > 0,
+        "files_omitted_count": files_omitted_count,
+        "diff_truncated": diff_omitted_chars > 0,
+        "diff_omitted_chars": diff_omitted_chars,
+        "contract_truncated": contract_omitted_chars > 0,
+        "contract_omitted_chars": contract_omitted_chars,
     }
     if bounded_contract:
         state["issue_contract"] = bounded_contract
     if bounded_diff:
         state["diff_chunk"] = bounded_diff
-        state["diff_truncated"] = len(diff_chunk) > len(bounded_diff)
     if receipts is not None:
         state["receipts"] = dict(receipts)
     return state
@@ -267,6 +301,7 @@ def evaluate_pr_gate(
     transport: Callable[..., Any] | None = None,
     model: str = jev_adapter.DEFAULT_MODEL,
     base_url: str = jev_adapter.DEFAULT_BASE_URL,
+    ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
 ) -> dict[str, Any]:
     """Run the Pre-CI / Pre-Astra PR Gate (dry-run by default)."""
     state = build_evidence_slice(
@@ -279,7 +314,7 @@ def evaluate_pr_gate(
     heuristic = _local_pr_gate_heuristic(files, diff_text)
 
     if not live and transport is None:
-        return {
+        result = {
             "gate": "pr_gate",
             "mode": "dry_run",
             "jev_invoked": False,
@@ -289,11 +324,25 @@ def evaluate_pr_gate(
             "answered_model": None,
             "latency_ms": 0,
             "input_tokens": None,
+            "estimated_usd_cost": 0.0,
             "state_digest": jev_adapter.compute_state_digest(state),
             "verdicts": heuristic,
             "needs_astra_sniper": heuristic["needs_astra_sniper"] >= 0.70,
             "has_secret_or_leak": heuristic["has_secret_or_leak"] >= 0.70,
         }
+        _append_routing_ledger_record(ledger_path, {
+            "record_type": "jev_gate_call",
+            "timestamp": _utc_now_iso(),
+            "gate": "pr_gate",
+            "mode": result["mode"],
+            "jev_status": result["jev_status"],
+            "input_tokens": result["input_tokens"],
+            "latency_ms": result["latency_ms"],
+            "estimated_usd_cost": result["estimated_usd_cost"],
+            "model": model,
+            "state_digest": result["state_digest"],
+        })
+        return result
 
     decision = jev_adapter.ask_pack(
         state,
@@ -303,8 +352,9 @@ def evaluate_pr_gate(
         opener=transport,
     )
     invoked = decision.attempts > 0
+    usd_cost = estimate_usd_cost(decision.input_tokens)
     if decision.status != "ok" or decision.answer is None:
-        return {
+        result = {
             "gate": "pr_gate",
             "mode": "live" if live else "transport",
             "jev_invoked": invoked,
@@ -314,11 +364,25 @@ def evaluate_pr_gate(
             "answered_model": decision.answered_model,
             "latency_ms": decision.latency_ms,
             "input_tokens": decision.input_tokens,
+            "estimated_usd_cost": usd_cost,
             "state_digest": decision.state_digest,
             "verdicts": heuristic,
             "needs_astra_sniper": heuristic["needs_astra_sniper"] >= 0.70,
             "has_secret_or_leak": heuristic["has_secret_or_leak"] >= 0.70,
         }
+        _append_routing_ledger_record(ledger_path, {
+            "record_type": "jev_gate_call",
+            "timestamp": _utc_now_iso(),
+            "gate": "pr_gate",
+            "mode": result["mode"],
+            "jev_status": result["jev_status"],
+            "input_tokens": result["input_tokens"],
+            "latency_ms": result["latency_ms"],
+            "estimated_usd_cost": result["estimated_usd_cost"],
+            "model": decision.answered_model or decision.requested_model,
+            "state_digest": result["state_digest"],
+        })
+        return result
 
     answers = _extract_answer_map(decision.answer)
     verdicts = {
@@ -327,7 +391,7 @@ def evaluate_pr_gate(
         "slop_or_bloat_score": float(answers.get("slop_or_bloat_score", {}).get("score", heuristic["slop_or_bloat_score"])),
         "needs_astra_sniper": float(answers.get("needs_astra_sniper", {}).get("noul", heuristic["needs_astra_sniper"])),
     }
-    return {
+    result = {
         "gate": "pr_gate",
         "mode": "live" if live else "transport",
         "jev_invoked": invoked,
@@ -337,11 +401,25 @@ def evaluate_pr_gate(
         "answered_model": decision.answered_model,
         "latency_ms": decision.latency_ms,
         "input_tokens": decision.input_tokens,
+        "estimated_usd_cost": usd_cost,
         "state_digest": decision.state_digest,
         "verdicts": verdicts,
         "needs_astra_sniper": verdicts["needs_astra_sniper"] >= 0.70,
         "has_secret_or_leak": verdicts["has_secret_or_leak"] >= 0.70,
     }
+    _append_routing_ledger_record(ledger_path, {
+        "record_type": "jev_gate_call",
+        "timestamp": _utc_now_iso(),
+        "gate": "pr_gate",
+        "mode": result["mode"],
+        "jev_status": result["jev_status"],
+        "input_tokens": result["input_tokens"],
+        "latency_ms": result["latency_ms"],
+        "estimated_usd_cost": result["estimated_usd_cost"],
+        "model": decision.answered_model or decision.requested_model,
+        "state_digest": result["state_digest"],
+    })
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -502,6 +580,7 @@ def resolve_proportional_sniper_effort(
         transport=transport,
         model=model,
         base_url=base_url,
+        ledger_path=ledger_path,
     )
     verdicts = dict(pr_result.get("verdicts") or {})
     needs_astra = float(verdicts.get("needs_astra_sniper", 0.0))
@@ -582,6 +661,9 @@ def resolve_proportional_sniper_effort(
         "diff_loc": diff_loc,
         "file_count": file_count,
         "jev_status": pr_result.get("jev_status", "unavailable"),
+        "input_tokens": pr_result.get("input_tokens"),
+        "latency_ms": pr_result.get("latency_ms", 0),
+        "estimated_usd_cost": pr_result.get("estimated_usd_cost", 0.0),
         "verdicts": verdicts,
     }
     ledger_written = _append_routing_ledger_record(ledger_path, ledger_record)
@@ -654,6 +736,7 @@ def audit_done_receipt(
     transport: Callable[..., Any] | None = None,
     model: str = jev_adapter.DEFAULT_MODEL,
     base_url: str = jev_adapter.DEFAULT_BASE_URL,
+    ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
 ) -> dict[str, Any]:
     """Audit a DONE.json receipt payload (dry-run by default)."""
     state = build_evidence_slice(
@@ -664,7 +747,7 @@ def audit_done_receipt(
     heuristic = _local_done_audit_heuristic(done_payload)
 
     if not live and transport is None:
-        return {
+        result = {
             "gate": "done_audit",
             "mode": "dry_run",
             "jev_invoked": False,
@@ -674,11 +757,25 @@ def audit_done_receipt(
             "answered_model": None,
             "latency_ms": 0,
             "input_tokens": None,
+            "estimated_usd_cost": 0.0,
             "state_digest": jev_adapter.compute_state_digest(state),
             "verdicts": heuristic,
             "claims_match_receipts": heuristic["claims_match_receipts"] >= 0.70,
             "unit_only_claiming_live": heuristic["unit_only_claiming_live"] >= 0.70,
         }
+        _append_routing_ledger_record(ledger_path, {
+            "record_type": "jev_gate_call",
+            "timestamp": _utc_now_iso(),
+            "gate": "done_audit",
+            "mode": result["mode"],
+            "jev_status": result["jev_status"],
+            "input_tokens": result["input_tokens"],
+            "latency_ms": result["latency_ms"],
+            "estimated_usd_cost": result["estimated_usd_cost"],
+            "model": model,
+            "state_digest": result["state_digest"],
+        })
+        return result
 
     decision = jev_adapter.ask_pack(
         state,
@@ -688,8 +785,9 @@ def audit_done_receipt(
         opener=transport,
     )
     invoked = decision.attempts > 0
+    usd_cost = estimate_usd_cost(decision.input_tokens)
     if decision.status != "ok" or decision.answer is None:
-        return {
+        result = {
             "gate": "done_audit",
             "mode": "live" if live else "transport",
             "jev_invoked": invoked,
@@ -699,18 +797,32 @@ def audit_done_receipt(
             "answered_model": decision.answered_model,
             "latency_ms": decision.latency_ms,
             "input_tokens": decision.input_tokens,
+            "estimated_usd_cost": usd_cost,
             "state_digest": decision.state_digest,
             "verdicts": heuristic,
             "claims_match_receipts": heuristic["claims_match_receipts"] >= 0.70,
             "unit_only_claiming_live": heuristic["unit_only_claiming_live"] >= 0.70,
         }
+        _append_routing_ledger_record(ledger_path, {
+            "record_type": "jev_gate_call",
+            "timestamp": _utc_now_iso(),
+            "gate": "done_audit",
+            "mode": result["mode"],
+            "jev_status": result["jev_status"],
+            "input_tokens": result["input_tokens"],
+            "latency_ms": result["latency_ms"],
+            "estimated_usd_cost": result["estimated_usd_cost"],
+            "model": decision.answered_model or decision.requested_model,
+            "state_digest": result["state_digest"],
+        })
+        return result
 
     answers = _extract_answer_map(decision.answer)
     verdicts = {
         "claims_match_receipts": float(answers.get("claims_match_receipts", {}).get("noul", heuristic["claims_match_receipts"])),
         "unit_only_claiming_live": float(answers.get("unit_only_claiming_live", {}).get("noul", heuristic["unit_only_claiming_live"])),
     }
-    return {
+    result = {
         "gate": "done_audit",
         "mode": "live" if live else "transport",
         "jev_invoked": invoked,
@@ -720,11 +832,25 @@ def audit_done_receipt(
         "answered_model": decision.answered_model,
         "latency_ms": decision.latency_ms,
         "input_tokens": decision.input_tokens,
+        "estimated_usd_cost": usd_cost,
         "state_digest": decision.state_digest,
         "verdicts": verdicts,
         "claims_match_receipts": verdicts["claims_match_receipts"] >= 0.70,
         "unit_only_claiming_live": verdicts["unit_only_claiming_live"] >= 0.70,
     }
+    _append_routing_ledger_record(ledger_path, {
+        "record_type": "jev_gate_call",
+        "timestamp": _utc_now_iso(),
+        "gate": "done_audit",
+        "mode": result["mode"],
+        "jev_status": result["jev_status"],
+        "input_tokens": result["input_tokens"],
+        "latency_ms": result["latency_ms"],
+        "estimated_usd_cost": result["estimated_usd_cost"],
+        "model": decision.answered_model or decision.requested_model,
+        "state_digest": result["state_digest"],
+    })
+    return result
 
 
 # ---------------------------------------------------------------------------

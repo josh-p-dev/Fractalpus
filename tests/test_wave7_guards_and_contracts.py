@@ -291,7 +291,19 @@ class TestStrictL2Tiers:
     def test_soft_limit_zero_blocks_even_after_delegation(self, tmp_path: Path) -> None:
         repo = _mk_repo(tmp_path, topology={"l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 0})
         art = tmp_path / "art0b"
-        deleg = _call(repo, "L2", "invoke_subagent", {"Role": "Builder"}, artifactDirectoryPath=str(art))
+        # In strict mode, invoke_subagent does NOT count as an L3 delegation.
+        sub = _call(repo, "L2", "invoke_subagent", {"Role": "Builder"}, artifactDirectoryPath=str(art))
+        assert sub == {"decision": "allow"}
+        state_path = art / "scratch" / ".topology_l2_state.json"
+        assert not state_path.exists() or _state(art)["l3_delegations"] == 0
+        # Only org_bus --level L3 launch counts toward l3_delegations.
+        deleg = _call(
+            repo,
+            "L2",
+            "run_command",
+            {"CommandLine": "fractalpus bus launch-one --level L3 --role builder"},
+            artifactDirectoryPath=str(art),
+        )
         assert deleg == {"decision": "allow"}
         assert _state(art)["l3_delegations"] >= 1
         res = _edit(repo, "L2", "src/a.py", artifactDirectoryPath=str(art))
@@ -346,23 +358,44 @@ class TestStrictL2Tiers:
     def test_strict_allows_invoke_subagent_and_launch_one(self, tmp_path: Path) -> None:
         repo = _mk_repo(tmp_path, topology={"l2_enforce_mode": "strict"})
         art = tmp_path / "art_ok"
+        # Read-only TypeName="research" is allowed at L2, but does NOT count as l3_delegations in strict mode.
         assert _call(
-            repo, "L2", "invoke_subagent", {"Role": "Independent Skeptic"}, artifactDirectoryPath=str(art)
+            repo,
+            "L2",
+            "invoke_subagent",
+            {"TypeName": "research", "Role": "Independent Skeptic"},
+            artifactDirectoryPath=str(art),
         ) == {"decision": "allow"}
-        st = _state(art)
-        assert st["l3_delegations"] == 1 and st["verifier_spawned"] is True
+        state_path = art / "scratch" / ".topology_l2_state.json"
+        assert not state_path.exists() or (_state(art)["l3_delegations"] == 0 and _state(art)["verifier_spawned"] is False)
+        # TypeName="self" and non-read-only writers are hard-denied at L2.
+        for bad_type in ("self", "coder"):
+            denied = _call(
+                repo,
+                "L2",
+                "invoke_subagent",
+                {"TypeName": bad_type, "Role": "Builder"},
+                artifactDirectoryPath=str(art),
+            )
+            assert denied["decision"] == "deny", bad_type
+            assert "HARD BLOCK" in denied["reason"]
+            assert f'TypeName="{bad_type}"' in denied["reason"]
+        # org_bus launch-one --level L3 is allowed and tracks l3_delegations / verifier_spawned.
         cmd = "fractalpus bus launch-one --level L3 --role builder --auto-role-layer"
         assert _call(repo, "L2", "run_command", {"CommandLine": cmd}, artifactDirectoryPath=str(art)) == {
             "decision": "allow"
         }
         st = _state(art)
-        assert st["l3_delegations"] == 2
+        assert st["l3_delegations"] == 1
+        assert st["verifier_spawned"] is False
         verif = "fractalpus bus launch-one --level L3 --role verifier"
         art2 = tmp_path / "art_ok2"
         assert _call(repo, "L2", "run_command", {"CommandLine": verif}, artifactDirectoryPath=str(art2)) == {
             "decision": "allow"
         }
-        assert _state(art2)["verifier_spawned"] is True
+        st2 = _state(art2)
+        assert st2["l3_delegations"] == 1
+        assert st2["verifier_spawned"] is True
 
     def test_l3_keeps_full_authority_in_strict(self, tmp_path: Path) -> None:
         repo = _mk_repo(tmp_path, topology={"l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 0})
@@ -703,13 +736,21 @@ class TestL4RegexAndPathHardening:
             "rg 'org_bus.py launch-one --level L4' scripts",
             "Select-String -Path a.md -Pattern 'fractalpus bus launch-one --level L4'",
             "Write-Host 'fractalpus bus launch-one --level L4'",
-            "fractalpus bus launch-one --level L3 --role builder",
         ],
     )
     def test_false_positives_not_blocked(self, tmp_path: Path, cmd: str) -> None:
         assert guard._detect_forbidden_depth_launch(cmd) is None
         repo = _mk_repo(tmp_path)
         assert _call(repo, "L3", "run_command", {"CommandLine": cmd}) == {"decision": "allow"}
+
+    def test_l3_launch_allowed_at_l2_hard_blocked_at_l3(self, tmp_path: Path) -> None:
+        cmd = "fractalpus bus launch-one --level L3 --role builder"
+        assert guard._detect_forbidden_depth_launch(cmd) is None
+        repo = _mk_repo(tmp_path)
+        assert _call(repo, "L2", "run_command", {"CommandLine": cmd}) == {"decision": "allow"}
+        res_l3 = _call(repo, "L3", "run_command", {"CommandLine": cmd})
+        assert res_l3["decision"] == "deny"
+        assert "HARD BLOCK: L3 must not call bus" in res_l3["reason"]
 
     @pytest.mark.parametrize(
         "cmd",

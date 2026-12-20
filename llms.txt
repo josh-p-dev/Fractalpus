@@ -27,22 +27,23 @@ fractalpus upgrade --all-repos
 - `L3` (Mode A Leads): `swarm:subagent`, `models.l3` / `models.l3_subagent`, `max_subagents_per_l3: 4`, label `level:L3`. Mandatory read-only verifier separation (`verifier` / `skeptic`).
 - `L4+`: Rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`.
 
-## 11 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 16 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
-- `board`: `bootstrap` (`bootstrap-labels`), `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan`
-- `bus`: `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift`
+- `fractalpus board`: `bootstrap` (`bootstrap-labels`), `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan`
+- `fractalpus bus`: `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift`
 - `fractalpus crosscheck`: `--base <sha> --a <sha> --b <sha>` — 4-variant behavioral crosscheck backed by `behavioral_crosscheck` (exits `0` `no_interaction_in_probes`, `1` `interaction_found`/`branch_already_broken`, `2` invalid args, `3` `inconclusive_merge_conflict`/`inconclusive_env_error`)
-- `doctor`: validate config, `git`, `gh`, `hooks.json`, core scripts, `.ops/` state (`--repo`, `--json`)
+- `fractalpus doctor`: validate config, `git`, `gh`, `hooks.json`, core scripts, `.ops/` state (`--repo`, `--json`)
 - `fractalpus fleet`: `add`, `list`, `remove`
-- `init`: stamp `AGENTS.md`, `.ops/`, optional `.codex/` (`--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--preset`, `--codex-hooks`, `--force`)
-- `install`: link/copy plugin into Antigravity plugins dir (`--target`, `--mode symlink|copy`, `--force`)
-- `metrics`: Swarm RSI metrics & depth/verifier telemetry (`--ops-dir`, `--json`, `--markdown`, `--out`; HTML cockpit via `rsi_metrics.py --format html`)
+- `fractalpus gear`: `show|set <eco|cruise|high|overdrive>` with `--scope`, `--min-gear`, `--max-gear`, `--override` (see `docs/GEAR_SHIFTING.md`)
+- `fractalpus init`: stamp `AGENTS.md`, `.ops/`, optional `.codex/` (`--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--preset`, `--codex-hooks`, `--force`)
+- `fractalpus install`: link/copy plugin into Antigravity plugins dir (`--target`, `--mode symlink|copy`, `--force`)
+- `fractalpus metrics`: Swarm RSI metrics & depth/verifier telemetry (`--ops-dir`, `--json`, `--markdown`, `--out`; HTML cockpit via `rsi_metrics.py --format html`)
 - `fractalpus models`: `set` (`--l0`..`--l3-subagent`, `--worker`, `--ban`), `show`
 - `fractalpus preset`: list/apply `balanced`, `frontier-heavy`, `budget-fast` (`--list`, `--repo`, `--config`)
-- `fractalpus gear`: `show|set <eco|cruise|high|overdrive>` with `--scope`, `--min-gear`, `--max-gear`, `--override` (see `docs/GEAR_SHIFTING.md`)
-- `status`: report version `1.5.3`, install mode, repo schema, conflicts (`--repo`, `--json`)
+- `fractalpus status`: report version `1.5.3`, install mode, repo schema, conflicts (`--repo`, `--json`)
+- `fractalpus top`: live supervisor and org-bus dashboard backed by `org_bus_supervisor.py`
 - `fractalpus train`: `run --crosscheck [--crosscheck-policy {advisory,gate}] [--crosscheck-cmd <cmd>]` — merge-train integration with 4-variant behavioral crosscheck (see `docs/wave11_cli.md`)
-- `upgrade`: pull from GitHub, update `.ops/fractalpus.lock.json`, migrate fleet (`--repo`, `--from-github`, `--ref`, `--auto-upgrade`, `--all-repos`, `--dry-run`, `--json`)
+- `fractalpus upgrade`: pull from GitHub, update `.ops/fractalpus.lock.json`, migrate fleet (`--repo`, `--from-github`, `--ref`, `--auto-upgrade`, `--all-repos`, `--dry-run`, `--json`)
 - `fractalpus watch`: `<subcmd>` — standing evidence watch and idempotent wake CLI backed by `jev_watch` (exits `0` clean, `1` error/`jev_watch` unavailable/`budget_exhausted`, `2` invalid args)
 
 ## 5x8 DRY PCP Matrix (`scripts/pcp_engine.py`)
@@ -60,15 +61,24 @@ fractalpus upgrade --all-repos
 
 Friction is a gift. Hone autonomic reflex. Improve through the work. Channel the water.
 
-## Wave 7 Control Plane Config Sections (`fractalpus.config.json`)
+## Cross-Harness Triad & Rust `fractalpus-cul`
 
-- **Shipped on `1.4.0` branch:** 11 native CLI commands, 14 skills, strict 4-tier lock, `fractalpus metrics` (`--markdown`/`--json`; HTML cockpit via `rsi_metrics.py --format html`), `fractalpus bus status --tree`, self-healing `fractalpus board audit`, self-contained wheel (`fractalpus/`, bundled `_plugin_root/`, `share/fractalpus/{hooks,scripts}`).
-- **Schema-staged in `fractalpus.config.json` (companion modules planned roadmap, NOT yet shipped as files on this branch):**
-  - `supervisor` (`enabled`, `stall_seconds`, `loop_threshold`, `max_restarts`, `restart_policy`, `auto_escalate_model`) — companion: `org_bus_supervisor.py` / `fractalpus top`
-  - `graveyard` (`enabled`, `path`, `inject_max_scars`, `inject_max_chars`, `require_receipt_verified`) — companion: `graveyard_graph.py`
-  - `contract_lock` (`enabled`, `lockfile: ".ops/contract.sha256"`) — companion contract-lock tooling
-  - `merge_train` (`enabled`, `ast_interface_check`, `default_test_cmd`) — companion: `merge_train.py` / `fractalpus train`
-  - `adaptive_routing` (`mode: "shadow"`, `ledger_path`, `high_risk_threshold`, `min_samples_for_rec`) — companion: `routing_bandit.py`, `rsi_propose.py`, `benchmarks/canary_harness.py`
+- **Gemini 4 Swarm**: primary multi-level coordination and native `/swarm` worker execution.
+- **Optional Codex (`gpt-6.3-astra`, `xhigh`)**: deep forensic review, sniper audits, and independent second-opinion verification via `scripts/invoke_astra_portable.py`.
+- **Optional Jev-1.16.0 System-1 Hot-Loop**: low-latency tile search, evidence gates, and idempotent standing watches (`scripts/jev_adapter.py`, `scripts/jev_gates.py`, `scripts/jev_tile_search.py`, `scripts/jev_watch.py`; see `docs/JEV_HOT_LOOP.md`).
+- **Rust `fractalpus-cul`**: optional compiled control-unit layer for high-throughput deterministic scheduling and demo verification (`docs/cul/README.md`, `scripts/north_star_cul_demo.py`).
+
+## Control Plane & Release Evolution (`fractalpus.config.json`)
+
+- **Historical `1.4.0` baseline:** introduced the strict 4-tier lock, 14 skills, `fractalpus metrics` (`--markdown`/`--json`; HTML cockpit via `rsi_metrics.py --format html`), `fractalpus bus status --tree`, self-healing `fractalpus board audit`, and self-contained wheel (`fractalpus/`, bundled `_plugin_root/`, `share/fractalpus/{hooks,scripts}`).
+- **Shipped in `1.5.3`:** all 16 top-level CLI commands and 26 `scripts/*.py` modules, including:
+  - `supervisor` (`enabled`, `stall_seconds`, `loop_threshold`, `max_restarts`, `restart_policy`, `auto_escalate_model`) — `scripts/org_bus_supervisor.py` / `fractalpus top`
+  - `graveyard` (`enabled`, `path`, `inject_max_scars`, `inject_max_chars`, `require_receipt_verified`) — `scripts/graveyard_graph.py`
+  - `contract_lock` (`enabled`, `lockfile: ".ops/contract.sha256"`) — contract-lock integrity enforcement
+  - `merge_train` (`enabled`, `ast_interface_check`, `default_test_cmd`) — `scripts/merge_train.py` / `fractalpus train` + `fractalpus crosscheck` (`scripts/behavioral_crosscheck.py`)
+  - `adaptive_routing` (`mode: "shadow"`, `ledger_path`, `high_risk_threshold`, `min_samples_for_rec`) — `scripts/routing_bandit.py`, `scripts/rsi_propose.py`, `scripts/rsi_transfer_eval.py`, `scripts/rolling_ledger.py`
+  - `gear_shifting` — `scripts/gear_shifting.py` / `fractalpus gear` (`docs/GEAR_SHIFTING.md`)
+  - `jev_hot_loop` — `scripts/jev_adapter.py`, `scripts/jev_gates.py`, `scripts/jev_tile_search.py`, `scripts/jev_watch.py` / `fractalpus watch` (`docs/JEV_HOT_LOOP.md`)
 
 ## 6-Layer Config Merge (`scripts/config_loader.py`)
 
@@ -79,14 +89,19 @@ Friction is a gift. Hone autonomic reflex. Improve through the work. Channel the
 5. `$FRACTALPUS_CONFIG`
 6. `FRACTALPUS_*` env vars (`ANTIGRAVITY_PROJECT_ID`)
 
-## Scripts Present on Branch (`scripts/`, 10 files)
+## Scripts Present on Branch (`scripts/`, 26 files)
 
-`check_public_hygiene.py`, `config_loader.py`, `fractalpus_cli.py`, `gh_board.py`, `invoke_astra_portable.py`, `migrations.py`, `org_bus.py`, `pcp_engine.py`, `repo_profiler.py`, `rsi_metrics.py`.
+`behavioral_crosscheck.py`, `check_public_hygiene.py`, `ci_router.py`, `config_loader.py`, `fractalpus_cli.py`, `gear_shifting.py`, `gh_board.py`, `graveyard_graph.py`, `invoke_astra_portable.py`, `jev_adapter.py`, `jev_gates.py`, `jev_tile_search.py`, `jev_watch.py`, `merge_train.py`, `migrations.py`, `mutation_check.py`, `north_star_cul_demo.py`, `org_bus.py`, `org_bus_supervisor.py`, `pcp_engine.py`, `repo_profiler.py`, `rolling_ledger.py`, `routing_bandit.py`, `rsi_metrics.py`, `rsi_propose.py`, `rsi_transfer_eval.py`.
 
 ## Key Files & Docs
 
 - `README.md`: showcase front page, visual diagrams, quickstart, CLI & skills reference
 - `docs/AGENT-SETUP.md`: full schema, cross-OS setup, presets, troubleshooting
+- `docs/ARCHITECTURE.md`: multi-level architecture, control plane, and cross-harness design
+- `docs/wave11_cli.md`: merge-train and 4-variant behavioral crosscheck CLI guide
+- `docs/JEV_HOT_LOOP.md`: optional Jev-1.16.0 System-1 hot-loop and `fractalpus watch`
+- `docs/GEAR_SHIFTING.md`: dynamic gear shifting (`eco`/`cruise`/`high`/`overdrive`)
+- `docs/cul/README.md`: Rust `fractalpus-cul` companion overview
 - `fractalpus.config.json` / `fractalpus.config.schema.json`: default config & Draft 2020-12 schema
 - `hooks.json` / `hooks/fractal_topology_guard.py` / `hooks/pcp_recovery_hook.py`: lifecycle hooks
 - `assets/logo.svg` (bundled in wheel as `share/fractalpus/assets/logo.svg`): emblem asset

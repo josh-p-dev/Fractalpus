@@ -12,9 +12,11 @@ Implements Epic E / Sub-Issue #181:
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timezone
 import fnmatch
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -174,6 +176,19 @@ def normalize_scope(scope: str | None) -> str:
     return f"{prefix_l}:{value_s}"
 
 
+def _require_order_index(
+    name: str,
+    order_idx: dict[str, int],
+    order: tuple[str, ...],
+) -> int:
+    """Return the index of *name* in *order_idx* or raise a clear ``ValueError``."""
+    if name not in order_idx:
+        raise ValueError(
+            f"gear {name!r} is missing from explicit gear_order: {', '.join(order)}"
+        )
+    return order_idx[name]
+
+
 def clamp_gear(
     gear: str,
     min_gear: str = "eco",
@@ -187,11 +202,14 @@ def clamp_gear(
     g = validate_gear_name(gear, cfg=cfg)
     lo = validate_gear_name(min_gear, cfg=cfg)
     hi = validate_gear_name(max_gear, cfg=cfg)
-    if order_idx[lo] > order_idx[hi]:
+    g_idx = _require_order_index(g, order_idx, order)
+    lo_idx = _require_order_index(lo, order_idx, order)
+    hi_idx = _require_order_index(hi, order_idx, order)
+    if lo_idx > hi_idx:
         raise ValueError(f"invalid gear envelope: min_gear={lo!r} > max_gear={hi!r}")
-    if order_idx[g] < order_idx[lo]:
+    if g_idx < lo_idx:
         return lo
-    if order_idx[g] > order_idx[hi]:
+    if g_idx > hi_idx:
         return hi
     return g
 
@@ -234,10 +252,14 @@ def get_gear_order(cfg: dict[str, Any] | None = None) -> tuple[str, ...]:
     """Return the ordered gear ladder including any custom gears in *cfg*."""
     catalog = get_gears_catalog(cfg)
 
-    def _rank_key(name: str) -> tuple[int, str]:
+    def _rank_key(name: str) -> tuple[int | float, str]:
         gdef = catalog.get(name) or {}
         raw_rank = gdef.get("rank")
-        if isinstance(raw_rank, int) and not isinstance(raw_rank, bool):
+        if isinstance(raw_rank, bool):
+            rank: int | float = DEFAULT_GEAR_RANKS.get(name, CUSTOM_GEAR_DEFAULT_RANK)
+        elif isinstance(raw_rank, int):
+            rank = raw_rank
+        elif isinstance(raw_rank, float) and math.isfinite(raw_rank):
             rank = raw_rank
         else:
             rank = DEFAULT_GEAR_RANKS.get(name, CUSTOM_GEAR_DEFAULT_RANK)
@@ -253,10 +275,10 @@ def get_gear_order(cfg: dict[str, Any] | None = None) -> tuple[str, ...]:
                 ordered.append(norm)
                 seen.add(norm)
         if ordered:
+            if tuple(ordered) == GEAR_ORDER and len(ordered) < len(catalog):
+                return tuple(sorted(catalog.keys(), key=_rank_key))
             return tuple(ordered)
-    builtins = [name for name in GEAR_ORDER if name in catalog]
-    custom = sorted((name for name in catalog if name not in GEAR_INDEX), key=_rank_key)
-    return tuple(builtins + custom)
+    return tuple(sorted(catalog.keys(), key=_rank_key))
 
 
 def get_gear_state(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -269,14 +291,26 @@ def get_gear_state(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         "scopes": {},
     }
     if isinstance(raw, dict):
-        if raw.get("default"):
+        state = copy.deepcopy(raw)
+        if raw.get("active_gear"):
+            active_val = validate_gear_name(raw["active_gear"], cfg=cfg)
+            state["active_gear"] = active_val
+            state["default"] = active_val
+        elif raw.get("default"):
             state["default"] = validate_gear_name(raw["default"], cfg=cfg)
-        if raw.get("min_gear"):
-            state["min_gear"] = validate_gear_name(raw["min_gear"], cfg=cfg)
-        if raw.get("max_gear"):
-            state["max_gear"] = validate_gear_name(raw["max_gear"], cfg=cfg)
-        if isinstance(raw.get("scopes"), dict):
-            state["scopes"] = dict(raw["scopes"])
+        else:
+            state["default"] = DEFAULT_GEAR_STATE["default"]
+        state["min_gear"] = (
+            validate_gear_name(raw["min_gear"], cfg=cfg)
+            if raw.get("min_gear")
+            else DEFAULT_GEAR_STATE["min_gear"]
+        )
+        state["max_gear"] = (
+            validate_gear_name(raw["max_gear"], cfg=cfg)
+            if raw.get("max_gear")
+            else DEFAULT_GEAR_STATE["max_gear"]
+        )
+        state["scopes"] = copy.deepcopy(raw["scopes"]) if isinstance(raw.get("scopes"), dict) else {}
     return state
 
 
@@ -511,6 +545,54 @@ def resolve_gear(
     }
 
 
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _assert_not_plugin_ledger_path(
+    ledger_path: Path | str,
+    *,
+    cwd: Path | str | None = None,
+    plugin_root: Path | None = None,
+) -> Path:
+    """Reject ledger writes inside the installed plugin root from outside it."""
+    try:
+        import config_loader
+    except ImportError:
+        try:
+            from . import config_loader  # type: ignore[no-redef]
+        except ImportError:
+            config_loader = None
+    if config_loader is not None and hasattr(config_loader, "assert_not_plugin_config_path"):
+        try:
+            return config_loader.assert_not_plugin_config_path(
+                ledger_path,
+                cwd=cwd,
+                plugin_root=plugin_root,
+            )
+        except config_loader.ConfigError as exc:
+            raise ValueError(str(exc)) from exc
+    target = Path(ledger_path).expanduser().resolve()
+    proot = (
+        Path(plugin_root).expanduser().resolve()
+        if plugin_root is not None
+        else Path(__file__).resolve().parent.parent
+    )
+    cur = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd().resolve()
+    if (
+        _is_within(target, (proot / ".ops").resolve())
+        or target == (proot / "fractalpus.config.json").resolve()
+    ) and not _is_within(cur, proot):
+        raise ValueError(
+            f"Refusing to mutate installed plugin path '{target}' from outside the plugin repo ('{cur}')."
+        )
+    return target
+
+
 def append_gear_ledger_entry(
     ledger_path: Path | str,
     *,
@@ -521,6 +603,9 @@ def append_gear_ledger_entry(
     reason: str,
     jev_status: str = "manual",
     confidence: float | None = None,
+    cfg: dict[str, Any] | None = None,
+    cwd: Path | str | None = None,
+    plugin_root: Path | None = None,
 ) -> dict[str, Any]:
     """Append a compact gear-shift audit receipt to ``routing_ledger.jsonl``."""
     entry: dict[str, Any] = {
@@ -528,13 +613,13 @@ def append_gear_ledger_entry(
         "event": "gear_shift",
         "actor_slot": str(actor_slot or "human"),
         "scope": normalize_scope(scope),
-        "from_gear": validate_gear_name(from_gear) if from_gear else None,
-        "to_gear": validate_gear_name(to_gear),
+        "from_gear": validate_gear_name(from_gear, cfg=cfg) if from_gear else None,
+        "to_gear": validate_gear_name(to_gear, cfg=cfg),
         "reason": str(reason or ""),
         "jev_status": str(jev_status or "manual"),
         "confidence": float(confidence) if confidence is not None else None,
     }
-    p = Path(ledger_path)
+    p = _assert_not_plugin_ledger_path(ledger_path, cwd=cwd, plugin_root=plugin_root)
     p.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(entry, sort_keys=True) + "\n"
     with open(p, "a", encoding="utf-8") as fh:
@@ -557,44 +642,60 @@ def apply_gear_set(
 ) -> dict[str, Any]:
     """Mutate *cfg* in memory to set a gear/envelope for *scope* and return a receipt."""
     norm_scope = normalize_scope(scope)
-    order_idx = {name: idx for idx, name in enumerate(get_gear_order(cfg))}
+    order = get_gear_order(cfg)
+    order_idx = {name: idx for idx, name in enumerate(order)}
     target_gear = validate_gear_name(gear, cfg=cfg)
-    state = get_gear_state(cfg)
+    new_state = copy.deepcopy(get_gear_state(cfg))
 
     if norm_scope == "org":
-        old_gear = state["default"]
-        new_min = validate_gear_name(min_gear, cfg=cfg) if min_gear else state["min_gear"]
-        new_max = validate_gear_name(max_gear, cfg=cfg) if max_gear else state["max_gear"]
+        old_gear = new_state["default"]
+        new_min = validate_gear_name(min_gear, cfg=cfg) if min_gear else new_state["min_gear"]
+        new_max = validate_gear_name(max_gear, cfg=cfg) if max_gear else new_state["max_gear"]
+        target_idx = _require_order_index(target_gear, order_idx, order)
+        min_idx = _require_order_index(new_min, order_idx, order)
+        max_idx = _require_order_index(new_max, order_idx, order)
         if override:
-            if order_idx[target_gear] < order_idx[new_min]:
+            if target_idx < min_idx:
                 new_min = target_gear
-            if order_idx[target_gear] > order_idx[new_max]:
+            if target_idx > max_idx:
                 new_max = target_gear
         final_gear = target_gear if override else clamp_gear(target_gear, new_min, new_max, cfg=cfg)
-        state["default"] = final_gear
-        state["min_gear"] = new_min
-        state["max_gear"] = new_max
+        new_state["default"] = final_gear
+        new_state["active_gear"] = final_gear
+        new_state["min_gear"] = new_min
+        new_state["max_gear"] = new_max
     else:
-        existing = state["scopes"].get(norm_scope) if isinstance(state["scopes"].get(norm_scope), dict) else {}
-        old_gear = existing.get("gear") or state["default"]
-        new_min = validate_gear_name(min_gear, cfg=cfg) if min_gear else existing.get("min_gear", state["min_gear"])
-        new_max = validate_gear_name(max_gear, cfg=cfg) if max_gear else existing.get("max_gear", state["max_gear"])
+        existing = (
+            new_state["scopes"].get(norm_scope)
+            if isinstance(new_state["scopes"].get(norm_scope), dict)
+            else {}
+        )
+        old_gear = existing.get("gear") or new_state["default"]
+        new_min = (
+            validate_gear_name(min_gear, cfg=cfg)
+            if min_gear
+            else validate_gear_name(existing.get("min_gear", new_state["min_gear"]), cfg=cfg)
+        )
+        new_max = (
+            validate_gear_name(max_gear, cfg=cfg)
+            if max_gear
+            else validate_gear_name(existing.get("max_gear", new_state["max_gear"]), cfg=cfg)
+        )
+        target_idx = _require_order_index(target_gear, order_idx, order)
+        min_idx = _require_order_index(new_min, order_idx, order)
+        max_idx = _require_order_index(new_max, order_idx, order)
         if override:
-            if order_idx[target_gear] < order_idx[new_min]:
+            if target_idx < min_idx:
                 new_min = target_gear
-            if order_idx[target_gear] > order_idx[new_max]:
+            if target_idx > max_idx:
                 new_max = target_gear
         final_gear = target_gear if override else clamp_gear(target_gear, new_min, new_max, cfg=cfg)
-        state["scopes"][norm_scope] = {
+        new_state["scopes"][norm_scope] = {
             "gear": final_gear,
             "min_gear": new_min,
             "max_gear": new_max,
             "override": bool(override),
         }
-
-    cfg["gear_state"] = state
-    if "gears" not in cfg:
-        cfg["gears"] = json.loads(json.dumps(DEFAULT_GEARS))
 
     receipt = {
         "scope": norm_scope,
@@ -614,5 +715,10 @@ def apply_gear_set(
             to_gear=final_gear,
             reason=reason,
             jev_status="override" if override else "manual",
+            cfg=cfg,
         )
+
+    cfg["gear_state"] = new_state
+    if "gears" not in cfg:
+        cfg["gears"] = json.loads(json.dumps(DEFAULT_GEARS))
     return receipt

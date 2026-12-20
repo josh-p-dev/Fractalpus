@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 580" width="1280" height="580" role="img" aria-label="Fractalpus Lossless Shift Relay and RSI Flywheel">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 580" width="1280" height="580" role="img" aria-label="Fractalpus Lossless Shift Relay and RSI Flywheel">
   <defs>
     <!-- Outer slate canvas & ambient glows -->
     <linearGradient id="bgSlate" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -140,6 +140,18 @@
         50% { opacity: 0.85; }
       }
 
+      @media (prefers-color-scheme: dark) {
+        .title, .card-title-sans { fill: #f8fafc; }
+        .subtitle, .strip-label, .card-note { fill: #94a3b8; }
+        .card-body { fill: #cbd5e1; }
+        .pill-text { fill: #e2e8f0; }
+      }
+      @media (prefers-color-scheme: light) {
+        .title, .card-title-sans { fill: #f8fafc; }
+        .subtitle, .strip-label, .card-note { fill: #94a3b8; }
+        .card-body { fill: #cbd5e1; }
+        .pill-text { fill: #e2e8f0; }
+      }
       @media (prefers-reduced-motion: reduce) {
         .flow-short, .flow-long, .flow-flywheel, .pulse-dot, .hero-aura, .twinkle-a, .twinkle-b {
           animation: none !important;
@@ -179,7 +191,7 @@
     <!-- Small brand diamond accent -->
     <rect x="42" y="34" width="6" height="36" rx="3" fill="url(#heroBorder)"/>
     <text x="60" y="51" class="title">LOSSLESS SHIFT RELAY &amp; RSI FLYWHEEL</text>
-    <text x="60" y="71" class="subtitle">v1.3.0 / v1.4.0  ·  Atomic Handoff  ·  Self-Loop-Safe Cutover  ·  Dual-Stamped Archive</text>
+    <text x="60" y="71" class="subtitle">v1.5.3  ·  Atomic Handoff  ·  Self-Loop-Safe Cutover  ·  Dual-Stamped Archive</text>
 
     <!-- Right status badge -->
     <rect x="1082" y="36" width="158" height="32" rx="16" fill="#06241f" stroke="#34d399" stroke-width="1.2"/>
@@ -249,16 +261,16 @@
 
   <!-- ==================== SERPENTINE S-TURN (04 -> 05) ==================== -->
   <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <use href="#serpentinePath" stroke="#1e293b" stroke-width="6.5"/>
-    <use href="#serpentinePath" stroke="url(#serpentineGrad)" stroke-width="1.8" opacity="0.65"/>
-    <use href="#serpentinePath" class="flow-long" stroke="#67e8f9" stroke-width="2.5" filter="url(#tightGlow)"/>
+    <use href="#serpentinePath" xlink:href="#serpentinePath" stroke="#1e293b" stroke-width="6.5"/>
+    <use href="#serpentinePath" xlink:href="#serpentinePath" stroke="url(#serpentineGrad)" stroke-width="1.8" opacity="0.65"/>
+    <use href="#serpentinePath" xlink:href="#serpentinePath" class="flow-long" stroke="#67e8f9" stroke-width="2.5" filter="url(#tightGlow)"/>
   </g>
   <polygon points="250,340 255,348 260,340" fill="#34d399"/>
 
   <!-- Animated orb riding S-turn -->
   <circle class="motion-orb" r="4.2" fill="#67e8f9" filter="url(#softGlow)">
     <animateMotion dur="3.4s" repeatCount="indefinite" rotate="auto">
-      <mpath href="#serpentinePath"/>
+      <mpath href="#serpentinePath" xlink:href="#serpentinePath"/>
     </animateMotion>
   </circle>
 
@@ -282,16 +294,16 @@
 
   <!-- ==================== RSI RETURN FLYWHEEL ARC (07 -> 01) ==================== -->
   <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <use href="#flywheelPath" stroke="#172038" stroke-width="5"/>
-    <use href="#flywheelPath" stroke="url(#flywheelGrad)" stroke-width="1.5" opacity="0.55"/>
-    <use href="#flywheelPath" class="flow-flywheel" stroke="url(#flywheelGrad)" stroke-width="2.2"/>
+    <use href="#flywheelPath" xlink:href="#flywheelPath" stroke="#172038" stroke-width="5"/>
+    <use href="#flywheelPath" xlink:href="#flywheelPath" stroke="url(#flywheelGrad)" stroke-width="1.5" opacity="0.55"/>
+    <use href="#flywheelPath" xlink:href="#flywheelPath" class="flow-flywheel" stroke="url(#flywheelGrad)" stroke-width="2.2"/>
   </g>
   <polygon points="32,222 40,227 32,232" fill="#fbbf24"/>
 
   <!-- Animated orb riding RSI flywheel -->
   <circle class="motion-orb" r="4" fill="#34d399" filter="url(#softGlow)">
     <animateMotion dur="6.8s" repeatCount="indefinite" rotate="auto">
-      <mpath href="#flywheelPath"/>
+      <mpath href="#flywheelPath" xlink:href="#flywheelPath"/>
     </animateMotion>
   </circle>
 
@@ -398,7 +410,7 @@
     <rect x="224" y="16" width="76" height="20" rx="10" fill="#072826" stroke="#34d399" stroke-width="0.9"/>
     <text x="262" y="29" text-anchor="middle" class="stage-tag" fill="#6ee7b7">FLYWHEEL</text>
     <text x="18" y="59" class="card-title-sans">Self-Upgrade &amp; Next Wave</text>
-    <text x="18" y="79" class="card-sub-mono" fill="#67e8f9">RSI Loop → v1.4.0</text>
+    <text x="18" y="79" class="card-sub-mono" fill="#67e8f9">RSI Flywheel → v1.5.3</text>
     <text x="18" y="96" class="card-body">Fold wave friction into sharper rules</text>
     <text x="18" y="112" class="card-note">Compounding reliability each shift</text>
   </g>

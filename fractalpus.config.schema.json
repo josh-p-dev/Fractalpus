@@ -56,12 +56,18 @@
       }
     },
     "banned_models": {
-      "description": "Model ban policy. Canonical form is an object with universal_substrings and child_only_substrings arrays; legacy list form is normalized into universal_substrings and unioned with inherited defaults.",
+      "description": "Model ban policy. Canonical form is an object with mode, universal_substrings, child_only_substrings, unban_substrings, child_only_unban_substrings, and allow_overrides; legacy list form is normalized into universal_substrings and unioned with inherited defaults.",
       "oneOf": [
         {
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["merge", "replace"],
+              "default": "merge",
+              "description": "Whether this ban policy merges with inherited defaults ('merge') or replaces them ('replace')."
+            },
             "universal_substrings": {
               "type": "array",
               "items": { "type": "string", "minLength": 1 },
@@ -71,6 +77,21 @@
               "type": "array",
               "items": { "type": "string", "minLength": 1 },
               "description": "Case-insensitive substrings banned strictly below L0."
+            },
+            "unban_substrings": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Case-insensitive substrings removed from universal bans."
+            },
+            "child_only_unban_substrings": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Case-insensitive substrings removed from child-only bans."
+            },
+            "allow_overrides": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Explicit model slugs or patterns allowed despite matching a ban substring."
             }
           }
         },
@@ -370,6 +391,92 @@
         "ledger_path": { "type": "string", "minLength": 1, "default": ".ops/routing_ledger.jsonl" },
         "high_risk_threshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.7 },
         "min_samples_for_rec": { "type": "integer", "minimum": 1, "default": 5 }
+      }
+    },
+    "gears": {
+      "type": "object",
+      "description": "Named transmission gear definitions (built-ins eco, cruise, high, overdrive and custom slugs like full-effort or sprint-cul).",
+      "propertyNames": { "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9_-]{0,63}$": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "rank": { "type": "integer" },
+            "models": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "description": "Mapping of tier name to ordered candidate model slugs."
+            },
+            "ratios": { "type": "object" },
+            "role_tiers": { "type": "object" },
+            "intelligence_range": {
+              "oneOf": [
+                { "type": "string" },
+                { "type": "array", "items": { "type": "string" } }
+              ]
+            },
+            "shift_up_when": {
+              "type": ["string", "object"]
+            },
+            "shift_down_when": {
+              "type": ["string", "object"]
+            },
+            "max_escalation_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+            "rationale": { "type": "string" }
+          }
+        }
+      }
+    },
+    "gear_order": {
+      "type": "array",
+      "description": "Ordered list of gear slug names from lowest to highest.",
+      "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" }
+    },
+    "gear_state": {
+      "type": "object",
+      "description": "Mutable transmission gear state (e.g., active_gear, default_gear, auto_shift).",
+      "additionalProperties": true,
+      "properties": {
+        "active_gear": { "type": "string" },
+        "default_gear": { "type": "string" },
+        "auto_shift": { "type": "boolean" }
+      }
+    },
+    "jev": {
+      "type": "object",
+      "description": "JEV (Just-Enough Verification) configuration.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "model": { "type": "string" },
+        "live_hooks": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tool_output_filter": { "type": "boolean" },
+            "done_audit": { "type": "boolean" },
+            "merge_train_pr_gate": { "type": "boolean" },
+            "watch_ingest": { "type": "boolean" },
+            "routing_bandit": { "type": "boolean" }
+          }
+        },
+        "budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max_tiles_per_call": { "type": "integer", "minimum": 0 },
+            "max_input_bytes": { "type": "integer", "minimum": 0 },
+            "timeout_s": { "type": "number", "minimum": 0 },
+            "max_retries": { "type": "integer", "minimum": 0 },
+            "verify_order": { "type": "boolean" }
+          }
+        },
+        "fail_open": { "type": "boolean" },
+        "allow_shared_cache": { "type": "boolean" }
       }
     }
   }

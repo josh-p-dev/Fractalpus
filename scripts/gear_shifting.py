@@ -17,10 +17,19 @@ import fnmatch
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 GEAR_ORDER: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
 GEAR_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(GEAR_ORDER)}
+GEAR_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+DEFAULT_GEAR_RANKS: dict[str, int] = {
+    "eco": 10,
+    "cruise": 20,
+    "high": 30,
+    "overdrive": 40,
+}
+CUSTOM_GEAR_DEFAULT_RANK: int = 50
 MODEL_TIERS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "worker", "peer_sniper")
 
 DEFAULT_GEARS: dict[str, dict[str, Any]] = {
@@ -133,11 +142,16 @@ _SCOPE_PREFIX_RANK: dict[str, int] = {
 }
 
 
-def validate_gear_name(name: str) -> str:
-    """Normalize and validate a gear name."""
+def validate_gear_name(name: str, *, cfg: dict[str, Any] | None = None) -> str:
+    """Normalize and validate a gear name against the effective catalog."""
     norm = str(name or "").strip().lower()
-    if norm not in GEAR_INDEX:
-        raise ValueError(f"invalid gear {name!r}; expected one of: {', '.join(GEAR_ORDER)}")
+    if not GEAR_NAME_RE.match(norm):
+        order = get_gear_order(cfg)
+        raise ValueError(f"invalid gear {name!r}; expected one of: {', '.join(order)}")
+    catalog = get_gears_catalog(cfg)
+    if norm not in catalog:
+        order = get_gear_order(cfg)
+        raise ValueError(f"invalid gear {name!r}; expected one of: {', '.join(order)}")
     return norm
 
 
@@ -160,16 +174,24 @@ def normalize_scope(scope: str | None) -> str:
     return f"{prefix_l}:{value_s}"
 
 
-def clamp_gear(gear: str, min_gear: str = "eco", max_gear: str = "overdrive") -> str:
+def clamp_gear(
+    gear: str,
+    min_gear: str = "eco",
+    max_gear: str = "overdrive",
+    *,
+    cfg: dict[str, Any] | None = None,
+) -> str:
     """Clamp *gear* inclusively inside ``[min_gear, max_gear]``."""
-    g = validate_gear_name(gear)
-    lo = validate_gear_name(min_gear)
-    hi = validate_gear_name(max_gear)
-    if GEAR_INDEX[lo] > GEAR_INDEX[hi]:
+    order = get_gear_order(cfg)
+    order_idx = {name: idx for idx, name in enumerate(order)}
+    g = validate_gear_name(gear, cfg=cfg)
+    lo = validate_gear_name(min_gear, cfg=cfg)
+    hi = validate_gear_name(max_gear, cfg=cfg)
+    if order_idx[lo] > order_idx[hi]:
         raise ValueError(f"invalid gear envelope: min_gear={lo!r} > max_gear={hi!r}")
-    if GEAR_INDEX[g] < GEAR_INDEX[lo]:
+    if order_idx[g] < order_idx[lo]:
         return lo
-    if GEAR_INDEX[g] > GEAR_INDEX[hi]:
+    if order_idx[g] > order_idx[hi]:
         return hi
     return g
 
@@ -191,7 +213,50 @@ def get_gears_catalog(cfg: dict[str, Any] | None = None) -> dict[str, dict[str, 
                 else:
                     base[key] = val
         catalog[name] = base
+    if isinstance(raw, dict):
+        for raw_name, custom_def in raw.items():
+            norm = str(raw_name or "").strip().lower()
+            if not norm or norm in catalog or not GEAR_NAME_RE.match(norm):
+                continue
+            if not isinstance(custom_def, dict):
+                continue
+            entry = json.loads(json.dumps(custom_def))
+            if isinstance(entry.get("models"), dict):
+                norm_models: dict[str, list[str]] = {}
+                for tier, mval in entry["models"].items():
+                    norm_models[str(tier)] = list(mval) if isinstance(mval, list) else [str(mval)]
+                entry["models"] = norm_models
+            catalog[norm] = entry
     return catalog
+
+
+def get_gear_order(cfg: dict[str, Any] | None = None) -> tuple[str, ...]:
+    """Return the ordered gear ladder including any custom gears in *cfg*."""
+    catalog = get_gears_catalog(cfg)
+
+    def _rank_key(name: str) -> tuple[int, str]:
+        gdef = catalog.get(name) or {}
+        raw_rank = gdef.get("rank")
+        if isinstance(raw_rank, int) and not isinstance(raw_rank, bool):
+            rank = raw_rank
+        else:
+            rank = DEFAULT_GEAR_RANKS.get(name, CUSTOM_GEAR_DEFAULT_RANK)
+        return (rank, name)
+
+    raw_order = (cfg or {}).get("gear_order")
+    if isinstance(raw_order, list):
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for item in raw_order:
+            norm = str(item or "").strip().lower()
+            if norm in catalog and norm not in seen:
+                ordered.append(norm)
+                seen.add(norm)
+        if ordered:
+            return tuple(ordered)
+    builtins = [name for name in GEAR_ORDER if name in catalog]
+    custom = sorted((name for name in catalog if name not in GEAR_INDEX), key=_rank_key)
+    return tuple(builtins + custom)
 
 
 def get_gear_state(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -205,11 +270,11 @@ def get_gear_state(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     }
     if isinstance(raw, dict):
         if raw.get("default"):
-            state["default"] = validate_gear_name(raw["default"])
+            state["default"] = validate_gear_name(raw["default"], cfg=cfg)
         if raw.get("min_gear"):
-            state["min_gear"] = validate_gear_name(raw["min_gear"])
+            state["min_gear"] = validate_gear_name(raw["min_gear"], cfg=cfg)
         if raw.get("max_gear"):
-            state["max_gear"] = validate_gear_name(raw["max_gear"])
+            state["max_gear"] = validate_gear_name(raw["max_gear"], cfg=cfg)
         if isinstance(raw.get("scopes"), dict):
             state["scopes"] = dict(raw["scopes"])
     return state
@@ -225,8 +290,23 @@ def find_banned_substring(
     model_l = str(model or "").strip().lower()
     if not model_l:
         return None
+    if cfg is not None:
+        try:
+            import config_loader
+        except ImportError:
+            config_loader = None
+        if config_loader is not None and hasattr(config_loader, "is_model_banned"):
+            banned, sub = config_loader.is_model_banned(model, allow_l0=allow_l0, cfg=cfg)
+            return sub if banned else None
     bm = (cfg or {}).get("banned_models")
     if not isinstance(bm, dict):
+        return None
+    allow_overrides = {
+        str(item).strip().lower()
+        for item in (bm.get("allow_overrides") or [])
+        if str(item).strip()
+    }
+    if model_l in allow_overrides:
         return None
     universal = bm.get("universal_substrings") or []
     for sub in universal:
@@ -259,7 +339,8 @@ def _fallback_candidates_for_tier(
             ordered.append(m)
 
     # First check the same tier across gears from highest to lowest.
-    for gear_name in reversed(GEAR_ORDER):
+    gear_order = get_gear_order(cfg)
+    for gear_name in reversed(gear_order):
         gmodels = (catalog.get(gear_name) or {}).get("models") or {}
         cands = gmodels.get(tier_l) or []
         if not isinstance(cands, list):
@@ -269,7 +350,7 @@ def _fallback_candidates_for_tier(
 
     # Next check sibling tiers (keeping peer_sniper isolated unless requested).
     tier_order = ("peer_sniper",) if tier_l == "peer_sniper" else ("l0", "l1", "l2", "l3", "worker")
-    for gear_name in reversed(GEAR_ORDER):
+    for gear_name in reversed(gear_order):
         gmodels = (catalog.get(gear_name) or {}).get("models") or {}
         for other_tier in tier_order:
             if other_tier == tier_l:
@@ -372,19 +453,19 @@ def resolve_gear(
             best_rank = (rank, spec)
             matched_scope = normalize_scope(scope_key)
             if entry.get("gear"):
-                base_gear = validate_gear_name(entry["gear"])
-            min_gear = validate_gear_name(entry.get("min_gear", state["min_gear"]))
-            max_gear = validate_gear_name(entry.get("max_gear", state["max_gear"]))
+                base_gear = validate_gear_name(entry["gear"], cfg=cfg)
+            min_gear = validate_gear_name(entry.get("min_gear", state["min_gear"]), cfg=cfg)
+            max_gear = validate_gear_name(entry.get("max_gear", state["max_gear"]), cfg=cfg)
 
     clamped = False
     reason = f"scope:{matched_scope}"
     if requested_gear is not None:
-        req = validate_gear_name(requested_gear)
+        req = validate_gear_name(requested_gear, cfg=cfg)
         if override:
             effective_gear = req
             reason = "explicit_override"
         else:
-            effective_gear = clamp_gear(req, min_gear=min_gear, max_gear=max_gear)
+            effective_gear = clamp_gear(req, min_gear=min_gear, max_gear=max_gear, cfg=cfg)
             clamped = effective_gear != req
             reason = "autonomous_shift_clamped" if clamped else "autonomous_shift"
     else:
@@ -476,33 +557,34 @@ def apply_gear_set(
 ) -> dict[str, Any]:
     """Mutate *cfg* in memory to set a gear/envelope for *scope* and return a receipt."""
     norm_scope = normalize_scope(scope)
-    target_gear = validate_gear_name(gear)
+    order_idx = {name: idx for idx, name in enumerate(get_gear_order(cfg))}
+    target_gear = validate_gear_name(gear, cfg=cfg)
     state = get_gear_state(cfg)
 
     if norm_scope == "org":
         old_gear = state["default"]
-        new_min = validate_gear_name(min_gear) if min_gear else state["min_gear"]
-        new_max = validate_gear_name(max_gear) if max_gear else state["max_gear"]
+        new_min = validate_gear_name(min_gear, cfg=cfg) if min_gear else state["min_gear"]
+        new_max = validate_gear_name(max_gear, cfg=cfg) if max_gear else state["max_gear"]
         if override:
-            if GEAR_INDEX[target_gear] < GEAR_INDEX[new_min]:
+            if order_idx[target_gear] < order_idx[new_min]:
                 new_min = target_gear
-            if GEAR_INDEX[target_gear] > GEAR_INDEX[new_max]:
+            if order_idx[target_gear] > order_idx[new_max]:
                 new_max = target_gear
-        final_gear = target_gear if override else clamp_gear(target_gear, new_min, new_max)
+        final_gear = target_gear if override else clamp_gear(target_gear, new_min, new_max, cfg=cfg)
         state["default"] = final_gear
         state["min_gear"] = new_min
         state["max_gear"] = new_max
     else:
         existing = state["scopes"].get(norm_scope) if isinstance(state["scopes"].get(norm_scope), dict) else {}
         old_gear = existing.get("gear") or state["default"]
-        new_min = validate_gear_name(min_gear) if min_gear else existing.get("min_gear", state["min_gear"])
-        new_max = validate_gear_name(max_gear) if max_gear else existing.get("max_gear", state["max_gear"])
+        new_min = validate_gear_name(min_gear, cfg=cfg) if min_gear else existing.get("min_gear", state["min_gear"])
+        new_max = validate_gear_name(max_gear, cfg=cfg) if max_gear else existing.get("max_gear", state["max_gear"])
         if override:
-            if GEAR_INDEX[target_gear] < GEAR_INDEX[new_min]:
+            if order_idx[target_gear] < order_idx[new_min]:
                 new_min = target_gear
-            if GEAR_INDEX[target_gear] > GEAR_INDEX[new_max]:
+            if order_idx[target_gear] > order_idx[new_max]:
                 new_max = target_gear
-        final_gear = target_gear if override else clamp_gear(target_gear, new_min, new_max)
+        final_gear = target_gear if override else clamp_gear(target_gear, new_min, new_max, cfg=cfg)
         state["scopes"][norm_scope] = {
             "gear": final_gear,
             "min_gear": new_min,

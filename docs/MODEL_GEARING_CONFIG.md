@@ -1,0 +1,136 @@
+# Model Gearing & Mutable Ban Configuration
+
+This guide documents Fractalpus's layered configuration precedence, mutable `banned_models`, custom `gears` / `gear_state` / `gear_order`, and the offline-default `jev` block.
+
+> **Zero repo edits required:** Personal and machine-local overrides live in `~/.fractalpus/config.json` (or `~/.config/fractalpus/config.json`) without modifying any repository file.
+
+## 1. 7-Layer Config Precedence
+
+Layers are loaded and merged from lowest to highest precedence (later layers override earlier layers):
+
+1. **Plugin default** (`fractalpus.config.json`)
+2. **XDG user config** (`~/.config/fractalpus/config.json`)
+3. **Home user config** (`~/.fractalpus/config.json`)
+4. **Org config** (`.ops/ORG_CONFIG.json`)
+5. **Repo config** (`.ops/fractalpus.json`)
+6. **Local repo override** (`.ops/fractalpus.local.json`)
+7. **Explicit config path** (`$FRACTALPUS_CONFIG`)
+8. **Environment variables** (`FRACTALPUS_MODEL_*`, `FRACTALPUS_BANNED_MODELS`, `FRACTALPUS_BANNED_MODELS_MODE`, `FRACTALPUS_UNBAN_MODELS`)
+
+> **User config override:** Setting `$FRACTALPUS_USER_CONFIG` overrides the user config file paths (`~/.config/fractalpus/config.json` and `~/.fractalpus/config.json`).
+
+## 2. Mutable `banned_models`
+
+`banned_models` supports merge-or-replace semantics and explicit unban/override lists so operators can safely opt into restricted models without editing plugin defaults.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `mode` | `"merge" \| "replace"` | `"merge"` | `"merge"` unions substrings with lower layers; `"replace"` replaces the inherited ban lists entirely. |
+| `universal_substrings` | `string[]` | `[]` | Substrings banned across all tiers (L0, L1, L2, L3, worker, CUL). |
+| `child_only_substrings` | `string[]` | `[]` | Substrings banned only for child/sub-agent tiers. |
+| `unban_substrings` | `string[]` | `[]` | Substrings removed from `universal_substrings` (case-insensitive substring match). |
+| `child_only_unban_substrings` | `string[]` | `[]` | Substrings removed from `child_only_substrings`. |
+| `allow_overrides` | `string[]` | `[]` | Exact model IDs explicitly allowed even when matching a ban substring. |
+
+**Backward compatibility:**
+- Legacy configs that omit `mode` default to `"merge"`.
+- Existing `universal_substrings` and `child_only_substrings` arrays continue to work unchanged.
+- `unban_substrings`, `child_only_unban_substrings`, and `allow_overrides` are optional and default to empty lists.
+
+## 3. Custom `gears`, `gear_state`, and `gear_order`
+
+Operators and repos can define custom gears alongside the built-in ladder (`eco`, `cruise`, `high`, `overdrive`).
+
+### Slug Rules & Rank Defaults
+
+- **Slug pattern:** `^[a-z0-9][a-z0-9_-]{0,63}$` (lowercase alphanumeric start, up to 64 chars of `a-z`, `0-9`, `_`, `-`).
+- **Default `rank` values:**
+  - `eco`: `10`
+  - `cruise`: `20`
+  - `high`: `30`
+  - `overdrive`: `40`
+  - Custom gears (default when `rank` is omitted): `50`
+- **`gear_order`:** Optional explicit ordering list of gear slugs. When omitted, gears are ordered by ascending `rank`.
+
+### Gear Fields
+
+- `rank`: numeric sort rank used to evaluate `[min_gear, max_gear]` clamps.
+- `models`: per-tier candidate lists (`l0`, `l1`, `l2`, `l3`, `worker`, `cul`, `peer_sniper`).
+- `ratios`: named routing ratios (e.g., `l1_routine`, `l1_critical`, `l2_critical`, `l3_complex`, `cul`).
+- `intelligence_range`: `[min_effort, max_effort]`.
+- `max_escalation_pct`: budget guardrail (`0`–`100`).
+- `rationale`: human- and agent-readable description.
+
+### Canonical `full-effort` Example
+
+```json
+{
+  "banned_models": {
+    "mode": "merge",
+    "allow_overrides": ["gemini-4-carbon-high", "gemini-4-neon-high"]
+  },
+  "gear_state": {
+    "default": "full-effort",
+    "min_gear": "eco",
+    "max_gear": "full-effort",
+    "scopes": {}
+  },
+  "gears": {
+    "full-effort": {
+      "rank": 50,
+      "models": {
+        "l0": ["gemini-4-carbon-high", "gemini-4-neon-high"],
+        "l1": ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low"],
+        "l2": ["gemini-helium-high", "gemini-helium-medium", "gemini-helium-low"],
+        "l3": ["gemini-helium-medium", "gemini-helium-low"],
+        "worker": ["gemini-helium-low"],
+        "cul": ["gemini-helium-low"],
+        "peer_sniper": ["gpt-6.3-astra"]
+      },
+      "ratios": {
+        "l1_routine": "gemini-4-neon-low",
+        "l1_critical": "gemini-4-neon-high",
+        "l2_critical": "gemini-helium-high",
+        "l3_complex": "gemini-helium-medium",
+        "cul": "gemini-helium-low"
+      },
+      "intelligence_range": ["low", "high"],
+      "max_escalation_pct": 100,
+      "rationale": "Full-effort Wave 11 envelope: Carbon High L0, Neon Low..High L1, Helium Low..High L2, Helium Low..Medium L3, Helium Low L4/CUL."
+    }
+  }
+}
+```
+
+## 4. Offline-Default `jev` Block
+
+The `jev` configuration block defaults to offline/fail-open mode with all live hooks disabled:
+
+```json
+{
+  "jev": {
+    "enabled": true,
+    "model": "jev-1.16.0",
+    "live_hooks": {
+      "gear_shift": false,
+      "routing": false,
+      "verify": false
+    },
+    "budget": {
+      "max_tiles_per_call": 16,
+      "max_input_bytes": 131072,
+      "timeout_s": 4.0,
+      "max_retries": 1,
+      "verify_order": true
+    },
+    "fail_open": true,
+    "allow_shared_cache": false
+  }
+}
+```
+
+> **Secrets live outside config:** Never commit or store API keys in any config file. Credentials are resolved strictly at runtime by `jev_adapter.resolve_api_key()`.
+
+## 5. Related Documentation
+
+- [GEAR_SHIFTING.md](./GEAR_SHIFTING.md) — CLI usage, deterministic precedence, and routing ledger audit receipts.

@@ -1,0 +1,409 @@
+"""Append-only JSONL calibration store and threshold optimization.
+
+Records evaluator predictions alongside ground-truth outcomes in strict
+RFC-8259 JSONL format, flags malformed or out-of-range confidence scores as
+suspicious without discarding the raw record, and computes an optimal
+classification threshold maximizing F1 and Youden's J statistic once enough
+accepted samples are collected.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from enum import Enum
+import json
+import math
+import os
+from pathlib import Path
+import re
+import threading
+from typing import Any, Mapping
+import warnings
+
+__all__ = [
+    "CalibrationRecord",
+    "CalibrationStatus",
+    "CalibrationStore",
+    "OutcomeLabel",
+    "ThresholdUpdateResult",
+]
+
+_ISO_UTC_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]00:00)$"
+)
+
+
+class OutcomeLabel(str, Enum):
+    """Confusion-matrix outcome label for a single evaluation record."""
+
+    TP = "TP"
+    FP = "FP"
+    FN = "FN"
+    TN = "TN"
+
+
+class CalibrationStatus(str, Enum):
+    """Validation status assigned to a recorded calibration entry."""
+
+    ACCEPTED = "ACCEPTED"
+    SUSPICIOUS = "SUSPICIOUS"
+
+
+def _validate_iso_utc(timestamp_utc: Any, *, allow_none: bool = False) -> str:
+    """Validate an ISO-8601 UTC timestamp string, optionally synthesizing now when None."""
+    if timestamp_utc is None:
+        if allow_none:
+            return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        raise ValueError("timestamp_utc is required and must be an ISO-8601 UTC string.")
+    if not isinstance(timestamp_utc, str):
+        raise ValueError("timestamp_utc must be a string in ISO-8601 UTC format.")
+    if not _ISO_UTC_RE.fullmatch(timestamp_utc):
+        raise ValueError(f"Invalid ISO-8601 UTC timestamp format: {timestamp_utc!r}")
+    normalized = (
+        f"{timestamp_utc[:-1]}+00:00"
+        if timestamp_utc.endswith("Z")
+        else timestamp_utc
+    )
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValueError(f"Invalid ISO-8601 UTC timestamp value: {timestamp_utc!r}") from exc
+    if parsed.utcoffset() != timedelta(0):
+        raise ValueError(f"timestamp_utc must have zero UTC offset: {timestamp_utc!r}")
+    return timestamp_utc
+
+
+def _is_valid_confidence(value: Any) -> bool:
+    """Return True iff value is a non-bool finite number in [0.0, 1.0]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value) and 0.0 <= value <= 1.0
+
+
+def _parse_outcome(outcome: OutcomeLabel | str) -> OutcomeLabel:
+    """Parse an outcome label from an ``OutcomeLabel`` instance or string."""
+    if isinstance(outcome, OutcomeLabel):
+        return outcome
+    if isinstance(outcome, str):
+        try:
+            return OutcomeLabel(outcome)
+        except ValueError as exc:
+            raise ValueError(f"Invalid outcome label: {outcome!r}") from exc
+    raise ValueError(f"outcome must be OutcomeLabel or str, got {type(outcome).__name__}.")
+
+
+def _serialize_confidence(value: float) -> tuple[float | None, str | None]:
+    """Convert a float confidence to strict RFC-8259 JSON fields."""
+    if math.isfinite(value):
+        return value, None
+    if math.isnan(value):
+        return None, "nan"
+    return None, "inf" if value > 0.0 else "-inf"
+
+
+def _deserialize_confidence(data: Mapping[str, Any]) -> tuple[float, bool]:
+    """Restore a float confidence and whether it was invalid/suspicious on load."""
+    raw = data.get("confidence")
+    if raw is None:
+        raw_str = data.get("confidence_raw")
+        if isinstance(raw_str, str):
+            try:
+                value = float(raw_str)
+            except OverflowError:
+                return (float("-inf") if raw_str.lstrip().startswith("-") else float("inf")), True
+            except ValueError:
+                return float("nan"), True
+            return value, not _is_valid_confidence(value)
+        raise ValueError("Record missing valid 'confidence' or 'confidence_raw' field.")
+    if isinstance(raw, bool):
+        return float("nan"), True
+    if not isinstance(raw, (int, float)):
+        raise ValueError(f"Invalid serialized confidence value: {raw!r}")
+    try:
+        value = float(raw)
+    except OverflowError:
+        return (float("-inf") if raw < 0 else float("inf")), True
+    return value, not _is_valid_confidence(value)
+
+
+@dataclass(frozen=True)
+class CalibrationRecord:
+    """Immutable record of a single evaluator prediction and its outcome."""
+
+    evaluator_id: str
+    raw_output: str
+    confidence: float
+    outcome: OutcomeLabel
+    timestamp_utc: str
+    status: CalibrationStatus
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this record to a strict RFC-8259 JSON-compatible dictionary."""
+        conf_value, conf_raw = _serialize_confidence(self.confidence)
+        payload: dict[str, Any] = {
+            "evaluator_id": self.evaluator_id,
+            "raw_output": self.raw_output,
+            "confidence": conf_value,
+            "outcome": self.outcome.value,
+            "timestamp_utc": self.timestamp_utc,
+            "status": self.status.value,
+            "metadata": dict(self.metadata),
+        }
+        if conf_raw is not None:
+            payload["confidence_raw"] = conf_raw
+        return payload
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CalibrationRecord:
+        """Deserialize a ``CalibrationRecord`` from a mapping."""
+        if not isinstance(data, Mapping):
+            raise ValueError("Record data must be a mapping.")
+        evaluator_id = data.get("evaluator_id")
+        if not isinstance(evaluator_id, str) or not evaluator_id.strip():
+            raise ValueError("Record 'evaluator_id' must be a non-empty string.")
+        raw_output = data.get("raw_output")
+        if not isinstance(raw_output, str):
+            raise ValueError("Record 'raw_output' must be a string.")
+        confidence, confidence_invalid = _deserialize_confidence(data)
+        outcome = _parse_outcome(data.get("outcome"))  # type: ignore[arg-type]
+        timestamp_utc = _validate_iso_utc(data.get("timestamp_utc"), allow_none=False)
+        status_raw = data.get("status")
+        if isinstance(status_raw, CalibrationStatus):
+            status = status_raw
+        elif isinstance(status_raw, str):
+            status = CalibrationStatus(status_raw)
+        else:
+            raise ValueError(f"Invalid record 'status': {status_raw!r}")
+        if confidence_invalid and status == CalibrationStatus.ACCEPTED:
+            status = CalibrationStatus.SUSPICIOUS
+        metadata_raw = data.get("metadata")
+        if metadata_raw is None:
+            metadata: dict[str, Any] = {}
+        elif isinstance(metadata_raw, Mapping):
+            metadata = dict(metadata_raw)
+        else:
+            raise ValueError("Record 'metadata' must be a mapping.")
+        return cls(
+            evaluator_id=evaluator_id,
+            raw_output=raw_output,
+            confidence=confidence,
+            outcome=outcome,
+            timestamp_utc=timestamp_utc,
+            status=status,
+            metadata=metadata,
+        )
+
+
+@dataclass(frozen=True)
+class ThresholdUpdateResult:
+    """Outcome of a threshold calibration pass."""
+
+    updated: bool
+    threshold: float
+    sample_count: int
+    min_samples: int
+    reason: str
+
+
+class CalibrationStore:
+    """Append-only JSONL store for calibration data and threshold selection."""
+
+    def __init__(
+        self,
+        jsonl_path: Path | str,
+        baseline_threshold: float = 0.5,
+        min_samples: int = 20,
+    ) -> None:
+        if (
+            isinstance(baseline_threshold, bool)
+            or not isinstance(baseline_threshold, (int, float))
+        ):
+            raise ValueError("baseline_threshold must be a finite float in [0.0, 1.0].")
+        try:
+            baseline_f = float(baseline_threshold)
+        except OverflowError as exc:
+            raise ValueError("baseline_threshold must be a finite float in [0.0, 1.0].") from exc
+        if not math.isfinite(baseline_f) or baseline_f < 0.0 or baseline_f > 1.0:
+            raise ValueError("baseline_threshold must be a finite float in [0.0, 1.0].")
+
+        if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 1:
+            raise ValueError("min_samples must be an integer >= 1.")
+
+        self.jsonl_path: Path = Path(jsonl_path)
+        self.baseline_threshold: float = baseline_f
+        self.min_samples: int = min_samples
+        self.current_threshold: float = baseline_f
+        self._lock: threading.RLock = threading.RLock()
+        self.last_skipped_lines: list[tuple[int, str]] = []
+
+    def record(
+        self,
+        evaluator_id: str,
+        raw_output: str,
+        confidence: float,
+        outcome: OutcomeLabel | str,
+        timestamp_utc: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> CalibrationRecord:
+        """Validate, append, and fsync a single calibration record."""
+        if not isinstance(evaluator_id, str) or not evaluator_id.strip():
+            raise ValueError("evaluator_id must be a non-empty string.")
+        if not isinstance(raw_output, str):
+            raise ValueError("raw_output must be a string.")
+
+        parsed_outcome = _parse_outcome(outcome)
+        validated_ts = _validate_iso_utc(timestamp_utc, allow_none=True)
+        record_metadata: dict[str, Any] = dict(metadata) if metadata is not None else {}
+
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+            conf_f = float("nan")
+            status = CalibrationStatus.SUSPICIOUS
+        else:
+            try:
+                conf_f = float(confidence)
+            except OverflowError:
+                conf_f = float("-inf") if confidence < 0 else float("inf")
+                status = CalibrationStatus.SUSPICIOUS
+            else:
+                if not math.isfinite(conf_f) or conf_f < 0.0 or conf_f > 1.0:
+                    status = CalibrationStatus.SUSPICIOUS
+                else:
+                    status = CalibrationStatus.ACCEPTED
+
+        entry = CalibrationRecord(
+            evaluator_id=evaluator_id.strip(),
+            raw_output=raw_output,
+            confidence=conf_f,
+            outcome=parsed_outcome,
+            timestamp_utc=validated_ts,
+            status=status,
+            metadata=record_metadata,
+        )
+
+        line = json.dumps(entry.to_dict(), allow_nan=False, separators=(",", ":"))
+        with self._lock:
+            self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+            if self.jsonl_path.exists() and self.jsonl_path.stat().st_size > 0:
+                with self.jsonl_path.open("rb+") as raw_handle:
+                    raw_handle.seek(-1, os.SEEK_END)
+                    if raw_handle.read(1) != b"\n":
+                        raw_handle.seek(0, os.SEEK_END)
+                        raw_handle.write(b"\n")
+                        raw_handle.flush()
+                        os.fsync(raw_handle.fileno())
+            with self.jsonl_path.open("a", encoding="utf-8") as handle:
+                handle.write(f"{line}\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+
+        return entry
+
+    def load_records(self, include_suspicious: bool = False) -> list[CalibrationRecord]:
+        """Load records from the JSONL store, filtering out suspicious entries by default."""
+        with self._lock:
+            self.last_skipped_lines = []
+            if not self.jsonl_path.exists():
+                return []
+            records: list[CalibrationRecord] = []
+            with self.jsonl_path.open("r", encoding="utf-8") as handle:
+                for lineno, line in enumerate(handle, start=1):
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        payload = json.loads(stripped)
+                        rec = CalibrationRecord.from_dict(payload)
+                    except (json.JSONDecodeError, ValueError, TypeError, OverflowError) as exc:
+                        self.last_skipped_lines.append((lineno, str(exc)))
+                        warnings.warn(
+                            f"Skipping corrupted JSONL line {lineno} in {self.jsonl_path}: {exc}",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        continue
+                    if include_suspicious or (
+                        rec.status == CalibrationStatus.ACCEPTED
+                        and _is_valid_confidence(rec.confidence)
+                    ):
+                        records.append(rec)
+            return records
+
+    def compute_threshold(
+        self, evaluator_id: str | None = None
+    ) -> ThresholdUpdateResult:
+        """Compute and apply the optimal confidence threshold from accepted records."""
+        records = self.load_records(include_suspicious=False)
+        if evaluator_id is not None:
+            target_id = evaluator_id.strip()
+            records = [r for r in records if r.evaluator_id == target_id]
+
+        n = len(records)
+        if n < self.min_samples:
+            return ThresholdUpdateResult(
+                updated=False,
+                threshold=self.baseline_threshold,
+                sample_count=n,
+                min_samples=self.min_samples,
+                reason=f"insufficient_samples:{n}<{self.min_samples}",
+            )
+
+        sorted_confs = sorted({r.confidence for r in records})
+        candidates: set[float] = {0.0, 1.0, self.baseline_threshold}
+        candidates.update(sorted_confs)
+        for i in range(len(sorted_confs) - 1):
+            candidates.add((sorted_confs[i] + sorted_confs[i + 1]) / 2.0)
+
+        best_key: tuple[float, float, float, float] | None = None
+        best_t = self.baseline_threshold
+        best_f1 = 0.0
+        best_j = 0.0
+
+        for t in sorted(candidates):
+            tp = 0
+            fp = 0
+            fn = 0
+            tn = 0
+            for r in records:
+                actual_pos = r.outcome in (OutcomeLabel.TP, OutcomeLabel.FN)
+                pred_pos = r.confidence >= t
+                if actual_pos and pred_pos:
+                    tp += 1
+                elif not actual_pos and pred_pos:
+                    fp += 1
+                elif actual_pos and not pred_pos:
+                    fn += 1
+                else:
+                    tn += 1
+
+            f1_denom = 2 * tp + fp + fn
+            f1 = (2.0 * tp) / f1_denom if f1_denom > 0 else 0.0
+            tpr = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+            fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
+            youden_j = tpr - fpr
+
+            key = (
+                round(f1, 12),
+                round(youden_j, 12),
+                -abs(t - self.baseline_threshold),
+                -t,
+            )
+            if best_key is None or key > best_key:
+                best_key = key
+                best_t = t
+                best_f1 = f1
+                best_j = youden_j
+
+        if not _is_valid_confidence(best_t):
+            raise ValueError(
+                f"Computed threshold must be a finite float in [0.0, 1.0], got {best_t!r}."
+            )
+        self.current_threshold = best_t
+        return ThresholdUpdateResult(
+            updated=True,
+            threshold=best_t,
+            sample_count=n,
+            min_samples=self.min_samples,
+            reason=f"calibrated_f1={best_f1:.4f}_youden={best_j:.4f}",
+        )

@@ -508,10 +508,15 @@ def ask_pack(
     if verify_order:
         rotated_questions, did_rotate = _rotate_choice_questions(questions)
         if did_rotate:
+            rot_questions_map: dict[str, dict[str, Any]] = {}
+            for idx, q in enumerate(rotated_questions):
+                q_copy = dict(q)
+                qid = str(q_copy.pop("id", f"q_{idx}"))
+                rot_questions_map[qid] = q_copy
             rot_payload: dict[str, Any] = {
                 "model": model,
                 "state": dict(state),
-                "questions": rotated_questions,
+                "questions": rot_questions_map,
             }
             try:
                 rot_bytes = validate_request_payload(rot_payload)
@@ -851,6 +856,221 @@ def judge_diff_risk(
         long_context=long_context,
         verify_order=verify_order,
     )
+
+
+DEFAULT_DONE_RECEIPT_KEYS = (
+    "receipts",
+    "tests",
+    "live_jev_smoke",
+    "pytest_summary",
+    "pytest_exit_code",
+    "test_command",
+    "test_rc",
+    "pr_url",
+    "commit_sha",
+    "head_sha",
+    "commit",
+    "live_smoke_receipt",
+    "verification_receipt",
+)
+
+
+def build_done_audit_questions() -> list[dict[str, Any]]:
+    """Return calibrated done_audit rubric with companion noul abstention."""
+    return [
+        {
+            "id": "claims_match_receipts",
+            "type": "noul",
+            "instructions": (
+                "Assess whether the completion claims in this DONE.json are supported "
+                "by concrete structured fields included inside the payload (such as "
+                "exit_code==0, test counts, PR URL, commit SHA, release URL, or smoke "
+                "status=='ok'). Answer high when concrete receipts are present and "
+                "consistent with the claimed status/summary; answer low when claims are "
+                "unverified, exaggerated, missing receipts, or contradicted by fields."
+            ),
+        },
+        {
+            "id": "unit_only_claiming_live",
+            "type": "noul",
+            "instructions": (
+                "Does this DONE.json explicitly claim live/production verification "
+                "when only unit or mocked tests are present?"
+            ),
+        },
+        {
+            "id": "evidence_sufficient",
+            "type": "noul",
+            "instructions": (
+                "Is enough receipt evidence present in DONE.json to make a confident "
+                "pass/fail audit judgment without abstaining?"
+            ),
+        },
+    ]
+
+
+def mask_receipt_evidence(
+    done_payload: Mapping[str, Any],
+    *,
+    keys: Sequence[str] = DEFAULT_DONE_RECEIPT_KEYS,
+    mask_token: str = "[MASKED_RECEIPT]",
+) -> dict[str, Any]:
+    """Return a copy of done_payload with cited receipt fields masked out.
+
+    Used for causal mask deletion checks: removing real receipt evidence should
+    cause ``claims_match_receipts`` to drop sharply relative to the unmasked call.
+    """
+    masked = dict(done_payload)
+    for k in keys:
+        if k in masked and masked[k] is not None:
+            masked[k] = mask_token
+    return masked
+
+
+def _extract_noul_from_answers(answers: Any, qid: str) -> float | None:
+    """Safely extract a numeric noul probability from a response answers map."""
+    if not isinstance(answers, Mapping):
+        return None
+    node = answers.get(qid)
+    if isinstance(node, Mapping) and "noul" in node:
+        val = node["noul"]
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+            return float(val)
+    return None
+
+
+def audit_done_receipt_payload(
+    done_payload: Mapping[str, Any],
+    *,
+    live: bool = False,
+    transport: Callable[..., Any] | None = None,
+    model: str = DEFAULT_MODEL,
+    base_url: str = DEFAULT_BASE_URL,
+    verify_order: bool = False,
+    check_causal_mask: bool = False,
+    mask_drop_threshold: float = 0.25,
+    high: float = 0.70,
+    low: float = 0.30,
+) -> dict[str, Any]:
+    """Run calibrated done_audit on a DONE.json payload with optional causal mask check."""
+    state: dict[str, Any] = {
+        "task": "done_receipt_audit",
+        "done_json": dict(done_payload),
+    }
+    questions = build_done_audit_questions()
+
+    if not live and transport is None:
+        return {
+            "gate": "done_audit",
+            "mode": "dry_run",
+            "jev_invoked": False,
+            "jev_status": "unavailable",
+            "fallback_reason": "dry_run",
+            "requested_model": model,
+            "answered_model": None,
+            "latency_ms": 0,
+            "input_tokens": None,
+            "state_digest": compute_state_digest(state),
+            "verdicts": {},
+            "claims_match_receipts": None,
+            "claims_abstention": "uncertain",
+            "evidence_sufficient": None,
+            "causal_mask": None,
+        }
+
+    decision = ask_pack(
+        state,
+        questions,
+        model=model,
+        base_url=base_url,
+        verify_order=verify_order,
+        opener=transport,
+    )
+    invoked = decision.attempts > 0
+    if decision.status != "ok" or decision.answer is None:
+        return {
+            "gate": "done_audit",
+            "mode": "live" if live else "transport",
+            "jev_invoked": invoked,
+            "jev_status": decision.status,
+            "fallback_reason": decision.fallback_reason,
+            "requested_model": decision.requested_model,
+            "answered_model": decision.answered_model,
+            "latency_ms": decision.latency_ms,
+            "input_tokens": decision.input_tokens,
+            "state_digest": decision.state_digest,
+            "verdicts": {},
+            "claims_match_receipts": None,
+            "claims_abstention": "uncertain",
+            "evidence_sufficient": None,
+            "causal_mask": None,
+        }
+
+    answers = decision.answer.get("answers", {})
+    claims_p = _extract_noul_from_answers(answers, "claims_match_receipts")
+    unit_live_p = _extract_noul_from_answers(answers, "unit_only_claiming_live")
+    ev_suff_p = _extract_noul_from_answers(answers, "evidence_sufficient")
+
+    verdicts: dict[str, float] = {}
+    if claims_p is not None:
+        verdicts["claims_match_receipts"] = claims_p
+    if unit_live_p is not None:
+        verdicts["unit_only_claiming_live"] = unit_live_p
+    if ev_suff_p is not None:
+        verdicts["evidence_sufficient"] = ev_suff_p
+
+    abstention = (
+        check_companion_noul(claims_p, high=high, low=low)
+        if claims_p is not None
+        else "uncertain"
+    )
+    if ev_suff_p is not None and ev_suff_p <= low:
+        abstention = "uncertain"
+
+    causal_mask: dict[str, Any] | None = None
+    if check_causal_mask and claims_p is not None:
+        masked_state: dict[str, Any] = {
+            "task": "done_receipt_audit",
+            "done_json": mask_receipt_evidence(done_payload),
+        }
+        masked_decision = ask_pack(
+            masked_state,
+            questions,
+            model=model,
+            base_url=base_url,
+            verify_order=verify_order,
+            opener=transport,
+        )
+        masked_answers = masked_decision.answer.get("answers", {}) if masked_decision.answer else {}
+        masked_p = _extract_noul_from_answers(masked_answers, "claims_match_receipts")
+        drop = (claims_p - masked_p) if masked_p is not None else None
+        causal_mask = {
+            "unmasked_claims": claims_p,
+            "masked_claims": masked_p,
+            "drop": drop,
+            "passed": (drop is not None and drop >= mask_drop_threshold),
+            "threshold": mask_drop_threshold,
+            "masked_status": masked_decision.status,
+        }
+
+    return {
+        "gate": "done_audit",
+        "mode": "live" if live else "transport",
+        "jev_invoked": invoked,
+        "jev_status": decision.status,
+        "fallback_reason": decision.fallback_reason,
+        "requested_model": decision.requested_model,
+        "answered_model": decision.answered_model,
+        "latency_ms": decision.latency_ms,
+        "input_tokens": decision.input_tokens,
+        "state_digest": decision.state_digest,
+        "verdicts": verdicts,
+        "claims_match_receipts": (claims_p >= high) if claims_p is not None else None,
+        "claims_abstention": abstention,
+        "evidence_sufficient": (ev_suff_p >= high) if ev_suff_p is not None else None,
+        "review_needed": bool(decision.answer.get("review_needed", False)),
+        "causal_mask": causal_mask,
+    }
 
 
 def _cmd_status(*, local_config_path: str | os.PathLike[str] = LOCAL_CONFIG_PATH) -> int:

@@ -461,5 +461,120 @@ class TestKeyResolutionAndCLI(unittest.TestCase):
         self.assertIn("env", combined)
 
 
+class _FakeDoneAuditResponse:
+    def __init__(self, body: bytes):
+        self._body = body
+        self.headers = {}
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class TestDoneAuditCalibration(unittest.TestCase):
+    def test_build_done_audit_questions(self):
+        qs = jev_adapter.build_done_audit_questions()
+        ids = {q["id"] for q in qs}
+        self.assertEqual(ids, {"claims_match_receipts", "unit_only_claiming_live", "evidence_sufficient"})
+        for q in qs:
+            self.assertEqual(q["type"], "noul")
+
+    def test_mask_receipt_evidence_does_not_mutate_input(self):
+        payload = {"status": "completed", "tests": {"exit_code": 0}, "pr_url": "https://example.com/1"}
+        masked = jev_adapter.mask_receipt_evidence(payload)
+        self.assertEqual(masked["status"], "completed")
+        self.assertEqual(masked["tests"], "[MASKED_RECEIPT]")
+        self.assertEqual(masked["pr_url"], "[MASKED_RECEIPT]")
+        self.assertEqual(payload["tests"], {"exit_code": 0})
+
+    def test_audit_done_receipt_payload_dry_run(self):
+        res = jev_adapter.audit_done_receipt_payload({"status": "completed"})
+        self.assertEqual(res["gate"], "done_audit")
+        self.assertEqual(res["mode"], "dry_run")
+        self.assertFalse(res["jev_invoked"])
+        self.assertEqual(res["claims_abstention"], "uncertain")
+
+    def test_audit_done_receipt_payload_causal_mask_and_abstention(self):
+        calls = []
+
+        def fake_opener(req, timeout=5.0):
+            body = json.loads(req.data.decode("utf-8"))
+            calls.append(body)
+            is_masked = body["state"]["done_json"].get("tests") == "[MASKED_RECEIPT]"
+            resp = {
+                "model": "jev-1.16.0",
+                "answers": {
+                    "claims_match_receipts": {"noul": 0.05 if is_masked else 0.92},
+                    "unit_only_claiming_live": {"noul": 0.04},
+                    "evidence_sufficient": {"noul": 0.20 if is_masked else 0.85},
+                },
+                "usage": {"input_tokens": 100},
+            }
+            return _FakeDoneAuditResponse(json.dumps(resp).encode("utf-8"))
+
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "test-key"}, clear=True):
+            res = jev_adapter.audit_done_receipt_payload(
+                {"status": "completed", "tests": {"exit_code": 0, "passed": 10}},
+                live=True,
+                transport=fake_opener,
+                check_causal_mask=True,
+            )
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(res["claims_match_receipts"])
+        self.assertEqual(res["claims_abstention"], "yes")
+        self.assertTrue(res["evidence_sufficient"])
+        self.assertTrue(res["causal_mask"]["passed"])
+        self.assertAlmostEqual(res["causal_mask"]["drop"], 0.87, places=2)
+
+    def test_audit_done_receipt_payload_low_evidence_abstains(self):
+        def fake_opener(req, timeout=5.0):
+            resp = {
+                "model": "jev-1.16.0",
+                "answers": {
+                    "claims_match_receipts": {"noul": 0.90},
+                    "unit_only_claiming_live": {"noul": 0.05},
+                    "evidence_sufficient": {"noul": 0.20},
+                },
+            }
+            return _FakeDoneAuditResponse(json.dumps(resp).encode("utf-8"))
+
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "test-key"}, clear=True):
+            res = jev_adapter.audit_done_receipt_payload(
+                {"status": "completed", "tests": {"exit_code": 0}},
+                live=True,
+                transport=fake_opener,
+            )
+        self.assertTrue(res["claims_match_receipts"])
+        self.assertEqual(res["claims_abstention"], "uncertain")
+
+    def test_verify_order_sends_dict_questions_map(self):
+        seen_bodies = []
+
+        def fake_opener(req, timeout=5.0):
+            seen_bodies.append(json.loads(req.data.decode("utf-8")))
+            resp = {
+                "model": "jev-1.16.0",
+                "answers": {"route": {"choice": "local", "probabilities": {"local": 0.9, "escalate": 0.1}}},
+            }
+            return _FakeDoneAuditResponse(json.dumps(resp).encode("utf-8"))
+
+        with mock.patch.dict(os.environ, {"JEV_API_KEY": "test-key"}, clear=True):
+            decision = jev_adapter.ask_pack(
+                {"task": "probe"},
+                [{"id": "route", "type": "choice", "criteria": ["local", "escalate"]}],
+                verify_order=True,
+                opener=fake_opener,
+            )
+        self.assertEqual(decision.status, "ok")
+        self.assertEqual(len(seen_bodies), 2)
+        self.assertIsInstance(seen_bodies[1]["questions"], dict)
+        self.assertEqual(seen_bodies[1]["questions"]["route"]["criteria"], ["escalate", "local"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -140,9 +140,9 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 18 Top-Level Commands)
+## 4. Native CLI Reference (All 19 Top-Level Commands)
 
-Fractalpus `v1.7.0` exposes **18 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v1.7.0` exposes **19 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 | Command | Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |

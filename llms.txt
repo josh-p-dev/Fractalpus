@@ -33,27 +33,34 @@ fractalpus upgrade --all-repos
 - `L3` (Mode A Leads): `swarm:subagent`, `models.l3` / `models.l3_subagent`, `max_subagents_per_l3: 4`, label `level:L3`. Mandatory read-only verifier separation (`verifier` / `skeptic`).
 - `L4+`: Rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`.
 
-## 18 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 25 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+
+- `fractalpus blackboard`: `[--state-dir <dir>] [--json]` — inspect `StigmergicBlackboard` and `CausalGraveyard` state
 
 - `fractalpus board`: `bootstrap` (`bootstrap-labels`), `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan`
 - `fractalpus bus`: `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` (forwards verbatim to `org_bus`)
 - `fractalpus crosscheck`: `--base <sha> --a <sha> --b <sha>` — 4-variant behavioral crosscheck backed by `behavioral_crosscheck` (exits `0` `no_interaction_in_probes`, `1` `interaction_found`/`branch_already_broken`, `2` invalid args, `3` `inconclusive_merge_conflict`/`inconclusive_env_error`)
-- `fractalpus cul`: `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `replay`, `auth`, `kill-switch {engage|status|clear}` — fail-closed Computer Use Layer wrapper (safety hook + optional Rust `cul_cli` binary) with atomic kill-switch and `.ops/cul_outcomes.jsonl` telemetry (see `skills/cul/SKILL.md`)
+- `fractalpus cul`: `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `find --image <path> --query <text>`, `replay`, `auth`, `kill-switch {engage|status|clear}` — fail-closed Computer Use Layer wrapper (safety hook + optional Rust `cul_cli` binary) with atomic kill-switch and `.ops/cul_outcomes.jsonl` telemetry (see `skills/cul/SKILL.md`)
 - `fractalpus doctor`: validate config, `git`, `gh`, `hooks.json`, core scripts, `.ops/` state (`--repo`, `--json`)
 - `fractalpus dogfood`: `run` (`--ops-dir`, `--repo-root`, `--unit-only`, `--json`, `--json-out`) — run the self-host 6-engine dogfood cycle
 - `fractalpus fleet`: `add`, `list`, `remove`
 - `fractalpus gear`: `show|set <eco|cruise|high|overdrive>` with `--scope`, `--min-gear`, `--max-gear`, `--override` (see `docs/GEAR_SHIFTING.md`)
 - `fractalpus init`: `[repo_dir]` (default `.`); stamp `AGENTS.md`, `.ops/` (incl. Day-1 `.ops/fractalpus.lock.json` for immediate `doctor` `config_lock_sync` pass), optional `.codex/` (`--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--preset`, `--codex-hooks`, `--force`)
 - `fractalpus install`: link/copy plugin into Antigravity plugins dir (`--target`, `--mode symlink|copy`, `--force`)
+- `fractalpus jit`: `[--trials <n>] [--json]` — run Trace JIT stack-descent ablation and guard checks
 - `fractalpus metrics`: Swarm RSI metrics & depth/verifier telemetry (`--ops-dir`, `--json`, `--markdown`, `--out`; HTML cockpit via `rsi_metrics.py --format html`)
 - `fractalpus models`: `set` (`--l0`..`--l3-subagent`, `--worker`, `--ban`), `show`
 - `fractalpus preset`: list/apply `balanced`, `frontier-heavy`, `budget-fast` (`--list`, `--repo`, `--config`)
+- `fractalpus profile`: `[--ledger <path>] [--json]` — inspect cognitive trace profiler ledger and spend summaries
+- `fractalpus script`: `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` — record, compile, run, list, inspect, heal, rollback, and stat SmartScripts
 - `fractalpus status`: report version `1.9.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
+- `fractalpus tablets`: `[--registry-dir <dir>] [--json]` — inspect `FederatedRegistry` tablets and bundle hygiene
 - `fractalpus top`: live supervisor and org-bus dashboard backed by `org_bus_supervisor.py`
 - `fractalpus train`: `run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` — merge-train integration with streamed `ci_router` checks, 4-variant behavioral crosscheck (`--branches` required; defaults to `gate_p0` for 2+ branches, `advisory` otherwise), and Live Jev perception (see `docs/wave11_cli.md`)
 - `fractalpus upgrade`: pull from GitHub, update `.ops/fractalpus.lock.json`, migrate fleet (`--repo`, `--from-github`, `--ref`, `--auto-upgrade`, `--all-repos`, `--dry-run`, `--json`)
-- `fractalpus vitals`: `[--assert-live] [--strict-advisory] [--json] [--repo-root <path>] [--config <path>]` — organizational vitals and anti-dormancy checker with `--assert-live` enforcement, backed by `org_vitals.py` (see `docs/META_RSI_VITALS.md`)
+- `fractalpus vitals`: `[--assert-live] [--strict-advisory] [--json] [--repo-root <path>] [--config <path>]` — organizational vitals, anti-dormancy, and `borax_stub_audit` checker with `--assert-live` enforcement (`CRITICAL` alarm on `p0_count > 0`), backed by `org_vitals.py` (see `docs/META_RSI_VITALS.md`, `docs/borax_anti_stub_enforcer.md`)
 - `fractalpus watch`: `<subcmd>` — standing evidence watch and idempotent wake CLI backed by `jev_watch` (exits `0` clean, `1` error/`jev_watch` unavailable/`budget_exhausted`, `2` invalid args)
+- `fractalpus wire`: `protocol`, `bridge` — run wire protocol (`wire_protocol`) or shadow fleet bridge (`wire_fleet_bridge`) commands
 
 ## 5x9 DRY PCP Matrix (`scripts/pcp_engine.py`)
 

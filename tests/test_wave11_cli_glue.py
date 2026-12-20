@@ -242,7 +242,7 @@ def test_vitals_passthrough_and_cli_ast_count(
     assert err is None
     assert "vitals" in cmds
     assert "dogfood" in cmds
-    assert len(cmds) == 19, f"Expected 19 CLI subcommands, got {len(cmds)}: {sorted(cmds)}"
+    assert len(cmds) == 25, f"Expected 25 CLI subcommands, got {len(cmds)}: {sorted(cmds)}"
 
     rc_help = fractalpus_cli.main(["vitals", "--help"])
     captured = capsys.readouterr()

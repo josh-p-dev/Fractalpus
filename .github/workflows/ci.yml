@@ -81,6 +81,9 @@ jobs:
       - name: Run guard_universal_safety self-test
         run: python -B hooks/guard_universal_safety.py --self-test
 
+      - name: Run Borax stub audit
+        run: python -B scripts/borax_stub_audit.py --repo-root . --fail-on-p0
+
       - name: Run selected pytest suite
         env:
           PYTEST_TARGETS: ${{ needs.classify-risk.outputs.pytest_targets }}

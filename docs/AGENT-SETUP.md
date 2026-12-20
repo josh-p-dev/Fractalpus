@@ -142,31 +142,37 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 19 Top-Level Commands)
+## 4. Native CLI Reference (All 25 Top-Level Commands)
 
-Fractalpus `v1.9.0` exposes **19 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v1.9.0` exposes **25 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 | Command | Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
+| `fractalpus blackboard` | `[--state-dir <dir>] [--json]` | Inspect `StigmergicBlackboard` and `CausalGraveyard` state |
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | Jira-grade GitHub Epics, native Sub-Issues, status transitions, self-healing drift audit, and wave plan application |
 | `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Multi-level conversation bus (forwards verbatim to `org_bus`), ASCII 4-tier tree (`status --tree`), zero-token `watch`, blackboard, worktree audit, and shift lifecycle |
 | `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha> [options]` | 4-variant behavioral crosscheck CLI backed by `behavioral_crosscheck` ([`docs/wave11_cli.md`](wave11_cli.md)) |
-| `fractalpus cul` | `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `replay`, `auth`, `kill-switch {engage\|status\|clear}` | Fail-closed Computer Use Layer wrapper (with safety hook & optional Rust `cul_cli` binary) for owned-window perception, transactional input, atomic kill-switch, and `.ops/cul_outcomes.jsonl` telemetry ([`skills/cul/SKILL.md`](../skills/cul/SKILL.md)) |
+| `fractalpus cul` | `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `find --image <path> --query <text>`, `replay`, `auth`, `kill-switch {engage\|status\|clear}` | Fail-closed Computer Use Layer wrapper (with safety hook & optional Rust `cul_cli` binary) for owned-window perception, transactional input, atomic kill-switch, and `.ops/cul_outcomes.jsonl` telemetry ([`skills/cul/SKILL.md`](../skills/cul/SKILL.md)) |
 | `fractalpus doctor` | `[--repo <dir>] [--json]` | Verify config, schema, hooks, `git`/`gh` CLIs, core runtime scripts, `.ops/` health, offline-safe `repo_toolchains` (detected binaries on `PATH` as `PASS`/`WARN`), and advisory `accelerators` (`jev` and `astra` as `ready` vs `degraded_offline_safe` — never `FAIL`) |
 | `fractalpus dogfood` | `run [--ops-dir <dir>] [--repo-root <dir>] [--unit-only] [--json] [--json-out <path>]` | Run the self-host 6-engine dogfood cycle |
 | `fractalpus fleet` | `add`, `list`, `remove` | Manage the multi-repo fleet registry for batch upgrades |
 | `fractalpus gear` | `show\|set <eco\|cruise\|high\|overdrive> [--scope <org\|epic:N\|slot:name\|path:glob>] [--min-gear ...] [--max-gear ...] [--override]` | Inspect or set automatic transmission gears and envelopes ([`docs/GEAR_SHIFTING.md`](GEAR_SHIFTING.md)) |
 | `fractalpus init` | `[repo_dir] [--auto] [--interactive] [--preset <name>] ...` | Bootstrap a repository (defaults to `.`) with `AGENTS.md`, `.ops/` (including Day-1 `.ops/fractalpus.lock.json`), and optional `.codex/` bridge |
 | `fractalpus install` | `[--mode symlink\|copy] [--target <dir>] [--force]` | Install the bundled plugin tree into your harness plugins directory |
+| `fractalpus jit` | `[--trials <n>] [--json]` | Run Trace JIT stack-descent ablation and guard checks |
 | `fractalpus metrics` | `[--ops-dir <dir>] [--json \| --markdown] [--out <path>]` | Aggregate empirical cross-wave RSI & depth telemetry (Swarm RSI Cockpit reporting) |
 | `fractalpus models` | `set`, `show` | View merged effective model config/overrides or atomically update tier slugs and bans |
 | `fractalpus preset` | `[--list] <balanced\|frontier-heavy\|budget-fast> [--repo <dir>]` | List or apply curated model and shift-budget presets |
+| `fractalpus profile` | `[--ledger <path>] [--json]` | Inspect cognitive trace profiler ledger and spend summaries |
+| `fractalpus script` | `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` | Record, compile, run, list, inspect, heal, rollback, and stat SmartScripts |
 | `fractalpus status` | `[--repo <dir>]` | Inspect plugin version, install mode/target, repo schema, overrides, and legacy conflicts |
+| `fractalpus tablets` | `[--registry-dir <dir>] [--json]` | Inspect `FederatedRegistry` tablets and bundle hygiene |
 | `fractalpus top` | `[--ops-dir <dir>] [--json]` | Live supervisor & stall-recovery dashboard backed by `org_bus_supervisor.py` |
 | `fractalpus train` | `run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` | Merge-train execution with streamed `ci_router` checks, `gate_p0` default behavioral crosscheck for 2+ branches (`advisory` otherwise), and Live Jev perception ([`docs/wave11_cli.md`](wave11_cli.md)) |
 | `fractalpus upgrade` | `[--from-github] [--ref <ref>] [--repo <dir> \| --all-repos] [--dry-run] [--json]` | Pull updates from GitHub (pinning `.ops/fractalpus.lock.json`), run idempotent migrations, and verify with `doctor` |
-| `fractalpus vitals` | `[--assert-live] [--strict-advisory] [--json] [--repo-root <path>] [--config <path>]` | Organizational vitals and anti-dormancy checker with `--assert-live` enforcement, backed by `scripts/org_vitals.py` ([`docs/META_RSI_VITALS.md`](META_RSI_VITALS.md)) |
+| `fractalpus vitals` | `[--assert-live] [--strict-advisory] [--json] [--repo-root <path>] [--config <path>]` | Organizational vitals, anti-dormancy, and `borax_stub_audit` checker with `--assert-live` enforcement (`CRITICAL` alarm on `p0_count > 0`), backed by `scripts/org_vitals.py` ([`docs/META_RSI_VITALS.md`](META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](borax_anti_stub_enforcer.md)) |
 | `fractalpus watch` | `<subcmd> [options]` | Standing evidence watch and idempotent wake CLI backed by `jev_watch` ([`docs/wave11_cli.md`](wave11_cli.md)) |
+| `fractalpus wire` | `protocol`, `bridge` | Run wire protocol (`wire_protocol`) or shadow fleet bridge (`wire_fleet_bridge`) commands |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](wave11_cli.md)).
 

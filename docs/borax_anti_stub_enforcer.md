@@ -93,11 +93,9 @@ report = run_borax_stub_audit(Path("."))
 payload = report.to_dict()
 ```
 
-### `org_vitals.py` Integration Contract
-`org_vitals.py` can consume `run_borax_stub_audit(repo_root).to_dict()["summary"]` (or invoke `scripts/borax_stub_audit.py --repo-root . --json`) to surface:
-- `wired_live` / `partially_wired_stub` / `dead_shelfware` module counts
-- `total_alarms`, `p0_count`, `p1_count`
-- `alarms_by_class` breakdown
+### `org_vitals.py` & CI Integration
+- **Live `org_vitals.py --assert-live` Integration:** `scripts/org_vitals.py` invokes `run_borax_stub_audit(repo_root).to_dict()["summary"]` to surface `borax_stub_audit` summary metrics (`wired_live` / `partially_wired_stub` / `dead_shelfware`, `total_alarms`, `p0_count`, `p1_count`, `alarms_by_class`) and emits a `CRITICAL` alarm when `p0_count > 0` under `--assert-live`.
+- **CI Gate (`.github/workflows/ci.yml` — `Fast gate`):** Runs `python -B scripts/borax_stub_audit.py --repo-root . --fail-on-p0` to fail fast on any `P0` stub, synthetic theater, or dead shelfware alarm.
 
 ---
 

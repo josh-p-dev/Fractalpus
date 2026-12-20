@@ -5084,19 +5084,21 @@ def cmd_cul_visual_qa(args: argparse.Namespace) -> int:
     trace_path = getattr(args, "trace_out", None) or ctx["outcomes_log_path"]
     try:
         from fractalpus.cul.errors import BlockedOriginError, CulError, KillSwitchError, TerminalUIError
-        from fractalpus.cul.visual_qa_engine import DEFAULT_ELEMENT_STORE_DB, run_visual_qa
+        from fractalpus.cul.visual_qa_engine import DEFAULT_ELEMENT_STORE_DB, VisualQaEngine, _assert_kill_switch_clear
     except Exception as exc:
         return _cul_emit_error("visual-qa", exc, as_json)
 
+    vision_mode = getattr(args, "vision_mode", "jev-pyramid") or "jev-pyramid"
     try:
-        result = run_visual_qa(
-            args.target,
-            out_path=args.out,
+        _assert_kill_switch_clear(ctx["kill_switch_path"])
+        with VisualQaEngine(
             db_path=args.db if args.db else DEFAULT_ELEMENT_STORE_DB,
             trace_path=trace_path,
-            cul_cli_bin=args.cul_bin,
             kill_switch_path=ctx["kill_switch_path"],
-        )
+            cul_cli_bin=args.cul_bin,
+            vision_mode=vision_mode,
+        ) as engine:
+            result = engine.inspect_target(args.target, out_path=args.out)
     except (BlockedOriginError, KillSwitchError, TerminalUIError, CulError, Exception) as exc:
         return _cul_emit_error("visual-qa", exc, as_json)
 
@@ -5116,6 +5118,33 @@ def cmd_cul_visual_qa(args: argparse.Namespace) -> int:
             f"trace_path={result.get('trace_path', trace_path)}"
         )
     return 0 if bool(result.get("ok")) else 1
+
+
+def cmd_cul_find(args: argparse.Namespace) -> int:
+    ctx = _cul_load_context(args)
+    as_json = bool(ctx.get("as_json", False))
+    try:
+        from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid
+    except Exception as exc:
+        return _cul_emit_error("find", exc, as_json)
+
+    try:
+        pyramid = JevVisualPyramid()
+        result = pyramid.find_target(args.image, args.query)
+        payload = result.to_dict() if hasattr(result, "to_dict") else vars(result)
+    except Exception as exc:
+        return _cul_emit_error("find", exc, as_json)
+
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    else:
+        print(
+            f"find image={args.image} query={args.query!r} "
+            f"found={payload.get('found', payload.get('ok', '?'))} "
+            f"bbox={payload.get('bbox', '?')} "
+            f"confidence={payload.get('confidence', '?')}"
+        )
+    return 0 if payload.get("found", payload.get("ok", True)) else 1
 
 
 def cmd_cul_index(args: argparse.Namespace) -> int:
@@ -5244,6 +5273,109 @@ def cmd_dogfood_run(args: argparse.Namespace) -> int:
             f"ops_dir={ops_dir}"
         )
     return 0 if payload.get("overall_status") != "error" else 1
+
+
+def cmd_script(args: argparse.Namespace) -> int:
+    subcmd = getattr(args, "script_command", "")
+    rest = list(getattr(args, "script_args", []) or [])
+    if subcmd == "heal":
+        from fractalpus.smartscripts import healer as _healer
+
+        if hasattr(_healer, "main"):
+            return int(_healer.main(rest))
+        print(f"smartscripts.healer loaded (symbols: {len(dir(_healer))})")
+        return 0
+    if "--skill-compiler" in rest:
+        from fractalpus.skill_compiler import SkillCompiler, SkillExecutor
+
+        compiler = SkillCompiler()
+        executor = SkillExecutor()
+        print(f"skill_compiler ready compiler={type(compiler).__name__} executor={type(executor).__name__}")
+        return 0
+    from fractalpus.smartscripts.__main__ import main as _smartscripts_main
+
+    return int(_smartscripts_main([subcmd, *rest]))
+
+
+def cmd_profile(args: argparse.Namespace) -> int:
+    from fractalpus.cognitive_profiler import CognitiveProfiler, CognitiveTraceLedger, summarize_traces
+
+    ledger_path = Path(args.ledger) if getattr(args, "ledger", None) else Path(".ops/cognitive_traces.jsonl")
+    ledger = CognitiveTraceLedger(ledger_path)
+    profiler = CognitiveProfiler(ledger=ledger)
+    records = ledger.read_all() if hasattr(ledger, "read_all") and ledger_path.exists() else []
+    summary = summarize_traces(records)
+    payload = {
+        "ledger_path": str(ledger_path),
+        "record_count": len(records),
+        "signatures": len(summary),
+        "profiler": type(profiler).__name__,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(f"profile ledger={ledger_path} records={len(records)} signatures={len(summary)}")
+    return 0
+
+
+def cmd_jit(args: argparse.Namespace) -> int:
+    from fractalpus.trace_jit import run_stack_descent_ablation
+
+    trials = max(1, int(getattr(args, "trials", 5)))
+    report = run_stack_descent_ablation(trials=trials)
+    payload = report.to_dict() if hasattr(report, "to_dict") else vars(report)
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    else:
+        print(f"jit ablation trials={trials} ok={payload.get('ok', True)}")
+    return 0
+
+
+def cmd_blackboard(args: argparse.Namespace) -> int:
+    from fractalpus.blackboard_g1 import CausalGraveyard, StigmergicBlackboard
+
+    state_dir = Path(getattr(args, "state_dir", None) or ".ops/blackboard")
+    board = StigmergicBlackboard(state_dir / "board.json")
+    graveyard = CausalGraveyard(state_dir / "graveyard.json")
+    payload = {
+        "state_dir": str(state_dir),
+        "board_entries": len(board.entries()) if hasattr(board, "entries") else 0,
+        "graveyard_scars": len(graveyard.scars()) if hasattr(graveyard, "scars") else 0,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(
+            f"blackboard state_dir={state_dir} "
+            f"entries={payload['board_entries']} scars={payload['graveyard_scars']}"
+        )
+    return 0
+
+
+def cmd_tablets(args: argparse.Namespace) -> int:
+    from fractalpus.federated_tablets import FederatedRegistry
+
+    reg_dir = Path(getattr(args, "registry_dir", None) or ".ops/tablets")
+    registry = FederatedRegistry(reg_dir)
+    bundles = registry.list_bundles() if hasattr(registry, "list_bundles") else []
+    payload = {"registry_dir": str(reg_dir), "bundle_count": len(bundles)}
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(f"tablets registry_dir={reg_dir} bundles={len(bundles)}")
+    return 0
+
+
+def cmd_wire(args: argparse.Namespace) -> int:
+    subcmd = getattr(args, "wire_command", "protocol")
+    rest = list(getattr(args, "wire_args", []) or [])
+    if subcmd == "bridge":
+        from fractalpus.wire_fleet_bridge import main as _bridge_main
+
+        return int(_bridge_main(rest))
+    from fractalpus.wire_protocol import main as _proto_main
+
+    return int(_proto_main(rest))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -5520,7 +5652,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_cul_visual_qa.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
     p_cul_visual_qa.add_argument("--trace-out", dest="trace_out", default=None, help="Optional trace output path.")
     p_cul_visual_qa.add_argument("--cul-bin", dest="cul_bin", default=None, help="Optional cul_cli binary override.")
+    p_cul_visual_qa.add_argument(
+        "--vision-mode",
+        dest="vision_mode",
+        default="jev-pyramid",
+        choices=["jev-pyramid", "dom-only"],
+        help="Vision pipeline mode (default: jev-pyramid).",
+    )
     p_cul_visual_qa.set_defaults(func=cmd_cul_visual_qa)
+
+    p_cul_find = cul_sub.add_parser("find", help="Locate a UI target inside an image using JevVisualPyramid.")
+    _add_cul_common_args(p_cul_find, suppress_defaults=True)
+    p_cul_find.add_argument("--image", required=True, help="Path to screenshot or UI image.")
+    p_cul_find.add_argument("--query", required=True, help="Target UI element description or query.")
+    p_cul_find.set_defaults(func=cmd_cul_find)
 
     p_cul_index = cul_sub.add_parser("index", help="Index and BM25-query UI elements via the CUL element store.")
     _add_cul_common_args(p_cul_index, suppress_defaults=True)
@@ -5577,6 +5722,57 @@ def build_parser() -> argparse.ArgumentParser:
     p_vitals = sub.add_parser("vitals", add_help=False, help="Forward commands verbatim to org_vitals.")
     p_vitals.add_argument("vitals_args", nargs=argparse.REMAINDER)
     p_vitals.set_defaults(func=cmd_vitals)
+
+    # script (smartscripts + skill_compiler)
+    p_script = sub.add_parser("script", help="Record, compile, run, list, inspect, heal, rollback, and stat SmartScripts.")
+    script_sub = p_script.add_subparsers(dest="script_command", required=True)
+    for _sc_name, _sc_help in (
+        ("record", "Record a SmartScript workflow."),
+        ("compile", "Compile a recorded SmartScript or skill trajectory."),
+        ("run", "Run a compiled SmartScript."),
+        ("list", "List available SmartScripts."),
+        ("inspect", "Inspect a SmartScript manifest or steps."),
+        ("heal", "Heal a broken SmartScript selector/step."),
+        ("rollback", "Rollback a SmartScript to a prior version."),
+        ("stats", "Show SmartScript execution statistics."),
+    ):
+        _p_sc = script_sub.add_parser(_sc_name, add_help=False, help=_sc_help)
+        _p_sc.add_argument("script_args", nargs=argparse.REMAINDER)
+        _p_sc.set_defaults(func=cmd_script)
+
+    # profile (cognitive_profiler)
+    p_profile = sub.add_parser("profile", help="Inspect cognitive trace profiler ledger and spend summaries.")
+    p_profile.add_argument("--ledger", default=None, help="Optional cognitive trace ledger JSONL path.")
+    p_profile.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_profile.set_defaults(func=cmd_profile)
+
+    # jit (trace_jit)
+    p_jit = sub.add_parser("jit", help="Run Trace JIT stack-descent ablation and guard checks.")
+    p_jit.add_argument("--trials", type=int, default=5, help="Number of ablation trials (default: 5).")
+    p_jit.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_jit.set_defaults(func=cmd_jit)
+
+    # blackboard (blackboard_g1)
+    p_blackboard = sub.add_parser("blackboard", help="Inspect StigmergicBlackboard and CausalGraveyard state.")
+    p_blackboard.add_argument("--state-dir", dest="state_dir", default=None, help="Optional blackboard state directory.")
+    p_blackboard.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_blackboard.set_defaults(func=cmd_blackboard)
+
+    # tablets (federated_tablets)
+    p_tablets = sub.add_parser("tablets", help="Inspect FederatedRegistry tablets and bundle hygiene.")
+    p_tablets.add_argument("--registry-dir", dest="registry_dir", default=None, help="Optional federated tablets registry directory.")
+    p_tablets.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_tablets.set_defaults(func=cmd_tablets)
+
+    # wire (wire_protocol + wire_fleet_bridge)
+    p_wire = sub.add_parser("wire", help="Run wire protocol or shadow fleet bridge commands.")
+    wire_sub = p_wire.add_subparsers(dest="wire_command", required=True)
+    p_wire_proto = wire_sub.add_parser("protocol", add_help=False, help="Forward commands to wire_protocol.")
+    p_wire_proto.add_argument("wire_args", nargs=argparse.REMAINDER)
+    p_wire_proto.set_defaults(func=cmd_wire)
+    p_wire_bridge = wire_sub.add_parser("bridge", add_help=False, help="Forward commands to wire_fleet_bridge.")
+    p_wire_bridge.add_argument("wire_args", nargs=argparse.REMAINDER)
+    p_wire_bridge.set_defaults(func=cmd_wire)
 
     return parser
 

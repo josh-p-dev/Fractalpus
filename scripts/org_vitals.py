@@ -2708,6 +2708,57 @@ def _derive_health_state(
     return "no_opportunity"
 
 
+def _check_borax_stub_audit(root: Path) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """Run Borax anti-stub and wiring audit and return (check_dict, alarms)."""
+    try:
+        import borax_stub_audit as _borax_stub_audit
+    except ImportError:
+        from scripts import borax_stub_audit as _borax_stub_audit
+
+    try:
+        report = _borax_stub_audit.run_borax_stub_audit(root)
+    except Exception as exc:
+        return (
+            {
+                "status": "error",
+                "error": f"{type(exc).__name__}: {exc}",
+                "total_modules": 0,
+                "wired_live": 0,
+                "dead_shelfware": 0,
+                "p0_count": 0,
+                "p1_count": 0,
+                "alarms_by_class": {},
+            },
+            [],
+        )
+
+    summary = dict(report.summary)
+    p0_count = int(summary.get("p0_count", 0))
+    p1_count = int(summary.get("p1_count", 0))
+    check = {
+        "status": "alarm" if p0_count > 0 else "ok",
+        "total_modules": int(summary.get("total_modules", 0)),
+        "wired_live": int(summary.get("wired_live", 0)),
+        "dead_shelfware": int(summary.get("dead_shelfware", 0)),
+        "p0_count": p0_count,
+        "p1_count": p1_count,
+        "alarms_by_class": dict(summary.get("alarms_by_class", {})),
+    }
+    alarms: list[dict[str, str]] = []
+    if p0_count > 0:
+        alarms.append(
+            {
+                "code": "BORAX_P0_STUB_DETECTED",
+                "severity": "critical",
+                "detail": (
+                    f"Borax stub audit detected {p0_count} P0 stub/wiring alarm(s) "
+                    f"({p1_count} P1, {check['dead_shelfware']}/{check['total_modules']} dead shelfware)."
+                ),
+            }
+        )
+    return check, alarms
+
+
 def run_vitals(
     *,
     repo_root: Path | str | None = None,
@@ -2779,6 +2830,9 @@ def run_vitals(
     compounding_hooks_check = check_compounding_hooks_unwired(root)
     alarms.extend(compounding_hooks_check.get("alarms", []))
 
+    borax_stub_audit_check, borax_stub_alarms = _check_borax_stub_audit(root)
+    alarms.extend(borax_stub_alarms)
+
     observer = reconcile_observer_events(ops_dir=ops_dir)
     if observer["health_state"] == "degraded" and observer["missed_count"] > 0:
         alarms.append(
@@ -2827,7 +2881,9 @@ def run_vitals(
             "cul_outcomes": cul_check,
             "plugin_version_drift": plugin_version_check,
             "compounding_hooks_unwired": compounding_hooks_check,
+            "borax_stub_audit": borax_stub_audit_check,
         },
+        "borax_stub_audit": borax_stub_audit_check,
         "cul": cul_check,
         "cul_outcomes_count": cul_check["cul_outcomes_count"],
         "cul_task_success_rate": cul_check["cul_task_success_rate"],

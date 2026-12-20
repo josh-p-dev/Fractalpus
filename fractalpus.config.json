@@ -18,6 +18,9 @@
       "gemini-4-neon-xhigh",
       "gemini-neon-xhigh",
       "gemini-4-neon-high",
+      "gemini-4-hydrogen-high",
+      "gemini-4-hydrogen-medium",
+      "gemini-4-hydrogen-low",
       "gemini-helium-medium",
       "gemini-helium-low"
     ],
@@ -25,6 +28,9 @@
       "gemini-4-neon-high",
       "gemini-4-neon-medium",
       "gemini-4-neon-low",
+      "gemini-4-hydrogen-high",
+      "gemini-4-hydrogen-medium",
+      "gemini-4-hydrogen-low",
       "gemini-helium-high",
       "gemini-helium-medium",
       "gemini-helium-low"
@@ -183,11 +189,11 @@
   "gears": {
     "eco": {
       "models": {
-        "l0": ["gemini-helium-medium"],
-        "l1": ["gemini-helium-low"],
-        "l2": ["gemini-helium-low"],
-        "l3": ["gemini-helium-low"],
-        "worker": ["gemini-helium-low"],
+        "l0": ["gemini-4-neon-xhigh"],
+        "l1": ["gemini-4-hydrogen-medium"],
+        "l2": ["gemini-4-hydrogen-medium"],
+        "l3": ["gemini-4-hydrogen-low"],
+        "worker": ["gemini-4-hydrogen-low"],
         "peer_sniper": ["gpt-6.3-astra"]
       },
       "intelligence_range": ["low", "medium"],

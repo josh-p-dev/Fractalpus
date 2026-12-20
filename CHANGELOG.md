@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-19
+
+Wave 10 release: L0 Carbon High + L1 Neon High routing and PostToolUse integration.
+
+### Changed
+- **Full-Effort Quota-Reset Routing:** Moved `carbon` from `universal_substrings` to `child_only_substrings` and allowed `neon-high` for children, enabling L0 Carbon High and L1 Neon High routing.
+- **Version Bump:** Bumped package and plugin version to `1.5.3` in `pyproject.toml`, `plugin.json`, `README.md`, `llms.txt`, and `docs/AGENT-SETUP.md` (`#219`).
+
 ## [1.5.2] - 2026-12-19
 
 ### Fixed

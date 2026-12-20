@@ -186,7 +186,7 @@ def test_cli_models_set_and_show_l3_tiers(tmp_path: Path) -> None:
     "flag,bad_model",
     [
         ("--l3", "gemini-carbon-medium"),
-        ("--l3", "gemini-4-neon-high"),
+        ("--l3", "gemini-4-carbon-high"),
         ("--l3", "claude-opus-4"),
         ("--l3-subagent", "gemini-flash-lite"),
         ("--l3-subagent", "neon-xhigh"),
@@ -298,7 +298,7 @@ def test_cli_doctor_passes_with_full_l3_config(tmp_path: Path, enforce_mode: str
     "section,key,bad_value,expected_check",
     [
         ("models", "l3", "gemini-carbon-medium", "l3_models"),
-        ("models", "l3", "gemini-4-neon-high", "l3_models"),
+        ("models", "l3", "gemini-4-carbon-high", "l3_models"),
         ("models", "l3", "", "l3_models"),
         ("models", "l3_subagent", "claude-sonnet-4", "l3_models"),
         ("models", "l3_subagent", 123, "l3_models"),

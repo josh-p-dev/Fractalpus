@@ -400,7 +400,6 @@ def test_org_bus_launch_manifest_skips_active_and_persists(
 @pytest.mark.parametrize(
     "bad_model",
     [
-        "gemini-4-carbon-high",
         "gemini-4-neon-xhigh",
         "gemini-flash-lite",
         "gemini_flash_lite_preview",
@@ -434,7 +433,10 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
 
     # Child-only model rejected without allow_l0, allowed with allow_l0=True
     with pytest.raises(ValueError, match="forbidden"):
-        org_bus.validate_child_model("gemini-4-neon-high", allow_l0=False, cwd=repo)
+        org_bus.validate_child_model("gemini-4-carbon-high", allow_l0=False, cwd=repo)
+    org_bus.validate_child_model("gemini-4-carbon-high", allow_l0=True, cwd=repo)
+    # neon-high is allowed for both under full-effort quota-reset routing
+    org_bus.validate_child_model("gemini-4-neon-high", allow_l0=False, cwd=repo)
     org_bus.validate_child_model("gemini-4-neon-high", allow_l0=True, cwd=repo)
 
     rpc_calls: list[dict[str, Any]] = []
@@ -445,7 +447,7 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
 
-    # L1/L2/worker cannot request neon-high or pass --allow-l0-model
+    # L1/L2/worker cannot request carbon-high or pass --allow-l0-model
     for lvl in ("L1", "L2", "worker"):
         monkeypatch.setattr(
             sys,
@@ -455,7 +457,7 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
                 "--slot", f"slot_{lvl.lower()}",
                 "--title", f"{lvl} Test",
                 "--level", lvl,
-                "--model", "gemini-4-neon-high",
+                "--model", "gemini-4-carbon-high",
                 "--brief-file", str(brief),
                 "--output-dir", str(out_dir),
                 "--repo-root", str(repo),
@@ -487,7 +489,7 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
 
     assert rpc_calls == []
 
-    # L0 without --allow-l0-model fails
+    # L0 without --allow-l0-model fails when requesting child-only carbon-high
     monkeypatch.setattr(
         sys,
         "argv",
@@ -496,6 +498,7 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
             "--slot", "l0_shift2",
             "--title", "L0 Shift 2",
             "--level", "L0",
+            "--model", "gemini-4-carbon-high",
             "--brief-file", str(brief),
             "--output-dir", str(out_dir),
             "--repo-root", str(repo),
@@ -515,6 +518,7 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
             "--slot", "l0_shift2",
             "--title", "L0 Shift 2",
             "--level", "L0",
+            "--model", "gemini-4-carbon-high",
             "--allow-l0-model",
             "--brief-file", str(brief),
             "--output-dir", str(out_dir),
@@ -525,7 +529,7 @@ def test_org_bus_child_only_model_and_allow_l0_enforcement(
     )
     assert org_bus.main() == 0
     assert len(rpc_calls) == 1
-    assert rpc_calls[0]["model"] == "gemini-4-neon-high"
+    assert rpc_calls[0]["model"] == "gemini-4-carbon-high"
 
     # Server returning a banned model raises RuntimeError
     monkeypatch.setattr(

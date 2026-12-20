@@ -173,3 +173,49 @@ def test_all_wave_prs_merged_triggers_wave_merged_wake_once() -> None:
     second = ci_router.route_wave_ci(manifest, state, runner=fake_runner)
     assert second["all_merged"] is True
     assert second["l0_wakes"] == []
+
+
+def test_select_impacted_tests_version_bump_selects_packaging_and_hygiene_tests() -> None:
+    for changed in (
+        ["pyproject.toml"],
+        ["plugin.json"],
+        ["CHANGELOG.md"],
+        ["pyproject.toml", "plugin.json", "CHANGELOG.md"],
+    ):
+        result = ci_router.select_impacted_tests(ROOT, changed)
+        assert result["full_matrix_required"] is False
+        assert result["high_risk_matches"] == []
+        assert result["pytest_targets"] == [
+            "tests/test_packaging_and_hygiene.py",
+            "tests/test_wave4_onboarding_hygiene.py",
+        ]
+
+
+def test_select_impacted_tests_version_bump_with_docs_includes_showcase() -> None:
+    result = ci_router.select_impacted_tests(
+        ROOT,
+        ["pyproject.toml", "plugin.json", "CHANGELOG.md", "README.md", "docs/AGENT-SETUP.md"],
+    )
+    assert result["full_matrix_required"] is False
+    assert result["pytest_targets"] == [
+        "tests/test_packaging_and_hygiene.py",
+        "tests/test_svg_readme_showcase.py",
+        "tests/test_wave4_onboarding_hygiene.py",
+    ]
+
+
+def test_select_impacted_tests_version_bump_with_high_risk_still_runs_full_suite() -> None:
+    result = ci_router.select_impacted_tests(ROOT, ["pyproject.toml", "scripts/org_bus.py"])
+    assert result["full_matrix_required"] is True
+    assert result["high_risk_matches"] == ["scripts/org_bus.py"]
+    assert result["pytest_targets"] == ["tests"]
+
+
+def test_select_impacted_tests_version_bump_with_scoped_script_unions_targets() -> None:
+    result = ci_router.select_impacted_tests(ROOT, ["pyproject.toml", "scripts/ci_router.py"])
+    assert result["full_matrix_required"] is False
+    targets = set(result["pytest_targets"])
+    assert "tests/test_packaging_and_hygiene.py" in targets
+    assert "tests/test_wave4_onboarding_hygiene.py" in targets
+    assert "tests/test_ci_router.py" in targets
+    assert "tests/test_ci_router_w12.py" in targets

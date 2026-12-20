@@ -67,7 +67,7 @@ jobs:
           cache: pip
 
       - name: Install Fractalpus and dev dependencies
-        run: python -m pip install -e ".[dev]"
+        run: python -m pip install -e ".[dev]" pytest-xdist
 
       - name: Run public hygiene check
         run: python -B scripts/check_public_hygiene.py
@@ -89,43 +89,12 @@ jobs:
             PYTEST_TARGETS="tests"
           fi
           # shellcheck disable=SC2086
-          pytest -q $PYTEST_TARGETS
-
-  windows-fast-gate:
-    name: Windows fast gate (windows-latest / Python 3.12)
-    needs: classify-risk
-    if: github.event_name == 'pull_request' && needs.classify-risk.outputs.full_matrix_required == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 8
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install Fractalpus and dev dependencies
-        run: python -m pip install -e ".[dev]"
-
-      - name: Run guard_universal_safety self-test
-        run: python -B hooks/guard_universal_safety.py --self-test
-
-      - name: Run org_bus self-test
-        run: python -B scripts/org_bus.py --self-test
-
-      - name: Run selected pytest suite
-        shell: bash
-        env:
-          PYTEST_TARGETS: ${{ needs.classify-risk.outputs.pytest_targets }}
-        run: |
-          if [ -z "$PYTEST_TARGETS" ]; then
-            PYTEST_TARGETS="tests"
+          set -- $PYTEST_TARGETS
+          if [ "$#" -eq 1 ] && [ -f "$1" ]; then
+            pytest -q "$1"
+          else
+            pytest -n auto --dist loadfile -q "$@"
           fi
-          # shellcheck disable=SC2086
-          pytest -q $PYTEST_TARGETS
 
   full-matrix:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}

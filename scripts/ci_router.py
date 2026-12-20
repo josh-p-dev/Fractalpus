@@ -383,13 +383,21 @@ _HIGH_RISK_EXACT = {
     "scripts/config_loader.py",
     "scripts/live_activation_verify.py",
     "scripts/fractalpus_cli.py",
-    "pyproject.toml",
 }
 _HIGH_RISK_PREFIXES = (
     "hooks/",
     "scripts/org_bus",
     ".github/workflows/",
     "fractalpus/",
+)
+_PACKAGING_METADATA_FILES = {
+    "pyproject.toml",
+    "plugin.json",
+    "CHANGELOG.md",
+}
+_PACKAGING_METADATA_TESTS = (
+    "tests/test_packaging_and_hygiene.py",
+    "tests/test_wave4_onboarding_hygiene.py",
 )
 _DOCS_ASSET_PREFIXES = ("docs/", "assets/", "skills/", "pcp/", "rules/")
 
@@ -499,6 +507,12 @@ def select_impacted_tests(repo_root: Path | str, changed_files: list[str]) -> di
             if "/" not in rel_in_scripts:
                 module_name = rel_in_scripts[: -len(".py")]
                 targets.update(_scan_tests_for_module(tests_dir, module_name))
+            continue
+
+        if path_str in _PACKAGING_METADATA_FILES:
+            for pkg_test in _PACKAGING_METADATA_TESTS:
+                if (root / pkg_test).is_file():
+                    targets.add(pkg_test)
             continue
 
         if (

@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import copy
 import json
 import math
 import os
@@ -230,13 +231,29 @@ def _update_manifest_record_locked(
     proj_id: str,
     slot: str,
     rec: dict[str, Any],
+    conversation_id: str = "",
+    require_match: bool = False,
 ) -> None:
-    """Atomically upsert `rec` by `slot` in `reg_path` under cross-process lock."""
+    """Atomically upsert `rec` in `reg_path` under cross-process lock.
+
+    When `conversation_id` is provided, matches ONLY that exact `conversation_id`
+    (never falling back to `slot`), so a late finalizer cannot overwrite a newer
+    conversation on the same slot. When `require_match=True`, raises `RuntimeError`
+    if no matching record exists instead of appending.
+    """
+    cid_val = str(conversation_id or "").strip()
+    clean_rec = _strip_reservation_metadata(rec)
     with _manifest_file_lock(reg_path):
         if reg_path.is_file():
             loaded = json.loads(reg_path.read_text(encoding="utf-8-sig"))
             reg = loaded if isinstance(loaded, dict) else {"project_id": proj_id, "conversations": []}
         else:
+            if require_match:
+                raise RuntimeError(
+                    f"Lost manifest record ownership for slot {slot!r}"
+                    + (f" (conversation_id={cid_val!r})" if cid_val else "")
+                    + f"; manifest file not found: {reg_path}"
+                )
             reg = {"project_id": proj_id, "conversations": []}
         if not reg.get("project_id") and proj_id:
             reg["project_id"] = proj_id
@@ -246,14 +263,24 @@ def _update_manifest_record_locked(
         for c in convs:
             if not isinstance(c, dict):
                 continue
-            if c.get("slot") == slot:
+            if cid_val:
+                is_match = str(c.get("conversation_id") or "").strip() == cid_val
+            else:
+                is_match = c.get("slot") == slot
+            if is_match:
                 if not replaced:
-                    updated_convs.append(rec)
+                    updated_convs.append(clean_rec)
                     replaced = True
                 continue
             updated_convs.append(c)
         if not replaced:
-            updated_convs.append(rec)
+            if require_match:
+                raise RuntimeError(
+                    f"Lost manifest record ownership for slot {slot!r}"
+                    + (f" (conversation_id={cid_val!r})" if cid_val else "")
+                    + "; refusing to overwrite or append stale record."
+                )
+            updated_convs.append(clean_rec)
         reg["conversations"] = updated_convs
         _atomic_write_json(reg_path, reg)
 VALID_BUS_LEVELS: tuple[str, ...] = ("l0", "l1", "l2", "l3", "worker")
@@ -864,11 +891,43 @@ def _is_reservation_expired(entry: dict[str, Any], now: datetime | None = None) 
     return True
 
 
+_RESERVATION_ONLY_KEYS: frozenset[str] = frozenset({
+    "reservation_token",
+    "reserve_utc",
+    "reserve_expires_utc",
+    "_reserved_previous_entry",
+})
+
+
+def _strip_reservation_metadata(rec: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of `rec` without internal reservation lease fields."""
+    return {k: v for k, v in rec.items() if k not in _RESERVATION_ONLY_KEYS}
+
+
+def _expand_entry_ownership_for_conflict(entry: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy with `sniper_files` merged into `owned_globs` for conflict checks."""
+    out = dict(entry)
+    raw_globs = [str(g) for g in (out.get("owned_globs") or []) if str(g).strip()]
+    if out.get("sniper"):
+        sfiles = [str(f) for f in (out.get("sniper_files") or []) if str(f).strip()]
+        merged: list[str] = []
+        seen: set[str] = set()
+        for g in raw_globs + sfiles:
+            ng = normalize_owned_glob(g)
+            key = ng.lower()
+            if key not in seen:
+                seen.add(key)
+                merged.append(ng)
+        if merged:
+            out["owned_globs"] = merged
+    return out
+
+
 def _prune_expired_reservations(
     entries: list[dict[str, Any]],
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Drop expired `reserving` entries while keeping non-expired `reserving` and all other entries."""
+    """Drop expired `reserving` entries (or restore `_reserved_previous_entry` when present)."""
     ref_now = datetime.now(timezone.utc) if now is None else (
         now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
     )
@@ -877,6 +936,9 @@ def _prune_expired_reservations(
         if not isinstance(e, dict):
             continue
         if _is_reservation_expired(e, now=ref_now):
+            prev = e.get("_reserved_previous_entry")
+            if isinstance(prev, dict):
+                kept.append(_strip_reservation_metadata(copy.deepcopy(prev)))
             continue
         kept.append(e)
     return kept
@@ -888,13 +950,26 @@ def _make_reservation_record(
     owned_globs: list[str],
     ticket_issue: str = "",
     now: datetime | None = None,
+    base_entry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a pending `reserving` manifest record with a TTL and unique reservation token."""
+    """Build a pending `reserving` manifest record with a TTL and unique reservation token.
+
+    When `base_entry` is provided (planned or `--force-relaunch` entry), preserves its
+    non-reservation fields (`branch`, `worktree_path`, `brief_path`, etc.) on the active
+    reservation record and snapshots it under `_reserved_previous_entry` for restoration
+    on RPC failure or lease expiry.
+    """
     ref_now = datetime.now(timezone.utc) if now is None else (
         now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
     )
     exp_dt = ref_now + timedelta(seconds=RESERVATION_TTL_SECONDS)
-    return {
+    if isinstance(base_entry, dict):
+        snapshot = _strip_reservation_metadata(copy.deepcopy(base_entry))
+        rec = copy.deepcopy(snapshot)
+        rec["_reserved_previous_entry"] = snapshot
+    else:
+        rec = {}
+    rec.update({
         "status": "reserving",
         "slot": slot,
         "owned_globs": list(owned_globs),
@@ -902,11 +977,16 @@ def _make_reservation_record(
         "reserve_utc": ref_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "reserve_expires_utc": exp_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "reservation_token": uuid.uuid4().hex,
-    }
+    })
+    return rec
 
 
 def _remove_reservation_by_token_locked(reg_path: pathlib.Path, reservation_token: str) -> None:
-    """Remove ONLY the pending `reserving` entry matching `reservation_token` under manifest lock."""
+    """Release ONLY the pending `reserving` entry matching `reservation_token` under manifest lock.
+
+    If the reservation carries `_reserved_previous_entry`, restore that original entry in-place
+    instead of deleting the slot.
+    """
     tok = str(reservation_token or "").strip()
     if not tok:
         return
@@ -926,6 +1006,9 @@ def _remove_reservation_by_token_locked(reg_path: pathlib.Path, reservation_toke
                 and str(c.get("reservation_token") or "").strip() == tok
             ):
                 changed = True
+                prev = c.get("_reserved_previous_entry")
+                if isinstance(prev, dict):
+                    filtered.append(_strip_reservation_metadata(copy.deepcopy(prev)))
                 continue
             filtered.append(c)
         if changed:
@@ -945,9 +1028,11 @@ def _validate_reservation_conflicts(
     active_existing: list[dict[str, Any]] = []
     for e in _prune_expired_reservations(existing_entries, now=now):
         status = str(e.get("status") or "").strip().lower()
-        if status in INACTIVE_ENTRY_STATUSES:
+        if status in TERMINAL_SHIFT_STATUSES:
             continue
-        active_existing.append(e)
+        if status != "reserving" and not e.get("conversation_id") and status not in ("launched", "running", "active"):
+            continue
+        active_existing.append(_expand_entry_ownership_for_conflict(e))
 
     seen_slots: dict[str, str] = {}
     seen_tickets: dict[str, str] = {}
@@ -998,9 +1083,10 @@ def find_owned_glob_overlaps(entries: list[dict[str, Any]]) -> list[dict[str, An
         if not isinstance(e, dict):
             continue
         status = str(e.get("status") or "").strip().lower()
-        if status in INACTIVE_ENTRY_STATUSES:
+        if status in TERMINAL_SHIFT_STATUSES:
             continue
-        raw_globs = e.get("owned_globs")
+        e_exp = _expand_entry_ownership_for_conflict(e)
+        raw_globs = e_exp.get("owned_globs")
         if not isinstance(raw_globs, list) or not raw_globs:
             continue
         norm_globs = [normalize_owned_glob(str(g)) for g in raw_globs if str(g).strip()]
@@ -1602,34 +1688,94 @@ def _commit_reservation_record_locked(
     reservation_token: str,
     rec: dict[str, Any],
 ) -> None:
-    """Replace the pending reservation matching `reservation_token` (or `slot`) with `rec` under lock."""
+    """Replace ONLY the live `reserving` entry matching `reservation_token` in-place under lock.
+
+    Raises `RuntimeError` (without modifying the file) if the matching reservation token
+    is no longer present in `conversations` — never appends or overwrites a newer owner.
+    """
     tok = str(reservation_token or "").strip()
+    cid_val = str(rec.get("conversation_id") or "").strip()
+    clean_rec = _strip_reservation_metadata(rec)
+    if not tok:
+        raise RuntimeError(
+            f"Lost reservation ownership for slot {slot!r} (empty reservation_token)"
+            + (f" (conversation_id={cid_val!r})" if cid_val else "")
+            + "; refusing to commit stale launch record."
+        )
     with _manifest_file_lock(reg_path):
-        if reg_path.is_file():
-            loaded = json.loads(reg_path.read_text(encoding="utf-8-sig"))
-            reg = loaded if isinstance(loaded, dict) else {"project_id": proj_id, "conversations": []}
-        else:
-            reg = {"project_id": proj_id, "conversations": []}
+        if not reg_path.is_file():
+            raise RuntimeError(
+                f"Lost reservation ownership for slot {slot!r} (reservation_token={tok!r})"
+                + (f" (conversation_id={cid_val!r})" if cid_val else "")
+                + f"; manifest file not found: {reg_path}"
+            )
+        loaded = json.loads(reg_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(loaded, dict):
+            raise RuntimeError(
+                f"Lost reservation ownership for slot {slot!r} (reservation_token={tok!r})"
+                + (f" (conversation_id={cid_val!r})" if cid_val else "")
+                + "; manifest root is not a JSON object."
+            )
+        reg = loaded
         if not reg.get("project_id") and proj_id:
             reg["project_id"] = proj_id
         convs = _safe_list(reg.get("conversations"))
-        updated_convs: list[dict[str, Any]] = []
+        updated_convs: list[Any] = []
         replaced = False
         for c in convs:
-            if not isinstance(c, dict):
-                continue
-            matches_tok = bool(tok) and str(c.get("reservation_token") or "").strip() == tok
-            matches_slot = (not tok) and c.get("slot") == slot
-            if matches_tok or matches_slot:
+            if (
+                isinstance(c, dict)
+                and str(c.get("status") or "").strip().lower() == "reserving"
+                and str(c.get("reservation_token") or "").strip() == tok
+            ):
                 if not replaced:
-                    updated_convs.append(rec)
+                    updated_convs.append(clean_rec)
                     replaced = True
                 continue
             updated_convs.append(c)
         if not replaced:
-            updated_convs.append(rec)
+            raise RuntimeError(
+                f"Lost reservation ownership for slot {slot!r} (reservation_token={tok!r})"
+                + (f" (conversation_id={cid_val!r})" if cid_val else "")
+                + "; refusing to append or overwrite newer manifest record."
+            )
         reg["conversations"] = updated_convs
         _atomic_write_json(reg_path, reg)
+
+
+def _scan_manifest_entries(
+    pruned_convs: list[dict[str, Any]],
+    *,
+    target_slot: str,
+    force_relaunch: bool,
+) -> tuple[list[tuple[str, str]], list[dict[str, Any]], list[int]]:
+    """Partition pruned manifest entries into skipped slots, active conflicts, and target indices."""
+    skipped_slots: list[tuple[str, str]] = []
+    active_existing: list[dict[str, Any]] = []
+    target_indices: list[int] = []
+    for idx, entry in enumerate(pruned_convs):
+        if not isinstance(entry, dict):
+            continue
+        slot_name = str(entry.get("slot") or "").strip()
+        status_l = str(entry.get("status") or "").strip().lower()
+        is_target = (not target_slot) or (slot_name == target_slot)
+        if is_target:
+            if status_l == "reserving":
+                raise ValueError(
+                    f"Slot {slot_name!r} already has an active pending reservation."
+                )
+            if entry.get("conversation_id") and not force_relaunch:
+                skipped_slots.append((slot_name, str(entry["conversation_id"])))
+                if status_l not in TERMINAL_SHIFT_STATUSES:
+                    active_existing.append(_expand_entry_ownership_for_conflict(entry))
+                continue
+            target_indices.append(idx)
+        else:
+            if status_l == "reserving":
+                active_existing.append(_expand_entry_ownership_for_conflict(entry))
+            elif bool(entry.get("conversation_id")) and status_l not in TERMINAL_SHIFT_STATUSES:
+                active_existing.append(_expand_entry_ownership_for_conflict(entry))
+    return skipped_slots, active_existing, target_indices
 
 
 def cmd_launch(args: argparse.Namespace) -> int:
@@ -1642,53 +1788,39 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
     skipped_slots: list[tuple[str, str]] = []
     prepared_lanes: list[dict[str, Any]] = []
+    proj_id = ""
+    # Cache external GH preflight results across bounded retries so we never call `gh` under lock.
+    verified_preflight: dict[str, dict[str, Any]] = {}
 
-    with _manifest_file_lock(spec_path):
-        manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
-        proj_id = resolve_project_id(args.project_id, manifest=manifest, cwd=resolved_cwd)
-        manifest["project_id"] = proj_id
-        now_dt = datetime.now(timezone.utc)
-        pruned_convs = _prune_expired_reservations(_safe_list(manifest.get("conversations")), now=now_dt)
+    for _attempt in range(3):
+        # Phase 1: read manifest snapshot without holding lock across external subprocesses.
+        snap_manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+        snap_proj_id = resolve_project_id(args.project_id, manifest=snap_manifest, cwd=resolved_cwd)
+        snap_now = datetime.now(timezone.utc)
+        snap_pruned = _prune_expired_reservations(_safe_list(snap_manifest.get("conversations")), now=snap_now)
+        _, _, snap_target_indices = _scan_manifest_entries(
+            snap_pruned,
+            target_slot=str(args.slot or ""),
+            force_relaunch=force_relaunch,
+        )
 
-        active_existing: list[dict[str, Any]] = []
-        target_indices: list[int] = []
-        for idx, entry in enumerate(pruned_convs):
-            if not isinstance(entry, dict):
-                continue
-            slot_name = str(entry.get("slot") or "").strip()
-            status_l = str(entry.get("status") or "").strip().lower()
-            is_target = (not args.slot) or (slot_name == args.slot)
-            if is_target:
-                if status_l == "reserving":
-                    raise ValueError(
-                        f"Slot {slot_name!r} already has an active pending reservation."
-                    )
-                if entry.get("conversation_id") and not force_relaunch:
-                    skipped_slots.append((slot_name, str(entry["conversation_id"])))
-                    if status_l not in TERMINAL_SHIFT_STATUSES:
-                        active_existing.append(dict(entry))
-                    continue
-                target_indices.append(idx)
-            else:
-                if status_l == "reserving":
-                    active_existing.append(dict(entry))
-                elif bool(entry.get("conversation_id")) and status_l not in TERMINAL_SHIFT_STATUSES:
-                    active_existing.append(dict(entry))
-                elif status_l not in INACTIVE_ENTRY_STATUSES:
-                    active_existing.append(dict(entry))
-
-        candidate_entries: list[dict[str, Any]] = []
-        for idx in target_indices:
-            entry = dict(pruned_convs[idx])
+        # Phase 2: prepare candidate metadata and run GitHub binding/fairness checks OUTSIDE manifest lock.
+        snap_parent_cid = str(
+            snap_manifest.get("parent_conversation_id") or snap_manifest.get("parent_cid") or ""
+        )
+        for idx in snap_target_indices:
+            entry = copy.deepcopy(snap_pruned[idx])
+            slot_name = str(entry["slot"])
             out_dir = pathlib.Path(entry["output_dir"])
             out_dir.mkdir(parents=True, exist_ok=True)
             entry["done_sentinel"] = str(entry.get("done_sentinel") or (out_dir / "DONE.json"))
             entry["deliverable_path"] = str(entry.get("deliverable_path") or (out_dir / "deliverable.md"))
-            brief_text = pathlib.Path(entry["brief_path"]).read_text(encoding="utf-8")
+            brief_path_str = str(entry["brief_path"])
+            brief_text = pathlib.Path(brief_path_str).read_text(encoding="utf-8")
 
             tags = list(entry.get("tags") or [])
             inferred_lvl, inferred_role = _infer_level_and_role(
-                slot=entry["slot"], tags=tags, title=entry.get("title", ""),
+                slot=slot_name, tags=tags, title=entry.get("title", ""),
             )
             raw_pcp_level = str(entry.get("level") or inferred_lvl)
             norm_bus_lvl = normalize_bus_level(raw_pcp_level)
@@ -1712,15 +1844,37 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 tags.append(pcp_role)
                 entry["tags"] = tags
 
-            parent_issue_val = str(entry.get("parent_issue") or manifest.get("parent_issue") or "").strip()
-            raw_epic = str(entry.get("epic_issue") or manifest.get("epic_issue") or "").strip()
+            parent_issue_val = str(entry.get("parent_issue") or snap_manifest.get("parent_issue") or "").strip()
+            raw_epic = str(entry.get("epic_issue") or snap_manifest.get("epic_issue") or "").strip()
             ticket_val = str(entry.get("ticket_issue") or "").strip()
             epic_val = raw_epic or parent_issue_val
             is_l3 = norm_bus_lvl == "l3"
-            explicit_no_gh = bool(args.no_gh_issue or entry.get("no_gh_issue") or manifest.get("no_gh_issue"))
+            explicit_no_gh = bool(args.no_gh_issue or entry.get("no_gh_issue") or snap_manifest.get("no_gh_issue"))
             no_gh = bool(explicit_no_gh or ((not is_l3) and parent_issue_val and not ticket_val))
+            allow_peer_takeover = bool(args.allow_peer_takeover or entry.get("allow_peer_takeover"))
 
-            if bool(entry.get("auto_role_layer") or manifest.get("auto_role_layer")):
+            gh_key = (pcp_level, epic_val, ticket_val, parent_issue_val, no_gh, allow_peer_takeover)
+            prev_pf = verified_preflight.get(slot_name)
+            if prev_pf is None or prev_pf["gh_key"] != gh_key:
+                _enforce_gh_issue_binding(
+                    slot=slot_name,
+                    level=pcp_level,
+                    epic_issue=epic_val,
+                    ticket_issue=ticket_val,
+                    parent_issue=parent_issue_val,
+                    no_gh_issue=no_gh,
+                    cwd=resolved_cwd,
+                )
+                _enforce_peer_swarm_fairness(
+                    slot=slot_name,
+                    level=pcp_level,
+                    ticket_issue=ticket_val,
+                    no_gh_issue=no_gh,
+                    allow_peer_takeover=allow_peer_takeover,
+                    cwd=resolved_cwd,
+                )
+
+            if bool(entry.get("auto_role_layer") or snap_manifest.get("auto_role_layer")):
                 brief_text = build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
 
             resolved_model = route_model_for_role(
@@ -1731,34 +1885,12 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 cwd=resolved_cwd,
             )
             entry["model"] = resolved_model
-            _enforce_gh_issue_binding(
-                slot=entry["slot"],
-                level=pcp_level,
-                epic_issue=epic_val,
-                ticket_issue=ticket_val,
-                parent_issue=parent_issue_val,
-                no_gh_issue=no_gh,
-                cwd=resolved_cwd,
-            )
-            _enforce_peer_swarm_fairness(
-                slot=entry["slot"],
-                level=pcp_level,
-                ticket_issue=ticket_val,
-                no_gh_issue=no_gh,
-                allow_peer_takeover=bool(args.allow_peer_takeover or entry.get("allow_peer_takeover")),
-                cwd=resolved_cwd,
-            )
 
-            cand_entry = dict(entry)
-            cand_entry["status"] = "reserving"
-            if ticket_val:
-                cand_entry["ticket_issue"] = ticket_val
-            candidate_entries.append(cand_entry)
-
-            prepared_lanes.append({
-                "idx": idx,
+            verified_preflight[slot_name] = {
+                "gh_key": gh_key,
                 "entry": entry,
                 "out_dir": out_dir,
+                "brief_path": brief_path_str,
                 "brief_text": brief_text,
                 "tags": tags,
                 "norm_bus_lvl": norm_bus_lvl,
@@ -1770,48 +1902,136 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 "ticket_val": ticket_val,
                 "no_gh": no_gh,
                 "resolved_model": resolved_model,
-                "manifest_parent_cid": str(
-                    manifest.get("parent_conversation_id") or manifest.get("parent_cid") or ""
-                ),
-            })
+                "manifest_parent_cid": snap_parent_cid,
+            }
 
-        _validate_reservation_conflicts(
-            active_existing,
-            candidate_entries,
-            allow_overlap=allow_overlap,
-            reject_same_slot=False,
-            now=now_dt,
-        )
+        # Phase 3: short critical section — reload latest manifest, fresh now_dt, prune, re-validate, reserve.
+        needs_retry = False
+        with _manifest_file_lock(spec_path):
+            manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+            proj_id = resolve_project_id(args.project_id, manifest=manifest, cwd=resolved_cwd) if not snap_proj_id else (
+                str(manifest.get("project_id") or "").strip() or snap_proj_id
+            )
+            if args.project_id:
+                proj_id = snap_proj_id
+            manifest["project_id"] = proj_id
+            now_dt = datetime.now(timezone.utc)
+            pruned_convs = _prune_expired_reservations(_safe_list(manifest.get("conversations")), now=now_dt)
 
-        topology_warnings = evaluate_manifest_topology({
-            "epic_issue": manifest.get("epic_issue", ""),
-            "parent_issue": manifest.get("parent_issue", ""),
-            "conversations": active_existing + candidate_entries,
-        })
-        if topology_warnings:
-            print(json.dumps({"topology_warnings": topology_warnings}), file=sys.stderr, flush=True)
-            if strict_topology:
-                return 2
+            skipped_slots, active_existing, target_indices = _scan_manifest_entries(
+                pruned_convs,
+                target_slot=str(args.slot or ""),
+                force_relaunch=force_relaunch,
+            )
 
-        if not prepared_lanes:
-            for slot_name, cid_val in skipped_slots:
-                print(f"[skip] {slot_name} already active -> {cid_val}", flush=True)
-            print(f"[done] launched=0 manifest={spec_path}", flush=True)
-            return 0
+            candidate_entries: list[dict[str, Any]] = []
+            prepared_lanes = []
+            for idx in target_indices:
+                live_entry = pruned_convs[idx]
+                slot_name = str(live_entry["slot"])
+                tags = list(live_entry.get("tags") or [])
+                inferred_lvl, inferred_role = _infer_level_and_role(
+                    slot=slot_name, tags=tags, title=live_entry.get("title", ""),
+                )
+                raw_pcp_level = str(live_entry.get("level") or inferred_lvl)
+                norm_bus_lvl = normalize_bus_level(raw_pcp_level)
+                pcp_level = _format_level_display(norm_bus_lvl)
+                if live_entry.get("sniper") and not live_entry.get("level"):
+                    norm_bus_lvl = "l2"
+                    pcp_level = "L2"
+                parent_issue_val = str(live_entry.get("parent_issue") or manifest.get("parent_issue") or "").strip()
+                raw_epic = str(live_entry.get("epic_issue") or manifest.get("epic_issue") or "").strip()
+                ticket_val = str(live_entry.get("ticket_issue") or "").strip()
+                epic_val = raw_epic or parent_issue_val
+                is_l3 = norm_bus_lvl == "l3"
+                explicit_no_gh = bool(args.no_gh_issue or live_entry.get("no_gh_issue") or manifest.get("no_gh_issue"))
+                no_gh = bool(explicit_no_gh or ((not is_l3) and parent_issue_val and not ticket_val))
+                allow_peer_takeover = bool(args.allow_peer_takeover or live_entry.get("allow_peer_takeover"))
+                live_gh_key = (pcp_level, epic_val, ticket_val, parent_issue_val, no_gh, allow_peer_takeover)
 
-        # Persist pending reservations atomically in original manifest order before releasing lock.
-        reserved_convs = list(pruned_convs)
-        for lane in prepared_lanes:
-            res_rec = _make_reservation_record(
-                slot=lane["entry"]["slot"],
-                owned_globs=list(lane["entry"].get("owned_globs") or []),
-                ticket_issue=lane["ticket_val"],
+                pf = verified_preflight.get(slot_name)
+                if pf is None or pf["gh_key"] != live_gh_key or pf["brief_path"] != str(live_entry.get("brief_path") or ""):
+                    needs_retry = True
+                    break
+
+                # Build fresh entry from latest live_entry merged with validated preflight fields.
+                entry = copy.deepcopy(live_entry)
+                pf_entry = pf["entry"]
+                for k in ("done_sentinel", "deliverable_path", "tags", "sniper_files", "owned_globs", "model"):
+                    if k in pf_entry:
+                        entry[k] = copy.deepcopy(pf_entry[k])
+
+                cand_entry = dict(entry)
+                cand_entry["status"] = "reserving"
+                if pf["ticket_val"]:
+                    cand_entry["ticket_issue"] = pf["ticket_val"]
+                candidate_entries.append(cand_entry)
+
+                prepared_lanes.append({
+                    "idx": idx,
+                    "original_entry": copy.deepcopy(live_entry),
+                    "entry": entry,
+                    "out_dir": pf["out_dir"],
+                    "brief_text": pf["brief_text"],
+                    "tags": list(pf["tags"]),
+                    "norm_bus_lvl": pf["norm_bus_lvl"],
+                    "pcp_level": pf["pcp_level"],
+                    "pcp_role": pf["pcp_role"],
+                    "pcp_engine_role": pf["pcp_engine_role"],
+                    "parent_issue_val": pf["parent_issue_val"],
+                    "epic_val": pf["epic_val"],
+                    "ticket_val": pf["ticket_val"],
+                    "no_gh": pf["no_gh"],
+                    "resolved_model": pf["resolved_model"],
+                    "manifest_parent_cid": str(
+                        manifest.get("parent_conversation_id") or manifest.get("parent_cid") or ""
+                    ),
+                })
+
+            if needs_retry:
+                continue
+
+            _validate_reservation_conflicts(
+                active_existing,
+                candidate_entries,
+                allow_overlap=allow_overlap,
+                reject_same_slot=False,
                 now=now_dt,
             )
-            lane["reservation_token"] = res_rec["reservation_token"]
-            reserved_convs[lane["idx"]] = res_rec
-        manifest["conversations"] = reserved_convs
-        _atomic_write_json(spec_path, manifest)
+
+            topology_warnings = evaluate_manifest_topology({
+                "epic_issue": manifest.get("epic_issue", ""),
+                "parent_issue": manifest.get("parent_issue", ""),
+                "conversations": active_existing + candidate_entries,
+            })
+            if topology_warnings:
+                print(json.dumps({"topology_warnings": topology_warnings}), file=sys.stderr, flush=True)
+                if strict_topology:
+                    return 2
+
+            if not prepared_lanes:
+                for slot_name, cid_val in skipped_slots:
+                    print(f"[skip] {slot_name} already active -> {cid_val}", flush=True)
+                print(f"[done] launched=0 manifest={spec_path}", flush=True)
+                return 0
+
+            # Persist pending reservations atomically in original manifest order before releasing lock.
+            reserved_convs = list(pruned_convs)
+            for lane in prepared_lanes:
+                res_rec = _make_reservation_record(
+                    slot=lane["entry"]["slot"],
+                    owned_globs=list(lane["entry"].get("owned_globs") or []),
+                    ticket_issue=lane["ticket_val"],
+                    now=now_dt,
+                    base_entry=lane["original_entry"],
+                )
+                lane["reservation_token"] = res_rec["reservation_token"]
+                reserved_convs[lane["idx"]] = res_rec
+            manifest["conversations"] = reserved_convs
+            _atomic_write_json(spec_path, manifest)
+            break
+    else:
+        raise RuntimeError(f"Manifest {spec_path} changed concurrently during launch preflight; aborting.")
 
     for slot_name, cid_val in skipped_slots:
         print(f"[skip] {slot_name} already active -> {cid_val}", flush=True)
@@ -1841,76 +2061,63 @@ def cmd_launch(args: argparse.Namespace) -> int:
         except BaseException as exc:
             return lane, None, "", exc
 
-    results_by_idx: dict[int, tuple[dict[str, Any], dict[str, Any] | None, str, BaseException | None]] = {}
+    succeeded: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+    failures: list[tuple[str, BaseException]] = []
+
+    # Immediately persist each completed lane's conversation_id (or restore failed reservation)
+    # in-place by reservation_token as soon as its RPC finishes, preserving manifest order.
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         futures = [executor.submit(_run_lane_rpc, lane) for lane in prepared_lanes]
         for fut in concurrent.futures.as_completed(futures):
-            res = fut.result()
-            results_by_idx[res[0]["idx"]] = res
+            lane, conv, used_model, exc = fut.result()
+            tok = lane["reservation_token"]
+            entry = lane["entry"]
+            if exc is not None or conv is None:
+                _remove_reservation_by_token_locked(spec_path, tok)
+                failures.append((entry["slot"], exc or RuntimeError(f"Launch failed for {entry['slot']}")))
+                continue
 
-    succeeded: list[tuple[dict[str, Any], dict[str, Any], str]] = []
-    succeeded_by_tok: dict[str, dict[str, Any]] = {}
-    failed_tokens: set[str] = set()
-    failures: list[tuple[str, BaseException]] = []
+            cid = str(conv["id"])
+            pcp_parent = str(
+                entry.get("parent_conversation_id")
+                or entry.get("parent_cid")
+                or cli_parent_cid
+                or lane["manifest_parent_cid"]
+                or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+            )
+            entry = _strip_reservation_metadata(entry)
+            for stale_key in ("pcp_card_path", "pcp_card_indices", "pcp_card_error"):
+                entry.pop(stale_key, None)
+            entry["conversation_id"] = cid
+            entry["effective_model_arg"] = used_model
+            entry["launch_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            entry["status"] = "launched"
+            if lane["ticket_val"]:
+                entry["ticket_issue"] = lane["ticket_val"]
+            if pcp_parent:
+                entry["parent_conversation_id"] = pcp_parent
+            if lane["parent_issue_val"]:
+                entry["parent_issue"] = lane["parent_issue_val"]
+            if lane["no_gh"]:
+                entry["no_gh_issue"] = True
+            lane["entry"] = entry
+            lane["pcp_parent"] = pcp_parent
 
-    for lane in prepared_lanes:
-        _, conv, used_model, exc = results_by_idx[lane["idx"]]
-        tok = lane["reservation_token"]
-        entry = lane["entry"]
-        if exc is not None or conv is None:
-            failed_tokens.add(tok)
-            failures.append((entry["slot"], exc or RuntimeError(f"Launch failed for {entry['slot']}")))
-            continue
+            try:
+                _commit_reservation_record_locked(
+                    spec_path,
+                    proj_id=proj_id,
+                    slot=entry["slot"],
+                    reservation_token=tok,
+                    rec=entry,
+                )
+            except BaseException as commit_exc:
+                failures.append((entry["slot"], commit_exc))
+                continue
 
-        cid = str(conv["id"])
-        pcp_parent = str(
-            entry.get("parent_conversation_id")
-            or entry.get("parent_cid")
-            or cli_parent_cid
-            or lane["manifest_parent_cid"]
-            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
-        )
-        entry["conversation_id"] = cid
-        entry["effective_model_arg"] = used_model
-        entry["launch_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        entry["status"] = "launched"
-        if lane["ticket_val"]:
-            entry["ticket_issue"] = lane["ticket_val"]
-        if pcp_parent:
-            entry["parent_conversation_id"] = pcp_parent
-        if lane["parent_issue_val"]:
-            entry["parent_issue"] = lane["parent_issue_val"]
-        if lane["no_gh"]:
-            entry["no_gh_issue"] = True
-        lane["pcp_parent"] = pcp_parent
-        succeeded_by_tok[tok] = entry
-        succeeded.append((lane, conv, used_model))
+            succeeded.append((lane, conv, used_model))
 
-    # Atomically commit succeeded records and drop failed reservations, preserving deterministic order.
-    with _manifest_file_lock(spec_path):
-        latest_manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
-        if not isinstance(latest_manifest, dict):
-            latest_manifest = {"project_id": proj_id, "conversations": []}
-        if not latest_manifest.get("project_id") and proj_id:
-            latest_manifest["project_id"] = proj_id
-        committed_convs: list[Any] = []
-        committed_toks: set[str] = set()
-        for c in _safe_list(latest_manifest.get("conversations")):
-            if isinstance(c, dict) and str(c.get("status") or "").strip().lower() == "reserving":
-                c_tok = str(c.get("reservation_token") or "").strip()
-                if c_tok in succeeded_by_tok:
-                    committed_convs.append(succeeded_by_tok[c_tok])
-                    committed_toks.add(c_tok)
-                    continue
-                if c_tok in failed_tokens:
-                    continue
-            committed_convs.append(c)
-        for tok, rec in succeeded_by_tok.items():
-            if tok not in committed_toks:
-                committed_convs.append(rec)
-        latest_manifest["conversations"] = committed_convs
-        _atomic_write_json(spec_path, latest_manifest)
-
+    succeeded.sort(key=lambda item: item[0]["idx"])
     launched = 0
     for lane, conv, used_model in succeeded:
         entry = lane["entry"]
@@ -1925,61 +2132,88 @@ def cmd_launch(args: argparse.Namespace) -> int:
         parent_issue_val = lane["parent_issue_val"]
         no_gh = lane["no_gh"]
 
-        card_out = out_dir / "pcp_card.json"
-        card_obj, written_cards = pcp_engine.mint_shift_card(
-            conversation_id=cid,
-            level=pcp_level,
-            role=pcp_engine_role,
-            slot=entry["slot"],
-            title=entry["title"],
-            parent_conversation_id=pcp_parent,
-            workspace_root=args.repo_root or None,
-            brief_file=str(pathlib.Path(entry["brief_path"]).resolve()),
-            child_manifest=str(entry.get("child_manifest") or ""),
-            deliverable_path=entry["deliverable_path"],
-            done_sentinel=entry["done_sentinel"],
-            handoff_file=str(entry.get("handoff_file") or ""),
-            epic_issue=lane["epic_val"],
-            ticket_issue=lane["ticket_val"],
-            custom_layers=list(entry.get("custom_layers") or []),
-            custom_pins=list(entry.get("pcp_pins") or []),
-            output_card=card_out,
-            shifts_dir=args.shifts_dir or None,
-            strict_index=True,
-        )
-        written_cards = _index_shift_card_to_central_dir(
-            card_obj,
-            written_cards,
-            ws_root=resolved_cwd,
-            explicit_shifts_dir=str(args.shifts_dir or ""),
-        )
-        card_extra: dict[str, Any] = {
-            "model": used_model or resolved_model,
-            "requested_model": resolved_model,
-            "effective_model_arg": used_model,
-            "launch_utc": entry["launch_utc"],
-        }
-        if pcp_engine.normalize_level(pcp_level) != norm_bus_lvl:
-            card_extra["level"] = pcp_level
-        if pcp_role != pcp_engine_role:
-            card_extra["composable_role"] = pcp_role
-        if parent_issue_val:
-            card_extra["parent_issue"] = parent_issue_val
-        if no_gh:
-            card_extra["no_gh_issue"] = True
-        _patch_written_shift_cards(written_cards, card_extra)
-
         entry["pcp_level"] = pcp_level
         entry["pcp_role"] = pcp_role
         if pcp_role != pcp_engine_role:
             entry["composable_role"] = pcp_role
-        entry["pcp_card_path"] = str(card_out)
-        entry["pcp_card_indices"] = [str(p) for p in written_cards]
 
-        launched += 1
-        _update_manifest_record_locked(spec_path, proj_id=proj_id, slot=entry["slot"], rec=entry)
-        run_state = _safe_dict(conv.get("state")).get("runState", "UNKNOWN")
-        print(f"[launched] {entry['slot']} | id={cid} | model={used_model} | pcp={pcp_level}/{pcp_role} | runState={run_state}", flush=True)
+        try:
+            card_out = out_dir / "pcp_card.json"
+            card_obj, written_cards = pcp_engine.mint_shift_card(
+                conversation_id=cid,
+                level=pcp_level,
+                role=pcp_engine_role,
+                slot=entry["slot"],
+                title=entry["title"],
+                parent_conversation_id=pcp_parent,
+                workspace_root=args.repo_root or None,
+                brief_file=str(pathlib.Path(entry["brief_path"]).resolve()),
+                child_manifest=str(entry.get("child_manifest") or ""),
+                deliverable_path=entry["deliverable_path"],
+                done_sentinel=entry["done_sentinel"],
+                handoff_file=str(entry.get("handoff_file") or ""),
+                epic_issue=lane["epic_val"],
+                ticket_issue=lane["ticket_val"],
+                custom_layers=list(entry.get("custom_layers") or []),
+                custom_pins=list(entry.get("pcp_pins") or []),
+                output_card=card_out,
+                shifts_dir=args.shifts_dir or None,
+                strict_index=True,
+            )
+            written_cards = _index_shift_card_to_central_dir(
+                card_obj,
+                written_cards,
+                ws_root=resolved_cwd,
+                explicit_shifts_dir=str(args.shifts_dir or ""),
+            )
+            card_extra: dict[str, Any] = {
+                "model": used_model or resolved_model,
+                "requested_model": resolved_model,
+                "effective_model_arg": used_model,
+                "launch_utc": entry["launch_utc"],
+            }
+            if pcp_engine.normalize_level(pcp_level) != norm_bus_lvl:
+                card_extra["level"] = pcp_level
+            if pcp_role != pcp_engine_role:
+                card_extra["composable_role"] = pcp_role
+            if parent_issue_val:
+                card_extra["parent_issue"] = parent_issue_val
+            if no_gh:
+                card_extra["no_gh_issue"] = True
+            _patch_written_shift_cards(written_cards, card_extra)
+
+            entry.pop("pcp_card_error", None)
+            entry["pcp_card_path"] = str(card_out)
+            entry["pcp_card_indices"] = [str(p) for p in written_cards]
+
+            _update_manifest_record_locked(
+                spec_path,
+                proj_id=proj_id,
+                slot=entry["slot"],
+                rec=entry,
+                conversation_id=cid,
+                require_match=True,
+            )
+            launched += 1
+            run_state = _safe_dict(conv.get("state")).get("runState", "UNKNOWN")
+            print(
+                f"[launched] {entry['slot']} | id={cid} | model={used_model} | pcp={pcp_level}/{pcp_role} | runState={run_state}",
+                flush=True,
+            )
+        except Exception as card_exc:
+            entry["pcp_card_error"] = str(card_exc)
+            try:
+                _update_manifest_record_locked(
+                    spec_path,
+                    proj_id=proj_id,
+                    slot=entry["slot"],
+                    rec=entry,
+                    conversation_id=cid,
+                    require_match=True,
+                )
+            except Exception:
+                pass
+            failures.append((entry["slot"], RuntimeError(f"Shift card failed for {entry['slot']} (id={cid}): {card_exc}")))
 
     if failures:
         if len(failures) == 1:
@@ -2214,7 +2448,14 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     rec["pcp_card_path"] = str(card_out)
     rec["pcp_card_indices"] = [str(p) for p in written_cards]
     if reg_path is not None:
-        _update_manifest_record_locked(reg_path, proj_id=proj_id, slot=args.slot, rec=rec)
+        _update_manifest_record_locked(
+            reg_path,
+            proj_id=proj_id,
+            slot=args.slot,
+            rec=rec,
+            conversation_id=cid,
+            require_match=True,
+        )
 
     print(json.dumps(rec), flush=True)
     return 0

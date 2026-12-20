@@ -650,8 +650,20 @@ def test_batch_launch_partial_failure_cleans_failed_and_persists_succeeded(
 
     data = _read_registry(manifest_path)
     convs = data["conversations"]
-    assert [c["slot"] for c in convs] == ["ok-0", "ok-2"]
-    assert all(c["status"] == "launched" and c["conversation_id"].startswith("cid-ok-") for c in convs)
+    assert [c["slot"] for c in convs] == ["ok-0", "bad-1", "ok-2"]
+    by_slot = {c["slot"]: c for c in convs}
+    for ok_slot in ("ok-0", "ok-2"):
+        assert by_slot[ok_slot]["status"] == "launched"
+        assert by_slot[ok_slot]["conversation_id"].startswith("cid-ok-")
+        assert "_reserved_previous_entry" not in by_slot[ok_slot]
+        assert "reservation_token" not in by_slot[ok_slot]
+    bad = by_slot["bad-1"]
+    assert bad.get("status") != "reserving"
+    assert not bad.get("conversation_id")
+    assert "_reserved_previous_entry" not in bad
+    assert "reservation_token" not in bad
+    assert bad["owned_globs"] == ["b/*.py"]
+    assert bad["brief_path"]
 
 
 @pytest.mark.parametrize("conflict_kind", ["glob_overlap", "duplicate_ticket", "active_reserving"])
@@ -832,3 +844,557 @@ def test_cmd_board_places_epic_and_mega_epic_under_active_epics_not_ready_queue(
     assert "#1 Standard Epic" not in ready_section
     assert "#2 Mega Epic" not in ready_section
     assert "#3 Normal Feature" in ready_section
+
+
+# ---------------------------------------------------------------------------
+# 6. Pass-1 Astra regression tests (5 P1s + 2 P2s in scripts/org_bus.py)
+# ---------------------------------------------------------------------------
+
+
+def test_commit_reservation_rejects_lost_token_without_appending_or_overwriting(
+    tmp_path: Path,
+) -> None:
+    reg_path = tmp_path / "registry.json"
+    newer_owner = {
+        "slot": "slot-shared",
+        "conversation_id": "cid-newer",
+        "status": "launched",
+        "owned_globs": ["src/a.py"],
+    }
+    reg_path.write_text(
+        json.dumps({"project_id": "proj-test", "conversations": [newer_owner]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="slot-shared") as exc_info:
+        org_bus._commit_reservation_record_locked(
+            reg_path,
+            proj_id="proj-test",
+            slot="slot-shared",
+            reservation_token="lost-tok-xyz",
+            rec={
+                "slot": "slot-shared",
+                "conversation_id": "cid-stale",
+                "status": "launched",
+            },
+        )
+    msg = str(exc_info.value)
+    assert "lost-tok-xyz" in msg
+    assert "cid-stale" in msg
+
+    data = _read_registry(reg_path)
+    assert data["conversations"] == [newer_owner]
+
+
+def test_update_manifest_record_locked_matches_by_conversation_id_not_slot(
+    tmp_path: Path,
+) -> None:
+    reg_path = tmp_path / "registry.json"
+    newer_owner = {
+        "slot": "slot-shared",
+        "conversation_id": "cid-newer",
+        "status": "launched",
+        "pcp_card_path": "/cards/newer.json",
+    }
+    reg_path.write_text(
+        json.dumps({"project_id": "proj-test", "conversations": [newer_owner]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="cid-stale"):
+        org_bus._update_manifest_record_locked(
+            reg_path,
+            proj_id="proj-test",
+            slot="slot-shared",
+            rec={
+                "slot": "slot-shared",
+                "conversation_id": "cid-stale",
+                "status": "launched",
+                "pcp_card_path": "/cards/stale.json",
+            },
+            conversation_id="cid-stale",
+            require_match=True,
+        )
+
+    data = _read_registry(reg_path)
+    assert data["conversations"] == [newer_owner]
+
+
+def test_batch_launch_rejects_stale_reservation_token_without_overwriting_newer_owner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+    manifest_path = _make_batch_manifest(
+        tmp_path,
+        [{"slot": "contested", "owned_globs": ["src/contested.py"]}],
+    )
+    mint_calls: list[str] = []
+    orig_mint = pcp_engine.mint_shift_card
+
+    def _spy_mint(**kw: Any) -> tuple[dict[str, Any], list[Path]]:
+        mint_calls.append(kw["conversation_id"])
+        return orig_mint(**kw)
+
+    monkeypatch.setattr(pcp_engine, "mint_shift_card", _spy_mint)
+
+    def _fake_rpc(**kw: Any) -> tuple[dict[str, Any], str]:
+        if kw["title"] == "Batch contested":
+            # Simulate batch reservation expiring and a newer launch-one taking over the slot.
+            data = _read_registry(manifest_path)
+            past = (datetime.now(timezone.utc) - timedelta(seconds=org_bus.RESERVATION_TTL_SECONDS + 10)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            data["conversations"][0]["reserve_utc"] = past
+            data["conversations"][0]["reserve_expires_utc"] = past
+            manifest_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+            l1_args = _make_launch_one_args(
+                tmp_path,
+                slot="contested",
+                reg_path=manifest_path,
+                owned_globs=["src/contested.py"],
+                no_gh_issue=True,
+            )
+            assert org_bus.cmd_launch_one(l1_args) == 0
+            return {"id": "cid-stale-batch", "state": {"runState": "RUNNING"}}, "test-model-low"
+        return {"id": "cid-newer-launch-one", "state": {"runState": "RUNNING"}}, "test-model-low"
+
+    monkeypatch.setattr(org_bus, "create_full_conversation", _fake_rpc)
+
+    with pytest.raises(RuntimeError, match="contested") as exc_info:
+        org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path))
+    assert "cid-stale-batch" in str(exc_info.value)
+
+    data = _read_registry(manifest_path)
+    launched_recs = [c for c in data["conversations"] if c.get("conversation_id")]
+    assert len(launched_recs) == 1
+    assert launched_recs[0]["conversation_id"] == "cid-newer-launch-one"
+    assert launched_recs[0]["status"] == "launched"
+    assert all(c.get("conversation_id") != "cid-stale-batch" for c in data["conversations"])
+    assert mint_calls == ["cid-newer-launch-one"]
+
+
+def test_batch_force_relaunch_preserves_fields_during_reservation_and_restores_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+    orig_wt = str(tmp_path / "wt_existing")
+    manifest_path = _make_batch_manifest(
+        tmp_path,
+        [
+            {
+                "slot": "relaunch-me",
+                "conversation_id": "cid-old",
+                "status": "launched",
+                "branch": "feat/keep-me",
+                "worktree_path": orig_wt,
+                "owned_globs": ["src/keep.py"],
+                "launch_utc": "2026-12-01T00:00:00Z",
+            }
+        ],
+    )
+    observed_during_rpc: dict[str, Any] = {}
+
+    def _failing_rpc(**kw: Any) -> tuple[dict[str, Any], str]:
+        snap = _read_registry(manifest_path)["conversations"][0]
+        branches, paths = org_bus._extract_active_from_manifest(str(manifest_path))
+        observed_during_rpc["snap"] = snap
+        observed_during_rpc["branches"] = branches
+        observed_during_rpc["paths"] = paths
+        raise RuntimeError("relaunch rpc boom")
+
+    monkeypatch.setattr(org_bus, "create_full_conversation", _failing_rpc)
+
+    with pytest.raises(RuntimeError, match="relaunch rpc boom"):
+        org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path, force_relaunch=True))
+
+    snap = observed_during_rpc["snap"]
+    assert snap["status"] == "reserving"
+    assert snap["branch"] == "feat/keep-me"
+    assert snap["worktree_path"] == orig_wt
+    assert snap["brief_path"]
+    assert snap["output_dir"]
+    assert snap["title"] == "Batch relaunch-me"
+    assert snap["owned_globs"] == ["src/keep.py"]
+    assert isinstance(snap.get("_reserved_previous_entry"), dict)
+    assert snap["_reserved_previous_entry"]["conversation_id"] == "cid-old"
+    assert "feat/keep-me" in observed_during_rpc["branches"]
+    assert orig_wt in observed_during_rpc["paths"]
+
+    restored = _read_registry(manifest_path)["conversations"]
+    assert len(restored) == 1
+    rec = restored[0]
+    assert rec["conversation_id"] == "cid-old"
+    assert rec["status"] == "launched"
+    assert rec["branch"] == "feat/keep-me"
+    assert rec["worktree_path"] == orig_wt
+    assert rec["launch_utc"] == "2026-12-01T00:00:00Z"
+    assert "_reserved_previous_entry" not in rec
+    assert "reservation_token" not in rec
+
+
+def test_batch_force_relaunch_success_strips_reserved_previous_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+    manifest_path = _make_batch_manifest(
+        tmp_path,
+        [
+            {
+                "slot": "relaunch-ok",
+                "conversation_id": "cid-old",
+                "status": "launched",
+                "branch": "feat/keep-me",
+                "worktree_path": str(tmp_path / "wt_ok"),
+                "owned_globs": ["src/ok.py"],
+                "pcp_card_error": "stale error from previous launch",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        org_bus,
+        "create_full_conversation",
+        lambda **kw: ({"id": "cid-new", "state": {"runState": "RUNNING"}}, "test-model-low"),
+    )
+
+    assert org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path, force_relaunch=True)) == 0
+    rec = _read_registry(manifest_path)["conversations"][0]
+    assert rec["conversation_id"] == "cid-new"
+    assert rec["status"] == "launched"
+    assert rec["branch"] == "feat/keep-me"
+    assert "_reserved_previous_entry" not in rec
+    assert "reservation_token" not in rec
+    assert "reserve_utc" not in rec
+    assert "reserve_expires_utc" not in rec
+    assert "pcp_card_error" not in rec
+
+
+def test_prune_expired_reservations_restores_reserved_previous_entry() -> None:
+    old_ts = (datetime.now(timezone.utc) - timedelta(seconds=org_bus.RESERVATION_TTL_SECONDS + 30)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    prev = {
+        "slot": "s1",
+        "conversation_id": "cid-orig",
+        "status": "launched",
+        "branch": "feat/orig",
+        "worktree_path": "/wt/orig",
+    }
+    expired = {
+        "slot": "s1",
+        "status": "reserving",
+        "reserve_utc": old_ts,
+        "reserve_expires_utc": old_ts,
+        "reservation_token": "tok-exp",
+        "_reserved_previous_entry": prev,
+    }
+    expired_new = {
+        "slot": "s2",
+        "status": "reserving",
+        "reserve_utc": old_ts,
+        "reserve_expires_utc": old_ts,
+        "reservation_token": "tok-exp-new",
+    }
+
+    pruned = org_bus._prune_expired_reservations([expired, expired_new])
+    assert pruned == [prev]
+
+
+def test_batch_launch_persists_each_cid_immediately_on_completion_and_preserves_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+    manifest_path = _make_batch_manifest(
+        tmp_path,
+        [
+            {"slot": "lane-0", "owned_globs": ["a/*.py"]},
+            {"slot": "lane-1", "owned_globs": ["b/*.py"]},
+        ],
+    )
+    lane0_observed_lane1_cid: list[str] = []
+    lane1_done = threading.Event()
+
+    def _fake_rpc(**kw: Any) -> tuple[dict[str, Any], str]:
+        if kw["title"] == "Batch lane-1":
+            return {"id": "cid-lane-1", "state": {"runState": "RUNNING"}}, "test-model-low"
+        # Wait briefly until lane-1's committed CID is visible on disk before lane-0 finishes.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            convs = _read_registry(manifest_path)["conversations"]
+            by_slot = {c["slot"]: c for c in convs}
+            if by_slot["lane-1"].get("conversation_id") == "cid-lane-1":
+                lane0_observed_lane1_cid.append(by_slot["lane-1"]["conversation_id"])
+                assert by_slot["lane-0"]["status"] == "reserving"
+                lane1_done.set()
+                break
+            time.sleep(0.01)
+        assert lane1_done.is_set(), "lane-1 CID was NOT persisted before lane-0 completed!"
+        return {"id": "cid-lane-0", "state": {"runState": "RUNNING"}}, "test-model-low"
+
+    monkeypatch.setattr(org_bus, "create_full_conversation", _fake_rpc)
+
+    assert org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path)) == 0
+    assert lane0_observed_lane1_cid == ["cid-lane-1"]
+
+    convs = _read_registry(manifest_path)["conversations"]
+    assert [c["slot"] for c in convs] == ["lane-0", "lane-1"]
+    assert [c["conversation_id"] for c in convs] == ["cid-lane-0", "cid-lane-1"]
+
+
+def test_batch_launch_isolates_shift_card_failures_across_siblings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+    manifest_path = _make_batch_manifest(
+        tmp_path,
+        [
+            {"slot": "card-fail", "owned_globs": ["a/*.py"]},
+            {"slot": "card-ok", "owned_globs": ["b/*.py"]},
+        ],
+    )
+    orig_mint = pcp_engine.mint_shift_card
+    attempted: list[str] = []
+
+    def _flaky_mint(**kw: Any) -> tuple[dict[str, Any], list[Path]]:
+        attempted.append(kw["slot"])
+        if kw["slot"] == "card-fail":
+            raise RuntimeError("mint exploded for card-fail")
+        return orig_mint(**kw)
+
+    monkeypatch.setattr(pcp_engine, "mint_shift_card", _flaky_mint)
+    monkeypatch.setattr(
+        org_bus,
+        "create_full_conversation",
+        lambda **kw: ({"id": f"cid-{kw['title'].split()[-1]}", "state": {"runState": "RUNNING"}}, "test-model-low"),
+    )
+
+    with pytest.raises(RuntimeError, match="mint exploded for card-fail"):
+        org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path))
+
+    assert attempted == ["card-fail", "card-ok"]
+    by_slot = {c["slot"]: c for c in _read_registry(manifest_path)["conversations"]}
+    assert by_slot["card-fail"]["conversation_id"] == "cid-card-fail"
+    assert by_slot["card-fail"]["status"] == "launched"
+    assert "mint exploded for card-fail" in by_slot["card-fail"]["pcp_card_error"]
+    assert "pcp_card_path" not in by_slot["card-fail"]
+
+    assert by_slot["card-ok"]["conversation_id"] == "cid-card-ok"
+    assert by_slot["card-ok"]["status"] == "launched"
+    assert by_slot["card-ok"]["pcp_card_path"].endswith("pcp_card.json")
+    assert by_slot["card-ok"]["pcp_card_indices"]
+    assert "pcp_card_error" not in by_slot["card-ok"]
+
+
+def test_batch_launch_multiple_shift_card_failures_raise_combined_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+    manifest_path = _make_batch_manifest(
+        tmp_path,
+        [
+            {"slot": "cf-0", "owned_globs": ["a/*.py"]},
+            {"slot": "cf-1", "owned_globs": ["b/*.py"]},
+        ],
+    )
+
+    def _always_fail_mint(**kw: Any) -> tuple[dict[str, Any], list[Path]]:
+        raise RuntimeError(f"boom {kw['slot']}")
+
+    monkeypatch.setattr(pcp_engine, "mint_shift_card", _always_fail_mint)
+    monkeypatch.setattr(
+        org_bus,
+        "create_full_conversation",
+        lambda **kw: ({"id": f"cid-{kw['title'].split()[-1]}", "state": {"runState": "RUNNING"}}, "test-model-low"),
+    )
+
+    with pytest.raises(RuntimeError, match=r"cf-0.*cf-1"):
+        org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path))
+
+    by_slot = {c["slot"]: c for c in _read_registry(manifest_path)["conversations"]}
+    assert "boom cf-0" in by_slot["cf-0"]["pcp_card_error"]
+    assert "boom cf-1" in by_slot["cf-1"]["pcp_card_error"]
+
+
+def test_batch_launch_active_sniper_files_block_overlapping_lane(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+    manifest_path = _make_batch_manifest(
+        tmp_path,
+        [
+            {
+                "slot": "active-sniper",
+                "conversation_id": "cid-sniper",
+                "status": "launched",
+                "sniper": True,
+                "sniper_files": ["src/x.py"],
+            },
+            {
+                "slot": "collider",
+                "owned_globs": ["src/x.py"],
+            },
+        ],
+    )
+    rpc_calls = 0
+
+    def _no_rpc(**kw: Any) -> tuple[dict[str, Any], str]:
+        nonlocal rpc_calls
+        rpc_calls += 1
+        return {"id": "should-not-run"}, "test-model-low"
+
+    monkeypatch.setattr(org_bus, "create_full_conversation", _no_rpc)
+
+    with pytest.raises(ValueError, match="src/x.py"):
+        org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path, slot="collider"))
+    assert rpc_calls == 0
+
+
+def test_launch_one_active_sniper_files_block_overlapping_lane(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+    reg_path = tmp_path / "registry.json"
+    reg_path.write_text(
+        json.dumps(
+            {
+                "project_id": "proj-test",
+                "conversations": [
+                    {
+                        "slot": "active-sniper",
+                        "conversation_id": "cid-sniper",
+                        "status": "launched",
+                        "sniper": True,
+                        "sniper_files": ["src/x.py"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        org_bus,
+        "create_full_conversation",
+        lambda **kw: ({"id": "should-not-run"}, "test-model-low"),
+    )
+
+    args = _make_launch_one_args(
+        tmp_path,
+        slot="collider-one",
+        reg_path=reg_path,
+        owned_globs=["src/x.py"],
+        no_gh_issue=True,
+    )
+    with pytest.raises(ValueError, match="src/x.py"):
+        org_bus.cmd_launch_one(args)
+
+
+def test_batch_launch_excludes_done_and_unlaunched_planned_entries_from_conflicts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+    manifest_path = _make_batch_manifest(
+        tmp_path,
+        [
+            {
+                "slot": "finished-done",
+                "conversation_id": "cid-done",
+                "status": "done",
+                "ticket_issue": "777",
+                "owned_globs": ["src/shared.py"],
+            },
+            {
+                "slot": "unlaunched-planned",
+                "status": "planned",
+                "ticket_issue": "777",
+                "owned_globs": ["src/shared.py"],
+            },
+            {
+                "slot": "unlaunched-blank",
+                "owned_globs": ["src/shared.py"],
+            },
+            {
+                "slot": "target-b",
+                "ticket_issue": "777",
+                "owned_globs": ["src/shared.py"],
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        org_bus,
+        "create_full_conversation",
+        lambda **kw: ({"id": "cid-target-b", "state": {"runState": "RUNNING"}}, "test-model-low"),
+    )
+
+    assert org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path, slot="target-b")) == 0
+    by_slot = {c["slot"]: c for c in _read_registry(manifest_path)["conversations"]}
+    assert by_slot["target-b"]["conversation_id"] == "cid-target-b"
+    assert by_slot["target-b"]["status"] == "launched"
+    assert by_slot["finished-done"]["status"] == "done"
+    assert by_slot["unlaunched-planned"]["status"] == "planned"
+
+
+def test_batch_launch_runs_gh_fairness_checks_outside_manifest_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_launch_side_effects(monkeypatch, tmp_path)
+    manifest_path = _make_batch_manifest(
+        tmp_path,
+        [{"slot": "gh-lane", "owned_globs": ["src/gh.py"], "ticket_issue": "888", "no_gh_issue": False}],
+    )
+    lock_free_checks: dict[str, bool] = {}
+    gh_finished_at: list[datetime] = []
+
+    def _assert_lock_free(label: str) -> None:
+        acquired = False
+        err: list[BaseException] = []
+
+        def _probe() -> None:
+            nonlocal acquired
+            try:
+                with org_bus._manifest_file_lock(manifest_path, timeout=1.0):
+                    acquired = True
+            except BaseException as exc:  # noqa: BLE001
+                err.append(exc)
+
+        t = threading.Thread(target=_probe)
+        t.start()
+        t.join(timeout=2.0)
+        assert not err, f"{label} held manifest lock: {err}"
+        lock_free_checks[label] = acquired
+
+    def _binding_spy(**kw: Any) -> None:
+        _assert_lock_free("binding")
+
+    def _fairness_spy(**kw: Any) -> None:
+        _assert_lock_free("fairness")
+        time.sleep(1.1)
+        gh_finished_at.append(datetime.now(timezone.utc).replace(microsecond=0))
+
+    monkeypatch.setattr(org_bus, "_enforce_gh_issue_binding", _binding_spy)
+    monkeypatch.setattr(org_bus, "_enforce_peer_swarm_fairness", _fairness_spy)
+
+    observed_reserve_utc: list[str] = []
+
+    def _rpc_spy(**kw: Any) -> tuple[dict[str, Any], str]:
+        rec = _read_registry(manifest_path)["conversations"][0]
+        observed_reserve_utc.append(str(rec.get("reserve_utc") or ""))
+        return {"id": "cid-gh-lane", "state": {"runState": "RUNNING"}}, "test-model-low"
+
+    monkeypatch.setattr(org_bus, "create_full_conversation", _rpc_spy)
+
+    assert org_bus.cmd_launch(_make_batch_args(tmp_path, manifest_path, no_gh_issue=False)) == 0
+    assert lock_free_checks == {"binding": True, "fairness": True}
+    assert observed_reserve_utc and gh_finished_at
+    reserve_dt = org_bus._parse_reservation_utc(observed_reserve_utc[0])
+    assert reserve_dt is not None
+    assert reserve_dt >= gh_finished_at[0]

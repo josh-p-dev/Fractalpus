@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+import fnmatch
 import json
 import math
 from pathlib import Path
@@ -24,6 +25,18 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import jev_adapter  # noqa: E402
 
 DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
+
+VALID_EFFORT_TIERS: tuple[str, ...] = ("skip", "low", "medium", "high", "xhigh")
+CONCRETE_CODEX_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+EFFORT_RANK: dict[str, int] = {"skip": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
+RISK_GLOBS: tuple[str, ...] = ("hooks/**", "*secret*", "*auth*", "scripts/org_bus*.py", "crates/**/arbiter.rs")
+MECHANICAL_GLOBS: tuple[str, ...] = ("docs/**", "assets/*.svg", "README.md", "*.md")
+_GEAR_MAX_EFFORT: dict[str, str] = {
+    "eco": "medium",
+    "cruise": "high",
+    "high": "xhigh",
+    "overdrive": "xhigh",
+}
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:api_key|private_key|secret_key|password|token)\s*[:=]\s*['\"][^'\"]{8,}['\"]", re.IGNORECASE),
@@ -328,6 +341,272 @@ def evaluate_pr_gate(
         "verdicts": verdicts,
         "needs_astra_sniper": verdicts["needs_astra_sniper"] >= 0.70,
         "has_secret_or_leak": verdicts["has_secret_or_leak"] >= 0.70,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2b. Proportional Astra Effort Router
+# ---------------------------------------------------------------------------
+
+
+def _normalize_posix_path(path: str | Path) -> str:
+    """Normalize a file path to forward-slash POSIX form without leading ``./``."""
+    return str(path).replace("\\", "/").lstrip("./")
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Translate a POSIX glob pattern supporting ``**`` into a compiled regex."""
+    i = 0
+    n = len(pattern)
+    parts: list[str] = ["^"]
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    parts.append("(?:.*/)?")
+                    i += 3
+                    continue
+                if i > 0 and pattern[i - 1] == "/":
+                    # Replace trailing slash already added so ``hooks/**`` matches ``hooks`` or ``hooks/...``
+                    if parts and parts[-1] == "/":
+                        parts[-1] = "(?:/.*)?"
+                    else:
+                        parts.append(".*")
+                    i += 2
+                    continue
+                parts.append(".*")
+                i += 2
+                continue
+            parts.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts), re.IGNORECASE)
+
+
+def match_glob(path: str, pattern: str) -> bool:
+    """Match a POSIX path against a glob pattern supporting ``**`` and basename wildcards."""
+    norm_path = _normalize_posix_path(path).lower()
+    norm_pat = _normalize_posix_path(pattern).lower()
+    if not norm_pat:
+        return False
+    if "/" not in norm_pat and "**" not in norm_pat:
+        return fnmatch.fnmatchcase(norm_path, norm_pat)
+    return _glob_to_regex(norm_pat).match(norm_path) is not None
+
+
+def _count_diff_loc(diff_text: str) -> int:
+    """Count added/removed content lines in a unified diff (excluding file headers)."""
+    return sum(
+        1
+        for line in diff_text.splitlines()
+        if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
+    )
+
+
+def _resolve_active_gear_safe(
+    *,
+    active_gear: str | None = None,
+    cfg: Mapping[str, Any] | None = None,
+    cwd: str | Path | None = None,
+) -> str:
+    """Resolve active org gear read-only from ``gear_shifting``, falling back to ``cruise``."""
+    if active_gear is not None and str(active_gear).strip():
+        return str(active_gear).strip().lower()
+    try:
+        import gear_shifting  # type: ignore[import-not-found]
+
+        if cfg is None:
+            import config_loader  # type: ignore[import-not-found]
+
+            cfg_dict = config_loader.load_config(Path(cwd) if cwd else Path.cwd())
+        else:
+            cfg_dict = dict(cfg)
+        resolved = gear_shifting.resolve_gear(cfg_dict)
+        gear_val = str(resolved.get("gear") or "cruise").strip().lower()
+        return gear_val or "cruise"
+    except Exception:
+        return "cruise"
+
+
+def _append_routing_ledger_record(
+    ledger_path: str | Path | None,
+    record: Mapping[str, Any],
+) -> bool:
+    """Append a compact routing receipt JSONL line; safe no-op on ``OSError``."""
+    if ledger_path is None:
+        return False
+    target = Path(ledger_path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(dict(record), allow_nan=False, sort_keys=True) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def resolve_proportional_sniper_effort(
+    *,
+    files: Sequence[str],
+    diff_text: str = "",
+    issue_contract: str = "",
+    pass_index: int = 1,
+    deterministic_green: bool = False,
+    p0_rewrite: bool = False,
+    active_gear: str | None = None,
+    cfg: Mapping[str, Any] | None = None,
+    cwd: str | Path | None = None,
+    live: bool = False,
+    transport: Callable[..., Any] | None = None,
+    model: str = jev_adapter.DEFAULT_MODEL,
+    base_url: str = jev_adapter.DEFAULT_BASE_URL,
+    ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
+    force_effort: str | None = None,
+) -> dict[str, Any]:
+    """Resolve proportional Codex effort for Astra peer_sniper from 5 System-1 signals.
+
+    Signals:
+      1. Jev calibrated PR-gate verdicts (``needs_astra_sniper``, ``has_secret_or_leak``,
+         ``slop_or_bloat_score``) plus uncertainty band ``[0.35, 0.65]``.
+      2. Blast radius & path class (``diff_loc``, ``file_count``, ``risk_hit``, ``mechanical_only``).
+      3. Audit pass marginal-return decay (``pass_index >= 2``) and ``force_effort`` override.
+      4. Pass 1 base effort tier mapping + read-only active org gear clamp.
+      5. Compact routing ledger JSONL receipt (safe no-op on ``OSError``).
+    """
+    if force_effort is not None and force_effort not in CONCRETE_CODEX_EFFORTS:
+        raise ValueError(
+            f"Invalid force_effort {force_effort!r}; expected one of {CONCRETE_CODEX_EFFORTS}."
+        )
+
+    gear = _resolve_active_gear_safe(active_gear=active_gear, cfg=cfg, cwd=cwd)
+    norm_files = [_normalize_posix_path(f) for f in files if str(f).strip()]
+    file_count = len(norm_files)
+    diff_loc = _count_diff_loc(diff_text)
+    risk_hit = any(match_glob(p, g) for p in norm_files for g in RISK_GLOBS)
+    mechanical_only = bool(norm_files) and not risk_hit and all(
+        any(match_glob(p, g) for g in MECHANICAL_GLOBS) for p in norm_files
+    )
+
+    pr_result = evaluate_pr_gate(
+        files=norm_files,
+        diff_text=diff_text,
+        issue_contract=issue_contract,
+        live=live,
+        transport=transport,
+        model=model,
+        base_url=base_url,
+    )
+    verdicts = dict(pr_result.get("verdicts") or {})
+    needs_astra = float(verdicts.get("needs_astra_sniper", 0.0))
+    has_secret = float(verdicts.get("has_secret_or_leak", 0.0))
+    slop_score = float(verdicts.get("slop_or_bloat_score", 0.0))
+    uncertain_band = 0.35 <= needs_astra <= 0.65
+
+    forced = False
+    clamped_by_gear = False
+
+    if force_effort is not None:
+        base_effort = force_effort
+        effort = force_effort
+        should_invoke = True
+        forced = True
+        reason = "force_effort_override"
+    elif pass_index >= 2 and deterministic_green and not p0_rewrite:
+        base_effort = "skip"
+        effort = "skip"
+        should_invoke = False
+        reason = "pass_decay_deterministic_green"
+    else:
+        if pass_index == 1 and (
+            has_secret >= 0.70 or (needs_astra >= 0.90 and gear in {"high", "overdrive"})
+        ):
+            base_effort = "xhigh"
+            reason = "pass1_xhigh_risk"
+        elif (
+            0.75 <= needs_astra < 0.90
+            or risk_hit
+            or (needs_astra >= 0.90 and gear not in {"high", "overdrive"})
+        ):
+            base_effort = "high"
+            reason = "pass1_high_risk"
+        elif mechanical_only and needs_astra < 0.30 and has_secret < 0.15:
+            base_effort = "skip"
+            reason = "mechanical_only_low_risk"
+        elif (
+            0.50 <= needs_astra < 0.75
+            or (needs_astra < 0.50 and diff_loc > 80)
+            or (uncertain_band and (slop_score >= 2.0 or file_count > 3))
+        ):
+            base_effort = "medium"
+            reason = "pass1_medium_scope"
+        else:
+            base_effort = "low"
+            reason = "pass1_low_default"
+
+        effort = base_effort
+        if pass_index >= 2 and p0_rewrite:
+            cap = "medium" if has_secret >= 0.70 else "low"
+            if EFFORT_RANK[effort] > EFFORT_RANK[cap]:
+                effort = cap
+            if effort == "skip":
+                effort = cap
+            reason = "pass_decay_p0_rewrite_cap"
+
+        max_effort = _GEAR_MAX_EFFORT.get(gear, "high")
+        if EFFORT_RANK[effort] > EFFORT_RANK[max_effort]:
+            effort = max_effort
+            clamped_by_gear = True
+
+        should_invoke = True if (pass_index >= 2 and p0_rewrite) else (effort != "skip")
+
+    ledger_record: dict[str, Any] = {
+        "record_type": "astra_effort_route",
+        "timestamp": _utc_now_iso(),
+        "effort": effort,
+        "base_effort": base_effort,
+        "should_invoke": should_invoke,
+        "active_gear": gear,
+        "clamped_by_gear": clamped_by_gear,
+        "pass_index": pass_index,
+        "deterministic_green": bool(deterministic_green),
+        "p0_rewrite": bool(p0_rewrite),
+        "forced": forced,
+        "reason": reason,
+        "diff_loc": diff_loc,
+        "file_count": file_count,
+        "jev_status": pr_result.get("jev_status", "unavailable"),
+        "verdicts": verdicts,
+    }
+    ledger_written = _append_routing_ledger_record(ledger_path, ledger_record)
+
+    return {
+        "effort": effort,
+        "base_effort": base_effort,
+        "should_invoke": should_invoke,
+        "active_gear": gear,
+        "clamped_by_gear": clamped_by_gear,
+        "pass_index": pass_index,
+        "deterministic_green": bool(deterministic_green),
+        "p0_rewrite": bool(p0_rewrite),
+        "forced": forced,
+        "reason": reason,
+        "uncertain_band": uncertain_band,
+        "risk_hit": risk_hit,
+        "mechanical_only": mechanical_only,
+        "diff_loc": diff_loc,
+        "file_count": file_count,
+        "jev_status": pr_result.get("jev_status", "unavailable"),
+        "jev_invoked": bool(pr_result.get("jev_invoked", False)),
+        "state_digest": pr_result.get("state_digest", ""),
+        "verdicts": verdicts,
+        "ledger_written": ledger_written,
     }
 
 

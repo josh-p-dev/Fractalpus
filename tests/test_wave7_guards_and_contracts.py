@@ -273,10 +273,20 @@ class TestStrictL2Tiers:
         repo = _mk_repo(tmp_path, topology={"l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 0})
         art = tmp_path / "art0"
         res = _edit(repo, "L2", "src/a.py", artifactDirectoryPath=str(art), sniper=True)
-        assert res["decision"] == "deny"
-        assert "l2_direct_edit_soft_limit=0" in res["reason"]
-        assert "fractalpus bus launch-one --level L3" in res["reason"]
-        assert not (art / "scratch" / ".topology_l2_state.json").exists() or _state(art)["edited_files"] == []
+        assert res == {"decision": "allow"}
+
+        hook_res = _edit(repo, "L2", "hooks/x.py", artifactDirectoryPath=str(art), sniper=True)
+        assert hook_res["decision"] == "deny"
+
+        art_nonsniper = tmp_path / "art0_nonsniper"
+        nonsniper_res = _edit(repo, "L2", "src/b.py", artifactDirectoryPath=str(art_nonsniper))
+        assert nonsniper_res["decision"] == "deny"
+        assert "l2_direct_edit_soft_limit=0" in nonsniper_res["reason"]
+        assert "fractalpus bus launch-one --level L3" in nonsniper_res["reason"]
+        assert (
+            not (art_nonsniper / "scratch" / ".topology_l2_state.json").exists()
+            or _state(art_nonsniper)["edited_files"] == []
+        )
 
     def test_soft_limit_zero_blocks_even_after_delegation(self, tmp_path: Path) -> None:
         repo = _mk_repo(tmp_path, topology={"l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 0})
@@ -290,13 +300,22 @@ class TestStrictL2Tiers:
 
     def test_soft_limit_zero_subprocess_e2e(self, tmp_path: Path) -> None:
         repo = _mk_repo(tmp_path, topology={"l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 0})
-        res = _sub(
+        allow_res = _sub(
             "fractal_topology_guard.py",
             {"cwd": str(repo), "level": "L2", "artifactDirectoryPath": str(tmp_path / "e2e_art"), "sniper": True,
              "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "a.py")}}},
             cwd=repo,
         )
-        assert res["decision"] == "deny"
+        assert allow_res["decision"] == "allow"
+
+        deny_res = _sub(
+            "fractal_topology_guard.py",
+            {"cwd": str(repo), "level": "L2", "artifactDirectoryPath": str(tmp_path / "e2e_art_nonsniper"),
+             "toolCall": {"name": "edit_file", "args": {"Path": str(repo / "src" / "b.py")}}},
+            cwd=repo,
+        )
+        assert deny_res["decision"] == "deny"
+        assert "l2_direct_edit_soft_limit=0" in deny_res["reason"]
 
     def test_soft_limit_zero_still_allows_coordinator_paths(self, tmp_path: Path) -> None:
         repo = _mk_repo(tmp_path, topology={"l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 0})

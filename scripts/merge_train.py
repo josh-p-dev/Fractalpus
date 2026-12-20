@@ -18,14 +18,18 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import importlib
 import json
 import os
+import re
 import secrets
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,12 +41,25 @@ HIGH_RISK_EXACT_FILES: frozenset[str] = frozenset({
     "scripts/org_bus.py",
     "scripts/config_loader.py",
     "scripts/pcp_engine.py",
+    "scripts/invoke_astra_portable.py",
+    "scripts/merge_train.py",
+    "scripts/rsi_propose.py",
     "contract.sha256",
     "pyproject.toml",
 })
 HIGH_RISK_PREFIXES: tuple[str, ...] = (
     "hooks/",
 )
+
+_DEFAULT_GEAR_RANKS: dict[str, int] = {
+    "eco": 10,
+    "cruise": 20,
+    "high": 30,
+    "overdrive": 40,
+}
+_AUTO_ON_GEARS: frozenset[str] = frozenset({"high", "overdrive", "full-effort"})
+_DEFAULT_ASTRA_MODEL = "gpt-6.3-astra"
+_DEFAULT_ASTRA_EFFORT = "xhigh"
 
 _EXCLUDED_WALK_DIRS: frozenset[str] = frozenset({
     ".git",
@@ -137,6 +154,8 @@ class EvalResult:
     ref_name: str = ""
     worktree_path: str = ""
     crosscheck_result: dict[str, Any] = field(default_factory=dict)
+    astra_audit_result: dict[str, Any] = field(default_factory=dict)
+    jev_pr_risk_result: dict[str, Any] | None = None
 
 
 def _utc_now_iso() -> str:
@@ -188,6 +207,87 @@ def _run_git(
     return proc
 
 
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate a process and all descendants in its process group."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def _run_cmd_with_pg_kill(
+    cmd: str | Sequence[str],
+    *,
+    cwd: Path,
+    timeout: int = 300,
+    extra_env: dict[str, str] | None = None,
+    shell: bool = True,
+    tail_output: bool = True,
+) -> tuple[int, str, str]:
+    """Run a command in its own process group and kill the entire tree on timeout."""
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "shell": shell,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        if tail_output:
+            return proc.returncode, _tail(out), _tail(err)
+        return proc.returncode, out or "", err or ""
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        try:
+            out, err = proc.communicate(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            out, err = "", ""
+        out_s = out.decode("utf-8", errors="replace") if isinstance(out, bytes) else (out or "")
+        err_s = err.decode("utf-8", errors="replace") if isinstance(err, bytes) else (err or "")
+        suffix = f"\n[merge_train] command timed out after {timeout}s"
+        if tail_output:
+            return 124, _tail(out_s), _tail(err_s + suffix)
+        return 124, out_s, err_s + suffix
+
+
 def _run_shell_cmd(
     cmd: str,
     *,
@@ -195,28 +295,7 @@ def _run_shell_cmd(
     timeout: int = 300,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
-    env = os.environ.copy()
-    if extra_env:
-        env.update(extra_env)
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            shell=True,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            env=env,
-            check=False,
-        )
-        return proc.returncode, _tail(proc.stdout), _tail(proc.stderr)
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        suffix = f"\n[merge_train] command timed out after {timeout}s"
-        return 124, _tail(out), _tail(err + suffix)
+    return _run_cmd_with_pg_kill(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env, shell=True, tail_output=True)
 
 
 def _safe_unparse(node: ast.AST | None) -> str | None:
@@ -684,27 +763,49 @@ def _default_worktree_root(repo_root: Path) -> Path:
     return Path(tempfile.gettempdir()) / "fractalpus-merge-train-wt"
 
 
+def _inner_astra_timeout(outer_timeout: int) -> int:
+    if outer_timeout > 10:
+        return outer_timeout - 5
+    if outer_timeout > 1:
+        return outer_timeout - 1
+    return 1
+
+
 def _build_default_astra_cmd(
     *,
     wt_path: Path,
     repo_root: Path,
     high_risk_files: Sequence[str],
     base: str,
+    effort: str = _DEFAULT_ASTRA_EFFORT,
+    meta_path: Path | None = None,
+    out_path: Path | None = None,
+    timeout: int = 300,
+    prompt_override: str | None = None,
 ) -> str:
-    script = wt_path / "scripts" / "invoke_astra_portable.py"
-    if not script.is_file():
-        script = repo_root / "scripts" / "invoke_astra_portable.py"
-    files_str = ", ".join(high_risk_files)
-    prompt = (
+    # P0 F-01: ALWAYS invoke the trusted host repo_root script, never the untrusted wt_path copy.
+    script = repo_root / "scripts" / "invoke_astra_portable.py"
+    files_str = ", ".join(high_risk_files) if high_risk_files else "(all changed files)"
+    prompt = prompt_override or (
         f"Audit high-risk merge train changes against {base} in files: {files_str}. "
         "Report any P0/P1 security, safety-rail, or orchestration regressions."
     )
-    return _cmd_from_argv([
+    argv: list[str] = [
         sys.executable, "-B", str(script),
         "--mode", "audit",
         "--cwd", str(wt_path),
+        "--policy-root", str(repo_root),
+        "--effort", effort,
+    ]
+    if meta_path is not None:
+        argv.extend(["--meta-json", str(meta_path)])
+    if out_path is not None:
+        argv.extend(["-o", str(out_path)])
+    argv.extend([
+        "--timeout", str(timeout),
         "--prompt", prompt,
     ])
+    return _cmd_from_argv(argv)
 
 
 def _extract_conflict_files(wt_path: Path) -> list[str]:
@@ -832,6 +933,229 @@ def _run_behavioral_crosscheck(
     return out
 
 
+def _iter_config_paths(repo_root: Path) -> list[Path]:
+    return [
+        repo_root / ".ops" / "fractalpus.json",
+        repo_root / "fractalpus.config.json",
+        Path.home() / ".config" / "fractalpus" / "config.json",
+    ]
+
+
+def _load_raw_json_config(path: Path) -> dict[str, Any]:
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _resolve_active_gear(repo_root: Path) -> tuple[str, int]:
+    """Resolve active gear (name, rank) cleanly without raising KeyError."""
+    gear_name: str | None = None
+    gears_map: dict[str, Any] = {}
+    gs_module: Any = None
+    try:
+        gs_module = importlib.import_module("gear_shifting")
+    except Exception:
+        gs_module = None
+
+    try:
+        config_loader = importlib.import_module("config_loader")
+        cfg = config_loader.load_config(cwd=repo_root) if hasattr(config_loader, "load_config") else {}
+        if isinstance(cfg, dict):
+            if isinstance(cfg.get("gears"), dict):
+                gears_map.update(cfg["gears"])
+            gs = cfg.get("gear_state")
+            if isinstance(gs, dict):
+                active = gs.get("active_gear")
+                if isinstance(active, str) and active.strip():
+                    gear_name = active.strip().lower()
+                elif gs_module is not None and hasattr(gs_module, "resolve_gear"):
+                    resolved = gs_module.resolve_gear(cfg)
+                    if isinstance(resolved, dict):
+                        rg = resolved.get("gear")
+                        if isinstance(rg, str) and rg.strip():
+                            gear_name = rg.strip().lower()
+                if not gear_name:
+                    for key in ("active_gear", "default", "current"):
+                        val = gs.get(key)
+                        if isinstance(val, str) and val.strip():
+                            gear_name = val.strip().lower()
+                            break
+    except Exception:
+        pass
+
+    if not gear_name:
+        for cfg_path in _iter_config_paths(repo_root):
+            raw = _load_raw_json_config(cfg_path)
+            if not raw:
+                continue
+            if isinstance(raw.get("gears"), dict):
+                for k, v in raw["gears"].items():
+                    gears_map.setdefault(k, v)
+            gs = raw.get("gear_state")
+            if isinstance(gs, dict):
+                for key in ("active_gear", "default", "current"):
+                    val = gs.get(key)
+                    if isinstance(val, str) and val.strip():
+                        gear_name = val.strip().lower()
+                        break
+            if gear_name:
+                break
+
+    if not gear_name:
+        return ("cruise", _DEFAULT_GEAR_RANKS["cruise"])
+
+    # Determine rank safely.
+    rank: int | None = None
+    entry = gears_map.get(gear_name)
+    if isinstance(entry, dict) and isinstance(entry.get("rank"), int) and not isinstance(entry.get("rank"), bool):
+        rank = entry["rank"]
+    if rank is None and gs_module is not None:
+        default_ranks = getattr(gs_module, "DEFAULT_GEAR_RANKS", None)
+        if isinstance(default_ranks, dict) and isinstance(default_ranks.get(gear_name), int):
+            rank = default_ranks[gear_name]
+    if rank is None and gear_name in _DEFAULT_GEAR_RANKS:
+        rank = _DEFAULT_GEAR_RANKS[gear_name]
+    if rank is None:
+        custom_default = getattr(gs_module, "CUSTOM_GEAR_DEFAULT_RANK", 50) if gs_module is not None else 50
+        rank = custom_default if isinstance(custom_default, int) else 50
+    return (gear_name, rank)
+
+
+def _resolve_astra_policy(
+    repo_root: Path,
+    astra_audit: bool,
+    astra_policy: str | None,
+) -> dict[str, Any]:
+    gear_name, gear_rank = _resolve_active_gear(repo_root)
+    auto_on = (gear_name in _AUTO_ON_GEARS) or (gear_rank >= 30)
+    if astra_policy == "off":
+        return {
+            "enabled": False,
+            "auto_on_gear": gear_name if auto_on else None,
+            "policy": "off",
+            "reason": "policy_off",
+            "gear_name": gear_name,
+            "gear_rank": gear_rank,
+        }
+    if astra_audit or auto_on:
+        effective_policy = astra_policy if astra_policy is not None else ("gate" if auto_on else "warn")
+        return {
+            "enabled": True,
+            "auto_on_gear": gear_name if auto_on else None,
+            "policy": effective_policy,
+            "reason": "auto_on_gear" if (auto_on and not astra_audit) else "explicit_flag",
+            "gear_name": gear_name,
+            "gear_rank": gear_rank,
+        }
+    return {
+        "enabled": False,
+        "auto_on_gear": None,
+        "policy": astra_policy or "off",
+        "reason": "gear_below_threshold" if astra_policy is not None else "disabled",
+        "gear_name": gear_name,
+        "gear_rank": gear_rank,
+    }
+
+
+def _default_astra_audit_result(
+    *,
+    enabled: bool = False,
+    auto_on_gear: str | None = None,
+    policy: str = "off",
+    model: str = _DEFAULT_ASTRA_MODEL,
+    effort: str = _DEFAULT_ASTRA_EFFORT,
+    passes_used: int = 0,
+    pass_cap: int = 1,
+    dedup_key: str | None = None,
+    exit_code: int | None = None,
+    elapsed_s: float = 0.0,
+    severity_counts: dict[str, int] | None = None,
+    verdict: str = "skipped",
+    would_block: bool = False,
+    reason: str = "disabled",
+    output_sha256: str | None = None,
+    session_id: str | None = None,
+    stubbed: bool = False,
+) -> dict[str, Any]:
+    counts = dict(severity_counts) if severity_counts is not None else {"P0": 0, "P1": 0, "P2": 0, "P3": 0}
+    return {
+        "enabled": enabled,
+        "auto_on_gear": auto_on_gear,
+        "policy": policy,
+        "model": model,
+        "effort": effort,
+        "passes_used": passes_used,
+        "pass_cap": pass_cap,
+        "dedup_key": dedup_key,
+        "exit_code": exit_code,
+        "elapsed_s": elapsed_s,
+        "severity_counts": counts,
+        "verdict": verdict,
+        "would_block": would_block,
+        "reason": reason,
+        "output_sha256": output_sha256,
+        "session_id": session_id,
+        "stubbed": stubbed,
+    }
+
+
+def _resolve_jev_hook_flags(repo_root: Path, hook_names: Sequence[str]) -> dict[str, bool]:
+    """Resolve jev.live_hooks flags from config_loader + raw JSON precedence fallback."""
+    resolved: dict[str, bool] = {}
+    enabled_seen = False
+    used_merged_jev = False
+    try:
+        config_loader = importlib.import_module("config_loader")
+        jev_cfg: Any = None
+        if hasattr(config_loader, "resolve_jev_config"):
+            jev_cfg = config_loader.resolve_jev_config(cwd=repo_root)
+        else:
+            cfg = config_loader.load_config(cwd=repo_root)
+            if isinstance(cfg, dict) and isinstance(cfg.get("jev"), dict):
+                jev_cfg = cfg["jev"]
+        if isinstance(jev_cfg, dict) and jev_cfg:
+            used_merged_jev = True
+            if "enabled" in jev_cfg:
+                enabled_seen = True
+                if jev_cfg["enabled"] is not True:
+                    return {name: False for name in hook_names}
+            live_hooks = jev_cfg.get("live_hooks")
+            if isinstance(live_hooks, dict):
+                for name in hook_names:
+                    if name in live_hooks:
+                        resolved[name] = (live_hooks[name] is True)
+    except Exception:
+        pass
+
+    if not used_merged_jev:
+        # Fallback raw JSON files in precedence order (higher precedence wins, incl. explicit False).
+        for cfg_path in _iter_config_paths(repo_root):
+            if all(name in resolved for name in hook_names) and enabled_seen:
+                break
+            raw = _load_raw_json_config(cfg_path)
+            jev_raw = raw.get("jev")
+            if not isinstance(jev_raw, dict):
+                continue
+            if not enabled_seen and "enabled" in jev_raw:
+                enabled_seen = True
+                if jev_raw["enabled"] is not True:
+                    return {name: False for name in hook_names}
+            live_hooks = jev_raw.get("live_hooks")
+            if isinstance(live_hooks, dict):
+                for name in hook_names:
+                    if name not in resolved and name in live_hooks:
+                        resolved[name] = (live_hooks[name] is True)
+
+    for name in hook_names:
+        resolved.setdefault(name, False)
+    return resolved
+
+
 def _maybe_run_jev_pr_gate_advisory(
     *,
     repo_root: Path,
@@ -839,18 +1163,14 @@ def _maybe_run_jev_pr_gate_advisory(
     branches: Sequence[str],
     high_risk_files: Sequence[str],
     risk_score: int,
+    touched_files: Sequence[str] | None = None,
+    diff_text: str = "",
+    issue_contract: str = "",
 ) -> dict[str, Any] | None:
-    """Strictly fail-open, config-gated advisory Jev PR gate hook (W105-J)."""
+    """Strictly fail-open (except TypeError), config-gated advisory Jev PR gate hook (W105-J)."""
     try:
-        config_loader = importlib.import_module("config_loader")
-
-        if hasattr(config_loader, "resolve_jev_config"):
-            jev_cfg = config_loader.resolve_jev_config(cwd=repo_root)
-            enabled = bool(jev_cfg.get("live_hooks", {}).get("merge_train_pr_gate", False))
-        else:
-            cfg = config_loader.load_config(cwd=repo_root)
-            enabled = bool(cfg.get("jev", {}).get("live_hooks", {}).get("merge_train_pr_gate", False))
-        if not enabled:
+        flags = _resolve_jev_hook_flags(repo_root, ("pr_risk", "merge_train_pr_gate"))
+        if not (flags.get("pr_risk", False) or flags.get("merge_train_pr_gate", False)):
             return None
 
         jev_adapter = importlib.import_module("jev_adapter")
@@ -862,15 +1182,227 @@ def _maybe_run_jev_pr_gate_advisory(
 
         jev_gates = importlib.import_module("jev_gates")
 
+        files_arg = list(touched_files) if touched_files else list(high_risk_files)
+        bounded_diff = (diff_text or "")[:8000]
+        contract = issue_contract or (
+            f"merge_train base={base} branches={','.join(branches)} risk_score={risk_score}"
+        )
         return jev_gates.evaluate_pr_gate(
-            base=base,
-            branches=list(branches),
-            high_risk_files=list(high_risk_files),
-            risk_score=risk_score,
+            files=files_arg,
+            diff_text=bounded_diff,
+            issue_contract=contract,
             live=True,
         )
+    except TypeError:
+        raise
     except Exception:
         return None
+
+
+def _run_jev_pr_risk_prescreen(
+    *,
+    repo_root: Path,
+    touched_files: Sequence[str],
+    diff_text: str = "",
+    issue_contract: str = "",
+    existing_advisory: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """System-1 Jev pr_risk pre-screen before System-2 Astra (fail-open to Astra)."""
+    flags = _resolve_jev_hook_flags(repo_root, ("pr_risk", "merge_train_pr_gate"))
+    if not (flags.get("pr_risk", False) or flags.get("merge_train_pr_gate", False)):
+        return None
+    if existing_advisory is not None:
+        return existing_advisory
+    try:
+        jev_adapter = importlib.import_module("jev_adapter")
+        if hasattr(jev_adapter, "is_configured") and not jev_adapter.is_configured():
+            return {"status": "unavailable", "enabled": True, "reason": "unconfigured"}
+        jev_gates = importlib.import_module("jev_gates")
+        res = jev_gates.evaluate_pr_gate(
+            files=list(touched_files),
+            diff_text=diff_text,
+            issue_contract=issue_contract,
+            live=True,
+        )
+        return res if isinstance(res, dict) else {"status": "ok", "raw_result": res}
+    except Exception as exc:
+        return {"status": "unavailable", "enabled": True, "reason": str(exc) or type(exc).__name__}
+
+
+_SEV_KV_RE = re.compile(r"\b(P[0-3])\s*[:=]\s*(\d+)\b", re.IGNORECASE)
+_SEV_TAG_RE = re.compile(r"(?:\[(P[0-3])\]|\*\*(P[0-3])\*\*|Severity:\s*(P[0-3])\b)", re.IGNORECASE)
+_FAIL_VERDICTS = frozenset({"fail", "failed", "blocked", "block", "error", "reject", "rejected"})
+_CLEAN_VERDICTS = frozenset({"pass", "passed", "ok", "clean", "approve", "approved", "warn", "warning"})
+_FAIL_STATUSES = frozenset({"fail", "failed", "error", "timeout", "blocked"})
+_FAIL_TEXT_RE = re.compile(
+    r"\b(?:verdict\s*[:=]\s*(?:fail|failed|blocked|block|error|reject|rejected)|status\s*[:=]\s*(?:fail|failed|error|timeout|blocked))\b",
+    re.IGNORECASE,
+)
+_CLEAN_TEXT_RE = re.compile(
+    r"\b(?:verdict\s*[:=]\s*pass|no\s+(?:P0/?P1\s+)?findings?|no\s+issues?\s+found|clean)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_astra_output(raw_text: str, rc: int) -> dict[str, Any]:
+    """Fail-closed parser for System-2 Astra audit output (F-09)."""
+    zero_counts = {"P0": 0, "P1": 0, "P2": 0, "P3": 0}
+    if rc == 124:
+        return {"ok": False, "reason": "timeout", "severity_counts": zero_counts}
+    if rc != 0:
+        return {"ok": False, "reason": f"exit_{rc}", "severity_counts": zero_counts}
+
+    stripped = (raw_text or "").strip()
+    if not stripped:
+        return {"ok": False, "reason": "empty_output", "severity_counts": zero_counts}
+
+    counts = dict(zero_counts)
+    session_id: str | None = None
+    stubbed = False
+
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            return {"ok": False, "reason": "unparseable_output", "severity_counts": zero_counts}
+        if isinstance(data, dict):
+            if isinstance(data.get("session_id"), str):
+                session_id = data["session_id"]
+            if isinstance(data.get("stubbed"), bool):
+                stubbed = data["stubbed"]
+
+            if "ok" in data:
+                if not isinstance(data["ok"], bool):
+                    return {"ok": False, "reason": "invalid_ok_field", "severity_counts": zero_counts, "session_id": session_id, "stubbed": stubbed}
+                if data["ok"] is False:
+                    return {"ok": False, "reason": "explicit_ok:false", "severity_counts": zero_counts, "session_id": session_id, "stubbed": stubbed}
+
+            if "passed" in data:
+                if not isinstance(data["passed"], bool):
+                    return {"ok": False, "reason": "invalid_passed_field", "severity_counts": zero_counts, "session_id": session_id, "stubbed": stubbed}
+                if data["passed"] is False:
+                    return {"ok": False, "reason": "explicit_passed:false", "severity_counts": zero_counts, "session_id": session_id, "stubbed": stubbed}
+
+            has_verdict = False
+            if "verdict" in data and data["verdict"] is not None:
+                if not isinstance(data["verdict"], str):
+                    return {"ok": False, "reason": "invalid_verdict_field", "severity_counts": zero_counts, "session_id": session_id, "stubbed": stubbed}
+                v_norm = data["verdict"].strip().lower()
+                if v_norm in _FAIL_VERDICTS:
+                    return {"ok": False, "reason": f"explicit_verdict:{v_norm}", "severity_counts": zero_counts, "session_id": session_id, "stubbed": stubbed}
+                if v_norm not in _CLEAN_VERDICTS:
+                    return {"ok": False, "reason": f"unrecognized_verdict:{v_norm}", "severity_counts": zero_counts, "session_id": session_id, "stubbed": stubbed}
+                has_verdict = True
+
+            has_status = False
+            if "status" in data and data["status"] is not None:
+                if not isinstance(data["status"], str):
+                    return {"ok": False, "reason": "invalid_status_field", "severity_counts": zero_counts, "session_id": session_id, "stubbed": stubbed}
+                s_norm = data["status"].strip().lower()
+                if s_norm in _FAIL_STATUSES:
+                    return {"ok": False, "reason": f"explicit_status:{s_norm}", "severity_counts": zero_counts, "session_id": session_id, "stubbed": stubbed}
+                has_status = True
+
+            has_raw_counts = "severity_counts" in data or "counts" in data
+            if has_raw_counts:
+                raw_counts = data["severity_counts"] if "severity_counts" in data else data["counts"]
+                if not isinstance(raw_counts, dict):
+                    return {"ok": False, "reason": "invalid_severity_counts", "severity_counts": zero_counts, "session_id": session_id, "stubbed": stubbed}
+                seen_count_keys: set[str] = set()
+                for k, val in raw_counts.items():
+                    ku = str(k).upper()
+                    if ku in counts:
+                        if not (isinstance(val, int) and not isinstance(val, bool) and val >= 0):
+                            return {"ok": False, "reason": "invalid_severity_counts", "severity_counts": zero_counts, "session_id": session_id, "stubbed": stubbed}
+                        if ku in seen_count_keys and counts[ku] != val:
+                            return {"ok": False, "reason": "invalid_severity_counts", "severity_counts": zero_counts, "session_id": session_id, "stubbed": stubbed}
+                        counts[ku] = val
+                        seen_count_keys.add(ku)
+
+            has_findings = False
+            finding_counts = dict(zero_counts)
+            if "findings" in data and data["findings"] is not None:
+                if not isinstance(data["findings"], list):
+                    return {"ok": False, "reason": "invalid_findings", "severity_counts": zero_counts, "session_id": session_id, "stubbed": stubbed}
+                has_findings = True
+                for item in data["findings"]:
+                    if isinstance(item, dict):
+                        sev = str(item.get("severity", "")).upper()
+                        if sev in finding_counts:
+                            finding_counts[sev] += 1
+
+            if has_raw_counts and has_findings:
+                for key in ("P0", "P1", "P2", "P3"):
+                    if finding_counts[key] > counts[key]:
+                        return {
+                            "ok": False,
+                            "reason": "contradictory_receipt",
+                            "severity_counts": finding_counts,
+                            "session_id": session_id,
+                            "stubbed": stubbed,
+                        }
+
+            if has_raw_counts:
+                return {
+                    "ok": True,
+                    "reason": "parsed_json",
+                    "severity_counts": counts,
+                    "session_id": session_id,
+                    "stubbed": stubbed,
+                }
+            if has_findings:
+                return {
+                    "ok": True,
+                    "reason": "parsed_json",
+                    "severity_counts": finding_counts,
+                    "session_id": session_id,
+                    "stubbed": stubbed,
+                }
+            if has_verdict or has_status:
+                return {
+                    "ok": True,
+                    "reason": "parsed_json",
+                    "severity_counts": counts,
+                    "session_id": session_id,
+                    "stubbed": stubbed,
+                }
+            return {"ok": False, "reason": "unparseable_output", "severity_counts": zero_counts}
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    sev = str(item.get("severity", "")).upper()
+                    if sev in counts:
+                        counts[sev] += 1
+            return {
+                "ok": True,
+                "reason": "parsed_json",
+                "severity_counts": counts,
+                "session_id": session_id,
+                "stubbed": stubbed,
+            }
+        return {"ok": False, "reason": "unparseable_output", "severity_counts": zero_counts}
+
+    if _FAIL_TEXT_RE.search(stripped):
+        return {"ok": False, "reason": "explicit_text_failure", "severity_counts": zero_counts, "session_id": None, "stubbed": False}
+
+    kv_matches = _SEV_KV_RE.findall(stripped)
+    if kv_matches:
+        for sev, num in kv_matches:
+            counts[sev.upper()] = int(num)
+        return {"ok": True, "reason": "parsed_text", "severity_counts": counts, "session_id": None, "stubbed": False}
+
+    tag_matches = _SEV_TAG_RE.findall(stripped)
+    if tag_matches:
+        for grp in tag_matches:
+            sev = next((g for g in grp if g), "")
+            if sev and sev.upper() in counts:
+                counts[sev.upper()] += 1
+        return {"ok": True, "reason": "parsed_text", "severity_counts": counts, "session_id": None, "stubbed": False}
+
+    if _CLEAN_TEXT_RE.search(stripped):
+        return {"ok": True, "reason": "parsed_text", "severity_counts": counts, "session_id": None, "stubbed": False}
+
+    return {"ok": False, "reason": "unparseable_output", "severity_counts": zero_counts}
 
 
 def _evaluate_subset(
@@ -893,6 +1425,9 @@ def _evaluate_subset(
     crosscheck: bool = False,
     crosscheck_policy: str = "advisory",
     crosscheck_cmd: str | None = None,
+    astra_cfg: dict[str, Any] | None = None,
+    branch_shas: dict[str, str] | None = None,
+    astra_dedup_cache: dict[Any, dict[str, Any]] | None = None,
 ) -> EvalResult:
     suffix = "batch" if step_idx == 0 else f"b{step_idx}"
     ref_name = f"_train/{run_id}_{suffix}"
@@ -900,6 +1435,13 @@ def _evaluate_subset(
     worktree_root.mkdir(parents=True, exist_ok=True)
     created_refs.add(ref_name)
     created_wts.add(wt_path)
+
+    effective_astra = astra_cfg or {
+        "enabled": False,
+        "auto_on_gear": None,
+        "policy": "off",
+        "reason": "disabled",
+    }
 
     result = EvalResult(
         passed=False,
@@ -918,6 +1460,14 @@ def _evaluate_subset(
             "verdict": "skipped",
             "policy": crosscheck_policy,
         },
+        astra_audit_result=_default_astra_audit_result(
+            enabled=bool(effective_astra.get("enabled", False)),
+            auto_on_gear=effective_astra.get("auto_on_gear"),
+            policy=str(effective_astra.get("policy", "off")),
+            verdict="skipped",
+            reason="dry_run" if dry_run else str(effective_astra.get("reason", "disabled")),
+        ),
+        jev_pr_risk_result=None,
     )
 
     try:
@@ -963,6 +1513,7 @@ def _evaluate_subset(
             return result
 
         # 4. Uncorrelated dual-family adversarial risk gate.
+        rg_reusable: dict[str, Any] | None = None
         if risk_gate and risk_score >= risk_threshold:
             print(
                 f"[merge_train] risk_gate triggered (score={risk_score}): "
@@ -970,29 +1521,78 @@ def _evaluate_subset(
                 file=sys.stderr,
                 flush=True,
             )
-            cmd = astra_cmd or _build_default_astra_cmd(
-                wt_path=wt_path,
-                repo_root=repo_root,
-                high_risk_files=high_risk_files,
-                base=base,
-            )
-            rc, out_t, err_t = _run_shell_cmd(
-                cmd,
-                cwd=wt_path,
-                timeout=timeout,
-                extra_env={
-                    "MERGE_TRAIN_HIGH_RISK_FILES": ",".join(high_risk_files),
-                    "MERGE_TRAIN_RISK_SCORE": str(risk_score),
-                    "MERGE_TRAIN_BASE": base,
-                },
-            )
+            rg_t0 = time.monotonic()
+            rg_session_id: str | None = None
+            rg_model_used = _DEFAULT_ASTRA_MODEL
+            rg_effort_used = _DEFAULT_ASTRA_EFFORT
+            rg_meta_stubbed = False
+            rg_output_text = ""
+            with tempfile.TemporaryDirectory(prefix="astra_risk_gate_") as tmp_dir:
+                meta_path = Path(tmp_dir) / "astra_meta.json"
+                out_path = Path(tmp_dir) / "astra_out.txt"
+                cmd = astra_cmd or _build_default_astra_cmd(
+                    wt_path=wt_path,
+                    repo_root=repo_root,
+                    high_risk_files=high_risk_files,
+                    base=base,
+                    meta_path=meta_path,
+                    out_path=out_path,
+                    timeout=_inner_astra_timeout(timeout),
+                )
+                rc, stdout_full, stderr_full = _run_cmd_with_pg_kill(
+                    cmd,
+                    cwd=wt_path,
+                    timeout=timeout,
+                    extra_env={
+                        "MERGE_TRAIN_HIGH_RISK_FILES": ",".join(high_risk_files),
+                        "MERGE_TRAIN_RISK_SCORE": str(risk_score),
+                        "MERGE_TRAIN_BASE": base,
+                    },
+                    shell=True,
+                    tail_output=False,
+                )
+                rg_elapsed_s = round(time.monotonic() - rg_t0, 3)
+                if out_path.is_file():
+                    try:
+                        file_text = out_path.read_text(encoding="utf-8", errors="replace")
+                        if file_text.strip():
+                            rg_output_text = file_text
+                    except OSError:
+                        pass
+                if not rg_output_text:
+                    rg_output_text = stdout_full or ""
+                if meta_path.is_file():
+                    try:
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        if isinstance(meta, dict):
+                            if isinstance(meta.get("session_id"), str):
+                                rg_session_id = meta["session_id"]
+                            if isinstance(meta.get("model"), str):
+                                rg_model_used = meta["model"]
+                            if isinstance(meta.get("effort"), str):
+                                rg_effort_used = meta["effort"]
+                            if isinstance(meta.get("stubbed"), bool):
+                                rg_meta_stubbed = meta["stubbed"]
+                    except Exception:
+                        pass
+
+            rg_parsed = _parse_astra_output(rg_output_text, rc)
+            rg_counts = rg_parsed["severity_counts"]
+            if rg_session_id is None and isinstance(rg_parsed.get("session_id"), str):
+                rg_session_id = rg_parsed["session_id"]
+            rg_stubbed = bool(astra_cmd) or bool(rg_meta_stubbed) or bool(rg_parsed.get("stubbed"))
             result.risk_gate_result = {
                 "triggered": True,
                 "reason": "risk_threshold_exceeded",
                 "command": cmd,
                 "returncode": rc,
-                "stdout_tail": out_t,
-                "stderr_tail": err_t,
+                "stdout_tail": _tail(stdout_full),
+                "stderr_tail": _tail(stderr_full),
+                "severity_counts": rg_counts,
+                "session_id": rg_session_id,
+                "model": rg_model_used,
+                "effort": rg_effort_used,
+                "stubbed": rg_stubbed,
             }
             if rc != 0:
                 result.failure_stage = "risk_gate"
@@ -1000,6 +1600,41 @@ def _evaluate_subset(
                     f"risk gate failed (rc={rc}) for high-risk files: {', '.join(high_risk_files)}"
                 )
                 return result
+            if not rg_output_text.strip():
+                result.failure_stage = "risk_gate"
+                result.risk_gate_result["reason"] = "empty_output"
+                result.error_summary = (
+                    f"risk gate failed (empty stdout) for high-risk files: {', '.join(high_risk_files)}"
+                )
+                return result
+            if not rg_parsed["ok"]:
+                result.failure_stage = "risk_gate"
+                result.risk_gate_result["reason"] = str(rg_parsed["reason"])
+                result.error_summary = (
+                    f"risk gate failed ({rg_parsed['reason']}) for high-risk files: {', '.join(high_risk_files)}"
+                )
+                return result
+            if rg_counts["P0"] > 0 or rg_counts["P1"] > 0:
+                reason_str = f"blocking_findings:P0={rg_counts['P0']},P1={rg_counts['P1']}"
+                result.failure_stage = "risk_gate"
+                result.risk_gate_result["reason"] = reason_str
+                result.error_summary = (
+                    f"risk gate failed ({reason_str}) for high-risk files: {', '.join(high_risk_files)}"
+                )
+                return result
+            rg_reusable = {
+                "rc": rc,
+                "output_text": rg_output_text,
+                "elapsed_s": rg_elapsed_s,
+                "session_id": rg_session_id,
+                "model_used": rg_model_used,
+                "effort_used": rg_effort_used,
+                "stubbed": rg_stubbed,
+                "parsed": rg_parsed,
+            }
+
+        diff_proc = _run_git(["diff", "--no-color", base_sha, "HEAD"], cwd=wt_path, check=False)
+        diff_text = diff_proc.stdout if diff_proc.returncode == 0 else ""
 
         jev_advisory = _maybe_run_jev_pr_gate_advisory(
             repo_root=repo_root,
@@ -1007,6 +1642,8 @@ def _evaluate_subset(
             branches=branches,
             high_risk_files=high_risk_files,
             risk_score=risk_score,
+            touched_files=touched_files,
+            diff_text=diff_text,
         )
         if jev_advisory is not None:
             result.risk_gate_result["jev_advisory"] = jev_advisory
@@ -1040,6 +1677,210 @@ def _evaluate_subset(
                 result.failure_stage = "behavioral_crosscheck"
                 result.error_summary = cc_reason or "behavioral crosscheck failed"
                 return result
+
+        # 7. System-1 Jev pr_risk -> System-2 Astra audit (F-16: runs AFTER test_cmd & crosscheck pass).
+        if effective_astra.get("enabled"):
+            eff_policy = str(effective_astra.get("policy", "warn"))
+            auto_on_gear = effective_astra.get("auto_on_gear")
+            sha_map = branch_shas or {}
+            subset_keys = [(br, sha_map.get(br, "")) for br in branches]
+            subset_cache_key = tuple(sorted(subset_keys))
+            dedup_key = ",".join(f"{br}@{sha[:12] if sha else 'unknown'}" for br, sha in subset_keys)
+
+            cached_entry: dict[str, Any] | None = None
+            if astra_dedup_cache is not None and subset_cache_key:
+                if subset_cache_key in astra_dedup_cache:
+                    cached_entry = dict(astra_dedup_cache[subset_cache_key])
+                elif subset_keys and all(k in astra_dedup_cache for k in subset_keys):
+                    # Individual (br, sha) entries are only written for clean "pass" verdicts.
+                    cached_entry = dict(astra_dedup_cache[subset_keys[0]])
+
+            if cached_entry is not None:
+                cached = cached_entry
+                cached["passes_used"] = 0
+                cached["reason"] = "dedup_hit"
+                cached["dedup_key"] = dedup_key
+                cached["policy"] = eff_policy
+                result.astra_audit_result = cached
+                if eff_policy == "gate" and cached.get("verdict") in ("blocked", "error"):
+                    result.failure_stage = "astra_audit"
+                    result.error_summary = f"astra audit {cached.get('verdict')} (dedup_hit)"
+                    return result
+            else:
+                result.jev_pr_risk_result = _run_jev_pr_risk_prescreen(
+                    repo_root=repo_root,
+                    touched_files=touched_files,
+                    diff_text=diff_text,
+                    issue_contract=f"merge_train base={base} branches={','.join(branches)} risk_score={risk_score}",
+                    existing_advisory=jev_advisory,
+                )
+
+                if rg_reusable is not None:
+                    rc = int(rg_reusable["rc"])
+                    output_text = str(rg_reusable["output_text"])
+                    elapsed_s = float(rg_reusable["elapsed_s"])
+                    session_id = rg_reusable["session_id"]
+                    model_used = str(rg_reusable["model_used"])
+                    effort_used = str(rg_reusable["effort_used"])
+                    stubbed = bool(rg_reusable["stubbed"])
+                    parsed = rg_reusable["parsed"]
+                else:
+                    jev_ctx_status = ""
+                    jev_ctx_json = ""
+                    jev_prompt_note = ""
+                    if isinstance(result.jev_pr_risk_result, dict):
+                        jev_ctx_status = str(
+                            result.jev_pr_risk_result.get("jev_status")
+                            or result.jev_pr_risk_result.get("status")
+                            or result.jev_pr_risk_result.get("verdict")
+                            or "present"
+                        )
+                        try:
+                            jev_ctx_json = json.dumps(result.jev_pr_risk_result, sort_keys=True)[:2000]
+                        except Exception:
+                            jev_ctx_json = ""
+                        jev_prompt_note = (
+                            f" System-1 Jev pr_risk pre-screen (advisory; mandatory Astra audit still runs): "
+                            f"status={jev_ctx_status}"
+                            + (f" summary={jev_ctx_json}" if jev_ctx_json else "")
+                        )
+
+                    t0 = time.monotonic()
+                    session_id = None
+                    model_used = _DEFAULT_ASTRA_MODEL
+                    effort_used = _DEFAULT_ASTRA_EFFORT
+                    meta_stubbed = False
+                    output_text = ""
+
+                    with tempfile.TemporaryDirectory(prefix="astra_audit_") as tmp_dir:
+                        meta_path = Path(tmp_dir) / "astra_meta.json"
+                        out_path = Path(tmp_dir) / "astra_out.txt"
+                        audit_files = high_risk_files or touched_files
+                        files_str = ", ".join(audit_files) if audit_files else "(all changed files)"
+                        prompt_with_jev = (
+                            f"Audit high-risk merge train changes against {base} in files: {files_str}. "
+                            "Report any P0/P1 security, safety-rail, or orchestration regressions."
+                            + jev_prompt_note
+                        )
+                        audit_cmd = astra_cmd or _build_default_astra_cmd(
+                            wt_path=wt_path,
+                            repo_root=repo_root,
+                            high_risk_files=audit_files,
+                            base=base,
+                            effort=_DEFAULT_ASTRA_EFFORT,
+                            meta_path=meta_path,
+                            out_path=out_path,
+                            timeout=_inner_astra_timeout(timeout),
+                            prompt_override=prompt_with_jev if jev_prompt_note else None,
+                        )
+                        extra_env = {
+                            "MERGE_TRAIN_HIGH_RISK_FILES": ",".join(high_risk_files),
+                            "MERGE_TRAIN_RISK_SCORE": str(risk_score),
+                            "MERGE_TRAIN_BASE": base,
+                        }
+                        if jev_ctx_status:
+                            extra_env["MERGE_TRAIN_JEV_PR_RISK_STATUS"] = jev_ctx_status
+                        if jev_ctx_json:
+                            extra_env["MERGE_TRAIN_JEV_PR_RISK_JSON"] = jev_ctx_json
+                        rc, stdout_full, _stderr_full = _run_cmd_with_pg_kill(
+                            audit_cmd,
+                            cwd=wt_path,
+                            timeout=timeout,
+                            extra_env=extra_env,
+                            shell=True,
+                            tail_output=False,
+                        )
+                        elapsed_s = round(time.monotonic() - t0, 3)
+
+                        if out_path.is_file():
+                            try:
+                                file_text = out_path.read_text(encoding="utf-8", errors="replace")
+                                if file_text.strip():
+                                    output_text = file_text
+                            except OSError:
+                                pass
+                        if not output_text:
+                            output_text = stdout_full or ""
+
+                        if meta_path.is_file():
+                            try:
+                                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                                if isinstance(meta, dict):
+                                    if isinstance(meta.get("session_id"), str):
+                                        session_id = meta["session_id"]
+                                    if isinstance(meta.get("model"), str):
+                                        model_used = meta["model"]
+                                    if isinstance(meta.get("effort"), str):
+                                        effort_used = meta["effort"]
+                                    if isinstance(meta.get("stubbed"), bool):
+                                        meta_stubbed = meta["stubbed"]
+                            except Exception:
+                                pass
+
+                    parsed = _parse_astra_output(output_text, rc)
+                    if session_id is None and isinstance(parsed.get("session_id"), str):
+                        session_id = parsed["session_id"]
+                    stubbed = bool(astra_cmd) or bool(meta_stubbed) or bool(parsed.get("stubbed"))
+
+                output_sha256 = (
+                    hashlib.sha256(output_text.encode("utf-8", errors="replace")).hexdigest()
+                    if output_text
+                    else None
+                )
+                counts = parsed["severity_counts"]
+
+                has_blocking = counts["P0"] > 0 or counts["P1"] > 0
+                if not parsed["ok"]:
+                    raw_reason = str(parsed["reason"])
+                    if eff_policy == "gate":
+                        verdict = "error"
+                        would_block = True
+                    else:
+                        verdict = "warn"
+                        would_block = True
+                elif has_blocking:
+                    raw_reason = f"blocking_findings:P0={counts['P0']},P1={counts['P1']}"
+                    if eff_policy == "gate":
+                        verdict = "blocked"
+                        would_block = True
+                    else:
+                        verdict = "warn"
+                        would_block = True
+                else:
+                    raw_reason = "clean"
+                    verdict = "pass"
+                    would_block = False
+
+                audit_rec = _default_astra_audit_result(
+                    enabled=True,
+                    auto_on_gear=auto_on_gear,
+                    policy=eff_policy,
+                    model=model_used,
+                    effort=effort_used,
+                    passes_used=1,
+                    pass_cap=1,
+                    dedup_key=dedup_key,
+                    exit_code=rc,
+                    elapsed_s=elapsed_s,
+                    severity_counts=counts,
+                    verdict=verdict,
+                    would_block=would_block,
+                    reason=raw_reason,
+                    output_sha256=output_sha256,
+                    session_id=session_id,
+                    stubbed=stubbed,
+                )
+                result.astra_audit_result = audit_rec
+                if astra_dedup_cache is not None and subset_cache_key:
+                    astra_dedup_cache[subset_cache_key] = dict(audit_rec)
+                    if verdict == "pass":
+                        for key in subset_keys:
+                            astra_dedup_cache[key] = dict(audit_rec)
+
+                if eff_policy == "gate" and verdict in ("blocked", "error"):
+                    result.failure_stage = "astra_audit"
+                    result.error_summary = f"astra audit {verdict} ({raw_reason})"
+                    return result
 
         result.passed = True
         return result
@@ -1155,6 +1996,8 @@ def run_merge_train(
     crosscheck: bool = False,
     crosscheck_policy: str = "advisory",
     crosscheck_cmd: str | None = None,
+    astra_audit: bool = False,
+    astra_policy: str | None = None,
 ) -> dict[str, Any]:
     """Execute the optimistic merge train and return a graveyard-ready receipt dict."""
     ts_utc = _utc_now_iso()
@@ -1168,6 +2011,9 @@ def run_merge_train(
     top_proc = _run_git(["rev-parse", "--show-toplevel"], cwd=raw_root, check=False)
     resolved_repo = Path(top_proc.stdout.strip()).resolve() if top_proc.returncode == 0 else raw_root
     wt_root = (worktree_root.resolve() if worktree_root is not None else _default_worktree_root(resolved_repo))
+
+    astra_cfg = _resolve_astra_policy(resolved_repo, astra_audit, astra_policy)
+    astra_dedup_cache: dict[Any, dict[str, Any]] = {}
 
     run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{os.getpid()}_{secrets.token_hex(3)}"
     created_refs: set[str] = set()
@@ -1200,6 +2046,14 @@ def run_merge_train(
             "verdict": "skipped",
             "policy": crosscheck_policy,
         },
+        "astra_audit_result": _default_astra_audit_result(
+            enabled=bool(astra_cfg.get("enabled", False)),
+            auto_on_gear=astra_cfg.get("auto_on_gear"),
+            policy=str(astra_cfg.get("policy", "off")),
+            verdict="skipped",
+            reason="dry_run" if dry_run else str(astra_cfg.get("reason", "disabled")),
+        ),
+        "jev_pr_risk_result": None,
         "test_returncode": None,
         "test_stdout_tail": "",
         "test_stderr_tail": "",
@@ -1221,10 +2075,13 @@ def run_merge_train(
         base_sha = base_proc.stdout.strip()
 
         missing_branches: list[str] = []
+        branch_shas: dict[str, str] = {}
         for br in branch_list:
             proc = _run_git(["rev-parse", "--verify", f"{br}^{{commit}}"], cwd=resolved_repo, check=False)
             if proc.returncode != 0:
                 missing_branches.append(br)
+            else:
+                branch_shas[br] = proc.stdout.strip()
         if missing_branches:
             receipt["failure_stage"] = "resolve_refs"
             receipt["culprit_branches"] = missing_branches
@@ -1254,6 +2111,9 @@ def run_merge_train(
                 crosscheck=crosscheck,
                 crosscheck_policy=crosscheck_policy,
                 crosscheck_cmd=crosscheck_cmd,
+                astra_cfg=astra_cfg,
+                branch_shas=branch_shas,
+                astra_dedup_cache=astra_dedup_cache,
             )
 
         batch_res = eval_subset(branch_list)
@@ -1263,6 +2123,8 @@ def run_merge_train(
         receipt["high_risk_files"] = batch_res.high_risk_files
         receipt["risk_gate_result"] = batch_res.risk_gate_result
         receipt["crosscheck_result"] = batch_res.crosscheck_result
+        receipt["astra_audit_result"] = batch_res.astra_audit_result
+        receipt["jev_pr_risk_result"] = batch_res.jev_pr_risk_result
         receipt["test_returncode"] = batch_res.test_returncode
         receipt["test_stdout_tail"] = batch_res.test_stdout_tail
         receipt["test_stderr_tail"] = batch_res.test_stderr_tail
@@ -1281,15 +2143,22 @@ def run_merge_train(
         receipt["error_summary"] = batch_res.error_summary
 
         if len(branch_list) > 1:
-            culprits, clean, trace = _bisect_culprits(branch_list, eval_subset)
-            receipt["culprit_branches"] = culprits
-            receipt["clean_branches"] = clean
-            receipt["bisect_trace"] = trace
-            receipt["bisect_steps"] = len(trace)
-            if culprits:
-                receipt["error_summary"] = (
-                    f"{batch_res.error_summary}; isolated culprits={culprits}"
-                )
+            if batch_res.failure_stage == "astra_audit":
+                receipt["culprit_branches"] = []
+                receipt["clean_branches"] = []
+                receipt["bisect_trace"] = []
+                receipt["bisect_steps"] = 0
+                receipt["error_summary"] = f"{batch_res.error_summary}; unresolved batch attribution"
+            else:
+                culprits, clean, trace = _bisect_culprits(branch_list, eval_subset)
+                receipt["culprit_branches"] = culprits
+                receipt["clean_branches"] = clean
+                receipt["bisect_trace"] = trace
+                receipt["bisect_steps"] = len(trace)
+                if culprits:
+                    receipt["error_summary"] = (
+                        f"{batch_res.error_summary}; isolated culprits={culprits}"
+                    )
         else:
             receipt["culprit_branches"] = list(branch_list)
             receipt["clean_branches"] = []
@@ -1355,6 +2224,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--crosscheck", action="store_true", default=False, help="Run behavioral crosscheck between merged branches.")
     run_p.add_argument("--crosscheck-policy", choices=("advisory", "gate"), default="advisory", help="Policy for behavioral crosscheck verdicts (default: advisory).")
     run_p.add_argument("--crosscheck-cmd", default=None, help="Optional probe command override for behavioral crosscheck.")
+    run_p.add_argument("--astra-audit", action="store_true", default=False, help="Run post-test/crosscheck System-2 Astra audit pass.")
+    run_p.add_argument("--astra-policy", choices=("gate", "warn", "off"), default=None, help="Policy for System-2 Astra audit (default: gear-dependent).")
     return parser
 
 
@@ -1379,6 +2250,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             crosscheck=args.crosscheck,
             crosscheck_policy=args.crosscheck_policy,
             crosscheck_cmd=args.crosscheck_cmd,
+            astra_audit=args.astra_audit,
+            astra_policy=args.astra_policy,
         )
         if args.receipt_out is not None:
             _write_receipt_atomic(args.receipt_out, receipt)

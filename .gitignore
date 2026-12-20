@@ -25,6 +25,10 @@ desktop.ini
 # Local Fractalpus / repo runtime state
 .ops/shifts/
 .ops/local/
+.ops/bus_inbox/
+.ops/done_audit_dedup.jsonl
+.ops/observer_expected.jsonl
+.ops/observer_witnessed.jsonl
 *.local.json
 *.env
 .env
@@ -35,3 +39,7 @@ desktop.ini
 *.log
 *.tmp
 tmp/
+
+# Rust build artifacts
+target/
+crates/**/target/

@@ -17,9 +17,11 @@ from datetime import datetime, timezone
 import hashlib
 import inspect
 import json
+import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Any, Callable
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -49,6 +51,14 @@ except ImportError:
         import config_loader  # type: ignore[no-redef]
     except ImportError:
         config_loader = None  # type: ignore[assignment]
+
+try:
+    from scripts import org_vitals
+except ImportError:
+    try:
+        import org_vitals  # type: ignore[no-redef]
+    except ImportError:
+        org_vitals = None  # type: ignore[assignment]
 
 DEFAULT_THRESHOLD_BYTES = 4096
 DEFAULT_SPOOL_DIR = Path(".ops") / "tool_spools"
@@ -108,7 +118,24 @@ def write_spool(
     target_dir.mkdir(parents=True, exist_ok=True)
     spool_path = target_dir / f"{digest}.txt"
     if not spool_path.exists():
-        spool_path.write_bytes(data)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=target_dir,
+                prefix=f".{digest}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_fh:
+                tmp_path = Path(tmp_fh.name)
+                tmp_fh.write(data)
+            os.replace(tmp_path, spool_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
     return spool_path, digest
 
 
@@ -146,12 +173,119 @@ def extract_deterministic_receipts(raw_text: str) -> dict[str, Any]:
     }
 
 
-def _resolve_live_filter_settings(*, transport: Any | None = None) -> dict[str, Any]:
+def _find_repo_root(start: str | Path | None = None) -> Path | None:
+    """Walk upward from ``start`` (or cwd) to locate a repo root with ``.ops`` or ``.git``."""
+    base = Path(start) if start is not None else Path.cwd()
+    try:
+        cur = base.resolve()
+    except OSError:
+        return None
+    if cur.is_file():
+        cur = cur.parent
+    for anc in (cur, *cur.parents):
+        if (anc / ".ops").is_dir() or (anc / ".git").exists():
+            return anc
+    return None
+
+
+def _load_raw_jev_overlay(
+    *,
+    repo_root: str | Path | None = None,
+    config_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Read raw JSON overlays in canonical ``config_loader`` precedence order.
+
+    Precedence (lowest -> highest; plugin defaults excluded so monkeypatched
+    ``config_loader.resolve_jev_config`` values are not shadowed):
+      1. User configs: ``$FRACTALPUS_USER_CONFIG`` alone when set, else
+         ``~/.config/fractalpus/config.json`` -> ``~/.fractalpus/config.json``
+      2. Repo configs under ``<repo_root>/.ops/``:
+         ``ORG_CONFIG.json`` -> ``fractalpus.json`` -> ``fractalpus.local.json``
+      3. ``$FRACTALPUS_CONFIG`` (when set)
+      4. Explicit ``config_path`` argument (highest override)
+
+    Only strict ``bool`` values are accepted for boolean flags (strings like
+    ``"false"`` or ints are ignored).
+    """
+    candidates: list[Path] = []
+
+    env_user = os.environ.get("FRACTALPUS_USER_CONFIG", "").strip()
+    if env_user:
+        candidates.append(Path(env_user))
+    else:
+        home = Path.home()
+        candidates.append(home / ".config" / "fractalpus" / "config.json")
+        candidates.append(home / ".fractalpus" / "config.json")
+
+    resolved_root = Path(repo_root) if repo_root is not None else _find_repo_root()
+    if resolved_root is not None:
+        ops_dir = resolved_root / ".ops"
+        for fname in ("ORG_CONFIG.json", "fractalpus.json", "fractalpus.local.json"):
+            candidates.append(ops_dir / fname)
+
+    env_cfg = os.environ.get("FRACTALPUS_CONFIG", "").strip()
+    if env_cfg:
+        candidates.append(Path(env_cfg))
+    if config_path is not None:
+        candidates.append(Path(config_path))
+
+    merged: dict[str, Any] = {}
+    merged_hooks: dict[str, bool] = {}
+    has_effective_hook = False
+    effective_hook_enabled = False
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            raw_data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(raw_data, Mapping):
+            continue
+        jev_raw = raw_data.get("jev")
+        if not isinstance(jev_raw, Mapping):
+            continue
+        if "enabled" in jev_raw and isinstance(jev_raw["enabled"], bool):
+            merged["enabled"] = jev_raw["enabled"]
+        raw_thresh = jev_raw.get("spool_threshold_bytes")
+        if isinstance(raw_thresh, int) and not isinstance(raw_thresh, bool) and raw_thresh > 0:
+            merged["spool_threshold_bytes"] = raw_thresh
+        raw_hooks = jev_raw.get("live_hooks")
+        if isinstance(raw_hooks, Mapping):
+            layer_canonical: bool | None = None
+            layer_alias: bool | None = None
+            if "tool_output_filter" in raw_hooks and isinstance(raw_hooks["tool_output_filter"], bool):
+                layer_canonical = raw_hooks["tool_output_filter"]
+                merged_hooks["tool_output_filter"] = layer_canonical
+            if "post_tool_use_filter" in raw_hooks and isinstance(raw_hooks["post_tool_use_filter"], bool):
+                layer_alias = raw_hooks["post_tool_use_filter"]
+                merged_hooks["post_tool_use_filter"] = layer_alias
+            if layer_canonical is not None:
+                # Canonical key wins over alias within the same layer and overrides lower layers.
+                effective_hook_enabled = layer_canonical
+                has_effective_hook = True
+            elif layer_alias is not None:
+                effective_hook_enabled = layer_alias
+                has_effective_hook = True
+    if merged_hooks:
+        merged["live_hooks"] = merged_hooks
+    if has_effective_hook:
+        merged["effective_hook_enabled"] = effective_hook_enabled
+    return merged
+
+
+def _resolve_live_filter_settings(
+    *,
+    transport: Any | None = None,
+    repo_root: str | Path | None = None,
+    config_path: str | Path | None = None,
+) -> dict[str, Any]:
     """Resolve effective config-controlled live Jev filter settings.
 
     Fail-closed: ``live`` is True only when config explicitly enables
-    ``jev.live_hooks.tool_output_filter``, Jev is configured (or a transport
-    is injected), and the W105-J ``compute_judgment_cache_key`` gate passes.
+    ``jev.live_hooks.tool_output_filter`` or ``jev.live_hooks.post_tool_use_filter``
+    (strict JSON booleans only), Jev is configured (or a transport is injected),
+    and the W105-J ``compute_judgment_cache_key`` gate passes.
     """
     jev_cfg: dict[str, Any] = {}
     if config_loader is not None:
@@ -170,9 +304,45 @@ def _resolve_live_filter_settings(*, transport: Any | None = None) -> dict[str, 
         except Exception:
             jev_cfg = {}
 
-    enabled = bool(jev_cfg.get("enabled", True))
-    live_hooks = jev_cfg.get("live_hooks") if isinstance(jev_cfg.get("live_hooks"), Mapping) else {}
-    hook_enabled = bool(live_hooks.get("tool_output_filter", False))
+    raw_overlay: dict[str, Any] = {}
+    if repo_root is not None or config_path is not None or config_loader is None or bool(jev_cfg):
+        raw_overlay = _load_raw_jev_overlay(repo_root=repo_root, config_path=config_path)
+
+    if raw_overlay.get("enabled") is False:
+        enabled = False
+    elif "enabled" in jev_cfg and isinstance(jev_cfg["enabled"], bool):
+        enabled = jev_cfg["enabled"]
+    elif "enabled" in raw_overlay and isinstance(raw_overlay["enabled"], bool):
+        enabled = raw_overlay["enabled"]
+    else:
+        enabled = True
+
+    jev_hooks = jev_cfg.get("live_hooks") if isinstance(jev_cfg.get("live_hooks"), Mapping) else {}
+    cfg_canonical = jev_hooks.get("tool_output_filter") if isinstance(jev_hooks.get("tool_output_filter"), bool) else None
+    cfg_alias = jev_hooks.get("post_tool_use_filter") if isinstance(jev_hooks.get("post_tool_use_filter"), bool) else None
+    if cfg_canonical is not None:
+        base_hook = cfg_canonical
+    elif cfg_alias is not None:
+        base_hook = cfg_alias
+    else:
+        base_hook = False
+
+    if "effective_hook_enabled" in raw_overlay and isinstance(raw_overlay["effective_hook_enabled"], bool):
+        hook_enabled = raw_overlay["effective_hook_enabled"]
+    else:
+        hook_enabled = base_hook
+
+    raw_thresh = jev_cfg.get("spool_threshold_bytes")
+    if isinstance(raw_thresh, int) and not isinstance(raw_thresh, bool) and raw_thresh > 0:
+        threshold_bytes = raw_thresh
+    elif (
+        isinstance(raw_overlay.get("spool_threshold_bytes"), int)
+        and not isinstance(raw_overlay.get("spool_threshold_bytes"), bool)
+        and raw_overlay["spool_threshold_bytes"] > 0
+    ):
+        threshold_bytes = raw_overlay["spool_threshold_bytes"]
+    else:
+        threshold_bytes = DEFAULT_THRESHOLD_BYTES
 
     configured = (
         transport is not None
@@ -243,7 +413,76 @@ def _resolve_live_filter_settings(*, transport: Any | None = None) -> dict[str, 
         "model": model,
         "caller_scope": "hook:tool_output_filter",
         "reason": reason,
+        "threshold_bytes": threshold_bytes,
     }
+
+
+_OUTAGE_FALLBACK_REASONS: frozenset[str] = frozenset({
+    "offline_deterministic",
+    "jev_unavailable",
+    "missing_api_key",
+    "timeout",
+    "unavailable",
+    "budget_exhausted",
+    "partial_failure",
+    "all_tiles_failed",
+    "degraded",
+    "error",
+    "http_429",
+    "http_529",
+})
+
+
+def _extract_search_coverage(search_res: Any) -> tuple[dict[str, Any], list[str]]:
+    """Defensively extract tile coverage and failure reasons from `search_res`."""
+    tiles_total = getattr(search_res, "tiles_total", None)
+    if not isinstance(tiles_total, int) or isinstance(tiles_total, bool):
+        tiles_total = None
+
+    tiles_succeeded = getattr(search_res, "tiles_succeeded", None)
+    if not isinstance(tiles_succeeded, int) or isinstance(tiles_succeeded, bool):
+        tiles_succeeded = None
+
+    tiles_failed = getattr(search_res, "tiles_failed", None)
+    if not isinstance(tiles_failed, int) or isinstance(tiles_failed, bool):
+        raw_failed = getattr(search_res, "failed_tiles", None)
+        if isinstance(raw_failed, int) and not isinstance(raw_failed, bool):
+            tiles_failed = raw_failed
+        elif isinstance(raw_failed, Sequence) and not isinstance(raw_failed, (str, bytes)):
+            tiles_failed = len(raw_failed)
+        else:
+            tiles_failed = None
+
+    partial_coverage = bool(getattr(search_res, "partial_coverage", False))
+    if (
+        isinstance(tiles_succeeded, int)
+        and isinstance(tiles_failed, int)
+        and tiles_succeeded > 0
+        and tiles_failed > 0
+    ):
+        partial_coverage = True
+
+    if tiles_total is None and isinstance(tiles_succeeded, int) and isinstance(tiles_failed, int):
+        tiles_total = tiles_succeeded + tiles_failed
+
+    raw_reasons = getattr(search_res, "failure_reasons", None)
+    if not raw_reasons:
+        raw_reasons = getattr(search_res, "failed_reasons", None)
+    failure_reasons: list[str] = []
+    if isinstance(raw_reasons, str):
+        failure_reasons = _unique_capped([raw_reasons], cap=6)
+    elif isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (str, bytes)):
+        failure_reasons = _unique_capped([str(r) for r in raw_reasons], cap=6)
+    elif isinstance(raw_reasons, Mapping):
+        failure_reasons = _unique_capped([f"{k}:{v}" for k, v in raw_reasons.items()], cap=6)
+
+    coverage = {
+        "tiles_total": tiles_total,
+        "tiles_succeeded": tiles_succeeded,
+        "tiles_failed": tiles_failed,
+        "partial_coverage": partial_coverage,
+    }
+    return coverage, failure_reasons
 
 
 def classify_keep_filter(
@@ -290,16 +529,33 @@ def classify_keep_filter(
     top_score = search_res.citations[0].score if search_res.citations else 0.0
     fallback_reason = getattr(search_res, "fallback_reason", None)
     status = getattr(search_res, "status", None)
+    coverage, failure_reasons = _extract_search_coverage(search_res)
+    tiles_succeeded = coverage["tiles_succeeded"]
+    tiles_failed = coverage["tiles_failed"]
+    partial_coverage = coverage["partial_coverage"]
+
+    is_total_loss = (
+        isinstance(tiles_failed, int)
+        and tiles_failed > 0
+        and (tiles_succeeded == 0 or tiles_succeeded is None)
+    )
+    has_outage_reason = fallback_reason in _OUTAGE_FALLBACK_REASONS or (
+        isinstance(fallback_reason, str)
+        and any(tok in fallback_reason.lower() for tok in ("timeout", "unavailable", "fail", "error", "429", "529"))
+    )
+    is_degraded_status = status in ("degraded", "error")
+    has_live_partial_success = (
+        status == "ok"
+        and isinstance(tiles_succeeded, int)
+        and tiles_succeeded > 0
+        and partial_coverage
+        and bool(search_res.citations)
+    )
     is_offline = (
         status == "fallback"
-        or fallback_reason in (
-            "offline_deterministic",
-            "jev_unavailable",
-            "missing_api_key",
-            "timeout",
-            "unavailable",
-            "budget_exhausted",
-        )
+        or is_degraded_status
+        or is_total_loss
+        or (has_outage_reason and not has_live_partial_success)
         or (status == "no_match" and fallback_reason not in (None, "abstained_low_relevance"))
     )
     source = "offline_deterministic" if is_offline else "jev"
@@ -309,18 +565,25 @@ def classify_keep_filter(
     )
     has_binding = bool(receipts.get("shas") or receipts.get("pr_urls"))
     has_secret = bool(receipts.get("has_secret_risk"))
+    has_tile_failure = bool(isinstance(tiles_failed, int) and tiles_failed > 0) or bool(failure_reasons)
 
     if has_secret:
         action = "keep_verbatim"
     elif source == "jev":
-        if search_res.abstained or top_score < 0.25:
+        if partial_coverage and has_failure:
+            action = "keep_verbatim"
+        elif partial_coverage or has_tile_failure:
+            action = "compress_to_receipt"
+        elif search_res.abstained or top_score < 0.25:
             action = "evict_to_graveyard"
         elif has_failure or top_score >= 0.85:
             action = "keep_verbatim"
         else:
             action = "compress_to_receipt"
+    elif is_degraded_status or is_total_loss:
+        action = "keep_verbatim" if has_failure else "compress_to_receipt"
     else:
-        if has_failure or has_binding:
+        if has_failure or has_binding or has_tile_failure or is_total_loss:
             action = "compress_to_receipt"
         else:
             action = "evict_to_graveyard"
@@ -331,6 +594,8 @@ def classify_keep_filter(
         "citations": citations,
         "source": source,
         "fallback_reason": search_res.fallback_reason,
+        "coverage": coverage,
+        "failure_reasons": failure_reasons,
     }
 
 
@@ -342,6 +607,8 @@ def _build_receipt_card(
     receipts: Mapping[str, Any],
     citations: Sequence[str],
     summary: str | None = None,
+    coverage: Mapping[str, Any] | None = None,
+    failure_reasons: Sequence[str] = (),
 ) -> str:
     """Build a compact ~600B receipt card guaranteed <= TARGET_CARD_MAX_BYTES."""
     parts = [
@@ -350,6 +617,18 @@ def _build_receipt_card(
     ]
     if receipts.get("exit_code") is not None:
         parts.append(f"exit={receipts['exit_code']}")
+    if isinstance(coverage, Mapping):
+        t_tot = coverage.get("tiles_total")
+        t_ok = coverage.get("tiles_succeeded")
+        t_fail = coverage.get("tiles_failed")
+        is_part = bool(coverage.get("partial_coverage"))
+        if t_tot is not None or t_fail:
+            cov_lbl = f"{t_ok if t_ok is not None else '?'}/{t_tot if t_tot is not None else '?'}"
+            if is_part:
+                cov_lbl += "(partial)"
+            parts.append(f"cov={cov_lbl}")
+    if failure_reasons:
+        parts.append(f"fail_reasons={','.join(str(r) for r in failure_reasons[:2])[:80]}")
     if receipts.get("shas"):
         parts.append(f"shas={','.join(receipts['shas'][:3])}")
     if receipts.get("pr_urls"):
@@ -419,6 +698,7 @@ def filter_tool_output(
     caller_scope: str | None = None,
     llm_summarizer: Callable[[str, Mapping[str, Any]], str] | None = None,
     log_ledger: bool = True,
+    reason: str | None = None,
 ) -> dict[str, Any]:
     """Filter oversized tool output into a lossless spool + compact receipt card."""
     original_bytes = len(raw_text.encode("utf-8"))
@@ -427,10 +707,49 @@ def filter_tool_output(
             "spooled": False,
             "text": raw_text,
             "bytes": original_bytes,
+            "verdict": "passthrough",
+            "reason": "below_threshold",
+            "spool_bytes": original_bytes,
+            "threshold_bytes": threshold_bytes,
+            "live": bool(live) if live is not None else False,
         }
 
     spool_path, digest = write_spool(raw_text, spool_dir=spool_dir)
     receipts = extract_deterministic_receipts(raw_text)
+
+    should_record_observer = (
+        live is True
+        or (
+            live is None
+            and (
+                opener is not None
+                or (
+                    jev_adapter is not None
+                    and callable(getattr(jev_adapter, "is_configured", None))
+                    and bool(jev_adapter.is_configured())
+                )
+            )
+        )
+    )
+    ops_dir = Path(ledger_path).parent
+    eligible_entry: Mapping[str, Any] | None = None
+    if should_record_observer and org_vitals is not None:
+        record_eligible_fn = getattr(org_vitals, "record_eligible_event", None)
+        if callable(record_eligible_fn):
+            try:
+                recorded = record_eligible_fn(
+                    event_id=f"tool_output_filter:{digest}",
+                    revision=1,
+                    deadline_s=60.0,
+                    ops_dir=ops_dir,
+                    source="organic",
+                    metadata={"original_bytes": original_bytes, "spool_sha256": digest},
+                )
+                if isinstance(recorded, Mapping):
+                    eligible_entry = recorded
+            except Exception:
+                eligible_entry = None
+
     keep = classify_keep_filter(
         raw_text,
         spool_path=str(spool_path),
@@ -443,6 +762,25 @@ def filter_tool_output(
         caller_scope=caller_scope,
     )
     action = keep["action"]
+
+    if should_record_observer and keep.get("source") == "jev" and org_vitals is not None:
+        witness_fn = getattr(org_vitals, "record_witnessed_event", None)
+        if callable(witness_fn):
+            try:
+                witness_fn(
+                    f"tool_output_filter:{digest}",
+                    revision=1,
+                    stage="witnessed_effect",
+                    deadline=eligible_entry.get("deadline") if isinstance(eligible_entry, Mapping) else None,
+                    ops_dir=ops_dir,
+                    source="organic",
+                    effect_witnessed=True,
+                    valid_response=True,
+                    consumer_decision=action,
+                    metadata={"coverage": keep.get("coverage"), "action": action},
+                )
+            except Exception:
+                pass
 
     # Stage 2: Fast LLM summarizer runs ONLY on spans flagged compress_to_receipt.
     llm_used = False
@@ -458,6 +796,8 @@ def filter_tool_output(
         receipts=receipts,
         citations=keep["citations"],
         summary=summary,
+        coverage=keep.get("coverage"),
+        failure_reasons=keep.get("failure_reasons") or (),
     )
     card_bytes = len(card.encode("utf-8"))
 
@@ -473,6 +813,8 @@ def filter_tool_output(
                 "original_bytes": original_bytes,
                 "card_bytes": card_bytes,
                 "llm_used": llm_used,
+                "coverage": keep.get("coverage"),
+                "failure_reasons": keep.get("failure_reasons") or [],
             },
         )
 
@@ -481,6 +823,11 @@ def filter_tool_output(
         "spool_path": str(spool_path),
         "sha256": digest,
         "action": action,
+        "verdict": action,
+        "reason": reason or "spooled",
+        "spool_bytes": original_bytes,
+        "threshold_bytes": threshold_bytes,
+        "live": bool(live) if live is not None else (keep["source"] == "jev"),
         "receipts": receipts,
         "card": card,
         "card_bytes": card_bytes,
@@ -488,6 +835,8 @@ def filter_tool_output(
         "source": keep["source"],
         "citations": keep["citations"],
         "llm_used": llm_used,
+        "coverage": keep.get("coverage"),
+        "failure_reasons": keep.get("failure_reasons") or [],
     }
 
 
@@ -495,8 +844,8 @@ def handle_post_tool_use(payload: Mapping[str, Any]) -> dict[str, Any] | None:
     """PostToolUse hook entrypoint called by ``hooks/post_tool_use.py``.
 
     Extracts text from common tool-response payload keys, skips payloads below
-    ``DEFAULT_THRESHOLD_BYTES``, and runs ``filter_tool_output`` in offline mode
-    when oversized. Never raises (fail-open).
+    configured ``spool_threshold_bytes`` (default ``DEFAULT_THRESHOLD_BYTES``),
+    and runs ``filter_tool_output`` when oversized. Never raises (fail-open).
     """
     if not isinstance(payload, Mapping):
         return None
@@ -515,16 +864,19 @@ def handle_post_tool_use(payload: Mapping[str, Any]) -> dict[str, Any] | None:
             raw_text = json.dumps(raw_output, ensure_ascii=False)
         except (TypeError, ValueError):
             raw_text = str(raw_output)
-    if len(raw_text.encode("utf-8")) <= DEFAULT_THRESHOLD_BYTES:
-        return None
     try:
         settings = _resolve_live_filter_settings()
+        threshold_bytes = int(settings.get("threshold_bytes", DEFAULT_THRESHOLD_BYTES))
+        if len(raw_text.encode("utf-8")) <= threshold_bytes:
+            return None
         return filter_tool_output(
             raw_text,
+            threshold_bytes=threshold_bytes,
             live=settings["live"],
             budget=settings["budget"],
             model=settings["model"],
             caller_scope=settings["caller_scope"],
+            reason=settings["reason"],
         )
     except Exception:
         return None

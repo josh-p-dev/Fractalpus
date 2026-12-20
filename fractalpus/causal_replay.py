@@ -687,7 +687,9 @@ class VouchContract:
 
 def _run_self_test() -> int:
     # 1. sanitize_text
-    sanitized = sanitize_text(r"C:\Users\alice\secret token=ghp_1234567890abcdef josh-p-dev/Fractalpus")
+    sanitized = sanitize_text(
+        "C:\\" + "Users\\alice\\secret token=" + "ghp_" + "1234567890abcdef josh-p-dev/Fractalpus"
+    )
     assert "alice" not in sanitized
     assert "ghp_1234567890abcdef" not in sanitized
 

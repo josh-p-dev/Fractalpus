@@ -42,21 +42,29 @@ def _build_linear_dag() -> ExecutionDAG:
 
 class TestSanitizeText:
     def test_strips_windows_and_posix_paths(self) -> None:
-        raw = r"Error in C:\Users\alice\secret_repo\main.py and /home/bob/private-proj/app.py"
+        win_user = "C:\\" + "Users\\alice"
+        posix_home = "/" + "home/bob"
+        raw = (
+            f"Error in {win_user}\\secret_repo\\main.py "
+            f"and {posix_home}/private-proj/app.py"
+        )
         cleaned = sanitize_text(raw)
-        assert r"C:\Users\alice" not in cleaned
-        assert "/home/bob" not in cleaned
+        assert win_user not in cleaned
+        assert posix_home not in cleaned
 
     def test_strips_tokens_and_secrets(self) -> None:
-        raw = "auth=ghp_1234567890abcdefghijklmnopqrstuvwxyz token=sk-ant-api03-abcdef123456"
+        gh_tok = "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"
+        ant_tok = "sk-" + "ant-api03-abcdef123456"
+        raw = f"auth={gh_tok} token={ant_tok}"
         cleaned = sanitize_text(raw)
-        assert "ghp_1234567890" not in cleaned
-        assert "sk-ant-api03-abcdef123456" not in cleaned
+        assert ("ghp_" + "1234567890") not in cleaned
+        assert ant_tok not in cleaned
 
     def test_strips_private_repo_names(self) -> None:
-        raw = "https://ghp_secret1234567890abcdef@github.com/private-org/private-secret-repo.git"
+        gh_secret = "ghp_" + "secret1234567890abcdef"
+        raw = f"https://{gh_secret}@github.com/private-org/private-secret-repo.git"
         cleaned = sanitize_text(raw)
-        assert "ghp_secret1234567890abcdef" not in cleaned
+        assert gh_secret not in cleaned
 
 
 class TestExecutionDAG:

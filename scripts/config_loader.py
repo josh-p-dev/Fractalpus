@@ -100,6 +100,12 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "current_state_path": ".ops/CURRENT.md",
         "shifts_dir": "",
     },
+    "privacy": {
+        "airgap_mode": False,
+    },
+    "federated_tablets": {
+        "export_enabled": False,
+    },
     "interactive_defaults": {
         "level": "l0",
         "role": "coordinator",
@@ -908,9 +914,25 @@ def resolve_allowed_peer_sniper_models(
     return frozenset(m for m in base if not is_model_banned(m, allow_l0=True, cfg=loaded)[0])
 
 
+def is_airgap_mode(cfg: dict[str, Any] | None = None) -> bool:
+    """Return True when privacy.airgap_mode is enabled in the effective config."""
+    loaded = cfg if cfg is not None else load_config()
+    privacy = loaded.get("privacy") if isinstance(loaded.get("privacy"), dict) else {}
+    return _coerce_bool(privacy.get("airgap_mode"), False)
+
+
+def is_tablet_export_enabled(cfg: dict[str, Any] | None = None) -> bool:
+    """Return True when federated_tablets.export_enabled is enabled in the effective config."""
+    loaded = cfg if cfg is not None else load_config()
+    ft = loaded.get("federated_tablets") if isinstance(loaded.get("federated_tablets"), dict) else {}
+    return _coerce_bool(ft.get("export_enabled"), False)
+
+
 def resolve_paths(
     cwd: str | Path | None = None,
     cfg: dict[str, Any] | None = None,
+    *,
+    repo_root: str | Path | None = None,
 ) -> dict[str, str]:
     """Return normalized `paths` dict from the effective merged config."""
     loaded = cfg if cfg is not None else load_config(cwd)
@@ -920,6 +942,14 @@ def resolve_paths(
         for k in base:
             if k in ov and ov[k] is not None:
                 base[k] = str(ov[k]).strip()
+    if is_airgap_mode(loaded):
+        root = Path(repo_root) if repo_root is not None else (Path(cwd) if cwd is not None else Path.cwd())
+        ops_dir = root / ".ops"
+        base["ops_runtime_dir"] = str(ops_dir)
+        base["shifts_dir"] = str(ops_dir / "shifts")
+        base["element_store_db"] = str(ops_dir / "element_store.db")
+        base["budget_ledger_db"] = str(ops_dir / "budget_ledger.db")
+        base["smartscripts_dir"] = str(ops_dir / "smartscripts")
     return base
 
 

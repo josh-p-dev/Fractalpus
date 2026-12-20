@@ -951,46 +951,201 @@ def _default_check_done_minimal(dp: pathlib.Path, *, expected_cid: str, expected
     return False, "INVALID_DONE"
 
 
+def _resolve_global_runtime_shifts_dir(ws_hint: pathlib.Path | None = None) -> pathlib.Path | None:
+    """Resolve global `paths.ops_runtime_dir/shifts` via `config_loader`, if available."""
+    try:
+        import config_loader  # type: ignore
+
+        paths_cfg = config_loader.resolve_paths(ws_hint)
+        raw_ops = str(paths_cfg.get("ops_runtime_dir") or "").strip()
+        if raw_ops:
+            return pathlib.Path(raw_ops).resolve() / "shifts"
+    except Exception:
+        pass
+    return None
+
+
+def _collect_candidate_shifts_dirs(
+    shifts_dir: pathlib.Path | None,
+    entry: dict[str, Any] | None = None,
+) -> list[pathlib.Path]:
+    """Collect deduplicated existing shift directories across watched, global runtime, and entry worktrees."""
+    candidates: list[pathlib.Path] = []
+    seen: set[str] = set()
+
+    def _add(p: pathlib.Path | None) -> None:
+        if p is None:
+            return
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        key = str(rp)
+        if key in seen:
+            return
+        seen.add(key)
+        if rp.is_dir():
+            candidates.append(rp)
+
+    _add(shifts_dir)
+
+    ws_hint: pathlib.Path | None = None
+    if shifts_dir is not None:
+        ws_hint = shifts_dir.parent.parent if shifts_dir.parent.name == ".ops" else shifts_dir.parent
+    _add(_resolve_global_runtime_shifts_dir(ws_hint))
+
+    if isinstance(entry, dict):
+        for k in ("entry_repo_root", "repo_root", "entry_cwd", "cwd", "workspace"):
+            raw = str(entry.get(k) or "").strip()
+            if raw:
+                _add(pathlib.Path(raw) / ".ops" / "shifts")
+    return candidates
+
+
+def _iter_manifest_records(payload: Any) -> list[dict[str, Any]]:
+    """Extract child shift/task dicts from a manifest or registry JSON payload."""
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if not isinstance(payload, dict):
+        return []
+    records: list[dict[str, Any]] = []
+    container_keys = ("children", "entries", "l3s", "tasks", "shifts", "workers", "items", "registry")
+    has_container = False
+    for k in container_keys:
+        if k in payload:
+            has_container = True
+            val = payload[k]
+            if isinstance(val, list):
+                records.extend(item for item in val if isinstance(item, dict))
+            elif isinstance(val, dict):
+                records.extend(item for item in val.values() if isinstance(item, dict))
+    if not has_container and any(k in payload for k in ("conversation_id", "cid", "status", "slot")):
+        records.append(payload)
+    return records
+
+
+def _active_children_from_manifests(
+    parent_cid: str,
+    entry: dict[str, Any] | None,
+    checker: Callable[..., tuple[bool, str]],
+) -> list[str]:
+    """Return active child conversation IDs from entry child manifests and L3 registries."""
+    if not isinstance(entry, dict) or not parent_cid:
+        return []
+    active: list[str] = []
+    seen_files: set[str] = set()
+    records: list[dict[str, Any]] = []
+
+    raw_cm = entry.get("child_manifest")
+    if isinstance(raw_cm, dict):
+        records.extend(_iter_manifest_records(raw_cm))
+    elif isinstance(raw_cm, str) and raw_cm.strip():
+        cm_path = pathlib.Path(raw_cm.strip())
+        seen_files.add(str(cm_path))
+        if cm_path.is_file():
+            try:
+                records.extend(_iter_manifest_records(json.loads(cm_path.read_text(encoding="utf-8", errors="replace"))))
+            except Exception:
+                pass
+
+    search_dirs: list[pathlib.Path] = []
+    for k in ("output_dir", "entry_dir"):
+        raw_d = str(entry.get(k) or "").strip()
+        if raw_d:
+            search_dirs.append(pathlib.Path(raw_d))
+    raw_ds = str(entry.get("done_sentinel") or "").strip()
+    if raw_ds:
+        search_dirs.append(pathlib.Path(raw_ds).parent)
+
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        manifest_paths: list[pathlib.Path] = [d / "l3_registry.json", d / "child_manifest.json"]
+        try:
+            manifest_paths.extend(sorted(d.glob("l3*.json")))
+        except OSError:
+            pass
+        for mp in manifest_paths:
+            key = str(mp)
+            if key in seen_files or not mp.is_file():
+                continue
+            seen_files.add(key)
+            try:
+                records.extend(_iter_manifest_records(json.loads(mp.read_text(encoding="utf-8", errors="replace"))))
+            except Exception:
+                continue
+
+    for rec in records:
+        rec_pcid = str(rec.get("parent_conversation_id") or "").strip()
+        if rec_pcid and rec_pcid != parent_cid:
+            continue
+        status = str(rec.get("status") or "").strip().lower()
+        if status in TERMINAL_SHIFT_STATUSES or is_retired_entry(rec):
+            continue
+        child_cid = str(rec.get("conversation_id") or rec.get("cid") or rec.get("id") or "").strip()
+        child_slot = str(rec.get("slot") or "").strip()
+        raw_dp = str(rec.get("done_sentinel") or rec.get("done_path") or "").strip()
+        if raw_dp:
+            dp = pathlib.Path(raw_dp)
+            if dp.is_file():
+                done_ok, _ = checker(dp, expected_cid=child_cid, expected_slot=child_slot)
+                if done_ok:
+                    continue
+        if child_cid and child_cid != parent_cid and child_cid not in active:
+            active.append(child_cid)
+    return active
+
+
 def _active_child_conversations(
     parent_cid: str,
     shifts_dir: pathlib.Path | None,
     *,
     check_done_fn: Callable[..., tuple[bool, str]] | None = None,
+    entry: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Return active child conversation IDs whose shift card names `parent_cid` as parent."""
+    """Return active child conversation IDs whose shift card or manifest names `parent_cid` as parent."""
     pcid = str(parent_cid or "").strip()
-    if not pcid or shifts_dir is None or not shifts_dir.is_dir():
+    if not pcid:
         return []
     checker = check_done_fn or _default_check_done_minimal
     active: list[str] = []
-    try:
-        card_paths = sorted(shifts_dir.glob("*.json"))
-    except OSError:
-        return []
-    for card_path in card_paths:
-        card = _read_json_dict_quiet(card_path)
-        if card is None:
+    seen_cids: set[str] = set()
+
+    for sdir in _collect_candidate_shifts_dirs(shifts_dir, entry=entry):
+        try:
+            card_paths = sorted(sdir.glob("*.json"))
+        except OSError:
             continue
-        if str(card.get("parent_conversation_id") or "").strip() != pcid:
-            continue
-        status = str(card.get("status") or "").strip().lower()
-        if status in TERMINAL_SHIFT_STATUSES or is_retired_entry(card):
-            continue
-        child_cid = str(card.get("conversation_id") or card_path.stem).strip()
-        child_slot = str(card.get("slot") or "").strip()
-        raw_dp = str(card.get("done_sentinel") or "").strip()
-        if raw_dp:
-            dp = pathlib.Path(raw_dp)
-            if dp.is_file():
-                done_ok, _ = checker(
-                    dp,
-                    expected_cid=child_cid,
-                    expected_slot=child_slot,
-                )
-                if done_ok:
-                    continue
-        if child_cid:
-            active.append(child_cid)
+        for card_path in card_paths:
+            card = _read_json_dict_quiet(card_path)
+            if card is None:
+                continue
+            if str(card.get("parent_conversation_id") or card.get("parent_cid") or "").strip() != pcid:
+                continue
+            status = str(card.get("status") or "").strip().lower()
+            if status in TERMINAL_SHIFT_STATUSES or is_retired_entry(card):
+                continue
+            child_cid = str(card.get("conversation_id") or card_path.stem).strip()
+            child_slot = str(card.get("slot") or "").strip()
+            raw_dp = str(card.get("done_sentinel") or "").strip()
+            if raw_dp:
+                dp = pathlib.Path(raw_dp)
+                if dp.is_file():
+                    done_ok, _ = checker(
+                        dp,
+                        expected_cid=child_cid,
+                        expected_slot=child_slot,
+                    )
+                    if done_ok:
+                        continue
+            if child_cid and child_cid not in seen_cids:
+                seen_cids.add(child_cid)
+                active.append(child_cid)
+
+    for m_cid in _active_children_from_manifests(pcid, entry, checker):
+        if m_cid not in seen_cids:
+            seen_cids.add(m_cid)
+            active.append(m_cid)
     return active
 
 
@@ -1001,15 +1156,23 @@ def has_active_descendants(
     check_done_fn: Callable[..., tuple[bool, str]] | None = None,
     active_children_fn: Callable[[str, pathlib.Path | None], list[str]] | None = None,
     max_depth: int = 3,
+    entry: dict[str, Any] | None = None,
 ) -> list[str]:
     """Breadth-first scan for active descendant conversation IDs (cycle-safe, max depth bounded)."""
     root_cid = str(parent_cid or "").strip()
-    if not root_cid or shifts_dir is None or not shifts_dir.is_dir():
+    if not root_cid:
+        return []
+    if active_children_fn is None and not _collect_candidate_shifts_dirs(shifts_dir, entry=entry) and not isinstance(entry, dict):
         return []
     contract_max_depth = OrgPhysicsContract().max_depth
     effective_max_depth = min(max(0, int(max_depth)), contract_max_depth)
     get_kids = active_children_fn or (
-        lambda cid, sd: _active_child_conversations(cid, sd, check_done_fn=check_done_fn)
+        lambda cid, sd: _active_child_conversations(
+            cid,
+            sd,
+            check_done_fn=check_done_fn,
+            entry=entry if cid == root_cid else None,
+        )
     )
     visited: set[str] = {root_cid}
     descendants: list[str] = []
@@ -1028,16 +1191,21 @@ def has_active_descendants(
 
 
 def check_child_liveness(
-    cid: str,
-    shifts_dir: pathlib.Path | None,
+    cid: str | dict[str, Any],
+    shifts_dir: pathlib.Path | None = None,
     *,
     grace_seconds: float = DEFAULT_SWARM_IDLE_GRACE,
     has_recent_activity_fn: Callable[..., bool] | None = None,
     active_children_fn: Callable[[str, pathlib.Path | None], list[str]] | None = None,
     check_done_fn: Callable[..., tuple[bool, str]] | None = None,
     brain_roots: list[pathlib.Path] | None = None,
+    entry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Check whether `cid` has active `/swarm`/subagent activity or live descendant conversations."""
+    if isinstance(cid, dict):
+        if entry is None:
+            entry = cid
+        cid = str(cid.get("conversation_id") or cid.get("cid") or "").strip()
     act_fn = has_recent_activity_fn or (
         lambda target_cid, *, grace_seconds=grace_seconds: _has_recent_brain_or_swarm_activity(
             target_cid, grace_seconds=grace_seconds, brain_roots=brain_roots
@@ -1052,13 +1220,16 @@ def check_child_liveness(
             shifts_dir,
             check_done_fn=check_done_fn,
             active_children_fn=active_children_fn,
+            entry=entry,
         )
         children_busy = bool(active_descendants)
     reason = "swarm_active" if swarm_busy else ("children_active" if children_busy else "idle")
     return {
         "swarm_busy": swarm_busy,
         "children_busy": children_busy,
+        "has_active_descendants": children_busy,
         "active_descendants": active_descendants,
+        "active_children": active_descendants,
         "busy": swarm_busy or children_busy,
         "reason": reason,
     }
@@ -2198,6 +2369,7 @@ def cmd_watch(
                     active_children_fn=active_children_fn,
                     check_done_fn=done_fn,
                     brain_roots=brain_roots,
+                    entry=e,
                 )
 
             swarm_busy = bool(liveness["swarm_busy"])

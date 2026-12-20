@@ -14,6 +14,8 @@ Commands:
   fractalpus bus <args...>         Forward commands verbatim to org_bus.
   fractalpus board <args...>       Forward commands verbatim to gh_board.
   fractalpus train <args...>       Forward commands verbatim to merge_train.
+  fractalpus watch <args...>       Forward commands verbatim to jev_watch.
+  fractalpus crosscheck <args...>  Forward commands verbatim to behavioral_crosscheck.
 """
 from __future__ import annotations
 
@@ -2879,13 +2881,45 @@ def cmd_models_set(args: argparse.Namespace) -> int:
                 cleaned = item.strip()
                 if cleaned and cleaned not in new_bans:
                     new_bans.append(cleaned)
-        if isinstance(bm_raw, dict):
+        ban_mode = getattr(args, "ban_mode", None) or "replace"
+        if ban_mode == "merge" and isinstance(cfg.get("banned_models"), dict):
+            existing_u = [
+                str(x).strip()
+                for x in (cfg["banned_models"].get("universal_substrings") or [])
+                if str(x).strip()
+            ]
+            merged_u = list(existing_u)
+            for item in new_bans:
+                if item not in merged_u:
+                    merged_u.append(item)
+            bm_new = dict(cfg["banned_models"])
+            bm_new["universal_substrings"] = merged_u
+            cfg["banned_models"] = bm_new
+        elif isinstance(bm_raw, dict):
             bm_new = dict(bm_raw)
             bm_new["universal_substrings"] = new_bans
             cfg["banned_models"] = bm_new
         else:
             cfg["banned_models"] = {"universal_substrings": new_bans, "child_only_substrings": []}
         changed = True
+    unban_raw = getattr(args, "unban", None)
+    if unban_raw:
+        to_remove: set[str] = set()
+        for entry in unban_raw:
+            for item in entry.split(","):
+                cleaned = item.strip().lower()
+                if cleaned:
+                    to_remove.add(cleaned)
+        if to_remove:
+            cur_bm = cfg.get("banned_models")
+            if isinstance(cur_bm, dict):
+                bm_new = dict(cur_bm)
+                for key in ("universal_substrings", "child_only_substrings"):
+                    vals = bm_new.get(key)
+                    if isinstance(vals, list):
+                        bm_new[key] = [v for v in vals if str(v).strip().lower() not in to_remove]
+                cfg["banned_models"] = bm_new
+            changed = True
 
     # P1-A4: Always union plugin/user/env bans with target config bans so partial repo dicts
     # cannot wipe global or FRACTALPUS_BANNED_MODELS bans.
@@ -2895,6 +2929,8 @@ def cmd_models_set(args: argparse.Namespace) -> int:
         target_path=target,
         include_effective=not bool(args.clear_bans),
     )
+    config_loader_mod = _load_script_module("config_loader", plugin_root=plugin_root)
+    is_model_banned_fn = getattr(config_loader_mod, "is_model_banned", None) if config_loader_mod is not None else None
 
     for cli_attr, cfg_key in _MODEL_KEY_MAP.items():
         val = getattr(args, cli_attr, None)
@@ -2907,13 +2943,32 @@ def cmd_models_set(args: argparse.Namespace) -> int:
                 )
                 return 2
             allow_l0 = cfg_key in ("l0", "peer_sniper")
-            hit = _find_banned_substring(cleaned, ban_check_cfg, allow_l0=allow_l0)
-            if hit is not None:
-                print(
-                    f"error: model {cleaned!r} for tier '{cfg_key}' matches banned substring {hit!r}",
-                    file=sys.stderr,
-                )
-                return 1
+            if callable(is_model_banned_fn):
+                res = is_model_banned_fn(cleaned, allow_l0=allow_l0, cfg=ban_check_cfg)
+                if isinstance(res, tuple):
+                    banned, hit = bool(res[0]), res[1]
+                else:
+                    banned, hit = bool(res), None
+                if banned:
+                    if hit is not None:
+                        print(
+                            f"error: model {cleaned!r} for tier '{cfg_key}' matches banned substring {hit!r}",
+                            file=sys.stderr,
+                        )
+                    else:
+                        print(
+                            f"error: model {cleaned!r} for tier '{cfg_key}' is banned by effective config",
+                            file=sys.stderr,
+                        )
+                    return 1
+            else:
+                hit = _find_banned_substring(cleaned, ban_check_cfg, allow_l0=allow_l0)
+                if hit is not None:
+                    print(
+                        f"error: model {cleaned!r} for tier '{cfg_key}' matches banned substring {hit!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
             models[cfg_key] = cleaned
             changed = True
     cfg[models_key] = models
@@ -3024,8 +3079,9 @@ def cmd_gear_show(args: argparse.Namespace) -> int:
         repo_arg=args.repo,
         create_if_missing=False,
     )
-    cfg = _read_json(target) if target.is_file() else _load_effective_config(
-        repo_dir=Path(args.repo).resolve() if args.repo else None
+    cfg = _load_effective_config(
+        repo_dir=Path(args.repo).resolve() if args.repo else None,
+        config_path=target if target.is_file() else None,
     )
     scope = gs.normalize_scope(args.scope)
     slot = epic = path = None
@@ -3062,6 +3118,23 @@ def cmd_gear_set(args: argparse.Namespace) -> int:
         create_if_missing=bool(args.repo or args.config),
     )
     cfg = _read_json(target) if target.is_file() else _load_base_config(plugin_root)
+    effective_cfg = _load_effective_config(
+        repo_dir=Path(args.repo).resolve() if args.repo else None,
+        config_path=target if target.is_file() else None,
+    )
+    validate_fn = getattr(gs, "validate_gear_name", None)
+    if callable(validate_fn):
+        for g_name in (args.gear, args.min_gear, args.max_gear):
+            if g_name is None:
+                continue
+            try:
+                try:
+                    validate_fn(g_name, cfg=effective_cfg)
+                except TypeError:
+                    validate_fn(g_name)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
     ledger_path = _resolve_gear_ledger_path(args.repo, target, cfg)
     try:
         receipt = gs.apply_gear_set(
@@ -3521,10 +3594,46 @@ def _dispatch_train(forwarded: list[str]) -> int:
     return _dispatch_script_main("merge_train", forwarded, prog_label="fractalpus train", pass_argv=True)
 
 
+def _dispatch_watch(forwarded: list[str]) -> int:
+    mod = _load_script_module("jev_watch")
+    main_fn = getattr(mod, "main", None) if mod is not None else None
+    if not callable(main_fn):
+        print(
+            json.dumps({"ok": False, "error": "jev_watch is unavailable (scripts/jev_watch.py not found)"}),
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        return _normalize_exit_code(main_fn(forwarded))
+    except SystemExit as exc:
+        return _normalize_exit_code(exc.code)
+
+
+def _dispatch_crosscheck(forwarded: list[str]) -> int:
+    mod = _load_script_module("behavioral_crosscheck")
+    main_fn = getattr(mod, "main", None) if mod is not None else None
+    if not callable(main_fn):
+        print(
+            json.dumps({
+                "ok": False,
+                "verdict": "inconclusive_env_error",
+                "error": "behavioral_crosscheck is unavailable (scripts/behavioral_crosscheck.py not found)",
+            }),
+            file=sys.stderr,
+        )
+        return 3
+    try:
+        return _normalize_exit_code(main_fn(forwarded))
+    except SystemExit as exc:
+        return _normalize_exit_code(exc.code)
+
+
 _PASSTHROUGH_DISPATCH = {
     "bus": _dispatch_bus,
     "board": _dispatch_board,
     "train": _dispatch_train,
+    "watch": _dispatch_watch,
+    "crosscheck": _dispatch_crosscheck,
 }
 
 
@@ -3538,6 +3647,14 @@ def cmd_board(args: argparse.Namespace) -> int:
 
 def cmd_train(args: argparse.Namespace) -> int:
     return _dispatch_train(list(getattr(args, "train_args", []) or []))
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    return _dispatch_watch(list(getattr(args, "watch_args", []) or []))
+
+
+def cmd_crosscheck(args: argparse.Namespace) -> int:
+    return _dispatch_crosscheck(list(getattr(args, "crosscheck_args", []) or []))
 
 
 # ---------------------------------------------------------------------------
@@ -4063,6 +4180,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_m_set.add_argument("--subagent", help="Model ID for subagents.")
     p_m_set.add_argument("--peer-sniper", dest="peer_sniper", help="Model ID for peer sniper / second-opinion reviewer.")
     p_m_set.add_argument("--ban", action="append", help="Banned model name/substring (repeatable or comma-separated).")
+    p_m_set.add_argument("--ban-mode", dest="ban_mode", choices=("merge", "replace"), default=None, help="How --ban updates universal_substrings: merge or replace.")
+    p_m_set.add_argument("--unban", action="append", help="Remove banned model name/substring (repeatable or comma-separated).")
     p_m_set.add_argument("--clear-bans", action="store_true", help="Clear banned_models list.")
     p_m_set.add_argument("--repo", help="Repository directory whose .ops/fractalpus.json should be updated.")
     p_m_set.add_argument("--config", help="Explicit config JSON path to update.")
@@ -4088,10 +4207,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_g_show.set_defaults(func=cmd_gear_show)
 
     p_g_set = gear_sub.add_parser("set", help="Set transmission gear and/or [min_gear, max_gear] envelope.")
-    p_g_set.add_argument("gear", choices=("eco", "cruise", "high", "overdrive"), help="Target gear.")
+    p_g_set.add_argument("gear", help="Target gear.")
     p_g_set.add_argument("--scope", default="org", help="Scope: org, epic:<N>, slot:<name>, or path:<glob>.")
-    p_g_set.add_argument("--min-gear", dest="min_gear", choices=("eco", "cruise", "high", "overdrive"), help="Minimum gear bound.")
-    p_g_set.add_argument("--max-gear", dest="max_gear", choices=("eco", "cruise", "high", "overdrive"), help="Maximum gear bound.")
+    p_g_set.add_argument("--min-gear", dest="min_gear", help="Minimum gear bound.")
+    p_g_set.add_argument("--max-gear", dest="max_gear", help="Maximum gear bound.")
     p_g_set.add_argument("--override", action="store_true", help="Explicit human override (may expand envelope).")
     p_g_set.add_argument("--repo", help="Repository directory whose .ops/fractalpus.json should be updated.")
     p_g_set.add_argument("--config", help="Explicit target config JSON path.")
@@ -4146,6 +4265,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_train = sub.add_parser("train", add_help=False, help="Forward commands verbatim to merge_train.")
     p_train.add_argument("train_args", nargs=argparse.REMAINDER)
     p_train.set_defaults(func=cmd_train)
+
+    # watch
+    p_watch = sub.add_parser("watch", add_help=False, help="Forward commands verbatim to jev_watch.")
+    p_watch.add_argument("watch_args", nargs=argparse.REMAINDER)
+    p_watch.set_defaults(func=cmd_watch)
+
+    # crosscheck
+    p_crosscheck = sub.add_parser("crosscheck", add_help=False, help="Forward commands verbatim to behavioral_crosscheck.")
+    p_crosscheck.add_argument("crosscheck_args", nargs=argparse.REMAINDER)
+    p_crosscheck.set_defaults(func=cmd_crosscheck)
 
     return parser
 

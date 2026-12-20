@@ -1121,18 +1121,18 @@ def send_conversation_message(
     *,
     timeout: float = 5.0,
     inbox_dir: pathlib.Path | str | None = None,
-    allow_file_inbox: bool = False,
+    allow_file_inbox: bool = True,
 ) -> dict[str, Any]:
     """Send a single message to an active conversation via ConversationService.
 
     On HTTP 404 (host RPC endpoint missing):
-    - When ``allow_file_inbox=True``, persists the message to the durable file
-      inbox and returns a structured receipt with ``sent=False``,
+    - When ``allow_file_inbox=True`` (default), persists the message to the durable
+      file inbox and returns a structured receipt with ``sent=False``,
       ``transport='durable_inbox'``, ``http_status=404``, ``fallback_used=True``,
       and ``queued=True``.
-    - When ``allow_file_inbox=False`` (default), returns a crisp JSON
-      diagnostic with ``sent=False``, ``http_status=404``, ``diagnostic``, and
-      ``hint`` without writing to the file inbox.
+    - When ``allow_file_inbox=False``, returns a crisp JSON diagnostic with
+      ``sent=False``, ``http_status=404``, ``diagnostic``, and ``hint`` without
+      writing to the file inbox.
     Any other exception is re-raised.
     """
     clean_cid = str(cid or "").strip()
@@ -1168,6 +1168,14 @@ def send_conversation_message(
                     "fallback_used": True,
                     "queued": True,
                     "error": err_text,
+                    "diagnostic": (
+                        "ConversationService.SendMessage returned HTTP 404 (host RPC endpoint unavailable); "
+                        "queued in durable file inbox."
+                    ),
+                    "hint": (
+                        "Use the built-in send_message tool for live coordinator-to-worker messaging, "
+                        "or pass --no-file-inbox to fail fast without queuing."
+                    ),
                     "inbox_path": str(sentinel_path),
                     "response": {},
                 }
@@ -4234,11 +4242,13 @@ def cmd_send(args: argparse.Namespace) -> int:
             flush=True,
         )
         return 0
+    explicit_file_inbox = getattr(args, "file_inbox", None)
+    allow_file_inbox = True if explicit_file_inbox is None else bool(explicit_file_inbox)
     try:
         receipt = send_conversation_message(
             cid,
             text,
-            allow_file_inbox=bool(getattr(args, "file_inbox", False)),
+            allow_file_inbox=allow_file_inbox,
         )
     except Exception as exc:
         err_text = str(exc)
@@ -4263,9 +4273,10 @@ def cmd_send(args: argparse.Namespace) -> int:
         print(json.dumps(receipt), flush=True)
         return 0
     if isinstance(receipt, dict) and receipt.get("sent") is False:
-        print(json.dumps(receipt), flush=True)
-        if receipt.get("fallback_used") and receipt.get("queued"):
+        if explicit_file_inbox is True and receipt.get("fallback_used") and receipt.get("queued"):
+            print(json.dumps(receipt), flush=True)
             return 0
+        print(json.dumps(receipt), file=sys.stderr, flush=True)
         return 1
     print(json.dumps({"conversation_id": cid, "sent": True, "response": receipt}), flush=True)
     return 0
@@ -5470,7 +5481,8 @@ def main() -> int:
     p_send.add_argument("--msg", default="", help="Message text to send")
     p_send.add_argument("--message", default="", help="Alias for --msg")
     p_send.add_argument("--dry-run", action="store_true", help="Validate arguments and print payload without sending")
-    p_send.add_argument("--file-inbox", action="store_true", help="Allow durable file-inbox fallback on HTTP 404")
+    p_send.add_argument("--file-inbox", dest="file_inbox", action="store_true", default=None, help="Allow durable file-inbox fallback on HTTP 404 (exit 0 when queued)")
+    p_send.add_argument("--no-file-inbox", dest="file_inbox", action="store_false", help="Disable durable file-inbox fallback on HTTP 404")
     p_send.set_defaults(func=cmd_send)
 
     p_inbox = sub.add_parser("inbox", allow_abbrev=False, help="Read or acknowledge queued durable inbox messages")

@@ -253,7 +253,7 @@ def test_bus_send_404_diagnostic_vs_file_inbox_fallback(
         )
         rc_default = org_bus.main()
         assert rc_default == 1
-        out_default = json.loads(capsys.readouterr().out)
+        out_default = json.loads(capsys.readouterr().err)
         assert out_default["sent"] is False
         assert out_default["http_status"] == 404
         assert "send_message" in json.dumps(out_default)

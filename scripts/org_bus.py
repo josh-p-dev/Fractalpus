@@ -2313,17 +2313,17 @@ def _validate_explicit_parent_cid(
     live_cids = _collect_live_parent_cids(shifts_dir)
     if parent in live_cids:
         return True, ""
+    if not live_cids or not re.fullmatch(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        parent,
+    ):
+        return True, ""
     try:
         st = get_conv_state(parent, timeout=5.0)
         if _is_live_conv_state(st):
             return True, ""
     except Exception:
         pass
-    if not live_cids or not re.fullmatch(
-        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
-        parent,
-    ):
-        return True, ""
     sorted_cids = sorted(live_cids)
     closest = ""
     for cand in sorted_cids:

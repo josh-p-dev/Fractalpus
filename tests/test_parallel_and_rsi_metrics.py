@@ -1195,7 +1195,7 @@ class TestRsiMetrics(unittest.TestCase):
                     "shift_id": "l0_shift1",
                     "role_level": "L0",
                     "conversation_id": "cid-l0",
-                    "parent_conversation_id": "founder",
+                    "parent_conversation_id": "human",
                     "handoff_utc": "2026-12-19T02:00:00Z",
                     "trigger_level": "yellow",
                     "trigger_reasons": ["steps=100 >= 80"],
@@ -1398,7 +1398,7 @@ class TestRsiMetrics(unittest.TestCase):
                     "shift_id": "l0_shift1",
                     "role_level": "L0",
                     "conversation_id": "cid-l0-s1",
-                    "parent_conversation_id": "founder",
+                    "parent_conversation_id": "human",
                     "handoff_utc": "2026-12-19T01:20:00Z",
                     "trigger_level": "yellow",
                     "trigger_reasons": [

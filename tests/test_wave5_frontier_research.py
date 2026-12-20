@@ -255,11 +255,11 @@ def test_sota_recombinational_protocols_present() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. 10 Founder v1.2.0 Org-Physics Principles & Zero-Leakage Gate
+# 5. 10 Human v1.2.0 Org-Physics Principles & Zero-Leakage Gate
 # ---------------------------------------------------------------------------
 
 
-def test_ten_founder_org_physics_principles_dry_homes() -> None:
+def test_ten_human_org_physics_principles_dry_homes() -> None:
     principle_checks: list[tuple[str, str, tuple[str, ...]]] = [
         # 1. Forced Metacognition at Moment of Impulse ("Cure the Source")
         ("P1-builder", "pcp/roles/builder.md", (r"forced\s+metacognition", r"cure\s+the\s+source", r"impulse-gate")),
@@ -350,8 +350,8 @@ def test_frontier_research_structure_roadmap_and_citations() -> None:
             f"docs/FRONTIER-RESEARCH.md missing Pillar {pillar_num} heading"
         )
 
-    # All 10 Founder Org-Physics principles mapped
-    assert re.search(r"##\s+3\.\s+The\s+10\s+Founder\s+v1\.2\.0\s+Cognitive\s+Org-Physics\s+Principles", doc)
+    # All 10 Human Org-Physics principles mapped
+    assert re.search(r"##\s+3\.\s+The\s+10\s+Human\s+v1\.2\.0\s+Cognitive\s+Org-Physics\s+Principles", doc)
     for idx in range(1, 11):
         assert re.search(rf"^\|\s*\*\*{idx}\*\*\s*\|", doc, re.MULTILINE), (
             f"docs/FRONTIER-RESEARCH.md Section 3 table missing Principle #{idx}"

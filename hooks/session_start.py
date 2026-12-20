@@ -313,7 +313,7 @@ def _run_self_test() -> int:
         (ops / "MISSION.json").write_text(
             json.dumps({
                 "status": "active", "scope_repo": ".", "revision": 3,
-                "authorized_by": "founder", "superseded_by": None, "updated_utc": "2026-12-17T22:00:00Z",
+                "authorized_by": "human", "superseded_by": None, "updated_utc": "2026-12-17T22:00:00Z",
             }),
             encoding="utf-8",
         )
@@ -353,7 +353,7 @@ def _run_self_test() -> int:
 
         # 6. .ops/fractalpus.json `github` block injects mandatory GitHub Board banner
         (ops / "MISSION.json").write_text(
-            json.dumps({"status": "active", "scope_repo": ".", "revision": 4, "authorized_by": "founder", "superseded_by": None}),
+            json.dumps({"status": "active", "scope_repo": ".", "revision": 4, "authorized_by": "human", "superseded_by": None}),
             encoding="utf-8",
         )
         (ops / "fractalpus.json").write_text(

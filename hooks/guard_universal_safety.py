@@ -263,6 +263,30 @@ def _skip_leading_env_assignments(tokens: list[str]) -> list[str]:
     return tokens[idx:]
 
 
+_READONLY_GIT_SUBCOMMANDS = frozenset({"diff", "grep", "log", "show", "status", "ls-files", "rev-parse"})
+
+
+def _is_readonly_inspection_segment(tokens: list[str]) -> bool:
+    if _is_safe_segment(tokens):
+        return True
+    rem = _skip_leading_env_assignments(tokens)
+    if not rem:
+        return True
+    if _cmd_basename(rem[0]) == "git":
+        i = 1
+        n = len(rem)
+        while i < n:
+            tok = rem[i]
+            if tok in ("-C", "-c", "--git-dir", "--work-tree") and i + 1 < n:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            return tok.lower() in _READONLY_GIT_SUBCOMMANDS
+    return False
+
+
 def _is_safe_segment(tokens: list[str]) -> bool:
     rem = _skip_leading_env_assignments(tokens)
     if not rem:
@@ -425,8 +449,13 @@ def evaluate_command(cmd: str, cwd: str | None = None) -> dict[str, str]:
         return {"decision": "deny", "reason": "Blocked: direct push to `origin main/master` bypasses PR review. Push a feature branch."}
     if rails.get("block_rm_rf_worktree", True) and _RM_RF_WORKTREE_RE.search(text):
         return {"decision": "deny", "reason": "Blocked: never `rm -rf` a git worktree; use `git worktree remove`."}
-    if rails.get("block_kill_by_name", True) and _KILL_BY_NAME_RE.search(text):
-        return {"decision": "deny", "reason": "Blocked: never kill processes by process name. Stop strictly by exact numeric PID."}
+    if rails.get("block_kill_by_name", True):
+        for seg in _split_command_segments(text):
+            tokens = _tokenize_segment(seg)
+            if not tokens or _is_readonly_inspection_segment(tokens):
+                continue
+            if _KILL_BY_NAME_RE.search(seg):
+                return {"decision": "deny", "reason": "Blocked: never kill processes by process name. Stop strictly by exact numeric PID."}
 
     push_match = _GIT_PUSH_RE.search(text)
     if push_match:

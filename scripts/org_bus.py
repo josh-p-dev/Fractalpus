@@ -1115,6 +1115,22 @@ def consume_durable_inbox(
     return read_durable_inbox(cid, inbox_dir=inbox_dir, mark_seen=True)
 
 
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _warn_non_uuid_cid(cid: str, *, context: str = "") -> str | None:
+    clean = str(cid or "").strip()
+    if not clean or _UUID_RE.match(clean):
+        return None
+    ctx = f" ({context})" if context else ""
+    return (
+        f"WARNING: non-UUID conversation_id target {clean!r}{ctx}; "
+        "slot names are not valid ConversationService UUIDs."
+    )
+
+
 def send_conversation_message(
     cid: str,
     text: str,
@@ -1140,6 +1156,7 @@ def send_conversation_message(
         raise ValueError("conversation_id must be a non-empty string.")
     if not _is_nonempty_str(text):
         raise ValueError("message text must be a non-empty string.")
+    warn_msg = _warn_non_uuid_cid(clean_cid, context="send_conversation_message")
     try:
         resp = call_cs(
             "SendMessage",
@@ -3149,12 +3166,16 @@ def get_conv_state(cid: str, *, timeout: float | None = None) -> str:
     try:
         d = call_cs("GetConversation", {"conversationId": cid}, timeout=eff_timeout)
         c = d.get("conversation", d)
+        if isinstance(c, dict) and (c.get("annotations") or {}).get("archived"):
+            return "ARCHIVED"
         return str(c.get("state", {}).get("runState", "UNKNOWN")).replace("RUN_STATE_", "")
     except TypeError:
         # Backward compatibility for test monkeypatches that define call_cs(method, payload) without timeout kwarg.
         try:
             d = call_cs("GetConversation", {"conversationId": cid})
             c = d.get("conversation", d)
+            if isinstance(c, dict) and (c.get("annotations") or {}).get("archived"):
+                return "ARCHIVED"
             return str(c.get("state", {}).get("runState", "UNKNOWN")).replace("RUN_STATE_", "")
         except Exception as exc:
             return f"ERR({type(exc).__name__})"
@@ -3852,6 +3873,8 @@ def retire_conversation_tree(
 def cmd_retire(args: argparse.Namespace) -> int:
     cid_arg = str(getattr(args, "conversation_id", "") or "").strip()
     manifest_arg = str(getattr(args, "manifest", "") or "").strip()
+    if cid_arg:
+        _warn_non_uuid_cid(cid_arg, context="cmd_retire")
     if not cid_arg and not manifest_arg:
         print(
             json.dumps({"error": "Provide --conversation-id/--cid or --manifest."}),
@@ -4087,12 +4110,34 @@ def rebind_children(
     dry_run: bool = False,
     no_notify: bool = False,
     only_live: bool = False,
+    include_done_active: bool = False,
     exclude_cids: list[str] | set[str] | None = None,
     shifts_dir: str = "",
     repo_root: str = "",
     slot: str = "",
 ) -> tuple[dict[str, Any], int]:
     receipts: dict[str, dict[str, Any]] = {}
+    warnings: list[str] = []
+    for target_cid in (new_parent_cid, from_parent_cid):
+        if str(target_cid or "").strip():
+            w = _warn_non_uuid_cid(target_cid, context="rebind")
+            if w:
+                warnings.append(w)
+
+    def _check_done_with_active(
+        dp: pathlib.Path, *, expected_cid: str, expected_slot: str
+    ) -> tuple[bool, str]:
+        done_ok, reason = _check_matching_done_sentinel(
+            dp, expected_cid=expected_cid, expected_slot=expected_slot
+        )
+        if done_ok and include_done_active:
+            state = str(get_conv_state(expected_cid) or "").strip().upper()
+            if state == "RUNNING" or (
+                state not in {"", "ARCHIVED", "UNKNOWN", "NOT_FOUND"}
+                and not state.startswith("ERR(")
+            ):
+                return False, f"ACTIVE_{state}"
+        return done_ok, reason
 
     def _wrapped_send_msg(cid: str, text: str) -> dict[str, Any]:
         try:
@@ -4126,14 +4171,18 @@ def rebind_children(
         slot=slot,
         resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
         is_retired_card_fn=_is_retired_card,
-        check_done_fn=_check_matching_done_sentinel,
+        check_done_fn=_check_done_with_active if include_done_active else _check_matching_done_sentinel,
         get_conv_state_fn=get_conv_state,
         send_msg_fn=_wrapped_send_msg,
         normalize_bus_level_fn=normalize_bus_level,
         resolve_project_id_fn=resolve_project_id,
         atomic_write_json_fn=_atomic_write_json,
     )
-    return _enrich_rebind_receipts(result, receipts), rc
+    enriched = _enrich_rebind_receipts(result, receipts)
+    if warnings and isinstance(enriched, dict):
+        existing_warnings = list(enriched.get("warnings") or [])
+        enriched["warnings"] = existing_warnings + warnings
+    return enriched, rc
 
 
 def cmd_rebind(args: argparse.Namespace) -> int:
@@ -4149,6 +4198,7 @@ def cmd_rebind(args: argparse.Namespace) -> int:
         dry_run=bool(args.dry_run),
         no_notify=bool(args.no_notify),
         only_live=bool(getattr(args, "only_live", False)),
+        include_done_active=bool(getattr(args, "include_done_active", False)),
         exclude_cids=list(getattr(args, "exclude", None) or []),
         shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
         repo_root=str(getattr(args, "repo_root", "") or ""),
@@ -4171,19 +4221,21 @@ def cmd_inbox(args: argparse.Namespace) -> int:
         return 2
     ack = bool(getattr(args, "ack", False))
     inbox_dir = str(getattr(args, "inbox_dir", "") or "").strip() or None
+    warn_msg = _warn_non_uuid_cid(cid, context="cmd_inbox")
     if ack:
         messages = consume_durable_inbox(cid, inbox_dir=inbox_dir)
     else:
         messages = read_durable_inbox(cid, inbox_dir=inbox_dir, mark_seen=False)
+    payload: dict[str, Any] = {
+        "conversation_id": cid,
+        "count": len(messages),
+        "acked": ack,
+        "messages": messages,
+    }
+    if warn_msg:
+        payload["warnings"] = [warn_msg]
     print(
-        json.dumps(
-            {
-                "conversation_id": cid,
-                "count": len(messages),
-                "acked": ack,
-                "messages": messages,
-            }
-        ),
+        json.dumps(payload),
         flush=True,
     )
     return 0
@@ -4226,19 +4278,21 @@ def cmd_send(args: argparse.Namespace) -> int:
         )
         return 2
     if bool(getattr(args, "dry_run", False)):
+        warn_msg = _warn_non_uuid_cid(cid, context="cmd_send")
+        dry_payload: dict[str, Any] = {
+            "conversation_id": cid,
+            "message": text,
+            "dry_run": True,
+            "sent": False,
+            "transport": "dry_run",
+            "http_status": None,
+            "fallback_used": False,
+            "error": None,
+        }
+        if warn_msg:
+            dry_payload["warnings"] = [warn_msg]
         print(
-            json.dumps(
-                {
-                    "conversation_id": cid,
-                    "message": text,
-                    "dry_run": True,
-                    "sent": False,
-                    "transport": "dry_run",
-                    "http_status": None,
-                    "fallback_used": False,
-                    "error": None,
-                }
-            ),
+            json.dumps(dry_payload),
             flush=True,
         )
         return 0
@@ -5485,6 +5539,7 @@ def main() -> int:
     p_rebind.add_argument("--dry-run", action="store_true")
     p_rebind.add_argument("--no-notify", action="store_true")
     p_rebind.add_argument("--only-live", action="store_true", help="Query ConversationService and exclude non-live conversations")
+    p_rebind.add_argument("--include-done-active", action="store_true", help="Do not skip cards solely for done_sentinel if ConversationService shows the conversation is still active")
     p_rebind.add_argument("--exclude", action="append", default=[], help="Conversation ID to exclude from rebind (repeatable)")
     p_rebind.add_argument("--shifts-dir", default="")
     p_rebind.add_argument("--repo-root", default="")

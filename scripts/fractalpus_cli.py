@@ -4069,6 +4069,7 @@ _PASSTHROUGH_DISPATCH = {
     "watch": _dispatch_watch,
     "crosscheck": _dispatch_crosscheck,
     "vitals": _dispatch_vitals,
+    "shadow-rsi": lambda argv: cmd_shadow_rsi(argparse.Namespace(shadow_rsi_args=argv)),
 }
 
 
@@ -4094,6 +4095,73 @@ def cmd_crosscheck(args: argparse.Namespace) -> int:
 
 def cmd_vitals(args: argparse.Namespace) -> int:
     return _dispatch_vitals(list(getattr(args, "vitals_args", []) or []))
+
+
+def cmd_cul_cockpit_qa(args: argparse.Namespace) -> int:
+    from fractalpus.cul.live_cockpit_qa import main as cockpit_qa_main
+
+    return int(cockpit_qa_main(list(getattr(args, "cockpit_qa_args", []) or [])))
+
+
+def cmd_shadow_rsi(args: argparse.Namespace) -> int:
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from fractalpus.shadow_rsi_daemon import main as shadow_rsi_main
+
+    return int(shadow_rsi_main(list(getattr(args, "shadow_rsi_args", []) or [])))
+
+
+def cmd_quorum(args: argparse.Namespace) -> int:
+    from fractalpus.quorum_policy import FreshnessGate, IntegrityCheck, PolicyGate, QuorumBallot
+
+    subcmd = str(getattr(args, "quorum_command", ""))
+    if subcmd == "freshness":
+        if args.expected_hash:
+            res = FreshnessGate.check(args.path, args.expected_hash)
+            print(json.dumps({"status": res.status.value, "path": str(res.path), "expected_hash": res.expected_hash, "actual_hash": res.actual_hash, "detail": res.detail}))
+            return 0 if res.status.value == "fresh" else 1
+        digest = FreshnessGate.compute_hash(args.path)
+        print(json.dumps({"path": args.path, "sha256": digest}))
+        return 0
+    if subcmd == "ballot":
+        raw_votes = str(args.votes)
+        vp = Path(raw_votes)
+        votes_data = json.loads(vp.read_text(encoding="utf-8")) if vp.exists() and vp.is_file() else json.loads(raw_votes)
+        ballot = QuorumBallot(
+            min_voters=int(args.min_voters),
+            require_diverse_models=not bool(args.no_diverse_models),
+            quorum_ratio=float(args.quorum_ratio),
+        )
+        for item in votes_data:
+            ballot.cast_vote(
+                voter_id=str(item["voter_id"]),
+                model=str(item.get("model", "unknown")),
+                approve=bool(item.get("approve", False)),
+                reason=str(item.get("reason", "")),
+            )
+        tally = ballot.tally()
+        print(json.dumps({"outcome": tally.outcome.value, "approve_count": tally.approve_count, "reject_count": tally.reject_count, "total_voters": tally.total_voters, "distinct_models": tally.distinct_models, "reason": tally.reason}))
+        return 0 if tally.outcome.value == "passed" else 1
+    if subcmd == "policy-path":
+        roots = list(args.roots) if args.roots else [Path.cwd().resolve()]
+        gate = PolicyGate(allowed_roots=roots, allowed_commands=())
+        dec = gate.check_path(args.path, context=str(args.context or ""))
+        print(json.dumps({"allowed": dec.allowed, "reason": dec.reason, "target": dec.target}))
+        return 0 if dec.allowed else 1
+    if subcmd == "policy-cmd":
+        allow_cmds = list(args.allow_cmds) if args.allow_cmds else []
+        gate = PolicyGate(allowed_roots=[Path.cwd().resolve()], allowed_commands=allow_cmds)
+        dec = gate.check_command(list(args.cmd_argv or []), context=str(args.context or ""))
+        print(json.dumps({"allowed": dec.allowed, "reason": dec.reason, "target": dec.target}))
+        return 0 if dec.allowed else 1
+    if subcmd == "integrity":
+        p = Path(args.path)
+        rep = IntegrityCheck.check_python_source(p.read_text(encoding="utf-8"), filename=str(p))
+        issues = [{"line": i.line, "kind": i.kind, "symbol": i.symbol, "detail": i.detail} for i in rep.issues]
+        print(json.dumps({"passed": rep.passed, "issue_count": len(issues), "issues": issues}))
+        return 0 if rep.passed else 1
+    return 2
 
 
 # ---------------------------------------------------------------------------
@@ -5721,6 +5789,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_cul_pool.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
     p_cul_pool.set_defaults(func=cmd_cul_pool)
 
+    p_cul_cockpit_qa = cul_sub.add_parser(
+        "cockpit-qa",
+        add_help=False,
+        help="Run live loopback Cockpit QA and mint/verify Wave 17/18 federated tablets.",
+    )
+    p_cul_cockpit_qa.add_argument("cockpit_qa_args", nargs=argparse.REMAINDER)
+    p_cul_cockpit_qa.set_defaults(func=cmd_cul_cockpit_qa)
+
     # bus
     p_bus = sub.add_parser("bus", add_help=False, help="Forward commands verbatim to org_bus.")
     p_bus.add_argument("bus_args", nargs=argparse.REMAINDER)
@@ -5813,6 +5889,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_wire_bridge.add_argument("wire_args", nargs=argparse.REMAINDER)
     p_wire_bridge.set_defaults(func=cmd_wire)
 
+    p_quorum = sub.add_parser("quorum", help="Run quorum_policy freshness, ballot, policy, and integrity checks.")
+    quorum_sub = p_quorum.add_subparsers(dest="quorum_command", required=True)
+    p_q_fresh = quorum_sub.add_parser("freshness", help="Compute or verify SHA-256 freshness hash of a file.")
+    p_q_fresh.add_argument("path", help="File path to hash or verify.")
+    p_q_fresh.add_argument("--expected-hash", default=None, help="Expected SHA-256 hex digest.")
+    p_q_fresh.set_defaults(func=cmd_quorum)
+
+    p_q_ballot = quorum_sub.add_parser("ballot", help="Tally a JSON list of votes via QuorumBallot.")
+    p_q_ballot.add_argument("--votes", required=True, help="JSON array string or path to JSON file of vote objects.")
+    p_q_ballot.add_argument("--min-voters", type=int, default=2, help="Minimum voters required (default: 2).")
+    p_q_ballot.add_argument("--quorum-ratio", type=float, default=0.5, help="Approval ratio threshold (default: 0.5).")
+    p_q_ballot.add_argument("--no-diverse-models", action="store_true", help="Disable diverse-model requirement.")
+    p_q_ballot.set_defaults(func=cmd_quorum)
+
+    p_q_pol_path = quorum_sub.add_parser("policy-path", help="Check a filesystem path against PolicyGate.")
+    p_q_pol_path.add_argument("path", help="Path to check.")
+    p_q_pol_path.add_argument("--root", action="append", dest="roots", default=None, help="Allowed root (repeatable; default: cwd).")
+    p_q_pol_path.add_argument("--context", default="", help="Optional context label.")
+    p_q_pol_path.set_defaults(func=cmd_quorum)
+
+    p_q_pol_cmd = quorum_sub.add_parser("policy-cmd", help="Check a command argv against PolicyGate.")
+    p_q_pol_cmd.add_argument("--allow-cmd", action="append", dest="allow_cmds", default=None, help="Allowed command name (repeatable).")
+    p_q_pol_cmd.add_argument("--context", default="", help="Optional context label.")
+    p_q_pol_cmd.add_argument("cmd_argv", nargs=argparse.REMAINDER, help="Command argv to check.")
+    p_q_pol_cmd.set_defaults(func=cmd_quorum)
+
+    p_q_integ = quorum_sub.add_parser("integrity", help="Check a Python file for stub/integrity issues via IntegrityCheck.")
+    p_q_integ.add_argument("path", help="Python file path to inspect.")
+    p_q_integ.set_defaults(func=cmd_quorum)
+
+    p_shadow_rsi = sub.add_parser("shadow-rsi", add_help=False, help="Run offline Shadow RSI Daemon on telemetry runs.")
+    p_shadow_rsi.add_argument("shadow_rsi_args", nargs=argparse.REMAINDER)
+    p_shadow_rsi.set_defaults(func=cmd_shadow_rsi)
+
     return parser
 
 
@@ -5820,6 +5930,8 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] in _PASSTHROUGH_DISPATCH:
         return _PASSTHROUGH_DISPATCH[raw_argv[0]](raw_argv[1:])
+    if len(raw_argv) >= 2 and raw_argv[0] == "cul" and raw_argv[1] == "cockpit-qa":
+        return cmd_cul_cockpit_qa(argparse.Namespace(cockpit_qa_args=raw_argv[2:]))
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     return int(args.func(args))

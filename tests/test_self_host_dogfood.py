@@ -6,6 +6,7 @@ Covers all 6 wired engines in ``fractalpus.self_host_dogfood``, the fail-open
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -24,6 +25,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path or sys.path[0] != str(REPO_ROOT):
     sys.path.insert(0, str(REPO_ROOT))
 
+from fractalpus.blackboard_g1 import (
+    CausalGraveyard,
+    CausalScar,
+)
 from fractalpus.cognitive_profiler import (
     BindingClassification,
     CognitiveTraceRecord,
@@ -40,11 +45,16 @@ from fractalpus.self_host_dogfood import (
     BLACKBOARD_FILENAME,
     COGNITIVE_TRACE_FILENAME,
     DEFAULT_SEED_SCARS,
+    EVIDENCE_CLASSES,
     GRAVEYARD_FILENAME,
     GRAVEYARD_INDEX_FILENAME,
+    NON_LIVE_EVIDENCE_CLASSES,
     SCHEMA_VERSION,
     SEEDED_TRACE_FILENAME,
+    SYNTHETIC_THEATER_ERROR_CODE,
+    SYNTHETIC_WAL_FILENAME,
     EngineStageReceipt,
+    SyntheticTheaterViolationError,
     _future_utc_iso,
     _run_stage_blackboard_graveyard,
     _run_stage_cognitive_profiler_and_jit,
@@ -54,8 +64,15 @@ from fractalpus.self_host_dogfood import (
     _run_stage_shadow_evolution,
     format_brief_scar_advisories,
     query_graveyard_for_brief,
+    run_dogfood,
     run_self_host_dogfood_cycle,
     seed_causal_graveyard,
+    validate_stage_honesty,
+)
+from fractalpus.skill_compiler import (
+    TrajectoryStep,
+    VerificationReceipt,
+    WorkflowTrajectory,
 )
 
 HOOK_PATH = REPO_ROOT / "hooks" / "dogfood_telemetry_hook.py"
@@ -145,6 +162,9 @@ class TestStage1CognitiveProfilerAndJit:
         assert receipt.status == "ok"
         assert receipt.unit_verified is True
         assert receipt.live_verified is False
+        assert receipt.synthetic_smoke_ok is True
+        assert receipt.evidence_class == "synthetic_smoke"
+        assert receipt.provenance_summary.strip()
         assert receipt.metrics["source_kind"] == "deterministic_seed"
         assert receipt.metrics["records_ingested"] == 6
         assert receipt.metrics["native_records_parsed"] == 6
@@ -223,6 +243,9 @@ class TestStage1CognitiveProfilerAndJit:
 
         assert receipt.status == "ok"
         assert receipt.live_verified is True
+        assert receipt.synthetic_smoke_ok is True
+        assert receipt.evidence_class == "live_local_os_or_fs"
+        assert receipt.provenance_summary.strip()
         assert receipt.metrics["source_kind"] == "hook_ledger"
         assert receipt.metrics["native_records_parsed"] == 1
         assert receipt.metrics["hook_envelopes_parsed"] == 2
@@ -230,6 +253,29 @@ class TestStage1CognitiveProfilerAndJit:
         assert receipt.metrics["skipped_lines"] == 3
         assert receipt.metrics["unique_signatures"] == 3
         assert not (ops_dir / SEEDED_TRACE_FILENAME).exists()
+
+    def test_malformed_null_telemetry_does_not_earn_live_verification(self, tmp_path: Path) -> None:
+        # Astra Pass-1 P1 #1 regression: null/invalid telemetry must be skipped and never earn live credit.
+        ops_dir = tmp_path / "ops_null_telemetry"
+        ops_dir.mkdir()
+        ledger_path = ops_dir / COGNITIVE_TRACE_FILENAME
+        bad_lines = [
+            json.dumps({"event_type": None, "tool_name": None}),
+            json.dumps({"event_type": "   ", "tool_name": "read_file"}),
+            json.dumps({"event_type": "PostToolUse", "tool_name": ""}),
+            json.dumps({"event_type": "PostToolUse", "tool_name": "read_file", "duration_ms": -5}),
+            json.dumps({"event_type": "PostToolUse", "tool_name": "read_file", "duration_ms": True}),
+            json.dumps({"event_type": "PostToolUse", "tool_name": "read_file", "status": 123}),
+        ]
+        ledger_path.write_text("\n".join(bad_lines) + "\n", encoding="utf-8")
+
+        receipt = _run_stage_cognitive_profiler_and_jit(REPO_ROOT, ops_dir, live_mode=True)
+
+        assert receipt.live_verified is False
+        assert receipt.evidence_class == "synthetic_smoke"
+        assert receipt.metrics["source_kind"] == "deterministic_seed"
+        assert receipt.metrics["hook_envelopes_parsed"] == 0
+        assert receipt.metrics["skipped_lines"] == len(bad_lines)
 
 
 # ---------------------------------------------------------------------------
@@ -262,9 +308,78 @@ class TestStage2BlackboardAndGraveyard:
 
         stage_receipt = _run_stage_blackboard_graveyard(ops_dir, live_mode=False)
         assert stage_receipt.status == "ok"
+        assert stage_receipt.live_verified is False
+        assert stage_receipt.synthetic_smoke_ok is True
+        assert stage_receipt.evidence_class == "synthetic_smoke"
+        assert stage_receipt.provenance_summary.strip()
         assert stage_receipt.metrics["newly_seeded_scars"] == 0
         assert stage_receipt.metrics["sample_query_hits"] >= 1
         assert stage_receipt.modeled_benefit["is_modeled"] is True
+
+    def test_live_mode_with_real_non_seed_scar_is_live_verified(self, tmp_path: Path) -> None:
+        ops_dir = tmp_path / "ops_real_scar"
+        ops_dir.mkdir(parents=True, exist_ok=True)
+        gy_path = ops_dir / GRAVEYARD_FILENAME
+        graveyard = CausalGraveyard(path=gy_path)
+        graveyard.record_scar(
+            CausalScar(
+                scar_id="real-scar-001",
+                signature="scar:real-scar-001",
+                summary="Real runtime failure observed in live episode.",
+                valid_at=time.time() - 30.0,
+                episode_id="real-episode-001",
+                scope_tags=("pytest", "docs"),
+                e_value=1.0,
+                status="active",
+            )
+        )
+
+        receipt = _run_stage_blackboard_graveyard(ops_dir, live_mode=True)
+        assert receipt.status == "ok"
+        assert receipt.live_verified is True
+        assert receipt.synthetic_smoke_ok is True
+        assert receipt.evidence_class == "live_local_os_or_fs"
+        assert "real-scar-001" in receipt.metrics["non_seed_advisory_hits"]
+        assert receipt.provenance_summary.strip()
+
+    @pytest.mark.parametrize(
+        ("scar_id", "scope_tags", "status", "expected_non_seed_count"),
+        [
+            ("quarantined-matching-scar", ("pytest", "docs"), "quarantined", 0),
+            ("unrelated-active-scar", ("unrelated_domain", "billing"), "active", 1),
+        ],
+    )
+    def test_quarantined_or_unrelated_non_seed_scar_does_not_earn_live_verification(
+        self,
+        tmp_path: Path,
+        scar_id: str,
+        scope_tags: tuple[str, ...],
+        status: str,
+        expected_non_seed_count: int,
+    ) -> None:
+        # Astra Pass-1 P1 #2 regression: quarantined or unrelated scars must not unlock live credit.
+        ops_dir = tmp_path / f"ops_{scar_id}"
+        ops_dir.mkdir(parents=True, exist_ok=True)
+        graveyard = CausalGraveyard(path=ops_dir / GRAVEYARD_FILENAME)
+        graveyard.record_scar(
+            CausalScar(
+                scar_id=scar_id,
+                signature=f"scar:{scar_id}",
+                summary="Non-eligible or unrelated scar.",
+                valid_at=time.time() - 30.0,
+                episode_id="real-episode-002",
+                scope_tags=scope_tags,
+                e_value=1.0,
+                status=status,
+            )
+        )
+
+        receipt = _run_stage_blackboard_graveyard(ops_dir, live_mode=True)
+        assert receipt.status == "ok"
+        assert receipt.live_verified is False
+        assert receipt.evidence_class == "synthetic_smoke"
+        assert receipt.metrics["real_non_seed_scar_count"] == expected_non_seed_count
+        assert receipt.metrics["non_seed_advisory_hits"] == []
 
     def test_query_graveyard_matching_fallbacks_and_custom_index(self, tmp_path: Path) -> None:
         # ops_dir=None falls back to DEFAULT_SEED_SCARS.
@@ -346,6 +461,11 @@ class TestStage3ModalityAndSkillCompiler:
         assert receipt.status == "ok"
         assert receipt.unit_verified is True
         assert receipt.live_verified is False
+        assert receipt.synthetic_smoke_ok is True
+        assert receipt.evidence_class == "synthetic_smoke"
+        assert receipt.provenance_summary.strip()
+        assert receipt.metrics["live_trajectory_count"] == 0
+        assert receipt.metrics["live_trajectory_sha256s"] == []
         assert receipt.metrics["modality_routes_ok"] == 2
         assert receipt.metrics["compiled_skill_count"] >= 1
         assert receipt.metrics["replay_hits"] >= 1
@@ -354,7 +474,8 @@ class TestStage3ModalityAndSkillCompiler:
         skills_dir = ops_dir / "compiled_skills"
         exec_receipts_path = skills_dir / "skill_exec_receipts.jsonl"
         assert skills_dir.is_dir()
-        assert (skills_dir / "ops_workflows.wal.jsonl").is_file()
+        assert (skills_dir / SYNTHETIC_WAL_FILENAME).is_file()
+        assert not (skills_dir / "ops_workflows.wal.jsonl").exists()
         assert exec_receipts_path.is_file()
 
         exec_lines = [
@@ -364,6 +485,178 @@ class TestStage3ModalityAndSkillCompiler:
         ]
         assert exec_lines
         assert any(row.get("execution_mode") == "system1_compiled" for row in exec_lines)
+
+    def test_live_wal_trajectories_verify_live_and_preserve_wal(self, tmp_path: Path) -> None:
+        ops_dir = tmp_path / "ops_live_wal"
+        skills_dir = ops_dir / "compiled_skills"
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        live_wal_path = skills_dir / "live_workflows.wal.jsonl"
+
+        rows: list[dict[str, Any]] = []
+        for idx, target in enumerate(("repo_a", "repo_b"), start=1):
+            traj = WorkflowTrajectory(
+                trajectory_id=f"live-hygiene-{idx:03d}",
+                workflow_name="public_hygiene_gate",
+                inputs={"target_name": target},
+                steps=[
+                    TrajectoryStep(
+                        step_index=0,
+                        modality="cli_api",
+                        action="check_hygiene_presence",
+                        params={"target": target},
+                        expected_exit_code=0,
+                        latency_ms=1.0,
+                        tokens_used=0,
+                    )
+                ],
+                outputs={"exit_code": 0, "status": "ok"},
+                verification=VerificationReceipt(
+                    verified=True,
+                    exit_code=0,
+                    assertions_passed=2,
+                    assertions_total=2,
+                    abstained=False,
+                    receipt_hash=hashlib.sha256(f"live-hygiene-{idx:03d}".encode("utf-8")).hexdigest(),
+                ),
+                source_tier="cli_api",
+                total_latency_ms=1.0,
+                total_tokens=0,
+                timestamp_utc=utc_now_iso(),
+            )
+            row = traj.to_dict()
+            row["provenance"] = "live_execution"
+            rows.append(row)
+
+        expected_sha256s = [
+            hashlib.sha256(
+                json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            for row in rows
+        ]
+        original_text = "\n".join(json.dumps(row, sort_keys=True) for row in rows) + "\n"
+        live_wal_path.write_text(original_text, encoding="utf-8")
+
+        receipt = _run_stage_modality_and_skill_compiler(REPO_ROOT, ops_dir, live_mode=True)
+        assert receipt.status == "ok"
+        assert receipt.live_verified is True
+        assert receipt.synthetic_smoke_ok is True
+        assert receipt.evidence_class == "live_local_os_or_fs"
+        assert receipt.metrics["live_trajectory_count"] == 2
+        assert receipt.metrics["live_trajectory_sha256s"] == expected_sha256s
+        for digest in expected_sha256s:
+            assert digest in receipt.provenance_summary
+        assert live_wal_path.read_text(encoding="utf-8") == original_text
+
+    def test_missing_hygiene_script_fails_adapter_and_blocks_live_verification(self, tmp_path: Path) -> None:
+        # Astra Pass-1 P1 #3 regression: missing underlying script must fail checks even with live WAL rows.
+        fake_repo = tmp_path / "empty_repo"
+        fake_repo.mkdir()
+        ops_dir = tmp_path / "ops_missing_script"
+        skills_dir = ops_dir / "compiled_skills"
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        live_wal_path = skills_dir / "live_workflows.wal.jsonl"
+
+        rows: list[dict[str, Any]] = []
+        for idx, target in enumerate(("repo_a", "repo_b"), start=1):
+            traj = WorkflowTrajectory(
+                trajectory_id=f"self-declared-live-{idx:03d}",
+                workflow_name="public_hygiene_gate",
+                inputs={"target_name": target},
+                steps=[
+                    TrajectoryStep(
+                        step_index=0,
+                        modality="cli_api",
+                        action="check_hygiene_presence",
+                        params={"target": target},
+                        expected_exit_code=0,
+                        latency_ms=1.0,
+                        tokens_used=0,
+                    )
+                ],
+                outputs={"exit_code": 0, "status": "ok"},
+                verification=VerificationReceipt(
+                    verified=True,
+                    exit_code=0,
+                    assertions_passed=2,
+                    assertions_total=2,
+                    abstained=False,
+                    receipt_hash=hashlib.sha256(f"self-declared-live-{idx:03d}".encode("utf-8")).hexdigest(),
+                ),
+                source_tier="cli_api",
+                total_latency_ms=1.0,
+                total_tokens=0,
+                timestamp_utc=utc_now_iso(),
+            )
+            row = traj.to_dict()
+            row["provenance"] = "live_execution"
+            rows.append(row)
+        live_wal_path.write_text(
+            "\n".join(json.dumps(row, sort_keys=True) for row in rows) + "\n",
+            encoding="utf-8",
+        )
+
+        receipt = _run_stage_modality_and_skill_compiler(fake_repo, ops_dir, live_mode=True)
+        assert receipt.status == "degraded"
+        assert receipt.live_verified is False
+        assert receipt.evidence_class == "degraded"
+        assert receipt.metrics["modality_routes_ok"] == 0
+        assert receipt.metrics["replay_hits"] == 0
+
+    def test_self_declared_live_wal_with_unverified_receipt_rejected(self, tmp_path: Path) -> None:
+        # Astra Pass-1 P1 #3 regression: provenance=live_execution without passing verification receipt is rejected.
+        ops_dir = tmp_path / "ops_unverified_wal"
+        skills_dir = ops_dir / "compiled_skills"
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        live_wal_path = skills_dir / "live_workflows.wal.jsonl"
+
+        bad_rows = [
+            {
+                "trajectory_id": "bad-live-001",
+                "workflow_name": "public_hygiene_gate",
+                "provenance": "live_execution",
+                "verification": {"verified": False, "exit_code": 0, "assertions_passed": 1, "abstained": False},
+            },
+            {
+                "trajectory_id": "bad-live-002",
+                "workflow_name": "public_hygiene_gate",
+                "provenance": "live_execution",
+                "verification": {"verified": True, "exit_code": 1, "assertions_passed": 1, "abstained": False},
+            },
+            {
+                "trajectory_id": "bad-live-003",
+                "workflow_name": "public_hygiene_gate",
+                "provenance": "live_execution",
+                "verification": {"verified": True, "exit_code": 0, "assertions_passed": 0, "abstained": False},
+            },
+        ]
+        live_wal_path.write_text(
+            "\n".join(json.dumps(row) for row in bad_rows) + "\n",
+            encoding="utf-8",
+        )
+
+        receipt = _run_stage_modality_and_skill_compiler(REPO_ROOT, ops_dir, live_mode=True)
+        assert receipt.live_verified is False
+        assert receipt.evidence_class == "synthetic_smoke"
+        assert receipt.metrics["live_trajectory_count"] == 0
+
+    def test_existing_ops_wal_never_overwritten_by_synthetic_fallback(self, tmp_path: Path) -> None:
+        # Astra Pass-1 P1 #4 regression: pre-existing ops_workflows.wal.jsonl must never be clobbered.
+        ops_dir = tmp_path / "ops_preserve_legacy_wal"
+        skills_dir = ops_dir / "compiled_skills"
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        legacy_wal_path = skills_dir / "ops_workflows.wal.jsonl"
+        original_content = (
+            '{"trajectory_id":"legacy-001","workflow_name":"custom_legacy"}\n'
+            "{malformed legacy line\n"
+            '{"trajectory_id":"untagged-002","workflow_name":"untagged"}\n'
+        )
+        legacy_wal_path.write_text(original_content, encoding="utf-8")
+
+        receipt = _run_stage_modality_and_skill_compiler(REPO_ROOT, ops_dir, live_mode=True)
+        assert receipt.live_verified is False
+        assert receipt.evidence_class == "synthetic_smoke"
+        assert legacy_wal_path.read_text(encoding="utf-8") == original_content
+        assert (skills_dir / SYNTHETIC_WAL_FILENAME).is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -377,7 +670,10 @@ class TestStage4FederatedTablets:
         receipt = _run_stage_federated_tablets(ops_dir, live_mode=True)
 
         assert receipt.status == "ok"
-        assert receipt.live_verified is True
+        assert receipt.live_verified is False
+        assert receipt.synthetic_smoke_ok is True
+        assert receipt.evidence_class == "synthetic_smoke"
+        assert receipt.provenance_summary.strip()
         assert receipt.metrics["exported_count"] == 3
         assert receipt.metrics["integrity_verified_count"] == 3
         assert receipt.metrics["admitted_count"] == 3
@@ -437,6 +733,9 @@ class TestStage5ShadowEvolution:
         assert r_unit.status == "ok"
         assert r_unit.unit_verified is True
         assert r_unit.live_verified is False
+        assert r_unit.synthetic_smoke_ok is True
+        assert r_unit.evidence_class == "synthetic_smoke"
+        assert r_unit.provenance_summary.strip()
         assert r_unit.metrics["split_isolation_ok"] is True
         assert r_unit.metrics["candidate_a_verdict"] == "promote"
         assert r_unit.metrics["candidate_b_verdict"] == "reject"
@@ -451,7 +750,10 @@ class TestStage5ShadowEvolution:
         ops_live = tmp_path / "ops_live"
         r_live = _run_stage_shadow_evolution(ops_live, live_mode=True)
         assert r_live.status == "ok"
-        assert r_live.live_verified is True
+        assert r_live.live_verified is False
+        assert r_live.synthetic_smoke_ok is True
+        assert r_live.evidence_class == "synthetic_smoke"
+        assert r_live.provenance_summary.strip()
         assert r_live.metrics["split_isolation_ok"] is True
         assert r_live.metrics["candidate_a_verdict"] == r_unit.metrics["candidate_a_verdict"]
         assert r_live.metrics["candidate_b_verdict"] == r_unit.metrics["candidate_b_verdict"]
@@ -470,7 +772,10 @@ class TestStage6CulPoolHostVerification:
 
         assert receipt.status == "ok"
         assert receipt.unit_verified is True
-        assert receipt.live_verified is True
+        assert receipt.live_verified is False
+        assert receipt.synthetic_smoke_ok is True
+        assert receipt.evidence_class == "mock_only"
+        assert receipt.provenance_summary.strip()
         assert receipt.metrics["isolation_checks_passed"] == 2
         assert receipt.metrics["exclusive_contention_passed"] is True
         assert receipt.metrics["fencing_check_passed"] is True
@@ -680,13 +985,8 @@ class TestDogfoodTelemetryHook:
 
 
 class TestSelfHostDogfoodCli:
-    @pytest.mark.parametrize(
-        ("mode_flag", "expected_live_verified"),
-        [("--unit-only", False), ("--live", True)],
-    )
-    def test_cli_modes_and_json_schema(
-        self, tmp_path: Path, mode_flag: str, expected_live_verified: bool
-    ) -> None:
+    @pytest.mark.parametrize("mode_flag", ["--unit-only", "--live"])
+    def test_cli_modes_and_json_schema(self, tmp_path: Path, mode_flag: str) -> None:
         ops_dir = tmp_path / f"ops_{mode_flag.strip('-')}"
         json_out = tmp_path / f"report_{mode_flag.strip('-')}.json"
         proc = _run_dogfood_cli(
@@ -707,7 +1007,7 @@ class TestSelfHostDogfoodCli:
         assert report["schema_version"] == SCHEMA_VERSION
         assert report["overall_status"] == "ok"
         assert report["unit_verified"] is True
-        assert report["live_verified"] is expected_live_verified
+        assert report["live_verified"] is False
         assert isinstance(report["measured_benefit"], dict)
         assert report["measured_benefit"]["stages_ok"] == 6
         assert report["measured_benefit"]["stages_total"] == 6
@@ -715,14 +1015,19 @@ class TestSelfHostDogfoodCli:
         assert report["modeled_benefit"]["is_modeled"] is True
         assert isinstance(report["honesty_ladder"], dict)
         assert report["honesty_ladder"]["unit_verified"] is True
-        assert report["honesty_ladder"]["live_verified"] is expected_live_verified
+        assert report["honesty_ladder"]["live_verified"] is False
+        assert report["honesty_ladder"]["synthetic_smoke_ok"] is True
+        assert isinstance(report["honesty_ladder"]["evidence_classes"], dict)
 
         stage_ids = [s["engine_id"] for s in report["stages"]]
         assert stage_ids == list(EXPECTED_STAGE_IDS)
         for stage in report["stages"]:
             assert stage["status"] == "ok"
             assert stage["unit_verified"] is True
-            assert stage["live_verified"] is expected_live_verified
+            assert stage["live_verified"] is False
+            assert stage["synthetic_smoke_ok"] is True
+            assert stage["evidence_class"] in {"synthetic_smoke", "mock_only"}
+            assert stage["provenance_summary"].strip()
 
     def test_cli_query_recall_mode(self, tmp_path: Path) -> None:
         ops_dir = tmp_path / "ops_recall"
@@ -855,3 +1160,74 @@ class TestSelfHostDogfoodCli:
         second_evo = next(s for s in second.stages if s.engine_id == "shadow_evolution_cycle")
         assert first_evo.metrics["negative_ledger_entries"] == 1
         assert second_evo.metrics["negative_ledger_entries"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Honesty Contract & Anti-Theater Enforcement Tests
+# ---------------------------------------------------------------------------
+
+
+class TestHonestyContractAndAntiTheater:
+    def test_exported_symbols_and_run_dogfood_alias(self) -> None:
+        assert run_dogfood is run_self_host_dogfood_cycle
+        assert SYNTHETIC_THEATER_ERROR_CODE == "SYNTHETIC_THEATER_VIOLATION"
+        assert {"synthetic_smoke", "mock_only", "degraded"}.issubset(NON_LIVE_EVIDENCE_CLASSES)
+        assert NON_LIVE_EVIDENCE_CLASSES.issubset(EVIDENCE_CLASSES)
+
+    @pytest.mark.parametrize("evidence_class", ["synthetic_smoke", "mock_only", "degraded"])
+    def test_engine_stage_receipt_rejects_live_verified_on_non_live_class(
+        self, evidence_class: str
+    ) -> None:
+        with pytest.raises(SyntheticTheaterViolationError, match="SYNTHETIC_THEATER_VIOLATION"):
+            EngineStageReceipt(
+                engine_id="cul_pool_host_verification",
+                stage_name="Test Stage",
+                status="ok",
+                unit_verified=True,
+                live_verified=True,
+                latency_ms=0.5,
+                evidence_class=evidence_class,
+                synthetic_smoke_ok=True,
+                provenance_summary="test",
+            )
+
+    def test_validate_stage_honesty_rejects_tampered_receipt(self) -> None:
+        receipt = EngineStageReceipt(
+            engine_id="cul_pool_host_verification",
+            stage_name="Test Stage",
+            status="ok",
+            unit_verified=True,
+            live_verified=False,
+            latency_ms=0.5,
+            evidence_class="mock_only",
+            synthetic_smoke_ok=True,
+            provenance_summary="mocked",
+        )
+        object.__setattr__(receipt, "live_verified", True)
+        with pytest.raises(SyntheticTheaterViolationError, match="SYNTHETIC_THEATER_VIOLATION"):
+            validate_stage_honesty(receipt)
+
+    @pytest.mark.parametrize("bad_class", ["mock_only", "synthetic_smoke"])
+    def test_cycle_raises_and_does_not_swallow_synthetic_theater_violation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_class: str
+    ) -> None:
+        import fractalpus.self_host_dogfood as dogfood_mod
+
+        def _fake_tampered(_ops_dir: Path, _live_mode: bool) -> EngineStageReceipt:
+            tampered = EngineStageReceipt(
+                engine_id="cul_pool_host_verification",
+                stage_name="Tampered Stage",
+                status="ok",
+                unit_verified=True,
+                live_verified=False,
+                latency_ms=0.1,
+                evidence_class=bad_class,
+                synthetic_smoke_ok=True,
+                provenance_summary="tampered",
+            )
+            object.__setattr__(tampered, "live_verified", True)
+            return tampered
+
+        monkeypatch.setattr(dogfood_mod, "_run_stage_cul_pool", _fake_tampered)
+        with pytest.raises(SyntheticTheaterViolationError, match="SYNTHETIC_THEATER_VIOLATION"):
+            run_self_host_dogfood_cycle(REPO_ROOT, tmp_path / f"ops_theater_{bad_class}", live_mode=True)

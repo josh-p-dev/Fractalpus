@@ -38,6 +38,7 @@ EVAL_OUTCOMES: tuple[str, ...] = ("pass", "fail", "inconclusive", "negative")
 
 __all__ = [
     "ARTIFACT_TYPES",
+    "AirgapExportBlockedError",
     "BundleRecord",
     "EVAL_OUTCOMES",
     "FederatedBundle",
@@ -51,6 +52,7 @@ __all__ = [
     "SyncReport",
     "TRUST_TIERS",
     "VerificationResult",
+    "assert_tablet_export_allowed",
     "canonical_json_bytes",
     "compute_bundle_id",
     "export_bundle",
@@ -1217,6 +1219,44 @@ class FederatedRegistry:
         return report
 
 
+class AirgapExportBlockedError(RuntimeError):
+    """Raised when tablet export is attempted while airgap_mode is active or export_enabled is not True."""
+
+
+def _load_tablet_export_cfg(repo_root: Path | str | None = None) -> dict[str, Any]:
+    root = Path(repo_root) if repo_root is not None else Path.cwd()
+    merged: dict[str, Any] = {}
+    for rel in (".ops/fractalpus.json", ".ops/fractalpus.local.json"):
+        p = root / rel
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    merged.update(data)
+            except (OSError, ValueError):
+                pass
+    return merged
+
+
+def assert_tablet_export_allowed(
+    cfg: dict[str, Any] | None = None,
+    *,
+    repo_root: Path | str | None = None,
+) -> None:
+    """Fail closed unless federated_tablets.export_enabled is True and privacy.airgap_mode is not True."""
+    effective = cfg if cfg is not None else _load_tablet_export_cfg(repo_root)
+    privacy = effective.get("privacy") if isinstance(effective.get("privacy"), dict) else {}
+    if privacy.get("airgap_mode") is True:
+        raise AirgapExportBlockedError(
+            "Tablet export blocked: privacy.airgap_mode is enabled."
+        )
+    ft = effective.get("federated_tablets") if isinstance(effective.get("federated_tablets"), dict) else {}
+    if ft.get("export_enabled") is not True:
+        raise AirgapExportBlockedError(
+            "Tablet export blocked: federated_tablets.export_enabled is not True (default-off)."
+        )
+
+
 def export_bundle(
     bundle: FederatedBundle,
     dest_path: Path | str,
@@ -1225,8 +1265,11 @@ def export_bundle(
     key_id: str | None = None,
     forbidden_patterns: Sequence[str] = (),
     append_jsonl: bool = False,
+    cfg: dict[str, Any] | None = None,
+    repo_root: Path | str | None = None,
 ) -> Path:
     """Validate, hygiene-scan, optionally sign, and write a bundle safely to disk."""
+    assert_tablet_export_allowed(cfg, repo_root=repo_root)
     dest = Path(dest_path)
     if dest.is_symlink():
         raise IntegrityError("Refusing to export bundle to a symlink destination")

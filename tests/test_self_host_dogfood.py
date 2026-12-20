@@ -714,7 +714,7 @@ class TestStage4FederatedTablets:
         )
         dest = tmp_path / "tainted_bundle.json"
         with pytest.raises(HygieneViolationError):
-            export_bundle(bundle, dest, keyring=keyring, key_id="test-key")
+            export_bundle(bundle, dest, keyring=keyring, key_id="test-key", cfg={"federated_tablets": {"export_enabled": True}})
         assert not dest.exists()
 
 

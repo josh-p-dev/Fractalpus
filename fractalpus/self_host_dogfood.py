@@ -1365,7 +1365,7 @@ def _run_stage_federated_tablets(ops_dir: Path, live_mode: bool) -> EngineStageR
         violations = scan_bundle_hygiene(bundle.to_dict())
         hygiene_violations += len(violations)
         dest = tablets_dir / filename
-        export_bundle(bundle, dest, keyring=keyring, key_id=key_id)
+        export_bundle(bundle, dest, keyring=keyring, key_id=key_id, cfg={"federated_tablets": {"export_enabled": True}})
         loaded = FederatedBundle.from_dict(json.loads(dest.read_text(encoding="utf-8")))
         verify_bundle_integrity(loaded, keyring=keyring, require_signature=True)
         integrity_verified += 1

@@ -375,7 +375,7 @@ def test_hygiene_export_and_import_fail_closed_without_side_effects(tmp_path: Pa
     dest = tmp_path / "should_not_exist.json"
 
     with pytest.raises(HygieneViolationError) as export_exc:
-        export_bundle(dirty_bundle, dest)
+        export_bundle(dirty_bundle, dest, cfg={"federated_tablets": {"export_enabled": True}})
     assert isinstance(export_exc.value.violations, tuple)
     assert len(export_exc.value.violations) >= 1
     assert not dest.exists()
@@ -456,10 +456,10 @@ def test_two_swarm_export_sync_with_poisoned_neighbors(tmp_path: Path) -> None:
     good_eval = _make_eval(benchmark_id="good-eval-001", outcome="negative")
     bad_tablet = _make_tablet(rule_id="failing-rule-001", remote_claims={"self_certified": True})
 
-    export_bundle(good_tablet, sync_dir / "01_good_tablet.json", keyring=keyring, key_id="swarm-a-k1")
-    export_bundle(good_scar, sync_dir / "02_bundle_stream.jsonl", keyring=keyring, key_id="swarm-a-k1", append_jsonl=True)
-    export_bundle(good_eval, sync_dir / "02_bundle_stream.jsonl", keyring=keyring, key_id="swarm-a-k1", append_jsonl=True)
-    export_bundle(bad_tablet, sync_dir / "03_bad_tablet.json", keyring=keyring, key_id="swarm-a-k1")
+    export_bundle(good_tablet, sync_dir / "01_good_tablet.json", keyring=keyring, key_id="swarm-a-k1", cfg={"federated_tablets": {"export_enabled": True}})
+    export_bundle(good_scar, sync_dir / "02_bundle_stream.jsonl", keyring=keyring, key_id="swarm-a-k1", append_jsonl=True, cfg={"federated_tablets": {"export_enabled": True}})
+    export_bundle(good_eval, sync_dir / "02_bundle_stream.jsonl", keyring=keyring, key_id="swarm-a-k1", append_jsonl=True, cfg={"federated_tablets": {"export_enabled": True}})
+    export_bundle(bad_tablet, sync_dir / "03_bad_tablet.json", keyring=keyring, key_id="swarm-a-k1", cfg={"federated_tablets": {"export_enabled": True}})
 
     # Poisoned neighbor 1: hygiene-violating file.
     leak_path = "".join(["/ho", "me/", "bo", "b/private.key"])
@@ -503,7 +503,7 @@ def test_sync_from_directory_rejects_symlinks(tmp_path: Path) -> None:
     sync_dir.mkdir()
     outside_file = tmp_path / "outside.json"
     outside_bundle = _make_tablet(rule_id="outside-secret-rule")
-    export_bundle(outside_bundle, outside_file)
+    export_bundle(outside_bundle, outside_file, cfg={"federated_tablets": {"export_enabled": True}})
 
     link_path = sync_dir / "escape_link.json"
     try:
@@ -603,8 +603,8 @@ def test_dedup_counts_duplicate_in_sync_report_and_returns_existing_record(tmp_p
     assert first.admitted_utc == second.admitted_utc
 
     sync_dir = tmp_path / "dups"
-    export_bundle(bundle, sync_dir / "a.json")
-    export_bundle(bundle, sync_dir / "b.json")
+    export_bundle(bundle, sync_dir / "a.json", cfg={"federated_tablets": {"export_enabled": True}})
+    export_bundle(bundle, sync_dir / "b.json", cfg={"federated_tablets": {"export_enabled": True}})
     report = registry.sync_from_directory(sync_dir, now_utc=NOW_UTC)
     assert len(report.admitted) == 0
     assert len(report.duplicates) == 2

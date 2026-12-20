@@ -1399,6 +1399,44 @@ def cmd_init(args: argparse.Namespace) -> int:
                 gh_section["require_sub_issues_per_wave"] = False
         cfg["github"] = gh_section
 
+        if getattr(args, "airgap", False):
+            cfg["privacy"] = _deep_merge(
+                cfg.get("privacy") if isinstance(cfg.get("privacy"), dict) else {},
+                {"airgap_mode": True},
+            )
+            cfg["federated_tablets"] = _deep_merge(
+                cfg.get("federated_tablets") if isinstance(cfg.get("federated_tablets"), dict) else {},
+                {"export_enabled": False},
+            )
+            cfg["gear_state"] = _deep_merge(
+                cfg.get("gear_state") if isinstance(cfg.get("gear_state"), dict) else {},
+                {
+                    "default": "eco",
+                    "min_gear": "eco",
+                    "max_gear": "cruise",
+                    "scopes": {},
+                },
+            )
+            cfg["models"] = _deep_merge(
+                cfg.get("models") if isinstance(cfg.get("models"), dict) else {},
+                {
+                    "l0": "gemini-4-neon-xhigh",
+                    "l1": "gemini-4-hydrogen-medium",
+                    "l2": "gemini-4-hydrogen-medium",
+                    "l3": "gemini-4-hydrogen-low",
+                    "l3_subagent": "gemini-4-hydrogen-low",
+                    "worker": "gemini-4-hydrogen-low",
+                    "subagent": "gemini-4-hydrogen-low",
+                    "chief_of_staff": "gemini-4-hydrogen-low",
+                },
+            )
+            cfg["paths"] = _deep_merge(
+                cfg.get("paths") if isinstance(cfg.get("paths"), dict) else {},
+                {
+                    "ops_runtime_dir": ".ops",
+                    "shifts_dir": ".ops/shifts",
+                },
+            )
         _atomic_write_json(cfg_target, cfg)
         print(f"wrote {cfg_target}")
     else:
@@ -5407,6 +5445,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--interactive", action="store_true", help="Run interactive setup prompts (EOF falls back to defaults).")
     p_init.add_argument("--auto", action="store_true", help="Auto-profile the repo and tailor .ops/pcp/project.md, AGENTS.md rules, and .ops/fractalpus.json.")
     p_init.add_argument("--preset", help="Optional preset name from examples/ to apply to .ops/fractalpus.json.")
+    p_init.add_argument("--airgap", action="store_true", help="Configure airgap privacy mode, default-off tablet export, Hydrogen eco gear, and repo-isolated .ops/ paths.")
     p_init.add_argument("--codex-hooks", action="store_true", help="Also stamp .codex/hooks.json and .codex/run_hook.py.")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing stamped files.")
     p_init.set_defaults(func=cmd_init)

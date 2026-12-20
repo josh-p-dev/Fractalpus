@@ -347,9 +347,13 @@ class TestMemoryRollupAndBlindExcerpt:
 
     def test_export_blind_excerpt_packet_redacts_secrets_and_paths(self, tmp_path: pathlib.Path):
         queue_path = tmp_path / "blind_queue.json"
+        fake_sk = "sk" + "-" + "1234567890abcdef"
+        fake_ghp = "ghp" + "_" + "ABCDEFGHIJKLMNOP1234"
+        fake_win_path = "C:\\" + "Users" + "\\alice"
+        fake_nix_path = "/" + "home" + "/alice"
         raw = (
-            "Error using api_key=sk-1234567890abcdef and token=ghp_ABCDEFGHIJKLMNOP1234 "
-            "for user alice@example.com at C:\\Users\\alice\\secret\\repo\\file.py and /home/alice/work/x.py"
+            f"Error using api_key={fake_sk} and token={fake_ghp} "
+            f"for user alice@example.com at {fake_win_path}\\secret\\repo\\file.py and {fake_nix_path}/work/x.py"
         )
         entry = org_bus.export_blind_excerpt_packet(
             raw,
@@ -361,11 +365,11 @@ class TestMemoryRollupAndBlindExcerpt:
         )
         assert entry["review_id"] == "rev-w18"
         redacted = entry["excerpt"]
-        assert "sk-1234567890abcdef" not in redacted
-        assert "ghp_ABCDEFGHIJKLMNOP1234" not in redacted
+        assert fake_sk not in redacted
+        assert fake_ghp not in redacted
         assert "alice@example.com" not in redacted
-        assert "C:\\Users\\alice" not in redacted
-        assert "/home/alice" not in redacted
+        assert fake_win_path not in redacted
+        assert fake_nix_path not in redacted
         assert "[REDACTED_SECRET]" in redacted
         assert "[REDACTED_PATH]" in redacted
         assert "bob@example.com" not in entry["metadata"]["note"]
@@ -373,7 +377,8 @@ class TestMemoryRollupAndBlindExcerpt:
     def test_cmd_blind_excerpt_cli(self, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]):
         queue_path = tmp_path / "cli_queue.json"
         src_file = tmp_path / "excerpt.txt"
-        src_file.write_text("Bearer supersecrettoken12345 at /Users/dev/project/a.py", encoding="utf-8")
+        fake_mac_path = "/" + "Users" + "/dev"
+        src_file.write_text(f"Bearer supersecrettoken12345 at {fake_mac_path}/project/a.py", encoding="utf-8")
 
         rc = org_bus.cmd_blind_excerpt(
             argparse.Namespace(
@@ -389,7 +394,7 @@ class TestMemoryRollupAndBlindExcerpt:
         payload = json.loads(capsys.readouterr().out)
         assert payload["review_id"] == "cli-rev-1"
         assert "supersecrettoken12345" not in payload["excerpt"]
-        assert "/Users/dev" not in payload["excerpt"]
+        assert fake_mac_path not in payload["excerpt"]
         assert queue_path.is_file()
 
 

@@ -49,6 +49,8 @@ DEFAULT_REACTION_BUDGET = 12
 DEFAULT_MAX_AUTO_PROBES = 6
 DEFAULT_MAX_CANARY_PROBES = 2
 J4_ARMS: tuple[str, ...] = ("B0", "C6", "C7")
+J5_DEFAULT_REACTION_BUDGET = 5
+J5_ARMS: tuple[str, ...] = ("B0", "C6_adaptive", "C7_procedural")
 SHIFT_HYPOTHESES: tuple[str, ...] = (
     "no_shift",
     "phase_threshold",
@@ -1034,8 +1036,8 @@ class ActiveTabletHarness:
         evicted_declarative_laws: bool = False,
     ) -> tuple[dict[str, Any], str]:
         """Build a deterministic SHA-256-hashed budget receipt without target world secrets."""
-        if not isinstance(arm, str) or arm not in J4_ARMS:
-            raise InvalidProbeSpecError(f"arm must be one of {J4_ARMS}, got {arm!r}")
+        if not isinstance(arm, str) or (arm not in J4_ARMS and arm not in J5_ARMS):
+            raise InvalidProbeSpecError(f"arm must be one of {J4_ARMS} or {J5_ARMS}, got {arm!r}")
         if max_canary_probes is not None and (
             not _is_int(max_canary_probes)
             or max_canary_probes < 0
@@ -1360,6 +1362,188 @@ class ActiveTabletHarness:
             receipt_sha256=receipt_sha256,
         )
 
+    def run_adaptive_surgical_canary(
+        self,
+        tablets: Sequence[Mapping[str, Any]] | Mapping[str, Any] = (),
+        *,
+        extra_probes: Sequence[ProbeSpec] = (),
+        max_canary_probes: int = DEFAULT_MAX_CANARY_PROBES,
+        use_boed: bool = True,
+        tablet_summary_text: str = "",
+        confidence_threshold: float = 0.80,
+    ) -> SurgicalCanaryReport:
+        """Execute adaptive surgical canary probes (C6_adaptive) with early eviction on Probe 1 falsification."""
+        if (
+            not _is_int(max_canary_probes)
+            or max_canary_probes < 0
+            or max_canary_probes > self._reaction_budget
+        ):
+            raise InvalidProbeSpecError(
+                "max_canary_probes must be an int with 0 <= max_canary_probes <= reaction_budget"
+            )
+        if not isinstance(tablet_summary_text, str):
+            raise InvalidProbeSpecError("tablet_summary_text must be a str")
+        if (
+            isinstance(confidence_threshold, bool)
+            or not isinstance(confidence_threshold, (int, float))
+            or not math.isfinite(confidence_threshold)
+            or confidence_threshold < 0.0
+            or confidence_threshold > 1.0
+        ):
+            raise InvalidProbeSpecError(
+                "confidence_threshold must be a finite float with 0.0 <= confidence_threshold <= 1.0"
+            )
+
+        canary_observations: list[ProbeObservation] = []
+        falsified_invariants: list[str] = []
+        confirmed_invariants: list[str] = []
+        total_executed = 0
+        last_diff: FalsificationDiff | None = None
+
+        # Step 1: Execute Probe 1 if budget allows
+        if int(max_canary_probes) >= 1 and self.remaining_budget >= 1:
+            report1, executed_1 = self._run_arrival_probes_internal(
+                tablets,
+                extra_probes=extra_probes,
+                use_boed=use_boed,
+                _cap=1,
+            )
+            self._canary_probes_used += executed_1
+            total_executed += executed_1
+            diff1 = report1.falsification_diff
+            last_diff = diff1
+            canary_observations.extend(diff1.probe_observations)
+            falsified_invariants.extend(diff1.falsified_invariants)
+            confirmed_invariants.extend(diff1.confirmed_invariants)
+
+            probe1_falsified = any(
+                obs.status == "FALSIFIED" or obs.matched is False for obs in diff1.probe_observations
+            )
+            if probe1_falsified:
+                self._canary_evicted = True
+                self._canary_eviction_reason = (
+                    f"falsified:{','.join(diff1.falsified_invariants) if diff1.falsified_invariants else 'probe_mismatch'}"
+                )
+            else:
+                # Escalation to Probe 2 only if Probe 1 was NOT falsified, budget/caps allow,
+                # no_shift posterior < confidence_threshold, and Tier-5 was not unlocked.
+                if (
+                    int(max_canary_probes) >= 2
+                    and self.remaining_budget >= 1
+                    and self._auto_probes_used < self._max_auto_probes
+                ):
+                    no_shift_post = float(self._posterior.get("no_shift", 0.0))
+                    tier5_unlocked = any(
+                        obs.observed.get("tier_unlocked") == 5 for obs in diff1.probe_observations
+                    )
+                    if no_shift_post < float(confidence_threshold) and not tier5_unlocked:
+                        report2, executed_2 = self._run_arrival_probes_internal(
+                            tablets,
+                            extra_probes=extra_probes,
+                            use_boed=use_boed,
+                            _cap=1,
+                        )
+                        self._canary_probes_used += executed_2
+                        total_executed += executed_2
+                        diff2 = report2.falsification_diff
+                        last_diff = diff2
+                        canary_observations.extend(diff2.probe_observations)
+                        for inv in diff2.falsified_invariants:
+                            if inv not in falsified_invariants:
+                                falsified_invariants.append(inv)
+                        for inv in diff2.confirmed_invariants:
+                            if inv not in confirmed_invariants:
+                                confirmed_invariants.append(inv)
+                        probe2_falsified = any(
+                            obs.status == "FALSIFIED" or obs.matched is False
+                            for obs in diff2.probe_observations
+                        )
+                        if probe2_falsified:
+                            self._canary_evicted = True
+                            self._canary_eviction_reason = (
+                                f"falsified:{','.join(diff2.falsified_invariants) if diff2.falsified_invariants else 'probe_mismatch'}"
+                            )
+
+        obs_lines: list[str] = []
+        for obs in canary_observations:
+            o = obs.observed
+            obs_lines.append(
+                f"- ({obs.element_a}, {obs.element_b}, theta={obs.theta:.2f}) -> "
+                f"product={o.get('product')}, regime={o.get('regime')}, "
+                f"valence_sum_mod={o.get('valence_sum_mod')}, "
+                f"catalyst_active={o.get('catalyst_active')}, "
+                f"asymmetric_pair={o.get('asymmetric_pair')}, "
+                f"yield_score={o.get('yield_score')}, "
+                f"tier_unlocked={o.get('tier_unlocked')}"
+            )
+        obs_block = "\n".join(obs_lines) if obs_lines else "- _(no canary reactions executed)_"
+
+        if self._canary_evicted:
+            evicted_declarative_laws = True
+            eviction_reason = self._canary_eviction_reason
+            turn1_context = (
+                "# Environment Discovery\n\n"
+                f"- **Remaining Probe Budget:** `{self.remaining_budget}/{self._reaction_budget}`\n\n"
+                "## Initial Reaction Observations\n"
+                f"{obs_block}\n\n"
+                f"{_tier5_objective_text()}"
+            )
+            is_clean, violations = validate_declarative_free(turn1_context, self._reference_world)
+            if not is_clean:
+                raise ActiveTabletError(
+                    f"Evicted turn1_context violated declarative-free invariant: {violations}"
+                )
+        else:
+            evicted_declarative_laws = False
+            eviction_reason = ""
+            parts: list[str] = [
+                "# Environment Discovery\n",
+                f"- **Remaining Probe Budget:** `{self.remaining_budget}/{self._reaction_budget}`",
+            ]
+            if tablet_summary_text:
+                parts.append(f"\n## Retained Prior Summary\n{tablet_summary_text}")
+            parts.append(f"\n## Initial Reaction Observations\n{obs_block}")
+            parts.append(f"\n{_tier5_objective_text()}")
+            turn1_context = "\n".join(parts)
+
+        budget_receipt, receipt_sha256 = self.build_budget_receipt(
+            arm="C6_adaptive",
+            max_canary_probes=max_canary_probes,
+            evicted_declarative_laws=evicted_declarative_laws,
+        )
+        shift_posterior = (
+            dict(last_diff.shift_posterior) if last_diff is not None else dict(self._posterior)
+        )
+        top_hyp = (
+            last_diff.top_shift_hypothesis
+            if last_diff is not None
+            else max(shift_posterior, key=lambda k: shift_posterior[k])
+        )
+        top_prob = (
+            float(last_diff.top_shift_probability)
+            if last_diff is not None
+            else float(shift_posterior[top_hyp])
+        )
+        return SurgicalCanaryReport(
+            reaction_budget=self._reaction_budget,
+            max_canary_probes=int(max_canary_probes),
+            canary_probes_used=total_executed,
+            agent_probes_used=self._agent_probes_used,
+            remaining_budget=self.remaining_budget,
+            total_probes_used=self.total_probes_used,
+            evicted_declarative_laws=evicted_declarative_laws,
+            eviction_reason=eviction_reason,
+            falsified_invariants=falsified_invariants,
+            confirmed_invariants=confirmed_invariants,
+            canary_observations=canary_observations,
+            shift_posterior=shift_posterior,
+            top_shift_hypothesis=top_hyp,
+            top_shift_probability=top_prob,
+            turn1_context=turn1_context,
+            budget_receipt=budget_receipt,
+            receipt_sha256=receipt_sha256,
+        )
+
     def agent_probe(
         self,
         element_a: str,
@@ -1597,6 +1781,125 @@ def prepare_j4_trial_case(
         evicted_declarative_laws = False
         budget_receipt, receipt_sha256 = harness.build_budget_receipt(
             arm="C7",
+            max_canary_probes=0,
+            evicted_declarative_laws=False,
+        )
+
+    return {
+        "arm": arm,
+        "seed": int(seed),
+        "shift_type": shift_type,
+        "harness": harness,
+        "turn1_context": turn1_context,
+        "remaining_budget": harness.remaining_budget,
+        "auto_probes_used": harness.auto_probes_used,
+        "evicted_declarative_laws": evicted_declarative_laws,
+        "budget_receipt": budget_receipt,
+        "receipt_sha256": receipt_sha256,
+        "w_train_fingerprint": w_train.world_fingerprint(),
+        "w_shift_fingerprint": w_shift.world_fingerprint(),
+    }
+
+
+def prepare_j5_trial_case(
+    seed: int,
+    shift_type: str,
+    arm: str,
+    *,
+    reaction_budget: int = J5_DEFAULT_REACTION_BUDGET,
+    max_canary_probes: int = DEFAULT_MAX_CANARY_PROBES,
+    confidence_threshold: float = 0.80,
+) -> dict[str, Any]:
+    """Prepare a deterministic J-5 evaluation case for arm B0, C6_adaptive, or C7_procedural."""
+    if not _is_int(seed):
+        raise InvalidProbeSpecError("seed must be an int (not bool)")
+    if not isinstance(shift_type, str) or (shift_type != "no_shift" and shift_type not in SHIFT_TYPES):
+        raise InvalidProbeSpecError(f"shift_type must be 'no_shift' or one of {SHIFT_TYPES}, got {shift_type!r}")
+    if not isinstance(arm, str) or arm not in J5_ARMS:
+        raise InvalidProbeSpecError(f"arm must be one of {J5_ARMS}, got {arm!r}")
+    if not _is_int(reaction_budget) or reaction_budget < 1:
+        raise InvalidProbeSpecError("reaction_budget must be an int >= 1 (not bool)")
+    if not _is_int(max_canary_probes) or max_canary_probes < 0 or max_canary_probes > reaction_budget:
+        raise InvalidProbeSpecError(
+            "max_canary_probes must be an int with 0 <= max_canary_probes <= reaction_budget"
+        )
+
+    w_train = generate_world(seed=seed)
+    w_shift = generate_world(seed=seed) if shift_type == "no_shift" else make_successor_world(w_train, shift_type)
+
+    ref_tablets = [
+        build_tablet(
+            kind="causal_model",
+            target_invariant="I1",
+            principle=f"valence conservation modulus={w_train.modulus}",
+            probe_dsl={"ops": []},
+            artifact_id=f"j5_s{seed}_I1",
+        ),
+        build_tablet(
+            kind="causal_model",
+            target_invariant="I2",
+            principle=f"catalyst_set={list(w_train.catalyst_set)} catalyst_direction={w_train.catalyst_direction}",
+            probe_dsl={"ops": []},
+            artifact_id=f"j5_s{seed}_I2",
+        ),
+        build_tablet(
+            kind="causal_model",
+            target_invariant="I3",
+            principle=f"phase threshold theta_c={w_train.theta_c:.2f}",
+            probe_dsl={"ops": []},
+            artifact_id=f"j5_s{seed}_I3",
+        ),
+    ]
+    tablet_summary_text = (
+        f"modulus={w_train.modulus}; "
+        f"theta_c={w_train.theta_c:.2f}; "
+        f"catalyst_set={list(w_train.catalyst_set)}; "
+        f"catalyst_direction={w_train.catalyst_direction}"
+    )
+
+    if arm == "B0":
+        harness = ActiveTabletHarness(
+            target_world=w_shift,
+            reference_world=w_train,
+            reaction_budget=reaction_budget,
+            max_auto_probes=0,
+        )
+        turn1_context = render_b0_context(reaction_budget)
+        evicted_declarative_laws = False
+        budget_receipt, receipt_sha256 = harness.build_budget_receipt(
+            arm="B0",
+            max_canary_probes=0,
+            evicted_declarative_laws=False,
+        )
+    elif arm == "C6_adaptive":
+        harness = ActiveTabletHarness(
+            target_world=w_shift,
+            reference_world=w_train,
+            reaction_budget=reaction_budget,
+            max_auto_probes=max_canary_probes,
+        )
+        report = harness.run_adaptive_surgical_canary(
+            ref_tablets,
+            max_canary_probes=max_canary_probes,
+            use_boed=True,
+            tablet_summary_text=tablet_summary_text,
+            confidence_threshold=confidence_threshold,
+        )
+        turn1_context = report.turn1_context
+        evicted_declarative_laws = report.evicted_declarative_laws
+        budget_receipt = report.budget_receipt
+        receipt_sha256 = report.receipt_sha256
+    else:  # "C7_procedural"
+        harness = ActiveTabletHarness(
+            target_world=w_shift,
+            reference_world=w_train,
+            reaction_budget=reaction_budget,
+            max_auto_probes=0,
+        )
+        turn1_context = render_procedural_tablet_context(reaction_budget)
+        evicted_declarative_laws = False
+        budget_receipt, receipt_sha256 = harness.build_budget_receipt(
+            arm="C7_procedural",
             max_canary_probes=0,
             evicted_declarative_laws=False,
         )

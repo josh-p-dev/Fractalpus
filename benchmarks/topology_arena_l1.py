@@ -860,6 +860,80 @@ def evaluate_kill_pivot(
     }
 
 
+def benjamini_hochberg_fdr(
+    p_values: Sequence[float], q: float = 0.05
+) -> tuple[list[float], list[bool]]:
+    """Step-up Benjamini-Hochberg FDR adjustment returning ``(adjusted_p, rejected)``."""
+    m = len(p_values)
+    if m == 0:
+        return ([], [])
+    if not (0.0 < q <= 1.0):
+        raise ValueError("q must be in (0.0, 1.0]")
+
+    indexed: list[tuple[float, int]] = []
+    for idx, p in enumerate(p_values):
+        pf = float(p)
+        if not math.isfinite(pf) or pf < 0.0 or pf > 1.0:
+            raise ValueError(f"p-value must be finite in [0.0, 1.0], got {p!r}")
+        indexed.append((pf, idx))
+
+    indexed.sort(key=lambda item: item[0])
+    adj_sorted = [0.0] * m
+    running_min = 1.0
+    for rank_idx in range(m - 1, -1, -1):
+        p_val, _ = indexed[rank_idx]
+        candidate = p_val * float(m) / float(rank_idx + 1)
+        running_min = min(running_min, candidate)
+        adj_sorted[rank_idx] = max(0.0, min(1.0, running_min))
+
+    adjusted = [0.0] * m
+    for rank_idx, (_, orig_idx) in enumerate(indexed):
+        adjusted[orig_idx] = adj_sorted[rank_idx]
+    rejected = [val <= q for val in adjusted]
+    return (adjusted, rejected)
+
+
+def _apply_bh_fdr_to_kill_pivot(
+    kp_map: dict[str, dict[str, Any]], fdr_q: float = 0.05
+) -> dict[str, dict[str, Any]]:
+    """Apply BH FDR adjustment across topologies in a regime's kill_pivot_summary.
+
+    Rule: ``fdr_rejected`` is True iff ``mcnemar_fdr_q <= fdr_q`` and (when
+    ``bootstrap_p_value`` is present) ``bootstrap_fdr_q <= fdr_q``.
+    """
+    topos = sorted(kp_map.keys())
+    if not topos:
+        return {}
+    mcnemar_ps = [float(kp_map[t]["mcnemar_p_value"]) for t in topos]
+    mcnemar_adj, _ = benjamini_hochberg_fdr(mcnemar_ps, q=fdr_q)
+
+    has_bootstrap = all("bootstrap_p_value" in kp_map[t] for t in topos)
+    bootstrap_adj: list[float] | None = None
+    if has_bootstrap:
+        bootstrap_ps = [float(kp_map[t]["bootstrap_p_value"]) for t in topos]
+        bootstrap_adj, _ = benjamini_hochberg_fdr(bootstrap_ps, q=fdr_q)
+
+    summary_by_topo: dict[str, dict[str, Any]] = {}
+    for idx, topo in enumerate(topos):
+        m_q = round(mcnemar_adj[idx], 6)
+        kp_map[topo]["mcnemar_fdr_q"] = m_q
+        if bootstrap_adj is not None:
+            b_q = round(bootstrap_adj[idx], 6)
+            kp_map[topo]["bootstrap_fdr_q"] = b_q
+            rejected = (m_q <= fdr_q) and (b_q <= fdr_q)
+        else:
+            rejected = m_q <= fdr_q
+        kp_map[topo]["fdr_rejected"] = bool(rejected)
+        entry: dict[str, Any] = {
+            "mcnemar_fdr_q": m_q,
+            "fdr_rejected": bool(rejected),
+        }
+        if bootstrap_adj is not None:
+            entry["bootstrap_fdr_q"] = kp_map[topo]["bootstrap_fdr_q"]
+        summary_by_topo[topo] = entry
+    return summary_by_topo
+
+
 # ---------------------------------------------------------------------------
 # 6. Regime-Routed Topology Selector & Dynamic Width Scaling
 # ---------------------------------------------------------------------------
@@ -1400,6 +1474,7 @@ def run_arena(
             "n_tasks": len(tasks),
             "arms": arm_metrics,
         }
+        _apply_bh_fdr_to_kill_pivot(kp_regime, fdr_q=0.05)
         kill_pivot_summary[regime] = kp_regime
 
     peer_audit = run_peer_audit_benchmark(seed=seed, n_items=60)
@@ -4442,7 +4517,8 @@ def freeze_experiment_manifest(
         items = tasks_by_regime.get(regime)
         if not isinstance(items, list) or not items:
             raise ValueError(f"tasks_by_regime[{regime!r}] must be a non-empty list")
-        reg_cal = bool(cal_regimes.get(regime, {}).get("calibrated")) if isinstance(cal_regimes.get(regime), dict) else False
+        entry = cal_regimes.get(regime)
+        reg_cal = bool(entry.get("calibrated") or entry.get("in_band")) if isinstance(entry, dict) else False
         if not (all_cal or reg_cal):
             raise ValueError(f"Cannot freeze manifest: regime {regime!r} is not calibrated")
 
@@ -4540,6 +4616,8 @@ def evaluate_live_arena_trials(
     seed: int = 42,
     out_dir: str | Path | None = None,
     timeout_s: float = 10.0,
+    fdr_q: float = 0.05,
+    expected_model: str | None = None,
 ) -> dict[str, Any]:
     """Verify manifest integrity, budget compliance, and score live trial records blindly."""
     integrity = verify_manifest_integrity(manifest)
@@ -4557,6 +4635,11 @@ def evaluate_live_arena_trials(
     by_regime_topo: dict[str, dict[str, list[dict[str, Any]]]] = {}
 
     for idx, trial in enumerate(trial_records):
+        trial_model = trial.get("model")
+        if expected_model is not None and trial_model != expected_model:
+            raise ValueError(
+                f"Trial {idx}: model provenance mismatch (expected {expected_model!r}, got {trial_model!r})"
+            )
         topology = str(trial.get("topology") or trial.get("arm_id") or "")
         if topology not in L3_LIVE_TOPOLOGIES:
             raise ValueError(f"Trial {idx}: invalid topology {topology!r}; expected one of {L3_LIVE_TOPOLOGIES}")
@@ -4587,6 +4670,7 @@ def evaluate_live_arena_trials(
             "regime": regime,
             "topology": topology,
             "task_id": task_id,
+            "model": trial_model,
             "budget_usage": usage.to_dict(),
             "evaluation": blind_eval,
             "minority_preserved": minority_preserved,
@@ -4685,8 +4769,18 @@ def evaluate_live_arena_trials(
 
     cohort_complete = len(missing_coverage) == 0 and len(manifest["tasks_by_regime"]) > 0
     verdict_withheld = not cohort_complete
+    fdr_by_regime: dict[str, dict[str, Any]] = {}
     if verdict_withheld:
         kill_pivot_summary = {}
+    else:
+        for r in sorted(kill_pivot_summary.keys()):
+            fdr_by_regime[r] = _apply_bh_fdr_to_kill_pivot(kill_pivot_summary[r], fdr_q=fdr_q)
+
+    fdr_summary: dict[str, Any] = {
+        "fdr_q": float(fdr_q),
+        "method": "benjamini_hochberg",
+        "by_regime": fdr_by_regime,
+    }
 
     regimes_report: dict[str, dict[str, Any]] = {
         r: {
@@ -4715,6 +4809,7 @@ def evaluate_live_arena_trials(
         "regimes": regimes_report,
         "arena_results": arena_results,
         "kill_pivot_summary": kill_pivot_summary,
+        "fdr_summary": fdr_summary,
         "trial_evaluations": trial_evals,
         "cohort_complete": cohort_complete,
         "verdict_withheld": verdict_withheld,
@@ -4722,6 +4817,8 @@ def evaluate_live_arena_trials(
         "all_budgets_compliant": bool(trial_evals) and cohort_complete,
         "single_agent_zero_coord": True,
     }
+    if expected_model is not None:
+        report["expected_model"] = expected_model
 
     if out_dir is not None:
         dest_dir = Path(out_dir)

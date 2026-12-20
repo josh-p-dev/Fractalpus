@@ -3047,6 +3047,8 @@ def cmd_gear_show(args: argparse.Namespace) -> int:
         print(f"  {tier:12s}: {', '.join(models) if models else '(none allowed)'}")
     if resolved.get("dropped_banned"):
         print(f"banned_dropped: {json.dumps(resolved['dropped_banned'], sort_keys=True)}")
+    if resolved.get("fallback_reason"):
+        print(f"fallback_reason: {json.dumps(resolved['fallback_reason'], sort_keys=True)}")
     return 0
 
 

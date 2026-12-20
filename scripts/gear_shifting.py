@@ -242,6 +242,58 @@ def find_banned_substring(
     return None
 
 
+def _fallback_candidates_for_tier(
+    tier: str,
+    catalog: dict[str, dict[str, Any]],
+    cfg: dict[str, Any] | None = None,
+) -> list[str]:
+    """Collect deduplicated fallback candidates ordered from highest gear downward."""
+    tier_l = str(tier).strip().lower()
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    def _add(model: Any) -> None:
+        m = str(model or "").strip()
+        if m and m not in seen:
+            seen.add(m)
+            ordered.append(m)
+
+    # First check the same tier across gears from highest to lowest.
+    for gear_name in reversed(GEAR_ORDER):
+        gmodels = (catalog.get(gear_name) or {}).get("models") or {}
+        cands = gmodels.get(tier_l) or []
+        if not isinstance(cands, list):
+            cands = [str(cands)]
+        for c in cands:
+            _add(c)
+
+    # Next check sibling tiers (keeping peer_sniper isolated unless requested).
+    tier_order = ("peer_sniper",) if tier_l == "peer_sniper" else ("l0", "l1", "l2", "l3", "worker")
+    for gear_name in reversed(GEAR_ORDER):
+        gmodels = (catalog.get(gear_name) or {}).get("models") or {}
+        for other_tier in tier_order:
+            if other_tier == tier_l:
+                continue
+            cands = gmodels.get(other_tier) or []
+            if not isinstance(cands, list):
+                cands = [str(cands)]
+            for c in cands:
+                _add(c)
+
+    # Finally check top-level configured models map if present.
+    cfg_models = (cfg or {}).get("models")
+    if isinstance(cfg_models, dict):
+        for other_tier in tier_order:
+            val = cfg_models.get(other_tier)
+            if isinstance(val, str):
+                _add(val)
+            elif isinstance(val, list):
+                for c in val:
+                    _add(c)
+
+    return ordered
+
+
 def filter_models_for_tier(
     candidates: list[str],
     tier: str,
@@ -342,15 +394,26 @@ def resolve_gear(
     raw_models = gear_def.get("models") or {}
     safe_models: dict[str, list[str]] = {}
     dropped_banned: dict[str, list[str]] = {}
+    fallback_reason: dict[str, str] = {}
     for tier in MODEL_TIERS:
         candidates = raw_models.get(tier) or []
         if not isinstance(candidates, list):
             candidates = [str(candidates)]
         allowed = filter_models_for_tier(candidates, tier, cfg)
         dropped = [m for m in candidates if m not in allowed]
-        safe_models[tier] = allowed
         if dropped:
             dropped_banned[tier] = dropped
+        if not allowed:
+            fb_candidates = _fallback_candidates_for_tier(tier, catalog, cfg)
+            fb_allowed = filter_models_for_tier(fb_candidates, tier, cfg)
+            if fb_allowed:
+                chosen = fb_allowed[0]
+                allowed = [chosen]
+                fallback_reason[tier] = (
+                    f"primary bucket for {effective_gear}.{tier} emptied by banned_models; "
+                    f"fell back to {chosen}"
+                )
+        safe_models[tier] = allowed
 
     return {
         "gear": effective_gear,
@@ -362,6 +425,7 @@ def resolve_gear(
         "reason": reason,
         "models": safe_models,
         "dropped_banned": dropped_banned,
+        "fallback_reason": fallback_reason,
         "rationale": gear_def.get("rationale", ""),
     }
 

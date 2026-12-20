@@ -38,7 +38,7 @@ fractalpus gear set overdrive --scope slot:l2_w85e_gears --override
 1. **Explicit human/CLI override** (`--override`) — may expand `[min_gear, max_gear]`.
 2. **Narrowest matching scope** — `slot:<name>` > `epic:<N>` > `path:<glob>` > `org`.
 3. **Autonomous agent / Jev shift** — hard-clamped inside `[min_gear, max_gear]`.
-4. **Hard safety clamp** — `banned_models` (`universal_substrings` and `child_only_substrings`) always wins and drops any banned candidate.
+4. **Hard safety clamp** — `banned_models` (`universal_substrings` and `child_only_substrings`) always wins and drops any banned candidate. If banning empties a tier's primary bucket, `resolve_gear` guarantees a non-empty fallback to the highest allowed non-banned model across gears/tiers and records the reason in `fallback_reason` (both in `--json` output and in `gear show` CLI text).
 
 ## 4. Audit Receipt Logging
 

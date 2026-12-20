@@ -972,7 +972,7 @@ def call_cs(method: str, payload: dict[str, Any], *, timeout: float = 30.0) -> d
             registry.release_without_outcome(permit)
 
 
-_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
+_HTTP_STATUS_RE = re.compile(r"\bHTTP(?:\s+Error)?\s+(\d{3})\b")
 
 
 def _resolve_bus_inbox_dir(inbox_dir: pathlib.Path | str | None = None) -> pathlib.Path:
@@ -1151,7 +1151,7 @@ def send_conversation_message(
         )
     except Exception as exc:
         err_text = str(exc)
-        if "HTTP 404" in err_text:
+        if _parse_http_status(err_text) == 404 or getattr(exc, "code", None) == 404:
             if allow_file_inbox:
                 sentinel_path = write_durable_inbox_sentinel(
                     clean_cid,
@@ -4245,14 +4245,31 @@ def cmd_send(args: argparse.Namespace) -> int:
     explicit_file_inbox = getattr(args, "file_inbox", None)
     allow_file_inbox = True if explicit_file_inbox is None else bool(explicit_file_inbox)
     try:
-        receipt = send_conversation_message(
-            cid,
-            text,
-            allow_file_inbox=allow_file_inbox,
+        import inspect
+
+        sig = inspect.signature(send_conversation_message)
+        accepts_allow_file_inbox = (
+            "allow_file_inbox" in sig.parameters
+            or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
         )
+        if accepts_allow_file_inbox:
+            receipt = send_conversation_message(
+                cid,
+                text,
+                allow_file_inbox=allow_file_inbox,
+            )
+        else:
+            receipt = send_conversation_message(cid, text)
     except Exception as exc:
         err_text = str(exc)
         http_status = _parse_http_status(err_text)
+        if http_status is None:
+            exc_code = getattr(exc, "code", None)
+            if isinstance(exc_code, int):
+                http_status = exc_code
         print(
             json.dumps(
                 {

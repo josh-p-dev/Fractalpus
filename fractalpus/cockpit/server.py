@@ -36,6 +36,7 @@ _ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/vitals": ("GET",),
     "/api/lanes": ("GET",),
     "/api/events": ("GET",),
+    "/api/stream": ("GET",),
     "/api/anomalies": ("GET",),
     "/api/control/kill": ("POST",),
     "/api/control/throttle": ("POST",),
@@ -511,7 +512,7 @@ class CockpitServer:
                 extra_headers={"Allow": ", ".join(allowed)},
             )
 
-        if route == "/api/events" and method_upper == "GET":
+        if route in ("/api/events", "/api/stream") and method_upper == "GET":
             try:
                 last_event_id = self._parse_last_event_id(req_headers, query)
             except ValueError:
@@ -715,7 +716,7 @@ class CockpitServer:
                 await self._write_http_response(writer, status, headers, body)
                 return
 
-            if route == "/api/events" and method_upper == "GET":
+            if route in ("/api/events", "/api/stream") and method_upper == "GET":
                 try:
                     last_event_id = self._parse_last_event_id(req_headers, query)
                 except ValueError:

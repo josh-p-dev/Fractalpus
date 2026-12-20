@@ -5061,6 +5061,191 @@ def cmd_cul_operator(args: argparse.Namespace) -> int:
     return _cul_run_native(args, "operator")
 
 
+def _cul_emit_error(command: str, exc: Exception, as_json: bool) -> int:
+    if as_json:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "command": command,
+            "error_type": exc.__class__.__name__,
+            "error": str(exc),
+        }
+        code = getattr(exc, "code", None)
+        if code is not None:
+            payload["code"] = code
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        sys.stderr.write(f"error ({command}): {exc.__class__.__name__}: {exc}\n")
+    return 1
+
+
+def cmd_cul_visual_qa(args: argparse.Namespace) -> int:
+    ctx = _cul_load_context(args)
+    as_json = bool(ctx.get("as_json", False))
+    trace_path = getattr(args, "trace_out", None) or ctx["outcomes_log_path"]
+    try:
+        from fractalpus.cul.errors import BlockedOriginError, CulError, KillSwitchError, TerminalUIError
+        from fractalpus.cul.visual_qa_engine import DEFAULT_ELEMENT_STORE_DB, run_visual_qa
+    except Exception as exc:
+        return _cul_emit_error("visual-qa", exc, as_json)
+
+    try:
+        result = run_visual_qa(
+            args.target,
+            out_path=args.out,
+            db_path=args.db if args.db else DEFAULT_ELEMENT_STORE_DB,
+            trace_path=trace_path,
+            cul_cli_bin=args.cul_bin,
+            kill_switch_path=ctx["kill_switch_path"],
+        )
+    except (BlockedOriginError, KillSwitchError, TerminalUIError, CulError, Exception) as exc:
+        return _cul_emit_error("visual-qa", exc, as_json)
+
+    if as_json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        assertions = result.get("assertions") if isinstance(result.get("assertions"), list) else []
+        passed = sum(1 for a in assertions if isinstance(a, dict) and a.get("passed"))
+        total = len(assertions)
+        print(
+            f"visual-qa target={result.get('target', args.target)} "
+            f"ok={bool(result.get('ok'))} "
+            f"elements_indexed={result.get('elements_indexed', '?')} "
+            f"element_store_p99_ms={result.get('element_store_p99_ms', '?')} "
+            f"assertions={passed}/{total} "
+            f"zero_dollar_local_resolution_rate={result.get('zero_dollar_local_resolution_rate', '?')} "
+            f"trace_path={result.get('trace_path', trace_path)}"
+        )
+    return 0 if bool(result.get("ok")) else 1
+
+
+def cmd_cul_index(args: argparse.Namespace) -> int:
+    ctx = _cul_load_context(args)
+    as_json = bool(ctx.get("as_json", False))
+    try:
+        from fractalpus.cul.errors import BlockedOriginError, CulError, KillSwitchError, TerminalUIError
+        from fractalpus.cul.visual_qa_engine import DEFAULT_ELEMENT_STORE_DB, run_element_index
+    except Exception as exc:
+        return _cul_emit_error("index", exc, as_json)
+
+    try:
+        result = run_element_index(
+            args.source,
+            args.query,
+            db_path=args.db if args.db else DEFAULT_ELEMENT_STORE_DB,
+            limit=int(args.limit),
+            kill_switch_path=ctx["kill_switch_path"],
+        )
+    except (BlockedOriginError, KillSwitchError, TerminalUIError, CulError, Exception) as exc:
+        return _cul_emit_error("index", exc, as_json)
+
+    if as_json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        hits = result.get("hits") if isinstance(result.get("hits"), list) else []
+        print(
+            f"index source={args.source} query={args.query!r} "
+            f"ok={bool(result.get('ok', True))} hits={len(hits)} "
+            f"p99_ms={result.get('p99_latency_ms', result.get('element_store_p99_ms', '?'))}"
+        )
+    return 0 if bool(result.get("ok", True)) else 1
+
+
+def cmd_cul_pool(args: argparse.Namespace) -> int:
+    ctx = _cul_load_context(args)
+    as_json = bool(ctx.get("as_json", False))
+    try:
+        raw_tasks = str(args.tasks)
+        tasks_path = Path(raw_tasks)
+        tasks_text = tasks_path.read_text(encoding="utf-8") if tasks_path.is_file() else raw_tasks
+        tasks = json.loads(tasks_text)
+        if not isinstance(tasks, list) or not all(isinstance(item, dict) for item in tasks):
+            raise ValueError("--tasks must be a JSON array of objects (or path to a JSON file containing one).")
+    except Exception as exc:
+        return _cul_emit_error("pool", exc, as_json)
+
+    try:
+        from fractalpus.cul.errors import BlockedOriginError, CulError, KillSwitchError, TerminalUIError
+        from fractalpus.cul.visual_qa_engine import run_cul_pool_batch
+    except Exception as exc:
+        return _cul_emit_error("pool", exc, as_json)
+
+    try:
+        result = run_cul_pool_batch(
+            workers=int(args.workers),
+            tasks=tasks,
+            db_path=args.db,
+            kill_switch_path=ctx["kill_switch_path"],
+        )
+    except (BlockedOriginError, KillSwitchError, TerminalUIError, CulError, Exception) as exc:
+        return _cul_emit_error("pool", exc, as_json)
+
+    if as_json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(
+            f"pool workers={args.workers} tasks={len(tasks)} "
+            f"ok={bool(result.get('ok'))} "
+            f"completed={result.get('tasks_succeeded', '?')} failed={result.get('tasks_failed', '?')}"
+        )
+    return 0 if bool(result.get("ok")) else 1
+
+
+def cmd_dogfood_run(args: argparse.Namespace) -> int:
+    as_json = bool(getattr(args, "json", False))
+    repo_root = (
+        Path(args.repo_root).expanduser().resolve()
+        if args.repo_root
+        else _cul_discover_repo_root(Path.cwd().resolve())
+    )
+    ops_dir = Path(args.ops_dir).expanduser().resolve() if args.ops_dir else (repo_root / ".ops" / "dogfood")
+    try:
+        from fractalpus.self_host_dogfood import run_self_host_dogfood_cycle
+
+        report = run_self_host_dogfood_cycle(
+            repo_root=repo_root,
+            ops_dir=ops_dir,
+            live_mode=not bool(args.unit_only),
+        )
+        payload = report.to_dict()
+        if args.json_out:
+            out_path = Path(args.json_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(
+                out_path,
+                json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            )
+    except Exception as exc:
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "command": "dogfood run",
+                        "error_type": exc.__class__.__name__,
+                        "error": str(exc),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            sys.stderr.write(f"error (dogfood run): {exc.__class__.__name__}: {exc}\n")
+        return 1
+
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+    else:
+        mb = payload.get("measured_benefit") if isinstance(payload.get("measured_benefit"), dict) else {}
+        print(
+            f"dogfood overall_status={payload.get('overall_status', '?')} "
+            f"stages={mb.get('stages_ok', '?')}/{mb.get('stages_total', '?')} "
+            f"unit_verified={payload.get('unit_verified', '?')} "
+            f"live_verified={payload.get('live_verified', '?')} "
+            f"ops_dir={ops_dir}"
+        )
+    return 0 if payload.get("overall_status") != "error" else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fractalpus",
@@ -5328,6 +5513,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_cul_ks.add_argument("action", choices=("status", "engage", "clear"), help="Kill-switch action.")
     p_cul_ks.set_defaults(func=cmd_cul_kill_switch)
 
+    p_cul_visual_qa = cul_sub.add_parser("visual-qa", help="Run CUL visual QA against an HTML file or localhost URL.")
+    _add_cul_common_args(p_cul_visual_qa, suppress_defaults=True)
+    p_cul_visual_qa.add_argument("--target", required=True, help="HTML file path or localhost URL.")
+    p_cul_visual_qa.add_argument("--out", default=None, help="Optional receipt JSON output path.")
+    p_cul_visual_qa.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
+    p_cul_visual_qa.add_argument("--trace-out", dest="trace_out", default=None, help="Optional trace output path.")
+    p_cul_visual_qa.add_argument("--cul-bin", dest="cul_bin", default=None, help="Optional cul_cli binary override.")
+    p_cul_visual_qa.set_defaults(func=cmd_cul_visual_qa)
+
+    p_cul_index = cul_sub.add_parser("index", help="Index and BM25-query UI elements via the CUL element store.")
+    _add_cul_common_args(p_cul_index, suppress_defaults=True)
+    p_cul_index.add_argument("--source", required=True, help="Source HTML path or localhost URL.")
+    p_cul_index.add_argument("--query", required=True, help="BM25 query string.")
+    p_cul_index.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
+    p_cul_index.add_argument("--limit", type=int, default=10, help="Maximum number of results (default: 10).")
+    p_cul_index.set_defaults(func=cmd_cul_index)
+
+    p_cul_pool = cul_sub.add_parser("pool", help="Run a batch of CUL tasks across a worker pool.")
+    _add_cul_common_args(p_cul_pool, suppress_defaults=True)
+    p_cul_pool.add_argument("--workers", type=int, required=True, help="Number of pool workers.")
+    p_cul_pool.add_argument("--tasks", required=True, help="JSON array string or path to a JSON file of task objects.")
+    p_cul_pool.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
+    p_cul_pool.set_defaults(func=cmd_cul_pool)
+
     # bus
     p_bus = sub.add_parser("bus", add_help=False, help="Forward commands verbatim to org_bus.")
     p_bus.add_argument("bus_args", nargs=argparse.REMAINDER)
@@ -5347,6 +5556,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch = sub.add_parser("watch", add_help=False, help="Forward commands verbatim to jev_watch.")
     p_watch.add_argument("watch_args", nargs=argparse.REMAINDER)
     p_watch.set_defaults(func=cmd_watch)
+
+    # dogfood
+    p_dogfood = sub.add_parser("dogfood", help="Self-host dogfood cycle runner.")
+    dogfood_sub = p_dogfood.add_subparsers(dest="dogfood_command", required=True)
+    p_dogfood_run = dogfood_sub.add_parser("run", help="Run the self-host dogfood cycle.")
+    p_dogfood_run.add_argument("--ops-dir", dest="ops_dir", default=None, help="Override dogfood ops directory (default: <repo_root>/.ops/dogfood).")
+    p_dogfood_run.add_argument("--repo-root", dest="repo_root", default=None, help="Override repository root directory.")
+    p_dogfood_run.add_argument("--unit-only", dest="unit_only", action="store_true", help="Run unit-mode checks only (disable live mode).")
+    p_dogfood_run.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_dogfood_run.add_argument("--json-out", dest="json_out", default=None, help="Optional path to write JSON report atomically.")
+    p_dogfood_run.set_defaults(func=cmd_dogfood_run)
 
     # crosscheck
     p_crosscheck = sub.add_parser("crosscheck", add_help=False, help="Forward commands verbatim to behavioral_crosscheck.")

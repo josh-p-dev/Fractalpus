@@ -3,7 +3,7 @@
 Covers:
 1. #268 fail-closed write paths (gear set, models set, preset) never mutate plugin config.
 2. `gear show --json` and `models show --json` 100% agreement on primary model per tier.
-3. `fractalpus vitals` passthrough dispatch, help/JSON forwarding, and AST cli=18 discovery.
+3. `fractalpus vitals` passthrough dispatch, help/JSON forwarding, and AST cli=19 discovery.
 4. `fractalpus init` stamps portable `scope_repo: "."` accepted by `validate_mission_authority`.
 """
 from __future__ import annotations
@@ -229,7 +229,7 @@ def test_gear_show_and_models_show_agree(
 
 
 # ---------------------------------------------------------------------------
-# 3. fractalpus vitals passthrough & cli=18 AST discovery
+# 3. fractalpus vitals passthrough & cli=19 AST discovery
 # ---------------------------------------------------------------------------
 
 
@@ -241,7 +241,8 @@ def test_vitals_passthrough_and_cli_ast_count(
     cmds, err = check_public_hygiene._extract_cli_subcommands_ast(SCRIPTS_DIR / "fractalpus_cli.py")
     assert err is None
     assert "vitals" in cmds
-    assert len(cmds) == 18, f"Expected 18 CLI subcommands, got {len(cmds)}: {sorted(cmds)}"
+    assert "dogfood" in cmds
+    assert len(cmds) == 19, f"Expected 19 CLI subcommands, got {len(cmds)}: {sorted(cmds)}"
 
     rc_help = fractalpus_cli.main(["vitals", "--help"])
     captured = capsys.readouterr()

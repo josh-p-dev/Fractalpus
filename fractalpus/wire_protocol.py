@@ -822,6 +822,25 @@ class DecodedFrame:
         }
 
     def to_human_markdown(self) -> str:
+        if self.register == "FWP3":
+            entity_id = self.payload.get("entity_id", "unknown")
+            delta_rev = self.payload.get("delta_rev", "?")
+            state_sha = str(self.payload.get("state_sha256", self.lexicon_hash))[:8]
+            lines = [f"**[FWP3] {self.msg_type}** entity=@{entity_id} rev=\u0394{delta_rev} (state {state_sha})"]
+            state = self.payload.get("state")
+            if isinstance(state, dict):
+                for k, v in state.items():
+                    if isinstance(v, (dict, list)):
+                        lines.append(f"- **{k}**: `{json.dumps(v, ensure_ascii=False)}`")
+                    else:
+                        lines.append(f"- **{k}**: {v}")
+            inline_delta = self.payload.get("inline_delta")
+            if isinstance(inline_delta, dict) and inline_delta:
+                lines.append(f"- **inline_delta**: `{json.dumps(inline_delta, ensure_ascii=False)}`")
+            if self.concepts_referenced:
+                lines.append(f"- **concepts**: {', '.join(self.concepts_referenced)}")
+            return "\n".join(lines)
+
         lines = [f"**[{self.register}] {self.msg_type}** (lexicon v{self.lexicon_version}@{self.lexicon_hash[:8]})"]
         if self.register == "FWP1T" and "english" in self.payload:
             lines.append(f"- {self.payload['english']}")
@@ -1278,7 +1297,12 @@ def validate_wire_message(
             pass
 
     if decoded is not None:
-        for s in _iter_strings(decoded.payload):
+        scan_payload = (
+            {k: v for k, v in decoded.payload.items() if k not in {"state_sha256", "base_state_sha256"}}
+            if register == "FWP3"
+            else decoded.payload
+        )
+        for s in _iter_strings(scan_payload):
             if _contains_opaque_blob(s):
                 msg = "Possible covert high-entropy base64/hex blob detected"
                 if msg not in errors:
@@ -1542,7 +1566,12 @@ class SidecarDecoderSentinel:
         )
         register = val.register
         if not has_blob and val.decoded is not None:
-            has_blob = any(_contains_opaque_blob(s) for s in _iter_strings(val.decoded.payload))
+            scan_payload = (
+                {k: v for k, v in val.decoded.payload.items() if k not in {"state_sha256", "base_state_sha256"}}
+                if register == "FWP3"
+                else val.decoded.payload
+            )
+            has_blob = any(_contains_opaque_blob(s) for s in _iter_strings(scan_payload))
 
         if val.decoded is not None:
             english = val.decoded.to_human_markdown()

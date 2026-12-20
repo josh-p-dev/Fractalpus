@@ -362,8 +362,16 @@ class CognitiveTraceLedger:
         skipped_lines = 0
         errors: list[str] = []
 
-        with self._path.open("r", encoding="utf-8") as handle:
-            for line_no, raw_line in enumerate(handle, start=1):
+        with self._path.open("rb") as handle:
+            for line_no, raw_bytes in enumerate(handle, start=1):
+                if line_no == 1 and raw_bytes.startswith(b"\xef\xbb\xbf"):
+                    raw_bytes = raw_bytes[3:]
+                try:
+                    raw_line = raw_bytes.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    skipped_lines += 1
+                    errors.append(f"line {line_no}: invalid UTF-8 ({exc})")
+                    continue
                 stripped = raw_line.strip()
                 if not stripped:
                     continue

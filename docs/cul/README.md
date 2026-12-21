@@ -162,6 +162,7 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 |---|---|---|---|
 | `docs/cul/README.md` (Wave 11 P-15c) | `#1212` / [PR `#1216`](https://github.com/josh-p-dev/Fractalpus/pull/1216) (`7adc59e786141dc0a62cea82bc5f62d04c1965e1`) | Wave 11 Honesty Ladder docs | `docs_verified` / merged |
 | `docs/cul/README.md` (Wave 13 P-16c) | `#1225` / [PR `#1231`](https://github.com/josh-p-dev/Fractalpus/pull/1231) (`672211082addb34d194b9b47940601f7ce044000`) | Wave 12 docs + `/research-plan` scout docs | `docs_verified` / merged |
+| [`WAVE_14_15_HONESTY_LADDER_RECEIPT.md`](./WAVE_14_15_HONESTY_LADDER_RECEIPT.md) | `#1226` / PR `#1255` (`400023f`, `#1247`), PR `#1256` (`d330a72`, `#1248`), Issue `#1249` (OPEN) | Wave 14–15 Honesty Ladder receipts cross-link | `unit_verified` (`#1255` 7 passed, `#1256` 12 passed); `#1249` open / not live-verified |
 
 ### `blocked` / Pending Live Checks
 

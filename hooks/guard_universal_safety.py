@@ -15,6 +15,7 @@ not a kernel sandbox against indirect subprocess scripts.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -26,10 +27,28 @@ from pathlib import Path
 from typing import Any
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
 
-import config_loader  # noqa: E402
+
+def _load_script_module(name: str) -> Any:
+    """Load a sibling script module without mutating sys.path."""
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    path = _SCRIPTS_DIR / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load script module {name!r} from {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+config_loader = _load_script_module("config_loader")
 
 _CMD_BOUNDARY = r"(?:^|[;&|\r\n]\s*)"
 

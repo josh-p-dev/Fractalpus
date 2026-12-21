@@ -24,6 +24,24 @@ import re
 import sys
 from typing import Any
 
+try:
+    from scripts.summary_emitter import emit_summary
+except ImportError:
+    try:
+        from summary_emitter import emit_summary
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is not None and _se_spec.loader is not None:
+            _se_mod = _importlib_util.module_from_spec(_se_spec)
+            _se_spec.loader.exec_module(_se_mod)
+            emit_summary = _se_mod.emit_summary
+        else:
+            def emit_summary(payload: Any, stream: Any = None) -> None:
+                (stream or sys.stdout).write(json.dumps(payload, separators=(",", ":")) + "\n")
+
 SCHEMA_VERSION = "1.0"
 
 CORE_COMPOUNDING_ENGINES: frozenset[str] = frozenset(
@@ -1081,6 +1099,18 @@ def _format_human_report(report: BoraxAuditReport) -> str:
     return "\n".join(lines)
 
 
+def _summary_payload(report: BoraxAuditReport) -> dict[str, Any]:
+    by_path: dict[str, int] = {}
+    for a in report.alarms:
+        by_path[a.path] = by_path.get(a.path, 0) + 1
+    return {
+        "schema_version": report.schema_version,
+        "repo_name": report.repo_name,
+        "summary": report.summary,
+        "affected_files": dict(sorted(by_path.items())),
+    }
+
+
 def _format_summary_report(report: BoraxAuditReport) -> str:
     s = report.summary
     lines = [
@@ -1148,7 +1178,9 @@ def main(argv: list[str] | None = None) -> int:
     except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
         print(f"borax_stub_audit: error: {exc}", file=sys.stderr)
         return 2
-    if args.json:
+    if args.json and args.summary:
+        emit_summary(_summary_payload(report))
+    elif args.json:
         print(report.to_json())
     elif args.summary:
         print(_format_summary_report(report))

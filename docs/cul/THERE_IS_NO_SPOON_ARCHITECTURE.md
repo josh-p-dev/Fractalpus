@@ -62,9 +62,9 @@ Every call to `ChannelRouter::dispatch(req, world)` enforces these gates in exac
 4. **Channel availability** — if no channel is registered for `req.channel` or `!channel.is_available()`, return `Err(DispatchError::ChannelUnavailable(req.channel))`.
 5. **Execute** — invoke `channel.execute(req, world)`.
 
-## 6. Honesty Ladder Status & Wave 6–7 Receipts
+## 6. Honesty Ladder Status & Wave 6–8 Receipts
 
-Summary of verified Wave 6 and Wave 7 evidence under `[MEGA-EPIC P]` (`#1093`):
+Summary of verified Wave 6, Wave 7, and Wave 8 evidence under `[MEGA-EPIC P]` (`#1093`):
 
 | Issue / Commit | Status | Key Result / Notes |
 |---|---|---|
@@ -73,3 +73,5 @@ Summary of verified Wave 6 and Wave 7 evidence under `[MEGA-EPIC P]` (`#1093`):
 | `#1155` (P-9a, `a82398d3`) | `live_verified_with_blocker` | `85.13 Hz`, `cursor_stolen=false`, `foreground_stolen=true`. **Blocker:** Win32 `BUTTON` `InvokePattern::Invoke` stole foreground despite `SW_SHOWNOACTIVATE`. |
 | `#1167` (`#1158`, `c6c944e2`) | `unit_verified` | `ActionChannelRouter` (`6/6` passed). |
 | `#1168` (`#1159`, `338f5120`) | `live_verified` | Python `CuldClient` -> `culd.exe` -> real Win32 `HWND_MESSAGE` multi-HWND `PostMessageW`: 1w=`5,529 Hz`, 2w=`24,075 Hz`, 4w=`16,297 Hz`, 8w=`9,324 Hz`, `0` drops, `cursor_stolen=False`, `foreground_stolen=False` (Rust `WorldState` + `MultiSurfaceArbiter`, `unit_verified`: 1s=`319k Hz`, 2s=`800.6k Hz`, 4s=`1.508M Hz`, 8s=`1.456M Hz`, `0` drops). |
+| `#1174` (`#1169`, `a5bfc073`) | `unit_verified` | Exported `ActionChannelRouter` from `fractalpus-cul` with public API routing tests. |
+| `#1175` (`#1170`, `c9fb52c0`) | `live_verified` | Wave 8 head-to-head visible-window (`SW_SHOWNOACTIVATE`) probe: `PostMessageW(BM_CLICK)` `94,268.48 Hz` (`p50=2 us`, `p95=7 us`, `p99=8 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`); `PostMessageW(WM_CHAR)` `144,508.67 Hz` (`p50=3 us`, `p95=4 us`, `p99=7 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`); `UIA InvokePattern` `226.70 Hz` (`p50=3,863 us`, `p95=7,605 us`, `p99=10,707 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`). |

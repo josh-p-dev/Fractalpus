@@ -21,7 +21,26 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 from typing import Any, Mapping, Sequence
+
+try:
+    from scripts.summary_emitter import emit_summary
+except ImportError:
+    try:
+        from summary_emitter import emit_summary
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is not None and _se_spec.loader is not None:
+            _se_mod = _importlib_util.module_from_spec(_se_spec)
+            _se_spec.loader.exec_module(_se_mod)
+            emit_summary = _se_mod.emit_summary
+        else:
+            def emit_summary(payload: Any, stream: Any = None) -> None:
+                (stream or sys.stdout).write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
 
 GEAR_ORDER: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
 GEAR_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(GEAR_ORDER)}
@@ -972,7 +991,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.summary:
-        print(json.dumps(_summarize_gear_result(result), separators=(",", ":"), sort_keys=True))
+        emit_summary(_summarize_gear_result(result))
     elif args.format == "table":
         print(format_gear_table(result))
     else:

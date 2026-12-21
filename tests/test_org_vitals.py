@@ -438,5 +438,99 @@ class TestOrgVitalsOnelineFormat(unittest.TestCase):
             self.assertIn("HOLLOW_TELEPHONE_CHAIN", alarm_lines[0])
 
 
+class TestOrgVitalsFailOnAlarm(unittest.TestCase):
+    def _create_hollow_chain(self, root: Path) -> None:
+        shifts = root / ".ops" / "shifts"
+        (shifts / "l0").mkdir(parents=True)
+        (shifts / "l1").mkdir(parents=True)
+        (shifts / "l2").mkdir(parents=True)
+        (shifts / "l0" / "shift.json").write_text(
+            json.dumps(
+                {
+                    "conversation_id": "cid-l0",
+                    "level": "L0",
+                    "slot": "l0",
+                    "child_cids": ["cid-l1"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (shifts / "l1" / "shift.json").write_text(
+            json.dumps(
+                {
+                    "conversation_id": "cid-l1",
+                    "parent_cid": "cid-l0",
+                    "level": "L1",
+                    "slot": "l1",
+                    "child_cids": ["cid-l2"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (shifts / "l2" / "shift.json").write_text(
+            json.dumps(
+                {
+                    "conversation_id": "cid-l2",
+                    "parent_cid": "cid-l1",
+                    "level": "L2",
+                    "slot": "l2",
+                    "child_cids": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def test_fail_on_alarm_exits_0_when_healthy_across_formats(self) -> None:
+        from unittest import mock
+
+        clean_report = {
+            "status": "ok",
+            "health_state": "healthy",
+            "alarms": [],
+            "elapsed_ms": 1.0,
+        }
+        format_args_list = [
+            [],
+            ["--format", "markdown"],
+            ["--format", "table"],
+            ["--format", "oneline"],
+            ["--json-summary"],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for fmt_args in format_args_list:
+                with self.subTest(fmt_args=fmt_args):
+                    with mock.patch.object(org_vitals, "run_vitals", return_value=clean_report):
+                        rc = org_vitals.main(["--fail-on-alarm", "--repo-root", tmp, *fmt_args])
+                    self.assertEqual(rc, 0)
+
+    def test_fail_on_alarm_exits_2_when_alarmed_across_formats(self) -> None:
+        format_args_list = [
+            [],
+            ["--format", "markdown"],
+            ["--format", "table"],
+            ["--format", "oneline"],
+            ["--json-summary"],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._create_hollow_chain(root)
+            for fmt_args in format_args_list:
+                with self.subTest(fmt_args=fmt_args):
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(SCRIPTS_DIR / "org_vitals.py"),
+                            "--fail-on-alarm",
+                            "--repo-root",
+                            str(root),
+                            *fmt_args,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 2, msg=proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

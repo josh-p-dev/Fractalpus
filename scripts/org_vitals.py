@@ -3423,6 +3423,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Exit 1 if any non-advisory vitals alarm is present.",
     )
     parser.add_argument(
+        "--fail-on-alarm",
+        action="store_true",
+        help="Exit 2 if any vitals alarm is present (0 when healthy).",
+    )
+    parser.add_argument(
         "--strict-advisory",
         action="store_true",
         help="With --assert-live, also treat advisory findings as failures.",
@@ -3458,7 +3463,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point. Exit codes: 0 ok/inspection, 1 --assert-live alarm, 2 invalid args."""
+    """CLI entry point. Exit codes: 0 ok/inspection, 1 --assert-live alarm, 2 --fail-on-alarm or invalid args."""
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
@@ -3490,6 +3495,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(banner)
             else:
                 print("META-RSI VITALS: OK (no alarms)")
+
+    if args.fail_on_alarm:
+        raw_alarms = report.get("alarms")
+        alarm_list = raw_alarms if isinstance(raw_alarms, list) else []
+        if len(alarm_list) > 0:
+            return 2
 
     if args.assert_live and _has_failing_alarm(
         report.get("alarms"),

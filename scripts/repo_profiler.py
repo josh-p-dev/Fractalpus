@@ -5,7 +5,7 @@ CI providers/workflows, canonical build/test/lint/typecheck commands, primary
 stack summary, and suggested project rules without executing arbitrary repo code.
 
 CLI usage:
-    python -B scripts/repo_profiler.py [--repo PATH] [--json]
+    python -B scripts/repo_profiler.py [--repo PATH] [--json] [--summary]
 """
 from __future__ import annotations
 
@@ -1594,6 +1594,31 @@ def _format_human_summary(profile: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_compact_summary(profile: dict[str, Any]) -> dict[str, Any]:
+    mono = profile.get("monorepo") if isinstance(profile.get("monorepo"), dict) else {}
+    docker = profile.get("docker") if isinstance(profile.get("docker"), dict) else {}
+    ci = profile.get("ci") if isinstance(profile.get("ci"), dict) else {}
+    cmds = profile.get("commands") if isinstance(profile.get("commands"), dict) else {}
+    return {
+        "repo_name": profile.get("repo_name"),
+        "github_repo": profile.get("github_repo"),
+        "primary_stack": profile.get("primary_stack"),
+        "languages_count": len(profile.get("languages") or []),
+        "frameworks_count": len(profile.get("frameworks") or []),
+        "package_managers_count": len(profile.get("package_managers") or []),
+        "is_monorepo": bool(mono.get("is_monorepo", False)),
+        "docker_present": bool(docker.get("present", False)),
+        "ci_providers_count": len(ci.get("providers") or []),
+        "ci_workflows_count": len(ci.get("workflows") or []),
+        "build_cmds_count": len(cmds.get("build") or []),
+        "test_cmds_count": len(cmds.get("test") or []),
+        "lint_cmds_count": len(cmds.get("lint") or []),
+        "typecheck_cmds_count": len(cmds.get("typecheck") or []),
+        "packages_count": len(profile.get("packages") or []),
+        "risk_globs_count": len(profile.get("risk_globs") or []),
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Auto-profile a repository's languages, frameworks, tools, and commands.",
@@ -1601,6 +1626,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo", default=".", help="Repository root directory (default: .).")
     parser.add_argument("--max-depth", type=int, default=3, help="Maximum directory scan depth (default: 3).")
     parser.add_argument("--json", action="store_true", help="Emit JSON profile to stdout.")
+    parser.add_argument("--summary", action="store_true", help="Emit compact single-line JSON summary of key repo profile stats (<2KB).")
     return parser
 
 
@@ -1612,7 +1638,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: repository path does not exist or is not a directory: {target}", file=sys.stderr)
         return 2
     profile = profile_repo(target, max_depth=args.max_depth)
-    if args.json:
+    if args.summary:
+        print(json.dumps(_format_compact_summary(profile), separators=(",", ":")))
+    elif args.json:
         print(json.dumps(profile, indent=2, ensure_ascii=False))
     else:
         print(_format_human_summary(profile))

@@ -841,6 +841,37 @@ class TestSelfTestAndCLI:
 
 
 class TestStaticSecurityAndPurity:
+    def test_public_world_view_seals_hidden_mechanisms(self) -> None:
+        world = ag.generate_world(2026, world_id="sealed_w1")
+        view = ag.PublicWorldView(world)
+
+        assert view.world_id == world.world_id
+        assert view.react("E0", "E1", 10.0) == world.react("E0", "E1", 10.0)
+        assert len(view.tech_tree_milestones()) == 5
+
+        for hidden in (
+            "seed",
+            "modulus",
+            "valences",
+            "catalyst_set",
+            "catalyst_direction",
+            "theta_c",
+            "law_snapshot",
+            "world_fingerprint",
+        ):
+            assert not hasattr(view, hidden)
+            with pytest.raises(AttributeError):
+                getattr(view, hidden)
+
+        with pytest.raises(AttributeError):
+            view.theta_c = 12.3  # type: ignore[misc]
+
+        report = ag.verify_evaluator_separation(world)
+        assert report["separated"] is True
+        assert report["leaked_attrs"] == []
+        assert report["oracle_ok"] is True
+        assert report["read_only"] is True
+
     def test_no_forbidden_dynamic_exec_calls_and_stdlib_only_imports(self) -> None:
         source = MODULE_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(MODULE_PATH))

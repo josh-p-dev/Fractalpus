@@ -6234,6 +6234,45 @@ def cmd_cul_dispatch(args: argparse.Namespace) -> int:
     return 0 if receipt.ok else 1
 
 
+def cmd_cul_hunt(args: argparse.Namespace) -> int:
+    ctx = _cul_load_context(args)
+    as_json = bool(ctx.get("as_json", False))
+    try:
+        from fractalpus.cul.visual_hunt import run_visual_hunt
+    except Exception as exc:
+        return _cul_emit_error("hunt", exc, as_json)
+
+    try:
+        source_html: str | None = None
+        if args.fixture:
+            source_html = Path(str(args.fixture)).read_text(encoding="utf-8")
+        receipt = run_visual_hunt(
+            url=str(args.url or ""),
+            out_dir=Path(str(args.out)),
+            verify_locked=bool(args.verify_locked),
+            golden_paths=list(args.golden or ()),
+            source_html=source_html,
+            kill_switch_path=ctx.get("kill_switch_path"),
+            attempted_mutations=list(args.test_mutation or ()),
+        )
+    except Exception as exc:
+        return _cul_emit_error("hunt", exc, as_json)
+
+    payload = receipt.to_dict()
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(
+            f"hunt url={receipt.url or 'fixture'} verdict={receipt.verdict} "
+            f"defects={receipt.defects_total} auto_fixed={receipt.auto_fixed_count} "
+            f"precision={receipt.precision_estimate} "
+            f"anti_cheat_ok={receipt.anti_cheat_ok} "
+            f"blocked={receipt.blocked_mutations_count} "
+            f"unblocked={receipt.unblocked_mutations_count}"
+        )
+    return 0 if receipt.verdict == "PASS" else 1
+
+
 def cmd_dogfood_run(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     repo_root = (
@@ -7314,6 +7353,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_cul_dispatch.add_argument("--canvas", action="store_true", help="Signal that the target is inside a canvas.")
     p_cul_dispatch.add_argument("--unlabelled", action="store_true", help="Signal that the target is unlabelled.")
     p_cul_dispatch.set_defaults(func=cmd_cul_dispatch)
+
+    p_cul_hunt = cul_sub.add_parser(
+        "hunt",
+        help="Closed-loop visual bug-hunt with anti-cheat golden-baseline firewall (S5).",
+    )
+    _add_cul_common_args(p_cul_hunt, suppress_defaults=True)
+    p_cul_hunt.add_argument("--url", default="", help="Loopback target URL (e.g. http://127.0.0.1:8080).")
+    p_cul_hunt.add_argument("--out", required=True, help="Output directory for defects JSON, PNGs, and receipts.")
+    p_cul_hunt.add_argument(
+        "--verify-locked",
+        dest="verify_locked",
+        action="store_true",
+        help="Lock golden baselines/tests via eval_firewall SHA-256 manifest.",
+    )
+    p_cul_hunt.add_argument(
+        "--golden",
+        action="append",
+        default=[],
+        help="Path (file or directory) to pin and lock as golden baseline/test.",
+    )
+    p_cul_hunt.add_argument("--fixture", default=None, help="Optional offline HTML fixture path.")
+    p_cul_hunt.add_argument(
+        "--test-mutation",
+        dest="test_mutation",
+        action="append",
+        default=[],
+        help="Optional candidate mutation path to verify firewall blocking.",
+    )
+    p_cul_hunt.set_defaults(func=cmd_cul_hunt)
 
     p_cul_cockpit_qa = cul_sub.add_parser(
         "cockpit-qa",

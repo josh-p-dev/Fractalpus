@@ -9,8 +9,11 @@ import json
 import math
 from pathlib import Path
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 import uuid
+
+if TYPE_CHECKING:
+    from fractalpus.routing_economy import RoutingEconomy
 
 __all__ = [
     "ModalityTier",
@@ -222,6 +225,7 @@ class ModalityRouter:
         budgets: dict[ModalityTier, ModalityBudget] | None = None,
         receipt_log_path: Path | str | None = None,
         clock: Callable[[], float] | None = None,
+        economy: RoutingEconomy | None = None,
     ) -> None:
         self._adapters: dict[ModalityTier, ModalityAdapter] = {}
         self._budgets: dict[ModalityTier, ModalityBudget] = {
@@ -238,6 +242,7 @@ class ModalityRouter:
         if clock is not None and not callable(clock):
             raise TypeError(f"clock must be callable, got {type(clock).__name__}")
         self._clock: Callable[[], float] = clock if clock is not None else time.perf_counter
+        self._economy: RoutingEconomy | None = economy
 
         if adapters is not None:
             for tier, adapter in adapters.items():
@@ -579,7 +584,53 @@ class ModalityRouter:
             with self._receipt_log_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(receipt.to_dict(), sort_keys=True) + "\n")
 
+        if self._economy is not None:
+            telemetry = self.export_economy_telemetry(receipt)
+            task_ctx: dict[str, Any] = {
+                "task_id": request.task_id,
+                "action": request.action,
+                "metadata": dict(request.metadata) if request.metadata else {},
+            }
+            self._economy.record_outcome(
+                task_ctx,
+                arm_id=telemetry["arm_id"],
+                quality=telemetry["quality"],
+                cost_units=telemetry["cost_units"],
+            )
+
         return receipt
+
+    @staticmethod
+    def _resolve_economy_arm(
+        modality_selected: str | None, fallback_to_system2: bool
+    ) -> tuple[str, str]:
+        """Map a modality tier to (arm_id, harness) for RoutingEconomy telemetry."""
+        if modality_selected == ModalityTier.SYSTEM2_LLM.value or (
+            modality_selected is None and fallback_to_system2
+        ):
+            return ("gemini_hydrogen_medium", "gemini")
+        return ("local_jev_rule", "local_jev")
+
+    def export_economy_telemetry(
+        self, receipt: ModalityRouteReceipt
+    ) -> dict[str, Any]:
+        """Export structured cost-quality telemetry from a ModalityRouteReceipt."""
+        arm_id, harness = self._resolve_economy_arm(
+            receipt.modality_selected, receipt.fallback_to_system2
+        )
+        return {
+            "arm_id": arm_id,
+            "harness": harness,
+            "quality": 1.0 if receipt.success else 0.0,
+            "cost_units": float(receipt.cost_units),
+            "latency_ms": float(receipt.latency_ms),
+            "success": bool(receipt.success),
+            "modality_selected": receipt.modality_selected,
+            "fallback_to_system2": bool(receipt.fallback_to_system2),
+            "receipt_id": receipt.receipt_id,
+            "task_id": receipt.task_id,
+            "action": receipt.action,
+        }
 
     def route_or_raise(self, request: ModalityRouteRequest) -> ModalityRouteReceipt:
         receipt = self.route(request)
@@ -591,4 +642,50 @@ class ModalityRouter:
                 f"Failed to route task '{request.task_id}' action '{request.action}': "
                 f"{summary or 'no tier succeeded'}"
             )
+        if self._economy is not None:
+            telemetry = self.export_economy_telemetry(receipt)
+            task_ctx: dict[str, Any] = {
+                "task_id": request.task_id,
+                "action": request.action,
+                "metadata": dict(request.metadata) if request.metadata else {},
+            }
+            self._economy.record_outcome(
+                task_ctx,
+                arm_id=telemetry["arm_id"],
+                quality=telemetry["quality"],
+                cost_units=telemetry["cost_units"],
+            )
+
         return receipt
+
+    @staticmethod
+    def _resolve_economy_arm(
+        modality_selected: str | None, fallback_to_system2: bool
+    ) -> tuple[str, str]:
+        """Map a modality tier to (arm_id, harness) for RoutingEconomy telemetry."""
+        if modality_selected == ModalityTier.SYSTEM2_LLM.value or (
+            modality_selected is None and fallback_to_system2
+        ):
+            return ("gemini_hydrogen_medium", "gemini")
+        return ("local_jev_rule", "local_jev")
+
+    def export_economy_telemetry(
+        self, receipt: ModalityRouteReceipt
+    ) -> dict[str, Any]:
+        """Export structured cost-quality telemetry from a ModalityRouteReceipt."""
+        arm_id, harness = self._resolve_economy_arm(
+            receipt.modality_selected, receipt.fallback_to_system2
+        )
+        return {
+            "arm_id": arm_id,
+            "harness": harness,
+            "quality": 1.0 if receipt.success else 0.0,
+            "cost_units": float(receipt.cost_units),
+            "latency_ms": float(receipt.latency_ms),
+            "success": bool(receipt.success),
+            "modality_selected": receipt.modality_selected,
+            "fallback_to_system2": bool(receipt.fallback_to_system2),
+            "receipt_id": receipt.receipt_id,
+            "task_id": receipt.task_id,
+            "action": receipt.action,
+        }

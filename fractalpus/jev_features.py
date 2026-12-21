@@ -6,8 +6,11 @@ dictionary without requiring network access or external dependencies.
 from __future__ import annotations
 
 import re
+import zlib
 from collections import defaultdict, deque
 from typing import Any
+
+ROUTING_CONTEXT_DIM = 7
 
 _HIGH_DEPTH_KEYWORDS = frozenset(
     {
@@ -213,3 +216,73 @@ def extract_topology_features(task: dict[str, Any]) -> dict[str, float]:
         "cognitive_depth": cd_norm,
         "dependency_fanout": df_norm,
     }
+
+
+def extract_routing_context_vector(task: dict[str, Any]) -> list[float]:
+    """Return normalized [risk, file_count, diff_entropy, failure_streak, tier, domain_hash, 1.0] in <1ms (pure stdlib)."""
+    if not isinstance(task, dict):
+        raise TypeError(f"task must be a dict, got {type(task).__name__}")
+
+    topo = extract_topology_features(task)
+
+    # 1. risk
+    raw_risk = task.get("risk")
+    if isinstance(raw_risk, (int, float)) and not isinstance(raw_risk, bool):
+        risk = _clamp01(float(raw_risk))
+    else:
+        risk_str = str(task.get("risk_level") or task.get("severity") or "").strip().lower()
+        if risk_str == "critical":
+            risk = 0.95
+        elif risk_str == "high":
+            risk = 0.8
+        elif risk_str == "medium":
+            risk = 0.5
+        elif risk_str == "low":
+            risk = 0.2
+        else:
+            risk = _clamp01(0.5 * topo["coupling_score"] + 0.5 * topo["cognitive_depth"])
+
+    # 2. file_count
+    file_count = topo["file_count"]
+
+    # 3. diff_entropy
+    raw_de = task.get("diff_entropy")
+    if isinstance(raw_de, (int, float)) and not isinstance(raw_de, bool):
+        diff_entropy = _clamp01(float(raw_de))
+    else:
+        raw_loc = task.get("diff_lines") or task.get("loc")
+        if isinstance(raw_loc, (int, float)) and not isinstance(raw_loc, bool):
+            diff_entropy = _clamp01(float(raw_loc) / 500.0)
+        else:
+            diff_entropy = topo["coupling_score"]
+
+    # 4. failure_streak
+    raw_fs = task.get("failure_streak")
+    if raw_fs is None:
+        raw_fs = task.get("failures", task.get("retries"))
+    if isinstance(raw_fs, (int, float)) and not isinstance(raw_fs, bool):
+        failure_streak = _clamp01(float(raw_fs) / 5.0)
+    else:
+        failure_streak = 0.0
+
+    # 5. tier
+    raw_tier = task.get("tier")
+    if isinstance(raw_tier, (int, float)) and not isinstance(raw_tier, bool):
+        tier_val = float(raw_tier)
+        tier = _clamp01(tier_val / 3.0 if tier_val > 1.0 else tier_val)
+    elif isinstance(raw_tier, str) and raw_tier.strip():
+        t_str = raw_tier.strip().lower()
+        tier_map = {"l0": 0.0, "l1": 0.333333, "l2": 0.666667, "l3": 1.0, "worker": 1.0}
+        tier = tier_map.get(t_str, 0.5)
+    else:
+        tier = 0.5
+
+    # 6. domain_hash
+    raw_dh = task.get("domain_hash")
+    if isinstance(raw_dh, (int, float)) and not isinstance(raw_dh, bool):
+        domain_hash = _clamp01(float(raw_dh))
+    else:
+        domain = str(task.get("domain") or task.get("workstream") or task.get("category") or "general")
+        domain_hash = _clamp01(zlib.crc32(domain.encode("utf-8")) / 4294967295.0)
+
+    return [risk, file_count, diff_entropy, failure_streak, tier, domain_hash, 1.0]

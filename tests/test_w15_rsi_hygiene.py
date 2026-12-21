@@ -516,10 +516,10 @@ def test_legal_child_launch_never_deadlocks_after_10_shell_calls_and_tracks_coun
 
     # First 7 non-exempt calls allowed, 8-10 blocked (pre-launch).
     for i in range(7):
-        res = guard.handle_payload(_cmd_payload(repo, art, level, f"echo step-{i}"))
+        res = guard.handle_payload(_cmd_payload(repo, art, level, f'python -c "print({i})"'))
         assert res.get("decision") == "allow"
     for i in range(7, 10):
-        res = guard.handle_payload(_cmd_payload(repo, art, level, f"echo step-{i}"))
+        res = guard.handle_payload(_cmd_payload(repo, art, level, f'python -c "print({i})"'))
         assert res.get("decision") == "deny"
         assert "zero child launches" in res["reason"]
 
@@ -532,7 +532,7 @@ def test_legal_child_launch_never_deadlocks_after_10_shell_calls_and_tracks_coun
     assert int(st.get("child_launches") or 0) >= 1, f"child_launches not incremented for {launch_cmd!r}: {st}"
 
     # Subsequent non-exempt shell calls are no longer blocked as "zero child launches".
-    post_res = guard.handle_payload(_cmd_payload(repo, art, level, "echo after-launch"))
+    post_res = guard.handle_payload(_cmd_payload(repo, art, level, 'python -c "print(0)"'))
     assert post_res.get("decision") == "allow", f"post-launch call still blocked: {post_res}"
 
 
@@ -552,7 +552,7 @@ def test_illegal_tier_launch_still_blocked_after_10_shell_calls(
     art = tmp_path / f"art_bad_{level}"
     _write_repo_cfg(repo)
     for i in range(10):
-        guard.handle_payload(_cmd_payload(repo, art, level, f"echo step-{i}"))
+        guard.handle_payload(_cmd_payload(repo, art, level, f'python -c "print({i})"'))
     res = guard.handle_payload(_cmd_payload(repo, art, level, illegal_cmd))
     assert res.get("decision") == "deny"
 
@@ -577,7 +577,7 @@ def test_p1_spoofed_manifest_and_help_do_not_count_as_child_launch(tmp_path: Pat
 
     # End-to-end: after 7 calls, spoofed command is NOT treated as a child launch
     for i in range(7):
-        assert guard.handle_payload(_cmd_payload(repo, art, "L1", f"echo {i}")).get("decision") == "allow"
+        assert guard.handle_payload(_cmd_payload(repo, art, "L1", f'python -c "print({i})"')).get("decision") == "allow"
     spoof = guard.handle_payload(
         _cmd_payload(repo, art, "L1", "fractalpus bus launch --help; echo --manifest fake")
     )

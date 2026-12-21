@@ -3133,6 +3133,29 @@ def _format_human_summary(receipt: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_compact_summary(receipt: dict[str, Any]) -> dict[str, Any]:
+    """Return a compact JSON-serializable summary dict (<2KB) for a merge train receipt."""
+    summary: dict[str, Any] = {
+        "status": receipt.get("status"),
+        "base": receipt.get("base"),
+        "branch_count": len(receipt.get("branches") or []),
+        "clean_count": len(receipt.get("clean_branches") or []),
+        "culprit_count": len(receipt.get("culprit_branches") or []),
+        "failure_stage": receipt.get("failure_stage"),
+        "risk_score": receipt.get("risk_score", 0),
+        "high_risk_count": len(receipt.get("high_risk_files") or []),
+        "ast_findings_count": len(receipt.get("ast_findings") or []),
+        "test_returncode": receipt.get("test_returncode"),
+        "bisect_steps": receipt.get("bisect_steps", 0),
+        "leaked_worktrees": receipt.get("leaked_worktrees", 0),
+        "leaked_refs": receipt.get("leaked_refs", 0),
+    }
+    err = receipt.get("error_summary")
+    if err:
+        summary["error_summary"] = str(err)[:200]
+    return summary
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="merge_train.py",
@@ -3146,6 +3169,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--test-cmd", default=None, help="Test command executed inside the ephemeral worktree (omit to auto-select impacted pytest targets via ci_router or repo default_test_cmd; pass \"\" to skip).")
     run_p.add_argument("--dry-run", action="store_true", help="Check mergeability, AST drift, and risk without running tests/risk gate; exit 0.")
     run_p.add_argument("--json", action="store_true", help="Print structured graveyard-ready receipt JSON to stdout.")
+    run_p.add_argument("--summary", action="store_true", help="Print compact single-line JSON summary of the merge train receipt (<2KB).")
     run_p.add_argument("--risk-gate", action="store_true", help="Invoke peer sniper gate when high-risk paths are touched.")
     run_p.add_argument("--astra-cmd", default="", help="Custom adversarial risk-gate command (overrides invoke_astra_portable.py).")
     run_p.add_argument("--risk-threshold", type=int, default=1, help="Minimum risk_score required to trigger --risk-gate (default: 1).")
@@ -3249,6 +3273,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _write_receipt_atomic(args.receipt_out, receipt)
         if args.json:
             print(json.dumps(receipt, indent=2), flush=True)
+        elif args.summary:
+            print(json.dumps(_format_compact_summary(receipt), separators=(",", ":")), flush=True)
         else:
             print(_format_human_summary(receipt), flush=True)
 

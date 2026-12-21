@@ -343,10 +343,10 @@ def test_helium_eco_default_lock() -> None:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     cfg_models = cfg["models"]
     assert cfg_models["l0"] == "gemini-4-neon-xhigh"
-    assert cfg_models["l1"] == "gemini-4-neon-medium"
-    assert cfg_models["l2"] == "gemini-helium-high"
-    assert cfg_models["l3"] == "gemini-helium-medium"
-    assert cfg_models["worker"] == "gemini-helium-medium"
+    assert cfg_models["l1"] == "gemini-helium-medium"
+    assert cfg_models["l2"] == "gemini-helium-medium"
+    assert cfg_models["l3"] == "gemini-helium-low"
+    assert cfg_models["worker"] == "gemini-helium-low"
 
     eco_models = cfg["gears"]["eco"]["models"]
     assert eco_models["l0"] == ["gemini-helium-medium"]

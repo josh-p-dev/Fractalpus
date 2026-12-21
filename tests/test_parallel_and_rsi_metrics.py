@@ -195,12 +195,12 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
             repo = pathlib.Path(td) / "repo"
             self._write_repo_cfg(repo, {"antigravity_project_id": "proj-role"})
             # chief_of_staff routes to cheap worker tier even at L1!
-            self.assertEqual(org_bus.route_model_for_role("L1", "chief_of_staff", cwd=repo), "gemini-helium-medium")
-            self.assertEqual(org_bus.route_model_for_role("L1", "coordinator", cwd=repo), "gemini-4-neon-medium")
-            self.assertEqual(org_bus.route_model_for_role("L2", "researcher", cwd=repo), "gemini-helium-medium")
-            self.assertEqual(org_bus.route_model_for_role("L2", "verifier", cwd=repo), "gemini-helium-medium")
-            self.assertEqual(org_bus.route_model_for_role("L2", "builder", cwd=repo), "gemini-helium-high")
-            self.assertEqual(org_bus.route_model_for_role("L2", "builder", tags=["hygiene"], cwd=repo), "gemini-helium-medium")
+            self.assertEqual(org_bus.route_model_for_role("L1", "chief_of_staff", cwd=repo), "gemini-helium-low")
+            self.assertEqual(org_bus.route_model_for_role("L1", "coordinator", cwd=repo), "gemini-helium-medium")
+            self.assertEqual(org_bus.route_model_for_role("L2", "researcher", cwd=repo), "gemini-helium-low")
+            self.assertEqual(org_bus.route_model_for_role("L2", "verifier", cwd=repo), "gemini-helium-low")
+            self.assertEqual(org_bus.route_model_for_role("L2", "builder", cwd=repo), "gemini-helium-medium")
+            self.assertEqual(org_bus.route_model_for_role("L2", "builder", tags=["hygiene"], cwd=repo), "gemini-helium-low")
             self.assertEqual(org_bus.route_model_for_role("L0", "coordinator", cwd=repo), "gemini-4-neon-xhigh")
 
             # models.role_overrides respected defensively
@@ -211,7 +211,7 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
                     "models": {"role_overrides": {"architect": "worker", "integrator": "gemini-helium-medium"}},
                 },
             )
-            self.assertEqual(org_bus.route_model_for_role("L1", "architect", cwd=repo), "gemini-helium-medium")
+            self.assertEqual(org_bus.route_model_for_role("L1", "architect", cwd=repo), "gemini-helium-low")
             self.assertEqual(org_bus.route_model_for_role("L2", "integrator", cwd=repo), "gemini-helium-medium")
 
             # Banned models rejected even via role_overrides or explicit arg
@@ -283,7 +283,7 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
                 self.assertEqual(org_bus.main(), 0)
 
             rec = json.loads(buf.getvalue())
-            self.assertEqual(rec["effective_model_arg"], "gemini-helium-medium")
+            self.assertEqual(rec["effective_model_arg"], "gemini-helium-low")
             self.assertEqual(rec["pcp_role"], "chief_of_staff")
             self.assertEqual(rec["parent_issue"], "19")
             self.assertTrue(rec["no_gh_issue"])
@@ -364,7 +364,7 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
             self.assertEqual(rec["sniper_files"], ["scripts/org_bus.py"])
             self.assertEqual(rec["owned_globs"], ["scripts/org_bus.py"])
             self.assertEqual(rec["pcp_level"], "L2")
-            self.assertEqual(rec["effective_model_arg"], "gemini-helium-high")
+            self.assertEqual(rec["effective_model_arg"], "gemini-helium-medium")
 
     # ------------------------------------------------------------------
     # 4. Live dogfood regression: cmd_watch missing done_sentinel

@@ -935,6 +935,7 @@ def _check_jev_live(
     active_gear: str,
     *,
     cold_day1_repo: bool = False,
+    ephemeral_worktree: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Check whether enabled Jev engines have recorded any local live traffic."""
     enabled_hooks: list[str] = []
@@ -969,11 +970,34 @@ def _check_jev_live(
                     "required": False,
                     "enabled_hooks": enabled_hooks,
                     "receipt_count": 0,
+                    "ephemeral_worktree": ephemeral_worktree,
                     "reason": "cold_day1_repo",
                 },
                 [],
             )
         hooks_summary = ", ".join(enabled_hooks) if enabled_hooks else "none"
+        if ephemeral_worktree:
+            alarm = {
+                "code": "JEV_COVERAGE_ADVISORY",
+                "severity": _ADVISORY_SEVERITY,
+                "detail": (
+                    f"Zero local Jev live receipts found under .ops while active "
+                    f"(gear={active_gear}, enabled_hooks=[{hooks_summary}]) "
+                    f"(clean ephemeral worktree without local Jev history)."
+                ),
+            }
+            return (
+                {
+                    "status": "advisory",
+                    "active_gear": active_gear,
+                    "required": False,
+                    "enabled_hooks": enabled_hooks,
+                    "receipt_count": 0,
+                    "ephemeral_worktree": True,
+                    "reason": "ephemeral_worktree",
+                },
+                [alarm],
+            )
         alarm = {
             "code": "SUBSYSTEM_DORMANT",
             "severity": "alarm",
@@ -989,6 +1013,7 @@ def _check_jev_live(
                 "required": True,
                 "enabled_hooks": enabled_hooks,
                 "receipt_count": 0,
+                "ephemeral_worktree": ephemeral_worktree,
             },
             [alarm],
         )
@@ -3129,8 +3154,13 @@ def run_vitals(
     config_keys_check, config_keys_alarms = _check_config_keys(jev_cfg)
     alarms.extend(config_keys_alarms)
 
+    ephemeral_worktree = _is_ephemeral_worktree(root, ops_dir)
     jev_live_check, jev_live_alarms = _check_jev_live(
-        ops_dir, jev_cfg, active_gear, cold_day1_repo=cold_day1_repo
+        ops_dir,
+        jev_cfg,
+        active_gear,
+        cold_day1_repo=cold_day1_repo,
+        ephemeral_worktree=ephemeral_worktree,
     )
     alarms.extend(jev_live_alarms)
 
@@ -3142,7 +3172,6 @@ def run_vitals(
 
     extra_astra_dirs = _resolve_extra_astra_dirs(overlay)
     proportional_active, explicitly_non_proportional = _resolve_proportional_effort_state(overlay)
-    ephemeral_worktree = _is_ephemeral_worktree(root, ops_dir)
     astra_check, astra_alarms = _check_astra_coverage(
         ops_dir,
         active_gear,

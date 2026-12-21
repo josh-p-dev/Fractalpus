@@ -619,5 +619,46 @@ class TestOrgVitalsStepSummary(unittest.TestCase):
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
+class TestCheckJevLiveEphemeralWorktree(unittest.TestCase):
+    def test_ephemeral_worktree_downgrades_to_advisory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_dir = Path(tmp) / ".ops"
+            ops_dir.mkdir()
+            jev_cfg = {"enabled": True, "live_hooks": {"pre_commit": True}}
+
+            result, alarms = org_vitals._check_jev_live(
+                ops_dir,
+                jev_cfg,
+                "high",
+                ephemeral_worktree=True,
+            )
+            self.assertEqual(result["status"], "advisory")
+            self.assertFalse(result["required"])
+            self.assertTrue(result["ephemeral_worktree"])
+            self.assertEqual(result["reason"], "ephemeral_worktree")
+            self.assertEqual(len(alarms), 1)
+            self.assertEqual(alarms[0]["code"], "JEV_COVERAGE_ADVISORY")
+            self.assertEqual(alarms[0]["severity"], org_vitals._ADVISORY_SEVERITY)
+
+    def test_non_ephemeral_worktree_still_alarms_when_dormant(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_dir = Path(tmp) / ".ops"
+            ops_dir.mkdir()
+            jev_cfg = {"enabled": True, "live_hooks": {"pre_commit": True}}
+
+            result, alarms = org_vitals._check_jev_live(
+                ops_dir,
+                jev_cfg,
+                "high",
+                ephemeral_worktree=False,
+            )
+            self.assertEqual(result["status"], "alarm")
+            self.assertTrue(result["required"])
+            self.assertFalse(result["ephemeral_worktree"])
+            self.assertEqual(len(alarms), 1)
+            self.assertEqual(alarms[0]["code"], "SUBSYSTEM_DORMANT")
+            self.assertEqual(alarms[0]["severity"], "alarm")
+
+
 if __name__ == "__main__":
     unittest.main()

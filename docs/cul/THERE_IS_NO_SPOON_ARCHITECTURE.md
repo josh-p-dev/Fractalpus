@@ -1,0 +1,63 @@
+# There Is No Spoon — P-3 World State & Action Channel Architecture
+
+> **Status:** Design & core implementation (Issue #1098, Part of #1093)
+> **Crate:** `fractalpus-cul` (`crates/fractalpus-cul/src/world_state/`)
+> **Dependencies:** Zero external dependencies, zero `unsafe` in `world_state`.
+
+## 1. Purpose
+
+The P-3 "There Is No Spoon" layer decouples **what exists on the desktop** from **how actions are dispatched**. Instead of firing blind screen coordinates from a stale frame, callers operate against a generation-stamped `WorldState` and dispatch typed `ActionRequest`s through a fail-closed `ChannelRouter`.
+
+## 2. Generation-Stamped Shared World State (`world_state::state`)
+
+- **Identifiers:** `SurfaceId(u64)` and `ElementId(u64)` are strongly typed `Copy` newtypes.
+- **Geometry:** `Rect { x, y, width, height }` and `TileCoord { tx, ty }`.
+- **Entities:**
+  - `SurfaceState` — `id`, `bounds`, `title`, `generation`, `visible`.
+  - `ElementState` — `id`, `surface_id`, `bounds`, `role`, `name`, `generation`, `enabled`.
+- **Monotonic Revision:** `WorldState::revision()` starts at `0` and increments strictly on every state mutation (`upsert_surface`, `remove_surface`, `upsert_element`, `remove_element`, `mark_dirty_rect`).
+- **Per-Entity Generation Stamping:** Every `upsert_surface` / `upsert_element` stamps the entity's `generation` with the new monotonic `revision`, preventing ABA aliasing when entities are removed and re-inserted.
+- **Staleness Check:** `WorldState::is_stale(expected_revision)` returns `true` whenever `expected_revision != self.revision`.
+- **Cascading Surface Removal:** `remove_surface(id)` removes the surface and all child elements belonging to that surface, marking every removed entity's bounds dirty.
+
+## 3. Dirty-Tile Tracking
+
+`WorldState` partitions 2D desktop space into square tiles of configurable `tile_size: u32` using Euclidean division (`div_euclid`), so negative coordinates on multi-monitor layouts map cleanly to tile indices:
+
+- **Insert:** marks the new entity's `bounds` dirty.
+- **Move / Update:** marks both the **old** bounds (if replacing an existing entity) and the **new** bounds dirty.
+- **Remove:** marks the removed entity's `bounds` dirty.
+- **Empty Rects:** ignored (no tiles added).
+- **Inspection & Consumption:** `dirty_tiles()` borrows the `BTreeSet<TileCoord>`; `drain_dirty_tiles()` returns and clears the set for incremental consumers.
+
+## 4. Pluggable Action Channels (`world_state::channel`)
+
+`ActionChannelKind` enumerates the dispatch mechanisms from most semantic/scoped to most general fallback:
+
+1. `SemanticUia` — UI Automation / accessibility-tree semantic invoke.
+2. `WindowMessage` — targeted window-message dispatch.
+3. `VirtualDesktop` — isolated virtual desktop / surface-local input.
+4. `SendInputFallback` — raw OS input fallback when higher-level channels are unavailable.
+
+Every channel implements the `ActionChannel` trait (`kind`, `is_available`, `execute`) and receives an `&ActionRequest` and `&WorldState`, returning `Result<ActionOutcome, DispatchError>`.
+
+## 5. Fail-Closed Safety Invariants
+
+### Kill-Switch (`KillSwitch` / `AtomicKillSwitch`)
+- `AtomicKillSwitch::default()` and `AtomicKillSwitch::new()` start **engaged (`true`)** — fail-closed by default.
+- Callers must explicitly call `disarm()` before actions can dispatch.
+- Calling `engage()` immediately blocks all subsequent dispatches.
+
+### Surface Allowlist (`SurfaceAllowlist` / `StaticAllowlist`)
+- `StaticAllowlist::default()` and `StaticAllowlist::new()` start **empty** — deny-all by default.
+- Only `SurfaceId`s explicitly added with `allow(id)` (or `from_iter`) may receive actions.
+- `revoke(id)` removes access immediately.
+
+### Strict `ChannelRouter::dispatch` Gate Order
+Every call to `ChannelRouter::dispatch(req, world)` enforces these gates in exact order:
+
+1. **Kill-switch** — if engaged, return `Err(DispatchError::KillSwitchEngaged)`.
+2. **Allowlist** — if `req.surface_id` is not allowed, return `Err(DispatchError::SurfaceNotAllowed(req.surface_id))`.
+3. **Stale revision** — if `world.is_stale(req.expected_revision)`, return `Err(DispatchError::StaleRevision { expected, actual })`.
+4. **Channel availability** — if no channel is registered for `req.channel` or `!channel.is_available()`, return `Err(DispatchError::ChannelUnavailable(req.channel))`.
+5. **Execute** — invoke `channel.execute(req, world)`.

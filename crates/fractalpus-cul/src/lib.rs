@@ -6,6 +6,7 @@ pub mod seat;
 pub mod platform;
 pub mod perception;
 pub mod trace;
+pub mod world_state;
 
 pub const COUNT: usize = 40;
 

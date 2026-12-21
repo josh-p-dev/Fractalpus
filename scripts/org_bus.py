@@ -1346,9 +1346,112 @@ def normalize_owned_glob(pattern: str) -> str:
     return gh_board.normalize_owned_glob(pattern)
 
 
-def globs_may_overlap(pat_a: str, pat_b: str) -> bool:
-    """Delegate conservative glob overlap detection to `gh_board.globs_may_overlap`."""
-    return gh_board.globs_may_overlap(pat_a, pat_b)
+def globs_may_overlap(
+    pat_a: str,
+    pat_b: str,
+    *,
+    repo_root: str | pathlib.Path | None = None,
+) -> bool:
+    """Return True if two owned glob patterns may overlap.
+
+    Delegates normalization and the conservative baseline check to `gh_board`.
+    When `repo_root` is provided and both patterns match at least one existing
+    file on disk, returns the exact case-insensitive intersection check. If
+    either matches zero files (e.g. new files not yet created) or `repo_root`
+    is omitted, applies an anchor-token heuristic for single-segment wildcard
+    patterns in the same literal parent directory (no `**`):
+      - Strips a shared literal extension (e.g. `.py`) and shared literal
+        prefix (before the first wildcard, e.g. `test_`).
+      - Requires both sides to retain at least one non-empty literal anchor
+        token after splitting on `*` and `?` (catch-alls like `*.py` or `*`,
+        and empty remainders like `test_guard*` vs `test_guard_v2*`, remain
+        conservatively overlapping).
+      - Treats the patterns as disjoint only when no anchor pair matches
+        exactly, contains the other as a substring (`*guard*` vs `*guard_v2*`
+        still overlaps), or shares a `[_.-]`-delimited token of length >= 2.
+    """
+    norm_a = normalize_owned_glob(pat_a).lower()
+    norm_b = normalize_owned_glob(pat_b).lower()
+    if norm_a == norm_b:
+        return True
+    if not gh_board.globs_may_overlap(pat_a, pat_b):
+        return False
+
+    if repo_root is not None:
+        root = pathlib.Path(repo_root)
+        try:
+            files_a = {
+                str(p.relative_to(root)).replace("\\", "/").lower()
+                for p in root.glob(norm_a)
+                if p.is_file()
+            }
+            files_b = {
+                str(p.relative_to(root)).replace("\\", "/").lower()
+                for p in root.glob(norm_b)
+                if p.is_file()
+            }
+        except (OSError, ValueError):
+            files_a, files_b = set(), set()
+        if files_a and files_b:
+            return bool(files_a & files_b)
+
+    if "**" not in norm_a and "**" not in norm_b:
+        parent_a, _, name_a = norm_a.rpartition("/")
+        parent_b, _, name_b = norm_b.rpartition("/")
+        if (
+            parent_a == parent_b
+            and not any(ch in parent_a for ch in ("*", "?", "["))
+            and ("*" in name_a or "?" in name_a)
+            and ("*" in name_b or "?" in name_b)
+        ):
+            _, dot_a, ext_a = name_a.rpartition(".")
+            _, dot_b, ext_b = name_b.rpartition(".")
+            if (
+                dot_a
+                and dot_b
+                and ext_a == ext_b
+                and not any(ch in ext_a for ch in ("*", "?", "["))
+            ):
+                stem_a = name_a[: -(len(ext_a) + 1)]
+                stem_b = name_b[: -(len(ext_b) + 1)]
+            else:
+                stem_a, stem_b = name_a, name_b
+
+            prefix_len = 0
+            for ch_a, ch_b in zip(stem_a, stem_b):
+                if ch_a != ch_b or ch_a in ("*", "?", "["):
+                    break
+                prefix_len += 1
+            if prefix_len:
+                stem_a = stem_a[prefix_len:]
+                stem_b = stem_b[prefix_len:]
+
+            anchors_a = [t for t in re.split(r"[*?]+", stem_a) if t]
+            anchors_b = [t for t in re.split(r"[*?]+", stem_b) if t]
+            if not anchors_a or not anchors_b:
+                return True
+
+            # A strictly prefix-anchored pattern (`foo*`) and a strictly suffix-anchored
+            # pattern (`*bar`) can both match `foo_bar` in the same directory.
+            wild_start_a, wild_end_a = stem_a[0] in ("*", "?"), stem_a[-1] in ("*", "?")
+            wild_start_b, wild_end_b = stem_b[0] in ("*", "?"), stem_b[-1] in ("*", "?")
+            if (
+                (not wild_start_a and wild_end_a and wild_start_b and not wild_end_b)
+                or (wild_start_a and not wild_end_a and not wild_start_b and wild_end_b)
+            ):
+                return True
+
+            for ta in anchors_a:
+                toks_a = {tok for tok in re.split(r"[_.\-]+", ta) if len(tok) >= 2}
+                for tb in anchors_b:
+                    if ta == tb or ta in tb or tb in ta:
+                        return True
+                    toks_b = {tok for tok in re.split(r"[_.\-]+", tb) if len(tok) >= 2}
+                    if toks_a & toks_b:
+                        return True
+            return False
+
+    return True
 
 
 def resolve_polyglot_cache_env(worktree_root: str | pathlib.Path) -> dict[str, str]:
@@ -1584,7 +1687,11 @@ def _validate_reservation_conflicts(
     )
 
 
-def find_owned_glob_overlaps(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def find_owned_glob_overlaps(
+    entries: list[dict[str, Any]],
+    *,
+    repo_root: str | pathlib.Path | None = None,
+) -> list[dict[str, Any]]:
     """Compare all active entries declaring non-empty `owned_globs`. Returns conflicting pairs."""
     active: list[tuple[str, list[str]]] = []
     for e in entries:
@@ -1611,7 +1718,7 @@ def find_owned_glob_overlaps(entries: list[dict[str, Any]]) -> list[dict[str, An
                 continue
             for ga in globs_a:
                 for gb in globs_b:
-                    if globs_may_overlap(ga, gb):
+                    if globs_may_overlap(ga, gb, repo_root=repo_root):
                         overlaps.append({
                             "slot_a": slot_a,
                             "slot_b": slot_b,
@@ -1625,11 +1732,12 @@ def assert_no_owned_glob_overlaps(
     entries: list[dict[str, Any]],
     *,
     allow_overlap: bool = False,
+    repo_root: str | pathlib.Path | None = None,
 ) -> None:
     """Raise ValueError naming conflicting slots and globs unless allow_overlap=True."""
     if allow_overlap:
         return
-    overlaps = find_owned_glob_overlaps(entries)
+    overlaps = find_owned_glob_overlaps(entries, repo_root=repo_root)
     if overlaps:
         details = "; ".join(
             f"{ov['slot_a']}:{ov['glob_a']} <-> {ov['slot_b']}:{ov['glob_b']}"

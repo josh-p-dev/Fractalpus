@@ -1,6 +1,6 @@
 # Wave 26-C: v2.0 CLI Additions & Ship Workflow
 
-Wave 26-C delivers Day-1 CLI ergonomics, zero-drift initialization, self-healing diagnostics, Mega-Epic close protection, and Hydrogen `eco` tier defaults across **41 top-level `fractalpus` commands**.
+Wave 26-C delivers Day-1 CLI ergonomics, zero-drift initialization, self-healing diagnostics, Mega-Epic close protection, and Helium `eco` tier defaults across **41 top-level `fractalpus` commands**.
 
 ---
 
@@ -45,13 +45,13 @@ To prevent premature closure of long-running Mega-Epics during wave transitions:
 
 ---
 
-## 5. Hydrogen `eco` Defaults
+## 5. Helium `eco` Defaults
 
-`fractalpus.config.json` locks default worker and coordinator tiers to Hydrogen `eco` slugs for cost-efficient, high-throughput execution:
+`fractalpus.config.json` locks default `eco` gear worker and coordinator tiers to Helium `eco` slugs for cost-efficient, high-throughput execution:
 
 | Tier | Default Model Slug |
 | :--- | :--- |
-| `l1`, `l2` | `gemini-4-hydrogen-medium` |
-| `l3`, `l3_subagent`, `worker`, `subagent` | `gemini-4-hydrogen-low` |
+| `l1`, `l2` | `gemini-helium-medium` |
+| `l3`, `l3_subagent`, `worker`, `subagent` | `gemini-helium-low` |
 
 Override per-repository in `.ops/fractalpus.json` or via `fractalpus models set`.

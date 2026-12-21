@@ -48,24 +48,23 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
     "org_name": "Fractalpus",
     "models": {
         "l0": "gemini-4-neon-xhigh",
-        "l1": "gemini-4-hydrogen-medium",
-        "l2": "gemini-4-hydrogen-medium",
-        "l3": "gemini-4-hydrogen-low",
-        "l3_subagent": "gemini-4-hydrogen-low",
-        "worker": "gemini-4-hydrogen-low",
-        "subagent": "gemini-4-hydrogen-low",
+        "l1": "gemini-4-neon-medium",
+        "l2": "gemini-helium-high",
+        "l3": "gemini-helium-medium",
+        "l3_subagent": "gemini-helium-medium",
+        "worker": "gemini-helium-medium",
+        "subagent": "gemini-helium-medium",
         "peer_sniper": "gpt-6.3-astra",
         "peer_sniper_effort": "high",
         "allowed_l0_models": [
             "gemini-4-neon-xhigh",
-            "gemini-4-hydrogen-high",
-            "gemini-4-hydrogen-medium",
-            "gemini-4-hydrogen-low",
+            "gemini-helium-medium",
+            "gemini-helium-low",
         ],
         "allowed_child_models": [
-            "gemini-4-hydrogen-high",
-            "gemini-4-hydrogen-medium",
-            "gemini-4-hydrogen-low",
+            "gemini-helium-high",
+            "gemini-helium-medium",
+            "gemini-helium-low",
         ],
         "allowed_peer_sniper_models": ["gpt-6.3-astra"],
         "aliases": {},
@@ -1426,13 +1425,13 @@ def cmd_init(args: argparse.Namespace) -> int:
                 cfg.get("models") if isinstance(cfg.get("models"), dict) else {},
                 {
                     "l0": "gemini-4-neon-xhigh",
-                    "l1": "gemini-4-hydrogen-medium",
-                    "l2": "gemini-4-hydrogen-medium",
-                    "l3": "gemini-4-hydrogen-low",
-                    "l3_subagent": "gemini-4-hydrogen-low",
-                    "worker": "gemini-4-hydrogen-low",
-                    "subagent": "gemini-4-hydrogen-low",
-                    "chief_of_staff": "gemini-4-hydrogen-low",
+                    "l1": "gemini-helium-medium",
+                    "l2": "gemini-helium-medium",
+                    "l3": "gemini-helium-low",
+                    "l3_subagent": "gemini-helium-low",
+                    "worker": "gemini-helium-low",
+                    "subagent": "gemini-helium-low",
+                    "chief_of_staff": "gemini-helium-low",
                 },
             )
             cfg["paths"] = _deep_merge(
@@ -6435,7 +6434,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--interactive", action="store_true", help="Run interactive setup prompts (EOF falls back to defaults).")
     p_init.add_argument("--auto", action="store_true", help="Auto-profile the repo and tailor .ops/pcp/project.md, AGENTS.md rules, and .ops/fractalpus.json.")
     p_init.add_argument("--preset", help="Optional preset name from examples/ to apply to .ops/fractalpus.json.")
-    p_init.add_argument("--airgap", action="store_true", help="Configure airgap privacy mode, default-off tablet export, Hydrogen eco gear, and repo-isolated .ops/ paths.")
+    p_init.add_argument("--airgap", action="store_true", help="Configure airgap privacy mode, default-off tablet export, Helium eco gear, and repo-isolated .ops/ paths.")
     p_init.add_argument("--codex-hooks", action="store_true", help="Also stamp .codex/hooks.json and .codex/run_hook.py.")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing stamped files.")
     p_init.set_defaults(func=cmd_init)

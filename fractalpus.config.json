@@ -4,12 +4,12 @@
   "org_name": "Fractalpus",
   "models": {
     "l0": "gemini-4-neon-xhigh",
-    "l1": "gemini-4-hydrogen-medium",
-    "l2": "gemini-4-hydrogen-medium",
-    "l3": "gemini-4-hydrogen-low",
-    "l3_subagent": "gemini-4-hydrogen-low",
-    "worker": "gemini-4-hydrogen-low",
-    "subagent": "gemini-4-hydrogen-low",
+    "l1": "gemini-4-neon-medium",
+    "l2": "gemini-helium-high",
+    "l3": "gemini-helium-medium",
+    "l3_subagent": "gemini-helium-medium",
+    "worker": "gemini-helium-medium",
+    "subagent": "gemini-helium-medium",
     "peer_sniper": "gpt-6.3-astra",
     "peer_sniper_effort": "high",
     "allowed_l0_models": [
@@ -18,9 +18,6 @@
       "gemini-4-neon-xhigh",
       "gemini-neon-xhigh",
       "gemini-4-neon-high",
-      "gemini-4-hydrogen-high",
-      "gemini-4-hydrogen-medium",
-      "gemini-4-hydrogen-low",
       "gemini-helium-medium",
       "gemini-helium-low"
     ],
@@ -28,9 +25,6 @@
       "gemini-4-neon-high",
       "gemini-4-neon-medium",
       "gemini-4-neon-low",
-      "gemini-4-hydrogen-high",
-      "gemini-4-hydrogen-medium",
-      "gemini-4-hydrogen-low",
       "gemini-helium-high",
       "gemini-helium-medium",
       "gemini-helium-low"
@@ -191,11 +185,11 @@
   "gears": {
     "eco": {
       "models": {
-        "l0": ["gemini-4-hydrogen-medium"],
-        "l1": ["gemini-4-hydrogen-medium"],
-        "l2": ["gemini-4-hydrogen-medium"],
-        "l3": ["gemini-4-hydrogen-low"],
-        "worker": ["gemini-4-hydrogen-low"],
+        "l0": ["gemini-helium-medium"],
+        "l1": ["gemini-helium-medium"],
+        "l2": ["gemini-helium-medium"],
+        "l3": ["gemini-helium-low"],
+        "worker": ["gemini-helium-low"],
         "peer_sniper": ["gpt-6.3-astra"]
       },
       "intelligence_range": ["low", "medium"],
@@ -214,11 +208,11 @@
     },
     "cruise": {
       "models": {
-        "l0": ["gemini-4-hydrogen-medium"],
-        "l1": ["gemini-4-hydrogen-medium"],
-        "l2": ["gemini-4-hydrogen-medium"],
-        "l3": ["gemini-4-hydrogen-low"],
-        "worker": ["gemini-4-hydrogen-low"],
+        "l0": ["gemini-helium-medium"],
+        "l1": ["gemini-helium-medium"],
+        "l2": ["gemini-helium-medium"],
+        "l3": ["gemini-helium-low"],
+        "worker": ["gemini-helium-low"],
         "peer_sniper": ["gpt-6.3-astra"]
       },
       "intelligence_range": ["low", "medium"],
@@ -237,11 +231,11 @@
     },
     "high": {
       "models": {
-        "l0": ["gemini-4-hydrogen-medium"],
-        "l1": ["gemini-4-hydrogen-medium"],
-        "l2": ["gemini-4-hydrogen-medium"],
-        "l3": ["gemini-4-hydrogen-low"],
-        "worker": ["gemini-4-hydrogen-low"],
+        "l0": ["gemini-helium-medium"],
+        "l1": ["gemini-helium-medium"],
+        "l2": ["gemini-helium-medium"],
+        "l3": ["gemini-helium-low"],
+        "worker": ["gemini-helium-low"],
         "peer_sniper": ["gpt-6.3-astra"]
       },
       "intelligence_range": ["medium", "high"],
@@ -260,11 +254,11 @@
     },
     "overdrive": {
       "models": {
-        "l0": ["gemini-4-hydrogen-medium"],
-        "l1": ["gemini-4-hydrogen-medium"],
-        "l2": ["gemini-4-hydrogen-medium"],
-        "l3": ["gemini-4-hydrogen-low"],
-        "worker": ["gemini-4-hydrogen-low"],
+        "l0": ["gemini-helium-medium"],
+        "l1": ["gemini-helium-medium"],
+        "l2": ["gemini-helium-medium"],
+        "l3": ["gemini-helium-low"],
+        "worker": ["gemini-helium-low"],
         "peer_sniper": ["gpt-6.3-astra"]
       },
       "intelligence_range": ["high", "high"],

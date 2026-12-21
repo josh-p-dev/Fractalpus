@@ -544,6 +544,20 @@ def test_upgrade_agents_md_managed_block_preserves_custom_rules(tmp_path: Path) 
     agents_path = repo / "AGENTS.md"
     initial = agents_path.read_text(encoding="utf-8")
     head, _sep, _tail = initial.partition("## 3. Project-Specific Rules")
+    # Build a legacy v1.0 AGENTS.md fixture (no managed markers, ## 1. / ## 2. headings).
+    head = (
+        head.replace("<!-- FRACTALPUS:MANAGED:START -->\n", "")
+        .replace("<!-- FRACTALPUS:MANAGED:END -->\n", "")
+        .replace("### Model Tiers & Org Routing", "## 1. Model Tiers & Org Routing")
+        .replace("### Core Engineering Laws", "## 2. Core Engineering Laws")
+    )
+    # Drop any extra lines between Workers and ## 2. Core Engineering Laws that v1.0 did not have.
+    head = re.sub(
+        r"(- \*\*Workers \(`[^`\n]*`\):\*\* [^\n]+\n).*?(## 2\. Core Engineering Laws\n)",
+        r"\1\n\2",
+        head,
+        flags=re.DOTALL,
+    )
     agents_path.write_text(head + custom_rules, encoding="utf-8")
 
     # 1st upgrade wraps v1.0 header in managed markers

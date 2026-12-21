@@ -21,16 +21,26 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 
+try:
+    from scripts._sibling_loader import load_sibling_module
+except ModuleNotFoundError:
+    import importlib.util as _importlib_util
+
+    _helper_path = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
+    _spec = _importlib_util.spec_from_file_location("_sibling_loader_fallback", _helper_path)
+    assert _spec is not None and _spec.loader is not None
+    _mod = _importlib_util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    load_sibling_module = _mod.load_sibling_module
+
+
 def _load_quick_onboard() -> Any:
     if not QUICK_ONBOARD_PATH.is_file():
         pytest.skip("scripts/quick_onboard.py not present yet")
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("quick_onboard", QUICK_ONBOARD_PATH)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return load_sibling_module(
+        QUICK_ONBOARD_PATH.stem,
+        base_dir=QUICK_ONBOARD_PATH.parent,
+    )
 
 
 # ---------------------------------------------------------------------------

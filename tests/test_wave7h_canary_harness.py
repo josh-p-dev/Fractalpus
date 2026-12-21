@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import importlib.util
 import json
 import os
 import stat
@@ -74,14 +73,25 @@ EXPECTED_COMPARE_SCENARIO_KEYS = {
 }
 
 
+try:
+    from scripts._sibling_loader import load_sibling_module
+except ModuleNotFoundError:
+    import importlib.util as _importlib_util
+
+    _helper_path = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
+    _spec = _importlib_util.spec_from_file_location("_sibling_loader_fallback", _helper_path)
+    assert _spec is not None and _spec.loader is not None
+    _mod = _importlib_util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    load_sibling_module = _mod.load_sibling_module
+
+
 def _load_harness() -> Any:
     assert HARNESS_PATH.is_file(), f"Missing harness script: {HARNESS_PATH}"
-    spec = importlib.util.spec_from_file_location("canary_harness", HARNESS_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_sibling_module(
+        HARNESS_PATH.stem,
+        base_dir=HARNESS_PATH.parent,
+    )
 
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:

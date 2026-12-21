@@ -4314,6 +4314,7 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
         )
 
     # Advisory Meta-RSI vitals check (non-blocking; never sets ok=False)
+    vitals_mod = None
     try:
         vitals_mod = _load_script_module("org_vitals")
         run_vitals_fn = getattr(vitals_mod, "run_vitals", None) if vitals_mod is not None else None
@@ -4344,6 +4345,59 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
                     )
     except Exception as exc:  # noqa: BLE001
         add_check("vitals", "WARN", f"advisory: vitals check error ({type(exc).__name__}: {exc})")
+
+    # Advisory stale-registry/orphaned-worktree hygiene check (non-blocking, offline-safe)
+    try:
+        hygiene_fn = (
+            getattr(vitals_mod, "check_registry_worktree_hygiene", None)
+            if vitals_mod is not None
+            else None
+        )
+        if not callable(hygiene_fn):
+            add_check(
+                "registry_worktree_hygiene",
+                "WARN",
+                "advisory: org_vitals.check_registry_worktree_hygiene unavailable",
+            )
+        else:
+            h_report = hygiene_fn(repo_root=repo_dir, fast_local_only=True)
+            if not isinstance(h_report, dict):
+                add_check(
+                    "registry_worktree_hygiene",
+                    "WARN",
+                    "advisory: check_registry_worktree_hygiene returned unexpected report type",
+                )
+            else:
+                h_status = str(h_report.get("status", "")).strip().lower()
+                stale_cnt = int(h_report.get("stale_registry_count", 0) or 0)
+                corrupt_cnt = int(h_report.get("corrupt_registry_count", 0) or 0)
+                orphaned_cnt = int(h_report.get("orphaned_worktree_count", 0) or 0)
+                h_alarms = h_report.get("alarms")
+                h_alarm_list = h_alarms if isinstance(h_alarms, list) else []
+                if (
+                    h_status == "ok"
+                    and stale_cnt == 0
+                    and corrupt_cnt == 0
+                    and orphaned_cnt == 0
+                    and not h_alarm_list
+                ):
+                    add_check(
+                        "registry_worktree_hygiene",
+                        "PASS",
+                        "stale=0, corrupt=0, orphaned=0 (advisory)",
+                    )
+                else:
+                    add_check(
+                        "registry_worktree_hygiene",
+                        "WARN",
+                        f"advisory: stale={stale_cnt}, corrupt={corrupt_cnt}, orphaned={orphaned_cnt}",
+                    )
+    except Exception as exc:  # noqa: BLE001
+        add_check(
+            "registry_worktree_hygiene",
+            "WARN",
+            f"advisory: hygiene check error ({type(exc).__name__}: {exc})",
+        )
 
     has_fail = any(c["status"] == "FAIL" for c in checks)
     return {

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import statistics
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -17,6 +20,8 @@ from fractalpus.cul.hybrid_dispatch import (
     DEFAULT_VISION_BASELINE_TOKENS,
     DispatchReceipt,
     HybridDispatcher,
+    build_live_cdp_backend,
+    discover_cdp_targets,
     load_fixture_dispatcher,
     parse_target,
 )
@@ -328,4 +333,174 @@ class TestCulDispatchCliSmoke:
         assert payload["route_taken"] == "cdp_invoke"
         assert payload["focus_theft_events"] == 0
         assert payload["vlm_tokens_used"] == 0
+        assert payload["vlm_token_reduction_pct"] == 100.0
+
+
+def _unused_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class _MockCDPServer:
+    def __init__(self, targets: list[dict[str, object]]) -> None:
+        self._targets = targets
+        self.server: HTTPServer | None = None
+        self.thread: threading.Thread | None = None
+        self.port: int = 0
+
+    def __enter__(self) -> _MockCDPServer:
+        targets = self._targets
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/json/list":
+                    body = json.dumps(targets).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        self.server = HTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = int(self.server.server_address[1])
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+        if self.thread is not None:
+            self.thread.join(timeout=2.0)
+
+
+_MOCK_CDP_TARGETS: list[dict[str, object]] = [
+    {
+        "id": "target-merge-radar",
+        "type": "page",
+        "title": "Merge Radar",
+        "url": "http://127.0.0.1:8765/merge-radar",
+        "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/target-merge-radar",
+    },
+    {
+        "id": "target-other",
+        "type": "page",
+        "title": "Other App",
+        "url": "http://127.0.0.1:9999/other",
+        "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/target-other",
+    },
+]
+
+
+class TestLiveCDPBackend:
+    def test_discover_cdp_targets_returns_live_list(self) -> None:
+        with _MockCDPServer(_MOCK_CDP_TARGETS) as srv:
+            targets = discover_cdp_targets(f"http://127.0.0.1:{srv.port}")
+        assert len(targets) == 2
+        assert targets[0]["id"] == "target-merge-radar"
+        assert targets[0]["url"] == "http://127.0.0.1:8765/merge-radar"
+        assert targets[1]["id"] == "target-other"
+
+    def test_discover_cdp_targets_unreachable_fails_loudly(self) -> None:
+        closed_port = _unused_local_port()
+        with pytest.raises(RuntimeError, match="unreachable"):
+            discover_cdp_targets(f"http://127.0.0.1:{closed_port}")
+
+    def test_build_live_cdp_backend_matches_tab_without_focus_theft(self) -> None:
+        with _MockCDPServer(_MOCK_CDP_TARGETS) as srv:
+            cdp_manager, cdp_invoker = build_live_cdp_backend(
+                f"http://127.0.0.1:{srv.port}",
+                origin="http://127.0.0.1:8765",
+            )
+            dispatcher = HybridDispatcher(cdp_manager=cdp_manager, cdp_invoker=cdp_invoker)
+            receipt = dispatcher.dispatch(
+                tab="merge-radar",
+                target="button:Open",
+                origin="http://127.0.0.1:8765",
+            )
+        assert receipt.ok is True
+        assert receipt.route_taken == "cdp_invoke"
+        assert receipt.focus_theft_events == 0
+        assert receipt.vlm_token_reduction_pct == 100.0
+        assert receipt.details["background"] is True
+        assert receipt.details["backend"] == "cdp_http_discovery"
+
+    def test_build_live_cdp_backend_unmatched_tab_fails_loudly(self) -> None:
+        with _MockCDPServer(_MOCK_CDP_TARGETS) as srv:
+            cdp_manager, cdp_invoker = build_live_cdp_backend(
+                f"http://127.0.0.1:{srv.port}",
+                origin="http://127.0.0.1:8765",
+            )
+            dispatcher = HybridDispatcher(cdp_manager=cdp_manager, cdp_invoker=cdp_invoker)
+            receipt = dispatcher.dispatch(
+                tab="nonexistent-tab",
+                target="button:Open",
+                origin="http://127.0.0.1:8765",
+            )
+        assert receipt.ok is False
+        assert receipt.vlm_token_reduction_pct == 0.0
+        assert receipt.error is not None
+        assert "no live CDP target matched" in receipt.error
+
+    def test_cli_dispatch_live_cdp_unreachable_exits_nonzero(self) -> None:
+        closed_port = _unused_local_port()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "scripts/fractalpus_cli.py",
+                "cul",
+                "dispatch",
+                "--tab",
+                "merge-radar",
+                "--target",
+                "button:Open",
+                "--cdp-url",
+                f"http://127.0.0.1:{closed_port}",
+                "--json",
+            ],
+            cwd=str(REPO_ROOT),
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1
+        assert "unreachable" in (proc.stdout + proc.stderr)
+
+    def test_cli_dispatch_live_cdp_mock_server_succeeds(self) -> None:
+        with _MockCDPServer(_MOCK_CDP_TARGETS) as srv:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "scripts/fractalpus_cli.py",
+                    "cul",
+                    "dispatch",
+                    "--tab",
+                    "merge-radar",
+                    "--target",
+                    "button:Open",
+                    "--origin",
+                    "http://127.0.0.1:8765",
+                    "--cdp-url",
+                    f"http://127.0.0.1:{srv.port}",
+                    "--json",
+                ],
+                cwd=str(REPO_ROOT),
+                env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+        payload = json.loads(proc.stdout)
+        assert payload["ok"] is True
+        assert payload["focus_theft_events"] == 0
         assert payload["vlm_token_reduction_pct"] == 100.0

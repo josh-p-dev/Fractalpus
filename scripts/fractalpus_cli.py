@@ -6212,7 +6212,12 @@ def cmd_cul_dispatch(args: argparse.Namespace) -> int:
     as_json = bool(ctx.get("as_json", False))
     try:
         from fractalpus.cul.element_store import ElementStore
-        from fractalpus.cul.hybrid_dispatch import HybridDispatcher, load_fixture_dispatcher
+        from fractalpus.cul.hybrid_dispatch import (
+            DEFAULT_CDP_URL,
+            HybridDispatcher,
+            build_live_cdp_backend,
+            load_fixture_dispatcher,
+        )
     except Exception as exc:
         return _cul_emit_error("dispatch", exc, as_json)
 
@@ -6221,25 +6226,19 @@ def cmd_cul_dispatch(args: argparse.Namespace) -> int:
         if args.fixture:
             dispatcher, _fixture = load_fixture_dispatcher(Path(str(args.fixture)))
         else:
-            from fractalpus.cul.cdp_channel import CDPChannelManager
-            from fractalpus.cul.native_bridge import NativeBridge
-
             store = ElementStore(args.db) if args.db else None
-            # Neither CDPChannelManager nor NativeBridge ships an unconfigured
-            # default transport; only pass them when explicitly constructed with
-            # an active invoke backend. Otherwise dispatch() fails loudly with
-            # ok=False and vlm_token_reduction_pct=0.0 (exit code 1).
-            cdp_manager = None
-            native_bridge = None
+            cdp_url = str(
+                getattr(args, "cdp_url", None)
+                or os.environ.get("FRACTALPUS_CDP_URL")
+                or DEFAULT_CDP_URL
+            ).strip()
+            cdp_manager, cdp_invoker = build_live_cdp_backend(cdp_url, origin=str(args.origin))
             dispatcher = HybridDispatcher(
                 element_store=store,
                 cdp_manager=cdp_manager,
-                native_bridge=native_bridge,
+                cdp_invoker=cdp_invoker,
+                native_bridge=None,
             )
-            if cdp_manager is None and native_bridge is None:
-                raise RuntimeError(
-                    f"no live CUL action backend configured for {CDPChannelManager.__name__} or {NativeBridge.__name__}; pass --fixture for offline dispatch"
-                )
 
         receipt = dispatcher.dispatch(
             tab=str(args.tab),
@@ -7383,6 +7382,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_cul_dispatch.add_argument("--origin", default="http://127.0.0.1", help="Allowed origin URL.")
     p_cul_dispatch.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
     p_cul_dispatch.add_argument("--fixture", default=None, help="Optional offline JSON fixture path.")
+    p_cul_dispatch.add_argument(
+        "--cdp-url",
+        default=None,
+        help="Live Chrome/CDP debugging HTTP endpoint URL (env: FRACTALPUS_CDP_URL, default: http://127.0.0.1:9222).",
+    )
+    p_cul_dispatch.add_argument(
+        "--native-hwnd",
+        type=int,
+        default=None,
+        help="Optional native window handle (HWND) for UIA targeting (env: FRACTALPUS_NATIVE_HWND).",
+    )
     p_cul_dispatch.add_argument("--force-vision", action="store_true", help="Force Jev dirty-tile vision fallback.")
     p_cul_dispatch.add_argument("--occluded", action="store_true", help="Signal that the target is occluded.")
     p_cul_dispatch.add_argument("--canvas", action="store_true", help="Signal that the target is inside a canvas.")

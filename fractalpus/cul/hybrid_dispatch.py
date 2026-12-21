@@ -17,12 +17,13 @@ from __future__ import annotations
 import json
 import sys
 import time
+import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fractalpus.cul.cdp_channel import CDPChannelManager
+from fractalpus.cul.cdp_channel import CDPChannelManager, TargetAllowlist, _normalize_origin
 from fractalpus.cul.element_store import ElementStore
 from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid
 from fractalpus.cul.modality_router import CulModalityRouter
@@ -39,11 +40,15 @@ else:
     _HAS_WINFUNCTYPE = False
 
 DEFAULT_VISION_BASELINE_TOKENS = 1200
+DEFAULT_CDP_URL = "http://127.0.0.1:9222"
 
 __all__ = [
+    "DEFAULT_CDP_URL",
     "DEFAULT_VISION_BASELINE_TOKENS",
     "DispatchReceipt",
     "HybridDispatcher",
+    "build_live_cdp_backend",
+    "discover_cdp_targets",
     "load_fixture_dispatcher",
     "parse_target",
 ]
@@ -381,6 +386,111 @@ class HybridDispatcher:
             error="; ".join(errors) if errors else f"no route matched target {target!r} ({fallback_reason})",
             details={"role": role, "name": name, "origin": origin, "reason": fallback_reason},
         )
+
+
+def discover_cdp_targets(
+    cdp_url: str = DEFAULT_CDP_URL,
+    *,
+    timeout: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Fetch the live Chrome/CDP debugging target list from ``/json/list``."""
+    endpoint = f"{cdp_url.rstrip('/')}/json/list"
+    try:
+        with urllib.request.urlopen(endpoint, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            raise ValueError("expected a JSON list of target objects")
+    except Exception as exc:
+        raise RuntimeError(f"CDP endpoint unreachable at {cdp_url}: {exc}") from exc
+    return data
+
+
+class _HttpDiscoveryCDPTransport:
+    """Placeholder transport when only HTTP ``/json/list`` discovery is active."""
+
+    async def send(self, payload: dict[str, Any]) -> dict[str, Any]:
+        method = payload.get("method", "")
+        raise RuntimeError(
+            f"CDP WebSocket transport is not connected for method {method!r}; "
+            "only HTTP target discovery is active."
+        )
+
+
+def build_live_cdp_backend(
+    cdp_url: str = DEFAULT_CDP_URL,
+    *,
+    origin: str = "http://127.0.0.1",
+    timeout: float = 1.0,
+) -> tuple[CDPChannelManager, Callable[..., Any]]:
+    """Discover live CDP targets and return ``(cdp_manager, cdp_invoker)``."""
+    targets = discover_cdp_targets(cdp_url, timeout=timeout)
+    allowlist = TargetAllowlist(allowed_origins=[origin])
+    cdp_manager = CDPChannelManager(transport=_HttpDiscoveryCDPTransport(), allowlist=allowlist)
+    norm_origin = _normalize_origin(origin)
+
+    for entry in targets:
+        target_id = str(entry.get("id") or "").strip()
+        target_url = str(entry.get("url") or "").strip()
+        target_title = str(entry.get("title") or "")
+        target_origin = _normalize_origin(target_url)
+        if not target_id or not target_origin or target_origin != norm_origin:
+            continue
+        try:
+            cdp_manager.register_tab(
+                target_id=target_id,
+                session_id=f"http:{target_id}",
+                origin=target_origin,
+                title=target_title,
+                url=target_url,
+            )
+        except Exception:
+            continue
+
+    def cdp_invoker(
+        *,
+        tab: str,
+        target: str,
+        role: str,
+        name: str,
+        origin: str,
+        a11y_hit: Any,
+    ) -> dict[str, Any]:
+        del target, role, name, a11y_hit
+        tab_key = str(tab or "")
+        matched: dict[str, Any] | None = None
+        for entry in targets:
+            eid = str(entry.get("id") or "")
+            eurl = str(entry.get("url") or "")
+            etitle = str(entry.get("title") or "")
+            if tab_key == "active" or eid == tab_key or (tab_key and (tab_key in eurl or tab_key in etitle)):
+                matched = entry
+                break
+        if matched is None:
+            return {
+                "ok": False,
+                "error": f"no live CDP target matched tab={tab!r} at {cdp_url}",
+                "focus_theft_events": 0,
+            }
+        target_id = str(matched.get("id") or "").strip()
+        target_url = str(matched.get("url") or "").strip()
+        target_title = str(matched.get("title") or "")
+        ws_url = str(matched.get("webSocketDebuggerUrl") or "")
+        target_origin = _normalize_origin(target_url)
+        TargetAllowlist(allowed_origins=[origin]).check_target(target_id, target_origin)
+        return {
+            "ok": True,
+            "backend": "cdp_http_discovery",
+            "cdp_url": cdp_url,
+            "target_id": target_id,
+            "url": target_url,
+            "title": target_title,
+            "webSocketDebuggerUrl": ws_url,
+            "focus_theft_events": 0,
+            "background": True,
+        }
+
+    return cdp_manager, cdp_invoker
 
 
 def load_fixture_dispatcher(fixture_path: Path) -> tuple[HybridDispatcher, dict[str, Any]]:

@@ -3,10 +3,14 @@
 Provides append-only JSONL episode logging, O(1) cursor-based incremental
 compaction with daily/weekly buckets and deterministic byte caps, and
 strictly scope-isolated, budget-enforced recall.
+
+CLI subcommands: ``compact``, ``recall``, and ``status`` (all support
+``--summary`` for compact single-line output).
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -571,3 +575,122 @@ def recall_budgeted(
             break
 
     return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for ``compact``, ``recall``, and ``status``."""
+    parser = argparse.ArgumentParser(
+        prog="memory_rollup",
+        description="Stdlib-only incremental memory rollup CLI.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    compact_parser = subparsers.add_parser("compact", help="Incrementally compact episodes.")
+    compact_parser.add_argument("--scope-id", required=True)
+    compact_parser.add_argument("--base-dir", default=".ops/memory_rollups")
+    compact_parser.add_argument("--daily-retain", type=int, default=DEFAULT_DAILY_RETAIN)
+    compact_parser.add_argument("--weekly-retain", type=int, default=DEFAULT_WEEKLY_RETAIN)
+    compact_parser.add_argument("--max-rollup-bytes", type=int, default=MAX_ROLLUP_BYTES)
+    compact_parser.add_argument("--summary", action="store_true")
+
+    recall_parser = subparsers.add_parser("recall", help="Recall budgeted rollup entries.")
+    recall_parser.add_argument("--scope-id", required=True)
+    recall_parser.add_argument("--query", default="")
+    recall_parser.add_argument("--base-dir", default=".ops/memory_rollups")
+    recall_parser.add_argument("--max-chars", type=int, default=DEFAULT_RECALL_MAX_CHARS)
+    recall_parser.add_argument("--limit", type=int, default=DEFAULT_RECALL_LIMIT)
+    recall_parser.add_argument("--summary", action="store_true")
+
+    status_parser = subparsers.add_parser("status", help="Show rollup status for a scope.")
+    status_parser.add_argument("--scope-id", required=True)
+    status_parser.add_argument("--base-dir", default=".ops/memory_rollups")
+    status_parser.add_argument("--summary", action="store_true")
+
+    args = parser.parse_args(argv)
+
+    if args.command == "compact":
+        stats = compact_incremental(
+            args.scope_id,
+            base_dir=args.base_dir,
+            daily_retain=args.daily_retain,
+            weekly_retain=args.weekly_retain,
+            max_rollup_bytes=args.max_rollup_bytes,
+        )
+        if args.summary:
+            print(
+                f"memory_rollup compact scope={stats['scope_id']} "
+                f"new={stats['new_records']} read={stats['bytes_read']} "
+                f"offset={stats['byte_offset']} daily={stats['daily_count']} "
+                f"weekly={stats['weekly_count']} bytes={stats['rollup_bytes']}"
+            )
+        else:
+            print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.command == "recall":
+        results = recall_budgeted(
+            args.scope_id,
+            args.query,
+            max_chars=args.max_chars,
+            limit=args.limit,
+            base_dir=args.base_dir,
+        )
+        if args.summary:
+            total_chars = sum(len(str(item.get("summary", ""))) for item in results)
+            top_score = results[0]["score"] if results else 0
+            print(
+                f"memory_rollup recall scope={args.scope_id} "
+                f"hits={len(results)} chars={total_chars} top_score={top_score}"
+            )
+        else:
+            print(json.dumps(results, indent=2))
+        return 0
+
+    if args.command == "status":
+        _, _, _, rollup_path = _scope_paths(args.scope_id, args.base_dir)
+        rollup_data = _load_json_dict(rollup_path)
+        if rollup_data is not None and rollup_data.get("scope_id") == args.scope_id:
+            daily = rollup_data.get("daily")
+            weekly = rollup_data.get("weekly")
+            entries = rollup_data.get("entries")
+            raw_offset = rollup_data.get("byte_offset", 0)
+            byte_offset = (
+                raw_offset
+                if isinstance(raw_offset, int) and not isinstance(raw_offset, bool) and raw_offset >= 0
+                else 0
+            )
+            status_dict: dict[str, Any] = {
+                "scope_id": args.scope_id,
+                "exists": True,
+                "byte_offset": byte_offset,
+                "daily_count": len(daily) if isinstance(daily, dict) else 0,
+                "weekly_count": len(weekly) if isinstance(weekly, dict) else 0,
+                "entry_count": len(entries) if isinstance(entries, list) else 0,
+                "rollup_bytes": rollup_path.stat().st_size,
+            }
+        else:
+            status_dict = {
+                "scope_id": args.scope_id,
+                "exists": False,
+                "byte_offset": 0,
+                "daily_count": 0,
+                "weekly_count": 0,
+                "entry_count": 0,
+                "rollup_bytes": 0,
+            }
+        if args.summary:
+            print(
+                f"memory_rollup status scope={status_dict['scope_id']} "
+                f"exists={status_dict['exists']} entries={status_dict['entry_count']} "
+                f"daily={status_dict['daily_count']} weekly={status_dict['weekly_count']} "
+                f"offset={status_dict['byte_offset']} bytes={status_dict['rollup_bytes']}"
+            )
+        else:
+            print(json.dumps(status_dict, indent=2))
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

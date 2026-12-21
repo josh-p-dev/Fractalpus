@@ -1189,6 +1189,20 @@ def format_wave_summary(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def filter_failures_only(report: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``report`` keeping only failing and pending PR results."""
+    pr_results = report.get("pr_results") or []
+    filtered = [
+        item
+        for item in pr_results
+        if str(item.get("status") or "").strip().lower() in {"failing", "pending"}
+    ]
+    return {
+        **report,
+        "pr_results": filtered,
+    }
+
+
 def format_benchmark_triage_summary(summary: dict[str, Any]) -> str:
     """Format a compact single-line summary for --benchmark-triage."""
     passed = "true" if bool(summary.get("passed")) else "false"
@@ -1289,6 +1303,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print a compact plain-text routing summary instead of full JSON.",
     )
+    parser.add_argument(
+        "--failures-only",
+        action="store_true",
+        help="Filter PR results to only failing and pending checks.",
+    )
     return parser
 
 
@@ -1349,6 +1368,9 @@ def main(argv: list[str] | None = None) -> int:
     state = load_state(args.state)
     report = route_wave_ci(manifest, state, repo=args.repo, timeout=args.timeout)
     save_state(args.state, state)
+
+    if args.failures_only:
+        report = filter_failures_only(report)
 
     payload = json.dumps(report, indent=2)
     if args.summary:

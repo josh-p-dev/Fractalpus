@@ -101,7 +101,7 @@ def _patch_upgrade_helpers(
     )
     monkeypatch.setattr(
         cli,
-        "_run_doctor_checks",
+        "_run_doctor_subprocess",
         lambda **kwargs: {"ok": True, "checks": []},
     )
 
@@ -315,3 +315,95 @@ def test_dry_run_includes_package_spec_wheel_verified_and_install_source(
     assert "install_source" in payload
     assert payload["wheel_sha256_verified"] is False
     assert payload["install_source"] == "git+https"
+
+
+def test_upgrade_from_github_runs_doctor_in_subprocess_not_in_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    plugins_dir = tmp_path / "plugins"
+    plugins_dir.mkdir()
+
+    orig_run_doctor_subprocess = cli._run_doctor_subprocess
+    _patch_upgrade_helpers(monkeypatch)
+    monkeypatch.setattr(cli, "_run_doctor_subprocess", orig_run_doctor_subprocess)
+    monkeypatch.setattr(
+        cli.urllib.request,
+        "urlopen",
+        lambda *args, **kwargs: _FakeHTTPResponse(_release_payload(include_wheel=False)),
+    )
+
+    def _fail_in_process(**kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("_run_doctor_checks must not be called in-process after upgrade")
+
+    subprocess_calls: list[list[str]] = []
+
+    def _fake_subprocess_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        subprocess_calls.append(list(cmd))
+        return type(
+            "_Proc",
+            (),
+            {
+                "returncode": 0,
+                "stdout": json.dumps(
+                    {
+                        "ok": True,
+                        "checks": [
+                            {"name": "wheel_plugin_parity", "status": "PASS", "detail": "ok"}
+                        ],
+                    }
+                ),
+                "stderr": "",
+            },
+        )()
+
+    monkeypatch.setattr(cli, "_run_doctor_checks", _fail_in_process)
+    monkeypatch.setattr(cli.subprocess, "run", _fake_subprocess_run)
+
+    rc = cli._cmd_upgrade_from_github(_make_args(repo_dir, ref="main"), plugins_dir=plugins_dir)
+    out = capsys.readouterr().out
+    payload = json.loads(out)
+
+    assert rc == 0
+    assert payload["doctor"]["ok"] is True
+    assert payload["doctor"]["checks"][0]["name"] == "wheel_plugin_parity"
+    assert len(subprocess_calls) == 1
+    cmd = subprocess_calls[0]
+    assert "doctor" in cmd
+    assert "--repo" in cmd and str(repo_dir) in cmd
+    assert "--plugins-dir" in cmd and str(plugins_dir) in cmd
+    assert "--json" in cmd
+
+
+def test_run_doctor_subprocess_non_json_and_error_fallbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    plugins_dir = tmp_path / "plugins"
+    plugins_dir.mkdir()
+
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *args, **kwargs: type("_Proc", (), {"returncode": 1, "stdout": "not-json{", "stderr": ""})(),
+    )
+    res_bad = cli._run_doctor_subprocess(repo_dir, plugins_dir)
+    assert res_bad["ok"] is False
+    assert res_bad["checks"][0]["name"] == "doctor_subprocess"
+    assert res_bad["checks"][0]["status"] == "fail"
+    assert "invalid JSON" in res_bad["checks"][0]["detail"]
+
+    def _raise_os(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(cli.subprocess, "run", _raise_os)
+    res_err = cli._run_doctor_subprocess(repo_dir, plugins_dir)
+    assert res_err["ok"] is False
+    assert res_err["checks"][0]["name"] == "doctor_subprocess"
+    assert res_err["checks"][0]["status"] == "fail"
+    assert "spawn failed" in res_err["checks"][0]["detail"]

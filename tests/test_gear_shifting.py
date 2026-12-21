@@ -453,3 +453,105 @@ def test_gear_shifting_main_explain_with_custom_ratios(
     assert payload["budget_multiplier"] == 1.75
     assert payload["inputs"]["requested_gear"] == "full-effort"
     assert payload["inputs"]["override"] is True
+
+
+def test_gear_shifting_main_format_table_default_resolve(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = tmp_path / ".ops" / "fractalpus.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(_base_cfg()), encoding="utf-8")
+
+    rc = gs.main(["--config", str(cfg_path), "--format", "table"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert " | " in out
+    assert "-+-" in out
+    for key in ("matched_scope", "min_gear", "max_gear", "gear", "clamped", "override", "reason", "models"):
+        assert key in out
+    assert "cruise" in out
+
+
+def test_gear_shifting_main_format_table_explain(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = tmp_path / ".ops" / "fractalpus.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(_base_cfg()), encoding="utf-8")
+
+    rc = gs.main(["--explain", "--config", str(cfg_path), "--format", "table"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert " | " in out
+    assert "-+-" in out
+    for key in (
+        "envelope.default_gear",
+        "envelope.min_gear",
+        "envelope.max_gear",
+        "envelope.matched_scope",
+        "envelope.base_gear",
+        "thresholds.shift_up_when",
+        "thresholds.shift_down_when",
+        "thresholds.max_escalation_pct",
+        "thresholds.intelligence_range",
+        "gear",
+        "clamped",
+        "override",
+        "budget_multiplier",
+        "models",
+    ):
+        assert key in out
+
+
+def test_gear_shifting_main_format_json_backward_compat(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = tmp_path / ".ops" / "fractalpus.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(_base_cfg()), encoding="utf-8")
+
+    rc_default = gs.main(["--config", str(cfg_path)])
+    assert rc_default == 0
+    out_default = capsys.readouterr().out
+
+    rc_explicit = gs.main(["--config", str(cfg_path), "--format", "json"])
+    assert rc_explicit == 0
+    out_explicit = capsys.readouterr().out
+
+    assert out_explicit == out_default
+    assert json.loads(out_explicit)["gear"] == "cruise"
+
+
+def test_gear_shifting_main_format_table_clamped_and_override(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_path = tmp_path / ".ops" / "fractalpus.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(_base_cfg()), encoding="utf-8")
+
+    rc_clamped = gs.main([
+        "--config", str(cfg_path),
+        "--requested-gear", "overdrive",
+        "--format", "table",
+    ])
+    assert rc_clamped == 0
+    out_clamped = capsys.readouterr().out
+    assert "high" in out_clamped
+    assert "True" in out_clamped
+    assert "autonomous_shift_clamped" in out_clamped
+
+    rc_override = gs.main([
+        "--config", str(cfg_path),
+        "--requested-gear", "overdrive",
+        "--override",
+        "--format", "table",
+    ])
+    assert rc_override == 0
+    out_override = capsys.readouterr().out
+    assert "overdrive" in out_override
+    assert "explicit_override" in out_override
+

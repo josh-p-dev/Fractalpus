@@ -5,8 +5,14 @@
 pub mod seat;
 pub mod platform;
 pub mod perception;
+pub mod router;
 pub mod trace;
 pub mod world_state;
+
+pub use router::{
+    ActionChannelBackend, ActionChannelKind, ActionChannelRouter, ForegroundStealPolicy,
+    RouteError, RouteOutcome, RouteRequest,
+};
 
 pub const COUNT: usize = 40;
 

@@ -49,9 +49,9 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
     "schema_version": "1.0",
     "org_name": "Fractalpus",
     "models": {
-        "l0": "gemini-4-neon-xhigh",
-        "l1": "gemini-helium-medium",
-        "l2": "gemini-helium-medium",
+        "l0": "gemini-helium-medium",
+        "l1": "gemini-helium-low",
+        "l2": "gemini-helium-low",
         "l3": "gemini-helium-low",
         "l3_subagent": "gemini-helium-low",
         "worker": "gemini-helium-low",

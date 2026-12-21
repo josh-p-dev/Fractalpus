@@ -3,9 +3,9 @@
   "schema_version": "1.0",
   "org_name": "Fractalpus",
   "models": {
-    "l0": "gemini-4-neon-xhigh",
-    "l1": "gemini-helium-medium",
-    "l2": "gemini-helium-medium",
+    "l0": "gemini-helium-medium",
+    "l1": "gemini-helium-low",
+    "l2": "gemini-helium-low",
     "l3": "gemini-helium-low",
     "l3_subagent": "gemini-helium-low",
     "worker": "gemini-helium-low",
@@ -178,7 +178,7 @@
     "outcomes_log_path": ".ops/cul_outcomes.jsonl"
   },
   "gear_state": {
-    "default": "cruise",
+    "default": "eco",
     "min_gear": "eco",
     "max_gear": "high",
     "scopes": {}
@@ -187,8 +187,8 @@
     "eco": {
       "models": {
         "l0": ["gemini-helium-medium"],
-        "l1": ["gemini-helium-medium"],
-        "l2": ["gemini-helium-medium"],
+        "l1": ["gemini-helium-low"],
+        "l2": ["gemini-helium-low"],
         "l3": ["gemini-helium-low"],
         "worker": ["gemini-helium-low"],
         "peer_sniper": ["gpt-6.3-astra"]
@@ -210,8 +210,8 @@
     "cruise": {
       "models": {
         "l0": ["gemini-helium-medium"],
-        "l1": ["gemini-helium-medium"],
-        "l2": ["gemini-helium-medium"],
+        "l1": ["gemini-helium-low"],
+        "l2": ["gemini-helium-low"],
         "l3": ["gemini-helium-low"],
         "worker": ["gemini-helium-low"],
         "peer_sniper": ["gpt-6.3-astra"]
@@ -233,8 +233,8 @@
     "high": {
       "models": {
         "l0": ["gemini-helium-medium"],
-        "l1": ["gemini-helium-medium"],
-        "l2": ["gemini-helium-medium"],
+        "l1": ["gemini-helium-low"],
+        "l2": ["gemini-helium-low"],
         "l3": ["gemini-helium-low"],
         "worker": ["gemini-helium-low"],
         "peer_sniper": ["gpt-6.3-astra"]
@@ -256,8 +256,8 @@
     "overdrive": {
       "models": {
         "l0": ["gemini-helium-medium"],
-        "l1": ["gemini-helium-medium"],
-        "l2": ["gemini-helium-medium"],
+        "l1": ["gemini-helium-low"],
+        "l2": ["gemini-helium-low"],
         "l3": ["gemini-helium-low"],
         "worker": ["gemini-helium-low"],
         "peer_sniper": ["gpt-6.3-astra"]

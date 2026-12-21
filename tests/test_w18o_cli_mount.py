@@ -126,7 +126,7 @@ def test_config_helium_models_and_eco_gear() -> None:
 
     assert cfg["gear_state"]["min_gear"] == "eco"
     eco = cfg["gears"]["eco"]
-    assert "gemini-helium-medium" in eco["models"]["l1"]
-    assert "gemini-helium-medium" in eco["models"]["l2"]
+    assert "gemini-helium-low" in eco["models"]["l1"]
+    assert "gemini-helium-low" in eco["models"]["l2"]
     assert "gemini-helium-low" in eco["models"]["l3"]
     assert "gemini-helium-low" in eco["models"]["worker"]

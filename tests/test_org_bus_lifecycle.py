@@ -748,7 +748,7 @@ def test_launch_one_l0_auto_enables_allow_l0_for_neon_xhigh(tmp_path, monkeypatc
     monkeypatch.delenv("ANTIGRAVITY_PROJECT_ID", raising=False)
     monkeypatch.delenv("FRACTALPUS_PROJECT_ID", raising=False)
 
-    # Default model on L0 (no --model, no --allow-l0-model) resolves to gemini-4-neon-xhigh
+    # Default model on L0 (no --model, no --allow-l0-model) resolves to gemini-helium-medium
     monkeypatch.setattr(
         sys,
         "argv",
@@ -765,7 +765,7 @@ def test_launch_one_l0_auto_enables_allow_l0_for_neon_xhigh(tmp_path, monkeypatc
         ],
     )
     assert org_bus.main() == 0
-    assert calls[-1]["model"] == "gemini-4-neon-xhigh"
+    assert calls[-1]["model"] == "gemini-helium-medium"
 
     # Explicit --model gemini-4-neon-xhigh on L0 without --allow-l0-model also succeeds
     monkeypatch.setattr(

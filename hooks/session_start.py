@@ -1016,7 +1016,7 @@ def _run_self_test() -> int:
             msg_gh = r_gh["injectSteps"][0]["systemMessage"]["systemMessage"]
             assert "GitHub Board Mandate (repo=owner/repo)" in msg_gh, r_gh
             assert "Epics & Sub-Issues" in msg_gh and "fractalpus board" in msg_gh, r_gh
-            assert "Model Routing Mandate: L0=gemini-4-neon-xhigh | default L1=gemini-helium-medium | default L2=gemini-helium-medium | default subagent/worker=gemini-helium-low" in msg_gh, r_gh
+            assert "Model Routing Mandate: L0=gemini-helium-medium | default L1=gemini-helium-low | default L2=gemini-helium-low | default subagent/worker=gemini-helium-low" in msg_gh, r_gh
             assert "Fractal Topology Mandate" in msg_gh, r_gh
             assert "fractalpus bus launch-one" in msg_gh, r_gh
             assert "org_bus.py" not in msg_gh and "gh_board.py" not in msg_gh, r_gh

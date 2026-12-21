@@ -1813,11 +1813,34 @@ _COS_OPS_CMD_RE = re.compile(
     r"^(?:\$[A-Za-z_][A-Za-z0-9_]*\s*=|"
     r"(?:set-location|cd|pushd|popd|git|gh|rg|ls|dir|cat|type|head|tail|pwd|whoami|echo|write-output|write-host|"
     r"select-string|get-content|get-childitem|get-item|test-path|measure-object|"
-    r"fractalpus\s+(?:board|bus|borax|status|version|models|config|metrics|vitals|train|doctor|gear)|"
-    r"(?:python3?|py)\s+(?:-\S+\s+)*(?:-m\s+(?:pytest|scripts\.org_bus|fractalpus(?:\.cli)?\s+(?:board|bus|borax|metrics|status|vitals|train|doctor|gear))|"
+    r"fractalpus\s+(?:board|bus|borax|status|version|models|config|metrics|vitals|train|doctor|gear|ship)|"
+    r"(?:python3?|py)\s+(?:-\S+\s+)*(?:-m\s+(?:pytest|scripts\.org_bus|fractalpus(?:\.cli)?\s+(?:board|bus|borax|metrics|status|vitals|train|doctor|gear|ship))|"
     r"[\"']?(?:[A-Za-z]:[/\\])?[^\"']*?(?:org_bus|org_vitals|borax|board|ci_router)\.py[\"']?))\b)",
     re.IGNORECASE,
 )
+
+_QUOTED_MSG_ARG_RE = re.compile(
+    r"((?:--body|--title|--message|-m|-b|-t)(?:\s+|=))(?:\"(?:\\.|[^\"\\])*\"|'[^']*')",
+    re.IGNORECASE,
+)
+
+_GIT_PUSH_RE = re.compile(r"\bgit\s+push\b", re.IGNORECASE)
+_GIT_PUSH_ORIGIN_TAG_RE = re.compile(r"\bgit\s+push\s+origin\s+(?:refs/tags/)?v\S+", re.IGNORECASE)
+_GIT_PUSH_FORBIDDEN_RE = re.compile(r"(?:--force|\s-f\b|\b(?:main|master)\b)", re.IGNORECASE)
+
+
+def _strip_quoted_msg_args(cmd_text: str) -> str:
+    """Replace quoted values for message/body/title flags with empty quotes."""
+    if not cmd_text:
+        return cmd_text
+
+    def _repl(match: re.Match[str]) -> str:
+        prefix = match.group(1)
+        full = match.group(0)
+        quote = full[len(prefix)]
+        return f"{prefix}{quote}{quote}"
+
+    return _QUOTED_MSG_ARG_RE.sub(_repl, cmd_text)
 
 
 def _is_exempt_cos_ops_cmd(cmd_text: str) -> bool:
@@ -1827,7 +1850,13 @@ def _is_exempt_cos_ops_cmd(cmd_text: str) -> bool:
     segments = [s.strip() for s in _CMD_SEGMENT_SPLIT_RE.split(cmd_text) if s.strip()]
     if not segments:
         return False
-    return all(_COS_OPS_CMD_RE.search(seg) is not None for seg in segments)
+    for seg in segments:
+        if _COS_OPS_CMD_RE.search(seg) is None:
+            return False
+        if _GIT_PUSH_RE.search(seg):
+            if _GIT_PUSH_FORBIDDEN_RE.search(seg) or _GIT_PUSH_ORIGIN_TAG_RE.search(seg) is None:
+                return False
+    return True
 
 
 def _glob_top_level_pkg(glob_str: str) -> str | None:
@@ -2821,8 +2850,9 @@ def _match_l0_ops_surface(cmd_text: str) -> str:
     """Return the matched ops/scraping command label at L0, or empty string if allowed."""
     if not cmd_text or not cmd_text.strip():
         return ""
+    scrubbed = _strip_quoted_msg_args(cmd_text)
     for label, pat in _L0_OPS_PATTERNS:
-        if pat.search(cmd_text):
+        if pat.search(scrubbed):
             return label
     return ""
 
@@ -2914,8 +2944,9 @@ def _match_l1_execution_surface(cmd_text: str) -> str:
         return ""
     if _is_exempt_bus_control_cmd(cmd_text) or _is_exempt_readonly_meta_cmd(cmd_text):
         return ""
+    scrubbed = _strip_quoted_msg_args(cmd_text)
     for label, pat in _L1_EXECUTION_PATTERNS:
-        if pat.search(cmd_text):
+        if pat.search(scrubbed):
             return label
     return ""
 
@@ -3159,7 +3190,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                         "injectSteps": [{"systemMessage": {"systemMessage": ops_dec["message"]}}],
                         "terminationBehavior": "",
                     }
-            elif level == "L1" and not is_declared_l1_sniper:
+            elif level == "L1" and not is_declared_l1_sniper and not is_cos_ops:
                 sid = str(
                     payload.get("conversationId")
                     or payload.get("session_id")

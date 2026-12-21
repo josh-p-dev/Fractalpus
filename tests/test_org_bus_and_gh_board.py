@@ -230,7 +230,7 @@ def test_org_bus_launch_one_happy_path_and_repo_root_project_id(
     assert method == "CreateConversation"
     assert payload["projectId"] == "proj-from-repo-root"
     assert payload["title"] == "L2-QA: Tests"
-    assert payload["model"] == "gemini-helium-medium"
+    assert payload["model"] == "gemini-helium-low"
     assert payload["tags"] == ["l2", "qa"]
     assert payload["prompt"] == [{"text": "/swarm\n# Task\nDo work.\n"}]
     pin_calls = [(m, p) for m, p in calls if m == "UpdateConversation"]

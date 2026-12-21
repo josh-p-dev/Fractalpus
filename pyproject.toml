@@ -68,6 +68,7 @@ include = ["fractalpus*"]
 "share/fractalpus/skills/research-plan" = ["skills/research-plan/*.md"]
 "share/fractalpus/skills/rsi-loop" = ["skills/rsi-loop/*.md"]
 "share/fractalpus/skills/shift-handoff" = ["skills/shift-handoff/*.md"]
+"share/fractalpus/skills/upgrade" = ["skills/upgrade/*.md"]
 "share/fractalpus/templates" = ["templates/*"]
 "share/fractalpus/examples" = ["examples/*.json"]
 

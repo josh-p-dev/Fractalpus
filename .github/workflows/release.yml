@@ -164,6 +164,7 @@ jobs:
               "skills/research-plan/SKILL.md",
               "skills/rsi-loop/SKILL.md",
               "skills/shift-handoff/SKILL.md",
+              "skills/upgrade/SKILL.md",
               "templates/AGENTS.project.md.tmpl",
               "templates/CURRENT.md.tmpl",
               "templates/MISSION.json.tmpl",

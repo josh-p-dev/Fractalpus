@@ -47,6 +47,7 @@ EXPECTED_SKILLS: tuple[str, ...] = (
     "research-plan",
     "rsi-loop",
     "shift-handoff",
+    "upgrade",
 )
 
 MAX_PCP_CHARS = 8192

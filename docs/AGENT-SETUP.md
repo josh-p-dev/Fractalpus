@@ -157,9 +157,9 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 25 Top-Level Commands)
+## 4. Native CLI Reference (All 33 Top-Level Commands)
 
-Fractalpus `v1.11.0` exposes **27 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v1.11.0` exposes **33 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 | Command | Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
@@ -192,10 +192,16 @@ Fractalpus `v1.11.0` exposes **27 top-level `fractalpus` commands**. Always invo
 | `fractalpus shadow-rsi` | `[--json]` | Run shadow RSI cycle and telemetry checks |
 | `fractalpus experiment-scientist` | `--baseline <path> --candidate <path> --output <path>` | Run pre-registered, paired randomized blind evaluation with anytime-valid `SymmetricEProcess` |
 | `fractalpus topology` | `[--task-json <json>] [--use-jev] [--state-path <path>] [--self-test]` | Route tasks via Adaptive Topology Gearing Router (`AdaptOrch` + `AgentConductor` + `LinUCBBandit`) |
+| `fractalpus autocurriculum` | `[args...]` | Forwards commands to `fractalpus.autocurriculum` |
+| `fractalpus causal-replay` | `[args...]` | Forwards commands to `fractalpus.causal_replay` |
+| `fractalpus proof-verify` | `[args...]` | Forwards commands to `fractalpus.proof_verifier` |
+| `fractalpus stigmergy` | `[args...]` | Forwards commands to `fractalpus.stigmergy_compiler` |
 
 > **Merge-train crosscheck:** `fractalpus train run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` runs the 4-variant behavioral crosscheck during train execution (`--branches` is required; defaults to enabled with `gate_p0` for 2+ branches, `advisory` otherwise) and attaches `crosscheck_result` to the receipt (see [`docs/wave11_cli.md`](wave11_cli.md)).
 
 ### Fleet Lifecycle & Upgrade (`v1.11.0`)
+
+See [`UPGRADING.md`](UPGRADING.md) or invoke `/upgrade` ([`skills/upgrade/SKILL.md`](../skills/upgrade/SKILL.md)) for full upgrade & `SessionStart` auto-sync details.
 
 ```bash
 # Inspect plugin version, install mode/target, repo schema, and legacy conflicts
@@ -290,9 +296,9 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 - **5 PCP Levels:** `l0`, `l1`, `l2`, `l3`, `worker`
 - **9 PCP Roles:** `architect`, `builder`, `chief_of_staff`, `coordinator`, `integrator`, `mutation_verifier`, `researcher`, `skeptic`, `verifier`
 
-### 15 Bundled Skills (`skills/*/SKILL.md`)
+### 16 Bundled Skills (`skills/*/SKILL.md`)
 
-- **Core Orchestration & Tiers:** `init-org`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `/ops-delegate`
+- **Core Orchestration & Tiers:** `init-org`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `/ops-delegate`
 - **Planning, Board & Recovery:** `research-plan`, `gh-board`, `pcp`, `shift-handoff`, `rsi-loop`
 - **Computer Use & Adversarial QA:** `cul`, `astra-sniper`, `borax-party`
 

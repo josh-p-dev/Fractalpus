@@ -1026,7 +1026,7 @@ def _remove_install_target(dst: Path) -> None:
     elif dst.is_symlink() or dst.is_file():
         dst.unlink()
     else:
-        _rmtree_safe(dst)
+        _win_retry_os_op(_rmtree_safe, dst)
 
 
 def _create_junction(src: Path, dst: Path) -> None:
@@ -1770,6 +1770,36 @@ MIGRATION_NOTE_V1_2 = (
 )
 
 
+def _cleanup_stale_plugin_temp_dirs(plugins_dir: Path) -> list[str]:
+    """Remove leftover `~-*` staging/temp directories in `plugins_dir`."""
+    removed: list[str] = []
+    if not plugins_dir.is_dir():
+        return removed
+    for entry in plugins_dir.iterdir():
+        if entry.name.startswith("~-") and entry.is_dir():
+            try:
+                _win_retry_os_op(shutil.rmtree, entry)
+                removed.append(str(entry))
+            except OSError:
+                pass
+    return removed
+
+
+def _win_retry_os_op(fn: Any, *args: Any, retries: int = 5, delay: float = 0.05, **kwargs: Any) -> Any:
+    """Retry transient Windows file-lock/PermissionError operations."""
+    last_exc: BaseException | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            return fn(*args, **kwargs)
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt + 1 >= retries:
+                raise
+            time.sleep(delay * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
+
+
 def _refresh_plugin_install(
     *,
     plugin_root: Path,
@@ -1778,6 +1808,8 @@ def _refresh_plugin_install(
     dry_run: bool,
 ) -> dict[str, Any]:
     """Refresh `<plugins_dir>/fractalpus` unless already a live link pointing at `plugin_root`."""
+    if not dry_run:
+        _cleanup_stale_plugin_temp_dirs(plugins_dir)
     installed_path = plugins_dir / "fractalpus"
     mode_before = _detect_install_mode(installed_path)
     target_before = _read_link_target(installed_path) if mode_before in ("junction", "symlink") else None
@@ -2599,8 +2631,90 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
     return 0 if doctor_ok else 1
 
 
+_LATEST_RELEASE_API_URL = "https://api.github.com/repos/josh-p-dev/Fractalpus/releases/latest"
+
+
+def _fetch_latest_github_release(api_url: str = _LATEST_RELEASE_API_URL, timeout: float = 10.0) -> dict[str, Any]:
+    """Fetch latest GitHub release metadata (mockable for offline tests)."""
+    req = urllib.request.Request(
+        api_url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "fractalpus-cli"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _parse_semver_tuple(version_str: str) -> tuple[int, ...]:
+    cleaned = str(version_str or "").strip().lstrip("vV")
+    parts: list[int] = []
+    for seg in cleaned.split("."):
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        if digits:
+            parts.append(int(digits))
+        else:
+            break
+    return tuple(parts)
+
+
+def _is_auto_upgrade_hook_enabled() -> bool:
+    hooks_json = Path(__file__).resolve().parent.parent / "hooks" / "hooks.json"
+    if not hooks_json.is_file():
+        return False
+    try:
+        return "auto_upgrade" in hooks_json.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
 def cmd_upgrade(args: argparse.Namespace) -> int:
     plugins_dir = Path(args.plugins_dir).expanduser().resolve() if args.plugins_dir else _default_plugins_parent_dir()
+    if getattr(args, "check", False):
+        installed_version = get_plugin_version(find_plugin_root().resolve())
+        try:
+            release = _fetch_latest_github_release()
+            latest_tag = str(release.get("tag_name") or "").strip()
+            release_url = str(release.get("html_url") or "")
+            update_available = bool(
+                latest_tag and _parse_semver_tuple(latest_tag) > _parse_semver_tuple(installed_version)
+            )
+            payload = {
+                "installed_version": installed_version,
+                "latest_release": latest_tag,
+                "update_available": update_available,
+                "upgrade_command": "fractalpus upgrade --latest",
+                "auto_upgrade_hook_enabled": _is_auto_upgrade_hook_enabled(),
+                "release_url": release_url,
+            }
+            if getattr(args, "json", False):
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    f"installed={installed_version} latest={latest_tag} "
+                    f"update_available={update_available} cmd={payload['upgrade_command']}"
+                )
+            return 0
+        except Exception as exc:
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": str(exc), "installed_version": installed_version}, indent=2))
+            else:
+                print(f"error: failed to check latest release: {exc}", file=sys.stderr)
+            return 1
+
+    if getattr(args, "latest", False):
+        try:
+            release = _fetch_latest_github_release()
+            latest_tag = str(release.get("tag_name") or "").strip()
+            if not latest_tag:
+                raise RuntimeError("GitHub latest release response missing tag_name")
+            args.ref = latest_tag
+            args.from_github = True
+        except Exception as exc:
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"error: failed to resolve latest release: {exc}", file=sys.stderr)
+            return 1
+
     if getattr(args, "from_github", False) or getattr(args, "auto_upgrade", False):
         return _cmd_upgrade_from_github(args, plugins_dir=plugins_dir)
 
@@ -4072,6 +4186,10 @@ _PASSTHROUGH_DISPATCH = {
     "shadow-rsi": lambda argv: cmd_shadow_rsi(argparse.Namespace(shadow_rsi_args=argv)),
     "experiment-scientist": lambda argv: cmd_experiment_scientist(argparse.Namespace(experiment_scientist_args=argv)),
     "topology": lambda argv: cmd_topology(argparse.Namespace(topology_args=argv)),
+    "causal-replay": lambda argv: cmd_causal_replay(argparse.Namespace(causal_replay_args=argv)),
+    "proof-verify": lambda argv: cmd_proof_verify(argparse.Namespace(proof_verify_args=argv)),
+    "autocurriculum": lambda argv: cmd_autocurriculum(argparse.Namespace(autocurriculum_args=argv)),
+    "stigmergy": lambda argv: cmd_stigmergy(argparse.Namespace(stigmergy_args=argv)),
 }
 
 
@@ -4128,6 +4246,49 @@ def cmd_experiment_scientist(args: argparse.Namespace) -> int:
         return _normalize_exit_code(experiment_scientist_main(forwarded))
     except SystemExit as exc:
         return _normalize_exit_code(exc.code)
+
+
+def _dispatch_module_main(module_main: Any, forwarded: list[str]) -> int:
+    try:
+        return _normalize_exit_code(module_main(forwarded))
+    except SystemExit as exc:
+        return _normalize_exit_code(exc.code)
+
+
+def cmd_causal_replay(args: argparse.Namespace) -> int:
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from fractalpus.causal_replay import main as causal_replay_main
+
+    return _dispatch_module_main(causal_replay_main, list(getattr(args, "causal_replay_args", []) or []))
+
+
+def cmd_proof_verify(args: argparse.Namespace) -> int:
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from fractalpus.proof_verifier import main as proof_verifier_main
+
+    return _dispatch_module_main(proof_verifier_main, list(getattr(args, "proof_verify_args", []) or []))
+
+
+def cmd_autocurriculum(args: argparse.Namespace) -> int:
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from fractalpus.autocurriculum import main as autocurriculum_main
+
+    return _dispatch_module_main(autocurriculum_main, list(getattr(args, "autocurriculum_args", []) or []))
+
+
+def cmd_stigmergy(args: argparse.Namespace) -> int:
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from fractalpus.stigmergy_compiler import main as stigmergy_main
+
+    return _dispatch_module_main(stigmergy_main, list(getattr(args, "stigmergy_args", []) or []))
 
 
 def cmd_topology(args: argparse.Namespace) -> int:
@@ -5601,6 +5762,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Force pip reinstall (--force-reinstall --no-deps) during --from-github even if commit SHA is unchanged.",
     )
+    p_upgrade.add_argument(
+        "--check",
+        action="store_true",
+        help="Read-only check comparing installed version against the latest GitHub Release.",
+    )
+    p_upgrade.add_argument(
+        "--latest",
+        action="store_true",
+        help="Resolve the latest GitHub Release tag dynamically and upgrade to it.",
+    )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)
 
@@ -5961,6 +6132,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_topology = sub.add_parser("topology", add_help=False, help="Forward commands to fractalpus.topology_router.")
     p_topology.add_argument("topology_args", nargs=argparse.REMAINDER)
     p_topology.set_defaults(func=cmd_topology)
+
+    p_causal_replay = sub.add_parser("causal-replay", add_help=False, help="Forward commands to fractalpus.causal_replay.")
+    p_causal_replay.add_argument("causal_replay_args", nargs=argparse.REMAINDER)
+    p_causal_replay.set_defaults(func=cmd_causal_replay)
+
+    p_proof_verify = sub.add_parser("proof-verify", add_help=False, help="Forward commands to fractalpus.proof_verifier.")
+    p_proof_verify.add_argument("proof_verify_args", nargs=argparse.REMAINDER)
+    p_proof_verify.set_defaults(func=cmd_proof_verify)
+
+    p_autocurriculum = sub.add_parser("autocurriculum", add_help=False, help="Forward commands to fractalpus.autocurriculum.")
+    p_autocurriculum.add_argument("autocurriculum_args", nargs=argparse.REMAINDER)
+    p_autocurriculum.set_defaults(func=cmd_autocurriculum)
+
+    p_stigmergy = sub.add_parser("stigmergy", add_help=False, help="Forward commands to fractalpus.stigmergy_compiler.")
+    p_stigmergy.add_argument("stigmergy_args", nargs=argparse.REMAINDER)
+    p_stigmergy.set_defaults(func=cmd_stigmergy)
 
     return parser
 

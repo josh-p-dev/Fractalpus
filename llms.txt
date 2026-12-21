@@ -23,6 +23,12 @@ fractalpus upgrade --from-github --ref main --auto-upgrade
 fractalpus upgrade --all-repos
 ```
 
+## Auto-Upgrade Contract (Agent-Native)
+
+- **1-Command Upgrade:** `fractalpus upgrade --from-github --ref main --auto-upgrade` (fetches/installs from GitHub, refreshes plugin install, writes `.ops/fractalpus.lock.json`, runs `doctor`).
+- **Exact `upgrade` Flags (`scripts/fractalpus_cli.py`):** `--repo <dir>`, `--all-repos`, `--dry-run`, `--migrate-legacy`, `--plugins-dir <dir>`, `--from-github`, `--auto-upgrade`, `--ref <ref>` (default `main`), `--mode {link,junction,symlink,copy}`, `--force`, `--json`.
+- **`SessionStart` Hook Auto-Sync (`hooks/session_start.py`):** `auto_sync_plugin_if_needed()` syncs installed plugin assets from wheel `_plugin_root` when wheel SemVer is newer, serialized via `<resolved_plugin>/.auto_sync.lock` (30s stale lock), emits `[AUTO-UPGRADED PLUGIN: X -> Y]` on success, and respects `FRACTALPUS_NO_AUTO_PLUGIN_SYNC=1` opt-out.
+
 ## Strict 4-Tier Architecture (`fractalpus.config.json`)
 
 `fanout_law`: `L0: "org_bus:L1"`, `L1: "org_bus:L2"`, `L2: "org_bus:L3"`, `L3: "swarm:subagent"` (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`, `enforce_topology_hook: true`).
@@ -33,7 +39,7 @@ fractalpus upgrade --all-repos
 - `L3` (Mode A Leads): `swarm:subagent`, `models.l3` / `models.l3_subagent`, `max_subagents_per_l3: 4`, label `level:L3`. Mandatory read-only verifier separation (`verifier` / `skeptic`).
 - `L4+`: Rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`.
 
-## 27 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 33 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 - `fractalpus blackboard`: `[--state-dir <dir>] [--json]` — inspect `StigmergicBlackboard` and `CausalGraveyard` state
 
@@ -65,6 +71,10 @@ fractalpus upgrade --all-repos
 - `fractalpus shadow-rsi`: `[--json]` — run shadow RSI cycle and telemetry checks
 - `fractalpus experiment-scientist`: `--baseline <path> --candidate <path> --output <path>` — run pre-registered, paired randomized blind evaluation (`SymmetricEProcess`)
 - `fractalpus topology`: `[--task-json <json>] [--use-jev] [--state-path <path>] [--self-test]` — route tasks via Adaptive Topology Gearing Router (`LinUCBBandit`)
+- `fractalpus autocurriculum`: `[args...]` — forwards commands to `fractalpus.autocurriculum`
+- `fractalpus causal-replay`: `[args...]` — forwards commands to `fractalpus.causal_replay`
+- `fractalpus proof-verify`: `[args...]` — forwards commands to `fractalpus.proof_verifier`
+- `fractalpus stigmergy`: `[args...]` — forwards commands to `fractalpus.stigmergy_compiler`
 
 ## 5x9 DRY PCP Matrix (`scripts/pcp_engine.py`)
 
@@ -75,9 +85,9 @@ fractalpus upgrade --all-repos
 - Compiles `Base + Level + Role + Project + Pins`. `CHECKPOINT #1` restores PCP; `CHECKPOINT #2+` (`pcp_rotation_compactions: 2`) emits `[SHIFT_ROTATION_TRIGGER]`.
 - `models.role_overrides` defaults: `chief_of_staff`, `researcher`, `skeptic`, `verifier` -> `worker`.
 
-## 15 Bundled Skills (`skills/*/SKILL.md`)
+## 16 Bundled Skills (`skills/*/SKILL.md`)
 
-`astra-sniper`, `borax-party`, `chief-of-staff`, `cul`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `l3`, `/ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`.
+`astra-sniper`, `borax-party`, `chief-of-staff`, `cul`, `gh-board`, `init-org`, `l0`, `l1`, `l2`, `l3`, `/ops-delegate`, `pcp`, `research-plan`, `rsi-loop`, `shift-handoff`, `upgrade` (`/upgrade`).
 
 ## RSI Ethos
 

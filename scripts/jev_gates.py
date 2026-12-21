@@ -800,21 +800,10 @@ def build_effort_explain(
 
 
 def _render_aligned_table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
-    """Render an aligned plain-text table with `` | `` column separators."""
-    str_headers = [str(h) for h in headers]
-    str_rows = [[str(cell) for cell in row] for row in rows]
-    widths = [len(h) for h in str_headers]
-    for row in str_rows:
-        for idx, cell in enumerate(row):
-            if idx < len(widths) and len(cell) > widths[idx]:
-                widths[idx] = len(cell)
-    header_line = " | ".join(h.ljust(widths[i]) for i, h in enumerate(str_headers))
-    sep_line = "-+-".join("-" * widths[i] for i in range(len(str_headers)))
-    body_lines = [
-        " | ".join(row[i].ljust(widths[i]) for i in range(len(str_headers)))
-        for row in str_rows
-    ]
-    return "\n".join([header_line, sep_line, *body_lines])
+    """Render an aligned plain-text table using ``gear_shifting._render_aligned_table``."""
+    import gear_shifting  # type: ignore[import-not-found]
+
+    return gear_shifting._render_aligned_table(headers, rows)
 
 
 def format_routing_table(payload: Mapping[str, Any]) -> str:

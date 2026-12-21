@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
+import sys
 
 import pytest
 
-from scripts._sibling_loader import load_sibling_module
-
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-borax_stub_audit = load_sibling_module("borax_stub_audit", base_dir=_REPO_ROOT / "scripts")
+_HELPER_PATH = _REPO_ROOT / "scripts" / "_sibling_loader.py"
+_HELPER_MOD = sys.modules.get("_sibling_loader")
+if _HELPER_MOD is None:
+    _HELPER_SPEC = importlib.util.spec_from_file_location("_sibling_loader", _HELPER_PATH)
+    assert _HELPER_SPEC is not None and _HELPER_SPEC.loader is not None
+    _HELPER_MOD = importlib.util.module_from_spec(_HELPER_SPEC)
+    sys.modules["_sibling_loader"] = _HELPER_MOD
+    _HELPER_SPEC.loader.exec_module(_HELPER_MOD)
+
+borax_stub_audit = _HELPER_MOD.load_sibling_module("borax_stub_audit", base_dir=_REPO_ROOT / "scripts")
 
 
 def _make_clean_repo(root: Path) -> Path:

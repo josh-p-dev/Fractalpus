@@ -26,6 +26,7 @@ import argparse
 import datetime as _dt
 import fnmatch
 from functools import lru_cache
+import importlib.util
 import json
 import pathlib
 import re
@@ -36,13 +37,34 @@ import warnings
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
 _REPO_ROOT = _THIS_DIR.parent
-if str(_THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(_THIS_DIR))
-if (_REPO_ROOT / "fractalpus" / "__init__.py").is_file() and str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
 
-import config_loader  # noqa: E402
-from fractalpus import roadmap_sync  # noqa: E402
+
+def _load_local_module(mod_name: str, file_path: pathlib.Path) -> Any:
+    """Load a module from an explicit file path without mutating sys.path."""
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(mod_name, str(file_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load {mod_name} from {file_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+    return module
+
+
+config_loader = _load_local_module("config_loader", _THIS_DIR / "config_loader.py")
+try:
+    from fractalpus import roadmap_sync  # noqa: E402
+except ImportError:
+    roadmap_sync = _load_local_module(
+        "fractalpus.roadmap_sync",
+        _REPO_ROOT / "fractalpus" / "roadmap_sync.py",
+    )
 
 STANDARD_LABELS: tuple[tuple[str, str, str], ...] = (
     ("type:mega-epic", "3B0086", "Multi-wave portfolio Mega-Epic grouping child Epics and cross-epic relationships"),

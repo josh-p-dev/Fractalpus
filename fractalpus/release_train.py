@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -804,3 +805,50 @@ class ReleaseTrainController:
             )
         finally:
             self._cleanup_worktree()
+
+    def export_stage_telemetry(self) -> dict[str, Any]:
+        """Return a defensive read-only snapshot of current stage telemetry."""
+        return {
+            "state": (
+                self.state.value
+                if isinstance(self.state, ReleaseState)
+                else str(self.state)
+            ),
+            "version": self.config.version,
+            "tag": self.tag,
+            "commit_sha": self.commit_sha,
+            "timings_ms": copy.deepcopy(self.timings_ms),
+            "events": copy.deepcopy(self.events),
+            "canary_receipt": copy.deepcopy(self.canary_receipt),
+            "artifacts": copy.deepcopy(self.artifacts),
+            "sha256sums_path": self.sha256sums_path,
+            "provenance_path": self.provenance_path,
+        }
+
+
+def export_stage_telemetry(
+    target: ReleaseTrainController | ReleaseTrainResult,
+) -> dict[str, Any]:
+    """Export a defensive copy of stage telemetry from a controller or result."""
+    if isinstance(target, ReleaseTrainController):
+        return target.export_stage_telemetry()
+    if isinstance(target, ReleaseTrainResult):
+        return {
+            "state": (
+                target.state.value
+                if isinstance(target.state, ReleaseState)
+                else str(target.state)
+            ),
+            "version": target.version,
+            "tag": target.tag,
+            "commit_sha": target.commit_sha,
+            "timings_ms": copy.deepcopy(target.timings_ms),
+            "events": copy.deepcopy(target.events),
+            "canary_receipt": copy.deepcopy(target.canary_receipt),
+            "artifacts": copy.deepcopy(target.artifacts),
+            "sha256sums_path": target.sha256sums_path,
+            "provenance_path": target.provenance_path,
+        }
+    raise TypeError(
+        f"Expected ReleaseTrainController or ReleaseTrainResult, got {type(target).__name__}"
+    )

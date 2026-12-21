@@ -35,6 +35,10 @@ from fractalpus.blackboard_g1 import (
     CausalScar,
     StigmergicBlackboard,
 )
+from fractalpus.closed_loop_org_benchmark import (
+    run_closed_loop_org_benchmark,
+    run_fault_injection_suite,
+)
 from fractalpus.cognitive_profiler import (
     BindingClassification,
     CognitiveProfiler,
@@ -1785,6 +1789,68 @@ def _run_stage_cul_pool(ops_dir: Path, live_mode: bool) -> EngineStageReceipt:
     )
 
 
+def _run_stage_closed_loop_org_benchmark(
+    repo_path: Path,
+    ops_path: Path,
+    live_mode: bool,
+) -> EngineStageReceipt:
+    t0 = time.perf_counter()
+    bench_report = run_closed_loop_org_benchmark(
+        repo_root=repo_path,
+        ops_dir=ops_path,
+        waves=3,
+        budget_cap_usd=10.0,
+        live_mode=live_mode,
+    )
+    fault_report = run_fault_injection_suite()
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    def _get(obj: Any, key: str, default: Any = None) -> Any:
+        if isinstance(obj, Mapping):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
+    bench_ok = bool(
+        _get(bench_report, "overall_status", None) in ("PASSED", "ok")
+        and _get(bench_report, "unit_verified", False)
+    )
+    fault_ok = bool(_get(fault_report, "all_rejected", False))
+    ok = bench_ok and fault_ok
+    evidence_class: EvidenceClass = (
+        "live_local_os_or_fs" if live_mode else "synthetic_smoke"
+    )
+    live_verified = bool(ok and live_mode)
+
+    return EngineStageReceipt(
+        engine_id="closed_loop_org_benchmark",
+        stage_name="Closed-Loop Org Benchmark & Fault Injection",
+        status="ok" if ok else "degraded",
+        unit_verified=ok,
+        live_verified=live_verified,
+        latency_ms=elapsed_ms,
+        metrics={
+            "waves": 3,
+            "budget_cap_usd": 10.0,
+            "benchmark_ok": bench_ok,
+            "fault_injection_ok": fault_ok,
+        },
+        measured_benefit={
+            "benchmark_ok": int(bench_ok),
+            "fault_injection_ok": int(fault_ok),
+        },
+        modeled_benefit={
+            "is_modeled": True,
+            "assumptions": "Closed-loop org benchmark and fault-injection suite.",
+            "estimated_tokens_saved": 0,
+        },
+        evidence_class=evidence_class,
+        synthetic_smoke_ok=ok,
+        provenance_summary=(
+            f"live_mode={live_mode}; benchmark_ok={bench_ok}; fault_injection_ok={fault_ok}."
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Public Orchestrator
 # ---------------------------------------------------------------------------
@@ -1861,6 +1927,20 @@ def run_self_host_dogfood_cycle(
     for stage in stages:
         validate_stage_honesty(stage)
 
+    closed_loop_stage = _run_stage_safely(
+        "closed_loop_org_benchmark",
+        "Closed-Loop Org Benchmark & Fault Injection",
+        lambda: _run_stage_closed_loop_org_benchmark(repo_path, ops_path, live_mode),
+    )
+    validate_stage_honesty(closed_loop_stage)
+    closed_loop_summary = {
+        "status": closed_loop_stage.status,
+        "unit_verified": closed_loop_stage.unit_verified,
+        "live_verified": closed_loop_stage.live_verified,
+        "evidence_class": closed_loop_stage.evidence_class,
+        "metrics": closed_loop_stage.metrics,
+    }
+
     statuses = {s.status for s in stages}
     if "error" in statuses:
         overall_status = "error"
@@ -1876,6 +1956,7 @@ def run_self_host_dogfood_cycle(
         "stages_ok": sum(1 for s in stages if s.status == "ok"),
         "stages_total": len(stages),
         "by_stage": {s.engine_id: s.measured_benefit for s in stages},
+        "closed_loop_org_benchmark": closed_loop_summary,
     }
     modeled_benefit = {
         "is_modeled": True,
@@ -1892,6 +1973,7 @@ def run_self_host_dogfood_cycle(
         "live_verified": live_verified,
         "synthetic_smoke_ok": all(s.synthetic_smoke_ok for s in stages),
         "evidence_classes": {s.engine_id: s.evidence_class for s in stages},
+        "closed_loop_org_benchmark": closed_loop_summary,
         "merged": False,
         "notes": (
             "Synthetic, mock, and degraded stages never report live_verified=True. "

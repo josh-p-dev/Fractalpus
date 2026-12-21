@@ -6152,6 +6152,47 @@ def cmd_cul_pool(args: argparse.Namespace) -> int:
     return 0 if bool(result.get("ok")) else 1
 
 
+def cmd_cul_dispatch(args: argparse.Namespace) -> int:
+    ctx = _cul_load_context(args)
+    as_json = bool(ctx.get("as_json", False))
+    try:
+        from fractalpus.cul.element_store import ElementStore
+        from fractalpus.cul.hybrid_dispatch import HybridDispatcher, load_fixture_dispatcher
+    except Exception as exc:
+        return _cul_emit_error("dispatch", exc, as_json)
+
+    try:
+        if args.fixture:
+            dispatcher, _fixture = load_fixture_dispatcher(Path(str(args.fixture)))
+        else:
+            store = ElementStore(args.db) if args.db else None
+            dispatcher = HybridDispatcher(element_store=store)
+
+        receipt = dispatcher.dispatch(
+            tab=str(args.tab),
+            target=str(args.target),
+            origin=str(args.origin),
+            force_vision=bool(args.force_vision),
+            occluded=bool(args.occluded),
+            canvas=bool(args.canvas),
+            unlabelled=bool(args.unlabelled),
+        )
+    except Exception as exc:
+        return _cul_emit_error("dispatch", exc, as_json)
+
+    payload = receipt.to_dict()
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(
+            f"dispatch tab={receipt.tab} target={receipt.target} "
+            f"route={receipt.route_taken} ok={receipt.ok} "
+            f"focus_theft={receipt.focus_theft_events} "
+            f"vlm_reduction_pct={receipt.vlm_token_reduction_pct}"
+        )
+    return 0 if receipt.ok else 1
+
+
 def cmd_dogfood_run(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     repo_root = (
@@ -7211,6 +7252,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_cul_pool.add_argument("--tasks", required=True, help="JSON array string or path to a JSON file of task objects.")
     p_cul_pool.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
     p_cul_pool.set_defaults(func=cmd_cul_pool)
+
+    p_cul_dispatch = cul_sub.add_parser(
+        "dispatch",
+        help="Dispatch a UI action via hybrid A11y -> CDP -> UIA -> Jev dirty-tile fallback.",
+    )
+    _add_cul_common_args(p_cul_dispatch, suppress_defaults=True)
+    p_cul_dispatch.add_argument("--tab", required=True, help="Target tab identifier.")
+    p_cul_dispatch.add_argument("--target", required=True, help="Target selector (e.g. role:name).")
+    p_cul_dispatch.add_argument("--origin", default="http://127.0.0.1", help="Allowed origin URL.")
+    p_cul_dispatch.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
+    p_cul_dispatch.add_argument("--fixture", default=None, help="Optional offline JSON fixture path.")
+    p_cul_dispatch.add_argument("--force-vision", action="store_true", help="Force Jev dirty-tile vision fallback.")
+    p_cul_dispatch.add_argument("--occluded", action="store_true", help="Signal that the target is occluded.")
+    p_cul_dispatch.add_argument("--canvas", action="store_true", help="Signal that the target is inside a canvas.")
+    p_cul_dispatch.add_argument("--unlabelled", action="store_true", help="Signal that the target is unlabelled.")
+    p_cul_dispatch.set_defaults(func=cmd_cul_dispatch)
 
     p_cul_cockpit_qa = cul_sub.add_parser(
         "cockpit-qa",

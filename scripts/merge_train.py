@@ -48,10 +48,19 @@ _se_spec.loader.exec_module(_se_mod)
 _emit_summary = _se_mod.emit_summary
 
 def _load_train_autopilot():
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    return importlib.import_module("fractalpus.train_autopilot")
+    existing = sys.modules.get("fractalpus.train_autopilot")
+    if existing is not None:
+        return existing
+    try:
+        return importlib.import_module("fractalpus.train_autopilot")
+    except ImportError:
+        mod_path = Path(__file__).resolve().parent.parent / "fractalpus" / "train_autopilot.py"
+        spec = _importlib_util.spec_from_file_location("fractalpus.train_autopilot", mod_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load fractalpus.train_autopilot from {mod_path}")
+        mod = _importlib_util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
 
 # High-risk security and orchestration paths requiring adversarial review under --risk-gate.
 HIGH_RISK_EXACT_FILES: frozenset[str] = frozenset({
@@ -1223,10 +1232,14 @@ def _resolve_impacted_test_cmd(
     ):
         return ""
     try:
-        scripts_dir = str(Path(__file__).resolve().parent)
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-        ci_router = importlib.import_module("ci_router")
+        ci_router = sys.modules.get("ci_router")
+        if ci_router is None:
+            ci_router_path = Path(__file__).resolve().parent / "ci_router.py"
+            spec = _importlib_util.spec_from_file_location("ci_router", ci_router_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Unable to load ci_router from {ci_router_path}")
+            ci_router = _importlib_util.module_from_spec(spec)
+            spec.loader.exec_module(ci_router)
         result = ci_router.select_impacted_tests(wt_path, list(touched_files))
         if isinstance(result, dict) and not result.get("full_matrix_required"):
             raw_targets = result.get("pytest_targets") or []

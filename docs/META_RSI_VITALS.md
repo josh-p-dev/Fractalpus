@@ -94,6 +94,7 @@ To prevent Goodharting metrics with duplicate `DONE.json` writes for one goal, `
 | `observer` | `TELEMETRY_UNKNOWN` | `warning` | Yes | Upstream observer heartbeat/metadata is missing or stale. |
 | `showcase_sync` | `SHOWCASE_STALE` | `advisory` | Only with `--strict-advisory` | Skipped when `fast_local_only=True`, no `README.md`, or not a git repo. Otherwise warns when `>= 3` `feat`/`fix` commits landed since `README.md` or `assets/*.svg` was last modified. |
 | `backlog_queue` | `BACKLOG_STARVED` | `advisory` | Only with `--strict-advisory` | Strictly local/cached (no network). When `github.repo` is configured and `.ops/board_cache.json` or `.ops/backlog_state.json` reports `ready_count < min_ready`. |
+| `registry_worktree_hygiene` | `REGISTRY_WORKTREE_HYGIENE` | `advisory` | Only with `--strict-advisory` | Fail-open, stdlib-only check via `check_registry_worktree_hygiene(repo_root, *, max_stale_age_s=86400.0, now_ts=None, fast_local_only=False)`. Flags corrupt/stale `.ops/*registry*.json` entries and (when `fast_local_only=False`) orphaned/prunable git worktrees; never raises on missing dirs, corrupt JSON, or git failures. |
 
 ## Evidence Maturity Ladder
 

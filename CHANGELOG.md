@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-20
+
+Minor release shipping all 5 Wave 23 FOOM PRs (`#654`, `#655`, `#657`, `#658`, `#659`) and the wheel namespace isolation fix (`#670`) with `70/70 WIRED_LIVE, 0 P0` Borax parity.
+
+### Added
+- **Wave 23-A (`#655`):** Zero-Touch Autonomous Release Train (`release/vX.Y.Z`, `SHA256SUMS.txt` + SLSA provenance).
+- **Wave 23-B (`#657`):** Live Web Cockpit v2 + Cold Polyglot Onboarding.
+- **Wave 23-C (`#658`):** 2nd-Order Meta-RSI Loop + Calibrated Mega-Epic M + Anchored `CoevolutionForge`.
+- **Wave 23-D (`#659`):** CUL v2 Visual PR Verification Gate.
+- **Wave 23-E (`#654`):** Multi-Human Co-Swarming (`fractalpus team`).
+
+### Fixed
+- **Wheel Namespace Isolation Fix (`#670`):** Added `_plugin_root` `sys.path` guard to prevent namespace collisions across wheel installs.
+
+### Honesty Ladder (`v1.13.0`)
+- **`Mega-Epic M #360`:** honestly `MEASURED_BENEFIT` (`unit_verified`).
+- **`AnchoredCoevolutionForge`:** honestly `INCONCLUSIVE` (`killed_drift_alarm`).
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `1.12.0` to `1.13.0`.
+
 ## [1.12.0] - 2026-12-20
 
 Minor release shipping Wave 21-A/B/C/D/E and Wave 22-A/B/C/D/V1/V2/V3/S/R/F with `65/65 WIRED_LIVE` and `0 P0 / 0 P1` Borax parity.

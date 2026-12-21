@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import contextmanager
 import hashlib
+import importlib.util
 import inspect
 import json
 import os
@@ -28,8 +29,26 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+
+def _load_script_module(module_name: str, directory: Path | None = None) -> Any:
+    """Load a module from `_SCRIPTS_DIR` (or `directory`) without mutating `sys.path`."""
+    cached = sys.modules.get(module_name)
+    if cached is not None:
+        return cached
+    target_dir = directory if directory is not None else _SCRIPTS_DIR
+    module_path = target_dir / f"{module_name}.py"
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load {module_name} from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+    return module
 
 _EDIT_TOOL_NAMES: frozenset[str] = frozenset({
     "write_file",
@@ -116,7 +135,7 @@ def build_done_message(done_path: Path, done_data: dict[str, Any]) -> str:
 
 
 def _default_notify(parent_cid: str, message: str) -> dict[str, Any]:
-    import org_bus  # noqa: PLC0415
+    org_bus = _load_script_module("org_bus")
 
     fn = org_bus.send_conversation_message
     try:
@@ -221,7 +240,7 @@ def _find_config_repo_root(done_path: Path) -> Path:
 
 def _resolve_plugin_root() -> Path:
     try:
-        import config_loader  # noqa: PLC0415
+        config_loader = _load_script_module("config_loader")
 
         fn = getattr(config_loader, "resolve_plugin_root", None)
         if callable(fn):
@@ -420,7 +439,7 @@ def _maybe_audit_done_receipt(
                     return
 
             try:
-                import jev_gates  # noqa: PLC0415
+                jev_gates = _load_script_module("jev_gates")
 
                 audit_fn = getattr(jev_gates, "audit_done_receipt", None)
                 if not callable(audit_fn):
@@ -435,7 +454,7 @@ def _maybe_audit_done_receipt(
                 eligible_entry: Any = None
                 org_vitals_mod: Any = None
                 try:
-                    import org_vitals as _ov  # noqa: PLC0415
+                    _ov = _load_script_module("org_vitals")
 
                     org_vitals_mod = _ov
                     rec_eligible = getattr(org_vitals_mod, "record_eligible_event", None)
@@ -511,7 +530,7 @@ def _maybe_audit_done_receipt(
                         )
                     try:
                         if org_vitals_mod is None:
-                            import org_vitals as org_vitals_mod  # noqa: PLC0415
+                            org_vitals_mod = _load_script_module("org_vitals")
                         witness_fn = getattr(org_vitals_mod, "record_witnessed_event", None)
                         if callable(witness_fn):
                             witness_fn(
@@ -570,10 +589,10 @@ def _dispatch_optional_tool_output_filter(payload: dict[str, Any]) -> dict[str, 
     if not filter_path.is_file():
         return None
     try:
-        hooks_dir = str(filter_path.parent)
-        if hooks_dir not in sys.path:
-            sys.path.insert(0, hooks_dir)
-        import tool_output_spooled_filter  # type: ignore[import-not-found]  # noqa: PLC0415
+        tool_output_spooled_filter = _load_script_module(
+            "tool_output_spooled_filter",
+            directory=filter_path.parent,
+        )
 
         handler = getattr(tool_output_spooled_filter, "handle_post_tool_use", None)
         if callable(handler):

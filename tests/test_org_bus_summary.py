@@ -25,6 +25,7 @@ def _status_args(
     *,
     summary: bool = False,
     include_retired: bool = False,
+    only_active: bool = False,
     fmt: str = "json",
 ) -> argparse.Namespace:
     return argparse.Namespace(
@@ -38,6 +39,7 @@ def _status_args(
         repo_root=str(manifest_path.parent),
         max_age_hours=24.0,
         include_retired=include_retired,
+        only_active=only_active,
         all=False,
     )
 
@@ -168,3 +170,39 @@ def test_status_parser_format_flag(tmp_path: pathlib.Path, capsys, monkeypatch):
     json_rows = json.loads(capsys.readouterr().out)
     assert isinstance(json_rows, list)
     assert json_rows[0]["slot"] == "l1_a"
+
+
+def test_status_only_active_json_and_table(tmp_path: pathlib.Path, capsys, monkeypatch):
+    manifest_path = _make_manifest(
+        tmp_path,
+        [
+            {"slot": "l1_active", "conversation_id": "cid-active", "level": "L1", "status": "RUNNING"},
+            {"slot": "l2_retired", "conversation_id": "cid-retired", "level": "L2", "status": "DONE", "retired": True},
+            {"slot": "l2_archived", "conversation_id": "cid-archived", "level": "L2", "status": "DONE", "archived": True},
+        ],
+    )
+
+    # Default omitted --only-active preserves --include-retired behavior
+    rc_default = org_bus.cmd_status(_status_args(manifest_path, include_retired=True))
+    assert rc_default == 0
+    default_rows = json.loads(capsys.readouterr().out)
+    assert [r["slot"] for r in default_rows] == ["l1_active", "l2_retired", "l2_archived"]
+
+    # JSON mode with --only-active hides retired/archived entries (even with --include-retired)
+    rc_json = org_bus.cmd_status(_status_args(manifest_path, include_retired=True, only_active=True))
+    assert rc_json == 0
+    json_rows = json.loads(capsys.readouterr().out)
+    assert [r["slot"] for r in json_rows] == ["l1_active"]
+
+    # Table mode via CLI parser with --only-active hides retired/archived rows
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["org_bus.py", "status", "--manifest", str(manifest_path), "--format", "table", "--include-retired", "--only-active"],
+    )
+    rc_table = org_bus.main()
+    assert rc_table == 0
+    table_out = capsys.readouterr().out
+    assert "l1_active" in table_out
+    assert "l2_retired" not in table_out
+    assert "l2_archived" not in table_out

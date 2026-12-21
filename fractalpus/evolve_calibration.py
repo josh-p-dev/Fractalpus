@@ -31,7 +31,10 @@ __all__ = [
     "OutcomeLabel",
     "SymmetricEProcess",
     "ThresholdUpdateResult",
+    "check_saturation_confidence",
     "evaluate_paired_eprocess",
+    "fit_bradley_terry_elo",
+    "fit_irt_2pl",
 ]
 
 _ISO_UTC_RE = re.compile(
@@ -493,4 +496,270 @@ def evaluate_paired_eprocess(
         ties=proc.ties,
         effect_size=effect_size,
         ci_95=ci_95,
+    )
+
+
+def _sigmoid(x: float) -> float:
+    """Numerically stable logistic sigmoid."""
+    if x >= 0.0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
+@dataclass(frozen=True)
+class IRT2PLResult:
+    """Result of fitting a 2-parameter logistic Item Response Theory model."""
+
+    arm_abilities: dict[str, float]
+    suite_difficulties: dict[str, float]
+    suite_discriminations: dict[str, float]
+    converged: bool
+    iterations: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize IRT 2PL result to a JSON-compatible dictionary."""
+        return {
+            "arm_abilities": dict(self.arm_abilities),
+            "suite_difficulties": dict(self.suite_difficulties),
+            "suite_discriminations": dict(self.suite_discriminations),
+            "converged": self.converged,
+            "iterations": self.iterations,
+        }
+
+
+def fit_irt_2pl(
+    observations: Sequence[tuple[str, str, float | int | bool]]
+    | Mapping[str, Mapping[str, float | int | bool]],
+    *,
+    max_iter: int = 200,
+    tol: float = 1e-6,
+    lr: float = 0.05,
+    l2_reg: float = 1e-2,
+    min_discrimination: float = 0.1,
+    max_discrimination: float = 5.0,
+) -> IRT2PLResult:
+    """Fit a 2-parameter logistic IRT model using regularized gradient ascent.
+
+    Models P(y_ij = 1 | theta_i, a_j, b_j) = sigmoid(a_j * (theta_i - b_j)).
+    """
+    records: list[tuple[str, str, float]] = []
+    if isinstance(observations, Mapping):
+        for arm_id, suites in observations.items():
+            for suite_id, outcome in suites.items():
+                records.append((str(arm_id), str(suite_id), float(outcome)))
+    else:
+        for arm_id, suite_id, outcome in observations:
+            records.append((str(arm_id), str(suite_id), float(outcome)))
+
+    if not records:
+        return IRT2PLResult(
+            arm_abilities={},
+            suite_difficulties={},
+            suite_discriminations={},
+            converged=True,
+            iterations=0,
+        )
+
+    arms = sorted({arm for arm, _, _ in records})
+    suites = sorted({suite for _, suite, _ in records})
+    theta: dict[str, float] = {arm: 0.0 for arm in arms}
+    b: dict[str, float] = {suite: 0.0 for suite in suites}
+    a: dict[str, float] = {suite: 1.0 for suite in suites}
+
+    converged = False
+    iterations = 0
+    for it in range(1, max_iter + 1):
+        iterations = it
+        grad_theta: dict[str, float] = {arm: -l2_reg * theta[arm] for arm in arms}
+        grad_b: dict[str, float] = {suite: -l2_reg * b[suite] for suite in suites}
+        grad_a: dict[str, float] = {suite: -l2_reg * (a[suite] - 1.0) for suite in suites}
+
+        for arm, suite, y in records:
+            diff = theta[arm] - b[suite]
+            p = _sigmoid(a[suite] * diff)
+            err = y - p
+            grad_theta[arm] += err * a[suite]
+            grad_b[suite] -= err * a[suite]
+            grad_a[suite] += err * diff
+
+        max_delta = 0.0
+        for arm in arms:
+            delta = lr * grad_theta[arm]
+            theta[arm] += delta
+            max_delta = max(max_delta, abs(delta))
+
+        # Center arm abilities for scale/location identifiability.
+        mean_theta = sum(theta.values()) / len(theta)
+        for arm in arms:
+            theta[arm] -= mean_theta
+
+        for suite in suites:
+            delta_b = lr * grad_b[suite]
+            b[suite] += delta_b
+            max_delta = max(max_delta, abs(delta_b))
+
+            new_a = min(max_discrimination, max(min_discrimination, a[suite] + lr * grad_a[suite]))
+            max_delta = max(max_delta, abs(new_a - a[suite]))
+            a[suite] = new_a
+
+        if max_delta < tol:
+            converged = True
+            break
+
+    return IRT2PLResult(
+        arm_abilities=theta,
+        suite_difficulties=b,
+        suite_discriminations=a,
+        converged=converged,
+        iterations=iterations,
+    )
+
+
+@dataclass(frozen=True)
+class BradleyTerryEloResult:
+    """Result of Bradley-Terry / Elo rating estimation from pairwise outcomes."""
+
+    ratings: dict[str, float]
+    abilities: dict[str, float]
+    converged: bool
+    iterations: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize Bradley-Terry / Elo result to a JSON-compatible dictionary."""
+        return {
+            "ratings": dict(self.ratings),
+            "abilities": dict(self.abilities),
+            "converged": self.converged,
+            "iterations": self.iterations,
+        }
+
+
+def fit_bradley_terry_elo(
+    outcomes: Sequence[tuple[str, str] | tuple[str, str, float]],
+    *,
+    base_elo: float = 1500.0,
+    scale: float = 400.0,
+    max_iter: int = 200,
+    tol: float = 1e-6,
+    lr: float = 0.1,
+    l2_reg: float = 1e-4,
+) -> BradleyTerryEloResult:
+    """Estimate Bradley-Terry abilities and Elo ratings from pairwise outcomes.
+
+    Each outcome may be ``(winner, loser)`` or ``(arm_a, arm_b, score_a)`` where
+    ``score_a`` is in ``[0.0, 1.0]`` (1.0 = A wins, 0.5 = tie, 0.0 = B wins).
+    """
+    pairs: list[tuple[str, str, float]] = []
+    for item in outcomes:
+        if len(item) == 2:
+            pairs.append((str(item[0]), str(item[1]), 1.0))
+        elif len(item) == 3:
+            pairs.append((str(item[0]), str(item[1]), float(item[2])))
+        else:
+            raise ValueError(f"Expected 2-tuple or 3-tuple outcome, got length {len(item)}.")
+
+    if not pairs:
+        return BradleyTerryEloResult(
+            ratings={},
+            abilities={},
+            converged=True,
+            iterations=0,
+        )
+
+    arms = sorted({a for a, _, _ in pairs} | {b for _, b, _ in pairs})
+    beta: dict[str, float] = {arm: 0.0 for arm in arms}
+
+    step_lr = min(lr, 1.0 / len(pairs))
+    converged = False
+    iterations = 0
+    for it in range(1, max_iter + 1):
+        iterations = it
+        grad: dict[str, float] = {arm: -l2_reg * beta[arm] for arm in arms}
+        for arm_a, arm_b, score_a in pairs:
+            p_a = _sigmoid(beta[arm_a] - beta[arm_b])
+            err = score_a - p_a
+            grad[arm_a] += err
+            grad[arm_b] -= err
+
+        max_delta = 0.0
+        for arm in arms:
+            delta = step_lr * grad[arm]
+            beta[arm] += delta
+            max_delta = max(max_delta, abs(delta))
+
+        mean_beta = sum(beta.values()) / len(beta)
+        for arm in arms:
+            beta[arm] -= mean_beta
+
+        if max_delta < tol:
+            converged = True
+            break
+
+    elo_factor = scale / math.log(10.0)
+    ratings = {arm: base_elo + elo_factor * val for arm, val in beta.items()}
+    return BradleyTerryEloResult(
+        ratings=ratings,
+        abilities=beta,
+        converged=converged,
+        iterations=iterations,
+    )
+
+
+@dataclass(frozen=True)
+class SaturationCheckResult:
+    """Result of Wilson-bound and discrimination saturation check."""
+
+    saturated: bool
+    point_rate: float
+    wilson_lower: float
+    wilson_upper: float
+    rate_saturated: bool
+    discrimination_saturated: bool
+    total: int
+    wins: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize saturation check result to a JSON-compatible dictionary."""
+        return {
+            "saturated": self.saturated,
+            "point_rate": self.point_rate,
+            "wilson_lower": self.wilson_lower,
+            "wilson_upper": self.wilson_upper,
+            "rate_saturated": self.rate_saturated,
+            "discrimination_saturated": self.discrimination_saturated,
+            "total": self.total,
+            "wins": self.wins,
+        }
+
+
+def check_saturation_confidence(
+    wins: int,
+    total: int,
+    *,
+    threshold: float = 0.90,
+    discrimination: float | None = None,
+    min_discrimination: float = 0.25,
+) -> SaturationCheckResult:
+    """Check suite saturation via 95% Wilson lower bound, point rate, and discrimination."""
+    if total < 0 or wins < 0 or wins > total:
+        raise ValueError(f"Invalid wins/total counts: wins={wins}, total={total}")
+
+    point_rate = (wins / total) if total > 0 else 0.0
+    wilson_lower, wilson_upper = _wilson_ci_95(wins, total - wins)
+    rate_saturated = total > 0 and wilson_lower >= threshold
+    discrimination_saturated = (
+        discrimination is not None and discrimination < min_discrimination
+    )
+    saturated = rate_saturated or discrimination_saturated
+    return SaturationCheckResult(
+        saturated=saturated,
+        point_rate=point_rate,
+        wilson_lower=wilson_lower,
+        wilson_upper=wilson_upper,
+        rate_saturated=rate_saturated,
+        discrimination_saturated=discrimination_saturated,
+        total=total,
+        wins=wins,
     )

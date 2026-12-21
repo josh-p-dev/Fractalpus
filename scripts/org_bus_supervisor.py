@@ -43,11 +43,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from fractalpus.bus_parallel import parallel_map_rpc, parallel_retire_tree
-
-_REPO_ROOT_DIR = str(pathlib.Path(__file__).resolve().parent.parent)
-if _REPO_ROOT_DIR not in sys.path:
+_REPO_ROOT_PATH = pathlib.Path(__file__).resolve().parent.parent
+_REPO_ROOT_DIR = str(_REPO_ROOT_PATH)
+if (_REPO_ROOT_PATH / "fractalpus" / "__init__.py").is_file() and _REPO_ROOT_DIR not in sys.path:
     sys.path.insert(0, _REPO_ROOT_DIR)
+
+from fractalpus.bus_parallel import parallel_map_rpc, parallel_retire_tree
 
 from fractalpus.bus_contract import OrgPhysicsContract, OrgRuntimeBounds
 from fractalpus.evolve_calibration import (

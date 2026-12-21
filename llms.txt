@@ -1,4 +1,4 @@
-# Fractalpus (`1.12.0`)
+# Fractalpus (`1.13.0`)
 
 > **Stop babysitting one rambling AI chat.** Fractalpus turns any repo into a self-organizing coding team with clear ownership, automatic context recovery, built-in safety rails, and real PR receipts — so vibe coders and coding agents ship bigger changes without stepping on each other's files.
 >
@@ -7,8 +7,8 @@
 ## Quickstart (Native `fractalpus` CLI)
 
 ```bash
-# Pinned v1.12.0 release wheel (recommended one-liner)
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.12.0/fractalpus-1.12.0-py3-none-any.whl
+# Pinned v1.13.0 release wheel (recommended one-liner)
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.13.0/fractalpus-1.13.0-py3-none-any.whl
 # Or track main directly:
 # pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -62,7 +62,7 @@ fractalpus upgrade --all-repos
 - `fractalpus preset`: list/apply `balanced`, `frontier-heavy`, `budget-fast` (`--list`, `--repo`, `--config`)
 - `fractalpus profile`: `[--ledger <path>] [--json]` — inspect cognitive trace profiler ledger and spend summaries
 - `fractalpus script`: `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` — record, compile, run, list, inspect, heal, rollback, and stat SmartScripts
-- `fractalpus status`: report version `1.12.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
+- `fractalpus status`: report version `1.13.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
 - `fractalpus team`: `join`, `lease`, `renew`, `release`, `status`, `branch` — multi-human co-swarm coordination via GitHub-native TTL leases, monotonic fencing tokens, `.ops/fractalpus.local.json` gitignore firewall, and `swarm/<handle>/<slug>` branches (see `docs/W23E_MULTI_HUMAN_COSWARM.md`)
 - `fractalpus tablets`: `[--registry-dir <dir>] [--json]` — inspect `FederatedRegistry` tablets and bundle hygiene
 - `fractalpus top`: live supervisor and org-bus dashboard backed by `org_bus_supervisor.py`
@@ -106,6 +106,7 @@ Friction is a gift. Hone autonomic reflex. Improve through the work. Channel the
 
 ## Control Plane & Release Evolution (`fractalpus.config.json`)
 
+- **Shipped in `1.13.0`:** Wave 23 FOOM PRs (`#654`, `#655`, `#657`, `#658`, `#659`) and wheel namespace isolation fix (`#670`).
 - **Shipped in `1.12.0`:** Wave 21 & Wave 22 hardening and convergence (`65/65 WIRED_LIVE`, `0 P0 / 0 P1`).
 - **Shipped in `1.11.0` ("The Adaptive Organism"):**
   - **Experiment Scientist (`fractalpus.experiment_scientist`):** Pre-registered, paired randomized blind evaluation (`PreRegisteredHypothesis`, `ExperimentScientist`, `ExperimentReceipt`) using anytime-valid `SymmetricEProcess` betting martingales (`docs/EXPERIMENT-SCIENTIST.md`).

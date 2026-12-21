@@ -27,6 +27,7 @@ from fractalpus.evolve_engine import (
     ShadowTrialReceipt,
     promote_winner,
 )
+from fractalpus.frontier_arena_v2 import FrontierArenaV2
 from fractalpus.rsi.telemetry_miner import SanitizedTraceRecord, TelemetryMiner, TraceBundle
 
 VALID_VERDICTS = frozenset({"PROMOTE", "REJECT", "INCONCLUSIVE"})
@@ -293,6 +294,14 @@ class ExperimentScientist:
         limit = min(len(base_seq), len(cand_seq))
         return list(zip(base_seq[:limit], cand_seq[:limit]))
 
+    def check_arena_non_ceiling(
+        self,
+        arena: FrontierArenaV2,
+        suite_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Check FrontierArenaV2 non-ceiling gate for a suite or all active suites."""
+        return arena.check_non_ceiling(suite_id=suite_id)
+
     def evaluate_paired_blind(
         self,
         hypothesis: PreRegisteredHypothesis,
@@ -303,8 +312,17 @@ class ExperimentScientist:
         blind_assignments: bool = True,
         notes: str = "",
         evaluated_utc: str | None = None,
+        arena: FrontierArenaV2 | None = None,
+        suite_id: str | None = None,
     ) -> ExperimentReceipt:
         """Run deterministic paired randomized blind evaluation and return an ExperimentReceipt."""
+        ceiling_saturated = False
+        if arena is not None:
+            gate = self.check_arena_non_ceiling(arena, suite_id=suite_id)
+            if not gate.get("non_ceiling_ok", True):
+                ceiling_saturated = True
+                ceiling_flag = f"CEILING_SATURATED(suite_id={suite_id or 'all'})"
+                notes = f"{notes}; {ceiling_flag}" if notes else ceiling_flag
         score_fn = scorer or _default_score
         pairs = self._pair_items(baseline, candidate)
 
@@ -344,6 +362,9 @@ class ExperimentScientist:
             trajectory.append(proc.promotion_e_value)
 
         verdict_obj = evaluate_paired_eprocess(outcomes, alpha=hypothesis.alpha, p1=hypothesis.p1)
+        verdict = verdict_obj.verdict
+        if ceiling_saturated and verdict == "PROMOTE":
+            verdict = "INCONCLUSIVE"
 
         return ExperimentReceipt(
             hypothesis_id=hypothesis.hypothesis_id,
@@ -361,7 +382,7 @@ class ExperimentScientist:
             p_anytime=verdict_obj.p_anytime,
             effect_size=verdict_obj.effect_size,
             ci_95=verdict_obj.ci_95,
-            verdict=verdict_obj.verdict,
+            verdict=verdict,
             notes=notes,
         )
 

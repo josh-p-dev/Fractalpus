@@ -29,16 +29,21 @@ import time
 from typing import Any, Literal
 
 
-def _load_sibling_module(name: str, filename: str | None = None) -> Any:
-    """Load a sibling module from ``scripts/`` without mutating ``sys.path``."""
-    target = Path(__file__).resolve().parent / (filename or f"{name}.py")
-    spec = importlib.util.spec_from_file_location(name, target)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Unable to load {name} from {target}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault(name, mod)
-    spec.loader.exec_module(mod)
-    return mod
+try:
+    from scripts._sibling_loader import (
+        load_sibling_module as _load_sibling_module,
+        try_load_sibling_module as _try_load_sibling_module,
+    )
+except ImportError:  # pragma: no cover - script-mode import fallback
+    _loader_target = Path(__file__).resolve().parent / "_sibling_loader.py"
+    _loader_spec = importlib.util.spec_from_file_location("_sibling_loader", _loader_target)
+    if _loader_spec is None or _loader_spec.loader is None:
+        raise ImportError(f"Unable to load _sibling_loader from {_loader_target}")
+    _loader_mod = importlib.util.module_from_spec(_loader_spec)
+    sys.modules.setdefault("_sibling_loader", _loader_mod)
+    _loader_spec.loader.exec_module(_loader_mod)
+    _load_sibling_module = _loader_mod.load_sibling_module
+    _try_load_sibling_module = _loader_mod.try_load_sibling_module
 
 
 try:
@@ -54,10 +59,7 @@ except ImportError:  # pragma: no cover - script-mode import fallback
 try:
     from scripts import config_loader as _config_loader
 except ImportError:  # pragma: no cover - optional in standalone environments
-    try:
-        _config_loader = _load_sibling_module("config_loader")  # type: ignore[assignment]
-    except Exception:
-        _config_loader = None  # type: ignore[assignment]
+    _config_loader = _try_load_sibling_module("config_loader")  # type: ignore[assignment]
 
 try:
     from scripts.summary_emitter import emit_summary as _emit_summary

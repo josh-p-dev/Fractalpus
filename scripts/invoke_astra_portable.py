@@ -34,45 +34,27 @@ _THIS_DIR = Path(__file__).resolve().parent
 _DEFAULT_POLICY_ROOT = _THIS_DIR.parent
 
 
-def _load_sibling_module(name: str):
-    """Import a sibling module in scripts/ without mutating sys.path."""
-    for mod_name in (name, f"scripts.{name}"):
-        if mod_name in sys.modules:
-            mod = sys.modules[mod_name]
-            sys.modules.setdefault(name, mod)
-            sys.modules.setdefault(f"scripts.{name}", mod)
-            return mod
-    for mod_name in (name, f"scripts.{name}"):
-        try:
-            mod = __import__(mod_name, fromlist=["*"])
-            sys.modules.setdefault(name, mod)
-            sys.modules.setdefault(f"scripts.{name}", mod)
-            return mod
-        except ImportError:
-            pass
-    path = _THIS_DIR / f"{name}.py"
-    spec = _importlib_util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Unable to load {name} from {path}")
-    mod = _importlib_util.module_from_spec(spec)
-    sys.modules[name] = mod
-    sys.modules.setdefault(f"scripts.{name}", mod)
-    spec.loader.exec_module(mod)
-    return mod
+try:
+    from scripts._sibling_loader import (
+        load_sibling_module as _load_sibling_module,
+        try_load_sibling_module as _try_load_sibling_module,
+    )
+except ImportError:  # pragma: no cover - script-mode import fallback
+    _loader_spec = _importlib_util.spec_from_file_location("_sibling_loader", _THIS_DIR / "_sibling_loader.py")
+    if _loader_spec is None or _loader_spec.loader is None:
+        raise ImportError(f"Unable to load _sibling_loader from {_THIS_DIR}")
+    _loader_mod = _importlib_util.module_from_spec(_loader_spec)
+    sys.modules.setdefault("_sibling_loader", _loader_mod)
+    _loader_spec.loader.exec_module(_loader_mod)
+    _load_sibling_module = _loader_mod.load_sibling_module
+    _try_load_sibling_module = _loader_mod.try_load_sibling_module
 
 
 config_loader = _load_sibling_module("config_loader")
 _emit_summary = _load_sibling_module("summary_emitter").emit_summary
 
-try:
-    pcp_engine = _load_sibling_module("pcp_engine")
-except Exception:  # pragma: no cover
-    pcp_engine = None  # type: ignore[assignment]
-
-try:
-    jev_gates = _load_sibling_module("jev_gates")
-except Exception:  # pragma: no cover
-    jev_gates = None  # type: ignore[assignment]
+pcp_engine = _try_load_sibling_module("pcp_engine")
+jev_gates = _try_load_sibling_module("jev_gates")
 
 DEFAULT_MODEL = config_loader.resolve_model("peer_sniper", cwd=_DEFAULT_POLICY_ROOT)
 DEFAULT_EFFORT = str(

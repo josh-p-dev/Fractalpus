@@ -1274,6 +1274,13 @@ def cmd_init(args: argparse.Namespace) -> int:
         artifact_dir=args.artifact_dir,
         strict_index=True,
     )
+    if getattr(args, "summary", False):
+        slot_disp = card["slot"] or "none"
+        print(
+            f"[pcp_engine] cmd=init level={card['level']} role={card['role']} "
+            f"slot={slot_disp} written={len(written)} pins={len(card['custom_pins'])}"
+        )
+        return 0
     print(json.dumps({"card": card, "written_paths": [str(p) for p in written]}, indent=2))
     return 0
 
@@ -1316,6 +1323,11 @@ def cmd_pin(args: argparse.Namespace) -> int:
         artifact_dir=args.artifact_dir,
         ws_root=ws,
     )
+    if getattr(args, "summary", False):
+        print(
+            f"[pcp_engine] cmd=pin source={source} pins={len(pins)} saved={saved.name}"
+        )
+        return 0
     print(json.dumps({"saved_to": str(saved), "previous_source": source, "custom_pins": pins}, indent=2))
     return 0
 
@@ -1347,6 +1359,31 @@ def cmd_render(args: argparse.Namespace) -> int:
         rotation_threshold=args.rotation_threshold,
         output_format="codex" if args.format == "codex" else "markdown",
     )
+    if getattr(args, "summary", False):
+        if args.format == "json":
+            summary_payload = {
+                "cmd": "render",
+                "level": res["level"],
+                "role": res["role"],
+                "slot": res["slot"],
+                "card_source": res["card_source"],
+                "chars": res["chars"],
+                "approx_tokens": res["approx_tokens"],
+                "layers_count": len(res["layers_loaded"]),
+                "truncated": res["truncated"],
+                "rotation_triggered": res["rotation_triggered"],
+                "checkpoint_count": res["checkpoint_count"],
+                "dropped_pins": res["dropped_pins"],
+            }
+            print(json.dumps(summary_payload, separators=(",", ":"), sort_keys=True))
+        else:
+            print(
+                f"[pcp_engine] cmd=render level={res['level']} role={res['role']} "
+                f"slot={res['slot']} chars={res['chars']} tokens={res['approx_tokens']} "
+                f"layers={len(res['layers_loaded'])} truncated={res['truncated']} "
+                f"rotation={res['rotation_triggered']}"
+            )
+        return 0
     if args.format == "json":
         print(json.dumps(res, indent=2))
     else:
@@ -1380,6 +1417,14 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "rotation_threshold": res["rotation_threshold"],
         "custom_pins": card.get("custom_pins", []),
     }
+    if getattr(args, "summary", False):
+        print(
+            f"[pcp_engine] cmd=inspect source={source} level={res['level']} role={res['role']} "
+            f"slot={res['slot']} chars={res['chars']} tokens={res['approx_tokens']} "
+            f"layers={len(res['layers_loaded'])} truncated={res['truncated']} "
+            f"pins={len(card.get('custom_pins', []))}"
+        )
+        return 0
     print(json.dumps(out, indent=2))
     return 0
 
@@ -1512,6 +1557,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--output-card", default="")
     p_init.add_argument("--shifts-dir", default="")
     p_init.add_argument("--artifact-dir", default="")
+    p_init.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
     p_init.set_defaults(func=cmd_init)
 
     p_pin = sub.add_parser("pin", help="Pin or edit dynamic post-compaction breadcrumbs on the active shift card")
@@ -1522,6 +1568,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pin.add_argument("--artifact-dir", default="")
     p_pin.add_argument("--cwd", default="")
     p_pin.add_argument("--card", default="")
+    p_pin.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
     p_pin.set_defaults(func=cmd_pin)
 
     p_render = sub.add_parser("render", help="Compile and print the DRY PCP prompt stack")
@@ -1535,6 +1582,7 @@ def main(argv: list[str] | None = None) -> int:
     p_render.add_argument("--artifact-dir", default="")
     p_render.add_argument("--cwd", default="")
     p_render.add_argument("--card", default="")
+    p_render.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
     p_render.set_defaults(func=cmd_render)
 
     p_insp = sub.add_parser("inspect", help="Inspect resolved shift card, layers, and token budget")
@@ -1543,6 +1591,7 @@ def main(argv: list[str] | None = None) -> int:
     p_insp.add_argument("--artifact-dir", default="")
     p_insp.add_argument("--cwd", default="")
     p_insp.add_argument("--card", default="")
+    p_insp.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
     p_insp.set_defaults(func=cmd_inspect)
 
     args = ap.parse_args(argv)

@@ -3,7 +3,7 @@
 Pure Python 3.10+ standard library, zero external dependencies, cross-OS.
 
 CLI usage:
-    python -B scripts/rsi_metrics.py [--ops-dir PATH] [--format {text,json,md,html} | --json | --markdown] [--out PATH] [--min-samples N]
+    python -B scripts/rsi_metrics.py [--ops-dir PATH] [--format {text,json,md,html} | --json | --markdown] [--summary] [--out PATH] [--min-samples N]
     python -B scripts/rsi_metrics.py --self-test
 
 Exit codes:
@@ -3853,6 +3853,30 @@ def render_html(report: dict[str, Any]) -> str:
 """
 
 
+def _format_compact_summary(report: dict[str, Any]) -> dict[str, Any]:
+    disc = report.get("discovery") or {}
+    ov = report.get("overall") or {}
+    dt = ov.get("depth_telemetry") or {}
+    return {
+        "ops_dir_name": report.get("ops_dir_name"),
+        "generated_utc": report.get("generated_utc"),
+        "unique_conversations": disc.get("unique_conversations", 0),
+        "completed_done_count": ov.get("completed_done_count", 0),
+        "wave_count": len(report.get("waves") or {}),
+        "max_tree_depth": dt.get("max_tree_depth", 0),
+        "l3_utilization_pct": dt.get("l3_utilization_pct"),
+        "verifier_separation_rate": dt.get("verifier_separation_rate"),
+        "cost_per_verified_slice": dt.get("cost_per_verified_slice"),
+        "backfill_coverage_pct": disc.get("backfill_coverage_pct"),
+        "telemetry_coverage_pct": disc.get("telemetry_coverage_pct"),
+        "cycles_detected": dt.get("cycles_detected", 0),
+        "anomalies_count": len(report.get("parent_cid_anomalies") or []),
+        "recommendations_count": len(report.get("recommendations") or []),
+        "mast_failure_bucket_count": len(report.get("mast_failure_buckets") or {}),
+        "role_overrides_count": len((report.get("recommended_role_overrides") or {}).get("role_overrides") or {}),
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Aggregate empirical cross-wave RSI telemetry from Fractalpus ops artifacts."
@@ -3883,6 +3907,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         help="Optional Antigravity brain directory containing <cid>/.system_generated/logs/transcript.jsonl.",
     )
+    parser.add_argument("--summary", action="store_true", help="Emit compact single-line JSON summary of key RSI metrics (<2KB).")
     parser.add_argument("--self-test", action="store_true", help="Run built-in unit self-test and exit.")
     return parser
 
@@ -4006,7 +4031,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: conflicting flags --markdown and --format {chosen_fmt}", file=sys.stderr)
             return 2
 
-    if chosen_fmt == "json":
+    if args.summary:
+        output = json.dumps(_format_compact_summary(report), separators=(",", ":")) + "\n"
+    elif chosen_fmt == "json":
         output = json.dumps(report, indent=2) + "\n"
     elif chosen_fmt == "html":
         output = render_html(report)

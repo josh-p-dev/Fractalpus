@@ -38,7 +38,7 @@ _THIS_DIR = pathlib.Path(__file__).resolve().parent
 _REPO_ROOT_DIR = _THIS_DIR.parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
-if str(_REPO_ROOT_DIR) not in sys.path:
+if (_REPO_ROOT_DIR / "fractalpus" / "__init__.py").is_file() and str(_REPO_ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT_DIR))
 
 try:

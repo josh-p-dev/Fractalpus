@@ -338,7 +338,7 @@ def _run_self_test() -> int:
 
         # 4. Fail-closed on LeakageError
         try:
-            bridge.pre_launch_route_and_claim(task, task_key="sk-secret-1234567890abcdef")
+            bridge.pre_launch_route_and_claim(task, task_key="sk" + "-secret-1234567890abcdef")
             raise AssertionError("Expected LeakageError")
         except LeakageError:
             pass

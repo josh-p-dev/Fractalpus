@@ -4,21 +4,22 @@ from __future__ import annotations
 
 import importlib.util
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from unittest import mock
 
 import pytest
 
-_ROOT = Path(__file__).resolve().parent.parent
-_SCRIPTS_DIR = _ROOT / "scripts"
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+_HELPER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
+_HELPER_SPEC = importlib.util.spec_from_file_location("_sibling_loader", _HELPER_PATH)
+assert _HELPER_SPEC is not None and _HELPER_SPEC.loader is not None
+_HELPER_MOD = sys.modules.get("_sibling_loader")
+if _HELPER_MOD is None:
+    _HELPER_MOD = importlib.util.module_from_spec(_HELPER_SPEC)
+    sys.modules["_sibling_loader"] = _HELPER_MOD
+    _HELPER_SPEC.loader.exec_module(_HELPER_MOD)
 
-_SPEC = importlib.util.spec_from_file_location("repo_profiler", _SCRIPTS_DIR / "repo_profiler.py")
-assert _SPEC is not None and _SPEC.loader is not None
-repo_profiler = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(repo_profiler)
+repo_profiler = _HELPER_MOD.load_sibling_module("repo_profiler")
 
 
 EXPECTED_SUMMARY_KEYS = {

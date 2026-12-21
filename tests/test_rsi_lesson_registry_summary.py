@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
-_MOD_PATH = Path(__file__).resolve().parent.parent / "scripts" / "rsi_lesson_registry.py"
-_SPEC = importlib.util.spec_from_file_location("rsi_lesson_registry", _MOD_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-rlr = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(rlr)
+_HELPER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
+_HELPER_SPEC = importlib.util.spec_from_file_location("_sibling_loader", _HELPER_PATH)
+assert _HELPER_SPEC is not None and _HELPER_SPEC.loader is not None
+_HELPER_MOD = sys.modules.get("_sibling_loader")
+if _HELPER_MOD is None:
+    _HELPER_MOD = importlib.util.module_from_spec(_HELPER_SPEC)
+    sys.modules["_sibling_loader"] = _HELPER_MOD
+    _HELPER_SPEC.loader.exec_module(_HELPER_MOD)
+
+rlr = _HELPER_MOD.load_sibling_module("rsi_lesson_registry")
 
 
 def _write_json(path: Path, data: dict) -> Path:

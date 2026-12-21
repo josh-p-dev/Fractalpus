@@ -10,12 +10,16 @@ from typing import Any
 
 import pytest
 
-_MERGE_TRAIN_PATH = Path(__file__).resolve().parent.parent / "scripts" / "merge_train.py"
-_SPEC = importlib.util.spec_from_file_location("merge_train_ready_only_mod", _MERGE_TRAIN_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-merge_train = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = merge_train
-_SPEC.loader.exec_module(merge_train)
+_HELPER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
+_HELPER_SPEC = importlib.util.spec_from_file_location("_sibling_loader", _HELPER_PATH)
+assert _HELPER_SPEC is not None and _HELPER_SPEC.loader is not None
+_HELPER_MOD = sys.modules.get("_sibling_loader")
+if _HELPER_MOD is None:
+    _HELPER_MOD = importlib.util.module_from_spec(_HELPER_SPEC)
+    sys.modules["_sibling_loader"] = _HELPER_MOD
+    _HELPER_SPEC.loader.exec_module(_HELPER_MOD)
+
+merge_train = _HELPER_MOD.load_sibling_module("merge_train", cache_name="merge_train_ready_only_mod")
 
 
 def _make_fake_ta(

@@ -37,6 +37,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--metadata-json", help="Path to a JSON file containing PR/issue metadata.")
     parser.add_argument("--paths", nargs="+", help="One or more file paths to scan.")
     parser.add_argument("--json", action="store_true", help="Print verdict as formatted JSON.")
+    parser.add_argument("--summary", action="store_true", help="Emit compact single-line JSON summary output.")
     parser.add_argument("--markdown", action="store_true", help="Print verdict as Markdown.")
     parser.add_argument(
         "--quiet",
@@ -134,7 +135,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     verdict = evaluate_verdict(findings, sensitive_paths)
 
-    if args.json:
+    if args.summary:
+        summary = {
+            "verdict": verdict.verdict,
+            "requires_maintainer_signoff": verdict.requires_maintainer_signoff,
+            "requires_security_audit": verdict.requires_security_audit,
+            "finding_count": len(verdict.findings),
+            "sensitive_path_count": len(verdict.sensitive_paths),
+        }
+        print(json.dumps(summary, separators=(",", ":")))
+    elif args.json:
         print(json.dumps(verdict.to_dict(), indent=2))
     elif args.markdown:
         print(verdict.to_markdown())

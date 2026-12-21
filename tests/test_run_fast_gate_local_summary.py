@@ -2,9 +2,27 @@
 
 from __future__ import annotations
 
+import importlib.util
+from pathlib import Path
+import sys
+
 import pytest
 
-from fractalpus import ci_local
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path or sys.path[0] != _REPO_ROOT:
+    sys.path.insert(0, _REPO_ROOT)
+
+_WORKTREE_CI_LOCAL = Path(_REPO_ROOT) / "fractalpus" / "ci_local.py"
+_existing_mod = sys.modules.get("fractalpus.ci_local")
+_existing_file = Path(getattr(_existing_mod, "__file__", "")).resolve() if _existing_mod else None
+if _existing_mod is not None and _existing_file == _WORKTREE_CI_LOCAL.resolve():
+    ci_local = _existing_mod
+else:
+    spec = importlib.util.spec_from_file_location("fractalpus.ci_local", _WORKTREE_CI_LOCAL)
+    assert spec is not None and spec.loader is not None
+    ci_local = importlib.util.module_from_spec(spec)
+    sys.modules["fractalpus.ci_local"] = ci_local
+    spec.loader.exec_module(ci_local)
 
 
 def test_help_includes_summary(capsys: pytest.CaptureFixture[str]) -> None:

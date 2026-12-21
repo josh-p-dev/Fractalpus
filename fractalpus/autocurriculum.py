@@ -760,6 +760,22 @@ class AutocurriculumEngine:
         return verdicts
 
 
+if __name__ != "__main__":
+    from fractalpus.coevolution_forge import (
+        CoevolutionForge,
+        CoevolutionGenerationReceipt,
+        ForgeConfig,
+        ForgeResult,
+    )
+
+
+def run_coevolution_forge(config: Any = None) -> Any:
+    """Run the co-evolutionary solver/verifier forge and return its ForgeResult."""
+    from fractalpus.coevolution_forge import CoevolutionForge
+
+    return CoevolutionForge(config=config).run()
+
+
 def run_self_test() -> dict[str, Any]:
     """Deterministic self-test exercising deduction, abduction, induction, ZPD, and capsules."""
     with tempfile.TemporaryDirectory(prefix="azr_selftest_") as tmpdir:

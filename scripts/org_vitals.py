@@ -1558,14 +1558,24 @@ def _import_sibling_script(name: str) -> Any:
     """Import a sibling script from the same directory, even under ``python -I``."""
     if name in sys.modules:
         return sys.modules[name]
-    script_path = Path(__file__).resolve().parent / f"{name}.py"
+    base_dir = Path(__file__).resolve().parent
+    try:
+        from _sibling_loader import load_sibling_module
+    except ImportError:
+        try:
+            from scripts._sibling_loader import load_sibling_module
+        except ImportError:
+            loader_path = base_dir / "_sibling_loader.py"
+            loader_spec = importlib.util.spec_from_file_location("_sibling_loader", loader_path)
+            if loader_spec is None or loader_spec.loader is None:
+                raise ImportError(f"Cannot load _sibling_loader from {loader_path}")
+            loader_mod = importlib.util.module_from_spec(loader_spec)
+            sys.modules["_sibling_loader"] = loader_mod
+            loader_spec.loader.exec_module(loader_mod)
+            load_sibling_module = loader_mod.load_sibling_module
+    script_path = base_dir / f"{name}.py"
     if script_path.is_file():
-        spec = importlib.util.spec_from_file_location(name, script_path)
-        if spec is not None and spec.loader is not None:
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[name] = module
-            spec.loader.exec_module(module)
-            return module
+        return load_sibling_module(name, base_dir=base_dir)
     return importlib.import_module(name)
 
 

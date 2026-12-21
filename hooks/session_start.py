@@ -15,6 +15,7 @@ Fail-closed, scope-checked, pure Python stdlib:
 from __future__ import annotations
 
 import importlib.metadata
+import importlib.util
 import json
 import os
 import re
@@ -27,14 +28,32 @@ from pathlib import Path
 from typing import Any
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
 
-import config_loader  # noqa: E402
-import pcp_engine  # noqa: E402
+
+def _load_script_module(module_name: str) -> Any:
+    """Load a module from `_SCRIPTS_DIR` without mutating `sys.path`."""
+    cached = sys.modules.get(module_name)
+    if cached is not None:
+        return cached
+    module_path = _SCRIPTS_DIR / f"{module_name}.py"
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load {module_name} from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+    return module
+
+
+config_loader = _load_script_module("config_loader")
+pcp_engine = _load_script_module("pcp_engine")
 
 try:
-    import org_vitals  # noqa: E402
+    org_vitals = _load_script_module("org_vitals")
 except Exception:  # noqa: BLE001
     org_vitals = None  # type: ignore[assignment]
 
@@ -623,7 +642,7 @@ def _refresh_mega_epics_from_gh(
         "--json", "number,title,updatedAt,labels",
     ]
     try:
-        import gh_board  # noqa: E402
+        gh_board = _load_script_module("gh_board")
 
         raw_stdout = gh_board.run_gh(args)
     except Exception:  # noqa: BLE001

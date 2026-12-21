@@ -25,40 +25,35 @@ import tempfile
 from typing import Any, Callable
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
 _SCRIPTS_DIR = _REPO_ROOT / "scripts"
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
 
-try:
-    from scripts import jev_tile_search
-except ImportError:
-    import jev_tile_search  # type: ignore[no-redef]
 
-try:
-    from scripts import jev_adapter
-except ImportError:
+def _load_script_module(module_name: str, *, required: bool = False):
     try:
-        import jev_adapter  # type: ignore[no-redef]
+        return __import__(f"scripts.{module_name}", fromlist=[module_name])
     except ImportError:
-        jev_adapter = None  # type: ignore[assignment]
+        pass
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    import importlib.util
 
-try:
-    from scripts import config_loader
-except ImportError:
-    try:
-        import config_loader  # type: ignore[no-redef]
-    except ImportError:
-        config_loader = None  # type: ignore[assignment]
+    candidate = _SCRIPTS_DIR / f"{module_name}.py"
+    if candidate.is_file():
+        spec = importlib.util.spec_from_file_location(module_name, candidate)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+    if required:
+        raise ImportError(f"Could not locate {module_name}.py in {_SCRIPTS_DIR}")
+    return None
 
-try:
-    from scripts import org_vitals
-except ImportError:
-    try:
-        import org_vitals  # type: ignore[no-redef]
-    except ImportError:
-        org_vitals = None  # type: ignore[assignment]
+
+jev_tile_search = _load_script_module("jev_tile_search", required=True)
+jev_adapter = _load_script_module("jev_adapter")
+config_loader = _load_script_module("config_loader")
+org_vitals = _load_script_module("org_vitals")
 
 DEFAULT_THRESHOLD_BYTES = 4096
 DEFAULT_SPOOL_DIR = Path(".ops") / "tool_spools"

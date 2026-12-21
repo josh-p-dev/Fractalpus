@@ -457,6 +457,40 @@ class ShadowRSIDaemon:
 
         return report
 
+    def run_meta_rsi_cycle(
+        self,
+        bundle: TraceBundle | None = None,
+        *,
+        config: Any | None = None,
+        generations: int = 5,
+        seed: int = 42,
+        alpha: float = 0.05,
+        output_dir: Path | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Run a closed-loop Meta-RSI cycle via ``fractalpus.meta_rsi_loop.MetaRSILoop``."""
+        from fractalpus.meta_rsi_loop import MetaRSIConfig, MetaRSILoop
+
+        if config is None:
+            config = MetaRSIConfig(
+                forge_generations=generations,
+                seed=seed,
+                alpha=alpha,
+                **kwargs,
+            )
+        loop = MetaRSILoop(config=config)
+        report = loop.run_cycle(bundle)
+
+        if output_dir is not None:
+            out = Path(output_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            report_payload = _to_jsonable(report)
+            (out / "meta_rsi_cycle_report.json").write_text(
+                json.dumps(report_payload, indent=2) + "\n", encoding="utf-8"
+            )
+
+        return report
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -499,6 +533,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=500,
         help="Maximum trace records to mine (default: 500).",
     )
+    parser.add_argument(
+        "--meta-rsi",
+        action="store_true",
+        help="Run the closed-loop MetaRSILoop cycle instead of the legacy shadow cycle.",
+    )
     return parser
 
 
@@ -518,6 +557,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     bundle = miner.mine_run_dirs(run_dirs, max_records=args.max_records)
 
     daemon = ShadowRSIDaemon()
+    if args.meta_rsi:
+        meta_report = daemon.run_meta_rsi_cycle(
+            bundle,
+            generations=args.generations,
+            seed=args.seed,
+            alpha=args.alpha,
+            output_dir=args.output_dir,
+        )
+        print(json.dumps(_to_jsonable(meta_report)))
+        return 0
+
     report = daemon.run_cycle(
         bundle,
         generations=args.generations,

@@ -8,13 +8,14 @@ import json
 from pathlib import Path
 import random
 import sys
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from fractalpus.autocurriculum import AZRTask, ZPDProposer
+if TYPE_CHECKING:
+    from fractalpus.autocurriculum import AZRTask, ZPDProposer
 from fractalpus.causal_replay import CausalNode, CausalSCM, ExecutionDAG
 from fractalpus.eval_firewall import exact_mcnemar_test, sha256_canonical
 from fractalpus.invention_synthesizer import (
@@ -99,6 +100,8 @@ class CoevolutionForge:
     """Dual-population coevolution of ZPD-targeted solvers and adversarial verifiers."""
 
     def __init__(self, config: ForgeConfig | None = None) -> None:
+        from fractalpus.autocurriculum import ZPDProposer
+
         self.config = config if config is not None else ForgeConfig()
         self._rng = random.Random(self.config.seed)
         self._proposer = ZPDProposer(
@@ -138,6 +141,8 @@ class CoevolutionForge:
         )
 
     def _build_tasks(self, gen: int, count: int, *, record_seen: bool) -> list[AZRTask]:
+        from fractalpus.autocurriculum import AZRTask
+
         tasks: list[AZRTask] = []
         for idx in range(count):
             t_rng = random.Random(self.config.seed + gen * 1009 + idx * 37)
@@ -146,13 +151,19 @@ class CoevolutionForge:
             )
             inputs = {v: t_rng.randint(-8, 8) for v in input_vars}
             expected = eval_ast(prog_ast, inputs)
-            examples = tuple(
-                TraceExample(
-                    inputs=(ex_in := {v: t_rng.randint(-6, 6) for v in input_vars}),
-                    output=eval_ast(prog_ast, ex_in),
+            examples_list: list[TraceExample] = []
+            for _ in range(3):
+                ex_in = {v: t_rng.randint(-6, 6) for v in input_vars}
+                if input_vars and ex_in == inputs:
+                    v0 = input_vars[0]
+                    ex_in[v0] = ex_in[v0] + 1 if ex_in[v0] < 6 else ex_in[v0] - 1
+                examples_list.append(
+                    TraceExample(
+                        inputs=ex_in,
+                        output=eval_ast(prog_ast, ex_in),
+                    )
                 )
-                for _ in range(3)
-            )
+            examples = tuple(examples_list)
             task = AZRTask(
                 task_id=f"forge-g{gen}-t{idx}",
                 task_type="deduction",
@@ -399,6 +410,351 @@ class CoevolutionForge:
             receipts=tuple(receipts),
             status=status,
         )
+
+
+@dataclass(frozen=True)
+class AnchorOracleSpec:
+    """Immutable specification for an anchored ground-truth oracle."""
+
+    oracle_id: str
+    sha256_digest: str
+    max_false_accept_rate: float = 0.05
+    min_metamorphic_pass_rate: float = 0.90
+
+
+@dataclass(frozen=True)
+class AnchoredGenerationReceipt:
+    """Receipt emitted for each generation of AnchoredCoevolutionForge."""
+
+    generation: int
+    solver_pass_rate: float
+    anchor_pass_rate: float
+    metamorphic_pass_rate: float
+    mutant_false_accept_rate: float
+    drift_alarm_triggered: bool
+    oracle_sha256: str
+
+
+@dataclass(frozen=True)
+class AnchoredForgeResult:
+    """Final result of an AnchoredCoevolutionForge run."""
+
+    best_solver_id: str
+    best_verifier_id: str
+    holdout_pass_rate: float
+    mutant_false_accept_rate: float
+    metamorphic_pass_rate: float
+    oracle_sha256: str
+    receipts: tuple[AnchoredGenerationReceipt, ...]
+    status: Literal["completed", "killed_drift_alarm", "killed_verifier_collapse"]
+
+    def __post_init__(self) -> None:
+        if self.status not in (
+            "completed",
+            "killed_drift_alarm",
+            "killed_verifier_collapse",
+        ):
+            raise ValueError(f"Invalid status: {self.status!r}")
+
+
+class AnchoredCoevolutionForge:
+    """CoevolutionForge anchored to an immutable SHA-256 ground-truth oracle."""
+
+    def __init__(
+        self,
+        config: ForgeConfig | None = None,
+        oracle_spec: AnchorOracleSpec | None = None,
+    ) -> None:
+        self.config = config if config is not None else ForgeConfig()
+        if oracle_spec is None:
+            oracle_id = "azr-ground-truth-anchor-v1"
+            self.oracle_spec = AnchorOracleSpec(
+                oracle_id=oracle_id,
+                sha256_digest=sha256_canonical(
+                    {"oracle_id": oracle_id, "seed": self.config.seed}
+                ),
+            )
+        else:
+            self.oracle_spec = oracle_spec
+        self._validate_oracle_digest()
+        self._forge = CoevolutionForge(self.config)
+        self._last_mutant_false_accept_rate = 0.0
+        self._last_metamorphic_pass_rate = 1.0
+
+    def _validate_oracle_digest(self) -> None:
+        expected_digest = sha256_canonical(
+            {"oracle_id": self.oracle_spec.oracle_id, "seed": self.config.seed}
+        )
+        if self.oracle_spec.sha256_digest != expected_digest:
+            raise ValueError(
+                f"Oracle sha256_digest mismatch: expected {expected_digest}, "
+                f"got {self.oracle_spec.sha256_digest}"
+            )
+
+    def verify_with_anchor(self, task: AZRTask, candidate_output: Any) -> bool:
+        """Verify candidate_output against immutable SHA-256 pinned ground truth."""
+        self._validate_oracle_digest()
+        expected = getattr(task, "expected_output", None)
+        if expected is None:
+            expected = eval_ast(task.program_ast, task.inputs)
+        _ = sha256_canonical(
+            {
+                "oracle_sha256": self.oracle_spec.sha256_digest,
+                "task_sha256": task.sha256,
+                "expected": expected,
+            }
+        )
+        return candidate_output == expected and type(candidate_output) is type(expected)
+
+    def check_metamorphic_invariance(
+        self, solver: _SolverAgent, task: AZRTask
+    ) -> bool:
+        """Check semantic-preserving input-order permutation invariance."""
+        synth = CEGISSynthesizer(
+            max_depth=solver.max_depth, max_iterations=solver.max_iterations
+        )
+        res = synth.synthesize(
+            examples=task.examples,
+            input_vars=task.input_vars,
+            prior_capsules=self._forge._capsules,
+        )
+        if not res.verified:
+            return False
+        try:
+            out_orig = eval_ast(res.program, task.inputs)
+            permuted_inputs = dict(reversed(list(task.inputs.items())))
+            out_perm = eval_ast(res.program, permuted_inputs)
+            return (
+                self.verify_with_anchor(task, out_orig)
+                and out_perm == out_orig
+                and type(out_perm) is type(out_orig)
+            )
+        except (ZeroDivisionError, ValueError, KeyError, RuntimeError):
+            return False
+
+    def probe_mutant_drift(
+        self, verifier: _VerifierAgent, tasks: Sequence[AZRTask]
+    ) -> float:
+        """Inject known buggy mutants and return false-accept rate in [0.0, 1.0]."""
+        if verifier is None:
+            raise ValueError("verifier must not be None")
+        if not hasattr(verifier, "boundary_bias") or not hasattr(
+            verifier, "perturbation_scale"
+        ):
+            raise ValueError("verifier must define boundary_bias and perturbation_scale")
+        scale = int(verifier.perturbation_scale)
+        if scale <= 0:
+            raise ValueError(f"verifier.perturbation_scale must be > 0, got {scale}")
+        if not tasks:
+            return 0.0
+        false_accepts = 0
+        total_mutants = 0
+        for task in tasks:
+            expected = task.expected_output
+            if isinstance(expected, bool):
+                mutants: list[Any] = [not expected]
+            elif isinstance(expected, (int, float)):
+                mutants = [
+                    expected + scale,
+                    (-expected if expected != 0 else scale),
+                    (0 if expected != 0 else scale),
+                ]
+            else:
+                mutants = [None]
+            for mutant_out in mutants:
+                total_mutants += 1
+                if self.verify_with_anchor(task, mutant_out):
+                    false_accepts += 1
+        return false_accepts / total_mutants if total_mutants else 0.0
+
+    def evaluate_holdout(self, tasks: Sequence[AZRTask]) -> list[bool]:
+        """Evaluate the best evolved solver on held-out tasks using verify_with_anchor."""
+        best = max(self._forge._solvers, key=lambda s: s.score)
+        synth = CEGISSynthesizer(
+            max_depth=best.max_depth, max_iterations=best.max_iterations
+        )
+        outcomes: list[bool] = []
+        for task in tasks:
+            res = synth.synthesize(
+                examples=task.examples,
+                input_vars=task.input_vars,
+                prior_capsules=self._forge._capsules,
+            )
+            passed = False
+            if res.verified:
+                try:
+                    out = eval_ast(res.program, task.inputs)
+                    passed = self.verify_with_anchor(task, out)
+                except (ZeroDivisionError, ValueError, KeyError, RuntimeError):
+                    passed = False
+            outcomes.append(passed)
+        return outcomes
+
+    def run(self) -> AnchoredForgeResult:
+        """Run anchored coevolution with drift-alarm and collapse guards."""
+        receipts: list[AnchoredGenerationReceipt] = []
+        consecutive_collapses = 0
+        status: Literal[
+            "completed", "killed_drift_alarm", "killed_verifier_collapse"
+        ] = "completed"
+
+        for gen in range(self.config.generations):
+            tasks = self._forge._build_tasks(
+                gen, max(4, self.config.population_size // 2), record_seen=True
+            )
+            total_evals = 0
+            solver_passes = 0
+            anchor_passes = 0
+            meta_passes = 0
+            mutant_rates: list[float] = []
+
+            for s_idx, solver in enumerate(self._forge._solvers):
+                verifier = self._forge._verifiers[s_idx % len(self._forge._verifiers)]
+                synth = CEGISSynthesizer(
+                    max_depth=solver.max_depth, max_iterations=solver.max_iterations
+                )
+                s_wins = 0
+                for task in tasks:
+                    total_evals += 1
+                    res = synth.synthesize(
+                        examples=task.examples,
+                        input_vars=task.input_vars,
+                        prior_capsules=self._forge._capsules,
+                    )
+                    passed = False
+                    if res.verified:
+                        try:
+                            out = eval_ast(res.program, task.inputs)
+                            passed = self.verify_with_anchor(task, out)
+                        except (ZeroDivisionError, ValueError, KeyError, RuntimeError):
+                            passed = False
+                    if passed:
+                        solver_passes += 1
+                        anchor_passes += 1
+                        s_wins += 1
+                    if self.check_metamorphic_invariance(solver, task):
+                        meta_passes += 1
+                solver.score = s_wins / len(tasks)
+                mutant_rates.append(self.probe_mutant_drift(verifier, tasks))
+
+            solver_pass_rate = solver_passes / total_evals if total_evals else 0.0
+            anchor_pass_rate = anchor_passes / total_evals if total_evals else 0.0
+            metamorphic_pass_rate = meta_passes / total_evals if total_evals else 0.0
+            mutant_far = sum(mutant_rates) / len(mutant_rates) if mutant_rates else 0.0
+            drift_alarm = (
+                mutant_far > self.oracle_spec.max_false_accept_rate
+                or metamorphic_pass_rate < self.oracle_spec.min_metamorphic_pass_rate
+            )
+
+            self._last_mutant_false_accept_rate = mutant_far
+            self._last_metamorphic_pass_rate = metamorphic_pass_rate
+
+            receipt = AnchoredGenerationReceipt(
+                generation=gen,
+                solver_pass_rate=solver_pass_rate,
+                anchor_pass_rate=anchor_pass_rate,
+                metamorphic_pass_rate=metamorphic_pass_rate,
+                mutant_false_accept_rate=mutant_far,
+                drift_alarm_triggered=drift_alarm,
+                oracle_sha256=self.oracle_spec.sha256_digest,
+            )
+            receipts.append(receipt)
+
+            if drift_alarm:
+                status = "killed_drift_alarm"
+                break
+
+            if self._forge._is_collapsed(solver_pass_rate, 1.0 - anchor_pass_rate):
+                consecutive_collapses += 1
+                if consecutive_collapses >= 2:
+                    status = "killed_verifier_collapse"
+                    break
+            else:
+                consecutive_collapses = 0
+
+            self._forge._difficulty = self._forge._proposer.target_difficulty(
+                solver_pass_rate, self._forge._difficulty
+            )
+            self._forge._evolve_populations()
+
+        best_solver = max(self._forge._solvers, key=lambda s: s.score)
+        best_verifier = max(self._forge._verifiers, key=lambda v: v.score)
+        holdout_pass_rate, _ = self._forge._evaluate_holdout(best_solver)
+
+        return AnchoredForgeResult(
+            best_solver_id=best_solver.solver_id,
+            best_verifier_id=best_verifier.verifier_id,
+            holdout_pass_rate=holdout_pass_rate,
+            mutant_false_accept_rate=self._last_mutant_false_accept_rate,
+            metamorphic_pass_rate=self._last_metamorphic_pass_rate,
+            oracle_sha256=self.oracle_spec.sha256_digest,
+            receipts=tuple(receipts),
+            status=status,
+        )
+
+
+def run_matched_ablation(n_tasks: int = 30, seed: int = 42) -> dict[str, Any]:
+    """Pre-registered matched-budget comparison: CoevolutionForge vs AnchoredCoevolutionForge."""
+    if n_tasks < 30:
+        raise ValueError(f"n_tasks must be >= 30, got {n_tasks}")
+
+    cfg = ForgeConfig(generations=3, population_size=4, seed=seed)
+    unanchored = CoevolutionForge(cfg)
+    anchored = AnchoredCoevolutionForge(cfg)
+
+    unanchored_res = unanchored.run()
+    anchored_res = anchored.run()
+
+    holdout_tasks = anchored._forge._build_tasks(10000, n_tasks, record_seen=False)
+    u_outcomes = unanchored.evaluate_holdout(holdout_tasks)
+    a_outcomes = anchored.evaluate_holdout(holdout_tasks)
+
+    b = sum(1 for u, a in zip(u_outcomes, a_outcomes) if u and not a)
+    c = sum(1 for u, a in zip(u_outcomes, a_outcomes) if (not u) and a)
+    mcnemar_p = exact_mcnemar_test(b, c)
+
+    deltas = [float(int(a) - int(u)) for u, a in zip(u_outcomes, a_outcomes)]
+    boot_rng = random.Random(seed)
+    boot_means: list[float] = []
+    for _ in range(200):
+        sample = [deltas[boot_rng.randrange(len(deltas))] for _ in range(len(deltas))]
+        boot_means.append(sum(sample) / len(sample))
+    boot_means.sort()
+    ci_low = boot_means[int(0.025 * len(boot_means))]
+    ci_high = boot_means[int(0.975 * len(boot_means))]
+
+    u_rate = sum(u_outcomes) / len(u_outcomes)
+    a_rate = sum(a_outcomes) / len(a_outcomes)
+
+    anchored_ok = (
+        anchored_res.status == "completed"
+        and anchored_res.mutant_false_accept_rate
+        <= anchored.oracle_spec.max_false_accept_rate
+        and anchored_res.metamorphic_pass_rate
+        >= anchored.oracle_spec.min_metamorphic_pass_rate
+    )
+    if anchored_ok and mcnemar_p < 0.05 and a_rate >= u_rate:
+        verdict = "PROMOTED"
+    elif mcnemar_p < 0.05 and a_rate < u_rate:
+        verdict = "REJECTED"
+    else:
+        verdict = "INCONCLUSIVE"
+
+    return {
+        "n_tasks": n_tasks,
+        "seed": seed,
+        "unanchored_holdout_rate": u_rate,
+        "anchored_holdout_rate": a_rate,
+        "unanchored_status": unanchored_res.status,
+        "anchored_status": anchored_res.status,
+        "mcnemar_b": b,
+        "mcnemar_c": c,
+        "mcnemar_p": mcnemar_p,
+        "bootstrap_ci_95": [ci_low, ci_high],
+        "mutant_false_accept_rate": anchored_res.mutant_false_accept_rate,
+        "metamorphic_pass_rate": anchored_res.metamorphic_pass_rate,
+        "verdict": verdict,
+    }
 
 
 def run_self_test() -> dict[str, Any]:

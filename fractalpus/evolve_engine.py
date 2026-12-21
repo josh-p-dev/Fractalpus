@@ -1666,9 +1666,40 @@ class MapElitesArchive3D:
         }
 
 
+# ---------------------------------------------------------------------------
+# Optional Lane A / Meta-RSI Loop Integration (W23C)
+# ---------------------------------------------------------------------------
+
+try:
+    from fractalpus.coevolution_forge import AnchoredCoevolutionForge  # type: ignore[import-not-found]
+except ImportError:
+    AnchoredCoevolutionForge = None  # type: ignore[assignment,misc]
+
+
+def run_meta_rsi_loop(
+    bundle: Any | None = None,
+    *,
+    config: Any | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Helper entrypoint delegating to ``fractalpus.meta_rsi_loop.MetaRSILoop``."""
+    from fractalpus.meta_rsi_loop import MetaRSIConfig, MetaRSILoop
+
+    if config is None:
+        config = MetaRSIConfig(**kwargs)
+    loop = MetaRSILoop(config=config)
+    records = (
+        bundle.records
+        if bundle is not None and hasattr(bundle, "records")
+        else (bundle if bundle is not None else [])
+    )
+    return loop.run_cycle(records)
+
+
 __all__ = [
     "ALLOWED_RISK_TIERS",
     "ALLOWED_TARGET_SURFACES",
+    "AnchoredCoevolutionForge",
     "ArchiveEntry3D",
     "HeldOutSplitSpec",
     "MAX_PATCH_BYTES",
@@ -1689,6 +1720,7 @@ __all__ = [
     "promote_winner",
     "rollback_promotion",
     "run_auto_prune",
+    "run_meta_rsi_loop",
     "run_paired_shadow_trial",
     "validate_mutation_proposal",
     "verify_split_isolation",

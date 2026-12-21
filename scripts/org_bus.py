@@ -3659,6 +3659,9 @@ def _load_shift_cards_map(
             if card is None:
                 continue
             raw_cid = str(card.get("conversation_id") or "").strip()
+            raw_slot = str(card.get("slot") or "").strip()
+            if not raw_cid and not raw_slot:
+                continue
             if not raw_cid and cp.name != "pcp_card.json":
                 raw_cid = cp.stem.strip()
             if raw_cid:
@@ -4042,6 +4045,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         if is_retired and not include_retired:
             continue
         slot = str(e.get("slot") or card.get("slot") or "").strip()
+        if not cid and not slot:
+            continue
         tags = list(_safe_list(e.get("tags")))
         title = str(e.get("title") or card.get("title") or "")
         inf_lvl, inf_role = _infer_level_and_role(slot=slot, tags=tags, title=title)
@@ -4210,6 +4215,26 @@ def _detect_delivery_failure(cid: str, done_path: pathlib.Path | None = None) ->
     return None
 
 
+def _has_recent_child_activity(cid: str, grace_seconds: float) -> bool:
+    """Return True if the child's brain task artifacts or transcript were updated within grace_seconds."""
+    if not cid or grace_seconds < 0:
+        return False
+    now = time.time()
+    brain_sys = pathlib.Path.home() / ".gemini" / "antigravity" / "brain" / cid / ".system_generated"
+    try:
+        tasks_dir = brain_sys / "tasks"
+        if tasks_dir.is_dir():
+            for entry in tasks_dir.iterdir():
+                if entry.is_file() and (now - entry.stat().st_mtime) <= grace_seconds:
+                    return True
+        transcript = brain_sys / "logs" / "transcript.jsonl"
+        if transcript.is_file() and (now - transcript.stat().st_mtime) <= grace_seconds:
+            return True
+    except OSError:
+        return False
+    return False
+
+
 def _watch_parent_cid(args: argparse.Namespace) -> int:
     """Watch all active child conversations of --parent-cid without requiring a manifest."""
     parent_cid = str(getattr(args, "parent_cid", "") or "").strip()
@@ -4220,19 +4245,39 @@ def _watch_parent_cid(args: argparse.Namespace) -> int:
     )
     poll_interval = float(getattr(args, "poll_interval", 15.0) or 15.0)
     max_wait = float(getattr(args, "max_wait", 300.0) or 300.0)
+    only_done = bool(getattr(args, "only_done", False))
+    stall_seconds = float(
+        getattr(args, "stall_seconds", 120.0)
+        if getattr(args, "stall_seconds", None) is not None
+        else 120.0
+    )
+    swarm_idle_grace = float(
+        getattr(args, "swarm_idle_grace", 60.0)
+        if getattr(args, "swarm_idle_grace", None) is not None
+        else 60.0
+    )
+    idle_grace = max(0.0, stall_seconds, swarm_idle_grace)
     deadline = time.monotonic() + max(0.0, max_wait)
 
     def _load_children() -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         if shifts_dir is None or not shifts_dir.is_dir():
             return out
-        for p in shifts_dir.glob("*.json"):
+        seen_cids: set[str] = set()
+        candidates = list(sorted(shifts_dir.glob("*.json"))) + list(
+            sorted(shifts_dir.glob("*/pcp_card.json"))
+        )
+        for p in candidates:
             data = _read_json_dict_quiet(p)
             if not data:
+                continue
+            cid_val = str(data.get("conversation_id") or "").strip()
+            if not cid_val or cid_val in seen_cids:
                 continue
             if data.get("retired") is True or data.get("active") is False:
                 continue
             if str(data.get("parent_conversation_id") or "").strip() == parent_cid:
+                seen_cids.add(cid_val)
                 out.append(data)
         return out
 
@@ -4241,6 +4286,7 @@ def _watch_parent_cid(args: argparse.Namespace) -> int:
         print(json.dumps({"event": "NO_ACTIVE_CHILDREN", "parent_cid": parent_cid}), flush=True)
         return 0
 
+    idle_since: dict[str, float] = {}
     while True:
         children = _load_children()
         all_done = True
@@ -4256,6 +4302,7 @@ def _watch_parent_cid(args: argparse.Namespace) -> int:
                     expected_slot=slot,
                 )
                 if is_done:
+                    idle_since.pop(cid, None)
                     continue
             all_done = False
             try:
@@ -4264,7 +4311,7 @@ def _watch_parent_cid(args: argparse.Namespace) -> int:
                 state = ""
             if "IDLE" in state.upper():
                 failure = _detect_delivery_failure(cid, done_path)
-                if failure:
+                if failure == "recipient_not_found":
                     print(
                         json.dumps(
                             {
@@ -4273,12 +4320,38 @@ def _watch_parent_cid(args: argparse.Namespace) -> int:
                                 "child_cid": cid,
                                 "slot": slot,
                                 "state": state,
-                                "reason": failure,
+                                "reason": "recipient_not_found",
                             }
                         ),
                         flush=True,
                     )
                     return 1
+                elif failure == "missing_done_json":
+                    if only_done:
+                        continue
+                    elif _has_recent_child_activity(cid, idle_grace):
+                        idle_since.pop(cid, None)
+                        continue
+                    else:
+                        now_mono = time.monotonic()
+                        idle_since.setdefault(cid, now_mono)
+                        if (now_mono - idle_since[cid]) >= idle_grace:
+                            print(
+                                json.dumps(
+                                    {
+                                        "event": "STALL_DELIVERY_FAILURE",
+                                        "parent_cid": parent_cid,
+                                        "child_cid": cid,
+                                        "slot": slot,
+                                        "state": state,
+                                        "reason": "missing_done_json",
+                                    }
+                                ),
+                                flush=True,
+                            )
+                            return 1
+            else:
+                idle_since.pop(cid, None)
         if all_done:
             print(json.dumps({"event": "ALL_DONE", "parent_cid": parent_cid, "count": len(children)}), flush=True)
             return 0

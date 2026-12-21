@@ -1241,6 +1241,19 @@ _CAT_HEREDOC_REDIRECT_RE = re.compile(
 _SHELL_REDIRECT_RE = re.compile(
     r"(?:^|[^0-9>&=-])>>?\s*(?P<val>\"[^\"]+\"|'[^']+'|[^\s;|&]+)"
 )
+_PS_HERE_STRING_RE = re.compile(
+    r'@"\r?\n(?:.*?\r?\n)?"@|@\'\r?\n(?:.*?\r?\n)?\'@',
+    re.DOTALL,
+)
+_READ_ONLY_REDIRECT_CMD_RE = re.compile(
+    r"^\s*(?:gh\s+(?:issue|pr)\s+(?:list|view)|git\s+(?:log|status|diff|show))(?:\s|$)",
+    re.IGNORECASE,
+)
+_TEMP_REDIRECT_TARGET_RE = re.compile(
+    r"^(?:\$env:(?:TEMP|TMP)[\\/]|/tmp/)",
+    re.IGNORECASE,
+)
+_PATH_TRAVERSAL_SEG_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
 _INLINE_PY_CMD_RE = re.compile(
     r"^(?:python3?|py)\s+(?:-\S+\s+)*-c\b",
     re.IGNORECASE,
@@ -1279,13 +1292,26 @@ def _detect_shell_file_write_bypass(
             return None
         return cleaned
 
+    def _is_allowed_temp_redirect(cmd_prefix: str, raw_target: str) -> bool:
+        cleaned = raw_target.strip().strip("\"'")
+        if not cleaned or _PATH_TRAVERSAL_SEG_RE.search(cleaned):
+            return False
+        if not _TEMP_REDIRECT_TARGET_RE.match(cleaned):
+            return False
+        return bool(_READ_ONLY_REDIRECT_CMD_RE.match(cmd_prefix))
+
     # Check inline python writes on the full command text first because `;` inside
     # `python -c "from pathlib import Path; Path('x').write_text('y')"` splits segments.
     stripped_full = cmd_text.strip()
     if _INLINE_PY_CMD_RE.match(stripped_full) and _INLINE_PY_WRITE_RE.search(stripped_full):
         return "<inline-python-write>"
 
-    for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text):
+    # Strip PowerShell multi-line here-strings (@"..."@ and @'...'@) before splitting
+    # on newlines/semicolons so body text (e.g. '>', '->', '=>', '=') is not misparsed
+    # as shell redirects, while preserving commands after the closing "@ or '@.
+    sanitized_cmd = _PS_HERE_STRING_RE.sub("", cmd_text)
+
+    for seg in _CMD_SEGMENT_SPLIT_RE.split(sanitized_cmd):
         stripped = seg.strip()
         if not stripped:
             continue
@@ -1333,7 +1359,11 @@ def _detect_shell_file_write_bypass(
         # so arguments like `rg 'a > b'` or `echo 'x > y'` don't false-positive.
         unquoted = re.sub(r"'[^']*'|\"(?:\\.|[^\"])*\"", " ", stripped)
         for m_red in _SHELL_REDIRECT_RE.finditer(unquoted):
-            bad = _is_disallowed(m_red.group("val"))
+            target = m_red.group("val")
+            cmd_prefix = unquoted[: m_red.start()]
+            if _is_allowed_temp_redirect(cmd_prefix, target):
+                continue
+            bad = _is_disallowed(target)
             if bad:
                 return bad
 

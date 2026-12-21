@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import asdict, dataclass
@@ -392,7 +393,21 @@ def build_parser() -> argparse.ArgumentParser:
         dest="markdown_output",
         help="Emit GitHub-Flavored Markdown summary table.",
     )
+    parser.add_argument(
+        "--step-summary",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="Append Markdown parity summary table to PATH (default: GITHUB_STEP_SUMMARY env var; clean no-op if unset/empty).",
+    )
     return parser
+
+
+def _append_step_summary(target: Path, markdown: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as fh:
+        fh.write(markdown + "\n")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -400,6 +415,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     repo_root = (args.repo_root or _default_repo_root()).resolve()
     result = check_release_parity(repo_root, expected_version=args.expected_version)
+
+    if args.step_summary is not None:
+        if args.step_summary == "":
+            env_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+            summary_path = Path(env_path) if env_path else None
+        else:
+            summary_path = Path(args.step_summary)
+        if summary_path is not None:
+            _append_step_summary(summary_path, _format_markdown(result, dry_run=args.dry_run))
 
     if args.json_output:
         print(json.dumps(result, indent=2))

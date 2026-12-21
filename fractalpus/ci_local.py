@@ -58,16 +58,18 @@ def _git_ref_exists(repo_root: Path, ref: str) -> bool:
     return proc.returncode == 0
 
 
-def resolve_base_ref(repo_root: Path, requested_base: str) -> str:
-    """Resolve base git ref with clean fallback if origin/main is absent."""
-    candidates = [requested_base]
-    for fallback in ("main", "HEAD~1", "HEAD"):
+def resolve_base_ref(repo_root: Path, requested_base: str | None = None) -> str:
+    """Resolve base git ref with clean fallback if requested base or origin/main is absent."""
+    candidates: list[str] = []
+    if requested_base and requested_base.strip():
+        candidates.append(requested_base.strip())
+    for fallback in ("origin/main", "main", "HEAD~1", "HEAD"):
         if fallback not in candidates:
             candidates.append(fallback)
     for ref in candidates:
         if _git_ref_exists(repo_root, ref):
             return ref
-    return requested_base
+    return candidates[0]
 
 
 def collect_changed_files(repo_root: Path, base_ref: str) -> list[str]:
@@ -515,6 +517,7 @@ def run_fast_gate(
         "xdist_available": has_xdist(),
         "dry_run": dry_run,
         "passed": all_passed,
+        "status": "dry_run" if dry_run else ("pass" if all_passed else "fail"),
         "total_duration_seconds": total_duration,
         "steps": step_results,
     }
@@ -741,6 +744,7 @@ def main(argv: list[str] | None = None) -> int:
             payload["run_tests"] = rt_summary
             if not rt_summary["ok"]:
                 exit_code = 1
+        payload["status"] = "pass" if exit_code == 0 else "fail"
         if args.github_summary is not None:
             write_github_step_summary(args.github_summary, format_github_step_summary(payload))
         if args.json:

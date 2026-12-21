@@ -3,7 +3,7 @@
 Pure Python 3.10+ standard library, zero external dependencies, cross-OS.
 
 CLI usage:
-    python -B scripts/check_public_hygiene.py [--repo PATH] [--json] [--only-violations]
+    python -B scripts/check_public_hygiene.py [--repo PATH] [--json] [--only-violations] [--summary]
 
 Exit codes:
     0  All hygiene, version/schema parity, and doc-sync checks passed.
@@ -1273,6 +1273,43 @@ def _format_human_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _build_summary_payload(report: dict[str, Any]) -> dict[str, Any]:
+    findings = report.get("findings") if isinstance(report.get("findings"), list) else []
+    by_kind: dict[str, int] = {}
+    for item in findings:
+        kind = str(item.get("kind", "unknown"))
+        by_kind[kind] = by_kind.get(kind, 0) + 1
+    parity = report.get("parity") if isinstance(report.get("parity"), dict) else {}
+    doc_sync = report.get("doc_sync") if isinstance(report.get("doc_sync"), dict) else {}
+    return {
+        "ok": bool(report.get("ok")),
+        "files_scanned": report.get("files_scanned", 0),
+        "findings_count": len(findings),
+        "by_kind": dict(sorted(by_kind.items())),
+        "parity_ok": bool(parity.get("ok")),
+        "version_match": bool(parity.get("version_match")),
+        "schema_version_match": bool(parity.get("schema_version_match")),
+        "doc_sync_checked": bool(doc_sync.get("checked")),
+        "doc_sync_ok": bool(doc_sync.get("ok")),
+    }
+
+
+def _format_summary_report(report: dict[str, Any]) -> str:
+    summary = _build_summary_payload(report)
+    by_kind = summary["by_kind"]
+    status = "PASS" if summary["ok"] else "FAIL"
+    return (
+        f"[check_public_hygiene] status={status} "
+        f"files_scanned={summary['files_scanned']} "
+        f"findings={summary['findings_count']} "
+        f"hygiene={by_kind.get('hygiene', 0)} "
+        f"parity={by_kind.get('parity', 0)} "
+        f"doc_sync={by_kind.get('doc_sync', 0)} "
+        f"parity_ok={summary['parity_ok']} "
+        f"doc_sync_ok={summary['doc_sync_ok']}"
+    )
+
+
 def _format_only_violations_report(report: dict[str, Any]) -> str:
     findings = report["findings"]
     if not findings:
@@ -1310,6 +1347,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit only actionable violations (compact output; silent in text mode when clean).",
     )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit compact single-line summary output.",
+    )
     return parser
 
 
@@ -1328,11 +1370,15 @@ def main(argv: list[str] | None = None) -> int:
 
     report = scan_repo(repo_root)
     if args.json:
-        if args.only_violations:
+        if args.summary:
+            print(json.dumps(_build_summary_payload(report), separators=(",", ":"), sort_keys=True))
+        elif args.only_violations:
             payload = {"ok": report["ok"], "findings": report["findings"]}
+            print(json.dumps(payload, indent=2))
         else:
-            payload = report
-        print(json.dumps(payload, indent=2))
+            print(json.dumps(report, indent=2))
+    elif args.summary:
+        print(_format_summary_report(report))
     elif args.only_violations:
         text = _format_only_violations_report(report)
         if text:

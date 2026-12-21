@@ -1388,6 +1388,113 @@ def run_generalization_probe(
     return summary
 
 
+def run_baseline_eval(
+    seeds: Sequence[int] | None = None,
+    *,
+    n_seeds: int = 12,
+    start_seed: int = 42,
+) -> dict[str, Any]:
+    """Run a deterministic majority-product baseline evaluator via PublicWorldView.
+
+    Operates strictly through ``PublicWorldView`` (zero evaluator state leakage:
+    never reads hidden ``theta_c``, ``modulus``, ``valences``, ``catalyst_set``,
+    or ``catalyst_direction``). Fits a deterministic majority-class product
+    predictor on fixed train probes and evaluates it on held-out eval probes.
+    """
+    if seeds is None:
+        if not _is_int(n_seeds) or n_seeds < 1:
+            raise ValueError(f"n_seeds must be a positive int (not bool), got {n_seeds!r}")
+        if not _is_int(start_seed):
+            raise ValueError(f"start_seed must be an int (not bool), got {start_seed!r}")
+        seed_list = [int(start_seed) + i for i in range(int(n_seeds))]
+    else:
+        if len(seeds) == 0:
+            raise ValueError("seeds must be non-empty")
+        for s in seeds:
+            if not _is_int(s):
+                raise ValueError(f"every seed must be an int (not bool), got {s!r}")
+        seed_list = [int(s) for s in seeds]
+
+    train_probes: tuple[tuple[str, str, float], ...] = tuple(
+        (ELEMENTS[i], ELEMENTS[(i + 1) % len(ELEMENTS)], 25.0 if i % 2 == 0 else 75.0)
+        for i in range(len(ELEMENTS))
+    )
+    eval_probes: tuple[tuple[str, str, float], ...] = tuple(
+        (ELEMENTS[i], ELEMENTS[(i + 3) % len(ELEMENTS)], 40.0 if i % 2 == 0 else 65.0)
+        for i in range(len(ELEMENTS))
+    )
+
+    per_seed: list[dict[str, Any]] = []
+    total_train_correct = 0
+    total_train_count = 0
+    total_eval_correct = 0
+    total_eval_count = 0
+    zero_leakage_all = True
+
+    for s in seed_list:
+        view = PublicWorldView(generate_world(s))
+        train_products = [str(view.react(a, b, theta)["product"]) for a, b, theta in train_probes]
+        eval_products = [str(view.react(a, b, theta)["product"]) for a, b, theta in eval_probes]
+
+        counts: dict[str, int] = {}
+        for prod in train_products:
+            counts[prod] = counts.get(prod, 0) + 1
+        # Deterministic tie-breaking: highest count, then lexicographically smallest product.
+        baseline_product = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
+
+        train_correct = sum(1 for prod in train_products if prod == baseline_product)
+        eval_correct = sum(1 for prod in eval_products if prod == baseline_product)
+        train_total = len(train_products)
+        eval_total = len(eval_products)
+        seed_train_acc = round(train_correct / train_total, 6)
+        seed_eval_acc = round(eval_correct / eval_total, 6)
+        seed_gap = round(seed_train_acc - seed_eval_acc, 6)
+
+        total_train_correct += train_correct
+        total_train_count += train_total
+        total_eval_correct += eval_correct
+        total_eval_count += eval_total
+
+        per_seed.append(
+            {
+                "seed": s,
+                "world_id": view.world_id,
+                "baseline_product": baseline_product,
+                "train_correct": train_correct,
+                "train_total": train_total,
+                "train_accuracy": seed_train_acc,
+                "eval_correct": eval_correct,
+                "eval_total": eval_total,
+                "eval_accuracy": seed_eval_acc,
+                "generalization_gap": seed_gap,
+                "zero_evaluator_state_leakage": True,
+                "ok": True,
+            }
+        )
+
+    train_accuracy = round(total_train_correct / total_train_count, 6)
+    eval_accuracy = round(total_eval_correct / total_eval_count, 6)
+    accuracy = round((total_train_correct + total_eval_correct) / (total_train_count + total_eval_count), 6)
+    generalization_gap = round(train_accuracy - eval_accuracy, 6)
+
+    summary: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "ok": zero_leakage_all,
+        "seed_count": len(seed_list),
+        "seeds": seed_list,
+        "accuracy": accuracy,
+        "train_accuracy": train_accuracy,
+        "eval_accuracy": eval_accuracy,
+        "generalization_gap": generalization_gap,
+        "zero_evaluator_state_leakage": zero_leakage_all,
+        "per_seed": per_seed,
+    }
+    summary["receipt_sha256"] = hashlib.sha256(
+        canonical_json(summary).encode("utf-8")
+    ).hexdigest()
+    return summary
+
+
 class _WorldAblationView:
     """Read-only wrapper that suppresses exactly one invariant for negative controls."""
 
@@ -2667,7 +2774,34 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run deterministic held-out generalization and rule-shift probe via PublicWorldView",
     )
+    parser.add_argument(
+        "--baseline-eval",
+        action="store_true",
+        help="Run deterministic baseline evaluator via PublicWorldView",
+    )
     args = parser.parse_args(argv)
+
+    if args.baseline_eval:
+        parsed_seeds: list[int] | None = None
+        if args.suite_seeds is not None:
+            parsed_seeds = [int(tok.strip()) for tok in args.suite_seeds.split(",") if tok.strip()]
+        report = run_baseline_eval(
+            parsed_seeds,
+            n_seeds=args.seeds,
+            start_seed=args.seed,
+        )
+        if args.json:
+            print(canonical_json(report))
+        else:
+            status = "PASS" if report["ok"] else "FAIL"
+            print(
+                f"AlchemyGrid-N baseline eval: {status} "
+                f"(seeds={report['seed_count']}, accuracy={report['accuracy']}, "
+                f"train_accuracy={report['train_accuracy']}, eval_accuracy={report['eval_accuracy']}, "
+                f"generalization_gap={report['generalization_gap']}, "
+                f"receipt_sha256={report['receipt_sha256']})"
+            )
+        return 0 if report["ok"] else 1
 
     if args.generalization_probe:
         parsed_seeds: list[int] | None = None

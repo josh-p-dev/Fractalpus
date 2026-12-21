@@ -2878,6 +2878,71 @@ def run_self_test(
     }
 
 
+def validate_cli_config(
+    *,
+    seeds: int = 12,
+    budget: int = 2048,
+    shift_type: str = "phase_threshold",
+    seed: int = 42,
+    suite_seeds: str | None = None,
+    verify_cross_seed: int | None = None,
+) -> dict[str, Any]:
+    """Validate CLI configuration parameters without executing any benchmark."""
+    errors: list[str] = []
+
+    if not _is_int(seeds) or seeds < 1:
+        errors.append(f"seeds must be a positive integer >= 1, got {seeds!r}")
+
+    if not _is_int(budget) or budget not in BUDGET_TIERS:
+        errors.append(f"budget must be one of {list(BUDGET_TIERS)}, got {budget!r}")
+
+    if not isinstance(shift_type, str) or shift_type not in SHIFT_TYPES:
+        errors.append(f"shift_type must be one of {list(SHIFT_TYPES)}, got {shift_type!r}")
+
+    if not _is_int(seed):
+        errors.append(f"seed must be an integer, got {seed!r}")
+
+    parsed_suite_seeds: list[int] | None = None
+    if suite_seeds is not None:
+        tokens = [tok.strip() for tok in suite_seeds.split(",") if tok.strip()]
+        if not tokens:
+            errors.append(f"suite_seeds must contain at least one integer seed, got {suite_seeds!r}")
+        else:
+            parsed: list[int] = []
+            bad_tokens: list[str] = []
+            for tok in tokens:
+                try:
+                    parsed.append(int(tok))
+                except ValueError:
+                    bad_tokens.append(tok)
+            if bad_tokens:
+                errors.append(
+                    f"suite_seeds contains non-integer token(s): {bad_tokens}"
+                )
+            else:
+                parsed_suite_seeds = parsed
+
+    if verify_cross_seed is not None and not _is_int(verify_cross_seed):
+        errors.append(
+            f"verify_cross_seed must be an integer, got {verify_cross_seed!r}"
+        )
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "ok": len(errors) == 0,
+        "dry_run": True,
+        "config": {
+            "seeds": seeds,
+            "budget": budget,
+            "shift_type": shift_type,
+            "seed": seed,
+            "suite_seeds": parsed_suite_seeds,
+            "verify_cross_seed": verify_cross_seed,
+        },
+        "errors": errors,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for AlchemyGrid-N."""
     parser = argparse.ArgumentParser(description="AlchemyGrid-N deterministic offline benchmark")
@@ -2933,7 +2998,34 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Render a deterministic markdown summary table for --baseline-eval",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate CLI configuration without executing any benchmark",
+    )
     args = parser.parse_args(argv)
+
+    if args.dry_run:
+        report = validate_cli_config(
+            seeds=args.seeds,
+            budget=args.budget,
+            shift_type=args.shift_type,
+            seed=args.seed,
+            suite_seeds=args.suite_seeds,
+            verify_cross_seed=args.verify_cross_seed,
+        )
+        if args.json:
+            print(canonical_json(report))
+        else:
+            status = "PASS" if report["ok"] else "FAIL"
+            print(
+                f"AlchemyGrid-N dry-run: {status} "
+                f"(seeds={args.seeds}, budget={args.budget}, shift_type={args.shift_type}, "
+                f"seed={args.seed}, errors={len(report['errors'])})"
+            )
+            for err in report["errors"]:
+                print(f"  - {err}")
+        return 0 if report["ok"] else 1
 
     if args.baseline_diff is not None:
         baseline_path, candidate_path = args.baseline_diff

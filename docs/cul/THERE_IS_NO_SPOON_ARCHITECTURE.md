@@ -64,12 +64,12 @@ Every call to `ChannelRouter::dispatch(req, world)` enforces these gates in exac
 
 ## 6. Honesty Ladder Status & Wave 6–7 Receipts
 
-Summary of verified Wave 6 evidence and pending Wave 7 items under `[MEGA-EPIC P]` (`#1093`):
+Summary of verified Wave 6 and Wave 7 evidence under `[MEGA-EPIC P]` (`#1093`):
 
 | Issue / Commit | Status | Key Result / Notes |
 |---|---|---|
 | `#1152` (P-9c, `f459f600`) | `live_verified` | `PostMessageW` scaling: 1w=`133.477 kHz`, 2w=`56.843 kHz`, 4w=`50.377 kHz`, 8w=`45.391 kHz`, `0` drops, `cursor_stolen=false`, `foreground_stolen=false`. |
 | `#1153` (P-9b, `aadcd86d`) | `measured` | `culd` world-state: `29,751 Hz`, `torn_reads=0`, `p50=142.10us`, `p95=244.70us`, `p99=285.70us`. |
 | `#1155` (P-9a, `a82398d3`) | `live_verified_with_blocker` | `85.13 Hz`, `cursor_stolen=false`, `foreground_stolen=true`. **Blocker:** Win32 `BUTTON` `InvokePattern::Invoke` stole foreground despite `SW_SHOWNOACTIVATE`. |
-| `#1158` (Wave 7) | pending / unmerged | Placeholder; not yet merged or verified. |
-| `#1159` (Wave 7) | pending / unmerged | Placeholder; not yet merged or verified. |
+| `#1167` (`#1158`, `c6c944e2`) | `unit_verified` | `ActionChannelRouter` (`6/6` passed). |
+| `#1168` (`#1159`, `338f5120`) | `live_verified` | Python `CuldClient` -> `culd.exe` -> real Win32 `HWND_MESSAGE` multi-HWND `PostMessageW`: 1w=`5,529 Hz`, 2w=`24,075 Hz`, 4w=`16,297 Hz`, 8w=`9,324 Hz`, `0` drops, `cursor_stolen=False`, `foreground_stolen=False` (Rust `WorldState` + `MultiSurfaceArbiter`, `unit_verified`: 1s=`319k Hz`, 2s=`800.6k Hz`, 4s=`1.508M Hz`, 8s=`1.456M Hz`, `0` drops). |

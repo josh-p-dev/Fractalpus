@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
+import hmac
 import importlib
 import importlib.util
 import json
@@ -2205,6 +2207,131 @@ def _collect_modified_files(
     return modified
 
 
+_WHEEL_ASSET_RE = re.compile(r"^fractalpus-[^-]+-py3-none-any\.whl$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _resolve_verified_release_wheel_spec(
+    repo_slug: str,
+    ref: str,
+    *,
+    dry_run: bool = False,
+    timeout: int = 15,
+) -> dict[str, Any]:
+    """Resolve a GitHub release tag to a SHA256-verified wheel spec, or fall back to git+https."""
+    fallback: dict[str, Any] = {
+        "ok": True,
+        "package_spec": f"fractalpus @ git+https://github.com/{repo_slug}.git@{ref}",
+        "wheel_sha256_verified": False,
+        "install_source": "git+https",
+        "temp_dir": None,
+    }
+    if not ref or ref in {"main", "master"} or _SHA_HEX_RE.match(ref):
+        return fallback
+
+    api_url = (
+        f"https://api.github.com/repos/{repo_slug}/releases/tags/"
+        f"{urllib.parse.quote(ref, safe='')}"
+    )
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "fractalpus-cli",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            release_data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
+        return fallback
+
+    if not isinstance(release_data, dict):
+        return fallback
+    assets = release_data.get("assets")
+    if not isinstance(assets, list):
+        return fallback
+
+    wheel_name = ""
+    wheel_url = ""
+    sums_url = ""
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "").strip()
+        url = str(asset.get("browser_download_url") or "").strip()
+        if not name or not url:
+            continue
+        if not wheel_url and _WHEEL_ASSET_RE.match(name):
+            wheel_name = name
+            wheel_url = url
+        elif not sums_url and name == "SHA256SUMS.txt":
+            sums_url = url
+
+    if not wheel_url or not sums_url:
+        return fallback
+
+    try:
+        sums_req = urllib.request.Request(sums_url, headers={"User-Agent": "fractalpus-cli"})
+        with urllib.request.urlopen(sums_req, timeout=timeout) as resp:
+            sums_text = resp.read().decode("utf-8")
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
+        return fallback
+
+    expected = ""
+    for line in sums_text.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        digest, fname = parts[0], parts[1].lstrip("*")
+        if fname == wheel_name and _SHA256_HEX_RE.match(digest):
+            expected = digest.lower()
+            break
+
+    if not expected:
+        return fallback
+
+    if dry_run:
+        return {
+            "ok": True,
+            "package_spec": wheel_url,
+            "wheel_sha256_verified": False,
+            "install_source": "release_wheel",
+            "temp_dir": None,
+        }
+
+    tmp_dir = tempfile.TemporaryDirectory(prefix="fractalpus-whl-")
+    try:
+        whl_req = urllib.request.Request(wheel_url, headers={"User-Agent": "fractalpus-cli"})
+        with urllib.request.urlopen(whl_req, timeout=timeout) as resp:
+            wheel_bytes = resp.read()
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
+        tmp_dir.cleanup()
+        return fallback
+
+    actual = hashlib.sha256(wheel_bytes).hexdigest().lower()
+    if not hmac.compare_digest(actual, expected):
+        tmp_dir.cleanup()
+        return {
+            "ok": False,
+            "package_spec": wheel_url,
+            "wheel_sha256_verified": False,
+            "install_source": "release_wheel",
+            "temp_dir": None,
+            "error": f"SHA256 mismatch for {wheel_name}: expected {expected}, got {actual}",
+        }
+
+    whl_path = Path(tmp_dir.name) / wheel_name
+    whl_path.write_bytes(wheel_bytes)
+    return {
+        "ok": True,
+        "package_spec": str(whl_path),
+        "wheel_sha256_verified": True,
+        "install_source": "release_wheel",
+        "temp_dir": tmp_dir,
+    }
+
+
 def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> int:
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     repo_slug = os.environ.get("FRACTALPUS_GITHUB_REPO", "").strip() or _DEFAULT_GITHUB_REPO
@@ -2249,7 +2376,40 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
     prev_sha = str(prev_lock.get("commit_sha") or "").strip() or None
     prev_ref = str(prev_lock.get("ref") or "").strip() or None
     previous_version = get_plugin_version()
-    package_spec = f"fractalpus @ git+https://github.com/{repo_slug}.git@{ref}"
+    wheel_res = _resolve_verified_release_wheel_spec(repo_slug, ref, dry_run=dry_run)
+    if not wheel_res.get("ok"):
+        err_msg = str(wheel_res.get("error") or f"wheel verification failed for {repo_slug}@{ref}")
+        payload_whl_err: dict[str, Any] = {
+            "repo_dir": str(repo_dir),
+            "from_github": True,
+            "auto_upgrade": auto_upgrade,
+            "dry_run": dry_run,
+            "status": "error",
+            "changed": False,
+            "repo": repo_slug,
+            "ref": ref,
+            "commit_sha": commit_sha,
+            "previous_commit_sha": prev_sha,
+            "previous_version": previous_version,
+            "installed_version": previous_version,
+            "package_spec": wheel_res.get("package_spec", ""),
+            "wheel_sha256_verified": False,
+            "install_source": "release_wheel",
+            "lockfile_path": str(lock_path),
+            "lockfile_written": False,
+            "pip": {"ok": False, "skipped": True, "detail": "wheel SHA256 verification failed"},
+            "doctor": {"ok": False, "skipped": True, "checks": []},
+            "error": err_msg,
+        }
+        if args.json:
+            print(json.dumps(payload_whl_err, indent=2))
+        else:
+            print(f"error: {err_msg}", file=sys.stderr)
+        return 1
+    package_spec = str(wheel_res["package_spec"])
+    wheel_sha256_verified = bool(wheel_res.get("wheel_sha256_verified", False))
+    install_source = str(wheel_res.get("install_source") or "git+https")
+    wheel_tmp_dir = wheel_res.get("temp_dir")
     force_flag = bool(getattr(args, "force", False))
     changed = (not lock_path.is_file()) or (prev_sha != commit_sha) or (prev_ref != ref)
     need_force_reinstall = bool(changed or force_flag)
@@ -2283,6 +2443,8 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             "previous_version": previous_version,
             "installed_version": previous_version,
             "package_spec": package_spec,
+            "wheel_sha256_verified": wheel_sha256_verified,
+            "install_source": install_source,
             "lockfile_path": str(lock_path),
             "lockfile_written": False,
             "pip": {
@@ -2307,13 +2469,17 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             print(f"  {MIGRATION_NOTE_V1_2}")
         return 0
 
-    if need_force_reinstall:
-        try:
-            pip_ok, pip_detail = _pip_install_from_github(package_spec, force_reinstall=True)
-        except TypeError:
+    try:
+        if need_force_reinstall:
+            try:
+                pip_ok, pip_detail = _pip_install_from_github(package_spec, force_reinstall=True)
+            except TypeError:
+                pip_ok, pip_detail = _pip_install_from_github(package_spec)
+        else:
             pip_ok, pip_detail = _pip_install_from_github(package_spec)
-    else:
-        pip_ok, pip_detail = _pip_install_from_github(package_spec)
+    finally:
+        if wheel_tmp_dir is not None:
+            wheel_tmp_dir.cleanup()
     if not pip_ok:
         win_hint = _format_win_pip_lock_hint(pip_detail)
         err_msg = f"pip install failed: {pip_detail}"
@@ -2333,6 +2499,8 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             "previous_version": previous_version,
             "installed_version": previous_version,
             "package_spec": package_spec,
+            "wheel_sha256_verified": wheel_sha256_verified,
+            "install_source": install_source,
             "lockfile_path": str(lock_path),
             "lockfile_written": False,
             "pip": {
@@ -2383,6 +2551,8 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             "previous_version": previous_version,
             "installed_version": get_plugin_version(plugin_root),
             "package_spec": package_spec,
+            "wheel_sha256_verified": wheel_sha256_verified,
+            "install_source": install_source,
             "lockfile_path": str(lock_path),
             "lockfile_written": False,
             "pip": {
@@ -2527,6 +2697,9 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             "ref": ref,
             "commit_sha": commit_sha,
             "installed_version": installed_version,
+            "package_spec": package_spec,
+            "wheel_sha256_verified": wheel_sha256_verified,
+            "install_source": install_source,
             "registry_path": fleet.get("registry_path"),
             "plugin_refresh": plugin_report,
             "migration_note": MIGRATION_NOTE_V1_2,
@@ -2586,6 +2759,8 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             "previous_version": previous_version,
             "installed_version": installed_version,
             "package_spec": package_spec,
+            "wheel_sha256_verified": wheel_sha256_verified,
+            "install_source": install_source,
             "lockfile_path": str(lock_path),
             "lockfile_written": False,
             "pip": {
@@ -2629,6 +2804,8 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         "previous_version": previous_version,
         "installed_version": installed_version,
         "package_spec": package_spec,
+        "wheel_sha256_verified": wheel_sha256_verified,
+        "install_source": install_source,
         "lockfile_path": str(lock_path),
         "lockfile_written": lockfile_written,
         "modified_files": modified_files,

@@ -38,13 +38,18 @@ for _p in (str(REPO_ROOT), str(SCRIPTS_DIR), str(HOOKS_DIR)):
         sys.path.insert(0, _p)
 
 
+_HELPER_PATH = REPO_ROOT / "scripts" / "_sibling_loader.py"
+_HELPER_SPEC = importlib.util.spec_from_file_location("_sibling_loader", _HELPER_PATH)
+assert _HELPER_SPEC is not None and _HELPER_SPEC.loader is not None
+_HELPER_MOD = sys.modules.get("_sibling_loader")
+if _HELPER_MOD is None:
+    _HELPER_MOD = importlib.util.module_from_spec(_HELPER_SPEC)
+    sys.modules["_sibling_loader"] = _HELPER_MOD
+    _HELPER_SPEC.loader.exec_module(_HELPER_MOD)
+
+
 def _load_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return _HELPER_MOD.load_sibling_module(path.stem, base_dir=path.parent, cache_name=name)
 
 
 guard = _load_module("fractal_topology_guard_w15", HOOKS_DIR / "fractal_topology_guard.py")

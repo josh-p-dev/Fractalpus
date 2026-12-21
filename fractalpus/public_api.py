@@ -14,6 +14,10 @@ from .capability_discovery import (
     export_harness_bridges,
     probe_environment,
 )
+from .elegance_gate import (
+    analyze_file_elegance,
+    audit_changed_elegance,
+)
 
 API_VERSION: str = "2.0"
 
@@ -29,6 +33,8 @@ PUBLIC_API_SYMBOLS: dict[str, dict[str, str]] = {
     "probe_environment": {"stability": "stable", "since": "2.1", "kind": "function"},
     "analyze_primitive_gaps": {"stability": "stable", "since": "2.1", "kind": "function"},
     "export_harness_bridges": {"stability": "stable", "since": "2.1", "kind": "function"},
+    "analyze_file_elegance": {"stability": "stable", "since": "2.1", "kind": "function"},
+    "audit_changed_elegance": {"stability": "stable", "since": "2.1", "kind": "function"},
 }
 
 __all__ = list(PUBLIC_API_SYMBOLS.keys())

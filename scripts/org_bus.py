@@ -5832,6 +5832,25 @@ def _run_self_test_body() -> int:
     return 0
 
 
+class _ManifestCompatAction(argparse.Action):
+    """Store a single string on first occurrence, promoting to list[str] on 2nd+."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        current = getattr(namespace, self.dest, None)
+        if not current:
+            setattr(namespace, self.dest, values)
+        elif isinstance(current, list):
+            current.append(values)
+        else:
+            setattr(namespace, self.dest, [current, values])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Portable Fractalpus Multi-Level Full-Conversation Bus",
@@ -5921,7 +5940,7 @@ def main() -> int:
     p_sniper.set_defaults(func=cmd_launch_one, sniper=True, allow_l0_model=False)
 
     p_status = sub.add_parser("status", allow_abbrev=False)
-    p_status.add_argument("--manifest", "--registry-json", dest="manifest", action="append", default=[], help="Optional manifest/registry JSON path (repeatable; omit to scan shifts_dir)")
+    p_status.add_argument("--manifest", "--registry-json", dest="manifest", action=_ManifestCompatAction, default="", help="Optional manifest/registry JSON path (repeatable; omit to scan shifts_dir)")
     p_status.add_argument("--all-active", action="store_true", help="Include all active shift cards (including standalone launch-sniper chats)")
     p_status.add_argument("--tree", action="store_true", help="Render hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3); compact ASCII by default, JSON with --json")
     p_status.add_argument("--ascii", action="store_true", help="Force compact 1-line-per-node ASCII tree output when used with --tree")
@@ -5965,7 +5984,7 @@ def main() -> int:
     p_retire.set_defaults(func=cmd_retire, archive=True, recursive=True)
 
     p_rebind = sub.add_parser("rebind", allow_abbrev=False, help="Atomically rebind active child conversations and shift cards to a new parent CID")
-    p_rebind.add_argument("--manifest", "--registry-json", dest="manifest", action="append", default=[])
+    p_rebind.add_argument("--manifest", "--registry-json", dest="manifest", action=_ManifestCompatAction, default="")
     p_rebind.add_argument("--all-active", action="store_true", help="Include all active shift cards (including standalone launch-sniper chats)")
     p_rebind.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="")
     p_rebind.add_argument("--from-parent", default="", help="Old parent CID whose live active children should be discovered and rebound")
@@ -6119,6 +6138,18 @@ def main() -> int:
     p_be.set_defaults(func=cmd_blind_excerpt)
 
     args = ap.parse_args()
+    if getattr(args, "func", None) is cmd_watch:
+        has_m = bool(getattr(args, "manifest", None))
+        has_r = bool(getattr(args, "registry_json", None))
+        if has_m and has_r:
+            ap.error("argument --registry-json: not allowed with argument --manifest")
+        for _attr in ("manifest", "registry_json"):
+            _val = getattr(args, _attr, None)
+            if isinstance(_val, list):
+                if len(_val) == 0:
+                    setattr(args, _attr, None)
+                elif len(_val) == 1:
+                    setattr(args, _attr, _val[0])
     if args.self_test:
         return _run_self_test()
     if not getattr(args, "func", None):

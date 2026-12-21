@@ -2031,9 +2031,29 @@ def record_supervisor_outcome(
 # Watch CLI & main loop
 # ---------------------------------------------------------------------------
 
+class _ManifestCompatAction(argparse.Action):
+    """Store a single string on first occurrence, promoting to list[str] on 2nd+."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        current = getattr(namespace, self.dest, None)
+        if not current:
+            setattr(namespace, self.dest, values)
+        elif isinstance(current, list):
+            current.append(values)
+        else:
+            setattr(namespace, self.dest, [current, values])
+
+
 def add_watch_cli_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--manifest", action="append", default=[], help="Manifest JSON path with conversations list (repeatable)")
-    parser.add_argument("--registry-json", action="append", default=[], help="Registry JSON path (repeatable; parity with --manifest)")
+    manifest_group = parser.add_mutually_exclusive_group()
+    manifest_group.add_argument("--manifest", action=_ManifestCompatAction, default="", help="Manifest JSON path with conversations list (repeatable)")
+    manifest_group.add_argument("--registry-json", action=_ManifestCompatAction, default="", help="Registry JSON path (repeatable; parity with --manifest)")
     parser.add_argument("--all-active", action="store_true", help="Scan all active shift cards (including standalone launch-sniper chats)")
     parser.add_argument("--heartbeat-sec", type=float, default=0.0, help="Emit a lightweight [HEARTBEAT] line every N seconds when no child settles (0 disables)")
     parser.add_argument("--slots", default="")

@@ -398,6 +398,8 @@ def _compute_density_penalty(
 
 def _try_jev_features(task: dict[str, Any]) -> tuple[dict[str, float] | None, str | None]:
     """Attempt System-1 Router feature extraction via local jev_features or jev_adapter."""
+    if "fractalpus.jev_adapter" in sys.modules and sys.modules["fractalpus.jev_adapter"] is None:
+        return None, "jev_adapter_disabled"
     extractor = None
     try:
         from fractalpus.jev_features import extract_topology_features as _local_extractor

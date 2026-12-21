@@ -12,6 +12,7 @@ README_PATH = REPO_ROOT / "README.md"
 _OPEN_FENCE_RE = re.compile(r"^ {0,3}(`{3,})[^`]*$")
 _ASSET_IMG_RE = re.compile(r'<img\s+[^>]*src="(assets/[^"]+)"')
 _ASSET_LINK_RE = re.compile(r"\]\((assets/[^)#?\s]+)\)")
+_FILE_URI_RE = re.compile(r"file:///", re.IGNORECASE)
 
 
 def _scan_fences(lines: list[str]) -> tuple[bool, list[tuple[int, str, bool]]]:
@@ -100,3 +101,26 @@ def test_core_markdown_docs_have_balanced_fences() -> None:
             unbalanced.append(str(md_path.relative_to(REPO_ROOT)))
 
     assert not unbalanced, f"Unclosed backtick code fences at EOF in: {unbalanced}"
+
+
+def test_no_non_portable_file_uri_links_in_docs_or_readme() -> None:
+    """Reject non-portable file:/// URI links across README.md and docs/**/*.md."""
+    candidates: list[Path] = []
+    if README_PATH.is_file():
+        candidates.append(README_PATH)
+    docs_dir = REPO_ROOT / "docs"
+    if docs_dir.is_dir():
+        candidates.extend(sorted(docs_dir.rglob("*.md")))
+
+    hits: list[tuple[str, int, str]] = []
+    for md_path in candidates:
+        rel_path = md_path.relative_to(REPO_ROOT).as_posix()
+        for line_no, line in enumerate(md_path.read_text(encoding="utf-8").splitlines(), start=1):
+            if _FILE_URI_RE.search(line):
+                snippet = line.strip()[:120]
+                hits.append((rel_path, line_no, snippet))
+
+    assert not hits, (
+        "Found non-portable file:/// URI link(s) in README/docs:\n"
+        + "\n".join(f"  - ({rel_path}, line {line_no}): {snippet}" for rel_path, line_no, snippet in hits)
+    )

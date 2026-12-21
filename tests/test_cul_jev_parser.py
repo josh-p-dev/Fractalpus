@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
+import sys
 import pytest
 
-from scripts import cul_jev_parser
+_MODULE_PATH = Path(__file__).resolve().parent.parent / "scripts" / "cul_jev_parser.py"
+_SPEC = importlib.util.spec_from_file_location("cul_jev_parser", _MODULE_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+cul_jev_parser = importlib.util.module_from_spec(_SPEC)
+sys.modules["cul_jev_parser"] = cul_jev_parser
+_SPEC.loader.exec_module(cul_jev_parser)
 
 
 def test_live_mocked_jev_path() -> None:

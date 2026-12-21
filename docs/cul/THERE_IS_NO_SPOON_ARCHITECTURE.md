@@ -62,9 +62,9 @@ Every call to `ChannelRouter::dispatch(req, world)` enforces these gates in exac
 4. **Channel availability** — if no channel is registered for `req.channel` or `!channel.is_available()`, return `Err(DispatchError::ChannelUnavailable(req.channel))`.
 5. **Execute** — invoke `channel.execute(req, world)`.
 
-## 6. Honesty Ladder Status & Wave 6–8 Receipts
+## 6. Honesty Ladder Status & Wave 6–9 Receipts
 
-Summary of verified Wave 6, Wave 7, and Wave 8 evidence under `[MEGA-EPIC P]` (`#1093`):
+Summary of verified Wave 6, Wave 7, Wave 8, and Wave 9 evidence under `[MEGA-EPIC P]` (`#1093`):
 
 | Issue / Commit | Status | Key Result / Notes |
 |---|---|---|
@@ -75,3 +75,5 @@ Summary of verified Wave 6, Wave 7, and Wave 8 evidence under `[MEGA-EPIC P]` (`
 | `#1168` (`#1159`, `338f5120`) | `live_verified` | Python `CuldClient` -> `culd.exe` -> real Win32 `HWND_MESSAGE` multi-HWND `PostMessageW`: 1w=`5,529 Hz`, 2w=`24,075 Hz`, 4w=`16,297 Hz`, 8w=`9,324 Hz`, `0` drops, `cursor_stolen=False`, `foreground_stolen=False` (Rust `WorldState` + `MultiSurfaceArbiter`, `unit_verified`: 1s=`319k Hz`, 2s=`800.6k Hz`, 4s=`1.508M Hz`, 8s=`1.456M Hz`, `0` drops). |
 | `#1174` (`#1169`, `a5bfc073`) | `unit_verified` | Exported `ActionChannelRouter` from `fractalpus-cul` with public API routing tests. |
 | `#1175` (`#1170`, `c9fb52c0`) | `live_verified` | Wave 8 head-to-head visible-window (`SW_SHOWNOACTIVATE`) probe: `PostMessageW(BM_CLICK)` `94,268.48 Hz` (`p50=2 us`, `p95=7 us`, `p99=8 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`); `PostMessageW(WM_CHAR)` `144,508.67 Hz` (`p50=3 us`, `p95=4 us`, `p99=7 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`); `UIA InvokePattern` `226.70 Hz` (`p50=3,863 us`, `p95=7,605 us`, `p99=10,707 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`). |
+| `#1186` (`#1179`, P-12a, `8d9491a5`) | `unit_verified` | Wave 9 `culd` router protocol + `CuldClient` helpers (`ActionChannelRouter` + `PostMessageW` `BM_CLICK`/`WM_CHAR`): cargo `3/3` passed, pytest `3/3` passed. |
+| `#1187` (`#1180`, P-12b, `c9beba06`) | `live_verified` | Wave 9 visible `SW_SHOWNOACTIVATE` multi-HWND `CuldClient` -> `culd.exe`: `4w=528 Hz` (`drops=0`, `cursor_stolen=False`, `fg_stolen_by_self=True`), `8w=592 Hz` (`drops=0`, `cursor_stolen=True`, `fg_stolen_by_self=True`). |

@@ -2792,6 +2792,209 @@ def _check_borax_stub_audit(root: Path) -> tuple[dict[str, Any], list[dict[str, 
     return check, alarms
 
 
+def _parse_numeric_ts(value: Any) -> float | None:
+    """Return a float timestamp if ``value`` is a non-bool int/float, else ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _check_registry_entry_staleness(
+    entry_id: str,
+    entry: Mapping[str, Any],
+    *,
+    rel_path: str,
+    now: float,
+    max_stale_age_s: float,
+) -> dict[str, Any] | None:
+    """Return a stale finding dict if ``entry`` has an expired timestamp field."""
+    ts_keys = ("heartbeat_ts", "last_heartbeat_ts", "last_seen_ts", "updated_at", "recorded_at", "ts")
+    ts_val: float | None = None
+    for key in ts_keys:
+        if key in entry:
+            ts_val = _parse_numeric_ts(entry.get(key))
+            if ts_val is not None:
+                break
+    if ts_val is None:
+        return None
+    age_s = now - ts_val
+    if age_s > max_stale_age_s:
+        return {
+            "kind": "stale_registry_entry",
+            "path": rel_path,
+            "entry": entry_id,
+            "age_s": round(age_s, 1),
+            "detail": (
+                f"Registry entry {entry_id!r} in {rel_path} is stale "
+                f"({round(age_s, 1)}s > {max_stale_age_s}s)."
+            ),
+        }
+    return None
+
+
+def check_registry_worktree_hygiene(
+    repo_root: Path | str | None = None,
+    *,
+    max_stale_age_s: float = 86400.0,
+    now_ts: float | None = None,
+    fast_local_only: bool = False,
+) -> dict[str, Any]:
+    """Advisory, fail-open check for stale ``.ops/*registry*.json`` entries and orphaned git worktrees."""
+    root = Path(repo_root).expanduser() if repo_root is not None else Path.cwd()
+    ops_dir = root / ".ops"
+    now = float(now_ts) if now_ts is not None else time.time()
+    max_age = float(max_stale_age_s)
+
+    findings: list[dict[str, Any]] = []
+    stale_count = 0
+    corrupt_count = 0
+    orphaned_count = 0
+    git_skipped = bool(fast_local_only)
+
+    try:
+        if ops_dir.is_dir():
+            for reg_path in sorted(ops_dir.glob("*registry*.json")):
+                if not reg_path.is_file():
+                    continue
+                rel_path = f".ops/{reg_path.name}"
+                try:
+                    payload = json.loads(reg_path.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError, TypeError) as exc:
+                    corrupt_count += 1
+                    findings.append(
+                        {
+                            "kind": "corrupt_registry",
+                            "path": rel_path,
+                            "detail": f"Unreadable or corrupt registry JSON {rel_path}: {type(exc).__name__}.",
+                        }
+                    )
+                    continue
+
+                if isinstance(payload, dict):
+                    container = payload.get("entries")
+                    if isinstance(container, dict):
+                        items: list[tuple[str, Any]] = [
+                            (str(k), v) for k, v in container.items()
+                        ]
+                    elif isinstance(container, list):
+                        items = [
+                            (str(v.get("id") or v.get("name") or i), v)
+                            for i, v in enumerate(container)
+                            if isinstance(v, Mapping)
+                        ]
+                    else:
+                        top_finding = _check_registry_entry_staleness(
+                            reg_path.stem,
+                            payload,
+                            rel_path=rel_path,
+                            now=now,
+                            max_stale_age_s=max_age,
+                        )
+                        if top_finding is not None:
+                            stale_count += 1
+                            findings.append(top_finding)
+                            items = []
+                        else:
+                            items = [
+                                (str(k), v)
+                                for k, v in payload.items()
+                                if isinstance(v, Mapping)
+                            ]
+                    for entry_id, entry_val in items:
+                        if not isinstance(entry_val, Mapping):
+                            continue
+                        finding = _check_registry_entry_staleness(
+                            entry_id,
+                            entry_val,
+                            rel_path=rel_path,
+                            now=now,
+                            max_stale_age_s=max_age,
+                        )
+                        if finding is not None:
+                            stale_count += 1
+                            findings.append(finding)
+                elif isinstance(payload, list):
+                    for i, entry_val in enumerate(payload):
+                        if not isinstance(entry_val, Mapping):
+                            continue
+                        entry_id = str(entry_val.get("id") or entry_val.get("name") or i)
+                        finding = _check_registry_entry_staleness(
+                            entry_id,
+                            entry_val,
+                            rel_path=rel_path,
+                            now=now,
+                            max_stale_age_s=max_age,
+                        )
+                        if finding is not None:
+                            stale_count += 1
+                            findings.append(finding)
+    except OSError:
+        pass
+
+    if not fast_local_only:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), "worktree", "list", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=_GIT_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if proc.returncode != 0:
+                git_skipped = True
+            else:
+                current_wt: str | None = None
+                current_prunable = False
+                lines = proc.stdout.splitlines() + [""]
+                for line in lines:
+                    if not line.strip():
+                        if current_wt is not None:
+                            wt_path = Path(current_wt)
+                            if current_prunable or not wt_path.exists():
+                                orphaned_count += 1
+                                reason = "prunable" if current_prunable else "missing on disk"
+                                findings.append(
+                                    {
+                                        "kind": "orphaned_worktree",
+                                        "path": current_wt,
+                                        "detail": f"Orphaned git worktree ({reason}): {current_wt}.",
+                                    }
+                                )
+                        current_wt = None
+                        current_prunable = False
+                    elif line.startswith("worktree "):
+                        current_wt = line[len("worktree ") :].strip()
+                    elif line.startswith("prunable"):
+                        current_prunable = True
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            git_skipped = True
+
+    alarms: list[dict[str, str]] = []
+    if findings:
+        alarms.append(
+            {
+                "code": "REGISTRY_WORKTREE_HYGIENE",
+                "severity": _ADVISORY_SEVERITY,
+                "detail": (
+                    f"Hygiene advisory: {stale_count} stale registry entry(ies), "
+                    f"{corrupt_count} corrupt registry file(s), "
+                    f"{orphaned_count} orphaned worktree(s)."
+                ),
+            }
+        )
+
+    return {
+        "status": _ADVISORY_SEVERITY if findings else "ok",
+        "severity": _ADVISORY_SEVERITY,
+        "stale_registry_count": stale_count,
+        "corrupt_registry_count": corrupt_count,
+        "orphaned_worktree_count": orphaned_count,
+        "git_skipped": git_skipped,
+        "findings": findings,
+        "alarms": alarms,
+    }
+
+
 def run_vitals(
     *,
     repo_root: Path | str | None = None,
@@ -2866,6 +3069,12 @@ def run_vitals(
     borax_stub_audit_check, borax_stub_alarms = _check_borax_stub_audit(root)
     alarms.extend(borax_stub_alarms)
 
+    hygiene_check = check_registry_worktree_hygiene(
+        root,
+        fast_local_only=fast_local_only,
+    )
+    alarms.extend(hygiene_check.get("alarms", []))
+
     observer = reconcile_observer_events(ops_dir=ops_dir)
     if observer["health_state"] == "degraded" and observer["missed_count"] > 0:
         alarms.append(
@@ -2915,6 +3124,7 @@ def run_vitals(
             "plugin_version_drift": plugin_version_check,
             "compounding_hooks_unwired": compounding_hooks_check,
             "borax_stub_audit": borax_stub_audit_check,
+            "registry_worktree_hygiene": hygiene_check,
         },
         "borax_stub_audit": borax_stub_audit_check,
         "cul": cul_check,

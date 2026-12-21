@@ -15,7 +15,12 @@ import json
 import unittest
 from contextlib import redirect_stdout
 
-from benchmarks.alchemy_grid import canonical_json, main, run_baseline_eval
+from benchmarks.alchemy_grid import (
+    canonical_json,
+    format_baseline_eval_summary_table,
+    main,
+    run_baseline_eval,
+)
 
 
 class TestAlchemyGridBaselineEval(unittest.TestCase):
@@ -91,6 +96,27 @@ class TestAlchemyGridBaselineEval(unittest.TestCase):
         for entry in report["per_seed"]:
             self.assertTrue(entry["zero_evaluator_state_leakage"])
             self.assertTrue(forbidden_keys.isdisjoint(entry.keys()))
+
+    def test_summary_table_determinism_and_format(self) -> None:
+        report = run_baseline_eval([42, 43])
+        t1 = format_baseline_eval_summary_table(report)
+        t2 = format_baseline_eval_summary_table(report)
+        self.assertEqual(t1, t2)
+        self.assertIn("| Seed | World | Baseline | Train Acc | Eval Acc | Gap | Zero Leakage |", t1)
+        self.assertIn("| 42 | alchemy_w_42 |", t1)
+        self.assertIn("| 43 | alchemy_w_43 |", t1)
+        self.assertIn("| **Aggregate (2)** |", t1)
+        self.assertIn(report["receipt_sha256"], t1)
+
+    def test_cli_baseline_eval_summary_table(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(["--baseline-eval", "--summary-table", "--suite-seeds", "42,43"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("### AlchemyGrid-N Baseline Eval (PASS)", out)
+        self.assertIn("| **Aggregate (2)** |", out)
+        self.assertIn("Receipt: `", out)
 
 
 if __name__ == "__main__":

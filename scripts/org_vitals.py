@@ -3412,6 +3412,12 @@ def format_vitals_json_summary(report: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _append_step_summary(target: Path, markdown: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as fh:
+        fh.write(markdown + "\n")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="org_vitals.py",
@@ -3459,6 +3465,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Explicit JSON config file path (overrides default overlay search).",
     )
+    parser.add_argument(
+        "--step-summary",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="Append Markdown vitals summary to PATH (default: GITHUB_STEP_SUMMARY env var; clean no-op if unset/empty).",
+    )
     return parser
 
 
@@ -3495,6 +3509,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(banner)
             else:
                 print("META-RSI VITALS: OK (no alarms)")
+
+    if args.step_summary is not None:
+        if args.step_summary == "":
+            env_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+            summary_path = Path(env_path) if env_path else None
+        else:
+            summary_path = Path(args.step_summary)
+        if summary_path is not None:
+            _append_step_summary(summary_path, format_vitals_markdown(report))
 
     if args.fail_on_alarm:
         raw_alarms = report.get("alarms")

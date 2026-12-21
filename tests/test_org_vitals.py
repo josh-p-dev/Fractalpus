@@ -532,5 +532,92 @@ class TestOrgVitalsFailOnAlarm(unittest.TestCase):
                     self.assertEqual(proc.returncode, 2, msg=proc.stderr)
 
 
+class TestOrgVitalsStepSummary(unittest.TestCase):
+    def test_step_summary_explicit_path_creates_parents_and_appends(self) -> None:
+        from unittest import mock
+
+        clean_report = {
+            "status": "ok",
+            "health_state": "healthy",
+            "alarms": [],
+            "elapsed_ms": 1.0,
+        }
+        alarm_report = {
+            "status": "alarm",
+            "health_state": "degraded",
+            "alarms": [
+                {
+                    "code": "HOLLOW_TELEPHONE_CHAIN",
+                    "severity": "alarm",
+                    "detail": "Hollow chain",
+                }
+            ],
+            "elapsed_ms": 2.0,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            summary_file = Path(tmp) / "nested" / "dir" / "summary.md"
+            with mock.patch.object(org_vitals, "run_vitals", return_value=clean_report):
+                rc1 = org_vitals.main(
+                    ["--step-summary", str(summary_file), "--repo-root", tmp]
+                )
+            with mock.patch.object(org_vitals, "run_vitals", return_value=alarm_report):
+                rc2 = org_vitals.main(
+                    ["--step-summary", str(summary_file), "--repo-root", tmp]
+                )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            content = summary_file.read_text(encoding="utf-8")
+            self.assertEqual(content.count("## Meta-RSI Vitals"), 2)
+            self.assertIn("No active alarms.", content)
+            self.assertIn("HOLLOW_TELEPHONE_CHAIN", content)
+
+    def test_step_summary_uses_github_step_summary_env_var(self) -> None:
+        import os
+        from unittest import mock
+
+        clean_report = {
+            "status": "ok",
+            "health_state": "healthy",
+            "alarms": [],
+            "elapsed_ms": 3.0,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            summary_file = Path(tmp) / "gh" / "step_summary.md"
+            with mock.patch.dict(
+                os.environ, {"GITHUB_STEP_SUMMARY": str(summary_file)}, clear=False
+            ):
+                with mock.patch.object(org_vitals, "run_vitals", return_value=clean_report):
+                    rc = org_vitals.main(["--step-summary", "--repo-root", tmp])
+            self.assertEqual(rc, 0)
+            self.assertTrue(summary_file.is_file())
+            content = summary_file.read_text(encoding="utf-8")
+            self.assertIn("## Meta-RSI Vitals", content)
+            self.assertIn("| Status | `OK` |", content)
+
+    def test_step_summary_noop_when_env_unset_or_empty(self) -> None:
+        import os
+        from unittest import mock
+
+        clean_report = {
+            "status": "ok",
+            "health_state": "healthy",
+            "alarms": [],
+            "elapsed_ms": 1.0,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for env_val in (None, "", "   "):
+                with self.subTest(env_val=env_val):
+                    env_patch = {} if env_val is None else {"GITHUB_STEP_SUMMARY": env_val}
+                    with mock.patch.dict(os.environ, env_patch, clear=False):
+                        if env_val is None:
+                            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                        with mock.patch.object(
+                            org_vitals, "run_vitals", return_value=clean_report
+                        ):
+                            rc = org_vitals.main(["--step-summary", "--repo-root", tmp])
+                    self.assertEqual(rc, 0)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

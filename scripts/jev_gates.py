@@ -19,11 +19,21 @@ import re
 import sys
 from typing import Any, Callable
 
-_SCRIPTS_DIR = Path(__file__).resolve().parent
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+try:
+    from scripts import jev_adapter
+except ImportError:
+    try:
+        import jev_adapter  # type: ignore[no-redef]
+    except ImportError:
+        import importlib.util as _importlib_util
 
-import jev_adapter  # noqa: E402
+        _ja_path = Path(__file__).resolve().parent / "jev_adapter.py"
+        _ja_spec = _importlib_util.spec_from_file_location("jev_adapter", _ja_path)
+        if _ja_spec is None or _ja_spec.loader is None:
+            raise ImportError(f"Unable to load jev_adapter from {_ja_path}")
+        jev_adapter = _importlib_util.module_from_spec(_ja_spec)  # type: ignore[assignment]
+        sys.modules.setdefault("jev_adapter", jev_adapter)
+        _ja_spec.loader.exec_module(jev_adapter)
 
 try:
     from scripts.summary_emitter import emit_summary

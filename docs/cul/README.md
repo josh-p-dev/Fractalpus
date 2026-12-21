@@ -104,6 +104,31 @@ node docs/cul/check.mjs --self-test
 node docs/cul/replay-tests/run_replay_tests.mjs
 ```
 
-## 6. Rollback Condition
+## 6. `[MEGA-EPIC P]` (`#1093`) Wave 1 & Wave 2 Docs & Receipts
+
+Index of architecture docs and verification receipts produced under `[MEGA-EPIC P]` (`#1093`). Per the **Honesty Ladder**, each artifact is categorized strictly by its evidence level (`measured`, `unit_verified`, or `live_verified`):
+
+### Design & Architecture
+
+- [`THERE_IS_NO_SPOON_ARCHITECTURE.md`](./THERE_IS_NO_SPOON_ARCHITECTURE.md) — P-3 generation-stamped `WorldState`, dirty-tile tracking, and pluggable `ActionChannelKind` (`SemanticUia`, `WindowMessage`, `VirtualDesktop`, `SendInputFallback`) with fail-closed `ChannelRouter` (Issue `#1098`, Part of `#1093`).
+
+### `measured` (Real `--release` Binary & OS Loopback Runs)
+
+| Document | Issue | Scope | Key Result |
+|---|---|---|---|
+| [`BENCHMARK_RECEIPT.md`](./BENCHMARK_RECEIPT.md) | `#1096` | `cul_bench` (`--release`, `windows/x86_64`) | `124.08 Hz` subprocess (`cul_cli.exe status --json`, p50 `7.62 ms`) vs `11.27 MHz` (`11,266,843.93 Hz`) in-process `Seat::choose` vs `42.57 MHz` (`42,574,025.59 Hz`) 4T disjoint surfaces |
+| [`CULD_IPC_RECEIPT.md`](./CULD_IPC_RECEIPT.md) | `#1108` | `culd --bench` (`--release`, `127.0.0.1:0` TCP loopback, `TCP_NODELAY`) | `20,252 Hz` over real OS TCP loopback IPC (`10,000` iters, `493.78 ms`, p50 `44.60 us`, p95 `88.10 us`, p99 `110.80 us`) |
+
+### `unit_verified` (In-Memory Harnesses & Integration Tests)
+
+| Document | Issue | Scope | Key Result |
+|---|---|---|---|
+| [`MULTI_WINDOW_DOGFOOD_RECEIPT.md`](./MULTI_WINDOW_DOGFOOD_RECEIPT.md) | `#1109` | `multi_window_dogfood` integration test (in-memory `CursorFreeStubChannel`) | `1,594,642 Hz` (`4` surfaces, `4` workers, `2,000` cursor-free actions in `1.2542 ms`); verifies parallel disjoint progress and serialized conflicting writes with monotonic generation stamps |
+
+### `live_verified` (Real OS Desktop / Live GUI Windows)
+
+- **None yet.** None of the receipts indexed above are `live_verified` against real interactive OS desktop windows with live UI Automation or `WindowMessage` delivery. Do not cite `measured` IPC/in-process numbers or `unit_verified` stub-channel throughput as live GUI desktop throughput.
+
+## 7. Rollback Condition
 
 All changes in this workstream are strictly scoped to `docs/cul/**`. To roll back, revert the `W11-O-2` commit or PR.

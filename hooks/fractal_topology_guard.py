@@ -384,7 +384,11 @@ def _is_explicit_subagent_payload(payload: dict[str, Any]) -> bool:
             return True
     for key in ("callerType", "caller_type", "agentType", "agent_type"):
         val = str(payload.get(key) or "").strip().lower()
-        if val in ("subagent", "worker", "swarm_worker", "invoke_subagent"):
+        if val in ("subagent", "worker", "swarm_worker", "invoke_subagent", "self"):
+            return True
+    for key in ("subagentType", "subagent_type"):
+        val = str(payload.get(key) or "").strip().lower()
+        if val:
             return True
     return False
 

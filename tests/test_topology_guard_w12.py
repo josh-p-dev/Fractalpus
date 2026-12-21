@@ -464,3 +464,71 @@ def test_nested_l3_worker_parent_card_in_sibling_artifact_dir_allowed(
     assert guard.resolve_caller_level(payload, tmp_path) == "worker"
     res = guard.handle_payload(payload)
     assert res.get("decision") == "allow", res
+
+
+# ---------------------------------------------------------------------------
+# 7. Issue #1103: L3 invoke_subagent(TypeName="self") leaf subagent write_file
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"agentType": "self"},
+        {"agent_type": "self"},
+        {"subagentType": "self"},
+        {"subagent_type": "self"},
+    ],
+)
+def test_l3_leaf_self_subagent_without_shift_card_allowed_write_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra: dict,
+) -> None:
+    art = tmp_path / "art_w90c_self_subagent"
+    monkeypatch.delenv("FRACTALPUS_LEVEL", raising=False)
+    monkeypatch.delenv("PCP_LEVEL", raising=False)
+    monkeypatch.setattr(
+        guard.pcp_engine,
+        "resolve_shift_card",
+        lambda **kwargs: (None, "interactive_default"),
+    )
+
+    payload = {
+        "cwd": str(tmp_path),
+        "conversationId": "sub-self-leaf-1",
+        "artifactDirectoryPath": str(art),
+        "toolCall": {"name": "write_file", "args": {"Path": str(tmp_path / "scripts" / "leaf.py")}},
+    }
+    payload.update(extra)
+    assert guard.resolve_caller_level(payload, tmp_path) == "worker"
+    res = guard.handle_payload(payload)
+    assert res.get("decision") == "allow", res
+
+
+def test_l0_parent_with_self_subagent_still_fails_closed_to_l0(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    art = tmp_path / "art_w90c_l0_parent"
+    parent_cid = "l0-parent-cid"
+    monkeypatch.delenv("FRACTALPUS_LEVEL", raising=False)
+    monkeypatch.delenv("PCP_LEVEL", raising=False)
+
+    def _fake_resolve_shift_card(conversation_id="", artifact_dir=None, cwd=None, workspace_paths=None):
+        if conversation_id == parent_cid:
+            return ({"level": "L0", "conversation_id": parent_cid}, "shift_card")
+        return (None, "interactive_default")
+
+    monkeypatch.setattr(guard.pcp_engine, "resolve_shift_card", _fake_resolve_shift_card)
+
+    payload = {
+        "cwd": str(tmp_path),
+        "conversationId": "sub-self-under-l0",
+        "parentConversationId": parent_cid,
+        "agentType": "self",
+        "artifactDirectoryPath": str(art),
+        "toolCall": {"name": "write_file", "args": {"Path": str(tmp_path / "scripts" / "leaf.py")}},
+    }
+    assert guard.resolve_caller_level(payload, tmp_path) == "L0"
+    res = guard.handle_payload(payload)
+    assert res.get("decision") == "deny", res

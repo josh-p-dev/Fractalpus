@@ -5,13 +5,17 @@ Pure Python stdlib implementation with symlink-loop-safe path validation.
 
 from __future__ import annotations
 
+import argparse
 import ast
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import asdict, dataclass
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import stat
+import sys
 from typing import List, Set, Union
 
 _MAX_SYMLINK_HOPS = 16
@@ -536,3 +540,46 @@ def check_grounding(fact_card: FactCard, prose: str) -> GroundingResult:
         )
 
     return GroundingResult(grounded=True, violations=[], reason="ok")
+
+
+def format_summary(card: FactCard) -> str:
+    """Return a compact one-line summary of a FactCard."""
+    if card.defined_symbols:
+        role_counts = Counter(sym.semantic_role for sym in card.defined_symbols)
+        roles_str = ",".join(f"{role}:{role_counts[role]}" for role in sorted(role_counts))
+    else:
+        roles_str = "none"
+    return (
+        f"{card.rel_path} | symbols={card.symbol_count} "
+        f"imports={len(card.imported_symbols)} mode={card.summary_mode} "
+        f"sparse={card.sparse_mode} roles={roles_str} sha={card.ast_sha256[:12]}"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for extracting a FactCard or compact summary."""
+    parser = argparse.ArgumentParser(description="Extract AST fact card for a Python file.")
+    parser.add_argument("rel_path", help="Path to Python file relative to --repo-root.")
+    parser.add_argument("--repo-root", default=".", help="Repository root directory.")
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit compact one-line summary stats instead of full JSON.",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        card = extract_fact_card(args.repo_root, args.rel_path)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.summary:
+        print(format_summary(card))
+    else:
+        print(json.dumps(asdict(card), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

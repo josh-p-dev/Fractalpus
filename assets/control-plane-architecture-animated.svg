@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="cp-title cp-desc">
-  <title id="cp-title">The v1.10.0+ Agent-Native Control Plane &amp; Dogfood Singularity</title>
-  <desc id="cp-desc">Animated dual-theme architecture diagram of the Fractalpus v1.10.0+ 5-layer Agent-Native Control Plane: Layer 1 Resilience and Budget (SQLite-WAL BudgetLedger and 3-class circuit breakers), Layer 2 Code Intelligence (incremental AST RepoGraph, SymbolGuard, FactCard), Layer 3 Governance and Quorum (OrgPhysicsContract, PivotController FSM, QuorumBallot), Layer 4 Context and Review (RoleOverlay, O(1) MemoryRollup, BlindExcerpt), and Layer 5 Live Telemetry (zero-bloat localhost SSE Swarm Cockpit), closed by a live self-hosting Dogfood Loop returning feedback from Layer 5 back to Layer 1.</desc>
+  <title id="cp-title">The v2.10.1+ Agent-Native Control Plane &amp; Dogfood Singularity</title>
+  <desc id="cp-desc">Animated dual-theme architecture diagram of the Fractalpus v2.10.1+ 5-layer Agent-Native Control Plane: Layer 1 Resilience and Budget (SQLite-WAL BudgetLedger and 3-class circuit breakers), Layer 2 Code Intelligence (incremental AST RepoGraph, SymbolGuard, FactCard), Layer 3 Governance and Quorum (OrgPhysicsContract, PivotController FSM, QuorumBallot), Layer 4 Context and Review (RoleOverlay, O(1) MemoryRollup, BlindExcerpt), and Layer 5 Live Telemetry (zero-bloat localhost SSE Swarm Cockpit), closed by a live self-hosting Dogfood Loop returning feedback from Layer 5 back to Layer 1.</desc>
 
   <defs>
     <style><![CDATA[
@@ -193,13 +193,13 @@
   <g id="header">
     <rect x="44" y="24" width="300" height="24" rx="12" class="badge-bg"/>
     <circle cx="58" cy="36" r="3.5" fill="var(--accent-cyan)" class="pulse-dot"/>
-    <text x="69" y="40" font-size="10.5" font-weight="700" letter-spacing="0.06em" class="font-mono badge-text">v1.10.0+ · AGENT-NATIVE CONTROL PLANE</text>
+    <text x="69" y="40" font-size="10.5" font-weight="700" letter-spacing="0.06em" class="font-mono badge-text">v2.10.1+ · AGENT-NATIVE CONTROL PLANE</text>
 
     <rect x="990" y="24" width="246" height="24" rx="12" fill="rgba(16, 185, 129, 0.12)" stroke="var(--accent-emerald)" stroke-opacity="0.45" stroke-width="1.15"/>
     <circle cx="1006" cy="36" r="3.5" fill="var(--accent-emerald)" class="pulse-dot"/>
     <text x="1017" y="40" font-size="10.5" font-weight="700" letter-spacing="0.05em" class="font-mono" fill="var(--accent-emerald)">LIVE DOGFOOD · 6/6 STAGES OK</text>
 
-    <text x="44" y="75" font-size="24" font-weight="700" class="font-sans text-primary">The v1.10.0+ Agent-Native Control Plane &amp; Dogfood Singularity</text>
+    <text x="44" y="75" font-size="24" font-weight="700" class="font-sans text-primary">The v2.10.1+ Agent-Native Control Plane &amp; Dogfood Singularity</text>
     <text x="44" y="98" font-size="12.5" class="font-sans text-secondary">Closed runtime nervous system: atomic budgets, incremental AST, quorum governance, blind review, and zero-bloat SSE telemetry.</text>
   </g>
 

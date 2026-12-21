@@ -175,3 +175,54 @@ def test_cli_smoke(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exc:
         cul_jev_parser.main(["--help"])
     assert exc.value.code == 0
+
+
+def test_scout_envelope_and_capsule_schema_compat(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Regression test: cul_jev_parser accepts cul_research_scout's dict envelope and capsule fields."""
+    scout_payload = {
+        "tool": "cul_research_scout",
+        "mode": "mock",
+        "honesty_label": "unit_verified",
+        "urls_requested": 2,
+        "urls_succeeded": 2,
+        "urls_failed": 0,
+        "capsules": [
+            {
+                "url": "https://example.com/bench",
+                "title": "Scout Latency Bench",
+                "headings": ["Throughput Results"],
+                "text_blocks": ["p95 latency benchmark improved throughput by 3x."],
+                "code_blocks": ["bench --runs 100"],
+                "links": [{"text": "Docs", "href": "https://example.com/docs"}],
+                "console_errors": [],
+                "elapsed_ms": 0.0,
+                "error": None,
+            },
+            {
+                "url": "https://example.com/cookies",
+                "title": "Footer",
+                "headings": ["Legal"],
+                "text_blocks": ["Accept cookies, privacy policy, terms of service, all rights reserved."],
+                "code_blocks": [],
+                "links": [],
+                "console_errors": [],
+                "elapsed_ms": 0.0,
+                "error": None,
+            },
+        ],
+    }
+
+    input_file = tmp_path / "scout_out.json"
+    input_file.write_text(json.dumps(scout_payload), encoding="utf-8")
+
+    rc = cul_jev_parser.main(["--query", "latency benchmark", "--input", str(input_file)])
+    assert rc == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["total_capsules"] == 2
+    assert result["kept_count"] == 1
+    assert result["filtered_count"] == 1
+    assert result["raw_chars"] > 0
+    assert result["evidence"][0]["url"] == "https://example.com/bench"
+    assert result["evidence"][0]["category"] == "benchmark"
+    assert "Throughput Results" in result["evidence"][0]["snippet"]
+    assert "p95 latency benchmark" in result["evidence"][0]["snippet"]

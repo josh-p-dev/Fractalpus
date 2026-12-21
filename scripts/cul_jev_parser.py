@@ -168,8 +168,20 @@ def _normalize_capsule(capsule: Any) -> dict[str, Any]:
             raw_chars = len(raw_content)
             text = _strip_html(raw_content) if "<" in raw_content and ">" in raw_content else _WS_RE.sub(" ", raw_content).strip()
         else:
-            raw_chars = 0
-            text = ""
+            parts: list[str] = []
+            for field in ("headings", "text_blocks", "code_blocks"):
+                val = capsule.get(field)
+                if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                    for item in val:
+                        s = _WS_RE.sub(" ", str(item)).strip()
+                        if s:
+                            parts.append(s)
+            if parts:
+                text = " ".join(parts)
+                raw_chars = len(text)
+            else:
+                raw_chars = 0
+                text = ""
 
         return {
             "url": url,
@@ -462,9 +474,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         raw = sys.stdin.read()
     else:
         raw = Path(args.input).read_text(encoding="utf-8")
-    capsules = json.loads(raw) if raw.strip() else []
-    if not isinstance(capsules, list):
-        raise ValueError("Input JSON must be a list of DOM capsules.")
+    payload_in = json.loads(raw) if raw.strip() else []
+    if isinstance(payload_in, dict) and isinstance(payload_in.get("capsules"), list):
+        capsules = payload_in["capsules"]
+    elif isinstance(payload_in, list):
+        capsules = payload_in
+    else:
+        raise ValueError("Input JSON must be a list of DOM capsules or a dict with a 'capsules' list.")
 
     result = parse_capsules(
         capsules,

@@ -104,7 +104,7 @@ node docs/cul/check.mjs --self-test
 node docs/cul/replay-tests/run_replay_tests.mjs
 ```
 
-## 6. `[MEGA-EPIC P]` (`#1093`) Waves 1–5 Docs & Receipts
+## 6. `[MEGA-EPIC P]` (`#1093`) Waves 1–7 Docs & Receipts
 
 Index of architecture docs and verification receipts produced under `[MEGA-EPIC P]` (`#1093`). Per the **Honesty Ladder**, each artifact is categorized strictly by its evidence level (`measured`, `unit_verified`, `live_verified`, or `blocked` / pending live checks):
 
@@ -118,6 +118,7 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 |---|---|---|---|
 | [`BENCHMARK_RECEIPT.md`](./BENCHMARK_RECEIPT.md) | `#1096` | `cul_bench` (`--release`, `windows/x86_64`) | `124.08 Hz` subprocess (`cul_cli.exe status --json`, p50 `7.62 ms`) vs `11.27 MHz` (`11,266,843.93 Hz`) in-process `Seat::choose` vs `42.57 MHz` (`42,574,025.59 Hz`) 4T disjoint surfaces |
 | [`CULD_IPC_RECEIPT.md`](./CULD_IPC_RECEIPT.md) | `#1108` | `culd --bench` (`--release`, `127.0.0.1:0` TCP loopback, `TCP_NODELAY`) | `20,252 Hz` over real OS TCP loopback IPC (`10,000` iters, `493.78 ms`, p50 `44.60 us`, p95 `88.10 us`, p99 `110.80 us`) |
+| `culd` world-state (Wave 6 P-9b) | `#1153` (`aadcd86d`) | `culd` world-state (`--release`) | `29,751 Hz`, `torn_reads=0`, `p50=142.10us`, `p95=244.70us`, `p99=285.70us` |
 
 ### `unit_verified` (In-Memory Harnesses, Adapters & Integration Tests)
 
@@ -136,12 +137,18 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 | Document | Issue / PR | Scope | Key Result |
 |---|---|---|---|
 | [`LIVE_WIN32_RECEIPT.md`](./LIVE_WIN32_RECEIPT.md) | `#1114` / [PR `#1125`](https://github.com/josh-p-dev/Fractalpus/pull/1125) | `cul_live_win32_proof` (`windows_live`, real Win32 `CreateWindowExW` + `PostMessageW`) | **`26937.6 Hz`** (`6000/6000` sent/received, `222.737 ms`), `cursor_stolen: false`, `foreground_stolen: false` |
+| `PostMessageW` scaling (Wave 6 P-9c) | `#1152` (`f459f600`) | Real Win32 `PostMessageW` multi-worker scaling | 1w=`133.477 kHz`, 2w=`56.843 kHz`, 4w=`50.377 kHz`, 8w=`45.391 kHz`, `0` drops, `cursor_stolen=false`, `foreground_stolen=false` |
 
 ### `blocked` / Pending Live Checks
 
+- Wave 6 `#1155` (P-9a, `a82398d3`): `live_verified_with_blocker` `85.13 Hz`, `cursor_stolen=false`, `foreground_stolen=true` (Win32 `BUTTON` `InvokePattern::Invoke` stole foreground despite `SW_SHOWNOACTIVATE`).
 - Live browser CDP endpoint (`http://127.0.0.1:9222/json/version`): timed out after 2s during Wave 5 (`#1141`) verification.
-- Live OS UI Automation target window dispatch (`UiaChannelAdapter` beyond dry-run): not yet measured against a real OS desktop window with `GetCursorPos`/`GetForegroundWindow`.
 - Live Python `CuldClient` -> `culd.exe` E2E bench (`#1129`): skipped in [`E2E_CULD_BRIDGE_RECEIPT.md`](./E2E_CULD_BRIDGE_RECEIPT.md) when `target/release/culd.exe` is absent.
+
+### Wave 7 Pending / Unmerged
+
+- `#1158` — pending / unmerged (placeholder; no receipts claimed yet).
+- `#1159` — pending / unmerged (placeholder; no receipts claimed yet).
 
 ## 7. Rollback Condition
 

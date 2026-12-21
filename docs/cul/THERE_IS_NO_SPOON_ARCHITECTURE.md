@@ -61,3 +61,15 @@ Every call to `ChannelRouter::dispatch(req, world)` enforces these gates in exac
 3. **Stale revision** — if `world.is_stale(req.expected_revision)`, return `Err(DispatchError::StaleRevision { expected, actual })`.
 4. **Channel availability** — if no channel is registered for `req.channel` or `!channel.is_available()`, return `Err(DispatchError::ChannelUnavailable(req.channel))`.
 5. **Execute** — invoke `channel.execute(req, world)`.
+
+## 6. Honesty Ladder Status & Wave 6–7 Receipts
+
+Summary of verified Wave 6 evidence and pending Wave 7 items under `[MEGA-EPIC P]` (`#1093`):
+
+| Issue / Commit | Status | Key Result / Notes |
+|---|---|---|
+| `#1152` (P-9c, `f459f600`) | `live_verified` | `PostMessageW` scaling: 1w=`133.477 kHz`, 2w=`56.843 kHz`, 4w=`50.377 kHz`, 8w=`45.391 kHz`, `0` drops, `cursor_stolen=false`, `foreground_stolen=false`. |
+| `#1153` (P-9b, `aadcd86d`) | `measured` | `culd` world-state: `29,751 Hz`, `torn_reads=0`, `p50=142.10us`, `p95=244.70us`, `p99=285.70us`. |
+| `#1155` (P-9a, `a82398d3`) | `live_verified_with_blocker` | `85.13 Hz`, `cursor_stolen=false`, `foreground_stolen=true`. **Blocker:** Win32 `BUTTON` `InvokePattern::Invoke` stole foreground despite `SW_SHOWNOACTIVATE`. |
+| `#1158` (Wave 7) | pending / unmerged | Placeholder; not yet merged or verified. |
+| `#1159` (Wave 7) | pending / unmerged | Placeholder; not yet merged or verified. |

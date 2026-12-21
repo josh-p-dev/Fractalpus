@@ -612,7 +612,15 @@ def _candidate_paths(path_str: str, ws_root: Path | None) -> list[str]:
             rel = abs_p.relative_to(abs_root)
             return [rel.as_posix()]
         except ValueError:
-            return [abs_p.as_posix()]
+            cands = [abs_p.as_posix()]
+            for parent in abs_p.parents:
+                if (parent / ".git").exists():
+                    try:
+                        cands.append(abs_p.relative_to(parent).as_posix())
+                    except ValueError:
+                        pass
+                    break
+            return cands
         except OSError:
             pass
     norm = posixpath.normpath(raw)
@@ -982,7 +990,12 @@ def _detect_forbidden_depth_launch(cmd_text: str) -> str | None:
     return None
 
 
-def _detect_illegal_tier_launch(caller_level: str, cmd_text: str) -> tuple[str, str] | None:
+def _detect_illegal_tier_launch(
+    caller_level: str,
+    cmd_text: str,
+    *,
+    allow_l1_to_l3: bool = False,
+) -> tuple[str, str] | None:
     """Enforce exact tier-adjacency launch physics.
 
     Returns `(error_code, reason)` on violation, or `None` when allowed.
@@ -1031,7 +1044,7 @@ def _detect_illegal_tier_launch(caller_level: str, cmd_text: str) -> tuple[str, 
                 )
 
             if caller == "L1":
-                if target_num in (0, 3):
+                if target_num == 0 or (target_num == 3 and not allow_l1_to_l3):
                     return (
                         "TIER_ADJACENCY_L1",
                         f"[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: L1 cannot launch `--level {target_lbl}` "
@@ -1091,11 +1104,19 @@ def _count_launch_one_calls(cmd_text: str) -> int:
     return sum(1 for ev in _iter_bus_launch_events(cmd_text) if ev["subcmd"] == "launch-one")
 
 
-def _is_legal_child_launch(caller_level: str, cmd_text: str) -> bool:
-    """Return True if `cmd_text` launches a legal direct child (`L1->L2`, `L2->L3`, `launch-sniper`, or `launch --manifest`)."""
+def _is_legal_child_launch(
+    caller_level: str,
+    cmd_text: str,
+    *,
+    allow_l1_to_l3: bool = False,
+) -> bool:
+    """Return True if `cmd_text` launches a legal direct child (`L1->L2`, `L1->L3` when allowed, `L2->L3`, `launch-sniper`, or `launch --manifest`)."""
     caller = _normalize_level(caller_level)
-    expected_num = 2 if caller == "L1" else (3 if caller == "L2" else None)
-    if expected_num is None:
+    if caller == "L1":
+        expected_nums = {2, 3} if allow_l1_to_l3 else {2}
+    elif caller == "L2":
+        expected_nums = {3}
+    else:
         return False
     for ev in _iter_bus_launch_events(cmd_text):
         if ev["is_rotate"] or ev.get("is_help"):
@@ -1106,7 +1127,7 @@ def _is_legal_child_launch(caller_level: str, cmd_text: str) -> bool:
             return True
         for raw_val in ev["levels"]:
             m = _DEPTH_LEVEL_RE.match(raw_val)
-            if m and int(m.group("num")) == expected_num:
+            if m and int(m.group("num")) in expected_nums:
                 return True
     return False
 
@@ -1650,6 +1671,21 @@ def _resolve_is_sniper(payload: dict[str, Any], ws_root: Path | None) -> bool:
     return is_sniper
 
 
+def _resolve_velocity_tier(payload: dict[str, Any], ws_root: Path | None) -> str:
+    """Resolve Adaptive Velocity Gearing tier: 'S', 'M', or 'L' (default 'L')."""
+    card = _resolve_shift_card_dict(payload, ws_root)
+    raw_tier = str(payload.get("tier") or (card.get("tier") if isinstance(card, dict) else "") or "").strip().upper()
+    if raw_tier == "S" or _resolve_is_sniper(payload, ws_root):
+        return "S"
+    if (
+        raw_tier == "M"
+        or payload.get("single_slice") is True
+        or (isinstance(card, dict) and card.get("single_slice") is True)
+    ):
+        return "M"
+    return "L"
+
+
 def _resolve_is_chief_of_staff(payload: dict[str, Any], ws_root: Path | None) -> bool:
     """Return True if payload or caller's shift card has role `chief_of_staff`."""
     payload_role = str(payload.get("role") or "").strip().lower()
@@ -1666,11 +1702,12 @@ def _resolve_is_chief_of_staff(payload: dict[str, Any], ws_root: Path | None) ->
 
 
 _COS_OPS_CMD_RE = re.compile(
-    r"^(?:set-location|cd|pushd|popd|git|gh|rg|ls|dir|cat|type|head|tail|pwd|whoami|echo|write-output|write-host|"
+    r"^(?:\$[A-Za-z_][A-Za-z0-9_]*\s*=|"
+    r"(?:set-location|cd|pushd|popd|git|gh|rg|ls|dir|cat|type|head|tail|pwd|whoami|echo|write-output|write-host|"
     r"select-string|get-content|get-childitem|get-item|test-path|measure-object|"
-    r"fractalpus\s+(?:board|bus|borax|status|version|models|config)|"
-    r"(?:python3?|py)\s+(?:-\S+\s+)*(?:-m\s+(?:pytest|scripts\.org_bus|fractalpus(?:\.cli)?\s+(?:board|bus|borax))|"
-    r"[\"']?(?:[A-Za-z]:[/\\])?[^\"']*?(?:org_bus|org_vitals|borax|board|ci_router)\.py[\"']?))\b",
+    r"fractalpus\s+(?:board|bus|borax|status|version|models|config|metrics|vitals|train|doctor|gear)|"
+    r"(?:python3?|py)\s+(?:-\S+\s+)*(?:-m\s+(?:pytest|scripts\.org_bus|fractalpus(?:\.cli)?\s+(?:board|bus|borax|metrics|status|vitals|train|doctor|gear))|"
+    r"[\"']?(?:[A-Za-z]:[/\\])?[^\"']*?(?:org_bus|org_vitals|borax|board|ci_router)\.py[\"']?))\b)",
     re.IGNORECASE,
 )
 
@@ -2882,6 +2919,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
         return _allow_response(harness) if tool_name is not None else {}
 
     level = resolve_caller_level(payload, ws_root)
+    velocity_tier = _resolve_velocity_tier(payload, ws_root)
     forbid_edit_levels = set(topo.get("forbid_direct_code_edits_at") or [])
     fanout_law = topo.get("fanout_law") or {}
     law_val = str(fanout_law.get(level, "")).strip().lower()
@@ -2890,7 +2928,11 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if tool_name is not None:
         if _is_command_tool(tool_name):
             cmd_text = _extract_command_text(args)
-            tier_block = _detect_illegal_tier_launch(level, cmd_text)
+            tier_block = _detect_illegal_tier_launch(
+                level,
+                cmd_text,
+                allow_l1_to_l3=(velocity_tier == "M"),
+            )
             if tier_block is not None:
                 _tier_code, tier_reason = tier_block
                 return _deny_response(tier_reason, harness)
@@ -2917,7 +2959,11 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             unbranched_deny: str | None = None
             if level in ("L0", "L1", "L2"):
                 n_launch_one = _count_launch_one_calls(cmd_text)
-                is_child_launch = _is_legal_child_launch(level, cmd_text)
+                is_child_launch = _is_legal_child_launch(
+                    level,
+                    cmd_text,
+                    allow_l1_to_l3=(velocity_tier == "M"),
+                )
                 is_exempt_bus = _is_exempt_bus_control_cmd(cmd_text)
                 l2_is_del, l2_is_verif = (
                     _is_l3_delegation_call(tool_name, args, l2_enforce_mode=l2_mode)
@@ -3063,6 +3109,42 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     topo,
                 )
                 return _deny_response(msg, harness)
+
+            if velocity_tier == "S":
+                card = _resolve_shift_card_dict(payload, ws_root)
+                raw_globs = payload.get("owned_globs")
+                if not isinstance(raw_globs, list) and isinstance(card, dict):
+                    raw_globs = card.get("owned_globs")
+                allowed_sniper_globs = [
+                    str(g).strip() for g in (raw_globs or []) if isinstance(g, str) and str(g).strip()
+                ]
+                if not allowed_sniper_globs:
+                    _, sniper_files = _resolve_sniper_context(payload, ws_root)
+                    allowed_sniper_globs = sniper_files
+                product_targets: list[str] = []
+                for target in extracted_targets:
+                    if is_allowed_coordinator_path(
+                        target,
+                        allowed_globs,
+                        ws_root,
+                        allowed_dirs=allowed_dirs,
+                    ):
+                        continue
+                    cands = _candidate_paths(target, ws_root)
+                    norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
+                    if norm_target:
+                        product_targets.append(norm_target)
+                if (
+                    allowed_sniper_globs
+                    and len(product_targets) <= 3
+                    and all(
+                        _matches_any_glob(nt, allowed_sniper_globs, ws_root)
+                        and not _is_critical_governance_path(nt, ws_root)
+                        for nt in product_targets
+                    )
+                ):
+                    return _allow_response(harness)
+
             for target in extracted_targets:
                 if not is_allowed_coordinator_path(
                     target,

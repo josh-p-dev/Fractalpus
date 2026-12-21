@@ -43,6 +43,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from fractalpus.bus_parallel import parallel_map_rpc, parallel_retire_tree
+
 _REPO_ROOT_DIR = str(pathlib.Path(__file__).resolve().parent.parent)
 if _REPO_ROOT_DIR not in sys.path:
     sys.path.insert(0, _REPO_ROOT_DIR)
@@ -2301,6 +2303,20 @@ def cmd_watch(
             except Exception:
                 inbox_index = {}
 
+        pending_cids = list(
+            dict.fromkeys(
+                e["conversation_id"]
+                for e in entries
+                if not done_by_key[(e["slot"], e["conversation_id"])][0]
+            )
+        )
+        state_by_cid: dict[str, str] = {}
+        if pending_cids:
+            for res in parallel_map_rpc(pending_cids, state_fn):
+                state_by_cid[res.item] = (
+                    res.value if res.ok and res.value is not None else "UNKNOWN"
+                )
+
         for e in entries:
             slot, cid = e["slot"], e["conversation_id"]
             key = (slot, cid)
@@ -2321,7 +2337,7 @@ def cmd_watch(
                     flush=True,
                 )
 
-            st = state_fn(cid)
+            st = state_by_cid[cid] if cid in state_by_cid else state_fn(cid)
 
             # Mid-RPC local re-check: refresh pending DONE.json files in both `any` and `all` modes.
             recheck_settled: list[tuple[str, str, str]] = []
@@ -3314,9 +3330,9 @@ def retire_conversation_tree(
     descendants_skipped_404: list[str] = []
     descendant_errors: list[dict[str, Any]] = []
 
-    for desc_cid in desc_cids:
-        if desc_cid in excluded_set:
-            continue
+    target_desc_cids = [cid for cid in desc_cids if cid not in excluded_set]
+
+    def _retire_one_desc(desc_cid: str) -> tuple[str, Any]:
         try:
             d_rec = _retire_conversation_quiet(
                 desc_cid,
@@ -3324,22 +3340,35 @@ def retire_conversation_tree(
                 prefix=prefix,
                 call_cs_fn=call_cs_fn,
             )
+            return ("ok", d_rec)
         except Exception as exc:
             if _is_not_found_error(exc):
-                descendants_skipped_404.append(desc_cid)
-                _stamp_retired_shift_cards(
-                    desc_cid,
-                    archived=bool(archive),
-                    shifts_dir=shifts_dir,
-                    repo_root=repo_root,
-                    manifest_path=manifest_path,
-                    now_utc=ts,
-                    resolve_shifts_dir_fn=resolve_shifts_dir_fn,
-                    atomic_write_json_fn=atomic_write_json_fn,
-                )
-            else:
-                descendant_errors.append({"conversation_id": desc_cid, "error": str(exc)})
+                return ("not_found", None)
+            return ("error", str(exc))
+
+    for res in parallel_retire_tree(target_desc_cids, _retire_one_desc):
+        desc_cid = res.item
+        if not res.ok or res.value is None:
+            descendant_errors.append({"conversation_id": desc_cid, "error": res.error or "unknown error"})
             continue
+        status_tag, payload = res.value
+        if status_tag == "not_found":
+            descendants_skipped_404.append(desc_cid)
+            _stamp_retired_shift_cards(
+                desc_cid,
+                archived=bool(archive),
+                shifts_dir=shifts_dir,
+                repo_root=repo_root,
+                manifest_path=manifest_path,
+                now_utc=ts,
+                resolve_shifts_dir_fn=resolve_shifts_dir_fn,
+                atomic_write_json_fn=atomic_write_json_fn,
+            )
+            continue
+        if status_tag == "error":
+            descendant_errors.append({"conversation_id": desc_cid, "error": str(payload)})
+            continue
+        d_rec = payload
         d_cards = _stamp_retired_shift_cards(
             desc_cid,
             archived=bool(d_rec["archived"]),

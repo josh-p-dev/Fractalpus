@@ -25,6 +25,26 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import jev_adapter  # noqa: E402
 
+try:
+    from scripts.summary_emitter import emit_summary
+except ImportError:
+    try:
+        from summary_emitter import emit_summary
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is not None and _se_spec.loader is not None:
+            _se_mod = _importlib_util.module_from_spec(_se_spec)
+            _se_spec.loader.exec_module(_se_mod)
+            emit_summary = _se_mod.emit_summary
+        else:
+            def emit_summary(payload: Any, *, stream: Any = None, **_: Any) -> str:
+                line = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+                (stream or sys.stdout).write(line + "\n")
+                return line
+
 DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
 DEFAULT_INPUT_USD_PER_MTOK = 0.04
 
@@ -925,7 +945,7 @@ def _emit_output(
 ) -> None:
     """Emit a gate payload as a summary line, an aligned table, or sorted JSON."""
     if summary:
-        print(format_routing_summary(payload))
+        emit_summary({"summary": format_routing_summary(payload)})
     elif output_format == "table":
         print(format_routing_table(payload))
     else:

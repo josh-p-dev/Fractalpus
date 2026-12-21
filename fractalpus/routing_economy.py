@@ -90,9 +90,9 @@ DEFAULT_ARMS: tuple[ArmSpec, ...] = (
         max_passes_per_pr=1,
     ),
     ArmSpec(
-        arm_id="gemini_hydrogen_low",
+        arm_id="gemini_helium_low",
         harness=HarnessKind.GEMINI,
-        model_or_tool="gemini-4-hydrogen-low",
+        model_or_tool="gemini-helium-low",
         cost_units=0.2,
         base_quality=0.68,
         min_risk_floor=0.0,
@@ -101,9 +101,9 @@ DEFAULT_ARMS: tuple[ArmSpec, ...] = (
         max_passes_per_pr=1,
     ),
     ArmSpec(
-        arm_id="gemini_hydrogen_medium",
+        arm_id="gemini_helium_medium",
         harness=HarnessKind.GEMINI,
-        model_or_tool="gemini-4-hydrogen-medium",
+        model_or_tool="gemini-helium-medium",
         cost_units=0.5,
         base_quality=0.78,
         min_risk_floor=0.10,

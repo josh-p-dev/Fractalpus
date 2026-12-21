@@ -14,7 +14,7 @@ This writes `.ops/fractalpus.json` with:
 
 - **`privacy.airgap_mode: true`** — blocks any outbound or cross-repo tablet export.
 - **`federated_tablets.export_enabled: false`** — tablet export is **default-off** even outside airgap mode.
-- **Hydrogen `eco` gear default** — sets `gear_state.default` to `"eco"` (envelope `min_gear: "eco"`, `max_gear: "cruise"`) and configures Hydrogen tier models (`gemini-4-neon-xhigh` for L0, `gemini-4-hydrogen-medium` for L1/L2, `gemini-4-hydrogen-low` for L3/worker/subagent/chief_of_staff).
+- **Helium `eco` gear default** — sets `gear_state.default` to `"eco"` (envelope `min_gear: "eco"`, `max_gear: "cruise"`) and configures Helium tier models (`gemini-4-neon-xhigh` for L0, `gemini-helium-medium` for L1/L2, `gemini-helium-low` for L3/worker/subagent/chief_of_staff).
 - **Repo-isolated paths** — sets `paths.ops_runtime_dir` to `".ops"` and `paths.shifts_dir` to `".ops/shifts"`.
 
 ## Default-Off Tablet Export

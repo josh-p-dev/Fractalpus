@@ -58,11 +58,14 @@ __all__ = [
     "compute_bundle_id",
     "export_bundle",
     "export_proof_capsule",
+    "export_web_asset_contract_capsule",
     "import_proof_capsule",
     "main",
+    "run_web_asset_contract_capsule",
     "scan_bundle_hygiene",
     "verify_bundle_integrity",
     "verify_proof_capsule",
+    "verify_web_asset_contract_capsule",
 ]
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1420,6 +1423,74 @@ def import_proof_capsule(
         )
         ledger.admit_verified(capsule_obj, receipt)
     return receipt, primitives
+
+
+def export_web_asset_contract_capsule(
+    contract_or_capsule: Any,
+    dest_path: Path | str,
+    *,
+    keyring: Any = None,
+    key_id: str | None = None,
+    cfg: dict[str, Any] | None = None,
+    repo_root: Path | str | None = None,
+    **build_kwargs: Any,
+) -> Path:
+    """Build (if needed), sign (optionally), and atomically export a web asset contract capsule."""
+    from fractalpus.contracts.web_asset_contract import (
+        build_web_asset_contract_capsule,
+    )
+    from fractalpus.proof_carrying_capsules import ProofCarryingCapsule
+
+    capsule = (
+        contract_or_capsule
+        if isinstance(contract_or_capsule, ProofCarryingCapsule)
+        else build_web_asset_contract_capsule(keyring=keyring, key_id=key_id, **build_kwargs)
+    )
+    return export_proof_capsule(
+        capsule,
+        dest_path,
+        keyring=keyring,
+        key_id=key_id,
+        cfg=cfg,
+        repo_root=repo_root,
+    )
+
+
+def verify_web_asset_contract_capsule(
+    capsule_or_path: Any,
+    trust_policy: Any,
+    *,
+    keyring: Any = None,
+    now_utc: str | None = None,
+) -> Any:
+    """Verify a web asset contract capsule (or JSON file path) fail-closed."""
+    from fractalpus.contracts.web_asset_contract import (
+        verify_web_asset_contract_capsule as _verify_web_asset_contract_capsule,
+    )
+
+    bundle = _load_capsule_input(capsule_or_path)
+    if trust_policy is not None:
+        verify_proof_capsule(bundle, trust_policy, keyring=keyring, now_utc=now_utc)
+    return _verify_web_asset_contract_capsule(bundle, trust_policy, keyring=keyring, now_utc=now_utc)
+
+
+def run_web_asset_contract_capsule(
+    capsule_or_path: Any = None,
+    trust_policy: Any = None,
+    *,
+    keyring: Any = None,
+    now_utc: str | None = None,
+    **run_kwargs: Any,
+) -> Any:
+    """Verify (when trust_policy is given) and run a web asset contract capsule."""
+    from fractalpus.contracts.web_asset_contract import (
+        run_web_asset_contract_capsule as _run_web_asset_contract_capsule,
+    )
+
+    bundle = _load_capsule_input(capsule_or_path) if capsule_or_path is not None else None
+    if bundle is not None and trust_policy is not None:
+        verify_proof_capsule(bundle, trust_policy, keyring=keyring, now_utc=now_utc)
+    return _run_web_asset_contract_capsule(bundle, trust_policy=trust_policy, keyring=keyring, **run_kwargs)
 
 
 def _run_self_test() -> int:

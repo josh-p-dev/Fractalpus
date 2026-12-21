@@ -608,7 +608,7 @@ class ModalityRouter:
         if modality_selected == ModalityTier.SYSTEM2_LLM.value or (
             modality_selected is None and fallback_to_system2
         ):
-            return ("gemini_hydrogen_medium", "gemini")
+            return ("gemini_helium_medium", "gemini")
         return ("local_jev_rule", "local_jev")
 
     def export_economy_telemetry(
@@ -666,7 +666,7 @@ class ModalityRouter:
         if modality_selected == ModalityTier.SYSTEM2_LLM.value or (
             modality_selected is None and fallback_to_system2
         ):
-            return ("gemini_hydrogen_medium", "gemini")
+            return ("gemini_helium_medium", "gemini")
         return ("local_jev_rule", "local_jev")
 
     def export_economy_telemetry(

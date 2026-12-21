@@ -375,7 +375,7 @@ class CalibratedBenchmarkConfig:
     seed: int = 42
     target_band: tuple[float, float] = (0.30, 0.65)
     mode: Literal["deterministic_calibrated", "live_model"] = "deterministic_calibrated"
-    model_slug: str = "gemini-4-hydrogen-low"
+    model_slug: str = "gemini-helium-low"
 
 
 @dataclass(frozen=True)

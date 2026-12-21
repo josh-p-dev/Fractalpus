@@ -417,39 +417,16 @@ class DoublyRobustOPE:
         return str(target_policy.get("default", fallback_action))
 
     @classmethod
-    def evaluate_counterfactual_policy(
+    def _compute_dr_components(
         cls,
-        logged_traces: Sequence[LoggedTrace | dict[str, Any]],
+        traces: Sequence[LoggedTrace],
         target_policy: Callable[[dict[str, Any]], str] | Mapping[str, str],
         propensity_fn: Callable[[dict[str, Any], str], float] | None = None,
         outcome_model: Callable[[dict[str, Any], str], float] | None = None,
         *,
-        min_ess: float = 30.0,
         clip_min: float = 0.05,
         clip_max: float = 20.0,
-        alpha: float = 0.05,
-        baseline_value: float = 0.0,
-        n_bootstrap: int = 200,
-        seed: int = 42,
-    ) -> OPEResult:
-        traces = [LoggedTrace.from_any(t) for t in logged_traces]
-        n = len(traces)
-        if n == 0:
-            return OPEResult(
-                ips=0.0,
-                snips=0.0,
-                dm=0.0,
-                dr=0.0,
-                ess=0.0,
-                ci_low=0.0,
-                ci_high=0.0,
-                standard_error=0.0,
-                verdict="INCONCLUSIVE",
-                n_traces=0,
-                clipping_rate=0.0,
-                reason="no_traces",
-            )
-
+    ) -> tuple[list[float], list[float], list[float], list[float], int]:
         weights: list[float] = []
         rewards: list[float] = []
         mu_target: list[float] = []
@@ -489,6 +466,76 @@ class DoublyRobustOPE:
             rewards.append(tr.reward)
             mu_target.append(mu_t)
             dr_terms.append(mu_t + w * (tr.reward - mu_l))
+
+        return weights, rewards, mu_target, dr_terms, clipped_count
+
+    @classmethod
+    def compute_dr_terms(
+        cls,
+        logged_traces: Sequence[LoggedTrace | dict[str, Any]],
+        target_policy: Callable[[dict[str, Any]], str] | Mapping[str, str],
+        propensity_fn: Callable[[dict[str, Any], str], float] | None = None,
+        outcome_model: Callable[[dict[str, Any], str], float] | None = None,
+        *,
+        clip_min: float = 0.05,
+        clip_max: float = 20.0,
+    ) -> list[float]:
+        """Compute per-episode continuous doubly-robust (DR) terms."""
+        traces = [LoggedTrace.from_any(t) for t in logged_traces]
+        if not traces:
+            return []
+        _, _, _, dr_terms, _ = cls._compute_dr_components(
+            traces,
+            target_policy,
+            propensity_fn=propensity_fn,
+            outcome_model=outcome_model,
+            clip_min=clip_min,
+            clip_max=clip_max,
+        )
+        return dr_terms
+
+    @classmethod
+    def evaluate_counterfactual_policy(
+        cls,
+        logged_traces: Sequence[LoggedTrace | dict[str, Any]],
+        target_policy: Callable[[dict[str, Any]], str] | Mapping[str, str],
+        propensity_fn: Callable[[dict[str, Any], str], float] | None = None,
+        outcome_model: Callable[[dict[str, Any], str], float] | None = None,
+        *,
+        min_ess: float = 30.0,
+        clip_min: float = 0.05,
+        clip_max: float = 20.0,
+        alpha: float = 0.05,
+        baseline_value: float = 0.0,
+        n_bootstrap: int = 200,
+        seed: int = 42,
+    ) -> OPEResult:
+        traces = [LoggedTrace.from_any(t) for t in logged_traces]
+        n = len(traces)
+        if n == 0:
+            return OPEResult(
+                ips=0.0,
+                snips=0.0,
+                dm=0.0,
+                dr=0.0,
+                ess=0.0,
+                ci_low=0.0,
+                ci_high=0.0,
+                standard_error=0.0,
+                verdict="INCONCLUSIVE",
+                n_traces=0,
+                clipping_rate=0.0,
+                reason="no_traces",
+            )
+
+        weights, rewards, mu_target, dr_terms, clipped_count = cls._compute_dr_components(
+            traces,
+            target_policy,
+            propensity_fn=propensity_fn,
+            outcome_model=outcome_model,
+            clip_min=clip_min,
+            clip_max=clip_max,
+        )
 
         sum_w = sum(weights)
         sum_w_sq = sum(w * w for w in weights)

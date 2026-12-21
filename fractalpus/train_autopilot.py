@@ -860,6 +860,150 @@ def _run_self_test() -> int:
     return 0
 
 
+def _release_result_from_ctrl(ctrl: Any, *, ok: bool, error: str | None = None) -> Any:
+    from fractalpus.release_train import ReleaseTrainResult
+
+    return ReleaseTrainResult(
+        ok=ok,
+        state=ctrl.state.value,
+        version=ctrl.config.version,
+        tag=ctrl.tag,
+        release_branch=ctrl.release_branch,
+        commit_sha=ctrl.commit_sha,
+        artifacts=ctrl.artifacts,
+        sha256sums_path=ctrl.sha256sums_path,
+        provenance_path=ctrl.provenance_path,
+        rollback_receipt_path=ctrl.rollback_receipt_path,
+        canary_receipt=ctrl.canary_receipt,
+        timings_ms=ctrl.timings_ms,
+        events=ctrl.events,
+        error=error,
+    )
+
+
+def release_cut(
+    version: str,
+    *,
+    base_ref: str = "origin/main",
+    repo_root: str | Path = ".",
+    dry_run: bool = True,
+    runner: CommandRunner | None = None,
+    gh_runner: CommandRunner | None = None,
+) -> Any:
+    """Cut a release branch for the given version."""
+    from fractalpus.release_train import ReleaseTrainConfig, ReleaseTrainController
+
+    config = ReleaseTrainConfig(
+        version=version,
+        base_ref=base_ref,
+        repo_root=Path(repo_root),
+        dry_run=dry_run,
+    )
+    ctrl = ReleaseTrainController(config, runner=runner, gh_runner=gh_runner)
+    try:
+        ctrl.cut_branch()
+        return _release_result_from_ctrl(ctrl, ok=True)
+    except Exception as exc:
+        return _release_result_from_ctrl(ctrl, ok=False, error=str(exc))
+    finally:
+        ctrl._cleanup_worktree()
+
+
+def release_verify(
+    version: str,
+    *,
+    base_ref: str = "origin/main",
+    repo_root: str | Path = ".",
+    dist_dir: str | Path | None = None,
+    dry_run: bool = True,
+    draft_notes: bool = False,
+    skip_canary: bool = False,
+    runner: CommandRunner | None = None,
+    gh_runner: CommandRunner | None = None,
+) -> Any:
+    """Build, attest, and run cold-canary verification for a release."""
+    from fractalpus.release_train import ReleaseTrainConfig, ReleaseTrainController
+
+    config = ReleaseTrainConfig(
+        version=version,
+        base_ref=base_ref,
+        repo_root=Path(repo_root),
+        dist_dir=Path(dist_dir) if dist_dir is not None else None,
+        dry_run=dry_run,
+        draft_notes=draft_notes,
+        skip_canary=skip_canary,
+    )
+    ctrl = ReleaseTrainController(config, runner=runner, gh_runner=gh_runner)
+    try:
+        ctrl.build_and_attest()
+        ctrl.run_cold_canary()
+        return _release_result_from_ctrl(ctrl, ok=True)
+    except Exception as exc:
+        return _release_result_from_ctrl(ctrl, ok=False, error=str(exc))
+    finally:
+        ctrl._cleanup_worktree()
+
+
+def release_publish(
+    version: str,
+    *,
+    base_ref: str = "origin/main",
+    repo_root: str | Path = ".",
+    dist_dir: str | Path | None = None,
+    dry_run: bool = True,
+    runner: CommandRunner | None = None,
+    gh_runner: CommandRunner | None = None,
+) -> Any:
+    """Publish the release tag and GitHub release."""
+    from fractalpus.release_train import ReleaseTrainConfig, ReleaseTrainController
+
+    config = ReleaseTrainConfig(
+        version=version,
+        base_ref=base_ref,
+        repo_root=Path(repo_root),
+        dist_dir=Path(dist_dir) if dist_dir is not None else None,
+        dry_run=dry_run,
+    )
+    ctrl = ReleaseTrainController(config, runner=runner, gh_runner=gh_runner)
+    try:
+        ctrl.publish_tag()
+        return _release_result_from_ctrl(ctrl, ok=True)
+    except Exception as exc:
+        return _release_result_from_ctrl(ctrl, ok=False, error=str(exc))
+    finally:
+        ctrl._cleanup_worktree()
+
+
+def release_run(
+    version: str,
+    *,
+    base_ref: str = "origin/main",
+    repo_root: str | Path = ".",
+    dist_dir: str | Path | None = None,
+    dry_run: bool = True,
+    draft_notes: bool = False,
+    skip_canary: bool = False,
+    json_output: bool = False,
+    runner: CommandRunner | None = None,
+    gh_runner: CommandRunner | None = None,
+) -> Any:
+    """Run the full release train FSM."""
+    from fractalpus.release_train import ReleaseTrainConfig, ReleaseTrainController
+
+    config = ReleaseTrainConfig(
+        version=version,
+        base_ref=base_ref,
+        repo_root=Path(repo_root),
+        dist_dir=Path(dist_dir) if dist_dir is not None else None,
+        dry_run=dry_run,
+        draft_notes=draft_notes,
+        skip_canary=skip_canary,
+        json_output=json_output,
+    )
+    ctrl = ReleaseTrainController(config, runner=runner, gh_runner=gh_runner)
+    return ctrl.run()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fractalpus.train_autopilot")
     parser.add_argument("--self-test", action="store_true", help="Run offline self-tests")

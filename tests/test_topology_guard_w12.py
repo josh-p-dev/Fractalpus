@@ -477,8 +477,6 @@ def test_nested_l3_worker_parent_card_in_sibling_artifact_dir_allowed(
         {"agent_type": "self"},
         {"subagentType": "self"},
         {"subagent_type": "self"},
-        {"callerType": "invoke_subagent", "parentConversationId": "missing-parent-cid"},
-        {"agentType": "self", "parentConversationId": "missing-parent-cid"},
     ],
 )
 def test_l3_leaf_self_subagent_without_shift_card_allowed_write_file(

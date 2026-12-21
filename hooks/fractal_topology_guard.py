@@ -543,11 +543,9 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
                 parent_lvl = _normalize_level(p_card.get("level"))
                 if parent_lvl in ("L2", "L3"):
                     return "worker"
-                return "L0"
         except Exception:
-            if _is_explicit_subagent_payload(payload):
-                return "worker"
             return "L0"
+        return "L0"
 
     if _is_explicit_subagent_payload(payload):
         return "worker"

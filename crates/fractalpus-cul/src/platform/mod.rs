@@ -2,6 +2,7 @@ pub mod dxgi;
 pub mod human_interrupt;
 pub mod input_boundary;
 pub mod topology;
+pub mod window_message;
 
 #[cfg(all(windows, feature = "windows_live"))]
 pub mod dxgi_win;
@@ -19,6 +20,11 @@ pub use human_interrupt::{
 };
 pub use input_boundary::{InputBoundary, InputCommand, ModifierState, OwnedWindowInputAdapter};
 pub use topology::*;
+pub use window_message::{
+    encode_action, pack_client_coords, pack_key_lparam, parse_action_kind, DispatchedMessage,
+    EncodedWindowMessage, WindowMessageAction, WindowMessageAdapter, MK_LBUTTON, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+};
 
 #[cfg(all(windows, feature = "windows_live"))]
 pub use dxgi_win::{CaptureBackendKind, DirtyRect, PixelCaptureFrame, WinDxgiDuplicationSource};

@@ -320,5 +320,123 @@ class TestOrgVitalsTableFormat(unittest.TestCase):
             self.assertIn("launch-sniper", proc_alarm.stdout)
 
 
+class TestOrgVitalsOnelineFormat(unittest.TestCase):
+    def test_format_vitals_oneline_clean_no_alarms(self) -> None:
+        report = {
+            "status": "ok",
+            "health_state": "healthy",
+            "alarms": [],
+            "elapsed_ms": 5.4,
+        }
+        line = org_vitals.format_vitals_oneline(report)
+        self.assertEqual(line, "vitals=OK alarms=0 health=healthy elapsed=5.4ms")
+        self.assertNotIn("\n", line)
+
+    def test_format_vitals_oneline_empty_defaults(self) -> None:
+        line = org_vitals.format_vitals_oneline({})
+        self.assertEqual(line, "vitals=OK alarms=0 health=unknown")
+
+    def test_format_vitals_oneline_with_alarms_and_deduped_codes(self) -> None:
+        report = {
+            "status": "alarm",
+            "health_state": "degraded",
+            "alarms": [
+                {"code": "SHOWCASE_STALE", "severity": "warning"},
+                {"code": "HOLLOW_TELEPHONE_CHAIN", "severity": "alarm"},
+                {"code": "SHOWCASE_STALE", "severity": "warning"},
+            ],
+            "elapsed_ms": 9.1,
+        }
+        line = org_vitals.format_vitals_oneline(report)
+        self.assertEqual(
+            line,
+            "vitals=ALARM alarms=3 health=degraded codes=HOLLOW_TELEPHONE_CHAIN,SHOWCASE_STALE elapsed=9.1ms",
+        )
+        self.assertNotIn("\n", line)
+
+    def test_cli_format_oneline_clean_and_alarm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "org_vitals.py"),
+                    "--format",
+                    "oneline",
+                    "--repo-root",
+                    str(root),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            lines = proc.stdout.strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertIn("vitals=", lines[0])
+            self.assertIn("alarms=", lines[0])
+            self.assertIn("health=", lines[0])
+
+            # Construct a minimal 1->1->1 hollow telephone chain to trigger an alarm.
+            shifts = root / ".ops" / "shifts"
+            (shifts / "l0").mkdir(parents=True)
+            (shifts / "l1").mkdir(parents=True)
+            (shifts / "l2").mkdir(parents=True)
+            (shifts / "l0" / "shift.json").write_text(
+                json.dumps(
+                    {
+                        "conversation_id": "cid-l0",
+                        "level": "L0",
+                        "slot": "l0",
+                        "child_cids": ["cid-l1"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (shifts / "l1" / "shift.json").write_text(
+                json.dumps(
+                    {
+                        "conversation_id": "cid-l1",
+                        "parent_cid": "cid-l0",
+                        "level": "L1",
+                        "slot": "l1",
+                        "child_cids": ["cid-l2"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (shifts / "l2" / "shift.json").write_text(
+                json.dumps(
+                    {
+                        "conversation_id": "cid-l2",
+                        "parent_cid": "cid-l1",
+                        "level": "L2",
+                        "slot": "l2",
+                        "child_cids": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            proc_alarm = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "org_vitals.py"),
+                    "--format",
+                    "oneline",
+                    "--repo-root",
+                    str(root),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_alarm.returncode, 0, msg=proc_alarm.stderr)
+            alarm_lines = proc_alarm.stdout.strip().splitlines()
+            self.assertEqual(len(alarm_lines), 1)
+            self.assertIn("vitals=ALARM", alarm_lines[0])
+            self.assertIn("HOLLOW_TELEPHONE_CHAIN", alarm_lines[0])
+
+
 if __name__ == "__main__":
     unittest.main()

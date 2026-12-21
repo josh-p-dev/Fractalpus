@@ -2446,6 +2446,54 @@ def _validate_and_resolve_output_dir(
     return out_dir, done_sentinel
 
 
+_LAUNCH_MANIFEST_ALLOWED_KEYS = frozenset({
+    "conversations",
+    "project_id",
+    "parent_conversation_id",
+    "parent_cid",
+    "repo_root",
+    "shifts_dir",
+    "epic_issue",
+    "parent_issue",
+    "run_id",
+    "schema_version",
+    "rebind_utc",
+    "previous_parent_conversation_id",
+    "metadata",
+    "notes",
+    "no_gh_issue",
+    "default_model",
+    "tags",
+    "auto_role_layer",
+})
+
+
+def _validate_launch_manifest_schema(manifest: Any) -> dict[str, Any] | None:
+    """Return a structured error dict if `manifest` fails top-level schema validation, else None."""
+    if not isinstance(manifest, dict):
+        return {
+            "error": "Invalid manifest schema: top-level JSON value must be an object.",
+            "example": {"conversations": [{"slot": "lane_1", "title": "...", "brief_file": "..."}]},
+        }
+    unknown_keys = sorted(set(manifest.keys()) - _LAUNCH_MANIFEST_ALLOWED_KEYS)
+    if unknown_keys:
+        err: dict[str, Any] = {
+            "error": "Invalid manifest schema: unknown top-level key(s).",
+            "unknown_keys": unknown_keys,
+            "allowed_keys": sorted(_LAUNCH_MANIFEST_ALLOWED_KEYS),
+        }
+        if "slots" in unknown_keys:
+            err["hint"] = "Did you mean 'conversations' instead of 'slots'?"
+        return err
+    convs = manifest.get("conversations")
+    if not isinstance(convs, list) or len(convs) == 0:
+        return {
+            "error": "Invalid manifest schema: 'conversations' must be a non-empty list.",
+            "example": {"conversations": [{"slot": "lane_1", "title": "...", "brief_file": "..."}]},
+        }
+    return None
+
+
 def cmd_launch(args: argparse.Namespace) -> int:
     spec_path = pathlib.Path(args.manifest).resolve()
     resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
@@ -2478,6 +2526,11 @@ def cmd_launch(args: argparse.Namespace) -> int:
     for _attempt in range(3):
         # Phase 1: read manifest snapshot without holding lock across external subprocesses.
         snap_manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+        if _attempt == 0:
+            schema_err = _validate_launch_manifest_schema(snap_manifest)
+            if schema_err is not None:
+                print(json.dumps(schema_err), file=sys.stderr, flush=True)
+                return 2
         snap_proj_id = resolve_project_id(args.project_id, manifest=snap_manifest, cwd=resolved_cwd)
         snap_now = datetime.now(timezone.utc)
         snap_pruned = _prune_expired_reservations(_safe_list(snap_manifest.get("conversations")), now=snap_now)
@@ -2734,6 +2787,17 @@ def cmd_launch(args: argparse.Namespace) -> int:
                     return 2
 
             if not prepared_lanes:
+                if not skipped_slots:
+                    err_payload = {
+                        "ok": False,
+                        "manifest": str(spec_path),
+                        "error": "No lanes launched (0 launched, 0 skipped).",
+                        "slot": str(args.slot or ""),
+                        "launched_count": 0,
+                        "skipped_count": 0,
+                    }
+                    print(json.dumps(err_payload), file=sys.stderr, flush=True)
+                    return 2
                 skipped_records = [
                     {"slot": slot_name, "conversation_id": cid_val, "status": "skipped"}
                     for slot_name, cid_val in skipped_slots
@@ -3146,6 +3210,15 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     if pcp_role not in valid_pcp_roles and pcp_role not in {normalize_composable_role(t) for t in tags}:
         tags.append(pcp_role)
 
+    retire_old_cid = str(getattr(args, "retire_old_cid", "") or "").strip()
+    if retire_old_cid and norm_bus_lvl != "l0":
+        print(
+            json.dumps({"error": "--retire-old-cid is strictly restricted to L0 shift rotations (--level L0)."}),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+
     if args.allow_l0_model and norm_bus_lvl != "l0":
         raise ValueError("--allow-l0-model is strictly restricted to L0 shift rotations (--level L0).")
 
@@ -3427,6 +3500,27 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
             require_match=True,
         )
 
+    if retire_old_cid:
+        try:
+            retire_res = retire_conversation_tree(
+                retire_old_cid,
+                archive=True,
+                recursive=False,
+                shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+                repo_root=str(resolved_cwd or ""),
+            )
+            rec["retired_previous_l0"] = {
+                "conversation_id": retire_old_cid,
+                "ok": True,
+                "result": retire_res,
+            }
+        except Exception as exc:
+            rec["retired_previous_l0"] = {
+                "conversation_id": retire_old_cid,
+                "ok": False,
+                "error": str(exc),
+            }
+
     print(json.dumps(rec), flush=True)
     return 0
 
@@ -3518,21 +3612,56 @@ def _extract_issue_label(entry: dict[str, Any], card: dict[str, Any]) -> str:
     return ""
 
 
-def _load_shift_cards_map(shifts_dir: pathlib.Path | None) -> dict[str, dict[str, Any]]:
-    """Read all valid JSON shift cards in `shifts_dir` into a `{conversation_id: card}` dict."""
+def _load_shift_cards_map(
+    shifts_dir: pathlib.Path | None,
+    *,
+    repo_root: pathlib.Path | str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Read all valid JSON shift cards across `shifts_dir` and `<repo_root>/.ops/shifts/`."""
     cards_by_cid: dict[str, dict[str, Any]] = {}
-    if shifts_dir is not None and shifts_dir.is_dir():
+    search_dirs: list[pathlib.Path] = []
+    seen_dirs: set[pathlib.Path] = set()
+    candidates: list[pathlib.Path | None] = [shifts_dir]
+    if repo_root is not None and str(repo_root).strip():
+        candidates.append(pathlib.Path(repo_root) / ".ops" / "shifts")
+    for cand in candidates:
+        if cand is None:
+            continue
         try:
-            card_paths = sorted(shifts_dir.glob("*.json"))
+            resolved_dir = cand.resolve()
         except OSError:
-            card_paths = []
+            resolved_dir = cand
+        if resolved_dir not in seen_dirs and cand.is_dir():
+            seen_dirs.add(resolved_dir)
+            search_dirs.append(cand)
+
+    seen_files: set[pathlib.Path] = set()
+    for sdir in search_dirs:
+        card_paths: list[pathlib.Path] = []
+        try:
+            card_paths.extend(sorted(sdir.glob("*.json")))
+        except OSError:
+            pass
+        try:
+            card_paths.extend(sorted(sdir.glob("*/pcp_card.json")))
+        except OSError:
+            pass
         for cp in card_paths:
+            try:
+                resolved_cp = cp.resolve()
+            except OSError:
+                resolved_cp = cp
+            if resolved_cp in seen_files:
+                continue
+            seen_files.add(resolved_cp)
             card = _read_json_dict_quiet(cp)
             if card is None:
                 continue
-            card_cid = str(card.get("conversation_id") or cp.stem).strip()
-            if card_cid:
-                cards_by_cid[card_cid] = card
+            raw_cid = str(card.get("conversation_id") or "").strip()
+            if not raw_cid and cp.name != "pcp_card.json":
+                raw_cid = cp.stem.strip()
+            if raw_cid:
+                cards_by_cid[raw_cid] = card
     return cards_by_cid
 
 
@@ -4278,14 +4407,54 @@ def retire_conversation_tree(
     )
 
 
+def _is_card_completed(card: dict[str, Any], *, expected_cid: str = "") -> bool:
+    """Return True if a shift card's DONE sentinel is valid DONE/completed or title starts with [SHIFT-ENDED]."""
+    title = str(card.get("title") or "").strip()
+    if title.startswith("[SHIFT-ENDED]"):
+        return True
+    sentinel_raw = str(card.get("done_sentinel") or "").strip()
+    if not sentinel_raw:
+        return False
+    sentinel_path = pathlib.Path(sentinel_raw)
+    card_cid = expected_cid or str(card.get("conversation_id") or card.get("cid") or "").strip()
+    card_slot = str(card.get("slot") or "").strip()
+    ok, _status = _check_matching_done_sentinel(
+        sentinel_path,
+        expected_cid=card_cid,
+        expected_slot=card_slot,
+    )
+    return ok
+
+
 def cmd_retire(args: argparse.Namespace) -> int:
     cid_arg = str(getattr(args, "conversation_id", "") or "").strip()
     manifest_arg = str(getattr(args, "manifest", "") or "").strip()
+    slot_arg = str(getattr(args, "slot", "") or "").strip()
+    all_completed_flag = bool(getattr(args, "all_completed", False))
     if cid_arg:
         _warn_non_uuid_cid(cid_arg, context="cmd_retire")
-    if not cid_arg and not manifest_arg:
+    active_selectors = [
+        name
+        for name, present in (
+            ("--conversation-id/--cid", bool(cid_arg)),
+            ("--slot", bool(slot_arg)),
+            ("--all-completed", all_completed_flag),
+        )
+        if present
+    ]
+    if len(active_selectors) > 1:
         print(
-            json.dumps({"error": "Provide --conversation-id/--cid or --manifest."}),
+            json.dumps({
+                "error": f"Conflicting target selectors: {', '.join(active_selectors)} cannot be combined.",
+                "conflicting_flags": active_selectors,
+            }),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    if not cid_arg and not manifest_arg and not slot_arg and not all_completed_flag:
+        print(
+            json.dumps({"error": "Provide --conversation-id/--cid, --slot, --manifest, or --all-completed."}),
             file=sys.stderr,
             flush=True,
         )
@@ -4294,9 +4463,120 @@ def cmd_retire(args: argparse.Namespace) -> int:
     shifts_dir_arg = str(getattr(args, "shifts_dir", "") or "")
     repo_root_arg = str(getattr(args, "repo_root", "") or "")
     archive_flag = bool(getattr(args, "archive", True))
-    recursive_flag = bool(getattr(args, "recursive", True))
+    raw_recursive = getattr(args, "recursive", None)
+    if raw_recursive is None:
+        recursive_flag = False if all_completed_flag else True
+    else:
+        recursive_flag = bool(raw_recursive)
     prefix_arg = args.prefix or "[SHIFT-ENDED]"
     dry_run_flag = bool(getattr(args, "dry_run", False))
+
+    resolved_repo = pathlib.Path(repo_root_arg) if repo_root_arg else pathlib.Path.cwd()
+    resolved_shifts_dir = pcp_engine.resolve_shifts_dir(
+        ws_root=resolved_repo,
+        explicit_shifts_dir=shifts_dir_arg or None,
+    )
+
+    if all_completed_flag and not cid_arg:
+        cards_map = _load_shift_cards_map(resolved_shifts_dir, repo_root=resolved_repo)
+        selected: list[tuple[str, str]] = []
+        for card_cid, card in sorted(cards_map.items()):
+            if card.get("retired") or card.get("active") is False:
+                continue
+            if _is_card_completed(card, expected_cid=card_cid):
+                selected.append((str(card.get("slot") or "").strip(), card_cid))
+        lanes: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        retired_count = 0
+        for slot_name, lane_cid in selected:
+            if dry_run_flag:
+                lanes.append(
+                    {
+                        "slot": slot_name,
+                        "conversation_id": lane_cid,
+                        "dry_run": True,
+                        "planned_archive": archive_flag,
+                        "planned_recursive": recursive_flag,
+                    }
+                )
+                continue
+            try:
+                res = retire_conversation_tree(
+                    lane_cid,
+                    archive=archive_flag,
+                    recursive=recursive_flag,
+                    prefix=prefix_arg,
+                    shifts_dir=shifts_dir_arg,
+                    repo_root=repo_root_arg,
+                    manifest_path=manifest_arg,
+                )
+                lanes.append({"slot": slot_name, "conversation_id": lane_cid, "result": res})
+                retired_count += 1
+                if res.get("descendant_errors"):
+                    errors.append({"slot": slot_name, "conversation_id": lane_cid, "descendant_errors": res["descendant_errors"]})
+            except Exception as exc:
+                errors.append({"slot": slot_name, "conversation_id": lane_cid, "error": str(exc)})
+        payload = {
+            "all_completed": True,
+            "dry_run": dry_run_flag,
+            "selected_count": len(selected),
+            "retired_count": retired_count,
+            "lanes": lanes,
+            "errors": errors,
+        }
+        print(json.dumps(payload), flush=True)
+        return 1 if errors else 0
+
+    if slot_arg and not cid_arg:
+        cards_map = _load_shift_cards_map(resolved_shifts_dir, repo_root=resolved_repo)
+        matching_cids: list[str] = []
+        seen_cids: set[str] = set()
+        for card_cid, card in cards_map.items():
+            if str(card.get("slot") or "").strip() != slot_arg:
+                continue
+            if _is_retired_card(card):
+                continue
+            if card_cid not in seen_cids:
+                seen_cids.add(card_cid)
+                matching_cids.append(card_cid)
+        if manifest_arg:
+            manifest_path = pathlib.Path(manifest_arg).resolve()
+            try:
+                raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+                entries, _ = org_bus_supervisor._normalize_registry_payload(raw_manifest)
+            except Exception as exc:
+                print(
+                    json.dumps({"manifest": str(manifest_path), "error": f"Failed to load manifest: {exc}"}),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 2
+            for entry in entries:
+                if str(entry.get("slot") or "").strip() == slot_arg:
+                    if _is_retired_card(entry):
+                        continue
+                    e_cid = str(entry.get("conversation_id") or entry.get("cid") or entry.get("id") or "").strip()
+                    if e_cid and e_cid not in seen_cids:
+                        seen_cids.add(e_cid)
+                        matching_cids.append(e_cid)
+        if not matching_cids:
+            print(
+                json.dumps({"error": f"No unretired shift card found for --slot '{slot_arg}'."}),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        if len(matching_cids) > 1:
+            print(
+                json.dumps({
+                    "error": f"Multiple unretired conversation IDs found for --slot '{slot_arg}'. Use --cid to disambiguate.",
+                    "matching_cids": sorted(matching_cids),
+                }),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        cid_arg = matching_cids[0]
 
     if manifest_arg and not cid_arg:
         manifest_path = pathlib.Path(manifest_arg).resolve()
@@ -4387,7 +4667,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
             s_dir = _resolve_shifts_dir_for_manifest({}, shifts_dir=shifts_dir_arg, repo_root=repo_root_arg)
             if s_dir is not None:
                 cards = _load_shift_cards_map(s_dir)
-                card = _safe_dict(cards.get(str(args.conversation_id or "").strip()))
+                card = _safe_dict(cards.get(cid_arg))
                 res_id = str(card.get("budget_reservation_id") or "").strip()
         except Exception:
             res_id = ""
@@ -5492,6 +5772,29 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
 
 
 def cmd_rotate_shift(args: argparse.Namespace) -> int:
+    auto_archive = bool(getattr(args, "auto_archive", False))
+    no_retire = bool(getattr(args, "no_retire", False))
+    archive_arg = getattr(args, "archive", None)
+    recursive_arg = getattr(args, "recursive", None)
+    if auto_archive and (no_retire or archive_arg is False):
+        conflicts = ["--auto-archive"]
+        if no_retire:
+            conflicts.append("--no-retire")
+        if archive_arg is False:
+            conflicts.append("--no-archive")
+        print(
+            json.dumps({
+                "error": f"Conflicting flags: {', '.join(conflicts)} cannot be combined.",
+                "conflicting_flags": conflicts,
+            }),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+    if archive_arg is None:
+        args.archive = True
+    if recursive_arg is None:
+        args.recursive = False if auto_archive else True
     rc = org_bus_supervisor.cmd_rotate_shift(
         args,
         normalize_bus_level_fn=normalize_bus_level,
@@ -5859,7 +6162,24 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
 
-    p_launch = sub.add_parser("launch", allow_abbrev=False)
+    p_launch = sub.add_parser(
+        "launch",
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Minimal manifest JSON schema:\n"
+            "  {\n"
+            "    \"conversations\": [\n"
+            "      {\n"
+            "        \"slot\": \"lane_1\",\n"
+            "        \"title\": \"My Task\",\n"
+            "        \"brief_file\": \".ops/briefs/lane_1.md\",\n"
+            "        \"owned_globs\": [\"src/module.py\"]\n"
+            "      }\n"
+            "    ]\n"
+            "  }"
+        ),
+    )
     p_launch.add_argument("--manifest", "--registry-json", dest="manifest", required=True)
     p_launch.add_argument("--registry-out", default="", help="Optional path to write/update a clean registry JSON of launched conversations")
     p_launch.add_argument("--slot", default="")
@@ -5904,6 +6224,7 @@ def main() -> int:
     p_one.add_argument("--sniper", action="store_true", help=f"Direct sniper mode for <{MAX_SNIPER_FILES + 1}-file hotfixes (defaults to L2/builder)")
     p_one.add_argument("--sniper-file", action="append", default=[], help=f"Target file for sniper mode (1..{MAX_SNIPER_FILES} files; repeatable)")
     p_one.add_argument("--allow-l0-model", action="store_true", help="Allow L0 model (gemini-4-neon-xhigh) strictly for L0 shift rotation (--level L0 required)")
+    p_one.add_argument("--retire-old-cid", default="", help="For L0 shift rotation (--level L0): non-recursively retire & archive the previous L0 CID after launch succeeds")
     p_one.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
     p_one.add_argument("--allow-peer-takeover", action="store_true", help="Explicitly allow binding a peer-swarm-labeled ticket ONLY after operator reassignment")
     p_one.set_defaults(func=cmd_launch_one)
@@ -5968,6 +6289,8 @@ def main() -> int:
 
     p_retire = sub.add_parser("retire", allow_abbrev=False)
     p_retire.add_argument("--conversation-id", "--cid", dest="conversation_id", default="")
+    p_retire.add_argument("--slot", default="", help="Resolve conversation_id from shift cards or manifest by slot name")
+    p_retire.add_argument("--all-completed", action="store_true", help="Retire/archive all non-retired cards with valid DONE sentinel or [SHIFT-ENDED] title")
     p_retire.add_argument("--archive", dest="archive", action="store_true")
     p_retire.add_argument("--no-archive", dest="archive", action="store_false")
     p_retire.add_argument("--recursive", dest="recursive", action="store_true")
@@ -5981,7 +6304,7 @@ def main() -> int:
     p_retire.add_argument("--actual-usd", type=float, default=None, help="Optional actual USD spend to commit on retire")
     p_retire.add_argument("--rollback-budget", action="store_true", help="Roll back the budget reservation instead of committing")
     p_retire.add_argument("--ops-dir", default="", help="Optional .ops runtime directory for BudgetLedger resolution")
-    p_retire.set_defaults(func=cmd_retire, archive=True, recursive=True)
+    p_retire.set_defaults(func=cmd_retire, archive=True, recursive=None)
 
     p_rebind = sub.add_parser("rebind", allow_abbrev=False, help="Atomically rebind active child conversations and shift cards to a new parent CID")
     p_rebind.add_argument("--manifest", "--registry-json", dest="manifest", action=_ManifestCompatAction, default="")
@@ -6113,6 +6436,7 @@ def main() -> int:
     p_rs.add_argument("--current-md", default="")
     p_rs.add_argument("--handoff-out", default="")
     p_rs.add_argument("--no-retire", action="store_true")
+    p_rs.add_argument("--auto-archive", action="store_true", help="Non-recursively retire & archive the previous shift conversation_id after rotation succeeds")
     p_rs.add_argument("--dry-run", action="store_true")
     p_rs.add_argument("--archive", dest="archive", action="store_true")
     p_rs.add_argument("--no-archive", dest="archive", action="store_false")
@@ -6121,7 +6445,7 @@ def main() -> int:
     p_rs.add_argument("--blind-excerpt-queue", default="", help="Optional JSON queue path for emitting a redacted blind excerpt packet on rotation")
     p_rs.add_argument("--rollup-dir", default="", help="Optional override directory for O(1) memory rollup storage")
     _add_telemetry_cli_args(p_rs)
-    p_rs.set_defaults(func=cmd_rotate_shift, archive=True, recursive=True)
+    p_rs.set_defaults(func=cmd_rotate_shift, archive=None, recursive=None)
 
     p_metrics = sub.add_parser("metrics", allow_abbrev=False, help="Emit JSON control-plane metrics for BudgetLedger and CircuitRegistry")
     p_metrics.add_argument("--scope-key", default="org_bus", help="BudgetLedger scope_key to snapshot")

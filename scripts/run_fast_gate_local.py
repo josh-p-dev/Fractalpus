@@ -14,13 +14,25 @@ def _load_main():
 
         return _main
     except ModuleNotFoundError:
-        ci_local_path = Path(__file__).resolve().parent.parent / "fractalpus" / "ci_local.py"
-        spec = importlib.util.spec_from_file_location("fractalpus.ci_local", ci_local_path)
-        if spec is None or spec.loader is None:
-            raise RuntimeError(f"Unable to load {ci_local_path}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules.setdefault("fractalpus.ci_local", module)
-        spec.loader.exec_module(module)
+        try:
+            from scripts._sibling_loader import load_sibling_module as _load_sibling_module
+        except ImportError:
+            try:
+                from _sibling_loader import load_sibling_module as _load_sibling_module  # type: ignore[no-redef]
+            except ImportError:
+                _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+                _sl_spec = importlib.util.spec_from_file_location("scripts._sibling_loader", _sl_path)
+                if _sl_spec is None or _sl_spec.loader is None:
+                    raise RuntimeError(f"Unable to load {_sl_path}")
+                _sl_mod = importlib.util.module_from_spec(_sl_spec)
+                sys.modules.setdefault("scripts._sibling_loader", _sl_mod)
+                _sl_spec.loader.exec_module(_sl_mod)
+                _load_sibling_module = _sl_mod.load_sibling_module
+        module = _load_sibling_module(
+            "ci_local",
+            base_dir=Path(__file__).resolve().parent.parent / "fractalpus",
+            cache_name="fractalpus.ci_local",
+        )
         return module.main
 
 

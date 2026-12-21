@@ -1189,6 +1189,53 @@ def format_wave_summary(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_benchmark_triage_summary(summary: dict[str, Any]) -> str:
+    """Format a compact single-line summary for --benchmark-triage."""
+    passed = "true" if bool(summary.get("passed")) else "false"
+    correct = summary.get("correct", 0)
+    total = summary.get("total", 0)
+    accuracy = summary.get("accuracy", 0.0)
+    elapsed = summary.get("elapsed_seconds", 0.0)
+    return (
+        f"[ci_router:benchmark-triage] passed={passed} "
+        f"correct={correct} total={total} accuracy={accuracy} "
+        f"elapsed_seconds={elapsed}"
+    )
+
+
+def format_triage_log_summary(triage: dict[str, Any]) -> str:
+    """Format a compact single-line summary for --triage-log."""
+    category = str(triage.get("category") or "unknown")
+    confidence = triage.get("confidence", 0.0)
+    pinpoint = triage.get("pinpoint")
+    parts = [
+        f"[ci_router:triage-log] category={category}",
+        f"confidence={confidence}",
+    ]
+    if pinpoint:
+        pinpoint_text = " ".join(str(pinpoint).splitlines()).strip()
+        if pinpoint_text:
+            parts.append(f"pinpoint={pinpoint_text}")
+    return " ".join(parts)
+
+
+def format_select_tests_summary(result: dict[str, Any]) -> str:
+    """Format a compact single-line summary for --select-tests."""
+    full_matrix = "true" if bool(result.get("full_matrix_required")) else "false"
+    targets = list(result.get("pytest_targets") or [])
+    changed = list(result.get("changed_files") or [])
+    high_risk = list(result.get("high_risk_matches") or [])
+    parts = [
+        f"[ci_router:select-tests] full_matrix_required={full_matrix}",
+        f"changed={len(changed)}",
+        f"targets={len(targets)}",
+        f"high_risk={len(high_risk)}",
+    ]
+    if targets:
+        parts.append(f"pytest_targets={','.join(str(t) for t in targets)}")
+    return " ".join(parts)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Deterministic CI router for wave PRs.")
     parser.add_argument("--manifest", type=Path, help="Path to JSON wave manifest.")
@@ -1251,7 +1298,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.benchmark_triage:
         summary = run_benchmark_triage()
-        print(json.dumps(summary, indent=2))
+        if args.summary:
+            print(format_benchmark_triage_summary(summary))
+        else:
+            print(json.dumps(summary, indent=2))
         return 0 if summary["passed"] else 1
 
     if args.triage_log is not None:
@@ -1260,7 +1310,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             raw_log = Path(args.triage_log).read_text(encoding="utf-8")
         triage = classify_ci_failure(raw_log)
-        print(json.dumps(triage, indent=2))
+        if args.summary:
+            print(format_triage_log_summary(triage))
+        else:
+            print(json.dumps(triage, indent=2))
         return 0
 
     if args.select_tests:
@@ -1272,7 +1325,10 @@ def main(argv: list[str] | None = None) -> int:
             changed = _git_changed_files(args.repo_root, args.base, args.head, timeout=args.timeout)
 
         result = select_impacted_tests(args.repo_root, changed)
-        print(json.dumps(result, indent=2))
+        if args.summary:
+            print(format_select_tests_summary(result))
+        else:
+            print(json.dumps(result, indent=2))
 
         if args.github_output is not None:
             args.github_output.parent.mkdir(parents=True, exist_ok=True)

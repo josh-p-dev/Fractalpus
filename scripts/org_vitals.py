@@ -3412,6 +3412,100 @@ def format_vitals_json_summary(report: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def compute_baseline_diff(
+    current: Mapping[str, Any],
+    baseline: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compute a structured diff between ``current`` and ``baseline`` vitals reports."""
+
+    def _extract_alarms(report: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+        raw = report.get("alarms")
+        if not isinstance(raw, list):
+            return []
+        return [item for item in raw if isinstance(item, Mapping)]
+
+    def _extract_codes(alarms: list[Mapping[str, Any]]) -> set[str]:
+        codes: set[str] = set()
+        for item in alarms:
+            code = str(item.get("code") or "").strip()
+            if code:
+                codes.add(code)
+        return codes
+
+    def _extract_health(report: Mapping[str, Any]) -> str:
+        raw = str(report.get("health_state") or "").strip()
+        return raw if raw else "unknown"
+
+    baseline_alarms = _extract_alarms(baseline)
+    current_alarms = _extract_alarms(current)
+    baseline_codes = _extract_codes(baseline_alarms)
+    current_codes = _extract_codes(current_alarms)
+
+    baseline_health = _extract_health(baseline)
+    current_health = _extract_health(current)
+    health_changed = current_health != baseline_health
+    health_transition = (
+        f"{baseline_health} -> {current_health}" if health_changed else "unchanged"
+    )
+
+    cur_elapsed = current.get("elapsed_ms")
+    base_elapsed = baseline.get("elapsed_ms")
+    elapsed_ms_delta: float | int | None
+    if (
+        isinstance(cur_elapsed, (int, float))
+        and not isinstance(cur_elapsed, bool)
+        and isinstance(base_elapsed, (int, float))
+        and not isinstance(base_elapsed, bool)
+    ):
+        raw_delta = cur_elapsed - base_elapsed
+        elapsed_ms_delta = round(raw_delta, 3) if isinstance(raw_delta, float) else int(raw_delta)
+    else:
+        elapsed_ms_delta = None
+
+    return {
+        "alarm_count_delta": len(current_alarms) - len(baseline_alarms),
+        "baseline_alarm_count": len(baseline_alarms),
+        "current_alarm_count": len(current_alarms),
+        "baseline_health_state": baseline_health,
+        "current_health_state": current_health,
+        "health_state_transition": health_transition,
+        "health_changed": health_changed,
+        "elapsed_ms_delta": elapsed_ms_delta,
+        "added_alarm_codes": sorted(current_codes - baseline_codes),
+        "resolved_alarm_codes": sorted(baseline_codes - current_codes),
+    }
+
+
+def format_baseline_diff(diff: Mapping[str, Any]) -> str:
+    """Format a ``compute_baseline_diff`` mapping as a compact single-line summary."""
+    delta = int(diff.get("alarm_count_delta", 0))
+    base_count = int(diff.get("baseline_alarm_count", 0))
+    cur_count = int(diff.get("current_alarm_count", 0))
+    if diff.get("health_changed"):
+        base_health = str(diff.get("baseline_health_state") or "unknown").strip() or "unknown"
+        cur_health = str(diff.get("current_health_state") or "unknown").strip() or "unknown"
+        health_part = f"health={base_health}->{cur_health}"
+    else:
+        health_part = "health=unchanged"
+
+    raw_added = diff.get("added_alarm_codes")
+    added = [str(c).strip() for c in raw_added if str(c).strip()] if isinstance(raw_added, list) else []
+    raw_resolved = diff.get("resolved_alarm_codes")
+    resolved = [str(c).strip() for c in raw_resolved if str(c).strip()] if isinstance(raw_resolved, list) else []
+
+    parts = [
+        "baseline-diff:",
+        f"alarms={delta:+d} ({base_count}->{cur_count})",
+        health_part,
+        f"added={','.join(added) if added else '-'}",
+        f"resolved={','.join(resolved) if resolved else '-'}",
+    ]
+    elapsed_delta = diff.get("elapsed_ms_delta")
+    if isinstance(elapsed_delta, (int, float)) and not isinstance(elapsed_delta, bool):
+        parts.append(f"elapsed={elapsed_delta:+g}ms")
+    return " ".join(parts)
+
+
 def _append_step_summary(target: Path, markdown: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("a", encoding="utf-8") as fh:
@@ -3473,6 +3567,12 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Append Markdown vitals summary to PATH (default: GITHUB_STEP_SUMMARY env var; clean no-op if unset/empty).",
     )
+    parser.add_argument(
+        "--baseline-diff",
+        default=None,
+        metavar="PATH",
+        help="Compare current vitals against a baseline JSON report at PATH.",
+    )
     return parser
 
 
@@ -3485,30 +3585,58 @@ def main(argv: Sequence[str] | None = None) -> int:
         code = exc.code
         return int(code) if isinstance(code, int) else 2
 
+    baseline: dict[str, Any] | None = None
+    if args.baseline_diff is not None:
+        baseline = _read_json_object(Path(args.baseline_diff))
+        if baseline is None:
+            print(
+                f"org_vitals: error: unable to read baseline JSON object from {args.baseline_diff}",
+                file=sys.stderr,
+            )
+            return 2
+
     report = run_vitals(
         repo_root=args.repo_root,
         config_path=args.config_path,
         fast_local_only=False,
     )
 
+    baseline_diff = (
+        compute_baseline_diff(report, baseline) if baseline is not None else None
+    )
+
     if args.json_summary:
-        print(json.dumps(format_vitals_json_summary(report), sort_keys=True))
+        summary = dict(format_vitals_json_summary(report))
+        if baseline_diff is not None:
+            summary["baseline_diff"] = baseline_diff
+        print(json.dumps(summary, sort_keys=True))
     else:
         output_format = "json" if args.json else (args.format or "text")
         if output_format == "json":
-            print(json.dumps(report, indent=2, sort_keys=True))
+            payload = dict(report)
+            if baseline_diff is not None:
+                payload["baseline_diff"] = baseline_diff
+            print(json.dumps(payload, indent=2, sort_keys=True))
         elif output_format == "markdown":
             print(format_vitals_markdown(report))
+            if baseline_diff is not None:
+                print(format_baseline_diff(baseline_diff))
         elif output_format == "table":
             print(format_vitals_table(report))
+            if baseline_diff is not None:
+                print(format_baseline_diff(baseline_diff))
         elif output_format == "oneline":
             print(format_vitals_oneline(report))
+            if baseline_diff is not None:
+                print(format_baseline_diff(baseline_diff))
         else:
             banner = format_vitals_banner(report)
             if banner:
                 print(banner)
             else:
                 print("META-RSI VITALS: OK (no alarms)")
+            if baseline_diff is not None:
+                print(format_baseline_diff(baseline_diff))
 
     if args.step_summary is not None:
         if args.step_summary == "":

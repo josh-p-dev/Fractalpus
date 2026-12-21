@@ -1300,7 +1300,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, default=10, help="Search result limit")
     parser.add_argument("--max-depth", type=int, default=3, help="Impact BFS max depth")
     parser.add_argument("--json", action="store_true", help="Output results as JSON")
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit compact single-line summary output.",
+    )
     return parser
+
+
+def _summarize_output(output: dict[str, object]) -> dict[str, int]:
+    """Convert CLI output mapping to compact integer counts."""
+    summary: dict[str, int] = {}
+    for key, val in output.items():
+        if isinstance(val, list):
+            summary[key] = len(val)
+        elif isinstance(val, int) and not isinstance(val, bool):
+            summary[key] = val
+    return summary
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1345,7 +1361,13 @@ def main(argv: list[str] | None = None) -> int:
             parser.print_help()
             return 1
 
-        if args.json:
+        if args.summary:
+            summary = _summarize_output(output)
+            if args.json:
+                print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
+            else:
+                print(" ".join(f"{k}={v}" for k, v in summary.items()))
+        elif args.json:
             print(json.dumps(output, indent=2))
         else:
             for key, val in output.items():

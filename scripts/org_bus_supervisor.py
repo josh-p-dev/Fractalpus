@@ -26,6 +26,7 @@ import collections
 import contextlib
 import fnmatch
 import hashlib
+import importlib.util
 import inspect
 import json
 import math
@@ -44,27 +45,67 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 _REPO_ROOT_PATH = pathlib.Path(__file__).resolve().parent.parent
-_REPO_ROOT_DIR = str(_REPO_ROOT_PATH)
-if (_REPO_ROOT_PATH / "fractalpus" / "__init__.py").is_file() and _REPO_ROOT_DIR not in sys.path:
-    sys.path.insert(0, _REPO_ROOT_DIR)
 
-from fractalpus.bus_parallel import parallel_map_rpc, parallel_retire_tree
 
-from fractalpus.bus_contract import OrgPhysicsContract, OrgRuntimeBounds
-from fractalpus.evolve_calibration import (
-    CalibrationRecord,
-    CalibrationStore,
-    OutcomeLabel,
-)
-from fractalpus.pivot_controller import (
-    PivotController,
-    PivotDecision,
-    PivotEvent,
-    PivotEventKind,
-    PivotPlan,
-    PivotSeverity,
-    PivotState,
-)
+def _load_fractalpus_module(mod_name: str) -> Any:
+    """Load `fractalpus.<mod_name>` from the local repo without mutating `sys.path`."""
+    fqname = f"fractalpus.{mod_name}"
+    existing = sys.modules.get(fqname)
+    if existing is not None:
+        return existing
+    path = _REPO_ROOT_PATH / "fractalpus" / f"{mod_name}.py"
+    spec = importlib.util.spec_from_file_location(fqname, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load {fqname} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[fqname] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(fqname, None)
+        raise
+    return mod
+
+
+try:
+    from fractalpus.bus_parallel import parallel_map_rpc, parallel_retire_tree
+    from fractalpus.bus_contract import OrgPhysicsContract, OrgRuntimeBounds
+    from fractalpus.evolve_calibration import (
+        CalibrationRecord,
+        CalibrationStore,
+        OutcomeLabel,
+    )
+    from fractalpus.pivot_controller import (
+        PivotController,
+        PivotDecision,
+        PivotEvent,
+        PivotEventKind,
+        PivotPlan,
+        PivotSeverity,
+        PivotState,
+    )
+except ImportError:
+    _bus_parallel = _load_fractalpus_module("bus_parallel")
+    parallel_map_rpc = _bus_parallel.parallel_map_rpc
+    parallel_retire_tree = _bus_parallel.parallel_retire_tree
+
+    _bus_contract = _load_fractalpus_module("bus_contract")
+    OrgPhysicsContract = _bus_contract.OrgPhysicsContract
+    OrgRuntimeBounds = _bus_contract.OrgRuntimeBounds
+
+    _evolve_calibration = _load_fractalpus_module("evolve_calibration")
+    CalibrationRecord = _evolve_calibration.CalibrationRecord
+    CalibrationStore = _evolve_calibration.CalibrationStore
+    OutcomeLabel = _evolve_calibration.OutcomeLabel
+
+    _pivot_controller = _load_fractalpus_module("pivot_controller")
+    PivotController = _pivot_controller.PivotController
+    PivotDecision = _pivot_controller.PivotDecision
+    PivotEvent = _pivot_controller.PivotEvent
+    PivotEventKind = _pivot_controller.PivotEventKind
+    PivotPlan = _pivot_controller.PivotPlan
+    PivotSeverity = _pivot_controller.PivotSeverity
+    PivotState = _pivot_controller.PivotState
 
 # ---------------------------------------------------------------------------
 # Constants

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util as _importlib_util
 import json
 import os
 import re
@@ -31,34 +32,35 @@ from typing import Sequence
 
 _THIS_DIR = Path(__file__).resolve().parent
 _DEFAULT_POLICY_ROOT = _THIS_DIR.parent
-if str(_THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(_THIS_DIR))
 
-import config_loader  # noqa: E402
+
+def _load_sibling_module(name: str):
+    """Import a sibling module in scripts/ without mutating sys.path."""
+    for mod_name in (f"scripts.{name}", name):
+        try:
+            return __import__(mod_name, fromlist=["*"])
+        except ImportError:
+            pass
+    path = _THIS_DIR / f"{name}.py"
+    spec = _importlib_util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load {name} from {path}")
+    mod = _importlib_util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+config_loader = _load_sibling_module("config_loader")
+_emit_summary = _load_sibling_module("summary_emitter").emit_summary
 
 try:
-    from scripts.summary_emitter import emit_summary as _emit_summary  # noqa: E402
-except ImportError:
-    try:
-        from summary_emitter import emit_summary as _emit_summary  # noqa: E402
-    except ImportError:
-        import importlib.util as _importlib_util
-
-        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
-        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
-        if _se_spec is None or _se_spec.loader is None:
-            raise ImportError(f"Unable to load summary_emitter from {_se_path}")
-        _se_mod = _importlib_util.module_from_spec(_se_spec)
-        _se_spec.loader.exec_module(_se_mod)
-        _emit_summary = _se_mod.emit_summary
-
-try:
-    import pcp_engine  # noqa: E402
+    pcp_engine = _load_sibling_module("pcp_engine")
 except Exception:  # pragma: no cover
     pcp_engine = None  # type: ignore[assignment]
 
 try:
-    import jev_gates  # noqa: E402
+    jev_gates = _load_sibling_module("jev_gates")
 except Exception:  # pragma: no cover
     jev_gates = None  # type: ignore[assignment]
 

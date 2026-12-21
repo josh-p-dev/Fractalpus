@@ -23,6 +23,11 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from scripts.summary_emitter import emit_summary as _emit_summary
+except ImportError:
+    from summary_emitter import emit_summary as _emit_summary
+
+try:
     import tomllib as _tomllib  # Python 3.11+
 except ModuleNotFoundError:  # Python 3.10 fallback
     _tomllib = None
@@ -1371,7 +1376,7 @@ def main(argv: list[str] | None = None) -> int:
     report = scan_repo(repo_root)
     if args.json:
         if args.summary:
-            print(json.dumps(_build_summary_payload(report), separators=(",", ":"), sort_keys=True))
+            _emit_summary(_build_summary_payload(report))
         elif args.only_violations:
             payload = {"ok": report["ok"], "findings": report["findings"]}
             print(json.dumps(payload, indent=2))

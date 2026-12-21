@@ -121,6 +121,72 @@ _ADVISORY_SEVERITY = "advisory"
 _OBSERVER_EXPECTED_FILENAME = "observer_expected.jsonl"
 _OBSERVER_WITNESSED_FILENAME = "observer_witnessed.jsonl"
 
+ALARM_REMEDIATION_HINTS: dict[str, str] = {
+    "HOLLOW_TELEPHONE_CHAIN": (
+        "Collapse the 1->1->1 chain: use `fractalpus bus launch-sniper` for <4-file work "
+        "or fan out >=2 disjoint children/leaf subagents at the terminal coordinator."
+    ),
+    "COORDINATOR_SERIAL_CHURN": (
+        "Delegate execution via `fractalpus bus launch --manifest <MANIFEST.json>` "
+        "and keep coordinators under 30 steps/wave."
+    ),
+    "SERIAL_WATERFALL_WAVE": (
+        "Launch disjoint lanes concurrently in one manifest batch instead of sequentially "
+        "and stream-merge green PRs."
+    ),
+    "L3_SOLO_BUILDER": (
+        "Delegate atomic leaf slices (impl/test/docs/verifier) inside L3 via `invoke_subagent` "
+        "or `/swarm` and record `l3_subagents_count >= 1` in DONE.json."
+    ),
+    "CONFIG_KEY_TYPO": (
+        "Rename or remove the unknown key in `.ops/fractalpus.json` or user config overlay "
+        "so it matches `KNOWN_LIVE_HOOK_KEYS`."
+    ),
+    "SUBSYSTEM_DORMANT": (
+        "Enable the subsystem in config and verify recent live receipts under `.ops/`."
+    ),
+    "SHOWCASE_STALE": (
+        "Refresh the showcase/docs summary to reflect the latest merged `feat:`/`fix:` commits."
+    ),
+    "BACKLOG_STARVED": (
+        "Seed ready creative `feature` tickets for peer/local queues via `fractalpus board`."
+    ),
+    "ASTRA_COVERAGE_ADVISORY": (
+        "Run a scoped peer sniper pass (`scripts/invoke_astra_portable.py`) on high-risk PRs "
+        "and persist the receipt under `.ops/`."
+    ),
+    "CUL_ALL_ABSTAINED": (
+        "Inspect CUL preconditions/policy thresholds and verify an owned target window is visible."
+    ),
+    "CUL_NO_LIVE_SUCCESS": (
+        "Check recent CUL outcome logs under `.ops/` for action errors and rerun the live probe."
+    ),
+    "PLUGIN_VERSION_DRIFT": (
+        "Sync the installed Fractalpus plugin with the repo version using `fractalpus upgrade`."
+    ),
+    "COMPOUNDING_HOOKS_UNWIRED": (
+        "Wire the missing hook entries in the plugin/repo hook config and rerun `org_vitals.py`."
+    ),
+    "BORAX_P0_STUB_DETECTED": (
+        "Replace placeholder stubs in production code with real implementations or explicit errors."
+    ),
+    "REGISTRY_WORKTREE_HYGIENE": (
+        "Prune stale registry entries and remove orphaned worktrees with `git worktree remove`."
+    ),
+    "OBSERVER_MISSED_EVENT": (
+        "Inspect `.ops/observer_expected.jsonl` vs `.ops/observer_witnessed.jsonl` and restore "
+        "the missing witness path."
+    ),
+    "TELEMETRY_UNKNOWN": (
+        "Verify the upstream observer heartbeat is running and writing recent timestamps to `.ops/`."
+    ),
+}
+
+
+def get_remediation_hint(code: str) -> str:
+    """Return an actionable remediation hint for ``code``, or ``''`` if unknown."""
+    return ALARM_REMEDIATION_HINTS.get(str(code or "").strip(), "")
+
 
 def _deep_merge_dict(base: dict[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
     """Recursively merge ``override`` into a copy of ``base`` without dropping siblings."""
@@ -3106,12 +3172,26 @@ def run_vitals(
         cul_check=cul_check,
     )
 
+    remediation_hints: dict[str, str] = {}
+    enriched_alarms: list[dict[str, str]] = []
+    for item in alarms:
+        alarm_copy = dict(item)
+        code = str(alarm_copy.get("code", "")).strip()
+        hint = str(alarm_copy.get("remediation") or get_remediation_hint(code)).strip()
+        if hint:
+            alarm_copy["remediation"] = hint
+            if code and code not in remediation_hints:
+                remediation_hints[code] = hint
+        enriched_alarms.append(alarm_copy)
+    alarms = enriched_alarms
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
     return {
         "status": "alarm" if alarms else "ok",
         "health_state": health_state,
         "alarms": alarms,
+        "remediation_hints": dict(sorted(remediation_hints.items())),
         "checks": {
             "jev_live": jev_live_check,
             "config_keys": config_keys_check,
@@ -3169,6 +3249,9 @@ def format_vitals_banner(report: Mapping[str, Any]) -> str:
         severity = str(item.get("severity", "warning")).upper()
         detail = str(item.get("detail", "")).strip()
         lines.append(f"- [{severity}] {code}: {detail}")
+        hint = str(item.get("remediation") or get_remediation_hint(code)).strip()
+        if hint:
+            lines.append(f"  -> Fix: {hint}")
     return "\n".join(lines)
 
 

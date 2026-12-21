@@ -36,13 +36,19 @@ def _load_config_loader() -> Any:
             try:
                 from _sibling_loader import load_sibling_module  # type: ignore[import-not-found]
             except ImportError:
-                _sl_path = _base_dir / "_sibling_loader.py"
-                _sl_spec = importlib.util.spec_from_file_location("_sibling_loader", _sl_path)
-                if _sl_spec is None or _sl_spec.loader is None:
-                    raise ImportError(f"Could not load _sibling_loader from {_sl_path}")
-                _sl_mod = importlib.util.module_from_spec(_sl_spec)
-                sys.modules.setdefault("_sibling_loader", _sl_mod)
-                _sl_spec.loader.exec_module(_sl_mod)
+                _sl_mod = sys.modules.get("_sibling_loader")
+                if _sl_mod is None:
+                    _sl_path = _base_dir / "_sibling_loader.py"
+                    _sl_spec = importlib.util.spec_from_file_location("_sibling_loader", _sl_path)
+                    if _sl_spec is None or _sl_spec.loader is None:
+                        raise ImportError(f"Could not load _sibling_loader from {_sl_path}")
+                    _sl_mod = importlib.util.module_from_spec(_sl_spec)
+                    sys.modules["_sibling_loader"] = _sl_mod
+                    try:
+                        _sl_spec.loader.exec_module(_sl_mod)
+                    except BaseException:
+                        sys.modules.pop("_sibling_loader", None)
+                        raise
                 load_sibling_module = _sl_mod.load_sibling_module
     return load_sibling_module("config_loader", base_dir=_base_dir)
 

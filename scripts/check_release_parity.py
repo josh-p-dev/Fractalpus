@@ -318,6 +318,48 @@ def _format_human(result: dict[str, Any], dry_run: bool) -> str:
     return "\n".join(lines)
 
 
+def _format_markdown(result: dict[str, Any], dry_run: bool) -> str:
+    mode = " [dry-run]" if dry_run else ""
+    expected = result["expected_version"]
+    summary = result["summary"]
+    lines: list[str] = [
+        f"### Release Version Parity Check{mode}",
+        "",
+        (
+            f"**Status:** `{result['status']}` | "
+            f"**Expected:** `{expected or '<none>'}` | "
+            f"**Exit code:** `{result['exit_code']}` | "
+            f"**Checked:** {summary['total_checked']} | "
+            f"**Matches:** {summary['matches']} | "
+            f"**Mismatches:** {summary['mismatches']} | "
+            f"**Missing:** {summary['missing_files']}"
+        ),
+    ]
+    if result["matches"] or result["mismatches"]:
+        lines.extend(
+            [
+                "",
+                "| Status | File | Line | Label | Found | Expected |",
+                "| --- | --- | ---: | --- | --- | --- |",
+            ]
+        )
+        for item in result["mismatches"]:
+            lines.append(
+                f"| FAIL | `{item['file']}` | {item['line']} | `{item['label']}` | `{item['found']}` | `{item['expected'] or '<none>'}` |"
+            )
+        for item in result["matches"]:
+            lines.append(
+                f"| OK | `{item['file']}` | {item['line']} | `{item['label']}` | `{item['found']}` | `{item['expected'] or '<none>'}` |"
+            )
+    else:
+        lines.extend(["", "_No version references found._"])
+    if result["missing_files"]:
+        missing = result["missing_files"]
+        formatted_missing = ", ".join(f"`{name}`" for name in missing)
+        lines.extend(["", f"Missing optional files ({len(missing)}): {formatted_missing}"])
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Check release version parity across Fractalpus metadata and docs (read-only)."
@@ -344,6 +386,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="json_output",
         help="Emit machine-readable JSON output.",
     )
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        dest="markdown_output",
+        help="Emit GitHub-Flavored Markdown summary table.",
+    )
     return parser
 
 
@@ -355,6 +403,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json_output:
         print(json.dumps(result, indent=2))
+    elif args.markdown_output:
+        print(_format_markdown(result, dry_run=args.dry_run))
     else:
         print(_format_human(result, dry_run=args.dry_run))
 

@@ -164,3 +164,43 @@ def test_json_output_passing_fixture(tmp_path: Path) -> None:
     assert data["summary"]["missing_files"] == len(data["missing_files"])
     assert data["summary"]["total_checked"] == len(data["matches"])
     assert data["summary"]["exit_code"] == 0
+
+
+def test_markdown_output_passing_fixture(tmp_path: Path) -> None:
+    _write_fixture(tmp_path, version="2.8.0")
+    proc = _run_cli(tmp_path, "--markdown")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "### Release Version Parity Check" in proc.stdout
+    assert "**Status:** `ok`" in proc.stdout
+    assert "**Exit code:** `0`" in proc.stdout
+    assert "| Status | File | Line | Label | Found | Expected |" in proc.stdout
+    assert "| OK | `pyproject.toml`" in proc.stdout
+    assert "| FAIL |" not in proc.stdout
+
+
+def test_markdown_output_mismatch_fixture(tmp_path: Path) -> None:
+    _write_fixture(
+        tmp_path,
+        version="2.8.0",
+        overrides={
+            "llms.txt": "# Fractalpus (`2.2.0`)\n",
+        },
+    )
+    proc = _run_cli(tmp_path, "--markdown")
+    assert proc.returncode == 1
+    assert "**Status:** `mismatch`" in proc.stdout
+    assert "**Exit code:** `1`" in proc.stdout
+    assert "| FAIL | `llms.txt`" in proc.stdout
+    assert "`2.2.0`" in proc.stdout
+    assert "`2.8.0`" in proc.stdout
+
+
+def test_markdown_output_dry_run_and_missing_files(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "fractalpus"\nversion = "2.8.0"\n', encoding="utf-8")
+    (tmp_path / "plugin.json").write_text(json.dumps({"name": "fractalpus", "version": "2.8.0"}), encoding="utf-8")
+    proc = _run_cli(tmp_path, "--markdown", "--dry-run")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[dry-run]" in proc.stdout.splitlines()[0]
+    assert "Missing optional files (4):" in proc.stdout
+    for rel in ("README.md", "llms.txt", "docs/AGENT-SETUP.md", "CHANGELOG.md"):
+        assert rel in proc.stdout

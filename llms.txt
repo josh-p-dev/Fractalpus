@@ -112,6 +112,7 @@ Friction is a gift. Hone autonomic reflex. Improve through the work. Channel the
 
 ## Control Plane & Release Evolution (`fractalpus.config.json`)
 
+- **Shipped in `2.4.0`:** Wave 31 RSI (`#741`, `#742`, `#743`) — dogfooded `fractalpus ci-local --changed --elegance` in `fast-gate`, cross-process lockfile and pip debris hygiene in `upgrade`, `chief_of_staff` release prep exemption from L1 zero-child hard block.
 - **Shipped in `2.3.0`:** Wave 30 RSI (`#734`, `#735`, `#736`) — `elegance_gate` integrated into `ci_local`, hardened incremental AST CI selector, unified `fractalpus ci-local` & `fractalpus elegance` CLI subcommands.
 - **Shipped in `2.2.0`:** Wave 29 RSI (`#727`, `#728`, `#729`) — incremental AST-based CI test selector, zero-dependency AST elegance gate, `chief_of_staff` release/board ops exemptions & Helium-low defaults.
 - **Shipped in `2.1.0`:** Wave 28 RSI & Autonomous Capability Discovery (`#720`, `#721`, `#722`) — `fractalpus discover` zero-leakage cross-harness discovery (`41 -> 42` CLI commands), `bus watch --manifest` `INVALID_DONE` normalization & diagnostics, L1/L2 `--sniper` guard exemptions, and `HOLLOW_TELEPHONE_CHAIN` parallel-leaf refinement (`78/78 WIRED_LIVE`).

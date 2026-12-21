@@ -300,6 +300,101 @@ def apply_elegance_baseline(
     return updated
 
 
+def discover_changed_unit_tests(repo_root: Path, changed_files: list[str]) -> list[str]:
+    """Return existing changed unit test files matching tests/test_*.py."""
+    seen: set[str] = set()
+    targets: list[str] = []
+    for raw in changed_files:
+        norm = raw.replace("\\", "/").lstrip("./")
+        if norm in seen:
+            continue
+        if norm.startswith("tests/test_") and norm.endswith(".py") and (repo_root / norm).is_file():
+            seen.add(norm)
+            targets.append(norm)
+    return targets
+
+
+def run_changed_unit_tests(
+    repo_root: Path,
+    changed_files: list[str],
+    *,
+    timeout_seconds: float = 60.0,
+) -> dict[str, Any]:
+    """Run each changed tests/test_*.py file in an isolated subprocess with timeout."""
+    test_files = discover_changed_unit_tests(repo_root, changed_files)
+    results: list[dict[str, Any]] = []
+    passed = 0
+    failed = 0
+    timed_out = 0
+
+    for test_file in test_files:
+        cmd = [sys.executable, "-m", "pytest", "-q", test_file]
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            elapsed = round(time.monotonic() - t0, 3)
+            if proc.returncode == 0:
+                status = "pass"
+                passed += 1
+            else:
+                status = "fail"
+                failed += 1
+            results.append(
+                {
+                    "file": test_file,
+                    "status": status,
+                    "exit_code": proc.returncode,
+                    "duration_seconds": elapsed,
+                    "timed_out": False,
+                }
+            )
+        except subprocess.TimeoutExpired:
+            elapsed = round(time.monotonic() - t0, 3)
+            timed_out += 1
+            results.append(
+                {
+                    "file": test_file,
+                    "status": "timeout",
+                    "exit_code": -1,
+                    "duration_seconds": elapsed,
+                    "timed_out": True,
+                }
+            )
+
+    return {
+        "total": len(results),
+        "passed": passed,
+        "failed": failed,
+        "timed_out": timed_out,
+        "timeout_seconds": timeout_seconds,
+        "ok": failed == 0 and timed_out == 0,
+        "results": results,
+    }
+
+
+def format_run_tests_summary(run_tests: dict[str, Any]) -> str:
+    """Format a concise one-line summary for --run-tests results."""
+    total = run_tests.get("total", 0)
+    if total == 0:
+        status = "SKIP"
+    elif run_tests.get("ok"):
+        status = "PASS"
+    else:
+        status = "FAIL"
+    return (
+        f"Changed unit tests: {status} | total={total} | "
+        f"passed={run_tests.get('passed', 0)} | failed={run_tests.get('failed', 0)} | "
+        f"timed_out={run_tests.get('timed_out', 0)}"
+    )
+
+
 def run_fast_gate(
     repo_root: Path,
     base_ref: str = "origin/main",
@@ -309,6 +404,8 @@ def run_fast_gate(
     elegance: bool = False,
     elegance_strict: bool = False,
     baseline: str | None = None,
+    run_tests: bool = False,
+    test_timeout: float = 60.0,
 ) -> dict[str, Any]:
     """Run (or dry-run) the local Fast gate sequence and return a structured receipt."""
     workflow_meta = parse_ci_workflow(repo_root / ".github" / "workflows" / "ci.yml")
@@ -397,6 +494,16 @@ def run_fast_gate(
                 }
             )
 
+    run_tests_summary: dict[str, Any] | None = None
+    if run_tests and not dry_run:
+        run_tests_summary = run_changed_unit_tests(
+            repo_root,
+            changed_files,
+            timeout_seconds=test_timeout,
+        )
+        if not run_tests_summary["ok"]:
+            all_passed = False
+
     total_duration = round(time.monotonic() - total_start, 3)
     receipt: dict[str, Any] = {
         "repo_root": str(repo_root),
@@ -413,6 +520,8 @@ def run_fast_gate(
     }
     if elegance_summary is not None:
         receipt["elegance"] = elegance_summary
+    if run_tests_summary is not None:
+        receipt["run_tests"] = run_tests_summary
     return receipt
 
 
@@ -441,6 +550,8 @@ def _format_human_summary(receipt: dict[str, Any]) -> str:
             f"files={el.get('files_checked')} | p1={el.get('p1_count')} | p2={el.get('p2_count')}"
             f"{delta_suffix}"
         )
+    if "run_tests" in receipt and isinstance(receipt["run_tests"], dict):
+        lines.append(format_run_tests_summary(receipt["run_tests"]))
     lines.append(f"Total duration: {receipt['total_duration_seconds']:.3f}s")
     return "\n".join(lines)
 
@@ -497,6 +608,15 @@ def format_github_step_summary(data: dict[str, Any]) -> str:
             )
             if src:
                 lines.append(f"\n_Baseline source: `{src}`_")
+    if "run_tests" in data and isinstance(data["run_tests"], dict):
+        rt = data["run_tests"]
+        rt_total = rt.get("total", 0)
+        rt_status = "SKIP" if rt_total == 0 else ("PASS" if rt.get("ok") else "FAIL")
+        lines.append(
+            f"| Changed unit tests | {rt_status} (total={rt_total}, "
+            f"passed={rt.get('passed', 0)}, failed={rt.get('failed', 0)}, "
+            f"timed_out={rt.get('timed_out', 0)}) |"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -558,6 +678,18 @@ def main(argv: list[str] | None = None) -> int:
         metavar="REF_OR_JSON",
         help="Optional baseline git ref or JSON file path for elegance delta (+/-) scoring.",
     )
+    parser.add_argument(
+        "--run-tests",
+        action="store_true",
+        help="Run changed tests/test_*.py files in isolated subprocesses with per-file timeout.",
+    )
+    parser.add_argument(
+        "--test-timeout",
+        type=float,
+        default=60.0,
+        metavar="SECONDS",
+        help="Per-file timeout in seconds for --run-tests (default: 60).",
+    )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON receipt.")
     parser.add_argument(
         "--github-summary",
@@ -600,6 +732,15 @@ def main(argv: list[str] | None = None) -> int:
                 baseline_info = load_elegance_baseline(repo_root, args.baseline, changed)
                 elegance_summary = apply_elegance_baseline(elegance_summary, baseline_info)
             payload["elegance"] = elegance_summary
+        if args.run_tests:
+            rt_summary = run_changed_unit_tests(
+                repo_root,
+                changed,
+                timeout_seconds=args.test_timeout,
+            )
+            payload["run_tests"] = rt_summary
+            if not rt_summary["ok"]:
+                exit_code = 1
         if args.github_summary is not None:
             write_github_step_summary(args.github_summary, format_github_step_summary(payload))
         if args.json:
@@ -626,6 +767,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"files={el.get('files_checked')} | p1={el.get('p1_count')} | p2={el.get('p2_count')}"
                     f"{delta_suffix}"
                 )
+            if "run_tests" in payload:
+                print(format_run_tests_summary(payload["run_tests"]))
         return exit_code
 
     receipt = run_fast_gate(
@@ -636,6 +779,8 @@ def main(argv: list[str] | None = None) -> int:
         elegance=args.elegance,
         elegance_strict=args.elegance_strict,
         baseline=args.baseline,
+        run_tests=args.run_tests,
+        test_timeout=args.test_timeout,
     )
     if args.github_summary is not None:
         write_github_step_summary(args.github_summary, format_github_step_summary(receipt))

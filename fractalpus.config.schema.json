@@ -7,7 +7,7 @@
   "additionalProperties": true,
   "properties": {
     "$schema": { "type": "string" },
-    "schema_version": { "type": "string", "default": "1.0" },
+    "schema_version": { "type": "string", "enum": ["1.0", "2.0"], "default": "1.0" },
     "org_name": { "type": "string", "default": "Fractalpus" },
     "antigravity_project_id": {
       "type": "string",
@@ -503,6 +503,34 @@
           "default": []
         },
         "outcomes_log_path": { "type": "string", "minLength": 1, "default": ".ops/cul_outcomes.jsonl" }
+      }
+    },
+    "v2_api": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "stability_contract": { "type": "string", "enum": ["strict", "compat"], "default": "strict" },
+        "export_manifest_on_onboard": { "type": "boolean", "default": false }
+      }
+    },
+    "release_train": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "auto_merge_disjoint_green": { "type": "boolean", "default": true },
+        "require_ci_green": { "type": "boolean", "default": true },
+        "max_batch_size": { "type": "integer", "minimum": 1, "default": 6 }
+      }
+    },
+    "contributor_economy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "attribution_mode": { "type": "string", "enum": ["off", "commit", "pr_and_issue"], "default": "pr_and_issue" },
+        "require_disjoint_ownership": { "type": "boolean", "default": true }
       }
     }
   }

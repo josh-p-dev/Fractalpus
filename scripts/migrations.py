@@ -30,11 +30,14 @@ if str(_THIS_DIR) not in sys.path:
 import config_loader  # noqa: E402
 
 CURRENT_SCHEMA_VERSION: str = "1.0"
+V2_SCHEMA_VERSION: str = "2.0"
+SUPPORTED_SCHEMA_VERSIONS: tuple[str, ...] = ("1.0", "2.0")
 
 AGENTS_MANAGED_START: str = "<!-- FRACTALPUS:MANAGED:START -->"
 AGENTS_MANAGED_END: str = "<!-- FRACTALPUS:MANAGED:END -->"
 
 MODERN_CONFIG_NAME: str = "fractalpus.json"
+V1_BACKUP_NAME: str = "fractalpus.json.v1.bak"
 LEGACY_CONFIG_NAME: str = "ORG_CONFIG.json"
 LEGACY_ARCHIVE_NAME: str = "ORG_CONFIG.json.migrated.bak"
 
@@ -1005,4 +1008,226 @@ def list_fleet_repos(*, registry_path: str | Path | None = None) -> dict[str, An
         "version": registry["version"],
         "registry_path": str(reg_path),
         "repos": items,
+    }
+
+
+_V2_DEFAULT_SECTIONS: dict[str, dict[str, Any]] = {
+    "v2_api": {
+        "enabled": True,
+        "stability_contract": "strict",
+        "export_manifest_on_onboard": False,
+    },
+    "release_train": {
+        "enabled": True,
+        "auto_merge_disjoint_green": True,
+        "require_ci_green": True,
+        "max_batch_size": 6,
+    },
+    "contributor_economy": {
+        "enabled": False,
+        "attribution_mode": "pr_and_issue",
+        "require_disjoint_ownership": True,
+    },
+}
+
+_LEGACY_HELIUM_MODEL_MAP: dict[str, str] = {
+    "helium-low": "gemini-helium-low",
+    "helium-medium": "gemini-helium-medium",
+    "helium-high": "gemini-helium-medium",
+}
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write raw bytes atomically using a sibling temp file + `os.replace()`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def migrate_to_v2(
+    repo_dir: str | Path,
+    *,
+    dry_run: bool = False,
+    upgrade_helium_defaults: bool = False,
+) -> dict[str, Any]:
+    """Migrate `.ops/fractalpus.json` from v1.0 (or pre-v2) to v2.0 with atomic v1 backup."""
+    repo_path = Path(repo_dir)
+    ops_dir = repo_path / ".ops"
+    config_path = ops_dir / MODERN_CONFIG_NAME
+    backup_path = ops_dir / V1_BACKUP_NAME
+
+    if not config_path.is_file():
+        return {
+            "ok": False,
+            "status": "missing_config",
+            "dry_run": dry_run,
+            "changed": False,
+            "from_schema": "",
+            "to_schema": V2_SCHEMA_VERSION,
+            "backup_path": str(backup_path) if backup_path.exists() else None,
+            "rolled_back": False,
+            "changes": [],
+            "warnings": [f"Config file not found: {config_path}"],
+            "config_path": str(config_path),
+        }
+
+    try:
+        original_bytes = config_path.read_bytes()
+        raw_text = original_bytes.decode("utf-8-sig")
+        parsed = json.loads(raw_text)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "invalid_json",
+            "dry_run": dry_run,
+            "changed": False,
+            "from_schema": "",
+            "to_schema": V2_SCHEMA_VERSION,
+            "backup_path": str(backup_path) if backup_path.exists() else None,
+            "rolled_back": False,
+            "changes": [],
+            "warnings": [f"Invalid JSON in {config_path}: {exc}"],
+            "config_path": str(config_path),
+        }
+
+    if not isinstance(parsed, dict):
+        return {
+            "ok": False,
+            "status": "invalid_json",
+            "dry_run": dry_run,
+            "changed": False,
+            "from_schema": "",
+            "to_schema": V2_SCHEMA_VERSION,
+            "backup_path": str(backup_path) if backup_path.exists() else None,
+            "rolled_back": False,
+            "changes": [],
+            "warnings": [f"Expected JSON object in {config_path}, got {type(parsed).__name__}"],
+            "config_path": str(config_path),
+        }
+
+    from_schema = str(parsed.get("schema_version") or CURRENT_SCHEMA_VERSION)
+    updated = copy.deepcopy(parsed)
+    changes: list[str] = []
+    warnings: list[str] = []
+
+    if updated.get("schema_version") != V2_SCHEMA_VERSION:
+        updated["schema_version"] = V2_SCHEMA_VERSION
+        changes.append(f"updated:schema_version:{from_schema}->{V2_SCHEMA_VERSION}")
+
+    updated, backfill_changes = _additive_deep_merge(
+        updated, _V2_DEFAULT_SECTIONS, tag="added"
+    )
+    changes.extend(backfill_changes)
+
+    if upgrade_helium_defaults and isinstance(updated.get("models"), dict):
+        models_dict = updated["models"]
+        for role_key, model_val in list(models_dict.items()):
+            if isinstance(model_val, str) and model_val in _LEGACY_HELIUM_MODEL_MAP:
+                new_val = _LEGACY_HELIUM_MODEL_MAP[model_val]
+                models_dict[role_key] = new_val
+                changes.append(f"upgraded_helium:models.{role_key}:{model_val}->{new_val}")
+
+    if not changes:
+        return {
+            "ok": True,
+            "status": "already_v2",
+            "dry_run": dry_run,
+            "changed": False,
+            "from_schema": from_schema,
+            "to_schema": V2_SCHEMA_VERSION,
+            "backup_path": str(backup_path) if backup_path.exists() else None,
+            "rolled_back": False,
+            "changes": [],
+            "warnings": warnings,
+            "config_path": str(config_path),
+        }
+
+    if not dry_run:
+        if not backup_path.exists():
+            _atomic_write_bytes(backup_path, original_bytes)
+        _atomic_write_json(config_path, updated)
+
+    return {
+        "ok": True,
+        "status": "dry_run" if dry_run else "migrated",
+        "dry_run": dry_run,
+        "changed": True,
+        "from_schema": from_schema,
+        "to_schema": V2_SCHEMA_VERSION,
+        "backup_path": str(backup_path),
+        "rolled_back": False,
+        "changes": changes,
+        "warnings": warnings,
+        "config_path": str(config_path),
+    }
+
+
+def rollback_migration(
+    repo_dir: str | Path,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Restore `.ops/fractalpus.json` byte-for-byte from `.ops/fractalpus.json.v1.bak`."""
+    repo_path = Path(repo_dir)
+    ops_dir = repo_path / ".ops"
+    config_path = ops_dir / MODERN_CONFIG_NAME
+    backup_path = ops_dir / V1_BACKUP_NAME
+
+    if not backup_path.is_file():
+        return {
+            "ok": False,
+            "status": "missing_backup",
+            "dry_run": dry_run,
+            "changed": False,
+            "from_schema": "",
+            "to_schema": "",
+            "backup_path": None,
+            "rolled_back": False,
+            "warnings": [f"Backup file not found: {backup_path}"],
+            "config_path": str(config_path),
+        }
+
+    backup_bytes = backup_path.read_bytes()
+    current_bytes = config_path.read_bytes() if config_path.is_file() else b""
+    changed = current_bytes != backup_bytes
+
+    from_schema = ""
+    if config_path.is_file():
+        current_data, _ = _read_json_dict(config_path)
+        if current_data and isinstance(current_data.get("schema_version"), str):
+            from_schema = current_data["schema_version"]
+
+    to_schema = ""
+    backup_data, _ = _read_json_dict(backup_path)
+    if backup_data and isinstance(backup_data.get("schema_version"), str):
+        to_schema = backup_data["schema_version"]
+
+    if not dry_run and changed:
+        _atomic_write_bytes(config_path, backup_bytes)
+
+    return {
+        "ok": True,
+        "status": "dry_run" if dry_run else ("rolled_back" if changed else "already_restored"),
+        "dry_run": dry_run,
+        "changed": changed,
+        "from_schema": from_schema,
+        "to_schema": to_schema,
+        "backup_path": str(backup_path),
+        "rolled_back": False if dry_run else changed,
+        "warnings": [],
+        "config_path": str(config_path),
     }

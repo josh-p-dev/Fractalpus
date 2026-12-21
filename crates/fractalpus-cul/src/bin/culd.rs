@@ -8,6 +8,9 @@
 //! - `SNAPSHOT` -> `OK rev=<u64> tile_size=<u32> dirty=<usize> surfaces=<usize>`
 //! - `UPSERT_SURFACE <id> <x> <y> <w> <h> <visible>` -> `OK rev=<u64> gen=<u64> checksum=<u64>`
 //! - `DELTA <since_rev>` -> `OK rev=<u64> base=<u64> dirty=<usize> surfaces=<usize> checksum=<u64> updated=<u64>`
+//! - `ROUTER_STATUS` -> `OK policy=deny post_message_ops=<u64> uia_invoke_ops=<u64> bm_click_ops=<u64> wm_char_ops=<u64> last_surface=<u64>`
+//! - `ROUTE_ACTION <surface_id> <action> [opt_in]` -> `OK channel=<post_message_w|uia_invoke_pattern> surface=<u64> action=<action> fallback=<0|1>`
+//! - `POST_MESSAGE <surface_id> <BM_CLICK|WM_CHAR> [arg]` -> `OK channel=post_message_w surface=<u64> msg=<msg> code=<code> [char_code=<u32>] fallback=0`
 //! - `SHUTDOWN` -> `OK BYE` (triggers clean server loop exit)
 
 use std::io::{self, BufRead, BufReader, Write};
@@ -19,10 +22,69 @@ use std::time::{Duration, Instant};
 
 use fractalpus_cul::seat::multi_surface::MultiSurfaceArbiter;
 use fractalpus_cul::world_state::{Rect, SurfaceId, WorldState};
+use fractalpus_cul::{
+    ActionChannelBackend, ActionChannelKind, ActionChannelRouter, ForegroundStealPolicy,
+    RouteRequest,
+};
 
 const DEFAULT_BIND: &str = "127.0.0.1:0";
 const DEFAULT_BENCH_ITERS: usize = 10_000;
 const DEFAULT_TILE_SIZE: u32 = 64;
+const BM_CLICK: u32 = 0x00F5;
+const WM_CHAR: u32 = 0x0102;
+
+/// Non-activating dry-run backend backing `ActionChannelRouter` inside `culd`.
+pub struct CuldActionBackend {
+    pub post_message_ops: AtomicU64,
+    pub uia_invoke_ops: AtomicU64,
+    pub bm_click_ops: AtomicU64,
+    pub wm_char_ops: AtomicU64,
+    pub last_surface_id: AtomicU64,
+}
+
+impl Default for CuldActionBackend {
+    fn default() -> Self {
+        Self {
+            post_message_ops: AtomicU64::new(0),
+            uia_invoke_ops: AtomicU64::new(0),
+            bm_click_ops: AtomicU64::new(0),
+            wm_char_ops: AtomicU64::new(0),
+            last_surface_id: AtomicU64::new(0),
+        }
+    }
+}
+
+impl ActionChannelBackend for CuldActionBackend {
+    fn post_message(&self, req: &RouteRequest) -> Result<String, String> {
+        self.post_message_ops.fetch_add(1, Ordering::Relaxed);
+        self.last_surface_id.store(req.surface_id, Ordering::Relaxed);
+        let lower = req.action.to_ascii_lowercase();
+        if lower.starts_with("bm_click") {
+            self.bm_click_ops.fetch_add(1, Ordering::Relaxed);
+        } else if lower.starts_with("wm_char:") {
+            self.wm_char_ops.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(format!("dispatched {} via PostMessageW", req.action))
+    }
+
+    fn uia_invoke(&self, req: &RouteRequest) -> Result<String, String> {
+        self.uia_invoke_ops.fetch_add(1, Ordering::Relaxed);
+        self.last_surface_id.store(req.surface_id, Ordering::Relaxed);
+        Ok(format!("dispatched {} via UiaInvokePattern", req.action))
+    }
+}
+
+struct SharedActionBackend(Arc<CuldActionBackend>);
+
+impl ActionChannelBackend for SharedActionBackend {
+    fn post_message(&self, req: &RouteRequest) -> Result<String, String> {
+        self.0.post_message(req)
+    }
+
+    fn uia_invoke(&self, req: &RouteRequest) -> Result<String, String> {
+        self.0.uia_invoke(req)
+    }
+}
 
 /// Deterministic 64-bit checksum for atomic world-state snapshot verification.
 fn compute_state_checksum(rev: u64, dirty: usize, surface_count: usize, last_surface_id: u64, last_x: i32, last_y: i32) -> u64 {
@@ -86,6 +148,8 @@ pub struct DaemonState {
     locked_ws: Mutex<LockedWorldState>,
     ws_cv: Condvar,
     pub arbiter: MultiSurfaceArbiter,
+    pub router_backend: Arc<CuldActionBackend>,
+    router: ActionChannelRouter<SharedActionBackend>,
     pub requests_served: AtomicU64,
     pub shutdown: AtomicBool,
 }
@@ -98,11 +162,18 @@ impl Default for DaemonState {
 
 impl DaemonState {
     pub fn new(tile_size: u32) -> Self {
+        let router_backend = Arc::new(CuldActionBackend::default());
+        let router = ActionChannelRouter::new(
+            SharedActionBackend(Arc::clone(&router_backend)),
+            ForegroundStealPolicy::Deny,
+        );
         Self {
             world_state: Mutex::new(WorldState::new(tile_size)),
             locked_ws: Mutex::new(LockedWorldState::new(tile_size)),
             ws_cv: Condvar::new(),
             arbiter: MultiSurfaceArbiter::new(),
+            router_backend,
+            router,
             requests_served: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         }
@@ -139,6 +210,23 @@ impl DaemonState {
                 (
                     format!(
                         "OK rev={rev} tile_size={tile_size} dirty={dirty} surfaces={surfaces}"
+                    ),
+                    false,
+                )
+            }
+            "ROUTER_STATUS" => {
+                let policy = match self.router.policy() {
+                    ForegroundStealPolicy::Deny => "deny",
+                    ForegroundStealPolicy::AllowExplicitOptIn => "allow_explicit_opt_in",
+                };
+                let pm = self.router_backend.post_message_ops.load(Ordering::Relaxed);
+                let uia = self.router_backend.uia_invoke_ops.load(Ordering::Relaxed);
+                let bm = self.router_backend.bm_click_ops.load(Ordering::Relaxed);
+                let wc = self.router_backend.wm_char_ops.load(Ordering::Relaxed);
+                let last_surface = self.router_backend.last_surface_id.load(Ordering::Relaxed);
+                (
+                    format!(
+                        "OK policy={policy} post_message_ops={pm} uia_invoke_ops={uia} bm_click_ops={bm} wm_char_ops={wc} last_surface={last_surface}"
                     ),
                     false,
                 )
@@ -214,6 +302,121 @@ impl DaemonState {
                             ),
                             false,
                         )
+                    }
+                    Some("ROUTE_ACTION") => {
+                        let surface_id = match parts.next().and_then(|s| s.parse::<u64>().ok()) {
+                            Some(id) => id,
+                            None => return ("ERR BAD_ARGS".to_string(), false),
+                        };
+                        let action = match parts.next() {
+                            Some(a) if !a.is_empty() => a,
+                            _ => return ("ERR BAD_ARGS".to_string(), false),
+                        };
+                        let opt_in = match parts.next() {
+                            None => false,
+                            Some(s) => match s.parse::<bool>() {
+                                Ok(b) => b,
+                                Err(_) => return ("ERR BAD_ARGS".to_string(), false),
+                            },
+                        };
+                        if parts.next().is_some() {
+                            return ("ERR BAD_ARGS".to_string(), false);
+                        }
+                        let mut req = RouteRequest::new(surface_id, action);
+                        if opt_in {
+                            req = req.with_foreground_steal_opt_in();
+                        }
+                        match self.router.route(&req) {
+                            Ok(outcome) => {
+                                let ch = match outcome.channel {
+                                    ActionChannelKind::PostMessageW => "post_message_w",
+                                    ActionChannelKind::UiaInvokePattern => "uia_invoke_pattern",
+                                };
+                                let fallback = u8::from(outcome.fallback_used);
+                                (
+                                    format!(
+                                        "OK channel={ch} surface={surface_id} action={action} fallback={fallback}"
+                                    ),
+                                    false,
+                                )
+                            }
+                            Err(err) => (format!("ERR ROUTE_FAILED {err}"), false),
+                        }
+                    }
+                    Some("POST_MESSAGE") => {
+                        let surface_id = match parts.next().and_then(|s| s.parse::<u64>().ok()) {
+                            Some(id) => id,
+                            None => return ("ERR BAD_ARGS".to_string(), false),
+                        };
+                        let msg = match parts.next() {
+                            Some(m) => m,
+                            None => return ("ERR BAD_ARGS".to_string(), false),
+                        };
+                        match msg {
+                            "BM_CLICK" => {
+                                if parts.next().is_some() {
+                                    return ("ERR BAD_ARGS".to_string(), false);
+                                }
+                                let req = RouteRequest::new(surface_id, "bm_click");
+                                match self.router.route(&req) {
+                                    Ok(outcome) => {
+                                        let ch = match outcome.channel {
+                                            ActionChannelKind::PostMessageW => "post_message_w",
+                                            ActionChannelKind::UiaInvokePattern => {
+                                                "uia_invoke_pattern"
+                                            }
+                                        };
+                                        let fallback = u8::from(outcome.fallback_used);
+                                        (
+                                            format!(
+                                                "OK channel={ch} surface={surface_id} msg=BM_CLICK code={BM_CLICK} fallback={fallback}"
+                                            ),
+                                            false,
+                                        )
+                                    }
+                                    Err(err) => (format!("ERR ROUTE_FAILED {err}"), false),
+                                }
+                            }
+                            "WM_CHAR" => {
+                                let raw_arg = match parts.next() {
+                                    Some(a) if !a.is_empty() => a,
+                                    _ => return ("ERR BAD_ARGS".to_string(), false),
+                                };
+                                if parts.next().is_some() {
+                                    return ("ERR BAD_ARGS".to_string(), false);
+                                }
+                                let char_code = if let Ok(code) = raw_arg.parse::<u32>() {
+                                    code
+                                } else {
+                                    let mut chars = raw_arg.chars();
+                                    match (chars.next(), chars.next()) {
+                                        (Some(c), None) => c as u32,
+                                        _ => return ("ERR BAD_ARGS".to_string(), false),
+                                    }
+                                };
+                                let req =
+                                    RouteRequest::new(surface_id, format!("wm_char:{char_code}"));
+                                match self.router.route(&req) {
+                                    Ok(outcome) => {
+                                        let ch = match outcome.channel {
+                                            ActionChannelKind::PostMessageW => "post_message_w",
+                                            ActionChannelKind::UiaInvokePattern => {
+                                                "uia_invoke_pattern"
+                                            }
+                                        };
+                                        let fallback = u8::from(outcome.fallback_used);
+                                        (
+                                            format!(
+                                                "OK channel={ch} surface={surface_id} msg=WM_CHAR code={WM_CHAR} char_code={char_code} fallback={fallback}"
+                                            ),
+                                            false,
+                                        )
+                                    }
+                                    Err(err) => (format!("ERR ROUTE_FAILED {err}"), false),
+                                }
+                            }
+                            _ => ("ERR UNSUPPORTED_MSG".to_string(), false),
+                        }
                     }
                     _ => ("ERR UNKNOWN_CMD".to_string(), false),
                 }
@@ -771,6 +974,67 @@ mod tests {
         let bye = send_cmd(&mut writer, &mut reader, "SHUTDOWN");
         assert_eq!(bye, "OK BYE");
 
+        drop(writer);
+        drop(reader);
+        handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn router_and_post_message_round_trip() {
+        let (addr, _state, handle) = spawn_server("127.0.0.1:0").expect("spawn server");
+        let stream = TcpStream::connect(addr).expect("connect");
+        stream.set_nodelay(true).expect("nodelay");
+        let mut writer = stream.try_clone().expect("clone");
+        let mut reader = BufReader::new(stream);
+
+        let bm = send_cmd(&mut writer, &mut reader, "POST_MESSAGE 42 BM_CLICK");
+        assert_eq!(
+            bm,
+            "OK channel=post_message_w surface=42 msg=BM_CLICK code=245 fallback=0"
+        );
+
+        let wc_a = send_cmd(&mut writer, &mut reader, "POST_MESSAGE 42 WM_CHAR A");
+        assert_eq!(
+            wc_a,
+            "OK channel=post_message_w surface=42 msg=WM_CHAR code=258 char_code=65 fallback=0"
+        );
+
+        let wc_66 = send_cmd(&mut writer, &mut reader, "POST_MESSAGE 42 WM_CHAR 66");
+        assert_eq!(
+            wc_66,
+            "OK channel=post_message_w surface=42 msg=WM_CHAR code=258 char_code=66 fallback=0"
+        );
+
+        let routed = send_cmd(&mut writer, &mut reader, "ROUTE_ACTION 99 custom_op false");
+        assert_eq!(
+            routed,
+            "OK channel=post_message_w surface=99 action=custom_op fallback=0"
+        );
+
+        let status = send_cmd(&mut writer, &mut reader, "ROUTER_STATUS");
+        assert_eq!(
+            status,
+            "OK policy=deny post_message_ops=4 uia_invoke_ops=0 bm_click_ops=1 wm_char_ops=2 last_surface=99"
+        );
+
+        assert_eq!(
+            send_cmd(&mut writer, &mut reader, "POST_MESSAGE bad BM_CLICK"),
+            "ERR BAD_ARGS"
+        );
+        assert_eq!(
+            send_cmd(&mut writer, &mut reader, "POST_MESSAGE 42 WM_CHAR"),
+            "ERR BAD_ARGS"
+        );
+        assert_eq!(
+            send_cmd(&mut writer, &mut reader, "POST_MESSAGE 42 WM_UNKNOWN"),
+            "ERR UNSUPPORTED_MSG"
+        );
+        assert_eq!(
+            send_cmd(&mut writer, &mut reader, "ROUTE_ACTION 99"),
+            "ERR BAD_ARGS"
+        );
+
+        assert_eq!(send_cmd(&mut writer, &mut reader, "SHUTDOWN"), "OK BYE");
         drop(writer);
         drop(reader);
         handle.join().expect("server thread join");

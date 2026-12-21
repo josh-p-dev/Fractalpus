@@ -39,6 +39,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="Print verdict as formatted JSON.")
     parser.add_argument("--markdown", action="store_true", help="Print verdict as Markdown.")
     parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress verbose summary on ALLOW; emit a 1-line OK summary or full summary on violations.",
+    )
+    parser.add_argument(
         "--fail-on-review",
         action="store_true",
         help="Exit with code 2 on REVIEW_REQUIRED as well as BLOCK.",
@@ -133,6 +138,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(verdict.to_dict(), indent=2))
     elif args.markdown:
         print(verdict.to_markdown())
+    elif args.quiet and verdict.verdict == VERDICT_ALLOW:
+        print("OSS Shield: OK (0 findings, 0 sensitive paths)")
     else:
         print(
             _format_summary(

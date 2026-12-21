@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 from html.parser import HTMLParser
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -39,7 +40,26 @@ from fractalpus.cul.modality_router import CulModalityRouter, CulTier
 from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid, make_jev_vision_handler
 from fractalpus.cul.native_bridge import NativeBridge, normalize_origin
 from fractalpus.cul.pool_scheduler import PoolScheduler
-from scripts import jev_tile_search
+
+
+def _load_jev_tile_search() -> Any:
+    """Load ``scripts/jev_tile_search.py`` via ``_sibling_loader`` without mutating ``sys.path``."""
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    loader_path = scripts_dir / "_sibling_loader.py"
+    if not loader_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_fractalpus_scripts_sibling_loader", loader_path)
+    if spec is None or spec.loader is None:
+        return None
+    loader_mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(loader_mod)
+        return loader_mod.try_load_sibling_module("jev_tile_search", base_dir=scripts_dir)
+    except Exception:
+        return None
+
+
+jev_tile_search: Any = _load_jev_tile_search()
 
 DEFAULT_ELEMENT_STORE_DB = Path(".ops") / "cache" / "cul_elements.db"
 DEFAULT_TILE_CACHE_DIR = Path(".ops") / "cache"
@@ -690,6 +710,17 @@ def _compute_tile_verification(
     cache_path: Path | None = None,
 ) -> dict[str, Any]:
     """Tile document text with ``scripts.jev_tile_search.tile_text`` and compare SHA-256 hashes."""
+    if jev_tile_search is None:
+        return {
+            "tile_count": 0,
+            "tile_hashes": [],
+            "dirty_tiles": 0,
+            "unchanged_tiles": 0,
+            "dirty_rect_hit": False,
+            "cache_hit": False,
+            "baseline_found": False,
+            "jev_tile_search_used": False,
+        }
     tiles = jev_tile_search.tile_text(raw_text, path=target_str)
     hashes = [hashlib.sha256(t.text.encode("utf-8", errors="replace")).hexdigest() for t in tiles]
 

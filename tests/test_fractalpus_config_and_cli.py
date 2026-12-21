@@ -278,21 +278,22 @@ def test_cli_models_set_updates_atomically(tmp_path: Path) -> None:
     assert tmp_leftovers == []
 
 
-def test_cli_preset_list_and_apply(tmp_path: Path) -> None:
+def test_cli_preset_list_and_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     empty = _empty_workspace(tmp_path)
-    list_proc = _run_cli("preset", "--list", cwd=empty)
-    assert list_proc.returncode == 0, list_proc.stderr
-    assert "balanced" in list_proc.stdout
-    assert "budget-fast" in list_proc.stdout
-    assert "frontier-heavy" in list_proc.stdout
+    monkeypatch.chdir(empty)
+    assert fractalpus_cli.main(["preset", "--list"]) == 0
+    list_out = capsys.readouterr().out
+    assert "balanced" in list_out
+    assert "budget-fast" in list_out
+    assert "frontier-heavy" in list_out
 
     for preset_name in ("balanced", "budget-fast", "frontier-heavy"):
         repo = tmp_path / f"preset_repo_{preset_name}"
-        init_proc = _run_cli("init", str(repo))
-        assert init_proc.returncode == 0, init_proc.stderr
-
-        apply_proc = _run_cli("preset", preset_name, "--repo", str(repo))
-        assert apply_proc.returncode == 0, apply_proc.stderr
+        assert fractalpus_cli.main(["init", str(repo)]) == 0
+        assert fractalpus_cli.main(["preset", preset_name, "--repo", str(repo)]) == 0
+        capsys.readouterr()
 
         cfg = json.loads((repo / ".ops" / "fractalpus.json").read_text(encoding="utf-8"))
         assert isinstance(cfg.get("models"), dict) and cfg["models"].get("worker")
@@ -655,9 +656,9 @@ def test_org_bus_github_issue_and_done_gates(tmp_path: Path, monkeypatch: pytest
     assert org_bus.validate_json_packet(done_path, "done") == []
 
 
-def test_cli_init_github_autodetect(tmp_path: Path) -> None:
+def test_cli_init_github_autodetect(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     plain = tmp_path / "plain_repo"
-    assert _run_cli("init", str(plain)).returncode == 0
+    assert fractalpus_cli.main(["init", str(plain)]) == 0
     plain_cfg = json.loads((plain / ".ops" / "fractalpus.json").read_text(encoding="utf-8"))
     assert plain_cfg["github"]["repo"] == ""
 
@@ -669,7 +670,7 @@ def test_cli_init_github_autodetect(tmp_path: Path) -> None:
         check=True,
         capture_output=True,
     )
-    assert _run_cli("init", str(gh_https)).returncode == 0
+    assert fractalpus_cli.main(["init", str(gh_https)]) == 0
     https_cfg = json.loads((gh_https / ".ops" / "fractalpus.json").read_text(encoding="utf-8"))
     assert https_cfg["github"]["repo"] == "acme/widget"
 
@@ -681,7 +682,8 @@ def test_cli_init_github_autodetect(tmp_path: Path) -> None:
         check=True,
         capture_output=True,
     )
-    assert _run_cli("init", str(gh_ssh)).returncode == 0
+    assert fractalpus_cli.main(["init", str(gh_ssh)]) == 0
+    capsys.readouterr()
     ssh_cfg = json.loads((gh_ssh / ".ops" / "fractalpus.json").read_text(encoding="utf-8"))
     assert ssh_cfg["github"]["repo"] == "acme/gadget"
 
@@ -924,7 +926,7 @@ def test_cli_upgrade_from_github_force_reinstall_and_copy_refresh(
     repo = tmp_path / "force_repo"
     plugins_dir = tmp_path / "plugins"
     plugins_dir.mkdir(parents=True)
-    assert _run_cli("init", str(repo)).returncode == 0
+    assert fractalpus_cli.main(["init", str(repo)]) == 0
     # Seed an existing real copy directory install
     installed_copy = plugins_dir / "fractalpus"
     installed_copy.mkdir(parents=True)

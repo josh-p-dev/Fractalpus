@@ -2153,10 +2153,46 @@ def _run_one_live_trial(
 # ---------------------------------------------------------------------------
 
 
+def _summarize_result(result: dict[str, Any]) -> dict[str, Any]:
+    section_names = sorted(
+        k
+        for k in result.keys()
+        if k in {"freeze", "offline_contract", "run_24", "run_recursion", "mine_git_tasks"}
+    )
+    if not section_names and "task_count" in result:
+        section_names = ["mine_git_tasks"]
+    summary: dict[str, Any] = {
+        "sections": ",".join(section_names) if section_names else "none",
+    }
+    if "offline_contract" in result:
+        oc = result["offline_contract"] if isinstance(result["offline_contract"], dict) else {}
+        checks = oc.get("checks", {}) if isinstance(oc.get("checks"), dict) else {}
+        summary["ok"] = bool(result.get("ok", False))
+        summary["offline_passed"] = bool(oc.get("passed", False))
+        summary["checks_passed"] = sum(1 for v in checks.values() if v)
+        summary["checks_total"] = len(checks)
+        summary["live_agents_executed"] = bool(result.get("live_agents_executed", False))
+    if "freeze" in result:
+        summary["freeze_present"] = True
+    if "run_24" in result and isinstance(result["run_24"], dict):
+        run24 = result["run_24"]
+        run24_summary = run24.get("summary", {}) if isinstance(run24.get("summary"), dict) else {}
+        summary["run_24_trials"] = len(run24.get("results", []))
+        summary["run_24_verdict"] = str(run24_summary.get("verdict", ""))
+    if "run_recursion" in result and isinstance(result["run_recursion"], dict):
+        summary["recursion_tasks"] = len(result["run_recursion"].get("schedule", []))
+    if "mine_git_tasks" in result and isinstance(result["mine_git_tasks"], dict):
+        summary["mined_tasks"] = int(result["mine_git_tasks"].get("task_count", 0))
+    elif "task_count" in result:
+        summary["mined_tasks"] = int(result.get("task_count", 0))
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="RSI 8-task 2-domain recursion experiment harness")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
     parser.add_argument("--freeze-out", type=Path, default=None)
     parser.add_argument("--run-24", action="store_true")
     parser.add_argument("--run-recursion", action="store_true")
@@ -2257,7 +2293,13 @@ def main(argv: list[str] | None = None) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-    if args.json:
+    if args.summary:
+        summary = _summarize_result(result)
+        if args.json:
+            print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
+        else:
+            print(" ".join(f"{k}={summary[k]}" for k in sorted(summary)))
+    elif args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
         print(json.dumps(result, sort_keys=True))

@@ -24,6 +24,11 @@ import re
 import sys
 from typing import Any
 
+try:
+    from scripts.summary_emitter import emit_summary
+except ImportError:
+    from summary_emitter import emit_summary
+
 SCHEMA_VERSION = "1.0"
 
 CORE_COMPOUNDING_ENGINES: frozenset[str] = frozenset(
@@ -1081,6 +1086,18 @@ def _format_human_report(report: BoraxAuditReport) -> str:
     return "\n".join(lines)
 
 
+def _summary_payload(report: BoraxAuditReport) -> dict[str, Any]:
+    by_path: dict[str, int] = {}
+    for a in report.alarms:
+        by_path[a.path] = by_path.get(a.path, 0) + 1
+    return {
+        "schema_version": report.schema_version,
+        "repo_name": report.repo_name,
+        "summary": report.summary,
+        "affected_files": dict(sorted(by_path.items())),
+    }
+
+
 def _format_summary_report(report: BoraxAuditReport) -> str:
     s = report.summary
     lines = [
@@ -1148,7 +1165,9 @@ def main(argv: list[str] | None = None) -> int:
     except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
         print(f"borax_stub_audit: error: {exc}", file=sys.stderr)
         return 2
-    if args.json:
+    if args.json and args.summary:
+        emit_summary(_summary_payload(report))
+    elif args.json:
         print(report.to_json())
     elif args.summary:
         print(_format_summary_report(report))

@@ -18,7 +18,6 @@ import difflib
 import fnmatch
 import hashlib
 import html as _html
-import importlib.util
 import json
 import math
 import os
@@ -29,6 +28,22 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Mapping
+
+try:
+    from _sibling_loader import load_sibling_module, try_load_sibling_module
+except ImportError:
+    if __package__:
+        from ._sibling_loader import load_sibling_module, try_load_sibling_module
+    else:
+        import importlib.util as _ilu
+
+        _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+        _sl_spec = _ilu.spec_from_file_location("_sibling_loader", _sl_path)
+        assert _sl_spec is not None and _sl_spec.loader is not None
+        _sl_mod = _ilu.module_from_spec(_sl_spec)
+        _sl_spec.loader.exec_module(_sl_mod)
+        load_sibling_module = _sl_mod.load_sibling_module
+        try_load_sibling_module = _sl_mod.try_load_sibling_module
 
 # Step count pattern found in SHIFT_HANDOFF.json trigger_reasons (e.g. "steps=163 >= 160").
 _STEPS_REASON_RE = re.compile(r"\bsteps\s*=\s*(\d+)\b", re.IGNORECASE)
@@ -323,31 +338,9 @@ def _infer_wave_from_output_dir(output_dir: str, ops_dir: Path) -> str:
     return ""
 
 
-def _load_sibling_module(module_name: str) -> Any:
-    """Load a sibling module from this script's directory without mutating sys.path."""
-    existing = sys.modules.get(module_name)
-    if existing is not None:
-        return existing
-    target = Path(__file__).resolve().parent / f"{module_name}.py"
-    spec = importlib.util.spec_from_file_location(module_name, target)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load sibling module {module_name} from {target}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    try:
-        spec.loader.exec_module(module)
-    except Exception:
-        sys.modules.pop(module_name, None)
-        raise
-    return module
-
-
 def _load_config_loader() -> Any | None:
     """Import sibling config_loader module if available."""
-    try:
-        return _load_sibling_module("config_loader")
-    except Exception:
-        return None
+    return try_load_sibling_module("config_loader")
 
 
 def _resolve_default_ops_dir() -> Path | None:
@@ -4048,7 +4041,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     if args.summary:
-        format_summary = _load_sibling_module("summary_emitter").format_summary
+        format_summary = load_sibling_module("summary_emitter").format_summary
         output = format_summary(_format_compact_summary(report)) + "\n"
     elif chosen_fmt == "json":
         output = json.dumps(report, indent=2) + "\n"

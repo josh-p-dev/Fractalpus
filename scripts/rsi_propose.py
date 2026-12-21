@@ -18,7 +18,6 @@ import collections
 import datetime as _dt
 import fnmatch
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -34,36 +33,24 @@ import time
 from pathlib import Path
 from typing import Any
 
-_SCRIPTS_DIR = Path(__file__).resolve().parent
-
-
-def _load_sibling_module(name: str) -> Any:
-    """Import a sibling module from scripts/ without mutating sys.path."""
-    existing = sys.modules.get(name)
-    if existing is not None:
-        return existing
-    path = _SCRIPTS_DIR / f"{name}.py"
-    if not path.is_file():
-        raise ModuleNotFoundError(f"Sibling module {name!r} not found at {path}", name=name)
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Could not create module spec for {name!r} at {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    try:
-        spec.loader.exec_module(mod)
-    except Exception:
-        sys.modules.pop(name, None)
-        raise
-    return mod
-
-
-ci_router = _load_sibling_module("ci_router")
-
 try:
-    graveyard_graph = _load_sibling_module("graveyard_graph")
-except (ImportError, ModuleNotFoundError):  # pragma: no cover
-    graveyard_graph = None  # type: ignore[assignment]
+    from _sibling_loader import load_sibling_module, try_load_sibling_module
+except ImportError:
+    if __package__:
+        from ._sibling_loader import load_sibling_module, try_load_sibling_module
+    else:
+        import importlib.util as _ilu
+
+        _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+        _sl_spec = _ilu.spec_from_file_location("_sibling_loader", _sl_path)
+        assert _sl_spec is not None and _sl_spec.loader is not None
+        _sl_mod = _ilu.module_from_spec(_sl_spec)
+        _sl_spec.loader.exec_module(_sl_mod)
+        load_sibling_module = _sl_mod.load_sibling_module
+        try_load_sibling_module = _sl_mod.try_load_sibling_module
+
+ci_router = load_sibling_module("ci_router")
+graveyard_graph = try_load_sibling_module("graveyard_graph")
 
 # Canonical MAST failure taxonomy (FM-1.1 through FM-3.3).
 MAST_CODES: dict[str, str] = {
@@ -2175,7 +2162,7 @@ def generate_report(
 
 
 def _import_gh_board() -> Any:
-    return _load_sibling_module("gh_board")
+    return load_sibling_module("gh_board")
 
 
 def run_self_test() -> dict[str, Any]:
@@ -2384,7 +2371,7 @@ def triage_scars(
 
     if (live or transport is not None) and ranked:
         try:
-            jev_adapter = _load_sibling_module("jev_adapter")
+            jev_adapter = load_sibling_module("jev_adapter")
 
             res = jev_adapter.shadow_judge(
                 {"task": "rsi_scar_triage", "scar_count": len(ranked), "top_scars": [s["dedup_key"] for s in ranked[:10]]},
@@ -2404,7 +2391,7 @@ def triage_scars(
 
     if outcomes:
         try:
-            jev_gates = _load_sibling_module("jev_gates")
+            jev_gates = load_sibling_module("jev_gates")
 
             for entry in ranked:
                 key = entry["dedup_key"]
@@ -2491,7 +2478,7 @@ def _resolve_challenger_model(repo_root: Path) -> str:
     """Resolve peer_sniper model from config_loader with safe fallback."""
     fallback = "gpt-6.3-astra"
     try:
-        config_loader = _load_sibling_module("config_loader")
+        config_loader = load_sibling_module("config_loader")
 
         resolved = config_loader.resolve_model("peer_sniper", cwd=repo_root)
         if isinstance(resolved, str) and resolved.strip():

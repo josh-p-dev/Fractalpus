@@ -21,7 +21,7 @@ import math
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 GEAR_ORDER: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
 GEAR_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(GEAR_ORDER)}
@@ -828,6 +828,75 @@ def explain_gear(
     }
 
 
+def _render_aligned_table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
+    """Render an aligned plain-text table with `` | `` column separators."""
+    str_headers = [str(h) for h in headers]
+    str_rows = [[str(cell) for cell in row] for row in rows]
+    widths = [len(h) for h in str_headers]
+    for row in str_rows:
+        for idx, cell in enumerate(row):
+            if idx < len(widths) and len(cell) > widths[idx]:
+                widths[idx] = len(cell)
+    header_line = " | ".join(h.ljust(widths[i]) for i, h in enumerate(str_headers))
+    sep_line = "-+-".join("-" * widths[i] for i in range(len(str_headers)))
+    body_lines = [
+        " | ".join(row[i].ljust(widths[i]) for i in range(len(str_headers)))
+        for row in str_rows
+    ]
+    return "\n".join([header_line, sep_line, *body_lines])
+
+
+def _format_models_summary(models: Any) -> str:
+    """Format a tier->models mapping into a compact single-line summary."""
+    if not isinstance(models, Mapping) or not models:
+        return "(none)"
+    parts: list[str] = []
+    for tier, vals in models.items():
+        if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
+            val_str = ",".join(str(v) for v in vals)
+        else:
+            val_str = str(vals)
+        parts.append(f"{tier}={val_str}")
+    return "; ".join(parts)
+
+
+def format_gear_table(payload: Mapping[str, Any]) -> str:
+    """Format a ``gear_shifting`` payload as a compact aligned 2-column table."""
+    if "envelope" in payload and "thresholds" in payload:
+        envelope = payload.get("envelope") or {}
+        thresholds = payload.get("thresholds") or {}
+        rows: list[tuple[str, Any]] = [
+            ("envelope.default_gear", envelope.get("default_gear", "")),
+            ("envelope.min_gear", envelope.get("min_gear", "")),
+            ("envelope.max_gear", envelope.get("max_gear", "")),
+            ("envelope.matched_scope", envelope.get("matched_scope", "")),
+            ("envelope.base_gear", envelope.get("base_gear", "")),
+            ("thresholds.shift_up_when", json.dumps(thresholds.get("shift_up_when", {}), sort_keys=True)),
+            ("thresholds.shift_down_when", json.dumps(thresholds.get("shift_down_when", {}), sort_keys=True)),
+            ("thresholds.max_escalation_pct", thresholds.get("max_escalation_pct", "")),
+            ("thresholds.intelligence_range", json.dumps(thresholds.get("intelligence_range", []))),
+            ("gear", payload.get("gear", payload.get("current_gear", ""))),
+            ("clamped", payload.get("clamped", False)),
+            ("override", payload.get("override", False)),
+            ("reason", payload.get("reason", "")),
+            ("budget_multiplier", payload.get("budget_multiplier", "")),
+            ("models", _format_models_summary(payload.get("models"))),
+        ]
+        return _render_aligned_table(("Field", "Value"), rows)
+
+    rows = [
+        ("matched_scope", payload.get("scope", "")),
+        ("min_gear", payload.get("min_gear", "")),
+        ("max_gear", payload.get("max_gear", "")),
+        ("gear", payload.get("gear", "")),
+        ("clamped", payload.get("clamped", False)),
+        ("override", payload.get("override", False)),
+        ("reason", payload.get("reason", "")),
+        ("models", _format_models_summary(payload.get("models"))),
+    ]
+    return _render_aligned_table(("Field", "Value"), rows)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for inspecting or explaining gear resolution."""
     parser = argparse.ArgumentParser(prog="gear_shifting")
@@ -838,6 +907,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--path")
     parser.add_argument("--requested-gear")
     parser.add_argument("--override", action="store_true")
+    parser.add_argument(
+        "--format",
+        choices=("json", "table"),
+        default="json",
+        help="Output format: 'json' (default, machine-readable) or 'table' (aligned human-readable summary).",
+    )
     args = parser.parse_args(argv)
 
     cfg: dict[str, Any] = {}
@@ -863,7 +938,10 @@ def main(argv: list[str] | None = None) -> int:
             override=args.override,
         )
 
-    print(json.dumps(result, indent=2))
+    if args.format == "table":
+        print(format_gear_table(result))
+    else:
+        print(json.dumps(result, indent=2))
     return 0
 
 

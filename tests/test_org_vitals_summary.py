@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -74,3 +75,53 @@ def test_default_output_unchanged_without_summary(
     out_json = capsys.readouterr().out
     assert rc_json == 0
     assert json.loads(out_json) == report
+
+
+def test_summary_json_routes_through_emit_summary() -> None:
+    report = _fake_report()
+    expected = org_vitals.format_vitals_json_summary(report)
+    with (
+        patch.object(org_vitals, "run_vitals", return_value=report),
+        patch.object(org_vitals, "emit_summary") as mock_emit,
+    ):
+        rc = org_vitals.main(["--summary", "--json"])
+    assert rc == 0
+    mock_emit.assert_called_once_with(expected)
+
+
+def test_summary_json_truncates_oversized_payload(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    report = _fake_report()
+    oversized_summary = {
+        "schema_version": "1.0",
+        "overall_status": "healthy",
+        "detail": "x" * 3000,
+    }
+    with (
+        patch.object(org_vitals, "run_vitals", return_value=report),
+        patch.object(
+            org_vitals, "format_vitals_json_summary", return_value=oversized_summary
+        ),
+    ):
+        rc = org_vitals.main(["--summary", "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    lines = [line for line in out.splitlines() if line.strip()]
+    assert len(lines) == 1
+    line = lines[0]
+    assert len(line.encode("utf-8")) <= 2047
+    parsed = json.loads(line)
+    assert parsed.get("truncated") is True
+
+
+def test_isolated_mode_help_exits_zero() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-I", str(SCRIPTS_DIR / "org_vitals.py"), "--help"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "--summary" in proc.stdout

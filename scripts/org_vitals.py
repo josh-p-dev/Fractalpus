@@ -22,6 +22,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    from scripts.summary_emitter import emit_summary
+except ImportError:
+    try:
+        from summary_emitter import emit_summary
+    except ImportError:
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = importlib.util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is not None and _se_spec.loader is not None:
+            _se_mod = importlib.util.module_from_spec(_se_spec)
+            _se_spec.loader.exec_module(_se_mod)
+            emit_summary = _se_mod.emit_summary
+        else:
+            def emit_summary(payload: Any, *, stream: Any = None, **_kwargs: Any) -> None:
+                (stream or sys.stdout).write(
+                    json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n"
+                )
+
 KNOWN_LIVE_HOOK_KEYS: frozenset[str] = frozenset(
     {
         "tool_output_filter",
@@ -3659,7 +3677,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary = dict(format_vitals_json_summary(display_report))
             if baseline_diff is not None:
                 summary["baseline_diff"] = baseline_diff
-            print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
+            emit_summary(summary)
         else:
             print(format_vitals_oneline(display_report))
             if baseline_diff is not None:

@@ -4092,6 +4092,34 @@ def _render_status_tree_ascii(tree: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _render_status_table(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return "(no active shifts)"
+    cols = ("slot", "level", "role", "model", "steps", "zone", "state")
+    table_rows = [
+        (
+            str(r.get("slot") or "-"),
+            str(r.get("level") or "-"),
+            str(r.get("role") or "-"),
+            str(r.get("model") or "-"),
+            str(int(r["steps"])) if _is_finite_num(r.get("steps")) else "-",
+            str(r.get("watchdog_zone") or "-"),
+            str(r.get("status") or r.get("run_state") or "-"),
+        )
+        for r in rows
+    ]
+    widths = [
+        max(len(col), *(len(row[i]) for row in table_rows))
+        for i, col in enumerate(cols)
+    ]
+    header = "  ".join(col.ljust(widths[i]) for i, col in enumerate(cols))
+    sep = "  ".join("-" * w for w in widths)
+    lines = [header, sep]
+    for row in table_rows:
+        lines.append("  ".join(row[i].ljust(widths[i]) for i in range(len(cols))))
+    return "\n".join(lines)
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
     raw_manifest = str(getattr(args, "manifest", "") or "").strip()
@@ -4267,6 +4295,9 @@ def cmd_status(args: argparse.Namespace) -> int:
             },
         }
         print(json.dumps(summary, separators=(",", ":")), flush=True)
+        return 0
+    if str(getattr(args, "format", "json") or "json") == "table":
+        print(_render_status_table(rows), flush=True)
         return 0
     print(json.dumps(rows, indent=2), flush=True)
     return 0
@@ -6466,6 +6497,7 @@ def main() -> int:
     p_status.add_argument("--ascii", action="store_true", help="Force compact 1-line-per-node ASCII tree output when used with --tree")
     p_status.add_argument("--json", action="store_true", help="Emit full JSON tree when used with --tree (default flat status is always JSON)")
     p_status.add_argument("--summary", action="store_true", help="Emit compact JSON summary counts (<2KB) with by_level and elapsed_ms")
+    p_status.add_argument("--format", choices=("json", "table"), default="json", help="Output format for flat status (json default, or compact aligned table)")
     p_status.add_argument("--shifts-dir", default="", help="Override shifts index directory for --tree / bare status lookup")
     p_status.add_argument("--repo-root", default="", help="Workspace root hint for --tree / bare status shift card lookup")
     p_status.add_argument("--max-age-hours", type=float, default=24.0, help="Skip cards older than this many hours in active-only --tree mode (0 disables age filtering)")

@@ -1,7 +1,6 @@
 """Wave 28-B tests: declared L1 sniper guard scoping and HOLLOW_TELEPHONE_CHAIN exemptions."""
 from __future__ import annotations
 
-import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -9,16 +8,28 @@ from typing import Any
 
 import pytest
 
+try:
+    from scripts._sibling_loader import load_sibling_module
+except ModuleNotFoundError:
+    import importlib.util as _importlib_util
+
+    _helper_path = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
+    _spec = _importlib_util.spec_from_file_location("_sibling_loader_fallback", _helper_path)
+    assert _spec is not None and _spec.loader is not None
+    _mod = _importlib_util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    load_sibling_module = _mod.load_sibling_module
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _HOOK_PATH = _REPO_ROOT / "hooks" / "fractal_topology_guard.py"
 
 
 def _load_guard():
-    spec = importlib.util.spec_from_file_location("fractal_topology_guard_w28b", _HOOK_PATH)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return load_sibling_module(
+        "fractal_topology_guard",
+        base_dir=_HOOK_PATH.parent,
+        cache_name="fractal_topology_guard_w28b",
+    )
 
 
 def _import_org_vitals():

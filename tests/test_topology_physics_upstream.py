@@ -1,7 +1,6 @@
 """Comprehensive unit tests for upstream tier-physics topology guards (W13.5)."""
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
 import time
@@ -10,15 +9,27 @@ from unittest.mock import patch
 
 import pytest
 
+try:
+    from scripts._sibling_loader import load_sibling_module
+except ModuleNotFoundError:
+    import importlib.util as _importlib_util
+
+    _helper_path = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
+    _spec = _importlib_util.spec_from_file_location("_sibling_loader_fallback", _helper_path)
+    assert _spec is not None and _spec.loader is not None
+    _mod = _importlib_util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    load_sibling_module = _mod.load_sibling_module
+
 _HOOK_PATH = Path(__file__).resolve().parent.parent / "hooks" / "fractal_topology_guard.py"
 
 
 def _load_guard():
-    spec = importlib.util.spec_from_file_location("fractal_topology_guard_w13_5", _HOOK_PATH)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return load_sibling_module(
+        "fractal_topology_guard",
+        base_dir=_HOOK_PATH.parent,
+        cache_name="fractal_topology_guard_w13_5",
+    )
 
 
 @pytest.fixture()

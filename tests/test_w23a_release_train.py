@@ -494,3 +494,22 @@ def test_publish_tag_atomic_push_failure_rolls_back_refs(tmp_path: Path) -> None
     assert any(cmd == ["git", "branch", "-D", "release/v1.12.0"] for cmd, _ in runner.commands)
     assert res.rollback_receipt_path is not None
     assert Path(res.rollback_receipt_path).exists()
+
+
+def test_run_cmd_with_env_uses_default_runner(tmp_path: Path) -> None:
+    import os
+
+    ctrl = ReleaseTrainController(
+        ReleaseTrainConfig(
+            version="1.12.0",
+            repo_root=tmp_path,
+            dist_dir=tmp_path / "dist",
+            dry_run=True,
+        )
+    )
+    res = ctrl._run_cmd(
+        [sys.executable, "-c", "import os; print(os.environ['FP_CANARY_TEST'])"],
+        env={**os.environ, "FP_CANARY_TEST": "ok"},
+    )
+    assert res.returncode == 0
+    assert "ok" in res.stdout

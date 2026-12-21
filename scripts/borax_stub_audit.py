@@ -231,7 +231,13 @@ def _collect_non_type_checking_imports(
     tree: ast.Module,
     current_module: str | None,
 ) -> set[str]:
-    """Collect imported module names, skipping `if TYPE_CHECKING:` blocks."""
+    """Collect imported module names, skipping `if TYPE_CHECKING:` blocks.
+
+    Also traces dynamic loader calls using constant string module names:
+    `_load_script_module`, `load_plugin_script`, `_dispatch_script_main`
+    (resolved under `scripts.`), `_import_fractalpus_module` (resolved under
+    `fractalpus.`), and `import_module`.
+    """
     imports: set[str] = set()
 
     def walk(node: ast.AST) -> None:
@@ -285,6 +291,16 @@ def _collect_non_type_checking_imports(
                     and first_arg.value
                 ):
                     imports.add(f"scripts.{first_arg.value}")
+            elif loader_name == "_import_fractalpus_module" and node.args:
+                first_arg = node.args[0]
+                if (
+                    isinstance(first_arg, ast.Constant)
+                    and isinstance(first_arg.value, str)
+                    and first_arg.value
+                    and not first_arg.value.startswith(".")
+                    and all(part.isidentifier() for part in first_arg.value.split("."))
+                ):
+                    imports.add(f"fractalpus.{first_arg.value}")
             elif loader_name == "import_module" and node.args:
                 first_arg = node.args[0]
                 if (

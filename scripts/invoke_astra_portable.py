@@ -38,10 +38,16 @@ def _load_sibling_module(name: str):
     """Import a sibling module in scripts/ without mutating sys.path."""
     for mod_name in (name, f"scripts.{name}"):
         if mod_name in sys.modules:
-            return sys.modules[mod_name]
+            mod = sys.modules[mod_name]
+            sys.modules.setdefault(name, mod)
+            sys.modules.setdefault(f"scripts.{name}", mod)
+            return mod
     for mod_name in (name, f"scripts.{name}"):
         try:
-            return __import__(mod_name, fromlist=["*"])
+            mod = __import__(mod_name, fromlist=["*"])
+            sys.modules.setdefault(name, mod)
+            sys.modules.setdefault(f"scripts.{name}", mod)
+            return mod
         except ImportError:
             pass
     path = _THIS_DIR / f"{name}.py"
@@ -50,6 +56,7 @@ def _load_sibling_module(name: str):
         raise ImportError(f"Unable to load {name} from {path}")
     mod = _importlib_util.module_from_spec(spec)
     sys.modules[name] = mod
+    sys.modules.setdefault(f"scripts.{name}", mod)
     spec.loader.exec_module(mod)
     return mod
 

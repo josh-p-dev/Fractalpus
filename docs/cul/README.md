@@ -104,7 +104,7 @@ node docs/cul/check.mjs --self-test
 node docs/cul/replay-tests/run_replay_tests.mjs
 ```
 
-## 6. `[MEGA-EPIC P]` (`#1093`) Waves 1–10 Docs & Receipts
+## 6. `[MEGA-EPIC P]` (`#1093`) Waves 1–11 Docs & Receipts
 
 Index of architecture docs and verification receipts produced under `[MEGA-EPIC P]` (`#1093`). Per the **Honesty Ladder**, each artifact is categorized strictly by its evidence level (`measured`, `unit_verified`, `live_verified`, or `blocked` / pending live checks):
 
@@ -136,6 +136,8 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 | [`CULD_ROUTER_PROTO_RECEIPT.md`](./CULD_ROUTER_PROTO_RECEIPT.md) | `#1179` / [PR `#1186`](https://github.com/josh-p-dev/Fractalpus/pull/1186) (`8d9491a5`) | `culd` router protocol + `CuldClient` helpers (Wave 9 P-12a) | `unit_verified`: `ActionChannelRouter` + `PostMessageW` (`BM_CLICK`/`WM_CHAR`), cargo `3/3` passed, pytest `3/3` passed |
 | `tests/test_culd_router_e2e.py` | `#1192` / [PR `#1196`](https://github.com/josh-p-dev/Fractalpus/pull/1196) (`c65a1e68`) | Live `culd.exe` `ActionChannelRouter` E2E smoke test (Wave 10 P-13b) | `unit_verified`: `6/6` pytest, `3/3` cargo test |
 | Rust `WorldState` + `MultiSurfaceArbiter` (Wave 7) | `#1168` (`#1159`, `338f5120`) | Multi-surface arbiter unit benchmark | `unit_verified`: 1s=`319k Hz`, 2s=`800.6k Hz`, 4s=`1.508M Hz`, 8s=`1.456M Hz`, `0` drops |
+| `crates/fractalpus-cul/src/platform/virtual_desktop.rs` (Wave 11 P-14a) | `#1198` / [PR `#1202`](https://github.com/josh-p-dev/Fractalpus/pull/1202) (`4e0d8434f7b431d9031eac0695300c3bf47f271d`) | `virtual_desktop.rs` placement/teardown helper + tests (Wave 11 P-14a) | `unit_verified`: `7/7` `cargo test --test virtual_desktop` |
+| `scripts/cul_cdp_multitab_bench.py` (Wave 11 P-14b) | `#1199` / [PR `#1206`](https://github.com/josh-p-dev/Fractalpus/pull/1206) (`4cdf868a6c36d824b3e60c78ce07b80ae0071f50`) | Multi-tab CDP benchmark harness unit tests (Wave 11 P-14b) | `unit_verified`: `11/11` pytest |
 
 ### `live_verified` (Real OS Desktop / Live GUI Windows)
 
@@ -147,6 +149,7 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 | Visible `SW_SHOWNOACTIVATE` `PostMessageW` vs `UIA` head-to-head probe (Wave 8) | `#1175` (`#1170`, `c9fb52c0`) | Real visible Win32 window (`50` iterations each) | `PostMessageW(BM_CLICK)`: `94,268.48 Hz` (`p50=2 us`, `p95=7 us`, `p99=8 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`); `PostMessageW(WM_CHAR)`: `144,508.67 Hz` (`p50=3 us`, `p95=4 us`, `p99=7 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`); `UIA InvokePattern`: `226.70 Hz` (`p50=3,863 us`, `p95=7,605 us`, `p99=10,707 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`) |
 | [`VISIBLE_MULTI_HWND_BENCH_RECEIPT.md`](./VISIBLE_MULTI_HWND_BENCH_RECEIPT.md) | `#1180` / [PR `#1187`](https://github.com/josh-p-dev/Fractalpus/pull/1187) (`c9beba06`) | Visible `SW_SHOWNOACTIVATE` multi-HWND `CuldClient` -> `culd.exe` (Wave 9 P-12b) | `4w=528 Hz` (`drops=0`, `cursor_stolen=False`, `foreground_stolen=True`, `fg_stolen_by_self=True`); `8w=592 Hz` (`drops=0`, `cursor_stolen=True`, `foreground_stolen=True`, `fg_stolen_by_self=True`) |
 | Visible `SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE` multi-HWND | `#1191` / [PR `#1197`](https://github.com/josh-p-dev/Fractalpus/pull/1197) (`8e78fdfb`) | Visible `SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE` multi-HWND (Wave 10 P-13a) | `4w=4,277 Hz` (`p50=460 us`, `drops=0`, `cursor_stolen=False`, `foreground_stolen=False`, `fg_stolen_by_self=False`); `8w=5,585 Hz` (`p50=720.90 us`, `drops=0`, `foreground_stolen=False`, `fg_stolen_by_self=False`; 1-px host cursor jitter) |
+| `scripts/cul_cdp_multitab_bench.py` (Wave 11 P-14b) | `#1199` / [PR `#1206`](https://github.com/josh-p-dev/Fractalpus/pull/1206) (`4cdf868a6c36d824b3e60c78ce07b80ae0071f50`) | Real Chrome on Windows 11 multi-tab CDP benchmark (Wave 11 P-14b) | `1t=517.41`, `2t=1,140.51`, `4t=4,339.36`, `8t=5,861.32 cmds/sec`, `0` errors, `per_tab_isolation_ok: true` |
 
 ### `blocked` / Pending Live Checks
 

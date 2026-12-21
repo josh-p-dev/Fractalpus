@@ -62,9 +62,9 @@ Every call to `ChannelRouter::dispatch(req, world)` enforces these gates in exac
 4. **Channel availability** — if no channel is registered for `req.channel` or `!channel.is_available()`, return `Err(DispatchError::ChannelUnavailable(req.channel))`.
 5. **Execute** — invoke `channel.execute(req, world)`.
 
-## 6. Honesty Ladder Status & Wave 6–10 Receipts
+## 6. Honesty Ladder Status & Wave 6–11 Receipts
 
-Summary of verified Wave 6, Wave 7, Wave 8, Wave 9, and Wave 10 evidence under `[MEGA-EPIC P]` (`#1093`):
+Summary of verified Wave 6, Wave 7, Wave 8, Wave 9, Wave 10, and Wave 11 evidence under `[MEGA-EPIC P]` (`#1093`):
 
 | Issue / Commit | Status | Key Result / Notes |
 |---|---|---|
@@ -79,3 +79,5 @@ Summary of verified Wave 6, Wave 7, Wave 8, Wave 9, and Wave 10 evidence under `
 | `#1187` (`#1180`, P-12b, `c9beba06`) | `live_verified` | Wave 9 visible `SW_SHOWNOACTIVATE` multi-HWND `CuldClient` -> `culd.exe`: `4w=528 Hz` (`drops=0`, `cursor_stolen=False`, `fg_stolen_by_self=True`), `8w=592 Hz` (`drops=0`, `cursor_stolen=True`, `fg_stolen_by_self=True`). |
 | `#1196` (`#1192`, P-13b, `c65a1e68`) | `unit_verified` | Wave 10 `tests/test_culd_router_e2e.py` live `culd.exe` smoke test (`6/6` pytest, `3/3` cargo test). |
 | `#1197` (`#1191`, P-13a, `8e78fdfb`) | `live_verified` | Wave 10 visible `SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE` multi-HWND: `4w=4,277 Hz` (`p50=460 us`, `drops=0`, `cursor_stolen=False`, `foreground_stolen=False`, `fg_stolen_by_self=False`); `8w=5,585 Hz` (`p50=720.90 us`, `drops=0`, `foreground_stolen=False`, `fg_stolen_by_self=False`; 1-px host cursor jitter). |
+| `#1202` (`#1198`, P-14a, `4e0d8434f7b431d9031eac0695300c3bf47f271d`) | `unit_verified` | Wave 11 `virtual_desktop.rs` placement/teardown helper + tests (`7/7` `cargo test --test virtual_desktop`). |
+| `#1206` (`#1199`, P-14b, `4cdf868a6c36d824b3e60c78ce07b80ae0071f50`) | `live_verified` | Wave 11 `scripts/cul_cdp_multitab_bench.py`: real Chrome on Windows 11 (`1t=517.41`, `2t=1,140.51`, `4t=4,339.36`, `8t=5,861.32 cmds/sec`, `0` errors, `per_tab_isolation_ok: true`); `unit_verified`: `11/11` pytest. |

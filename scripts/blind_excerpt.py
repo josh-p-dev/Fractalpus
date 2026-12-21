@@ -15,11 +15,30 @@ import json
 import math
 import os
 import re
+import sys
 import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+
+try:
+    from scripts.summary_emitter import emit_summary
+except ImportError:
+    try:
+        from summary_emitter import emit_summary
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is not None and _se_spec.loader is not None:
+            _se_mod = _importlib_util.module_from_spec(_se_spec)
+            _se_spec.loader.exec_module(_se_mod)
+            emit_summary = _se_mod.emit_summary
+        else:
+            def emit_summary(payload: Any, stream: Any = None) -> None:
+                (stream or sys.stdout).write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
 
 SCHEMA_VERSION = "1.0"
 DEFAULT_TTL_SECONDS = 3600
@@ -345,7 +364,7 @@ def _emit(
             if key in payload and payload[key] is not None:
                 summary_payload[key] = payload[key]
         if as_json:
-            print(json.dumps(summary_payload, separators=(",", ":"), sort_keys=True))
+            emit_summary(summary_payload)
             return
         parts = [
             f"[blind_excerpt] action={summary_payload['action']}",

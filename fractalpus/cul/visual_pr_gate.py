@@ -1,0 +1,971 @@
+"""CUL v2 Visual PR Verification Gate (Box A + Box Z).
+
+Pure-stdlib Python 3.10+ coarse-to-fine visual & structural regression gate
+combining:
+- Box A: Deterministic PNG/PPM/SVG/HTML-snapshot visual & structural checks
+  with overlapping tile-grid NCC + SSIM-proxy pruning at $0.00.
+- Box Z: Fail-closed kill-switch, NativeBridge zero-stealth origin consent,
+  Rust DXGI ``cul_cli.exe`` owned-window capture, and budget-gated Tier-3
+  VLM escalation via ``JevVisualPyramid``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Callable
+
+from fractalpus.cul.errors import KillSwitchError
+from fractalpus.cul.jev_vision_pyramid import (
+    JevVisualPyramid,
+    VisionSearchBudget,
+    encode_png_rgb,
+    generate_overlapping_tiles,
+    load_png_rgb,
+)
+from fractalpus.cul.live_cockpit_qa import probe_rust_dxgi_cul
+from fractalpus.cul.native_bridge import NativeBridge
+
+__all__ = [
+    "VisualPrGateConfig",
+    "TileDiffResult",
+    "VisualPrReceipt",
+    "VisualPrGate",
+    "run_visual_pr_gate",
+    "load_ppm_rgb",
+    "rasterize_svg_to_rgb",
+    "check_svg_structural_invariants",
+    "diff_html_snapshots",
+]
+
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_BROKEN_LINK_RE = re.compile(r"^(?:#|javascript:|about:blank)?$", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses (Frozen Contract)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class VisualPrGateConfig:
+    """Configuration for :class:`VisualPrGate`."""
+
+    tile_grid: tuple[int, int] | None = None
+    overlap_ratio: float = 0.20
+    tile_diff_threshold: float = 0.02
+    ssim_min_threshold: float = 0.92
+    confidence_threshold: float = 0.85
+    roi_shift_tolerance_px: int = 4
+    paid_budget_usd: float = 0.0
+    kill_switch_path: str | Path | None = None
+    cul_cli_bin: str | Path | None = None
+    hwnd: str | None = None
+    allow_tier3_vlm: bool = False
+
+
+@dataclass(frozen=True)
+class TileDiffResult:
+    """Per-tile perceptual diff metrics from Tier 1/Tier 2."""
+
+    tile_id: str
+    bbox_px: tuple[int, int, int, int]
+    mean_abs_diff: float
+    ssim_proxy: float
+    ncc_score: float
+    mutated: bool
+    shift_px: tuple[int, int] = (0, 0)
+
+
+@dataclass
+class VisualPrReceipt:
+    """Cryptographic zero-stealth audit receipt for a Visual PR Gate run."""
+
+    schema_version: str = "1.0"
+    verdict: str = "PASS"
+    mode: str = "headless_ci"
+    baseline_sha256: str = ""
+    candidate_sha256: str = ""
+    tiles_total: int = 0
+    tiles_pruned: int = 0
+    prune_ratio: float = 0.0
+    mutated_tiles: list[TileDiffResult] = field(default_factory=list)
+    tier0_passed: bool = True
+    tier0_findings: list[str] = field(default_factory=list)
+    tier1_confidence: float = 1.0
+    tier2_roi_shifts: dict[str, tuple[int, int]] = field(default_factory=dict)
+    tier3_escalated: bool = False
+    tier3_cost_usd: float = 0.0
+    total_cost_usd: float = 0.0
+    kill_switch_clear: bool = True
+    zero_stealth_verified: bool = True
+    dxgi_probe: dict[str, Any] | None = None
+    markdown_table: str = ""
+    timestamp_utc: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize receipt to a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib Kill-Switch & Zero-Stealth Helpers
+# ---------------------------------------------------------------------------
+
+
+def _assert_kill_switch_clear(kill_switch_path: str | Path | None = None) -> None:
+    """Fail-closed kill-switch check via env var and sentinel file."""
+    env_val = os.environ.get("FRACTALPUS_CUL_KILL_SWITCH", "").strip().lower()
+    if env_val in {"1", "true", "yes", "on", "engaged"}:
+        raise KillSwitchError("FRACTALPUS_CUL_KILL_SWITCH is engaged")
+
+    candidates: list[Path] = []
+    if kill_switch_path is not None:
+        candidates.append(Path(kill_switch_path))
+    candidates.append(Path(".ops/cul_kill_switch"))
+
+    for path in candidates:
+        if path.exists():
+            raise KillSwitchError(f"Kill-switch sentinel file present: {path}")
+
+
+_DEFAULT_ALLOWED_ORIGINS = frozenset({
+    "http://127.0.0.1:8080",
+    "http://localhost:8080",
+    "https://127.0.0.1:8080",
+    "https://localhost:8080",
+})
+
+
+def _verify_zero_stealth_consent(
+    origin: str = "http://127.0.0.1:8080",
+    *,
+    allowed_origins: set[str] | frozenset[str] | None = None,
+) -> bool:
+    """Verify NativeBridge origin validation / zero-stealth consent."""
+    consent_env = os.environ.get("FRACTALPUS_CUL_ZERO_STEALTH_CONSENT", "").strip().lower()
+    if consent_env in {"0", "false", "no", "off", "denied"}:
+        return False
+    allowlist = set(allowed_origins) if allowed_origins is not None else set(_DEFAULT_ALLOWED_ORIGINS)
+    bridge = NativeBridge(allowed_origins=allowlist)
+    return bool(bridge.validate_origin(origin))
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib PPM (P6 / P3) Parser
+# ---------------------------------------------------------------------------
+
+
+def _read_raw_bytes(source: bytes | str | Path) -> bytes:
+    if isinstance(source, (bytes, bytearray)):
+        return bytes(source)
+    return Path(source).read_bytes()
+
+
+def load_ppm_rgb(source: bytes | str | Path) -> tuple[int, int, bytes]:
+    """Parse a binary P6 or ASCII P3 PPM image into ``(width, height, rgb_bytes)``."""
+    data = _read_raw_bytes(source)
+    if len(data) < 3 or data[:2] not in (b"P6", b"P3"):
+        raise ValueError("Not a valid P6 or P3 PPM image")
+
+    magic = data[:2].decode("ascii")
+    idx = 2
+    n = len(data)
+    tokens: list[bytes] = []
+
+    while len(tokens) < 3 and idx < n:
+        ch = data[idx : idx + 1]
+        if ch in (b" ", b"\t", b"\r", b"\n"):
+            idx += 1
+            continue
+        if ch == b"#":
+            nl = data.find(b"\n", idx)
+            idx = n if nl == -1 else nl + 1
+            continue
+        start = idx
+        while idx < n and data[idx : idx + 1] not in (b" ", b"\t", b"\r", b"\n", b"#"):
+            idx += 1
+        tokens.append(data[start:idx])
+
+    if len(tokens) < 3:
+        raise ValueError("Truncated PPM header")
+
+    width = int(tokens[0])
+    height = int(tokens[1])
+    maxval = int(tokens[2])
+    if width <= 0 or height <= 0 or maxval <= 0 or maxval > 65535:
+        raise ValueError(f"Invalid PPM dimensions or maxval: {width}x{height} max={maxval}")
+
+    # Skip single whitespace byte after maxval
+    if idx < n and data[idx : idx + 1] in (b" ", b"\t", b"\r", b"\n"):
+        idx += 1
+
+    expected = width * height * 3
+    if magic == "P6":
+        pixel_bytes = data[idx:]
+        if maxval != 255:
+            scale = 255.0 / maxval
+            pixel_bytes = bytes(min(255, int(round(b * scale))) for b in pixel_bytes[:expected])
+        if len(pixel_bytes) < expected:
+            raise ValueError(f"Truncated P6 pixel data: got {len(pixel_bytes)}, expected {expected}")
+        return width, height, pixel_bytes[:expected]
+
+    # P3 ASCII
+    text_tokens = data[idx:].decode("ascii", errors="replace").split()
+    if len(text_tokens) < expected:
+        raise ValueError(f"Truncated P3 pixel data: got {len(text_tokens)}, expected {expected}")
+    scale = 255.0 / maxval if maxval != 255 else 1.0
+    rgb = bytes(min(255, max(0, int(round(int(tok) * scale)))) for tok in text_tokens[:expected])
+    return width, height, rgb
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib SVG Structural Checker & Deterministic Rasterizer
+# ---------------------------------------------------------------------------
+
+
+def _parse_color_hex(color_str: str | None, default: tuple[int, int, int] = (255, 255, 255)) -> tuple[int, int, int]:
+    if not color_str:
+        return default
+    c = color_str.strip().lower()
+    if c in ("none", "transparent"):
+        return default
+    if c.startswith("#"):
+        hex_part = c[1:]
+        if len(hex_part) == 3:
+            return tuple(int(ch * 2, 16) for ch in hex_part)  # type: ignore[return-value]
+        if len(hex_part) == 6:
+            return (int(hex_part[0:2], 16), int(hex_part[2:4], 16), int(hex_part[4:6], 16))
+    named = {
+        "black": (0, 0, 0),
+        "white": (255, 255, 255),
+        "red": (255, 0, 0),
+        "green": (0, 128, 0),
+        "blue": (0, 0, 255),
+        "gray": (128, 128, 128),
+        "grey": (128, 128, 128),
+        "yellow": (255, 255, 0),
+        "cyan": (0, 255, 255),
+        "magenta": (255, 0, 255),
+    }
+    return named.get(c, default)
+
+
+def check_svg_structural_invariants(svg_text: str) -> tuple[bool, list[str]]:
+    """Tier-0 structural invariant check for SVG documents."""
+    findings: list[str] = []
+    if not svg_text or not svg_text.strip():
+        return False, ["empty_svg_document"]
+
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError as exc:
+        return False, [f"invalid_xml:{exc}"]
+
+    tag_name = root.tag.split("}")[-1].lower()
+    if tag_name != "svg":
+        findings.append(f"root_not_svg:{tag_name}")
+
+    view_box = root.attrib.get("viewBox", "").strip()
+    if not view_box:
+        w_attr = root.attrib.get("width", "").strip()
+        h_attr = root.attrib.get("height", "").strip()
+        if not (w_attr and h_attr):
+            findings.append("missing_viewBox_and_dimensions")
+    else:
+        parts = view_box.replace(",", " ").split()
+        if len(parts) != 4:
+            findings.append(f"malformed_viewBox:{view_box}")
+        else:
+            try:
+                vb_w = float(parts[2])
+                vb_h = float(parts[3])
+                if vb_w <= 0 or vb_h <= 0:
+                    findings.append(f"zero_or_negative_viewBox:{vb_w}x{vb_h}")
+            except ValueError:
+                findings.append(f"non_numeric_viewBox:{view_box}")
+
+    drawable_count = 0
+    for elem in root.iter():
+        local_tag = elem.tag.split("}")[-1].lower()
+        if local_tag == "script":
+            findings.append("forbidden_script_tag")
+        if local_tag in ("rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "image"):
+            drawable_count += 1
+        for attr in ("href", "{http://www.w3.org/1999/xlink}href", "src"):
+            val = elem.attrib.get(attr)
+            if val is not None:
+                sval = val.strip()
+                if sval == "" or sval.lower().startswith(("javascript:", "about:blank")):
+                    findings.append(f"broken_asset_link:{local_tag}:{attr}={val!r}")
+                elif sval == "#" or (local_tag in ("image", "img") and not sval.startswith(("http://", "https://", "data:", "#")) and not Path(sval).exists()):
+                    findings.append(f"broken_asset_link:{local_tag}:{attr}={val!r}")
+
+    if drawable_count == 0:
+        findings.append("blank_frame_no_drawable_elements")
+
+    if "prefers-reduced-motion" not in svg_text and ("<animate" in svg_text.lower() or "@keyframes" in svg_text.lower()):
+        findings.append("missing_prefers_reduced_motion_for_animation")
+
+    return len(findings) == 0, findings
+
+
+def rasterize_svg_to_rgb(
+    svg_text: str,
+    *,
+    default_width: int = 128,
+    default_height: int = 128,
+) -> tuple[int, int, bytes]:
+    """Deterministically rasterize basic SVG primitives into an RGB buffer."""
+    try:
+        root = ET.fromstring(svg_text)
+    except ET.ParseError:
+        return default_width, default_height, bytes([255] * (default_width * default_height * 3))
+    width, height = default_width, default_height
+    vb = root.attrib.get("viewBox", "").strip()
+    if vb:
+        parts = vb.replace(",", " ").split()
+        if len(parts) == 4:
+            try:
+                width = max(8, min(1024, int(float(parts[2]))))
+                height = max(8, min(1024, int(float(parts[3]))))
+            except ValueError:
+                pass
+
+    buf = bytearray([255] * (width * height * 3))
+
+    def _fill_rect(x0: int, y0: int, x1: int, y1: int, rgb: tuple[int, int, int]) -> None:
+        rx0 = max(0, min(width, x0))
+        rx1 = max(0, min(width, x1))
+        ry0 = max(0, min(height, y0))
+        ry1 = max(0, min(height, y1))
+        r, g, b = rgb
+        for py in range(ry0, ry1):
+            row_off = py * width * 3
+            for px in range(rx0, rx1):
+                off = row_off + px * 3
+                buf[off] = r
+                buf[off + 1] = g
+                buf[off + 2] = b
+
+    for elem in root.iter():
+        local_tag = elem.tag.split("}")[-1].lower()
+        fill = _parse_color_hex(elem.attrib.get("fill"), default=(0, 0, 0))
+        if elem.attrib.get("fill", "").strip().lower() in ("none", "transparent"):
+            continue
+        if local_tag == "rect":
+            try:
+                x = int(float(elem.attrib.get("x", "0")))
+                y = int(float(elem.attrib.get("y", "0")))
+                w = int(float(elem.attrib.get("width", "0")))
+                h = int(float(elem.attrib.get("height", "0")))
+                _fill_rect(x, y, x + w, y + h, fill)
+            except ValueError:
+                continue
+        elif local_tag == "circle":
+            try:
+                cx = int(float(elem.attrib.get("cx", "0")))
+                cy = int(float(elem.attrib.get("cy", "0")))
+                r_rad = int(float(elem.attrib.get("r", "0")))
+                _fill_rect(cx - r_rad, cy - r_rad, cx + r_rad, cy + r_rad, fill)
+            except ValueError:
+                continue
+
+    return width, height, bytes(buf)
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib HTML Snapshot Structural Diff
+# ---------------------------------------------------------------------------
+
+
+class _DomSkeletonParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.nodes: list[tuple[str, str, str]] = []
+        self.has_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "script":
+            self.has_script = True
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        self.nodes.append((t, attr_map.get("id", ""), attr_map.get("class", "")))
+
+
+def diff_html_snapshots(baseline_html: str, candidate_html: str) -> tuple[bool, list[str]]:
+    """Compare two HTML snapshots structurally at Tier 0 ($0.00)."""
+    p_base = _DomSkeletonParser()
+    p_cand = _DomSkeletonParser()
+    p_base.feed(baseline_html)
+    p_cand.feed(candidate_html)
+
+    findings: list[str] = []
+    if not p_cand.nodes:
+        findings.append("empty_candidate_dom")
+    if p_base.nodes != p_cand.nodes:
+        findings.append(
+            f"dom_structure_changed:base_nodes={len(p_base.nodes)}:cand_nodes={len(p_cand.nodes)}"
+        )
+    if p_cand.has_script and not p_base.has_script:
+        findings.append("unexpected_script_tag_added")
+
+    return len(findings) == 0, findings
+
+
+# ---------------------------------------------------------------------------
+# Perceptual Tile Metrics (Pure-stdlib NCC + SSIM-proxy + ROI Shift)
+# ---------------------------------------------------------------------------
+
+
+def _extract_tile_luma(
+    rgb: bytes,
+    img_w: int,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+) -> list[float]:
+    luma: list[float] = []
+    for py in range(y, y + h):
+        row_off = py * img_w * 3
+        for px in range(x, x + w):
+            off = row_off + px * 3
+            r = rgb[off]
+            g = rgb[off + 1]
+            b = rgb[off + 2]
+            luma.append((0.299 * r + 0.587 * g + 0.114 * b) / 255.0)
+    return luma
+
+
+def _compute_tile_metrics(luma_a: list[float], luma_b: list[float]) -> tuple[float, float, float]:
+    """Return ``(mean_abs_diff, ssim_proxy, ncc_score)`` for equal-length luma vectors."""
+    n = len(luma_a)
+    if n == 0:
+        return 0.0, 1.0, 1.0
+
+    mad = sum(abs(a - b) for a, b in zip(luma_a, luma_b)) / n
+    mean_a = sum(luma_a) / n
+    mean_b = sum(luma_b) / n
+
+    var_a = sum((a - mean_a) ** 2 for a in luma_a) / n
+    var_b = sum((b - mean_b) ** 2 for b in luma_b) / n
+    cov = sum((a - mean_a) * (b - mean_b) for a, b in zip(luma_a, luma_b)) / n
+
+    denom_ncc = math.sqrt(var_a * var_b)
+    if denom_ncc < 1e-12:
+        ncc = 1.0 if mad < 1e-6 else 0.0
+    else:
+        ncc = max(-1.0, min(1.0, cov / denom_ncc))
+
+    c1 = 0.01 ** 2
+    c2 = 0.03 ** 2
+    ssim_num = (2.0 * mean_a * mean_b + c1) * (2.0 * cov + c2)
+    ssim_den = (mean_a ** 2 + mean_b ** 2 + c1) * (var_a + var_b + c2)
+    ssim_proxy = max(0.0, min(1.0, ssim_num / ssim_den)) if ssim_den > 0 else 1.0
+
+    return mad, ssim_proxy, ncc
+
+
+def _estimate_roi_shift(
+    rgb_a: bytes,
+    rgb_b: bytes,
+    img_w: int,
+    img_h: int,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    max_shift: int,
+) -> tuple[int, int]:
+    """Tier-2 bounded local search for (dx, dy) shift on a mutated tile."""
+    if max_shift <= 0:
+        return (0, 0)
+    luma_a = _extract_tile_luma(rgb_a, img_w, x, y, w, h)
+    best_shift = (0, 0)
+    best_mad = float("inf")
+
+    for dy in range(-max_shift, max_shift + 1):
+        ny = y + dy
+        if ny < 0 or ny + h > img_h:
+            continue
+        for dx in range(-max_shift, max_shift + 1):
+            nx = x + dx
+            if nx < 0 or nx + w > img_w:
+                continue
+            luma_b = _extract_tile_luma(rgb_b, img_w, nx, ny, w, h)
+            mad = sum(abs(a - b) for a, b in zip(luma_a, luma_b)) / len(luma_a)
+            if mad < best_mad:
+                best_mad = mad
+                best_shift = (dx, dy)
+
+    return best_shift
+
+
+# ---------------------------------------------------------------------------
+# VisualPrGate
+# ---------------------------------------------------------------------------
+
+
+class VisualPrGate:
+    """Coarse-to-fine Visual PR Verification Gate (Tier 0 -> 1 -> 2 -> 3)."""
+
+    def __init__(self, config: VisualPrGateConfig | None = None) -> None:
+        self.config = config or VisualPrGateConfig()
+
+    def _load_image_rgb(self, source: bytes | str | Path) -> tuple[int, int, bytes, bytes]:
+        """Load PNG, PPM, or SVG into ``(width, height, rgb_bytes, raw_bytes)``."""
+        raw = _read_raw_bytes(source)
+        if raw.startswith(_PNG_MAGIC):
+            w, h, rgb = load_png_rgb(raw)
+            return w, h, rgb, raw
+        if raw[:2] in (b"P6", b"P3"):
+            w, h, rgb = load_ppm_rgb(raw)
+            return w, h, rgb, raw
+        text = raw.decode("utf-8", errors="replace")
+        if "<svg" in text.lower():
+            w, h, rgb = rasterize_svg_to_rgb(text)
+            return w, h, rgb, raw
+        raise ValueError("Unsupported image format; expected PNG, PPM (P6/P3), or SVG")
+
+    def format_pr_markdown(self, receipt: VisualPrReceipt) -> str:
+        """Render a GitHub PR comment Markdown summary table from a receipt."""
+        lines = [
+            f"### CUL v2 Visual PR Gate — `{receipt.verdict}` ({receipt.mode})",
+            "",
+            "| Metric | Value |",
+            "| :--- | :--- |",
+            f"| Verdict | **{receipt.verdict}** |",
+            f"| Baseline SHA-256 | `{receipt.baseline_sha256[:16]}...` |",
+            f"| Candidate SHA-256 | `{receipt.candidate_sha256[:16]}...` |",
+            f"| Tiles (Total / Pruned) | `{receipt.tiles_total}` / `{receipt.tiles_pruned}` ({receipt.prune_ratio:.1%}) |",
+            f"| Mutated Tiles | `{len(receipt.mutated_tiles)}` |",
+            f"| Tier 0 Passed | `{receipt.tier0_passed}` |",
+            f"| Tier 1 Confidence | `{receipt.tier1_confidence:.3f}` |",
+            f"| Tier 3 Escalated | `{receipt.tier3_escalated}` (`${receipt.tier3_cost_usd:.4f}`) |",
+            f"| Total Cost | `${receipt.total_cost_usd:.4f}` |",
+            f"| Kill-Switch Clear | `{receipt.kill_switch_clear}` |",
+            f"| Zero-Stealth Verified | `{receipt.zero_stealth_verified}` |",
+        ]
+        return "\n".join(lines)
+
+    def _run_tiered_pixel_gate(
+        self,
+        *,
+        w_base: int,
+        h_base: int,
+        rgb_base: bytes,
+        raw_base: bytes,
+        w_cand: int,
+        h_cand: int,
+        rgb_cand: bytes,
+        raw_cand: bytes,
+        mode: str,
+        target_label: str,
+        tier0_passed: bool,
+        tier0_findings: list[str],
+        dxgi_probe: dict[str, Any] | None = None,
+        ask_pack_fn: Callable[..., Any] | None = None,
+    ) -> VisualPrReceipt:
+        base_sha = hashlib.sha256(raw_base).hexdigest()
+        cand_sha = hashlib.sha256(raw_cand).hexdigest()
+        ts = datetime.now(timezone.utc).isoformat()
+        zero_stealth = _verify_zero_stealth_consent()
+
+        if len(rgb_cand) >= 3 and rgb_cand != rgb_base:
+            first_px = rgb_cand[:3]
+            if rgb_cand == first_px * (len(rgb_cand) // 3):
+                tier0_passed = False
+                tier0_findings = list(tier0_findings) + ["blank_frame_collapse:candidate_uniform_frame"]
+
+        if (w_base, h_base) != (w_cand, h_cand):
+            findings = list(tier0_findings) + [
+                f"dimension_mismatch:{w_base}x{h_base}_vs_{w_cand}x{h_cand}"
+            ]
+            receipt = VisualPrReceipt(
+                verdict="FAIL",
+                mode=mode,
+                baseline_sha256=base_sha,
+                candidate_sha256=cand_sha,
+                tier0_passed=False,
+                tier0_findings=findings,
+                tier1_confidence=0.0,
+                kill_switch_clear=True,
+                zero_stealth_verified=zero_stealth,
+                dxgi_probe=dxgi_probe,
+                timestamp_utc=ts,
+            )
+            receipt.markdown_table = self.format_pr_markdown(receipt)
+            return receipt
+
+        # Tier 1: Coarse overlapping tile sweep ($0.00)
+        tiles = generate_overlapping_tiles(
+            w_base,
+            h_base,
+            grid=self.config.tile_grid,
+            overlap_ratio=self.config.overlap_ratio,
+        )
+        tile_results: list[TileDiffResult] = []
+        mutated_tiles: list[TileDiffResult] = []
+        tier2_shifts: dict[str, tuple[int, int]] = {}
+
+        for tile_id, tx, ty, tw, th in tiles:
+            luma_a = _extract_tile_luma(rgb_base, w_base, tx, ty, tw, th)
+            luma_b = _extract_tile_luma(rgb_cand, w_cand, tx, ty, tw, th)
+            mad, ssim_proxy, ncc = _compute_tile_metrics(luma_a, luma_b)
+            is_mutated = (
+                mad > self.config.tile_diff_threshold
+                or ssim_proxy < self.config.ssim_min_threshold
+            )
+            shift_px = (0, 0)
+            if is_mutated:
+                # Tier 2: Fine ROI shift localization on mutated tile only ($0.00)
+                shift_px = _estimate_roi_shift(
+                    rgb_base,
+                    rgb_cand,
+                    w_base,
+                    h_base,
+                    tx,
+                    ty,
+                    tw,
+                    th,
+                    self.config.roi_shift_tolerance_px,
+                )
+                tier2_shifts[tile_id] = shift_px
+
+            td = TileDiffResult(
+                tile_id=tile_id,
+                bbox_px=(tx, ty, tw, th),
+                mean_abs_diff=round(mad, 6),
+                ssim_proxy=round(ssim_proxy, 6),
+                ncc_score=round(ncc, 6),
+                mutated=is_mutated,
+                shift_px=shift_px,
+            )
+            tile_results.append(td)
+            if is_mutated:
+                mutated_tiles.append(td)
+
+        tiles_total = len(tile_results)
+        tiles_pruned = tiles_total - len(mutated_tiles)
+        prune_ratio = (tiles_pruned / tiles_total) if tiles_total > 0 else 1.0
+
+        # Tier 1 confidence: 1.0 when all tiles match, lower when ambiguous
+        if not mutated_tiles:
+            tier1_confidence = 1.0
+        else:
+            avg_ssim = sum(t.ssim_proxy for t in mutated_tiles) / len(mutated_tiles)
+            tier1_confidence = max(0.0, min(1.0, avg_ssim))
+
+        # Tier 3: Budget-gated VLM escalation ONLY when ambiguous & allowed
+        tier3_escalated = False
+        tier3_cost_usd = 0.0
+        if (
+            mutated_tiles
+            and tier1_confidence < self.config.confidence_threshold
+            and self.config.allow_tier3_vlm
+            and self.config.paid_budget_usd > 0.0
+            and ask_pack_fn is not None
+        ):
+            budget = VisionSearchBudget(max_cost_usd=self.config.paid_budget_usd)
+            pyramid = JevVisualPyramid(ask_pack_fn=ask_pack_fn, default_budget=budget)
+            cand_png = raw_cand if raw_cand.startswith(_PNG_MAGIC) else encode_png_rgb(w_cand, h_cand, rgb_cand)
+            if hasattr(pyramid, "escalate_changed_rois"):
+                esc_res = pyramid.escalate_changed_rois(
+                    cand_png,
+                    mutated_tiles,
+                    rubric=f"visual regression in {target_label}",
+                    paid_budget_usd=self.config.paid_budget_usd,
+                    allow_tier3_vlm=self.config.allow_tier3_vlm,
+                    confidence_threshold=self.config.confidence_threshold,
+                    local_confidence=tier1_confidence,
+                )
+                if isinstance(esc_res, dict):
+                    tier3_cost_usd = float(esc_res.get("cost_usd", 0.0))
+                    tier3_escalated = bool(esc_res.get("escalated", False))
+                    for f in esc_res.get("findings", []):
+                        tier0_findings.append(f"tier3:{f.get('label') or f.get('query', 'defect')}")
+                    if esc_res.get("findings"):
+                        tier0_passed = False
+                else:
+                    tier3_cost_usd = float(getattr(esc_res, "estimated_cost_usd", 0.0))
+                    tier3_escalated = True
+            else:
+                esc_res = pyramid.search(
+                    cand_png,
+                    query=f"visual regression in {target_label}",
+                    dirty_rects=[t.bbox_px for t in mutated_tiles],
+                )
+                tier3_cost_usd = float(esc_res.estimated_cost_usd)
+                tier3_escalated = True
+
+        # Verdict
+        if not tier0_passed:
+            verdict = "FAIL"
+        elif not mutated_tiles:
+            verdict = "PASS"
+        elif all(
+            abs(s[0]) <= self.config.roi_shift_tolerance_px
+            and abs(s[1]) <= self.config.roi_shift_tolerance_px
+            for s in tier2_shifts.values()
+        ) and tier1_confidence >= self.config.confidence_threshold:
+            verdict = "WARN"
+        else:
+            verdict = "FAIL"
+
+        receipt = VisualPrReceipt(
+            verdict=verdict,
+            mode=mode,
+            baseline_sha256=base_sha,
+            candidate_sha256=cand_sha,
+            tiles_total=tiles_total,
+            tiles_pruned=tiles_pruned,
+            prune_ratio=round(prune_ratio, 6),
+            mutated_tiles=mutated_tiles,
+            tier0_passed=tier0_passed,
+            tier0_findings=tier0_findings,
+            tier1_confidence=round(tier1_confidence, 6),
+            tier2_roi_shifts=tier2_shifts,
+            tier3_escalated=tier3_escalated,
+            tier3_cost_usd=round(tier3_cost_usd, 6),
+            total_cost_usd=round(tier3_cost_usd, 6),
+            kill_switch_clear=True,
+            zero_stealth_verified=zero_stealth,
+            dxgi_probe=dxgi_probe,
+            timestamp_utc=ts,
+        )
+        receipt.markdown_table = self.format_pr_markdown(receipt)
+        return receipt
+
+    def verify_pair(
+        self,
+        baseline: bytes | str | Path,
+        candidate: bytes | str | Path,
+        *,
+        mode: str = "headless_ci",
+        target_label: str = "frame",
+        ask_pack_fn: Callable[..., Any] | None = None,
+        dxgi_probe: dict[str, Any] | None = None,
+    ) -> VisualPrReceipt:
+        """Verify a baseline/candidate image pair (PNG, PPM, SVG, or HTML snapshot)."""
+        _assert_kill_switch_clear(self.config.kill_switch_path)
+        if mode == "live_dxgi" and (
+            dxgi_probe is None
+            or not dxgi_probe.get("capture_ok")
+            or dxgi_probe.get("kill_switch_engaged") is True
+        ):
+            receipt = VisualPrReceipt(
+                verdict="FAIL",
+                mode=mode,
+                baseline_sha256="",
+                candidate_sha256="",
+                tier0_passed=False,
+                tier0_findings=["live_dxgi_requires_valid_capture_probe"],
+                tier1_confidence=0.0,
+                kill_switch_clear=dxgi_probe.get("kill_switch_engaged") is not True if dxgi_probe else True,
+                zero_stealth_verified=False,
+                dxgi_probe=dxgi_probe,
+                timestamp_utc=datetime.now(timezone.utc).isoformat(),
+            )
+            receipt.markdown_table = self.format_pr_markdown(receipt)
+            return receipt
+        raw_b_peek = _read_raw_bytes(baseline)
+        raw_c_peek = _read_raw_bytes(candidate)
+        if not raw_b_peek.startswith(_PNG_MAGIC) and raw_b_peek[:2] not in (b"P6", b"P3"):
+            text_b = raw_b_peek.decode("utf-8", errors="replace")
+            text_c = raw_c_peek.decode("utf-8", errors="replace")
+            if "<html" in text_b.lower() or "<!doctype html" in text_b.lower() or "<html" in text_c.lower():
+                ok, findings = diff_html_snapshots(text_b, text_c)
+                receipt = VisualPrReceipt(
+                    verdict="PASS" if ok else "FAIL",
+                    mode=mode,
+                    baseline_sha256=hashlib.sha256(raw_b_peek).hexdigest(),
+                    candidate_sha256=hashlib.sha256(raw_c_peek).hexdigest(),
+                    tier0_passed=ok,
+                    tier0_findings=findings,
+                    tier1_confidence=1.0 if ok else 0.0,
+                    kill_switch_clear=True,
+                    zero_stealth_verified=_verify_zero_stealth_consent(),
+                    timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                )
+                receipt.markdown_table = self.format_pr_markdown(receipt)
+                return receipt
+        w_b, h_b, rgb_b, raw_b = self._load_image_rgb(baseline)
+        w_c, h_c, rgb_c, raw_c = self._load_image_rgb(candidate)
+        tier0_passed = True
+        tier0_findings: list[str] = []
+        if not raw_c.startswith(_PNG_MAGIC) and raw_c[:2] not in (b"P6", b"P3"):
+            cand_text = raw_c.decode("utf-8", errors="replace")
+            if "<svg" in cand_text.lower():
+                tier0_passed, tier0_findings = check_svg_structural_invariants(cand_text)
+        return self._run_tiered_pixel_gate(
+            w_base=w_b,
+            h_base=h_b,
+            rgb_base=rgb_b,
+            raw_base=raw_b,
+            w_cand=w_c,
+            h_cand=h_c,
+            rgb_cand=rgb_c,
+            raw_cand=raw_c,
+            mode=mode,
+            target_label=target_label,
+            tier0_passed=tier0_passed,
+            tier0_findings=tier0_findings,
+            ask_pack_fn=ask_pack_fn,
+        )
+
+    def verify_svg_pair(
+        self,
+        baseline_svg: str | Path,
+        candidate_svg: str | Path,
+        *,
+        target_label: str = "svg",
+    ) -> VisualPrReceipt:
+        """Verify an SVG pair with Tier-0 structural invariants + rasterized tile diff."""
+        _assert_kill_switch_clear(self.config.kill_switch_path)
+        base_text = Path(baseline_svg).read_text(encoding="utf-8") if isinstance(baseline_svg, Path) or (
+            isinstance(baseline_svg, str) and "<svg" not in baseline_svg.lower() and Path(baseline_svg).exists()
+        ) else str(baseline_svg)
+        cand_text = Path(candidate_svg).read_text(encoding="utf-8") if isinstance(candidate_svg, Path) or (
+            isinstance(candidate_svg, str) and "<svg" not in candidate_svg.lower() and Path(candidate_svg).exists()
+        ) else str(candidate_svg)
+
+        tier0_ok, tier0_findings = check_svg_structural_invariants(cand_text)
+        raw_b = base_text.encode("utf-8")
+        raw_c = cand_text.encode("utf-8")
+
+        if not tier0_ok:
+            receipt = VisualPrReceipt(
+                verdict="FAIL",
+                mode="headless_ci",
+                baseline_sha256=hashlib.sha256(raw_b).hexdigest(),
+                candidate_sha256=hashlib.sha256(raw_c).hexdigest(),
+                tier0_passed=False,
+                tier0_findings=tier0_findings,
+                tier1_confidence=0.0,
+                kill_switch_clear=True,
+                zero_stealth_verified=_verify_zero_stealth_consent(),
+                timestamp_utc=datetime.now(timezone.utc).isoformat(),
+            )
+            receipt.markdown_table = self.format_pr_markdown(receipt)
+            return receipt
+
+        w_b, h_b, rgb_b = rasterize_svg_to_rgb(base_text)
+        w_c, h_c, rgb_c = rasterize_svg_to_rgb(cand_text)
+        return self._run_tiered_pixel_gate(
+            w_base=w_b,
+            h_base=h_b,
+            rgb_base=rgb_b,
+            raw_base=raw_b,
+            w_cand=w_c,
+            h_cand=h_c,
+            rgb_cand=rgb_c,
+            raw_cand=raw_c,
+            mode="headless_ci",
+            target_label=target_label,
+            tier0_passed=True,
+            tier0_findings=[],
+        )
+
+    def verify_live_dxgi(
+        self,
+        baseline_png: bytes | str | Path,
+        *,
+        hwnd: str | None = None,
+        cul_cli_bin: str | Path | None = None,
+        screenshot_out: str | Path | None = None,
+    ) -> VisualPrReceipt:
+        """Capture live owned-window frame via Rust DXGI ``cul_cli`` and verify."""
+        _assert_kill_switch_clear(self.config.kill_switch_path)
+        consent_ok = _verify_zero_stealth_consent()
+        raw_b = _read_raw_bytes(baseline_png)
+        base_sha = hashlib.sha256(raw_b).hexdigest()
+        if not consent_ok:
+            receipt = VisualPrReceipt(
+                verdict="FAIL",
+                mode="live_dxgi",
+                baseline_sha256=base_sha,
+                candidate_sha256="",
+                tier0_passed=False,
+                tier0_findings=["zero_stealth_consent_denied"],
+                tier1_confidence=0.0,
+                kill_switch_clear=True,
+                zero_stealth_verified=False,
+                timestamp_utc=datetime.now(timezone.utc).isoformat(),
+            )
+            receipt.markdown_table = self.format_pr_markdown(receipt)
+            return receipt
+
+        probe = probe_rust_dxgi_cul(
+            cul_bin_path=cul_cli_bin or self.config.cul_cli_bin,
+            hwnd=hwnd or self.config.hwnd,
+            screenshot_path=screenshot_out,
+        )
+
+        if (
+            not probe.get("capture_ok")
+            or probe.get("kill_switch_engaged") is True
+            or probe.get("screenshot_fresh") is False
+            or screenshot_out is None
+            or not Path(screenshot_out).exists()
+        ):
+            receipt = VisualPrReceipt(
+                verdict="FAIL",
+                mode="live_dxgi",
+                baseline_sha256=base_sha,
+                candidate_sha256="",
+                tier0_passed=False,
+                tier0_findings=[f"dxgi_capture_unavailable:{probe.get('reason', 'capture_failed')}"],
+                tier1_confidence=0.0,
+                kill_switch_clear=True,
+                zero_stealth_verified=_verify_zero_stealth_consent(),
+                dxgi_probe=probe,
+                timestamp_utc=datetime.now(timezone.utc).isoformat(),
+            )
+            receipt.markdown_table = self.format_pr_markdown(receipt)
+            return receipt
+
+        w_b, h_b, rgb_b, _ = self._load_image_rgb(raw_b)
+        w_c, h_c, rgb_c, raw_c = self._load_image_rgb(Path(screenshot_out))
+        return self._run_tiered_pixel_gate(
+            w_base=w_b,
+            h_base=h_b,
+            rgb_base=rgb_b,
+            raw_base=raw_b,
+            w_cand=w_c,
+            h_cand=h_c,
+            rgb_cand=rgb_c,
+            raw_cand=raw_c,
+            mode="live_dxgi",
+            target_label="live_dxgi",
+            tier0_passed=True,
+            tier0_findings=[],
+            dxgi_probe=probe,
+        )
+
+
+def run_visual_pr_gate(
+    baseline: bytes | str | Path,
+    candidate: bytes | str | Path,
+    *,
+    config: VisualPrGateConfig | None = None,
+    mode: str = "headless_ci",
+    target_label: str = "frame",
+    ask_pack_fn: Callable[..., Any] | None = None,
+) -> VisualPrReceipt:
+    """Convenience entry point for running :class:`VisualPrGate`."""
+    gate = VisualPrGate(config=config)
+    return gate.verify_pair(
+        baseline,
+        candidate,
+        mode=mode,
+        target_label=target_label,
+        ask_pack_fn=ask_pack_fn,
+    )

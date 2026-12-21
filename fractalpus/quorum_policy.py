@@ -28,6 +28,7 @@ import threading
 import tokenize
 
 __all__ = [
+    "ArenaDiversityCheck",
     "BallotOutcome",
     "FreshnessGate",
     "FreshnessResult",
@@ -42,6 +43,7 @@ __all__ = [
     "Vote",
     "parse_utc_timestamp",
     "validate_utc_timestamp",
+    "verify_arena_task_diversity",
 ]
 
 _HASH_CHUNK_SIZE = 65536
@@ -305,6 +307,95 @@ class QuorumBallot:
             reason=f"consensus_reached: {top_choice} ({top_count}/{total_votes})",
             model_families=model_families,
         )
+
+
+@dataclass(frozen=True)
+class ArenaDiversityCheck:
+    """Result of an arena task diversity and canary-deduplication check."""
+
+    admitted: bool
+    reason: str
+    canary_hash: str
+    quorum_result: QuorumResult | None
+    model_families: frozenset[str]
+
+
+def verify_arena_task_diversity(
+    canary_hash: str,
+    known_canary_hashes: Collection[str],
+    votes: Sequence[Vote],
+    *,
+    min_voters: int = 2,
+    quorum_ratio: float = 0.5,
+    expected_choice: str = "APPROVE",
+) -> ArenaDiversityCheck:
+    """Verify arena task canary uniqueness and diverse-model quorum consensus."""
+    if not isinstance(canary_hash, str) or not canary_hash.strip():
+        return ArenaDiversityCheck(
+            admitted=False,
+            reason="invalid_canary_hash",
+            canary_hash="",
+            quorum_result=None,
+            model_families=frozenset(),
+        )
+
+    norm_canary = canary_hash.strip().lower()
+    norm_known = {
+        h.strip().lower()
+        for h in known_canary_hashes
+        if isinstance(h, str) and h.strip()
+    }
+    if norm_canary in norm_known:
+        return ArenaDiversityCheck(
+            admitted=False,
+            reason="duplicate_canary_hash",
+            canary_hash=norm_canary,
+            quorum_result=None,
+            model_families=frozenset(),
+        )
+
+    ballot = QuorumBallot(
+        min_voters=min_voters,
+        require_diverse_models=True,
+        quorum_ratio=quorum_ratio,
+    )
+    for vote in votes:
+        try:
+            ballot.record_vote(vote)
+        except (TypeError, ValueError) as exc:
+            return ArenaDiversityCheck(
+                admitted=False,
+                reason=f"invalid_vote:{exc}",
+                canary_hash=norm_canary,
+                quorum_result=None,
+                model_families=frozenset(),
+            )
+
+    result = ballot.tally()
+    if result.outcome != BallotOutcome.CONSENSUS:
+        return ArenaDiversityCheck(
+            admitted=False,
+            reason=f"quorum_rejected:{result.reason}",
+            canary_hash=norm_canary,
+            quorum_result=result,
+            model_families=result.model_families,
+        )
+    if result.winner != expected_choice:
+        return ArenaDiversityCheck(
+            admitted=False,
+            reason=f"unexpected_winner:{result.winner}",
+            canary_hash=norm_canary,
+            quorum_result=result,
+            model_families=result.model_families,
+        )
+
+    return ArenaDiversityCheck(
+        admitted=True,
+        reason=result.reason,
+        canary_hash=norm_canary,
+        quorum_result=result,
+        model_families=result.model_families,
+    )
 
 
 @dataclass(frozen=True)

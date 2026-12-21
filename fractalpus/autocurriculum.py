@@ -776,6 +776,32 @@ def run_coevolution_forge(config: Any = None) -> Any:
     return CoevolutionForge(config=config).run()
 
 
+def replenish_arena_suite(
+    arena: Any,
+    retired_suite_id: str,
+    *,
+    verifier_votes: Sequence[Any] | None = None,
+) -> Any:
+    """Bridge ZPD hard-task generation to replenish a retired saturated FrontierArenaV2 suite."""
+    from fractalpus.frontier_arena_v2 import FrontierArenaV2
+
+    target_arena = arena if arena is not None else FrontierArenaV2()
+    return target_arena.replenish_suite(retired_suite_id, verifier_votes=verifier_votes)
+
+
+def run_frontier_arena_self_test() -> dict[str, Any]:
+    """Run FrontierArenaV2 deterministic self-test via live runtime bridge."""
+    from fractalpus.frontier_arena_v2 import FrontierArenaV2
+
+    result = FrontierArenaV2().run_self_test()
+    if "ok" not in result:
+        result["ok"] = bool(
+            result.get("leaderboard")
+            and result.get("step1", {}).get("replenished_suites")
+        )
+    return result
+
+
 def run_self_test() -> dict[str, Any]:
     """Deterministic self-test exercising deduction, abduction, induction, ZPD, and capsules."""
     with tempfile.TemporaryDirectory(prefix="azr_selftest_") as tmpdir:
@@ -813,9 +839,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Run deterministic self-test and print compact JSON.",
     )
+    parser.add_argument(
+        "--frontier-arena-self-test",
+        action="store_true",
+        help="Run FrontierArenaV2 deterministic self-test and print compact JSON.",
+    )
     args = parser.parse_args(argv)
     if args.self_test:
         result = run_self_test()
+        print(json.dumps(result, separators=(",", ":"), sort_keys=True))
+        return 0 if result.get("ok") else 1
+    if args.frontier_arena_self_test:
+        result = run_frontier_arena_self_test()
         print(json.dumps(result, separators=(",", ":"), sort_keys=True))
         return 0 if result.get("ok") else 1
     parser.print_help()

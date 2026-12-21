@@ -18,6 +18,7 @@ __all__ = [
     "PivotPlan",
     "PivotDecision",
     "PivotController",
+    "create_arena_rotation_event",
 ]
 
 _HEX_DIGEST_RE = re.compile(r"[0-9a-fA-F]+")
@@ -43,6 +44,8 @@ class PivotEventKind(str, Enum):
     DEPENDENCY_BLOCKED = "DEPENDENCY_BLOCKED"
     SAFETY_VIOLATION = "SAFETY_VIOLATION"
     EXTERNAL_DIRECTIVE = "EXTERNAL_DIRECTIVE"
+    CEILING_SATURATED = "CEILING_SATURATED"
+    CONTAMINATION_DETECTED = "CONTAMINATION_DETECTED"
 
 
 class PivotSeverity(str, Enum):
@@ -112,6 +115,31 @@ class PivotDecision:
     used_baseline: bool
     result: Any = None
     escalation_reason: str | None = None
+
+
+def create_arena_rotation_event(
+    kind: PivotEventKind,
+    suite_id: str,
+    evidence_hash: str,
+    reason: str = "",
+    severity: PivotSeverity = PivotSeverity.HIGH,
+) -> PivotEvent:
+    """Create a validated arena rotation pivot event."""
+    if kind not in (
+        PivotEventKind.CEILING_SATURATED,
+        PivotEventKind.CONTAMINATION_DETECTED,
+    ):
+        raise ValueError(
+            "kind must be CEILING_SATURATED or CONTAMINATION_DETECTED, "
+            f"got {kind!r}"
+        )
+    return PivotEvent(
+        kind=kind,
+        severity=severity,
+        source_id=suite_id,
+        evidence_hash=evidence_hash,
+        reason=reason,
+    )
 
 
 class PivotController:
@@ -266,6 +294,31 @@ class PivotController:
                 )
             self._escalation_reason = reason
             return self._transition(PivotState.ESCALATED, reason)
+
+    def trigger_arena_rotation(
+        self, event: PivotEvent, plan: PivotPlan | None = None
+    ) -> PivotState:
+        """Request an arena rotation pivot and optionally replan and commit ``plan``."""
+        if not isinstance(event, PivotEvent):
+            raise TypeError("event must be a PivotEvent instance")
+        if event.kind not in (
+            PivotEventKind.CEILING_SATURATED,
+            PivotEventKind.CONTAMINATION_DETECTED,
+        ):
+            raise ValueError(
+                "event.kind must be CEILING_SATURATED or CONTAMINATION_DETECTED, "
+                f"got {event.kind!r}"
+            )
+        if plan is not None and not isinstance(plan, PivotPlan):
+            raise TypeError("plan must be a PivotPlan instance or None")
+        with self._lock:
+            state = self.request_pivot(event)
+            if plan is None:
+                return state
+            state = self.begin_replan()
+            if state != PivotState.REPLANNING:
+                return state
+            return self.commit_replan(plan)
 
     def execute_or_pivot(
         self,

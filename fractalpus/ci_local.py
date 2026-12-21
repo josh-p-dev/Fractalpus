@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -308,6 +309,65 @@ def _format_human_summary(receipt: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_github_step_summary(data: dict[str, Any]) -> str:
+    """Format a concise Markdown summary table for GitHub Actions step summaries."""
+    base_ref = data.get("base_ref", "unknown")
+    changed_files = data.get("changed_files")
+    if isinstance(changed_files, list):
+        changed_count = len(changed_files)
+    else:
+        changed_count = data.get("changed_count", 0)
+
+    selected_tests = data.get("selected_tests")
+    if selected_tests is None:
+        selected_tests = data.get("pytest_targets") or []
+    tests_str = ", ".join(f"`{t}`" for t in selected_tests) if selected_tests else "(none)"
+
+    fallback = (
+        data["fallback_full_suite"]
+        if "fallback_full_suite" in data
+        else data.get("full_matrix_required", False)
+    )
+
+    lines = [
+        "### Fractalpus CI-Local Summary",
+        "",
+        "| Field | Value |",
+        "| --- | --- |",
+        f"| Base ref | `{base_ref}` |",
+        f"| Changed files | {changed_count} |",
+        f"| Selected tests | {tests_str} |",
+        f"| Fallback full suite | `{bool(fallback)}` |",
+    ]
+    if "elegance" in data and isinstance(data["elegance"], dict):
+        el = data["elegance"]
+        mode = "strict" if el.get("strict") else "warn"
+        status = "OK" if el.get("ok") else "FAIL"
+        lines.append(
+            f"| Elegance ({mode}) | {status} (score={el.get('elegance_score')}, "
+            f"files={el.get('files_checked')}, p1={el.get('p1_count')}, p2={el.get('p2_count')}) |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def write_github_step_summary(summary_arg: str, markdown: str) -> bool:
+    """Append Markdown summary to summary_arg or $GITHUB_STEP_SUMMARY, failing soft."""
+    target = summary_arg or os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if not target:
+        print(
+            "Warning: --github-summary requested but neither PATH nor GITHUB_STEP_SUMMARY is set.",
+            file=sys.stderr,
+        )
+        return False
+    try:
+        with Path(target).open("a", encoding="utf-8") as fh:
+            fh.write(markdown.rstrip() + "\n")
+    except OSError as exc:
+        print(f"Warning: failed to write GitHub step summary to {target}: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
 def run_self_test() -> int:
     """Deterministic offline self-test."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -343,6 +403,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--elegance", action="store_true", help="Run AST elegance audit on changed Python files (warning-only).")
     parser.add_argument("--elegance-strict", action="store_true", help="Run AST elegance audit and fail the gate on P1 findings.")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON receipt.")
+    parser.add_argument(
+        "--github-summary",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="Append Markdown summary to PATH (defaults to $GITHUB_STEP_SUMMARY when omitted).",
+    )
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -356,6 +424,8 @@ def main(argv: list[str] | None = None) -> int:
         changed = discover_changed_files(repo_root, resolved_base)
         selection = select_affected_tests(repo_root, changed, force_all=args.all)
         payload = {"repo_root": str(repo_root), "base_ref": resolved_base, **selection}
+        if args.github_summary is not None:
+            write_github_step_summary(args.github_summary, format_github_step_summary(payload))
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
@@ -378,6 +448,8 @@ def main(argv: list[str] | None = None) -> int:
         elegance=args.elegance,
         elegance_strict=args.elegance_strict,
     )
+    if args.github_summary is not None:
+        write_github_step_summary(args.github_summary, format_github_step_summary(receipt))
     if args.json:
         print(json.dumps(receipt, indent=2))
     else:

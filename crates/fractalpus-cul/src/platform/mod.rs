@@ -2,6 +2,7 @@ pub mod dxgi;
 pub mod human_interrupt;
 pub mod input_boundary;
 pub mod topology;
+pub mod uia_channel;
 pub mod window_message;
 
 #[cfg(all(windows, feature = "windows_live"))]
@@ -20,6 +21,10 @@ pub use human_interrupt::{
 };
 pub use input_boundary::{InputBoundary, InputCommand, ModifierState, OwnedWindowInputAdapter};
 pub use topology::*;
+pub use uia_channel::{
+    encode_uia_action, parse_uia_action_kind, ElementAllowlist, EncodedUiaCommand,
+    StaticElementAllowlist, UiaChannelAdapter, UiaPatternAction, UiaPatternKind,
+};
 pub use window_message::{
     encode_action, pack_client_coords, pack_key_lparam, parse_action_kind, DispatchedMessage,
     EncodedWindowMessage, WindowMessageAction, WindowMessageAdapter, MK_LBUTTON, WM_KEYDOWN,

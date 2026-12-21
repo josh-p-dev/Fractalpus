@@ -233,7 +233,10 @@ def _collect_non_type_checking_imports(
                 loader_name = func.id
             elif isinstance(func, ast.Attribute):
                 loader_name = func.attr
-            if loader_name in ("_load_script_module", "load_plugin_script") and node.args:
+            if (
+                loader_name in ("_load_script_module", "load_plugin_script", "_dispatch_script_main")
+                and node.args
+            ):
                 first_arg = node.args[0]
                 if (
                     isinstance(first_arg, ast.Constant)
@@ -241,6 +244,16 @@ def _collect_non_type_checking_imports(
                     and first_arg.value
                 ):
                     imports.add(f"scripts.{first_arg.value}")
+            elif loader_name == "import_module" and node.args:
+                first_arg = node.args[0]
+                if (
+                    isinstance(first_arg, ast.Constant)
+                    and isinstance(first_arg.value, str)
+                    and first_arg.value
+                    and not first_arg.value.startswith(".")
+                    and all(part.isidentifier() for part in first_arg.value.split("."))
+                ):
+                    imports.add(first_arg.value)
         for child in ast.iter_child_nodes(node):
             walk(child)
 

@@ -457,7 +457,7 @@ ALLOWED_CHILD_MODELS = config_loader.resolve_allowed_models(allow_l0=False, cfg=
 ALLOWED_L0_MODELS = config_loader.resolve_allowed_models(allow_l0=True, cfg=_DEFAULT_CFG)
 BANNED_MODEL_SUBSTRINGS = config_loader.resolve_banned_substrings(allow_l0=False, cfg=_DEFAULT_CFG)
 UNIVERSAL_BANNED_SUBSTRINGS = config_loader.resolve_banned_substrings(allow_l0=True, cfg=_DEFAULT_CFG)
-VALID_DONE_STATUSES = frozenset({"completed", "blocked", "handoff_requested"})
+VALID_DONE_STATUSES = frozenset({"completed", "done", "blocked", "handoff_requested"})
 VALID_TRIGGER_LEVELS = frozenset({"yellow", "red", "phase_boundary", "emergency_recovery"})
 VALID_VERIFICATION_TIERS = frozenset({"unit_verified", "live_verified"})
 
@@ -3560,12 +3560,18 @@ def _check_matching_done_sentinel(dp: pathlib.Path, *, expected_cid: str, expect
     """Verify DONE.json belongs to THIS exact conversation_id & slot and passes strict schema (Astra P0 #2!)."""
     if not dp.is_file():
         return False, "missing"
-    errs = validate_json_packet(dp, "done", expected_cid=expected_cid, expected_slot=expected_slot)
+    errs = validate_json_packet(
+        dp,
+        "done",
+        expected_cid=expected_cid,
+        expected_slot=expected_slot,
+        tolerate_non_strict_sentinel=True,
+    )
     if not errs:
         return True, "DONE"
     if any(e.startswith("conversation_id_mismatch:") for e in errs):
         return False, "STALE_DONE"
-    return False, "INVALID_DONE"
+    return False, f"INVALID_DONE({', '.join(errs[:3])})"
 
 
 def _is_retired_card(card: dict[str, Any]) -> bool:
@@ -5387,6 +5393,7 @@ def validate_json_packet(
     expected_cid: str = "",
     expected_slot: str = "",
     strict: bool = False,
+    tolerate_non_strict_sentinel: bool = False,
 ) -> list[str]:
     errs: list[str] = []
     try:
@@ -5398,12 +5405,19 @@ def validate_json_packet(
     enforce_strict = kind != "handoff" and (
         strict or _is_strict_done_schema_version(data.get("schema_version"))
     )
+    tolerate_sentinel = kind != "handoff" and not enforce_strict and tolerate_non_strict_sentinel
+    sibling_deliv = path.parent / "deliverable.md"
+    has_sibling_deliv = tolerate_sentinel and sibling_deliv.is_file() and sibling_deliv.stat().st_size > 0
     if kind == "handoff":
         req = REQUIRED_HANDOFF_KEYS
     else:
         req = STRICT_REQUIRED_DONE_KEYS if enforce_strict else REQUIRED_DONE_KEYS
     for k in req:
         if k not in data:
+            if tolerate_sentinel and k == "completed_utc":
+                continue
+            if tolerate_sentinel and k == "deliverable_path" and has_sibling_deliv:
+                continue
             errs.append(f"missing_required_key:{k}")
     if kind == "handoff":
         for k in ("schema_version", "shift_id", "role_level", "conversation_id", "original_intent_verbatim"):
@@ -5427,14 +5441,17 @@ def validate_json_packet(
             else ("slot", "conversation_id", "deliverable_path")
         )
         for k in str_keys:
+            if k == "deliverable_path" and has_sibling_deliv and k not in data:
+                continue
             if not _is_nonempty_str(data.get(k)):
                 errs.append(f"invalid_or_empty_string:{k}")
         if enforce_strict and not isinstance(data.get("gh_issue_updated"), bool):
             errs.append("invalid_or_non_bool:gh_issue_updated")
-        if str(data.get("status") or "") not in VALID_DONE_STATUSES:
+        if str(data.get("status") or "").strip().lower() not in VALID_DONE_STATUSES:
             errs.append(f"invalid_done_status:{data.get('status')!r}")
-        if not _is_valid_iso_utc(data.get("completed_utc")):
-            errs.append("invalid_completed_utc")
+        if not (tolerate_sentinel and "completed_utc" not in data):
+            if not _is_valid_iso_utc(data.get("completed_utc")):
+                errs.append("invalid_completed_utc")
         if expected_cid and str(data.get("conversation_id") or "") != expected_cid:
             errs.append(f"conversation_id_mismatch:got={data.get('conversation_id')!r},expected={expected_cid!r}")
         if expected_slot and str(data.get("slot") or "") != expected_slot:

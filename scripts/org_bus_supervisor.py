@@ -941,17 +941,19 @@ def _default_check_done_minimal(dp: pathlib.Path, *, expected_cid: str, expected
         return False, "missing"
     data = _read_json_dict_quiet(dp)
     if data is None:
-        return False, "INVALID_DONE"
+        return False, "INVALID_DONE(invalid_json_or_non_dict)"
     file_cid = str(data.get("conversation_id") or "").strip()
     if expected_cid and file_cid and file_cid != expected_cid:
         return False, "STALE_DONE"
     file_slot = str(data.get("slot") or "").strip()
     if expected_slot and file_slot and file_slot != expected_slot:
-        return False, "INVALID_DONE"
+        return False, f"INVALID_DONE(slot_mismatch:got={file_slot!r},expected={expected_slot!r})"
     status = str(data.get("status") or "").strip().lower()
-    if status in ("completed", "done") and (not expected_cid or file_cid == expected_cid):
-        return True, "DONE"
-    return False, "INVALID_DONE"
+    if status not in ("completed", "done"):
+        return False, f"INVALID_DONE(invalid_done_status:{status!r})"
+    if expected_cid and file_cid != expected_cid:
+        return (False, "STALE_DONE") if file_cid else (False, "INVALID_DONE(missing_conversation_id)")
+    return True, "DONE"
 
 
 def _resolve_global_runtime_shifts_dir(ws_hint: pathlib.Path | None = None) -> pathlib.Path | None:
@@ -2307,8 +2309,8 @@ def cmd_watch(
             return (False, "missing")
         try:
             return done_fn(dp, expected_cid=cid, expected_slot=slot)
-        except Exception:
-            return (False, "INVALID_DONE")
+        except Exception as exc:
+            return (False, f"INVALID_DONE({type(exc).__name__}: {exc})")
 
     while True:
         now_t = _monotonic()
@@ -2339,7 +2341,7 @@ def cmd_watch(
                 d_ok_loc, d_state_loc = done_by_key[(s_loc, c_loc)]
                 if d_ok_loc:
                     tag_loc = "DONE"
-                elif d_state_loc in ("STALE_DONE", "INVALID_DONE"):
+                elif d_state_loc == "STALE_DONE" or d_state_loc.startswith("INVALID_DONE"):
                     tag_loc = d_state_loc
                 else:
                     tag_loc = "pending"
@@ -2662,7 +2664,7 @@ def cmd_watch(
                     newly_settled.append((slot, cid, tag))
                 idle_no_done.append((slot, cid, done_state))
             else:
-                if done_state in ("STALE_DONE", "INVALID_DONE"):
+                if done_state == "STALE_DONE" or done_state.startswith("INVALID_DONE"):
                     tag = done_state
                 elif swarm_busy:
                     tag = "swarm_active"

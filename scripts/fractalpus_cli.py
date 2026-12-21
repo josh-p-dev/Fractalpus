@@ -4313,6 +4313,38 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
             f"wheel={wheel_ver or 'unknown'}, plugin={plugin_ver or 'unknown'} (no ~-* debris)",
         )
 
+    # Advisory Meta-RSI vitals check (non-blocking; never sets ok=False)
+    try:
+        vitals_mod = _load_script_module("org_vitals")
+        run_vitals_fn = getattr(vitals_mod, "run_vitals", None) if vitals_mod is not None else None
+        if not callable(run_vitals_fn):
+            add_check("vitals", "WARN", "advisory: org_vitals module unavailable")
+        else:
+            v_report = run_vitals_fn(repo_root=repo_dir, fast_local_only=True)
+            if not isinstance(v_report, dict):
+                add_check("vitals", "WARN", "advisory: org_vitals returned unexpected report type")
+            else:
+                v_status = str(v_report.get("status", "")).strip().lower()
+                v_health = str(v_report.get("health_state", "unknown")).strip() or "unknown"
+                v_alarms = v_report.get("alarms")
+                alarm_list = v_alarms if isinstance(v_alarms, list) else []
+                if v_status == "ok" and not alarm_list and v_health not in {"degraded", "telemetry_unknown"}:
+                    add_check("vitals", "PASS", f"health={v_health}, alarms=0 (advisory)")
+                else:
+                    codes = [
+                        str(a.get("code", "")).strip()
+                        for a in alarm_list[:3]
+                        if isinstance(a, dict) and str(a.get("code", "")).strip()
+                    ]
+                    suffix = f" ({', '.join(codes)})" if codes else ""
+                    add_check(
+                        "vitals",
+                        "WARN",
+                        f"advisory: health={v_health}, alarms={len(alarm_list)}{suffix}",
+                    )
+    except Exception as exc:  # noqa: BLE001
+        add_check("vitals", "WARN", f"advisory: vitals check error ({type(exc).__name__}: {exc})")
+
     has_fail = any(c["status"] == "FAIL" for c in checks)
     return {
         "ok": not has_fail,
@@ -6817,7 +6849,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_g_set.set_defaults(func=cmd_gear_set)
 
     # doctor
-    p_doctor = sub.add_parser("doctor", help="Validate config, git, gh CLI, hooks, and repo state.")
+    p_doctor = sub.add_parser("doctor", help="Validate config, git, gh CLI, hooks, repo state, and advisory vitals.")
     p_doctor.add_argument("--repo", help="Repository directory to check.")
     p_doctor.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
     p_doctor.add_argument("--fix", action="store_true", help="Auto-fix lockfile version drift and orphaned staging dirs.")

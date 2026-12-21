@@ -38,7 +38,7 @@ from typing import Any
 _THIS_DIR = Path(__file__).resolve().parent
 
 
-def _load_config_loader() -> Any:
+def _load_sibling(name: str) -> Any:
     try:
         from ._sibling_loader import load_sibling_module  # type: ignore[import-not-found]
     except ImportError:
@@ -56,10 +56,10 @@ def _load_config_loader() -> Any:
                 sys.modules.setdefault("_sibling_loader", _sl_mod)
                 _sl_spec.loader.exec_module(_sl_mod)
                 load_sibling_module = _sl_mod.load_sibling_module
-    return load_sibling_module("config_loader", base_dir=_THIS_DIR)
+    return load_sibling_module(name, base_dir=_THIS_DIR)
 
 
-config_loader = _load_config_loader()
+config_loader = _load_sibling("config_loader")
 
 VALID_LEVELS = ("l0", "l1", "l2", "l3", "worker")
 VALID_ROLES: tuple[str, ...] = (
@@ -445,18 +445,7 @@ def resolve_shifts_dir(
 
 
 def _atomic_write_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(obj, indent=2) + "\n")
-        os.replace(tmp, str(path))
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    _load_sibling("org_bus_supervisor")._atomic_write_json(path, obj)
 
 
 def _read_json_safe(path: Path) -> dict[str, Any] | None:

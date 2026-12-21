@@ -433,15 +433,16 @@ class TestInitAuto:
         assert "pytest" in rp["commands"]["test"]
         assert "ruff check ." in rp["commands"]["lint"]
 
-        # Exact v1.0 header compatibility with `migrations.migrate_agents_md`
+        # Exact v1.0 header + zero-drift managed block written directly by `init --auto`
         assert agents_text.startswith("# AutoApp — Project Cartridge (`AGENTS.md`)\n\n")
+        assert "<!-- FRACTALPUS:MANAGED:START -->" in agents_text
+        assert "<!-- FRACTALPUS:MANAGED:END -->" in agents_text
         assert "## 3. Project-Specific Rules" in agents_text
         assert "`pytest`" in agents_text
         assert "`ruff check .`" in agents_text
 
         mig_res = migrations.migrate_agents_md(repo_dir=repo, plugin_root=REPO_ROOT, cfg=cfg, dry_run=True)
-        assert mig_res["status"] == "updated"
-        assert mig_res["mode"] == "wrapped_v1_header"
+        assert mig_res["status"] == "unchanged"
 
     def test_init_auto_force_preserves_existing_user_keys(self, tmp_path: Path) -> None:
         repo = tmp_path / "auto_force_repo"
@@ -774,6 +775,8 @@ class TestUpgradeAllRepos:
         # Repo 2: initialized v1.0 repo needing AGENTS.md managed-block wrap
         repo2 = tmp_path / "repo_v1"
         assert _run_cli("init", str(repo2), "--project", "FleetV1").returncode == 0
+        # Overwrite with an unmarked legacy v1.0 header to simulate a pre-managed-block repo
+        (repo2 / "AGENTS.md").write_text("# FleetV1 — Legacy v1.0\n\nCustom rules.\n", encoding="utf-8")
 
         # Repo 3: registered then deleted
         repo3 = tmp_path / "repo_deleted"
@@ -883,6 +886,8 @@ class TestUpgradeAllRepos:
         )
         repo_good = tmp_path / "repo_good"
         assert _run_cli("init", str(repo_good), "--project", "GoodApp").returncode == 0
+        # Overwrite with an unmarked legacy v1.0 header so upgrade has work to perform
+        (repo_good / "AGENTS.md").write_text("# GoodApp — Legacy v1.0\n\nCustom rules.\n", encoding="utf-8")
 
         migrations.register_fleet_repo(repo_bad, registry_path=reg)
         migrations.register_fleet_repo(repo_good, registry_path=reg)

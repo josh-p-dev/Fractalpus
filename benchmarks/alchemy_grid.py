@@ -1174,6 +1174,104 @@ def build_reproducibility_receipt(
     }
 
 
+def run_eval_isolation_suite(
+    seeds: Sequence[int] | None = None,
+    *,
+    n_seeds: int = 5,
+    start_seed: int = 42,
+    sample_probes: Sequence[tuple[str, str, float]] | None = None,
+) -> dict[str, Any]:
+    """Run a multi-seed evaluator-separation & cross-seed isolation suite.
+
+    For each seed, calls ``build_reproducibility_receipt`` twice (which embeds
+    ``verify_evaluator_separation``) to verify per-seed evaluator separation and
+    determinism, then verifies cross-seed digest uniqueness across all distinct
+    seeds. Emits a deterministic aggregate JSON summary receipt with
+    ``summary_sha256``.
+    """
+    if seeds is None:
+        if not _is_int(n_seeds) or n_seeds < 1:
+            raise ValueError(f"n_seeds must be a positive int (not bool), got {n_seeds!r}")
+        if not _is_int(start_seed):
+            raise ValueError(f"start_seed must be an int (not bool), got {start_seed!r}")
+        seed_list = [int(start_seed) + i for i in range(int(n_seeds))]
+    else:
+        if len(seeds) == 0:
+            raise ValueError("seeds must be non-empty")
+        for s in seeds:
+            if not _is_int(s):
+                raise ValueError(f"every seed must be an int (not bool), got {s!r}")
+        seed_list = [int(s) for s in seeds]
+
+    per_seed: list[dict[str, Any]] = []
+    public_digests: set[str] = set()
+    sealed_digests: set[str] = set()
+    all_evaluator_separated = True
+    all_deterministic = True
+
+    for s in seed_list:
+        receipt = build_reproducibility_receipt(
+            generate_world(s),
+            sample_probes=sample_probes,
+        )
+        receipt_repeat = build_reproducibility_receipt(
+            generate_world(s),
+            sample_probes=sample_probes,
+        )
+        deterministic = canonical_json(receipt) == canonical_json(receipt_repeat)
+        sep = receipt["evaluator_separation"]
+        evaluator_separated = bool(sep["separated"])
+        pub_sha = str(receipt["public_behavior_sha256"])
+        sealed_sha = str(receipt["sealed_mechanism_sha256"])
+        public_digests.add(pub_sha)
+        sealed_digests.add(sealed_sha)
+        if not evaluator_separated:
+            all_evaluator_separated = False
+        if not deterministic:
+            all_deterministic = False
+        per_seed.append(
+            {
+                "seed": s,
+                "world_id": str(receipt["world_id"]),
+                "public_behavior_sha256": pub_sha,
+                "sealed_mechanism_sha256": sealed_sha,
+                "evaluator_separated": evaluator_separated,
+                "deterministic": deterministic,
+                "leaked_attrs": list(sep["leaked_attrs"]),
+                "leaked_public_keys": list(sep["leaked_public_keys"]),
+                "ok": evaluator_separated and deterministic,
+            }
+        )
+
+    unique_seed_count = len(set(seed_list))
+    public_unique_count = len(public_digests)
+    sealed_unique_count = len(sealed_digests)
+    all_distinct_public = public_unique_count == unique_seed_count
+    all_distinct_sealed = sealed_unique_count == unique_seed_count
+    cross_seed_isolated = all_distinct_public and all_distinct_sealed
+    ok = all_evaluator_separated and all_deterministic and cross_seed_isolated
+
+    summary: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "ok": ok,
+        "seeds": seed_list,
+        "seed_count": len(seed_list),
+        "unique_seed_count": unique_seed_count,
+        "all_evaluator_separated": all_evaluator_separated,
+        "all_deterministic": all_deterministic,
+        "cross_seed_isolated": cross_seed_isolated,
+        "all_distinct_public": all_distinct_public,
+        "all_distinct_sealed": all_distinct_sealed,
+        "public_unique_count": public_unique_count,
+        "sealed_unique_count": sealed_unique_count,
+        "per_seed": per_seed,
+    }
+    summary["summary_sha256"] = hashlib.sha256(
+        canonical_json(summary).encode("utf-8")
+    ).hexdigest()
+    return summary
+
+
 class _WorldAblationView:
     """Read-only wrapper that suppresses exactly one invariant for negative controls."""
 
@@ -2437,7 +2535,39 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Compare --seed against this seed to verify cross-seed isolation and determinism",
     )
+    parser.add_argument(
+        "--eval-isolation-suite",
+        action="store_true",
+        help="Run multi-seed evaluator-separation and cross-seed isolation suite",
+    )
+    parser.add_argument(
+        "--suite-seeds",
+        type=str,
+        default=None,
+        help="Comma-separated integer seeds for --eval-isolation-suite",
+    )
     args = parser.parse_args(argv)
+
+    if args.eval_isolation_suite:
+        parsed_seeds: list[int] | None = None
+        if args.suite_seeds is not None:
+            parsed_seeds = [int(tok.strip()) for tok in args.suite_seeds.split(",") if tok.strip()]
+        report = run_eval_isolation_suite(
+            parsed_seeds,
+            n_seeds=args.seeds,
+            start_seed=args.seed,
+        )
+        if args.json:
+            print(canonical_json(report))
+        else:
+            status = "PASS" if report["ok"] else "FAIL"
+            print(
+                f"AlchemyGrid-N eval-isolation suite: {status} "
+                f"(seeds={report['seed_count']}, separated={report['all_evaluator_separated']}, "
+                f"deterministic={report['all_deterministic']}, isolated={report['cross_seed_isolated']}, "
+                f"summary_sha256={report['summary_sha256']})"
+            )
+        return 0 if report["ok"] else 1
 
     if args.verify_cross_seed is not None:
         receipt_a = build_reproducibility_receipt(generate_world(args.seed))

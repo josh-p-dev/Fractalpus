@@ -6,11 +6,16 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from scripts.worktree_gc import gc_worktrees, main, remove_worktree_safe
 
@@ -512,3 +517,51 @@ class TestCliMain:
         captured = capsys.readouterr()
         data = json.loads(captured.out)
         assert isinstance(data, dict)
+
+    def test_cli_summary_compact_output(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        repo = _init_repo(tmp_path)
+        wt_root = tmp_path / "worktrees"
+        wt_root.mkdir()
+
+        wt_clean = _add_worktree(repo, wt_root / "wt_clean", "feat-clean")
+        wt_dirty = _add_worktree(repo, wt_root / "wt_dirty", "feat-dirty")
+        (wt_dirty / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+
+        wt_unmerged = _add_worktree(repo, wt_root / "wt_unmerged", "feat-unmerged")
+        (wt_unmerged / "unmerged.txt").write_text("new commit\n", encoding="utf-8")
+        _git(wt_unmerged, "add", "unmerged.txt")
+        _git(wt_unmerged, "commit", "-m", "unmerged work")
+
+        exit_code = main(
+            ["--repo", str(repo), "--worktree-root", str(wt_root), "--dry-run", "--summary"]
+        )
+        assert exit_code == 0
+
+        captured = capsys.readouterr()
+        lines = captured.out.strip().splitlines()
+        assert len(lines) == 1
+        line = lines[0]
+        assert "[DRY-RUN]" in line
+        assert "clean=1" in line
+        assert "stale=1" in line
+        assert "dirty=1" in line
+        assert "reclaimable=1" in line
+        assert "errors=0" in line
+
+        assert wt_clean.exists()
+        assert wt_dirty.exists()
+        assert wt_unmerged.exists()
+
+    def test_cli_default_output_unchanged(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        repo = _init_repo(tmp_path)
+        _add_worktree(repo, tmp_path / "wt_default", "feat-default")
+
+        exit_code = main(["--repo", str(repo), "--dry-run"])
+        assert exit_code == 0
+
+        captured = capsys.readouterr()
+        assert captured.out.strip() == "[DRY-RUN] ok=True removed=1 skipped=0 pruned=False errors=0"

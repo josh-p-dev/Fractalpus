@@ -1530,6 +1530,124 @@ def format_baseline_eval_summary_table(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_markdown_summary(report: Mapping[str, Any]) -> str:
+    """Render a deterministic, PR-receipt / GITHUB_STEP_SUMMARY-ready Markdown summary."""
+    status = "PASS" if report.get("ok") else "FAIL"
+
+    # 1. baseline_diff report
+    if "aggregate_deltas" in report or "has_regression" in report:
+        regressions = list(report.get("regressions") or ())
+        improvements = list(report.get("improvements") or ())
+        lines: list[str] = [
+            f"### AlchemyGrid-N Baseline Diff ({status})",
+            "",
+            f"Regressions: `{len(regressions)}` | Improvements: `{len(improvements)}`",
+            "",
+            "| Metric | Baseline | Candidate | Delta | Status |",
+            "| :--- | ---: | ---: | ---: | :--- |",
+        ]
+        agg_deltas = report.get("aggregate_deltas")
+        if isinstance(agg_deltas, Mapping):
+            for metric, entry in agg_deltas.items():
+                if not isinstance(entry, Mapping):
+                    continue
+                b_val = entry.get("baseline", 0.0)
+                c_val = entry.get("candidate", 0.0)
+                d_val = entry.get("delta", 0.0)
+                m_status = entry.get("status", "unknown")
+                b_str = f"{float(b_val):.6f}" if _is_number(b_val) else str(b_val)
+                c_str = f"{float(c_val):.6f}" if _is_number(c_val) else str(c_val)
+                d_str = f"{float(d_val):+.6f}" if _is_number(d_val) else str(d_val)
+                lines.append(f"| `{metric}` | {b_str} | {c_str} | {d_str} | {m_status} |")
+        summary_sha = report.get("summary_sha256")
+        if summary_sha:
+            lines.append("")
+            lines.append(f"Summary SHA256: `{summary_sha}`")
+        return "\n".join(lines)
+
+    # 2. self_test report
+    if "ablation" in report:
+        shift_type = report.get("shift_type", "-")
+        budget = report.get("budget_tokens", "-")
+        n_seeds = report.get("n_seeds", "-")
+        lines = [
+            f"### AlchemyGrid-N Self-Test ({status})",
+            "",
+            f"Shift: `{shift_type}` | Budget: `{budget}` | Seeds: `{n_seeds}`",
+            "",
+            "| Artifact | Classification | delta_t_disc_mean | p_adj |",
+            "| :--- | :--- | ---: | ---: |",
+        ]
+        ablation = report.get("ablation")
+        artifacts = ablation.get("artifacts") if isinstance(ablation, Mapping) else None
+        if isinstance(artifacts, Mapping):
+            for aid, entry in artifacts.items():
+                if not isinstance(entry, Mapping):
+                    continue
+                cls = entry.get("classification", "-")
+                dt = entry.get("delta_t_disc_mean", "-")
+                p_adj = entry.get("p_adj", "-")
+                lines.append(f"| `{aid}` | {cls} | {dt} | {p_adj} |")
+        return "\n".join(lines)
+
+    # 3. baseline_eval report
+    if "per_seed" in report and ("train_accuracy" in report or "eval_accuracy" in report):
+        if all(
+            key in report
+            for key in (
+                "seed_count",
+                "train_accuracy",
+                "eval_accuracy",
+                "generalization_gap",
+                "zero_evaluator_state_leakage",
+                "accuracy",
+                "receipt_sha256",
+            )
+        ):
+            return format_baseline_eval_summary_table(report)
+        lines = [
+            f"### AlchemyGrid-N Baseline Eval ({status})",
+            "",
+            f"Seeds: `{report.get('seed_count', len(report.get('per_seed') or ())) }`",
+        ]
+        if "accuracy" in report and _is_number(report["accuracy"]):
+            lines.append(f"Accuracy: `{float(report['accuracy']):.6f}`")
+        if "train_accuracy" in report and _is_number(report["train_accuracy"]):
+            lines.append(f"Train Acc: `{float(report['train_accuracy']):.6f}`")
+        if "eval_accuracy" in report and _is_number(report["eval_accuracy"]):
+            lines.append(f"Eval Acc: `{float(report['eval_accuracy']):.6f}`")
+        if "receipt_sha256" in report:
+            lines.append(f"Receipt: `{report['receipt_sha256']}`")
+        return "\n".join(lines)
+
+    # 4. dry_run report
+    if "errors" in report and ("config" in report or "valid" in report or "ok" in report):
+        errors = list(report.get("errors") or ())
+        lines = [
+            f"### AlchemyGrid-N Dry Run ({status})",
+            "",
+        ]
+        config = report.get("config")
+        if isinstance(config, Mapping) and config:
+            lines.append("| Parameter | Value |")
+            lines.append("| :--- | :--- |")
+            for k, v in config.items():
+                lines.append(f"| `{k}` | `{v}` |")
+        if errors:
+            lines.append("")
+            lines.append("**Errors:**")
+            for err in errors:
+                lines.append(f"- {err}")
+        return "\n".join(lines)
+
+    # 5. Fallback for empty/minimal/unknown mappings
+    lines = [f"### AlchemyGrid-N Summary ({status})"]
+    for k in ("schema_version", "shift_type", "budget_tokens", "seed_count", "summary_sha256", "receipt_sha256"):
+        if k in report:
+            lines.append(f"- `{k}`: `{report[k]}`")
+    return "\n".join(lines)
+
+
 def diff_baseline_eval(
     baseline_report: Mapping[str, Any],
     candidate_report: Mapping[str, Any],
@@ -3003,6 +3121,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Validate CLI configuration without executing any benchmark",
     )
+    parser.add_argument(
+        "--markdown-summary",
+        action="store_true",
+        help="Emit a deterministic markdown summary for PR receipts or GITHUB_STEP_SUMMARY",
+    )
     args = parser.parse_args(argv)
 
     if args.dry_run:
@@ -3016,6 +3139,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.json:
             print(canonical_json(report))
+        elif args.markdown_summary:
+            print(format_markdown_summary(report))
         else:
             status = "PASS" if report["ok"] else "FAIL"
             print(
@@ -3034,7 +3159,12 @@ def main(argv: list[str] | None = None) -> int:
         with open(candidate_path, "r", encoding="utf-8") as fh:
             candidate_report = json.load(fh)
         diff = diff_baseline_eval(baseline_report, candidate_report)
-        print(canonical_json(diff))
+        if args.json:
+            print(canonical_json(diff))
+        elif args.markdown_summary:
+            print(format_markdown_summary(diff))
+        else:
+            print(canonical_json(diff))
         return 0 if diff["ok"] else 1
 
     if args.baseline_eval:
@@ -3048,6 +3178,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.json:
             print(canonical_json(report))
+        elif args.markdown_summary:
+            print(format_markdown_summary(report))
         elif args.summary_table:
             print(format_baseline_eval_summary_table(report))
         else:
@@ -3148,6 +3280,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.json:
             print(canonical_json(report))
+        elif args.markdown_summary:
+            print(format_markdown_summary(report))
         else:
             status = "PASS" if report["ok"] else "FAIL"
             print(f"AlchemyGrid-N self-test: {status} (shift={args.shift_type}, budget={args.budget}, seeds={args.seeds})")

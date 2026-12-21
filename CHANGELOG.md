@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.0] - 2026-12-21
+
+Minor release shipping **Waves 36 & 37 RSI** (`#775`, `#776`, `#777`, `#781`, `#782`, `#783`).
+
+### Added
+- **Wave 36-A (`#775`, `#771`):** Dogfooded `--run-tests` in the advisory fast-gate `ci-local` step.
+- **Wave 36-B (`#776`, `#772`):** Added `status` field to `--json` receipt and hardened base-ref auto-detect in `ci-local`.
+- **Wave 36-C (`#777`, `#773`):** Added `--receipt`, `--seed`, and `--verify-cross-seed` CLI flags to `alchemy_grid`.
+- **Wave 37-A (`#781`, `#778`):** Dogfooded `--json` receipt in the advisory fast-gate `ci-local` step.
+- **Wave 37-B (`#783`, `#780`):** Added receipt schema metadata and `--output-json` to `ci-local`.
+- **Wave 37-C (`#782`, `#779`):** Added multi-seed eval isolation suite runner to `alchemy-grid`.
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `2.7.0` to `2.8.0`.
+
 ## [2.7.0] - 2026-12-21
 
 Minor release shipping **Waves 34 & 35 RSI** (`#762`, `#763`, `#764`, `#768`, `#769`, `#770`).

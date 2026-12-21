@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""CLI entrypoint for Fractalpus OSS Shield risk scanning."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Sequence
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from fractalpus.oss_shield import (  # noqa: E402
+    VERDICT_ALLOW,
+    VERDICT_BLOCK,
+    VERDICT_REVIEW_REQUIRED,
+    ShieldFinding,
+    evaluate_verdict,
+    scan_diff,
+    scan_git_range,
+    scan_metadata,
+    scan_paths,
+)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="oss_shield_check",
+        description="Run OSS Shield security and policy checks on diffs, metadata, paths, or git ranges.",
+    )
+    parser.add_argument("--base", help="Base git ref for range scanning (requires --head).")
+    parser.add_argument("--head", help="Head git ref for range scanning (requires --base).")
+    parser.add_argument("--diff-file", help="Path to a unified diff file to scan.")
+    parser.add_argument("--metadata-json", help="Path to a JSON file containing PR/issue metadata.")
+    parser.add_argument("--paths", nargs="+", help="One or more file paths to scan.")
+    parser.add_argument("--json", action="store_true", help="Print verdict as formatted JSON.")
+    parser.add_argument("--markdown", action="store_true", help="Print verdict as Markdown.")
+    parser.add_argument(
+        "--fail-on-review",
+        action="store_true",
+        help="Exit with code 2 on REVIEW_REQUIRED as well as BLOCK.",
+    )
+    parser.add_argument("--repo", default=".", help="Repository root path (default: '.').")
+    return parser
+
+
+def _format_summary(
+    verdict_name: str,
+    requires_maintainer_signoff: bool,
+    requires_security_audit: bool,
+    finding_count: int,
+    sensitive_count: int,
+) -> str:
+    return (
+        f"OSS Shield verdict: {verdict_name}\n"
+        f"  requires_maintainer_signoff: {requires_maintainer_signoff}\n"
+        f"  requires_security_audit: {requires_security_audit}\n"
+        f"  findings: {finding_count}\n"
+        f"  sensitive_paths: {sensitive_count}"
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    has_base = args.base is not None
+    has_head = args.head is not None
+    if has_base != has_head:
+        print("Error: --base and --head must be provided together.", file=sys.stderr)
+        return 1
+
+    has_range = has_base and has_head
+    has_diff = args.diff_file is not None
+    has_metadata = args.metadata_json is not None
+    has_paths = bool(args.paths)
+
+    if not (has_range or has_diff or has_metadata or has_paths):
+        parser.print_usage(sys.stderr)
+        print(
+            "Error: provide at least one scan input (--base/--head, --diff-file, --metadata-json, or --paths).",
+            file=sys.stderr,
+        )
+        return 1
+
+    repo_root = Path(args.repo).resolve()
+    findings: list[ShieldFinding] = []
+    sensitive_paths: list[str] = []
+
+    if has_range:
+        range_verdict = scan_git_range(repo_root, args.base, args.head)
+        findings.extend(range_verdict.findings)
+        sensitive_paths.extend(range_verdict.sensitive_paths)
+
+    if has_diff:
+        diff_path = Path(args.diff_file)
+        if not diff_path.is_file():
+            print(f"Error: diff file not found: {args.diff_file}", file=sys.stderr)
+            return 1
+        diff_text = diff_path.read_text(encoding="utf-8", errors="replace")
+        diff_findings, diff_sensitive = scan_diff(diff_text)
+        findings.extend(diff_findings)
+        sensitive_paths.extend(diff_sensitive)
+
+    if has_metadata:
+        metadata_path = Path(args.metadata_json)
+        if not metadata_path.is_file():
+            print(f"Error: metadata JSON file not found: {args.metadata_json}", file=sys.stderr)
+            return 1
+        try:
+            raw_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"Error: invalid metadata JSON ({args.metadata_json}): {exc}", file=sys.stderr)
+            return 1
+        if not isinstance(raw_metadata, dict):
+            print(f"Error: metadata JSON must be an object: {args.metadata_json}", file=sys.stderr)
+            return 1
+        meta_findings, meta_sensitive = scan_metadata(raw_metadata)
+        findings.extend(meta_findings)
+        sensitive_paths.extend(meta_sensitive)
+
+    if has_paths:
+        path_findings, path_sensitive = scan_paths(args.paths, repo_root=repo_root)
+        findings.extend(path_findings)
+        sensitive_paths.extend(path_sensitive)
+
+    verdict = evaluate_verdict(findings, sensitive_paths)
+
+    if args.json:
+        print(json.dumps(verdict.to_dict(), indent=2))
+    elif args.markdown:
+        print(verdict.to_markdown())
+    else:
+        print(
+            _format_summary(
+                verdict.verdict,
+                verdict.requires_maintainer_signoff,
+                verdict.requires_security_audit,
+                len(verdict.findings),
+                len(verdict.sensitive_paths),
+            )
+        )
+
+    if verdict.verdict == VERDICT_BLOCK:
+        return 2
+    if verdict.verdict == VERDICT_REVIEW_REQUIRED and args.fail_on_review:
+        return 2
+    if verdict.verdict == VERDICT_ALLOW or verdict.verdict == VERDICT_REVIEW_REQUIRED:
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

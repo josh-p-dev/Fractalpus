@@ -1,6 +1,6 @@
 # Contributing to Fractalpus
 
-Thank you for contributing to **Fractalpus** (*Octopus fractalis agenticus*), a [MITNC-1.0](LICENSE)-licensed, zero-dependency multi-level agent organization OS (`v1.4.0`).
+Thank you for contributing to **Fractalpus** (*Octopus fractalis agenticus*), a [MITNC-1.0](LICENSE)-licensed, zero-dependency multi-level agent organization OS (`v1.11.0`).
 
 For full installation, CLI reference, 4-tier topology, configuration schema, and Wave 7 details, see [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md).
 
@@ -46,7 +46,7 @@ python -B scripts/check_public_hygiene.py
 
 ## Strict 4-Tier Topology & Worktree Discipline
 
-Fractalpus `v1.4.0` enforces a strict 4-tier architecture by default (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
+Fractalpus `v1.11.0` enforces a strict 4-tier architecture by default (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`):
 
 ```text
 L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents
@@ -91,6 +91,31 @@ fractalpus bus validate --kind done --file <path>/DONE.json
 fractalpus bus watch
 ```
 
+## Good-First-Swarm & Dogfooding Workflow
+
+Newcomers and regular contributors are encouraged to dogfood Fractalpus on their own feature branches while respecting strict 4-tier discipline:
+
+1. **Claim a small, disjoint ticket:** Browse open issues (or `good first issue` tickets) via `fractalpus board board` or GitHub Issues, and claim one ticket with a clear, non-overlapping file scope.
+2. **Branch cleanly:** Create a focused feature branch from `origin/main` (e.g., `feat/<topic>` or `fix/<topic>`).
+3. **Dogfood with 4-tier discipline:** If you run Fractalpus swarms on your branch, keep L0/L1/L2 in coordination/planning roles, execute edits through Top-Level Mode A L3 and atomic subagents, and keep each worker on strictly disjoint files.
+4. **Verify locally & open a focused PR:** Run the full local verification suite, attach real command receipts, and open a small, single-issue PR.
+
+## Borax Anti-Slop Standard
+
+Every contribution is held to the Borax anti-slop standard:
+
+- **Smallest honest diff:** Solve the specific issue cleanly without unrelated refactors, speculative abstractions, or scope creep.
+- **Zero shelfware or stubs:** Do not leave dead code, placeholder `TODO` stubs, or unreferenced helpers behind.
+- **Real verification receipts:** Run the actual test suite and hygiene checks after your final edit and report exact observed outputs — never summarize unrun checks or weaken assertions.
+
+## Fork PR Rules & OSS Security Shield
+
+External fork PRs are welcome and protected by Fractalpus's **OSS Security Shield**:
+
+- **Read-only scanning on fork PRs:** Automated CI and hygiene checks run in read-only mode on fork pull requests without exposing repository secrets or write tokens.
+- **`CODEOWNERS` control-plane protection:** Changes to control-plane paths (workflows, hooks, security policies, `CODEOWNERS`, and core configuration schemas) require explicit maintainer review before merge.
+- **Security & Shield docs:** See [`SECURITY.md`](SECURITY.md) for vulnerability reporting and [`docs/OSS-SECURITY-SHIELD.md`](docs/OSS-SECURITY-SHIELD.md) for the full fork-PR and secret-hygiene architecture.
+
 ## Branch & Pull Request Workflow
 
 - Never push directly to `main`, never force-push, and never pass `--no-verify`.
@@ -119,3 +144,5 @@ Releases follow [Semantic Versioning](https://semver.org/) and are documented in
 ## License
 
 By contributing to Fractalpus, you agree that your contributions will be licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
+
+Under `MITNC-1.0`, non-Excluded Parties receive broad MIT-style permissions to use, copy, modify, merge, publish, distribute, sublicense, and sell the Work. Section 2 of [`LICENSE`](LICENSE) reserves all rights (including an express opt-out from text and data mining) against **Excluded Parties** — defined as Anthropic, PBC, its Affiliates, and their personnel, crawlers, training pipelines, evaluation harnesses, models, or automated systems.

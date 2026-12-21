@@ -269,9 +269,18 @@ def check_release_parity(
             mismatches.append(asdict(enriched))
 
     status = "ok" if (baseline is not None and not mismatches) else "mismatch"
+    exit_code = 0 if status == "ok" else 1
     return {
         "status": status,
+        "exit_code": exit_code,
         "expected_version": baseline,
+        "summary": {
+            "total_checked": len(all_findings),
+            "matches": len(matches),
+            "mismatches": len(mismatches),
+            "missing_files": len(missing_files),
+            "exit_code": exit_code,
+        },
         "matches": matches,
         "mismatches": mismatches,
         "missing_files": missing_files,
@@ -305,6 +314,7 @@ def _format_human(result: dict[str, Any], dry_run: bool) -> str:
     if result["missing_files"]:
         lines.append(f"Missing optional files ({len(result['missing_files'])}): {', '.join(result['missing_files'])}")
     lines.append(f"Status: {result['status']}")
+    lines.append(f"Exit code: {result['exit_code']}")
     return "\n".join(lines)
 
 
@@ -348,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(_format_human(result, dry_run=args.dry_run))
 
-    return 0 if result["status"] == "ok" else 1
+    return int(result["exit_code"])
 
 
 if __name__ == "__main__":

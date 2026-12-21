@@ -8,7 +8,17 @@ from typing import Any
 
 import pytest
 
-from scripts._sibling_loader import load_sibling_module
+try:
+    from scripts._sibling_loader import load_sibling_module
+except ModuleNotFoundError:
+    import importlib.util as _importlib_util
+
+    _helper_path = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
+    _spec = _importlib_util.spec_from_file_location("_sibling_loader_fallback", _helper_path)
+    assert _spec is not None and _spec.loader is not None
+    _mod = _importlib_util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    load_sibling_module = _mod.load_sibling_module
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _HOOK_PATH = _REPO_ROOT / "hooks" / "fractal_topology_guard.py"

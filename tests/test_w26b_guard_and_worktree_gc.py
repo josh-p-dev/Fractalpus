@@ -16,7 +16,17 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from scripts._sibling_loader import load_sibling_module
+try:
+    from scripts._sibling_loader import load_sibling_module
+except ModuleNotFoundError:
+    import importlib.util as _importlib_util
+
+    _helper_path = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
+    _spec = _importlib_util.spec_from_file_location("_sibling_loader_fallback", _helper_path)
+    assert _spec is not None and _spec.loader is not None
+    _mod = _importlib_util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    load_sibling_module = _mod.load_sibling_module
 from scripts.worktree_gc import gc_worktrees, main, remove_worktree_safe
 
 _HOOK_PATH = Path(__file__).resolve().parent.parent / "hooks" / "fractal_topology_guard.py"

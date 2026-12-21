@@ -7228,7 +7228,64 @@ def build_parser() -> argparse.ArgumentParser:
     p_benchmark.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_benchmark.set_defaults(func=cmd_benchmark)
 
+    # discover
+    p_discover = sub.add_parser("discover", help="Probe environment harnesses, analyze primitive gaps, or export cross-harness bridges.")
+    p_discover.add_argument("--repo", default=".", help="Target repository directory (default: .).")
+    p_discover.add_argument("--export-bridges", dest="export_bridges", action="store_true", help="Generate or verify cross-harness bridges.")
+    p_discover.add_argument("--harnesses", default=None, help="Comma-separated harness list (e.g., codex,claude,cursor).")
+    p_discover.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview bridge actions without writing files.")
+    p_discover.add_argument("--check", action="store_true", help="Verify bridge drift; exit 2 if missing or drifted.")
+    p_discover.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_discover.set_defaults(func=cmd_discover)
+
     return parser
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    plugin_root = find_plugin_root()
+    if str(plugin_root) not in sys.path:
+        sys.path.insert(0, str(plugin_root))
+    from fractalpus.capability_discovery import (
+        analyze_primitive_gaps,
+        export_harness_bridges,
+        probe_environment,
+    )
+
+    if args.export_bridges:
+        harnesses = (
+            [h.strip() for h in args.harnesses.split(",") if h.strip()]
+            if args.harnesses
+            else None
+        )
+        result = export_harness_bridges(
+            repo_dir,
+            harnesses=harnesses,
+            dry_run=bool(args.dry_run),
+            check=bool(args.check),
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Cross-harness bridge export ({result['mode']}): ok={result['ok']}")
+            for action in result.get("actions") or []:
+                print(f"  {action['harness']:10s} {action['path']:35s} {action['status']}")
+        return int(result.get("exit_code", 0))
+
+    env_probe = probe_environment(repo_dir)
+    gaps = analyze_primitive_gaps(repo_dir, env_probe=env_probe)
+    payload = {"environment": env_probe, "gaps": gaps}
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Fractalpus discovery for {env_probe['repo_name']}:")
+        print(f"  harnesses : {', '.join(env_probe['detected_harnesses']) or '(none)'}")
+        print(f"  toolchains: {', '.join(env_probe['available_toolchains']) or '(none)'}")
+        print(f"  languages : {', '.join(env_probe['repo_signals']['languages']) or '(none)'}")
+        print("Primitive gaps:")
+        for g in gaps:
+            print(f"  [{g['priority'].upper()}] {g['primitive']:22s} ({g['status']}) -> {g['recommended_command']}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:

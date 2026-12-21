@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from ._paths import load_plugin_script
+from .capability_discovery import (
+    analyze_primitive_gaps,
+    export_harness_bridges,
+    probe_environment,
+)
 
 API_VERSION: str = "2.0"
 
@@ -21,6 +26,9 @@ PUBLIC_API_SYMBOLS: dict[str, dict[str, str]] = {
     "FractalpusOrg": {"stability": "stable", "since": "2.0", "kind": "class"},
     "quick_onboard": {"stability": "stable", "since": "2.0", "kind": "function"},
     "migrate_repo_schema": {"stability": "stable", "since": "2.0", "kind": "function"},
+    "probe_environment": {"stability": "stable", "since": "2.1", "kind": "function"},
+    "analyze_primitive_gaps": {"stability": "stable", "since": "2.1", "kind": "function"},
+    "export_harness_bridges": {"stability": "stable", "since": "2.1", "kind": "function"},
 }
 
 __all__ = list(PUBLIC_API_SYMBOLS.keys())

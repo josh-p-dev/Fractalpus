@@ -81,7 +81,8 @@ fractalpus init --auto
 # Or pass an explicit path: fractalpus init --auto /path/to/your-repo
 # Or inside your agent session, run: /init-org
 
-# 3. Verify config, git, gh CLI, hooks, scripts, toolchains, and .ops/ state
+# 3. Discover harnesses, toolchains, primitive gaps, & verify config/state
+fractalpus discover --repo /path/to/your-repo
 fractalpus doctor --repo /path/to/your-repo
 fractalpus vitals
 

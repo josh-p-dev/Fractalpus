@@ -1,0 +1,591 @@
+"""Cross-harness capability discovery, primitive gap analysis, and bridge exporter.
+
+Pure Python stdlib. Security guarantees:
+- Never reads `.env`, credentials, tokens, or private files.
+- Never emits machine-local usernames or absolute home/binary paths in reports.
+- Generated cross-harness bridges are idempotent, managed-block scoped, and leak-free.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from typing import Any, Callable
+
+BRIDGE_START = "<!-- FRACTALPUS:BRIDGE:START -->"
+BRIDGE_END = "<!-- FRACTALPUS:BRIDGE:END -->"
+
+_HARNESS_SPECS: dict[str, dict[str, Any]] = {
+    "antigravity": {
+        "binaries": ("antigravity", "ag"),
+        "repo_markers": (".antigravity",),
+        "home_markers": (".antigravity",),
+    },
+    "codex": {
+        "binaries": ("codex",),
+        "repo_markers": (".codex",),
+        "home_markers": (".codex",),
+    },
+    "claude-code": {
+        "binaries": ("claude", "claude-code"),
+        "repo_markers": (".claude", "CLAUDE.md"),
+        "home_markers": (".claude",),
+    },
+    "cursor": {
+        "binaries": ("cursor", "cursor-agent"),
+        "repo_markers": (".cursor", ".cursorrules"),
+        "home_markers": (".cursor",),
+    },
+    "gemini-cli": {
+        "binaries": ("gemini", "gemini-cli"),
+        "repo_markers": (".gemini", "GEMINI.md"),
+        "home_markers": (".gemini",),
+    },
+    "opencode": {
+        "binaries": ("opencode",),
+        "repo_markers": (".opencode", "opencode.json"),
+        "home_markers": (".opencode",),
+    },
+}
+
+_TOOLCHAIN_SPECS: dict[str, tuple[str, ...]] = {
+    "git": ("git",),
+    "gh": ("gh",),
+    "python": ("python", "python3"),
+    "pytest": ("pytest",),
+    "cargo": ("cargo",),
+    "node": ("node",),
+    "npm": ("npm",),
+    "uv": ("uv",),
+    "docker": ("docker",),
+    "rustc": ("rustc",),
+}
+
+_PRIORITY_ORDER = {"p0": 0, "p1": 1, "p2": 2}
+
+_HARNESS_BRIDGE_ALIASES: dict[str, str] = {
+    "codex": "codex",
+    "claude": "claude",
+    "claude-code": "claude",
+    "cursor": "cursor",
+    "generic": "generic",
+    "agents": "generic",
+}
+
+_MANAGED_BRIDGE_BODY = """\
+### Fractalpus Cross-Harness Bridge
+
+- **Source of truth:** Read `AGENTS.md` (repo rules) and `.ops/fractalpus.json` (model tiers & topology) before dispatching work.
+- **Live state:** Inspect `.ops/CURRENT.md` and `.ops/MISSION.json` (`status == "active"`, matching `scope_repo`, `superseded_by == null`).
+- **Topology & Safety:** Use disjoint file ownership, feature branches -> PR -> merge (no force-push, no `--no-verify`, no direct `main` push), and zero secrets or machine-local paths in commits.
+- **Verification:** Separate receipts from deductions (`unit_verified` != `live_verified`). Run deterministic tests before marking work done.
+- **CLI Entry Points:** `fractalpus doctor`, `fractalpus discover`, `fractalpus models show`, `fractalpus oss-shield`.
+"""
+
+
+def _read_json_safe(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _detect_repo_signals(repo_root: Path) -> dict[str, Any]:
+    workflows_dir = repo_root / ".github" / "workflows"
+    workflow_files: list[str] = []
+    if workflows_dir.is_dir():
+        workflow_files = sorted(
+            p.name
+            for p in workflows_dir.iterdir()
+            if p.is_file() and p.suffix in {".yml", ".yaml"}
+        )
+
+    languages: list[str] = []
+    is_python = any(
+        (repo_root / name).is_file()
+        for name in ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")
+    )
+    is_rust = (repo_root / "Cargo.toml").is_file()
+    is_node = any(
+        (repo_root / name).is_file()
+        for name in ("package.json", "tsconfig.json")
+    )
+    is_go = (repo_root / "go.mod").is_file()
+
+    if is_python:
+        languages.append("python")
+    if is_rust:
+        languages.append("rust")
+    if is_node:
+        languages.append("node_ts")
+    if is_go:
+        languages.append("go")
+
+    has_ops_config = (repo_root / ".ops" / "fractalpus.json").is_file()
+    has_agents_md = (repo_root / "AGENTS.md").is_file()
+
+    return {
+        "languages": languages,
+        "python": is_python,
+        "rust": is_rust,
+        "node_ts": is_node,
+        "go": is_go,
+        "github_actions": bool(workflow_files),
+        "workflow_count": len(workflow_files),
+        "workflow_files": workflow_files,
+        "fractalpus_cartridge": has_ops_config and has_agents_md,
+        "has_ops_config": has_ops_config,
+        "has_agents_md": has_agents_md,
+        "has_graveyard": (repo_root / ".ops" / "graveyard.jsonl").is_file(),
+        "has_routing_ledger": (repo_root / ".ops" / "routing_ledger.jsonl").is_file(),
+    }
+
+
+def probe_environment(
+    repo_root: Path,
+    *,
+    probe_bin: Callable[[str], str | None] = shutil.which,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Probe available agent harnesses, developer toolchains, and repo signals.
+
+    Never reads secrets/credentials and never emits absolute machine or home paths.
+    """
+    root = Path(repo_root).expanduser().resolve()
+    home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
+
+    harnesses: dict[str, dict[str, Any]] = {}
+    for name, spec in _HARNESS_SPECS.items():
+        found_bin: str | None = None
+        for candidate in spec["binaries"]:
+            if probe_bin(candidate):
+                found_bin = candidate
+                break
+        repo_markers = [m for m in spec["repo_markers"] if (root / m).exists()]
+        home_markers = [m for m in spec["home_markers"] if (home / m).exists()]
+        detected = bool(found_bin or repo_markers or home_markers)
+        harnesses[name] = {
+            "detected": detected,
+            "binary_available": found_bin is not None,
+            "binary_name": found_bin,
+            "repo_markers": sorted(repo_markers),
+            "home_markers_present": sorted(home_markers),
+        }
+
+    toolchains: dict[str, dict[str, Any]] = {}
+    for name, candidates in _TOOLCHAIN_SPECS.items():
+        found_bin = None
+        for candidate in candidates:
+            if probe_bin(candidate):
+                found_bin = candidate
+                break
+        toolchains[name] = {
+            "available": found_bin is not None,
+            "binary_name": found_bin,
+        }
+
+    repo_signals = _detect_repo_signals(root)
+    detected_harnesses = sorted(k for k, v in harnesses.items() if v["detected"])
+    available_toolchains = sorted(k for k, v in toolchains.items() if v["available"])
+
+    return {
+        "schema_version": "1.0",
+        "repo_name": root.name,
+        "harnesses": harnesses,
+        "detected_harnesses": detected_harnesses,
+        "toolchains": toolchains,
+        "available_toolchains": available_toolchains,
+        "repo_signals": repo_signals,
+    }
+
+
+def _workflow_text_blob(repo_root: Path, workflow_files: list[str]) -> str:
+    parts: list[str] = []
+    workflows_dir = repo_root / ".github" / "workflows"
+    for fname in workflow_files:
+        try:
+            parts.append((workflows_dir / fname).read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            continue
+    return "\n".join(parts).lower()
+
+
+def analyze_primitive_gaps(
+    repo_root: Path,
+    env_probe: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Identify missing or under-utilized Fractalpus primitives in ``repo_root``."""
+    root = Path(repo_root).expanduser().resolve()
+    probe = env_probe if isinstance(env_probe, dict) else probe_environment(root)
+    signals = probe.get("repo_signals") if isinstance(probe.get("repo_signals"), dict) else _detect_repo_signals(root)
+    cfg = _read_json_safe(root / ".ops" / "fractalpus.json")
+    agents_text = ""
+    agents_path = root / "AGENTS.md"
+    if agents_path.is_file():
+        try:
+            agents_text = agents_path.read_text(encoding="utf-8", errors="ignore").lower()
+        except OSError:
+            agents_text = ""
+    workflow_files = list(signals.get("workflow_files") or [])
+    wf_blob = _workflow_text_blob(root, workflow_files)
+
+    gaps: list[dict[str, Any]] = []
+
+    def _add(
+        priority: str,
+        primitive: str,
+        status: str,
+        rationale: str,
+        evidence: str,
+        recommended_command: str,
+    ) -> None:
+        gaps.append(
+            {
+                "priority": priority,
+                "primitive": primitive,
+                "status": status,
+                "rationale": rationale,
+                "evidence": evidence,
+                "recommended_command": recommended_command,
+            }
+        )
+
+    # 1. oss_shield
+    if "oss-shield" in wf_blob or "oss_shield" in wf_blob:
+        _add(
+            "p2",
+            "oss_shield",
+            "configured",
+            "OSS leakage shield is wired in GitHub Actions workflows.",
+            "workflow references oss-shield",
+            "fractalpus oss-shield",
+        )
+    else:
+        _add(
+            "p0",
+            "oss_shield",
+            "missing",
+            "No CI workflow runs OSS leakage shield checks against secrets or local paths.",
+            "not found in .github/workflows/",
+            "fractalpus oss-shield",
+        )
+
+    # 2. symbol_guard
+    if "symbol_guard" in wf_blob or "symbol_guard" in agents_text or (cfg.get("symbol_guard") or {}).get("enabled"):
+        _add(
+            "p2",
+            "symbol_guard",
+            "configured",
+            "symbol_guard is referenced in repo configuration or workflows.",
+            "configured in AGENTS.md/.ops/fractalpus.json/workflows",
+            "fractalpus doctor",
+        )
+    else:
+        _add(
+            "p1",
+            "symbol_guard",
+            "under_utilized",
+            "No symbol_guard reference found to guard public API signatures across PRs.",
+            "not referenced in .ops/fractalpus.json or AGENTS.md",
+            "fractalpus doctor",
+        )
+
+    # 3. worktree_gc
+    if "worktree" in wf_blob or (root / ".ops" / "worktree_gc.json").is_file():
+        _add(
+            "p2",
+            "worktree_gc",
+            "configured",
+            "Worktree garbage collection is active or configured.",
+            "worktree gc configuration present",
+            "fractalpus worktree gc --dry-run",
+        )
+    else:
+        _add(
+            "p2",
+            "worktree_gc",
+            "under_utilized",
+            "Run periodic worktree garbage collection to prevent stale checkout buildup.",
+            "no worktree gc marker found",
+            "fractalpus worktree gc --dry-run",
+        )
+
+    # 4. merge_train
+    mt_cfg = cfg.get("merge_train") if isinstance(cfg.get("merge_train"), dict) else {}
+    if mt_cfg.get("enabled") is True:
+        _add(
+            "p2",
+            "merge_train",
+            "configured",
+            "Merge train is enabled in .ops/fractalpus.json.",
+            "merge_train.enabled=true",
+            "fractalpus ship --help",
+        )
+    else:
+        _add(
+            "p1",
+            "merge_train",
+            "missing",
+            "Merge train is not enabled in .ops/fractalpus.json for serialized PR verification.",
+            "merge_train.enabled not true",
+            "fractalpus init --repo .",
+        )
+
+    # 5. eval_firewall
+    if "eval_firewall" in wf_blob or (cfg.get("eval_firewall") or {}).get("enabled"):
+        _add(
+            "p2",
+            "eval_firewall",
+            "configured",
+            "Eval firewall is enabled for automated regression gating.",
+            "eval_firewall configured",
+            "fractalpus ci-local",
+        )
+    else:
+        _add(
+            "p1",
+            "eval_firewall",
+            "under_utilized",
+            "Eval firewall is not explicitly configured in repo config or CI.",
+            "not found in .ops/fractalpus.json or workflows",
+            "fractalpus ci-local",
+        )
+
+    # 6. budget_ledger
+    if (root / ".ops" / "budget_ledger.jsonl").is_file() or (cfg.get("budget_ledger") or {}).get("enabled"):
+        _add(
+            "p2",
+            "budget_ledger",
+            "configured",
+            "BudgetLedger telemetry is active in .ops/.",
+            ".ops/budget_ledger.jsonl or config present",
+            "fractalpus metrics",
+        )
+    else:
+        _add(
+            "p2",
+            "budget_ledger",
+            "under_utilized",
+            "No BudgetLedger file detected for cross-wave cost and token tracking.",
+            ".ops/budget_ledger.jsonl absent",
+            "fractalpus metrics",
+        )
+
+    # 7. polyglot_onboard
+    languages = list(signals.get("languages") or [])
+    if len(languages) > 1 and not signals.get("has_ops_config"):
+        _add(
+            "p0",
+            "polyglot_onboard",
+            "missing",
+            f"Multi-language repo ({', '.join(languages)}) lacks .ops/fractalpus.json cartridge.",
+            f"languages={','.join(languages)}",
+            "fractalpus onboard --repo .",
+        )
+    elif not signals.get("fractalpus_cartridge"):
+        _add(
+            "p0",
+            "polyglot_onboard",
+            "missing",
+            "Repository is missing core Fractalpus cartridge files (.ops/fractalpus.json and/or AGENTS.md).",
+            f"has_ops_config={signals.get('has_ops_config')}, has_agents_md={signals.get('has_agents_md')}",
+            "fractalpus onboard --repo .",
+        )
+
+    # 8. cross_harness_bridges
+    bridge_files = [
+        p
+        for p in (
+            root / ".codex" / "instructions.md",
+            root / "CLAUDE.md",
+            root / ".cursor" / "rules" / "fractalpus.mdc",
+        )
+        if p.is_file() and BRIDGE_START in p.read_text(encoding="utf-8", errors="ignore")
+    ]
+    if bridge_files:
+        _add(
+            "p2",
+            "cross_harness_bridges",
+            "configured",
+            f"{len(bridge_files)} managed cross-harness bridge(s) present.",
+            ", ".join(p.relative_to(root).as_posix() for p in bridge_files),
+            "fractalpus discover --export-bridges --check",
+        )
+    else:
+        _add(
+            "p1",
+            "cross_harness_bridges",
+            "missing",
+            "No managed cross-harness bridges found for Codex, Claude Code, or Cursor.",
+            "no FRACTALPUS:BRIDGE markers in repo",
+            "fractalpus discover --export-bridges",
+        )
+
+    # 9. cul_visual_qa
+    if (cfg.get("cul") or {}).get("enabled") or (root / ".ops" / "cul.json").is_file():
+        _add(
+            "p2",
+            "cul_visual_qa",
+            "configured",
+            "CUL visual QA is configured for desktop/window verification.",
+            "cul config present",
+            "fractalpus cul status",
+        )
+    else:
+        _add(
+            "p2",
+            "cul_visual_qa",
+            "under_utilized",
+            "CUL visual QA is not configured (optional unless verifying desktop/GUI apps).",
+            "no cul config in .ops/fractalpus.json",
+            "fractalpus cul status",
+        )
+
+    gaps.sort(key=lambda item: (_PRIORITY_ORDER.get(item["priority"], 99), item["primitive"]))
+    return gaps
+
+
+def _render_managed_block() -> str:
+    return f"{BRIDGE_START}\n{_MANAGED_BRIDGE_BODY.rstrip()}\n{BRIDGE_END}"
+
+
+def _merge_managed_block(existing: str, *, header: str = "") -> str:
+    """Insert or replace the managed bridge block while preserving user content."""
+    block = _render_managed_block()
+    if BRIDGE_START in existing and BRIDGE_END in existing:
+        start_idx = existing.index(BRIDGE_START)
+        end_idx = existing.index(BRIDGE_END) + len(BRIDGE_END)
+        updated = existing[:start_idx] + block + existing[end_idx:]
+        return updated if updated.endswith("\n") else updated + "\n"
+    if existing.strip():
+        sep = "\n\n" if not existing.endswith("\n\n") else ""
+        return f"{existing.rstrip()}{sep}{block}\n"
+    if header:
+        return f"{header.rstrip()}\n\n{block}\n"
+    return f"{block}\n"
+
+
+def _bridge_target(repo_root: Path, harness: str) -> tuple[Path, str]:
+    if harness == "codex":
+        return repo_root / ".codex" / "instructions.md", "# Codex Instructions (Fractalpus Bridge)"
+    if harness == "claude":
+        return repo_root / "CLAUDE.md", "# CLAUDE.md (Fractalpus Bridge)"
+    if harness == "cursor":
+        header = (
+            "---\n"
+            "description: Fractalpus cross-harness org invariants\n"
+            "alwaysApply: true\n"
+            "---"
+        )
+        return repo_root / ".cursor" / "rules" / "fractalpus.mdc", header
+    raise ValueError(f"Unsupported bridge harness: {harness}")
+
+
+def _resolve_requested_harnesses(repo_root: Path, harnesses: list[str] | None) -> list[str]:
+    if harnesses is not None:
+        resolved: list[str] = []
+        for raw in harnesses:
+            key = _HARNESS_BRIDGE_ALIASES.get(raw.strip().lower())
+            if key and key not in resolved:
+                resolved.append(key)
+        return resolved or ["generic"]
+    probe = probe_environment(repo_root)
+    detected = probe.get("detected_harnesses") or []
+    auto: list[str] = []
+    for name in detected:
+        mapped = _HARNESS_BRIDGE_ALIASES.get(name)
+        if mapped and mapped not in auto:
+            auto.append(mapped)
+    if "generic" not in auto:
+        auto.append("generic")
+    if len(auto) == 1:
+        return ["codex", "claude", "cursor", "generic"]
+    return auto
+
+
+def export_harness_bridges(
+    repo_root: Path,
+    harnesses: list[str] | None = None,
+    *,
+    dry_run: bool = False,
+    check: bool = False,
+) -> dict[str, Any]:
+    """Generate, preview, or drift-check managed cross-harness bridges.
+
+    Returns a dict with ``ok``, ``exit_code``, ``actions``, ``up_to_date``,
+    ``drifted``, ``missing``, and ``generic_ok``.
+    """
+    root = Path(repo_root).expanduser().resolve()
+    targets = _resolve_requested_harnesses(root, harnesses)
+
+    actions: list[dict[str, Any]] = []
+    up_to_date: list[str] = []
+    drifted: list[str] = []
+    missing: list[str] = []
+    generic_ok = True
+
+    for h in targets:
+        if h == "generic":
+            agents_path = root / "AGENTS.md"
+            present = agents_path.is_file()
+            generic_ok = present
+            rel = "AGENTS.md"
+            if present:
+                up_to_date.append(rel)
+                actions.append({"harness": "generic", "path": rel, "status": "up_to_date"})
+            else:
+                missing.append(rel)
+                actions.append({"harness": "generic", "path": rel, "status": "missing"})
+            continue
+
+        target_path, header = _bridge_target(root, h)
+        rel = target_path.relative_to(root).as_posix()
+        existed = target_path.is_file()
+        existing_text = target_path.read_text(encoding="utf-8", errors="ignore") if existed else ""
+        desired_text = _merge_managed_block(existing_text, header=header)
+
+        if not existed:
+            missing.append(rel)
+            status = "create"
+        elif existing_text != desired_text:
+            drifted.append(rel)
+            status = "update"
+        else:
+            up_to_date.append(rel)
+            status = "up_to_date"
+
+        if status != "up_to_date" and not dry_run and not check:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(desired_text, encoding="utf-8")
+            actions.append({"harness": h, "path": rel, "status": f"written:{status}"})
+        else:
+            actions.append({"harness": h, "path": rel, "status": status})
+
+    if check:
+        has_drift = bool(missing or drifted)
+        return {
+            "ok": not has_drift,
+            "exit_code": 2 if has_drift else 0,
+            "mode": "check",
+            "harnesses": targets,
+            "generic_ok": generic_ok,
+            "up_to_date": up_to_date,
+            "drifted": drifted,
+            "missing": missing,
+            "actions": actions,
+        }
+
+    return {
+        "ok": True,
+        "exit_code": 0,
+        "mode": "dry_run" if dry_run else "write",
+        "harnesses": targets,
+        "generic_ok": generic_ok,
+        "up_to_date": up_to_date,
+        "drifted": drifted,
+        "missing": missing,
+        "actions": actions,
+    }

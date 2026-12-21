@@ -30,6 +30,24 @@ import sys
 from pathlib import Path
 from typing import Any
 
+try:
+    from scripts.summary_emitter import emit_summary
+except ImportError:
+    try:
+        from summary_emitter import emit_summary
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is not None and _se_spec.loader is not None:
+            _se_mod = _importlib_util.module_from_spec(_se_spec)
+            _se_spec.loader.exec_module(_se_mod)
+            emit_summary = _se_mod.emit_summary
+        else:
+            def emit_summary(payload: Any, stream: Any = None) -> None:
+                (stream or sys.stdout).write(json.dumps(payload, separators=(",", ":")) + "\n")
+
 LOCAL_CONFIG_FILENAME: str = "fractalpus.local.json"
 REPO_CONFIG_FILENAMES: tuple[str, ...] = (
     "ORG_CONFIG.json",
@@ -1849,7 +1867,7 @@ def main(argv: list[str] | None = None) -> int:
         overrides = collect_config_overrides(cwd=args.cwd)
         summary = _summarize_config(overrides, cfg)
         if args.json:
-            print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
+            emit_summary(summary)
         else:
             print(" ".join(f"{k}={summary[k]}" for k in sorted(summary)))
         return 0

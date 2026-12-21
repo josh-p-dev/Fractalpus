@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -118,3 +119,51 @@ def test_show_overrides_and_help_backward_compatible(
         "No config overrides active" in out_ov
         or "Active config overrides" in out_ov
     )
+
+
+def test_main_summary_delegates_to_emit_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def _fake_emit_summary(*args: object, **kwargs: object) -> int:
+        calls.append((args, kwargs))
+        return 0
+
+    monkeypatch.setattr(config_loader, "emit_summary", _fake_emit_summary)
+
+    rc = config_loader.main(["--cwd", str(tmp_path), "--summary", "--json"])
+    assert rc == 0
+    assert len(calls) == 1
+
+
+def test_summary_json_isolated_mode_subprocess(tmp_path: Path) -> None:
+    script = _REPO_ROOT / "scripts" / "config_loader.py"
+    proc = subprocess.run(
+        [sys.executable, "-I", str(script), "--cwd", str(tmp_path), "--summary", "--json"],
+        cwd=str(_REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert len(lines) == 1
+    raw = lines[0]
+    assert " " not in raw
+
+    data = json.loads(raw)
+    assert raw == json.dumps(data, separators=(",", ":"), sort_keys=True)
+    assert set(data.keys()) == {
+        "gear",
+        "github_repo",
+        "l0_model",
+        "l1_model",
+        "l2_model",
+        "l3_model",
+        "layers",
+        "overrides_count",
+        "worker_model",
+    }
+    assert isinstance(data["overrides_count"], int)

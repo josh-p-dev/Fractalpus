@@ -4,26 +4,41 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
 from pathlib import Path
 from typing import Sequence
 
-_REPO_ROOT = str(Path(__file__).resolve().parents[1])
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
-
-from fractalpus.oss_shield import (  # noqa: E402
-    VERDICT_ALLOW,
-    VERDICT_BLOCK,
-    VERDICT_REVIEW_REQUIRED,
-    ShieldFinding,
-    evaluate_verdict,
-    scan_diff,
-    scan_git_range,
-    scan_metadata,
-    scan_paths,
-)
+try:
+    from fractalpus.oss_shield import (
+        VERDICT_ALLOW,
+        VERDICT_BLOCK,
+        VERDICT_REVIEW_REQUIRED,
+        ShieldFinding,
+        evaluate_verdict,
+        scan_diff,
+        scan_git_range,
+        scan_metadata,
+        scan_paths,
+    )
+except ImportError:
+    _oss_shield_path = Path(__file__).resolve().parents[1] / "fractalpus" / "oss_shield.py"
+    _oss_shield_spec = importlib.util.spec_from_file_location("fractalpus.oss_shield", _oss_shield_path)
+    if _oss_shield_spec is None or _oss_shield_spec.loader is None:
+        raise ImportError(f"Unable to load fractalpus.oss_shield from {_oss_shield_path}")
+    _oss_shield_mod = importlib.util.module_from_spec(_oss_shield_spec)
+    sys.modules.setdefault("fractalpus.oss_shield", _oss_shield_mod)
+    _oss_shield_spec.loader.exec_module(_oss_shield_mod)
+    VERDICT_ALLOW = _oss_shield_mod.VERDICT_ALLOW
+    VERDICT_BLOCK = _oss_shield_mod.VERDICT_BLOCK
+    VERDICT_REVIEW_REQUIRED = _oss_shield_mod.VERDICT_REVIEW_REQUIRED
+    ShieldFinding = _oss_shield_mod.ShieldFinding
+    evaluate_verdict = _oss_shield_mod.evaluate_verdict
+    scan_diff = _oss_shield_mod.scan_diff
+    scan_git_range = _oss_shield_mod.scan_git_range
+    scan_metadata = _oss_shield_mod.scan_metadata
+    scan_paths = _oss_shield_mod.scan_paths
 
 try:
     from scripts.summary_emitter import emit_summary

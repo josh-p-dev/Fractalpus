@@ -39,13 +39,33 @@ from typing import Any, Callable, Sequence
 
 import importlib.util as _importlib_util
 
-_se_path = Path(__file__).resolve().parent / "summary_emitter.py"
-_se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
-if _se_spec is None or _se_spec.loader is None:
-    raise ImportError(f"Unable to load summary_emitter from {_se_path}")
-_se_mod = _importlib_util.module_from_spec(_se_spec)
-_se_spec.loader.exec_module(_se_mod)
+def _load_sibling_loader() -> Any:
+    """Load `scripts/_sibling_loader.py` without mutating `sys.path`."""
+    try:
+        import _sibling_loader as _sl  # type: ignore[import-not-found]
+        return _sl
+    except ImportError:
+        existing = sys.modules.get("_sibling_loader")
+        if existing is not None:
+            return existing
+        loader_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+        spec = _importlib_util.spec_from_file_location("_sibling_loader", loader_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load _sibling_loader from {loader_path}")
+        mod = _importlib_util.module_from_spec(spec)
+        sys.modules["_sibling_loader"] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop("_sibling_loader", None)
+            raise
+        return mod
+
+
+_load_sibling_module = _load_sibling_loader().load_sibling_module
+_se_mod = _load_sibling_module("summary_emitter", base_dir=Path(__file__).resolve().parent)
 _emit_summary = _se_mod.emit_summary
+
 
 def _load_train_autopilot():
     existing = sys.modules.get("fractalpus.train_autopilot")
@@ -54,13 +74,11 @@ def _load_train_autopilot():
     try:
         return importlib.import_module("fractalpus.train_autopilot")
     except ImportError:
-        mod_path = Path(__file__).resolve().parent.parent / "fractalpus" / "train_autopilot.py"
-        spec = _importlib_util.spec_from_file_location("fractalpus.train_autopilot", mod_path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Unable to load fractalpus.train_autopilot from {mod_path}")
-        mod = _importlib_util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
+        return _load_sibling_module(
+            "train_autopilot",
+            base_dir=Path(__file__).resolve().parent.parent / "fractalpus",
+            cache_name="fractalpus.train_autopilot",
+        )
 
 # High-risk security and orchestration paths requiring adversarial review under --risk-gate.
 HIGH_RISK_EXACT_FILES: frozenset[str] = frozenset({
@@ -1232,14 +1250,7 @@ def _resolve_impacted_test_cmd(
     ):
         return ""
     try:
-        ci_router = sys.modules.get("ci_router")
-        if ci_router is None:
-            ci_router_path = Path(__file__).resolve().parent / "ci_router.py"
-            spec = _importlib_util.spec_from_file_location("ci_router", ci_router_path)
-            if spec is None or spec.loader is None:
-                raise ImportError(f"Unable to load ci_router from {ci_router_path}")
-            ci_router = _importlib_util.module_from_spec(spec)
-            spec.loader.exec_module(ci_router)
+        ci_router = _load_sibling_module("ci_router", base_dir=Path(__file__).resolve().parent)
         result = ci_router.select_impacted_tests(wt_path, list(touched_files))
         if isinstance(result, dict) and not result.get("full_matrix_required"):
             raw_targets = result.get("pytest_targets") or []

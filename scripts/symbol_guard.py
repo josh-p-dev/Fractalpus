@@ -1,11 +1,17 @@
-"""Validate file path, symbol definition, and line targets against a repository."""
+"""Validate file path, symbol definition, and line targets against a repository.
+
+CLI:
+  python -B scripts/symbol_guard.py [--repo-root .] --path <rel> [--symbol <name>] [--line <n>] [--json] [--summary]
+"""
 
 from __future__ import annotations
 
+import argparse
 import ast
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import hashlib
+import json
 import os
 from pathlib import Path
 import stat
@@ -523,3 +529,101 @@ def validate_target(
         suggestions=top_suggestions(symbol, definitions.keys(), limit=5),
         reason=f"Symbol '{symbol}' is not defined in {norm_rel}",
     )
+
+
+def _format_human_report(results: list[TargetCheck]) -> str:
+    lines: list[str] = []
+    for res in results:
+        header = f"[{res.status}] {res.rel_path}"
+        if res.symbol:
+            header += f"::{res.symbol}"
+        if res.line is not None:
+            header += f":{res.line}"
+        lines.append(header)
+        if res.reason:
+            lines.append(f"  Reason: {res.reason}")
+        if res.suggestions:
+            lines.append(f"  Suggestions: {', '.join(res.suggestions)}")
+    return "\n".join(lines)
+
+
+def _format_summary_report(results: list[TargetCheck]) -> str:
+    total = len(results)
+    valid_count = sum(1 for r in results if r.ok)
+    invalid = [r for r in results if not r.ok]
+    invalid_count = len(invalid)
+    lines = [
+        "Symbol Guard Summary",
+        f"Checked: {total} (VALID={valid_count}, INVALID={invalid_count})",
+    ]
+    if invalid:
+        by_status: dict[str, int] = {}
+        by_path: dict[str, int] = {}
+        for r in invalid:
+            by_status[r.status] = by_status.get(r.status, 0) + 1
+            by_path[r.rel_path] = by_path.get(r.rel_path, 0) + 1
+        lines.append("Categories:")
+        for status_name in sorted(by_status):
+            lines.append(f"  {status_name}: {by_status[status_name]}")
+        lines.append(f"Affected files ({len(by_path)}):")
+        for path in sorted(by_path):
+            lines.append(f"  {path}: {by_path[path]}")
+    else:
+        lines.append("Categories: none")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Validate file path, symbol definition, and line targets against a repository."
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=".",
+        help="Repository root directory (default: '.').",
+    )
+    parser.add_argument(
+        "--path",
+        action="append",
+        required=True,
+        help="Relative file path(s) to validate inside repo root.",
+    )
+    parser.add_argument(
+        "--symbol",
+        default=None,
+        help="Optional symbol name to validate in each target file.",
+    )
+    parser.add_argument(
+        "--line",
+        type=int,
+        default=None,
+        help="Optional 1-based line number to validate.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit full check results as JSON.",
+    )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit a compact summary with counts per status category, skipping valid files.",
+    )
+    args = parser.parse_args(argv)
+
+    results = [
+        validate_target(args.repo_root, p, symbol=args.symbol, line=args.line)
+        for p in args.path
+    ]
+    if args.json:
+        print(json.dumps([asdict(r) for r in results], indent=2))
+    elif args.summary:
+        print(_format_summary_report(results))
+    else:
+        print(_format_human_report(results))
+
+    return 0 if all(r.ok for r in results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

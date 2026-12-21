@@ -3302,6 +3302,51 @@ def format_vitals_markdown(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_vitals_table(report: Mapping[str, Any]) -> str:
+    """Render a compact aligned ASCII table summary for terminal output."""
+    status = str(report.get("status", "ok")).strip().upper() or "OK"
+    health_state = str(report.get("health_state", "unknown")).strip() or "unknown"
+    raw_alarms = report.get("alarms")
+    alarms = [a for a in raw_alarms if isinstance(a, Mapping)] if isinstance(raw_alarms, list) else []
+
+    def _sanitize(value: Any) -> str:
+        return " ".join(str(value or "").splitlines()).strip()
+
+    parts = [
+        "META-RSI VITALS",
+        f"Status: {status}",
+        f"Health: {health_state}",
+        f"Alarms: {len(alarms)}",
+    ]
+    if report.get("elapsed_ms") is not None:
+        parts.append(f"Elapsed: {_sanitize(report.get('elapsed_ms'))} ms")
+    header = " | ".join(parts)
+
+    if not alarms:
+        return f"{header}\nNo active alarms."
+
+    headers = ("SEVERITY", "CODE", "DETAIL", "REMEDIATION")
+    rows: list[tuple[str, str, str, str]] = []
+    for item in alarms:
+        code = _sanitize(item.get("code", "ALARM")) or "ALARM"
+        severity = (_sanitize(item.get("severity", "warning")) or "warning").upper()
+        detail = _sanitize(item.get("detail", ""))
+        hint = _sanitize(item.get("remediation") or get_remediation_hint(code) or "-") or "-"
+        rows.append((severity, code, detail, hint))
+
+    widths = [
+        max(len(headers[i]), *(len(row[i]) for row in rows))
+        for i in range(len(headers))
+    ]
+    table_header = "  ".join(headers[i].ljust(widths[i]) for i in range(len(headers))).rstrip()
+    table_sep = "  ".join("-" * w for w in widths).rstrip()
+    table_rows = [
+        "  ".join(row[i].ljust(widths[i]) for i in range(len(headers))).rstrip()
+        for row in rows
+    ]
+    return "\n".join([header, "", table_header, table_sep, *table_rows])
+
+
 def format_vitals_json_summary(report: Mapping[str, Any]) -> dict[str, Any]:
     """Return a compact deterministic JSON KPI summary for shift handoffs."""
     status = str(report.get("status", "ok")).strip().lower() or "ok"
@@ -3367,9 +3412,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--format",
-        choices=("text", "json", "markdown"),
+        choices=("text", "json", "markdown", "table"),
         default=None,
-        help="Output format (text, json, or markdown). Defaults to text (or json if --json is set).",
+        help="Output format (text, json, markdown, or table). Defaults to text (or json if --json is set).",
     )
     parser.add_argument(
         "--repo-root",
@@ -3408,6 +3453,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(report, indent=2, sort_keys=True))
         elif output_format == "markdown":
             print(format_vitals_markdown(report))
+        elif output_format == "table":
+            print(format_vitals_table(report))
         else:
             banner = format_vitals_banner(report)
             if banner:

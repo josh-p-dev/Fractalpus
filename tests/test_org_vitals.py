@@ -169,5 +169,156 @@ class TestOrgVitalsMarkdownFormat(unittest.TestCase):
             self.assertIn("alarms", payload)
 
 
+class TestOrgVitalsTableFormat(unittest.TestCase):
+    def test_format_vitals_table_clean_no_alarms(self) -> None:
+        report = {
+            "status": "ok",
+            "health_state": "healthy",
+            "alarms": [],
+            "elapsed_ms": 8.2,
+        }
+        table = org_vitals.format_vitals_table(report)
+        self.assertIn("META-RSI VITALS", table)
+        self.assertIn("Status: OK", table)
+        self.assertIn("Health: healthy", table)
+        self.assertIn("Alarms: 0", table)
+        self.assertIn("Elapsed: 8.2 ms", table)
+        self.assertIn("No active alarms.", table)
+        self.assertNotIn("SEVERITY  CODE", table)
+
+    def test_format_vitals_table_empty_and_missing_fields(self) -> None:
+        empty_table = org_vitals.format_vitals_table({})
+        self.assertIn("Status: OK", empty_table)
+        self.assertIn("Health: unknown", empty_table)
+        self.assertIn("Alarms: 0", empty_table)
+        self.assertIn("No active alarms.", empty_table)
+        self.assertNotIn("Elapsed:", empty_table)
+
+        minimal_alarm_table = org_vitals.format_vitals_table(
+            {"alarms": [{"code": "MYSTERY_CODE"}]}
+        )
+        self.assertIn("WARNING", minimal_alarm_table)
+        self.assertIn("MYSTERY_CODE", minimal_alarm_table)
+        self.assertIn("-", minimal_alarm_table)
+
+    def test_format_vitals_table_with_alarms_and_hints(self) -> None:
+        report = {
+            "status": "alarm",
+            "health_state": "degraded",
+            "alarms": [
+                {
+                    "code": "HOLLOW_TELEPHONE_CHAIN",
+                    "severity": "alarm",
+                    "detail": "Hollow chain\na->b->c",
+                },
+                {
+                    "code": "CUSTOM_CODE",
+                    "severity": "warning",
+                    "detail": "Custom detail\nline 2",
+                    "remediation": "Run custom fix.",
+                },
+                {
+                    "code": "MYSTERY_CODE",
+                    "severity": "advisory",
+                    "detail": "Unknown issue.",
+                },
+            ],
+        }
+        table = org_vitals.format_vitals_table(report)
+        self.assertIn("SEVERITY", table)
+        self.assertIn("CODE", table)
+        self.assertIn("DETAIL", table)
+        self.assertIn("REMEDIATION", table)
+        self.assertIn("---", table)
+        self.assertIn("launch-sniper", table)
+        self.assertIn("Hollow chain a->b->c", table)
+        self.assertNotIn("Hollow chain\na->b->c", table)
+        self.assertIn("Run custom fix.", table)
+        mystery_row = next(
+            line for line in table.splitlines() if "MYSTERY_CODE" in line
+        )
+        self.assertTrue(mystery_row.rstrip().endswith("-"))
+
+    def test_cli_format_table_clean_and_alarm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "org_vitals.py"),
+                    "--format",
+                    "table",
+                    "--repo-root",
+                    str(root),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("META-RSI VITALS", proc.stdout)
+            self.assertIn("Status:", proc.stdout)
+            self.assertIn("Alarms:", proc.stdout)
+
+            # Construct a minimal 1->1->1 hollow telephone chain to trigger an alarm.
+            shifts = root / ".ops" / "shifts"
+            (shifts / "l0").mkdir(parents=True)
+            (shifts / "l1").mkdir(parents=True)
+            (shifts / "l2").mkdir(parents=True)
+            (shifts / "l0" / "shift.json").write_text(
+                json.dumps(
+                    {
+                        "conversation_id": "cid-l0",
+                        "level": "L0",
+                        "slot": "l0",
+                        "child_cids": ["cid-l1"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (shifts / "l1" / "shift.json").write_text(
+                json.dumps(
+                    {
+                        "conversation_id": "cid-l1",
+                        "parent_cid": "cid-l0",
+                        "level": "L1",
+                        "slot": "l1",
+                        "child_cids": ["cid-l2"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (shifts / "l2" / "shift.json").write_text(
+                json.dumps(
+                    {
+                        "conversation_id": "cid-l2",
+                        "parent_cid": "cid-l1",
+                        "level": "L2",
+                        "slot": "l2",
+                        "child_cids": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            proc_alarm = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "org_vitals.py"),
+                    "--format",
+                    "table",
+                    "--repo-root",
+                    str(root),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_alarm.returncode, 0, msg=proc_alarm.stderr)
+            self.assertIn("Status: ALARM", proc_alarm.stdout)
+            self.assertIn("HOLLOW_TELEPHONE_CHAIN", proc_alarm.stdout)
+            self.assertIn("launch-sniper", proc_alarm.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

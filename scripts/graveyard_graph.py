@@ -35,21 +35,21 @@ from typing import Any
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
 
 
-def _load_sibling_module(name: str):
-    existing = sys.modules.get(name)
-    if existing is not None:
-        return existing
-    spec = importlib.util.spec_from_file_location(name, _THIS_DIR / f"{name}.py")
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load sibling module {name!r} from {_THIS_DIR}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
+def _import_sibling_loader():
     try:
-        spec.loader.exec_module(mod)
-    except Exception:
-        sys.modules.pop(name, None)
-        raise
-    return mod
+        from scripts._sibling_loader import load_sibling_module
+        return load_sibling_module
+    except ImportError:  # pragma: no cover - script-mode import fallback
+        _spec = importlib.util.spec_from_file_location("_sibling_loader", _THIS_DIR / "_sibling_loader.py")
+        if _spec is None or _spec.loader is None:
+            raise ImportError(f"Cannot load sibling loader from {_THIS_DIR}")
+        _mod = importlib.util.module_from_spec(_spec)
+        sys.modules.setdefault("_sibling_loader", _mod)
+        _spec.loader.exec_module(_mod)
+        return _mod.load_sibling_module
+
+
+_load_sibling_module = _import_sibling_loader()
 
 
 config_loader = _load_sibling_module("config_loader")

@@ -53,7 +53,7 @@ Ever started a big coding session with an AI, felt unstoppable for 20 minutes, a
 | **Runaway loops drain API budgets** | **SQLite `BudgetLedger` reserve/commit/rollback API (`fractalpus/budget/ledger.py`, opt-in) + backoff breakers + a tiny live localhost dashboard** (`7,678 B` gzipped) so you can watch &amp; pause anything. |
 | **Can't see your UI without burning vision tokens** | **Built-in local desktop/UI visual QA** (`$0` local perception first, vision fallback only when needed). |
 
-> **Real-World Proof:** Fractalpus builds itself this way. `v1.9.0` shipped via 11 real PRs (`#450`–`#461`) coordinated across parallel agent teams, with its own self-hosting loop passing `6/6` stages (`live_verified: true`) and a fail-open telemetry hook running in `1.093ms`.
+> **Real-World Proof:** Fractalpus builds itself this way (now at `v2.10.1+`). For example, `v1.9.0` shipped via 11 real PRs (`#450`–`#461`) coordinated across parallel agent teams, with its own self-hosting loop passing `6/6` stages (`live_verified: true`) and a fail-open telemetry hook running in `1.093ms`.
 
 ---
 
@@ -343,7 +343,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `fractalpus profile` | `[--ledger <path>]`, `[--json]` | Inspect cognitive trace profiler ledger and spend summaries |
 | `fractalpus script` | `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` | Record, compile, run, list, inspect, heal, rollback, and stat SmartScripts |
 | `fractalpus ship` | `[--repo <dir>]`, `[--json]`, `[options]` | End-to-end PR, verification, and release shipping workflow |
-| `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version (`1.10.0`), install mode, repo schema, and conflicts |
+| `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version (`2.10.1`), install mode, repo schema, and conflicts |
 | `fractalpus team` | `join`, `lease`, `renew`, `release`, `status`, `branch` | Multi-human co-swarm coordination with GitHub-native TTL leases, fencing tokens, and `swarm/<handle>/<slug>` branches ([`docs/W23E_MULTI_HUMAN_COSWARM.md`](docs/W23E_MULTI_HUMAN_COSWARM.md)) |
 | `fractalpus tablets` | `[--registry-dir <dir>]`, `[--json]` | Inspect `FederatedRegistry` tablets and bundle hygiene |
 | `fractalpus top` | `--ops-dir <dir>`, `--json` | Live supervisor & stall-recovery dashboard backed by `org_bus_supervisor.py` |
@@ -364,7 +364,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `fractalpus stigmergy` | `[args...]` | Forwards commands to `fractalpus.stigmergy_compiler` |
 
 ### Self-Contained Packaging
-`fractalpus-1.10.0-py3-none-any.whl` is a zero-dependency wheel bundling `_plugin_root/` and `share/fractalpus/` (including `share/fractalpus/assets/logo.svg`).
+`fractalpus-2.10.1-py3-none-any.whl` is a zero-dependency wheel bundling `_plugin_root/` and `share/fractalpus/` (including `share/fractalpus/assets/logo.svg`).
 
 ---
 

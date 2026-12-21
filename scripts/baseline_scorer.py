@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+import argparse
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 __all__ = [
@@ -161,3 +164,83 @@ def score_against_prior_baseline(
         sample_value=sample_value,
         excluded_self=excluded_self,
     )
+
+
+def _format_compact_summary(result: BaselineScore) -> dict[str, Any]:
+    return {
+        "score": round(result.score, 6),
+        "sufficient_baseline": result.sufficient_baseline,
+        "baseline_n": result.baseline_n,
+        "baseline_mean": None if result.baseline_mean is None else round(result.baseline_mean, 6),
+        "baseline_std": None if result.baseline_std is None else round(result.baseline_std, 6),
+        "sample_value": round(result.sample_value, 6),
+        "excluded_self": result.excluded_self,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Score a sample against its prior rolling baseline."
+    )
+    parser.add_argument(
+        "--history",
+        default="[]",
+        help="JSON list string or path to a JSON file containing historical samples.",
+    )
+    parser.add_argument(
+        "--sample",
+        required=True,
+        help="JSON value for the sample to score.",
+    )
+    parser.add_argument("--min-baseline-n", type=int, default=5)
+    parser.add_argument("--window", type=int, default=20)
+    parser.add_argument("--value-key", default="value")
+    parser.add_argument("--id-key", default="id")
+    parser.add_argument("--sample-index", type=int, default=None)
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit full pretty-printed JSON output (takes precedence over --summary).",
+    )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit compact single-line JSON summary output.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    history_path = Path(args.history)
+    if history_path.is_file():
+        history = json.loads(history_path.read_text(encoding="utf-8"))
+    else:
+        history = json.loads(args.history)
+
+    sample = json.loads(args.sample)
+
+    result = score_against_prior_baseline(
+        history,
+        sample,
+        min_baseline_n=args.min_baseline_n,
+        window=args.window,
+        value_key=args.value_key,
+        id_key=args.id_key,
+        sample_index=args.sample_index,
+    )
+
+    if args.json:
+        print(json.dumps(asdict(result), indent=2), flush=True)
+    elif args.summary:
+        print(json.dumps(_format_compact_summary(result), separators=(",", ":")), flush=True)
+    else:
+        print(json.dumps(asdict(result), indent=2), flush=True)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

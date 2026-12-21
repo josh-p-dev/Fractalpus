@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+RECEIPT_SCHEMA_VERSION = "1.0"
+
 PCP_REGRESSION_TESTS = (
     "tests/test_research_and_planning.py",
     "tests/test_wave6_l3_config_pcp.py",
@@ -507,9 +509,13 @@ def run_fast_gate(
             all_passed = False
 
     total_duration = round(time.monotonic() - total_start, 3)
+    requested_base = base_ref or ""
     receipt: dict[str, Any] = {
+        "schema_version": RECEIPT_SCHEMA_VERSION,
         "repo_root": str(repo_root),
+        "requested_base_ref": requested_base,
         "base_ref": resolved_base,
+        "base_ref_fallback": bool(requested_base.strip() and resolved_base != requested_base.strip()),
         "workflow": workflow_meta,
         "changed_files": changed_files,
         "pytest_targets": pytest_targets,
@@ -641,6 +647,18 @@ def write_github_step_summary(summary_arg: str, markdown: str) -> bool:
     return True
 
 
+def write_json_receipt(output_path: str | Path, payload: dict[str, Any]) -> bool:
+    """Persist structured JSON receipt to output_path, creating parent dirs and failing soft."""
+    target = Path(output_path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        print(f"Warning: failed to write JSON receipt to {target}: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
 def run_self_test() -> int:
     """Deterministic offline self-test."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -695,6 +713,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON receipt.")
     parser.add_argument(
+        "--output-json",
+        default=None,
+        metavar="PATH",
+        help="Write structured JSON receipt to PATH (creates parent directories).",
+    )
+    parser.add_argument(
         "--github-summary",
         nargs="?",
         const="",
@@ -712,9 +736,17 @@ def main(argv: list[str] | None = None) -> int:
         from fractalpus.incremental_ci import discover_changed_files, select_affected_tests
 
         resolved_base = resolve_base_ref(repo_root, args.base)
+        requested_base = args.base or ""
         changed = discover_changed_files(repo_root, resolved_base)
         selection = select_affected_tests(repo_root, changed, force_all=args.all)
-        payload = {"repo_root": str(repo_root), "base_ref": resolved_base, **selection}
+        payload = {
+            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "repo_root": str(repo_root),
+            "requested_base_ref": requested_base,
+            "base_ref": resolved_base,
+            "base_ref_fallback": bool(requested_base.strip() and resolved_base != requested_base.strip()),
+            **selection,
+        }
         exit_code = 0
         if args.elegance or args.elegance_strict:
             from fractalpus.elegance_gate import audit_changed_elegance
@@ -745,6 +777,8 @@ def main(argv: list[str] | None = None) -> int:
             if not rt_summary["ok"]:
                 exit_code = 1
         payload["status"] = "pass" if exit_code == 0 else "fail"
+        if args.output_json:
+            write_json_receipt(args.output_json, payload)
         if args.github_summary is not None:
             write_github_step_summary(args.github_summary, format_github_step_summary(payload))
         if args.json:
@@ -786,6 +820,8 @@ def main(argv: list[str] | None = None) -> int:
         run_tests=args.run_tests,
         test_timeout=args.test_timeout,
     )
+    if args.output_json:
+        write_json_receipt(args.output_json, receipt)
     if args.github_summary is not None:
         write_github_step_summary(args.github_summary, format_github_step_summary(receipt))
     if args.json:

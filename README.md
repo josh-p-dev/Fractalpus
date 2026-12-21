@@ -316,7 +316,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `fractalpus blackboard` | `[--state-dir <dir>]`, `[--json]` | Inspect `StigmergicBlackboard` and `CausalGraveyard` state |
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | GitHub Epics, native Sub-Issues, status labels, and self-healing audit |
 | `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Conversation lifecycle, `status --tree`, blackboard, zero-token OS watcher (forwards verbatim to `org_bus`) |
-| `fractalpus ci-local` | `[--repo <dir>]`, `[--json]`, `[options]` | Run local CI verification gates (lint, unit tests, hygiene) |
+| `fractalpus ci-local` | `[--repo <dir>]`, `[--json]`, `[options]`, `[args...]` | Run local CI verification gates (lint, unit tests, hygiene) |
 | `fractalpus contribute` | `[subcmd]`, `[options]` | Contributor economy ledger, bounty/attestation, and reward accounting |
 | `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha>` | 4-variant behavioral crosscheck backed by `behavioral_crosscheck` |
 | `fractalpus cul` | `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `find --image <path> --query <text>`, `replay`, `auth`, `kill-switch {engage\|status\|clear}` | Fail-closed Computer Use Layer CLI ([`skills/cul/SKILL.md`](skills/cul/SKILL.md)) |
@@ -351,6 +351,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `fractalpus topology` | `[--task-json <json>] [--use-jev] [--state-path <path>] [--self-test]` | Route tasks via Adaptive Topology Gearing Router (`AdaptOrch` + `AgentConductor` + `LinUCBBandit`) |
 | `fractalpus autocurriculum` | `[args...]` | Forwards commands to `fractalpus.autocurriculum` |
 | `fractalpus causal-replay` | `[args...]` | Forwards commands to `fractalpus.causal_replay` |
+| `fractalpus elegance` | `[args...]` | Forwards commands to `fractalpus.elegance_gate` |
 | `fractalpus proof-verify` | `[args...]` | Forwards commands to `fractalpus.proof_verifier` |
 | `fractalpus stigmergy` | `[args...]` | Forwards commands to `fractalpus.stigmergy_compiler` |
 

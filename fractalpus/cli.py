@@ -150,10 +150,48 @@ def _add_cockpit_subparser(parser: argparse.ArgumentParser) -> None:
     p_serve.add_argument("--ready-file", default=None)
 
 
+def _add_ci_local_subparser(parser: argparse.ArgumentParser) -> None:
+    subparsers: argparse._SubParsersAction[Any] | None = None
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            subparsers = action
+            break
+    if subparsers is None:
+        subparsers = parser.add_subparsers(dest="command")
+
+    if "ci-local" in subparsers.choices:
+        return
+
+    subparsers.add_parser(
+        "ci-local",
+        help="Run local CI verification gates.",
+    )
+
+
+def _add_elegance_subparser(parser: argparse.ArgumentParser) -> None:
+    subparsers: argparse._SubParsersAction[Any] | None = None
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            subparsers = action
+            break
+    if subparsers is None:
+        subparsers = parser.add_subparsers(dest="command")
+
+    if "elegance" in subparsers.choices:
+        return
+
+    subparsers.add_parser(
+        "elegance",
+        help="Run AST elegance gate checks.",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _cli_mod.build_parser()
     _add_evolve_subparser(parser)
     _add_cockpit_subparser(parser)
+    _add_ci_local_subparser(parser)
+    _add_elegance_subparser(parser)
     return parser
 
 
@@ -650,6 +688,14 @@ def main(argv: list[str] | None = None) -> int:
         parser = build_parser()
         args = parser.parse_args(effective_argv)
         return _handle_cockpit(args)
+    if effective_argv and effective_argv[0] == "ci-local":
+        from fractalpus import ci_local
+
+        return int(ci_local.main(effective_argv[1:]))
+    if effective_argv and effective_argv[0] == "elegance":
+        from fractalpus import elegance_gate
+
+        return int(elegance_gate.main(effective_argv[1:]))
     if effective_argv and effective_argv[0] == "capsules":
         cap_parser = argparse.ArgumentParser(prog="fractalpus capsules")
         cap_parser.add_argument("--store-dir", default=".ops/capsules")

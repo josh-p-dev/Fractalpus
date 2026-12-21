@@ -167,6 +167,7 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 | [`WAVE_14_15_HONESTY_LADDER_RECEIPT.md`](./WAVE_14_15_HONESTY_LADDER_RECEIPT.md) (`W16c`) | `#1226` / [PR `#1259`](https://github.com/josh-p-dev/Fractalpus/pull/1259) (**MERGED** `293f501`); PR `#1255` (`400023f`, `#1247`), PR `#1256` (`d330a72`, `#1248`), Issue `#1249` (OPEN) | Wave 14–15 Honesty Ladder receipts cross-link | `docs_verified` (`67 passed, 0 failed`); `#1255` 7 passed, `#1256` 12 passed; `#1249` open / not live-verified |
 | [`WAVE_16_HONESTY_LADDER_RECEIPT.md`](./WAVE_16_HONESTY_LADDER_RECEIPT.md) | `#1226` (`W16a`–`W16c`) | Wave 16 Honesty Ladder receipts (`W16a` live fallback, `W16b` PR `#1260`, `W16c` PR `#1259`) | `docs_verified` |
 | [`WAVE_17_HONESTY_LADDER_RECEIPT.md`](./WAVE_17_HONESTY_LADDER_RECEIPT.md) | `#1226` (`W17a`–`W17c`) | Wave 17 Honesty Ladder receipts (`W17a` live headless VQA `1361952`, `W17b` PR `#1267` `b28a6f9`, `W17c` PR `#1265` `5c75093`) | `docs_verified` |
+| [`WAVE_18_HONESTY_LADDER_RECEIPT.md`](./WAVE_18_HONESTY_LADDER_RECEIPT.md) | `#1226` (`W18a`–`W18c` + `sniper_w17a_uri`) | Wave 18 Honesty Ladder receipts (`w18b_cache_dogfood` `2.92x` live TTL cache, PR `#1273` `cde0a39`, PR `#1272` `592aaba`, PR `#1277` `c283814`) | `docs_verified` |
 
 ### `blocked` / Pending Live Checks
 

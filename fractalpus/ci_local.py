@@ -282,6 +282,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", default=".", help="Repository root path (default: .).")
     parser.add_argument("--dry-run", action="store_true", help="Print selected tests and commands without running.")
     parser.add_argument("--all", action="store_true", help="Force full tests suite.")
+    parser.add_argument("--changed", action="store_true", help="Select affected tests via incremental AST import graph.")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON receipt.")
     args = parser.parse_args(argv)
 
@@ -289,6 +290,27 @@ def main(argv: list[str] | None = None) -> int:
         return run_self_test()
 
     repo_root = Path(args.repo).resolve()
+    if args.changed:
+        from fractalpus.incremental_ci import discover_changed_files, select_affected_tests
+
+        resolved_base = resolve_base_ref(repo_root, args.base)
+        changed = discover_changed_files(repo_root, resolved_base)
+        selection = select_affected_tests(repo_root, changed, force_all=args.all)
+        payload = {"repo_root": str(repo_root), "base_ref": resolved_base, **selection}
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Incremental CI Selector | Base ref: {resolved_base} | Changed: {len(changed)}")
+            print(f"Fallback full suite: {selection['fallback_full_suite']}")
+            print(f"Rationale: {selection['rationale']}")
+            if selection["selected_tests"]:
+                print("Selected tests:")
+                for test_path in selection["selected_tests"]:
+                    print(f"  - {test_path}")
+            else:
+                print("Selected tests: (none)")
+        return 0
+
     receipt = run_fast_gate(
         repo_root=repo_root,
         base_ref=args.base,

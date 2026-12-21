@@ -2437,12 +2437,56 @@ def run_live_agents(
     return report
 
 
+def format_benchmark_summary(mode: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Build a concise summary dictionary (<2KB as single-line JSON) for CLI --summary output."""
+    if mode == "dry_run_live":
+        schedule = payload.get("schedule") if isinstance(payload.get("schedule"), list) else []
+        return {
+            "mode": "dry_run_live",
+            "schema_version": payload.get("schema_version"),
+            "live_agents_executed": bool(payload.get("live_agents_executed", False)),
+            "model": payload.get("model"),
+            "pairs": payload.get("pairs"),
+            "seed": payload.get("seed"),
+            "schedule_count": len(schedule),
+        }
+    if mode == "live_agents":
+        summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+        paired = summary.get("paired") if isinstance(summary.get("paired"), dict) else {}
+        results = payload.get("results") if isinstance(payload.get("results"), list) else []
+        return {
+            "mode": "live_agents",
+            "schema_version": payload.get("schema_version"),
+            "live_agents_executed": bool(payload.get("live_agents_executed", True)),
+            "model": payload.get("model"),
+            "pairs": payload.get("pairs"),
+            "seed": payload.get("seed"),
+            "trials_count": len(results),
+            "verdict": summary.get("verdict"),
+            "pairing_valid": summary.get("pairing_valid"),
+            "keep_available": summary.get("keep_available"),
+            "verified_rate_diff": paired.get("verified_rate_diff"),
+            "mcnemar_exact_p": paired.get("mcnemar_exact_p"),
+        }
+    return {
+        "mode": str(payload.get("mode", mode)),
+        "schema_version": payload.get("schema_version"),
+        "live_agents_executed": bool(payload.get("live_agents_executed", False)),
+        "ok": payload.get("ok"),
+        "schedule_count": payload.get("schedule_count"),
+        "schedule_ok": payload.get("schedule_ok"),
+        "checks_passed": payload.get("checks_passed"),
+        "checks_total": payload.get("checks_total"),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sealed domain-shifted held-out live transfer benchmark.")
     parser.add_argument("--offline", action="store_true", help="Run offline deterministic contract checks.")
     parser.add_argument("--run-live-agents", action="store_true", help="Execute live blind agent trials.")
     parser.add_argument("--dry-run-live", action="store_true", help="Print planned live schedule and commands.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    parser.add_argument("--summary", action="store_true", help="Emit concise single-line JSON summary.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--pairs", type=int, default=1)
     parser.add_argument("--out", default=None)
@@ -2463,7 +2507,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "seed": args.seed,
             "schedule": schedule,
         }
-        print(json.dumps(payload, indent=2))
+        if args.summary:
+            print(json.dumps(format_benchmark_summary("dry_run_live", payload), sort_keys=True, separators=(",", ":")))
+        else:
+            print(json.dumps(payload, indent=2))
         return 0
 
     if args.run_live_agents:
@@ -2476,7 +2523,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             work_root=args.work_root,
             out_path=args.out,
         )
-        print(json.dumps(report, indent=2))
+        if args.summary:
+            print(json.dumps(format_benchmark_summary("live_agents", report), sort_keys=True, separators=(",", ":")))
+        else:
+            print(json.dumps(report, indent=2))
         return 0
 
     report = run_offline_contract(pairs=args.pairs, seed=args.seed, work_root=args.work_root)
@@ -2484,7 +2534,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_file = Path(args.out)
         out_file.parent.mkdir(parents=True, exist_ok=True)
         out_file.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    if args.json or not args.offline:
+    if args.summary:
+        print(
+            json.dumps(
+                format_benchmark_summary("offline_deterministic_contract", report),
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+    elif args.json or not args.offline:
         print(json.dumps(report, indent=2))
     else:
         print(f"ok={report['ok']} checks={report['checks_passed']}/{report['checks_total']}")

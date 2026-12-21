@@ -1630,25 +1630,34 @@ def resolve_active_gear_models(
 ) -> dict[str, Any]:
     """Resolve active gear metadata and primary model per tier via `gear_shifting.resolve_gear`."""
     loaded = cfg if cfg is not None else load_config(cwd=cwd, plugin_root=plugin_root)
+    gear_shifting: Any = None
     try:
-        import gear_shifting  # type: ignore[import-not-found]
+        from scripts import gear_shifting as _gs  # type: ignore[import-not-found]
+        gear_shifting = _gs
     except ImportError:
-        scripts_dir = str(Path(__file__).resolve().parent)
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
         try:
-            import gear_shifting  # type: ignore[import-not-found]
+            import gear_shifting as _gs  # type: ignore[import-not-found]
+            gear_shifting = _gs
         except ImportError:
-            tiers = ("l0", "l1", "l2", "l3", "worker", "peer_sniper")
-            primary = {t: resolve_model(t, cfg=loaded) for t in tiers}
-            primary["l3_subagent"] = primary.get("l3", "")
-            primary["subagent"] = primary.get("worker", "")
-            return {
-                "gear": "",
-                "scope": "fallback",
-                "models": primary,
-                "model_buckets": {},
-            }
+            _gs_path = Path(__file__).resolve().parent / "gear_shifting.py"
+            if _gs_path.is_file():
+                _gs_spec = importlib.util.spec_from_file_location("gear_shifting", _gs_path)
+                if _gs_spec is not None and _gs_spec.loader is not None:
+                    _gs_mod = importlib.util.module_from_spec(_gs_spec)
+                    _gs_spec.loader.exec_module(_gs_mod)
+                    gear_shifting = _gs_mod
+
+    if gear_shifting is None:
+        tiers = ("l0", "l1", "l2", "l3", "worker", "peer_sniper")
+        primary = {t: resolve_model(t, cfg=loaded) for t in tiers}
+        primary["l3_subagent"] = primary.get("l3", "")
+        primary["subagent"] = primary.get("worker", "")
+        return {
+            "gear": "",
+            "scope": "fallback",
+            "models": primary,
+            "model_buckets": {},
+        }
 
     res = gear_shifting.resolve_gear(loaded, slot=slot, epic=epic, path=path)
     buckets = res.get("models") if isinstance(res.get("models"), dict) else {}

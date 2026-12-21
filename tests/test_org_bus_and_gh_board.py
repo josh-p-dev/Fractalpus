@@ -874,10 +874,13 @@ def test_org_bus_validate_done_and_handoff_cli(
 
 
 def test_org_bus_retire_archives_and_is_idempotent(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _clear_org_env(monkeypatch)
+    shifts_dir = tmp_path / "shifts"
+    shifts_dir.mkdir()
     calls: list[tuple[str, dict[str, Any]]] = []
 
     def fake_call_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -892,7 +895,11 @@ def test_org_bus_retire_archives_and_is_idempotent(
         return {"ok": True}
 
     monkeypatch.setattr(org_bus, "call_cs", fake_call_cs)
-    monkeypatch.setattr(sys, "argv", ["org_bus.py", "retire", "--conversation-id", "cid-ret-1", "--archive"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["org_bus.py", "retire", "--conversation-id", "cid-ret-1", "--archive", "--shifts-dir", str(shifts_dir)],
+    )
     assert org_bus.main() == 0
 
     receipt = json.loads(capsys.readouterr().out)
@@ -925,7 +932,11 @@ def test_org_bus_retire_archives_and_is_idempotent(
         ),
     )
     # Default retire archives AND unpins (and stays idempotent on prefix/tag)
-    monkeypatch.setattr(sys, "argv", ["org_bus.py", "retire", "--conversation-id", "cid-ret-1"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["org_bus.py", "retire", "--conversation-id", "cid-ret-1", "--shifts-dir", str(shifts_dir)],
+    )
     assert org_bus.main() == 0
     receipt2 = json.loads(capsys.readouterr().out)
     assert receipt2["new_title"] == "[SHIFT-ENDED] L2-QA: Tests"
@@ -936,7 +947,11 @@ def test_org_bus_retire_archives_and_is_idempotent(
 
     # Explicit --no-archive keeps archived=False while still unpinning
     calls.clear()
-    monkeypatch.setattr(sys, "argv", ["org_bus.py", "retire", "--conversation-id", "cid-ret-1", "--no-archive"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["org_bus.py", "retire", "--conversation-id", "cid-ret-1", "--no-archive", "--shifts-dir", str(shifts_dir)],
+    )
     assert org_bus.main() == 0
     receipt3 = json.loads(capsys.readouterr().out)
     assert receipt3["new_title"] == "[SHIFT-ENDED] L2-QA: Tests"

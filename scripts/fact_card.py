@@ -18,6 +18,22 @@ import stat
 import sys
 from typing import List, Set, Union
 
+try:
+    from scripts.summary_emitter import format_summary as _emitter_format_summary
+except ImportError:
+    try:
+        from summary_emitter import format_summary as _emitter_format_summary
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is None or _se_spec.loader is None:
+            raise ImportError(f"Unable to load summary_emitter from {_se_path}")
+        _se_mod = _importlib_util.module_from_spec(_se_spec)
+        _se_spec.loader.exec_module(_se_mod)
+        _emitter_format_summary = _se_mod.format_summary
+
 _MAX_SYMLINK_HOPS = 16
 
 _ROLE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -575,7 +591,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.summary:
-        print(format_summary(card))
+        bounded = _emitter_format_summary(format_summary(card))
+        print(json.loads(bounded) if bounded.startswith('"') else bounded)
     else:
         print(json.dumps(asdict(card), indent=2))
     return 0

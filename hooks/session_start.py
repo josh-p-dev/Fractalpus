@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -58,6 +59,113 @@ except Exception:  # noqa: BLE001
     org_vitals = None  # type: ignore[assignment]
 
 MAX_CURRENT_CHARS = 4096
+_BASELINE_COMMENT_RE = re.compile(r"<!--\s*fractalpus:baseline=([0-9a-fA-F]{7,40})\s*-->")
+_BASELINE_MAIN_RE = re.compile(r"\bmain\s*@\s*([0-9a-fA-F]{7,40})\b")
+_GUARDRAILS_HEADER_RE = re.compile(
+    r"(?im)^#{1,6}\s+.*(?:guardrail|invariant|hard\s+lock|safety\s+rail).*$"
+)
+_GIT_STALENESS_TIMEOUT_SEC = 2.0
+
+
+def parse_current_baseline_sha(body: str) -> str | None:
+    """Parse baseline commit SHA from `CURRENT.md` (`<!-- fractalpus:baseline=<sha> -->` or `main @ <sha>`)."""
+    m = _BASELINE_COMMENT_RE.search(body)
+    if m:
+        return m.group(1)
+    m = _BASELINE_MAIN_RE.search(body)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _get_current_staleness_banner(ws_root: Path, body: str) -> str:
+    """Return a staleness banner when `CURRENT.md`'s baseline SHA lags `HEAD`, else empty string."""
+    baseline = parse_current_baseline_sha(body)
+    if not baseline:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(ws_root), "rev-list", "--count", f"{baseline}..HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=_GIT_STALENESS_TIMEOUT_SEC,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return ""
+        behind = int(proc.stdout.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    if behind <= 0:
+        return ""
+    recent = ""
+    try:
+        log_proc = subprocess.run(
+            ["git", "-C", str(ws_root), "log", "-n", "5", "--oneline"],
+            capture_output=True,
+            text=True,
+            timeout=_GIT_STALENESS_TIMEOUT_SEC,
+            check=False,
+        )
+        if log_proc.returncode == 0:
+            recent = log_proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        recent = ""
+    banner = f"[STALE: {behind} commits behind HEAD]"
+    if recent:
+        banner = f"{banner}\n{recent}"
+    return banner
+
+
+def _split_guardrails_section(body: str) -> tuple[str, str]:
+    """Split bottom guardrails section (if present) from the main `CURRENT.md` body."""
+    matches = list(_GUARDRAILS_HEADER_RE.finditer(body))
+    if not matches:
+        return body, ""
+    last = matches[-1]
+    return body[: last.start()].rstrip(), body[last.start() :].strip()
+
+
+def _truncate_at_boundary(text: str, limit: int) -> str:
+    """Truncate `text` to at most `limit` chars on a section or newline boundary (never mid-word)."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    window = text[:limit]
+    # Prefer cutting at a markdown section boundary (`\n#` or `\n##`).
+    section_idx = max(window.rfind("\n## "), window.rfind("\n# "))
+    if section_idx > 0:
+        return window[:section_idx].rstrip()
+    # Next prefer a newline boundary.
+    nl_idx = window.rfind("\n")
+    if nl_idx > 0:
+        return window[:nl_idx].rstrip()
+    # Single-line fallback: cut on whitespace so we never slice mid-word.
+    ws_idx = window.rfind(" ")
+    if ws_idx > 0:
+        return window[:ws_idx].rstrip()
+    return window.rstrip()
+
+
+def _truncate_current_md(body: str, max_chars: int, filename: str) -> str:
+    """Truncate `CURRENT.md` cleanly at newline/section boundaries while preserving bottom guardrails."""
+    if len(body) <= max_chars:
+        return body
+    marker = f"\n...[truncated at {max_chars} chars; read `{filename}` directly]"
+    main_part, guardrails = _split_guardrails_section(body)
+    if guardrails:
+        # Reserve space for the preserved guardrails section + marker.
+        reserved = len(marker) + len(guardrails) + 2
+        if reserved < max_chars:
+            head_budget = max_chars - reserved
+            head = _truncate_at_boundary(main_part, head_budget)
+            return f"{head}{marker}\n\n{guardrails}"
+        # Guardrails alone are large: truncate main minimally and keep as much of guardrails as fits.
+        guardrails_budget = max(0, max_chars - len(marker))
+        return f"{_truncate_at_boundary(guardrails, guardrails_budget)}{marker}"
+    head = _truncate_at_boundary(body, max_chars)
+    return f"{head}{marker}"
 PORTFOLIO_CACHE_SCHEMA = "mega_epic_portfolio.v1"
 PORTFOLIO_CACHE_REFRESH_SEC = 1800
 PORTFOLIO_CACHE_STALE_SEC = 3600
@@ -934,8 +1042,10 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     if not body:
         return {}
     max_chars = int(config_loader.resolve_shift_budgets(cfg=cfg).get("max_current_chars", MAX_CURRENT_CHARS))
-    if len(body) > max_chars:
-        body = body[:max_chars].rstrip() + f"\n...[truncated at {max_chars} chars; read `{current_path.name}` directly]"
+    staleness_banner = _get_current_staleness_banner(ws_root, body)
+    body = _truncate_current_md(body, max_chars, current_path.name)
+    if staleness_banner:
+        body = f"{staleness_banner}\n\n{body}"
 
     msg = "\n".join(header_bits) + "\n\n" + body
     return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}

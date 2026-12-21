@@ -37,6 +37,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+try:
+    from scripts.summary_emitter import emit_summary as _emit_summary
+except ImportError:
+    try:
+        from summary_emitter import emit_summary as _emit_summary
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is None or _se_spec.loader is None:
+            raise ImportError(f"Unable to load summary_emitter from {_se_path}")
+        _se_mod = _importlib_util.module_from_spec(_se_spec)
+        _se_spec.loader.exec_module(_se_mod)
+        _emit_summary = _se_mod.emit_summary
+
 def _load_train_autopilot():
     repo_root = str(Path(__file__).resolve().parent.parent)
     if repo_root not in sys.path:
@@ -3332,7 +3348,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.json:
             print(json.dumps(receipt, indent=2), flush=True)
         elif args.summary:
-            print(json.dumps(_format_compact_summary(receipt), separators=(",", ":")), flush=True)
+            _emit_summary(_format_compact_summary(receipt))
         else:
             print(_format_human_summary(receipt), flush=True)
 

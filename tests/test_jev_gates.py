@@ -293,5 +293,69 @@ class TestJevGatesExplain(unittest.TestCase):
         self.assertNotIn("matched_rule", payload)
 
 
+class TestJevGatesFormatTable(unittest.TestCase):
+    def _run_cli(self, argv: list[str]) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = jev_gates.main(argv)
+        return rc, buf.getvalue()
+
+    def test_cli_format_table_explain_pr_gate(self) -> None:
+        rc, out = self._run_cli(["--format", "table", "--explain", "pr-gate", "--files", "docs/README.md"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(out.lstrip().startswith("{"))
+        self.assertIn(" | ", out)
+        self.assertIn("matched_rule.reason", out)
+        self.assertIn("result.effort", out)
+        self.assertIn("pass_decay.pass_index", out)
+        self.assertIn("active_gear", out)
+
+    def test_cli_format_table_explain_smoke(self) -> None:
+        rc, out = self._run_cli(["--format", "table", "--explain", "smoke"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(out.lstrip().startswith("{"))
+        self.assertIn(" | ", out)
+        self.assertIn("matched_rule.reason", out)
+        self.assertIn("result.effort", out)
+
+    def test_cli_format_table_pr_gate(self) -> None:
+        rc, out = self._run_cli(["--format", "table", "pr-gate", "--files", "docs/README.md"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(out.lstrip().startswith("{"))
+        self.assertIn("pr_gate", out)
+
+    def test_cli_format_table_smoke(self) -> None:
+        rc, out = self._run_cli(["--format", "table", "smoke"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(out.lstrip().startswith("{"))
+        self.assertIn("pr_gate", out)
+
+    def test_cli_format_table_route_ticket(self) -> None:
+        rc, out = self._run_cli(
+            ["--format", "table", "route-ticket", "--title", "Fix typo", "--files", "README.md"]
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(out.lstrip().startswith("{"))
+        self.assertIn("topology", out)
+        self.assertIn("gear", out)
+        self.assertIn("astra_effort", out)
+
+    def test_cli_format_json_and_default_smoke_backward_compatible(self) -> None:
+        rc_explicit, out_explicit = self._run_cli(["--format", "json", "smoke"])
+        self.assertEqual(rc_explicit, 0)
+        payload_explicit = json.loads(out_explicit)
+        self.assertIn("verdicts", payload_explicit)
+        self.assertIn("jev_status", payload_explicit)
+
+        rc_default, out_default = self._run_cli(["smoke"])
+        self.assertEqual(rc_default, 0)
+        payload_default = json.loads(out_default)
+        self.assertIn("verdicts", payload_default)
+        self.assertIn("jev_status", payload_default)
+
+
 if __name__ == "__main__":
     unittest.main()

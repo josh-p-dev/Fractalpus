@@ -3,6 +3,7 @@
 Pure Python 3.10+ standard library, zero external dependencies, cross-OS.
 Defaults to dry-run (zero network, zero key reads); pass ``--live`` (or
 ``live=True``) to query the API via ``scripts/jev_adapter.py``.
+Supports ``--format {json,table}`` (default ``json``) for human-readable output.
 """
 
 from __future__ import annotations
@@ -757,6 +758,127 @@ def build_effort_explain(
     }
 
 
+def _render_aligned_table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
+    """Render an aligned plain-text table with `` | `` column separators."""
+    str_headers = [str(h) for h in headers]
+    str_rows = [[str(cell) for cell in row] for row in rows]
+    widths = [len(h) for h in str_headers]
+    for row in str_rows:
+        for idx, cell in enumerate(row):
+            if idx < len(widths) and len(cell) > widths[idx]:
+                widths[idx] = len(cell)
+    header_line = " | ".join(h.ljust(widths[i]) for i, h in enumerate(str_headers))
+    sep_line = "-+-".join("-" * widths[i] for i in range(len(str_headers)))
+    body_lines = [
+        " | ".join(row[i].ljust(widths[i]) for i in range(len(str_headers)))
+        for row in str_rows
+    ]
+    return "\n".join([header_line, sep_line, *body_lines])
+
+
+def format_routing_table(payload: Mapping[str, Any]) -> str:
+    """Format a ``jev_gates`` JSON payload as an aligned plain-text table."""
+    if all(k in payload for k in ("inputs", "matched_rule", "pass_decay", "result")):
+        inputs = payload.get("inputs") or {}
+        matched = payload.get("matched_rule") or {}
+        gear_env = matched.get("gear_envelope") or {}
+        pass_decay = payload.get("pass_decay") or {}
+        result = payload.get("result") or {}
+        files_val = inputs.get("files") or []
+        files_str = ", ".join(str(f) for f in files_val) if files_val else "(none)"
+        env_str = (
+            f"{gear_env.get('active_gear', '')} "
+            f"(max={gear_env.get('max_effort', '')}, "
+            f"clamped={gear_env.get('clamped_by_gear', False)})"
+        )
+        rows = [
+            ("files", files_str),
+            ("file_count", inputs.get("file_count", 0)),
+            ("diff_loc", inputs.get("diff_loc", 0)),
+            ("risk_hit", inputs.get("risk_hit", False)),
+            ("mechanical_only", inputs.get("mechanical_only", False)),
+            ("active_gear", inputs.get("active_gear", "")),
+            ("matched_rule.reason", matched.get("reason", "")),
+            ("matched_rule.base_effort", matched.get("base_effort", "")),
+            ("matched_rule.gear_envelope", env_str),
+            ("matched_rule.clamped_by_gear", gear_env.get("clamped_by_gear", False)),
+            ("pass_decay.pass_index", pass_decay.get("pass_index", 1)),
+            ("pass_decay.decay_applied", pass_decay.get("decay_applied", False)),
+            ("pass_decay.cap", pass_decay.get("cap")),
+            ("result.effort", result.get("effort", "")),
+            ("result.should_invoke", result.get("should_invoke", False)),
+        ]
+        return _render_aligned_table(("Field", "Value"), rows)
+
+    if isinstance(payload.get("results"), list):
+        summary = (
+            f"total_tickets={payload.get('total_tickets', len(payload['results']))} "
+            f"topology_accuracy={payload.get('topology_accuracy', 0.0)} "
+            f"effort_accuracy={payload.get('effort_accuracy', 0.0)}"
+        )
+        rows = []
+        for item in payload["results"]:
+            ok = bool(item.get("topology_match", False)) and bool(item.get("effort_match", False))
+            status = "PASS" if ok else "FAIL"
+            rows.append((
+                item.get("title", ""),
+                item.get("expected_topology", ""),
+                item.get("predicted_topology", ""),
+                item.get("expected_effort", ""),
+                item.get("predicted_effort", ""),
+                status,
+            ))
+        table = _render_aligned_table(
+            ("Title", "Exp Topo", "Pred Topo", "Exp Effort", "Pred Effort", "Status"),
+            rows,
+        )
+        return f"{summary}\n{table}"
+
+    if "topology" in payload and "astra_effort" in payload:
+        rows = [
+            (key, payload.get(key))
+            for key in (
+                "gate",
+                "mode",
+                "topology",
+                "tier",
+                "gear",
+                "astra_effort",
+                "escalate",
+                "confidence",
+                "jev_status",
+            )
+            if key in payload
+        ]
+        return _render_aligned_table(("Field", "Value"), rows)
+
+    rows = []
+    for key in ("gate", "mode", "jev_status"):
+        if key in payload:
+            rows.append((key, payload.get(key)))
+    for flag in (
+        "needs_astra_sniper",
+        "has_secret_or_leak",
+        "claims_match_receipts",
+        "unit_only_claiming_live",
+    ):
+        if flag in payload:
+            rows.append((flag, payload.get(flag)))
+    verdicts = payload.get("verdicts")
+    if isinstance(verdicts, Mapping):
+        for vkey in sorted(verdicts.keys()):
+            rows.append((f"verdicts.{vkey}", verdicts[vkey]))
+    return _render_aligned_table(("Field", "Value"), rows)
+
+
+def _emit_output(payload: Mapping[str, Any], output_format: str) -> None:
+    """Emit a gate payload as either an aligned table or sorted JSON."""
+    if output_format == "table":
+        print(format_routing_table(payload))
+    else:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+
+
 # ---------------------------------------------------------------------------
 # 3. Anti-Slop DONE.json Receipt Auditor
 # ---------------------------------------------------------------------------
@@ -1392,6 +1514,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit a deterministic JSON breakdown of inputs, matched rule/gear-shift envelope, pass_index decay, and resulting effort tier.",
     )
+    parser.add_argument(
+        "--format",
+        choices=("json", "table"),
+        default="json",
+        help="Output format: 'json' (default, machine-readable) or 'table' (aligned human-readable summary).",
+    )
     sub = parser.add_subparsers(dest="command")
 
     pr = sub.add_parser("pr-gate", help="Run Pre-CI / Pre-Astra PR gate.")
@@ -1434,7 +1562,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 base_url=args.base_url,
                 ledger_path=None,
             )
-            print(json.dumps(build_effort_explain(effort_result, files=args.files), indent=2, sort_keys=True))
+            _emit_output(build_effort_explain(effort_result, files=args.files), args.format)
             return 0 if (not args.live or effort_result["jev_status"] == "ok") else 1
         result = evaluate_pr_gate(
             files=args.files,
@@ -1444,7 +1572,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             model=args.model,
             base_url=args.base_url,
         )
-        print(json.dumps(result, indent=2, sort_keys=True))
+        _emit_output(result, args.format)
         return 0 if (not args.live or result["jev_status"] == "ok") else 1
 
     if args.command == "audit-done":
@@ -1455,7 +1583,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             model=args.model,
             base_url=args.base_url,
         )
-        print(json.dumps(result, indent=2, sort_keys=True))
+        _emit_output(result, args.format)
         return 0 if (not args.live or result["jev_status"] == "ok") else 1
 
     if args.command == "route-ticket":
@@ -1468,7 +1596,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             model=args.model,
             base_url=args.base_url,
         )
-        print(json.dumps(result, indent=2, sort_keys=True))
+        _emit_output(result, args.format)
         return 0 if (not args.live or result["jev_status"] == "ok") else 1
 
     if args.command == "benchmark-tickets":
@@ -1484,7 +1612,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         accuracy_ok = result["topology_accuracy"] >= float(args.min_accuracy)
         if not accuracy_ok:
             result["passed"] = False
-        print(json.dumps(result, indent=2, sort_keys=True))
+        _emit_output(result, args.format)
         return 0 if (result["passed"] and accuracy_ok) else 1
 
     # Default or "smoke"
@@ -1499,7 +1627,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_url=args.base_url,
             ledger_path=None,
         )
-        print(json.dumps(build_effort_explain(effort_result, files=smoke_files), indent=2, sort_keys=True))
+        _emit_output(build_effort_explain(effort_result, files=smoke_files), args.format)
         return 0 if (not args.live or effort_result["jev_status"] == "ok") else 1
     result = evaluate_pr_gate(
         files=["docs/JEV_SYSTEM1_GATES.md"],
@@ -1509,7 +1637,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model=args.model,
         base_url=args.base_url,
     )
-    print(json.dumps(result, indent=2, sort_keys=True))
+    _emit_output(result, args.format)
     return 0 if (not args.live or result["jev_status"] == "ok") else 1
 
 

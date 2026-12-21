@@ -37,6 +37,24 @@ try:
 except ImportError:
     import jev_adapter  # type: ignore[no-redef]
 
+try:
+    from scripts.summary_emitter import emit_summary
+except ImportError:
+    try:
+        from summary_emitter import emit_summary  # type: ignore[no-redef]
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is not None and _se_spec.loader is not None:
+            _se_mod = _importlib_util.module_from_spec(_se_spec)
+            _se_spec.loader.exec_module(_se_mod)
+            emit_summary = _se_mod.emit_summary
+        else:
+            def emit_summary(payload: Any, stream: Any = None) -> None:  # type: ignore[misc]
+                (stream or sys.stdout).write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
+
 DEFAULT_MODEL = jev_adapter.DEFAULT_MODEL
 DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
 DEFAULT_INPUT_USD_PER_MTOK = 0.04
@@ -1010,7 +1028,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.summary:
         summary = _summarize_result(result, usd_cost=usd_cost, latency_ms=latency_ms)
         if args.json:
-            print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
+            emit_summary(summary)
         else:
             print(
                 f"status={summary['status']} abstained={summary['abstained']} "

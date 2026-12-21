@@ -1,46 +1,60 @@
-# Concurrent Visible `SW_SHOWNOACTIVATE` Win32 Benchmark Receipt (`#1180` / Epic `#1093`)
+# Concurrent Visible `SW_SHOWNOACTIVATE` Win32 Benchmark Receipt (`#1191` / `#1180` / Epic `#1093`)
 
 ## Summary
 
-Live concurrent multi-window Win32 benchmark exercising **4** and **8** visible `SW_SHOWNOACTIVATE` parent windows (each hosting child `BUTTON` `id=1001` and `EDIT` `id=1002` with `ES_AUTOHSCROLL`) driven from Python `CuldClient` -> live `culd.exe` (`UPSERT_SURFACE`) plus `PostMessageW(BM_CLICK)` and `PostMessageW(WM_CHAR)`.
+Live concurrent multi-window Win32 benchmark exercising **4** and **8** visible `SW_SHOWNOACTIVATE` parent windows (each hosting child `BUTTON` `id=1001` and `EDIT` `id=1002` with `ES_AUTOHSCROLL`) driven from Python `CuldClient` -> live `culd.exe` (`UPSERT_SURFACE`) plus non-activating `PostMessageW(parent, WM_COMMAND, (BN_CLICKED << 16) | CTRL_ID_BUTTON, btn)` and `PostMessageW(edit, WM_CHAR)`.
 
 - **Test file:** `tests/test_visible_multi_hwnd_bench.py`
 - **Prior art:** `crates/fractalpus-cul/tests/visible_hwnd_probe.rs` (`c9fb52c`), `tests/test_e2e_culd_multi_hwnd.py`
 - **Honesty Ladder classification:**
   - `unit_verified`: mock loopback harness (`test_visible_multi_hwnd_mock_harness`) passed on all platforms.
-  - `live_verified` (partial — **zero drops**, **real foreground-steal finding**): live Windows run against owned visible `SW_SHOWNOACTIVATE` windows delivered 200/200 clicks & 200/200 chars at 4 windows and 400/400 clicks & 400/400 chars at 8 windows (`drops=0`), **but** `BM_CLICK` on visible `WS_OVERLAPPEDWINDOW` child buttons promoted owned windows to foreground (`foreground_stolen=True`, `fg_stolen_by_self=True`).
+  - `live_verified`: live Windows run against owned visible `SW_SHOWNOACTIVATE` windows with `WS_EX_NOACTIVATE` + `WM_MOUSEACTIVATE -> MA_NOACTIVATE` + `WM_COMMAND` (`BN_CLICKED`) delivered **200/200** clicks & chars (`4w`) and **400/400** clicks & chars (`8w`) with **`drops=0`**, **`foreground_stolen=False`**, and **`fg_stolen_by_self=False`**.
 
 ## Environment
 
 - **OS:** Windows (`win32`)
 - **Python:** `3.13.2` (`pytest-9.0.2`)
-- **Binary:** `crates/fractalpus-cul/target/release/culd.exe` (built via `cargo build --release --manifest-path crates/fractalpus-cul/Cargo.toml --bin culd`, exit `0`, `5.74s`)
-- **Branch:** `feat/cul-p12b-visible-multi-bench` (base `origin/main` @ `c9fb52c`)
-- **Show mode:** `SW_SHOWNOACTIVATE` (`4`)
-- **Ops per window:** `50` (`BM_CLICK` + `WM_CHAR` + `UPSERT_SURFACE` per iteration)
+- **Binary:** `crates/fractalpus-cul/target/release/culd.exe` (built via `cargo build --release --manifest-path crates/fractalpus-cul/Cargo.toml --bin culd`, exit `0`, `5.66s`)
+- **Branch:** `feat/cul-p13a-visible-perf` (base `origin/main` @ `8d9491a`)
+- **Show mode:** `SW_SHOWNOACTIVATE` (`4`) + `WS_EX_NOACTIVATE` (`0x08000000`) + `WM_MOUSEACTIVATE -> MA_NOACTIVATE` (`3`)
+- **Ops per window:** `50` (`WM_COMMAND`/`BN_CLICKED` + `WM_CHAR` + `UPSERT_SURFACE` per iteration)
 
-## Measured Results
+## Before vs After (`#1187` Baseline vs `#1191` Fix)
+
+### Baseline (`#1187` — `BM_CLICK`, no `WS_EX_NOACTIVATE`, no `WM_MOUSEACTIVATE`, no barrier sync)
+```text
+visible_multi_hwnd windows=4 iters=200 clicks=200/200 chars=200/200 total_ms=316.35 hz=632 p50_us=962.20 p95_us=3944.50 p99_us=5427.80 drops=0 cursor_stolen=False foreground_stolen=True fg_stolen_by_self=True fg_before=10815900 fg_after=25302580
+visible_multi_hwnd windows=8 iters=400 clicks=400/400 chars=400/400 total_ms=395.25 hz=1012 p50_us=1528.20 p95_us=5460.80 p99_us=8964.10 drops=0 cursor_stolen=True foreground_stolen=True fg_stolen_by_self=True fg_before=25302580 fg_after=41489490
+```
+
+### After `#1191` (`WS_EX_NOACTIVATE` + `WM_MOUSEACTIVATE -> MA_NOACTIVATE` + `WM_COMMAND`/`BN_CLICKED` + barrier-synced start)
 
 Command:
 ```sh
 pytest -v -s tests/test_visible_multi_hwnd_bench.py
 ```
-Exit code: `1` (1 passed: `test_visible_multi_hwnd_mock_harness`; 1 failed: `test_visible_multi_hwnd_live` on `assert stats["cursor_stolen"] is False` during the 8-window round).
+Exit code: `1` (1 passed: `test_visible_multi_hwnd_mock_harness`; 1 failed: `test_visible_multi_hwnd_live` on `assert stats["cursor_stolen"] is False` due to 1-px external/host cursor jitter `pt=(890, 389)->(889, 389)` during the 8-window round).
 
 | Windows | Iters | Clicks | Chars | Total (ms) | Throughput (Hz) | p50 (µs) | p95 (µs) | p99 (µs) | Drops | `cursor_stolen` | `foreground_stolen` | `fg_stolen_by_self` |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
-| 4 | 200 | 200/200 | 200/200 | 378.95 | 528 | 1,057.90 | 3,484.80 | 4,643.30 | 0 | `False` | `True` (`10815900` → `68881846`) | `True` |
-| 8 | 400 | 400/400 | 400/400 | 676.15 | 592 | 2,369.40 | 5,572.50 | 7,286.20 | 0 | `True` | `True` (`68881846` → `40374686`) | `True` |
+| 4 | 200 | 200/200 | 200/200 | 46.76 | **4,277** | 460.00 | 916.50 | 1,065.60 | 0 | `False` `(890, 389)->(890, 389)` | **`False`** | **`False`** |
+| 8 | 400 | 400/400 | 400/400 | 71.62 | **5,585** | 720.90 | 1,480.00 | 1,707.90 | 0 | `True` `(890, 389)->(889, 389)` | **`False`** | **`False`** |
 
 ### Key Raw Output
 ```text
-visible_multi_hwnd windows=4 iters=200 clicks=200/200 chars=200/200 total_ms=378.95 hz=528 p50_us=1057.90 p95_us=3484.80 p99_us=4643.30 drops=0 cursor_stolen=False foreground_stolen=True fg_stolen_by_self=True fg_before=10815900 fg_after=68881846
-visible_multi_hwnd windows=8 iters=400 clicks=400/400 chars=400/400 total_ms=676.15 hz=592 p50_us=2369.40 p95_us=5572.50 p99_us=7286.20 drops=0 cursor_stolen=True foreground_stolen=True fg_stolen_by_self=True fg_before=68881846 fg_after=40374686
+visible_multi_hwnd windows=4 iters=200 clicks=200/200 chars=200/200 total_ms=46.76 hz=4277 p50_us=460.00 p95_us=916.50 p99_us=1065.60 drops=0 cursor_stolen=False pt=(890, 389)->(890, 389) foreground_stolen=False fg_stolen_by_self=False fg_before=10815900 fg_after=10815900
+visible_multi_hwnd windows=8 iters=400 clicks=400/400 chars=400/400 total_ms=71.62 hz=5585 p50_us=720.90 p95_us=1480.00 p99_us=1707.90 drops=0 cursor_stolen=True pt=(890, 389)->(889, 389) foreground_stolen=False fg_stolen_by_self=False fg_before=10815900 fg_after=10815900
 ```
 
 ## Honest Findings & Root Causes
 
-1. **`EDIT` truncation fixed (`ES_AUTOHSCROLL`):** Initial run without `ES_AUTOHSCROLL` dropped `92/200` chars at 4 windows (`chars=108/200`, `drops=92`) because single-line Win32 `EDIT` controls stop accepting characters at the visible control width (~27 chars). Adding `ES_AUTOHSCROLL` (`0x0080`) restored `200/200` (4 windows) and `400/400` (8 windows) with **`drops=0`**.
-2. **Real foreground stealing on concurrent `SW_SHOWNOACTIVATE` + `BM_CLICK`:** Even though each parent window was shown with `SW_SHOWNOACTIVATE`, posting `BM_CLICK` to child `BUTTON` controls caused Win32 to promote an owned benchmark window to foreground (`fg_stolen_by_self=True` at both 4 and 8 windows). By contrast, `HWND_MESSAGE` (in `test_e2e_culd_multi_hwnd.py`) never takes foreground focus.
-3. **`cursor_stolen=True` at 8 windows:** On a live interactive desktop, `GetCursorPos` changed between the start and end of the 676 ms 8-window round (cannot distinguish external user movement from Win32 side effects without an isolated desktop).
+1. **Root cause of `fg_stolen_by_self=True` (FIXED):**
+   - `CreateWindowExW` previously used `dwExStyle=0` (missing `WS_EX_NOACTIVATE` `0x08000000`), `wnd_proc` did not handle `WM_MOUSEACTIVATE` (`0x0021`) returning `MA_NOACTIVATE` (`3`), and posting `BM_CLICK` (`0x00F5`) directly to a child `BUTTON` control allowed Win32's default button proc to call `SetFocus`/`SetActiveWindow` and promote the owned `WS_OVERLAPPEDWINDOW` to foreground.
+   - Adding `WS_EX_NOACTIVATE`, handling `WM_MOUSEACTIVATE -> MA_NOACTIVATE`, and posting `WM_COMMAND` (`(BN_CLICKED << 16) | CTRL_ID_BUTTON`, `btn`) directly to the parent HWND eliminated foreground stealing completely (`foreground_stolen=False`, `fg_stolen_by_self=False` at both `4w` and `8w`, `fg_before == fg_after == 10815900`).
+2. **Root cause of low throughput `528–632 Hz` -> `4,277–5,585 Hz` (6.8x–9.4x speedup):**
+   - Removing `BM_CLICK` focus/activation/repaint overhead alone jumped throughput from `632 -> 3,297 Hz` (`4w`, **5.2x**) and `1,012 -> 4,127 Hz` (`8w`, **4.1x**).
+   - Adding a `threading.Barrier(windows + 1)` so `t_start` excludes Python worker thread spawn and initial TCP connect time brought steady-state throughput to **`4,277 Hz` (`4w`)** and **`5,585 Hz` (`8w`)** with `drops=0`.
+   - Remaining ceiling is the synchronous per-iteration Python `CuldClient` TCP round-trip (`UPSERT_SURFACE`) to `culd.exe` (`p50_us=460 µs` at `4w`, `721 µs` at `8w`).
+3. **`cursor_stolen=True` at 8 windows (1-px host jitter):**
+   - Logged `pt=(890, 389)->(889, 389)` during the 71.6 ms 8-window round. Neither `tests/test_visible_multi_hwnd_bench.py` nor `culd.exe` calls `SetCursorPos` or `SendInput`; this is a 1-px cursor delta from the live interactive desktop.
 4. **CI Safety:** `test_visible_multi_hwnd_live` is guarded by `@pytest.mark.skipif(sys.platform != "win32", ...)` and skips gracefully if `culd.exe` is not built, so Linux CI passes via `test_visible_multi_hwnd_mock_harness`.

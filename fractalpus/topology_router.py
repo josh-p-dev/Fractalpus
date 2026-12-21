@@ -15,6 +15,11 @@ from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    from fractalpus.routing_economy import RoutingEconomy
+except ImportError:  # pragma: no cover
+    RoutingEconomy = None  # type: ignore[assignment,misc]
+
 ARMS: tuple[str, ...] = (
     "single_agent",
     "flat_peer_guild",
@@ -42,6 +47,7 @@ class TopologyDecision:
     jev_used: bool
     fallback_reason: str | None
     features: dict[str, float]
+    economy_decision: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize decision to a JSON-compatible dictionary."""
@@ -450,6 +456,8 @@ def route_topology(
     *,
     bandit_state: LinUCBBandit | dict[str, Any] | str | Path | None = None,
     use_jev: bool = False,
+    use_economy: bool = False,
+    economy: RoutingEconomy | None = None,
 ) -> TopologyDecision:
     """Route a task specification to an optimal agent topology."""
     task = _task_to_dict(task_spec)
@@ -521,6 +529,16 @@ def route_topology(
     margin = max(0.0, modulated_scores[best_arm] - second_score)
     confidence = round(1.0 / (1.0 + math.exp(-3.0 * margin)), 6)
 
+    economy_decision: dict[str, Any] | None = None
+    if use_economy or economy is not None:
+        if economy is not None:
+            active_economy = economy
+        elif RoutingEconomy is not None:
+            active_economy = RoutingEconomy()
+        else:
+            raise ImportError("fractalpus.routing_economy is required when use_economy=True")
+        economy_decision = active_economy.select_arm(task).to_dict()
+
     return TopologyDecision(
         topology=best_arm,
         arm_id=best_arm,
@@ -531,6 +549,7 @@ def route_topology(
         jev_used=jev_used,
         fallback_reason=fallback_reason,
         features=features,
+        economy_decision=economy_decision,
     )
 
 
@@ -637,6 +656,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to a JSON file containing task_spec",
     )
     parser.add_argument("--use-jev", action="store_true", help="Attempt Jev System-1 feature extraction")
+    parser.add_argument("--economy", action="store_true", help="Enable RoutingEconomy arm selection")
+    parser.add_argument("--budget", type=float, default=None, help="Total budget for RoutingEconomy (implies --economy)")
     parser.add_argument("--state-path", type=str, default=None, help="Path to bandit JSON state")
     args = parser.parse_args(argv)
 
@@ -666,10 +687,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error parsing task JSON: {exc}", file=sys.stderr)
         return 1
 
+    use_economy = bool(args.economy or (args.budget is not None))
+    economy: Any = None
+    if use_economy:
+        if RoutingEconomy is None:
+            print("Error: fractalpus.routing_economy is not available.", file=sys.stderr)
+            return 1
+        economy = RoutingEconomy(total_budget=args.budget) if args.budget is not None else RoutingEconomy()
+
     decision = route_topology(
         task,
         bandit_state=args.state_path,
         use_jev=args.use_jev,
+        use_economy=use_economy,
+        economy=economy,
     )
     print(json.dumps(decision.to_dict(), indent=2))
     return 0

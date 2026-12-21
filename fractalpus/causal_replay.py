@@ -15,7 +15,7 @@ import math
 import random
 import re
 import sys
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 try:
     from fractalpus.rsi.telemetry_miner import TelemetryMiner as _TelemetryMiner
@@ -600,6 +600,138 @@ class DoublyRobustOPE:
             clipping_rate=clipping_rate,
             reason=reason,
         )
+
+
+def _normalize_routing_trace(item: LoggedTrace | Mapping[str, Any]) -> LoggedTrace:
+    """Bridge LoggedTrace or .ops/routing_ledger.jsonl dict records into LoggedTrace."""
+    if isinstance(item, LoggedTrace):
+        return item
+    if "action" in item and "propensity" in item and "reward" in item:
+        return LoggedTrace.from_any(item)
+
+    ctx = item.get("context")
+    if not isinstance(ctx, Mapping):
+        ctx = item.get("features") if isinstance(item.get("features"), Mapping) else {}
+    action = str(
+        item.get("action")
+        or item.get("model")
+        or item.get("routed_model")
+        or item.get("selected_model")
+        or item.get("tier")
+        or ""
+    )
+    prop_raw = item.get("propensity", item.get("p_log", item.get("prob", 0.0)))
+    reward_raw = item.get("reward", item.get("utility", item.get("outcome", 0.0)))
+    if isinstance(reward_raw, bool):
+        reward_raw = 1.0 if reward_raw else 0.0
+    mu_raw = item.get("outcome_pred", item.get("mu_hat", item.get("q_hat")))
+    return LoggedTrace(
+        trace_id=str(item.get("trace_id") or item.get("task_id") or ""),
+        context=dict(ctx),
+        action=action,
+        propensity=float(prop_raw),
+        reward=float(reward_raw),
+        outcome_pred=float(mu_raw) if mu_raw is not None else None,
+        metadata=dict(item["metadata"]) if isinstance(item.get("metadata"), Mapping) else None,
+    )
+
+
+def evaluate_routing_policy_dr_ope(
+    traces: Iterable[LoggedTrace | Mapping[str, Any]],
+    target_policy: Mapping[str, str] | Callable[[dict[str, Any]], str],
+    *,
+    baseline_value: float = 0.0,
+    min_ess: float = 20.0,
+    clip_min: float = 0.05,
+    clip_max: float = 20.0,
+    alpha: float = 0.05,
+    switch_tau: float | None = None,
+) -> OPEResult:
+    """Evaluate a routing policy using Doubly-Robust OPE with optional Switch-DR and empirical-Bernstein CI."""
+    norm_traces = [_normalize_routing_trace(t) for t in traces]
+    n = len(norm_traces)
+    if n == 0:
+        return OPEResult(
+            ips=0.0,
+            snips=0.0,
+            dm=0.0,
+            dr=0.0,
+            ess=0.0,
+            ci_low=0.0,
+            ci_high=0.0,
+            standard_error=0.0,
+            verdict="INCONCLUSIVE",
+            n_traces=0,
+            clipping_rate=0.0,
+            reason="no_traces",
+        )
+
+    weights, rewards, mu_target, dr_terms, clipped_count = DoublyRobustOPE._compute_dr_components(
+        norm_traces,
+        target_policy,
+        clip_min=clip_min,
+        clip_max=clip_max,
+    )
+
+    if switch_tau is not None:
+        tau = float(switch_tau)
+        for i in range(n):
+            if weights[i] > tau:
+                weights[i] = 0.0
+                dr_terms[i] = mu_target[i]
+
+    sum_w = sum(weights)
+    sum_w_sq = sum(w * w for w in weights)
+    ips = sum(w * r for w, r in zip(weights, rewards)) / n
+    snips = (sum(w * r for w, r in zip(weights, rewards)) / sum_w) if sum_w > 0.0 else 0.0
+    dm = sum(mu_target) / n
+    dr = sum(dr_terms) / n
+    ess = (sum_w * sum_w / sum_w_sq) if sum_w_sq > 0.0 else 0.0
+    clipping_rate = clipped_count / n
+
+    var = sum((x - dr) ** 2 for x in dr_terms) / max(1, n - 1)
+    standard_error = math.sqrt(var / n)
+    value_range = max(1.0, max(dr_terms) - min(dr_terms))
+    log_term = math.log(max(2.0, 2.0 / max(1e-9, alpha)))
+    half_width = math.sqrt(2.0 * var * log_term / n) + (
+        7.0 * value_range * log_term
+    ) / (3.0 * max(1, n - 1))
+    ci_low = dr - half_width
+    ci_high = dr + half_width
+
+    if sum_w <= 0.0:
+        verdict = "INCONCLUSIVE"
+        reason = "weights_collapsed"
+    elif ess < min_ess:
+        verdict = "INCONCLUSIVE"
+        reason = f"ess_below_min ({ess:.2f} < {min_ess:.2f})"
+    elif clipping_rate > 0.25:
+        verdict = "INCONCLUSIVE"
+        reason = f"excessive_clipping ({clipping_rate:.2%} > 25.00%)"
+    elif ci_low > baseline_value:
+        verdict = "CONFIRMED"
+        reason = "ci_above_baseline"
+    elif ci_high < baseline_value:
+        verdict = "REJECTED"
+        reason = "ci_below_baseline"
+    else:
+        verdict = "INCONCLUSIVE"
+        reason = "ci_straddles_baseline"
+
+    return OPEResult(
+        ips=ips,
+        snips=snips,
+        dm=dm,
+        dr=dr,
+        ess=ess,
+        ci_low=ci_low,
+        ci_high=ci_high,
+        standard_error=standard_error,
+        verdict=verdict,
+        n_traces=n,
+        clipping_rate=clipping_rate,
+        reason=reason,
+    )
 
 
 @dataclass(frozen=True)

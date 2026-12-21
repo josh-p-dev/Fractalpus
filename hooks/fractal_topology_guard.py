@@ -3122,6 +3122,100 @@ def _deny_response(reason: str, harness: str) -> dict[str, Any]:
     }
 
 
+_SAFE_TEARDOWN_SEGMENT_RE = re.compile(
+    r"^\s*(?:vastai\s+(?:stop|show)\b|scp\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_safe_teardown_cmd(cmd_text: str) -> bool:
+    """Return True iff every non-empty shell segment is a safe-teardown command.
+
+    Allowed safe-teardown commands: ``vastai stop ...``, ``vastai show ...``, ``scp ...``.
+    Rejects chained destructive/non-teardown commands.
+    """
+    if not cmd_text or not cmd_text.strip():
+        return False
+    segments = [seg.strip() for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text) if seg.strip()]
+    if not segments:
+        return False
+    return all(_SAFE_TEARDOWN_SEGMENT_RE.match(seg) for seg in segments)
+
+
+def _find_active_ops_leases(ws_root: Path | None) -> list[dict[str, Any]]:
+    """Return active, non-expired ops leases under ``<ws_root>/.ops/leases/*.json``."""
+    if ws_root is None:
+        return []
+    try:
+        ops_lease = _load_script_module("ops_lease")
+        return list(ops_lease.find_active_leases(ws_root))
+    except Exception:
+        return []
+
+
+def _record_lease_escalation(
+    ws_root: Path | None,
+    payload: dict[str, Any],
+    *,
+    level: str,
+    reason: str,
+    active_leases: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Append a structured parent auto-escalation event when a hard block hits an active lease."""
+    if ws_root is None or not active_leases:
+        return None
+    cid = str(
+        payload.get("conversationId")
+        or payload.get("session_id")
+        or payload.get("sessionId")
+        or ""
+    ).strip()
+    event: dict[str, Any] = {
+        "event": "lease_hard_block_escalation",
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "conversation_id": cid,
+        "level": level,
+        "reason": reason,
+        "active_lease_ids": [str(item.get("lease_id") or "") for item in active_leases],
+        "target_boxes": [str(item.get("target_box") or "") for item in active_leases],
+        "owner_cids": [str(item.get("owner_cid") or "") for item in active_leases],
+    }
+    esc_path = ws_root / ".ops" / "leases" / "escalations.jsonl"
+    try:
+        esc_path.parent.mkdir(parents=True, exist_ok=True)
+        with esc_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event) + "\n")
+    except OSError:
+        return None
+    return event
+
+
+def _deny_with_lease_escalation(
+    reason: str,
+    harness: str,
+    *,
+    ws_root: Path | None,
+    payload: dict[str, Any],
+    level: str,
+    active_leases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Return a deny response, recording parent auto-escalation if active leases exist."""
+    if active_leases:
+        _record_lease_escalation(
+            ws_root,
+            payload,
+            level=level,
+            reason=reason,
+            active_leases=active_leases,
+        )
+        ids = ", ".join(str(item.get("lease_id") or "?") for item in active_leases)
+        reason = (
+            f"{reason}\n[LEASE AUTO-ESCALATION] Active lease(s) detected ({ids}); "
+            "parent escalation recorded in .ops/leases/escalations.jsonl."
+        )
+    return _deny_response(reason, harness)
+
+
 def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Route `PreToolUse` and `PreInvocation` hook payloads."""
     ws_root = _resolve_workspace_root(payload)
@@ -3141,6 +3235,9 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if tool_name is not None:
         if _is_command_tool(tool_name):
             cmd_text = _extract_command_text(args)
+            active_leases = _find_active_ops_leases(ws_root)
+            if active_leases and _is_safe_teardown_cmd(cmd_text):
+                return _allow_response(harness)
             tier_block = _detect_illegal_tier_launch(
                 level,
                 cmd_text,
@@ -3148,7 +3245,14 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             )
             if tier_block is not None:
                 _tier_code, tier_reason = tier_block
-                return _deny_response(tier_reason, harness)
+                return _deny_with_lease_escalation(
+                    tier_reason,
+                    harness,
+                    ws_root=ws_root,
+                    payload=payload,
+                    level=level,
+                    active_leases=active_leases,
+                )
 
             allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
             allowed_dirs = _resolve_allowed_coordinator_dirs(payload, ws_root)
@@ -3166,9 +3270,13 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     allowed_dirs=allowed_dirs,
                 )
                 if bad_write is not None:
-                    return _deny_response(
+                    return _deny_with_lease_escalation(
                         build_guard_message(level, "direct_edit", bad_write, topo),
                         harness,
+                        ws_root=ws_root,
+                        payload=payload,
+                        level=level,
+                        active_leases=active_leases,
                     )
 
             anti_serial_msg = ""
@@ -3250,7 +3358,14 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
                     _, (unbranched_deny, anti_serial_msg) = _modify_l2_state(payload, _update_cmd_state)
                 if unbranched_deny is not None:
-                    return _deny_response(unbranched_deny, harness)
+                    return _deny_with_lease_escalation(
+                        unbranched_deny,
+                        harness,
+                        ws_root=ws_root,
+                        payload=payload,
+                        level=level,
+                        active_leases=active_leases,
+                    )
 
             if level == "L0":
                 sid = str(
@@ -3267,7 +3382,14 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 )
                 ops_dec = l0_ops_guard_decision(cmd_text, session_id=sid, state_path=ops_state_path)
                 if ops_dec["block"]:
-                    return _deny_response(ops_dec["message"], harness)
+                    return _deny_with_lease_escalation(
+                        ops_dec["message"],
+                        harness,
+                        ws_root=ws_root,
+                        payload=payload,
+                        level=level,
+                        active_leases=active_leases,
+                    )
                 if ops_dec["message"]:
                     return {
                         "injectSteps": [{"systemMessage": {"systemMessage": ops_dec["message"]}}],
@@ -3288,7 +3410,14 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 )
                 l1_dec = l1_execution_guard_decision(cmd_text, session_id=sid, state_path=l1_state_path)
                 if l1_dec["block"]:
-                    return _deny_response(l1_dec["message"], harness)
+                    return _deny_with_lease_escalation(
+                        l1_dec["message"],
+                        harness,
+                        ws_root=ws_root,
+                        payload=payload,
+                        level=level,
+                        active_leases=active_leases,
+                    )
                 if l1_dec["message"]:
                     return {
                         "injectSteps": [{"systemMessage": {"systemMessage": l1_dec["message"]}}],

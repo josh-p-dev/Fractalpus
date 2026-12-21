@@ -3255,6 +3255,53 @@ def format_vitals_banner(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _escape_md_cell(value: Any) -> str:
+    """Escape a value for safe single-line embedding in a Markdown table cell."""
+    text = " ".join(str(value or "").splitlines()).strip()
+    return text.replace("|", "\\|")
+
+
+def format_vitals_markdown(report: Mapping[str, Any]) -> str:
+    """Render a deterministic, single-screen Markdown vitals dashboard table."""
+    status = str(report.get("status", "ok")).strip().upper() or "OK"
+    health_state = str(report.get("health_state", "unknown")).strip() or "unknown"
+    raw_alarms = report.get("alarms")
+    alarms = [a for a in raw_alarms if isinstance(a, Mapping)] if isinstance(raw_alarms, list) else []
+
+    lines = [
+        "## Meta-RSI Vitals",
+        "",
+        "| Metric | Value |",
+        "| :--- | :--- |",
+        f"| Status | `{_escape_md_cell(status)}` |",
+        f"| Health State | `{_escape_md_cell(health_state)}` |",
+        f"| Active Alarms | `{len(alarms)}` |",
+    ]
+    if report.get("elapsed_ms") is not None:
+        lines.append(f"| Elapsed | `{_escape_md_cell(report.get('elapsed_ms'))} ms` |")
+
+    lines.append("")
+    if not alarms:
+        lines.append("No active alarms.")
+        return "\n".join(lines)
+
+    lines.extend(
+        [
+            "| Severity | Code | Detail | Remediation |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+    )
+    for item in alarms:
+        code = str(item.get("code", "ALARM")).strip() or "ALARM"
+        severity = str(item.get("severity", "warning")).strip().upper() or "WARNING"
+        detail = _escape_md_cell(item.get("detail", ""))
+        hint = _escape_md_cell(item.get("remediation") or get_remediation_hint(code) or "-")
+        lines.append(
+            f"| `{_escape_md_cell(severity)}` | `{_escape_md_cell(code)}` | {detail} | {hint} |"
+        )
+    return "\n".join(lines)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="org_vitals.py",
@@ -3274,6 +3321,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="Emit the full structured JSON report to stdout.",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json", "markdown"),
+        default=None,
+        help="Output format (text, json, or markdown). Defaults to text (or json if --json is set).",
     )
     parser.add_argument(
         "--repo-root",
@@ -3304,8 +3357,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         fast_local_only=False,
     )
 
-    if args.json:
+    output_format = "json" if args.json else (args.format or "text")
+    if output_format == "json":
         print(json.dumps(report, indent=2, sort_keys=True))
+    elif output_format == "markdown":
+        print(format_vitals_markdown(report))
     else:
         banner = format_vitals_banner(report)
         if banner:

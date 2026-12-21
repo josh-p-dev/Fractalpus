@@ -92,7 +92,7 @@ sp_override = sys.argv[2] if len(sys.argv) > 2 else ""
 norm_repo = repo_root.replace("\\\\", "/").rstrip("/").lower()
 sys.path = [p for p in sys.path if p != "" and p.replace("\\\\", "/").rstrip("/").lower() != norm_repo]
 if sp_override:
-    sys.path.insert(0, sp_override)
+    sys.path = [sp_override, *sys.path]
 out = {
     "fractalpus_file": None,
     "fractalpus_path": [],

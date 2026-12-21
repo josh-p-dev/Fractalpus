@@ -194,3 +194,60 @@ def test_no_sys_path_mutation():
     source = MODULE_PATH.read_text(encoding="utf-8")
     assert "sys.path.insert" not in source
     assert "sys.path.append" not in source
+
+
+def test_wait_for_dom_ready_before_capsule_eval():
+    import asyncio
+
+    mod = _load_module()
+
+    class _FakeMgr:
+        def __init__(self):
+            self.calls = []
+            self.states = [
+                {"readyState": "complete", "href": "about:blank"},
+                {"readyState": "loading", "href": "https://example.com/page"},
+                {"readyState": "interactive", "href": "https://example.com/page"},
+                {"readyState": "complete", "href": "https://example.com/page"},
+            ]
+
+        async def send_command(self, session_id, method, params, timeout=15.0):
+            self.calls.append((method, params))
+            if method == "Runtime.evaluate" and params.get("expression") == mod._DOM_READY_JS:
+                state = self.states.pop(0)
+                return {"result": {"result": {"type": "object", "value": state}}}
+            if method == "Runtime.evaluate":
+                return {
+                    "result": {
+                        "result": {
+                            "type": "object",
+                            "value": {
+                                "title": "Loaded Page",
+                                "headings": ["H1"],
+                                "text_blocks": ["body"],
+                                "code_blocks": [],
+                                "links": [],
+                                "console_errors": [],
+                            },
+                        }
+                    }
+                }
+            return {"result": {}}
+
+    mgr = _FakeMgr()
+    capsule = asyncio.run(
+        mod._scout_single_tab(
+            mgr,
+            "sid-1",
+            "https://example.com/page",
+            timeout_s=5.0,
+            is_mock=False,
+        )
+    )
+
+    assert capsule["error"] is None
+    assert capsule["title"] == "Loaded Page"
+    assert mgr.states == []
+    eval_exprs = [p["expression"] for m, p in mgr.calls if m == "Runtime.evaluate"]
+    assert eval_exprs[-1] == mod._CAPSULE_JS
+    assert eval_exprs[:-1] == [mod._DOM_READY_JS] * 4

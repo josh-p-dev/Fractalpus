@@ -2311,7 +2311,7 @@ def cmd_watch(
             )
         )
         state_by_cid: dict[str, str] = {}
-        if pending_cids:
+        if pending_cids and args.wake_mode != "any":
             for res in parallel_map_rpc(pending_cids, state_fn):
                 state_by_cid[res.item] = (
                     res.value if res.ok and res.value is not None else "UNKNOWN"

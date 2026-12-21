@@ -1,6 +1,6 @@
 # Jev System-1 Gates
 
-This guide describes the Fractalpus System-1 gates implemented in [jev_gates.py](file:///scripts/jev_gates.py) and backed by [jev_adapter.py](file:///scripts/jev_adapter.py).
+This guide describes the Fractalpus System-1 gates implemented in [jev_gates.py](../scripts/jev_gates.py) and backed by [jev_adapter.py](../scripts/jev_adapter.py).
 
 ## Canonical Adapter & Integration
 

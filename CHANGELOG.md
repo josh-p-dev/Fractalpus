@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.0] - 2026-12-21
+
+Minor release shipping `_sibling_loader` migration completion and inline bootstrap hardening, `borax_stub_audit` loader adoption, and `cul`/`culd` `ActionChannelRouter` + `SW_SHOWNOACTIVATE` performance/smoke improvements across Waves 91–96.
+
+### Fixed
+- **Inline `_sibling_loader` Bootstrap Hardening (`#1189`, `#1194`, `a8d72c1`):** Hardened inline `_sibling_loader` bootstrap with cache reuse and rollback across scripts.
+- **Visible Multi-HWND Foreground Steal Fix (`#1191`, `#1197`, `8e78fdf`):** Fixed `SW_SHOWNOACTIVATE` foreground steal and lifted visible multi-HWND benchmark throughput to 5.5 kHz.
+
+### Added
+- **`ActionChannelRouter` & `PostMessageW` Protocol (`#1158`/`#1167` `c6c944e`, `#1169`/`#1174` `a5bfc07`, `#1179`/`#1186` `8d9491a`):** Added `ActionChannelRouter` with foreground-steal gating, public API routing tests, and `culd` `PostMessageW` (`BM_CLICK`/`WM_CHAR`) protocol support.
+- **`culd` & Visible-Window Smoke/Benchmark Coverage (`#1192`/`#1196` `c65a1e6`, `#1180`/`#1187` `c9beba0`, `#1170`/`#1175` `c9fb52c`):** Added `ActionChannelRouter` E2E smoke test, concurrent visible `SW_SHOWNOACTIVATE` 4/8 HWND benchmark, and `PostMessageW` vs UIA probe.
+
+### Changed
+- **`_sibling_loader` Adoption Complete (Scripts & Tests):** Migrated `borax_stub_audit`, `baseline_scorer`, `behavioral_crosscheck`, `blind_excerpt`, `check_public_hygiene` (`#1149`/`#1156` `616e850`), `fact_card`, `gear_shifting`, `jev_adapter`, `memory_rollup`, `mutation_check` (`#1150`/`#1154` `91a0fef`), `rolling_ledger`, `rsi_lesson_registry`, `upgrade_lock`, `worktree_gc`, `org_vitals` (`#1151`/`#1157` `c39bf08`), `config_loader` and summary tests (`#1161`/`#1164` `1e2c0c5`, `#1162`/`#1172` `1fccefe`), guard tests (`#1163`/`#1165` `59aad89`), and rsi/dogfood/wave/v2 test suites (`#1176`/`#1183` `5b7ce0b`, `#1177`/`#1184` `10e4e91`, `#1178`/`#1185` `64353e9`).
+- **Honesty Ladder Receipts:** Refreshed Honesty Ladder docs with Wave 8 (`#1181`/`#1182` `ebf53c7`), Wave 9 (`#1193`/`#1195` `768c8af`), and Wave 10 (`#1200`/`#1201` `58c1025`) receipts.
+- **Version Bump:** Bumped package and plugin version from `2.10.1` to `2.11.0`.
+
 ## [2.10.1] - 2026-12-21
 
 Patch release shipping the `#931` hook fix for snake_case `conversation_id` in `hooks/fractal_topology_guard.py` and compact `--summary` CLI ergonomics across Waves 55–61.

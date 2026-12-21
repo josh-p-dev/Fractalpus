@@ -159,25 +159,7 @@ def _atomic_write_text(path: pathlib.Path, content: str) -> None:
 
 
 def _atomic_write_json(path: pathlib.Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(obj, indent=2) + "\n")
-        for attempt in range(5):
-            try:
-                os.replace(tmp, str(path))
-                break
-            except PermissionError:
-                if attempt >= 4:
-                    raise
-                time.sleep(0.02 * (attempt + 1))
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    _atomic_write_text(path, json.dumps(obj, indent=2) + "\n")
 
 
 def _append_jsonl_line(path: pathlib.Path, obj: dict[str, Any]) -> None:

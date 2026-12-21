@@ -39,7 +39,7 @@ fractalpus upgrade --all-repos
 - `L3` (Mode A Leads): `swarm:subagent`, `models.l3` / `models.l3_subagent`, `max_subagents_per_l3: 4`, label `level:L3`. Mandatory read-only verifier separation (`verifier` / `skeptic`).
 - `L4+`: Rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`.
 
-## 33 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 34 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 - `fractalpus blackboard`: `[--state-dir <dir>] [--json]` — inspect `StigmergicBlackboard` and `CausalGraveyard` state
 
@@ -60,6 +60,7 @@ fractalpus upgrade --all-repos
 - `fractalpus profile`: `[--ledger <path>] [--json]` — inspect cognitive trace profiler ledger and spend summaries
 - `fractalpus script`: `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` — record, compile, run, list, inspect, heal, rollback, and stat SmartScripts
 - `fractalpus status`: report version `1.11.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
+- `fractalpus team`: `join`, `lease`, `renew`, `release`, `status`, `branch` — multi-human co-swarm coordination via GitHub-native TTL leases, monotonic fencing tokens, `.ops/fractalpus.local.json` gitignore firewall, and `swarm/<handle>/<slug>` branches (see `docs/W23E_MULTI_HUMAN_COSWARM.md`)
 - `fractalpus tablets`: `[--registry-dir <dir>] [--json]` — inspect `FederatedRegistry` tablets and bundle hygiene
 - `fractalpus top`: live supervisor and org-bus dashboard backed by `org_bus_supervisor.py`
 - `fractalpus train`: `run --branches feature-a feature-b --crosscheck [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>]` — merge-train integration with streamed `ci_router` checks, 4-variant behavioral crosscheck (`--branches` required; defaults to `gate_p0` for 2+ branches, `advisory` otherwise), and Live Jev perception (see `docs/wave11_cli.md`)

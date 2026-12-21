@@ -9,7 +9,7 @@ Detects four mechanical alarm classes:
   4. HOOK_UNREGISTERED_IN_MANIFEST (P1)
 
 CLI:
-  python -B scripts/borax_stub_audit.py [--repo-root .] [--json] [--strict] [--fail-on-p0]
+  python -B scripts/borax_stub_audit.py [--repo-root .] [--json] [--summary] [--strict] [--fail-on-p0]
 """
 
 from __future__ import annotations
@@ -1081,6 +1081,37 @@ def _format_human_report(report: BoraxAuditReport) -> str:
     return "\n".join(lines)
 
 
+def _format_summary_report(report: BoraxAuditReport) -> str:
+    s = report.summary
+    lines = [
+        f"Borax Stub Audit Summary ({report.repo_name}, schema v{report.schema_version})",
+        (
+            f"Modules: {s['total_modules']} "
+            f"(WIRED_LIVE={s['wired_live']}, "
+            f"PARTIALLY_WIRED_STUB={s['partially_wired_stub']}, "
+            f"DEAD_SHELFWARE={s['dead_shelfware']})"
+        ),
+        (
+            f"Alarms: {s['total_alarms']} "
+            f"(P0={s['p0_count']}, P1={s['p1_count']})"
+        ),
+    ]
+    by_class = s.get("alarms_by_class") or {}
+    if by_class:
+        lines.append("Categories:")
+        for cls_name in sorted(by_class):
+            lines.append(f"  {cls_name}: {by_class[cls_name]}")
+        by_path: dict[str, int] = {}
+        for a in report.alarms:
+            by_path[a.path] = by_path.get(a.path, 0) + 1
+        lines.append(f"Affected files ({len(by_path)}):")
+        for path in sorted(by_path):
+            lines.append(f"  {path}: {by_path[path]}")
+    else:
+        lines.append("Categories: none")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Borax anti-stub and compounding-engine wiring audit."
@@ -1094,6 +1125,11 @@ def main(argv: list[str] | None = None) -> int:
         "--json",
         action="store_true",
         help="Emit the full report as JSON.",
+    )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit a compact summary with counts per category, skipping clean files.",
     )
     parser.add_argument(
         "--strict",
@@ -1114,6 +1150,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.json:
         print(report.to_json())
+    elif args.summary:
+        print(_format_summary_report(report))
     else:
         print(_format_human_report(report))
 

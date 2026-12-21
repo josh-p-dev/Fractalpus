@@ -89,6 +89,63 @@ def format_idle_stall_alert(slot: str, cid: str, idle_seconds: float, stall_seco
     )
 
 
+def format_supervisor_summary(payload: Mapping[str, Any], *, command: str = "") -> str:
+    """Format a compact single-line summary for org_bus_supervisor payloads."""
+    cmd = str(command or payload.get("action") or "").strip().lower()
+    if cmd == "prune-cards" or "pruned_count" in payload:
+        parts = [
+            f"pruned={payload.get('pruned_count', 0)}",
+            f"dry_run={bool(payload.get('dry_run', False))}",
+        ]
+        for key in ("scanned", "kept"):
+            if key in payload and payload.get(key) is not None:
+                parts.append(f"{key}={payload[key]}")
+        return f"org-bus-supervisor prune-cards: {' '.join(parts)}"
+
+    if (
+        cmd == "rebind"
+        or "rebound" in payload
+        or "rebound_count" in payload
+        or "new_parent_cid" in payload
+    ):
+        raw_rebound = payload.get("rebound_count")
+        if raw_rebound is None:
+            rebound_val = payload.get("rebound", 0)
+            count = len(rebound_val) if isinstance(rebound_val, (list, tuple, set)) else rebound_val
+        else:
+            count = raw_rebound
+        status = payload.get("status")
+        if status is None:
+            status = "error" if payload.get("error") else "ok"
+        parts = [
+            f"status={status}",
+            f"rebound={count}",
+            f"dry_run={bool(payload.get('dry_run', False))}",
+        ]
+        err = payload.get("error")
+        if err:
+            parts.append(f"error={str(err).replace(chr(10), ' ').strip()}")
+        return f"org-bus-supervisor rebind: {' '.join(parts)}"
+
+    label = cmd or "summary"
+    preferred_keys = ("status", "ok", "count", "events", "error")
+    parts: list[str] = []
+    seen: set[str] = set()
+    for key in preferred_keys:
+        if key in payload:
+            val = payload[key]
+            if isinstance(val, (str, int, float, bool)) or val is None:
+                parts.append(f"{key}={str(val).replace(chr(10), ' ').strip() if isinstance(val, str) else val}")
+                seen.add(key)
+    for key, val in payload.items():
+        if key in seen:
+            continue
+        if isinstance(val, (str, int, float, bool)) or val is None:
+            parts.append(f"{key}={str(val).replace(chr(10), ' ').strip() if isinstance(val, str) else val}")
+    suffix = " ".join(parts) if parts else "ok"
+    return f"org-bus-supervisor {label}: {suffix}"
+
+
 def notify_and_maybe_retire_on_done(
     *,
     cid: str,
@@ -185,6 +242,7 @@ __all__ = [
     "DEFAULT_SWARM_IDLE_GRACE",
     "ToolSignature",
     # Pure helpers
+    "format_supervisor_summary",
     "is_retired_entry",
     "build_supervisor_event",
     "stable_hash",
@@ -2081,6 +2139,7 @@ def add_watch_cli_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-replan-passes", type=int, default=3, help="OrgRuntimeBounds max_replan_passes ceiling for PivotController (default: 3)")
     parser.add_argument("--calibration-out", default="", help="Optional JSONL path for CalibrationStore raw supervisor outcome logging")
     parser.add_argument("--strict-contract", action="store_true", help="Validate repository layout directories against OrgPhysicsContract on startup")
+    parser.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
 
 
 def _default_resolve_shifts_dir(ws_hint: pathlib.Path | None) -> pathlib.Path | None:
@@ -4379,7 +4438,10 @@ def cmd_prune_cards(args: argparse.Namespace, **deps: Any) -> int:
         dry_run=bool(getattr(args, "dry_run", False)),
         **deps,
     )
-    print(json.dumps(report, indent=2), flush=True)
+    if bool(getattr(args, "summary", False)):
+        print(format_supervisor_summary(report, command="prune-cards"), flush=True)
+    else:
+        print(json.dumps(report, indent=2), flush=True)
     return 0
 
 
@@ -4777,5 +4839,8 @@ def cmd_rebind(args: argparse.Namespace, **deps: Any) -> int:
         **deps,
     )
     stream = sys.stderr if rc == 2 else sys.stdout
-    print(json.dumps(result, indent=2), file=stream, flush=True)
+    if bool(getattr(args, "summary", False)):
+        print(format_supervisor_summary(result, command="rebind"), file=stream, flush=True)
+    else:
+        print(json.dumps(result, indent=2), file=stream, flush=True)
     return rc

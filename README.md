@@ -19,11 +19,12 @@
       <p>
         <a href="#normal-ai-chat-vs-fractalpus"><strong>Why Use It</strong></a> &middot;
         <a href="#60-second-quickstart"><strong>Quickstart</strong></a> &middot;
+        <a href="#upgrading--auto-upgrading">Upgrading</a> &middot;
         <a href="#deep-tech-architecture">Architecture</a> &middot;
         <a href="#control-plane--what-shipped-in-v1110">v1.11.0 Control Plane</a> &middot;
         <a href="#grand-experiment-honesty-ladder">Honesty Ladder</a> &middot;
-        <a href="#18-command-cli-reference">CLI</a> &middot;
-        <a href="#15-bundled-skills">Skills</a>
+        <a href="#33-command-cli-reference">CLI</a> &middot;
+        <a href="#16-bundled-skills">Skills</a>
       </p>
       <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.11.0/fractalpus-1.11.0-py3-none-any.whl
 # Or track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
@@ -98,6 +99,28 @@ fractalpus status --repo /path/to/your-repo
 
 # 6. Pull upstream updates atomically & migrate fleet
 fractalpus upgrade --from-github --ref main --auto-upgrade
+```
+
+---
+
+## Upgrading & Auto-Upgrading
+
+Keep your Fractalpus CLI, plugin assets, `.ops/` state, and `AGENTS.md` synchronized in one command:
+
+```bash
+# 1-command upstream pull + plugin refresh + doctor verification
+fractalpus upgrade --from-github --ref main --auto-upgrade
+
+# Preview changes without modifying files or plugin install
+fractalpus upgrade --dry-run --json
+
+# Migrate all repositories registered in the fleet registry
+fractalpus upgrade --all-repos
+```
+
+- **Supported `upgrade` flags (`scripts/fractalpus_cli.py`):** `--repo`, `--all-repos`, `--dry-run`, `--migrate-legacy`, `--plugins-dir`, `--from-github`, `--auto-upgrade`, `--ref` (default `main`), `--mode {link,junction,symlink,copy}`, `--force`, `--json`.
+- **`SessionStart` Hook Auto-Sync (`hooks/session_start.py`):** On session start, `auto_sync_plugin_if_needed()` automatically syncs installed plugin assets from the wheel's `_plugin_root` when the wheel SemVer is newer, serialized via `<resolved_plugin>/.auto_sync.lock` (30s stale lock), and emits `[AUTO-UPGRADED PLUGIN: X -> Y]` on success. Set `FRACTALPUS_NO_AUTO_PLUGIN_SYNC=1` to opt out.
+- **Wave 21 Modules (Honesty Ladder):** `fractalpus/causal_replay.py`, `fractalpus/proof_verifier.py`, `fractalpus/autocurriculum.py`, and `fractalpus/stigmergy_compiler.py` exist as Python modules under `fractalpus/` on this branch (pending CLI mount in `l2_w21e_cli_config`).
 fractalpus upgrade --all-repos
 ```
 
@@ -273,7 +296,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 
 ---
 
-## 25-Command CLI Reference
+## 33-Command CLI Reference
 
 *(Plus the `evolve` subparser in `fractalpus/cli.py`: `propose`, `shadow-run`, `prune`, `status`.)*
 
@@ -308,13 +331,17 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `fractalpus shadow-rsi` | `[--json]` | Run shadow RSI cycle and telemetry checks |
 | `fractalpus experiment-scientist` | `--baseline <path> --candidate <path> --output <path>` | Run pre-registered, paired randomized blind evaluation with anytime-valid `SymmetricEProcess` |
 | `fractalpus topology` | `[--task-json <json>] [--use-jev] [--state-path <path>] [--self-test]` | Route tasks via Adaptive Topology Gearing Router (`AdaptOrch` + `AgentConductor` + `LinUCBBandit`) |
+| `fractalpus autocurriculum` | `[args...]` | Forwards commands to `fractalpus.autocurriculum` |
+| `fractalpus causal-replay` | `[args...]` | Forwards commands to `fractalpus.causal_replay` |
+| `fractalpus proof-verify` | `[args...]` | Forwards commands to `fractalpus.proof_verifier` |
+| `fractalpus stigmergy` | `[args...]` | Forwards commands to `fractalpus.stigmergy_compiler` |
 
 ### Self-Contained Packaging
 `fractalpus-1.10.0-py3-none-any.whl` is a zero-dependency wheel bundling `_plugin_root/` and `share/fractalpus/` (including `share/fractalpus/assets/logo.svg`).
 
 ---
 
-## 15 Bundled Skills
+## 16 Bundled Skills
 
 | Skill | Purpose |
 | :--- | :--- |
@@ -333,6 +360,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `/research-plan` | 2-Phase cheap-scout to falsifiable disjoint `plan.md` protocol |
 | `/rsi-loop` | Closed-loop operational RSI (`Observe -> Diagnose -> Patch -> Verify`) across waves |
 | `/shift-handoff` | Green/Yellow/Red staleness rubric + lossless `SHIFT_HANDOFF.md`/`.json` handshake |
+| `/upgrade` | Guided plugin, `.ops/`, `AGENTS.md`, and fleet upgrade workflow (`skills/upgrade/SKILL.md`) |
 
 ---
 

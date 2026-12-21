@@ -18,12 +18,15 @@ SEEDS = tuple(range(1000, 1025))
 
 
 def _load_module(name: str, path: Path) -> Any:
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+    helper_path = REPO_ROOT / "scripts" / "_sibling_loader.py"
+    helper_mod = sys.modules.get("_sibling_loader")
+    if helper_mod is None:
+        helper_spec = importlib.util.spec_from_file_location("_sibling_loader", helper_path)
+        assert helper_spec is not None and helper_spec.loader is not None
+        helper_mod = importlib.util.module_from_spec(helper_spec)
+        sys.modules["_sibling_loader"] = helper_mod
+        helper_spec.loader.exec_module(helper_mod)
+    return helper_mod.load_sibling_module(path.stem, base_dir=path.parent, cache_name=name)
 
 
 @pytest.fixture(scope="module")

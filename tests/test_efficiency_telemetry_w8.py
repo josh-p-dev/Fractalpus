@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -12,11 +13,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def _load_module(name: str, rel_path: str):
     path = REPO_ROOT / rel_path
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    helper_path = REPO_ROOT / "scripts" / "_sibling_loader.py"
+    helper_mod = sys.modules.get("_sibling_loader")
+    if helper_mod is None:
+        helper_spec = importlib.util.spec_from_file_location("_sibling_loader", helper_path)
+        assert helper_spec is not None and helper_spec.loader is not None
+        helper_mod = importlib.util.module_from_spec(helper_spec)
+        sys.modules["_sibling_loader"] = helper_mod
+        helper_spec.loader.exec_module(helper_mod)
+    return helper_mod.load_sibling_module(path.stem, base_dir=path.parent, cache_name=name)
 
 
 rsi_metrics = _load_module("rsi_metrics_w8", "scripts/rsi_metrics.py")

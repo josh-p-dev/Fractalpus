@@ -3179,6 +3179,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_stack.add_argument("--branch", action="append", required=True, dest="branches", help="Branch(es) to stack speculatively.")
     p_stack.add_argument("--target-ref", default="refs/heads/speculative/next", help="Target ref to update on success.")
     p_stack.add_argument("--repo-dir", default=".", help="Git repository directory (default: .).")
+
+    p_rel = sub.add_parser("release", help="Run the full release train.")
+    p_rel.add_argument("--version", required=True, help="Release semver X.Y.Z.")
+    p_rel.add_argument("--base-ref", default="origin/main", help="Base git ref (default: origin/main).")
+    p_rel.add_argument("--dry-run", action="store_true", help="Run in dry-run mode (default).")
+    p_rel.add_argument("--execute", action="store_true", help="Execute live release actions.")
+    p_rel.add_argument("--draft-notes", action="store_true", help="Create draft release notes.")
+    p_rel.add_argument("--skip-canary", action="store_true", help="Skip cold-canary verification.")
+    p_rel.add_argument("--dist-dir", type=Path, default=None, help="Distribution output directory.")
+    p_rel.add_argument("--repo-root", type=Path, default=Path("."), help="Target git repository root (default: .).")
+    p_rel.add_argument("--json", action="store_true", help="Print JSON result to stdout.")
+
+    p_rel_cut = sub.add_parser("release-cut", help="Cut a release branch.")
+    p_rel_cut.add_argument("--version", required=True, help="Release semver X.Y.Z.")
+    p_rel_cut.add_argument("--base-ref", default="origin/main", help="Base git ref (default: origin/main).")
+    p_rel_cut.add_argument("--dry-run", action="store_true", help="Run in dry-run mode (default).")
+    p_rel_cut.add_argument("--execute", action="store_true", help="Execute live release actions.")
+    p_rel_cut.add_argument("--repo-root", type=Path, default=Path("."), help="Target git repository root (default: .).")
+    p_rel_cut.add_argument("--json", action="store_true", help="Print JSON result to stdout.")
+
+    p_rel_ver = sub.add_parser("release-verify", help="Build, attest, and verify a release.")
+    p_rel_ver.add_argument("--version", required=True, help="Release semver X.Y.Z.")
+    p_rel_ver.add_argument("--base-ref", default="origin/main", help="Base git ref (default: origin/main).")
+    p_rel_ver.add_argument("--dry-run", action="store_true", help="Run in dry-run mode (default).")
+    p_rel_ver.add_argument("--execute", action="store_true", help="Execute live release actions.")
+    p_rel_ver.add_argument("--draft-notes", action="store_true", help="Create draft release notes.")
+    p_rel_ver.add_argument("--skip-canary", action="store_true", help="Skip cold-canary verification.")
+    p_rel_ver.add_argument("--dist-dir", type=Path, default=None, help="Distribution output directory.")
+    p_rel_ver.add_argument("--repo-root", type=Path, default=Path("."), help="Target git repository root (default: .).")
+    p_rel_ver.add_argument("--json", action="store_true", help="Print JSON result to stdout.")
+
+    p_rel_pub = sub.add_parser("release-publish", help="Publish a release tag.")
+    p_rel_pub.add_argument("--version", required=True, help="Release semver X.Y.Z.")
+    p_rel_pub.add_argument("--base-ref", default="origin/main", help="Base git ref (default: origin/main).")
+    p_rel_pub.add_argument("--dry-run", action="store_true", help="Run in dry-run mode (default).")
+    p_rel_pub.add_argument("--execute", action="store_true", help="Execute live release actions.")
+    p_rel_pub.add_argument("--dist-dir", type=Path, default=None, help="Distribution output directory.")
+    p_rel_pub.add_argument("--repo-root", type=Path, default=Path("."), help="Target git repository root (default: .).")
+    p_rel_pub.add_argument("--json", action="store_true", help="Print JSON result to stdout.")
     return parser
 
 
@@ -3248,6 +3287,55 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2), flush=True)
         return 0 if res.get("ok") else 1
+
+    if args.command in ("release", "release-cut", "release-verify", "release-publish"):
+        ta = _load_train_autopilot()
+        dry_run = True if args.dry_run else (not args.execute)
+        if args.command == "release":
+            res = ta.release_run(
+                args.version,
+                base_ref=args.base_ref,
+                repo_root=args.repo_root,
+                dist_dir=args.dist_dir,
+                dry_run=dry_run,
+                draft_notes=args.draft_notes,
+                skip_canary=args.skip_canary,
+                json_output=args.json,
+            )
+        elif args.command == "release-cut":
+            res = ta.release_cut(
+                args.version,
+                base_ref=args.base_ref,
+                repo_root=args.repo_root,
+                dry_run=dry_run,
+            )
+        elif args.command == "release-verify":
+            res = ta.release_verify(
+                args.version,
+                base_ref=args.base_ref,
+                repo_root=args.repo_root,
+                dist_dir=args.dist_dir,
+                dry_run=dry_run,
+                draft_notes=args.draft_notes,
+                skip_canary=args.skip_canary,
+            )
+        else:
+            res = ta.release_publish(
+                args.version,
+                base_ref=args.base_ref,
+                repo_root=args.repo_root,
+                dist_dir=args.dist_dir,
+                dry_run=dry_run,
+            )
+        if args.json:
+            print(json.dumps(res.to_dict(), indent=2), flush=True)
+        else:
+            status = "OK" if res.ok else "FAILED"
+            summary = f"[{args.command}] {status} version={res.version} tag={res.tag} state={res.state}"
+            if res.error:
+                summary += f" error={res.error}"
+            print(summary, flush=True)
+        return 0 if res.ok else 1
 
     return 2
 

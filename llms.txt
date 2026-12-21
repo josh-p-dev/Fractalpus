@@ -1,4 +1,4 @@
-# Fractalpus (`1.11.0`)
+# Fractalpus (`1.12.0`)
 
 > **Stop babysitting one rambling AI chat.** Fractalpus turns any repo into a self-organizing coding team with clear ownership, automatic context recovery, built-in safety rails, and real PR receipts — so vibe coders and coding agents ship bigger changes without stepping on each other's files.
 >
@@ -7,8 +7,8 @@
 ## Quickstart (Native `fractalpus` CLI)
 
 ```bash
-# Pinned v1.11.0 release wheel (recommended one-liner)
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.11.0/fractalpus-1.11.0-py3-none-any.whl
+# Pinned v1.12.0 release wheel (recommended one-liner)
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.12.0/fractalpus-1.12.0-py3-none-any.whl
 # Or track main directly:
 # pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -39,12 +39,13 @@ fractalpus upgrade --all-repos
 - `L3` (Mode A Leads): `swarm:subagent`, `models.l3` / `models.l3_subagent`, `max_subagents_per_l3: 4`, label `level:L3`. Mandatory read-only verifier separation (`verifier` / `skeptic`).
 - `L4+`: Rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`.
 
-## 34 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 36 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
 
 - `fractalpus blackboard`: `[--state-dir <dir>] [--json]` — inspect `StigmergicBlackboard` and `CausalGraveyard` state
 
 - `fractalpus board`: `bootstrap` (`bootstrap-labels`), `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan`
 - `fractalpus bus`: `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` (forwards verbatim to `org_bus`)
+- `fractalpus ci-local`: run local CI verification gates (`--repo`, `--json`)
 - `fractalpus crosscheck`: `--base <sha> --a <sha> --b <sha>` — 4-variant behavioral crosscheck backed by `behavioral_crosscheck` (exits `0` `no_interaction_in_probes`, `1` `interaction_found`/`branch_already_broken`, `2` invalid args, `3` `inconclusive_merge_conflict`/`inconclusive_env_error`)
 - `fractalpus cul`: `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `find --image <path> --query <text>`, `replay`, `auth`, `kill-switch {engage|status|clear}` — fail-closed Computer Use Layer wrapper (safety hook + optional Rust `cul_cli` binary) with atomic kill-switch and `.ops/cul_outcomes.jsonl` telemetry (see `skills/cul/SKILL.md`)
 - `fractalpus doctor`: validate config, `git`, `gh`, `hooks.json`, core scripts, `.ops/` state (`--repo`, `--json`)
@@ -56,10 +57,11 @@ fractalpus upgrade --all-repos
 - `fractalpus jit`: `[--trials <n>] [--json]` — run Trace JIT stack-descent ablation and guard checks
 - `fractalpus metrics`: Swarm RSI metrics & depth/verifier telemetry (`--ops-dir`, `--json`, `--markdown`, `--out`; HTML cockpit via `rsi_metrics.py --format html`)
 - `fractalpus models`: `set` (`--l0`..`--l3-subagent`, `--worker`, `--ban`), `show`
+- `fractalpus oss-shield`: run OSS hygiene and zero-leakage shield checks (`--repo`, `--json`)
 - `fractalpus preset`: list/apply `balanced`, `frontier-heavy`, `budget-fast` (`--list`, `--repo`, `--config`)
 - `fractalpus profile`: `[--ledger <path>] [--json]` — inspect cognitive trace profiler ledger and spend summaries
 - `fractalpus script`: `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` — record, compile, run, list, inspect, heal, rollback, and stat SmartScripts
-- `fractalpus status`: report version `1.11.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
+- `fractalpus status`: report version `1.12.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
 - `fractalpus team`: `join`, `lease`, `renew`, `release`, `status`, `branch` — multi-human co-swarm coordination via GitHub-native TTL leases, monotonic fencing tokens, `.ops/fractalpus.local.json` gitignore firewall, and `swarm/<handle>/<slug>` branches (see `docs/W23E_MULTI_HUMAN_COSWARM.md`)
 - `fractalpus tablets`: `[--registry-dir <dir>] [--json]` — inspect `FederatedRegistry` tablets and bundle hygiene
 - `fractalpus top`: live supervisor and org-bus dashboard backed by `org_bus_supervisor.py`
@@ -103,6 +105,7 @@ Friction is a gift. Hone autonomic reflex. Improve through the work. Channel the
 
 ## Control Plane & Release Evolution (`fractalpus.config.json`)
 
+- **Shipped in `1.12.0`:** Wave 21 & Wave 22 hardening and convergence (`65/65 WIRED_LIVE`, `0 P0 / 0 P1`).
 - **Shipped in `1.11.0` ("The Adaptive Organism"):**
   - **Experiment Scientist (`fractalpus.experiment_scientist`):** Pre-registered, paired randomized blind evaluation (`PreRegisteredHypothesis`, `ExperimentScientist`, `ExperimentReceipt`) using anytime-valid `SymmetricEProcess` betting martingales (`docs/EXPERIMENT-SCIENTIST.md`).
   - **Adaptive Topology Gearing Router (`fractalpus.topology_router`):** Deterministic pre-dispatch router (`route_topology`, `TopologyDecision`, `LinUCBBandit`, `update_bandit`) combining AdaptOrch $O(|V|+|E|)$ DAG shape classification, AgentConductor density-aware cost penalty, Symphony-Coord online LinUCB contextual bandit, and optional Jev System-1 live feature extraction (`docs/ADAPTIVE-TOPOLOGY-ROUTER.md`).

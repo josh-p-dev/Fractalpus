@@ -1,0 +1,215 @@
+"""Pure-stdlib System-1 topology feature extractor for Fractalpus.
+
+Extracts normalized contextual features in [0.0, 1.0] from a task specification
+dictionary without requiring network access or external dependencies.
+"""
+from __future__ import annotations
+
+import re
+from collections import defaultdict, deque
+from typing import Any
+
+_HIGH_DEPTH_KEYWORDS = frozenset(
+    {
+        "architecture",
+        "architect",
+        "concurrency",
+        "concurrent",
+        "distributed",
+        "security",
+        "crypto",
+        "protocol",
+        "invariant",
+        "migration",
+        "migrate",
+        "refactor",
+        "algorithm",
+        "debug",
+        "root cause",
+        "consensus",
+        "scheduler",
+        "compiler",
+        "verification",
+        "formal",
+        "state machine",
+    }
+)
+
+_LOW_DEPTH_KEYWORDS = frozenset(
+    {
+        "typo",
+        "rename",
+        "format",
+        "lint",
+        "docs",
+        "docstring",
+        "comment",
+        "bump",
+        "readme",
+        "changelog",
+    }
+)
+
+_COUPLING_KEYWORDS = frozenset(
+    {
+        "shared",
+        "coupled",
+        "coupling",
+        "monolith",
+        "schema",
+        "global",
+        "cross-cutting",
+        "breaking",
+        "interface",
+        "contract",
+        "transaction",
+        "lock",
+    }
+)
+
+
+def _clamp01(value: float) -> float:
+    return round(min(1.0, max(0.0, float(value))), 6)
+
+
+def _collect_text(task: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("title", "name", "description", "prompt", "summary", "goal", "task"):
+        val = task.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip().lower())
+    return " ".join(parts)
+
+
+def _parse_graph(task: dict[str, Any]) -> tuple[list[str], list[tuple[str, str]]]:
+    raw_edges = task.get("edges") or task.get("dependencies") or []
+    edges: list[tuple[str, str]] = []
+    node_set: set[str] = set()
+
+    raw_nodes = task.get("nodes") or task.get("vertices") or []
+    if isinstance(raw_nodes, (list, tuple, set)):
+        for n in raw_nodes:
+            node_set.add(str(n))
+
+    if isinstance(raw_edges, (list, tuple)):
+        for edge in raw_edges:
+            if isinstance(edge, (list, tuple)) and len(edge) >= 2:
+                u, v = str(edge[0]), str(edge[1])
+                edges.append((u, v))
+                node_set.add(u)
+                node_set.add(v)
+            elif isinstance(edge, dict) and "from" in edge and "to" in edge:
+                u, v = str(edge["from"]), str(edge["to"])
+                edges.append((u, v))
+                node_set.add(u)
+                node_set.add(v)
+
+    return sorted(node_set), edges
+
+
+def _longest_path_depth(nodes: list[str], edges: list[tuple[str, str]]) -> int:
+    if not nodes or not edges:
+        return 0
+    adj: dict[str, list[str]] = defaultdict(list)
+    in_deg: dict[str, int] = {n: 0 for n in nodes}
+    for u, v in edges:
+        if u != v:
+            adj[u].append(v)
+            in_deg[v] = in_deg.get(v, 0) + 1
+
+    queue: deque[str] = deque(n for n in nodes if in_deg[n] == 0)
+    level: dict[str, int] = {n: 0 for n in nodes}
+    while queue:
+        u = queue.popleft()
+        for v in adj[u]:
+            if level[u] + 1 > level[v]:
+                level[v] = level[u] + 1
+            in_deg[v] -= 1
+            if in_deg[v] == 0:
+                queue.append(v)
+    return max(level.values(), default=0)
+
+
+def extract_topology_features(task: dict[str, Any]) -> dict[str, float]:
+    """Extract normalized topology features in [0.0, 1.0] from a task spec.
+
+    Returns a dict with keys:
+      - file_count
+      - coupling_score
+      - cognitive_depth
+      - dependency_fanout
+    """
+    if not isinstance(task, dict):
+        raise TypeError(f"task must be a dict, got {type(task).__name__}")
+
+    nodes, edges = _parse_graph(task)
+    v_count = len(nodes)
+    e_count = len(edges)
+    text = _collect_text(task)
+    tokens = set(re.findall(r"[a-z0-9_-]+", text))
+
+    # 1. file_count
+    raw_fc = task.get("file_count")
+    if isinstance(raw_fc, (int, float)) and not isinstance(raw_fc, bool):
+        file_count_val = float(raw_fc)
+    elif isinstance(task.get("files"), (list, tuple, set)):
+        file_count_val = float(len(task["files"]))
+    elif v_count > 0:
+        file_count_val = float(v_count)
+    else:
+        file_count_val = 1.0
+    fc_norm = _clamp01(file_count_val / 20.0)
+
+    # 2. coupling_score
+    raw_cs = task.get("coupling_score")
+    if isinstance(raw_cs, (int, float)) and not isinstance(raw_cs, bool):
+        cs_norm = _clamp01(float(raw_cs))
+    else:
+        if v_count > 1:
+            max_edges = max(1.0, v_count * (v_count - 1.0) / 2.0)
+            density = min(1.0, e_count / max_edges)
+        else:
+            density = 0.0
+        coupling_hits = sum(1 for kw in _COUPLING_KEYWORDS if kw in text or kw in tokens)
+        keyword_coupling = min(0.6, coupling_hits * 0.15)
+        cs_norm = _clamp01(max(density, keyword_coupling + 0.5 * density))
+
+    # 3. cognitive_depth
+    raw_cd = task.get("cognitive_depth")
+    if isinstance(raw_cd, (int, float)) and not isinstance(raw_cd, bool):
+        cd_norm = _clamp01(float(raw_cd))
+    else:
+        base_depth = 0.35
+        if v_count > 1 and e_count > 0:
+            longest = _longest_path_depth(nodes, edges)
+            depth_ratio = min(1.0, longest / max(1.0, float(v_count - 1)))
+            base_depth = 0.3 + 0.35 * depth_ratio
+        high_hits = sum(1 for kw in _HIGH_DEPTH_KEYWORDS if kw in text or kw in tokens)
+        low_hits = sum(1 for kw in _LOW_DEPTH_KEYWORDS if kw in text or kw in tokens)
+        text_adj = min(0.5, high_hits * 0.12) - min(0.25, low_hits * 0.12)
+        size_adj = min(0.15, file_count_val / 100.0)
+        cd_norm = _clamp01(base_depth + text_adj + size_adj)
+
+    # 4. dependency_fanout
+    raw_df = task.get("dependency_fanout")
+    if isinstance(raw_df, (int, float)) and not isinstance(raw_df, bool):
+        df_norm = _clamp01(float(raw_df) / 5.0)
+    else:
+        if v_count > 0 and e_count > 0:
+            out_deg: dict[str, int] = defaultdict(int)
+            for u, v in edges:
+                if u != v:
+                    out_deg[u] += 1
+            avg_out = e_count / max(1.0, float(v_count))
+            max_out = float(max(out_deg.values(), default=0))
+            fanout = 0.5 * avg_out + 0.5 * max_out
+        else:
+            fanout = 0.0
+        df_norm = _clamp01(fanout / 5.0)
+
+    return {
+        "file_count": fc_norm,
+        "coupling_score": cs_norm,
+        "cognitive_depth": cd_norm,
+        "dependency_fanout": df_norm,
+    }

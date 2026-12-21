@@ -1754,35 +1754,58 @@ def _normalize_registry_payload(raw_data: Any) -> tuple[list[dict[str, Any]], di
     raise ValueError("Manifest/registry JSON must contain 'conversations', 'entries', 'slots', or be a list.")
 
 
+def _coerce_path_list(val: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    if not val:
+        return []
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    out: list[str] = []
+    for item in val:
+        s = str(item or "").strip()
+        if s:
+            out.append(s)
+    return out
+
+
 def load_watch_entries(
     *,
-    manifest_path: str = "",
-    registry_json_path: str = "",
+    manifest_path: str | list[str] = "",
+    registry_json_path: str | list[str] = "",
     slots: str = "",
     shifts_dir: pathlib.Path | None = None,
     include_retired: bool = False,
+    all_active: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], list[dict[str, Any]]]:
-    """Load watch entries with `--manifest` / `--registry-json` parity and retired-card filtering.
+    """Load watch entries with repeatable `--manifest` / `--registry-json` parity, `--all-active`, and retired-card filtering.
 
     Returns `(active_entries, source_meta, skipped_retired_entries)`.
     """
-    raw_manifest = str(manifest_path or "").strip()
-    raw_registry = str(registry_json_path or "").strip()
-    if not raw_manifest and not raw_registry:
-        raise ValueError("Either --manifest or --registry-json is required.")
-    src_path = pathlib.Path(raw_manifest or raw_registry).resolve()
-    raw_data = json.loads(src_path.read_text(encoding="utf-8-sig"))
-    raw_entries, meta = _normalize_registry_payload(raw_data)
+    src_paths = _coerce_path_list(manifest_path) + _coerce_path_list(registry_json_path)
+    if not src_paths and not all_active:
+        raise ValueError("Either --manifest, --registry-json, or --all-active is required.")
+
+    raw_entries: list[dict[str, Any]] = []
+    meta: dict[str, Any] = {}
+    for sp in src_paths:
+        resolved_sp = pathlib.Path(sp).resolve()
+        raw_data = json.loads(resolved_sp.read_text(encoding="utf-8-sig"))
+        part_entries, part_meta = _normalize_registry_payload(raw_data)
+        raw_entries.extend(part_entries)
+        if not meta:
+            meta = part_meta
 
     wanted = {s.strip() for s in str(slots or "").split(",") if s.strip()} if slots else set()
     cards_by_cid = _load_shift_cards_map(shifts_dir)
 
     active: list[dict[str, Any]] = []
     skipped_retired: list[dict[str, Any]] = []
+    seen_cids: set[str] = set()
     for entry in raw_entries:
         cid = str(entry.get("conversation_id") or "").strip()
-        if not cid:
+        if not cid or cid in seen_cids:
             continue
+        seen_cids.add(cid)
         slot = str(entry.get("slot") or cid).strip()
         entry["slot"] = slot
         entry["conversation_id"] = cid
@@ -1799,6 +1822,27 @@ def load_watch_entries(
             if not entry.get("owned_globs") and card.get("owned_globs"):
                 entry["owned_globs"] = card["owned_globs"]
         active.append(entry)
+
+    if all_active:
+        for cid, card in cards_by_cid.items():
+            if not cid or cid in seen_cids or not isinstance(card, dict):
+                continue
+            if not include_retired and is_retired_entry(card, card):
+                continue
+            c_status = str(card.get("status") or "").strip().lower()
+            if c_status in TERMINAL_SHIFT_STATUSES:
+                continue
+            slot = str(card.get("slot") or cid).strip()
+            if wanted and slot not in wanted:
+                continue
+            seen_cids.add(cid)
+            active.append({
+                "slot": slot,
+                "conversation_id": cid,
+                "done_sentinel": str(card.get("done_sentinel") or ""),
+                "owned_globs": list(card.get("owned_globs") or []),
+                "sniper": bool(card.get("sniper", False)),
+            })
     return active, meta, skipped_retired
 
 
@@ -1987,10 +2031,31 @@ def record_supervisor_outcome(
 # Watch CLI & main loop
 # ---------------------------------------------------------------------------
 
+class _ManifestCompatAction(argparse.Action):
+    """Store a single string on first occurrence, promoting to list[str] on 2nd+."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        current = getattr(namespace, self.dest, None)
+        if not current:
+            setattr(namespace, self.dest, values)
+        elif isinstance(current, list):
+            current.append(values)
+        else:
+            setattr(namespace, self.dest, [current, values])
+
+
 def add_watch_cli_args(parser: argparse.ArgumentParser) -> None:
-    src = parser.add_mutually_exclusive_group(required=True)
-    src.add_argument("--manifest", default="", help="Manifest JSON path with conversations list")
-    src.add_argument("--registry-json", default="", help="Registry JSON path (parity with --manifest)")
+    manifest_group = parser.add_mutually_exclusive_group()
+    manifest_group.add_argument("--manifest", action=_ManifestCompatAction, default="", help="Manifest JSON path with conversations list (repeatable)")
+    manifest_group.add_argument("--registry-json", action=_ManifestCompatAction, default="", help="Registry JSON path (repeatable; parity with --manifest)")
+    parser.add_argument("--all-active", action="store_true", help="Scan all active shift cards (including standalone launch-sniper chats)")
+    parser.add_argument("--heartbeat-sec", type=float, default=0.0, help="Emit a lightweight [HEARTBEAT] line every N seconds when no child settles (0 disables)")
     parser.add_argument("--slots", default="")
     parser.add_argument("--wake-mode", choices=["all", "any"], default="all")
     parser.add_argument("--interval", type=float, default=15.0)
@@ -2070,22 +2135,25 @@ def cmd_watch(
     pivot_controllers: dict[str, PivotController] | None = None,
     calibration_store: CalibrationStore | None = None,
 ) -> int:
-    manifest_arg = str(getattr(args, "manifest", "") or "").strip()
-    registry_arg = str(getattr(args, "registry_json", "") or "").strip()
+    manifest_list = _coerce_path_list(getattr(args, "manifest", None))
+    registry_list = _coerce_path_list(getattr(args, "registry_json", None))
+    all_active = bool(getattr(args, "all_active", False))
     slots_arg = str(getattr(args, "slots", "") or "").strip()
     include_retired = bool(getattr(args, "include_retired", False))
 
     # Peek metadata first to resolve shifts_dir before filtering retired shift cards.
-    if not manifest_arg and not registry_arg:
-        print("[watch] Either --manifest or --registry-json is required.", flush=True)
+    if not manifest_list and not registry_list and not all_active:
+        print("[watch] Either --manifest, --registry-json, or --all-active is required.", flush=True)
         return 1
-    src_path = pathlib.Path(manifest_arg or registry_arg).resolve()
-    try:
-        peek_raw = json.loads(src_path.read_text(encoding="utf-8-sig"))
-        _, meta = _normalize_registry_payload(peek_raw)
-    except Exception as exc:
-        print(f"[watch] Failed to load {src_path}: {exc}", flush=True)
-        return 1
+    meta: dict[str, Any] = {}
+    if manifest_list or registry_list:
+        src_path = pathlib.Path((manifest_list or registry_list)[0]).resolve()
+        try:
+            peek_raw = json.loads(src_path.read_text(encoding="utf-8-sig"))
+            _, meta = _normalize_registry_payload(peek_raw)
+        except Exception as exc:
+            print(f"[watch] Failed to load {src_path}: {exc}", flush=True)
+            return 1
 
     raw_shifts_dir = str(getattr(args, "shifts_dir", "") or meta.get("shifts_dir") or "").strip()
     repo_root_hint = str(meta.get("repo_root") or "").strip()
@@ -2097,11 +2165,12 @@ def cmd_watch(
         shifts_dir = r_fn(ws_hint)
 
     entries, _, skipped_retired = load_watch_entries(
-        manifest_path=manifest_arg,
-        registry_json_path=registry_arg,
+        manifest_path=manifest_list,
+        registry_json_path=registry_list,
         slots=slots_arg,
         shifts_dir=shifts_dir,
         include_retired=include_retired,
+        all_active=all_active,
     )
     if skipped_retired:
         skipped_slots = [e.get("slot") for e in skipped_retired]
@@ -2198,8 +2267,11 @@ def cmd_watch(
     }
     last_progress: dict[tuple[str, str], float] = {}
     emitted_event_keys: set[tuple[str, str, str, str]] = set()
+    stall_notified_keys: set[tuple[str, str]] = set()
     restarted_tx_watermarks: dict[tuple[str, str], dict[str, tuple[int, int]]] = {}
     t0 = _monotonic()
+    heartbeat_sec = max(0.0, float(getattr(args, "heartbeat_sec", 0.0) or 0.0))
+    last_heartbeat_ts = t0
     for e in entries:
         last_progress[(e["slot"], e["conversation_id"])] = t0
     last_line = None
@@ -2473,7 +2545,11 @@ def cmd_watch(
                     liveness=liveness,
                 )
                 if stall_evt is not None:
-                    _emit(stall_evt)
+                    if key not in stall_notified_keys:
+                        stall_notified_keys.add(key)
+                        _emit(stall_evt)
+                else:
+                    stall_notified_keys.discard(key)
 
             if not done_ok:
                 will_restart = restart_fn is not None and (
@@ -2633,6 +2709,10 @@ def cmd_watch(
             )
             print(f"[TIMEOUT] Reached max_wait={args.max_wait}s ({finished_count}/{len(entries)} settled)", flush=True)
             return 2
+        if heartbeat_sec > 0.0 and (_monotonic() - last_heartbeat_ts) >= heartbeat_sec:
+            hb_elapsed = _monotonic() - t0
+            print(f"[HEARTBEAT] elapsed={hb_elapsed:.1f}s watching={len(entries)}", flush=True)
+            last_heartbeat_ts = _monotonic()
         _sleep(args.interval)
 
 

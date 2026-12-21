@@ -3960,7 +3960,17 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
         if jev_key_present:
             jev_detail = "configured via env"
     if jev_key_present:
-        jev_status = "ready"
+        try:
+            from fractalpus.jev_features import extract_topology_features
+
+            if callable(extract_topology_features):
+                jev_status = "ready"
+            else:
+                jev_status = "degraded"
+                jev_detail = "fractalpus.jev_features.extract_topology_features is not callable"
+        except Exception as exc:  # noqa: BLE001
+            jev_status = "degraded"
+            jev_detail = f"fractalpus.jev_features import failed: {exc}"
 
     astra_status = "degraded_offline_safe"
     astra_detail = "codex executable not found (offline-safe)"
@@ -3991,6 +4001,62 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
         accel_check_status,
         f"jev={jev_status}, astra={astra_status} (optional; offline-safe)",
     )
+
+    # 4. Wheel-vs-plugin version parity & leftover ~-* temp debris check
+    debris: list[str] = []
+    if plugins_dir.is_dir():
+        try:
+            debris = sorted(p.name for p in plugins_dir.iterdir() if p.name.startswith("~-"))
+        except OSError:
+            debris = []
+
+    wheel_ver = ""
+    try:
+        import fractalpus as _fp
+
+        cand = getattr(_fp, "__version__", None)
+        if isinstance(cand, str) and cand.strip():
+            wheel_ver = cand.strip()
+    except Exception:  # noqa: BLE001
+        pass
+    if not wheel_ver:
+        try:
+            import importlib.metadata as _im
+
+            wheel_ver = _im.version("fractalpus").strip()
+        except Exception:  # noqa: BLE001
+            wheel_ver = ""
+
+    plugin_ver = get_plugin_version(plugin_root)
+    pyproject_ver = ""
+    pyproject_path = plugin_root / "pyproject.toml"
+    if pyproject_path.is_file():
+        try:
+            m = re.search(
+                r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']',
+                pyproject_path.read_text(encoding="utf-8-sig"),
+            )
+            if m:
+                pyproject_ver = m.group(1).strip()
+        except OSError:
+            pyproject_ver = ""
+
+    parity_errors: list[str] = []
+    if debris:
+        parity_errors.append(f"leftover ~-* temp debris in {plugins_dir}: {', '.join(debris)}")
+    if wheel_ver and plugin_ver and wheel_ver != plugin_ver:
+        parity_errors.append(f"wheel={wheel_ver} != plugin.json={plugin_ver}")
+    if wheel_ver and pyproject_ver and wheel_ver != pyproject_ver:
+        parity_errors.append(f"wheel={wheel_ver} != pyproject.toml={pyproject_ver}")
+
+    if parity_errors:
+        add_check("wheel_plugin_parity", "FAIL", "; ".join(parity_errors))
+    else:
+        add_check(
+            "wheel_plugin_parity",
+            "PASS",
+            f"wheel={wheel_ver or 'unknown'}, plugin={plugin_ver or 'unknown'} (no ~-* debris)",
+        )
 
     has_fail = any(c["status"] == "FAIL" for c in checks)
     return {
@@ -4177,6 +4243,24 @@ def _dispatch_vitals(forwarded: list[str]) -> int:
         return _normalize_exit_code(exc.code)
 
 
+def _dispatch_ci_local(forwarded: list[str]) -> int:
+    from fractalpus.ci_local import main as ci_local_main
+
+    try:
+        return _normalize_exit_code(ci_local_main(forwarded))
+    except SystemExit as exc:
+        return _normalize_exit_code(exc.code)
+
+
+def _dispatch_oss_shield(forwarded: list[str]) -> int:
+    return _dispatch_script_main(
+        "oss_shield_check",
+        forwarded,
+        prog_label="fractalpus oss-shield",
+        pass_argv=True,
+    )
+
+
 _PASSTHROUGH_DISPATCH = {
     "bus": _dispatch_bus,
     "board": _dispatch_board,
@@ -4184,6 +4268,8 @@ _PASSTHROUGH_DISPATCH = {
     "watch": _dispatch_watch,
     "crosscheck": _dispatch_crosscheck,
     "vitals": _dispatch_vitals,
+    "ci-local": _dispatch_ci_local,
+    "oss-shield": _dispatch_oss_shield,
     "shadow-rsi": lambda argv: cmd_shadow_rsi(argparse.Namespace(shadow_rsi_args=argv)),
     "experiment-scientist": lambda argv: cmd_experiment_scientist(argparse.Namespace(experiment_scientist_args=argv)),
     "topology": lambda argv: cmd_topology(argparse.Namespace(topology_args=argv)),
@@ -4208,6 +4294,14 @@ def cmd_train(args: argparse.Namespace) -> int:
 
 def cmd_watch(args: argparse.Namespace) -> int:
     return _dispatch_watch(list(getattr(args, "watch_args", []) or []))
+
+
+def cmd_ci_local(args: argparse.Namespace) -> int:
+    return _dispatch_ci_local(list(getattr(args, "ci_local_args", []) or []))
+
+
+def cmd_oss_shield(args: argparse.Namespace) -> int:
+    return _dispatch_oss_shield(list(getattr(args, "oss_shield_args", []) or []))
 
 
 def cmd_crosscheck(args: argparse.Namespace) -> int:
@@ -5918,6 +6012,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--codex-hooks", action="store_true", help="Also stamp .codex/hooks.json and .codex/run_hook.py.")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing stamped files.")
     p_init.set_defaults(func=cmd_init)
+
+    # ci-local
+    p_ci_local = sub.add_parser("ci-local", help="Run local CI checks.")
+    p_ci_local.add_argument("ci_local_args", nargs=argparse.REMAINDER, help="Arguments forwarded to fractalpus.ci_local.")
+    p_ci_local.set_defaults(func=cmd_ci_local)
+
+    # oss-shield
+    p_oss_shield = sub.add_parser("oss-shield", help="Run OSS leakage shield check.")
+    p_oss_shield.add_argument("oss_shield_args", nargs=argparse.REMAINDER, help="Arguments forwarded to oss_shield_check.")
+    p_oss_shield.set_defaults(func=cmd_oss_shield)
 
     # install
     p_install = sub.add_parser("install", help="Link (symlink/NTFS junction) or copy Fractalpus into the Antigravity plugins directory.")

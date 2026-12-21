@@ -353,24 +353,51 @@ def scan_file_text(rel_path: str, text: str) -> list[dict[str, Any]]:
                 "message": "RFC1918 private IPv4 address detected.",
             })
 
+    if rel_path.replace("\\", "/").startswith("tests/") and findings:
+        hint = ' Hint: construct synthetic test fixtures via string concat, e.g. "ghp_" + "...".'
+        for finding in findings:
+            finding["message"] = f"{finding['message']}{hint}"
+
     return findings
 
 
+_EXCLUDED_REPO_DIRS: frozenset[str] = frozenset({
+    ".ops",
+    "scratch",
+    ".tmp",
+})
+
+
+def _is_excluded_repo_path(rel_path: str) -> bool:
+    """Return True if repo-relative POSIX path is inside an excluded directory."""
+    parts = rel_path.split("/")
+    return any(part in _EXCLUDED_REPO_DIRS for part in parts[:-1])
+
+
 def _discover_repo_files(repo_root: Path) -> list[str]:
-    """Return sorted repo-relative POSIX paths using git ls-files with safe fallback."""
+    """Return sorted repo-relative POSIX paths (tracked + untracked non-ignored) with safe fallback."""
     if (repo_root / ".git").exists():
         try:
             raw = subprocess.check_output(
-                ["git", "-C", str(repo_root), "ls-files", "-z"],
+                [
+                    "git",
+                    "-C",
+                    str(repo_root),
+                    "ls-files",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                ],
                 stderr=subprocess.DEVNULL,
                 timeout=15,
             )
             paths = [
-                entry.decode("utf-8", errors="surrogateescape")
+                entry.decode("utf-8", errors="surrogateescape").replace("\\", "/")
                 for entry in raw.split(b"\x00")
                 if entry
             ]
-            return sorted(p.replace("\\", "/") for p in paths)
+            return sorted(p for p in paths if not _is_excluded_repo_path(p))
         except (OSError, subprocess.SubprocessError):
             pass
 

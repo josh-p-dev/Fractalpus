@@ -380,6 +380,177 @@ jobs:
               print("OK: live isolated-venv wheel install, copy install, init, doctor, bus & board passed")
           PY
 
+      - name: Generate and verify SHA256SUMS and SLSA provenance manifest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          python -B - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import platform
+          import subprocess
+
+          dist = pathlib.Path("dist")
+          artifacts = sorted(
+              [*dist.glob("*.whl"), *dist.glob("*.tar.gz")],
+              key=lambda p: p.name,
+          )
+          wheels = [p for p in artifacts if p.name.endswith(".whl")]
+          sdists = [p for p in artifacts if p.name.endswith(".tar.gz")]
+          assert len(wheels) >= 1, f"Expected at least 1 wheel in dist/, found: {wheels}"
+          assert len(sdists) >= 1, f"Expected at least 1 sdist in dist/, found: {sdists}"
+
+          def sha256_file(path: pathlib.Path) -> str:
+              return hashlib.sha256(path.read_bytes()).hexdigest().lower()
+
+          version = os.environ["VERSION"].strip()
+          release_tag = os.environ["RELEASE_TAG"].strip()
+          repo = os.environ.get("REPOSITORY", "").strip()
+          workflow_ref = os.environ.get("WORKFLOW_REF", "").strip()
+          run_id = os.environ.get("RUN_ID", "").strip()
+          run_attempt = os.environ.get("RUN_ATTEMPT", "").strip()
+          commit_sha = subprocess.check_output(
+              ["git", "rev-parse", "HEAD"], text=True
+          ).strip()
+
+          hashes = {p.name: sha256_file(p) for p in artifacts}
+
+          sums_path = dist / "SHA256SUMS.txt"
+          sums_content = "".join(
+              f"{hashes[p.name]}  {p.name}\n" for p in artifacts
+          )
+          sums_path.write_text(sums_content, encoding="utf-8", newline="\n")
+
+          timestamp_utc = (
+              datetime.datetime.now(datetime.timezone.utc)
+              .isoformat()
+              .replace("+00:00", "Z")
+          )
+          provenance_name = f"fractalpus-{version}-provenance.json"
+          provenance_path = dist / provenance_name
+          manifest = {
+              "_type": "https://in-toto.io/Statement/v1",
+              "predicate": {
+                  "buildDefinition": {
+                      "buildType": "https://github.com/actions/workflow",
+                      "externalParameters": {
+                          "repository": repo,
+                          "tag": release_tag,
+                          "version": version,
+                          "workflowRef": workflow_ref,
+                      },
+                      "internalParameters": {
+                          "platform": platform.platform(),
+                          "pythonVersion": platform.python_version(),
+                      },
+                      "resolvedDependencies": [
+                          {
+                              "digest": {"sha1": commit_sha},
+                              "uri": (
+                                  f"git+https://github.com/{repo}@{commit_sha}"
+                                  if repo
+                                  else f"git+{commit_sha}"
+                              ),
+                          }
+                      ],
+                  },
+                  "runDetails": {
+                      "builder": {
+                          "id": (
+                              f"https://github.com/{repo}/actions/runs/{run_id}"
+                              if (repo and run_id)
+                              else "local"
+                          )
+                      },
+                      "metadata": {
+                          "invocationId": run_id or "local",
+                          "runAttempt": run_attempt or "1",
+                          "startedOn": timestamp_utc,
+                      },
+                      "verificationReceipts": {
+                          "isolatedVenvCanary": "PASS",
+                          "zeroDependencyWheelAndSdist": "PASS",
+                      },
+                  },
+              },
+              "predicateType": "https://slsa.dev/provenance/v1",
+              "subject": [
+                  {
+                      "digest": {"sha256": hashes[p.name]},
+                      "name": p.name,
+                  }
+                  for p in artifacts
+              ],
+          }
+          provenance_path.write_text(
+              json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+              newline="\n",
+          )
+
+          # Fail-closed verification of SHA256SUMS.txt
+          parsed_sums = {}
+          raw_lines = sums_path.read_text(encoding="utf-8").splitlines()
+          assert len(raw_lines) == len(artifacts), (
+              f"SHA256SUMS.txt line count mismatch: {len(raw_lines)} != {len(artifacts)}"
+          )
+          for line in raw_lines:
+              parts = line.split("  ")
+              assert len(parts) == 2, f"Malformed SHA256SUMS.txt line: {line!r}"
+              digest, name = parts
+              assert name not in parsed_sums, f"Duplicate entry in SHA256SUMS.txt: {name}"
+              parsed_sums[name] = digest
+
+          expected_names = {p.name for p in artifacts}
+          assert set(parsed_sums.keys()) == expected_names, (
+              f"SHA256SUMS.txt filenames mismatch: {set(parsed_sums.keys())} != {expected_names}"
+          )
+          disk_hashes = {}
+          for p in artifacts:
+              actual = sha256_file(p)
+              disk_hashes[p.name] = actual
+              assert parsed_sums[p.name] == actual, (
+                  f"SHA256 mismatch for {p.name}: {parsed_sums[p.name]} != {actual}"
+              )
+
+          # Fail-closed verification of SLSA provenance manifest
+          loaded = json.loads(provenance_path.read_text(encoding="utf-8"))
+          assert loaded.get("_type") == "https://in-toto.io/Statement/v1", (
+              f"Unexpected _type: {loaded.get('_type')!r}"
+          )
+          assert loaded.get("predicateType") == "https://slsa.dev/provenance/v1", (
+              f"Unexpected predicateType: {loaded.get('predicateType')!r}"
+          )
+          subjects = loaded.get("subject", [])
+          assert len(subjects) == len(artifacts), (
+              f"Provenance subject count mismatch: {len(subjects)} != {len(artifacts)}"
+          )
+          seen_subjects = set()
+          for subj in subjects:
+              name = subj["name"]
+              digest = subj["digest"]["sha256"]
+              assert name not in seen_subjects, f"Duplicate provenance subject: {name}"
+              seen_subjects.add(name)
+              assert name in parsed_sums, f"Provenance subject missing from SHA256SUMS.txt: {name}"
+              assert digest == parsed_sums[name] == disk_hashes[name], (
+                  f"Provenance digest mismatch for {name}: "
+                  f"provenance={digest}, sums={parsed_sums[name]}, disk={disk_hashes[name]}"
+              )
+          assert seen_subjects == expected_names, (
+              f"Provenance subjects mismatch: {seen_subjects} != {expected_names}"
+          )
+
+          print(f"OK: generated and verified SHA256SUMS.txt and {provenance_name}")
+          PY
+
       - name: Extract release notes from CHANGELOG.md
         id: notes
         env:

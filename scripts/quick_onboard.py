@@ -295,6 +295,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dry-run", action="store_true", help="Plan onboarding without writing files")
     parser.add_argument("--init-git", action="store_true", help="Run git init if .git is absent")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    parser.add_argument("--summary", action="store_true", help="Output compact single-line summary")
     return parser
 
 
@@ -307,7 +308,28 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
         init_git=args.init_git,
     )
-    if args.json:
+    if args.summary:
+        summary_payload = {
+            "ok": result["ok"],
+            "schema_version": result["schema_version"],
+            "created_count": len(result["created_files"]),
+            "warnings_count": len(result["warnings"]),
+            "doctor_ok": result["doctor_ok"],
+            "dry_run": result["dry_run"],
+            "airgap": result["airgap"],
+            "elapsed_ms": result["elapsed_ms"],
+        }
+        if args.json:
+            print(json.dumps(summary_payload, separators=(",", ":"), sort_keys=True))
+        else:
+            status = "OK" if result["ok"] else "WARN"
+            print(
+                f"[quick_onboard] status={status} schema={result['schema_version']} "
+                f"created={len(result['created_files'])} warnings={len(result['warnings'])} "
+                f"doctor_ok={result['doctor_ok']} dry_run={result['dry_run']} "
+                f"airgap={result['airgap']} elapsed_ms={result['elapsed_ms']}"
+            )
+    elif args.json:
         print(json.dumps(result, indent=2))
     else:
         status = "OK" if result["ok"] else "WARN"

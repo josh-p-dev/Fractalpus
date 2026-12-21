@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-21
+
+Minor release shipping **Wave 31 RSI** (`#741`, `#742`, `#743`).
+
+### Changed
+- **Wave 31-A (`#741`, `#740`):** Dogfooded `fractalpus ci-local --changed --elegance` in the CI `fast-gate` workflow.
+- **Version Bump:** Bumped package and plugin version from `2.3.0` to `2.4.0`.
+
+### Fixed
+- **Wave 31-B (`#742`, `#739`):** Added cross-process lockfile and pip debris hygiene in `upgrade`.
+- **Wave 31-C (`#743`, `#738`):** Exempted `chief_of_staff` release prep from the L1 zero-child hard block.
+
 ## [2.3.0] - 2026-12-21
 
 Minor release shipping **Wave 30 RSI** (`#734`, `#735`, `#736`).

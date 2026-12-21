@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-21
+
+Minor release shipping **Waves 34 & 35 RSI** (`#762`, `#763`, `#764`, `#768`, `#769`, `#770`).
+
+### Added
+- **Wave 34-A (`#762`, `#758`):** Wired `--baseline origin/main` elegance delta with shallow-clone fallback in CI.
+- **Wave 34-B (`#764`, `#759`):** Enforced `PublicWorldView` in `execute_probe_dsl` and discovery harness (`alchemy-grid`).
+- **Wave 34-C (`#763`, `#760`):** Added advisory registry and worktree hygiene check in `org_vitals`.
+- **Wave 35-A (`#768`, `#765`):** Wired advisory registry/worktree hygiene check into `fractalpus doctor`.
+- **Wave 35-B (`#770`, `#766`):** Added safe `--run-tests` changed unit test runner to `fractalpus ci-local`.
+- **Wave 35-C (`#769`, `#767`):** Added deterministic world-seed reproducibility and evaluator-separation receipt helper in `alchemy_grid`.
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `2.6.0` to `2.7.0`.
+
 ## [2.6.0] - 2026-12-21
 
 Minor release shipping **Wave 33 RSI** (`#755`, `#756`, `#757`).

@@ -897,6 +897,38 @@ def format_gear_table(payload: Mapping[str, Any]) -> str:
     return _render_aligned_table(("Field", "Value"), rows)
 
 
+def _summarize_gear_result(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a compact single-line-friendly summary of a gear resolution or explain payload."""
+    is_explain = "envelope" in result
+    envelope = (result.get("envelope") or {}) if is_explain else {}
+    models_raw = result.get("models")
+    models_primary: dict[str, str | None] = {}
+    if isinstance(models_raw, Mapping):
+        for tier, vals in models_raw.items():
+            if isinstance(vals, list) and vals:
+                models_primary[str(tier)] = vals[0]
+            else:
+                models_primary[str(tier)] = None
+    summary: dict[str, Any] = {
+        "mode": "explain" if is_explain else "resolve",
+        "gear": result.get("gear", result.get("current_gear", "")),
+        "scope": result.get("scope") if "scope" in result else envelope.get("matched_scope", ""),
+        "min_gear": result.get("min_gear") if "min_gear" in result else envelope.get("min_gear", ""),
+        "max_gear": result.get("max_gear") if "max_gear" in result else envelope.get("max_gear", ""),
+        "clamped": bool(result.get("clamped", False)),
+        "override": bool(result.get("override", False)),
+        "reason": str(result.get("reason", "")),
+    }
+    if "budget_multiplier" in result:
+        summary["budget_multiplier"] = result["budget_multiplier"]
+    summary["models_primary"] = models_primary
+    summary["dropped_banned_count"] = sum(
+        len(v) for v in (result.get("dropped_banned") or {}).values()
+    )
+    summary["fallback_count"] = len(result.get("fallback_reason") or {})
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for inspecting or explaining gear resolution."""
     parser = argparse.ArgumentParser(prog="gear_shifting")
@@ -913,6 +945,7 @@ def main(argv: list[str] | None = None) -> int:
         default="json",
         help="Output format: 'json' (default, machine-readable) or 'table' (aligned human-readable summary).",
     )
+    parser.add_argument("--summary", action="store_true", help="Emit compact single-line JSON summary (<2KB).")
     args = parser.parse_args(argv)
 
     cfg: dict[str, Any] = {}
@@ -938,7 +971,9 @@ def main(argv: list[str] | None = None) -> int:
             override=args.override,
         )
 
-    if args.format == "table":
+    if args.summary:
+        print(json.dumps(_summarize_gear_result(result), separators=(",", ":"), sort_keys=True))
+    elif args.format == "table":
         print(format_gear_table(result))
     else:
         print(json.dumps(result, indent=2))

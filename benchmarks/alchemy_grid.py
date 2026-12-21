@@ -1495,6 +1495,41 @@ def run_baseline_eval(
     return summary
 
 
+def format_baseline_eval_summary_table(report: Mapping[str, Any]) -> str:
+    """Render a deterministic, concise markdown comparison table for --baseline-eval."""
+    status = "PASS" if report.get("ok") else "FAIL"
+    lines: list[str] = [
+        f"### AlchemyGrid-N Baseline Eval ({status})",
+        "",
+        "| Seed | World | Baseline | Train Acc | Eval Acc | Gap | Zero Leakage |",
+        "| ---: | :--- | :--- | ---: | ---: | ---: | :--- |",
+    ]
+    for entry in report.get("per_seed", []):
+        lines.append(
+            f"| {entry['seed']} "
+            f"| {entry['world_id']} "
+            f"| {entry['baseline_product']} "
+            f"| {entry['train_accuracy']:.6f} "
+            f"| {entry['eval_accuracy']:.6f} "
+            f"| {entry['generalization_gap']:.6f} "
+            f"| {entry['zero_evaluator_state_leakage']} |"
+        )
+    lines.append(
+        f"| **Aggregate ({report['seed_count']})** "
+        f"| - "
+        f"| - "
+        f"| **{report['train_accuracy']:.6f}** "
+        f"| **{report['eval_accuracy']:.6f}** "
+        f"| **{report['generalization_gap']:.6f}** "
+        f"| **{report['zero_evaluator_state_leakage']}** |"
+    )
+    lines.append("")
+    lines.append(
+        f"Accuracy: `{report['accuracy']:.6f}` | Receipt: `{report['receipt_sha256']}`"
+    )
+    return "\n".join(lines)
+
+
 class _WorldAblationView:
     """Read-only wrapper that suppresses exactly one invariant for negative controls."""
 
@@ -2779,6 +2814,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run deterministic baseline evaluator via PublicWorldView",
     )
+    parser.add_argument(
+        "--summary-table",
+        action="store_true",
+        help="Render a deterministic markdown summary table for --baseline-eval",
+    )
     args = parser.parse_args(argv)
 
     if args.baseline_eval:
@@ -2792,6 +2832,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.json:
             print(canonical_json(report))
+        elif args.summary_table:
+            print(format_baseline_eval_summary_table(report))
         else:
             status = "PASS" if report["ok"] else "FAIL"
             print(

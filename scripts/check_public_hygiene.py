@@ -3,7 +3,7 @@
 Pure Python 3.10+ standard library, zero external dependencies, cross-OS.
 
 CLI usage:
-    python -B scripts/check_public_hygiene.py [--repo PATH] [--json]
+    python -B scripts/check_public_hygiene.py [--repo PATH] [--json] [--only-violations]
 
 Exit codes:
     0  All hygiene, version/schema parity, and doc-sync checks passed.
@@ -1273,6 +1273,22 @@ def _format_human_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_only_violations_report(report: dict[str, Any]) -> str:
+    findings = report["findings"]
+    if not findings:
+        return ""
+    lines: list[str] = []
+    for item in findings:
+        loc = item["path"]
+        if item.get("line") is not None:
+            loc = f"{loc}:{item['line']}"
+            if item.get("column") is not None:
+                loc = f"{loc}:{item['column']}"
+        detail = f" [{item['match']}]" if item.get("match") else ""
+        lines.append(f"[{item['kind']}:{item['rule']}] {loc}: {item['message']}{detail}")
+    return "\n".join(lines)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     default_repo = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
@@ -1288,6 +1304,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="Emit structured JSON report to stdout.",
+    )
+    parser.add_argument(
+        "--only-violations",
+        action="store_true",
+        help="Emit only actionable violations (compact output; silent in text mode when clean).",
     )
     return parser
 
@@ -1307,7 +1328,15 @@ def main(argv: list[str] | None = None) -> int:
 
     report = scan_repo(repo_root)
     if args.json:
-        print(json.dumps(report, indent=2))
+        if args.only_violations:
+            payload = {"ok": report["ok"], "findings": report["findings"]}
+        else:
+            payload = report
+        print(json.dumps(payload, indent=2))
+    elif args.only_violations:
+        text = _format_only_violations_report(report)
+        if text:
+            print(text)
     else:
         print(_format_human_report(report))
     return 0 if report["ok"] else 1

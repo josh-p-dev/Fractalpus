@@ -115,6 +115,37 @@ def test_live_repo_hygiene_scan_and_cli_json() -> None:
     assert payload["parity"]["ok"] is True
 
 
+def test_only_violations_clean_repo() -> None:
+    text_proc = _run_hygiene_cli("--repo", str(REPO_ROOT), "--only-violations")
+    assert text_proc.returncode == 0, text_proc.stdout + text_proc.stderr
+    assert text_proc.stdout == ""
+
+    json_proc = _run_hygiene_cli("--repo", str(REPO_ROOT), "--json", "--only-violations")
+    assert json_proc.returncode == 0, json_proc.stdout + json_proc.stderr
+    payload = json.loads(json_proc.stdout)
+    assert payload == {"ok": True, "findings": []}
+
+
+def test_only_violations_with_finding(tmp_path: Path) -> None:
+    repo = _copy_manifest_repo(tmp_path / "repo")
+    (repo / "leak.txt").write_text(f"path={_win_user_path('alice')}\n", encoding="utf-8")
+
+    text_proc = _run_hygiene_cli("--repo", str(repo), "--only-violations")
+    assert text_proc.returncode == 1
+    assert "[hygiene:windows_user_path]" in text_proc.stdout
+    assert "leak.txt:1:" in text_proc.stdout
+    assert "Public Hygiene & Parity Check:" not in text_proc.stdout
+    assert "schema_version:" not in text_proc.stdout
+    assert "files_scanned:" not in text_proc.stdout
+
+    json_proc = _run_hygiene_cli("--repo", str(repo), "--json", "--only-violations")
+    assert json_proc.returncode == 1
+    payload = json.loads(json_proc.stdout)
+    assert set(payload.keys()) == {"ok", "findings"}
+    assert payload["ok"] is False
+    assert len(payload["findings"]) >= 1
+
+
 def test_hygiene_personal_path_detection_and_placeholders() -> None:
     sample_leaks = "\n".join([
         f"win_single={_win_user_path('alice')}",

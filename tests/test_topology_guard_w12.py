@@ -281,3 +281,78 @@ def test_adaptive_depth_true_denies_unsafe_sprint_scopes(
         )
     )
     assert res.get("decision") == "deny", (owned_globs, target, res)
+
+
+# ---------------------------------------------------------------------------
+# 4. Issue #866: L3 invoke_subagent leaf worker edit_file resolution
+# ---------------------------------------------------------------------------
+
+def test_l3_invoke_subagent_caller_type_without_parent_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    art = tmp_path / "art_w51a_subagent"
+    monkeypatch.delenv("FRACTALPUS_LEVEL", raising=False)
+    monkeypatch.delenv("PCP_LEVEL", raising=False)
+    monkeypatch.setattr(
+        guard.pcp_engine,
+        "resolve_shift_card",
+        lambda **kwargs: (None, "interactive_default"),
+    )
+
+    payload = {
+        "cwd": str(tmp_path),
+        "conversationId": "sub-leaf-1",
+        "callerType": "invoke_subagent",
+        "artifactDirectoryPath": str(art),
+        "toolCall": {"name": "edit_file", "args": {"Path": str(tmp_path / "scripts" / "leaf.py")}},
+    }
+    assert guard.resolve_caller_level(payload, tmp_path) == "worker"
+    res = guard.handle_payload(payload)
+    assert res.get("decision") == "allow", res
+
+
+def test_l3_invoke_subagent_parent_card_found_in_artifact_dir_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    art = tmp_path / "art_w51a_parent"
+    parent_cid = "l3-parent-cid"
+    monkeypatch.delenv("FRACTALPUS_LEVEL", raising=False)
+    monkeypatch.delenv("PCP_LEVEL", raising=False)
+
+    def _fake_resolve_shift_card(conversation_id="", artifact_dir=None, cwd=None, workspace_paths=None):
+        if conversation_id == parent_cid and artifact_dir == art:
+            return ({"level": "L3", "conversation_id": parent_cid}, "artifact_dir")
+        return (None, "interactive_default")
+
+    monkeypatch.setattr(guard.pcp_engine, "resolve_shift_card", _fake_resolve_shift_card)
+
+    payload = {
+        "cwd": str(tmp_path),
+        "conversationId": "sub-leaf-2",
+        "parentConversationId": parent_cid,
+        "artifactDirectoryPath": str(art),
+        "toolCall": {"name": "edit_file", "args": {"Path": str(tmp_path / "scripts" / "leaf.py")}},
+    }
+    assert guard.resolve_caller_level(payload, tmp_path) == "worker"
+    res = guard.handle_payload(payload)
+    assert res.get("decision") == "allow", res
+
+
+def test_genuine_l0_edit_file_still_denied(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    art = tmp_path / "art_w51a_l0"
+    monkeypatch.delenv("FRACTALPUS_LEVEL", raising=False)
+    monkeypatch.delenv("PCP_LEVEL", raising=False)
+    monkeypatch.setattr(
+        guard.pcp_engine,
+        "resolve_shift_card",
+        lambda **kwargs: ({"level": "L0", "conversation_id": "l0-root"}, "shift_card"),
+    )
+
+    payload = {
+        "cwd": str(tmp_path),
+        "conversationId": "l0-root",
+        "artifactDirectoryPath": str(art),
+        "toolCall": {"name": "edit_file", "args": {"Path": str(tmp_path / "scripts" / "leaf.py")}},
+    }
+    assert guard.resolve_caller_level(payload, tmp_path) == "L0"
+    res = guard.handle_payload(payload)
+    assert res.get("decision") == "deny", res

@@ -365,7 +365,7 @@ def _is_explicit_subagent_payload(payload: dict[str, Any]) -> bool:
             return True
     for key in ("callerType", "caller_type", "agentType", "agent_type"):
         val = str(payload.get(key) or "").strip().lower()
-        if val in ("subagent", "worker", "swarm_worker"):
+        if val in ("subagent", "worker", "swarm_worker", "invoke_subagent"):
             return True
     return False
 
@@ -485,6 +485,26 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
             else:
                 p_card = p_result
                 p_source = ""
+            if (p_source == "interactive_default" or not isinstance(p_card, dict)) and art_path is not None:
+                retry_result = pcp_engine.resolve_shift_card(
+                    conversation_id=parent_cid,
+                    artifact_dir=art_path,
+                    cwd=cwd,
+                    workspace_paths=ws_paths,
+                )
+                if isinstance(retry_result, tuple):
+                    r_card = retry_result[0] if len(retry_result) > 0 else None
+                    r_source = str(retry_result[1]) if len(retry_result) > 1 else ""
+                else:
+                    r_card = retry_result
+                    r_source = ""
+                if (
+                    r_source != "interactive_default"
+                    and isinstance(r_card, dict)
+                    and r_card.get("conversation_id") in (None, "", parent_cid)
+                ):
+                    p_card = r_card
+                    p_source = r_source
             if p_source != "interactive_default" and isinstance(p_card, dict) and p_card.get("level"):
                 parent_lvl = _normalize_level(p_card.get("level"))
                 if parent_lvl in ("L2", "L3"):

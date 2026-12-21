@@ -1189,15 +1189,20 @@ _READONLY_GIT_DIFF_OUT_RE = re.compile(r"(?:^|\s)--output(?:=|\s)", re.IGNORECAS
 
 
 def _is_exempt_readonly_meta_cmd(cmd_text: str) -> bool:
-    """Return True if every non-empty segment is a strict read-only/meta command without redirects or subshells."""
+    """Return True if every non-empty segment is a strict read-only/meta command without unsafe redirects or subshells."""
     if not cmd_text or not cmd_text.strip():
         return False
-    norm = _normalize_line_continuations(cmd_text)
+    # Strip PowerShell backtick line continuations before checking for subshells/stray backticks.
+    norm = re.sub(r"`[ \t]*\r?\n[ \t]*", " ", _normalize_line_continuations(cmd_text))
     if "$(" in norm or "`" in norm:
         return False
     unquoted = _READONLY_QUOTED_STR_RE.sub("", norm)
-    if _READONLY_REDIRECT_RE.search(unquoted):
-        return False
+    for redir_m in re.finditer(r"(?:>>?|[0-9&]>>?)\s*(\S*)", unquoted):
+        target = redir_m.group(1)
+        if not target or ".." in target or not re.match(r"^(?:\.[/\\])?\.local[/\\]\S+$", target):
+            return False
+    # Remove validated safe .local/ redirects before matching strict read-only command segments.
+    norm = re.sub(r"(?:>>?|[0-9&]>>?)\s*(?:\.[/\\])?\.local[/\\]\S+", "", norm)
     saw_cmd = False
     for seg in _CMD_SEGMENT_SPLIT_RE.split(norm):
         stripped = _strip_unquoted_shell_comment(seg.strip())
@@ -2883,7 +2888,7 @@ _L0_OPS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("pytest", re.compile(r"(?:^|[;&|\r\n]\s*)(?:(?:python3?|py)\s+(?:-\S+\s+)*-m\s+)?pytest\b", re.IGNORECASE)),
     ("git commit", re.compile(r"\bgit\s+commit\b", re.IGNORECASE)),
     ("git push", re.compile(r"\bgit\s+push\b", re.IGNORECASE)),
-    ("bus retire", re.compile(r"\bbus\s+retire\b", re.IGNORECASE)),
+    ("bus retire", re.compile(r"\bbus\s+retire\b(?![^\r\n;&|]*--archive\b)", re.IGNORECASE)),
     ("polling loop", re.compile(r"\b(?:while|for|foreach)\b[\s\S]*?\b(?:sleep|Start-Sleep)\b", re.IGNORECASE)),
     (
         "gh pr checks loop",
@@ -2902,7 +2907,11 @@ def reset_l0_ops_guard_state(session_id: str | None = None) -> None:
     if session_id is None:
         _L0_OPS_STATE.clear()
     else:
-        _L0_OPS_STATE.pop(str(session_id), None)
+        sid = str(session_id)
+        _L0_OPS_STATE.pop(sid, None)
+        prefix = f"{sid}::"
+        for k in [key for key in _L0_OPS_STATE if key.startswith(prefix)]:
+            _L0_OPS_STATE.pop(k, None)
 
 
 def _match_l0_ops_surface(cmd_text: str) -> str:
@@ -2916,9 +2925,15 @@ def _match_l0_ops_surface(cmd_text: str) -> str:
     return ""
 
 
-def _record_l0_ops_hit(session_id: str, state_path: Path | None = None) -> tuple[int, str]:
-    """Increment per-session L0 ops-surface hit counter and return (count, escalation_level)."""
+def _record_l0_ops_hit(
+    session_id: str,
+    pattern_label: str = "",
+    *,
+    state_path: Path | None = None,
+) -> tuple[int, str]:
+    """Increment per-(session_id, pattern_label) L0 ops-surface hit counter and return (count, escalation_level)."""
     sid = str(session_id or "default")
+    key = f"{sid}::{pattern_label}" if pattern_label else sid
     if state_path is not None:
         data: dict[str, int] = {}
         try:
@@ -2928,16 +2943,16 @@ def _record_l0_ops_hit(session_id: str, state_path: Path | None = None) -> tuple
                     data = {str(k): int(v) for k, v in loaded.items()}
         except Exception:
             data = {}
-        count = int(data.get(sid) or 0) + 1
-        data[sid] = count
+        count = int(data.get(key) or 0) + 1
+        data[key] = count
         try:
             state_path.parent.mkdir(parents=True, exist_ok=True)
             state_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         except OSError:
             pass
     else:
-        count = int(_L0_OPS_STATE.get(sid) or 0) + 1
-        _L0_OPS_STATE[sid] = count
+        count = int(_L0_OPS_STATE.get(key) or 0) + 1
+        _L0_OPS_STATE[key] = count
 
     if count >= 3:
         return count, "block"
@@ -2965,7 +2980,7 @@ def l0_ops_guard_decision(
     if not matched_reason:
         return {"level": "allow", "signature": "", "count": 0, "message": "", "block": False}
     sid = session_id if session_id is not None else "default"
-    count, esc_level = _record_l0_ops_hit(sid, state_path=state_path)
+    count, esc_level = _record_l0_ops_hit(sid, matched_reason, state_path=state_path)
     msg = _format_l0_ops_guard(matched_reason, escalation_level=esc_level, count=count)
     return {
         "level": esc_level,
@@ -3180,7 +3195,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 track_unbranched = (
                     (
                         (level == "L1" and not is_declared_l1_sniper and not is_cos_ops and not is_exempt_readonly)
-                        or (level == "L2" and not is_l2_sniper and not is_cos_ops)
+                        or (level == "L2" and not is_l2_sniper and not is_cos_ops and not is_exempt_readonly)
                     )
                     and not is_exempt_bus
                     and not is_child_launch
@@ -3216,12 +3231,21 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                             changed = True
                             if steps >= 8:
                                 child_lvl = "L2" if level == "L1" else "L3"
-                                deny_msg = (
-                                    f"[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: {level} executed {steps} "
-                                    "non-exempt shell commands with zero child launches. "
-                                    f"Fan out `--level {child_lvl}` lanes first via "
-                                    "`fractalpus bus launch --manifest <MANIFEST.json>`."
-                                )
+                                if level == "L2":
+                                    deny_msg = (
+                                        f"[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: {level} executed {steps} "
+                                        "non-exempt shell commands with zero child launches. "
+                                        "Fan out `--level L3` lanes via `fractalpus bus launch-one --level L3` "
+                                        "or `fractalpus bus launch --manifest <MANIFEST.json>` "
+                                        "(or use sniper mode for `< 4`-file hotfixes)."
+                                    )
+                                else:
+                                    deny_msg = (
+                                        f"[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: {level} executed {steps} "
+                                        "non-exempt shell commands with zero child launches. "
+                                        f"Fan out `--level {child_lvl}` lanes first via "
+                                        "`fractalpus bus launch --manifest <MANIFEST.json>`."
+                                    )
                         return changed, (deny_msg, warn_msg)
 
                     _, (unbranched_deny, anti_serial_msg) = _modify_l2_state(payload, _update_cmd_state)

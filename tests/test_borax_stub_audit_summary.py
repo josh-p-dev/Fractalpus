@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
+import sys
 
 import pytest
 
-from scripts._sibling_loader import load_sibling_module
-
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-borax_stub_audit = load_sibling_module("borax_stub_audit", base_dir=_REPO_ROOT / "scripts")
+_HELPER_PATH = _REPO_ROOT / "scripts" / "_sibling_loader.py"
+_HELPER_MOD = sys.modules.get("_sibling_loader")
+if _HELPER_MOD is None:
+    _HELPER_SPEC = importlib.util.spec_from_file_location("_sibling_loader", _HELPER_PATH)
+    assert _HELPER_SPEC is not None and _HELPER_SPEC.loader is not None
+    _HELPER_MOD = importlib.util.module_from_spec(_HELPER_SPEC)
+    sys.modules["_sibling_loader"] = _HELPER_MOD
+    _HELPER_SPEC.loader.exec_module(_HELPER_MOD)
+
+borax_stub_audit = _HELPER_MOD.load_sibling_module("borax_stub_audit", base_dir=_REPO_ROOT / "scripts")
 
 
 def _make_clean_repo(root: Path) -> Path:
@@ -154,3 +163,26 @@ def test_default_output_clean_and_alarm_repo(
     assert "Borax Stub Audit (" in alarm_out
     assert "Alarms: 1 (P0=1, P1=0)" in alarm_out
     assert "[P0] STUB_HANDLER_IN_PROD fractalpus/stub_mod.py:" in alarm_out
+
+
+def test_empty_repo_returns_skipped_cleanly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir()
+    report = borax_stub_audit.run_borax_stub_audit(empty_repo)
+    assert report.wiring_scorecard == ()
+    assert report.alarms == ()
+    assert report.summary["status"] == "skipped"
+    assert report.summary["reason"] == "no_scannable_files"
+    assert report.summary["total_modules"] == 0
+    assert report.summary["total_alarms"] == 0
+    assert report.summary["p0_count"] == 0
+    assert report.summary["p1_count"] == 0
+
+    rc = borax_stub_audit.main(["--repo-root", str(empty_repo), "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["alarms"] == []
+    assert data["summary"]["status"] == "skipped"
+    assert data["summary"]["total_alarms"] == 0

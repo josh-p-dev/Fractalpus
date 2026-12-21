@@ -41,7 +41,7 @@ except ImportError:
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 _web_rag = load_sibling_module("cul_web_rag", base_dir=_SCRIPTS_DIR)
 _cdp_bench = load_sibling_module("cul_cdp_multitab_bench", base_dir=_SCRIPTS_DIR)
-_hwnd_bench = load_sibling_module("cul_hwnd_scaling_bench", base_dir=_SCRIPTS_DIR)
+_hwnd_bench = load_sibling_module("cul_hwnd_scaling_bench", base_dir=_SCRIPTS_DIR) if sys.platform == "win32" else None
 
 
 @dataclass(frozen=True)
@@ -489,6 +489,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.subcommand == "bench-hwnd":
+        if _hwnd_bench is None:
+            print("bench-hwnd is only supported on Windows (win32).", file=sys.stderr)
+            return 1
         hwnd_argv = [
             "--windows",
             args.windows,

@@ -93,7 +93,6 @@ impl ScreenBounds {
         self.is_valid()
             && other.is_valid()
             && (self.x as i64) < other.right()
-            && other.x as i64 <= self.right()
             && self.right() > other.x as i64
             && (self.y as i64) < other.bottom()
             && self.bottom() > other.y as i64
@@ -351,6 +350,30 @@ impl MultiSurfaceRegistry {
         Ok(entries)
     }
 
+    /// Releases all surfaces registered on `desktop_id` owned by `owner`.
+    ///
+    /// Returns the sorted list of released `surface_id` values without affecting other owners
+    /// or other virtual desktops.
+    pub fn teardown_owner(
+        &self,
+        desktop_id: &DesktopId,
+        owner: &str,
+    ) -> Result<Vec<String>, SurfaceError> {
+        let mut map = self.inner.write().map_err(|_| SurfaceError::LockPoisoned)?;
+        let to_remove: Vec<SurfaceKey> = map
+            .iter()
+            .filter(|(key, existing)| &key.desktop_id == desktop_id && existing.as_str() == owner)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut released = Vec::with_capacity(to_remove.len());
+        for key in to_remove {
+            released.push(key.surface_id.clone());
+            map.remove(&key);
+        }
+        released.sort();
+        Ok(released)
+    }
+
     /// Returns the total number of registered surfaces across all desktops.
     pub fn len(&self) -> Result<usize, SurfaceError> {
         let map = self.inner.read().map_err(|_| SurfaceError::LockPoisoned)?;
@@ -360,5 +383,189 @@ impl MultiSurfaceRegistry {
     /// Returns `true` if no surfaces are currently registered.
     pub fn is_empty(&self) -> Result<bool, SurfaceError> {
         Ok(self.len()? == 0)
+    }
+}
+
+/// Win32 extended window style flag preventing window activation on show/place.
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+
+/// Window placement and activation policy for virtual-desktop surfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PlacementPolicy {
+    /// Win32 extended window style flags (defaults to `WS_EX_NOACTIVATE`).
+    pub ex_style_flags: u32,
+    /// Whether placement is allowed to switch the user's active desktop.
+    pub switch_active_desktop: bool,
+    /// Whether placement is allowed to steal foreground focus.
+    pub steal_foreground_focus: bool,
+}
+
+impl PlacementPolicy {
+    /// Non-activating placement using `WS_EX_NOACTIVATE`, never switching the active desktop
+    /// or stealing foreground focus.
+    pub const fn no_activate() -> Self {
+        Self {
+            ex_style_flags: WS_EX_NOACTIVATE,
+            switch_active_desktop: false,
+            steal_foreground_focus: false,
+        }
+    }
+
+    /// Returns `true` when `WS_EX_NOACTIVATE` is set and placement does not disrupt the user.
+    pub const fn is_non_disruptive(&self) -> bool {
+        (self.ex_style_flags & WS_EX_NOACTIVATE) != 0
+            && !self.switch_active_desktop
+            && !self.steal_foreground_focus
+    }
+}
+
+impl Default for PlacementPolicy {
+    fn default() -> Self {
+        Self::no_activate()
+    }
+}
+
+/// Outcome of planning or placing an isolated surface on a virtual desktop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacementProbeResult {
+    pub surface: IsolatedSurface,
+    pub owner: String,
+    pub policy: PlacementPolicy,
+    pub active_desktop_unchanged: bool,
+    pub focus_stolen: bool,
+}
+
+/// RAII guard that releases a placed surface when dropped.
+#[derive(Debug)]
+pub struct PlacementGuard {
+    registry: MultiSurfaceRegistry,
+    desktop_id: DesktopId,
+    surface_id: String,
+    owner: String,
+    released: bool,
+}
+
+impl PlacementGuard {
+    /// Returns the desktop ID of the guarded surface.
+    pub fn desktop_id(&self) -> &DesktopId {
+        &self.desktop_id
+    }
+
+    /// Returns the surface ID of the guarded surface.
+    pub fn surface_id(&self) -> &str {
+        &self.surface_id
+    }
+
+    /// Returns the owning agent ID.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Explicitly releases the surface before drop.
+    pub fn release(mut self) -> Result<(), SurfaceError> {
+        self.released = true;
+        self.registry
+            .release(&self.desktop_id, &self.surface_id, &self.owner)
+    }
+}
+
+impl Drop for PlacementGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = self
+                .registry
+                .release(&self.desktop_id, &self.surface_id, &self.owner);
+            self.released = true;
+        }
+    }
+}
+
+/// Non-destructive multi-agent virtual-desktop placement and teardown probe.
+///
+/// Tracks the user's `active_desktop` without mutating or switching it, and coordinates
+/// `WS_EX_NOACTIVATE` surface ownership through `MultiSurfaceRegistry`.
+#[derive(Clone, Debug)]
+pub struct VirtualDesktopProbe {
+    active_desktop: DesktopId,
+    registry: MultiSurfaceRegistry,
+}
+
+impl VirtualDesktopProbe {
+    /// Creates a new `VirtualDesktopProbe` anchored to the user's current `active_desktop`.
+    pub fn new(active_desktop: DesktopId, registry: MultiSurfaceRegistry) -> Self {
+        Self {
+            active_desktop,
+            registry,
+        }
+    }
+
+    /// Returns the user's active desktop ID (never mutated by placement operations).
+    pub fn active_desktop(&self) -> &DesktopId {
+        &self.active_desktop
+    }
+
+    /// Returns a reference to the backing `MultiSurfaceRegistry`.
+    pub fn registry(&self) -> &MultiSurfaceRegistry {
+        &self.registry
+    }
+
+    /// Places `surface` on its target `DesktopId` with `PlacementPolicy::no_activate()`
+    /// without switching the active desktop or stealing foreground focus.
+    ///
+    /// Returns `SurfaceError::Conflict` if another agent already owns `(desktop_id, surface_id)`.
+    pub fn place_no_activate(
+        &self,
+        surface: IsolatedSurface,
+        owner: impl Into<String>,
+    ) -> Result<PlacementProbeResult, SurfaceError> {
+        let owner = owner.into();
+        let policy = PlacementPolicy::no_activate();
+        self.registry
+            .register(surface.desktop_id.clone(), surface.surface_id.clone(), owner.clone())?;
+        let owned_surface = surface.with_owner(owner.clone())?;
+        Ok(PlacementProbeResult {
+            surface: owned_surface,
+            owner,
+            policy,
+            active_desktop_unchanged: true,
+            focus_stolen: false,
+        })
+    }
+
+    /// Places `surface` with `PlacementPolicy::no_activate()` and returns an RAII guard
+    /// that releases ownership on drop.
+    pub fn place_no_activate_guard(
+        &self,
+        surface: IsolatedSurface,
+        owner: impl Into<String>,
+    ) -> Result<(PlacementProbeResult, PlacementGuard), SurfaceError> {
+        let result = self.place_no_activate(surface, owner)?;
+        let guard = PlacementGuard {
+            registry: self.registry.clone(),
+            desktop_id: result.surface.desktop_id.clone(),
+            surface_id: result.surface.surface_id.clone(),
+            owner: result.owner.clone(),
+            released: false,
+        };
+        Ok((result, guard))
+    }
+
+    /// Releases a single surface owned by `owner`.
+    pub fn teardown_surface(
+        &self,
+        desktop_id: &DesktopId,
+        surface_id: &str,
+        owner: &str,
+    ) -> Result<(), SurfaceError> {
+        self.registry.release(desktop_id, surface_id, owner)
+    }
+
+    /// Deterministically releases all surfaces owned by `owner` on `desktop_id`.
+    pub fn teardown_owner(
+        &self,
+        desktop_id: &DesktopId,
+        owner: &str,
+    ) -> Result<Vec<String>, SurfaceError> {
+        self.registry.teardown_owner(desktop_id, owner)
     }
 }

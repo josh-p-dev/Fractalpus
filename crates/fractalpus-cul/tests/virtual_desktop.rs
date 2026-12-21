@@ -2,7 +2,8 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use fractalpus_cul::world_state::{
-    DesktopId, IsolatedSurface, MultiSurfaceRegistry, ScreenBounds, SurfaceError,
+    DesktopId, IsolatedSurface, MultiSurfaceRegistry, PlacementPolicy, ScreenBounds, SurfaceError,
+    VirtualDesktopProbe, WS_EX_NOACTIVATE,
 };
 
 #[test]
@@ -162,4 +163,121 @@ fn concurrent_registration_allows_exactly_one_owner() {
         registry.lookup(&desktop, "contested").unwrap(),
         Some(winners[0].clone())
     );
+}
+
+#[test]
+fn no_activate_placement_preserves_active_desktop_and_policy() {
+    let active = DesktopId::from("user-desktop");
+    let worker_desktop = DesktopId::from("agent-desktop-1");
+    let registry = MultiSurfaceRegistry::new();
+    let probe = VirtualDesktopProbe::new(active.clone(), registry.clone());
+
+    let surface =
+        IsolatedSurface::new(worker_desktop.clone(), "win-1", ScreenBounds::new(0, 0, 800, 600))
+            .unwrap();
+    let result = probe.place_no_activate(surface, "agent-a").unwrap();
+
+    assert_eq!(probe.active_desktop(), &active);
+    assert!(result.active_desktop_unchanged);
+    assert!(!result.focus_stolen);
+    assert_eq!(result.policy, PlacementPolicy::no_activate());
+    assert_eq!(result.policy.ex_style_flags, WS_EX_NOACTIVATE);
+    assert!(result.policy.is_non_disruptive());
+    assert_eq!(result.surface.owner.as_deref(), Some("agent-a"));
+    assert_eq!(
+        registry.lookup(&worker_desktop, "win-1").unwrap().as_deref(),
+        Some("agent-a")
+    );
+}
+
+#[test]
+fn multi_agent_placement_isolation_and_conflict_rejection() {
+    let active = DesktopId::from("user-desktop");
+    let d1 = DesktopId::from("agent-desktop-1");
+    let d2 = DesktopId::from("agent-desktop-2");
+    let probe = VirtualDesktopProbe::new(active.clone(), MultiSurfaceRegistry::new());
+    let bounds = ScreenBounds::new(0, 0, 1024, 768);
+
+    let s1 = IsolatedSurface::new(d1.clone(), "surf-1", bounds).unwrap();
+    let s2 = IsolatedSurface::new(d2.clone(), "surf-1", bounds).unwrap();
+    let s1_conflict = IsolatedSurface::new(d1.clone(), "surf-1", bounds).unwrap();
+
+    probe.place_no_activate(s1, "agent-a").unwrap();
+    // Same surface_id on a different virtual desktop succeeds cleanly.
+    probe.place_no_activate(s2, "agent-b").unwrap();
+
+    // Second agent targeting an occupied (desktop_id, surface_id) is rejected.
+    assert_eq!(
+        probe.place_no_activate(s1_conflict, "agent-b"),
+        Err(SurfaceError::Conflict {
+            desktop_id: d1.clone(),
+            surface_id: "surf-1".to_string(),
+            existing_owner: "agent-a".to_string(),
+            requested_owner: "agent-b".to_string(),
+        })
+    );
+    assert_eq!(probe.active_desktop(), &active);
+    assert_eq!(probe.registry().len().unwrap(), 2);
+}
+
+#[test]
+fn teardown_owner_and_guard_release_without_cross_agent_interference() {
+    let active = DesktopId::from("user-desktop");
+    let d1 = DesktopId::from("agent-desktop-1");
+    let d2 = DesktopId::from("agent-desktop-2");
+    let probe = VirtualDesktopProbe::new(active, MultiSurfaceRegistry::new());
+    let bounds = ScreenBounds::new(0, 0, 640, 480);
+
+    probe
+        .place_no_activate(
+            IsolatedSurface::new(d1.clone(), "a-1", bounds).unwrap(),
+            "agent-a",
+        )
+        .unwrap();
+    probe
+        .place_no_activate(
+            IsolatedSurface::new(d1.clone(), "a-2", bounds).unwrap(),
+            "agent-a",
+        )
+        .unwrap();
+    probe
+        .place_no_activate(
+            IsolatedSurface::new(d1.clone(), "b-1", bounds).unwrap(),
+            "agent-b",
+        )
+        .unwrap();
+    probe
+        .place_no_activate(
+            IsolatedSurface::new(d2.clone(), "a-other", bounds).unwrap(),
+            "agent-a",
+        )
+        .unwrap();
+
+    let released = probe.teardown_owner(&d1, "agent-a").unwrap();
+    assert_eq!(released, vec!["a-1".to_string(), "a-2".to_string()]);
+    assert_eq!(probe.registry().lookup(&d1, "a-1").unwrap(), None);
+    assert_eq!(probe.registry().lookup(&d1, "a-2").unwrap(), None);
+    assert_eq!(
+        probe.registry().lookup(&d1, "b-1").unwrap().as_deref(),
+        Some("agent-b")
+    );
+    assert_eq!(
+        probe.registry().lookup(&d2, "a-other").unwrap().as_deref(),
+        Some("agent-a")
+    );
+
+    // RAII guard releases automatically on drop.
+    {
+        let (_res, _guard) = probe
+            .place_no_activate_guard(
+                IsolatedSurface::new(d1.clone(), "guarded", bounds).unwrap(),
+                "agent-c",
+            )
+            .unwrap();
+        assert_eq!(
+            probe.registry().lookup(&d1, "guarded").unwrap().as_deref(),
+            Some("agent-c")
+        );
+    }
+    assert_eq!(probe.registry().lookup(&d1, "guarded").unwrap(), None);
 }

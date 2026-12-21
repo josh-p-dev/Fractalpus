@@ -428,19 +428,30 @@ def compare_receipts(
 ) -> dict[str, Any]:
     """Compare baseline and current schema_version=1.0 receipts for deltas and regressions."""
     regressions: list[str] = []
+    improvements: list[str] = []
     base_status = baseline.get("status")
     curr_status = current.get("status")
     if (base_status == "pass" and curr_status == "fail") or (
         baseline.get("passed") is True and current.get("passed") is False
     ):
         regressions.append(f"status regressed: {base_status} -> {curr_status}")
+    if (base_status == "fail" and curr_status == "pass") or (
+        baseline.get("passed") is False and current.get("passed") is True
+    ):
+        improvements.append(f"status improved: {base_status} -> {curr_status}")
 
+    step_deltas: list[dict[str, Any]] | None = None
     base_steps = baseline.get("steps")
     curr_steps = current.get("steps")
     if isinstance(base_steps, list) and isinstance(curr_steps, list):
-        base_step_map = {
-            s.get("name"): s.get("exit_code")
+        base_step_obj_map = {
+            s.get("name"): s
             for s in base_steps
+            if isinstance(s, dict) and s.get("name")
+        }
+        curr_step_obj_map = {
+            s.get("name"): s
+            for s in curr_steps
             if isinstance(s, dict) and s.get("name")
         }
         for s in curr_steps:
@@ -448,15 +459,81 @@ def compare_receipts(
                 continue
             name = s.get("name")
             curr_exit = s.get("exit_code")
-            base_exit = base_step_map.get(name)
+            base_s = base_step_obj_map.get(name)
+            base_exit = base_s.get("exit_code") if base_s is not None else None
             if name and base_exit == 0 and isinstance(curr_exit, int) and curr_exit != 0:
                 regressions.append(f"step '{name}' regressed: exit 0 -> {curr_exit}")
+            if (
+                name
+                and isinstance(base_exit, int)
+                and not isinstance(base_exit, bool)
+                and base_exit != 0
+                and curr_exit == 0
+                and not isinstance(curr_exit, bool)
+            ):
+                improvements.append(f"step '{name}' improved: exit {base_exit} -> 0")
+
+        step_deltas = []
+        for name in sorted(set(base_step_obj_map) | set(curr_step_obj_map)):
+            base_s = base_step_obj_map.get(name)
+            curr_s = curr_step_obj_map.get(name)
+            base_exit = base_s.get("exit_code") if base_s is not None else None
+            curr_exit = curr_s.get("exit_code") if curr_s is not None else None
+            b_dur_raw = base_s.get("duration_seconds") if base_s is not None else None
+            c_dur_raw = curr_s.get("duration_seconds") if curr_s is not None else None
+            b_dur = (
+                round(float(b_dur_raw), 3)
+                if isinstance(b_dur_raw, (int, float)) and not isinstance(b_dur_raw, bool)
+                else None
+            )
+            c_dur = (
+                round(float(c_dur_raw), 3)
+                if isinstance(c_dur_raw, (int, float)) and not isinstance(c_dur_raw, bool)
+                else None
+            )
+            dur_delta = round(c_dur - b_dur, 3) if (b_dur is not None and c_dur is not None) else None
+            if base_s is None:
+                change = "added"
+            elif curr_s is None:
+                change = "removed"
+            elif base_exit == 0 and isinstance(curr_exit, int) and not isinstance(curr_exit, bool) and curr_exit != 0:
+                change = "regressed"
+            elif isinstance(base_exit, int) and not isinstance(base_exit, bool) and base_exit != 0 and curr_exit == 0 and not isinstance(curr_exit, bool):
+                change = "improved"
+            else:
+                change = "unchanged"
+            step_deltas.append(
+                {
+                    "name": name,
+                    "baseline_exit": base_exit,
+                    "current_exit": curr_exit,
+                    "baseline_duration": b_dur,
+                    "current_duration": c_dur,
+                    "duration_delta": dur_delta,
+                    "change": change,
+                }
+            )
 
     comparison: dict[str, Any] = {
         "baseline_source": baseline_source,
         "baseline_status": base_status,
         "current_status": curr_status,
     }
+    base_dur = baseline.get("total_duration_seconds")
+    curr_dur = current.get("total_duration_seconds")
+    if (
+        isinstance(base_dur, (int, float))
+        and not isinstance(base_dur, bool)
+        and isinstance(curr_dur, (int, float))
+        and not isinstance(curr_dur, bool)
+    ):
+        comparison["duration_seconds"] = {
+            "baseline": round(float(base_dur), 3),
+            "current": round(float(curr_dur), 3),
+            "delta": round(float(curr_dur) - float(base_dur), 3),
+        }
+    if step_deltas is not None:
+        comparison["step_deltas"] = step_deltas
 
     base_el = baseline.get("elegance") if isinstance(baseline.get("elegance"), dict) else None
     curr_el = current.get("elegance") if isinstance(current.get("elegance"), dict) else None
@@ -535,6 +612,7 @@ def compare_receipts(
 
     comparison["regressed"] = bool(regressions)
     comparison["regressions"] = regressions
+    comparison["improvements"] = improvements
     return comparison
 
 
@@ -582,6 +660,89 @@ def format_comparison_summary(comparison: dict[str, Any]) -> str:
     for item in comparison.get("regressions") or []:
         lines.append(f"  - REGRESSION: {item}")
     return "\n".join(lines)
+
+
+def format_comparison_markdown(comparison: dict[str, Any]) -> str:
+    """Format a deterministic Markdown summary table for a receipt comparison."""
+    if comparison.get("error"):
+        return f"### CI-Local Receipt Comparison\n\n**Status:** ERROR — {comparison['error']}\n"
+
+    base_status = comparison.get("baseline_status")
+    curr_status = comparison.get("current_status")
+    if comparison.get("regressed"):
+        status_label = "REGRESSED"
+    elif comparison.get("improvements"):
+        status_label = "IMPROVED"
+    else:
+        status_label = "OK"
+
+    lines = [
+        "### CI-Local Receipt Comparison",
+        "",
+        "| Metric | Baseline | Current | Delta | Status |",
+        "| --- | --- | --- | --- | --- |",
+        f"| Overall status | {base_status} | {curr_status} | - | {status_label} |",
+    ]
+
+    dur = comparison.get("duration_seconds")
+    if isinstance(dur, dict):
+        b = float(dur["baseline"])
+        c = float(dur["current"])
+        d = float(dur["delta"])
+        dur_status = "slower" if d > 0 else ("faster" if d < 0 else "unchanged")
+        lines.append(f"| Total duration (s) | {b:.3f} | {c:.3f} | {d:+.3f} | {dur_status} |")
+
+    el = comparison.get("elegance")
+    if isinstance(el, dict) and el.get("score_delta") is not None:
+        sd = int(el["score_delta"])
+        el_status = "regressed" if el.get("regressed") else ("improved" if sd > 0 else "unchanged")
+        lines.append(
+            f"| Elegance score | {el.get('baseline_score')} | {el.get('current_score')} | "
+            f"{format_elegance_delta(sd)} | {el_status} |"
+        )
+
+    rt = comparison.get("run_tests")
+    if isinstance(rt, dict) and rt.get("passed_delta") is not None:
+        pd = int(rt["passed_delta"])
+        fd = int(rt.get("failed_delta", 0))
+        pd_status = "improved" if pd > 0 else ("regressed" if pd < 0 else "unchanged")
+        fd_status = "regressed" if fd > 0 else ("improved" if fd < 0 else "unchanged")
+        lines.append(f"| Tests passed | - | - | {format_elegance_delta(pd)} | {pd_status} |")
+        lines.append(f"| Tests failed | - | - | {format_elegance_delta(fd)} | {fd_status} |")
+
+    step_deltas = comparison.get("step_deltas") or []
+    if step_deltas:
+        lines.extend(
+            [
+                "",
+                "#### Step Deltas",
+                "",
+                "| Step | Baseline Exit | Current Exit | Duration Delta (s) | Change |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+        )
+        for sd_row in step_deltas:
+            b_exit = "-" if sd_row.get("baseline_exit") is None else str(sd_row["baseline_exit"])
+            c_exit = "-" if sd_row.get("current_exit") is None else str(sd_row["current_exit"])
+            dd = sd_row.get("duration_delta")
+            dd_str = "-" if dd is None else f"{float(dd):+.3f}"
+            lines.append(
+                f"| {sd_row.get('name')} | {b_exit} | {c_exit} | {dd_str} | {sd_row.get('change')} |"
+            )
+
+    regressions = comparison.get("regressions") or []
+    if regressions:
+        lines.extend(["", "#### Regressions", ""])
+        for item in regressions:
+            lines.append(f"- {item}")
+
+    improvements = comparison.get("improvements") or []
+    if improvements:
+        lines.extend(["", "#### Improvements", ""])
+        for item in improvements:
+            lines.append(f"- {item}")
+
+    return "\n".join(lines) + "\n"
 
 
 def run_fast_gate(
@@ -920,6 +1081,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Compare generated receipt against a saved schema_version=1.0 JSON receipt at PATH.",
     )
     parser.add_argument(
+        "--compare-summary",
+        action="store_true",
+        help="Print deterministic Markdown comparison summary when --compare-receipt is set.",
+    )
+    parser.add_argument(
         "--github-summary",
         nargs="?",
         const="",
@@ -1013,7 +1179,10 @@ def main(argv: list[str] | None = None) -> int:
             if "run_tests" in payload:
                 print(format_run_tests_summary(payload["run_tests"]))
             if "comparison" in payload:
-                print(format_comparison_summary(payload["comparison"]))
+                if args.compare_summary:
+                    print(format_comparison_markdown(payload["comparison"]), end="")
+                else:
+                    print(format_comparison_summary(payload["comparison"]))
         return exit_code
 
     receipt = run_fast_gate(
@@ -1036,6 +1205,8 @@ def main(argv: list[str] | None = None) -> int:
         write_github_step_summary(args.github_summary, format_github_step_summary(receipt))
     if args.json:
         print(json.dumps(receipt, indent=2))
+    elif args.compare_summary and "comparison" in receipt:
+        print(format_comparison_markdown(receipt["comparison"]), end="")
     else:
         print(_format_human_summary(receipt))
 

@@ -5221,6 +5221,7 @@ _CUL_KILL_SWITCH_GATED_COMMANDS = frozenset({"operator", "capture", "probe", "to
 _CUL_LIVE_COMMANDS = frozenset({"operator", "capture", "probe", "topology"})
 _CUL_KILL_SWITCH_ENV_VAR = "FRACTALPUS_CUL_KILL_SWITCH"
 _CUL_KILL_SWITCH_TRUE_VALUES = frozenset({"1", "true", "TRUE"})
+_CUL_CULD_ADDR_ENV_VAR = "FRACTALPUS_CULD_ADDR"
 
 
 def _cul_discover_repo_root(start: Path) -> Path:
@@ -5373,6 +5374,10 @@ def _cul_load_context(args: argparse.Namespace) -> dict[str, Any]:
     except (TypeError, ValueError):
         max_lease_ttl_sec = int(defaults["max_lease_ttl_sec"])
 
+    raw_culd_addr = getattr(args, "cul_culd_addr", None)
+    if not raw_culd_addr:
+        raw_culd_addr = os.environ.get(_CUL_CULD_ADDR_ENV_VAR, "").strip() or None
+
     return {
         "repo_root": repo_root,
         "enabled": bool(cul_cfg.get("enabled", False)),
@@ -5383,6 +5388,7 @@ def _cul_load_context(args: argparse.Namespace) -> dict[str, Any]:
         "kill_switch_path": ks_path,
         "outcomes_log_path": ol_path,
         "as_json": bool(getattr(args, "cul_json", False)),
+        "culd_addr_raw": str(raw_culd_addr).strip() if raw_culd_addr else None,
     }
 
 
@@ -5407,6 +5413,43 @@ def _cul_resolve_binary(repo_root: Path) -> Path | None:
         if cand.is_file():
             return cand
     return None
+
+
+def _cul_parse_culd_addr(raw: str) -> tuple[str, int] | None:
+    """Parse ``host:port`` (including ``[ipv6]:port``) into ``(host, port)`` or ``None``."""
+    text = str(raw or "").strip()
+    if not text or ":" not in text:
+        return None
+    host_raw, port_raw = text.rsplit(":", 1)
+    host = host_raw.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1].strip()
+    if not host or any(ch.isspace() for ch in host):
+        return None
+    try:
+        port = int(port_raw.strip())
+    except ValueError:
+        return None
+    if port < 1 or port > 65535:
+        return None
+    return (host, port)
+
+
+def _cul_probe_culd(host: str, port: int, *, timeout: float = 0.5) -> dict[str, Any]:
+    """Probe ``culd`` via persistent loopback client (``PING`` + ``STATUS``)."""
+    try:
+        mod = _import_fractalpus_module("cul.culd_client")
+        client_cls = getattr(mod, "CuldClient")
+    except (ImportError, AttributeError):
+        from fractalpus.cul.culd_client import CuldClient as client_cls  # type: ignore[no-redef]
+    with client_cls(host=host, port=port, timeout=timeout) as client:
+        client.ping()
+        status = client.status()
+    return {
+        "connected": True,
+        "addr": f"{host}:{port}",
+        "status": status,
+    }
 
 
 def _cul_append_outcome(outcomes_path: Path, record: dict[str, Any]) -> None:
@@ -5446,6 +5489,9 @@ def _cul_build_outcome_record(
         "dirty_tiles_count",
         "ok",
         "exit_code",
+        "culd_keepalive",
+        "culd_fallback",
+        "culd_error",
     ):
         if key in payload:
             record[key] = payload[key]
@@ -5656,8 +5702,45 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
         print(json.dumps(receipt))
         return 2
 
+    # Opt-in culd daemon keep-alive probe (runs ONLY after kill-switch + authorization pass).
+    culd_addr_raw: str | None = ctx.get("culd_addr_raw")
+    culd_meta: dict[str, Any] = {}
+    if culd_addr_raw:
+        parsed_addr = _cul_parse_culd_addr(culd_addr_raw)
+        if parsed_addr is None:
+            culd_meta = {"culd_fallback": True, "culd_error": f"invalid_culd_addr:{culd_addr_raw}"}
+        else:
+            try:
+                probe = _cul_probe_culd(parsed_addr[0], parsed_addr[1])
+                if command == "status":
+                    culd_meta = {"culd": probe}
+                elif command in _CUL_LIVE_COMMANDS:
+                    culd_meta = {"culd_keepalive": True, "culd_status": probe["status"]}
+            except Exception as exc:
+                culd_meta = {"culd_fallback": True, "culd_error": str(exc)}
+
     cul_bin = _cul_resolve_binary(ctx["repo_root"])
     if cul_bin is None:
+        if command == "status" and culd_meta.get("culd", {}).get("connected") is True:
+            receipt: dict[str, Any] = {
+                "command": command,
+                "ok": True,
+                "backend": "culd",
+                "task_success": True,
+                "action_latency_ms": 0.0,
+                "dirty_rect_hit": False,
+                "preempted": False,
+                "abstained": False,
+                "reason": "cul_cli_not_found",
+                "build_hint": _CUL_BUILD_HINT,
+            }
+            receipt.update(culd_meta)
+            if as_json:
+                print(json.dumps(receipt))
+            else:
+                culd_info = culd_meta["culd"]
+                print(f"status: healthy (culd connected at {culd_info['addr']}; cul_cli_not_found)")
+            return 0
         receipt = {
             "command": command,
             "ok": False,
@@ -5670,6 +5753,8 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
             "reason": "cul_cli_not_found",
             "build_hint": _CUL_BUILD_HINT,
         }
+        if culd_meta:
+            receipt.update(culd_meta)
         if command in _CUL_TELEMETRY_COMMANDS:
             _cul_append_outcome(ol_path, _cul_build_outcome_record(command, receipt, exit_code=2))
         if as_json:
@@ -5742,8 +5827,12 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
     if command == "status":
         parsed = _cul_parse_json_stdout(stdout_text)
         unhealthy = parsed is not None and _cul_status_is_unhealthy(parsed)
+        if culd_meta and parsed is not None:
+            parsed.update(culd_meta)
         if as_json:
-            if stdout_text:
+            if culd_meta and parsed is not None:
+                print(json.dumps(parsed))
+            elif stdout_text:
                 sys.stdout.write(stdout_text if stdout_text.endswith("\n") else stdout_text + "\n")
             elif proc.stderr:
                 sys.stderr.write(proc.stderr)
@@ -5752,6 +5841,10 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
             for key in ("available", "kill_switch_engaged", "enabled", "ready", "reason"):
                 if key in parsed and parsed[key] is not None and not isinstance(parsed[key], (dict, list)):
                     print(f"  {key}: {parsed[key]}")
+            if culd_meta.get("culd", {}).get("connected") is True:
+                print(f"  culd: connected ({culd_meta['culd']['addr']})")
+            elif culd_meta.get("culd_fallback"):
+                print(f"  culd_fallback: true ({culd_meta.get('culd_error', '')})")
         else:
             if stdout_text:
                 sys.stdout.write(stdout_text if stdout_text.endswith("\n") else stdout_text + "\n")
@@ -5777,13 +5870,19 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
                 "reason": "cul_cli_invalid_json",
                 "exit_code": proc.returncode,
             }
+            if culd_meta:
+                receipt.update(culd_meta)
             _cul_append_outcome(ol_path, _cul_build_outcome_record(command, receipt, exit_code=2))
             if proc.stderr:
                 sys.stderr.write(proc.stderr)
             print(json.dumps(receipt))
             return 2
+        if culd_meta:
+            parsed.update(culd_meta)
         _cul_append_outcome(ol_path, _cul_build_outcome_record(command, parsed, exit_code=proc.returncode))
-        if stdout_text:
+        if culd_meta:
+            print(json.dumps(parsed))
+        elif stdout_text:
             sys.stdout.write(stdout_text if stdout_text.endswith("\n") else stdout_text + "\n")
         return int(proc.returncode)
 
@@ -6937,6 +7036,7 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             target.add_argument("--kill-switch-path", dest="cul_kill_switch_path", default=dflt, help="Override kill-switch sentinel path.")
         target.add_argument("--outcomes-log", dest="cul_outcomes_log", default=dflt, help="Override CUL outcomes JSONL log path.")
+        target.add_argument("--culd-addr", dest="cul_culd_addr", default=dflt, help="Optional culd daemon loopback address (host:port) for keep-alive probing (env: FRACTALPUS_CULD_ADDR).")
 
     p_cul = sub.add_parser("cul", help="Desktop/window CUL operator, capture, probe, topology, replay, auth, and kill-switch.")
     _add_cul_common_args(p_cul, suppress_defaults=False)

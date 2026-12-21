@@ -3055,11 +3055,52 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             return 1
 
     if getattr(args, "latest", False):
+        installed_version = get_plugin_version(find_plugin_root().resolve())
         try:
             release = _fetch_latest_github_release()
             latest_tag = str(release.get("tag_name") or "").strip()
             if not latest_tag:
                 raise RuntimeError("GitHub latest release response missing tag_name")
+            installed_ver = _parse_semver_tuple(installed_version)
+            latest_ver = _parse_semver_tuple(latest_tag)
+            if installed_ver and latest_ver and latest_ver < installed_ver:
+                if not getattr(args, "allow_downgrade", False):
+                    msg = (
+                        f"refusing to downgrade from installed {installed_version} to {latest_tag} "
+                        "(pass --allow-downgrade to override)"
+                    )
+                    if getattr(args, "json", False):
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": False,
+                                    "error": msg,
+                                    "installed_version": installed_version,
+                                    "latest_release": latest_tag,
+                                    "downgrade_refused": True,
+                                },
+                                indent=2,
+                            )
+                        )
+                    else:
+                        print(f"error: {msg}", file=sys.stderr)
+                    return 1
+            elif installed_ver and latest_ver and latest_ver == installed_ver:
+                if getattr(args, "json", False):
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "up_to_date": True,
+                                "installed_version": installed_version,
+                                "latest_release": latest_tag,
+                            },
+                            indent=2,
+                        )
+                    )
+                else:
+                    print(f"already up to date (installed={installed_version} latest={latest_tag})")
+                return 0
             args.ref = latest_tag
             args.from_github = True
         except Exception as exc:
@@ -6989,7 +7030,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_upgrade.add_argument(
         "--latest",
         action="store_true",
-        help="Resolve the latest GitHub Release tag dynamically and upgrade to it.",
+        help="Resolve the latest GitHub Release tag dynamically and upgrade to it (refuses silent downgrades unless --allow-downgrade is passed).",
+    )
+    p_upgrade.add_argument(
+        "--allow-downgrade",
+        action="store_true",
+        help="Allow `upgrade --latest` to install a release older than the currently installed version.",
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)

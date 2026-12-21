@@ -1045,7 +1045,7 @@ def test_cli_w7f_p1_a8_upgrade_from_github_all_repos(
     )
     monkeypatch.setattr(
         cli,
-        "_run_doctor_checks",
+        "_run_doctor_subprocess",
         lambda repo_dir, plugins_dir: {"ok": True, "checks": []},
     )
 

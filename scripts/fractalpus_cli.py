@@ -2107,6 +2107,70 @@ def _pip_install_from_github(
     return proc.returncode == 0, detail
 
 
+def _run_doctor_subprocess(
+    repo_dir: Path,
+    plugins_dir: Path,
+    *,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    """Run `fractalpus doctor --json` in a fresh Python subprocess so metadata caches are unpolluted."""
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "doctor",
+        "--repo",
+        str(repo_dir),
+        "--plugins-dir",
+        str(plugins_dir),
+        "--json",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "ok": False,
+            "checks": [{"name": "doctor_subprocess", "status": "fail", "detail": str(exc)}],
+        }
+    stdout = (proc.stdout or "").strip()
+    if not stdout:
+        detail = (proc.stderr or "").strip() or f"empty stdout (rc={proc.returncode})"
+        return {
+            "ok": False,
+            "checks": [{"name": "doctor_subprocess", "status": "fail", "detail": detail}],
+        }
+    try:
+        payload = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        return {
+            "ok": False,
+            "checks": [
+                {
+                    "name": "doctor_subprocess",
+                    "status": "fail",
+                    "detail": f"invalid JSON from doctor subprocess (rc={proc.returncode}): {exc}",
+                }
+            ],
+        }
+    if not isinstance(payload, dict):
+        return {
+            "ok": False,
+            "checks": [
+                {
+                    "name": "doctor_subprocess",
+                    "status": "fail",
+                    "detail": f"unexpected JSON payload type from doctor subprocess: {type(payload).__name__}",
+                }
+            ],
+        }
+    return payload
+
+
 def _resolve_upgrade_mode(
     requested_mode: str | None,
     *,
@@ -2850,7 +2914,7 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
     )
     modified_files = _collect_modified_files(mig_report, lockfile_written=lockfile_written)
 
-    doctor_result = _run_doctor_checks(repo_dir=repo_dir, plugins_dir=plugins_dir)
+    doctor_result = _run_doctor_subprocess(repo_dir=repo_dir, plugins_dir=plugins_dir)
     doctor_ok = bool(doctor_result.get("ok"))
     any_changed = bool(
         changed or plugin_report.get("changed") or (mig_report and mig_report.get("changed"))

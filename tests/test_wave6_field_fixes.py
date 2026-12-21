@@ -549,7 +549,7 @@ def test_e2e_cli_upgrade_migration_note_sha_force_reinstall_and_copy_refresh(
     monkeypatch.setattr(fractalpus_cli.subprocess, "run", fake_run)
     monkeypatch.setattr(
         fractalpus_cli,
-        "_run_doctor_checks",
+        "_run_doctor_subprocess",
         lambda repo_dir, plugins_dir: {"ok": True, "checks": []},
     )
 

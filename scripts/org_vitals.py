@@ -22,17 +22,35 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+def _load_sibling_loader() -> Any:
+    """Load `scripts/_sibling_loader.py` without mutating `sys.path`."""
+    existing = sys.modules.get("_sibling_loader")
+    if existing is not None:
+        return existing
+    loader_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+    spec = importlib.util.spec_from_file_location("_sibling_loader", loader_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load _sibling_loader from {loader_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_sibling_loader"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop("_sibling_loader", None)
+        raise
+    return mod
+
+
 try:
     from scripts.summary_emitter import emit_summary
 except ImportError:
     try:
         from summary_emitter import emit_summary
     except ImportError:
-        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
-        _se_spec = importlib.util.spec_from_file_location("summary_emitter", _se_path)
-        if _se_spec is not None and _se_spec.loader is not None:
-            _se_mod = importlib.util.module_from_spec(_se_spec)
-            _se_spec.loader.exec_module(_se_mod)
+        _se_mod = _load_sibling_loader().try_load_sibling_module(
+            "summary_emitter", base_dir=Path(__file__).resolve().parent
+        )
+        if _se_mod is not None:
             emit_summary = _se_mod.emit_summary
         else:
             def emit_summary(payload: Any, *, stream: Any = None, **_kwargs: Any) -> None:
@@ -1559,20 +1577,7 @@ def _import_sibling_script(name: str) -> Any:
     if name in sys.modules:
         return sys.modules[name]
     base_dir = Path(__file__).resolve().parent
-    try:
-        from _sibling_loader import load_sibling_module
-    except ImportError:
-        try:
-            from scripts._sibling_loader import load_sibling_module
-        except ImportError:
-            loader_path = base_dir / "_sibling_loader.py"
-            loader_spec = importlib.util.spec_from_file_location("_sibling_loader", loader_path)
-            if loader_spec is None or loader_spec.loader is None:
-                raise ImportError(f"Cannot load _sibling_loader from {loader_path}")
-            loader_mod = importlib.util.module_from_spec(loader_spec)
-            sys.modules["_sibling_loader"] = loader_mod
-            loader_spec.loader.exec_module(loader_mod)
-            load_sibling_module = loader_mod.load_sibling_module
+    load_sibling_module = _load_sibling_loader().load_sibling_module
     script_path = base_dir / f"{name}.py"
     if script_path.is_file():
         return load_sibling_module(name, base_dir=base_dir)

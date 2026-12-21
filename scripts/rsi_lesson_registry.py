@@ -16,6 +16,27 @@ from pathlib import Path
 from typing import Any
 
 
+def _load_sibling_loader() -> Any:
+    """Load `scripts/_sibling_loader.py` without mutating `sys.path`."""
+    existing = sys.modules.get("_sibling_loader")
+    if existing is not None:
+        return existing
+    import importlib.util as _importlib_util
+
+    loader_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+    spec = _importlib_util.spec_from_file_location("_sibling_loader", loader_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load _sibling_loader from {loader_path}")
+    mod = _importlib_util.module_from_spec(spec)
+    sys.modules["_sibling_loader"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop("_sibling_loader", None)
+        raise
+    return mod
+
+
 def _load_eval_firewall() -> Any:
     """Lazily import ``fractalpus.eval_firewall`` with local file fallback."""
     try:
@@ -24,16 +45,11 @@ def _load_eval_firewall() -> Any:
     except ModuleNotFoundError as exc:
         if exc.name not in ("fractalpus", "fractalpus.eval_firewall"):
             raise
-        import importlib.util as _importlib_util
-
-        _ef_path = Path(__file__).resolve().parent.parent / "fractalpus" / "eval_firewall.py"
-        _ef_spec = _importlib_util.spec_from_file_location("_fractalpus_eval_firewall", _ef_path)
-        if _ef_spec is None or _ef_spec.loader is None:
-            raise
-        _ef_mod = _importlib_util.module_from_spec(_ef_spec)
-        sys.modules[_ef_spec.name] = _ef_mod
-        _ef_spec.loader.exec_module(_ef_mod)
-        return _ef_mod
+        return _load_sibling_loader().load_sibling_module(
+            "eval_firewall",
+            base_dir=Path(__file__).resolve().parent.parent / "fractalpus",
+            cache_name="_fractalpus_eval_firewall",
+        )
 
 SCHEMA_VERSION = "1.0"
 RETAINED_PRINCIPLE_ID = "principle_v1_abstract_caution"

@@ -1633,7 +1633,11 @@ def audit_done_receipt_payload(
     }
 
 
-def _cmd_status(*, local_config_path: str | os.PathLike[str] = LOCAL_CONFIG_PATH) -> int:
+def _cmd_status(
+    *,
+    local_config_path: str | os.PathLike[str] = LOCAL_CONFIG_PATH,
+    summary: bool = False,
+) -> int:
     """Print configuration status without ever revealing key contents."""
     key, source = resolve_api_key(local_config_path=local_config_path)
     out = {
@@ -1641,7 +1645,10 @@ def _cmd_status(*, local_config_path: str | os.PathLike[str] = LOCAL_CONFIG_PATH
         "source": source,
         "default_model": DEFAULT_MODEL,
     }
-    print(json.dumps(out, indent=2, sort_keys=True))
+    if summary:
+        print(json.dumps(out, separators=(",", ":"), sort_keys=True))
+    else:
+        print(json.dumps(out, indent=2, sort_keys=True))
     return 0
 
 
@@ -1669,12 +1676,17 @@ def _cmd_configure_key(
     *,
     persist_env: bool = False,
     local_config_path: str | os.PathLike[str] = LOCAL_CONFIG_PATH,
+    summary: bool = False,
 ) -> int:
     """Validate and configure a key from a file without printing the secret."""
     key_path = Path(from_file)
     key = _read_key_file(key_path)
     if not key:
-        print(json.dumps({"configured": False, "error": "missing_or_empty_key_file"}))
+        err = {"configured": False, "error": "missing_or_empty_key_file"}
+        if summary:
+            print(json.dumps(err, separators=(",", ":"), sort_keys=True))
+        else:
+            print(json.dumps(err))
         return 1
 
     cfg_path = Path(local_config_path)
@@ -1690,17 +1702,15 @@ def _cmd_configure_key(
         )
         source = "env_file"
 
-    print(
-        json.dumps(
-            {
-                "configured": True,
-                "length": len(key),
-                "source": source,
-            },
-            indent=2,
-            sort_keys=True,
-        )
-    )
+    out = {
+        "configured": True,
+        "length": len(key),
+        "source": source,
+    }
+    if summary:
+        print(json.dumps(out, separators=(",", ":"), sort_keys=True))
+    else:
+        print(json.dumps(out, indent=2, sort_keys=True))
     return 0
 
 
@@ -1730,6 +1740,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include long-context opt-in header.",
     )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit compact single-line summary output.",
+    )
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("status", help="Show key configuration status without revealing secrets.")
     cfg = sub.add_parser("configure-key", help="Configure key file pointer without printing secrets.")
@@ -1748,9 +1763,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "status":
-        return _cmd_status()
+        return _cmd_status(summary=bool(args.summary))
     if args.command == "configure-key":
-        return _cmd_configure_key(args.from_file, persist_env=bool(args.persist_env))
+        return _cmd_configure_key(
+            args.from_file,
+            persist_env=bool(args.persist_env),
+            summary=bool(args.summary),
+        )
 
     sample_state: dict[str, Any] = {"task": "routing_probe"}
     sample_questions: list[dict[str, Any]] = [
@@ -1758,7 +1777,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ]
 
     if not args.live:
-        summary = {
+        summary_out = {
             "mode": "dry_run",
             "model": args.model,
             "base_url": args.base_url,
@@ -1767,7 +1786,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "state_digest": compute_state_digest(sample_state),
             "network_called": False,
         }
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        if args.summary:
+            print(json.dumps(summary_out, separators=(",", ":"), sort_keys=True))
+        else:
+            print(json.dumps(summary_out, indent=2, sort_keys=True))
         return 0
 
     decision = ask_pack(
@@ -1789,7 +1811,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "fallback_reason": decision.fallback_reason,
         "answer": decision.answer,
     }
-    print(json.dumps(out, indent=2, sort_keys=True))
+    if args.summary:
+        print(json.dumps(out, separators=(",", ":"), sort_keys=True))
+    else:
+        print(json.dumps(out, indent=2, sort_keys=True))
     return 0 if decision.status == "ok" else 1
 
 

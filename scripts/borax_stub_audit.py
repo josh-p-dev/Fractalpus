@@ -24,19 +24,42 @@ import re
 import sys
 from typing import Any
 
+def _load_sibling_loader() -> Any:
+    """Load `scripts/_sibling_loader.py` without mutating `sys.path`."""
+    try:
+        import _sibling_loader as _sl  # type: ignore[import-not-found]
+        return _sl
+    except ImportError:
+        existing = sys.modules.get("_sibling_loader")
+        if existing is not None:
+            return existing
+        import importlib.util as _importlib_util
+
+        loader_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+        spec = _importlib_util.spec_from_file_location("_sibling_loader", str(loader_path))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load _sibling_loader from {loader_path}")
+        module = _importlib_util.module_from_spec(spec)
+        sys.modules["_sibling_loader"] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop("_sibling_loader", None)
+            raise
+        return module
+
+
 try:
     from scripts.summary_emitter import emit_summary
 except ImportError:
     try:
         from summary_emitter import emit_summary
     except ImportError:
-        import importlib.util as _importlib_util
-
-        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
-        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
-        if _se_spec is not None and _se_spec.loader is not None:
-            _se_mod = _importlib_util.module_from_spec(_se_spec)
-            _se_spec.loader.exec_module(_se_mod)
+        _se_mod = _load_sibling_loader().try_load_sibling_module(
+            "summary_emitter",
+            base_dir=Path(__file__).resolve().parent,
+        )
+        if _se_mod is not None:
             emit_summary = _se_mod.emit_summary
         else:
             def emit_summary(payload: Any, stream: Any = None) -> None:

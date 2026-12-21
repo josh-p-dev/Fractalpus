@@ -104,9 +104,9 @@ node docs/cul/check.mjs --self-test
 node docs/cul/replay-tests/run_replay_tests.mjs
 ```
 
-## 6. `[MEGA-EPIC P]` (`#1093`) Wave 1 & Wave 2 Docs & Receipts
+## 6. `[MEGA-EPIC P]` (`#1093`) Waves 1–5 Docs & Receipts
 
-Index of architecture docs and verification receipts produced under `[MEGA-EPIC P]` (`#1093`). Per the **Honesty Ladder**, each artifact is categorized strictly by its evidence level (`measured`, `unit_verified`, or `live_verified`):
+Index of architecture docs and verification receipts produced under `[MEGA-EPIC P]` (`#1093`). Per the **Honesty Ladder**, each artifact is categorized strictly by its evidence level (`measured`, `unit_verified`, `live_verified`, or `blocked` / pending live checks):
 
 ### Design & Architecture
 
@@ -114,20 +114,34 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 
 ### `measured` (Real `--release` Binary & OS Loopback Runs)
 
-| Document | Issue | Scope | Key Result |
+| Document | Issue / PR | Scope | Key Result |
 |---|---|---|---|
 | [`BENCHMARK_RECEIPT.md`](./BENCHMARK_RECEIPT.md) | `#1096` | `cul_bench` (`--release`, `windows/x86_64`) | `124.08 Hz` subprocess (`cul_cli.exe status --json`, p50 `7.62 ms`) vs `11.27 MHz` (`11,266,843.93 Hz`) in-process `Seat::choose` vs `42.57 MHz` (`42,574,025.59 Hz`) 4T disjoint surfaces |
 | [`CULD_IPC_RECEIPT.md`](./CULD_IPC_RECEIPT.md) | `#1108` | `culd --bench` (`--release`, `127.0.0.1:0` TCP loopback, `TCP_NODELAY`) | `20,252 Hz` over real OS TCP loopback IPC (`10,000` iters, `493.78 ms`, p50 `44.60 us`, p95 `88.10 us`, p99 `110.80 us`) |
 
-### `unit_verified` (In-Memory Harnesses & Integration Tests)
+### `unit_verified` (In-Memory Harnesses, Adapters & Integration Tests)
 
-| Document | Issue | Scope | Key Result |
+| Document / Component | Issue / PR | Scope | Key Result |
 |---|---|---|---|
 | [`MULTI_WINDOW_DOGFOOD_RECEIPT.md`](./MULTI_WINDOW_DOGFOOD_RECEIPT.md) | `#1109` | `multi_window_dogfood` integration test (in-memory `CursorFreeStubChannel`) | `1,594,642 Hz` (`4` surfaces, `4` workers, `2,000` cursor-free actions in `1.2542 ms`); verifies parallel disjoint progress and serialized conflicting writes with monotonic generation stamps |
+| `fractalpus/cul/culd_client.py` | `#1115` / [PR `#1124`](https://github.com/josh-p-dev/Fractalpus/pull/1124) | Zero-dep persistent TCP `culd_client` (Wave 3) | Merged (`c5576ff`); persistent `TCP_NODELAY` loopback client for `culd` |
+| [`E2E_CULD_BRIDGE_RECEIPT.md`](./E2E_CULD_BRIDGE_RECEIPT.md) | `#1129` / [PR `#1131`](https://github.com/josh-p-dev/Fractalpus/pull/1131) | Python `CuldClient` -> `culd` keep-alive bench (Wave 4) | `1 passed, 1 skipped` (mock loopback passed; live `culd.exe` skipped when release binary absent) |
+| `fractalpus/cul/cdp_channel.py` | `#1127` / [PR `#1130`](https://github.com/josh-p-dev/Fractalpus/pull/1130) | Multi-tab cursor-free `CDPChannelManager` (Wave 4) | Merged (`0851c28`); `5 passed` in `tests/test_cul_cdp_channel.py` (`MockCDPTransport`) |
+| `crates/fractalpus-cul/src/platform/virtual_desktop.rs` | `#1128` / [PR `#1132`](https://github.com/josh-p-dev/Fractalpus/pull/1132) | Virtual desktop descriptors & `MultiSurfaceRegistry` (Wave 4) | Merged (`03c8be2`); `4 passed` in `cargo test --test virtual_desktop` |
+| `crates/fractalpus-cul/src/platform/uia_channel.rs` | `#1126` / [PR `#1133`](https://github.com/josh-p-dev/Fractalpus/pull/1133) | Cursor-free UIA `InvokePattern`/`ValuePattern` adapter (Wave 4) | Merged (`0f668cc`); `4 passed` in `cargo test --test uia_channel` (dry-run adapter) |
+| [`MULTI_APP_UIA_CDP_DOGFOOD_RECEIPT.md`](./MULTI_APP_UIA_CDP_DOGFOOD_RECEIPT.md) | `#1141` (Wave 5) | Multi-app UIA & CDP dogfood receipt | `unit_verified` for UIA (`4/4`), virtual desktop (`4/4`), CDP (`5/5`); live OS UIA & live CDP (`127.0.0.1:9222`) remain `blocked` / unmeasured (`cursor_stolen: null`, `foreground_stolen: null`) |
 
 ### `live_verified` (Real OS Desktop / Live GUI Windows)
 
-- **None yet.** None of the receipts indexed above are `live_verified` against real interactive OS desktop windows with live UI Automation or `WindowMessage` delivery. Do not cite `measured` IPC/in-process numbers or `unit_verified` stub-channel throughput as live GUI desktop throughput.
+| Document | Issue / PR | Scope | Key Result |
+|---|---|---|---|
+| [`LIVE_WIN32_RECEIPT.md`](./LIVE_WIN32_RECEIPT.md) | `#1114` / [PR `#1125`](https://github.com/josh-p-dev/Fractalpus/pull/1125) | `cul_live_win32_proof` (`windows_live`, real Win32 `CreateWindowExW` + `PostMessageW`) | **`26937.6 Hz`** (`6000/6000` sent/received, `222.737 ms`), `cursor_stolen: false`, `foreground_stolen: false` |
+
+### `blocked` / Pending Live Checks
+
+- Live browser CDP endpoint (`http://127.0.0.1:9222/json/version`): timed out after 2s during Wave 5 (`#1141`) verification.
+- Live OS UI Automation target window dispatch (`UiaChannelAdapter` beyond dry-run): not yet measured against a real OS desktop window with `GetCursorPos`/`GetForegroundWindow`.
+- Live Python `CuldClient` -> `culd.exe` E2E bench (`#1129`): skipped in [`E2E_CULD_BRIDGE_RECEIPT.md`](./E2E_CULD_BRIDGE_RECEIPT.md) when `target/release/culd.exe` is absent.
 
 ## 7. Rollback Condition
 

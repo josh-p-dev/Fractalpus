@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import os
@@ -244,3 +245,99 @@ def cleanup_pip_debris(site_packages_dirs: Iterable[Path] | None = None) -> list
                 # Directory may still be locked by another live process; skip safely.
                 continue
     return removed
+
+
+def inspect_upgrade_lock(
+    lock_path: Path | None = None,
+    *,
+    stale_ttl_seconds: float = DEFAULT_LOCK_STALE_TTL_SECONDS,
+    now: float | None = None,
+) -> dict[str, object]:
+    """Inspect cross-process fractalpus upgrade lockfile status without modifying it."""
+    path = Path(lock_path) if lock_path is not None else default_upgrade_lock_path()
+    if not path.exists():
+        return {
+            "lock_path": str(path),
+            "locked": False,
+            "stale": False,
+            "reason": "",
+            "pid": None,
+            "hostname": None,
+            "age_seconds": None,
+        }
+
+    now_val = time.time() if now is None else float(now)
+    metadata = _read_lock_metadata(path)
+    stale, reason = _is_lock_stale(
+        path,
+        metadata,
+        now=now_val,
+        stale_ttl_seconds=stale_ttl_seconds,
+    )
+
+    pid_val = metadata.get("pid")
+    pid = pid_val if isinstance(pid_val, int) and not isinstance(pid_val, bool) else None
+    hostname_val = metadata.get("hostname")
+    hostname = hostname_val if isinstance(hostname_val, str) else None
+    started_val = metadata.get("started_at")
+    age_seconds = (
+        round(max(0.0, now_val - float(started_val)), 1)
+        if isinstance(started_val, (int, float)) and not isinstance(started_val, bool)
+        else None
+    )
+
+    return {
+        "lock_path": str(path),
+        "locked": True,
+        "stale": stale,
+        "reason": reason,
+        "pid": pid,
+        "hostname": hostname,
+        "age_seconds": age_seconds,
+    }
+
+
+def format_upgrade_lock_summary(status: dict[str, object]) -> str:
+    """Format upgrade lock inspection status as a single-line key=value summary."""
+    locked = bool(status.get("locked", False))
+    stale = bool(status.get("stale", False))
+    state = "unlocked" if not locked else ("stale" if stale else "locked")
+    parts = [f"upgrade-lock state={state}", f"locked={locked}", f"stale={stale}"]
+    if status.get("pid") is not None:
+        parts.append(f"pid={status['pid']}")
+    if status.get("age_seconds") is not None:
+        parts.append(f"age_seconds={status['age_seconds']}")
+    if status.get("hostname"):
+        parts.append(f"hostname={status['hostname']}")
+    if status.get("reason"):
+        parts.append(f"reason={status['reason']}")
+    parts.append(f"lock_path={status.get('lock_path', '')}")
+    return " ".join(" ".join(parts).splitlines())
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Inspect cross-process fractalpus upgrade lockfile status."
+    )
+    parser.add_argument("--lock-path", default=None)
+    parser.add_argument(
+        "--stale-ttl-seconds",
+        type=float,
+        default=DEFAULT_LOCK_STALE_TTL_SECONDS,
+    )
+    parser.add_argument("--summary", action="store_true", default=False)
+    args = parser.parse_args(argv)
+
+    status = inspect_upgrade_lock(
+        args.lock_path,
+        stale_ttl_seconds=args.stale_ttl_seconds,
+    )
+    if args.summary:
+        print(format_upgrade_lock_summary(status))
+    else:
+        print(json.dumps(status, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

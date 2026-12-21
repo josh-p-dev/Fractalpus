@@ -1,7 +1,6 @@
 """Wave 26-B Bug #4 & Bug #5 tests: L1 guard readonly/meta exemption and worktree GC."""
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import stat
@@ -17,17 +16,18 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+from scripts._sibling_loader import load_sibling_module
 from scripts.worktree_gc import gc_worktrees, main, remove_worktree_safe
 
 _HOOK_PATH = Path(__file__).resolve().parent.parent / "hooks" / "fractal_topology_guard.py"
 
 
 def _load_guard():
-    spec = importlib.util.spec_from_file_location("fractal_topology_guard_w26b", _HOOK_PATH)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return load_sibling_module(
+        "fractal_topology_guard",
+        base_dir=_HOOK_PATH.parent,
+        cache_name="fractal_topology_guard_w26b",
+    )
 
 
 @pytest.fixture()

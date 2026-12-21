@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.1] - 2026-12-21
+
+Patch release resolving `v2.9.0` release-test parity and shipping follow-up CI/vitals improvements (`#808`, `#814`, `#815`, `#816`).
+
+### Added
+- **CI Local Delta (`#808`):** Added `--compare-summary` markdown delta output to `ci-local` (`#805`).
+- **Org Vitals Summary (`#815`):** Added `--json-summary` compact KPI output for shift handoffs (`#810`).
+
+### Fixed
+- **Release Parity (`#814`):** Updated `llms.txt` to `2.9.0` and wired release parity check into CI (`#809`).
+- **Dynamic Version Parity Test (`#816`):** Dynamically asserted `pyproject.toml`, `plugin.json`, and `CHANGELOG.md` version parity in `tests/test_org_bus_lifecycle.py`.
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `2.9.0` to `2.9.1`.
+
 ## [2.9.0] - 2026-12-21
 
 Minor release shipping **Wave 39 RSI** (`#794`, `#795`, `#796`).

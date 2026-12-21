@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.10.0] - 2026-12-21
+
+Minor release shipping the critical `#875` L3 `invoke_subagent` hook fix and compact `--summary`/`--quiet`/`--only-*` CLI ergonomics across Waves 49–54.
+
+### Fixed
+- **L3 Hook Classification (`#875`):** Avoided misclassifying L3 `invoke_subagent` workers as L0 on `edit_file` (`#866`).
+
+### Added
+- **Compact `--summary` / `--quiet` / `--only-*` Ergonomics (Waves 49–54):** Added `--summary`, `--quiet`, `--only-violations`, `--only-warnings`, `--only-active`, `--show-overrides`, `--json-summary`, `--format {json,table}`, `--baseline-diff`, and `--dry-run` compact outputs across `borax-stub-audit` (`#892`), `baseline-scorer` (`#891`), `worktree-gc` (`#886`), `rsi-metrics` (`#890`), `live-activation-verify` (`#884`), `oss-shield` (`#885`), `merge-train` (`#877`), `config-loader` (`#874`), `hygiene` (`#876`), `ci-router` (`#873`), `org-vitals` (`#872`, `#862`), `bus` (`#864`), `alchemy-grid` (`#865`), `gear-shifting` (`#863`, `#854`), `release-train` (`#857`), `ci_local` (`#861`), and `jev-gates` (`#855`).
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `2.9.1` to `2.10.0`.
+
 ## [2.9.1] - 2026-12-21
 
 Patch release resolving `v2.9.0` release-test parity and shipping follow-up CI/vitals improvements (`#808`, `#814`, `#815`, `#816`).

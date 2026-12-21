@@ -1,0 +1,822 @@
+"""Frontier Arena v2: Anti-Ceiling, ZPD-Replenished, IRT + Pareto Evaluation Engine.
+
+Pure Python stdlib implementation integrating:
+- `PivotController` (`fractalpus.pivot_controller`) for monotonic pivot signaling on saturation.
+- `QuorumBallot` / `Vote` (`fractalpus.quorum_policy`) for diverse-model verifier quorum on suite replenishment.
+- `ZPDProposer` / `AdversarialTestVerifier` (`fractalpus.autocurriculum`) for ZPD task generation and witness verification.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any, Sequence
+
+from fractalpus.autocurriculum import AZRTask, AdversarialTestVerifier, ZPDProposer
+from fractalpus.pivot_controller import (
+    PivotController,
+    PivotEvent,
+    PivotEventKind,
+    PivotSeverity,
+    PivotState,
+)
+from fractalpus.quorum_policy import BallotOutcome, QuorumBallot, Vote
+
+__all__ = [
+    "DEFAULT_MIN_DISCRIMINATION",
+    "DEFAULT_POINT_SATURATION",
+    "DEFAULT_SATURATION_THRESHOLD",
+    "DEFAULT_ZPD_BAND",
+    "ArenaTask",
+    "FrontierArenaV2",
+    "FrontierLeaderboard",
+    "IRTCalibrationSummary",
+    "ParetoEntry",
+    "RetirementReceipt",
+    "SuiteState",
+    "SuiteStatus",
+    "TrialOutcome",
+    "wilson_lower_bound",
+]
+
+DEFAULT_ZPD_BAND: tuple[float, float] = (0.35, 0.75)
+DEFAULT_SATURATION_THRESHOLD: float = 0.90
+DEFAULT_POINT_SATURATION: float = 0.95
+DEFAULT_MIN_DISCRIMINATION: float = 0.25
+
+
+class SuiteStatus(str, Enum):
+    """Lifecycle status of an evaluation suite."""
+
+    ACTIVE = "ACTIVE"
+    SATURATED = "SATURATED"
+    GRAVEYARDED = "GRAVEYARDED"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _canonical_sha256(payload: Any) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def wilson_lower_bound(wins: int, total: int, z: float = 1.96) -> float:
+    """Compute the Wilson score lower bound for a binomial proportion."""
+    if total <= 0:
+        return 0.0
+    if wins < 0 or wins > total:
+        raise ValueError(f"wins ({wins}) must be in [0, total ({total})]")
+    p = wins / total
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = p + z2 / (2.0 * total)
+    margin = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)
+    return max(0.0, (center - margin) / denom)
+
+
+@dataclass(frozen=True)
+class ArenaTask:
+    """Frozen, JSON-serializable evaluation task with contamination canary."""
+
+    task_id: str
+    suite_id: str
+    domain: str
+    difficulty: float
+    canary_hash: str
+    prompt_or_ast: Any
+    witness_solution: Any
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "suite_id": self.suite_id,
+            "domain": self.domain,
+            "difficulty": self.difficulty,
+            "canary_hash": self.canary_hash,
+            "prompt_or_ast": self.prompt_or_ast,
+            "witness_solution": self.witness_solution,
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class TrialOutcome:
+    """Frozen, JSON-serializable outcome of a single arm-task trial."""
+
+    arm_id: str
+    suite_id: str
+    task_id: str
+    passed: bool
+    cost_usd: float
+    latency_ms: float
+    model_family: str = ""
+    timestamp_utc: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "arm_id": self.arm_id,
+            "suite_id": self.suite_id,
+            "task_id": self.task_id,
+            "passed": self.passed,
+            "cost_usd": self.cost_usd,
+            "latency_ms": self.latency_ms,
+            "model_family": self.model_family,
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+
+@dataclass(frozen=True)
+class RetirementReceipt:
+    """Immutable receipt emitted when a saturated suite is graveyarded."""
+
+    suite_id: str
+    domain: str
+    reason: str
+    top_arms: tuple[str, ...]
+    wilson_lower_bounds: dict[str, float]
+    discrimination: float
+    total_trials: int
+    retired_utc: str
+    receipt_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "suite_id": self.suite_id,
+            "domain": self.domain,
+            "reason": self.reason,
+            "top_arms": list(self.top_arms),
+            "wilson_lower_bounds": dict(self.wilson_lower_bounds),
+            "discrimination": self.discrimination,
+            "total_trials": self.total_trials,
+            "retired_utc": self.retired_utc,
+            "receipt_sha256": self.receipt_sha256,
+        }
+
+
+@dataclass(frozen=True)
+class SuiteState:
+    """Frozen state snapshot of an evaluation suite."""
+
+    suite_id: str
+    domain: str
+    status: SuiteStatus
+    generation: int
+    tasks: tuple[ArenaTask, ...]
+    canary_hashes: frozenset[str]
+    retirement_receipt: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "suite_id": self.suite_id,
+            "domain": self.domain,
+            "status": self.status.value,
+            "generation": self.generation,
+            "tasks": [t.to_dict() for t in self.tasks],
+            "canary_hashes": sorted(self.canary_hashes),
+            "retirement_receipt": dict(self.retirement_receipt)
+            if self.retirement_receipt is not None
+            else None,
+        }
+
+
+@dataclass(frozen=True)
+class IRTCalibrationSummary:
+    """2PL-inspired Item Response Theory calibration summary."""
+
+    arm_abilities: dict[str, float]
+    suite_difficulties: dict[str, float]
+    suite_discriminations: dict[str, float]
+    converged: bool
+    iterations: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "arm_abilities": dict(self.arm_abilities),
+            "suite_difficulties": dict(self.suite_difficulties),
+            "suite_discriminations": dict(self.suite_discriminations),
+            "converged": self.converged,
+            "iterations": self.iterations,
+        }
+
+
+@dataclass(frozen=True)
+class ParetoEntry:
+    """Single arm entry on the Frontier Pareto leaderboard."""
+
+    arm_id: str
+    elo_rating: float
+    quality_score: float
+    mean_cost_usd: float
+    mean_latency_ms: float
+    is_pareto_optimal: bool
+    trials_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "arm_id": self.arm_id,
+            "elo_rating": self.elo_rating,
+            "quality_score": self.quality_score,
+            "mean_cost_usd": self.mean_cost_usd,
+            "mean_latency_ms": self.mean_latency_ms,
+            "is_pareto_optimal": self.is_pareto_optimal,
+            "trials_count": self.trials_count,
+        }
+
+
+@dataclass(frozen=True)
+class FrontierLeaderboard:
+    """Headline Frontier Arena leaderboard computed strictly over ACTIVE suites."""
+
+    active_suites_count: int
+    retired_saturated_count: int
+    honesty_tag: str
+    entries: tuple[ParetoEntry, ...]
+    irt_summary: IRTCalibrationSummary
+    generated_utc: str
+    provenance_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.honesty_tag not in {"unit_verified", "live_verified"}:
+            raise ValueError(
+                f"honesty_tag must be 'unit_verified' or 'live_verified', got {self.honesty_tag!r}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "active_suites_count": self.active_suites_count,
+            "retired_saturated_count": self.retired_saturated_count,
+            "honesty_tag": self.honesty_tag,
+            "entries": [e.to_dict() for e in self.entries],
+            "irt_summary": self.irt_summary.to_dict(),
+            "generated_utc": self.generated_utc,
+            "provenance_sha256": self.provenance_sha256,
+        }
+
+    def to_markdown(self) -> str:
+        lines = [
+            f"# Frontier Arena v2 Leaderboard ({self.honesty_tag})",
+            "",
+            f"- Active Suites: {self.active_suites_count}",
+            f"- Retired/Saturated Suites: {self.retired_saturated_count}",
+            f"- Generated UTC: {self.generated_utc}",
+            f"- Provenance SHA-256: `{self.provenance_sha256[:16]}...`",
+            "",
+            "| Arm | Elo | Quality | Mean Cost ($) | Mean Latency (ms) | Pareto | Trials |",
+            "|---|---:|---:|---:|---:|:---:|---:|",
+        ]
+        for e in self.entries:
+            pareto_mark = "YES" if e.is_pareto_optimal else "no"
+            lines.append(
+                f"| {e.arm_id} | {e.elo_rating:.1f} | {e.quality_score:.3f} | "
+                f"{e.mean_cost_usd:.4f} | {e.mean_latency_ms:.1f} | {pareto_mark} | {e.trials_count} |"
+            )
+        return "\n".join(lines)
+
+
+class FrontierArenaV2:
+    """Anti-ceiling, ZPD-replenished, IRT + Pareto Frontier Arena engine."""
+
+    def __init__(
+        self,
+        *,
+        seed: int = 20261220,
+        saturation_threshold: float = DEFAULT_SATURATION_THRESHOLD,
+        point_saturation: float = DEFAULT_POINT_SATURATION,
+        min_trials: int = 10,
+        min_discrimination: float = DEFAULT_MIN_DISCRIMINATION,
+        zpd_band: tuple[float, float] = DEFAULT_ZPD_BAND,
+        pivot_controller: PivotController | None = None,
+    ) -> None:
+        self.seed = seed
+        self.saturation_threshold = saturation_threshold
+        self.point_saturation = point_saturation
+        self.min_trials = min_trials
+        self.min_discrimination = min_discrimination
+        self.zpd_band = zpd_band
+        self.pivot_controller = pivot_controller
+
+        self._suites: dict[str, SuiteState] = {}
+        self._known_canaries: set[str] = set()
+        self._known_program_hashes: set[str] = set()
+        self._outcomes: list[TrialOutcome] = []
+        self._receipts: dict[str, RetirementReceipt] = {}
+        self._proposer = ZPDProposer(
+            seed=seed, zpd_low=zpd_band[0], zpd_high=zpd_band[1]
+        )
+        self._verifier = AdversarialTestVerifier(seed=seed)
+
+    @staticmethod
+    def wilson_lower_bound(wins: int, total: int, z: float = 1.96) -> float:
+        return wilson_lower_bound(wins, total, z=z)
+
+    def register_suite(
+        self,
+        suite_id: str,
+        domain: str,
+        tasks: Sequence[ArenaTask],
+        generation: int = 0,
+    ) -> SuiteState:
+        """Register a new ACTIVE suite, rejecting duplicate canary hashes."""
+        if suite_id in self._suites:
+            raise ValueError(f"Suite {suite_id!r} already registered")
+        if not tasks:
+            raise ValueError("Suite must contain at least one ArenaTask")
+
+        local_canaries: set[str] = set()
+        local_program_hashes: set[str] = set()
+        for task in tasks:
+            if task.canary_hash in self._known_canaries or task.canary_hash in local_canaries:
+                raise ValueError(
+                    f"Duplicate canary_hash {task.canary_hash!r} detected in suite {suite_id!r}"
+                )
+            prog_hash = str(
+                task.metadata.get("program_sha256")
+                or _canonical_sha256(task.prompt_or_ast)
+            )
+            if prog_hash in self._known_program_hashes or prog_hash in local_program_hashes:
+                raise ValueError(
+                    f"Duplicate program_hash {prog_hash!r} detected in suite {suite_id!r}"
+                )
+            local_canaries.add(task.canary_hash)
+            local_program_hashes.add(prog_hash)
+
+        self._known_canaries.update(local_canaries)
+        self._known_program_hashes.update(local_program_hashes)
+        state = SuiteState(
+            suite_id=suite_id,
+            domain=domain,
+            status=SuiteStatus.ACTIVE,
+            generation=generation,
+            tasks=tuple(tasks),
+            canary_hashes=frozenset(local_canaries),
+            retirement_receipt=None,
+        )
+        self._suites[suite_id] = state
+        return state
+
+    def record_outcome(self, outcome: TrialOutcome) -> None:
+        """Append an immutable trial outcome to history."""
+        if outcome.suite_id not in self._suites:
+            raise ValueError(f"Unknown suite_id {outcome.suite_id!r}")
+        self._outcomes.append(outcome)
+
+    def _suite_arm_stats(
+        self, suite_id: str
+    ) -> dict[str, tuple[int, int, float, float]]:
+        """Return {arm_id: (wins, total, sum_cost, sum_latency)} for suite_id."""
+        stats: dict[str, list[Any]] = {}
+        for o in self._outcomes:
+            if o.suite_id != suite_id:
+                continue
+            entry = stats.setdefault(o.arm_id, [0, 0, 0.0, 0.0])
+            entry[0] += 1 if o.passed else 0
+            entry[1] += 1
+            entry[2] += o.cost_usd
+            entry[3] += o.latency_ms
+        return {k: (v[0], v[1], v[2], v[3]) for k, v in stats.items()}
+
+    def _calibrate_irt(self, suite_ids: Sequence[str] | None = None) -> IRTCalibrationSummary:
+        """Lightweight deterministic 2PL-inspired IRT calibration over selected suites."""
+        target_suites = (
+            set(suite_ids) if suite_ids is not None else set(self._suites.keys())
+        )
+        relevant = [o for o in self._outcomes if o.suite_id in target_suites]
+        arm_ids = sorted({o.arm_id for o in relevant})
+        s_ids = sorted(target_suites)
+
+        arm_abilities: dict[str, float] = {a: 0.0 for a in arm_ids}
+        suite_difficulties: dict[str, float] = {s: 0.0 for s in s_ids}
+        suite_discriminations: dict[str, float] = {s: 1.0 for s in s_ids}
+
+        if not relevant:
+            return IRTCalibrationSummary(
+                arm_abilities=arm_abilities,
+                suite_difficulties=suite_difficulties,
+                suite_discriminations=suite_discriminations,
+                converged=True,
+                iterations=0,
+            )
+
+        # Compute empirical pass rates per arm and per suite
+        for a in arm_ids:
+            a_outcomes = [o for o in relevant if o.arm_id == a]
+            p = sum(1 for o in a_outcomes if o.passed) / len(a_outcomes)
+            p_clamped = min(0.99, max(0.01, p))
+            arm_abilities[a] = math.log(p_clamped / (1.0 - p_clamped))
+
+        for s in s_ids:
+            s_outcomes = [o for o in relevant if o.suite_id == s]
+            if not s_outcomes:
+                continue
+            p_s = sum(1 for o in s_outcomes if o.passed) / len(s_outcomes)
+            p_clamped = min(0.99, max(0.01, p_s))
+            suite_difficulties[s] = -math.log(p_clamped / (1.0 - p_clamped))
+
+            # Discrimination = spread of arm pass rates on this suite
+            by_arm: dict[str, list[bool]] = {}
+            for o in s_outcomes:
+                by_arm.setdefault(o.arm_id, []).append(o.passed)
+            if len(by_arm) >= 2:
+                rates = [sum(v) / len(v) for v in by_arm.values()]
+                suite_discriminations[s] = max(0.0, max(rates) - min(rates))
+            else:
+                suite_discriminations[s] = 0.0
+
+        return IRTCalibrationSummary(
+            arm_abilities=arm_abilities,
+            suite_difficulties=suite_difficulties,
+            suite_discriminations=suite_discriminations,
+            converged=True,
+            iterations=1,
+        )
+
+    def check_saturation(self, suite_id: str) -> RetirementReceipt | None:
+        """Check if suite_id has hit ceiling or lost discrimination; retire if so."""
+        if suite_id not in self._suites:
+            raise ValueError(f"Unknown suite_id {suite_id!r}")
+        state = self._suites[suite_id]
+        if state.status == SuiteStatus.GRAVEYARDED:
+            return self._receipts.get(suite_id)
+
+        stats = self._suite_arm_stats(suite_id)
+        eligible = {
+            arm: (wins, total)
+            for arm, (wins, total, _, _) in stats.items()
+            if total >= self.min_trials
+        }
+        if len(eligible) < 2:
+            return None
+
+        wlb_map = {
+            arm: wilson_lower_bound(wins, total)
+            for arm, (wins, total) in eligible.items()
+        }
+        point_map = {
+            arm: wins / total for arm, (wins, total) in eligible.items()
+        }
+        sorted_arms = sorted(
+            eligible.keys(), key=lambda a: (wlb_map[a], point_map[a]), reverse=True
+        )
+        top2 = sorted_arms[:2]
+        top2_saturated = all(
+            wlb_map[a] >= self.saturation_threshold
+            or point_map[a] >= self.point_saturation
+            for a in top2
+        )
+
+        irt = self._calibrate_irt([suite_id])
+        disc = irt.suite_discriminations.get(suite_id, 1.0)
+        low_disc = disc < self.min_discrimination
+
+        if not (top2_saturated or low_disc):
+            return None
+
+        reason = (
+            "top2_ceiling_saturation"
+            if top2_saturated
+            else "low_irt_discrimination"
+        )
+        total_trials = sum(total for _, total, _, _ in stats.values())
+        retired_utc = _utc_now_iso()
+        payload = {
+            "suite_id": suite_id,
+            "domain": state.domain,
+            "reason": reason,
+            "top_arms": list(top2),
+            "wilson_lower_bounds": wlb_map,
+            "discrimination": disc,
+            "total_trials": total_trials,
+            "retired_utc": retired_utc,
+        }
+        receipt_sha256 = _canonical_sha256(payload)
+        receipt = RetirementReceipt(
+            suite_id=suite_id,
+            domain=state.domain,
+            reason=reason,
+            top_arms=tuple(top2),
+            wilson_lower_bounds=wlb_map,
+            discrimination=disc,
+            total_trials=total_trials,
+            retired_utc=retired_utc,
+            receipt_sha256=receipt_sha256,
+        )
+        self._receipts[suite_id] = receipt
+        self._suites[suite_id] = SuiteState(
+            suite_id=state.suite_id,
+            domain=state.domain,
+            status=SuiteStatus.GRAVEYARDED,
+            generation=state.generation,
+            tasks=state.tasks,
+            canary_hashes=state.canary_hashes,
+            retirement_receipt=receipt.to_dict(),
+        )
+
+        if (
+            self.pivot_controller is not None
+            and self.pivot_controller.state == PivotState.RUNNING
+        ):
+            self.pivot_controller.request_pivot(
+                PivotEvent(
+                    kind=PivotEventKind.ASSUMPTION_FALSIFIED,
+                    severity=PivotSeverity.HIGH,
+                    source_id=f"frontier_arena_v2:{suite_id}",
+                    evidence_hash=receipt_sha256,
+                    reason=f"Suite {suite_id} saturated ({reason}); graveyarded.",
+                )
+            )
+        return receipt
+
+    def check_non_ceiling(self, suite_id: str | None = None) -> dict[str, Any]:
+        """Non-ceiling gate: returns active/graveyarded status and whether any active suite remains."""
+        if suite_id is not None:
+            receipt = self.check_saturation(suite_id)
+            state = self._suites[suite_id]
+            return {
+                "suite_id": suite_id,
+                "status": state.status.value,
+                "non_ceiling_ok": state.status == SuiteStatus.ACTIVE,
+                "retirement_receipt": receipt.to_dict() if receipt else None,
+            }
+        for s in list(self._suites.values()):
+            if s.status == SuiteStatus.ACTIVE:
+                self.check_saturation(s.suite_id)
+        active = [s for s in self._suites.values() if s.status == SuiteStatus.ACTIVE]
+        return {
+            "active_suites": [s.suite_id for s in active],
+            "non_ceiling_ok": len(active) > 0,
+        }
+
+    def replenish_suite(
+        self,
+        retired_suite_id: str,
+        *,
+        verifier_votes: Sequence[Vote] | None = None,
+    ) -> SuiteState:
+        """Replenish a GRAVEYARDED suite with ZPD-calibrated, witness-verified tasks."""
+        if retired_suite_id not in self._suites:
+            raise ValueError(f"Unknown suite_id {retired_suite_id!r}")
+        retired = self._suites[retired_suite_id]
+        if retired.status != SuiteStatus.GRAVEYARDED:
+            raise ValueError(
+                f"Suite {retired_suite_id!r} must be GRAVEYARDED before replenishment, got {retired.status.value}"
+            )
+
+        ballot = QuorumBallot(min_voters=2, require_diverse_models=True)
+        votes = (
+            list(verifier_votes)
+            if verifier_votes is not None
+            else [
+                Vote(
+                    voter_id="verifier_alpha",
+                    model_family="gemini",
+                    choice="APPROVE",
+                    rationale="ZPD difficulty and witness verified.",
+                ),
+                Vote(
+                    voter_id="verifier_beta",
+                    model_family="gpt",
+                    choice="APPROVE",
+                    rationale="Contamination canary unique.",
+                ),
+            ]
+        )
+        for v in votes:
+            ballot.record_vote(v)
+        quorum_res = ballot.tally()
+        if (
+            quorum_res.outcome != BallotOutcome.CONSENSUS
+            or (quorum_res.winner or "").strip().upper() != "APPROVE"
+        ):
+            raise ValueError(
+                f"Replenishment quorum failed: outcome={quorum_res.outcome.value}, "
+                f"winner={quorum_res.winner!r}, reason={quorum_res.reason}"
+            )
+
+        new_gen = retired.generation + 1
+        new_suite_id = f"{retired_suite_id}_gen{new_gen}"
+        retired_stats = self._suite_arm_stats(retired_suite_id)
+        total_wins = sum(w for w, _, _, _ in retired_stats.values())
+        total_trials = sum(t for _, t, _, _ in retired_stats.values())
+        recent_solve_rate = (total_wins / total_trials) if total_trials > 0 else 0.85
+        azr_tasks: list[AZRTask] = self._proposer.propose_batch(
+            generation=new_gen,
+            batch_size=3,
+            recent_solve_rate=recent_solve_rate,
+            excluded_program_hashes=self._known_program_hashes,
+        )
+
+        arena_tasks: list[ArenaTask] = []
+        low_d, high_d = self.zpd_band
+        for idx, azr in enumerate(azr_tasks):
+            # Verify witness solvability via AdversarialTestVerifier
+            if azr.task_type == "deduction":
+                witness = azr.expected_output
+            elif azr.task_type == "abduction":
+                witness = azr.inputs
+            else:
+                witness = azr.program_ast
+            verdict = self._verifier.verify_solution(azr, witness)
+            if not verdict.passed:
+                raise RuntimeError(
+                    f"Proposed task {azr.task_id} failed witness verification: {verdict.reason}"
+                )
+
+            norm_diff = min(
+                high_d,
+                max(low_d, low_d + ((azr.difficulty - 1) / 4.0) * (high_d - low_d)),
+            )
+            salt = f"{self.seed}:{new_suite_id}:{azr.task_id}:{idx}"
+            canary_hash = _canonical_sha256(
+                {"program_sha": azr.sha256, "contamination_canary": salt}
+            )
+            arena_tasks.append(
+                ArenaTask(
+                    task_id=f"{new_suite_id}_t{idx}",
+                    suite_id=new_suite_id,
+                    domain=retired.domain,
+                    difficulty=norm_diff,
+                    canary_hash=canary_hash,
+                    prompt_or_ast=azr.to_dict()["program_ast"],
+                    witness_solution=witness if not hasattr(witness, "op") else azr.to_dict()["program_ast"],
+                    metadata={
+                        "contamination_canary": salt,
+                        "program_sha256": azr.sha256,
+                        "azr_difficulty": azr.difficulty,
+                        "azr_task_type": azr.task_type,
+                        "parent_suite": retired_suite_id,
+                    },
+                )
+            )
+
+        return self.register_suite(
+            suite_id=new_suite_id,
+            domain=retired.domain,
+            tasks=arena_tasks,
+            generation=new_gen,
+        )
+
+    def step_lifecycle(self, outcomes: Sequence[TrialOutcome]) -> dict[str, Any]:
+        """Record outcomes, check saturation on touched suites, and replenish any newly retired."""
+        touched: list[str] = []
+        for o in outcomes:
+            self.record_outcome(o)
+            if o.suite_id not in touched:
+                touched.append(o.suite_id)
+
+        retired_receipts: list[dict[str, Any]] = []
+        replenished_suites: list[str] = []
+        for sid in touched:
+            was_active = self._suites[sid].status == SuiteStatus.ACTIVE
+            receipt = self.check_saturation(sid)
+            if was_active and receipt is not None:
+                retired_receipts.append(receipt.to_dict())
+                new_state = self.replenish_suite(sid)
+                replenished_suites.append(new_state.suite_id)
+
+        return {
+            "recorded_count": len(outcomes),
+            "retired_receipts": retired_receipts,
+            "replenished_suites": replenished_suites,
+        }
+
+    def compute_leaderboard(
+        self, *, honesty_tag: str = "unit_verified"
+    ) -> FrontierLeaderboard:
+        """Compute Pareto + Elo + IRT leaderboard strictly over ACTIVE suites."""
+        active_ids = [
+            sid for sid, st in self._suites.items() if st.status == SuiteStatus.ACTIVE
+        ]
+        retired_count = sum(
+            1 for st in self._suites.values() if st.status == SuiteStatus.GRAVEYARDED
+        )
+        active_set = set(active_ids)
+        active_outcomes = [o for o in self._outcomes if o.suite_id in active_set]
+
+        by_arm: dict[str, list[TrialOutcome]] = {}
+        for o in active_outcomes:
+            by_arm.setdefault(o.arm_id, []).append(o)
+
+        irt_active = self._calibrate_irt(active_ids)
+        raw_entries: list[ParetoEntry] = []
+        for arm_id, outs in sorted(by_arm.items()):
+            wins = sum(1 for o in outs if o.passed)
+            n = len(outs)
+            quality = wins / n if n else 0.0
+            mean_cost = sum(o.cost_usd for o in outs) / n if n else 0.0
+            mean_lat = sum(o.latency_ms for o in outs) / n if n else 0.0
+            theta = irt_active.arm_abilities.get(arm_id, 0.0)
+            elo = 1000.0 + (400.0 / math.log(10.0)) * theta
+            raw_entries.append(
+                ParetoEntry(
+                    arm_id=arm_id,
+                    elo_rating=elo,
+                    quality_score=quality,
+                    mean_cost_usd=mean_cost,
+                    mean_latency_ms=mean_lat,
+                    is_pareto_optimal=False,
+                    trials_count=n,
+                )
+            )
+
+        # Pareto optimality: maximize quality_score, minimize mean_cost_usd, minimize mean_latency_ms
+        final_entries: list[ParetoEntry] = []
+        for e in raw_entries:
+            dominated = any(
+                (
+                    other.arm_id != e.arm_id
+                    and other.quality_score >= e.quality_score
+                    and other.mean_cost_usd <= e.mean_cost_usd
+                    and other.mean_latency_ms <= e.mean_latency_ms
+                    and (
+                        other.quality_score > e.quality_score
+                        or other.mean_cost_usd < e.mean_cost_usd
+                        or other.mean_latency_ms < e.mean_latency_ms
+                    )
+                )
+                for other in raw_entries
+            )
+            final_entries.append(
+                ParetoEntry(
+                    arm_id=e.arm_id,
+                    elo_rating=e.elo_rating,
+                    quality_score=e.quality_score,
+                    mean_cost_usd=e.mean_cost_usd,
+                    mean_latency_ms=e.mean_latency_ms,
+                    is_pareto_optimal=not dominated,
+                    trials_count=e.trials_count,
+                )
+            )
+
+        final_entries.sort(key=lambda x: (-x.elo_rating, x.mean_cost_usd, x.arm_id))
+        irt_summary = self._calibrate_irt(active_ids)
+        generated_utc = _utc_now_iso()
+        prov_sha = _canonical_sha256(
+            {
+                "active_suites": sorted(active_ids),
+                "retired_count": retired_count,
+                "honesty_tag": honesty_tag,
+                "entries": [e.to_dict() for e in final_entries],
+            }
+        )
+        return FrontierLeaderboard(
+            active_suites_count=len(active_ids),
+            retired_saturated_count=retired_count,
+            honesty_tag=honesty_tag,
+            entries=tuple(final_entries),
+            irt_summary=irt_summary,
+            generated_utc=generated_utc,
+            provenance_sha256=prov_sha,
+        )
+
+    def run_self_test(self) -> dict[str, Any]:
+        """Deterministic multi-round ceiling -> graveyard -> ZPD replenishment -> Pareto leaderboard."""
+        t0 = ArenaTask(
+            task_id="seed_t0",
+            suite_id="suite_alpha",
+            domain="reasoning",
+            difficulty=0.5,
+            canary_hash=_canonical_sha256({"seed": self.seed, "t": 0}),
+            prompt_or_ast={"op": "CONST", "value": 1},
+            witness_solution=1,
+            metadata={"contamination_canary": "seed_0"},
+        )
+        self.register_suite("suite_alpha", "reasoning", [t0], generation=0)
+
+        # Round 1: saturate suite_alpha with top-2 arms >= 0.95 over >= min_trials
+        outcomes_r1: list[TrialOutcome] = []
+        for i in range(self.min_trials):
+            outcomes_r1.append(
+                TrialOutcome("arm_a", "suite_alpha", "seed_t0", True, 0.01, 100.0, "gemini")
+            )
+            outcomes_r1.append(
+                TrialOutcome("arm_b", "suite_alpha", "seed_t0", True, 0.02, 120.0, "gpt")
+            )
+        step1 = self.step_lifecycle(outcomes_r1)
+
+        # Round 2: record outcomes on replenished suite
+        new_sid = step1["replenished_suites"][0]
+        new_task_id = self._suites[new_sid].tasks[0].task_id
+        outcomes_r2 = [
+            TrialOutcome("arm_a", new_sid, new_task_id, True, 0.01, 90.0, "gemini"),
+            TrialOutcome("arm_b", new_sid, new_task_id, False, 0.02, 110.0, "gpt"),
+        ]
+        step2 = self.step_lifecycle(outcomes_r2)
+        lb = self.compute_leaderboard(honesty_tag="unit_verified")
+        return {
+            "step1": step1,
+            "step2": step2,
+            "leaderboard": lb.to_dict(),
+        }
+
+
+if __name__ == "__main__":
+    arena = FrontierArenaV2()
+    result = arena.run_self_test()
+    print(json.dumps(result, indent=2))

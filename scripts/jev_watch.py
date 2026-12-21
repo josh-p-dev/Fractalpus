@@ -1578,11 +1578,94 @@ class WatchService:
             return json.loads(json.dumps(self._state["metrics"]))
 
 
+def _summarize_outcomes(items: Sequence[Mapping[str, Any]]) -> str:
+    counts: dict[str, int] = {}
+    for item in items:
+        outcome = str(item.get("outcome") or "unknown")
+        counts[outcome] = counts.get(outcome, 0) + 1
+    return ",".join(f"{k}={counts[k]}" for k in sorted(counts))
+
+
+def format_watch_summary(command: str, payload: Any) -> str:
+    """Format a compact, single-line, secret-redacted summary for CLI output."""
+    if command == "register" and isinstance(payload, Mapping):
+        line = (
+            f"register watch_id={payload.get('watch_id', '')} "
+            f"status={payload.get('status', '')} "
+            f"principal={payload.get('principal', '')} "
+            f"scope={payload.get('scope', '')} "
+            f"expires={payload.get('expires_utc', '')}"
+        )
+    elif command == "inspect" and isinstance(payload, Mapping):
+        usage = payload.get("usage") if isinstance(payload.get("usage"), Mapping) else {}
+        line = (
+            f"inspect watch_id={payload.get('watch_id', '')} "
+            f"status={payload.get('status', '')} "
+            f"principal={payload.get('principal', '')} "
+            f"scope={payload.get('scope', '')} "
+            f"requests={usage.get('requests', 0)} "
+            f"expires={payload.get('expires_utc', '')}"
+        )
+    elif command == "list" and isinstance(payload, list):
+        if not payload:
+            line = "list count=0"
+        else:
+            entries = [
+                f"{rec.get('watch_id', '')}:{rec.get('status', '')}"
+                for rec in payload
+                if isinstance(rec, Mapping)
+            ]
+            line = f"list count={len(payload)} watches={','.join(entries)}"
+    elif command == "cancel" and isinstance(payload, Mapping):
+        line = (
+            f"cancel watch_id={payload.get('watch_id', '')} "
+            f"status={payload.get('status', '')} "
+            f"principal={payload.get('principal', '')}"
+        )
+    elif command == "resume" and isinstance(payload, Mapping):
+        line = (
+            f"resume watch_id={payload.get('watch_id', '')} "
+            f"status={payload.get('status', '')} "
+            f"principal={payload.get('principal', '')} "
+            f"expires={payload.get('expires_utc', '')}"
+        )
+    elif command == "ingest" and isinstance(payload, list):
+        if not payload:
+            line = "ingest deliveries=0"
+        else:
+            dict_items = [item for item in payload if isinstance(item, Mapping)]
+            outcomes = _summarize_outcomes(dict_items)
+            ids = ",".join(str(item.get("delivery_id", "")) for item in dict_items)
+            line = f"ingest deliveries={len(payload)} outcomes={outcomes} ids={ids}"
+    elif command == "ack" and isinstance(payload, Mapping):
+        line = (
+            f"ack delivery_id={payload.get('delivery_id', '')} "
+            f"watch_id={payload.get('watch_id', '')} "
+            f"acked={payload.get('acked', False)} "
+            f"outcome={payload.get('outcome', '')}"
+        )
+    elif command == "replay" and isinstance(payload, list):
+        if not payload:
+            line = "replay pending=0"
+        else:
+            dict_items = [item for item in payload if isinstance(item, Mapping)]
+            outcomes = _summarize_outcomes(dict_items)
+            ids = ",".join(str(item.get("delivery_id", "")) for item in dict_items)
+            line = f"replay pending={len(payload)} outcomes={outcomes} ids={ids}"
+    else:
+        line = f"{command} payload={type(payload).__name__}"
+
+    single_line = " ".join(line.splitlines())
+    return _redact_text(single_line)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Jev persistent semantic watch service")
     parser.add_argument("--state", default=None, help="Path to watch state JSON file")
+    parser.add_argument("--summary", action="store_true", default=False, help="Emit compact single-line summary output")
     state_parent = argparse.ArgumentParser(add_help=False)
     state_parent.add_argument("--state", default=argparse.SUPPRESS, help="Path to watch state JSON file")
+    state_parent.add_argument("--summary", action="store_true", default=argparse.SUPPRESS, help="Emit compact single-line summary output")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_reg = sub.add_parser("register", parents=[state_parent], help="Register a watch from a JSON spec or file path")
@@ -1642,6 +1725,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             selected_transport = "org_bus" if bool(args.live) else "none"
         if selected_transport == "org_bus":
             wake_callback = _make_org_bus_wake_callback()
+    def _emit(command: str, payload: Any) -> None:
+        if bool(getattr(args, "summary", False)):
+            print(format_watch_summary(command, payload))
+        else:
+            print(json.dumps(payload, indent=2))
+
     service = WatchService(args.state, wake_callback=wake_callback)
     try:
         if args.command == "register":
@@ -1664,7 +1753,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 last_cursor=raw.get("last_cursor"),
                 verify_order=bool(raw.get("verify_order", False)),
             )
-            print(json.dumps(service.register(spec), indent=2))
+            _emit("register", service.register(spec))
             return 0
         if args.command == "inspect":
             rec = service.inspect(args.watch_id)
@@ -1673,28 +1762,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 1
             if args.principal is not None and rec.get("principal") != args.principal:
                 raise PermissionError(f"principal mismatch for watch {args.watch_id}")
-            print(json.dumps(rec, indent=2))
+            _emit("inspect", rec)
             return 0
         if args.command == "list":
             recs = service.list_watches(
                 principal=args.principal,
                 active_only=not args.include_inactive,
             )
-            print(json.dumps(recs, indent=2))
+            _emit("list", recs)
             return 0
         if args.command == "cancel":
-            print(json.dumps(service.cancel(args.watch_id, principal=args.principal), indent=2))
+            _emit("cancel", service.cancel(args.watch_id, principal=args.principal))
             return 0
         if args.command == "resume":
-            print(
-                json.dumps(
-                    service.resume(
-                        args.watch_id,
-                        principal=args.principal,
-                        new_expires_utc=args.new_expires_utc,
-                    ),
-                    indent=2,
-                )
+            _emit(
+                "resume",
+                service.resume(
+                    args.watch_id,
+                    principal=args.principal,
+                    new_expires_utc=args.new_expires_utc,
+                ),
             )
             return 0
         if args.command == "ingest":
@@ -1702,16 +1789,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             ev_path = Path(ev_arg)
             event = json.loads(ev_path.read_text(encoding="utf-8-sig")) if ev_path.is_file() else json.loads(ev_arg)
             deliveries = service.ingest_event(event, live=bool(args.live))
-            print(json.dumps([asdict(d) for d in deliveries], indent=2))
+            _emit("ingest", [asdict(d) for d in deliveries])
             if any(d.outcome in ("unavailable", "budget_exhausted") for d in deliveries):
                 return 1
             return 0
         if args.command == "ack":
-            print(json.dumps(service.ack_delivery(args.delivery_id, principal=args.principal), indent=2))
+            _emit("ack", service.ack_delivery(args.delivery_id, principal=args.principal))
             return 0
         if args.command == "replay":
             deliveries = service.replay_pending(max_items=args.max_items)
-            print(json.dumps([asdict(d) for d in deliveries], indent=2))
+            _emit("replay", [asdict(d) for d in deliveries])
             return 0
     except (KeyError, PermissionError, ValueError, json.JSONDecodeError) as exc:
         print(json.dumps({"error": _redact_text(str(exc))}))

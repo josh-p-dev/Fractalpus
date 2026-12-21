@@ -22,6 +22,15 @@ __all__ = [
     "config_loader",
     "migrations",
     "hooks",
+    "public_api",
+    "API_VERSION",
+    "PUBLIC_API_SYMBOLS",
+    "OrgHealthSnapshot",
+    "MigrationReport",
+    "OnboardingReport",
+    "FractalpusOrg",
+    "quick_onboard",
+    "migrate_repo_schema",
 ]
 
 _LAZY_SUBMODULES = frozenset(
@@ -32,6 +41,20 @@ _LAZY_SUBMODULES = frozenset(
         "config_loader",
         "migrations",
         "hooks",
+        "public_api",
+    }
+)
+
+_PUBLIC_API_EXPORTS = frozenset(
+    {
+        "API_VERSION",
+        "PUBLIC_API_SYMBOLS",
+        "OrgHealthSnapshot",
+        "MigrationReport",
+        "OnboardingReport",
+        "FractalpusOrg",
+        "quick_onboard",
+        "migrate_repo_schema",
     }
 )
 
@@ -116,6 +139,11 @@ def __getattr__(name: str) -> Any:
         mod = sys.modules[fullname]
         globals()[name] = mod
         return mod
+    if name in _PUBLIC_API_EXPORTS:
+        pub_mod = importlib.import_module(f"{__name__}.public_api")
+        val = getattr(pub_mod, name)
+        globals()[name] = val
+        return val
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

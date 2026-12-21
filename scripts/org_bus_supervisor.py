@@ -47,24 +47,39 @@ from typing import Any, Callable, Iterable
 _REPO_ROOT_PATH = pathlib.Path(__file__).resolve().parent.parent
 
 
+def _load_sibling_loader() -> Any:
+    """Load `scripts/_sibling_loader.py` without mutating `sys.path`."""
+    try:
+        import _sibling_loader as _sl  # type: ignore[import-not-found]
+        return _sl
+    except ImportError:
+        existing = sys.modules.get("_sibling_loader")
+        if existing is not None:
+            return existing
+        loader_path = pathlib.Path(__file__).resolve().parent / "_sibling_loader.py"
+        spec = importlib.util.spec_from_file_location("_sibling_loader", loader_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load _sibling_loader from {loader_path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_sibling_loader"] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop("_sibling_loader", None)
+            raise
+        return mod
+
+
+_load_sibling_module = _load_sibling_loader().load_sibling_module
+
+
 def _load_fractalpus_module(mod_name: str) -> Any:
     """Load `fractalpus.<mod_name>` from the local repo without mutating `sys.path`."""
-    fqname = f"fractalpus.{mod_name}"
-    existing = sys.modules.get(fqname)
-    if existing is not None:
-        return existing
-    path = _REPO_ROOT_PATH / "fractalpus" / f"{mod_name}.py"
-    spec = importlib.util.spec_from_file_location(fqname, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load {fqname} from {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[fqname] = mod
-    try:
-        spec.loader.exec_module(mod)
-    except Exception:
-        sys.modules.pop(fqname, None)
-        raise
-    return mod
+    return _load_sibling_module(
+        mod_name,
+        base_dir=_REPO_ROOT_PATH / "fractalpus",
+        cache_name=f"fractalpus.{mod_name}",
+    )
 
 
 try:

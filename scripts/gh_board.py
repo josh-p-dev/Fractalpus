@@ -39,22 +39,35 @@ _THIS_DIR = pathlib.Path(__file__).resolve().parent
 _REPO_ROOT = _THIS_DIR.parent
 
 
+def _load_sibling_loader() -> Any:
+    """Load `scripts/_sibling_loader.py` without mutating `sys.path`."""
+    try:
+        import _sibling_loader as _sl  # type: ignore[import-not-found]
+        return _sl
+    except ImportError:
+        existing = sys.modules.get("_sibling_loader")
+        if existing is not None:
+            return existing
+        loader_path = _THIS_DIR / "_sibling_loader.py"
+        spec = importlib.util.spec_from_file_location("_sibling_loader", str(loader_path))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load _sibling_loader from {loader_path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["_sibling_loader"] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop("_sibling_loader", None)
+            raise
+        return module
+
+
+_load_sibling_module = _load_sibling_loader().load_sibling_module
+
+
 def _load_local_module(mod_name: str, file_path: pathlib.Path) -> Any:
     """Load a module from an explicit file path without mutating sys.path."""
-    existing = sys.modules.get(mod_name)
-    if existing is not None:
-        return existing
-    spec = importlib.util.spec_from_file_location(mod_name, str(file_path))
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load {mod_name} from {file_path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = module
-    try:
-        spec.loader.exec_module(module)
-    except Exception:
-        sys.modules.pop(mod_name, None)
-        raise
-    return module
+    return _load_sibling_module(file_path.stem, base_dir=file_path.parent, cache_name=mod_name)
 
 
 config_loader = _load_local_module("config_loader", _THIS_DIR / "config_loader.py")

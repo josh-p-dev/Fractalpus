@@ -48,6 +48,49 @@ except Exception:
     InsufficientBudgetError = None  # type: ignore[assignment]
 
 try:
+    from fractalpus.stigmergic_bus_bridge import (
+        BridgeLaunchResult,
+        StigmergicBusBridge,
+    )
+except Exception:
+    BridgeLaunchResult = None  # type: ignore[assignment]
+    StigmergicBusBridge = None  # type: ignore[assignment]
+
+try:
+    from fractalpus.stigmergic_bus_bridge import LeakageError as _BridgeLeakageError
+except Exception:
+    _BridgeLeakageError = None  # type: ignore[assignment]
+
+
+def _is_budget_or_leakage_error(exc: BaseException) -> bool:
+    if InsufficientBudgetError is not None and isinstance(exc, InsufficientBudgetError):
+        return True
+    if _BridgeLeakageError is not None and isinstance(exc, _BridgeLeakageError):
+        return True
+    return type(exc).__name__ in ("InsufficientBudgetError", "LeakageError")
+
+
+def _make_stigmergic_bridge(
+    ops_dir: pathlib.Path | str | None,
+    *,
+    repo_id: str = "fractalpus",
+) -> Any | None:
+    if StigmergicBusBridge is None:
+        return None
+    target_ops = pathlib.Path(ops_dir) if ops_dir is not None else (pathlib.Path.cwd() / ".ops")
+    try:
+        return StigmergicBusBridge(
+            target_ops,
+            repo_id=repo_id or "fractalpus",
+            enabled=True,
+            use_jev=False,
+            telemetry_path=None,
+        )
+    except Exception as exc:
+        print(f"[stigmergic-bridge] warn: init failed ({exc})", file=sys.stderr, flush=True)
+        return None
+
+try:
     from fractalpus.infra.resilience import (
         CircuitConfig,
         CircuitOpenError,
@@ -2664,6 +2707,28 @@ def cmd_launch(args: argparse.Namespace) -> int:
     def _run_lane_rpc(lane: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None, str, BaseException | None]:
         entry = lane["entry"]
         try:
+            bridge = _make_stigmergic_bridge(budget_ops_dir, repo_id=proj_id or "fractalpus")
+            if bridge is not None:
+                try:
+                    bridge.pre_launch_route_and_claim(
+                        {
+                            "slot": entry["slot"],
+                            "level": lane["pcp_level"],
+                            "role": lane.get("pcp_role", ""),
+                            "model": lane["resolved_model"],
+                            "owned_globs": list(entry.get("owned_globs") or []),
+                            "tags": list(lane.get("tags") or []),
+                        },
+                        task_key=str(entry["slot"]),
+                    )
+                except BaseException as exc:
+                    if _is_budget_or_leakage_error(exc):
+                        raise
+                    print(
+                        f"[stigmergic-bridge] warn: pre_launch_route_and_claim failed for {entry['slot']} ({exc})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             active_ledger, b_handle = budget_reserve_launch(
                 entry["slot"],
                 ops_runtime_dir=budget_ops_dir,
@@ -3081,6 +3146,28 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
     budget_receipt: dict[str, Any] | None = None
     try:
         try:
+            bridge = _make_stigmergic_bridge(budget_ops_dir, repo_id=proj_id or "fractalpus")
+            if bridge is not None:
+                try:
+                    bridge.pre_launch_route_and_claim(
+                        {
+                            "slot": args.slot,
+                            "level": pcp_level,
+                            "role": pcp_role,
+                            "model": resolved_model,
+                            "owned_globs": owned_globs,
+                            "tags": tags,
+                        },
+                        task_key=str(args.slot),
+                    )
+                except BaseException as exc:
+                    if _is_budget_or_leakage_error(exc):
+                        raise
+                    print(
+                        f"[stigmergic-bridge] warn: pre_launch_route_and_claim failed ({exc})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             active_ledger, budget_handle = budget_reserve_launch(
                 args.slot,
                 ops_runtime_dir=budget_ops_dir,
@@ -3981,6 +4068,31 @@ def _watch_parent_cid(args: argparse.Namespace) -> int:
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
+    repo_root_arg = str(getattr(args, "repo_root", "") or "").strip()
+    ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip()
+    watch_ops_dir = (
+        pathlib.Path(ops_dir_arg)
+        if ops_dir_arg
+        else ((pathlib.Path(repo_root_arg) / ".ops") if repo_root_arg else (pathlib.Path.cwd() / ".ops"))
+    )
+    bridge = _make_stigmergic_bridge(watch_ops_dir)
+    if bridge is not None:
+        try:
+            manifest_arg = str(getattr(args, "manifest", "") or "").strip()
+            manifest_key = pathlib.Path(manifest_arg).name if manifest_arg else ""
+            watch_keys = [
+                k
+                for k in (
+                    manifest_key,
+                    str(getattr(args, "parent_cid", "") or "").strip(),
+                )
+                if k
+            ]
+            bridge.on_watch_tick(watch_keys)
+        except BaseException as exc:
+            if _is_budget_or_leakage_error(exc):
+                raise
+            print(f"[stigmergic-bridge] warn: on_watch_tick failed ({exc})", file=sys.stderr, flush=True)
     if str(getattr(args, "parent_cid", "") or "").strip() and not str(getattr(args, "manifest", "") or "").strip():
         return _watch_parent_cid(args)
     return org_bus_supervisor.cmd_watch(
@@ -4208,6 +4320,24 @@ def cmd_retire(args: argparse.Namespace) -> int:
                 budget_ledger.close()
             except Exception:
                 pass
+    retire_ops_dir = (
+        pathlib.Path(ops_dir_arg)
+        if ops_dir_arg
+        else ((pathlib.Path(repo_root_arg) / ".ops") if repo_root_arg else (pathlib.Path.cwd() / ".ops"))
+    )
+    bridge = _make_stigmergic_bridge(retire_ops_dir)
+    if bridge is not None:
+        try:
+            bridge.post_retire_settle(
+                {"conversation_id": cid_arg, "reservation_id": res_id},
+                "single_agent",
+                passed=not bool(getattr(args, "rollback_budget", False)),
+                task_key=cid_arg or None,
+            )
+        except BaseException as exc:
+            if _is_budget_or_leakage_error(exc):
+                raise
+            print(f"[stigmergic-bridge] warn: post_retire_settle failed ({exc})", file=sys.stderr, flush=True)
     print(json.dumps(result), flush=True)
     return 1 if result.get("descendant_errors") else 0
 

@@ -941,15 +941,69 @@ class PheromoneBlackboard:
         self.store_path = self.store_dir / f"{repo_id}.pheromones.json"
         self.lock_path = self.store_dir / f"{repo_id}.pheromones.lock"
 
-    def _acquire_lock(self, timeout_s: float = 5.0) -> int:
+    @staticmethod
+    def _is_pid_alive(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        if os.name == "nt":
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if handle:
+                try:
+                    exit_code = ctypes.c_ulong()
+                    if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                        return exit_code.value == STILL_ACTIVE
+                    return True
+                finally:
+                    kernel32.CloseHandle(handle)
+            err = kernel32.GetLastError()
+            return err == 5  # ERROR_ACCESS_DENIED => process exists
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    def _acquire_lock(self, timeout_s: float = 5.0, stale_after_s: float = 30.0) -> int:
         deadline = time.monotonic() + timeout_s
         while True:
             try:
-                return os.open(
+                fd = os.open(
                     str(self.lock_path),
                     os.O_CREAT | os.O_EXCL | os.O_WRONLY,
                 )
+                try:
+                    os.write(fd, f"{os.getpid()}:{time.time()}\n".encode("utf-8"))
+                    os.fsync(fd)
+                except OSError:
+                    pass
+                return fd
             except FileExistsError:
+                is_stale = False
+                try:
+                    st = self.lock_path.stat()
+                    if time.time() - st.st_mtime > stale_after_s:
+                        is_stale = True
+                    else:
+                        content = self.lock_path.read_text(encoding="utf-8").strip()
+                        pid_str = content.split(":", 1)[0]
+                        if pid_str.isdigit() and not self._is_pid_alive(int(pid_str)):
+                            is_stale = True
+                except (FileNotFoundError, OSError, ValueError):
+                    pass
+                if is_stale:
+                    try:
+                        os.unlink(self.lock_path)
+                    except (FileNotFoundError, OSError):
+                        pass
+                    continue
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"Timed out acquiring lock {self.lock_path}")
                 time.sleep(0.01)
@@ -958,10 +1012,16 @@ class PheromoneBlackboard:
         try:
             os.close(fd)
         finally:
-            try:
-                os.unlink(self.lock_path)
-            except FileNotFoundError:
-                pass
+            for _ in range(10):
+                try:
+                    os.unlink(self.lock_path)
+                    break
+                except FileNotFoundError:
+                    break
+                except PermissionError:
+                    time.sleep(0.002)
+                except OSError:
+                    break
 
     def _read_entries(self) -> list[PheromoneEntry]:
         if not self.store_path.exists():
@@ -1091,7 +1151,11 @@ class PheromoneBlackboard:
     def sense(self, key: str, *, now: float | None = None) -> PheromoneSignal:
         safe_key = sanitize_public_text(key, strict=True)
         ts = time.time() if now is None else float(now)
-        entries = self._read_entries()
+        lock_fd = self._acquire_lock()
+        try:
+            entries = self._read_entries()
+        finally:
+            self._release_lock(lock_fd)
         return self._sense_from_entries(entries, safe_key, ts)
 
     def claim_task(

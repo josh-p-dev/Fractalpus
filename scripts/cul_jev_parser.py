@@ -337,6 +337,14 @@ def _call_jev_live(
             raise RuntimeError("jev_adapter.evaluate is unavailable")
         raw_response = evaluate(payload, questions)
 
+    decision_cache_hit = False
+    if hasattr(raw_response, "answer") and hasattr(raw_response, "status"):
+        status = getattr(raw_response, "status")
+        if status != "ok":
+            raise ValueError(f"Jev decision status is {status!r}")
+        decision_cache_hit = bool(getattr(raw_response, "cache_hit", False))
+        raw_response = getattr(raw_response, "answer")
+
     if not isinstance(raw_response, Mapping):
         raise ValueError("Invalid Jev response envelope")
     answers = jev_gates._extract_answer_map(raw_response)
@@ -347,7 +355,8 @@ def _call_jev_live(
     score = _extract_score(answers.get("relevance_score"))
     meta = raw_response.get("meta")
     cache_hit = bool(
-        raw_response.get("cache_hit", False)
+        decision_cache_hit
+        or raw_response.get("cache_hit", False)
         or (isinstance(meta, Mapping) and meta.get("cache_hit", False))
     )
     return category, score, cache_hit

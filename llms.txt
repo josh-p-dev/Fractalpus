@@ -112,6 +112,7 @@ Friction is a gift. Hone autonomic reflex. Improve through the work. Channel the
 
 ## Control Plane & Release Evolution (`fractalpus.config.json`)
 
+- **Shipped in `2.6.0`:** Wave 33 RSI (`#757`/`#752` advisory `org_vitals` check in `fractalpus doctor`, `#756`/`#753` `ci-local --baseline` elegance delta scoring, `#755`/`#754` `PublicWorldView` sealing in `alchemy-grid`).
 - **Shipped in `2.5.0`:** Wave 32 RSI (`#748`/`#747` `fractalpus vitals`, `#749`/`#745` `assert_no_owned_glob_overlaps`, `#750`/`#746` `ci-local --github-summary`).
 - **Shipped in `2.4.0`:** Wave 31 RSI (`#741`, `#742`, `#743`) — dogfooded `fractalpus ci-local --changed --elegance` in `fast-gate`, cross-process lockfile and pip debris hygiene in `upgrade`, `chief_of_staff` release prep exemption from L1 zero-child hard block.
 - **Shipped in `2.3.0`:** Wave 30 RSI (`#734`, `#735`, `#736`) — `elegance_gate` integrated into `ci_local`, hardened incremental AST CI selector, unified `fractalpus ci-local` & `fractalpus elegance` CLI subcommands.

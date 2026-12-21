@@ -25,6 +25,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -554,6 +555,72 @@ def resolve_local_config_path(repo_root: str | Path) -> Path:
 def has_local_config(repo_root: str | Path) -> bool:
     """Return True if `<repo_root>/.ops/fractalpus.local.json` exists as a regular file."""
     return resolve_local_config_path(repo_root).is_file()
+
+
+def load_local_team_config(repo_root: str | Path) -> dict[str, Any]:
+    """Read team identity from `<repo_root>/.ops/fractalpus.local.json`.
+
+    Returns normalized ``{"handle": str, "branch_prefix": str, "joined_utc": str}``
+    or ``{}`` if missing or unset.
+    """
+    data = _read_json_dict(resolve_local_config_path(repo_root))
+    raw_team = data.get("team")
+    if not isinstance(raw_team, dict):
+        return {}
+    handle = raw_team.get("handle")
+    branch_prefix = raw_team.get("branch_prefix")
+    joined_utc = raw_team.get("joined_utc")
+    norm = {
+        "handle": handle.strip() if isinstance(handle, str) else "",
+        "branch_prefix": branch_prefix.strip() if isinstance(branch_prefix, str) else "",
+        "joined_utc": joined_utc.strip() if isinstance(joined_utc, str) else "",
+    }
+    if not any(norm.values()):
+        return {}
+    return norm
+
+
+def is_local_config_gitignored(repo_root: str | Path) -> tuple[bool, str]:
+    """Verify `.ops/fractalpus.local.json` is untracked and gitignored (fail-closed)."""
+    rel = f".ops/{LOCAL_CONFIG_FILENAME}"
+    root = str(repo_root)
+    try:
+        inside = subprocess.run(
+            ["git", "-C", root, "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if inside.returncode != 0 or inside.stdout.strip().lower() != "true":
+            return False, "not a git repository"
+
+        tracked = subprocess.run(
+            ["git", "-C", root, "ls-files", "--error-unmatch", rel],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if tracked.returncode == 0:
+            return False, f"{rel} is tracked by git"
+
+        ignored = subprocess.run(
+            ["git", "-C", root, "check-ignore", "-q", rel],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if ignored.returncode != 0:
+            return False, f"{rel} is not gitignored"
+    except FileNotFoundError:
+        return False, "git executable not found"
+    except subprocess.TimeoutExpired:
+        return False, "git command timed out"
+    except OSError as exc:
+        return False, f"git check failed: {exc}"
+    return True, "ok"
 
 
 def _default_user_config_paths() -> list[Path]:

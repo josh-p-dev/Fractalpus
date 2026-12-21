@@ -901,7 +901,10 @@ def test_cli_upgrade_from_github_force_reinstall_and_copy_refresh(
 
     def _fake_run(cmd: list[str], **_kwargs: object) -> _FakeProc:
         captured_cmds.append(list(cmd))
-        return _FakeProc()
+        proc = _FakeProc()
+        if "doctor" in cmd and "--json" in cmd:
+            proc.stdout = json.dumps({"ok": True, "checks": []})
+        return proc
 
     monkeypatch.setattr(fractalpus_cli.subprocess, "run", _fake_run)
     ok_normal, _ = fractalpus_cli._pip_install_from_github("fractalpus @ git+https://example.invalid/repo.git@main")

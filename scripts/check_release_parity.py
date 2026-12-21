@@ -13,6 +13,7 @@ Python standard library:
 Exit codes:
   0 — all present release version references match the expected version
   1 — one or more mismatches found (or no expected version could be determined)
+  2 — no mismatches, but optional release files are missing (only with --strict-exit)
 
 Mismatches include actionable remediation hints in human, Markdown, and JSON outputs.
 """
@@ -232,6 +233,7 @@ EXTRACTORS = {
 def check_release_parity(
     repo_root: Path,
     expected_version: str | None = None,
+    strict_exit: bool = False,
 ) -> dict[str, Any]:
     """Scan release files under *repo_root* and compare versions."""
     all_findings: list[VersionFinding] = []
@@ -273,8 +275,15 @@ def check_release_parity(
             entry["hint"] = _remediation_hint(entry)
             mismatches.append(entry)
 
-    status = "ok" if (baseline is not None and not mismatches) else "mismatch"
-    exit_code = 0 if status == "ok" else 1
+    if baseline is None or mismatches:
+        status = "mismatch"
+        exit_code = 1
+    elif strict_exit and missing_files:
+        status = "warning"
+        exit_code = 2
+    else:
+        status = "ok"
+        exit_code = 0
     return {
         "status": status,
         "exit_code": exit_code,
@@ -442,6 +451,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Append Markdown parity summary table to PATH (default: GITHUB_STEP_SUMMARY env var; clean no-op if unset/empty).",
     )
+    parser.add_argument(
+        "--strict-exit",
+        action="store_true",
+        default=False,
+        help="Exit 2 with status 'warning' when no mismatches occur but optional release files are missing.",
+    )
     return parser
 
 
@@ -455,7 +470,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     repo_root = (args.repo_root or _default_repo_root()).resolve()
-    result = check_release_parity(repo_root, expected_version=args.expected_version)
+    result = check_release_parity(
+        repo_root,
+        expected_version=args.expected_version,
+        strict_exit=args.strict_exit,
+    )
 
     if args.step_summary is not None:
         if args.step_summary == "":

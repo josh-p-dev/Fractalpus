@@ -374,3 +374,68 @@ def test_clean_ok_has_no_hints(tmp_path: Path) -> None:
     md_proc = _run_cli(tmp_path, "--markdown")
     assert md_proc.returncode == 0
     assert "Remediation" not in md_proc.stdout
+
+
+def test_strict_exit_clean_complete_fixture_exits_zero(tmp_path: Path) -> None:
+    _write_fixture(tmp_path, version="2.8.0")
+    proc = _run_cli(tmp_path, "--strict-exit", "--json")
+    assert proc.returncode == 0
+    data = json.loads(proc.stdout)
+    assert data["status"] == "ok"
+    assert data["exit_code"] == 0
+    assert data["summary"]["exit_code"] == 0
+    assert data["missing_files"] == []
+
+
+def test_strict_exit_missing_optional_files_warns_and_exits_two(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "fractalpus"\nversion = "2.8.0"\n', encoding="utf-8")
+    (tmp_path / "plugin.json").write_text(json.dumps({"name": "fractalpus", "version": "2.8.0"}), encoding="utf-8")
+
+    # Human output
+    human_proc = _run_cli(tmp_path, "--strict-exit")
+    assert human_proc.returncode == 2
+    assert "Status: warning" in human_proc.stdout
+    assert "Exit code: 2" in human_proc.stdout
+
+    # JSON output
+    json_proc = _run_cli(tmp_path, "--strict-exit", "--json")
+    assert json_proc.returncode == 2
+    data = json.loads(json_proc.stdout)
+    assert data["status"] == "warning"
+    assert data["exit_code"] == 2
+    assert data["summary"]["exit_code"] == 2
+    assert data["summary"]["mismatches"] == 0
+    assert data["summary"]["missing_files"] == 4
+
+    # Markdown output
+    md_proc = _run_cli(tmp_path, "--strict-exit", "--markdown")
+    assert md_proc.returncode == 2
+    assert "**Status:** `warning`" in md_proc.stdout
+    assert "**Exit code:** `2`" in md_proc.stdout
+
+
+def test_default_without_strict_exit_missing_optional_files_exits_zero(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "fractalpus"\nversion = "2.8.0"\n', encoding="utf-8")
+    (tmp_path / "plugin.json").write_text(json.dumps({"name": "fractalpus", "version": "2.8.0"}), encoding="utf-8")
+
+    proc = _run_cli(tmp_path, "--json")
+    assert proc.returncode == 0
+    data = json.loads(proc.stdout)
+    assert data["status"] == "ok"
+    assert data["exit_code"] == 0
+    assert data["summary"]["exit_code"] == 0
+    assert data["summary"]["missing_files"] == 4
+
+
+def test_strict_exit_mismatch_with_missing_files_exits_one(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "fractalpus"\nversion = "2.8.0"\n', encoding="utf-8")
+    (tmp_path / "plugin.json").write_text(json.dumps({"name": "fractalpus", "version": "2.7.0"}), encoding="utf-8")
+
+    proc = _run_cli(tmp_path, "--strict-exit", "--json")
+    assert proc.returncode == 1
+    data = json.loads(proc.stdout)
+    assert data["status"] == "mismatch"
+    assert data["exit_code"] == 1
+    assert data["summary"]["exit_code"] == 1
+    assert data["summary"]["mismatches"] == 1
+    assert data["summary"]["missing_files"] == 4

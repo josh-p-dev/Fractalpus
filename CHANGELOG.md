@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-21
+
+Minor release shipping **Wave 33 RSI** (`#755`, `#756`, `#757`).
+
+### Added
+- **Wave 33-A (`#757`, `#752`):** Wired advisory `org_vitals` check into `fractalpus doctor`.
+- **Wave 33-B (`#756`, `#753`):** Added `--baseline` elegance delta scoring to `fractalpus ci-local`.
+- **Wave 33-C (`#755`, `#754`):** Sealed hidden mechanism attributes behind `PublicWorldView` in `alchemy-grid`.
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `2.5.0` to `2.6.0`.
+
 ## [2.5.0] - 2026-12-21
 
 Minor release shipping **Wave 32 RSI** (`#748`, `#749`, `#750`).

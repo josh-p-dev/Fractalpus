@@ -1,0 +1,10 @@
+# Control-plane and security-sensitive paths
+/hooks/ @josh-p-dev
+/.github/workflows/ @josh-p-dev
+/scripts/org_bus* @josh-p-dev
+/scripts/pcp_engine.py @josh-p-dev
+/scripts/config_loader.py @josh-p-dev
+/fractalpus.config.json @josh-p-dev
+/pcp/ @josh-p-dev
+/SECURITY.md @josh-p-dev
+/.github/CODEOWNERS @josh-p-dev

@@ -120,9 +120,6 @@ fractalpus upgrade --all-repos
 
 - **Supported `upgrade` flags (`scripts/fractalpus_cli.py`):** `--repo`, `--all-repos`, `--dry-run`, `--migrate-legacy`, `--plugins-dir`, `--from-github`, `--auto-upgrade`, `--ref` (default `main`), `--mode {link,junction,symlink,copy}`, `--force`, `--json`.
 - **`SessionStart` Hook Auto-Sync (`hooks/session_start.py`):** On session start, `auto_sync_plugin_if_needed()` automatically syncs installed plugin assets from the wheel's `_plugin_root` when the wheel SemVer is newer, serialized via `<resolved_plugin>/.auto_sync.lock` (30s stale lock), and emits `[AUTO-UPGRADED PLUGIN: X -> Y]` on success. Set `FRACTALPUS_NO_AUTO_PLUGIN_SYNC=1` to opt out.
-- **Wave 21 Modules (Honesty Ladder):** `fractalpus/causal_replay.py`, `fractalpus/proof_verifier.py`, `fractalpus/autocurriculum.py`, and `fractalpus/stigmergy_compiler.py` exist as Python modules under `fractalpus/` on this branch (pending CLI mount in `l2_w21e_cli_config`).
-fractalpus upgrade --all-repos
-```
 
 Configure **custom model bans** and **mutable gearing ratios** (`eco`, `cruise`, `high`, `overdrive`) globally in `~/.config/fractalpus/config.json` (or per-repo in `.ops/fractalpus.json` / `.ops/fractalpus.local.json`), and shift anytime via `fractalpus gear set <eco|cruise|high|overdrive>` or `fractalpus models set ...`. See [`docs/GEAR_SHIFTING.md`](docs/GEAR_SHIFTING.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 

@@ -48,6 +48,7 @@ DEFAULT_OPS_PER_WINDOW = 50
 
 # Win32 constants
 SW_SHOWNOACTIVATE = 4
+WS_EX_NOACTIVATE = 0x08000000
 WS_OVERLAPPEDWINDOW = 0x00CF0000
 WS_CHILD = 0x40000000
 WS_VISIBLE = 0x10000000
@@ -56,6 +57,8 @@ ES_LEFT = 0x0000
 ES_AUTOHSCROLL = 0x0080
 
 WM_DESTROY = 0x0002
+WM_MOUSEACTIVATE = 0x0021
+MA_NOACTIVATE = 3
 WM_COMMAND = 0x0111
 WM_CHAR = 0x0102
 BM_CLICK = 0x00F5
@@ -324,6 +327,8 @@ def _run_visible_win32_culd_round(
     WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, WPARAM, LPARAM)
 
     def wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+        if msg == WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE
         if msg == WM_COMMAND:
             ctrl_id = wparam & 0xFFFF
             notify = (wparam >> 16) & 0xFFFF
@@ -355,7 +360,7 @@ def _run_visible_win32_culd_round(
         x = 40 + (idx % 4) * 260
         y = 40 + (idx // 4) * 190
         parent = user32.CreateWindowExW(
-            0,
+            WS_EX_NOACTIVATE,
             class_name,
             f"cul-visible-{idx}",
             WS_OVERLAPPEDWINDOW,
@@ -426,7 +431,7 @@ def _run_visible_win32_culd_round(
     user32.GetCursorPos(ctypes.byref(pt_before))
     fg_before = user32.GetForegroundWindow()
 
-    barrier = threading.Barrier(windows)
+    barrier = threading.Barrier(windows + 1)
     all_samples: List[int] = []
     samples_lock = threading.Lock()
     posted_clicks = [0] * windows
@@ -447,7 +452,12 @@ def _run_visible_win32_culd_round(
                         f"UPSERT_SURFACE {idx + 1} {idx * 100 + (step % 32)} 0 240 160 true"
                     )
                     assert reply.startswith("OK rev=")
-                    if user32.PostMessageW(btn, BM_CLICK, 0, 0):
+                    if user32.PostMessageW(
+                        parent,
+                        WM_COMMAND,
+                        (BN_CLICKED << 16) | CTRL_ID_BUTTON,
+                        btn.value or 0,
+                    ):
                         posted_clicks[idx] += 1
                     ch = ord("a") + (step % 26)
                     if user32.PostMessageW(edit, WM_CHAR, ch, 0):
@@ -457,10 +467,11 @@ def _run_visible_win32_culd_round(
             with samples_lock:
                 all_samples.extend(local_samples)
 
-        t_start = time.perf_counter_ns()
         workers = [threading.Thread(target=worker, args=(i,)) for i in range(windows)]
         for w in workers:
             w.start()
+        barrier.wait()
+        t_start = time.perf_counter_ns()
         for w in workers:
             w.join(timeout=30.0)
             assert not w.is_alive()
@@ -497,6 +508,8 @@ def _run_visible_win32_culd_round(
             "click_drops": click_drops,
             "char_drops": char_drops,
             "cursor_stolen": (pt_before.x != pt_after.x) or (pt_before.y != pt_after.y),
+            "pt_before": (pt_before.x, pt_before.y),
+            "pt_after": (pt_after.x, pt_after.y),
             "foreground_stolen": fg_before_int != fg_after_int,
             "foreground_stolen_by_self": (fg_before_int != fg_after_int) and (fg_after_int in owned_hwnds),
             "fg_before": fg_before_int,
@@ -558,6 +571,7 @@ def test_visible_multi_hwnd_live() -> None:
                 f"p50_us={stats['p50_us']:.2f} p95_us={stats['p95_us']:.2f} "
                 f"p99_us={stats['p99_us']:.2f} drops={stats['drops']} "
                 f"cursor_stolen={stats['cursor_stolen']} "
+                f"pt={stats['pt_before']}->{stats['pt_after']} "
                 f"foreground_stolen={stats['foreground_stolen']} "
                 f"fg_stolen_by_self={stats['foreground_stolen_by_self']} "
                 f"fg_before={stats['fg_before']} fg_after={stats['fg_after']}"

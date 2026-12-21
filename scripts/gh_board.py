@@ -35,10 +35,14 @@ from typing import Any
 import warnings
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
+_REPO_ROOT = _THIS_DIR.parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import config_loader  # noqa: E402
+from fractalpus import roadmap_sync  # noqa: E402
 
 STANDARD_LABELS: tuple[tuple[str, str, str], ...] = (
     ("type:mega-epic", "3B0086", "Multi-wave portfolio Mega-Epic grouping child Epics and cross-epic relationships"),
@@ -297,8 +301,15 @@ def cmd_link(args: argparse.Namespace) -> int:
 
 def cmd_create(args: argparse.Namespace) -> int:
     repo = resolve_repo(args.repo)
+    title = roadmap_sync.read_text_arg(
+        (getattr(args, "title", None) or None),
+        (getattr(args, "title_file", None) or None),
+        label="title",
+    ).strip()
+    if not title:
+        raise ValueError("Issue title cannot be empty.")
     body = pathlib.Path(args.body_file).read_text(encoding="utf-8") if args.body_file else (args.body or "")
-    cmd = ["issue", "create", "-R", repo, "--title", args.title, "--body-file", "-"]
+    cmd = ["issue", "create", "-R", repo, "--title", title, "--body-file", "-"]
     if args.milestone:
         cmd.extend(["--milestone", args.milestone])
     for lb in args.label or []:
@@ -2507,6 +2518,125 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 1 if report["strict_failed"] else 0
 
 
+def cmd_milestone(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    action = args.milestone_action
+    if action == "list":
+        result = roadmap_sync.list_milestones(repo, state=args.state)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            for ms in result:
+                print(f"#{ms.get('number')} [{ms.get('state')}] {ms.get('title')}")
+        return 0
+    if action == "create":
+        title = roadmap_sync.read_text_arg(
+            (args.title if args.title is not None else None),
+            (args.title_file if args.title_file is not None else None),
+            label="title",
+        ).strip()
+        if not title:
+            raise ValueError("Milestone title cannot be empty.")
+        description = ""
+        if args.description is not None or args.body_file is not None:
+            description = roadmap_sync.read_text_arg(
+                args.description,
+                args.body_file,
+                label="description",
+            )
+        result = roadmap_sync.create_milestone(
+            repo,
+            title=title,
+            description=description,
+            due_on=args.due_on or None,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Created milestone #{result.get('number')}: {result.get('title')}")
+        return 0
+    if action == "close":
+        result = roadmap_sync.close_milestone(
+            repo,
+            number=args.number,
+            title=args.title,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Closed milestone #{result.get('number')}: {result.get('title')}")
+        return 0
+    if action == "assign":
+        result = roadmap_sync.assign_milestone(
+            repo,
+            issue_number=args.issue,
+            number=args.number,
+            title=args.title,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            ms = result.get("milestone") or {}
+            print(f"Assigned issue #{args.issue} to milestone #{ms.get('number')}: {ms.get('title')}")
+        return 0
+    raise ValueError(f"Unknown milestone action: {action!r}")
+
+
+def cmd_project_sync(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    result = roadmap_sync.sync_project_v2(
+        repo,
+        project_number=args.project_number,
+        owner=args.owner or None,
+        dry_run=bool(args.dry_run),
+    )
+    if result.get("ok") is False:
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            err = result.get("error") or "Project sync failed."
+            rem = result.get("remediation")
+            msg = f"ERROR: {err}"
+            if rem:
+                msg += f"\nRemediation: {rem}"
+            print(msg, file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        mode = "DRY-RUN" if result.get("dry_run") else "SYNCED"
+        print(
+            f"{mode}: project #{result.get('project_number')} ({result.get('owner')}) — "
+            f"planned_additions={len(result.get('planned_additions') or [])}, "
+            f"planned_status_updates={len(result.get('planned_status_updates') or [])}"
+        )
+    return 0
+
+
+def cmd_roadmap_export(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    result = roadmap_sync.export_roadmap(
+        repo,
+        out_path=args.out,
+        check=bool(args.check),
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        if args.check:
+            status = "IN SYNC" if result.get("in_sync") else f"DRIFT ({result.get('reason')})"
+            print(f"{status}: {result.get('out_path')}")
+        else:
+            print(
+                f"Exported roadmap to {result.get('out_path')} "
+                f"({result.get('milestones')} milestones, {result.get('issues')} issues, "
+                f"{result.get('bytes')} bytes)"
+            )
+    if args.check:
+        return 0 if result.get("in_sync") else 1
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Fractalpus Jira-Grade GitHub Epic & Ticket CLI")
     ap.add_argument("--self-test", action="store_true")
@@ -2522,7 +2652,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_create = sub.add_parser("create", help="Create Epic or Ticket and optionally link as native sub-issue")
     p_create.add_argument("-R", "--repo", default="")
-    p_create.add_argument("--title", required=True)
+    p_create.add_argument("--title", default="")
+    p_create.add_argument("--title-file", default="")
     p_create.add_argument("--body", default="")
     p_create.add_argument("--body-file", default="")
     p_create.add_argument("--milestone", default="")
@@ -2611,6 +2742,59 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Fail closed before creating any issue if sibling epics declare overlapping owned_globs",
     )
     p_ap.set_defaults(func=cmd_apply_plan)
+
+    p_ms = sub.add_parser("milestone", help="Manage GitHub milestones (list, create, close, assign)")
+    ms_sub = p_ms.add_subparsers(dest="milestone_action", required=True)
+
+    p_ms_list = ms_sub.add_parser("list", help="List GitHub milestones")
+    p_ms_list.add_argument("-R", "--repo", default="")
+    p_ms_list.add_argument("--state", choices=["open", "closed", "all"], default="open")
+    p_ms_list.add_argument("--json", action="store_true")
+    p_ms_list.set_defaults(func=cmd_milestone)
+
+    p_ms_create = ms_sub.add_parser("create", help="Create a GitHub milestone")
+    p_ms_create.add_argument("-R", "--repo", default="")
+    ms_create_title = p_ms_create.add_mutually_exclusive_group(required=True)
+    ms_create_title.add_argument("--title", default=None)
+    ms_create_title.add_argument("--title-file", default=None)
+    ms_create_desc = p_ms_create.add_mutually_exclusive_group(required=False)
+    ms_create_desc.add_argument("--description", default=None)
+    ms_create_desc.add_argument("--body-file", default=None)
+    p_ms_create.add_argument("--due-on", default="")
+    p_ms_create.add_argument("--json", action="store_true")
+    p_ms_create.set_defaults(func=cmd_milestone)
+
+    p_ms_close = ms_sub.add_parser("close", help="Close a GitHub milestone")
+    p_ms_close.add_argument("-R", "--repo", default="")
+    ms_close_ref = p_ms_close.add_mutually_exclusive_group(required=True)
+    ms_close_ref.add_argument("--number", type=int, default=None)
+    ms_close_ref.add_argument("--title", default=None)
+    p_ms_close.add_argument("--json", action="store_true")
+    p_ms_close.set_defaults(func=cmd_milestone)
+
+    p_ms_assign = ms_sub.add_parser("assign", help="Assign an issue to a GitHub milestone")
+    p_ms_assign.add_argument("-R", "--repo", default="")
+    p_ms_assign.add_argument("--issue", type=int, required=True)
+    ms_assign_ref = p_ms_assign.add_mutually_exclusive_group(required=True)
+    ms_assign_ref.add_argument("--number", type=int, default=None)
+    ms_assign_ref.add_argument("--title", default=None)
+    p_ms_assign.add_argument("--json", action="store_true")
+    p_ms_assign.set_defaults(func=cmd_milestone)
+
+    p_ps = sub.add_parser("project-sync", help="Synchronize milestones and issues into a GitHub Project v2")
+    p_ps.add_argument("-R", "--repo", default="")
+    p_ps.add_argument("--project-number", type=int, required=True)
+    p_ps.add_argument("--owner", default="")
+    p_ps.add_argument("--dry-run", action="store_true")
+    p_ps.add_argument("--json", action="store_true")
+    p_ps.set_defaults(func=cmd_project_sync)
+
+    p_re = sub.add_parser("roadmap-export", help="Export deterministic Mermaid roadmap Markdown or check drift")
+    p_re.add_argument("-R", "--repo", default="")
+    p_re.add_argument("--out", default="docs/ROADMAP.md")
+    p_re.add_argument("--check", action="store_true")
+    p_re.add_argument("--json", action="store_true")
+    p_re.set_defaults(func=cmd_roadmap_export)
     return ap
 
 

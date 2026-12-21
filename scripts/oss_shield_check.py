@@ -11,6 +11,28 @@ from pathlib import Path
 from typing import Sequence
 
 try:
+    from scripts._sibling_loader import (
+        load_sibling_module as _load_sibling_module,
+        try_load_sibling_module as _try_load_sibling_module,
+    )
+except ImportError:
+    try:
+        from _sibling_loader import (  # type: ignore[no-redef]
+            load_sibling_module as _load_sibling_module,
+            try_load_sibling_module as _try_load_sibling_module,
+        )
+    except ImportError:
+        _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+        _sl_spec = importlib.util.spec_from_file_location("scripts._sibling_loader", _sl_path)
+        if _sl_spec is None or _sl_spec.loader is None:
+            raise ImportError(f"Unable to load _sibling_loader from {_sl_path}")
+        _sl_mod = importlib.util.module_from_spec(_sl_spec)
+        sys.modules.setdefault("scripts._sibling_loader", _sl_mod)
+        _sl_spec.loader.exec_module(_sl_mod)
+        _load_sibling_module = _sl_mod.load_sibling_module
+        _try_load_sibling_module = _sl_mod.try_load_sibling_module
+
+try:
     from fractalpus.oss_shield import (
         VERDICT_ALLOW,
         VERDICT_BLOCK,
@@ -23,13 +45,11 @@ try:
         scan_paths,
     )
 except ImportError:
-    _oss_shield_path = Path(__file__).resolve().parents[1] / "fractalpus" / "oss_shield.py"
-    _oss_shield_spec = importlib.util.spec_from_file_location("fractalpus.oss_shield", _oss_shield_path)
-    if _oss_shield_spec is None or _oss_shield_spec.loader is None:
-        raise ImportError(f"Unable to load fractalpus.oss_shield from {_oss_shield_path}")
-    _oss_shield_mod = importlib.util.module_from_spec(_oss_shield_spec)
-    sys.modules.setdefault("fractalpus.oss_shield", _oss_shield_mod)
-    _oss_shield_spec.loader.exec_module(_oss_shield_mod)
+    _oss_shield_mod = _load_sibling_module(
+        "oss_shield",
+        base_dir=Path(__file__).resolve().parents[1] / "fractalpus",
+        cache_name="fractalpus.oss_shield",
+    )
     VERDICT_ALLOW = _oss_shield_mod.VERDICT_ALLOW
     VERDICT_BLOCK = _oss_shield_mod.VERDICT_BLOCK
     VERDICT_REVIEW_REQUIRED = _oss_shield_mod.VERDICT_REVIEW_REQUIRED
@@ -46,13 +66,8 @@ except ImportError:
     try:
         from summary_emitter import emit_summary
     except ImportError:
-        import importlib.util as _importlib_util
-
-        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
-        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
-        if _se_spec is not None and _se_spec.loader is not None:
-            _se_mod = _importlib_util.module_from_spec(_se_spec)
-            _se_spec.loader.exec_module(_se_mod)
+        _se_mod = _try_load_sibling_module("summary_emitter")
+        if _se_mod is not None:
             emit_summary = _se_mod.emit_summary
         else:
             def emit_summary(payload: object, stream: object = None) -> None:

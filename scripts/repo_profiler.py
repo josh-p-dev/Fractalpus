@@ -20,16 +20,37 @@ from typing import Any
 from urllib.parse import urlsplit
 
 try:
+    from scripts._sibling_loader import (
+        load_sibling_module as _load_sibling_module,
+        try_load_sibling_module as _try_load_sibling_module,
+    )
+except ImportError:
+    try:
+        from _sibling_loader import (  # type: ignore[no-redef]
+            load_sibling_module as _load_sibling_module,
+            try_load_sibling_module as _try_load_sibling_module,
+        )
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+        _sl_spec = _importlib_util.spec_from_file_location("scripts._sibling_loader", _sl_path)
+        if _sl_spec is None or _sl_spec.loader is None:
+            raise ImportError(f"Unable to load _sibling_loader from {_sl_path}")
+        _sl_mod = _importlib_util.module_from_spec(_sl_spec)
+        sys.modules.setdefault("scripts._sibling_loader", _sl_mod)
+        _sl_spec.loader.exec_module(_sl_mod)
+        _load_sibling_module = _sl_mod.load_sibling_module
+        _try_load_sibling_module = _sl_mod.try_load_sibling_module
+
+try:
     from fractalpus.polyglot_onboard import preview_onboarding as _preview_onboarding
 except ModuleNotFoundError:  # pragma: no cover - direct script invocation fallback
-    import importlib.util as _importlib_util
-
-    _po_path = Path(__file__).resolve().parent.parent / "fractalpus" / "polyglot_onboard.py"
-    _po_spec = _importlib_util.spec_from_file_location("fractalpus.polyglot_onboard", _po_path)
-    if _po_spec is None or _po_spec.loader is None:
-        raise ImportError(f"Unable to load fractalpus.polyglot_onboard from {_po_path}")
-    _po_mod = _importlib_util.module_from_spec(_po_spec)
-    _po_spec.loader.exec_module(_po_mod)
+    _po_mod = _load_sibling_module(
+        "polyglot_onboard",
+        base_dir=Path(__file__).resolve().parent.parent / "fractalpus",
+        cache_name="fractalpus.polyglot_onboard",
+    )
     _preview_onboarding = _po_mod.preview_onboarding
 
 try:
@@ -38,13 +59,8 @@ except ImportError:
     try:
         from summary_emitter import emit_summary
     except ImportError:
-        import importlib.util as _importlib_util
-
-        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
-        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
-        if _se_spec is not None and _se_spec.loader is not None:
-            _se_mod = _importlib_util.module_from_spec(_se_spec)
-            _se_spec.loader.exec_module(_se_mod)
+        _se_mod = _try_load_sibling_module("summary_emitter")
+        if _se_mod is not None:
             emit_summary = _se_mod.emit_summary
         else:
             def emit_summary(payload: Any, stream: Any = None) -> None:

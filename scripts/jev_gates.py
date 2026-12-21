@@ -20,20 +20,36 @@ import sys
 from typing import Any, Callable
 
 try:
+    from scripts._sibling_loader import (
+        load_sibling_module as _load_sibling_module,
+        try_load_sibling_module as _try_load_sibling_module,
+    )
+except ImportError:
+    try:
+        from _sibling_loader import (  # type: ignore[no-redef]
+            load_sibling_module as _load_sibling_module,
+            try_load_sibling_module as _try_load_sibling_module,
+        )
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+        _sl_spec = _importlib_util.spec_from_file_location("scripts._sibling_loader", _sl_path)
+        if _sl_spec is None or _sl_spec.loader is None:
+            raise ImportError(f"Unable to load _sibling_loader from {_sl_path}")
+        _sl_mod = _importlib_util.module_from_spec(_sl_spec)
+        sys.modules.setdefault("scripts._sibling_loader", _sl_mod)
+        _sl_spec.loader.exec_module(_sl_mod)
+        _load_sibling_module = _sl_mod.load_sibling_module
+        _try_load_sibling_module = _sl_mod.try_load_sibling_module
+
+try:
     from scripts import jev_adapter
 except ImportError:
     try:
         import jev_adapter  # type: ignore[no-redef]
     except ImportError:
-        import importlib.util as _importlib_util
-
-        _ja_path = Path(__file__).resolve().parent / "jev_adapter.py"
-        _ja_spec = _importlib_util.spec_from_file_location("jev_adapter", _ja_path)
-        if _ja_spec is None or _ja_spec.loader is None:
-            raise ImportError(f"Unable to load jev_adapter from {_ja_path}")
-        jev_adapter = _importlib_util.module_from_spec(_ja_spec)  # type: ignore[assignment]
-        sys.modules.setdefault("jev_adapter", jev_adapter)
-        _ja_spec.loader.exec_module(jev_adapter)
+        jev_adapter = _load_sibling_module("jev_adapter")  # type: ignore[assignment]
 
 try:
     from scripts.summary_emitter import emit_summary
@@ -41,13 +57,8 @@ except ImportError:
     try:
         from summary_emitter import emit_summary
     except ImportError:
-        import importlib.util as _importlib_util
-
-        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
-        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
-        if _se_spec is not None and _se_spec.loader is not None:
-            _se_mod = _importlib_util.module_from_spec(_se_spec)
-            _se_spec.loader.exec_module(_se_mod)
+        _se_mod = _try_load_sibling_module("summary_emitter")
+        if _se_mod is not None:
             emit_summary = _se_mod.emit_summary
         else:
             def emit_summary(payload: Any, *, stream: Any = None, **_: Any) -> str:

@@ -38,7 +38,40 @@ def _run_cmd(cmd: str, cwd: Path | None = None) -> subprocess.CompletedProcess[s
     )
 
 
-def _emit(payload: dict[str, Any], as_json: bool) -> None:
+def _emit(payload: dict[str, Any], as_json: bool, summary: bool = False) -> None:
+    if summary:
+        summary_payload: dict[str, Any] = {
+            "status": payload.get("status", "unknown"),
+            "file": payload.get("file"),
+            "killed": payload.get("killed"),
+            "survived": payload.get("survived"),
+            "restored": payload.get("restored"),
+            "baseline_rc": payload.get("baseline_rc"),
+            "mutated_rc": payload.get("mutated_rc"),
+        }
+        if payload.get("error"):
+            summary_payload["error"] = payload["error"]
+        if as_json:
+            print(json.dumps(summary_payload, separators=(",", ":"), sort_keys=True))
+            return
+        file_val = (
+            Path(str(summary_payload["file"])).name
+            if summary_payload["file"]
+            else None
+        )
+        parts = [
+            f"[mutation_check] status={summary_payload['status']}",
+            f"file={file_val}",
+            f"killed={summary_payload['killed']}",
+            f"survived={summary_payload['survived']}",
+            f"restored={summary_payload['restored']}",
+            f"baseline_rc={summary_payload['baseline_rc']}",
+            f"mutated_rc={summary_payload['mutated_rc']}",
+        ]
+        if "error" in summary_payload:
+            parts.append(f"error={summary_payload['error']}")
+        print(" ".join(parts))
+        return
     if as_json:
         print(json.dumps(payload, indent=2, sort_keys=True))
         return
@@ -232,6 +265,11 @@ def build_parser() -> argparse.ArgumentParser:
         dest="as_json",
         help="Emit machine-readable JSON receipt.",
     )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit compact single-line summary output.",
+    )
     return parser
 
 
@@ -246,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
         replace_all=args.replace_all,
         cwd=Path(args.cwd) if args.cwd else None,
     )
-    _emit(payload, as_json=args.as_json)
+    _emit(payload, as_json=args.as_json, summary=args.summary)
     return rc
 
 

@@ -215,3 +215,142 @@ def test_baseline_failure_aborts_without_mutation(tmp_path: Path) -> None:
     assert data["sha256_before"] == sha_orig
     assert data["sha256_after"] == sha_orig
     assert _sha256(src) == sha_orig
+
+
+def test_summary_text_mode_killed(tmp_path: Path) -> None:
+    """--summary emits a single compact line with key stats and no sha256 verbosity."""
+    src = tmp_path / "math_ops.py"
+    src.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    test_file = tmp_path / "test_math_ops.py"
+    test_file.write_text(
+        "from math_ops import add\ndef test_add():\n    assert add(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+    cmd = f'"{sys.executable}" -m pytest "{test_file}" -q'
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--file",
+            str(src),
+            "--find",
+            "return a + b",
+            "--replace",
+            "return a - b",
+            "--cmd",
+            cmd,
+            "--cwd",
+            str(tmp_path),
+            "--summary",
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert proc.returncode == 0
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert len(lines) == 1
+    line = lines[0]
+    assert "[mutation_check] status=killed" in line
+    assert "file=math_ops.py" in line
+    assert "killed=True" in line
+    assert "survived=False" in line
+    assert "restored=True" in line
+    assert "baseline_rc=0" in line
+    assert "mutated_rc=1" in line
+    assert "sha256_before" not in line
+    assert "sha256_after" not in line
+
+
+def test_summary_json_mode_and_error(tmp_path: Path) -> None:
+    """--summary --json emits compact single-line JSON with exact subset of keys."""
+    src = tmp_path / "sample.py"
+    src.write_text("VALUE = 1\n", encoding="utf-8")
+    cmd = f'"{sys.executable}" -c "import sys; sys.exit(0)"'
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--file",
+            str(src),
+            "--find",
+            "DOES_NOT_EXIST",
+            "--replace",
+            "MUTATED",
+            "--cmd",
+            cmd,
+            "--cwd",
+            str(tmp_path),
+            "--summary",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert proc.returncode != 0
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert len(lines) == 1
+    raw = lines[0]
+    assert "\n" not in raw
+    data = json.loads(raw)
+    assert set(data.keys()) == {
+        "status",
+        "file",
+        "killed",
+        "survived",
+        "restored",
+        "baseline_rc",
+        "mutated_rc",
+        "error",
+    }
+    assert data["status"] == "pattern_not_found"
+    assert "sha256_before" not in data
+    assert "sha256_after" not in data
+    assert data["error"]
+
+
+def test_default_output_unchanged(tmp_path: Path) -> None:
+    """Default text and --json outputs remain unchanged without --summary."""
+    src = tmp_path / "sample.py"
+    src.write_text("VALUE = 1\n", encoding="utf-8")
+    cmd = f'"{sys.executable}" -c "import sys; sys.exit(7)"'
+
+    proc_text = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--file",
+            str(src),
+            "--find",
+            "VALUE = 1",
+            "--replace",
+            "VALUE = 2",
+            "--cmd",
+            cmd,
+            "--cwd",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc_text.returncode != 0
+    assert "[mutation_check] status=baseline_failed" in proc_text.stdout
+    assert "sha256_before=" in proc_text.stdout
+    assert "sha256_after=" in proc_text.stdout
+    assert "error=" in proc_text.stdout
+
+    proc_json, data = _invoke_mutation_check(
+        src,
+        "VALUE = 1",
+        "VALUE = 2",
+        cmd,
+        cwd=tmp_path,
+    )
+    assert proc_json.returncode != 0
+    assert "sha256_before" in data
+    assert "sha256_after" in data
+    assert "occurrences_found" in data
+    assert data["status"] == "baseline_failed"

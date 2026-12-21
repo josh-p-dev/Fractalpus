@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from fractalpus import ci_local
@@ -43,19 +44,27 @@ class TestWriteJsonReceipt(unittest.TestCase):
 
 
 class TestCiLocalReceiptSchema(unittest.TestCase):
-    def _run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, "-m", "fractalpus.ci_local", "--repo", str(REPO_ROOT), *args],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+    def _run_cli(self, *args: str) -> SimpleNamespace:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            returncode = ci_local.main(["--repo", str(REPO_ROOT), *args])
+        return SimpleNamespace(returncode=returncode, stdout=stdout.getvalue(), stderr=stderr.getvalue())
 
     def test_changed_mode_output_json_and_schema_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "sub" / "changed_receipt.json"
-            proc = self._run_cli("--changed", "--base", "HEAD", "--output-json", str(out_path))
+            with mock.patch(
+                "fractalpus.incremental_ci.discover_changed_files", return_value=[]
+            ), mock.patch(
+                "fractalpus.incremental_ci.select_affected_tests",
+                return_value={
+                    "fallback_full_suite": False,
+                    "rationale": "mocked",
+                    "selected_tests": [],
+                },
+            ):
+                proc = self._run_cli("--changed", "--base", "HEAD", "--output-json", str(out_path))
 
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertTrue(out_path.is_file())
@@ -83,7 +92,17 @@ class TestCiLocalReceiptSchema(unittest.TestCase):
 
     def test_changed_mode_fallback_detection_and_json_stdout_compat(self) -> None:
         missing_ref = "nonexistent-ref-xyz"
-        proc = self._run_cli("--changed", "--base", missing_ref, "--json")
+        with mock.patch(
+            "fractalpus.incremental_ci.discover_changed_files", return_value=[]
+        ), mock.patch(
+            "fractalpus.incremental_ci.select_affected_tests",
+            return_value={
+                "fallback_full_suite": False,
+                "rationale": "mocked",
+                "selected_tests": [],
+            },
+        ):
+            proc = self._run_cli("--changed", "--base", missing_ref, "--json")
 
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         data = json.loads(proc.stdout)

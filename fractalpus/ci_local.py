@@ -1039,6 +1039,30 @@ def run_self_test() -> int:
     return 0
 
 
+def build_json_summary(data: dict[str, Any]) -> dict[str, Any]:
+    """Build a compact, deterministic single-line JSON summary dict."""
+    passed = bool(data.get("passed", data.get("status") == "pass"))
+    stages: list[dict[str, Any]] = []
+    for s in data.get("steps") or []:
+        if not isinstance(s, dict):
+            continue
+        stages.append(
+            {
+                "name": str(s.get("name", "")),
+                "passed": bool(s.get("passed", False)),
+                "returncode": s.get("returncode"),
+                "duration_seconds": round(float(s.get("duration_seconds", 0.0) or 0.0), 3),
+            }
+        )
+    return {
+        "schema_version": data.get("schema_version", RECEIPT_SCHEMA_VERSION),
+        "passed": passed,
+        "status": "pass" if passed else "fail",
+        "total_duration_seconds": round(float(data.get("total_duration_seconds", 0.0) or 0.0), 3),
+        "stages": stages,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Fractalpus Fast gate locally.")
     parser.add_argument("--self-test", action="store_true", help="Run deterministic offline self-test.")
@@ -1068,6 +1092,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Per-file timeout in seconds for --run-tests (default: 60).",
     )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON receipt.")
+    parser.add_argument(
+        "--json-summary",
+        action="store_true",
+        help="Emit compact single-line deterministic JSON summary.",
+    )
     parser.add_argument(
         "--output-json",
         default=None,
@@ -1152,7 +1181,9 @@ def main(argv: list[str] | None = None) -> int:
             write_json_receipt(args.output_json, payload)
         if args.github_summary is not None:
             write_github_step_summary(args.github_summary, format_github_step_summary(payload))
-        if args.json:
+        if args.json_summary:
+            print(json.dumps(build_json_summary(payload), separators=(",", ":"), sort_keys=True))
+        elif args.json:
             print(json.dumps(payload, indent=2))
         else:
             print(f"Incremental CI Selector | Base ref: {resolved_base} | Changed: {len(changed)}")
@@ -1203,7 +1234,9 @@ def main(argv: list[str] | None = None) -> int:
         write_json_receipt(args.output_json, receipt)
     if args.github_summary is not None:
         write_github_step_summary(args.github_summary, format_github_step_summary(receipt))
-    if args.json:
+    if args.json_summary:
+        print(json.dumps(build_json_summary(receipt), separators=(",", ":"), sort_keys=True))
+    elif args.json:
         print(json.dumps(receipt, indent=2))
     elif args.compare_summary and "comparison" in receipt:
         print(format_comparison_markdown(receipt["comparison"]), end="")

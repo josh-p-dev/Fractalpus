@@ -772,7 +772,7 @@ def _detect_repo_slug(repo_dir: Path) -> str:
                 return f"{parts[-2]}/{parts[-1]}"
     except Exception:
         pass
-    return f"owner/{repo_dir.name}"
+    return ""
 
 
 def _list_presets(plugin_root: Path) -> list[Path]:
@@ -1480,6 +1480,14 @@ def cmd_init(args: argparse.Namespace) -> int:
         bm_sec.setdefault("child_only_unban_substrings", [])
         bm_sec.setdefault("allow_overrides", [])
         cfg["banned_models"] = bm_sec
+        schema_ref = cfg.get("$schema")
+        if (
+            isinstance(schema_ref, str)
+            and schema_ref.strip()
+            and not schema_ref.startswith(("http://", "https://"))
+            and not (cfg_target.parent / schema_ref).is_file()
+        ):
+            cfg.pop("$schema", None)
         _atomic_write_json(cfg_target, cfg)
         print(f"wrote {cfg_target}")
     else:
@@ -1513,6 +1521,12 @@ def cmd_init(args: argparse.Namespace) -> int:
     models = _get_models_dict(cfg)
     now_iso = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     repo_slug = explicit_gh_repo or _detect_repo_slug(repo_dir)
+    if not repo_slug:
+        print(
+            "warning: no git remote configured; leaving MISSION.json repo empty "
+            "(pass --github-repo or set github.repo in .ops/fractalpus.json)",
+            file=sys.stderr,
+        )
 
     tmpl_vars = {
         "PROJECT_NAME": project_name,

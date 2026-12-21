@@ -1,0 +1,246 @@
+"""Cross-process lockfile and pip debris hygiene for ``fractalpus upgrade``."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import shutil
+import site
+import socket
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Iterable, Iterator
+
+DEFAULT_LOCK_FILENAME = "fractalpus-upgrade.lock"
+DEFAULT_LOCK_TIMEOUT_SECONDS = 30.0
+DEFAULT_LOCK_STALE_TTL_SECONDS = 600.0
+DEFAULT_LOCK_POLL_INTERVAL_SECONDS = 0.25
+
+_DEBRIS_RE = re.compile(r"^~+ractalpus-.*\.dist-info$", re.IGNORECASE)
+
+
+class UpgradeLockError(RuntimeError):
+    """Raised when the cross-process upgrade lock cannot be acquired."""
+
+
+def default_upgrade_lock_path() -> Path:
+    """Return the canonical cross-process upgrade lockfile path."""
+    return Path(tempfile.gettempdir()) / DEFAULT_LOCK_FILENAME
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Best-effort cross-platform check whether a process ID is still running."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            process_query_limited_information = 0x1000
+            handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    still_active = 259
+                    return exit_code.value == still_active
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_metadata(lock_path: Path) -> dict[str, object]:
+    """Read JSON metadata from an existing lockfile; return {} if unreadable."""
+    try:
+        raw = lock_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _is_lock_stale(
+    lock_path: Path,
+    metadata: dict[str, object],
+    *,
+    now: float,
+    stale_ttl_seconds: float,
+) -> tuple[bool, str]:
+    """Return ``(is_stale, reason)`` for an existing lockfile."""
+    pid_val = metadata.get("pid")
+    started_val = metadata.get("started_at")
+
+    if isinstance(pid_val, int) and not isinstance(pid_val, bool):
+        if pid_val != os.getpid() and not _is_pid_alive(pid_val):
+            return True, f"holder pid {pid_val} is no longer running"
+
+    if isinstance(started_val, (int, float)) and not isinstance(started_val, bool):
+        age = now - float(started_val)
+        if age >= stale_ttl_seconds:
+            return True, f"lock age {age:.1f}s exceeded TTL {stale_ttl_seconds:.1f}s"
+    else:
+        try:
+            mtime_age = now - lock_path.stat().st_mtime
+            if mtime_age >= stale_ttl_seconds:
+                return True, f"lock mtime age {mtime_age:.1f}s exceeded TTL {stale_ttl_seconds:.1f}s"
+        except OSError:
+            return True, "lockfile disappeared"
+
+    return False, ""
+
+
+@contextlib.contextmanager
+def acquire_upgrade_lock(
+    lock_path: Path | None = None,
+    *,
+    timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
+    stale_ttl_seconds: float = DEFAULT_LOCK_STALE_TTL_SECONDS,
+    poll_interval_seconds: float = DEFAULT_LOCK_POLL_INTERVAL_SECONDS,
+) -> Iterator[Path]:
+    """Acquire an exclusive cross-process upgrade lockfile.
+
+    Writes JSON metadata (``pid``, ``started_at``, ``hostname``) atomically via
+    ``os.O_CREAT | os.O_EXCL``. Recovers stale locks whose holder PID is dead or
+    whose age exceeds ``stale_ttl_seconds``. Raises ``UpgradeLockError`` if the
+    lock remains contended past ``timeout_seconds``.
+    """
+    path = Path(lock_path) if lock_path is not None else default_upgrade_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    my_pid = os.getpid()
+    acquired = False
+
+    while True:
+        now = time.time()
+        payload = json.dumps(
+            {
+                "pid": my_pid,
+                "started_at": now,
+                "hostname": socket.gethostname(),
+            }
+        ).encode("utf-8")
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            metadata = _read_lock_metadata(path)
+            stale, _reason = _is_lock_stale(
+                path,
+                metadata,
+                now=now,
+                stale_ttl_seconds=stale_ttl_seconds,
+            )
+            if stale:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+                continue
+
+            if time.monotonic() >= deadline:
+                holder_pid = metadata.get("pid", "unknown")
+                started_val = metadata.get("started_at")
+                age_str = (
+                    f"{now - float(started_val):.1f}s"
+                    if isinstance(started_val, (int, float)) and not isinstance(started_val, bool)
+                    else "unknown"
+                )
+                raise UpgradeLockError(
+                    f"Another fractalpus upgrade is in progress (lock: {path}, "
+                    f"holder pid: {holder_pid}, age: {age_str}). "
+                    f"Wait for it to finish, or remove {path} if the process exited unexpectedly."
+                )
+            time.sleep(max(0.01, float(poll_interval_seconds)))
+
+    try:
+        yield path
+    finally:
+        if acquired:
+            try:
+                current = _read_lock_metadata(path)
+                if not current or current.get("pid") == my_pid:
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+
+
+def _default_site_packages_dirs() -> list[Path]:
+    """Return candidate site-packages directories for the current interpreter."""
+    dirs: list[Path] = []
+    try:
+        for entry in site.getsitepackages():
+            dirs.append(Path(entry))
+    except Exception:
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if user_site:
+            dirs.append(Path(user_site))
+    except Exception:
+        pass
+    # Deduplicate while preserving order.
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for d in dirs:
+        key = str(d).lower() if sys.platform == "win32" else str(d)
+        if key not in seen:
+            seen.add(key)
+            unique.append(d)
+    return unique
+
+
+def cleanup_pip_debris(site_packages_dirs: Iterable[Path] | None = None) -> list[str]:
+    """Best-effort removal of stale ``~ractalpus-*.dist-info`` directories.
+
+    Skips non-debris entries and never raises if a directory is locked by
+    another live process. Returns the list of removed directory paths.
+    """
+    dirs = list(site_packages_dirs) if site_packages_dirs is not None else _default_site_packages_dirs()
+    removed: list[str] = []
+    for sp_dir in dirs:
+        if not sp_dir.is_dir():
+            continue
+        try:
+            entries = list(sp_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            if not _DEBRIS_RE.match(entry.name):
+                continue
+            try:
+                shutil.rmtree(entry)
+                removed.append(str(entry))
+            except OSError:
+                # Directory may still be locked by another live process; skip safely.
+                continue
+    return removed

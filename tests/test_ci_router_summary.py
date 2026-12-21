@@ -30,9 +30,14 @@ def test_wave_routing_summary_vs_json(monkeypatch: pytest.MonkeyPatch, capsys: p
     rc_sum = ci_router.main(["--pr", "912:feat/w59b:l1-a", "--summary"])
     out_sum = capsys.readouterr().out.strip()
     assert rc_sum == 0
-    assert out_sum.startswith("wave=default-wave total=1") or out_sum.startswith("wave=w59b total=1")
-    assert "passing=1" in out_sum
-    assert "PR #912 [passing]" in out_sum
+    assert len(out_sum.splitlines()) == 1
+    assert len(out_sum.encode("utf-8")) < 2048
+    sum_payload = json.loads(out_sum)
+    assert sum_payload["wave"] in {"default-wave", "w59b"}
+    assert sum_payload["total"] == 1
+    assert sum_payload["passing"] == 1
+    assert sum_payload["pr_results"][0]["pr"] == 912
+    assert sum_payload["pr_results"][0]["status"] == "passing"
 
 
 def test_benchmark_triage_summary_vs_json(capsys: pytest.CaptureFixture[str]) -> None:
@@ -47,12 +52,14 @@ def test_benchmark_triage_summary_vs_json(capsys: pytest.CaptureFixture[str]) ->
     out_sum = capsys.readouterr().out.strip()
     assert rc_sum == 0
     assert len(out_sum.splitlines()) == 1
-    assert out_sum.startswith("[ci_router:benchmark-triage] ")
-    assert "passed=true" in out_sum
-    assert f"total={payload['total']}" in out_sum
-    assert f"correct={payload['correct']}" in out_sum
-    assert "accuracy=" in out_sum
-    assert "elapsed_seconds=" in out_sum
+    assert len(out_sum.encode("utf-8")) < 2048
+    sum_payload = json.loads(out_sum)
+    assert sum_payload["mode"] == "benchmark-triage"
+    assert sum_payload["passed"] is True
+    assert sum_payload["total"] == payload["total"]
+    assert sum_payload["correct"] == payload["correct"]
+    assert "accuracy" in sum_payload
+    assert "elapsed_seconds" in sum_payload
 
 
 def test_triage_log_summary_vs_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -72,9 +79,11 @@ def test_triage_log_summary_vs_json(tmp_path: Path, capsys: pytest.CaptureFixtur
     out_sum = capsys.readouterr().out.strip()
     assert rc_sum == 0
     assert len(out_sum.splitlines()) == 1
-    assert out_sum.startswith("[ci_router:triage-log] ")
-    assert f"category={payload['category']}" in out_sum
-    assert f"confidence={payload['confidence']}" in out_sum
+    assert len(out_sum.encode("utf-8")) < 2048
+    sum_payload = json.loads(out_sum)
+    assert sum_payload["mode"] == "triage-log"
+    assert sum_payload["category"] == payload["category"]
+    assert sum_payload["confidence"] == payload["confidence"]
 
 
 def test_select_tests_summary_vs_json_and_github_output(
@@ -113,11 +122,13 @@ def test_select_tests_summary_vs_json_and_github_output(
     out_sum = capsys.readouterr().out.strip()
     assert rc_sum == 0
     assert len(out_sum.splitlines()) == 1
-    assert out_sum.startswith("[ci_router:select-tests] ")
+    assert len(out_sum.encode("utf-8")) < 2048
+    sum_payload = json.loads(out_sum)
     expected_full = "true" if payload["full_matrix_required"] else "false"
-    assert f"full_matrix_required={expected_full}" in out_sum
-    assert f"targets={len(payload['pytest_targets'])}" in out_sum
-    assert "changed=1" in out_sum
+    assert sum_payload["mode"] == "select-tests"
+    assert sum_payload["full_matrix_required"] is payload["full_matrix_required"]
+    assert sum_payload["targets"] == len(payload["pytest_targets"])
+    assert sum_payload["changed"] == 1
 
     gh_text = gh_out.read_text(encoding="utf-8")
     assert f"full_matrix_required={expected_full}" in gh_text

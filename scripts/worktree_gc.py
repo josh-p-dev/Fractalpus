@@ -1,6 +1,7 @@
 """Windows-safe Git worktree garbage collection and removal utilities.
 
-Pure Python standard library implementation.
+Pure Python standard library implementation. Supports a compact ``--summary``
+CLI flag for one-line reporting of clean, stale, dirty, and reclaimable worktrees.
 """
 
 from __future__ import annotations
@@ -436,6 +437,19 @@ def gc_worktrees(
     }
 
 
+def _format_summary(result: dict[str, Any]) -> str:
+    skipped = result.get("skipped", [])
+    reclaimable = len(result.get("removed", []))
+    dirty = sum(1 for s in skipped if "dirty" in str(s.get("reason", "")).lower())
+    stale = sum(1 for s in skipped if "dirty" not in str(s.get("reason", "")).lower())
+    clean = reclaimable
+    mode = "DRY-RUN" if result.get("dry_run") else "GC"
+    return (
+        f"[{mode}] clean={clean} stale={stale} dirty={dirty} "
+        f"reclaimable={reclaimable} errors={len(result.get('errors', []))}"
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Windows-safe Git worktree garbage collector.",
@@ -472,6 +486,11 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="json_output",
         help="Emit machine-readable JSON output.",
     )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit a compact one-line summary of clean, stale, dirty, and reclaimable worktrees.",
+    )
     return parser
 
 
@@ -489,6 +508,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json_output:
         print(json.dumps(result, indent=2))
+    elif args.summary:
+        print(_format_summary(result))
     else:
         mode = "DRY-RUN" if result["dry_run"] else "GC"
         print(

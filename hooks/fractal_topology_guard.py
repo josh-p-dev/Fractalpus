@@ -384,7 +384,11 @@ def _is_explicit_subagent_payload(payload: dict[str, Any]) -> bool:
             return True
     for key in ("callerType", "caller_type", "agentType", "agent_type"):
         val = str(payload.get(key) or "").strip().lower()
-        if val in ("subagent", "worker", "swarm_worker", "invoke_subagent"):
+        if val in ("subagent", "worker", "swarm_worker", "invoke_subagent", "self"):
+            return True
+    for key in ("subagentType", "subagent_type"):
+        val = str(payload.get(key) or "").strip().lower()
+        if val:
             return True
     return False
 
@@ -539,9 +543,11 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
                 parent_lvl = _normalize_level(p_card.get("level"))
                 if parent_lvl in ("L2", "L3"):
                     return "worker"
+                return "L0"
         except Exception:
+            if _is_explicit_subagent_payload(payload):
+                return "worker"
             return "L0"
-        return "L0"
 
     if _is_explicit_subagent_payload(payload):
         return "worker"

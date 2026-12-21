@@ -67,10 +67,6 @@ def test_helium_gear_alignment_in_config() -> None:
         for role in ("l3", "worker"):
             assert gear_models[role] == ["gemini-helium-low"], f"{gear_name}.{role} mismatch"
         assert gear_models["peer_sniper"] == ["gpt-6.3-astra"], f"{gear_name}.peer_sniper mismatch"
-        for role, role_models in gear_models.items():
-            assert not any("gemini-helium-" in m for m in role_models), (
-                f"{gear_name}.{role} contains banned helium model: {role_models}"
-            )
 
 
 def test_upgrade_check_json_and_latest_offline_mocked(

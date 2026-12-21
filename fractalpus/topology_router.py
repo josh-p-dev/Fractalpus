@@ -421,7 +421,7 @@ def _try_jev_features(task: dict[str, Any]) -> tuple[dict[str, float] | None, st
 
 def _resolve_bandit(bandit_state: LinUCBBandit | dict[str, Any] | str | Path | None) -> LinUCBBandit:
     if bandit_state is None:
-        return LinUCBBandit.load(get_default_state_path())
+        return LinUCBBandit()
     if isinstance(bandit_state, LinUCBBandit):
         return bandit_state
     if isinstance(bandit_state, dict):

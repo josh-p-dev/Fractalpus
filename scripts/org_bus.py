@@ -4070,29 +4070,30 @@ def _watch_parent_cid(args: argparse.Namespace) -> int:
 def cmd_watch(args: argparse.Namespace) -> int:
     repo_root_arg = str(getattr(args, "repo_root", "") or "").strip()
     ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip()
-    watch_ops_dir = (
-        pathlib.Path(ops_dir_arg)
-        if ops_dir_arg
-        else ((pathlib.Path(repo_root_arg) / ".ops") if repo_root_arg else (pathlib.Path.cwd() / ".ops"))
-    )
-    bridge = _make_stigmergic_bridge(watch_ops_dir)
-    if bridge is not None:
-        try:
-            manifest_arg = str(getattr(args, "manifest", "") or "").strip()
-            manifest_key = pathlib.Path(manifest_arg).name if manifest_arg else ""
-            watch_keys = [
-                k
-                for k in (
-                    manifest_key,
-                    str(getattr(args, "parent_cid", "") or "").strip(),
-                )
-                if k
-            ]
-            bridge.on_watch_tick(watch_keys)
-        except BaseException as exc:
-            if _is_budget_or_leakage_error(exc):
-                raise
-            print(f"[stigmergic-bridge] warn: on_watch_tick failed ({exc})", file=sys.stderr, flush=True)
+    if ops_dir_arg or repo_root_arg:
+        watch_ops_dir = (
+            pathlib.Path(ops_dir_arg)
+            if ops_dir_arg
+            else (pathlib.Path(repo_root_arg) / ".ops")
+        )
+        bridge = _make_stigmergic_bridge(watch_ops_dir)
+        if bridge is not None:
+            try:
+                manifest_arg = str(getattr(args, "manifest", "") or "").strip()
+                manifest_key = pathlib.Path(manifest_arg).name if manifest_arg else ""
+                watch_keys = [
+                    k
+                    for k in (
+                        manifest_key,
+                        str(getattr(args, "parent_cid", "") or "").strip(),
+                    )
+                    if k
+                ]
+                bridge.on_watch_tick(watch_keys)
+            except BaseException as exc:
+                if _is_budget_or_leakage_error(exc):
+                    raise
+                print(f"[stigmergic-bridge] warn: on_watch_tick failed ({exc})", file=sys.stderr, flush=True)
     if str(getattr(args, "parent_cid", "") or "").strip() and not str(getattr(args, "manifest", "") or "").strip():
         return _watch_parent_cid(args)
     return org_bus_supervisor.cmd_watch(

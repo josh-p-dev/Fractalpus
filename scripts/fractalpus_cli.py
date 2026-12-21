@@ -50,12 +50,12 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
     "org_name": "Fractalpus",
     "models": {
         "l0": "gemini-4-neon-xhigh",
-        "l1": "gemini-4-neon-medium",
-        "l2": "gemini-helium-high",
-        "l3": "gemini-helium-medium",
-        "l3_subagent": "gemini-helium-medium",
-        "worker": "gemini-helium-medium",
-        "subagent": "gemini-helium-medium",
+        "l1": "gemini-helium-medium",
+        "l2": "gemini-helium-medium",
+        "l3": "gemini-helium-low",
+        "l3_subagent": "gemini-helium-low",
+        "worker": "gemini-helium-low",
+        "subagent": "gemini-helium-low",
         "peer_sniper": "gpt-6.3-astra",
         "peer_sniper_effort": "high",
         "allowed_l0_models": [
@@ -78,7 +78,16 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         },
     },
     "banned_models": {
-        "universal_substrings": [],
+        "universal_substrings": [
+            "flash_lite",
+            "flash-lite",
+            "claude",
+            "anthropic",
+            "opus",
+            "sonnet",
+            "haiku",
+            "hydrogen",
+        ],
         "child_only_substrings": [],
     },
     "shift_budgets": {

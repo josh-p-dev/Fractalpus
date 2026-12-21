@@ -6068,9 +6068,9 @@ def _run_self_test_body() -> int:
         empty_dir = pathlib.Path(td) / "empty"
         empty_dir.mkdir(parents=True)
         assert resolve_default_model("L0", cwd=empty_dir) == "gemini-4-neon-xhigh"
-        assert resolve_default_model("L1", cwd=empty_dir) == "gemini-4-neon-medium"
-        assert resolve_default_model("L2", cwd=empty_dir) == "gemini-helium-high"
-        assert resolve_default_model("worker", cwd=empty_dir) == "gemini-helium-medium"
+        assert resolve_default_model("L1", cwd=empty_dir) == "gemini-helium-medium"
+        assert resolve_default_model("L2", cwd=empty_dir) == "gemini-helium-medium"
+        assert resolve_default_model("worker", cwd=empty_dir) == "gemini-helium-low"
         peers = [{"name": "Partner Swarm", "owner_label": "owner:partner-swarm", "min_ready_feature_tickets": 2, "relay_issue": 1}]
         starved = [{"number": 11, "title": "API Pagination", "labels": [{"name": "owner:partner-swarm"}, {"name": "feature"}]}]
         try:

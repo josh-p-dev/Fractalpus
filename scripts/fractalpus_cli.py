@@ -341,6 +341,23 @@ def _load_script_from_file(mod_key: str, script_path: Path) -> Any | None:
     return mod
 
 
+def _import_fractalpus_module(module_name: str, *, root: Path | None = None) -> Any:
+    """Import ``fractalpus.<module_name>`` without mutating ``sys.path``."""
+    full_name = f"fractalpus.{module_name}"
+    try:
+        return importlib.import_module(full_name)
+    except ImportError:
+        pass
+    base_root = root if root is not None else Path(__file__).resolve().parent.parent
+    target = base_root / "fractalpus" / f"{module_name}.py"
+    if not target.is_file():
+        raise ImportError(f"Could not find {full_name} at {target}")
+    mod = _load_script_from_file(full_name, target)
+    if mod is None:
+        raise ImportError(f"Could not load {full_name} from {target}")
+    return mod
+
+
 def _load_script_module(module_name: str, *, plugin_root: Path | None = None) -> Any | None:
     """Import a sibling runtime module safely in repo checkouts and installed wheels.
 
@@ -3668,13 +3685,11 @@ def cmd_preset(args: argparse.Namespace) -> int:
 
 
 def _import_gear_shifting() -> Any:
-    """Import ``scripts/gear_shifting.py`` via sibling path."""
-    scripts_dir = str(Path(__file__).resolve().parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import gear_shifting  # type: ignore[import-not-found]
-
-    return gear_shifting
+    """Import ``scripts/gear_shifting.py`` via sibling loader without mutating ``sys.path``."""
+    mod = _load_script_module("gear_shifting")
+    if mod is None:
+        raise ImportError("Could not load scripts/gear_shifting.py")
+    return mod
 
 
 def _resolve_gear_ledger_path(repo_arg: str | None, target: Path, cfg: dict[str, Any]) -> Path:
@@ -4685,20 +4700,14 @@ def cmd_cul_cockpit_qa(args: argparse.Namespace) -> int:
 
 
 def cmd_shadow_rsi(args: argparse.Namespace) -> int:
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    from fractalpus.shadow_rsi_daemon import main as shadow_rsi_main
+    shadow_rsi_main = _import_fractalpus_module("shadow_rsi_daemon").main
 
     return int(shadow_rsi_main(list(getattr(args, "shadow_rsi_args", []) or [])))
 
 
 def cmd_experiment_scientist(args: argparse.Namespace) -> int:
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
     forwarded = list(getattr(args, "experiment_scientist_args", []) or [])
-    from fractalpus.experiment_scientist import main as experiment_scientist_main
+    experiment_scientist_main = _import_fractalpus_module("experiment_scientist").main
 
     if "--self-test" in forwarded:
         print(json.dumps({"ok": True, "module": "fractalpus.experiment_scientist", "callable": callable(experiment_scientist_main)}))
@@ -4717,47 +4726,32 @@ def _dispatch_module_main(module_main: Any, forwarded: list[str]) -> int:
 
 
 def cmd_causal_replay(args: argparse.Namespace) -> int:
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    from fractalpus.causal_replay import main as causal_replay_main
+    causal_replay_main = _import_fractalpus_module("causal_replay").main
 
     return _dispatch_module_main(causal_replay_main, list(getattr(args, "causal_replay_args", []) or []))
 
 
 def cmd_proof_verify(args: argparse.Namespace) -> int:
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    from fractalpus.proof_verifier import main as proof_verifier_main
+    proof_verifier_main = _import_fractalpus_module("proof_verifier").main
 
     return _dispatch_module_main(proof_verifier_main, list(getattr(args, "proof_verify_args", []) or []))
 
 
 def cmd_autocurriculum(args: argparse.Namespace) -> int:
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    from fractalpus.autocurriculum import main as autocurriculum_main
+    autocurriculum_main = _import_fractalpus_module("autocurriculum").main
 
     return _dispatch_module_main(autocurriculum_main, list(getattr(args, "autocurriculum_args", []) or []))
 
 
 def cmd_stigmergy(args: argparse.Namespace) -> int:
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    from fractalpus.stigmergy_compiler import main as stigmergy_main
+    stigmergy_main = _import_fractalpus_module("stigmergy_compiler").main
 
     return _dispatch_module_main(stigmergy_main, list(getattr(args, "stigmergy_args", []) or []))
 
 
 def cmd_topology(args: argparse.Namespace) -> int:
-    repo_root = str(Path(__file__).resolve().parent.parent)
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
     forwarded = list(getattr(args, "topology_args", []) or [])
-    from fractalpus.topology_router import main as topology_main
+    topology_main = _import_fractalpus_module("topology_router").main
 
     try:
         return _normalize_exit_code(topology_main(forwarded))
@@ -6188,23 +6182,19 @@ def _team_emit(args: argparse.Namespace, payload: dict[str, Any], text_line: str
 
 
 def cmd_team(args: argparse.Namespace) -> int:
-    _pkg_root = str(Path(__file__).resolve().parent.parent)
-    if _pkg_root not in sys.path:
-        sys.path.insert(0, _pkg_root)
-    from fractalpus.team_coswarm import (
-        DEFAULT_LEASE_TTL_SECONDS,
-        GitHubLeaseStore,
-        LeaseConflictError,
-        TeamCoswarmError,
-        TeamSecurityError,
-        acquire_lease,
-        compute_team_branch,
-        join_team,
-        lease_status,
-        parse_ttl_seconds,
-        release_lease,
-        renew_lease,
-    )
+    _team_mod = _import_fractalpus_module("team_coswarm")
+    DEFAULT_LEASE_TTL_SECONDS = _team_mod.DEFAULT_LEASE_TTL_SECONDS
+    GitHubLeaseStore = _team_mod.GitHubLeaseStore
+    LeaseConflictError = _team_mod.LeaseConflictError
+    TeamCoswarmError = _team_mod.TeamCoswarmError
+    TeamSecurityError = _team_mod.TeamSecurityError
+    acquire_lease = _team_mod.acquire_lease
+    compute_team_branch = _team_mod.compute_team_branch
+    join_team = _team_mod.join_team
+    lease_status = _team_mod.lease_status
+    parse_ttl_seconds = _team_mod.parse_ttl_seconds
+    release_lease = _team_mod.release_lease
+    renew_lease = _team_mod.renew_lease
 
     subcmd = str(getattr(args, "team_command", "") or "").strip()
     repo_root = _team_resolve_repo_root(args)
@@ -6346,10 +6336,6 @@ def cmd_team(args: argparse.Namespace) -> int:
 
 
 def cmd_contribute(args: argparse.Namespace) -> int:
-    _pkg_root = str(Path(__file__).resolve().parent.parent)
-    if _pkg_root not in sys.path:
-        sys.path.insert(0, _pkg_root)
-
     subcmd = str(getattr(args, "contribute_command", "") or "").strip()
     claim_shortcut = getattr(args, "claim_issue", None)
     if not subcmd and claim_shortcut:
@@ -6362,7 +6348,7 @@ def cmd_contribute(args: argparse.Namespace) -> int:
         )
         return 2
 
-    from fractalpus import contributor_economy as _ce
+    _ce = _import_fractalpus_module("contributor_economy")
 
     as_json = bool(getattr(args, "json", False))
 
@@ -7372,13 +7358,10 @@ def build_parser() -> argparse.ArgumentParser:
 def cmd_discover(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     plugin_root = find_plugin_root()
-    if str(plugin_root) not in sys.path:
-        sys.path.insert(0, str(plugin_root))
-    from fractalpus.capability_discovery import (
-        analyze_primitive_gaps,
-        export_harness_bridges,
-        probe_environment,
-    )
+    _cap_mod = _import_fractalpus_module("capability_discovery", root=plugin_root)
+    analyze_primitive_gaps = _cap_mod.analyze_primitive_gaps
+    export_harness_bridges = _cap_mod.export_harness_bridges
+    probe_environment = _cap_mod.probe_environment
 
     if args.export_bridges:
         harnesses = (

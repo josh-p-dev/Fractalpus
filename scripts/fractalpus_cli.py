@@ -2084,6 +2084,17 @@ def _resolve_github_ref(repo_slug: str, ref: str, *, timeout: int = 10) -> dict[
     }
 
 
+_PIP_RESOLVED_COMMIT_RE = re.compile(r"Resolved\s+\S+\s+to\s+commit\s+([0-9a-fA-F]{40})")
+
+
+def _extract_resolved_commit_sha(pip_detail: str) -> str | None:
+    """Extract the 40-char commit SHA resolved by pip for a git+https install, if present."""
+    matches = _PIP_RESOLVED_COMMIT_RE.findall(pip_detail or "")
+    if not matches:
+        return None
+    return matches[-1].lower()
+
+
 def _pip_install_from_github(
     package_spec: str,
     *,
@@ -2650,6 +2661,12 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
             if win_hint:
                 print(win_hint, file=sys.stderr)
         return 1
+
+    if install_source == "git+https":
+        resolved_pip_sha = _extract_resolved_commit_sha(pip_detail)
+        if resolved_pip_sha and resolved_pip_sha != commit_sha:
+            commit_sha = resolved_pip_sha
+            changed = (not lock_path.is_file()) or (prev_sha != commit_sha) or (prev_ref != ref)
 
     importlib.invalidate_caches()
     plugin_root = find_plugin_root().resolve()

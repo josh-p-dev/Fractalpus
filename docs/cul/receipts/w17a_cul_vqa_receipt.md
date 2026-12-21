@@ -51,7 +51,7 @@ python scripts\fractalpus_cli.py cul visual-qa `
 # 2. Headless Edge screenshot + DOM capture (PNG saved to conversation scratch dir, not repo)
 msedge.exe --headless=new --disable-gpu --window-size=1280,720 `
   --screenshot=<scratch>\w17a_vqa_capture.png --dump-dom `
-  file:///D:/Fractalpus-ops/worktrees/w17a-cul-vqa-receipt/docs/cul/Fractalpus-CUL-Lab.html
+  ../Fractalpus-CUL-Lab.html
 ```
 
 ## Real Dogfood Findings

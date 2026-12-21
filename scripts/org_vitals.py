@@ -3302,6 +3302,44 @@ def format_vitals_markdown(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_vitals_json_summary(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a compact deterministic JSON KPI summary for shift handoffs."""
+    status = str(report.get("status", "ok")).strip().lower() or "ok"
+    raw_alarms = report.get("alarms")
+    alarms = [a for a in raw_alarms if isinstance(a, Mapping)] if isinstance(raw_alarms, list) else []
+    alarm_codes = sorted({str(a.get("code", "")).strip() for a in alarms if str(a.get("code", "")).strip()})
+
+    raw_hints = report.get("remediation_hints")
+    hints_map = raw_hints if isinstance(raw_hints, Mapping) else {}
+    remediation_codes: set[str] = set()
+    for code, hint in hints_map.items():
+        code_str = str(code or "").strip()
+        if code_str and str(hint or "").strip():
+            remediation_codes.add(code_str)
+    for alarm in alarms:
+        code_str = str(alarm.get("code", "")).strip()
+        if not code_str:
+            continue
+        hint = str(alarm.get("remediation") or get_remediation_hint(code_str)).strip()
+        if hint:
+            remediation_codes.add(code_str)
+
+    if not alarms:
+        recommended_action = "continue"
+    elif _has_failing_alarm(alarms, strict_advisory=False):
+        recommended_action = "remediate"
+    else:
+        recommended_action = "review_advisories"
+
+    return {
+        "alarm_codes": alarm_codes,
+        "alarm_count": len(alarms),
+        "recommended_action": recommended_action,
+        "remediation_count": len(remediation_codes),
+        "status": status,
+    }
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="org_vitals.py",
@@ -3321,6 +3359,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="Emit the full structured JSON report to stdout.",
+    )
+    parser.add_argument(
+        "--json-summary",
+        action="store_true",
+        help="Emit a compact deterministic JSON KPI summary for shift handoffs.",
     )
     parser.add_argument(
         "--format",
@@ -3357,17 +3400,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         fast_local_only=False,
     )
 
-    output_format = "json" if args.json else (args.format or "text")
-    if output_format == "json":
-        print(json.dumps(report, indent=2, sort_keys=True))
-    elif output_format == "markdown":
-        print(format_vitals_markdown(report))
+    if args.json_summary:
+        print(json.dumps(format_vitals_json_summary(report), sort_keys=True))
     else:
-        banner = format_vitals_banner(report)
-        if banner:
-            print(banner)
+        output_format = "json" if args.json else (args.format or "text")
+        if output_format == "json":
+            print(json.dumps(report, indent=2, sort_keys=True))
+        elif output_format == "markdown":
+            print(format_vitals_markdown(report))
         else:
-            print("META-RSI VITALS: OK (no alarms)")
+            banner = format_vitals_banner(report)
+            if banner:
+                print(banner)
+            else:
+                print("META-RSI VITALS: OK (no alarms)")
 
     if args.assert_live and _has_failing_alarm(
         report.get("alarms"),

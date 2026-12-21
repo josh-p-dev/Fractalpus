@@ -89,6 +89,7 @@ __all__ = [
     "VisualQaEngine",
     "VisualRepairEngine",
     "VisualRepairResult",
+    "run_pr_visual_gate",
     "run_visual_qa",
     "run_visual_repair",
     "run_visual_repair_demo",
@@ -1501,6 +1502,61 @@ class VisualQaEngine:
         if rubric is not None:
             kwargs["rubric"] = rubric
         return run_visual_repair(target, **kwargs)
+
+    def verify_pr_visual_diff(
+        self,
+        baseline: bytes | str | Path,
+        candidate: bytes | str | Path,
+        *,
+        mode: str = "headless_ci",
+        target_label: str = "frame",
+        config: Any | None = None,
+        ask_pack_fn: Any | None = None,
+    ) -> Any:
+        """Run PR-diff tile pruning and visual gate verification against a baseline/candidate pair."""
+        _assert_kill_switch_clear(self.kill_switch_path)
+        from fractalpus.cul.visual_pr_gate import VisualPrGate, VisualPrGateConfig
+
+        eff_config = config
+        if eff_config is None:
+            eff_config = VisualPrGateConfig(
+                paid_budget_usd=self.paid_budget_usd,
+                kill_switch_path=self.kill_switch_path,
+                cul_cli_bin=self.cul_cli_bin,
+                allow_tier3_vlm=self.paid_budget_usd > 0.0,
+            )
+        gate = VisualPrGate(config=eff_config)
+        return gate.verify_pair(
+            baseline,
+            candidate,
+            mode=mode,
+            target_label=target_label,
+            ask_pack_fn=ask_pack_fn,
+        )
+
+
+def run_pr_visual_gate(
+    baseline: bytes | str | Path,
+    candidate: bytes | str | Path,
+    *,
+    config: Any | None = None,
+    mode: str = "headless_ci",
+    target_label: str = "frame",
+    ask_pack_fn: Any | None = None,
+    kill_switch_path: str | Path | None = None,
+) -> Any:
+    """Run one-shot PR visual diff gate delegating to ``visual_pr_gate.run_visual_pr_gate``."""
+    _assert_kill_switch_clear(kill_switch_path)
+    from fractalpus.cul.visual_pr_gate import run_visual_pr_gate
+
+    return run_visual_pr_gate(
+        baseline,
+        candidate,
+        config=config,
+        mode=mode,
+        target_label=target_label,
+        ask_pack_fn=ask_pack_fn,
+    )
 
 
 def run_visual_qa(

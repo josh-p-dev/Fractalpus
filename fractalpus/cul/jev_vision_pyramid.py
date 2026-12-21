@@ -597,6 +597,7 @@ class JevVisualPyramid:
         ask_pack_fn: Callable[..., Any] | None = None,
         kill_switch_fn: Callable[[], bool] | None = None,
         default_budget: VisionSearchBudget | None = None,
+        budget: VisionSearchBudget | None = None,
         raise_on_budget: bool = False,
         min_tile_side: int | None = None,
     ) -> None:
@@ -612,7 +613,8 @@ class JevVisualPyramid:
         self.cost_per_request_usd = cost_per_request_usd
         self._ask_pack_fn = ask_pack_fn if ask_pack_fn is not None else _lazy_default_ask_pack
         self._kill_switch_fn = kill_switch_fn
-        self.default_budget = default_budget if default_budget is not None else VisionSearchBudget()
+        resolved_budget = default_budget if default_budget is not None else budget
+        self.default_budget = resolved_budget if resolved_budget is not None else VisionSearchBudget()
         self.raise_on_budget = raise_on_budget
         if min_tile_side is not None:
             self.min_tile_side = max(0, int(min_tile_side))
@@ -1177,6 +1179,96 @@ class JevVisualPyramid:
             force_stdlib=force_stdlib,
             raise_on_budget=raise_on_budget,
         )
+
+    def escalate_changed_rois(
+        self,
+        image: bytes | str | Path,
+        mutated_tiles: Sequence[dict[str, Any] | Any],
+        *,
+        rubric: str = "Inspect mutated ROI tiles for visual regressions, clipping, or broken layout.",
+        paid_budget_usd: float = 0.0,
+        allow_tier3_vlm: bool = False,
+        confidence_threshold: float = 0.85,
+        local_confidence: float = 1.0,
+        force_stdlib: bool = False,
+    ) -> dict[str, Any]:
+        """Selectively escalate ONLY mutated ROI tiles to Tier-3 VLM when budget-gated.
+
+        Fail-closed on kill switch; returns ``$0.00`` without calling Tier-3 when
+        ``mutated_tiles`` is empty, ``paid_budget_usd <= 0``, or ``allow_tier3_vlm`` is False.
+        """
+        self._check_kill_switch()
+
+        if not allow_tier3_vlm or paid_budget_usd <= 0.0 or not mutated_tiles:
+            verdict_hint = "PASS"
+            if mutated_tiles and local_confidence < confidence_threshold:
+                verdict_hint = "WARN"
+            return {
+                "escalated": False,
+                "rois_evaluated": 0,
+                "cost_usd": 0.0,
+                "findings": [],
+                "verdict_hint": verdict_hint,
+            }
+
+        dirty_rects: list[tuple[int, int, int, int]] = []
+        for tile in mutated_tiles:
+            bbox = tile.get("bbox_px") if isinstance(tile, dict) else getattr(tile, "bbox_px", tile)
+            if isinstance(bbox, (tuple, list)) and len(bbox) == 4:
+                x, y, w, h = int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3])
+                if w > 0 and h > 0:
+                    dirty_rects.append((x, y, w, h))
+
+        if not dirty_rects:
+            return {
+                "escalated": False,
+                "rois_evaluated": 0,
+                "cost_usd": 0.0,
+                "findings": [],
+                "verdict_hint": "PASS",
+            }
+
+        budget = VisionSearchBudget(
+            max_cost_usd=float(paid_budget_usd),
+            max_tiles=max(4, len(dirty_rects) * 4),
+            max_requests=max(2, len(dirty_rects) * 2),
+        )
+        result = self.inspect_visual_defects(
+            image,
+            rubric,
+            dirty_rects=dirty_rects,
+            budget=budget,
+            force_stdlib=force_stdlib,
+            raise_on_budget=False,
+        )
+
+        findings = [
+            {
+                "query": m.query,
+                "bbox_px": list(m.bbox_px),
+                "confidence": m.confidence,
+                "noul": m.noul,
+                "tile_id": m.tile_id,
+                "severity": m.severity,
+                "label": m.label,
+            }
+            for m in result.matches
+        ]
+
+        if findings:
+            verdict_hint = "FAIL"
+        elif result.abstained:
+            verdict_hint = "WARN"
+        else:
+            verdict_hint = "PASS"
+
+        return {
+            "escalated": result.requests_made > 0,
+            "rois_evaluated": len(dirty_rects),
+            "cost_usd": round(float(result.estimated_cost_usd), 6),
+            "findings": findings,
+            "verdict_hint": verdict_hint,
+        }
 
 
 # ---------------------------------------------------------------------------

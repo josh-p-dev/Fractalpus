@@ -1401,3 +1401,55 @@ class CulSessionPool:
                 need_unlock = True
             self._cond.notify_all()
         self._finalize_expired(detached, need_unlock)
+
+    def run_visual_pr_gate(
+        self,
+        baseline: Any,
+        candidate: Any,
+        *,
+        config: Any = None,
+        mode: str = "headless_ci",
+        target_label: str = "frame",
+        ask_pack_fn: Any = None,
+    ) -> Any:
+        """Run VisualPrGate after verifying the pool kill switch is not active."""
+        if self.is_kill_switch_active():
+            raise KillSwitchTrippedError(
+                f"Kill switch is active: {self._kill_switch_reason}"
+            )
+        from fractalpus.cul.visual_pr_gate import (
+            run_visual_pr_gate as _run_visual_pr_gate,
+        )
+
+        return _run_visual_pr_gate(
+            baseline,
+            candidate,
+            config=config,
+            mode=mode,
+            target_label=target_label,
+            ask_pack_fn=ask_pack_fn,
+        )
+
+
+def run_visual_pr_gate(
+    baseline: Any,
+    candidate: Any,
+    *,
+    config: Any = None,
+    mode: str = "headless_ci",
+    target_label: str = "frame",
+    ask_pack_fn: Any = None,
+) -> Any:
+    """Module-level delegation to ``fractalpus.cul.visual_pr_gate.run_visual_pr_gate``."""
+    from fractalpus.cul.visual_pr_gate import (
+        run_visual_pr_gate as _run_visual_pr_gate,
+    )
+
+    return _run_visual_pr_gate(
+        baseline,
+        candidate,
+        config=config,
+        mode=mode,
+        target_label=target_label,
+        ask_pack_fn=ask_pack_fn,
+    )

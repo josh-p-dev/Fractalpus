@@ -1025,6 +1025,60 @@ def run_north_star_demo(
     return result
 
 
+def run_pr_gate_demo() -> dict[str, Any]:
+    """Exercise VisualPrGate with a clean SVG pass and injected regression negative controls."""
+    from fractalpus.cul.visual_pr_gate import VisualPrGate
+
+    gate = VisualPrGate()
+    valid_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<rect width="100" height="100" fill="#1c70ff"/></svg>'
+    )
+    broken_xml_svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect'
+    zero_vb_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 0 0">'
+        '<rect width="10" height="10"/></svg>'
+    )
+
+    clean_receipt = gate.verify_svg_pair(
+        valid_svg,
+        valid_svg,
+        target_label="north_star_clean_svg",
+    )
+    broken_receipt = gate.verify_svg_pair(
+        valid_svg,
+        broken_xml_svg,
+        target_label="north_star_broken_xml",
+    )
+    zero_vb_receipt = gate.verify_svg_pair(
+        valid_svg,
+        zero_vb_svg,
+        target_label="north_star_zero_viewbox",
+    )
+
+    clean_ok = clean_receipt.verdict == "PASS"
+    broken_failed = broken_receipt.verdict == "FAIL"
+    zero_vb_failed = zero_vb_receipt.verdict == "FAIL"
+
+    return {
+        "passed": clean_ok and broken_failed and zero_vb_failed,
+        "clean_pass": {
+            "verdict": clean_receipt.verdict,
+            "receipt": clean_receipt.to_dict(),
+        },
+        "negative_controls": {
+            "broken_xml": {
+                "gate_failed": broken_failed,
+                "verdict": broken_receipt.verdict,
+            },
+            "zero_viewbox": {
+                "gate_failed": zero_vb_failed,
+                "verdict": zero_vb_receipt.verdict,
+            },
+        },
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="North Star CUL demo harness")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
@@ -1042,7 +1096,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--bypass-rebind-guard", action="store_true")
     parser.add_argument("--allow-blind-retry-on-lost-ack", action="store_true")
     parser.add_argument("--allow-transfer-spend", action="store_true")
+    parser.add_argument(
+        "--pr-gate-demo",
+        action="store_true",
+        help="Run VisualPrGate clean + negative-control demo",
+    )
     args = parser.parse_args(argv)
+
+    if args.pr_gate_demo:
+        demo_res = run_pr_gate_demo()
+        if args.json:
+            print(json.dumps(demo_res, indent=2))
+        else:
+            status = "PASS" if demo_res["passed"] else "FAIL"
+            print(f"north_star_cul_demo --pr-gate-demo: {status}")
+        return 0 if demo_res["passed"] else 1
 
     policy = DemoPolicy(
         bypass_rebind_guard=args.bypass_rebind_guard,

@@ -56,6 +56,7 @@ __all__ = [
     "probe_rust_dxgi_cul",
     "probe_native_bridge_roundtrip",
     "run_cul_router_benchmark",
+    "run_pr_verify_qa",
     "main",
 ]
 
@@ -1017,6 +1018,10 @@ def probe_rust_dxgi_cul(
             result["windows_live"] = status_json.get("windows_live")
             result["backends"] = status_json.get("backends")
             result["kill_switch_engaged"] = status_json.get("kill_switch_engaged")
+            if result["kill_switch_engaged"] is True:
+                result["abstained"] = True
+                result["reason"] = "kill_switch_engaged"
+                return result
         elif status_proc.returncode != 0:
             reasons.append(f"status_exit_{status_proc.returncode}")
         else:
@@ -1024,14 +1029,35 @@ def probe_rust_dxgi_cul(
     except subprocess.TimeoutExpired:
         result["abstained"] = True
         reasons.append("status_timeout")
+        result["reason"] = ",".join(reasons)
+        return result
     except OSError as exc:
         result["abstained"] = True
         reasons.append(f"status_os_error:{type(exc).__name__}")
+        result["reason"] = ",".join(reasons)
+        return result
+
+    if not result["status_ok"]:
+        result["abstained"] = True
+        result["reason"] = ",".join(reasons) if reasons else "status_failed"
+        return result
+
+    shot_path_obj: Path | None = None
+    pre_mtime_ns: int | None = None
+    pre_size: int | None = None
+    capture_cmd = [str(bin_path), "capture", "--hwnd", target_hwnd, "--json"]
+    if screenshot_path is not None and str(screenshot_path).strip():
+        shot_path_obj = Path(screenshot_path)
+        capture_cmd.extend(["--screenshot-out", str(shot_path_obj)])
+        if shot_path_obj.is_file():
+            st = shot_path_obj.stat()
+            pre_mtime_ns = st.st_mtime_ns
+            pre_size = st.st_size
 
     t0 = time.perf_counter()
     try:
         cap_proc = subprocess.run(
-            [str(bin_path), "capture", "--hwnd", target_hwnd, "--json"],
+            capture_cmd,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -1073,11 +1099,20 @@ def probe_rust_dxgi_cul(
         result["abstained"] = True
         reasons.append(f"capture_os_error:{type(exc).__name__}")
 
-    if screenshot_path is not None and str(screenshot_path).strip():
-        shot = Path(screenshot_path)
-        if shot.is_file():
-            result["capture_bytes"] = shot.stat().st_size
+    if shot_path_obj is not None:
+        if shot_path_obj.is_file():
+            st_after = shot_path_obj.stat()
+            result["capture_bytes"] = st_after.st_size
             result["screenshot_exists"] = True
+            if pre_mtime_ns is not None and st_after.st_mtime_ns == pre_mtime_ns and st_after.st_size == pre_size:
+                result["screenshot_fresh"] = False
+                reasons.append("stale_screenshot")
+            else:
+                result["screenshot_fresh"] = True
+        else:
+            result["screenshot_exists"] = False
+            result["screenshot_fresh"] = False
+            reasons.append("screenshot_missing")
 
     if reasons and not result["capture_ok"]:
         result["abstained"] = True
@@ -1229,6 +1264,72 @@ def run_cul_router_benchmark(
     }
 
 
+def run_pr_verify_qa(
+    baseline: Any,
+    candidate: Any,
+    *,
+    cul_bin_path: str | Path | None = None,
+    hwnd: str | None = None,
+    timeout: float = 5.0,
+    screenshot_path: str | Path | None = None,
+    config: Any = None,
+    target_label: str = "cockpit_pr_verify",
+) -> dict[str, Any]:
+    """Run VisualPrGate verification on baseline/candidate frames, optionally probing DXGI."""
+    from fractalpus.cul.visual_pr_gate import VisualPrGate, _assert_kill_switch_clear
+
+    gate = VisualPrGate(config=config)
+    _assert_kill_switch_clear(gate.config.kill_switch_path)
+    dxgi_probe: dict[str, Any] | None = None
+    mode = "headless_ci"
+    if cul_bin_path is not None or hwnd is not None:
+        mode = "live_dxgi"
+        dxgi_probe = probe_rust_dxgi_cul(
+            cul_bin_path=str(cul_bin_path) if cul_bin_path is not None else None,
+            hwnd=hwnd,
+            timeout=timeout,
+            screenshot_path=str(screenshot_path) if screenshot_path is not None else None,
+        )
+        if (
+            not dxgi_probe.get("capture_ok")
+            or dxgi_probe.get("kill_switch_engaged") is True
+            or dxgi_probe.get("abstained") is True
+        ):
+            return {
+                "passed": False,
+                "verdict": "FAIL",
+                "mode": mode,
+                "reason": dxgi_probe.get("reason") or "dxgi_capture_failed",
+                "dxgi_probe": dxgi_probe,
+                "receipt": {
+                    "verdict": "FAIL",
+                    "mode": mode,
+                    "tier0_passed": False,
+                    "tier0_findings": [f"dxgi_capture_failed:{dxgi_probe.get('reason', 'capture_failed')}"],
+                    "kill_switch_clear": dxgi_probe.get("kill_switch_engaged") is not True,
+                    "zero_stealth_verified": False,
+                    "dxgi_probe": dxgi_probe,
+                },
+            }
+
+    receipt = gate.verify_pair(
+        baseline,
+        candidate,
+        mode=mode,
+        target_label=target_label,
+        dxgi_probe=dxgi_probe,
+    )
+    out: dict[str, Any] = {
+        "passed": receipt.verdict == "PASS",
+        "verdict": receipt.verdict,
+        "mode": mode,
+        "receipt": receipt.to_dict(),
+    }
+    if dxgi_probe is not None:
+        out["dxgi_probe"] = dxgi_probe
+    return out
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for live Cockpit QA and Wave 17/18 tablet minting."""
     parser = argparse.ArgumentParser(
@@ -1244,6 +1345,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--skip-cul-bin", action="store_true", help="Skip Rust DXGI cul_cli probing.")
     parser.add_argument("--receipt-out", default="", help="Optional path to write JSON report receipt.")
     parser.add_argument("--screenshot-out", default="", help="Optional screenshot PNG path for size measurement.")
+    parser.add_argument("--pr-verify", action="store_true", help="Run VisualPrGate PR verification.")
+    parser.add_argument("--baseline", default="", help="Baseline frame/SVG path for --pr-verify.")
+    parser.add_argument("--candidate", default="", help="Candidate frame/SVG path for --pr-verify.")
     parser.add_argument("--json", action="store_true", help="Emit JSON report to stdout.")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -1264,16 +1368,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             tab_res = mint_and_verify_wave_tablets(args.tablets_dir, qa_passed=report["passed"])
             report["tablets"] = tab_res
             report["passed"] = report["passed"] and bool(tab_res.get("all_verified"))
-    if args.cul_bin or args.hwnd or args.receipt_out:
-        cul_res = probe_rust_dxgi_cul(
-            cul_bin_path=args.cul_bin or None,
-            hwnd=args.hwnd or None,
+    if args.pr_verify:
+        pr_res = run_pr_verify_qa(
+            args.baseline,
+            args.candidate,
+            cul_bin_path=None if args.skip_cul_bin else (args.cul_bin or None),
+            hwnd=None if args.skip_cul_bin else (args.hwnd or None),
             timeout=args.timeout,
-            skip_cul_bin=args.skip_cul_bin,
             screenshot_path=args.screenshot_out or None,
         )
+        report["pr_verify"] = pr_res
+        report["passed"] = report["passed"] and bool(pr_res.get("passed"))
+    if (args.cul_bin or args.hwnd or args.receipt_out) and not args.skip_cul_bin:
+        if args.pr_verify and isinstance(report.get("pr_verify"), dict) and "dxgi_probe" in report["pr_verify"]:
+            cul_res = report["pr_verify"]["dxgi_probe"]
+        else:
+            cul_res = probe_rust_dxgi_cul(
+                cul_bin_path=args.cul_bin or None,
+                hwnd=args.hwnd or None,
+                timeout=args.timeout,
+                skip_cul_bin=args.skip_cul_bin,
+                screenshot_path=args.screenshot_out or None,
+            )
         report["rust_dxgi_cul"] = cul_res
-    if not args.base_url and not args.tablets_dir:
+    if not args.base_url and not args.tablets_dir and not args.pr_verify:
         from fractalpus.cockpit.static_ui import render_cockpit_html
 
         html = render_cockpit_html()

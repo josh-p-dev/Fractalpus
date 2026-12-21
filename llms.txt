@@ -1,4 +1,4 @@
-# Fractalpus (`2.0.1`)
+# Fractalpus (`2.1.0`)
 
 > **Stop babysitting one rambling AI chat.** Fractalpus turns any repo into a self-organizing coding team with clear ownership, automatic context recovery, built-in safety rails, and real PR receipts — so vibe coders and coding agents ship bigger changes without stepping on each other's files.
 >
@@ -7,8 +7,8 @@
 ## Quickstart (Native `fractalpus` CLI)
 
 ```bash
-# Pinned v2.0.1 release wheel (recommended one-liner)
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.0.1/fractalpus-2.0.1-py3-none-any.whl
+# Pinned v2.1.0 release wheel (recommended one-liner)
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.1.0/fractalpus-2.1.0-py3-none-any.whl
 # Or track main directly:
 # pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -67,7 +67,7 @@ fractalpus upgrade --all-repos
 - `fractalpus profile`: `[--ledger <path>] [--json]` — inspect cognitive trace profiler ledger and spend summaries
 - `fractalpus script`: `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` — record, compile, run, list, inspect, heal, rollback, and stat SmartScripts
 - `fractalpus ship`: `[--repo <dir>] [--json] [options]` — end-to-end PR, verification, and release shipping workflow
-- `fractalpus status`: report version `2.0.1`, install mode, repo schema, conflicts (`--repo`, `--json`)
+- `fractalpus status`: report version `2.1.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
 - `fractalpus team`: `join`, `lease`, `renew`, `release`, `status`, `branch` — multi-human co-swarm coordination via GitHub-native TTL leases, monotonic fencing tokens, `.ops/fractalpus.local.json` gitignore firewall, and `swarm/<handle>/<slug>` branches (see `docs/W23E_MULTI_HUMAN_COSWARM.md`)
 - `fractalpus tablets`: `[--registry-dir <dir>] [--json]` — inspect `FederatedRegistry` tablets and bundle hygiene
 - `fractalpus top`: live supervisor and org-bus dashboard backed by `org_bus_supervisor.py`
@@ -112,6 +112,7 @@ Friction is a gift. Hone autonomic reflex. Improve through the work. Channel the
 
 ## Control Plane & Release Evolution (`fractalpus.config.json`)
 
+- **Shipped in `2.1.0`:** Wave 28 RSI & Autonomous Capability Discovery (`#720`, `#721`, `#722`) — `fractalpus discover` zero-leakage cross-harness discovery (`41 -> 42` CLI commands), `bus watch --manifest` `INVALID_DONE` normalization & diagnostics, L1/L2 `--sniper` guard exemptions, and `HOLLOW_TELEPHONE_CHAIN` parallel-leaf refinement (`78/78 WIRED_LIVE`).
 - **Shipped in `2.0.1`:** Wave 27 RSI Field-Hardening (`#713`, `#714`, `#715`) — `_watch_parent_cid` flag forwarding, `*/pcp_card.json` discovery, ghost-row filtering, PowerShell guard fixes, `"hydrogen"` ban, pure-Helium eco defaults, and SHA256-verified release-wheel `upgrade --latest`.
 - **Shipped in `2.0.0`:** Wave 25 (`#686`, `#688`) and Wave 26 (`#703`, `#704`, `#705`, `#706`, `#708`) with `77/77 WIRED_LIVE` (`0 P0 / 0 P1`) and `41` top-level CLI commands.
 - **Shipped in `1.14.0`:** Wave 24 FOOM PRs (`#674`, `#677`, `#684`, `#685`).

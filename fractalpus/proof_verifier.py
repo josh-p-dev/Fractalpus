@@ -22,6 +22,8 @@ from fractalpus.invention_synthesizer import (
     InventionCapsule,
     MAX_EVAL_STEPS,
     ast_from_dict,
+    ast_to_dict,
+    eval_ast,
     verify_capsule_integrity,
 )
 from fractalpus.rsi.policy_mutator import (
@@ -781,6 +783,369 @@ def verify_certificate(
         return (True, "verified")
 
     return (False, f"unsupported_subject_type:{type(subject).__name__}")
+
+
+# ---------------------------------------------------------------------------
+# 2b. Contract A1: CompressedPrimitive Proof-Carrying Certificates
+# ---------------------------------------------------------------------------
+
+_FORBIDDEN_AST_NAMES: frozenset[str] = frozenset(
+    {
+        "subprocess",
+        "socket",
+        "open",
+        "eval",
+        "exec",
+        "__import__",
+        "getattr",
+        "setattr",
+        "delattr",
+        "compile",
+        "globals",
+        "locals",
+        "vars",
+        "dir",
+    }
+)
+
+
+@dataclass(frozen=True)
+class PrimitiveProofCertificate:
+    """Hash-pinned Proof-Carrying Certificate for a CompressedPrimitive."""
+
+    certificate_id: str
+    primitive_id: str
+    primitive_sha256: str
+    ast_safety_ok: bool
+    forbidden_constructs: tuple[str, ...]
+    obligations: tuple[ProofObligationResult, ...]
+    golden_vectors: tuple[dict[str, Any], ...]
+    spec_sha256: str
+    proof_sha256: str
+    schema_version: str = PROOF_SCHEMA_VERSION
+    created_utc: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "certificate_id": self.certificate_id,
+            "primitive_id": self.primitive_id,
+            "primitive_sha256": self.primitive_sha256,
+            "ast_safety_ok": self.ast_safety_ok,
+            "forbidden_constructs": list(self.forbidden_constructs),
+            "obligations": [o.to_dict() for o in self.obligations],
+            "golden_vectors": [
+                {"inputs": list(gv["inputs"]), "expected": gv["expected"]}
+                for gv in self.golden_vectors
+            ],
+            "spec_sha256": self.spec_sha256,
+            "proof_sha256": self.proof_sha256,
+            "schema_version": self.schema_version,
+            "created_utc": self.created_utc,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PrimitiveProofCertificate:
+        return cls(
+            certificate_id=str(data["certificate_id"]),
+            primitive_id=str(data["primitive_id"]),
+            primitive_sha256=str(data["primitive_sha256"]),
+            ast_safety_ok=bool(data["ast_safety_ok"]),
+            forbidden_constructs=tuple(str(x) for x in data.get("forbidden_constructs", ())),
+            obligations=tuple(
+                ProofObligationResult.from_dict(o) for o in data.get("obligations", ())
+            ),
+            golden_vectors=tuple(
+                {"inputs": list(gv["inputs"]), "expected": gv["expected"]}
+                for gv in data.get("golden_vectors", ())
+            ),
+            spec_sha256=str(data["spec_sha256"]),
+            proof_sha256=str(data["proof_sha256"]),
+            schema_version=str(data.get("schema_version", PROOF_SCHEMA_VERSION)),
+            created_utc=str(data.get("created_utc", "")),
+        )
+
+
+def scan_ast_safety_forbidden(
+    source_or_ast: str | ASTNode,
+) -> tuple[bool, tuple[str, ...]]:
+    """Fail-closed AST scan forbidding dangerous builtins, attributes, and imports."""
+    found: list[str] = []
+
+    if isinstance(source_or_ast, str):
+        try:
+            tree = ast.parse(source_or_ast)
+        except Exception:
+            return (False, ("syntax_error",))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                found.append("import")
+            elif isinstance(node, ast.ImportFrom):
+                found.append("import_from")
+            elif isinstance(node, ast.Name):
+                if node.id in _FORBIDDEN_AST_NAMES:
+                    found.append(node.id)
+            elif isinstance(node, ast.Attribute):
+                if isinstance(node.value, ast.Name):
+                    dotted = f"{node.value.id}.{node.attr}"
+                    if dotted == "os.system":
+                        found.append(dotted)
+        deduped = tuple(dict.fromkeys(found))
+        return (len(deduped) == 0, deduped)
+
+    if isinstance(source_or_ast, ASTNode):
+        try:
+            ast_to_dict(source_or_ast)
+        except Exception:
+            return (False, ("invalid_ast_node",))
+
+        def _walk_ast_node(n: ASTNode) -> None:
+            if n.op == "VAR" and n.args:
+                name = str(n.args[0])
+                if name in _FORBIDDEN_AST_NAMES:
+                    found.append(name)
+            for arg in n.args:
+                if isinstance(arg, ASTNode):
+                    _walk_ast_node(arg)
+
+        _walk_ast_node(source_or_ast)
+        deduped = tuple(dict.fromkeys(found))
+        return (len(deduped) == 0, deduped)
+
+    return (False, (f"unsupported_type:{type(source_or_ast).__name__}",))
+
+
+def _compute_primitive_sha256(
+    *,
+    primitive_id: str,
+    arity: int,
+    body_dict: Mapping[str, Any],
+) -> str:
+    return _canonical_sha256(
+        {
+            "primitive_id": primitive_id,
+            "arity": arity,
+            "body": body_dict,
+        }
+    )
+
+
+def _compute_primitive_proof_sha256(
+    *,
+    primitive_id: str,
+    primitive_sha256: str,
+    ast_safety_ok: bool,
+    forbidden_constructs: Sequence[str],
+    obligations: Sequence[ProofObligationResult],
+    golden_vectors: Sequence[Mapping[str, Any]],
+    spec_sha256: str,
+    schema_version: str,
+) -> str:
+    return _canonical_sha256(
+        {
+            "primitive_id": primitive_id,
+            "primitive_sha256": primitive_sha256,
+            "ast_safety_ok": ast_safety_ok,
+            "forbidden_constructs": list(forbidden_constructs),
+            "obligations": [o.to_dict() for o in obligations],
+            "golden_vectors": [
+                {"inputs": list(gv["inputs"]), "expected": gv["expected"]}
+                for gv in golden_vectors
+            ],
+            "spec_sha256": spec_sha256,
+            "schema_version": schema_version,
+        }
+    )
+
+
+def _golden_values_match(observed: Any, expected: Any) -> bool:
+    if isinstance(observed, (int, float)) and isinstance(expected, (int, float)):
+        if isinstance(observed, bool) or isinstance(expected, bool):
+            return observed == expected
+        return math.isclose(float(observed), float(expected), rel_tol=1e-9, abs_tol=1e-9)
+    return observed == expected
+
+
+def certify_compressed_primitive(
+    primitive: Any,
+    *,
+    input_domains: Mapping[str, Interval] | None = None,
+    golden_vectors: Sequence[Mapping[str, Any]] = (),
+    max_steps: int = MAX_EVAL_STEPS,
+) -> PrimitiveProofCertificate:
+    """Certify a CompressedPrimitive; raises ProofVerificationError if any check fails."""
+    primitive_id = str(getattr(primitive, "primitive_id", ""))
+    arity = int(getattr(primitive, "arity", 0))
+    body = getattr(primitive, "body", None)
+    if not isinstance(body, ASTNode):
+        raise ProofVerificationError(f"Primitive {primitive_id!r} body must be an ASTNode")
+
+    try:
+        body_dict = ast_to_dict(body)
+        roundtrip_body = ast_from_dict(body_dict)
+        if ast_to_dict(roundtrip_body) != body_dict:
+            raise ProofVerificationError(f"Primitive {primitive_id!r} AST roundtrip mismatch")
+    except ProofVerificationError:
+        raise
+    except Exception as exc:
+        raise ProofVerificationError(f"Primitive {primitive_id!r} AST roundtrip failed: {exc}") from exc
+
+    ast_safety_ok, forbidden = scan_ast_safety_forbidden(roundtrip_body)
+    if not ast_safety_ok:
+        raise ProofVerificationError(
+            f"Primitive {primitive_id!r} failed AST safety scan: {', '.join(forbidden)}"
+        )
+
+    domains = (
+        dict(input_domains)
+        if input_domains is not None
+        else {f"_hole_{i}": Interval(-1000.0, 1000.0) for i in range(arity)}
+    )
+    report = verify_ast_node_safety(roundtrip_body, domains, max_steps=max_steps)
+    if not report.proved:
+        reasons = "; ".join(o.detail for o in report.obligations if not o.proved)
+        raise ProofVerificationError(f"Primitive {primitive_id!r} failed safety obligations: {reasons}")
+
+    normalized_gvs: list[dict[str, Any]] = []
+    for idx, gv in enumerate(golden_vectors):
+        inputs = list(gv["inputs"])
+        expected = gv["expected"]
+        if len(inputs) != arity:
+            raise ProofVerificationError(
+                f"Primitive {primitive_id!r} golden_vector[{idx}] arity mismatch: "
+                f"expected {arity}, got {len(inputs)}"
+            )
+        env = {f"_hole_{i}": val for i, val in enumerate(inputs)}
+        try:
+            observed = eval_ast(roundtrip_body, env, max_steps=max_steps)
+        except Exception as exc:
+            raise ProofVerificationError(
+                f"Primitive {primitive_id!r} golden_vector[{idx}] evaluation failed: {exc}"
+            ) from exc
+        if not _golden_values_match(observed, expected):
+            raise ProofVerificationError(
+                f"Primitive {primitive_id!r} golden_vector[{idx}] mismatch: "
+                f"expected {expected!r}, observed {observed!r}"
+            )
+        normalized_gvs.append({"inputs": inputs, "expected": expected})
+
+    obligations = tuple(report.obligations) + (
+        ProofObligationResult(
+            "golden_vectors",
+            True,
+            f"Verified {len(normalized_gvs)} golden vector(s)",
+        ),
+    )
+
+    primitive_sha256 = _compute_primitive_sha256(
+        primitive_id=primitive_id,
+        arity=arity,
+        body_dict=body_dict,
+    )
+    spec_sha256 = _canonical_sha256(
+        {
+            "arity": arity,
+            "input_domains": {k: v.to_dict() for k, v in sorted(domains.items())},
+            "golden_vectors": normalized_gvs,
+            "max_steps": max_steps,
+        }
+    )
+    proof_sha256 = _compute_primitive_proof_sha256(
+        primitive_id=primitive_id,
+        primitive_sha256=primitive_sha256,
+        ast_safety_ok=ast_safety_ok,
+        forbidden_constructs=forbidden,
+        obligations=obligations,
+        golden_vectors=normalized_gvs,
+        spec_sha256=spec_sha256,
+        schema_version=PROOF_SCHEMA_VERSION,
+    )
+    return PrimitiveProofCertificate(
+        certificate_id=f"cert-{uuid.uuid4().hex[:12]}",
+        primitive_id=primitive_id,
+        primitive_sha256=primitive_sha256,
+        ast_safety_ok=ast_safety_ok,
+        forbidden_constructs=forbidden,
+        obligations=obligations,
+        golden_vectors=tuple(normalized_gvs),
+        spec_sha256=spec_sha256,
+        proof_sha256=proof_sha256,
+        schema_version=PROOF_SCHEMA_VERSION,
+        created_utc=_utc_now_iso(),
+    )
+
+
+def verify_primitive_certificate(
+    cert: PrimitiveProofCertificate,
+    primitive: Any,
+    *,
+    input_domains: Mapping[str, Interval] | None = None,
+    max_steps: int = MAX_EVAL_STEPS,
+) -> tuple[bool, str]:
+    """Fail-closed verification of a PrimitiveProofCertificate against a CompressedPrimitive."""
+    expected_proof_sha = _compute_primitive_proof_sha256(
+        primitive_id=cert.primitive_id,
+        primitive_sha256=cert.primitive_sha256,
+        ast_safety_ok=cert.ast_safety_ok,
+        forbidden_constructs=cert.forbidden_constructs,
+        obligations=cert.obligations,
+        golden_vectors=cert.golden_vectors,
+        spec_sha256=cert.spec_sha256,
+        schema_version=cert.schema_version,
+    )
+    if cert.proof_sha256 != expected_proof_sha:
+        return (False, "proof_sha256_mismatch")
+
+    if not cert.ast_safety_ok or cert.forbidden_constructs:
+        return (False, "ast_safety_failed")
+
+    if not cert.obligations or not all(o.proved for o in cert.obligations):
+        return (False, "unproved_obligations")
+
+    primitive_id = str(getattr(primitive, "primitive_id", ""))
+    arity = int(getattr(primitive, "arity", 0))
+    body = getattr(primitive, "body", None)
+    if not isinstance(body, ASTNode):
+        return (False, "invalid_primitive_body")
+
+    try:
+        body_dict = ast_to_dict(body)
+    except Exception:
+        return (False, "invalid_primitive_body")
+
+    expected_prim_sha = _compute_primitive_sha256(
+        primitive_id=primitive_id,
+        arity=arity,
+        body_dict=body_dict,
+    )
+    if cert.primitive_id != primitive_id or cert.primitive_sha256 != expected_prim_sha:
+        return (False, "primitive_sha256_mismatch")
+
+    ast_ok, _ = scan_ast_safety_forbidden(body)
+    if not ast_ok:
+        return (False, "ast_safety_reverification_failed")
+
+    domains = (
+        dict(input_domains)
+        if input_domains is not None
+        else {f"_hole_{i}": Interval(-1000.0, 1000.0) for i in range(arity)}
+    )
+    report = verify_ast_node_safety(body, domains, max_steps=max_steps)
+    if not report.proved:
+        return (False, "primitive_reverification_failed")
+
+    for gv in cert.golden_vectors:
+        inputs = list(gv["inputs"])
+        if len(inputs) != arity:
+            return (False, "golden_vector_mismatch")
+        env = {f"_hole_{i}": val for i, val in enumerate(inputs)}
+        try:
+            observed = eval_ast(body, env, max_steps=max_steps)
+        except Exception:
+            return (False, "golden_vector_mismatch")
+        if not _golden_values_match(observed, gv["expected"]):
+            return (False, "golden_vector_mismatch")
+
+    return (True, "verified")
 
 
 # ---------------------------------------------------------------------------

@@ -11,6 +11,7 @@ Pure Python 3.10+ standard-library implementation providing:
 """
 from __future__ import annotations
 
+import argparse
 import copy
 import hashlib
 import hmac
@@ -56,8 +57,12 @@ __all__ = [
     "canonical_json_bytes",
     "compute_bundle_id",
     "export_bundle",
+    "export_proof_capsule",
+    "import_proof_capsule",
+    "main",
     "scan_bundle_hygiene",
     "verify_bundle_integrity",
+    "verify_proof_capsule",
 ]
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1306,3 +1311,234 @@ def export_bundle(
             raise
 
     return dest
+
+
+def _load_capsule_input(capsule_or_path: Any) -> Any:
+    if isinstance(capsule_or_path, (str, Path)):
+        p = Path(capsule_or_path)
+        return json.loads(p.read_text(encoding="utf-8"))
+    return capsule_or_path
+
+
+def export_proof_capsule(
+    capsule: Any,
+    dest_path: Path | str,
+    *,
+    keyring: Any = None,
+    key_id: str | None = None,
+    cfg: dict[str, Any] | None = None,
+    repo_root: Path | str | None = None,
+) -> Path:
+    """Sign (optionally) and atomically export a ProofCarryingCapsule to disk."""
+    from fractalpus.proof_carrying_capsules import (
+        ProofCarryingCapsule,
+        sign_proof_capsule,
+    )
+
+    assert_tablet_export_allowed(cfg, repo_root=repo_root)
+    dest = Path(dest_path)
+    if dest.is_symlink():
+        raise IntegrityError("Refusing to export proof capsule to a symlink destination")
+
+    to_export = (
+        ProofCarryingCapsule.from_dict(capsule)
+        if isinstance(capsule, Mapping)
+        else capsule
+    )
+    if keyring is not None and key_id is not None:
+        to_export = sign_proof_capsule(to_export, keyring, key_id)
+
+    payload_bytes = canonical_json_bytes(to_export.to_dict())
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(dest.parent), prefix=".tmp_capsule_", suffix=".json"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload_bytes + b"\n")
+        os.replace(tmp_path, dest)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    return dest
+
+
+def verify_proof_capsule(
+    capsule_or_path: Any,
+    trust_policy: Any,
+    *,
+    keyring: Any = None,
+    now_utc: str | None = None,
+) -> Any:
+    """Verify a ProofCarryingCapsule (or JSON file path) fail-closed."""
+    from fractalpus.proof_carrying_capsules import verify_and_import_capsule
+
+    bundle = _load_capsule_input(capsule_or_path)
+    receipt, _ = verify_and_import_capsule(
+        bundle,
+        trust_policy,
+        target_library=None,
+        keyring=keyring,
+        now_utc=now_utc,
+    )
+    return receipt
+
+
+def import_proof_capsule(
+    capsule_or_path: Any,
+    trust_policy: Any,
+    target_library: Any = None,
+    *,
+    keyring: Any = None,
+    ledger: Any = None,
+    now_utc: str | None = None,
+) -> tuple[Any, list[Any]]:
+    """Verify and import a ProofCarryingCapsule into target_library and optional ledger."""
+    from fractalpus.proof_carrying_capsules import (
+        ProofCarryingCapsule,
+        verify_and_import_capsule,
+    )
+
+    bundle = _load_capsule_input(capsule_or_path)
+    receipt, primitives = verify_and_import_capsule(
+        bundle,
+        trust_policy,
+        target_library=target_library,
+        keyring=keyring,
+        now_utc=now_utc,
+    )
+    if ledger is not None and getattr(receipt, "status", None) == "ACCEPTED":
+        capsule_obj = (
+            ProofCarryingCapsule.from_dict(bundle)
+            if isinstance(bundle, Mapping)
+            else bundle
+        )
+        ledger.admit_verified(capsule_obj, receipt)
+    return receipt, primitives
+
+
+def _run_self_test() -> int:
+    sample = {"b": 2, "a": 1}
+    if canonical_json_bytes(sample) != b'{"a":1,"b":2}':
+        return 1
+    if not compute_bundle_id(sample).startswith("sha256:"):
+        return 1
+    print(json.dumps({"status": "ok", "module": "fractalpus.federated_tablets"}))
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for federated_tablets and proof-carrying capsules."""
+    parser = argparse.ArgumentParser(prog="fractalpus.federated_tablets")
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run built-in self-test and exit.",
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    p_export = subparsers.add_parser("export-capsule", help="Export a proof capsule.")
+    p_export.add_argument("--input", required=True, help="Input capsule JSON path.")
+    p_export.add_argument("--output", required=True, help="Output capsule JSON path.")
+    p_export.add_argument(
+        "--allow-export",
+        action="store_true",
+        help="Override federated_tablets.export_enabled for explicit CLI export.",
+    )
+
+    p_verify = subparsers.add_parser("verify-capsule", help="Verify a proof capsule.")
+    p_verify.add_argument("--input", required=True, help="Input capsule JSON path.")
+    p_verify.add_argument(
+        "--allow-unsigned",
+        action="store_true",
+        help="Allow unsigned capsules during verification.",
+    )
+
+    p_import = subparsers.add_parser("import-capsule", help="Import a proof capsule.")
+    p_import.add_argument("--input", required=True, help="Input capsule JSON path.")
+    p_import.add_argument("--ledger", default=None, help="Optional CapsuleLedger path.")
+    p_import.add_argument(
+        "--allow-unsigned",
+        action="store_true",
+        help="Allow unsigned capsules during import.",
+    )
+
+    for sub in (p_export, p_verify, p_import):
+        sub.add_argument(
+            "--keyring-json",
+            default=None,
+            help="Path to JSON file mapping {key_id: secret_str}.",
+        )
+        sub.add_argument("--key-id", default=None, help="HMAC key ID.")
+        sub.add_argument("--secret", default=None, help="HMAC secret string.")
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.self_test:
+        return _run_self_test()
+
+    keyring_keys: dict[str, str] = {}
+    if getattr(args, "keyring_json", None):
+        loaded_keys = json.loads(Path(args.keyring_json).read_text(encoding="utf-8"))
+        if isinstance(loaded_keys, Mapping):
+            keyring_keys.update({str(k): str(v) for k, v in loaded_keys.items()})
+    if getattr(args, "key_id", None) and getattr(args, "secret", None) is not None:
+        keyring_keys[str(args.key_id)] = str(args.secret)
+
+    keyring = None
+    if keyring_keys:
+        from fractalpus.proof_carrying_capsules import CapsuleKeyring
+
+        keyring = CapsuleKeyring(hmac_keys=keyring_keys)
+
+    if args.command == "export-capsule":
+        raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        cfg = {"federated_tablets": {"export_enabled": True}} if args.allow_export else None
+        dest = export_proof_capsule(
+            raw,
+            args.output,
+            keyring=keyring,
+            key_id=args.key_id,
+            cfg=cfg,
+        )
+        print(json.dumps({"status": "exported", "path": str(dest)}))
+        return 0
+
+    if args.command in ("verify-capsule", "import-capsule"):
+        from fractalpus.proof_carrying_capsules import (
+            CapsuleLedger,
+            CapsuleTrustPolicy,
+        )
+
+        policy = CapsuleTrustPolicy(
+            trusted_key_ids=tuple(keyring_keys.keys()),
+            require_signature=not args.allow_unsigned,
+        )
+        if args.command == "verify-capsule":
+            receipt = verify_proof_capsule(args.input, policy, keyring=keyring)
+        else:
+            ledger = CapsuleLedger(args.ledger) if args.ledger else None
+            receipt, _ = import_proof_capsule(
+                args.input, policy, keyring=keyring, ledger=ledger
+            )
+        print(
+            json.dumps(
+                {
+                    "status": receipt.status,
+                    "capsule_id": receipt.capsule_id,
+                    "reject_reason": receipt.reject_reason,
+                }
+            )
+        )
+        return 0 if receipt.status == "ACCEPTED" else 1
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

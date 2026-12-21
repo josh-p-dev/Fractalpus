@@ -166,6 +166,7 @@ Fractalpus `v1.11.0` exposes **33 top-level `fractalpus` commands**. Always invo
 | `fractalpus blackboard` | `[--state-dir <dir>] [--json]` | Inspect `StigmergicBlackboard` and `CausalGraveyard` state |
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | Jira-grade GitHub Epics, native Sub-Issues, status transitions, self-healing drift audit, and wave plan application |
 | `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Multi-level conversation bus (forwards verbatim to `org_bus`), ASCII 4-tier tree (`status --tree`), zero-token `watch`, blackboard, worktree audit, and shift lifecycle |
+| `fractalpus ci-local` | `[--repo <dir>] [--json] [options]` | Run local CI verification gates (lint, unit tests, hygiene) |
 | `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha> [options]` | 4-variant behavioral crosscheck CLI backed by `behavioral_crosscheck` ([`docs/wave11_cli.md`](wave11_cli.md)) |
 | `fractalpus cul` | `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `find --image <path> --query <text>`, `replay`, `auth`, `kill-switch {engage\|status\|clear}` | Fail-closed Computer Use Layer wrapper (with safety hook & optional Rust `cul_cli` binary) for owned-window perception, transactional input, atomic kill-switch, and `.ops/cul_outcomes.jsonl` telemetry ([`skills/cul/SKILL.md`](../skills/cul/SKILL.md)) |
 | `fractalpus doctor` | `[--repo <dir>] [--json]` | Verify config, schema, hooks, `git`/`gh` CLIs, core runtime scripts, `.ops/` health, offline-safe `repo_toolchains` (detected binaries on `PATH` as `PASS`/`WARN`), and advisory `accelerators` (`jev` and `astra` as `ready` vs `degraded_offline_safe` — never `FAIL`) |
@@ -177,6 +178,7 @@ Fractalpus `v1.11.0` exposes **33 top-level `fractalpus` commands**. Always invo
 | `fractalpus jit` | `[--trials <n>] [--json]` | Run Trace JIT stack-descent ablation and guard checks |
 | `fractalpus metrics` | `[--ops-dir <dir>] [--json \| --markdown] [--out <path>]` | Aggregate empirical cross-wave RSI & depth telemetry (Swarm RSI Cockpit reporting) |
 | `fractalpus models` | `set`, `show` | View merged effective model config/overrides or atomically update tier slugs and bans |
+| `fractalpus oss-shield` | `[--repo <dir>] [--json] [options]` | Run OSS hygiene and zero-leakage shield checks |
 | `fractalpus preset` | `[--list] <balanced\|frontier-heavy\|budget-fast> [--repo <dir>]` | List or apply curated model and shift-budget presets |
 | `fractalpus profile` | `[--ledger <path>] [--json]` | Inspect cognitive trace profiler ledger and spend summaries |
 | `fractalpus script` | `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` | Record, compile, run, list, inspect, heal, rollback, and stat SmartScripts |

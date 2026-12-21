@@ -2382,6 +2382,70 @@ def _validate_explicit_parent_cid(
     return False, f"Invalid --parent-cid {parent}; no matching live conversation found in shifts/ or ConversationService."
 
 
+def _is_parent_brain_scratch_path(path: pathlib.Path | str) -> bool:
+    """Return True if *path* points inside a conversation's brain/<cid>/scratch directory."""
+    norm = str(path).replace("\\", "/").lower()
+    return bool(re.search(r"(?:^|/)brain/[^/]+/scratch(?:/|$)", norm))
+
+
+def _resolve_default_output_dir(
+    slot: str,
+    *,
+    repo_root: pathlib.Path | None = None,
+    shifts_dir: str = "",
+) -> pathlib.Path:
+    """Resolve a child-writable default output_dir under .ops/shifts/<slot>/ or configured ops_runtime_dir/runs/<slot>/."""
+    base = repo_root or pathlib.Path.cwd()
+    try:
+        import config_loader  # type: ignore
+
+        paths_cfg = config_loader.resolve_paths(base)
+        ops_rt = str(paths_cfg.get("ops_runtime_dir") or "").strip() if isinstance(paths_cfg, dict) else ""
+        if ops_rt:
+            rt_path = pathlib.Path(ops_rt)
+            if not rt_path.is_absolute():
+                rt_path = (base / rt_path).resolve()
+            return (rt_path / "runs" / slot).resolve()
+    except Exception:
+        pass
+    if shifts_dir:
+        return (pathlib.Path(shifts_dir).resolve() / slot).resolve()
+    return (base / ".ops" / "shifts" / slot).resolve()
+
+
+def _validate_and_resolve_output_dir(
+    raw_output_dir: str,
+    *,
+    slot: str,
+    repo_root: pathlib.Path | None = None,
+    shifts_dir: str = "",
+    raw_done_sentinel: str = "",
+) -> tuple[pathlib.Path, str]:
+    """Validate that output_dir/done_sentinel are not inside parent-sandboxed brain/<cid>/scratch/."""
+    raw_out = str(raw_output_dir or "").strip()
+    if raw_out:
+        if _is_parent_brain_scratch_path(raw_out):
+            raise ValueError(
+                f"output_dir {raw_out!r} points inside parent-sandboxed brain/<cid>/scratch/; "
+                f"use a repo-local path such as .ops/shifts/{slot}/ instead."
+            )
+        out_dir = pathlib.Path(raw_out).resolve()
+    else:
+        out_dir = _resolve_default_output_dir(slot, repo_root=repo_root, shifts_dir=shifts_dir)
+
+    raw_ds = str(raw_done_sentinel or "").strip()
+    if raw_ds:
+        if _is_parent_brain_scratch_path(raw_ds):
+            raise ValueError(
+                f"done_sentinel {raw_ds!r} points inside parent-sandboxed brain/<cid>/scratch/; "
+                "use a repo-local path instead."
+            )
+        done_sentinel = str(pathlib.Path(raw_ds).resolve())
+    else:
+        done_sentinel = str(out_dir / "DONE.json")
+    return out_dir, done_sentinel
+
+
 def cmd_launch(args: argparse.Namespace) -> int:
     spec_path = pathlib.Path(args.manifest).resolve()
     resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
@@ -2461,9 +2525,16 @@ def cmd_launch(args: argparse.Namespace) -> int:
         for idx in snap_target_indices:
             entry = copy.deepcopy(snap_pruned[idx])
             slot_name = str(entry["slot"])
-            out_dir = pathlib.Path(entry["output_dir"])
+            out_dir, done_sentinel_str = _validate_and_resolve_output_dir(
+                str(entry.get("output_dir") or ""),
+                slot=slot_name,
+                repo_root=resolved_cwd,
+                shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+                raw_done_sentinel=str(entry.get("done_sentinel") or ""),
+            )
             out_dir.mkdir(parents=True, exist_ok=True)
-            entry["done_sentinel"] = str(entry.get("done_sentinel") or (out_dir / "DONE.json"))
+            entry["output_dir"] = str(out_dir)
+            entry["done_sentinel"] = done_sentinel_str
             entry["deliverable_path"] = str(entry.get("deliverable_path") or (out_dir / "deliverable.md"))
             brief_path_str = str(entry.get("brief_path") or entry.get("brief_file") or "").strip()
             if not brief_path_str:
@@ -3001,6 +3072,18 @@ def cmd_launch(args: argparse.Namespace) -> int:
         "skipped": skipped_records,
         "failed": failed_records,
     }
+    registry_out = str(getattr(args, "registry_out", "") or "").strip()
+    if registry_out:
+        reg_out_path = pathlib.Path(registry_out).resolve()
+        reg_out_path.parent.mkdir(parents=True, exist_ok=True)
+        latest_manifest = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+        reg_payload = {
+            "project_id": proj_id,
+            "manifest": str(spec_path),
+            "conversations": _safe_list(latest_manifest.get("conversations")),
+        }
+        reg_out_path.write_text(json.dumps(reg_payload, indent=2) + "\n", encoding="utf-8")
+
     print(f"[done] launched={launched} manifest={spec_path}", flush=True)
     print(json.dumps(summary_payload), flush=True)
 
@@ -3032,7 +3115,12 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
             print(_err_p, file=sys.stderr, flush=True)
             return 2
     proj_id = resolve_project_id(args.project_id, cwd=resolved_cwd)
-    out_dir = pathlib.Path(args.output_dir).resolve()
+    out_dir, _done_sentinel_str = _validate_and_resolve_output_dir(
+        str(getattr(args, "output_dir", "") or ""),
+        slot=args.slot,
+        repo_root=resolved_cwd,
+        shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     brief_text = pathlib.Path(args.brief_file).read_text(encoding="utf-8")
     tags = [t.strip() for t in args.tags.split(",") if t.strip()]
@@ -3072,9 +3160,12 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
         brief_text = f"{brief_text}\n\n{scar_block}\n"
 
     parent_issue_val = str(getattr(args, "parent_issue", "") or "").strip()
+    standalone_issue = str(getattr(args, "standalone_issue", "") or "").strip()
     raw_epic = str(args.epic or "").strip()
     raw_issue = str(args.issue or "").strip()
-    epic_val = raw_epic or parent_issue_val
+    if standalone_issue and not raw_issue:
+        raw_issue = standalone_issue
+    epic_val = raw_epic or parent_issue_val or standalone_issue
     is_l3 = norm_bus_lvl == "l3"
     is_no_gh = bool(args.no_gh_issue or ((not is_l3) and parent_issue_val and not raw_issue))
 
@@ -5741,6 +5832,25 @@ def _run_self_test_body() -> int:
     return 0
 
 
+class _ManifestCompatAction(argparse.Action):
+    """Store a single string on first occurrence, promoting to list[str] on 2nd+."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        current = getattr(namespace, self.dest, None)
+        if not current:
+            setattr(namespace, self.dest, values)
+        elif isinstance(current, list):
+            current.append(values)
+        else:
+            setattr(namespace, self.dest, [current, values])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Portable Fractalpus Multi-Level Full-Conversation Bus",
@@ -5750,12 +5860,13 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd")
 
     p_launch = sub.add_parser("launch", allow_abbrev=False)
-    p_launch.add_argument("--manifest", required=True)
+    p_launch.add_argument("--manifest", "--registry-json", dest="manifest", required=True)
+    p_launch.add_argument("--registry-out", default="", help="Optional path to write/update a clean registry JSON of launched conversations")
     p_launch.add_argument("--slot", default="")
     p_launch.add_argument("--project-id", default="")
     p_launch.add_argument("--repo-root", default="")
     p_launch.add_argument("--shifts-dir", default="")
-    p_launch.add_argument("--parent-cid", default="", help="Default parent conversation ID for manifest entries omitting parent_conversation_id")
+    p_launch.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="", help="Default parent conversation ID for manifest entries omitting parent_conversation_id")
     p_launch.add_argument("--allow-unverified-parent", action="store_true", help="Skip fail-closed validation of explicit --parent-cid (for unit tests/offline bootstrapping)")
     p_launch.add_argument("--force-relaunch", action="store_true")
     p_launch.add_argument("--no-gh-issue", action="store_true", help="Bypass GitHub Epic/Issue binding requirement strictly for repo-meta chores")
@@ -5770,17 +5881,18 @@ def main() -> int:
     p_one.add_argument("--model", default="", help="Model slug; defaults from .ops/fractalpus.json / level tier (L0=neon-high, L1=neon-medium, L2=helium-high, L3=helium-medium, worker=helium-medium)")
     p_one.add_argument("--tags", default="")
     p_one.add_argument("--brief-file", required=True)
-    p_one.add_argument("--output-dir", required=True)
+    p_one.add_argument("--output-dir", default="", help="Child-writable output directory (defaults to .ops/shifts/<slot>/ or ops_runtime_dir/runs/<slot>/)")
     p_one.add_argument("--registry-json", default="")
     p_one.add_argument("--project-id", default="")
     p_one.add_argument("--level", default="", help="PCP level (L0|L1|L2|L3|worker); inferred from slot/tags if omitted")
     p_one.add_argument("--role", default="", help=f"PCP role ({'|'.join(COMPOSABLE_ROLES)}); inferred if omitted")
-    p_one.add_argument("--parent-cid", default="", help="Parent conversation ID for shift card")
+    p_one.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="", help="Parent conversation ID for shift card")
     p_one.add_argument("--allow-unverified-parent", action="store_true", help="Skip fail-closed validation of explicit --parent-cid (for unit tests/offline bootstrapping)")
     p_one.add_argument("--child-manifest", default="", help="Child manifest path recorded in PCP shift card")
     p_one.add_argument("--handoff-file", default="", help="Incoming shift handoff path recorded in PCP shift card")
-    p_one.add_argument("--epic", default="", help="GitHub Epic number recorded in PCP shift card")
-    p_one.add_argument("--issue", default="", help="GitHub Ticket number recorded in PCP shift card")
+    p_one.add_argument("--epic", "--epic-issue", dest="epic", default="", help="GitHub Epic number recorded in PCP shift card")
+    p_one.add_argument("--issue", "--ticket-issue", dest="issue", default="", help="GitHub Ticket number recorded in PCP shift card")
+    p_one.add_argument("--standalone-issue", default="", help="Single GitHub issue number for standalone org/meta tasks without a parent Epic")
     p_one.add_argument("--parent-issue", default="", help="Parent GitHub Epic number for read-only recon / chief_of_staff fast-path launches without a dedicated --issue")
     p_one.add_argument("--pcp-pin", action="append", default=[], help="Initial PCP pin breadcrumb (repeatable)")
     p_one.add_argument("--custom-layer", action="append", default=[], help="Extra PCP layer path or inline note (repeatable)")
@@ -5802,17 +5914,18 @@ def main() -> int:
     p_sniper.add_argument("--model", default="", help="Model slug; defaults from .ops/fractalpus.json (L2=helium-high)")
     p_sniper.add_argument("--tags", default="l2,sniper")
     p_sniper.add_argument("--brief-file", required=True)
-    p_sniper.add_argument("--output-dir", required=True)
+    p_sniper.add_argument("--output-dir", default="", help="Child-writable output directory (defaults to .ops/shifts/<slot>/ or ops_runtime_dir/runs/<slot>/)")
     p_sniper.add_argument("--registry-json", default="")
     p_sniper.add_argument("--project-id", default="")
     p_sniper.add_argument("--level", default="L2")
     p_sniper.add_argument("--role", default="builder")
-    p_sniper.add_argument("--parent-cid", default="")
+    p_sniper.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="")
     p_sniper.add_argument("--allow-unverified-parent", action="store_true", help="Skip fail-closed validation of explicit --parent-cid")
     p_sniper.add_argument("--child-manifest", default="")
     p_sniper.add_argument("--handoff-file", default="")
-    p_sniper.add_argument("--epic", default="")
-    p_sniper.add_argument("--issue", default="")
+    p_sniper.add_argument("--epic", "--epic-issue", dest="epic", default="")
+    p_sniper.add_argument("--issue", "--ticket-issue", dest="issue", default="")
+    p_sniper.add_argument("--standalone-issue", default="", help="Single GitHub issue number for standalone sniper tasks without a parent Epic")
     p_sniper.add_argument("--parent-issue", default="")
     p_sniper.add_argument("--pcp-pin", action="append", default=[])
     p_sniper.add_argument("--custom-layer", action="append", default=[])
@@ -5827,7 +5940,8 @@ def main() -> int:
     p_sniper.set_defaults(func=cmd_launch_one, sniper=True, allow_l0_model=False)
 
     p_status = sub.add_parser("status", allow_abbrev=False)
-    p_status.add_argument("--manifest", default="", help="Optional manifest JSON path (omit to scan shifts_dir)")
+    p_status.add_argument("--manifest", "--registry-json", dest="manifest", action=_ManifestCompatAction, default="", help="Optional manifest/registry JSON path (repeatable; omit to scan shifts_dir)")
+    p_status.add_argument("--all-active", action="store_true", help="Include all active shift cards (including standalone launch-sniper chats)")
     p_status.add_argument("--tree", action="store_true", help="Render hierarchical parent-child depth tree (L0 -> L1 -> L2 -> L3); compact ASCII by default, JSON with --json")
     p_status.add_argument("--ascii", action="store_true", help="Force compact 1-line-per-node ASCII tree output when used with --tree")
     p_status.add_argument("--json", action="store_true", help="Emit full JSON tree when used with --tree (default flat status is always JSON)")
@@ -5848,7 +5962,7 @@ def main() -> int:
 
     p_watch = sub.add_parser("watch", allow_abbrev=False)
     org_bus_supervisor.add_watch_cli_args(p_watch)
-    p_watch.add_argument("--parent-cid", default="", help="Watch all active children of a parent conversation ID without a manifest")
+    p_watch.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="", help="Watch all active children of a parent conversation ID without a manifest")
     p_watch.add_argument("--timeout", dest="max_wait", type=float, default=argparse.SUPPRESS, help="Alias for --max-wait")
     p_watch.set_defaults(func=cmd_watch)
 
@@ -5870,8 +5984,9 @@ def main() -> int:
     p_retire.set_defaults(func=cmd_retire, archive=True, recursive=True)
 
     p_rebind = sub.add_parser("rebind", allow_abbrev=False, help="Atomically rebind active child conversations and shift cards to a new parent CID")
-    p_rebind.add_argument("--manifest", default="")
-    p_rebind.add_argument("--parent-cid", default="")
+    p_rebind.add_argument("--manifest", "--registry-json", dest="manifest", action=_ManifestCompatAction, default="")
+    p_rebind.add_argument("--all-active", action="store_true", help="Include all active shift cards (including standalone launch-sniper chats)")
+    p_rebind.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="")
     p_rebind.add_argument("--from-parent", default="", help="Old parent CID whose live active children should be discovered and rebound")
     p_rebind.add_argument("--to-parent", default="", help="New parent CID (takes precedence over --parent-cid)")
     p_rebind.add_argument("--out-manifest", default="", help="Write a clean ready-to-watch manifest JSON containing surviving live children")
@@ -6023,6 +6138,18 @@ def main() -> int:
     p_be.set_defaults(func=cmd_blind_excerpt)
 
     args = ap.parse_args()
+    if getattr(args, "func", None) is cmd_watch:
+        has_m = bool(getattr(args, "manifest", None))
+        has_r = bool(getattr(args, "registry_json", None))
+        if has_m and has_r:
+            ap.error("argument --registry-json: not allowed with argument --manifest")
+        for _attr in ("manifest", "registry_json"):
+            _val = getattr(args, _attr, None)
+            if isinstance(_val, list):
+                if len(_val) == 0:
+                    setattr(args, _attr, None)
+                elif len(_val) == 1:
+                    setattr(args, _attr, _val[0])
     if args.self_test:
         return _run_self_test()
     if not getattr(args, "func", None):

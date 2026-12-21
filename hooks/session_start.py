@@ -173,6 +173,44 @@ def read_cached_update_banner(ws_root: Path, *, plugin_root: Path | None = None)
 _AUTO_SYNC_LOCK_STALE_SEC = 30.0
 
 
+def _retry_windows_lock(fn: Any, *args: Any, retries: int = 5, base_delay: float = 0.05) -> Any:
+    """Retry `fn(*args)` on transient Windows file-lock PermissionError/WinError 5,32."""
+    for attempt in range(retries):
+        try:
+            return fn(*args)
+        except PermissionError:
+            if attempt >= retries - 1:
+                raise
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt >= retries - 1:
+                raise
+        time.sleep(base_delay * (2**attempt))
+
+
+def _cleanup_stale_tilde_dirs(parent_dir: Path) -> None:
+    """Best-effort removal of stale `~-*` temp folders in `parent_dir`."""
+    try:
+        entries = list(parent_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name.startswith("~-") and entry.is_dir():
+            try:
+                _retry_windows_lock(shutil.rmtree, entry)
+            except OSError:
+                pass
+
+
+def _extract_pyproject_version(pyproject_path: Path) -> str:
+    """Extract `version = "..."` from `pyproject.toml` without external deps."""
+    try:
+        text = pyproject_path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return ""
+    match = re.search(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']', text)
+    return match.group(1).strip() if match else ""
+
+
 def _atomic_copy2(src: Path, dst: Path) -> None:
     """Atomically copy `src` onto `dst` via a closed sibling temp file + `os.replace`."""
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -185,8 +223,8 @@ def _atomic_copy2(src: Path, dst: Path) -> None:
             delete=False,
         ) as fh:
             tmp_path = fh.name
-        shutil.copy2(src, tmp_path)
-        os.replace(tmp_path, dst)
+        _retry_windows_lock(shutil.copy2, src, tmp_path)
+        _retry_windows_lock(os.replace, tmp_path, dst)
         tmp_path = None
     finally:
         if tmp_path is not None:
@@ -379,7 +417,8 @@ def auto_sync_plugin_if_needed(
         if manifest_src is None:
             return ""
 
-        # P1 #1: Atomic copy + fail-open retry semantics; advance plugin.json ONLY if all others succeed.
+        # P1 #1: Clean stale ~-* temp folders, atomic copy + retry, advance plugin.json ONLY if all others succeed.
+        _cleanup_stale_tilde_dirs(resolved_plugin.parent)
         failed_count = 0
         for src, dst in other_files:
             try:
@@ -395,6 +434,23 @@ def auto_sync_plugin_if_needed(
             _atomic_copy2(manifest_src, plugin_manifest)
         except OSError:
             return ""
+
+        # Verify plugin.json and pyproject.toml versions after sync.
+        try:
+            post_manifest = json.loads(plugin_manifest.read_text(encoding="utf-8-sig"))
+        except Exception:  # noqa: BLE001
+            return ""
+        post_manifest_ver = _parse_semver(
+            post_manifest.get("version") if isinstance(post_manifest, dict) else None
+        )
+        if post_manifest_ver is None or _compare_semver(post_manifest_ver, wheel_parsed) != 0:
+            return ""
+
+        pyproject_path = resolved_plugin / "pyproject.toml"
+        if pyproject_path.is_file():
+            post_pyproject_ver = _parse_semver(_extract_pyproject_version(pyproject_path))
+            if post_pyproject_ver is None or _compare_semver(post_pyproject_ver, wheel_parsed) != 0:
+                return ""
 
         return f"[AUTO-UPGRADED PLUGIN: {_format_semver(plugin_parsed)} -> {_format_semver(wheel_parsed)}]"
     finally:

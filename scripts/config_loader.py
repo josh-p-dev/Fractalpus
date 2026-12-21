@@ -123,7 +123,9 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "peer_swarms": [],
     },
     "safety_rails": {
-        "forbidden_path_patterns": [],
+        "forbidden_path_patterns": [
+            r"(?:^|[\\/])\.env(?:\.|$)",
+        ],
         "max_staged_blob_mb": 50,
         "block_force_push": True,
         "block_no_verify": True,

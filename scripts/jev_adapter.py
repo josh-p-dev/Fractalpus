@@ -1793,5 +1793,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0 if decision.status == "ok" else 1
 
 
+def extract_topology_features(task: dict[str, Any]) -> dict[str, float]:
+    """Extract normalized topology features in [0.0, 1.0] via fractalpus.jev_features."""
+    try:
+        from fractalpus.jev_features import extract_topology_features as _extract
+
+        return _extract(task)
+    except ImportError:
+        file_count = float(task.get("file_count", 1.0) or 1.0)
+        coupling_score = float(task.get("coupling_score", 0.0) or 0.0)
+        cognitive_depth = float(task.get("cognitive_depth", 0.5) or 0.5)
+        edges = task.get("edges") or task.get("dependencies") or []
+        default_fanout = len(edges) / max(1.0, file_count) if isinstance(edges, (list, tuple)) else 0.0
+        dependency_fanout = float(task.get("dependency_fanout", default_fanout) or 0.0)
+        return {
+            "file_count": min(1.0, max(0.0, file_count / 20.0)),
+            "coupling_score": min(1.0, max(0.0, coupling_score)),
+            "cognitive_depth": min(1.0, max(0.0, cognitive_depth)),
+            "dependency_fanout": min(1.0, max(0.0, dependency_fanout / 5.0)),
+        }
+
+
 if __name__ == "__main__":
     sys.exit(main())

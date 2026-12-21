@@ -871,9 +871,62 @@ def format_routing_table(payload: Mapping[str, Any]) -> str:
     return _render_aligned_table(("Field", "Value"), rows)
 
 
-def _emit_output(payload: Mapping[str, Any], output_format: str) -> None:
-    """Emit a gate payload as either an aligned table or sorted JSON."""
-    if output_format == "table":
+def format_routing_summary(payload: Mapping[str, Any]) -> str:
+    """Format a ``jev_gates`` payload as a compact single-line summary."""
+    if all(k in payload for k in ("inputs", "matched_rule", "pass_decay", "result")):
+        inputs = payload.get("inputs") or {}
+        matched = payload.get("matched_rule") or {}
+        result = payload.get("result") or {}
+        return (
+            f"jev-gates explain: effort={result.get('effort', '')} "
+            f"invoke={result.get('should_invoke', False)} "
+            f"gear={inputs.get('active_gear', '')} "
+            f"reason={matched.get('reason', '')}"
+        )
+
+    if all(k in payload for k in ("total_tickets", "topology_accuracy", "effort_accuracy", "passed")):
+        return (
+            f"jev-gates benchmark-tickets: passed={payload.get('passed', False)} "
+            f"total={payload.get('total_tickets', 0)} "
+            f"topo_acc={payload.get('topology_accuracy', 0.0)} "
+            f"effort_acc={payload.get('effort_accuracy', 0.0)}"
+        )
+
+    if "topology" in payload and "astra_effort" in payload:
+        return (
+            f"jev-gates route-ticket: topology={payload.get('topology', '')} "
+            f"tier={payload.get('tier', '')} "
+            f"gear={payload.get('gear', '')} "
+            f"astra_effort={payload.get('astra_effort', '')} "
+            f"escalate={payload.get('escalate', False)}"
+        )
+
+    gate = payload.get("gate", "gate")
+    parts = [
+        f"jev-gates {gate}: mode={payload.get('mode', '')}",
+        f"status={payload.get('jev_status', '')}",
+    ]
+    for flag in (
+        "needs_astra_sniper",
+        "has_secret_or_leak",
+        "claims_match_receipts",
+        "unit_only_claiming_live",
+    ):
+        if flag in payload:
+            parts.append(f"{flag}={payload.get(flag)}")
+    return " ".join(parts)
+
+
+def _emit_output(
+    payload: Mapping[str, Any],
+    output_format: str,
+    *,
+    summary: bool = False,
+) -> None:
+    """Emit a gate payload as a summary line, an aligned table, or sorted JSON."""
+    if summary:
+        print(format_routing_summary(payload))
+    elif output_format == "table":
         print(format_routing_table(payload))
     else:
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -1520,6 +1573,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default="json",
         help="Output format: 'json' (default, machine-readable) or 'table' (aligned human-readable summary).",
     )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit compact single-line summary output.",
+    )
     sub = parser.add_subparsers(dest="command")
 
     pr = sub.add_parser("pr-gate", help="Run Pre-CI / Pre-Astra PR gate.")
@@ -1562,7 +1620,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 base_url=args.base_url,
                 ledger_path=None,
             )
-            _emit_output(build_effort_explain(effort_result, files=args.files), args.format)
+            _emit_output(
+                build_effort_explain(effort_result, files=args.files),
+                args.format,
+                summary=bool(args.summary),
+            )
             return 0 if (not args.live or effort_result["jev_status"] == "ok") else 1
         result = evaluate_pr_gate(
             files=args.files,
@@ -1572,7 +1634,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             model=args.model,
             base_url=args.base_url,
         )
-        _emit_output(result, args.format)
+        _emit_output(result, args.format, summary=bool(args.summary))
         return 0 if (not args.live or result["jev_status"] == "ok") else 1
 
     if args.command == "audit-done":
@@ -1583,7 +1645,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             model=args.model,
             base_url=args.base_url,
         )
-        _emit_output(result, args.format)
+        _emit_output(result, args.format, summary=bool(args.summary))
         return 0 if (not args.live or result["jev_status"] == "ok") else 1
 
     if args.command == "route-ticket":
@@ -1596,7 +1658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             model=args.model,
             base_url=args.base_url,
         )
-        _emit_output(result, args.format)
+        _emit_output(result, args.format, summary=bool(args.summary))
         return 0 if (not args.live or result["jev_status"] == "ok") else 1
 
     if args.command == "benchmark-tickets":
@@ -1612,7 +1674,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         accuracy_ok = result["topology_accuracy"] >= float(args.min_accuracy)
         if not accuracy_ok:
             result["passed"] = False
-        _emit_output(result, args.format)
+        _emit_output(result, args.format, summary=bool(args.summary))
         return 0 if (result["passed"] and accuracy_ok) else 1
 
     # Default or "smoke"
@@ -1627,7 +1689,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             base_url=args.base_url,
             ledger_path=None,
         )
-        _emit_output(build_effort_explain(effort_result, files=smoke_files), args.format)
+        _emit_output(
+            build_effort_explain(effort_result, files=smoke_files),
+            args.format,
+            summary=bool(args.summary),
+        )
         return 0 if (not args.live or effort_result["jev_status"] == "ok") else 1
     result = evaluate_pr_gate(
         files=["docs/JEV_SYSTEM1_GATES.md"],
@@ -1637,7 +1703,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model=args.model,
         base_url=args.base_url,
     )
-    _emit_output(result, args.format)
+    _emit_output(result, args.format, summary=bool(args.summary))
     return 0 if (not args.live or result["jev_status"] == "ok") else 1
 
 

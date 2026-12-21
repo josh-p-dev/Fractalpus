@@ -25,7 +25,8 @@ Calibration thresholds:
 
 CLI usage:
     python -B scripts/routing_bandit.py --self-test
-    python -B scripts/routing_bandit.py summary [--ledger PATH] [--json]
+    python -B scripts/routing_bandit.py --summary [--ledger PATH] [--json]
+    python -B scripts/routing_bandit.py summary [--ledger PATH] [--summary] [--json]
     python -B scripts/routing_bandit.py record --tier TIER --pass-first-try BOOL
         [--steps N] [--tokens N] [--features-json JSON] [--issue ISSUE]
         [--wave WAVE] [--notes TEXT] [--ledger PATH] [--json]
@@ -1067,6 +1068,28 @@ def format_summary_text(summary: Mapping[str, Any]) -> str:
     else:
         lines.append("By Tier: (no valid records)")
     return "\n".join(lines)
+
+
+def format_compact_summary_text(summary: Mapping[str, Any]) -> str:
+    """Render a compact single-line text summary of the routing ledger."""
+    by_tier = summary.get("by_tier") or {}
+    if by_tier:
+        tier_parts = [
+            f"{tier}:{info.get('count', 0)}({float(info.get('pass_first_try_rate', 0.0)):.0%})"
+            for tier, info in by_tier.items()
+        ]
+        tiers_str = ",".join(tier_parts)
+    else:
+        tiers_str = "none"
+    return (
+        f"Routing Summary: valid={summary.get('valid_records', 0)} "
+        f"skipped={summary.get('skipped_records', 0)} "
+        f"total={summary.get('total_lines', 0)} "
+        f"pass_rate={float(summary.get('overall_pass_first_try_rate', 0.0)):.2%} "
+        f"avg_steps={float(summary.get('avg_steps', 0.0)):.2f} "
+        f"avg_tokens={float(summary.get('avg_token_estimate', 0.0)):.2f} "
+        f"tiers={tiers_str}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2118,6 +2141,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional path to write JSON harvest report atomically.",
     )
     parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit a compact one-line ledger summary.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Output JSON to stdout (used with --harvest-runs).",
@@ -2128,6 +2156,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # summary
     p_sum = subparsers.add_parser("summary", help="Summarize the empirical routing ledger.")
     p_sum.add_argument("--ledger", default=DEFAULT_LEDGER_REL, help="Path to routing_ledger.jsonl.")
+    p_sum.add_argument("--summary", action="store_true", help="Output a compact one-line summary.")
     p_sum.add_argument("--json", action="store_true", help="Output summary as JSON.")
 
     # record
@@ -2209,6 +2238,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
+    if args.summary and not args.command:
+        try:
+            result = summarize_ledger(args.ledger)
+            if args.json:
+                print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
+            else:
+                print(format_compact_summary_text(result))
+            return 0
+        except (ValueError, json.JSONDecodeError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
     if not args.command:
         parser.print_help(sys.stderr)
         return 2
@@ -2218,6 +2259,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = summarize_ledger(args.ledger)
             if args.json:
                 print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
+            elif args.summary:
+                print(format_compact_summary_text(result))
             else:
                 print(format_summary_text(result))
             return 0

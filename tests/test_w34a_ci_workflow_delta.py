@@ -38,7 +38,7 @@ class TestCIWorkflowDelta(unittest.TestCase):
             r"if\s+git\s+rev-parse\s+--verify\s+--quiet\s+origin/main",
         )
         self.assertIn(
-            "fractalpus ci-local --changed --elegance --dry-run --github-summary",
+            "fractalpus ci-local --changed --elegance --run-tests --github-summary",
             self.text,
         )
 

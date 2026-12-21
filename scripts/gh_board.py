@@ -310,13 +310,24 @@ def cmd_create(args: argparse.Namespace) -> int:
     if not title:
         raise ValueError("Issue title cannot be empty.")
     body = pathlib.Path(args.body_file).read_text(encoding="utf-8") if args.body_file else (args.body or "")
+    labels = [part.strip() for lb in (args.label or []) for part in lb.split(",") if part.strip()]
+    if getattr(args, "dry_run", False):
+        print(json.dumps({
+            "dry_run": True,
+            "action": "create",
+            "repo": repo,
+            "title": title,
+            "labels": labels,
+            "milestone": args.milestone or None,
+            "epic": args.epic or None,
+            "body_len": len(body),
+        }))
+        return 0
     cmd = ["issue", "create", "-R", repo, "--title", title, "--body-file", "-"]
     if args.milestone:
         cmd.extend(["--milestone", args.milestone])
-    for lb in args.label or []:
-        for part in lb.split(","):
-            if part.strip():
-                cmd.extend(["--label", part.strip()])
+    for label in labels:
+        cmd.extend(["--label", label])
     url = run_gh(cmd, stdin_text=body)
     num = int(url.rstrip("/").split("/")[-1])
     info = _get_issue_node(repo, num)
@@ -335,6 +346,18 @@ def cmd_create(args: argparse.Namespace) -> int:
 
 def cmd_transition(args: argparse.Namespace) -> int:
     repo = resolve_repo(args.repo)
+    if getattr(args, "dry_run", False):
+        add_lb, rem_lbs = compute_status_label_delta([], args.status, issue_number=args.issue)
+        print(json.dumps({
+            "dry_run": True,
+            "action": "transition",
+            "repo": repo,
+            "issue": args.issue,
+            "added": add_lb,
+            "removed": rem_lbs,
+            "has_comment": bool(args.comment),
+        }))
+        return 0
     info = _get_issue_node(repo, args.issue)
     cur_labels = [lb["name"] for lb in info.get("labels", []) if isinstance(lb, dict) and "name" in lb]
     add_lb, rem_lbs = compute_status_label_delta(cur_labels, args.status, issue_number=args.issue)
@@ -2825,6 +2848,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--milestone", default="")
     p_create.add_argument("--label", action="append", default=[])
     p_create.add_argument("--epic", type=int, default=0, help="Parent Epic issue number to link via addSubIssue")
+    p_create.add_argument("--dry-run", action="store_true", default=False, help="Preview planned create as single-line JSON without mutating GitHub")
     p_create.set_defaults(func=cmd_create)
 
     p_link = sub.add_parser("link", help="Link existing issue as native sub-issue of an Epic")
@@ -2844,6 +2868,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--issue", type=int, required=True)
     p_tr.add_argument("--status", required=True)
     p_tr.add_argument("--comment", default="")
+    p_tr.add_argument("--dry-run", action="store_true", default=False, help="Preview planned transition as single-line JSON without mutating GitHub")
     p_tr.set_defaults(func=cmd_transition)
 
     p_cm = sub.add_parser("comment", help="Post a receipt or status comment on a GitHub issue")

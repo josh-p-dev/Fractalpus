@@ -89,6 +89,15 @@ jobs:
         timeout-minutes: 3
         run: if git rev-parse --verify --quiet origin/main >/dev/null; then fractalpus ci-local --changed --elegance --baseline origin/main --run-tests --github-summary --json --output-json "${RUNNER_TEMP:-/tmp}/ci-local-receipt.json"; else fractalpus ci-local --changed --elegance --run-tests --github-summary --json --output-json "${RUNNER_TEMP:-/tmp}/ci-local-receipt.json"; fi
 
+      - name: Upload ci-local receipt artifact (advisory)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-local-receipt
+          path: ${{ runner.temp }}/ci-local-receipt.json
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Run selected pytest suite
         env:
           PYTEST_TARGETS: ${{ needs.classify-risk.outputs.pytest_targets }}

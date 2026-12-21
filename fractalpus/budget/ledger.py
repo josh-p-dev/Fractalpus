@@ -547,6 +547,16 @@ class BudgetLedger:
             overage = max(_ZERO, actual - est)
             refund = max(_ZERO, est - actual)
 
+            if overage > _ZERO:
+                eff_cap, _ = self._resolve_scope_config(conn, scope_key, None)
+                existing = self._get_window_spend(conn, scope_key, window_id)
+                new_spent = existing + actual
+                if eff_cap is not None and new_spent > eff_cap:
+                    raise InsufficientBudgetError(
+                        f"Commit overage would exceed cap for {scope_key!r}: "
+                        f"new_spent={_format_decimal(new_spent)} > cap={_format_decimal(eff_cap)}"
+                    )
+
             cur = conn.execute(
                 """
                 UPDATE reservations

@@ -7,7 +7,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
+import tempfile
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
@@ -196,10 +198,27 @@ class LinUCBBandit:
         return bandit
 
     def save(self, path: str | Path) -> Path:
-        """Persist bandit state to JSON file."""
+        """Persist bandit state to JSON file atomically."""
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        payload = json.dumps(self.to_dict(), indent=2)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, target)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         return target
 
     @classmethod

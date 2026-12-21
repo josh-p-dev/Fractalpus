@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+import importlib.util
 import json
 import os
 import re
@@ -23,11 +24,29 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-_THIS_DIR = Path(__file__).resolve().parent
-if str(_THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(_THIS_DIR))
 
-import config_loader  # noqa: E402
+def _load_config_loader() -> Any:
+    try:
+        from . import config_loader as mod  # type: ignore[no-redef]
+        return mod
+    except ImportError:
+        pass
+    try:
+        import config_loader as mod  # type: ignore[no-redef]
+        return mod
+    except ImportError:
+        pass
+    path = Path(__file__).resolve().parent / "config_loader.py"
+    spec = importlib.util.spec_from_file_location("config_loader", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load config_loader from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("config_loader", mod)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+config_loader = _load_config_loader()
 
 CURRENT_SCHEMA_VERSION: str = "1.0"
 V2_SCHEMA_VERSION: str = "2.0"

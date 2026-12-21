@@ -39,16 +39,24 @@ _THIS_DIR = Path(__file__).resolve().parent
 
 
 def _load_config_loader() -> Any:
-    if "config_loader" in sys.modules:
-        return sys.modules["config_loader"]
-    cfg_path = _THIS_DIR / "config_loader.py"
-    spec = importlib.util.spec_from_file_location("config_loader", cfg_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load config_loader from {cfg_path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["config_loader"] = module
-    spec.loader.exec_module(module)
-    return module
+    try:
+        from ._sibling_loader import load_sibling_module  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            from scripts._sibling_loader import load_sibling_module  # type: ignore[import-not-found]
+        except ImportError:
+            try:
+                from _sibling_loader import load_sibling_module  # type: ignore[import-not-found]
+            except ImportError:
+                _sl_path = _THIS_DIR / "_sibling_loader.py"
+                _sl_spec = importlib.util.spec_from_file_location("_sibling_loader", _sl_path)
+                if _sl_spec is None or _sl_spec.loader is None:
+                    raise ImportError(f"Cannot load _sibling_loader from {_sl_path}")
+                _sl_mod = importlib.util.module_from_spec(_sl_spec)
+                sys.modules.setdefault("_sibling_loader", _sl_mod)
+                _sl_spec.loader.exec_module(_sl_mod)
+                load_sibling_module = _sl_mod.load_sibling_module
+    return load_sibling_module("config_loader", base_dir=_THIS_DIR)
 
 
 config_loader = _load_config_loader()

@@ -1631,21 +1631,28 @@ def resolve_active_gear_models(
     """Resolve active gear metadata and primary model per tier via `gear_shifting.resolve_gear`."""
     loaded = cfg if cfg is not None else load_config(cwd=cwd, plugin_root=plugin_root)
     gear_shifting: Any = None
+    _base_dir = Path(__file__).resolve().parent
     try:
-        from scripts import gear_shifting as _gs  # type: ignore[import-not-found]
-        gear_shifting = _gs
+        from ._sibling_loader import try_load_sibling_module  # type: ignore[import-not-found]
     except ImportError:
         try:
-            import gear_shifting as _gs  # type: ignore[import-not-found]
-            gear_shifting = _gs
+            from scripts._sibling_loader import try_load_sibling_module  # type: ignore[import-not-found]
         except ImportError:
-            _gs_path = Path(__file__).resolve().parent / "gear_shifting.py"
-            if _gs_path.is_file():
-                _gs_spec = importlib.util.spec_from_file_location("gear_shifting", _gs_path)
-                if _gs_spec is not None and _gs_spec.loader is not None:
-                    _gs_mod = importlib.util.module_from_spec(_gs_spec)
-                    _gs_spec.loader.exec_module(_gs_mod)
-                    gear_shifting = _gs_mod
+            try:
+                from _sibling_loader import try_load_sibling_module  # type: ignore[import-not-found]
+            except ImportError:
+                _sl_path = _base_dir / "_sibling_loader.py"
+                _sl_spec = importlib.util.spec_from_file_location("_sibling_loader", _sl_path)
+                if _sl_spec is None or _sl_spec.loader is None:
+                    try_load_sibling_module = None
+                else:
+                    _sl_mod = importlib.util.module_from_spec(_sl_spec)
+                    sys.modules.setdefault("_sibling_loader", _sl_mod)
+                    _sl_spec.loader.exec_module(_sl_mod)
+                    try_load_sibling_module = _sl_mod.try_load_sibling_module
+
+    if try_load_sibling_module is not None:
+        gear_shifting = try_load_sibling_module("gear_shifting", base_dir=_base_dir)
 
     if gear_shifting is None:
         tiers = ("l0", "l1", "l2", "l3", "worker", "peer_sniper")

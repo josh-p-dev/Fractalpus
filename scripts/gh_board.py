@@ -1356,9 +1356,6 @@ def cmd_board(args: argparse.Namespace) -> int:
         ])
     )
     peer_reports = evaluate_peer_swarm_lanes(issues, peer_cfg)
-    if args.format == "json":
-        print(json.dumps({"repo": repo, "open_count": len(issues), "peer_swarms": peer_reports, "issues": issues}, indent=2))
-        return 0
     epics, decisions, ready, active, blocked = [], [], [], [], []
     for it in issues:
         lbs = {lb["name"] for lb in it.get("labels", [])}
@@ -1376,6 +1373,27 @@ def cmd_board(args: argparse.Namespace) -> int:
             blocked.append(line)
         else:
             ready.append(line)
+    if getattr(args, "summary", False):
+        summary_payload = {
+            "repo": repo,
+            "open": len(issues),
+            "epics": len(epics),
+            "decisions": len(decisions),
+            "active": len(active),
+            "ready": len(ready),
+            "blocked": len(blocked),
+        }
+        if args.format == "json":
+            print(json.dumps(summary_payload, separators=(",", ":"), sort_keys=True))
+            return 0
+        print(
+            f"[gh_board] repo={repo} open={len(issues)} epics={len(epics)} "
+            f"decisions={len(decisions)} active={len(active)} ready={len(ready)} blocked={len(blocked)}"
+        )
+        return 0
+    if args.format == "json":
+        print(json.dumps({"repo": repo, "open_count": len(issues), "peer_swarms": peer_reports, "issues": issues}, indent=2))
+        return 0
     sections = [
         f"# GitHub Swarm Board — `{repo}` (`{len(issues)}` Open)",
     ]
@@ -2639,6 +2657,26 @@ def cmd_audit(args: argparse.Namespace) -> int:
         repo=repo,
         strict=bool(args.strict),
     )
+    if getattr(args, "summary", False):
+        summary = report.get("summary") or {}
+        by_sev = summary.get("by_severity") or {}
+        summary_payload = {
+            "repo": repo,
+            "total": summary.get("total_findings", 0),
+            "P0": by_sev.get("P0", 0),
+            "P1": by_sev.get("P1", 0),
+            "P2": by_sev.get("P2", 0),
+            "strict_failed": bool(report.get("strict_failed", False)),
+        }
+        if args.json:
+            print(json.dumps(summary_payload, separators=(",", ":"), sort_keys=True))
+        else:
+            print(
+                f"[gh_board audit] repo={repo} total={summary_payload['total']} "
+                f"P0={summary_payload['P0']} P1={summary_payload['P1']} P2={summary_payload['P2']} "
+                f"strict_failed={summary_payload['strict_failed']}"
+            )
+        return 1 if report["strict_failed"] else 0
     if args.json:
         print(json.dumps(report, indent=2))
     else:
@@ -2845,6 +2883,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_bd = sub.add_parser("board", help="Render high-SNR Epic/Decision/Queue summary")
     p_bd.add_argument("-R", "--repo", default="")
     p_bd.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_bd.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
     p_bd.set_defaults(func=cmd_board)
 
     p_au = sub.add_parser("audit", help="Audit board drift & orphans with actionable remediation")
@@ -2852,6 +2891,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_au.add_argument("--ops-dir", default="", help="Optional ops directory containing pcp_card.json shift cards")
     p_au.add_argument("--stale-hours", type=int, default=24, help="Age threshold in hours for stale status:in-progress issues")
     p_au.add_argument("--json", action="store_true", help="Emit structured JSON report instead of Markdown")
+    p_au.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
     p_au.add_argument("--strict", action="store_true", help="Exit 1 when any P0/critical drift finding exists")
     p_au.set_defaults(func=cmd_audit)
 

@@ -20,7 +20,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -64,7 +63,6 @@ _BASELINE_MAIN_RE = re.compile(r"\bmain\s*@\s*([0-9a-fA-F]{7,40})\b")
 _GUARDRAILS_HEADER_RE = re.compile(
     r"(?im)^#{1,6}\s+.*(?:guardrail|invariant|hard\s+lock|safety\s+rail).*$"
 )
-_GIT_STALENESS_TIMEOUT_SEC = 2.0
 
 
 def parse_current_baseline_sha(body: str) -> str | None:
@@ -78,42 +76,90 @@ def parse_current_baseline_sha(body: str) -> str | None:
     return None
 
 
+def _resolve_git_dir(ws_root: Path) -> Path | None:
+    """Resolve the `.git` directory for `ws_root` (supports normal repos and linked worktrees)."""
+    dot_git = ws_root / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        try:
+            text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        if text.startswith("gitdir:"):
+            raw = text[len("gitdir:") :].strip()
+            git_dir = Path(raw)
+            if not git_dir.is_absolute():
+                git_dir = (ws_root / git_dir).resolve()
+            return git_dir if git_dir.is_dir() else None
+    return None
+
+
+def _read_git_head_log(ws_root: Path) -> list[tuple[str, str]]:
+    """Return `(sha, message)` entries from `.git/logs/HEAD` in oldest-to-newest order (pure Python)."""
+    git_dir = _resolve_git_dir(ws_root)
+    if git_dir is None:
+        return []
+    candidates = [git_dir / "logs" / "HEAD"]
+    commondir_file = git_dir / "commondir"
+    if commondir_file.is_file():
+        try:
+            rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+            common_dir = (git_dir / rel).resolve() if rel else None
+            if common_dir is not None:
+                candidates.append(common_dir / "logs" / "HEAD")
+        except OSError:
+            pass
+    log_path = next((p for p in candidates if p.is_file()), None)
+    if log_path is None:
+        return []
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    entries: list[tuple[str, str]] = []
+    for line in lines:
+        if "\t" not in line:
+            continue
+        meta, msg = line.split("\t", 1)
+        parts = meta.split()
+        if len(parts) < 2:
+            continue
+        new_sha = parts[1]
+        if not new_sha or set(new_sha) == {"0"}:
+            continue
+        # Strip leading reflog prefix like "commit: " / "commit (initial): "
+        if ": " in msg:
+            msg = msg.split(": ", 1)[1]
+        entries.append((new_sha, msg.strip()))
+    return entries
+
+
 def _get_current_staleness_banner(ws_root: Path, body: str) -> str:
-    """Return a staleness banner when `CURRENT.md`'s baseline SHA lags `HEAD`, else empty string."""
+    """Return a staleness banner when `CURRENT.md`'s baseline SHA lags `HEAD`, else empty string.
+
+    Uses pure-Python `.git/logs/HEAD` parsing (zero subprocess/network imports).
+    """
     baseline = parse_current_baseline_sha(body)
     if not baseline:
         return ""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(ws_root), "rev-list", "--count", f"{baseline}..HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=_GIT_STALENESS_TIMEOUT_SEC,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return ""
-        behind = int(proc.stdout.strip())
-    except (OSError, ValueError, subprocess.SubprocessError):
+    baseline_lc = baseline.lower()
+    entries = _read_git_head_log(ws_root)
+    if not entries:
         return ""
-    if behind <= 0:
+    behind = 0
+    found = False
+    for sha, _msg in reversed(entries):
+        if sha.lower().startswith(baseline_lc):
+            found = True
+            break
+        behind += 1
+    if not found or behind <= 0:
         return ""
-    recent = ""
-    try:
-        log_proc = subprocess.run(
-            ["git", "-C", str(ws_root), "log", "-n", "5", "--oneline"],
-            capture_output=True,
-            text=True,
-            timeout=_GIT_STALENESS_TIMEOUT_SEC,
-            check=False,
-        )
-        if log_proc.returncode == 0:
-            recent = log_proc.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        recent = ""
+    recent_lines = [f"{sha[:7]} {msg}" for sha, msg in reversed(entries[-5:])]
     banner = f"[STALE: {behind} commits behind HEAD]"
-    if recent:
-        banner = f"{banner}\n{recent}"
+    if recent_lines:
+        banner = f"{banner}\n" + "\n".join(recent_lines)
     return banner
 
 

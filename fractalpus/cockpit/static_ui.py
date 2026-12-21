@@ -1,7 +1,7 @@
-"""Zero-bloat single-bundle dark-mode UI for the Fractalpus Swarm Cockpit.
+"""Zero-bloat single-bundle dark-mode UI for the Fractalpus Swarm Cockpit v2.
 
 Pure Python 3.10+ stdlib only, zero external CDN links, zero machine-local paths,
-and XSS-safe DOM rendering (``document.createElement`` + ``textContent`` only).
+and XSS-safe DOM rendering (``document.createElement`` / ``createElementNS`` + ``textContent`` only).
 """
 
 from __future__ import annotations
@@ -24,10 +24,19 @@ _COCKPIT_HTML = r"""<!DOCTYPE html>
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.4 var(--sans)}
 header{
-  display:flex;align-items:center;justify-content:space-between;gap:12px;
-  padding:10px 16px;background:var(--bg-elev);border-bottom:1px solid var(--bd);flex-wrap:wrap;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:8px 16px;background:var(--bg-elev);border-bottom:1px solid var(--bd);flex-wrap:wrap;
 }
-.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px}
+.tabs{display:flex;gap:4px;flex-wrap:wrap}
+.tab{
+  background:transparent;color:var(--mut);border:1px solid transparent;border-radius:6px;
+  padding:5px 10px;font:600 12px/1.2 var(--sans);cursor:pointer;
+}
+.tab:hover{color:var(--fg);background:#21262d}
+.tab.active{color:var(--fg);background:#21262d;border-color:var(--acc)}
+.tab-pane{display:none;flex-direction:column;gap:14px}
+.tab-pane.active{display:flex}
 .pill{
   display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:999px;
   font:600 11px/1.4 var(--mono);border:1px solid var(--bd);background:var(--bg-in);color:var(--mut);
@@ -45,9 +54,7 @@ header{
 .banner.conflict{border-color:#da3633;background:rgba(248,81,73,.14);color:#ffa198;margin:8px 0}
 main{padding:14px 16px 24px;display:flex;flex-direction:column;gap:14px;max-width:1600px;margin:0 auto}
 .vitals{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
-.card{
-  background:var(--bg-elev);border:1px solid var(--bd);border-radius:8px;padding:10px 12px;
-}
+.card{background:var(--bg-elev);border:1px solid var(--bd);border-radius:8px;padding:10px 12px}
 .card .lbl{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
 .card .val{font:700 20px/1.25 var(--mono);margin-top:4px;color:var(--fg)}
 .card .sub{font:11px/1.3 var(--mono);color:var(--mut);margin-top:2px}
@@ -93,7 +100,7 @@ button.primary:hover{background:#388bfd}
 .msg{
   font:11px/1.35 var(--mono);padding:6px 8px;border-radius:5px;
   background:var(--bg-in);border:1px solid var(--bd);color:var(--mut);
-  white-space:pre-wrap;word-break:break-word;margin-top:6px;max-height:140px;overflow:auto;
+  white-space:pre-wrap;word-break:break-word;margin-top:6px;max-height:180px;overflow:auto;
 }
 .msg.err{border-color:#da3633;color:#ffa198}
 .msg.ok{border-color:#238636;color:#7ee787}
@@ -104,6 +111,10 @@ button.primary:hover{background:#388bfd}
 .item .meta{display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:11px;color:var(--mut);margin-bottom:3px}
 .lvl{font-weight:700;color:var(--acc)}
 .muted{color:var(--mut)}
+svg.viz{width:100%;height:auto;background:var(--bg-in);border:1px solid #21262d;border-radius:6px;display:block}
+.dag-node{cursor:pointer}
+.kv{display:grid;grid-template-columns:110px 1fr;gap:4px 8px;font:12px/1.4 var(--mono)}
+.kv .k{color:var(--mut)}
 </style>
 </head>
 <body>
@@ -113,8 +124,17 @@ button.primary:hover{background:#388bfd}
     <span id="sse-pill" class="pill warn">SSE: connecting</span>
     <span id="kill-pill" class="pill ok">Kill Switch: clear</span>
   </div>
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="overview" type="button">Overview</button>
+    <button class="tab" data-tab="dag" type="button">DAG</button>
+    <button class="tab" data-tab="pareto" type="button">Pareto</button>
+    <button class="tab" data-tab="radar" type="button">Merge Radar</button>
+    <button class="tab" data-tab="onboard" type="button">Onboard Preview</button>
+  </nav>
   <div class="row" style="margin:0">
     <span id="last-updated" class="pill">Updated: --</span>
+    <button id="btn-sse-toggle" type="button">Pause SSE</button>
+    <button id="btn-snapshot" type="button">Snapshot JSON</button>
     <button id="btn-refresh" type="button">Refresh</button>
   </div>
 </header>
@@ -125,204 +145,301 @@ button.primary:hover{background:#388bfd}
 </div>
 
 <main>
-  <div class="vitals" id="vitals-bar">
-    <div class="card"><div class="lbl">Total Events</div><div class="val" id="v-events">0</div><div class="sub" id="v-last-id">last_event_id: 0</div></div>
-    <div class="card"><div class="lbl">Total Errors</div><div class="val" id="v-errors">0</div><div class="sub" id="v-streaks">streaks: 0</div></div>
-    <div class="card"><div class="lbl">Active Lanes</div><div class="val" id="v-lanes">0</div><div class="sub" id="v-levels">L0:0 L1:0 L2:0 L3:0</div></div>
-    <div class="card"><div class="lbl">Correlations</div><div class="val" id="v-corr-direct">0</div><div class="sub" id="v-corr-sub">direct: 0 | inferred: 0</div></div>
-    <div class="card"><div class="lbl">Measured Cost Burn</div><div class="val" id="v-cost-meas">$0.0000</div><div class="sub" id="v-cost-sub">unmeasured: 0 | $0.00: 0</div></div>
-    <div class="card"><div class="lbl">Unmeasured vs $0.00</div><div class="val" id="v-cost-unmeas">0</div><div class="sub" id="v-cost-zero">unmeasured | zero ($0.00): 0</div></div>
-  </div>
+  <div id="tab-overview" class="tab-pane active">
+    <div class="vitals" id="vitals-bar">
+      <div class="card"><div class="lbl">Total Events</div><div class="val" id="v-events">0</div><div class="sub" id="v-last-id">last_event_id: 0</div></div>
+      <div class="card"><div class="lbl">Total Errors</div><div class="val" id="v-errors">0</div><div class="sub" id="v-streaks">streaks: 0</div></div>
+      <div class="card"><div class="lbl">Active Lanes</div><div class="val" id="v-lanes">0</div><div class="sub" id="v-levels">L0:0 L1:0 L2:0 L3:0</div></div>
+      <div class="card"><div class="lbl">Correlations</div><div class="val" id="v-corr-direct">0</div><div class="sub" id="v-corr-sub">direct: 0 | inferred: 0</div></div>
+      <div class="card"><div class="lbl">Measured Cost Burn</div><div class="val" id="v-cost-meas">$0.0000</div><div class="sub" id="v-cost-sub">unmeasured: 0 | $0.00: 0</div></div>
+      <div class="card"><div class="lbl">Unmeasured vs $0.00</div><div class="val" id="v-cost-unmeas">0</div><div class="sub" id="v-cost-zero">unmeasured | zero ($0.00): 0</div></div>
+    </div>
 
-  <div class="grid2">
+    <div class="grid2">
+      <section class="panel">
+        <div class="phead">
+          <span>Active L0-&gt;L1-&gt;L2-&gt;L3 Lanes</span>
+          <div class="row" style="margin:0">
+            <select id="lane-level-filter" aria-label="Filter lane level" style="width:auto">
+              <option value="">All Levels</option>
+              <option value="L0">L0</option>
+              <option value="L1">L1</option>
+              <option value="L2">L2</option>
+              <option value="L3">L3</option>
+            </select>
+            <select id="lane-status-filter" aria-label="Filter lane status" style="width:auto">
+              <option value="">All Statuses</option>
+              <option value="running">running</option>
+              <option value="error">error</option>
+              <option value="ok">ok</option>
+              <option value="completed">completed</option>
+            </select>
+          </div>
+        </div>
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Lane</th><th>Level</th><th>Role</th><th>Status</th>
+                <th class="num">Streak</th><th class="num">Events</th><th class="num">Errors</th>
+                <th class="num">Measured</th><th class="num">Unmeasured</th><th class="num">$0.00</th>
+              </tr>
+            </thead>
+            <tbody id="lanes-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="phead">
+          <span>Anomalies &amp; RSI Proposals</span>
+          <span class="pill adv">advisory-only</span>
+        </div>
+        <div class="pbody" style="max-height:320px">
+          <div class="muted" id="anom-status" style="font:11px/1.3 var(--mono);margin-bottom:8px">Detector: --</div>
+          <div style="font-size:11px;font-weight:700;color:var(--warn);margin-bottom:4px">Alerts</div>
+          <div id="anom-alerts"><div class="muted">No alerts recorded.</div></div>
+          <div style="font-size:11px;font-weight:700;color:var(--adv);margin:10px 0 4px">Proposals (advisory-only, auto_commit: false)</div>
+          <div id="anom-proposals"><div class="muted">No proposals synthesized.</div></div>
+        </div>
+      </section>
+    </div>
+
+    <div class="grid-ctrl">
+      <section class="panel">
+        <div class="phead"><span>Kill Switch</span><span class="pill err">emergency</span></div>
+        <div class="pbody stack">
+          <label class="fld">Reason
+            <input id="kill-reason" type="text" placeholder="Operator halt reason">
+          </label>
+          <div class="row" style="margin:0">
+            <label class="fld">Scope
+              <input id="kill-scope" type="text" value="all">
+            </label>
+            <button id="btn-kill-trigger" class="danger" type="button">Trigger Kill</button>
+            <button id="btn-kill-clear" type="button">Clear Kill</button>
+          </div>
+          <div id="kill-out" class="msg">Ready.</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="phead"><span>Concurrency / Effort Throttle</span></div>
+        <div class="pbody stack">
+          <div class="row" style="margin:0">
+            <label class="fld">Max Concurrency
+              <input id="thr-conc" type="number" min="1" step="1" value="4">
+            </label>
+            <label class="fld">Effort Level
+              <select id="thr-effort">
+                <option value="auto">auto</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+            </label>
+          </div>
+          <div class="row" style="margin:0">
+            <button id="btn-thr-apply" class="primary" type="button">Apply Throttle</button>
+          </div>
+          <div id="thr-out" class="msg">Ready.</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="phead"><span>Two-Phase Rollback</span><span class="pill warn">409 guard</span></div>
+        <div class="pbody stack">
+          <label class="fld">Target Checkpoint
+            <input id="rb-target" type="text" placeholder="ckpt_001">
+          </label>
+          <div class="row" style="margin:0">
+            <button id="btn-rb-preview" type="button">Preview</button>
+            <button id="btn-rb-apply" class="danger" type="button">Apply Rollback</button>
+          </div>
+          <div id="rb-conflict" class="banner conflict" role="alert">
+            <span id="rb-conflict-text">409 Conflict</span>
+          </div>
+          <div id="rb-out" class="msg">Preview required before apply.</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="phead"><span>Operator Directive Queue</span></div>
+        <div class="pbody stack">
+          <label class="fld">Directive
+            <input id="dir-text" type="text" placeholder="Pause speculative retries on L3">
+          </label>
+          <div class="row" style="margin:0">
+            <label class="fld">Target Lane
+              <input id="dir-lane" type="text" value="all">
+            </label>
+            <label class="fld">Priority
+              <select id="dir-prio">
+                <option value="normal">normal</option>
+                <option value="low">low</option>
+                <option value="high">high</option>
+                <option value="urgent">urgent</option>
+              </select>
+            </label>
+            <button id="btn-dir-send" class="primary" type="button">Enqueue</button>
+          </div>
+          <div id="dir-out" class="msg">Ready.</div>
+          <div id="dir-list" style="max-height:140px;overflow:auto"></div>
+        </div>
+      </section>
+
+      <section class="panel" style="grid-column:span 1">
+        <div class="phead">
+          <span>Blast-Radius Impact Graph</span>
+          <span class="pill">ephemeral (in-memory only)</span>
+        </div>
+        <div class="pbody stack">
+          <label class="fld">Root Node
+            <input id="gr-root" type="text" placeholder="module_a">
+          </label>
+          <label class="fld">Edges JSON (optional adjacency map)
+            <textarea id="gr-edges" placeholder='{"module_a":["module_b"],"module_b":["module_c"]}'></textarea>
+          </label>
+          <div class="row" style="margin:0">
+            <button id="btn-gr-run" class="primary" type="button">Compute Ephemeral Graph</button>
+          </div>
+          <div id="gr-out" class="msg">No graph computed yet (ephemeral, zero disk writes).</div>
+        </div>
+      </section>
+    </div>
+
     <section class="panel">
       <div class="phead">
-        <span>Active L0-&gt;L1-&gt;L2-&gt;L3 Lanes</span>
+        <span>Live SSE Event Stream</span>
         <div class="row" style="margin:0">
-          <select id="lane-level-filter" aria-label="Filter lane level" style="width:auto">
-            <option value="">All Levels</option>
-            <option value="L0">L0</option>
-            <option value="L1">L1</option>
-            <option value="L2">L2</option>
-            <option value="L3">L3</option>
-          </select>
-          <select id="lane-status-filter" aria-label="Filter lane status" style="width:auto">
-            <option value="">All Statuses</option>
-            <option value="running">running</option>
-            <option value="error">error</option>
-            <option value="ok">ok</option>
-            <option value="completed">completed</option>
-          </select>
+          <span id="sse-count" class="pill">0 received</span>
+          <button id="btn-clear-events" type="button">Clear View</button>
         </div>
       </div>
-      <div class="tbl-wrap">
+      <div class="tbl-wrap" style="max-height:240px">
         <table>
           <thead>
             <tr>
-              <th>Lane</th><th>Level</th><th>Role</th><th>Status</th>
-              <th class="num">Streak</th><th class="num">Events</th><th class="num">Errors</th>
-              <th class="num">Measured</th><th class="num">Unmeasured</th><th class="num">$0.00</th>
+              <th>ID</th><th>Type</th><th>Actor</th><th>Level</th><th>Lane</th>
+              <th>Status</th><th>Corr</th><th class="num">Cost</th>
             </tr>
           </thead>
-          <tbody id="lanes-body"></tbody>
+          <tbody id="events-body"></tbody>
         </table>
       </div>
     </section>
+  </div>
 
+  <div id="tab-dag" class="tab-pane">
+    <div class="grid2">
+      <section class="panel">
+        <div class="phead">
+          <span>Interactive Swarm DAG</span>
+          <div class="row" style="margin:0">
+            <span id="dag-layout-pill" class="pill">layout: --</span>
+            <button id="btn-dag-reload" type="button">Reload DAG</button>
+          </div>
+        </div>
+        <div class="pbody">
+          <svg id="dag-svg" class="viz" viewBox="0 0 960 440"></svg>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="phead"><span>Node Inspector</span></div>
+        <div class="pbody">
+          <div id="dag-inspector" class="muted">Hover or click a DAG node to inspect metadata.</div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div id="tab-pareto" class="tab-pane">
+    <div class="grid2">
+      <section class="panel">
+        <div class="phead">
+          <span>Pareto Frontier (Cost vs Pass Rate)</span>
+          <button id="btn-pareto-reload" type="button">Reload Pareto</button>
+        </div>
+        <div class="pbody">
+          <svg id="pareto-svg" class="viz" viewBox="0 0 760 360"></svg>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="phead"><span>Model Point Inspector</span></div>
+        <div class="pbody">
+          <div id="pareto-inspector" class="muted">Hover or click a point to inspect model metrics.</div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div id="tab-radar" class="tab-pane">
     <section class="panel">
       <div class="phead">
-        <span>Anomalies &amp; RSI Proposals</span>
-        <span class="pill adv">advisory-only</span>
+        <span>Live PR Merge-Train Radar</span>
+        <div class="row" style="margin:0">
+          <span id="radar-source" class="pill">source: --</span>
+          <button id="btn-radar-reload" type="button">Reload Radar</button>
+        </div>
       </div>
-      <div class="pbody" style="max-height:320px">
-        <div class="muted" id="anom-status" style="font:11px/1.3 var(--mono);margin-bottom:8px">Detector: --</div>
-        <div style="font-size:11px;font-weight:700;color:var(--warn);margin-bottom:4px">Alerts</div>
-        <div id="anom-alerts"><div class="muted">No alerts recorded.</div></div>
-        <div style="font-size:11px;font-weight:700;color:var(--adv);margin:10px 0 4px">Proposals (advisory-only, auto_commit: false)</div>
-        <div id="anom-proposals"><div class="muted">No proposals synthesized.</div></div>
+      <div class="tbl-wrap" style="max-height:460px">
+        <table>
+          <thead>
+            <tr>
+              <th>PR</th><th>Title</th><th>Head -&gt; Base</th><th>CI</th>
+              <th>Mergeable</th><th>Ready</th><th>Stack Parent</th>
+            </tr>
+          </thead>
+          <tbody id="radar-body"></tbody>
+        </table>
       </div>
     </section>
   </div>
 
-  <div class="grid-ctrl">
+  <div id="tab-onboard" class="tab-pane">
     <section class="panel">
-      <div class="phead"><span>Kill Switch</span><span class="pill err">emergency</span></div>
-      <div class="pbody stack">
-        <label class="fld">Reason
-          <input id="kill-reason" type="text" placeholder="Operator halt reason">
-        </label>
-        <div class="row" style="margin:0">
-          <label class="fld">Scope
-            <input id="kill-scope" type="text" value="all">
-          </label>
-          <button id="btn-kill-trigger" class="danger" type="button">Trigger Kill</button>
-          <button id="btn-kill-clear" type="button">Clear Kill</button>
-        </div>
-        <div id="kill-out" class="msg">Ready.</div>
-      </div>
-    </section>
-
-    <section class="panel">
-      <div class="phead"><span>Concurrency / Effort Throttle</span></div>
+      <div class="phead"><span>Onboard Preview (Dry-Run)</span></div>
       <div class="pbody stack">
         <div class="row" style="margin:0">
-          <label class="fld">Max Concurrency
-            <input id="thr-conc" type="number" min="1" step="1" value="4">
+          <label class="fld">Repository Path
+            <input id="onboard-repo" type="text" placeholder="D:\path\to\repo">
           </label>
-          <label class="fld">Effort Level
-            <select id="thr-effort">
-              <option value="auto">auto</option>
-              <option value="low">low</option>
-              <option value="medium">medium</option>
-              <option value="high">high</option>
-            </select>
-          </label>
+          <button id="btn-onboard-run" class="primary" type="button" style="align-self:flex-end">Preview</button>
         </div>
-        <div class="row" style="margin:0">
-          <button id="btn-thr-apply" class="primary" type="button">Apply Throttle</button>
-        </div>
-        <div id="thr-out" class="msg">Ready.</div>
-      </div>
-    </section>
-
-    <section class="panel">
-      <div class="phead"><span>Two-Phase Rollback</span><span class="pill warn">409 guard</span></div>
-      <div class="pbody stack">
-        <label class="fld">Target Checkpoint
-          <input id="rb-target" type="text" placeholder="ckpt_001">
-        </label>
-        <div class="row" style="margin:0">
-          <button id="btn-rb-preview" type="button">Preview</button>
-          <button id="btn-rb-apply" class="danger" type="button">Apply Rollback</button>
-        </div>
-        <div id="rb-conflict" class="banner conflict" role="alert">
-          <span id="rb-conflict-text">409 Conflict</span>
-        </div>
-        <div id="rb-out" class="msg">Preview required before apply.</div>
-      </div>
-    </section>
-
-    <section class="panel">
-      <div class="phead"><span>Operator Directive Queue</span></div>
-      <div class="pbody stack">
-        <label class="fld">Directive
-          <input id="dir-text" type="text" placeholder="Pause speculative retries on L3">
-        </label>
-        <div class="row" style="margin:0">
-          <label class="fld">Target Lane
-            <input id="dir-lane" type="text" value="all">
-          </label>
-          <label class="fld">Priority
-            <select id="dir-prio">
-              <option value="normal">normal</option>
-              <option value="low">low</option>
-              <option value="high">high</option>
-              <option value="urgent">urgent</option>
-            </select>
-          </label>
-          <button id="btn-dir-send" class="primary" type="button">Enqueue</button>
-        </div>
-        <div id="dir-out" class="msg">Ready.</div>
-        <div id="dir-list" style="max-height:140px;overflow:auto"></div>
-      </div>
-    </section>
-
-    <section class="panel" style="grid-column:span 1">
-      <div class="phead">
-        <span>Blast-Radius Impact Graph</span>
-        <span class="pill">ephemeral (in-memory only)</span>
-      </div>
-      <div class="pbody stack">
-        <label class="fld">Root Node
-          <input id="gr-root" type="text" placeholder="module_a">
-        </label>
-        <label class="fld">Edges JSON (optional adjacency map)
-          <textarea id="gr-edges" placeholder='{"module_a":["module_b"],"module_b":["module_c"]}'></textarea>
-        </label>
-        <div class="row" style="margin:0">
-          <button id="btn-gr-run" class="primary" type="button">Compute Ephemeral Graph</button>
-        </div>
-        <div id="gr-out" class="msg">No graph computed yet (ephemeral, zero disk writes).</div>
+        <div id="onboard-err" class="msg" style="display:none"></div>
+        <div id="onboard-out" class="stack"></div>
       </div>
     </section>
   </div>
-
-  <section class="panel">
-    <div class="phead">
-      <span>Live SSE Event Stream</span>
-      <div class="row" style="margin:0">
-        <span id="sse-count" class="pill">0 received</span>
-        <button id="btn-clear-events" type="button">Clear View</button>
-      </div>
-    </div>
-    <div class="tbl-wrap" style="max-height:240px">
-      <table>
-        <thead>
-          <tr>
-            <th>ID</th><th>Type</th><th>Actor</th><th>Level</th><th>Lane</th>
-            <th>Status</th><th>Corr</th><th class="num">Cost</th>
-          </tr>
-        </thead>
-        <tbody id="events-body"></tbody>
-      </table>
-    </div>
-  </section>
 </main>
 
 <script>
 (function(){
   "use strict";
+  var SVG_NS = "http://www.w3.org/2000/svg";
   var MAX_EVENTS = 60;
   var LEVEL_RANK = {L0:0, L1:1, L2:2, L3:3};
   var lastPreviewToken = null;
   var lastPreviewTarget = null;
   var sseReceived = 0;
   var refreshTimer = null;
+  var sseSource = null;
+  var ssePaused = false;
+  var activeTab = "overview";
 
   function $(id){ return document.getElementById(id); }
 
   function clearNode(el){
     while(el.firstChild){ el.removeChild(el.firstChild); }
+  }
+
+  function svgEl(tag, attrs, text){
+    var el = document.createElementNS(SVG_NS, tag);
+    if(attrs){
+      Object.keys(attrs).forEach(function(k){ el.setAttribute(k, String(attrs[k])); });
+    }
+    if(text !== undefined){ el.textContent = String(text); }
+    return el;
   }
 
   function td(text, cls){
@@ -365,6 +482,22 @@ button.primary:hover{background:#388bfd}
       headers:{"Content-Type":"application/json"},
       body:JSON.stringify(body)
     });
+  }
+
+  function renderKV(container, pairs){
+    clearNode(container);
+    var grid = document.createElement("div");
+    grid.className = "kv";
+    pairs.forEach(function(pair){
+      var k = document.createElement("div");
+      k.className = "k";
+      k.textContent = pair[0];
+      var v = document.createElement("div");
+      v.textContent = pair[1] === null || pair[1] === undefined ? "-" : String(pair[1]);
+      grid.appendChild(k);
+      grid.appendChild(v);
+    });
+    container.appendChild(grid);
   }
 
   async function loadVitals(){
@@ -556,6 +689,167 @@ button.primary:hover{background:#388bfd}
     }catch(e){}
   }
 
+  function zoneColor(z){
+    var s = String(z || "").toLowerCase();
+    if(s === "green"){ return "#238636"; }
+    if(s === "yellow"){ return "#9e6a03"; }
+    if(s === "red"){ return "#da3633"; }
+    return "#30363d";
+  }
+
+  async function loadDag(){
+    var svg = $("dag-svg");
+    clearNode(svg);
+    try{
+      var r = await reqJson("/api/dag");
+      if(!r.ok || !r.data){ return; }
+      var d = r.data;
+      $("dag-layout-pill").textContent = "layout: " + (d.layout || "sugiyama_v1");
+      var nodes = Array.isArray(d.nodes) ? d.nodes : [];
+      var edges = Array.isArray(d.edges) ? d.edges : [];
+      if(!nodes.length){
+        svg.appendChild(svgEl("text", {x:480, y:220, fill:"#8b949e", "text-anchor":"middle", "font-size":14}, "No DAG nodes."));
+        return;
+      }
+      var W = 960, H = 440, PX = 85, PY = 55;
+      var pos = {};
+      nodes.forEach(function(n){
+        var nx = PX + Math.max(0, Math.min(1, Number(n.x || 0))) * (W - 2 * PX);
+        var ny = PY + Math.max(0, Math.min(1, Number(n.y || 0))) * (H - 2 * PY);
+        pos[n.slot || n.lane_id] = {x:nx, y:ny};
+      });
+      edges.forEach(function(e){
+        var a = pos[e.from], b = pos[e.to];
+        if(a && b){
+          svg.appendChild(svgEl("line", {x1:a.x, y1:a.y, x2:b.x, y2:b.y, stroke:"#484f58", "stroke-width":2}));
+        }
+      });
+      nodes.forEach(function(n){
+        var p = pos[n.slot || n.lane_id];
+        var g = svgEl("g", {"class":"dag-node", transform:"translate(" + (p.x - 68) + "," + (p.y - 26) + ")"});
+        g.appendChild(svgEl("rect", {width:136, height:52, rx:6, fill:"#161b22", stroke:zoneColor(n.watchdog_zone), "stroke-width":2}));
+        g.appendChild(svgEl("text", {x:8, y:17, fill:"#e6edf3", "font-size":11, "font-weight":700}, (n.level || "?") + " " + (n.slot || n.lane_id || "-")));
+        g.appendChild(svgEl("text", {x:8, y:32, fill:"#8b949e", "font-size":10}, String(n.role || "-").slice(0, 18)));
+        g.appendChild(svgEl("text", {x:8, y:45, fill:"#58a6ff", "font-size":10}, "steps:" + (n.steps || 0) + " " + (n.status || "-")));
+        var show = function(){
+          renderKV($("dag-inspector"), [
+            ["slot", n.slot], ["lane_id", n.lane_id], ["level", n.level],
+            ["role", n.role], ["model", n.model], ["steps", n.steps],
+            ["watchdog_zone", n.watchdog_zone], ["status", n.status],
+            ["parent_cid", n.parent_cid], ["layer", n.layer], ["order", n.order]
+          ]);
+        };
+        g.addEventListener("mouseenter", show);
+        g.addEventListener("click", show);
+        svg.appendChild(g);
+      });
+    }catch(e){}
+  }
+
+  async function loadPareto(){
+    var svg = $("pareto-svg");
+    clearNode(svg);
+    try{
+      var r = await reqJson("/api/pareto");
+      if(!r.ok || !r.data){ return; }
+      var pts = Array.isArray(r.data.points) ? r.data.points : [];
+      var front = Array.isArray(r.data.frontier) ? r.data.frontier : [];
+      if(!pts.length){
+        svg.appendChild(svgEl("text", {x:380, y:180, fill:"#8b949e", "text-anchor":"middle", "font-size":14}, "No Pareto points."));
+        return;
+      }
+      var W = 760, H = 360, L = 60, R = 30, T = 25, B = 45;
+      var maxCost = Math.max.apply(null, pts.map(function(p){ return Number(p.cost_usd || 0); }).concat([0.001]));
+      var mapX = function(c){ return L + (Number(c || 0) / maxCost) * (W - L - R); };
+      var mapY = function(pr){ return (H - B) - Math.max(0, Math.min(1, Number(pr || 0))) * (H - T - B); };
+
+      svg.appendChild(svgEl("line", {x1:L, y1:H-B, x2:W-R, y2:H-B, stroke:"#30363d"}));
+      svg.appendChild(svgEl("line", {x1:L, y1:T, x2:L, y2:H-B, stroke:"#30363d"}));
+      svg.appendChild(svgEl("text", {x:W/2, y:H-10, fill:"#8b949e", "text-anchor":"middle", "font-size":11}, "cost_usd (max $" + maxCost.toFixed(4) + ")"));
+      svg.appendChild(svgEl("text", {x:16, y:H/2, fill:"#8b949e", "text-anchor":"middle", "font-size":11, transform:"rotate(-90 16 " + (H/2) + ")"}, "pass_rate"));
+
+      if(front.length > 1){
+        var poly = front.map(function(f){ return mapX(f.cost_usd).toFixed(1) + "," + mapY(f.pass_rate).toFixed(1); }).join(" ");
+        svg.appendChild(svgEl("polyline", {points:poly, fill:"none", stroke:"#3fb950", "stroke-width":2, "stroke-dasharray":"4 3"}));
+      }
+      pts.forEach(function(p){
+        var cx = mapX(p.cost_usd), cy = mapY(p.pass_rate);
+        var opt = !!p.is_pareto_optimal;
+        var c = svgEl("circle", {
+          cx:cx, cy:cy, r:opt ? 7 : 5,
+          fill:opt ? "#3fb950" : "#8b949e", stroke:"#0d1117", "stroke-width":1.5, style:"cursor:pointer"
+        });
+        var show = function(){
+          renderKV($("pareto-inspector"), [
+            ["model", p.model], ["tier", p.tier],
+            ["cost_usd", "$" + Number(p.cost_usd || 0).toFixed(4)],
+            ["pass_rate", Number(p.pass_rate || 0).toFixed(3)],
+            ["latency_ms", p.latency_ms], ["efficiency", p.efficiency],
+            ["is_pareto_optimal", String(opt)]
+          ]);
+        };
+        c.addEventListener("mouseenter", show);
+        c.addEventListener("click", show);
+        svg.appendChild(c);
+        svg.appendChild(svgEl("text", {x:cx+9, y:cy+4, fill:opt ? "#e6edf3" : "#8b949e", "font-size":10}, p.model || "-"));
+      });
+    }catch(e){}
+  }
+
+  async function loadRadar(){
+    try{
+      var r = await reqJson("/api/merge-radar");
+      if(!r.ok || !r.data){ return; }
+      var src = r.data.source || "unknown";
+      var pill = $("radar-source");
+      pill.textContent = "source: " + src;
+      pill.className = src === "live" ? "pill ok" : (src === "cached" ? "pill warn" : "pill");
+      var tbody = $("radar-body");
+      clearNode(tbody);
+      var prs = Array.isArray(r.data.prs) ? r.data.prs : [];
+      if(!prs.length){
+        var tr = document.createElement("tr");
+        var cell = td("No open PRs in merge radar.", "muted");
+        cell.colSpan = 7;
+        tr.appendChild(cell);
+        tbody.appendChild(tr);
+        return;
+      }
+      prs.forEach(function(pr){
+        var tr = document.createElement("tr");
+        tr.appendChild(td("#" + (pr.number || "-")));
+        tr.appendChild(td(pr.title || "-"));
+        tr.appendChild(td((pr.head_ref || "?") + " -> " + (pr.base_ref || "main")));
+        tr.appendChild(td(pr.ci_status || "-", statusClass(pr.ci_status)));
+        tr.appendChild(td(String(pr.mergeable)));
+        tr.appendChild(td(pr.ready ? "ready" : "blocked", pr.ready ? "st-ok" : "st-error"));
+        tr.appendChild(td(pr.stack_parent || "-"));
+        tbody.appendChild(tr);
+      });
+    }catch(e){}
+  }
+
+  async function runOnboardPreview(){
+    var repo = $("onboard-repo").value.trim();
+    var errEl = $("onboard-err");
+    var outEl = $("onboard-out");
+    errEl.style.display = "none";
+    clearNode(outEl);
+    var q = repo ? "?repo=" + encodeURIComponent(repo) : "";
+    var r = await reqJson("/api/onboard-preview" + q);
+    if(!r.ok){
+      errEl.style.display = "block";
+      errEl.className = "msg err";
+      errEl.textContent = "HTTP " + r.status + ": " + ((r.data && (r.data.error || r.data.detail)) || JSON.stringify(r.data));
+      return;
+    }
+    var d = r.data || {};
+    var box = document.createElement("div");
+    box.className = "msg ok";
+    box.textContent = JSON.stringify(d, null, 2);
+    outEl.appendChild(box);
+  }
+
   function appendEventRow(ev){
     var tbody = $("events-body");
     var tr = document.createElement("tr");
@@ -585,13 +879,16 @@ button.primary:hover{background:#388bfd}
   }
 
   function startSSE(){
+    if(sseSource){ sseSource.close(); sseSource = null; }
     var pill = $("sse-pill");
     var es = new EventSource("/api/events");
+    sseSource = es;
     es.onopen = function(){
       pill.textContent = "SSE: live";
       pill.className = "pill ok";
     };
     es.onerror = function(){
+      if(ssePaused){ return; }
       pill.textContent = "SSE: reconnecting";
       pill.className = "pill warn";
     };
@@ -622,9 +919,52 @@ button.primary:hover{background:#388bfd}
     loadLanes();
     loadAnomalies();
     loadDirectives();
+    if(activeTab === "dag"){ loadDag(); }
+    if(activeTab === "pareto"){ loadPareto(); }
+    if(activeTab === "radar"){ loadRadar(); }
   }
 
+  document.querySelectorAll(".tab").forEach(function(btn){
+    btn.addEventListener("click", function(){
+      var t = btn.getAttribute("data-tab");
+      activeTab = t;
+      document.querySelectorAll(".tab").forEach(function(b){ b.classList.toggle("active", b === btn); });
+      document.querySelectorAll(".tab-pane").forEach(function(p){ p.classList.toggle("active", p.id === "tab-" + t); });
+      if(t === "dag"){ loadDag(); }
+      if(t === "pareto"){ loadPareto(); }
+      if(t === "radar"){ loadRadar(); }
+    });
+  });
+
+  $("btn-sse-toggle").addEventListener("click", function(){
+    ssePaused = !ssePaused;
+    if(ssePaused){
+      if(sseSource){ sseSource.close(); sseSource = null; }
+      $("sse-pill").textContent = "SSE: paused";
+      $("sse-pill").className = "pill warn";
+      $("btn-sse-toggle").textContent = "Resume SSE";
+    }else{
+      $("btn-sse-toggle").textContent = "Pause SSE";
+      startSSE();
+    }
+  });
+
+  $("btn-snapshot").addEventListener("click", async function(){
+    var r = await reqJson("/api/vitals");
+    var blob = new Blob([JSON.stringify(r.data || {}, null, 2)], {type:"application/json"});
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "cockpit-snapshot.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+
   $("btn-refresh").addEventListener("click", refreshAll);
+  $("btn-dag-reload").addEventListener("click", loadDag);
+  $("btn-pareto-reload").addEventListener("click", loadPareto);
+  $("btn-radar-reload").addEventListener("click", loadRadar);
+  $("btn-onboard-run").addEventListener("click", runOnboardPreview);
+
   $("btn-dismiss-overflow").addEventListener("click", function(){
     $("overflow-banner").classList.remove("show");
   });
@@ -640,7 +980,7 @@ button.primary:hover{background:#388bfd}
     var reason = $("kill-reason").value.trim() || "operator_emergency_stop";
     var scope = $("kill-scope").value.trim() || "all";
     var r = await postJson("/api/control/kill", {reason:reason, scope:scope});
-    setMsg("kill-out", JSON.stringify(r.data, null, 2), r.ok ? "err" : "err");
+    setMsg("kill-out", JSON.stringify(r.data, null, 2), "err");
     if(r.ok){
       $("kill-pill").textContent = "Kill Switch: ACTIVE";
       $("kill-pill").className = "pill err";
@@ -788,5 +1128,5 @@ def render_cockpit_html() -> str:
 
 
 def get_cockpit_bundle_gzip() -> bytes:
-    """Return the deterministic gzip-compressed cockpit HTML bundle (<= 150 KB)."""
+    """Return the deterministic gzip-compressed cockpit HTML bundle (< 16 KB)."""
     return _COCKPIT_GZIP

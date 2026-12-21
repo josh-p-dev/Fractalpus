@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import types
 
+import fractalpus
 from fractalpus.cli import build_parser, main
 
 
@@ -23,6 +24,7 @@ def test_main_forwards_ci_local(monkeypatch) -> None:
 
     fake_mod = types.SimpleNamespace(main=fake_main)
     monkeypatch.setitem(sys.modules, "fractalpus.ci_local", fake_mod)
+    monkeypatch.setattr(fractalpus, "ci_local", fake_mod, raising=False)
 
     exit_code = main(["ci-local", "--foo", "bar"])
 
@@ -39,6 +41,7 @@ def test_main_forwards_elegance(monkeypatch) -> None:
 
     fake_mod = types.SimpleNamespace(main=fake_main)
     monkeypatch.setitem(sys.modules, "fractalpus.elegance_gate", fake_mod)
+    monkeypatch.setattr(fractalpus, "elegance_gate", fake_mod, raising=False)
 
     exit_code = main(["elegance", "--baz", "qux"])
 

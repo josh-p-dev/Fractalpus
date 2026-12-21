@@ -4123,7 +4123,8 @@ def _render_status_table(rows: list[dict[str, Any]]) -> str:
 def cmd_status(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
     raw_manifest = str(getattr(args, "manifest", "") or "").strip()
-    include_retired = bool(getattr(args, "include_retired", False) or getattr(args, "all", False))
+    only_active = bool(getattr(args, "only_active", False))
+    include_retired = False if only_active else bool(getattr(args, "include_retired", False) or getattr(args, "all", False))
     max_age_arg = getattr(args, "max_age_hours", 24.0)
     max_age_hours: float | None = None if include_retired else (float(max_age_arg) if max_age_arg is not None else 24.0)
     if raw_manifest:
@@ -6502,6 +6503,7 @@ def main() -> int:
     p_status.add_argument("--repo-root", default="", help="Workspace root hint for --tree / bare status shift card lookup")
     p_status.add_argument("--max-age-hours", type=float, default=24.0, help="Skip cards older than this many hours in active-only --tree mode (0 disables age filtering)")
     p_status.add_argument("--include-retired", action="store_true", help="Include retired/archived shift cards in output")
+    p_status.add_argument("--only-active", action="store_true", help="Hide retired/archived entries in both JSON and table status modes")
     p_status.add_argument("--all", action="store_true", help="Show full history (retired, [SHIFT-ENDED], and stale-age cards)")
     p_status.set_defaults(func=cmd_status)
 

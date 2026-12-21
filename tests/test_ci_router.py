@@ -219,3 +219,63 @@ def test_select_impacted_tests_version_bump_with_scoped_script_unions_targets() 
     assert "tests/test_wave4_onboarding_hygiene.py" in targets
     assert "tests/test_ci_router.py" in targets
     assert "tests/test_ci_router_w12.py" in targets
+
+
+def test_format_wave_summary_mixed_statuses_and_empty() -> None:
+    empty_summary = ci_router.format_wave_summary(
+        {"wave": "w51c", "all_merged": False, "pr_results": [], "l1_routes": [], "l0_wakes": []}
+    )
+    assert empty_summary == (
+        "wave=w51c total=0 merged=0 passing=0 pending=0 failing=0 l1_routes=0 l0_wakes=0 all_merged=false"
+    )
+
+    report = {
+        "wave": "w51c",
+        "all_merged": False,
+        "pr_results": [
+            {"pr": 1, "branch": "feat/a", "owner_l1": "l1_a", "status": "merged"},
+            {"pr": 2, "branch": "feat/b", "owner_l1": "l1_b", "status": "passing"},
+            {"pr": 3, "branch": "feat/c", "owner_l1": "l1_c", "status": "pending"},
+            {"pr": 4, "branch": "feat/d", "owner_l1": "l1_d", "status": "failing", "failing_count": 2},
+        ],
+        "l1_routes": [{"target": "l1_d", "pr": 4}],
+        "l0_wakes": [
+            {"reason": "two_strike_escalation", "pr": 4, "check": "pytest", "strike_count": 2},
+            {"reason": "wave_merged", "wave": "w51c"},
+        ],
+    }
+    summary = ci_router.format_wave_summary(report)
+    lines = summary.splitlines()
+    assert lines[0] == (
+        "wave=w51c total=4 merged=1 passing=1 pending=1 failing=1 l1_routes=1 l0_wakes=2 all_merged=false"
+    )
+    assert "PR #1 [merged] owner=l1_a branch=feat/a" in summary
+    assert "PR #4 [failing] owner=l1_d branch=feat/d failing=2" in summary
+    assert "WAKE [two_strike_escalation] PR #4 check=pytest strikes=2" in summary
+    assert "WAKE [wave_merged] wave=w51c" in summary
+
+
+def test_main_summary_flag_vs_default_json(monkeypatch, capsys) -> None:
+    sample_report = {
+        "wave": "w51c",
+        "all_merged": True,
+        "pr_results": [{"pr": 868, "branch": "feat/s", "owner_l1": "w51c", "status": "merged"}],
+        "l1_routes": [],
+        "l0_wakes": [{"reason": "wave_merged", "wave": "w51c"}],
+    }
+    monkeypatch.setattr(ci_router, "route_wave_ci", lambda *a, **kw: sample_report)
+
+    rc_summary = ci_router.main(["--wave", "w51c", "--pr", "868:w51c", "--summary"])
+    assert rc_summary == 0
+    out_summary = capsys.readouterr().out.strip()
+    assert out_summary.startswith(
+        "wave=w51c total=1 merged=1 passing=0 pending=0 failing=0 l1_routes=0 l0_wakes=1 all_merged=true"
+    )
+    assert "PR #868 [merged] owner=w51c branch=feat/s" in out_summary
+    assert not out_summary.startswith("{")
+
+    rc_default = ci_router.main(["--wave", "w51c", "--pr", "868:w51c"])
+    assert rc_default == 0
+    out_default = capsys.readouterr().out.strip()
+    parsed = json.loads(out_default)
+    assert parsed == sample_report

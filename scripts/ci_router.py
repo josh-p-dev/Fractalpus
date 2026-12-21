@@ -1143,6 +1143,52 @@ def _parse_pr_arg(raw: str) -> dict[str, Any]:
     raise argparse.ArgumentTypeError(f"Invalid --pr value {raw!r}; expected pr:owner_l1 or pr:branch:owner_l1")
 
 
+def format_wave_summary(report: dict[str, Any]) -> str:
+    """Format a compact plain-text CI routing summary for a wave report."""
+    wave = str(report.get("wave") or "unknown-wave")
+    pr_results = report.get("pr_results") or []
+    l1_routes = report.get("l1_routes") or []
+    l0_wakes = report.get("l0_wakes") or []
+    all_merged = bool(report.get("all_merged"))
+
+    counts = {"merged": 0, "passing": 0, "pending": 0, "failing": 0}
+    for item in pr_results:
+        st = str(item.get("status") or "pending").lower()
+        if st in counts:
+            counts[st] += 1
+
+    header = (
+        f"wave={wave} total={len(pr_results)} "
+        f"merged={counts['merged']} passing={counts['passing']} "
+        f"pending={counts['pending']} failing={counts['failing']} "
+        f"l1_routes={len(l1_routes)} l0_wakes={len(l0_wakes)} "
+        f"all_merged={'true' if all_merged else 'false'}"
+    )
+    lines = [header]
+    for item in pr_results:
+        pr = item.get("pr")
+        status = str(item.get("status") or "unknown")
+        owner = str(item.get("owner_l1") or "")
+        branch = str(item.get("branch") or "")
+        parts = [f"  PR #{pr} [{status}]"]
+        if owner:
+            parts.append(f"owner={owner}")
+        if branch:
+            parts.append(f"branch={branch}")
+        if status == "failing" and item.get("failing_count") is not None:
+            parts.append(f"failing={item['failing_count']}")
+        lines.append(" ".join(parts))
+    for wake in l0_wakes:
+        reason = str(wake.get("reason") or "unknown")
+        if reason == "two_strike_escalation":
+            lines.append(
+                f"  WAKE [{reason}] PR #{wake.get('pr')} check={wake.get('check')} strikes={wake.get('strike_count')}"
+            )
+        else:
+            lines.append(f"  WAKE [{reason}] wave={wake.get('wave', wave)}")
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Deterministic CI router for wave PRs.")
     parser.add_argument("--manifest", type=Path, help="Path to JSON wave manifest.")
@@ -1190,6 +1236,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--benchmark-triage",
         action="store_true",
         help="Run deterministic multi-category CI triage benchmark and exit.",
+    )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Print a compact plain-text routing summary instead of full JSON.",
     )
     return parser
 
@@ -1244,7 +1295,10 @@ def main(argv: list[str] | None = None) -> int:
     save_state(args.state, state)
 
     payload = json.dumps(report, indent=2)
-    print(payload)
+    if args.summary:
+        print(format_wave_summary(report))
+    else:
+        print(payload)
 
     if args.notify_cmd and (report["l1_routes"] or report["l0_wakes"]):
         subprocess.run(

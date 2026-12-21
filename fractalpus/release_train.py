@@ -214,17 +214,25 @@ class ReleaseTrainController:
         exec_fn = self.gh_runner if use_gh else self.runner
         cwd_str = str(cwd) if cwd is not None else None
         if env is not None and exec_fn is _default_runner:
-            proc = subprocess.run(
-                cmd,
-                cwd=cwd_str,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=cwd_str,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                return CommandResult(
+                    returncode=124,
+                    stdout="",
+                    stderr=f"command timed out after {timeout}s: {exc}",
+                )
             return CommandResult(
-                cmd=cmd,
                 returncode=proc.returncode,
                 stdout=proc.stdout,
                 stderr=proc.stderr,

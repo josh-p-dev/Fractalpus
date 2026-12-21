@@ -11,7 +11,7 @@
       </p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-8b5cf6.svg" /></a>
-        <img alt="Version: 2.0.0" src="https://img.shields.io/badge/version-2.0.0-a855f7.svg" />
+        <img alt="Version: 2.0.1" src="https://img.shields.io/badge/version-2.0.1-a855f7.svg" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-22d3ee.svg" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-34d399.svg" />
         <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-c084fc.svg" /></a>
@@ -21,12 +21,12 @@
         <a href="#60-second-quickstart"><strong>Quickstart</strong></a> &middot;
         <a href="#upgrading--auto-upgrading">Upgrading</a> &middot;
         <a href="#deep-tech-architecture">Architecture</a> &middot;
-        <a href="#control-plane--what-shipped-in-v200">v2.0.0 Control Plane</a> &middot;
+        <a href="#control-plane--what-shipped-in-v201">v2.0.1 Control Plane</a> &middot;
         <a href="#grand-experiment-honesty-ladder">Honesty Ladder</a> &middot;
         <a href="#37-command-cli-reference">CLI</a> &middot;
         <a href="#16-bundled-skills">Skills</a>
       </p>
-      <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.0.0/fractalpus-2.0.0-py3-none-any.whl
+      <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.0.1/fractalpus-2.0.1-py3-none-any.whl
 # Or track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto  # zero-config setup in your current repo
@@ -69,8 +69,8 @@ Ever started a big coding session with an AI, felt unstoppable for 20 minutes, a
 ## 60-Second Quickstart
 
 ```bash
-# 1. Install the zero-dependency v2.0.0 wheel (Python 3.10+)
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.0.0/fractalpus-2.0.0-py3-none-any.whl
+# 1. Install the zero-dependency v2.0.1 wheel (Python 3.10+)
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.0.1/fractalpus-2.0.1-py3-none-any.whl
 # Or install directly from main:
 # pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -167,13 +167,15 @@ Everything below explains *how* Fractalpus guarantees speed, safety, and honesty
 
 ---
 
-### 2. Control Plane & What Shipped in `v2.0.0`
+### 2. Control Plane & What Shipped in `v2.0.1`
 *Plain English: Opt-in SQLite budget caps, fast AST code maps, zero-stub enforcement, and a tiny live dashboard so you can keep runs bounded.*
 
 <p align="center">
   <img src="assets/control-plane-architecture-animated.svg" alt="Fractalpus Control Plane Architecture and Dogfood Singularity" width="100%" /><br/>
   <sub><em>Control Plane Architecture &amp; Dogfood Singularity — SQLite-WAL budgets, 3-class circuit breakers, sub-15ms AST symbol guard, and a <code>7,678 B</code> gzipped live SSE dashboard.</em></sub>
 </p>
+
+**`v2.0.1`** ships **Wave 27 RSI Field-Hardening**: `#713` (`W27-A #710` `_watch_parent_cid` flag forwarding, `*/pcp_card.json` discovery, and `bus status` ghost-row filtering), `#714` (`W27-B #711` PowerShell here-string & read-only temp redirect guard fixes), and `#715` (`W27-C #712` `"hydrogen"` ban, pure-Helium eco defaults, and SHA256-verified GitHub Release `.whl` `fractalpus upgrade --latest`).
 
 **`v2.0.0`** ships **Wave 25 (`v2.0.0` Core)** (`#686` stable public API, zero-downtime schema `v1 -> v2` migrator, `<30s` cold onboarding; `#688` 6-stage closed-loop autonomous org benchmark + `5/5` fail-closed fault-injection gates) and **Wave 26 (Field Reliability & Day-1 UX)** (`#704` web asset contract capsule, `#706` fail-closed bus manifest validation & rotation auto-archive, `#705` strict read-only guard exemptions & Windows-safe `worktree_gc`, `#703` `fractalpus ship`, `worktree gc`, `doctor --fix`, `onboard`, `benchmark` & `37 -> 41` CLI parity, `#708` `gc_worktrees(repo_root=...)` regression fix), with `77/77 WIRED_LIVE` (`0 P0 / 0 P1`).
 

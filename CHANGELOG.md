@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-21
+
+Patch release shipping **Wave 27 RSI Field-Hardening** (`#713`, `#714`, `#715`).
+
+### Fixed
+- **Wave 27-A (`#713`, `#710`):** Fixed `_watch_parent_cid` ignoring `--only-done`/`--stall-seconds`/`--swarm-idle-grace` (eliminated false `STALL_DELIVERY_FAILURE` while children await background tasks), added `*/pcp_card.json` discovery, and filtered ghost empty rows in `bus status`.
+- **Wave 27-B (`#714`, `#711`):** Fixed false-positive `L0 must not edit` guard blocks on PowerShell here-strings and read-only temp redirects while keeping real mutation blocks airtight.
+
+### Changed
+- **Wave 27-C (`#715`, `#712`):** Added `"hydrogen"` to `banned_models.universal_substrings` in public `fractalpus.config.json` and canonical fallbacks/template, aligned pure-Helium eco defaults (`l1/l2=gemini-helium-medium`, `l3/worker/subagent=gemini-helium-low`), and upgraded `fractalpus upgrade --latest` to install directly from SHA256-verified GitHub Release `.whl` + `SHA256SUMS.txt` (with fail-closed mismatch rejection and `git+https` fallback).
+- **Version Bump:** Bumped package and plugin version from `2.0.0` to `2.0.1`.
+
 ## [2.0.0] - 2026-12-21
 
 Major release shipping **Wave 25 (`v2.0.0` Core)** and **Wave 26 (Field Reliability & Day-1 UX)** with `77/77 WIRED_LIVE` (`0 P0 / 0 P1`) Borax parity and `41` top-level CLI commands.

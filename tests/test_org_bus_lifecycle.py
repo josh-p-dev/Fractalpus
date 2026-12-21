@@ -144,11 +144,11 @@ def test_idle_stall_alert_formatting_and_event():
     assert "cid-quiet" in alert
 
 
-def test_version_bump_matches_2_0_0():
+def test_version_bump_matches_2_0_1():
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     plugin = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
-    assert 'version = "2.0.0"' in pyproject
-    assert plugin["version"] == "2.0.0"
+    assert 'version = "2.0.1"' in pyproject
+    assert plugin["version"] == "2.0.1"
 
 
 def test_no_founder_wording_in_org_bus():

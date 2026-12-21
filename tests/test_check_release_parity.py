@@ -55,6 +55,7 @@ def test_all_matching_exits_zero(tmp_path: Path) -> None:
     proc = _run_cli(tmp_path)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "Status: ok" in proc.stdout
+    assert "Exit code: 0" in proc.stdout
 
 
 def test_mismatch_detected_across_files(tmp_path: Path) -> None:
@@ -71,6 +72,7 @@ def test_mismatch_detected_across_files(tmp_path: Path) -> None:
     )
     proc = _run_cli(tmp_path)
     assert proc.returncode == 1
+    assert "Exit code: 1" in proc.stdout
     assert "llms.txt" in proc.stdout
     assert "2.2.0" in proc.stdout
     assert "CHANGELOG.md" in proc.stdout
@@ -125,12 +127,15 @@ def test_json_output_schema(tmp_path: Path) -> None:
     data = json.loads(proc.stdout)
     assert set(data.keys()) == {
         "status",
+        "exit_code",
         "expected_version",
+        "summary",
         "matches",
         "mismatches",
         "missing_files",
     }
     assert data["status"] == "mismatch"
+    assert data["exit_code"] == proc.returncode == 1
     assert data["expected_version"] == "2.8.0"
     assert isinstance(data["matches"], list) and len(data["matches"]) > 0
     assert isinstance(data["mismatches"], list) and len(data["mismatches"]) == 1
@@ -138,3 +143,24 @@ def test_json_output_schema(tmp_path: Path) -> None:
     assert data["mismatches"][0]["found"] == "2.2.0"
     assert data["mismatches"][0]["expected"] == "2.8.0"
     assert isinstance(data["missing_files"], list)
+    assert data["summary"] == {
+        "total_checked": len(data["matches"]) + len(data["mismatches"]),
+        "matches": len(data["matches"]),
+        "mismatches": len(data["mismatches"]),
+        "missing_files": len(data["missing_files"]),
+        "exit_code": proc.returncode,
+    }
+
+
+def test_json_output_passing_fixture(tmp_path: Path) -> None:
+    _write_fixture(tmp_path, version="2.8.0")
+    proc = _run_cli(tmp_path, "--json")
+    assert proc.returncode == 0
+    data = json.loads(proc.stdout)
+    assert data["status"] == "ok"
+    assert data["exit_code"] == 0
+    assert data["summary"]["mismatches"] == 0
+    assert data["summary"]["matches"] == len(data["matches"])
+    assert data["summary"]["missing_files"] == len(data["missing_files"])
+    assert data["summary"]["total_checked"] == len(data["matches"])
+    assert data["summary"]["exit_code"] == 0

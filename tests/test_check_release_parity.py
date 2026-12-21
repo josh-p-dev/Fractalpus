@@ -2,13 +2,29 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "check_release_parity.py"
+
+
+def _load_module():
+    spec = importlib.util.spec_from_file_location("check_release_parity", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_MODULE = _load_module()
 
 
 def _write_fixture(repo: Path, version: str = "2.8.0", overrides: dict[str, str] | None = None) -> None:
@@ -46,16 +62,27 @@ def _run_cli(
     repo: Path,
     *extra_args: str,
     env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    run_env = os.environ.copy() if env is not None else None
-    if run_env is not None and env is not None:
-        run_env.update(env)
-    return subprocess.run(
-        [sys.executable, "-B", str(SCRIPT), "--repo-root", str(repo), *extra_args],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=run_env,
+) -> SimpleNamespace:
+    argv = ["--repo-root", str(repo), *extra_args]
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    saved_env = os.environ.copy() if env is not None else None
+    try:
+        if env is not None:
+            os.environ.update(env)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            try:
+                rc = _MODULE.main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    finally:
+        if saved_env is not None:
+            os.environ.clear()
+            os.environ.update(saved_env)
+    return SimpleNamespace(
+        returncode=int(rc),
+        stdout=stdout_buf.getvalue(),
+        stderr=stderr_buf.getvalue(),
     )
 
 

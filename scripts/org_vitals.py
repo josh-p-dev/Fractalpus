@@ -3580,6 +3580,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Emit a compact deterministic JSON KPI summary for shift handoffs.",
     )
     parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit compact single-line summary output.",
+    )
+    parser.add_argument(
         "--format",
         choices=("text", "json", "markdown", "table", "oneline"),
         default=None,
@@ -3649,7 +3654,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     display_report = filter_report_warnings(report) if args.only_warnings else report
 
-    if args.json_summary:
+    if args.summary:
+        if args.json or args.json_summary or args.format == "json":
+            summary = dict(format_vitals_json_summary(display_report))
+            if baseline_diff is not None:
+                summary["baseline_diff"] = baseline_diff
+            print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
+        else:
+            print(format_vitals_oneline(display_report))
+            if baseline_diff is not None:
+                print(format_baseline_diff(baseline_diff))
+    elif args.json_summary:
         summary = dict(format_vitals_json_summary(display_report))
         if baseline_diff is not None:
             summary["baseline_diff"] = baseline_diff

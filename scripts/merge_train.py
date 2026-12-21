@@ -3156,6 +3156,57 @@ def _format_compact_summary(receipt: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+def filter_queue_entries(
+    entries: Sequence[dict[str, Any]],
+    *,
+    ready_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Filter PR queue entries, optionally keeping only CI-green mergeable PRs."""
+    if not ready_only:
+        return list(entries)
+    ta = _load_train_autopilot()
+    result: list[dict[str, Any]] = []
+    for entry in entries:
+        if str(entry.get("mergeable") or "").upper() != "MERGEABLE":
+            continue
+        if "ready" in entry:
+            if not entry.get("ready"):
+                continue
+        elif "statusCheckRollup" in entry:
+            rollup = entry.get("statusCheckRollup") or []
+            if not rollup:
+                continue
+            if any(not ta._check_rollup_entry(item)[0] for item in rollup):
+                continue
+        else:
+            continue
+        result.append(entry)
+    return result
+
+
+def _format_queue_status(
+    entries: Sequence[dict[str, Any]],
+    *,
+    ready_only: bool = False,
+) -> str:
+    """Format PR queue entries as compact human-readable lines."""
+    filtered = filter_queue_entries(entries, ready_only=ready_only)
+    if not filtered:
+        return "merge_train status: no ready PRs" if ready_only else "merge_train status: no open PRs"
+    lines: list[str] = []
+    for entry in filtered:
+        num = entry.get("number")
+        mergeable = entry.get("mergeable", "UNKNOWN")
+        ready = entry.get("ready", False)
+        head_sha = str(entry.get("head_sha") or entry.get("headRefOid") or "")[:8]
+        reasons = entry.get("reasons") or []
+        line = f"#{num} {mergeable} ready={ready} sha={head_sha}"
+        if reasons:
+            line += f" reasons={','.join(str(r) for r in reasons)}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="merge_train.py",
@@ -3183,6 +3234,13 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--crosscheck-cmd", default=None, help="Optional probe command override for behavioral crosscheck.")
     run_p.add_argument("--astra-audit", action="store_true", default=False, help="Run post-test/crosscheck System-2 Astra audit pass.")
     run_p.add_argument("--astra-policy", choices=("gate", "warn", "off"), default=None, help="Policy for System-2 Astra audit (default: gear-dependent).")
+    p_status = sub.add_parser("status", help="Inspect open PR merge-train queue status.")
+    p_status.add_argument("--repo", default=None, help="GitHub repository (owner/name).")
+    p_status.add_argument("--pr", type=int, action="append", dest="prs", help="Explicit PR number(s) to inspect.")
+    p_status.add_argument("--branch-prefix", default=None, help="Filter open PRs by head branch prefix.")
+    p_status.add_argument("--ready-only", action="store_true", help="Show only CI-green mergeable PRs.")
+    p_status.add_argument("--json", action="store_true", help="Print JSON list of queue entries to stdout.")
+
     p_auto = sub.add_parser("autopilot", help="Run PR autopilot state machine.")
     p_auto.add_argument("--repo", default=None, help="GitHub repository (owner/name).")
     p_auto.add_argument("--pr", type=int, action="append", dest="prs", help="Explicit PR number(s) to evaluate.")
@@ -3281,6 +3339,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run:
             return 0
         return 0 if receipt["status"] == "pass" else 1
+
+    if args.command == "status":
+        ta = _load_train_autopilot()
+        engine = ta.AutopilotEngine(
+            repo=args.repo,
+            pr_numbers=args.prs,
+            branch_prefix=args.branch_prefix,
+            dry_run=True,
+        )
+        prs = engine.fetch_candidate_prs()
+        overlaps = engine.compute_overlap_matrix(prs)
+        entries = [
+            engine.evaluate_pr(
+                pr,
+                overlapping_prs=overlaps.get(int(pr["number"])),
+            ).to_dict()
+            for pr in prs
+        ]
+        filtered = filter_queue_entries(entries, ready_only=args.ready_only)
+        if args.json:
+            print(json.dumps(filtered, indent=2), flush=True)
+        else:
+            print(_format_queue_status(entries, ready_only=args.ready_only), flush=True)
+        return 0
 
     if args.command == "autopilot":
         ta = _load_train_autopilot()

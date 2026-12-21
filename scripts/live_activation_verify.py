@@ -1182,12 +1182,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print receipt JSON to stdout.",
     )
     parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Print a compact single-line summary JSON to stdout (pass/fail/skip counts and failing checks only).",
+    )
+    parser.add_argument(
         "--timeout",
         type=int,
         default=30,
         help="Canary timeout in seconds (default: 30).",
     )
     return parser
+
+
+def _format_compact_summary(receipt: dict[str, Any]) -> dict[str, Any]:
+    """Build a compact token-saving summary dict from a full activation receipt."""
+    checks = receipt.get("file_checks") or []
+    pass_count = 0
+    fail_count = 0
+    skip_count = 0
+    for check in checks:
+        status = check.get("status")
+        if status in ("matched", "deleted_absent"):
+            pass_count += 1
+        elif status == "skipped":
+            skip_count += 1
+        else:
+            fail_count += 1
+    canary = receipt.get("canary") or {}
+    canary_passed = bool(canary.get("passed")) if isinstance(canary, dict) else False
+    return {
+        "activated_live": bool(receipt.get("activated_live")),
+        "pass_count": pass_count,
+        "fail_count": fail_count,
+        "skip_count": skip_count,
+        "canary_passed": canary_passed,
+        "failing_checks": list(receipt.get("failure_reasons") or []),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1211,11 +1242,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.out is not None:
         write_receipt_atomic(Path(args.out), receipt)
-    elif not args.json:
+    elif not args.json and not args.summary:
         write_receipt_atomic(Path("ACTIVATION_RECEIPT.json"), receipt)
 
     if args.json:
         sys.stdout.write(json.dumps(receipt, indent=2) + "\n")
+    elif args.summary:
+        sys.stdout.write(json.dumps(_format_compact_summary(receipt), separators=(",", ":")) + "\n")
 
     return 0 if receipt["activated_live"] is True else 1
 

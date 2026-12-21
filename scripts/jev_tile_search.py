@@ -25,17 +25,21 @@ import threading
 import time
 from typing import Any, Callable
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-_SCRIPTS_DIR = Path(__file__).resolve().parent
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+import importlib.util as _importlib_util
 
 try:
     from scripts import jev_adapter
 except ImportError:
-    import jev_adapter  # type: ignore[no-redef]
+    try:
+        import jev_adapter  # type: ignore[no-redef]
+    except ImportError:
+        _ja_path = Path(__file__).resolve().parent / "jev_adapter.py"
+        _ja_spec = _importlib_util.spec_from_file_location("jev_adapter", _ja_path)
+        if _ja_spec is None or _ja_spec.loader is None:
+            raise
+        jev_adapter = _importlib_util.module_from_spec(_ja_spec)  # type: ignore[assignment]
+        sys.modules.setdefault("jev_adapter", jev_adapter)
+        _ja_spec.loader.exec_module(jev_adapter)
 
 try:
     from scripts.summary_emitter import emit_summary
@@ -43,8 +47,6 @@ except ImportError:
     try:
         from summary_emitter import emit_summary  # type: ignore[no-redef]
     except ImportError:
-        import importlib.util as _importlib_util
-
         _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
         _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
         if _se_spec is not None and _se_spec.loader is not None:

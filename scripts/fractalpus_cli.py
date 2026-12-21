@@ -16,6 +16,7 @@ Commands:
   fractalpus train <args...>       Forward commands verbatim to merge_train.
   fractalpus watch <args...>       Forward commands verbatim to jev_watch.
   fractalpus crosscheck <args...>  Forward commands verbatim to behavioral_crosscheck.
+  fractalpus vitals <args...>      Forward commands verbatim to org_vitals.
   fractalpus cul <subcmd>          Desktop/window CUL operator, capture, probe, topology, replay, auth, and kill-switch.
   fractalpus team <subcmd>         Multi-human co-swarm join, lease, renew, release, status, and branch.
   fractalpus contribute <subcmd>   Contributor economy: claim issues, check status, verify PRs, reputation, and gates.

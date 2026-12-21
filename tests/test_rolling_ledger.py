@@ -200,6 +200,92 @@ class TestRollingLedger(unittest.TestCase):
         stats = json.loads(buf.getvalue())
         self.assertEqual(stats["kept"], 1)
 
+    def test_summary_and_format_summary(self) -> None:
+        ledger = RollingLedger(self.ledger_path, self.graveyard_path, budget_tokens=1000)
+        ledger.append("decision", "Keep contract pinned", pinned=True)
+        ledger.append("open_thread", "Follow up on CLI summary")
+        ledger.append("receipt", "Pytest rc=0")
+        ledger.append("dead_end", "Old failed path")
+
+        stats = ledger.summary()
+        self.assertEqual(stats["active_count"], 3)
+        self.assertEqual(stats["budget_tokens"], 1000)
+        self.assertEqual(stats["pinned_count"], 1)
+        self.assertEqual(stats["graveyard_count"], 1)
+        self.assertEqual(
+            stats["by_type"],
+            {"decision": 1, "open_thread": 1, "receipt": 1},
+        )
+        self.assertGreater(stats["active_tokens"], 0)
+
+        line = ledger.format_summary()
+        expected = (
+            f"active=3 tokens={stats['active_tokens']}/1000 pinned=1 "
+            "graveyard=1 decision=1 open_thread=1 receipt=1"
+        )
+        self.assertEqual(line, expected)
+
+    def test_cli_summary_flags_and_default_preservation(self) -> None:
+        common = [
+            "--ledger",
+            str(self.ledger_path),
+            "--graveyard",
+            str(self.graveyard_path),
+            "--budget",
+            "500",
+        ]
+        ledger = RollingLedger(self.ledger_path, self.graveyard_path, budget_tokens=500)
+        ledger.append("decision", "Pinned decision", pinned=True)
+        ledger.append("receipt", "Receipt line")
+        ledger.append("dead_end", "Evicted dead end")
+
+        # window --summary (plain text compact line)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(common + ["window", "--summary"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue().strip()
+        self.assertTrue(out.startswith("active=2 tokens="))
+        self.assertIn("pinned=1 graveyard=1 decision=1 open_thread=0 receipt=1", out)
+        self.assertNotIn("\n", out)
+
+        # window --summary --json
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(common + ["window", "--summary", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["active_count"], 2)
+        self.assertEqual(data["budget_tokens"], 500)
+        self.assertEqual(data["pinned_count"], 1)
+        self.assertEqual(data["graveyard_count"], 1)
+        self.assertEqual(data["by_type"], {"decision": 1, "open_thread": 0, "receipt": 1})
+
+        # render --summary (plain text compact line)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(common + ["render", "--summary"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), out)
+
+        # Default behavior preserved when --summary is omitted
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(common + ["window"])
+        self.assertEqual(rc, 0)
+        default_win = buf.getvalue()
+        self.assertIn("[decision]", default_win)
+        self.assertIn("Pinned decision", default_win)
+        self.assertIn("[receipt]", default_win)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(common + ["render", "--title", "Default Render"])
+        self.assertEqual(rc, 0)
+        default_render = buf.getvalue()
+        self.assertIn("# Default Render", default_render)
+        self.assertIn("Hot window: 2 entries", default_render)
+
 
 if __name__ == "__main__":
     unittest.main()

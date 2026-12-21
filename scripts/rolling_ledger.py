@@ -290,6 +290,43 @@ class RollingLedger:
                 lines.append(f"- [{item.get('timestamp', '')}] {item.get('content', '')}{suffix}")
         return "\n".join(lines) + "\n"
 
+    def summary(self, budget_tokens: int | None = None) -> dict[str, Any]:
+        """Return compact stats for the hot window and graveyard."""
+        budget = self.budget_tokens if budget_tokens is None else int(budget_tokens)
+        active = self.window(budget_tokens=budget)
+        active_tokens = sum(
+            item["tokens"] if isinstance(item.get("tokens"), int) else entry_tokens(item)
+            for item in active
+        )
+        pinned_count = sum(1 for item in active if item.get("pinned", False))
+        by_type: dict[str, int] = {t: 0 for t in ("decision", "open_thread", "receipt")}
+        for item in active:
+            t = item.get("type")
+            if isinstance(t, str):
+                by_type[t] = by_type.get(t, 0) + 1
+        return {
+            "active_count": len(active),
+            "active_tokens": active_tokens,
+            "budget_tokens": budget,
+            "pinned_count": pinned_count,
+            "by_type": by_type,
+            "graveyard_count": len(self.load_graveyard()),
+        }
+
+    def format_summary(self, budget_tokens: int | None = None) -> str:
+        """Return a single compact summary line for the hot window and graveyard."""
+        stats = self.summary(budget_tokens=budget_tokens)
+        by_type = stats["by_type"]
+        return (
+            f"active={stats['active_count']} "
+            f"tokens={stats['active_tokens']}/{stats['budget_tokens']} "
+            f"pinned={stats['pinned_count']} "
+            f"graveyard={stats['graveyard_count']} "
+            f"decision={by_type.get('decision', 0)} "
+            f"open_thread={by_type.get('open_thread', 0)} "
+            f"receipt={by_type.get('receipt', 0)}"
+        )
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -326,6 +363,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_window.add_argument("--type", default=None, choices=VALID_TYPES, dest="entry_type")
     p_window.add_argument("--budget", type=int, default=None, dest="sub_budget")
     p_window.add_argument("--json", action="store_true", dest="as_json")
+    p_window.add_argument("--summary", action="store_true", help="Print compact summary stats.")
 
     p_grave = sub.add_parser(
         "graveyard", aliases=["search"], help="Search evicted graveyard entries."
@@ -337,6 +375,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_render = sub.add_parser("render", help="Render compact markdown for PCP/shift handoffs.")
     p_render.add_argument("--budget", type=int, default=None, dest="sub_budget")
     p_render.add_argument("--title", default="Rolling Context Ledger")
+    p_render.add_argument("--summary", action="store_true", help="Print compact summary line.")
 
     p_compact = sub.add_parser("compact", help="Evict dead ends and overflow to the graveyard.")
     p_compact.add_argument("--budget", type=int, default=None, dest="sub_budget")
@@ -372,6 +411,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "window":
+        if args.summary:
+            if args.as_json:
+                print(
+                    json.dumps(
+                        ledger.summary(budget_tokens=args.sub_budget), ensure_ascii=False
+                    )
+                )
+            else:
+                print(ledger.format_summary(budget_tokens=args.sub_budget))
+            return 0
         entries = ledger.window(budget_tokens=args.sub_budget, entry_type=args.entry_type)
         if args.as_json:
             print(json.dumps(entries, ensure_ascii=False))
@@ -397,6 +446,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "render":
+        if args.summary:
+            print(ledger.format_summary(budget_tokens=args.sub_budget))
+            return 0
         print(ledger.render(budget_tokens=args.sub_budget, title=args.title), end="")
         return 0
 

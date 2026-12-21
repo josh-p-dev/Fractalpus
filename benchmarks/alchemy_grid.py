@@ -1019,6 +1019,82 @@ def validate_tablet(
 # ---------------------------------------------------------------------------
 
 
+_HIDDEN_MECHANISM_ATTRS: tuple[str, ...] = (
+    "seed",
+    "modulus",
+    "valences",
+    "catalyst_set",
+    "catalyst_direction",
+    "theta_c",
+    "law_snapshot",
+    "world_fingerprint",
+)
+
+
+class PublicWorldView:
+    """Opaque read-only oracle facade hiding generator mechanism internals.
+
+    Exposes only ``world_id``, ``react(...)``, and ``tech_tree_milestones()``.
+    Hidden mechanism attributes (``modulus``, ``valences``, ``catalyst_set``,
+    ``catalyst_direction``, ``theta_c``, ``seed``, ``law_snapshot``,
+    ``world_fingerprint``) are intentionally unreachable through this facade.
+    """
+
+    __slots__ = ("_oracle",)
+
+    def __init__(self, world: AlchemyWorld | _WorldAblationView) -> None:
+        object.__setattr__(self, "_oracle", world)
+
+    @property
+    def world_id(self) -> str:
+        return object.__getattribute__(self, "_oracle").world_id
+
+    def react(self, element_a: str, element_b: str, theta: float) -> dict[str, Any]:
+        return object.__getattribute__(self, "_oracle").react(element_a, element_b, theta)
+
+    def tech_tree_milestones(self) -> list[dict[str, Any]]:
+        return object.__getattribute__(self, "_oracle").tech_tree_milestones()
+
+    def __getattribute__(self, name: str) -> Any:
+        if name in _HIDDEN_MECHANISM_ATTRS:
+            raise AttributeError(
+                f"Hidden mechanism attribute {name!r} is sealed on PublicWorldView"
+            )
+        return object.__getattribute__(self, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("PublicWorldView is read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("PublicWorldView is read-only")
+
+
+def verify_evaluator_separation(world: AlchemyWorld) -> dict[str, Any]:
+    """Verify that ``PublicWorldView`` seals hidden generator internals."""
+    view = PublicWorldView(world)
+    leaked_attrs: list[str] = []
+    for attr in _HIDDEN_MECHANISM_ATTRS:
+        if hasattr(view, attr):
+            leaked_attrs.append(attr)
+
+    # Confirm the public oracle still works identically for reactions.
+    sample_a, sample_b = ELEMENTS[0], ELEMENTS[1]
+    oracle_ok = view.react(sample_a, sample_b, 0.0) == world.react(sample_a, sample_b, 0.0)
+    # Confirm mutations are rejected.
+    read_only = False
+    try:
+        view.theta_c = 0.0  # type: ignore[misc]
+    except AttributeError:
+        read_only = True
+
+    return {
+        "separated": (len(leaked_attrs) == 0) and oracle_ok and read_only,
+        "leaked_attrs": leaked_attrs,
+        "oracle_ok": oracle_ok,
+        "read_only": read_only,
+    }
+
+
 class _WorldAblationView:
     """Read-only wrapper that suppresses exactly one invariant for negative controls."""
 
@@ -1192,13 +1268,14 @@ class ControlStandardCalibrator:
             tn = 0
             fp = 0
             for world in self._positive_worlds:
-                pos_res = execute_probe_dsl(world, probe_dsl)  # type: ignore[arg-type]
+                pos_view = PublicWorldView(world)
+                pos_res = execute_probe_dsl(pos_view, probe_dsl)  # type: ignore[arg-type]
                 if pos_res["ok"] and pos_res["assertions_total"] > 0 and pos_res["passed"]:
                     tp += 1
                 else:
                     fn += 1
 
-                neg_view = _WorldAblationView(world, ablation)
+                neg_view = PublicWorldView(_WorldAblationView(world, ablation))
                 neg_res = execute_probe_dsl(neg_view, probe_dsl)  # type: ignore[arg-type]
                 if neg_res["ok"] and neg_res["assertions_total"] > 0 and not neg_res["passed"]:
                     tn += 1

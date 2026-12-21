@@ -419,7 +419,9 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
         if val and val.strip():
             return _normalize_level(val)
 
-    conv_id = str(payload.get("conversationId") or "").strip()
+    conv_id = str(
+        payload.get("conversationId") or payload.get("conversation_id") or ""
+    ).strip()
     art_dir = payload.get("artifactDirectoryPath")
     art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else (str(ws_root) if ws_root else None)
@@ -1736,7 +1738,9 @@ def _is_critical_governance_path(path_str: str, ws_root: Path | None) -> bool:
 
 def _resolve_shift_card_dict(payload: dict[str, Any], ws_root: Path | None) -> dict[str, Any] | None:
     """Resolve the caller's shift card dictionary via `pcp_engine.resolve_shift_card`."""
-    conv_id = str(payload.get("conversationId") or "").strip()
+    conv_id = str(
+        payload.get("conversationId") or payload.get("conversation_id") or ""
+    ).strip()
     art_dir = payload.get("artifactDirectoryPath")
     art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else (str(ws_root) if ws_root else None)

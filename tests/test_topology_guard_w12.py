@@ -356,3 +356,68 @@ def test_genuine_l0_edit_file_still_denied(tmp_path: Path, monkeypatch: pytest.M
     assert guard.resolve_caller_level(payload, tmp_path) == "L0"
     res = guard.handle_payload(payload)
     assert res.get("decision") == "deny", res
+
+
+# ---------------------------------------------------------------------------
+# 5. Issue #921: Mode A L3 invoke_subagent with conversationId / conversation_id
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("cid_key", ["conversationId", "conversation_id"])
+@pytest.mark.parametrize("sub_type", ["l3-impl", "l3-test"])
+def test_mode_a_l3_invoke_subagent_allowed_for_camel_and_snake_case_cid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cid_key: str,
+    sub_type: str,
+) -> None:
+    art = tmp_path / "art_w60_l3"
+    l3_cid = "l3-mode-a-cid"
+    monkeypatch.delenv("FRACTALPUS_LEVEL", raising=False)
+    monkeypatch.delenv("PCP_LEVEL", raising=False)
+
+    def _fake_resolve_shift_card(conversation_id="", artifact_dir=None, cwd=None, workspace_paths=None):
+        if conversation_id == l3_cid:
+            return ({"level": "L3", "conversation_id": l3_cid}, "shift_card")
+        return (None, "interactive_default")
+
+    monkeypatch.setattr(guard.pcp_engine, "resolve_shift_card", _fake_resolve_shift_card)
+
+    payload = {
+        "cwd": str(tmp_path),
+        cid_key: l3_cid,
+        "artifactDirectoryPath": str(art),
+        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": sub_type, "Prompt": "do slice"}},
+    }
+    assert guard.resolve_caller_level(payload, tmp_path) == "L3"
+    res = guard.handle_payload(payload)
+    assert res.get("decision") == "allow", res
+
+
+@pytest.mark.parametrize("level", ["L0", "L1", "L2"])
+@pytest.mark.parametrize("sub_type", ["l3-impl", "self"])
+def test_coordinators_still_blocked_from_disallowed_invoke_subagent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    level: str,
+    sub_type: str,
+) -> None:
+    art = tmp_path / f"art_w60_{level.lower()}"
+    cid = f"{level.lower()}-cid"
+    monkeypatch.delenv("FRACTALPUS_LEVEL", raising=False)
+    monkeypatch.delenv("PCP_LEVEL", raising=False)
+    monkeypatch.setattr(
+        guard.pcp_engine,
+        "resolve_shift_card",
+        lambda **kwargs: ({"level": level, "conversation_id": cid}, "shift_card"),
+    )
+
+    payload = {
+        "cwd": str(tmp_path),
+        "conversation_id": cid,
+        "artifactDirectoryPath": str(art),
+        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": sub_type, "Prompt": "do slice"}},
+    }
+    assert guard.resolve_caller_level(payload, tmp_path) == level
+    res = guard.handle_payload(payload)
+    assert res.get("decision") == "deny", (level, sub_type, res)
+    assert "HARD BLOCK" in res["reason"]

@@ -226,3 +226,154 @@ def test_scout_envelope_and_capsule_schema_compat(tmp_path: Path, capsys: pytest
     assert result["evidence"][0]["category"] == "benchmark"
     assert "Throughput Results" in result["evidence"][0]["snippet"]
     assert "p95 latency benchmark" in result["evidence"][0]["snippet"]
+
+
+def test_live_cache_hit_propagation() -> None:
+    """Regression test: classify_capsule and parse_capsules propagate cache_hit from Jev responses."""
+    capsules = [
+        {
+            "url": "https://example.com/cached",
+            "title": "Cached Capsule",
+            "text": "Latency benchmark result from cache.",
+        },
+        {
+            "url": "https://example.com/meta-cached",
+            "title": "Meta Cached Capsule",
+            "text": "Throughput benchmark result with meta cache flag.",
+        },
+        {
+            "url": "https://example.com/fresh",
+            "title": "Fresh Capsule",
+            "text": "Fresh benchmark result.",
+        },
+    ]
+
+    def jev_with_cache(payload: dict, _questions: list[dict]) -> dict:
+        if "meta-cached" in payload["url"]:
+            return {
+                "meta": {"cache_hit": True},
+                "answers": {
+                    "category": {"choice": "benchmark"},
+                    "relevance_score": {"score": 0.85},
+                },
+            }
+        if "cached" in payload["url"]:
+            return {
+                "cache_hit": True,
+                "answers": {
+                    "category": {"choice": "benchmark"},
+                    "relevance_score": {"score": 0.9},
+                },
+            }
+        return {
+            "cache_hit": False,
+            "answers": {
+                "category": {"choice": "benchmark"},
+                "relevance_score": {"score": 0.8},
+            },
+        }
+
+    result = cul_jev_parser.parse_capsules(
+        capsules,
+        "latency benchmark",
+        live=True,
+        min_score=0.25,
+        jev_fn=jev_with_cache,
+    )
+    assert result["jev_mode"] == "live"
+    assert result["cache_hit"] is True
+    by_url = {item["url"]: item for item in result["evidence"]}
+    assert by_url["https://example.com/cached"]["cache_hit"] is True
+    assert by_url["https://example.com/meta-cached"]["cache_hit"] is True
+    assert by_url["https://example.com/fresh"]["cache_hit"] is False
+
+    # Fallback path must always report cache_hit=False
+    fb = cul_jev_parser.classify_capsule(capsules[0], "latency benchmark", live=False)
+    assert fb["cache_hit"] is False
+
+
+def test_live_jev_decision_envelope_cache_hit() -> None:
+    """Regression test: unwrap JevDecision-like dataclass envelopes and propagate cache_hit."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class FakeJevDecision:
+        status: str
+        answer: dict
+        cache_hit: bool = False
+
+    capsule = {
+        "url": "https://example.com/decision",
+        "title": "Decision Benchmark",
+        "text": "Latency benchmark result wrapped in JevDecision.",
+    }
+
+    def jev_decision_fn(_payload: dict, _questions: list[dict]) -> FakeJevDecision:
+        return FakeJevDecision(
+            status="ok",
+            answer={
+                "answers": {
+                    "category": {"choice": "benchmark"},
+                    "relevance_score": {"score": 0.9},
+                }
+            },
+            cache_hit=True,
+        )
+
+    item = cul_jev_parser.classify_capsule(
+        capsule,
+        "latency benchmark",
+        live=True,
+        jev_fn=jev_decision_fn,
+    )
+    assert item["jev_mode"] == "live"
+    assert item["cache_hit"] is True
+    assert item["category"] == "benchmark"
+    assert item["score"] == 0.9
+
+    parsed = cul_jev_parser.parse_capsules(
+        [capsule],
+        "latency benchmark",
+        live=True,
+        jev_fn=jev_decision_fn,
+    )
+    assert parsed["jev_mode"] == "live"
+    assert parsed["cache_hit"] is True
+
+
+def test_live_jev_decision_non_ok_status_fallback() -> None:
+    """Regression test: JevDecision with status != 'ok' falls back cleanly."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class FakeJevDecision:
+        status: str
+        answer: dict
+        cache_hit: bool = False
+
+    capsule = {
+        "url": "https://example.com/error",
+        "title": "Error Benchmark",
+        "text": "Latency benchmark result with non-ok JevDecision status.",
+    }
+
+    def jev_error_decision_fn(_payload: dict, _questions: list[dict]) -> FakeJevDecision:
+        return FakeJevDecision(
+            status="error",
+            answer={
+                "answers": {
+                    "category": {"choice": "benchmark"},
+                    "relevance_score": {"score": 0.9},
+                }
+            },
+            cache_hit=True,
+        )
+
+    item = cul_jev_parser.classify_capsule(
+        capsule,
+        "latency benchmark",
+        live=True,
+        jev_fn=jev_error_decision_fn,
+    )
+    assert item["jev_mode"] == "fallback"
+    assert item["cache_hit"] is False

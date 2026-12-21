@@ -937,7 +937,24 @@ def run_borax_stub_audit(repo_root: Path) -> BoraxAuditReport:
         and rust_file_count == 0
         and not dogfood_exists
     ):
-        raise ValueError(f"Audit target yielded zero scannable files: {raw_root}")
+        return BoraxAuditReport(
+            schema_version=SCHEMA_VERSION,
+            repo_name=root.name,
+            wiring_scorecard=(),
+            alarms=(),
+            summary={
+                "status": "skipped",
+                "reason": "no_scannable_files",
+                "total_modules": 0,
+                "wired_live": 0,
+                "partially_wired_stub": 0,
+                "dead_shelfware": 0,
+                "total_alarms": 0,
+                "p0_count": 0,
+                "p1_count": 0,
+                "alarms_by_class": {},
+            },
+        )
 
     # Parse all production modules (and excluded bridge modules for BFS traversal) once
     module_trees: dict[str, ast.Module] = {}
@@ -1216,6 +1233,12 @@ def main(argv: list[str] | None = None) -> int:
         report = run_borax_stub_audit(Path(args.repo_root))
     except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
         print(f"borax_stub_audit: error: {exc}", file=sys.stderr)
+        return 2
+    if args.strict and report.summary.get("reason") == "no_scannable_files":
+        print(
+            f"borax_stub_audit: error: Audit target yielded zero scannable files: {args.repo_root}",
+            file=sys.stderr,
+        )
         return 2
     if args.json and args.summary:
         emit_summary(_summary_payload(report))

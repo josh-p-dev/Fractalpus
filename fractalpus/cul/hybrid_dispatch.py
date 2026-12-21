@@ -1,0 +1,420 @@
+"""Hybrid CUL-UIA-CDP Fusion Dispatcher (Blueprint S1).
+
+Routes UI interactions deterministically without stealing OS focus:
+  1. ``a11y_ref`` lookup (``ElementStore`` or ``a11y_ref_lookup`` callback)
+  2. ``cdp_invoke`` (``CDPChannelManager`` or ``cdp_invoker`` callback)
+  3. ``uia_invoke`` (``NativeBridge`` or ``uia_invoker`` callback)
+  4. ``jev_dirty_tile_fallback`` (when ``force_vision``/``occluded``/``canvas``/
+     ``unlabelled`` or all semantic routes miss; via ``vision_fallback``,
+     ``vision_pyramid``, or ``modality_router``)
+
+All Windows-only / ``ctypes.WINFUNCTYPE`` hooks are guarded so this module
+imports cleanly on both Windows and Linux.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fractalpus.cul.cdp_channel import CDPChannelManager
+from fractalpus.cul.element_store import ElementStore
+from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid
+from fractalpus.cul.modality_router import CulModalityRouter
+from fractalpus.cul.native_bridge import NativeBridge
+
+if sys.platform == "win32":  # pragma: no cover - platform guard
+    try:
+        import ctypes
+
+        _HAS_WINFUNCTYPE = hasattr(ctypes, "WINFUNCTYPE")
+    except Exception:
+        _HAS_WINFUNCTYPE = False
+else:
+    _HAS_WINFUNCTYPE = False
+
+DEFAULT_VISION_BASELINE_TOKENS = 1200
+
+__all__ = [
+    "DEFAULT_VISION_BASELINE_TOKENS",
+    "DispatchReceipt",
+    "HybridDispatcher",
+    "load_fixture_dispatcher",
+    "parse_target",
+]
+
+
+def parse_target(target: str) -> tuple[str, str]:
+    """Split ``"role:name"`` on the first ``:``, else return ``("", target.strip())``."""
+    raw = str(target or "").strip()
+    if ":" in raw:
+        role, name = raw.split(":", 1)
+        return role.strip(), name.strip()
+    return "", raw
+
+
+def _is_route_success(res: Any) -> bool:
+    """Return True only when a route result represents a successful action."""
+    if res is None or res is False:
+        return False
+    if isinstance(res, dict) and res.get("ok") is False:
+        return False
+    return True
+
+
+def _extract_focus_theft_events(res: Any) -> int:
+    """Extract non-negative focus-theft event count from a route result."""
+    if isinstance(res, dict):
+        try:
+            return max(0, int(res.get("focus_theft_events", 0)))
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+def _compute_token_reduction_pct(used: int, baseline: int) -> float:
+    return round(max(0.0, (1.0 - used / max(1, baseline)) * 100.0), 2)
+
+
+@dataclass(frozen=True)
+class DispatchReceipt:
+    """Structured receipt emitted by :meth:`HybridDispatcher.dispatch`."""
+
+    tab: str
+    target: str
+    route_taken: str
+    focus_theft_events: int
+    latency_ms: float
+    vlm_tokens_used: int
+    vlm_baseline_tokens: int
+    vlm_token_reduction_pct: float
+    fallback_used: bool
+    ok: bool
+    error: str | None = None
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation of this receipt."""
+        return {
+            "tab": self.tab,
+            "target": self.target,
+            "route_taken": self.route_taken,
+            "focus_theft_events": int(self.focus_theft_events),
+            "latency_ms": self.latency_ms,
+            "vlm_tokens_used": self.vlm_tokens_used,
+            "vlm_baseline_tokens": self.vlm_baseline_tokens,
+            "vlm_token_reduction_pct": self.vlm_token_reduction_pct,
+            "fallback_used": self.fallback_used,
+            "ok": self.ok,
+            "error": self.error,
+            "details": dict(self.details),
+        }
+
+
+class HybridDispatcher:
+    """Deterministic-first UI action dispatcher fusing A11y, CDP, UIA, and Jev vision."""
+
+    def __init__(
+        self,
+        *,
+        element_store: ElementStore | None = None,
+        cdp_manager: CDPChannelManager | None = None,
+        native_bridge: NativeBridge | None = None,
+        modality_router: CulModalityRouter | None = None,
+        vision_pyramid: JevVisualPyramid | None = None,
+        a11y_ref_lookup: Callable[..., Any] | None = None,
+        cdp_invoker: Callable[..., Any] | None = None,
+        uia_invoker: Callable[..., Any] | None = None,
+        vision_fallback: Callable[..., Any] | None = None,
+        vision_baseline_tokens: int = DEFAULT_VISION_BASELINE_TOKENS,
+    ) -> None:
+        self.element_store = element_store
+        self.cdp_manager = cdp_manager
+        self.native_bridge = native_bridge
+        self.modality_router = modality_router
+        self.vision_pyramid = vision_pyramid
+        self.a11y_ref_lookup = a11y_ref_lookup
+        self.cdp_invoker = cdp_invoker
+        self.uia_invoker = uia_invoker
+        self.vision_fallback = vision_fallback
+        self.vision_baseline_tokens = max(1, int(vision_baseline_tokens))
+
+    def _make_receipt(
+        self,
+        *,
+        tab: str,
+        target: str,
+        route_taken: str,
+        start_ns: int,
+        ok: bool,
+        fallback_used: bool = False,
+        vlm_tokens_used: int = 0,
+        focus_theft_events: int = 0,
+        error: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> DispatchReceipt:
+        latency_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 3)
+        tokens_used = max(0, int(vlm_tokens_used))
+        reduction_pct = (
+            _compute_token_reduction_pct(tokens_used, self.vision_baseline_tokens)
+            if ok
+            else 0.0
+        )
+        return DispatchReceipt(
+            tab=tab,
+            target=target,
+            route_taken=route_taken,
+            focus_theft_events=max(0, int(focus_theft_events)),
+            latency_ms=latency_ms,
+            vlm_tokens_used=tokens_used,
+            vlm_baseline_tokens=self.vision_baseline_tokens,
+            vlm_token_reduction_pct=reduction_pct,
+            fallback_used=fallback_used,
+            ok=ok,
+            error=error,
+            details=dict(details or {}),
+        )
+
+    def _try_a11y_ref(self, tab: str, target: str, role: str, name: str, origin: str) -> Any:
+        if self.a11y_ref_lookup is not None:
+            return self.a11y_ref_lookup(tab=tab, target=target, role=role, name=name, origin=origin)
+        if self.element_store is not None and hasattr(self.element_store, "search"):
+            query = name or target
+            hits = self.element_store.search(query, app_origin=origin, limit=1)
+            if hits:
+                return {"hit": hits[0].record.element_key, "confidence": hits[0].confidence}
+        return None
+
+    def _try_cdp_invoke(
+        self,
+        tab: str,
+        target: str,
+        role: str,
+        name: str,
+        origin: str,
+        a11y_hit: Any,
+    ) -> Any:
+        if self.cdp_invoker is not None:
+            return self.cdp_invoker(
+                tab=tab,
+                target=target,
+                role=role,
+                name=name,
+                origin=origin,
+                a11y_hit=a11y_hit,
+            )
+        if self.cdp_manager is not None and hasattr(self.cdp_manager, "invoke"):
+            return self.cdp_manager.invoke(tab, target, origin=origin)
+        return None
+
+    def _try_uia_invoke(self, tab: str, target: str, role: str, name: str, origin: str) -> Any:
+        if self.uia_invoker is not None:
+            return self.uia_invoker(tab=tab, target=target, role=role, name=name, origin=origin)
+        if self.native_bridge is not None and hasattr(self.native_bridge, "invoke"):
+            return self.native_bridge.invoke(tab=tab, target=target, origin=origin)
+        return None
+
+    def _try_vision_fallback(
+        self,
+        tab: str,
+        target: str,
+        role: str,
+        name: str,
+        origin: str,
+        reason: str,
+    ) -> tuple[Any, int]:
+        if self.vision_fallback is not None:
+            result = self.vision_fallback(
+                tab=tab,
+                target=target,
+                role=role,
+                name=name,
+                origin=origin,
+                reason=reason,
+            )
+            if isinstance(result, dict):
+                tokens = int(result.get("vlm_tokens_used", 0))
+                return result, tokens
+            return result, 0
+        if self.vision_pyramid is not None and hasattr(self.vision_pyramid, "search"):
+            return {"source": "vision_pyramid", "reason": reason}, 0
+        if self.modality_router is not None and hasattr(self.modality_router, "route"):
+            return {"source": "modality_router", "reason": reason}, 0
+        return None, 0
+
+    def dispatch(
+        self,
+        *,
+        tab: str,
+        target: str,
+        origin: str = "http://127.0.0.1",
+        force_vision: bool = False,
+        occluded: bool = False,
+        canvas: bool = False,
+        unlabelled: bool = False,
+    ) -> DispatchReceipt:
+        """Dispatch a UI action through A11y -> CDP -> UIA -> Jev dirty-tile fallback."""
+        start_ns = time.perf_counter_ns()
+        role, name = parse_target(target)
+        errors: list[str] = []
+        focus_theft_events = 0
+
+        bypass_reason: str | None = None
+        if force_vision:
+            bypass_reason = "force_vision"
+        elif occluded:
+            bypass_reason = "occluded"
+        elif canvas:
+            bypass_reason = "canvas"
+        elif unlabelled:
+            bypass_reason = "unlabelled"
+
+        if bypass_reason is None:
+            # 1. a11y_ref lookup
+            a11y_hit: Any = None
+            try:
+                a11y_hit = self._try_a11y_ref(tab, target, role, name, origin)
+            except Exception as exc:
+                errors.append(f"a11y_ref: {exc}")
+
+            # 2. cdp_invoke
+            try:
+                cdp_res = self._try_cdp_invoke(tab, target, role, name, origin, a11y_hit)
+                focus_theft_events += _extract_focus_theft_events(cdp_res)
+                if _is_route_success(cdp_res):
+                    details: dict[str, Any] = {"role": role, "name": name, "origin": origin}
+                    if a11y_hit is not None:
+                        details["a11y_ref"] = a11y_hit
+                    if isinstance(cdp_res, dict):
+                        details.update(cdp_res)
+                    return self._make_receipt(
+                        tab=tab,
+                        target=target,
+                        route_taken="cdp_invoke",
+                        start_ns=start_ns,
+                        ok=True,
+                        fallback_used=False,
+                        vlm_tokens_used=0,
+                        focus_theft_events=focus_theft_events,
+                        details=details,
+                    )
+                if isinstance(cdp_res, dict) and cdp_res.get("ok") is False:
+                    errors.append(f"cdp_invoke: {cdp_res.get('error') or 'returned ok=false'}")
+            except Exception as exc:
+                errors.append(f"cdp_invoke: {exc}")
+
+            # 3. uia_invoke
+            try:
+                uia_res = self._try_uia_invoke(tab, target, role, name, origin)
+                focus_theft_events += _extract_focus_theft_events(uia_res)
+                if _is_route_success(uia_res):
+                    details = {"role": role, "name": name, "origin": origin}
+                    if isinstance(uia_res, dict):
+                        details.update(uia_res)
+                    return self._make_receipt(
+                        tab=tab,
+                        target=target,
+                        route_taken="uia_invoke",
+                        start_ns=start_ns,
+                        ok=True,
+                        fallback_used=False,
+                        vlm_tokens_used=0,
+                        focus_theft_events=focus_theft_events,
+                        details=details,
+                    )
+                if isinstance(uia_res, dict) and uia_res.get("ok") is False:
+                    errors.append(f"uia_invoke: {uia_res.get('error') or 'returned ok=false'}")
+            except Exception as exc:
+                errors.append(f"uia_invoke: {exc}")
+
+            fallback_reason = "semantic_miss"
+        else:
+            fallback_reason = bypass_reason
+
+        # 4. jev_dirty_tile_fallback
+        try:
+            vis_res, tokens_used = self._try_vision_fallback(
+                tab, target, role, name, origin, fallback_reason
+            )
+            focus_theft_events += _extract_focus_theft_events(vis_res)
+            if _is_route_success(vis_res):
+                details = {
+                    "role": role,
+                    "name": name,
+                    "origin": origin,
+                    "reason": fallback_reason,
+                }
+                if isinstance(vis_res, dict):
+                    details.update(vis_res)
+                return self._make_receipt(
+                    tab=tab,
+                    target=target,
+                    route_taken="jev_dirty_tile_fallback",
+                    start_ns=start_ns,
+                    ok=True,
+                    fallback_used=True,
+                    vlm_tokens_used=tokens_used,
+                    focus_theft_events=focus_theft_events,
+                    details=details,
+                )
+            if isinstance(vis_res, dict) and vis_res.get("ok") is False:
+                errors.append(
+                    f"jev_dirty_tile_fallback: {vis_res.get('error') or 'returned ok=false'}"
+                )
+        except Exception as exc:
+            errors.append(f"jev_dirty_tile_fallback: {exc}")
+
+        return self._make_receipt(
+            tab=tab,
+            target=target,
+            route_taken="jev_dirty_tile_fallback",
+            start_ns=start_ns,
+            ok=False,
+            fallback_used=True,
+            vlm_tokens_used=0,
+            focus_theft_events=focus_theft_events,
+            error="; ".join(errors) if errors else f"no route matched target {target!r} ({fallback_reason})",
+            details={"role": role, "name": name, "origin": origin, "reason": fallback_reason},
+        )
+
+
+def load_fixture_dispatcher(fixture_path: Path) -> tuple[HybridDispatcher, dict[str, Any]]:
+    """Build a :class:`HybridDispatcher` backed by an offline JSON fixture."""
+    data = json.loads(Path(fixture_path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Fixture JSON must be an object.")
+
+    a11y_map = data.get("a11y_refs") if isinstance(data.get("a11y_refs"), dict) else {}
+    cdp_map = data.get("cdp_targets") if isinstance(data.get("cdp_targets"), dict) else {}
+    uia_map = data.get("uia_targets") if isinstance(data.get("uia_targets"), dict) else {}
+    vision_map = data.get("vision_targets") if isinstance(data.get("vision_targets"), dict) else {}
+    baseline = int(data.get("vlm_baseline_tokens", DEFAULT_VISION_BASELINE_TOKENS))
+
+    def _lookup_a11y(*, tab: str, target: str, **_: Any) -> Any:
+        return a11y_map.get(f"{tab}:{target}") or a11y_map.get(target)
+
+    def _invoke_cdp(*, tab: str, target: str, **_: Any) -> Any:
+        return cdp_map.get(f"{tab}:{target}") or cdp_map.get(target)
+
+    def _invoke_uia(*, tab: str, target: str, **_: Any) -> Any:
+        return uia_map.get(f"{tab}:{target}") or uia_map.get(target)
+
+    def _fallback_vision(*, tab: str, target: str, reason: str, **_: Any) -> Any:
+        entry = vision_map.get(f"{tab}:{target}") or vision_map.get(target) or vision_map.get("*")
+        if isinstance(entry, dict):
+            return {"reason": reason, **entry}
+        return entry
+
+    dispatcher = HybridDispatcher(
+        a11y_ref_lookup=_lookup_a11y,
+        cdp_invoker=_invoke_cdp,
+        uia_invoker=_invoke_uia,
+        vision_fallback=_fallback_vision,
+        vision_baseline_tokens=baseline,
+    )
+    return dispatcher, data

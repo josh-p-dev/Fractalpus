@@ -307,7 +307,7 @@ def _call_jev_live(
     title: str,
     snippet: str,
     jev_fn: Callable[..., Any] | None,
-) -> tuple[str, float]:
+) -> tuple[str, float, bool]:
     questions = [
         jev_gates.choice_question(
             "category",
@@ -337,6 +337,14 @@ def _call_jev_live(
             raise RuntimeError("jev_adapter.evaluate is unavailable")
         raw_response = evaluate(payload, questions)
 
+    decision_cache_hit = False
+    if hasattr(raw_response, "answer") and hasattr(raw_response, "status"):
+        status = getattr(raw_response, "status")
+        if status != "ok":
+            raise ValueError(f"Jev decision status is {status!r}")
+        decision_cache_hit = bool(getattr(raw_response, "cache_hit", False))
+        raw_response = getattr(raw_response, "answer")
+
     if not isinstance(raw_response, Mapping):
         raise ValueError("Invalid Jev response envelope")
     answers = jev_gates._extract_answer_map(raw_response)
@@ -345,7 +353,13 @@ def _call_jev_live(
 
     category = _extract_choice(answers.get("category"))
     score = _extract_score(answers.get("relevance_score"))
-    return category, score
+    meta = raw_response.get("meta")
+    cache_hit = bool(
+        decision_cache_hit
+        or raw_response.get("cache_hit", False)
+        or (isinstance(meta, Mapping) and meta.get("cache_hit", False))
+    )
+    return category, score, cache_hit
 
 
 def classify_capsule(
@@ -359,10 +373,11 @@ def classify_capsule(
     norm = _normalize_capsule(capsule)
     snippet = _make_snippet(norm["text"], query)
     jev_mode = "fallback"
+    cache_hit = False
 
     if live:
         try:
-            category, score = _call_jev_live(
+            category, score, cache_hit = _call_jev_live(
                 query=query,
                 url=norm["url"],
                 title=norm["title"],
@@ -378,6 +393,7 @@ def classify_capsule(
                 query=query,
             )
             jev_mode = "fallback"
+            cache_hit = False
     else:
         category, score = _offline_classify(
             title=norm["title"],
@@ -395,7 +411,7 @@ def classify_capsule(
         "raw_chars": norm["raw_chars"],
         "capsule_chars": len(snippet),
         "jev_mode": jev_mode,
-        "cache_hit": False,
+        "cache_hit": cache_hit,
     }
 
 

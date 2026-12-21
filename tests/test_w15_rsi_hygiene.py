@@ -164,7 +164,9 @@ def test_l2_sniper_payload_role_exempt_and_explicit_false_override_blocked(tmp_p
     # Payload role="sniper" (case-insensitive) exempts without card
     art_ok = tmp_path / "art_payload_role"
     for i in range(9):
-        res = guard.handle_payload(_cmd_payload(repo, art_ok, "L2", f"echo {i}", role="Sniper"))
+        res = guard.handle_payload(
+            _cmd_payload(repo, art_ok, "L2", f'python -c "pass" # {i}', role="Sniper")
+        )
         assert res.get("decision") == "allow"
 
     # Explicit sniper=False overrides role="sniper" in card
@@ -172,11 +174,11 @@ def test_l2_sniper_payload_role_exempt_and_explicit_false_override_blocked(tmp_p
     _write_shift_card(art_override, {"level": "L2", "role": "sniper", "sniper": True})
     for i in range(7):
         res = guard.handle_payload(
-            _cmd_payload(repo, art_override, "L2", f"echo {i}", sniper=False)
+            _cmd_payload(repo, art_override, "L2", f'python -c "pass" # {i}', sniper=False)
         )
         assert res.get("decision") == "allow"
     blocked = guard.handle_payload(
-        _cmd_payload(repo, art_override, "L2", "echo 7", sniper=False)
+        _cmd_payload(repo, art_override, "L2", 'python -c "pass" # 7', sniper=False)
     )
     assert blocked.get("decision") == "deny"
     assert "non-exempt shell commands" in blocked["reason"]
@@ -212,12 +214,12 @@ def test_bus_control_cmds_exempt_at_l0_and_l1(tmp_path: Path, cmd: str) -> None:
         res = guard.handle_payload(_cmd_payload(repo, art_l1, "L1", cmd))
         assert res.get("decision") == "allow", f"L1 blocked exempt cmd {cmd!r}: {res}"
 
-    # At L0, `bus retire` is intentionally redirected to chief_of_staff by the
-    # L0 ops-surface guard (test_l0_ops_guard.py); other bus control commands
-    # remain directly allowed at L0.
+    # At L0, bare `bus retire` is redirected to chief_of_staff by the L0
+    # ops-surface guard (test_l0_ops_guard.py); `bus retire --archive` and
+    # other bus control commands remain directly allowed at L0 (#1299).
     art_l0 = tmp_path / "art_l0"
     res_l0 = guard.handle_payload(_cmd_payload(repo, art_l0, "L0", cmd))
-    if "bus retire" in cmd:
+    if "bus retire" in cmd and "--archive" not in cmd:
         assert res_l0.get("decision") is None
         assert "L0-OPS GUARD" in res_l0["injectSteps"][0]["systemMessage"]["systemMessage"]
     else:

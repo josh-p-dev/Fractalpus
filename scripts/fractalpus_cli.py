@@ -772,7 +772,7 @@ def _detect_repo_slug(repo_dir: Path) -> str:
                 return f"{parts[-2]}/{parts[-1]}"
     except Exception:
         pass
-    return f"owner/{repo_dir.name}"
+    return ""
 
 
 def _list_presets(plugin_root: Path) -> list[Path]:
@@ -1480,6 +1480,14 @@ def cmd_init(args: argparse.Namespace) -> int:
         bm_sec.setdefault("child_only_unban_substrings", [])
         bm_sec.setdefault("allow_overrides", [])
         cfg["banned_models"] = bm_sec
+        schema_ref = cfg.get("$schema")
+        if (
+            isinstance(schema_ref, str)
+            and schema_ref.strip()
+            and not schema_ref.startswith(("http://", "https://"))
+            and not (cfg_target.parent / schema_ref).is_file()
+        ):
+            cfg.pop("$schema", None)
         _atomic_write_json(cfg_target, cfg)
         print(f"wrote {cfg_target}")
     else:
@@ -1513,6 +1521,12 @@ def cmd_init(args: argparse.Namespace) -> int:
     models = _get_models_dict(cfg)
     now_iso = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     repo_slug = explicit_gh_repo or _detect_repo_slug(repo_dir)
+    if not repo_slug:
+        print(
+            "warning: no git remote configured; leaving MISSION.json repo empty "
+            "(pass --github-repo or set github.repo in .ops/fractalpus.json)",
+            file=sys.stderr,
+        )
 
     tmpl_vars = {
         "PROJECT_NAME": project_name,
@@ -3055,11 +3069,52 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             return 1
 
     if getattr(args, "latest", False):
+        installed_version = get_plugin_version(find_plugin_root().resolve())
         try:
             release = _fetch_latest_github_release()
             latest_tag = str(release.get("tag_name") or "").strip()
             if not latest_tag:
                 raise RuntimeError("GitHub latest release response missing tag_name")
+            installed_ver = _parse_semver_tuple(installed_version)
+            latest_ver = _parse_semver_tuple(latest_tag)
+            if installed_ver and latest_ver and latest_ver < installed_ver:
+                if not getattr(args, "allow_downgrade", False):
+                    msg = (
+                        f"refusing to downgrade from installed {installed_version} to {latest_tag} "
+                        "(pass --allow-downgrade to override)"
+                    )
+                    if getattr(args, "json", False):
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": False,
+                                    "error": msg,
+                                    "installed_version": installed_version,
+                                    "latest_release": latest_tag,
+                                    "downgrade_refused": True,
+                                },
+                                indent=2,
+                            )
+                        )
+                    else:
+                        print(f"error: {msg}", file=sys.stderr)
+                    return 1
+            elif installed_ver and latest_ver and latest_ver == installed_ver:
+                if getattr(args, "json", False):
+                    print(
+                        json.dumps(
+                            {
+                                "ok": True,
+                                "up_to_date": True,
+                                "installed_version": installed_version,
+                                "latest_release": latest_tag,
+                            },
+                            indent=2,
+                        )
+                    )
+                else:
+                    print(f"already up to date (installed={installed_version} latest={latest_tag})")
+                return 0
             args.ref = latest_tag
             args.from_github = True
         except Exception as exc:
@@ -6152,6 +6207,107 @@ def cmd_cul_pool(args: argparse.Namespace) -> int:
     return 0 if bool(result.get("ok")) else 1
 
 
+def cmd_cul_dispatch(args: argparse.Namespace) -> int:
+    ctx = _cul_load_context(args)
+    as_json = bool(ctx.get("as_json", False))
+    try:
+        from fractalpus.cul.element_store import ElementStore
+        from fractalpus.cul.hybrid_dispatch import HybridDispatcher, load_fixture_dispatcher
+    except Exception as exc:
+        return _cul_emit_error("dispatch", exc, as_json)
+
+    store = None
+    try:
+        if args.fixture:
+            dispatcher, _fixture = load_fixture_dispatcher(Path(str(args.fixture)))
+        else:
+            from fractalpus.cul.cdp_channel import CDPChannelManager
+            from fractalpus.cul.native_bridge import NativeBridge
+
+            store = ElementStore(args.db) if args.db else None
+            # Neither CDPChannelManager nor NativeBridge ships an unconfigured
+            # default transport; only pass them when explicitly constructed with
+            # an active invoke backend. Otherwise dispatch() fails loudly with
+            # ok=False and vlm_token_reduction_pct=0.0 (exit code 1).
+            cdp_manager = None
+            native_bridge = None
+            dispatcher = HybridDispatcher(
+                element_store=store,
+                cdp_manager=cdp_manager,
+                native_bridge=native_bridge,
+            )
+            if cdp_manager is None and native_bridge is None:
+                raise RuntimeError(
+                    f"no live CUL action backend configured for {CDPChannelManager.__name__} or {NativeBridge.__name__}; pass --fixture for offline dispatch"
+                )
+
+        receipt = dispatcher.dispatch(
+            tab=str(args.tab),
+            target=str(args.target),
+            origin=str(args.origin),
+            force_vision=bool(args.force_vision),
+            occluded=bool(args.occluded),
+            canvas=bool(args.canvas),
+            unlabelled=bool(args.unlabelled),
+        )
+    except Exception as exc:
+        return _cul_emit_error("dispatch", exc, as_json)
+    finally:
+        if store is not None:
+            store.close()
+
+    payload = receipt.to_dict()
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(
+            f"dispatch tab={receipt.tab} target={receipt.target} "
+            f"route={receipt.route_taken} ok={receipt.ok} "
+            f"focus_theft={receipt.focus_theft_events} "
+            f"vlm_reduction_pct={receipt.vlm_token_reduction_pct}"
+        )
+    return 0 if receipt.ok else 1
+
+
+def cmd_cul_hunt(args: argparse.Namespace) -> int:
+    ctx = _cul_load_context(args)
+    as_json = bool(ctx.get("as_json", False))
+    try:
+        from fractalpus.cul.visual_hunt import run_visual_hunt
+    except Exception as exc:
+        return _cul_emit_error("hunt", exc, as_json)
+
+    try:
+        source_html: str | None = None
+        if args.fixture:
+            source_html = Path(str(args.fixture)).read_text(encoding="utf-8")
+        receipt = run_visual_hunt(
+            url=str(args.url or ""),
+            out_dir=Path(str(args.out)),
+            verify_locked=bool(args.verify_locked),
+            golden_paths=list(args.golden or ()),
+            source_html=source_html,
+            kill_switch_path=ctx.get("kill_switch_path"),
+            attempted_mutations=list(args.test_mutation or ()),
+        )
+    except Exception as exc:
+        return _cul_emit_error("hunt", exc, as_json)
+
+    payload = receipt.to_dict()
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(
+            f"hunt url={receipt.url or 'fixture'} verdict={receipt.verdict} "
+            f"defects={receipt.defects_total} auto_fixed={receipt.auto_fixed_count} "
+            f"precision={receipt.precision_estimate} "
+            f"anti_cheat_ok={receipt.anti_cheat_ok} "
+            f"blocked={receipt.blocked_mutations_count} "
+            f"unblocked={receipt.unblocked_mutations_count}"
+        )
+    return 0 if receipt.verdict == "PASS" else 1
+
+
 def cmd_dogfood_run(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     repo_root = (
@@ -6989,7 +7145,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_upgrade.add_argument(
         "--latest",
         action="store_true",
-        help="Resolve the latest GitHub Release tag dynamically and upgrade to it.",
+        help="Resolve the latest GitHub Release tag dynamically and upgrade to it (refuses silent downgrades unless --allow-downgrade is passed).",
+    )
+    p_upgrade.add_argument(
+        "--allow-downgrade",
+        action="store_true",
+        help="Allow `upgrade --latest` to install a release older than the currently installed version.",
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
     p_upgrade.set_defaults(func=cmd_upgrade)
@@ -7211,6 +7372,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_cul_pool.add_argument("--tasks", required=True, help="JSON array string or path to a JSON file of task objects.")
     p_cul_pool.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
     p_cul_pool.set_defaults(func=cmd_cul_pool)
+
+    p_cul_dispatch = cul_sub.add_parser(
+        "dispatch",
+        help="Dispatch a UI action via hybrid A11y -> CDP -> UIA -> Jev dirty-tile fallback.",
+    )
+    _add_cul_common_args(p_cul_dispatch, suppress_defaults=True)
+    p_cul_dispatch.add_argument("--tab", required=True, help="Target tab identifier.")
+    p_cul_dispatch.add_argument("--target", required=True, help="Target selector (e.g. role:name).")
+    p_cul_dispatch.add_argument("--origin", default="http://127.0.0.1", help="Allowed origin URL.")
+    p_cul_dispatch.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
+    p_cul_dispatch.add_argument("--fixture", default=None, help="Optional offline JSON fixture path.")
+    p_cul_dispatch.add_argument("--force-vision", action="store_true", help="Force Jev dirty-tile vision fallback.")
+    p_cul_dispatch.add_argument("--occluded", action="store_true", help="Signal that the target is occluded.")
+    p_cul_dispatch.add_argument("--canvas", action="store_true", help="Signal that the target is inside a canvas.")
+    p_cul_dispatch.add_argument("--unlabelled", action="store_true", help="Signal that the target is unlabelled.")
+    p_cul_dispatch.set_defaults(func=cmd_cul_dispatch)
+
+    p_cul_hunt = cul_sub.add_parser(
+        "hunt",
+        help="Closed-loop visual bug-hunt with anti-cheat golden-baseline firewall (S5).",
+    )
+    _add_cul_common_args(p_cul_hunt, suppress_defaults=True)
+    p_cul_hunt.add_argument("--url", default="", help="Loopback target URL (e.g. http://127.0.0.1:8080).")
+    p_cul_hunt.add_argument("--out", required=True, help="Output directory for defects JSON, PNGs, and receipts.")
+    p_cul_hunt.add_argument(
+        "--verify-locked",
+        dest="verify_locked",
+        action="store_true",
+        help="Lock golden baselines/tests via eval_firewall SHA-256 manifest.",
+    )
+    p_cul_hunt.add_argument(
+        "--golden",
+        action="append",
+        default=[],
+        help="Path (file or directory) to pin and lock as golden baseline/test.",
+    )
+    p_cul_hunt.add_argument("--fixture", default=None, help="Optional offline HTML fixture path.")
+    p_cul_hunt.add_argument(
+        "--test-mutation",
+        dest="test_mutation",
+        action="append",
+        default=[],
+        help="Optional candidate mutation path to verify firewall blocking.",
+    )
+    p_cul_hunt.set_defaults(func=cmd_cul_hunt)
 
     p_cul_cockpit_qa = cul_sub.add_parser(
         "cockpit-qa",

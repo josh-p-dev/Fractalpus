@@ -1,0 +1,331 @@
+"""Unit, integration, benchmark, and CLI smoke tests for hybrid CUL-UIA-CDP dispatch."""
+
+from __future__ import annotations
+
+import json
+import os
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from fractalpus.cul.element_store import ElementStore
+from fractalpus.cul.hybrid_dispatch import (
+    DEFAULT_VISION_BASELINE_TOKENS,
+    DispatchReceipt,
+    HybridDispatcher,
+    load_fixture_dispatcher,
+    parse_target,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+REQUIRED_RECEIPT_KEYS = {
+    "tab",
+    "target",
+    "route_taken",
+    "focus_theft_events",
+    "latency_ms",
+    "vlm_tokens_used",
+    "vlm_baseline_tokens",
+    "vlm_token_reduction_pct",
+    "fallback_used",
+    "ok",
+    "error",
+    "details",
+}
+
+
+class TestParseTarget:
+    def test_role_and_name(self) -> None:
+        assert parse_target("button:Submit") == ("button", "Submit")
+
+    def test_name_only(self) -> None:
+        assert parse_target("Submit") == ("", "Submit")
+
+    def test_strips_whitespace_and_splits_on_first_colon(self) -> None:
+        assert parse_target("  textbox: User: Email  ") == ("textbox", "User: Email")
+
+    def test_empty_string(self) -> None:
+        assert parse_target("") == ("", "")
+
+
+class TestHybridDispatcherRoutes:
+    def test_a11y_ref_via_element_store_enriches_cdp_invoke(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "elements.db"
+        store = ElementStore(db_path)
+        try:
+            store.upsert(
+                app_origin="http://127.0.0.1",
+                route_pattern="/form",
+                element_key="btn_submit",
+                role_tag="button",
+                attrs="type=submit",
+                visible_text="Submit",
+                bbox={"x": 10, "y": 20, "w": 80, "h": 30},
+                viewport_hash="vp1",
+                locator={"css": "button#submit"},
+            )
+            cdp_calls: list[dict[str, object]] = []
+
+            def _cdp_invoker(**kwargs: object) -> dict[str, object]:
+                cdp_calls.append(dict(kwargs))
+                return {"invoked": True}
+
+            dispatcher = HybridDispatcher(element_store=store, cdp_invoker=_cdp_invoker)
+            receipt = dispatcher.dispatch(tab="tab-1", target="button:Submit")
+
+            assert isinstance(receipt, DispatchReceipt)
+            assert receipt.ok is True
+            assert receipt.route_taken == "cdp_invoke"
+            assert receipt.focus_theft_events == 0
+            assert receipt.vlm_tokens_used == 0
+            assert receipt.vlm_token_reduction_pct == 100.0
+            assert receipt.fallback_used is False
+            assert receipt.details["a11y_ref"]["hit"] == "btn_submit"
+            assert len(cdp_calls) == 1
+            assert cdp_calls[0]["a11y_hit"] is not None
+        finally:
+            store.close()
+
+    def test_cdp_invoke_via_mock_manager(self) -> None:
+        cdp_manager = MagicMock()
+        cdp_manager.invoke.return_value = {"status": "clicked", "node_id": 42}
+
+        dispatcher = HybridDispatcher(cdp_manager=cdp_manager)
+        receipt = dispatcher.dispatch(tab="tab-cdp", target="button:Save")
+
+        assert receipt.ok is True
+        assert receipt.route_taken == "cdp_invoke"
+        assert receipt.focus_theft_events == 0
+        assert receipt.vlm_tokens_used == 0
+        assert receipt.vlm_token_reduction_pct == 100.0
+        assert receipt.fallback_used is False
+        assert receipt.details["status"] == "clicked"
+        cdp_manager.invoke.assert_called_once_with("tab-cdp", "button:Save", origin="http://127.0.0.1")
+
+    def test_uia_invoke_via_mock_native_bridge(self) -> None:
+        native_bridge = MagicMock()
+        native_bridge.invoke.return_value = {"hwnd": 1001, "pattern": "InvokePattern"}
+
+        dispatcher = HybridDispatcher(native_bridge=native_bridge)
+        receipt = dispatcher.dispatch(tab="tab-uia", target="button:Confirm")
+
+        assert receipt.ok is True
+        assert receipt.route_taken == "uia_invoke"
+        assert receipt.focus_theft_events == 0
+        assert receipt.vlm_tokens_used == 0
+        assert receipt.vlm_token_reduction_pct == 100.0
+        assert receipt.fallback_used is False
+        assert receipt.details["pattern"] == "InvokePattern"
+        native_bridge.invoke.assert_called_once_with(
+            tab="tab-uia", target="button:Confirm", origin="http://127.0.0.1"
+        )
+
+    @pytest.mark.parametrize("flag", ["occluded", "canvas", "unlabelled", "force_vision"])
+    def test_vision_fallback_bypasses_semantic_routes(self, flag: str) -> None:
+        cdp_invoker = MagicMock(return_value={"invoked": True})
+        uia_invoker = MagicMock(return_value={"invoked": True})
+        vision_fallback = MagicMock(return_value={"tile": "dirty-0", "vlm_tokens_used": 240})
+
+        dispatcher = HybridDispatcher(
+            cdp_invoker=cdp_invoker,
+            uia_invoker=uia_invoker,
+            vision_fallback=vision_fallback,
+            vision_baseline_tokens=DEFAULT_VISION_BASELINE_TOKENS,
+        )
+        receipt = dispatcher.dispatch(tab="tab-vis", target="canvas:Chart", **{flag: True})
+
+        assert receipt.ok is True
+        assert receipt.route_taken == "jev_dirty_tile_fallback"
+        assert receipt.fallback_used is True
+        assert receipt.focus_theft_events == 0
+        assert receipt.vlm_tokens_used == 240
+        assert receipt.vlm_token_reduction_pct >= 70.0
+        assert receipt.details["reason"] == flag
+        cdp_invoker.assert_not_called()
+        uia_invoker.assert_not_called()
+        vision_fallback.assert_called_once()
+
+    def test_semantic_miss_falls_back_to_vision(self) -> None:
+        dispatcher = HybridDispatcher(
+            cdp_invoker=lambda **_: None,
+            uia_invoker=lambda **_: False,
+            vision_fallback=lambda **_: {"tile": "dirty-1", "vlm_tokens_used": 180},
+        )
+        receipt = dispatcher.dispatch(tab="tab-1", target="button:Missing")
+
+        assert receipt.ok is True
+        assert receipt.route_taken == "jev_dirty_tile_fallback"
+        assert receipt.fallback_used is True
+        assert receipt.details["reason"] == "semantic_miss"
+        assert receipt.vlm_token_reduction_pct >= 70.0
+
+    def test_all_routes_fail_returns_ok_false_with_error(self) -> None:
+        def _boom(**_: object) -> None:
+            raise RuntimeError("boom")
+
+        dispatcher = HybridDispatcher(
+            cdp_invoker=_boom,
+            uia_invoker=lambda **_: None,
+            vision_fallback=lambda **_: None,
+        )
+        receipt = dispatcher.dispatch(tab="tab-1", target="button:Ghost")
+
+        assert receipt.ok is False
+        assert receipt.route_taken == "jev_dirty_tile_fallback"
+        assert receipt.fallback_used is True
+        assert receipt.vlm_token_reduction_pct == 0.0
+        assert receipt.error is not None
+        assert len(receipt.error) > 0
+        assert "cdp_invoke" in receipt.error
+
+    def test_no_backend_fails_with_zero_token_savings(self) -> None:
+        dispatcher = HybridDispatcher()
+        receipt = dispatcher.dispatch(tab="tab-1", target="button:Submit")
+
+        assert receipt.ok is False
+        assert receipt.vlm_token_reduction_pct == 0.0
+        assert receipt.to_dict()["vlm_token_reduction_pct"] == 0.0
+        assert receipt.error is not None
+
+    def test_backend_returning_ok_false_is_not_reported_as_success(self) -> None:
+        dispatcher = HybridDispatcher(
+            cdp_invoker=lambda **_: {"ok": False, "error": "cdp rejected"},
+            uia_invoker=lambda **_: {"ok": False, "error": "uia rejected"},
+            vision_fallback=lambda **_: {"ok": False, "error": "vision rejected"},
+        )
+        receipt = dispatcher.dispatch(tab="tab-1", target="button:Submit")
+
+        assert receipt.ok is False
+        assert receipt.vlm_token_reduction_pct == 0.0
+        assert receipt.error is not None
+        assert "cdp rejected" in receipt.error
+        assert "uia rejected" in receipt.error
+        assert "vision rejected" in receipt.error
+
+    def test_focus_theft_events_serialized_accurately(self) -> None:
+        dispatcher = HybridDispatcher(
+            cdp_invoker=lambda **_: {"ok": True, "focus_theft_events": 3},
+        )
+        receipt = dispatcher.dispatch(tab="tab-1", target="button:Submit")
+
+        assert receipt.ok is True
+        assert receipt.focus_theft_events == 3
+        assert receipt.to_dict()["focus_theft_events"] == 3
+
+
+class TestHybridDispatchBenchmarkAndFixture:
+    def test_ten_step_mixed_flow_meets_slo(self) -> None:
+        dispatcher = HybridDispatcher(
+            cdp_invoker=lambda *, target, **_: {"ok": True} if target.startswith("cdp:") else None,
+            uia_invoker=lambda *, target, **_: {"ok": True} if target.startswith("uia:") else None,
+            vision_fallback=lambda **_: {"vlm_tokens_used": 240},
+            vision_baseline_tokens=1200,
+        )
+        steps = [
+            ("cdp:Save", {}),
+            ("cdp:Next", {}),
+            ("cdp:Apply", {}),
+            ("cdp:Close", {}),
+            ("uia:OK", {}),
+            ("uia:Cancel", {}),
+            ("uia:Menu", {}),
+            ("uia:Tab", {}),
+            ("canvas:Plot", {"canvas": True}),
+            ("icon:Unnamed", {"unlabelled": True}),
+        ]
+        receipts = [dispatcher.dispatch(tab="tab-bench", target=t, **kw) for t, kw in steps]
+
+        assert len(receipts) == 10
+        assert all(r.ok for r in receipts)
+        assert sum(r.focus_theft_events for r in receipts) == 0
+
+        semantic = [r for r in receipts if not r.fallback_used]
+        assert len(semantic) == 8
+        p50_semantic_ms = statistics.median(r.latency_ms for r in semantic)
+        assert p50_semantic_ms <= 150.0
+
+        total_used = sum(r.vlm_tokens_used for r in receipts)
+        total_baseline = sum(r.vlm_baseline_tokens for r in receipts)
+        reduction_pct = (1.0 - total_used / total_baseline) * 100.0
+        assert reduction_pct >= 70.0
+
+    def test_load_fixture_dispatcher(self, tmp_path: Path) -> None:
+        fixture = tmp_path / "fixture.json"
+        fixture.write_text(
+            json.dumps(
+                {
+                    "a11y_refs": {"tab-1:button:Save": {"ref": "e1"}},
+                    "cdp_targets": {"tab-1:button:Save": {"clicked": True}},
+                    "uia_targets": {"button:Native": {"invoked": True}},
+                    "vision_targets": {"*": {"vlm_tokens_used": 200}},
+                    "vlm_baseline_tokens": 1000,
+                }
+            ),
+            encoding="utf-8",
+        )
+        dispatcher, data = load_fixture_dispatcher(fixture)
+        assert data["vlm_baseline_tokens"] == 1000
+
+        r_cdp = dispatcher.dispatch(tab="tab-1", target="button:Save")
+        assert r_cdp.ok is True
+        assert r_cdp.route_taken == "cdp_invoke"
+        assert r_cdp.details["a11y_ref"] == {"ref": "e1"}
+
+        r_uia = dispatcher.dispatch(tab="tab-1", target="button:Native")
+        assert r_uia.ok is True
+        assert r_uia.route_taken == "uia_invoke"
+
+        r_vis = dispatcher.dispatch(tab="tab-1", target="canvas:X", canvas=True)
+        assert r_vis.ok is True
+        assert r_vis.route_taken == "jev_dirty_tile_fallback"
+        assert r_vis.vlm_token_reduction_pct == 80.0
+
+
+class TestCulDispatchCliSmoke:
+    def test_cli_dispatch_fixture_json(self, tmp_path: Path) -> None:
+        fixture = tmp_path / "cli_fixture.json"
+        fixture.write_text(
+            json.dumps(
+                {
+                    "a11y_refs": {"tab-1:button:Save": {"ref": "e10"}},
+                    "cdp_targets": {"tab-1:button:Save": {"clicked": True}},
+                    "vlm_baseline_tokens": 1200,
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "scripts/fractalpus_cli.py",
+                "cul",
+                "dispatch",
+                "--tab",
+                "tab-1",
+                "--target",
+                "button:Save",
+                "--fixture",
+                str(fixture),
+                "--json",
+            ],
+            cwd=str(REPO_ROOT),
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+        payload = json.loads(proc.stdout)
+        assert REQUIRED_RECEIPT_KEYS.issubset(payload.keys())
+        assert payload["ok"] is True
+        assert payload["tab"] == "tab-1"
+        assert payload["target"] == "button:Save"
+        assert payload["route_taken"] == "cdp_invoke"
+        assert payload["focus_theft_events"] == 0
+        assert payload["vlm_tokens_used"] == 0
+        assert payload["vlm_token_reduction_pct"] == 100.0

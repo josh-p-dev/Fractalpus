@@ -4730,10 +4730,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
     repo_root_arg = str(getattr(args, "repo_root", "") or "")
     archive_flag = bool(getattr(args, "archive", True))
     raw_recursive = getattr(args, "recursive", None)
-    if raw_recursive is None:
-        recursive_flag = False if all_completed_flag else True
-    else:
-        recursive_flag = bool(raw_recursive)
+    recursive_flag = True if raw_recursive is None else bool(raw_recursive)
     prefix_arg = args.prefix or "[SHIFT-ENDED]"
     dry_run_flag = bool(getattr(args, "dry_run", False))
 

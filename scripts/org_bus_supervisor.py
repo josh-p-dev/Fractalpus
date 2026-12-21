@@ -3486,6 +3486,76 @@ def retire_conversation_tree(
             "skipped_shift_successors": [str(root_cid).strip()],
         }
 
+    skipped_sorted: list[str] = []
+    descendants_retired: list[dict[str, Any]] = []
+    descendants_skipped_404: list[str] = []
+    descendant_errors: list[dict[str, Any]] = []
+
+    if recursive:
+        skipped_shift_successors: list[str] = []
+        desc_cids = discover_descendant_cids(
+            root_cid,
+            shifts_dir=shifts_dir,
+            repo_root=repo_root,
+            manifest_path=manifest_path,
+            manifest=manifest,
+            resolve_shifts_dir_fn=resolve_shifts_dir_fn,
+            skipped_out=skipped_shift_successors,
+            exclude_cids=excluded_set,
+        )
+        skipped_sorted = sorted(set(skipped_shift_successors))
+        target_desc_cids = [cid for cid in desc_cids if cid not in excluded_set]
+
+        def _retire_one_desc(desc_cid: str) -> tuple[str, Any]:
+            try:
+                d_rec = _retire_conversation_quiet(
+                    desc_cid,
+                    archive=archive,
+                    prefix=prefix,
+                    call_cs_fn=call_cs_fn,
+                )
+                return ("ok", d_rec)
+            except Exception as exc:
+                if _is_not_found_error(exc):
+                    return ("not_found", None)
+                return ("error", str(exc))
+
+        for res in parallel_retire_tree(target_desc_cids, _retire_one_desc):
+            desc_cid = res.item
+            if not res.ok or res.value is None:
+                descendant_errors.append({"conversation_id": desc_cid, "error": res.error or "unknown error"})
+                continue
+            status_tag, payload = res.value
+            if status_tag == "not_found":
+                descendants_skipped_404.append(desc_cid)
+                _stamp_retired_shift_cards(
+                    desc_cid,
+                    archived=bool(archive),
+                    shifts_dir=shifts_dir,
+                    repo_root=repo_root,
+                    manifest_path=manifest_path,
+                    now_utc=ts,
+                    resolve_shifts_dir_fn=resolve_shifts_dir_fn,
+                    atomic_write_json_fn=atomic_write_json_fn,
+                )
+                continue
+            if status_tag == "error":
+                descendant_errors.append({"conversation_id": desc_cid, "error": str(payload)})
+                continue
+            d_rec = payload
+            d_cards = _stamp_retired_shift_cards(
+                desc_cid,
+                archived=bool(d_rec["archived"]),
+                shifts_dir=shifts_dir,
+                repo_root=repo_root,
+                manifest_path=manifest_path,
+                now_utc=ts,
+                resolve_shifts_dir_fn=resolve_shifts_dir_fn,
+                atomic_write_json_fn=atomic_write_json_fn,
+            )
+            descendants_retired.append({**d_rec, "cards_updated": d_cards})
+
+    # Retire root last (bottom-up) so descendants are cleaned up before their parent.
     root_rec = _retire_conversation_quiet(
         root_cid,
         archive=archive,
@@ -3509,78 +3579,8 @@ def retire_conversation_tree(
         "cards_updated": cards_updated,
         "retired_utc": ts,
     }
-    if not recursive:
-        return result
-
-    skipped_shift_successors: list[str] = []
-    desc_cids = discover_descendant_cids(
-        root_cid,
-        shifts_dir=shifts_dir,
-        repo_root=repo_root,
-        manifest_path=manifest_path,
-        manifest=manifest,
-        resolve_shifts_dir_fn=resolve_shifts_dir_fn,
-        skipped_out=skipped_shift_successors,
-        exclude_cids=excluded_set,
-    )
-    skipped_sorted = sorted(set(skipped_shift_successors))
     if skipped_sorted:
         result["skipped_shift_successors"] = skipped_sorted
-    descendants_retired: list[dict[str, Any]] = []
-    descendants_skipped_404: list[str] = []
-    descendant_errors: list[dict[str, Any]] = []
-
-    target_desc_cids = [cid for cid in desc_cids if cid not in excluded_set]
-
-    def _retire_one_desc(desc_cid: str) -> tuple[str, Any]:
-        try:
-            d_rec = _retire_conversation_quiet(
-                desc_cid,
-                archive=archive,
-                prefix=prefix,
-                call_cs_fn=call_cs_fn,
-            )
-            return ("ok", d_rec)
-        except Exception as exc:
-            if _is_not_found_error(exc):
-                return ("not_found", None)
-            return ("error", str(exc))
-
-    for res in parallel_retire_tree(target_desc_cids, _retire_one_desc):
-        desc_cid = res.item
-        if not res.ok or res.value is None:
-            descendant_errors.append({"conversation_id": desc_cid, "error": res.error or "unknown error"})
-            continue
-        status_tag, payload = res.value
-        if status_tag == "not_found":
-            descendants_skipped_404.append(desc_cid)
-            _stamp_retired_shift_cards(
-                desc_cid,
-                archived=bool(archive),
-                shifts_dir=shifts_dir,
-                repo_root=repo_root,
-                manifest_path=manifest_path,
-                now_utc=ts,
-                resolve_shifts_dir_fn=resolve_shifts_dir_fn,
-                atomic_write_json_fn=atomic_write_json_fn,
-            )
-            continue
-        if status_tag == "error":
-            descendant_errors.append({"conversation_id": desc_cid, "error": str(payload)})
-            continue
-        d_rec = payload
-        d_cards = _stamp_retired_shift_cards(
-            desc_cid,
-            archived=bool(d_rec["archived"]),
-            shifts_dir=shifts_dir,
-            repo_root=repo_root,
-            manifest_path=manifest_path,
-            now_utc=ts,
-            resolve_shifts_dir_fn=resolve_shifts_dir_fn,
-            atomic_write_json_fn=atomic_write_json_fn,
-        )
-        descendants_retired.append({**d_rec, "cards_updated": d_cards})
-
     if descendants_retired:
         result["descendants_retired"] = descendants_retired
     if descendants_skipped_404:

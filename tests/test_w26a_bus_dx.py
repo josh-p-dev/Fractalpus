@@ -628,7 +628,7 @@ def test_retire_all_completed_skips_stale_done_json_mismatched_cid(
     assert out["retired_count"] == 0
 
 
-def test_retire_all_completed_is_non_recursive_by_default(
+def test_retire_all_completed_is_recursive_by_default(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -661,7 +661,7 @@ def test_retire_all_completed_is_non_recursive_by_default(
     assert out["retired_count"] == 1
     assert len(retire_kwargs) == 1
     assert retire_kwargs[0]["cid"] == cid_ended
-    assert retire_kwargs[0]["recursive"] is False
+    assert retire_kwargs[0]["recursive"] is True
 
 
 def test_retire_slot_and_all_completed_fails_closed_exit_2(

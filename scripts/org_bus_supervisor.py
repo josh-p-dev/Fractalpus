@@ -345,6 +345,8 @@ __all__ = [
     "_apply_conversation_pin",
     "discover_descendant_cids",
     "retire_conversation_tree",
+    "VALID_ROTATE_TRIGGERS",
+    "rotate_conversation",
     "_run_lifecycle_action",
     "cmd_close_wave",
     "cmd_rotate_shift",
@@ -3588,6 +3590,200 @@ def retire_conversation_tree(
     if descendant_errors:
         result["descendant_errors"] = descendant_errors
     return result
+
+
+VALID_ROTATE_TRIGGERS: frozenset[str] = frozenset({"yellow", "red", "phase_boundary"})
+
+
+def rotate_conversation(
+    from_cid: str,
+    handoff_dir: str | pathlib.Path,
+    trigger: str,
+    *,
+    new_cid: str = "",
+    exclude_cids: Iterable[str] | None = None,
+    archive: bool = True,
+    recursive: bool = True,
+    prefix: str = "[SHIFT-ENDED]",
+    shifts_dir: str = "",
+    repo_root: str = "",
+    manifest_path: str = "",
+    manifest: dict[str, Any] | None = None,
+    registry_json: str = "",
+    dry_run: bool = False,
+    now_utc: str = "",
+    launch_fn: Callable[[], str] | None = None,
+    call_cs_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    resolve_shifts_dir_fn: Callable[..., pathlib.Path | None] | None = None,
+    atomic_write_json_fn: Callable[[pathlib.Path, Any], None] | None = None,
+) -> dict[str, Any]:
+    """Atomically rotate from `from_cid` with handoff artifacts and bottom-up retirement."""
+    ts = now_utc or _utc_now_iso()
+    cleaned_from = str(from_cid or "").strip()
+    if not cleaned_from:
+        raise ValueError("from_cid must be a non-empty string.")
+    cleaned_trigger = str(trigger or "").strip()
+    if cleaned_trigger not in VALID_ROTATE_TRIGGERS:
+        raise ValueError(
+            f"Invalid trigger {trigger!r}: expected one of {sorted(VALID_ROTATE_TRIGGERS)}."
+        )
+    hdir = pathlib.Path(handoff_dir)
+    if not hdir.exists() or not hdir.is_dir():
+        raise ValueError(f"handoff_dir does not exist or is not a directory: {hdir}")
+
+    handoff_json_path = hdir / "SHIFT_HANDOFF.json"
+    handoff_md_path = hdir / "SHIFT_HANDOFF.md"
+    handoff_json_found = handoff_json_path.is_file()
+    handoff_md_found = handoff_md_path.is_file()
+
+    cleaned_new = str(new_cid or "").strip()
+    if handoff_json_found:
+        handoff_data = _read_json_dict_quiet(handoff_json_path)
+        if isinstance(handoff_data, dict) and not cleaned_new:
+            for key in ("new_conversation_id", "new_cid", "successor_cid"):
+                cand = str(handoff_data.get(key) or "").strip()
+                if cand:
+                    cleaned_new = cand
+                    break
+
+    explicit_excludes = {
+        str(x or "").strip() for x in (exclude_cids or ()) if str(x or "").strip()
+    }
+    protected_cids: set[str] = set(explicit_excludes)
+    if cleaned_new:
+        protected_cids.add(cleaned_new)
+
+    def _collect_records(obj: Any, out: list[dict[str, Any]]) -> None:
+        if isinstance(obj, dict):
+            cid_val = str(obj.get("conversation_id") or obj.get("cid") or "").strip()
+            if cid_val:
+                out.append(obj)
+            for list_key in ("entries", "children", "lanes", "conversations", "cards", "records"):
+                sub = obj.get(list_key)
+                if isinstance(sub, list):
+                    for item in sub:
+                        _collect_records(item, out)
+                elif isinstance(sub, dict):
+                    for item in sub.values():
+                        _collect_records(item, out)
+        elif isinstance(obj, list):
+            for item in obj:
+                _collect_records(item, out)
+
+    candidate_records: list[dict[str, Any]] = []
+
+    if registry_json:
+        reg_path = pathlib.Path(registry_json)
+        if reg_path.is_file():
+            reg_data = _read_json_dict_quiet(reg_path)
+            if reg_data is not None:
+                _collect_records(reg_data, candidate_records)
+
+    if isinstance(manifest, dict):
+        _collect_records(manifest, candidate_records)
+    elif manifest_path:
+        man_path = pathlib.Path(manifest_path)
+        if man_path.is_file():
+            man_data = _read_json_dict_quiet(man_path)
+            if man_data is not None:
+                _collect_records(man_data, candidate_records)
+
+    resolved_sdir: pathlib.Path | None = None
+    if shifts_dir:
+        sdir_path = pathlib.Path(shifts_dir)
+        if sdir_path.is_dir():
+            resolved_sdir = sdir_path
+    elif resolve_shifts_dir_fn is not None:
+        try:
+            ws = pathlib.Path(repo_root) if repo_root else None
+            resolved_sdir = resolve_shifts_dir_fn(ws_root=ws, explicit_shifts_dir=shifts_dir or None)
+        except Exception:
+            resolved_sdir = None
+
+    if resolved_sdir is not None and resolved_sdir.is_dir():
+        try:
+            for card_path in sorted(resolved_sdir.glob("*.json")):
+                card_data = _read_json_dict_quiet(card_path)
+                if isinstance(card_data, dict):
+                    _collect_records(card_data, candidate_records)
+        except OSError:
+            pass
+
+    for rec in candidate_records:
+        rec_cid = str(rec.get("conversation_id") or rec.get("cid") or "").strip()
+        if not rec_cid:
+            continue
+        if rec.get("adopted") is True or rec.get("surviving") is True:
+            protected_cids.add(rec_cid)
+            continue
+        prev_parents = {
+            str(rec.get(k) or "").strip()
+            for k in ("adopted_by", "rebound_from", "previous_parent_cid")
+            if str(rec.get(k) or "").strip()
+        }
+        if cleaned_from in prev_parents:
+            cur_parents = {
+                str(rec.get(k) or "").strip()
+                for k in ("parent_conversation_id", "parent_cid", "adopted_by")
+                if str(rec.get(k) or "").strip()
+            }
+            if any(p != cleaned_from for p in cur_parents):
+                protected_cids.add(rec_cid)
+
+    if cleaned_from not in explicit_excludes:
+        protected_cids.discard(cleaned_from)
+
+    if dry_run:
+        return {
+            "ok": True,
+            "action": "rotate",
+            "dry_run": True,
+            "from_cid": cleaned_from,
+            "new_cid": cleaned_new,
+            "trigger": cleaned_trigger,
+            "handoff_dir": str(hdir),
+            "handoff_json_found": handoff_json_found,
+            "handoff_md_found": handoff_md_found,
+            "protected_cids": sorted(protected_cids),
+            "planned_archive": bool(archive),
+            "planned_recursive": bool(recursive),
+            "timestamp_utc": ts,
+        }
+
+    if not cleaned_new and launch_fn is not None:
+        cleaned_new = str(launch_fn() or "").strip()
+        if cleaned_new:
+            protected_cids.add(cleaned_new)
+
+    retire_result = retire_conversation_tree(
+        cleaned_from,
+        archive=archive,
+        recursive=recursive,
+        prefix=prefix,
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
+        manifest_path=manifest_path,
+        manifest=manifest,
+        now_utc=ts,
+        exclude_cids=protected_cids,
+        call_cs_fn=call_cs_fn,
+        resolve_shifts_dir_fn=resolve_shifts_dir_fn,
+        atomic_write_json_fn=atomic_write_json_fn,
+    )
+    return {
+        "ok": True,
+        "action": "rotate",
+        "dry_run": False,
+        "from_cid": cleaned_from,
+        "new_cid": cleaned_new,
+        "trigger": cleaned_trigger,
+        "handoff_dir": str(hdir),
+        "handoff_json_found": handoff_json_found,
+        "handoff_md_found": handoff_md_found,
+        "protected_cids": sorted(protected_cids),
+        "retire_result": retire_result,
+        "timestamp_utc": ts,
+    }
 
 
 def _default_validate_handoff_minimal(path: pathlib.Path, _kind: str) -> list[str]:

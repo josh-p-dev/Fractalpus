@@ -4692,6 +4692,33 @@ def _is_card_completed(card: dict[str, Any], *, expected_cid: str = "") -> bool:
     return ok
 
 
+def cmd_rotate(args: argparse.Namespace) -> int:
+    try:
+        result = org_bus_supervisor.rotate_conversation(
+            args.from_cid,
+            args.handoff_dir,
+            args.trigger,
+            new_cid=str(getattr(args, "new_cid", "") or "").strip(),
+            exclude_cids=list(getattr(args, "exclude_cid", None) or []),
+            archive=bool(getattr(args, "archive", True)),
+            recursive=bool(getattr(args, "recursive", True)),
+            prefix=str(getattr(args, "prefix", "[SHIFT-ENDED]") or "[SHIFT-ENDED]"),
+            shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+            repo_root=str(getattr(args, "repo_root", "") or ""),
+            manifest_path=str(getattr(args, "manifest", "") or ""),
+            registry_json=str(getattr(args, "registry_json", "") or ""),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            call_cs_fn=call_cs,
+            resolve_shifts_dir_fn=pcp_engine.resolve_shifts_dir,
+            atomic_write_json_fn=_atomic_write_json,
+        )
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr, flush=True)
+        return 2
+    print(json.dumps(result, indent=2), flush=True)
+    return 0
+
+
 def cmd_retire(args: argparse.Namespace) -> int:
     cid_arg = str(getattr(args, "conversation_id", "") or "").strip()
     manifest_arg = str(getattr(args, "manifest", "") or "").strip()
@@ -6581,6 +6608,32 @@ def main() -> int:
     p_retire.add_argument("--rollback-budget", action="store_true", help="Roll back the budget reservation instead of committing")
     p_retire.add_argument("--ops-dir", default="", help="Optional .ops runtime directory for BudgetLedger resolution")
     p_retire.set_defaults(func=cmd_retire, archive=True, recursive=None)
+
+    p_rotate = sub.add_parser(
+        "rotate",
+        allow_abbrev=False,
+        help="Atomically rotate from an old coordinator CID with handoff artifacts and bottom-up retirement",
+    )
+    p_rotate.add_argument("--from-cid", required=True)
+    p_rotate.add_argument("--handoff-dir", required=True)
+    p_rotate.add_argument("--trigger", required=True, choices=["yellow", "red", "phase_boundary"])
+    p_rotate.add_argument("--new-cid", "--new-conversation-id", dest="new_cid", default="")
+    p_rotate.add_argument("--exclude-cid", action="append", default=[])
+    p_rotate.add_argument("--shifts-dir", default="")
+    p_rotate.add_argument("--repo-root", default="")
+    p_rotate.add_argument("--manifest", default="")
+    p_rotate.add_argument("--registry-json", default="")
+    p_rotate.add_argument("--project-id", default="")
+    p_rotate.add_argument("--level", default="L0")
+    p_rotate.add_argument("--role", default="")
+    p_rotate.add_argument("--model", default="")
+    p_rotate.add_argument("--prefix", default="[SHIFT-ENDED]")
+    p_rotate.add_argument("--archive", dest="archive", action="store_true")
+    p_rotate.add_argument("--no-archive", dest="archive", action="store_false")
+    p_rotate.add_argument("--recursive", dest="recursive", action="store_true")
+    p_rotate.add_argument("--no-recursive", dest="recursive", action="store_false")
+    p_rotate.add_argument("--dry-run", action="store_true")
+    p_rotate.set_defaults(func=cmd_rotate, archive=True, recursive=True)
 
     p_rebind = sub.add_parser("rebind", allow_abbrev=False, help="Atomically rebind active child conversations and shift cards to a new parent CID")
     p_rebind.add_argument("--manifest", "--registry-json", dest="manifest", action=_ManifestCompatAction, default="")

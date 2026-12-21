@@ -23,7 +23,7 @@
         <a href="#deep-tech-architecture">Architecture</a> &middot;
         <a href="#control-plane--what-shipped-in-v1120">v1.12.0 Control Plane</a> &middot;
         <a href="#grand-experiment-honesty-ladder">Honesty Ladder</a> &middot;
-        <a href="#36-command-cli-reference">CLI</a> &middot;
+        <a href="#37-command-cli-reference">CLI</a> &middot;
         <a href="#16-bundled-skills">Skills</a>
       </p>
       <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.12.0/fractalpus-1.12.0-py3-none-any.whl
@@ -295,7 +295,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 
 ---
 
-## 36-Command CLI Reference
+## 37-Command CLI Reference
 
 *(Plus the `evolve` subparser in `fractalpus/cli.py`: `propose`, `shadow-run`, `prune`, `status`.)*
 
@@ -305,6 +305,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | GitHub Epics, native Sub-Issues, status labels, and self-healing audit |
 | `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Conversation lifecycle, `status --tree`, blackboard, zero-token OS watcher (forwards verbatim to `org_bus`) |
 | `fractalpus ci-local` | `[--repo <dir>]`, `[--json]`, `[options]` | Run local CI verification gates (lint, unit tests, hygiene) |
+| `fractalpus contribute` | `[subcmd]`, `[options]` | Contributor economy ledger, bounty/attestation, and reward accounting |
 | `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha>` | 4-variant behavioral crosscheck backed by `behavioral_crosscheck` |
 | `fractalpus cul` | `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `find --image <path> --query <text>`, `replay`, `auth`, `kill-switch {engage\|status\|clear}` | Fail-closed Computer Use Layer CLI ([`skills/cul/SKILL.md`](skills/cul/SKILL.md)) |
 | `fractalpus doctor` | `--repo <dir>`, `--json` | Validate configs, `git`, `gh`, `hooks.json`, core scripts, and `.ops/` state |

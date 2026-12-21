@@ -157,9 +157,9 @@ Files stamped by `fractalpus init`:
 
 ---
 
-## 4. Native CLI Reference (All 36 Top-Level Commands)
+## 4. Native CLI Reference (All 37 Top-Level Commands)
 
-Fractalpus `v1.12.0` exposes **36 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
+Fractalpus `v1.12.0` exposes **37 top-level `fractalpus` commands**. Always invoke native `fractalpus` commands rather than internal module paths.
 
 | Command | Subcommands / Flags | Purpose |
 | :--- | :--- | :--- |
@@ -167,6 +167,7 @@ Fractalpus `v1.12.0` exposes **36 top-level `fractalpus` commands**. Always invo
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | Jira-grade GitHub Epics, native Sub-Issues, status transitions, self-healing drift audit, and wave plan application |
 | `fractalpus bus` | `launch`, `launch-one`, `launch-sniper`, `status`, `watch`, `retire`, `rebind`, `validate`, `board-post`, `board-read`, `board-clear`, `audit-worktrees`, `close-wave`, `rotate-shift` | Multi-level conversation bus (forwards verbatim to `org_bus`), ASCII 4-tier tree (`status --tree`), zero-token `watch`, blackboard, worktree audit, and shift lifecycle |
 | `fractalpus ci-local` | `[--repo <dir>] [--json] [options]` | Run local CI verification gates (lint, unit tests, hygiene) |
+| `fractalpus contribute` | `[subcmd] [options]` | Contributor economy ledger, bounty/attestation, and reward accounting |
 | `fractalpus crosscheck` | `--base <sha> --a <sha> --b <sha> [options]` | 4-variant behavioral crosscheck CLI backed by `behavioral_crosscheck` ([`docs/wave11_cli.md`](wave11_cli.md)) |
 | `fractalpus cul` | `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `find --image <path> --query <text>`, `replay`, `auth`, `kill-switch {engage\|status\|clear}` | Fail-closed Computer Use Layer wrapper (with safety hook & optional Rust `cul_cli` binary) for owned-window perception, transactional input, atomic kill-switch, and `.ops/cul_outcomes.jsonl` telemetry ([`skills/cul/SKILL.md`](../skills/cul/SKILL.md)) |
 | `fractalpus doctor` | `[--repo <dir>] [--json]` | Verify config, schema, hooks, `git`/`gh` CLIs, core runtime scripts, `.ops/` health, offline-safe `repo_toolchains` (detected binaries on `PATH` as `PASS`/`WARN`), and advisory `accelerators` (`jev` and `astra` as `ready` vs `degraded_offline_safe` — never `FAIL`) |

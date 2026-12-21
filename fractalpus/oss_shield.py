@@ -777,3 +777,120 @@ def render_markdown(verdict: RiskVerdict) -> str:
                 f"| {f.severity} | `{f.rule_id}` | `{f.category}` | `{f.source}` | {line_str} | {f.message} |"
             )
     return "\n".join(lines) + "\n"
+
+
+_TIER_LABELS: dict[int, str] = {
+    0: "tier_0_untrusted",
+    1: "tier_1_verified",
+    2: "tier_2_trusted",
+}
+
+
+@dataclass(frozen=True)
+class ForkTrustVerdict:
+    """Trust classification and allowed actions for a fork/OSS contribution."""
+
+    tier: int
+    tier_label: str
+    risk_verdict: RiskVerdict
+    reasons: tuple[str, ...]
+    allowed_actions: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tier": self.tier,
+            "tier_label": self.tier_label,
+            "risk_verdict": self.risk_verdict.to_dict(),
+            "reasons": list(self.reasons),
+            "allowed_actions": list(self.allowed_actions),
+        }
+
+    def to_markdown(self) -> str:
+        lines: list[str] = [
+            f"## Fork Trust Verdict: `{self.tier_label}` (Tier {self.tier})",
+            "",
+            f"- **Allowed actions:** {', '.join(f'`{a}`' for a in self.allowed_actions)}",
+            "- **Reasons:**",
+        ]
+        for reason in self.reasons:
+            lines.append(f"  - `{reason}`")
+        lines.append("")
+        lines.append(self.risk_verdict.to_markdown().rstrip("\n"))
+        return "\n".join(lines) + "\n"
+
+
+def classify_fork_trust(
+    verdict: RiskVerdict,
+    *,
+    contributor_tier: int = 0,
+    contributor_reputation: float | None = None,
+    is_fork: bool = True,
+) -> ForkTrustVerdict:
+    """Classify a RiskVerdict with contributor tier/reputation into a ForkTrustVerdict."""
+    tier = max(0, min(2, int(contributor_tier)))
+    tier_label = _TIER_LABELS[tier]
+
+    reasons: list[str] = [
+        f"contributor_tier={tier} ({tier_label})",
+        f"is_fork={is_fork}",
+    ]
+    if contributor_reputation is not None:
+        reasons.append(f"contributor_reputation={contributor_reputation:.2f}")
+    reasons.append(f"risk_verdict={verdict.verdict}")
+    if verdict.sensitive_paths:
+        reasons.append(f"sensitive_paths_touched={len(verdict.sensitive_paths)}")
+
+    if verdict.verdict == VERDICT_BLOCK:
+        reasons.append("blocked_by_security_verdict")
+        allowed_actions: tuple[str, ...] = ("quarantine", "maintainer_review")
+    elif tier == 0:
+        if is_fork:
+            reasons.append("tier_0_fork_ci_restricted")
+        if verdict.sensitive_paths:
+            reasons.append("tier_0_sensitive_path_restricted")
+        allowed_actions = ("static_scan", "maintainer_review")
+    elif tier == 1:
+        if verdict.verdict == VERDICT_REVIEW_REQUIRED or verdict.sensitive_paths:
+            reasons.append("review_required_before_merge")
+            allowed_actions = ("static_scan", "ci_workflow", "maintainer_review")
+        else:
+            allowed_actions = ("static_scan", "ci_workflow", "auto_triage")
+    else:
+        if verdict.verdict == VERDICT_REVIEW_REQUIRED or verdict.sensitive_paths:
+            reasons.append("review_required_before_merge")
+            allowed_actions = ("static_scan", "ci_workflow", "maintainer_review")
+        else:
+            allowed_actions = ("static_scan", "ci_workflow", "auto_triage", "fast_track_review")
+
+    return ForkTrustVerdict(
+        tier=tier,
+        tier_label=tier_label,
+        risk_verdict=verdict,
+        reasons=tuple(reasons),
+        allowed_actions=allowed_actions,
+    )
+
+
+def scan_fork_contribution(
+    paths: Iterable[str],
+    *,
+    diff_text: str = "",
+    contributor_tier: int = 0,
+    contributor_reputation: float | None = None,
+    is_fork: bool = True,
+    repo_root: Path | None = None,
+) -> ForkTrustVerdict:
+    """Scan fork contribution paths and diff, returning a ForkTrustVerdict."""
+    path_findings, path_sensitive = scan_paths(paths, repo_root=repo_root)
+    diff_findings, diff_sensitive = scan_diff(diff_text) if diff_text else ([], [])
+
+    dedup_findings = tuple(dict.fromkeys([*path_findings, *diff_findings]))
+    dedup_sensitive = tuple(sorted(set([*path_sensitive, *diff_sensitive])))
+
+    verdict = evaluate_verdict(dedup_findings, dedup_sensitive)
+    return classify_fork_trust(
+        verdict,
+        contributor_tier=contributor_tier,
+        contributor_reputation=contributor_reputation,
+        is_fork=is_fork,
+    )

@@ -389,3 +389,96 @@ def test_cli_diff_file_metadata_and_markdown(tmp_path: Path) -> None:
     )
     assert proc.returncode == 2
     assert "BLOCK" in proc.stdout
+
+
+def test_cli_quiet_mode(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base = _init_temp_repo(repo)
+
+    # 1. Clean commit with --quiet -> 1-line OK summary, exit 0
+    clean_file = repo / "clean.txt"
+    clean_file.write_text("clean content\n", encoding="utf-8")
+    _git(repo, "add", "clean.txt")
+    _git(repo, "commit", "-m", "add clean file")
+    head_clean = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    proc_quiet_ok = _run_cli(
+        "--repo",
+        str(repo),
+        "--base",
+        base,
+        "--head",
+        head_clean,
+        "--quiet",
+    )
+    assert proc_quiet_ok.returncode == 0, proc_quiet_ok.stderr
+    lines = [ln for ln in proc_quiet_ok.stdout.splitlines() if ln.strip()]
+    assert lines == ["OSS Shield: OK (0 findings, 0 sensitive paths)"]
+    assert "requires_maintainer_signoff" not in proc_quiet_ok.stdout
+
+    # 2. Default (without --quiet) on clean input -> multi-line summary, exit 0
+    proc_default_ok = _run_cli(
+        "--repo",
+        str(repo),
+        "--base",
+        base,
+        "--head",
+        head_clean,
+    )
+    assert proc_default_ok.returncode == 0, proc_default_ok.stderr
+    assert "OSS Shield verdict: ALLOW" in proc_default_ok.stdout
+    assert "requires_maintainer_signoff" in proc_default_ok.stdout
+
+    # 3. Sensitive path (REVIEW_REQUIRED) with --quiet -> reports full summary
+    sec_file = repo / "SECURITY.md"
+    sec_file.write_text("# Security\n", encoding="utf-8")
+    _git(repo, "add", "SECURITY.md")
+    _git(repo, "commit", "-m", "add security policy")
+    head_sensitive = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    proc_quiet_review = _run_cli(
+        "--repo",
+        str(repo),
+        "--base",
+        head_clean,
+        "--head",
+        head_sensitive,
+        "--quiet",
+    )
+    assert proc_quiet_review.returncode == 0, proc_quiet_review.stderr
+    assert "REVIEW_REQUIRED" in proc_quiet_review.stdout
+    assert "sensitive_paths: 1" in proc_quiet_review.stdout
+
+    proc_quiet_review_fail = _run_cli(
+        "--repo",
+        str(repo),
+        "--base",
+        head_clean,
+        "--head",
+        head_sensitive,
+        "--quiet",
+        "--fail-on-review",
+    )
+    assert proc_quiet_review_fail.returncode == 2
+    assert "REVIEW_REQUIRED" in proc_quiet_review_fail.stdout
+
+    # 4. Blocked diff (BLOCK) with --quiet -> exit 2, reports full summary
+    bad_file = repo / "bad.py"
+    bad_file.write_text(f"# hidden {chr(0x202E)} comment\n", encoding="utf-8")
+    _git(repo, "add", "bad.py")
+    _git(repo, "commit", "-m", "add bad file")
+    head_bad = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    proc_quiet_block = _run_cli(
+        "--repo",
+        str(repo),
+        "--base",
+        head_sensitive,
+        "--head",
+        head_bad,
+        "--quiet",
+    )
+    assert proc_quiet_block.returncode == 2
+    assert "BLOCK" in proc_quiet_block.stdout
+    assert "findings:" in proc_quiet_block.stdout

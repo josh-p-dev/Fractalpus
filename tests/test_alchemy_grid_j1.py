@@ -872,6 +872,96 @@ class TestStaticSecurityAndPurity:
         assert report["oracle_ok"] is True
         assert report["read_only"] is True
 
+    def test_public_world_view_seals_ablation_view_and_rejects_delete(self) -> None:
+        world = ag.generate_world(2026, world_id="sealed_ablation")
+        ablation_mode = sorted(ag._ABLATION_MODES)[0]
+        ablation = ag._WorldAblationView(world, ablation_mode)
+        view = ag.PublicWorldView(ablation)
+
+        assert view.world_id == ablation.world_id
+        for hidden in ag._HIDDEN_MECHANISM_ATTRS:
+            assert not hasattr(view, hidden)
+            with pytest.raises(AttributeError):
+                getattr(view, hidden)
+
+        with pytest.raises(AttributeError):
+            del view.theta_c  # type: ignore[misc]
+
+    def test_simulate_generation_discovery_passes_public_world_view(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        world = ag.generate_world(2026, world_id="sealed_sim")
+        bundle = ag.json.dumps(
+            {
+                "artifacts": [
+                    {
+                        "artifact_id": "probe_1",
+                        "probe_dsl": {
+                            "ops": [
+                                {
+                                    "op": "react",
+                                    "element_a": "E0",
+                                    "element_b": "E1",
+                                    "theta": 10.0,
+                                    "save_as": "r0",
+                                },
+                                {
+                                    "op": "assert_eq",
+                                    "left": "$r0.product",
+                                    "right": world.react("E0", "E1", 10.0)["product"],
+                                },
+                            ]
+                        },
+                    }
+                ]
+            }
+        )
+        seen_types: list[type[object]] = []
+        real_exec = ag.execute_probe_dsl
+
+        def spy_exec(target: object, probe_dsl: object) -> dict[str, object]:
+            seen_types.append(type(target))
+            assert isinstance(target, ag.PublicWorldView)
+            for hidden in ag._HIDDEN_MECHANISM_ATTRS:
+                assert not hasattr(target, hidden)
+            return real_exec(target, probe_dsl)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(ag, "execute_probe_dsl", spy_exec)
+        res = ag.simulate_generation_discovery(world, bundle, seed=7)
+        assert seen_types == [ag.PublicWorldView]
+        assert res["probe_successes"] == 1
+        assert res["probe_failures"] == 0
+
+    def test_execute_probe_dsl_wraps_raw_world_in_public_world_view(self) -> None:
+        world = ag.generate_world(2026, world_id="sealed_exec_raw")
+
+        class _LeakSpyWorld:
+            def __init__(self, inner: ag.AlchemyWorld) -> None:
+                self._inner = inner
+                self.world_id = inner.world_id
+                self.leaked_attrs: list[str] = []
+
+            def react(self, element_a: str, element_b: str, theta: float) -> dict[str, object]:
+                return self._inner.react(element_a, element_b, theta)
+
+            def tech_tree_milestones(self) -> list[dict[str, object]]:
+                return self._inner.tech_tree_milestones()
+
+            def __getattr__(self, name: str) -> object:
+                if name in ag._HIDDEN_MECHANISM_ATTRS:
+                    self.leaked_attrs.append(name)
+                return getattr(self._inner, name)
+
+        spy = _LeakSpyWorld(world)
+        probe = {
+            "ops": [
+                {"op": "react", "element_a": "E0", "element_b": "E1", "theta": 10.0, "save_as": "r0"},
+                {"op": "assert_eq", "left": "$r0.product", "right": world.react("E0", "E1", 10.0)["product"]},
+            ]
+        }
+        res = ag.execute_probe_dsl(spy, probe)
+        assert res["ok"] is True
+        assert res["passed"] is True
+        assert spy.leaked_attrs == []
+
     def test_no_forbidden_dynamic_exec_calls_and_stdlib_only_imports(self) -> None:
         source = MODULE_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(MODULE_PATH))

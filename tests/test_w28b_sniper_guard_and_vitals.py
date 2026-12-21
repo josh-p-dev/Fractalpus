@@ -310,7 +310,9 @@ def _write_shift_cards(shifts_dir: Path, cards: list[tuple[str, dict[str, Any]]]
         p.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def test_hollow_telephone_chain_exempts_chief_of_staff(tmp_path: Path) -> None:
+def test_hollow_telephone_chain_fires_for_1x1x1_chief_of_staff_and_single_subagent(
+    tmp_path: Path,
+) -> None:
     org_vitals = _import_org_vitals()
     shifts_dir = tmp_path / ".ops" / "active_shifts"
     _write_shift_cards(
@@ -346,19 +348,21 @@ def test_hollow_telephone_chain_exempts_chief_of_staff(tmp_path: Path) -> None:
                     "conversation_id": "cos-l3",
                     "parent_conversation_id": "cos-l2",
                     "status": "completed",
+                    "l3_subagents_count": 1,
+                    "files_changed": 1,
                 },
             ),
         ],
     )
     res, alarms = org_vitals._check_topology_parallelism(repo_root=tmp_path, shifts_dir=shifts_dir)
-    assert res["alarm_counts"]["HOLLOW_TELEPHONE_CHAIN"] == 0
-    assert "HOLLOW_TELEPHONE_CHAIN" not in [a["code"] for a in alarms]
+    assert res["alarm_counts"]["HOLLOW_TELEPHONE_CHAIN"] == 1
+    assert "HOLLOW_TELEPHONE_CHAIN" in [a["code"] for a in alarms]
 
 
-def test_hollow_telephone_chain_exempts_fanned_l3_and_small_pr(tmp_path: Path) -> None:
+def test_hollow_telephone_chain_exempts_parallel_leaf_fanout(tmp_path: Path) -> None:
     org_vitals = _import_org_vitals()
 
-    # Case A: strict-topology single-PR L1 -> L2 -> L3 with l3_subagents_count >= 1
+    # Strict-topology single-PR L1 -> L2 -> L3 with real parallel fanout (l3_subagents_count >= 2)
     shifts_a = tmp_path / "case_a"
     _write_shift_cards(
         shifts_a,

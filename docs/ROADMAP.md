@@ -250,6 +250,8 @@ flowchart LR
 - [#365](https://github.com/josh-p-dev/Fractalpus/issues/365) [MEGA-EPIC J] Cumulative Culture & Intergenerational Intelligence (Lost Civilization) (status:in-progress)
 - [#368](https://github.com/josh-p-dev/Fractalpus/issues/368) [MEGA-EPIC K] Evolution of the Improvement Process Itself (2nd-Order Recursion) (status:in-progress)
 - [#617](https://github.com/josh-p-dev/Fractalpus/issues/617) [MEGA-EPIC O] Multi-Human Co-Swarming & Zero-Trust Open-Source Contributor Protocol
+- [#1226](https://github.com/josh-p-dev/Fractalpus/issues/1226) [MEGA-EPIC Q] CUL Dogfooding
+- [#1227](https://github.com/josh-p-dev/Fractalpus/issues/1227) [MEGA-EPIC R] Superhuman Foom Lab
 
 ### Epics
 

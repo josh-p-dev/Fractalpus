@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Read-only release version-parity preflight check for Fractalpus.
+
+Checks version references across present release metadata files using only the
+Python standard library:
+  - pyproject.toml: version = "X.Y.Z"
+  - plugin.json: JSON "version": "X.Y.Z"
+  - README.md: badge alt="Version: X.Y.Z" & release wheel URL
+  - llms.txt: header `# Fractalpus (`X.Y.Z`)` & release wheel URL
+  - docs/AGENT-SETUP.md: header `# Fractalpus (`vX.Y.Z`)` & release wheel URL
+  - CHANGELOG.md: latest released heading `## [X.Y.Z]` (ignoring Unreleased)
+
+Exit codes:
+  0 — all present release version references match the expected version
+  1 — one or more mismatches found (or no expected version could be determined)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+SEMVER_RE = r"\d+\.\d+\.\d+"
+
+PYPROJECT_VERSION_RE = re.compile(
+    rf'^\s*version\s*=\s*"(?P<version>{SEMVER_RE})"',
+    re.MULTILINE,
+)
+README_BADGE_RE = re.compile(
+    rf'img\s+alt="Version:\s*(?P<version>{SEMVER_RE})"',
+)
+WHEEL_URL_RE = re.compile(
+    rf"releases/download/v(?P<tag_version>{SEMVER_RE})/fractalpus-(?P<whl_version>{SEMVER_RE})-py3-none-any\.whl"
+)
+LLMS_HEADER_RE = re.compile(
+    rf"^#\s+Fractalpus\s+\(`(?P<version>{SEMVER_RE})`\)",
+    re.MULTILINE,
+)
+AGENT_SETUP_HEADER_RE = re.compile(
+    rf"^#\s+Fractalpus\s+\(`v(?P<version>{SEMVER_RE})`\)",
+    re.MULTILINE,
+)
+CHANGELOG_HEADING_RE = re.compile(
+    rf"^##\s+\[(?P<heading>[^\]]+)\]",
+    re.MULTILINE,
+)
+
+CHECKED_FILES: tuple[str, ...] = (
+    "pyproject.toml",
+    "plugin.json",
+    "README.md",
+    "llms.txt",
+    "docs/AGENT-SETUP.md",
+    "CHANGELOG.md",
+)
+
+
+@dataclass(frozen=True)
+class VersionFinding:
+    file: str
+    label: str
+    line: int
+    found: str
+    expected: str | None = None
+
+
+def _line_number(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
+
+
+def _extract_pyproject(text: str) -> list[VersionFinding]:
+    findings: list[VersionFinding] = []
+    for match in PYPROJECT_VERSION_RE.finditer(text):
+        findings.append(
+            VersionFinding(
+                file="pyproject.toml",
+                label="project.version",
+                line=_line_number(text, match.start()),
+                found=match.group("version"),
+            )
+        )
+        break
+    return findings
+
+
+def _extract_plugin_json(text: str) -> list[VersionFinding]:
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return [
+            VersionFinding(
+                file="plugin.json",
+                label="json.parse_error",
+                line=exc.lineno or 1,
+                found=f"invalid-json: {exc.msg}",
+            )
+        ]
+    version = data.get("version")
+    if not isinstance(version, str):
+        return []
+    line = 1
+    match = re.search(r'"version"\s*:', text)
+    if match:
+        line = _line_number(text, match.start())
+    return [
+        VersionFinding(
+            file="plugin.json",
+            label="json.version",
+            line=line,
+            found=version,
+        )
+    ]
+
+
+def _extract_wheel_urls(rel_path: str, text: str) -> list[VersionFinding]:
+    findings: list[VersionFinding] = []
+    for match in WHEEL_URL_RE.finditer(text):
+        line = _line_number(text, match.start())
+        tag_ver = match.group("tag_version")
+        whl_ver = match.group("whl_version")
+        if tag_ver == whl_ver:
+            findings.append(
+                VersionFinding(
+                    file=rel_path,
+                    label="wheel_url",
+                    line=line,
+                    found=tag_ver,
+                )
+            )
+        else:
+            findings.append(
+                VersionFinding(
+                    file=rel_path,
+                    label="wheel_url.tag",
+                    line=line,
+                    found=tag_ver,
+                )
+            )
+            findings.append(
+                VersionFinding(
+                    file=rel_path,
+                    label="wheel_url.filename",
+                    line=line,
+                    found=whl_ver,
+                )
+            )
+    return findings
+
+
+def _extract_readme(text: str) -> list[VersionFinding]:
+    findings: list[VersionFinding] = []
+    for match in README_BADGE_RE.finditer(text):
+        findings.append(
+            VersionFinding(
+                file="README.md",
+                label="badge",
+                line=_line_number(text, match.start()),
+                found=match.group("version"),
+            )
+        )
+    findings.extend(_extract_wheel_urls("README.md", text))
+    return findings
+
+
+def _extract_llms(text: str) -> list[VersionFinding]:
+    findings: list[VersionFinding] = []
+    for match in LLMS_HEADER_RE.finditer(text):
+        findings.append(
+            VersionFinding(
+                file="llms.txt",
+                label="header",
+                line=_line_number(text, match.start()),
+                found=match.group("version"),
+            )
+        )
+        break
+    findings.extend(_extract_wheel_urls("llms.txt", text))
+    return findings
+
+
+def _extract_agent_setup(text: str) -> list[VersionFinding]:
+    findings: list[VersionFinding] = []
+    for match in AGENT_SETUP_HEADER_RE.finditer(text):
+        findings.append(
+            VersionFinding(
+                file="docs/AGENT-SETUP.md",
+                label="header",
+                line=_line_number(text, match.start()),
+                found=match.group("version"),
+            )
+        )
+        break
+    findings.extend(_extract_wheel_urls("docs/AGENT-SETUP.md", text))
+    return findings
+
+
+def _extract_changelog(text: str) -> list[VersionFinding]:
+    for match in CHANGELOG_HEADING_RE.finditer(text):
+        heading = match.group("heading").strip()
+        if heading.lower() == "unreleased":
+            continue
+        if re.fullmatch(SEMVER_RE, heading):
+            return [
+                VersionFinding(
+                    file="CHANGELOG.md",
+                    label="latest_release_heading",
+                    line=_line_number(text, match.start()),
+                    found=heading,
+                )
+            ]
+    return []
+
+
+EXTRACTORS = {
+    "pyproject.toml": _extract_pyproject,
+    "plugin.json": _extract_plugin_json,
+    "README.md": _extract_readme,
+    "llms.txt": _extract_llms,
+    "docs/AGENT-SETUP.md": _extract_agent_setup,
+    "CHANGELOG.md": _extract_changelog,
+}
+
+
+def check_release_parity(
+    repo_root: Path,
+    expected_version: str | None = None,
+) -> dict[str, Any]:
+    """Scan release files under *repo_root* and compare versions."""
+    all_findings: list[VersionFinding] = []
+    missing_files: list[str] = []
+
+    for rel_path in CHECKED_FILES:
+        file_path = repo_root / rel_path
+        if not file_path.is_file():
+            missing_files.append(rel_path)
+            continue
+        text = file_path.read_text(encoding="utf-8")
+        extractor = EXTRACTORS[rel_path]
+        all_findings.extend(extractor(text))
+
+    baseline = expected_version
+    if baseline is None:
+        for f in all_findings:
+            if f.file == "pyproject.toml" and f.label == "project.version":
+                baseline = f.found
+                break
+    if baseline is None and all_findings:
+        baseline = all_findings[0].found
+
+    matches: list[dict[str, Any]] = []
+    mismatches: list[dict[str, Any]] = []
+
+    for finding in all_findings:
+        enriched = VersionFinding(
+            file=finding.file,
+            label=finding.label,
+            line=finding.line,
+            found=finding.found,
+            expected=baseline,
+        )
+        if baseline is not None and finding.found == baseline:
+            matches.append(asdict(enriched))
+        else:
+            mismatches.append(asdict(enriched))
+
+    status = "ok" if (baseline is not None and not mismatches) else "mismatch"
+    return {
+        "status": status,
+        "expected_version": baseline,
+        "matches": matches,
+        "mismatches": mismatches,
+        "missing_files": missing_files,
+    }
+
+
+def _default_repo_root() -> Path:
+    script_root = Path(__file__).resolve().parent.parent
+    if (script_root / "pyproject.toml").is_file():
+        return script_root
+    return Path.cwd()
+
+
+def _format_human(result: dict[str, Any], dry_run: bool) -> str:
+    lines: list[str] = []
+    mode = " [dry-run]" if dry_run else ""
+    expected = result["expected_version"]
+    lines.append(f"Release version parity check{mode}: expected={expected or '<none>'}")
+    if result["matches"]:
+        lines.append(f"Matches ({len(result['matches'])}):")
+        for item in result["matches"]:
+            lines.append(
+                f"  OK   {item['file']}:{item['line']} [{item['label']}] = {item['found']}"
+            )
+    if result["mismatches"]:
+        lines.append(f"Mismatches ({len(result['mismatches'])}):")
+        for item in result["mismatches"]:
+            lines.append(
+                f"  FAIL {item['file']}:{item['line']} [{item['label']}] = {item['found']} (expected {item['expected']})"
+            )
+    if result["missing_files"]:
+        lines.append(f"Missing optional files ({len(result['missing_files'])}): {', '.join(result['missing_files'])}")
+    lines.append(f"Status: {result['status']}")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Check release version parity across Fractalpus metadata and docs (read-only)."
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="Repository root to inspect (default: parent of scripts/ or cwd).",
+    )
+    parser.add_argument(
+        "--expected-version",
+        default=None,
+        help="Expected SemVer X.Y.Z override (default: pyproject.toml version or first found).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print planned checks and parity summary without modifying any files (script is always read-only).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit machine-readable JSON output.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    repo_root = (args.repo_root or _default_repo_root()).resolve()
+    result = check_release_parity(repo_root, expected_version=args.expected_version)
+
+    if args.json_output:
+        print(json.dumps(result, indent=2))
+    else:
+        print(_format_human(result, dry_run=args.dry_run))
+
+    return 0 if result["status"] == "ok" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

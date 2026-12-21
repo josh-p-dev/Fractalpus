@@ -1,0 +1,140 @@
+"""Tests for scripts/check_release_parity.py."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "check_release_parity.py"
+
+
+def _write_fixture(repo: Path, version: str = "2.8.0", overrides: dict[str, str] | None = None) -> None:
+    files = {
+        "pyproject.toml": f'[project]\nname = "fractalpus"\nversion = "{version}"\n',
+        "plugin.json": json.dumps({"name": "fractalpus", "version": version}, indent=2) + "\n",
+        "README.md": (
+            f'<img alt="Version: {version}" src="https://img.shields.io/badge/version-{version}-a855f7.svg" />\n'
+            f"pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v{version}/fractalpus-{version}-py3-none-any.whl\n"
+        ),
+        "llms.txt": (
+            f"# Fractalpus (`{version}`)\n\n"
+            f"pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v{version}/fractalpus-{version}-py3-none-any.whl\n"
+        ),
+        "docs/AGENT-SETUP.md": (
+            f"# Fractalpus (`v{version}`) — Setup\n\n"
+            f"pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v{version}/fractalpus-{version}-py3-none-any.whl\n"
+        ),
+        "CHANGELOG.md": (
+            "# Changelog\n\n"
+            "## [Unreleased]\n\n"
+            f"## [{version}] - 2026-12-21\n\n"
+            "### Added\n- Something.\n"
+        ),
+    }
+    if overrides:
+        files.update(overrides)
+    for rel, content in files.items():
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+
+def _run_cli(repo: Path, *extra_args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(SCRIPT), "--repo-root", str(repo), *extra_args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_all_matching_exits_zero(tmp_path: Path) -> None:
+    _write_fixture(tmp_path, version="2.8.0")
+    proc = _run_cli(tmp_path)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Status: ok" in proc.stdout
+
+
+def test_mismatch_detected_across_files(tmp_path: Path) -> None:
+    _write_fixture(
+        tmp_path,
+        version="2.8.0",
+        overrides={
+            "llms.txt": (
+                "# Fractalpus (`2.2.0`)\n\n"
+                "pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.2.0/fractalpus-2.2.0-py3-none-any.whl\n"
+            ),
+            "CHANGELOG.md": "## [Unreleased]\n\n## [2.7.0] - 2026-12-20\n",
+        },
+    )
+    proc = _run_cli(tmp_path)
+    assert proc.returncode == 1
+    assert "llms.txt" in proc.stdout
+    assert "2.2.0" in proc.stdout
+    assert "CHANGELOG.md" in proc.stdout
+    assert "2.7.0" in proc.stdout
+
+
+def test_dry_run_flag_match_and_mismatch(tmp_path: Path) -> None:
+    _write_fixture(tmp_path, version="2.8.0")
+    ok_proc = _run_cli(tmp_path, "--dry-run")
+    assert ok_proc.returncode == 0
+    assert "[dry-run]" in ok_proc.stdout
+
+    (tmp_path / "plugin.json").write_text(json.dumps({"name": "fractalpus", "version": "2.7.9"}), encoding="utf-8")
+    fail_proc = _run_cli(tmp_path, "--dry-run")
+    assert fail_proc.returncode == 1
+    assert "plugin.json" in fail_proc.stdout
+    assert "2.7.9" in fail_proc.stdout
+
+
+def test_expected_version_override(tmp_path: Path) -> None:
+    _write_fixture(tmp_path, version="2.8.0")
+    ok_proc = _run_cli(tmp_path, "--expected-version", "2.8.0")
+    assert ok_proc.returncode == 0
+
+    fail_proc = _run_cli(tmp_path, "--expected-version", "3.0.0")
+    assert fail_proc.returncode == 1
+    assert "3.0.0" in fail_proc.stdout
+    assert "pyproject.toml" in fail_proc.stdout
+
+
+def test_missing_optional_files_skipped_gracefully(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "fractalpus"\nversion = "2.8.0"\n', encoding="utf-8")
+    (tmp_path / "plugin.json").write_text(json.dumps({"name": "fractalpus", "version": "2.8.0"}), encoding="utf-8")
+    proc = _run_cli(tmp_path, "--json")
+    assert proc.returncode == 0
+    data = json.loads(proc.stdout)
+    assert data["status"] == "ok"
+    assert data["expected_version"] == "2.8.0"
+    assert set(data["missing_files"]) == {"README.md", "llms.txt", "docs/AGENT-SETUP.md", "CHANGELOG.md"}
+
+
+def test_json_output_schema(tmp_path: Path) -> None:
+    _write_fixture(
+        tmp_path,
+        version="2.8.0",
+        overrides={
+            "llms.txt": "# Fractalpus (`2.2.0`)\n",
+        },
+    )
+    proc = _run_cli(tmp_path, "--json")
+    assert proc.returncode == 1
+    data = json.loads(proc.stdout)
+    assert set(data.keys()) == {
+        "status",
+        "expected_version",
+        "matches",
+        "mismatches",
+        "missing_files",
+    }
+    assert data["status"] == "mismatch"
+    assert data["expected_version"] == "2.8.0"
+    assert isinstance(data["matches"], list) and len(data["matches"]) > 0
+    assert isinstance(data["mismatches"], list) and len(data["mismatches"]) == 1
+    assert data["mismatches"][0]["file"] == "llms.txt"
+    assert data["mismatches"][0]["found"] == "2.2.0"
+    assert data["mismatches"][0]["expected"] == "2.8.0"
+    assert isinstance(data["missing_files"], list)

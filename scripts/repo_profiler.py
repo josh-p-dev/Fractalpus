@@ -22,10 +22,15 @@ from urllib.parse import urlsplit
 try:
     from fractalpus.polyglot_onboard import preview_onboarding as _preview_onboarding
 except ModuleNotFoundError:  # pragma: no cover - direct script invocation fallback
-    _REPO_ROOT = Path(__file__).resolve().parent.parent
-    if str(_REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(_REPO_ROOT))
-    from fractalpus.polyglot_onboard import preview_onboarding as _preview_onboarding
+    import importlib.util as _importlib_util
+
+    _po_path = Path(__file__).resolve().parent.parent / "fractalpus" / "polyglot_onboard.py"
+    _po_spec = _importlib_util.spec_from_file_location("fractalpus.polyglot_onboard", _po_path)
+    if _po_spec is None or _po_spec.loader is None:
+        raise ImportError(f"Unable to load fractalpus.polyglot_onboard from {_po_path}")
+    _po_mod = _importlib_util.module_from_spec(_po_spec)
+    _po_spec.loader.exec_module(_po_mod)
+    _preview_onboarding = _po_mod.preview_onboarding
 
 try:
     from scripts.summary_emitter import emit_summary

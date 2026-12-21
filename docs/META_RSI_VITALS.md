@@ -110,6 +110,7 @@ Do not conflate proof stages when reporting Meta-RSI progress. Track each claim 
 
 ## Hook Wiring
 
+- **`fractalpus doctor` (`scripts/fractalpus_cli.py`):** Runs `run_vitals(repo_root=..., fast_local_only=True)` as an advisory check (`PASS` when healthy, `WARN` on alarms/degraded/unavailable/error). It is strictly non-blocking and never fails `doctor` or breaks offline runs.
 - **`hooks/session_start.py`:** Calls `run_vitals(repo_root=..., fast_local_only=True)` and passes the report to `format_vitals_banner()`. Returns `""` when there are no alarms.
 - **`hooks/tool_output_spooled_filter.py` & `hooks/post_tool_use.py`:** Emit live receipts under `.ops/tool_spools/` and `.ops/jev_*.jsonl` with coverage/failure metadata and deduplicated `done_audit` receipts.
 

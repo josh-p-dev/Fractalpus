@@ -283,3 +283,94 @@ def test_step_summary_unset_or_empty_is_noop(tmp_path: Path) -> None:
 
     after = {p.relative_to(tmp_path) for p in tmp_path.rglob("*")}
     assert after == before
+
+
+def test_hints_json_across_labels(tmp_path: Path) -> None:
+    _write_fixture(
+        tmp_path,
+        version="2.8.0",
+        overrides={
+            "README.md": (
+                '<img alt="Version: 2.8.0" src="https://img.shields.io/badge/version-2.8.0-a855f7.svg" />\n'
+                "pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.7.0/fractalpus-2.6.0-py3-none-any.whl\n"
+            ),
+            "docs/AGENT-SETUP.md": (
+                "# Fractalpus (`v2.8.0`) — Setup\n\n"
+                "pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v3.0.0/fractalpus-3.0.0-py3-none-any.whl\n"
+            ),
+        },
+    )
+    proc = _run_cli(tmp_path, "--expected-version", "3.0.0", "--json")
+    assert proc.returncode == 1
+    data = json.loads(proc.stdout)
+
+    assert data["matches"], "expected at least one match to verify absence of hint key"
+    for item in data["matches"]:
+        assert "hint" not in item
+
+    mismatches = data["mismatches"]
+    assert mismatches
+    for item in mismatches:
+        assert isinstance(item.get("hint"), str) and item["hint"].strip()
+
+    by_key = {(m["file"], m["label"]): m["hint"] for m in mismatches}
+    assert ("pyproject.toml", "project.version") in by_key
+    assert ("plugin.json", "json.version") in by_key
+    assert ("README.md", "badge") in by_key
+    assert ("llms.txt", "wheel_url") in by_key
+    assert ("README.md", "wheel_url.tag") in by_key
+    assert ("README.md", "wheel_url.filename") in by_key
+    assert ("llms.txt", "header") in by_key
+    assert ("docs/AGENT-SETUP.md", "header") in by_key
+    assert "v3.0.0" in by_key[("docs/AGENT-SETUP.md", "header")]
+    assert "v prefix" in by_key[("docs/AGENT-SETUP.md", "header")].lower()
+    assert ("CHANGELOG.md", "latest_release_heading") in by_key
+
+
+def test_hints_json_parse_error(tmp_path: Path) -> None:
+    _write_fixture(
+        tmp_path,
+        version="2.8.0",
+        overrides={"plugin.json": "{not valid json\n"},
+    )
+    proc = _run_cli(tmp_path, "--json")
+    assert proc.returncode == 1
+    data = json.loads(proc.stdout)
+    parse_errors = [m for m in data["mismatches"] if m["label"] == "json.parse_error"]
+    assert len(parse_errors) == 1
+    assert "Fix invalid JSON syntax in plugin.json" in parse_errors[0]["hint"]
+
+
+def test_hints_human_and_markdown_output(tmp_path: Path) -> None:
+    _write_fixture(
+        tmp_path,
+        version="2.8.0",
+        overrides={"llms.txt": "# Fractalpus (`2.2.0`)\n"},
+    )
+    human_proc = _run_cli(tmp_path)
+    assert human_proc.returncode == 1
+    assert "Fix: " in human_proc.stdout
+    assert "llms.txt" in human_proc.stdout
+
+    md_proc = _run_cli(tmp_path, "--markdown")
+    assert md_proc.returncode == 1
+    assert "#### Remediation" in md_proc.stdout
+    assert "- `llms.txt:" in md_proc.stdout
+
+
+def test_clean_ok_has_no_hints(tmp_path: Path) -> None:
+    _write_fixture(tmp_path, version="2.8.0")
+
+    json_proc = _run_cli(tmp_path, "--json")
+    assert json_proc.returncode == 0
+    data = json.loads(json_proc.stdout)
+    assert data["matches"]
+    assert all("hint" not in m for m in data["matches"])
+
+    human_proc = _run_cli(tmp_path)
+    assert human_proc.returncode == 0
+    assert "Fix:" not in human_proc.stdout
+
+    md_proc = _run_cli(tmp_path, "--markdown")
+    assert md_proc.returncode == 0
+    assert "Remediation" not in md_proc.stdout

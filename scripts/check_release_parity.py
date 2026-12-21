@@ -13,6 +13,8 @@ Python standard library:
 Exit codes:
   0 — all present release version references match the expected version
   1 — one or more mismatches found (or no expected version could be determined)
+
+Mismatches include actionable remediation hints in human, Markdown, and JSON outputs.
 """
 
 from __future__ import annotations
@@ -267,7 +269,9 @@ def check_release_parity(
         if baseline is not None and finding.found == baseline:
             matches.append(asdict(enriched))
         else:
-            mismatches.append(asdict(enriched))
+            entry = asdict(enriched)
+            entry["hint"] = _remediation_hint(entry)
+            mismatches.append(entry)
 
     status = "ok" if (baseline is not None and not mismatches) else "mismatch"
     exit_code = 0 if status == "ok" else 1
@@ -286,6 +290,36 @@ def check_release_parity(
         "mismatches": mismatches,
         "missing_files": missing_files,
     }
+
+
+def _remediation_hint(item: dict[str, Any]) -> str:
+    label = item.get("label", "")
+    file_name = item.get("file", "")
+    expected = item.get("expected")
+
+    if label == "json.parse_error":
+        return "Fix invalid JSON syntax in plugin.json"
+    if not expected:
+        return f"Ensure {file_name} has a valid version matching the release target"
+    if label == "project.version":
+        return f'Update version = "{expected}" in pyproject.toml'
+    if label == "json.version":
+        return f'Update "version": "{expected}" in plugin.json'
+    if label == "badge":
+        return f'Update alt="Version: {expected}" in {file_name}'
+    if label == "wheel_url":
+        return f"Update release wheel URL to v{expected}/fractalpus-{expected}-py3-none-any.whl in {file_name}"
+    if label == "wheel_url.tag":
+        return f"Update wheel URL tag to v{expected} in {file_name}"
+    if label == "wheel_url.filename":
+        return f"Update wheel filename to fractalpus-{expected}-py3-none-any.whl in {file_name}"
+    if label == "header":
+        if file_name == "docs/AGENT-SETUP.md":
+            return f"Update header version in docs/AGENT-SETUP.md to v{expected} (keep the v prefix)"
+        return f"Update header version in {file_name} to {expected}"
+    if label == "latest_release_heading":
+        return f"Add or update latest release heading ## [{expected}] in CHANGELOG.md"
+    return f"Update version in {file_name} to {expected}"
 
 
 def _default_repo_root() -> Path:
@@ -312,6 +346,8 @@ def _format_human(result: dict[str, Any], dry_run: bool) -> str:
             lines.append(
                 f"  FAIL {item['file']}:{item['line']} [{item['label']}] = {item['found']} (expected {item['expected']})"
             )
+            hint = item.get("hint") or _remediation_hint(item)
+            lines.append(f"    Fix: {hint}")
     if result["missing_files"]:
         lines.append(f"Missing optional files ({len(result['missing_files'])}): {', '.join(result['missing_files'])}")
     lines.append(f"Status: {result['status']}")
@@ -354,6 +390,11 @@ def _format_markdown(result: dict[str, Any], dry_run: bool) -> str:
             )
     else:
         lines.extend(["", "_No version references found._"])
+    if result["mismatches"]:
+        lines.extend(["", "#### Remediation"])
+        for item in result["mismatches"]:
+            hint = item.get("hint") or _remediation_hint(item)
+            lines.append(f"- `{item['file']}:{item['line']}` — {hint}")
     if result["missing_files"]:
         missing = result["missing_files"]
         formatted_missing = ", ".join(f"`{name}`" for name in missing)

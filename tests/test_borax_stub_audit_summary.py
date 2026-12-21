@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
-from scripts._sibling_loader import load_sibling_module
-
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts._sibling_loader import load_sibling_module  # noqa: E402
+
 borax_stub_audit = load_sibling_module("borax_stub_audit", base_dir=_REPO_ROOT / "scripts")
 
 

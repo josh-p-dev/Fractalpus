@@ -4,8 +4,8 @@ Pure Python 3.10+ standard library, zero external dependencies, zero LLM tokens,
 
 CLI usage:
     python -B scripts/rsi_propose.py --ops-dir <dir> [--out-plan <path>] [--out-md <path>]
-        [--out-scars <path>] [--min-frequency 1] [--repo <owner/repo>] [--json]
-    python -B scripts/rsi_propose.py --self-test
+        [--out-scars <path>] [--min-frequency 1] [--repo <owner/repo>] [--json] [--summary]
+    python -B scripts/rsi_propose.py --self-test [--summary]
 
 Exit codes:
     0  Proposal generated (or --self-test passed).
@@ -4154,6 +4154,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-frequency", type=int, default=1, help="Minimum finding frequency (default: 1).")
     p.add_argument("--repo", default="", help="Target owner/repo for generated wave plan.")
     p.add_argument("--json", action="store_true", help="Print full structured JSON report to stdout.")
+    p.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
     p.add_argument("--self-test", action="store_true", help="Run standalone synthetic self-test and exit 0.")
     p.add_argument(
         "--astra-borax-hunt",
@@ -4232,7 +4233,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.self_test:
         result = run_self_test()
-        print(json.dumps(result, indent=2))
+        if args.summary:
+            print(json.dumps(result, separators=(",", ":"), sort_keys=True))
+        else:
+            print(json.dumps(result, indent=2))
         return 0
 
     if args.run_guards:
@@ -4345,7 +4349,9 @@ def main(argv: list[str] | None = None) -> int:
         body = ("\n".join(scar_lines) + "\n") if scar_lines else ""
         _atomic_write_text(Path(args.out_scars), body)
 
-    if args.json:
+    if args.summary:
+        print(json.dumps(report["summary"], separators=(",", ":"), sort_keys=True))
+    elif args.json:
         print(json.dumps(report, indent=2))
     elif not (args.out_plan or args.out_md or args.out_scars):
         print(render_markdown_brief(report), end="")

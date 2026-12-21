@@ -18,6 +18,7 @@ import collections
 import datetime as _dt
 import fnmatch
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -34,14 +35,34 @@ from pathlib import Path
 from typing import Any
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
 
-import ci_router  # noqa: E402
+
+def _load_sibling_module(name: str) -> Any:
+    """Import a sibling module from scripts/ without mutating sys.path."""
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    path = _SCRIPTS_DIR / f"{name}.py"
+    if not path.is_file():
+        raise ModuleNotFoundError(f"Sibling module {name!r} not found at {path}", name=name)
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not create module spec for {name!r} at {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
+    return mod
+
+
+ci_router = _load_sibling_module("ci_router")
 
 try:
-    import graveyard_graph  # noqa: E402
-except ImportError:  # pragma: no cover
+    graveyard_graph = _load_sibling_module("graveyard_graph")
+except (ImportError, ModuleNotFoundError):  # pragma: no cover
     graveyard_graph = None  # type: ignore[assignment]
 
 # Canonical MAST failure taxonomy (FM-1.1 through FM-3.3).
@@ -2154,11 +2175,7 @@ def generate_report(
 
 
 def _import_gh_board() -> Any:
-    scripts_dir = str(Path(__file__).resolve().parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import gh_board  # type: ignore[import-not-found]
-    return gh_board
+    return _load_sibling_module("gh_board")
 
 
 def run_self_test() -> dict[str, Any]:
@@ -2367,10 +2384,7 @@ def triage_scars(
 
     if (live or transport is not None) and ranked:
         try:
-            scripts_dir = str(Path(__file__).resolve().parent)
-            if scripts_dir not in sys.path:
-                sys.path.insert(0, scripts_dir)
-            import jev_adapter  # type: ignore[import-not-found]
+            jev_adapter = _load_sibling_module("jev_adapter")
 
             res = jev_adapter.shadow_judge(
                 {"task": "rsi_scar_triage", "scar_count": len(ranked), "top_scars": [s["dedup_key"] for s in ranked[:10]]},
@@ -2390,10 +2404,7 @@ def triage_scars(
 
     if outcomes:
         try:
-            scripts_dir = str(Path(__file__).resolve().parent)
-            if scripts_dir not in sys.path:
-                sys.path.insert(0, scripts_dir)
-            import jev_gates  # type: ignore[import-not-found]
+            jev_gates = _load_sibling_module("jev_gates")
 
             for entry in ranked:
                 key = entry["dedup_key"]
@@ -2479,11 +2490,8 @@ def _default_worktree_root(repo_root: Path) -> Path:
 def _resolve_challenger_model(repo_root: Path) -> str:
     """Resolve peer_sniper model from config_loader with safe fallback."""
     fallback = "gpt-6.3-astra"
-    scripts_dir = str(Path(__file__).resolve().parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
     try:
-        import config_loader  # type: ignore[import-not-found]
+        config_loader = _load_sibling_module("config_loader")
 
         resolved = config_loader.resolve_model("peer_sniper", cwd=repo_root)
         if isinstance(resolved, str) and resolved.strip():

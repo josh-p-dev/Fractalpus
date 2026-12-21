@@ -189,7 +189,7 @@
   "gears": {
     "eco": {
       "models": {
-        "l0": ["gemini-4-neon-xhigh"],
+        "l0": ["gemini-4-hydrogen-medium"],
         "l1": ["gemini-4-hydrogen-medium"],
         "l2": ["gemini-4-hydrogen-medium"],
         "l3": ["gemini-4-hydrogen-low"],
@@ -212,11 +212,11 @@
     },
     "cruise": {
       "models": {
-        "l0": ["gemini-helium-medium"],
-        "l1": ["gemini-helium-medium"],
-        "l2": ["gemini-helium-low", "gemini-helium-medium"],
-        "l3": ["gemini-helium-low", "gemini-helium-medium"],
-        "worker": ["gemini-helium-low"],
+        "l0": ["gemini-4-hydrogen-medium"],
+        "l1": ["gemini-4-hydrogen-medium"],
+        "l2": ["gemini-4-hydrogen-medium"],
+        "l3": ["gemini-4-hydrogen-low"],
+        "worker": ["gemini-4-hydrogen-low"],
         "peer_sniper": ["gpt-6.3-astra"]
       },
       "intelligence_range": ["low", "medium"],
@@ -235,11 +235,11 @@
     },
     "high": {
       "models": {
-        "l0": ["gemini-4-neon-high", "gemini-helium-medium"],
-        "l1": ["gemini-4-neon-medium", "gemini-helium-medium"],
-        "l2": ["gemini-helium-high", "gemini-helium-medium"],
-        "l3": ["gemini-helium-medium"],
-        "worker": ["gemini-helium-low", "gemini-helium-medium"],
+        "l0": ["gemini-4-hydrogen-medium"],
+        "l1": ["gemini-4-hydrogen-medium"],
+        "l2": ["gemini-4-hydrogen-medium"],
+        "l3": ["gemini-4-hydrogen-low"],
+        "worker": ["gemini-4-hydrogen-low"],
         "peer_sniper": ["gpt-6.3-astra"]
       },
       "intelligence_range": ["medium", "high"],
@@ -258,11 +258,11 @@
     },
     "overdrive": {
       "models": {
-        "l0": ["gemini-4-neon-high"],
-        "l1": ["gemini-4-neon-medium"],
-        "l2": ["gemini-helium-high"],
-        "l3": ["gemini-helium-high", "gemini-helium-medium"],
-        "worker": ["gemini-helium-medium"],
+        "l0": ["gemini-4-hydrogen-medium"],
+        "l1": ["gemini-4-hydrogen-medium"],
+        "l2": ["gemini-4-hydrogen-medium"],
+        "l3": ["gemini-4-hydrogen-low"],
+        "worker": ["gemini-4-hydrogen-low"],
         "peer_sniper": ["gpt-6.3-astra"]
       },
       "intelligence_range": ["high", "high"],

@@ -58,6 +58,25 @@ def parse_target(target: str) -> tuple[str, str]:
     return "", raw
 
 
+def _is_route_success(res: Any) -> bool:
+    """Return True only when a route result represents a successful action."""
+    if res is None or res is False:
+        return False
+    if isinstance(res, dict) and res.get("ok") is False:
+        return False
+    return True
+
+
+def _extract_focus_theft_events(res: Any) -> int:
+    """Extract non-negative focus-theft event count from a route result."""
+    if isinstance(res, dict):
+        try:
+            return max(0, int(res.get("focus_theft_events", 0)))
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
 def _compute_token_reduction_pct(used: int, baseline: int) -> float:
     return round(max(0.0, (1.0 - used / max(1, baseline)) * 100.0), 2)
 
@@ -85,7 +104,7 @@ class DispatchReceipt:
             "tab": self.tab,
             "target": self.target,
             "route_taken": self.route_taken,
-            "focus_theft_events": 0,
+            "focus_theft_events": int(self.focus_theft_events),
             "latency_ms": self.latency_ms,
             "vlm_tokens_used": self.vlm_tokens_used,
             "vlm_baseline_tokens": self.vlm_baseline_tokens,
@@ -135,17 +154,22 @@ class HybridDispatcher:
         ok: bool,
         fallback_used: bool = False,
         vlm_tokens_used: int = 0,
+        focus_theft_events: int = 0,
         error: str | None = None,
         details: dict[str, Any] | None = None,
     ) -> DispatchReceipt:
         latency_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000.0, 3)
         tokens_used = max(0, int(vlm_tokens_used))
-        reduction_pct = _compute_token_reduction_pct(tokens_used, self.vision_baseline_tokens)
+        reduction_pct = (
+            _compute_token_reduction_pct(tokens_used, self.vision_baseline_tokens)
+            if ok
+            else 0.0
+        )
         return DispatchReceipt(
             tab=tab,
             target=target,
             route_taken=route_taken,
-            focus_theft_events=0,
+            focus_theft_events=max(0, int(focus_theft_events)),
             latency_ms=latency_ms,
             vlm_tokens_used=tokens_used,
             vlm_baseline_tokens=self.vision_baseline_tokens,
@@ -238,6 +262,7 @@ class HybridDispatcher:
         start_ns = time.perf_counter_ns()
         role, name = parse_target(target)
         errors: list[str] = []
+        focus_theft_events = 0
 
         bypass_reason: str | None = None
         if force_vision:
@@ -260,7 +285,8 @@ class HybridDispatcher:
             # 2. cdp_invoke
             try:
                 cdp_res = self._try_cdp_invoke(tab, target, role, name, origin, a11y_hit)
-                if cdp_res is not None and cdp_res is not False:
+                focus_theft_events += _extract_focus_theft_events(cdp_res)
+                if _is_route_success(cdp_res):
                     details: dict[str, Any] = {"role": role, "name": name, "origin": origin}
                     if a11y_hit is not None:
                         details["a11y_ref"] = a11y_hit
@@ -274,15 +300,19 @@ class HybridDispatcher:
                         ok=True,
                         fallback_used=False,
                         vlm_tokens_used=0,
+                        focus_theft_events=focus_theft_events,
                         details=details,
                     )
+                if isinstance(cdp_res, dict) and cdp_res.get("ok") is False:
+                    errors.append(f"cdp_invoke: {cdp_res.get('error') or 'returned ok=false'}")
             except Exception as exc:
                 errors.append(f"cdp_invoke: {exc}")
 
             # 3. uia_invoke
             try:
                 uia_res = self._try_uia_invoke(tab, target, role, name, origin)
-                if uia_res is not None and uia_res is not False:
+                focus_theft_events += _extract_focus_theft_events(uia_res)
+                if _is_route_success(uia_res):
                     details = {"role": role, "name": name, "origin": origin}
                     if isinstance(uia_res, dict):
                         details.update(uia_res)
@@ -294,8 +324,11 @@ class HybridDispatcher:
                         ok=True,
                         fallback_used=False,
                         vlm_tokens_used=0,
+                        focus_theft_events=focus_theft_events,
                         details=details,
                     )
+                if isinstance(uia_res, dict) and uia_res.get("ok") is False:
+                    errors.append(f"uia_invoke: {uia_res.get('error') or 'returned ok=false'}")
             except Exception as exc:
                 errors.append(f"uia_invoke: {exc}")
 
@@ -308,7 +341,8 @@ class HybridDispatcher:
             vis_res, tokens_used = self._try_vision_fallback(
                 tab, target, role, name, origin, fallback_reason
             )
-            if vis_res is not None and vis_res is not False:
+            focus_theft_events += _extract_focus_theft_events(vis_res)
+            if _is_route_success(vis_res):
                 details = {
                     "role": role,
                     "name": name,
@@ -325,7 +359,12 @@ class HybridDispatcher:
                     ok=True,
                     fallback_used=True,
                     vlm_tokens_used=tokens_used,
+                    focus_theft_events=focus_theft_events,
                     details=details,
+                )
+            if isinstance(vis_res, dict) and vis_res.get("ok") is False:
+                errors.append(
+                    f"jev_dirty_tile_fallback: {vis_res.get('error') or 'returned ok=false'}"
                 )
         except Exception as exc:
             errors.append(f"jev_dirty_tile_fallback: {exc}")
@@ -338,6 +377,7 @@ class HybridDispatcher:
             ok=False,
             fallback_used=True,
             vlm_tokens_used=0,
+            focus_theft_events=focus_theft_events,
             error="; ".join(errors) if errors else f"no route matched target {target!r} ({fallback_reason})",
             details={"role": role, "name": name, "origin": origin, "reason": fallback_reason},
         )

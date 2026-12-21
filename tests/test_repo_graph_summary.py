@@ -1,147 +1,128 @@
-"""Standalone tests for `scripts/repo_graph.py --summary`."""
+"""Focused tests for compact single-line JSON ``--summary`` output in repo_graph."""
 
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS_DIR = REPO_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-import repo_graph  # noqa: E402
+from scripts import repo_graph
 
 
-def _make_sample_repo(tmp_path: Path) -> Path:
-    (tmp_path / "a.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
-    (tmp_path / "b.py").write_text(
-        "from a import alpha\n\ndef beta():\n    return alpha()\n",
+@pytest.fixture()
+def sample_repo(tmp_path: Path) -> Path:
+    """Create a small two-file Python repository with a call edge."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "pkg" / "leaf.py").write_text(
+        "def helper(x: int) -> int:\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pkg" / "caller.py").write_text(
+        "from pkg.leaf import helper\n\ndef run(x: int) -> int:\n    return helper(x)\n",
         encoding="utf-8",
     )
     return tmp_path
 
 
-def test_help_includes_summary_flag() -> None:
-    parser = repo_graph._build_arg_parser()
-    assert "--summary" in parser.format_help()
+def _assert_compact_summary_line(raw: str, expected_keys: set[str]) -> dict[str, int]:
+    lines = raw.splitlines()
+    assert len(lines) == 1, f"expected single-line output, got {len(lines)} lines: {raw!r}"
+    line = lines[0]
+    assert len(line.encode("utf-8")) < 2048
+    payload = json.loads(line)
+    assert isinstance(payload, dict)
+    assert set(payload.keys()) == expected_keys
+    for k, v in payload.items():
+        assert isinstance(v, int) and not isinstance(v, bool), f"{k} must be int, got {v!r}"
+    return payload
 
 
-def test_summary_text_single_line(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_summary_build_search_impact_callers_callees(
+    sample_repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _make_sample_repo(tmp_path)
-    rc = repo_graph.main(
-        [
-            "--repo",
-            str(repo),
-            "--build",
-            "--search",
-            "alpha",
-            "--impact",
-            "a.py",
-            "--callers",
-            "alpha",
-            "--callees",
-            "b.py::beta",
-            "--summary",
-        ]
-    )
-    out = capsys.readouterr().out
+    db = sample_repo / ".ops" / "cache" / "code_graph.db"
+
+    rc = repo_graph.main(["--repo", str(sample_repo), "--db", str(db), "--build", "--summary"])
     assert rc == 0
-    lines = [line for line in out.splitlines() if line.strip()]
-    assert len(lines) == 1
-    assert "built_files=2" in lines[0]
-    assert "search=" in lines[0]
-    assert "impact=" in lines[0]
-    assert "callers=" in lines[0]
-    assert "callees=" in lines[0]
+    data = _assert_compact_summary_line(capsys.readouterr().out, {"built_files"})
+    assert data["built_files"] == 3
 
-
-def test_summary_json_compact_single_line(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = _make_sample_repo(tmp_path)
-    rc = repo_graph.main(
-        [
-            "--repo",
-            str(repo),
-            "--build",
-            "--search",
-            "alpha",
-            "--impact",
-            "a.py",
-            "--callers",
-            "alpha",
-            "--callees",
-            "b.py::beta",
-            "--summary",
-            "--json",
-        ]
-    )
-    out = capsys.readouterr().out
+    rc = repo_graph.main(["--repo", str(sample_repo), "--db", str(db), "--search", "helper", "--summary"])
     assert rc == 0
-    lines = [line for line in out.splitlines() if line.strip()]
-    assert len(lines) == 1
-    parsed = json.loads(lines[0])
-    assert lines[0] == json.dumps(parsed, separators=(",", ":"), sort_keys=True)
-    assert parsed["built_files"] == 2
-    assert isinstance(parsed["search"], int)
-    assert isinstance(parsed["impact"], int)
-    assert isinstance(parsed["callers"], int)
-    assert isinstance(parsed["callees"], int)
+    data = _assert_compact_summary_line(capsys.readouterr().out, {"search"})
+    assert data["search"] >= 1
+
+    rc = repo_graph.main(
+        ["--repo", str(sample_repo), "--db", str(db), "--impact", "pkg/leaf.py", "--summary"]
+    )
+    assert rc == 0
+    data = _assert_compact_summary_line(capsys.readouterr().out, {"impact"})
+    assert data["impact"] >= 1
+
+    rc = repo_graph.main(
+        ["--repo", str(sample_repo), "--db", str(db), "--callers", "helper", "--summary"]
+    )
+    assert rc == 0
+    data = _assert_compact_summary_line(capsys.readouterr().out, {"callers"})
+    assert data["callers"] >= 1
+
+    rc = repo_graph.main(
+        ["--repo", str(sample_repo), "--db", str(db), "--callees", "run", "--summary"]
+    )
+    assert rc == 0
+    data = _assert_compact_summary_line(capsys.readouterr().out, {"callees"})
+    assert data["callees"] >= 1
 
 
-def test_default_output_unchanged_without_summary(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def test_summary_with_json_matches_summary_only(
+    sample_repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _make_sample_repo(tmp_path)
-    rc_default = repo_graph.main(
-        [
-            "--repo",
-            str(repo),
-            "--build",
-            "--search",
-            "alpha",
-            "--impact",
-            "a.py",
-            "--callers",
-            "alpha",
-            "--callees",
-            "b.py::beta",
-        ]
-    )
-    out_default = capsys.readouterr().out
-    assert rc_default == 0
-    lines = [line for line in out_default.splitlines() if line.strip()]
-    assert len(lines) >= 5
-    assert all(": " in line for line in lines)
+    db = sample_repo / ".ops" / "cache" / "code_graph.db"
+    args_base = ["--repo", str(sample_repo), "--db", str(db), "--build", "--summary"]
 
-    rc_json = repo_graph.main(
-        [
-            "--repo",
-            str(repo),
-            "--build",
-            "--search",
-            "alpha",
-            "--impact",
-            "a.py",
-            "--callers",
-            "alpha",
-            "--callees",
-            "b.py::beta",
-            "--json",
-        ]
+    assert repo_graph.main(args_base) == 0
+    out_summary_only = capsys.readouterr().out
+
+    assert repo_graph.main([*args_base, "--json"]) == 0
+    out_summary_json = capsys.readouterr().out
+
+    assert out_summary_only == out_summary_json
+    data = _assert_compact_summary_line(out_summary_json, {"built_files"})
+    assert data["built_files"] == 3
+
+
+def test_non_summary_outputs_backward_compatible(
+    sample_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = sample_repo / ".ops" / "cache" / "code_graph.db"
+
+    assert repo_graph.main(["--repo", str(sample_repo), "--db", str(db), "--build"]) == 0
+    plain = capsys.readouterr().out
+    assert plain == "built_files: 3\n"
+
+    assert repo_graph.main(["--repo", str(sample_repo), "--db", str(db), "--build", "--json"]) == 0
+    raw_json = capsys.readouterr().out
+    assert raw_json == '{\n  "built_files": 3\n}\n'
+    assert json.loads(raw_json) == {"built_files": 3}
+
+
+def test_subprocess_direct_script_summary(sample_repo: Path) -> None:
+    script = Path(repo_graph.__file__).resolve()
+    db = sample_repo / ".ops" / "cache" / "code_graph.db"
+    proc = subprocess.run(
+        [sys.executable, str(script), "--repo", str(sample_repo), "--db", str(db), "--build", "--summary"],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    out_json = capsys.readouterr().out
-    assert rc_json == 0
-    assert len(out_json.splitlines()) > 1
-    parsed = json.loads(out_json)
-    assert parsed["built_files"] == 2
-    assert isinstance(parsed["search"], list)
-    assert isinstance(parsed["impact"], list)
-    assert isinstance(parsed["callers"], list)
-    assert isinstance(parsed["callees"], list)
+    assert proc.returncode == 0, proc.stderr
+    data = _assert_compact_summary_line(proc.stdout, {"built_files"})
+    assert data["built_files"] == 3

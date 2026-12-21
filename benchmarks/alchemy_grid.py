@@ -1652,8 +1652,13 @@ def format_markdown_summary(report: Mapping[str, Any]) -> str:
 def diff_baseline_eval(
     baseline_report: Mapping[str, Any],
     candidate_report: Mapping[str, Any],
+    *,
+    regression_tolerance: float = 0.0,
 ) -> dict[str, Any]:
     """Compare two --baseline-eval JSON receipts and emit a deterministic diff report."""
+    if not _is_number(regression_tolerance) or float(regression_tolerance) < 0.0:
+        raise ValueError("regression_tolerance must be a finite number >= 0.0")
+    tol = float(regression_tolerance)
 
     def _metric_delta(
         baseline_val: Any,
@@ -1667,9 +1672,19 @@ def diff_baseline_eval(
         if delta == 0.0:
             status = "unchanged"
         elif higher_is_better:
-            status = "improved" if delta > 0 else "regressed"
+            if delta > 0:
+                status = "improved"
+            elif delta < -tol:
+                status = "regressed"
+            else:
+                status = "unchanged"
         else:
-            status = "improved" if delta < 0 else "regressed"
+            if delta < 0:
+                status = "improved"
+            elif delta > tol:
+                status = "regressed"
+            else:
+                status = "unchanged"
         return {
             "baseline": b,
             "candidate": c,
@@ -3129,6 +3144,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Compare two --baseline-eval JSON receipts and emit deterministic diff JSON",
     )
     parser.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="Exit with code 2 when --baseline-diff detects a regression exceeding --regression-tolerance",
+    )
+    parser.add_argument(
+        "--regression-tolerance",
+        type=float,
+        default=0.0,
+        help="Non-negative finite tolerance for metric regressions in --baseline-diff (default: 0.0)",
+    )
+    parser.add_argument(
         "--summary-table",
         action="store_true",
         help="Render a deterministic markdown summary table for --baseline-eval",
@@ -3159,6 +3185,11 @@ def main(argv: list[str] | None = None) -> int:
             suite_seeds=args.suite_seeds,
             verify_cross_seed=args.verify_cross_seed,
         )
+        if not _is_number(args.regression_tolerance) or float(args.regression_tolerance) < 0.0:
+            report["errors"].append(
+                f"regression_tolerance must be a finite number >= 0.0, got {args.regression_tolerance!r}"
+            )
+            report["ok"] = False
         if args.json:
             print(canonical_json(report))
         elif args.markdown_summary:
@@ -3177,12 +3208,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report["ok"] else 1
 
     if args.baseline_diff is not None:
+        if not _is_number(args.regression_tolerance) or float(args.regression_tolerance) < 0.0:
+            print(
+                f"Error: regression_tolerance must be a finite number >= 0.0, got {args.regression_tolerance!r}",
+                file=sys.stderr,
+            )
+            return 1
         baseline_path, candidate_path = args.baseline_diff
         with open(baseline_path, "r", encoding="utf-8") as fh:
             baseline_report = json.load(fh)
         with open(candidate_path, "r", encoding="utf-8") as fh:
             candidate_report = json.load(fh)
-        diff = diff_baseline_eval(baseline_report, candidate_report)
+        diff = diff_baseline_eval(
+            baseline_report,
+            candidate_report,
+            regression_tolerance=args.regression_tolerance,
+        )
         if args.json:
             print(canonical_json(diff))
         elif args.markdown_summary:
@@ -3191,6 +3232,8 @@ def main(argv: list[str] | None = None) -> int:
             print(canonical_json(diff))
         if args.step_summary:
             write_step_summary(format_markdown_summary(diff))
+        if args.fail_on_regression and diff["has_regression"]:
+            return 2
         return 0 if diff["ok"] else 1
 
     if args.baseline_eval:

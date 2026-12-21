@@ -12,29 +12,38 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util as _importlib_util
 import json
 import os
 import re
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-try:
-    from scripts.summary_emitter import emit_summary as _emit_summary
-except ImportError:
+def _load_sibling_loader() -> Any:
+    """Load `scripts/_sibling_loader.py` without mutating `sys.path` or adding non-stdlib imports."""
+    existing = sys.modules.get("_sibling_loader")
+    if existing is not None:
+        return existing
+    loader_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+    spec = _importlib_util.spec_from_file_location("_sibling_loader", loader_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load _sibling_loader from {loader_path}")
+    mod = _importlib_util.module_from_spec(spec)
+    sys.modules["_sibling_loader"] = mod
     try:
-        from summary_emitter import emit_summary as _emit_summary
-    except ImportError:
-        import importlib.util as _importlib_util
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop("_sibling_loader", None)
+        raise
+    return mod
 
-        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
-        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
-        if _se_spec is None or _se_spec.loader is None:
-            raise ImportError(f"Unable to load summary_emitter from {_se_path}")
-        _se_mod = _importlib_util.module_from_spec(_se_spec)
-        _se_spec.loader.exec_module(_se_mod)
-        _emit_summary = _se_mod.emit_summary
+
+_load_sibling_module = _load_sibling_loader().load_sibling_module
+_se_mod = _load_sibling_module("summary_emitter", base_dir=Path(__file__).resolve().parent)
+_emit_summary = _se_mod.emit_summary
 
 DEFAULT_DAILY_RETAIN = 45
 DEFAULT_WEEKLY_RETAIN = 16

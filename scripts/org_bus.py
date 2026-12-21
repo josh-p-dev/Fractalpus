@@ -42,7 +42,17 @@ _THIS_DIR = pathlib.Path(__file__).resolve().parent
 try:
     from scripts._sibling_loader import load_sibling_module
 except ImportError:
-    from _sibling_loader import load_sibling_module
+    try:
+        from _sibling_loader import load_sibling_module
+    except ImportError:
+        _loader_path = _THIS_DIR / "_sibling_loader.py"
+        _loader_spec = importlib.util.spec_from_file_location("_sibling_loader", _loader_path)
+        if _loader_spec is None or _loader_spec.loader is None:
+            raise ImportError(f"Cannot load _sibling_loader from {_loader_path}")
+        _loader_mod = importlib.util.module_from_spec(_loader_spec)
+        sys.modules["_sibling_loader"] = _loader_mod
+        _loader_spec.loader.exec_module(_loader_mod)
+        load_sibling_module = _loader_mod.load_sibling_module
 
 
 def _load_sibling_module(name: str) -> Any:

@@ -495,6 +495,23 @@ def _find_org_config(start: pathlib.Path | None = None) -> dict[str, Any]:
     return config_loader.load_config(start)
 
 
+_MINIMAL_MANIFEST_EXAMPLE: dict[str, Any] = {
+    "conversations": [
+        {
+            "slot": "lane_1",
+            "brief_file": "briefs/lane_1.md",
+            "owned_globs": ["scripts/..."],
+            "epic_issue": 123,
+            "ticket_issue": 456,
+        }
+    ]
+}
+_MINIMAL_MANIFEST_HINT = (
+    'Minimal manifest: {"conversations": [{"slot": "lane_1", "brief_file": "briefs/lane_1.md", '
+    '"owned_globs": ["scripts/..."], "epic_issue": 123, "ticket_issue": 456}]}'
+)
+
+
 def _enforce_gh_issue_binding(
     *,
     slot: str,
@@ -528,6 +545,7 @@ def _enforce_gh_issue_binding(
             f"(missing --issue or --parent-issue; `github.repo={gh_repo!r}`). "
             "L3 leaves inherit their parent L2/Epic issue via `--parent-issue <N>` or bind `--issue <M>`, "
             "or pass `--no-gh-issue` strictly for repo-meta chores."
+            f" {_MINIMAL_MANIFEST_HINT}"
         )
     if not (has_epic and has_issue):
         missing = [name for flag, name in ((has_epic, "--epic"), (has_issue, "--issue")) if not flag]
@@ -537,6 +555,7 @@ def _enforce_gh_issue_binding(
             "Plan on GitHub Epics & Sub-Issues via `fractalpus board` first and pass `--epic <N> --issue <M>` "
             "(`epic_issue`/`ticket_issue` in manifest; for an L1 Epic owner you may pass `--epic <N> --issue <N>`), "
             "or pass `--no-gh-issue` strictly for repo-meta chores."
+            f" {_MINIMAL_MANIFEST_HINT}"
         )
 
 
@@ -2582,7 +2601,8 @@ def _validate_launch_manifest_schema(manifest: Any) -> dict[str, Any] | None:
     if not isinstance(manifest, dict):
         return {
             "error": "Invalid manifest schema: top-level JSON value must be an object.",
-            "example": {"conversations": [{"slot": "lane_1", "title": "...", "brief_file": "..."}]},
+            "example": _MINIMAL_MANIFEST_EXAMPLE,
+            "hint": _MINIMAL_MANIFEST_HINT,
         }
     unknown_keys = sorted(set(manifest.keys()) - _LAUNCH_MANIFEST_ALLOWED_KEYS)
     if unknown_keys:
@@ -2590,15 +2610,19 @@ def _validate_launch_manifest_schema(manifest: Any) -> dict[str, Any] | None:
             "error": "Invalid manifest schema: unknown top-level key(s).",
             "unknown_keys": unknown_keys,
             "allowed_keys": sorted(_LAUNCH_MANIFEST_ALLOWED_KEYS),
+            "example": _MINIMAL_MANIFEST_EXAMPLE,
         }
         if "slots" in unknown_keys:
-            err["hint"] = "Did you mean 'conversations' instead of 'slots'?"
+            err["hint"] = f"Did you mean 'conversations' instead of 'slots'? {_MINIMAL_MANIFEST_HINT}"
+        else:
+            err["hint"] = _MINIMAL_MANIFEST_HINT
         return err
     convs = manifest.get("conversations")
     if not isinstance(convs, list) or len(convs) == 0:
         return {
             "error": "Invalid manifest schema: 'conversations' must be a non-empty list.",
-            "example": {"conversations": [{"slot": "lane_1", "title": "...", "brief_file": "..."}]},
+            "example": _MINIMAL_MANIFEST_EXAMPLE,
+            "hint": _MINIMAL_MANIFEST_HINT,
         }
     return None
 

@@ -410,7 +410,7 @@ def test_req3_unbranched_cmd_steps_cap_enforced_and_reset_by_child_launch(
     guard, tmp_path: Path, caller_level: str
 ) -> None:
     art = tmp_path / f"art_cap_{caller_level}"
-    benign = "git status -sb"
+    benign = 'python -c "print(1)"' if caller_level == "L1" else "git status -sb"
 
     for i in range(7):
         res = guard.handle_payload(_cmd_payload(tmp_path, art, caller_level, benign))

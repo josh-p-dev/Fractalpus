@@ -24,24 +24,6 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-try:
-    from scripts.summary_emitter import emit_summary
-except ImportError:
-    try:
-        from summary_emitter import emit_summary
-    except ImportError:
-        import importlib.util as _importlib_util
-
-        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
-        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
-        if _se_spec is not None and _se_spec.loader is not None:
-            _se_mod = _importlib_util.module_from_spec(_se_spec)
-            _se_spec.loader.exec_module(_se_mod)
-            emit_summary = _se_mod.emit_summary
-        else:
-            def emit_summary(payload: Any, stream: Any = None) -> None:
-                (stream or sys.stdout).write(json.dumps(payload, separators=(",", ":")) + "\n")
-
 DEFAULT_GH_TIMEOUT_SECONDS = 30
 DEFAULT_EXCERPT_LINES = 25
 DEFAULT_EXCERPT_MAX_CHARS = 1800
@@ -1319,7 +1301,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--summary",
         action="store_true",
-        help="Print a compact single-line JSON routing summary instead of full JSON.",
+        help="Print a compact plain-text routing summary instead of full JSON.",
     )
     parser.add_argument(
         "--failures-only",
@@ -1336,14 +1318,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.benchmark_triage:
         summary = run_benchmark_triage()
         if args.summary:
-            emit_summary({
-                "mode": "benchmark-triage",
-                "passed": bool(summary.get("passed")),
-                "correct": summary.get("correct", 0),
-                "total": summary.get("total", 0),
-                "accuracy": summary.get("accuracy", 0.0),
-                "elapsed_seconds": summary.get("elapsed_seconds", 0.0),
-            })
+            print(format_benchmark_triage_summary(summary))
         else:
             print(json.dumps(summary, indent=2))
         return 0 if summary["passed"] else 1
@@ -1355,17 +1330,7 @@ def main(argv: list[str] | None = None) -> int:
             raw_log = Path(args.triage_log).read_text(encoding="utf-8")
         triage = classify_ci_failure(raw_log)
         if args.summary:
-            triage_payload: dict[str, Any] = {
-                "mode": "triage-log",
-                "category": str(triage.get("category") or "unknown"),
-                "confidence": triage.get("confidence", 0.0),
-            }
-            pinpoint = triage.get("pinpoint")
-            if pinpoint:
-                pinpoint_text = " ".join(str(pinpoint).splitlines()).strip()
-                if pinpoint_text:
-                    triage_payload["pinpoint"] = pinpoint_text
-            emit_summary(triage_payload)
+            print(format_triage_log_summary(triage))
         else:
             print(json.dumps(triage, indent=2))
         return 0
@@ -1380,17 +1345,7 @@ def main(argv: list[str] | None = None) -> int:
 
         result = select_impacted_tests(args.repo_root, changed)
         if args.summary:
-            targets = list(result.get("pytest_targets") or [])
-            changed_list = list(result.get("changed_files") or [])
-            high_risk = list(result.get("high_risk_matches") or [])
-            emit_summary({
-                "mode": "select-tests",
-                "full_matrix_required": bool(result.get("full_matrix_required")),
-                "changed": len(changed_list),
-                "targets": len(targets),
-                "high_risk": len(high_risk),
-                "pytest_targets": targets,
-            })
+            print(format_select_tests_summary(result))
         else:
             print(json.dumps(result, indent=2))
 
@@ -1419,21 +1374,7 @@ def main(argv: list[str] | None = None) -> int:
 
     payload = json.dumps(report, indent=2)
     if args.summary:
-        pr_results = report.get("pr_results") or []
-        counts = {"merged": 0, "passing": 0, "pending": 0, "failing": 0}
-        for item in pr_results:
-            st = str(item.get("status") or "pending").lower()
-            if st in counts:
-                counts[st] += 1
-        emit_summary({
-            "wave": str(report.get("wave") or "unknown-wave"),
-            "total": len(pr_results),
-            **counts,
-            "l1_routes": len(report.get("l1_routes") or []),
-            "l0_wakes": len(report.get("l0_wakes") or []),
-            "all_merged": bool(report.get("all_merged")),
-            "pr_results": pr_results,
-        })
+        print(format_wave_summary(report))
     else:
         print(payload)
 

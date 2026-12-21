@@ -119,17 +119,19 @@ def test_cli_flag_aliases_and_new_flags() -> None:
         [
             "--manifest",
             "a.json",
-            "--registry-json",
+            "--manifest",
             "b.json",
             "--all-active",
             "--heartbeat-sec",
             "360",
         ]
     )
-    assert ns_watch.manifest == ["a.json"]
-    assert ns_watch.registry_json == ["b.json"]
+    assert ns_watch.manifest == ["a.json", "b.json"]
     assert ns_watch.all_active is True
     assert ns_watch.heartbeat_sec == 360.0
+
+    ns_reg = watch_parser.parse_args(["--registry-json", "b.json"])
+    assert ns_reg.registry_json == "b.json"
 
     # Verify org_bus.py subcommand --help exposes all new flags and aliases
     for subcmd, expected_flags in (

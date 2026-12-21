@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
 
 import pytest
 
-_MOD_PATH = Path(__file__).resolve().parent.parent / "scripts" / "rsi_lesson_registry.py"
-_SPEC = importlib.util.spec_from_file_location("rsi_lesson_registry", _MOD_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-rlr = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(rlr)
+from scripts._sibling_loader import load_sibling_module
+
+rlr = load_sibling_module("rsi_lesson_registry")
 
 
 def _write_json(path: Path, data: dict) -> Path:

@@ -2,23 +2,15 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
-import sys
 from unittest import mock
 
 import pytest
 
-_ROOT = Path(__file__).resolve().parent.parent
-_SCRIPTS_DIR = _ROOT / "scripts"
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+from scripts._sibling_loader import load_sibling_module
 
-_SPEC = importlib.util.spec_from_file_location("repo_profiler", _SCRIPTS_DIR / "repo_profiler.py")
-assert _SPEC is not None and _SPEC.loader is not None
-repo_profiler = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(repo_profiler)
+repo_profiler = load_sibling_module("repo_profiler")
 
 
 EXPECTED_SUMMARY_KEYS = {

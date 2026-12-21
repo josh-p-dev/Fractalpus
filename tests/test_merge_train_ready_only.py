@@ -1,21 +1,15 @@
 """Unit tests for scripts/merge_train.py status --ready-only filtering."""
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-_MERGE_TRAIN_PATH = Path(__file__).resolve().parent.parent / "scripts" / "merge_train.py"
-_SPEC = importlib.util.spec_from_file_location("merge_train_ready_only_mod", _MERGE_TRAIN_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-merge_train = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = merge_train
-_SPEC.loader.exec_module(merge_train)
+from scripts._sibling_loader import load_sibling_module
+
+merge_train = load_sibling_module("merge_train", cache_name="merge_train_ready_only_mod")
 
 
 def _make_fake_ta(

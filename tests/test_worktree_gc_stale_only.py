@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
-from pathlib import Path
 from unittest import mock
 
-_MODULE_PATH = Path(__file__).resolve().parent.parent / "scripts" / "worktree_gc.py"
-_SPEC = importlib.util.spec_from_file_location("worktree_gc", _MODULE_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-worktree_gc = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(worktree_gc)
+from scripts._sibling_loader import load_sibling_module
+
+worktree_gc = load_sibling_module("worktree_gc")
 
 
 SAMPLE_RESULT = {

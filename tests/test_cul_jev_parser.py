@@ -226,3 +226,67 @@ def test_scout_envelope_and_capsule_schema_compat(tmp_path: Path, capsys: pytest
     assert result["evidence"][0]["category"] == "benchmark"
     assert "Throughput Results" in result["evidence"][0]["snippet"]
     assert "p95 latency benchmark" in result["evidence"][0]["snippet"]
+
+
+def test_live_cache_hit_propagation() -> None:
+    """Regression test: classify_capsule and parse_capsules propagate cache_hit from Jev responses."""
+    capsules = [
+        {
+            "url": "https://example.com/cached",
+            "title": "Cached Capsule",
+            "text": "Latency benchmark result from cache.",
+        },
+        {
+            "url": "https://example.com/meta-cached",
+            "title": "Meta Cached Capsule",
+            "text": "Throughput benchmark result with meta cache flag.",
+        },
+        {
+            "url": "https://example.com/fresh",
+            "title": "Fresh Capsule",
+            "text": "Fresh benchmark result.",
+        },
+    ]
+
+    def jev_with_cache(payload: dict, _questions: list[dict]) -> dict:
+        if "meta-cached" in payload["url"]:
+            return {
+                "meta": {"cache_hit": True},
+                "answers": {
+                    "category": {"choice": "benchmark"},
+                    "relevance_score": {"score": 0.85},
+                },
+            }
+        if "cached" in payload["url"]:
+            return {
+                "cache_hit": True,
+                "answers": {
+                    "category": {"choice": "benchmark"},
+                    "relevance_score": {"score": 0.9},
+                },
+            }
+        return {
+            "cache_hit": False,
+            "answers": {
+                "category": {"choice": "benchmark"},
+                "relevance_score": {"score": 0.8},
+            },
+        }
+
+    result = cul_jev_parser.parse_capsules(
+        capsules,
+        "latency benchmark",
+        live=True,
+        min_score=0.25,
+        jev_fn=jev_with_cache,
+    )
+    assert result["jev_mode"] == "live"
+    assert result["cache_hit"] is True
+    by_url = {item["url"]: item for item in result["evidence"]}
+    assert by_url["https://example.com/cached"]["cache_hit"] is True
+    assert by_url["https://example.com/meta-cached"]["cache_hit"] is True
+    assert by_url["https://example.com/fresh"]["cache_hit"] is False
+
+    # Fallback path must always report cache_hit=False
+    fb = cul_jev_parser.classify_capsule(capsules[0], "latency benchmark", live=False)
+    assert fb["cache_hit"] is False

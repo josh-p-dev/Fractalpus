@@ -15,7 +15,6 @@ Covers:
 from __future__ import annotations
 
 import ast
-import importlib.util
 import json
 import os
 import pathlib
@@ -156,12 +155,25 @@ def _init_git_repo(repo_dir: pathlib.Path, commit_messages: list[str]) -> None:
         _git("commit", "-q", "-m", msg)
 
 
+try:
+    from scripts._sibling_loader import load_sibling_module
+except ModuleNotFoundError:
+    import importlib.util as _importlib_util
+
+    _helper_path = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
+    _spec = _importlib_util.spec_from_file_location("_sibling_loader_fallback", _helper_path)
+    assert _spec is not None and _spec.loader is not None
+    _mod = _importlib_util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    load_sibling_module = _mod.load_sibling_module
+
+
 def _load_module_from_path(name: str, path: pathlib.Path):
-    spec = importlib.util.spec_from_file_location(name, str(path))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return load_sibling_module(
+        path.stem,
+        base_dir=path.parent,
+        cache_name=name,
+    )
 
 
 class TestOrgBusRebind(unittest.TestCase):

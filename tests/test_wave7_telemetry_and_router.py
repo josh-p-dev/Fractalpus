@@ -6,7 +6,6 @@ Run with:
 from __future__ import annotations
 
 import datetime as _dt
-import importlib.util
 import json
 import os
 import random
@@ -704,14 +703,25 @@ class TestRoutingBanditCLI:
 # ===========================================================================
 
 
+try:
+    from scripts._sibling_loader import load_sibling_module
+except ModuleNotFoundError:
+    import importlib.util as _importlib_util
+
+    _helper_path = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
+    _spec = _importlib_util.spec_from_file_location("_sibling_loader_fallback", _helper_path)
+    assert _spec is not None and _spec.loader is not None
+    _mod = _importlib_util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    load_sibling_module = _mod.load_sibling_module
+
+
 def _load_cli_module() -> Any:
-    mod_name = "_fractalpus_cli_w7f_124"
-    spec = importlib.util.spec_from_file_location(mod_name, CLI_PATH)
-    assert spec is not None and spec.loader is not None, f"Cannot load {CLI_PATH}"
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return load_sibling_module(
+        CLI_PATH.stem,
+        base_dir=CLI_PATH.parent,
+        cache_name="_fractalpus_cli_w7f_124",
+    )
 
 
 @pytest.fixture

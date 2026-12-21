@@ -437,6 +437,35 @@ def gc_worktrees(
     }
 
 
+def _filter_stale_only(result: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of result containing only stale and removable worktrees."""
+    skipped = result.get("skipped", [])
+    stale_skipped = [
+        s for s in skipped if "dirty" not in str(s.get("reason", "")).lower()
+    ]
+    return {
+        "ok": result.get("ok", True),
+        "dry_run": result.get("dry_run", False),
+        "removed": list(result.get("removed", [])),
+        "skipped": stale_skipped,
+        "pruned": result.get("pruned", False),
+        "errors": list(result.get("errors", [])),
+    }
+
+
+def _format_stale_only(result: dict[str, Any]) -> str:
+    filtered = _filter_stale_only(result)
+    mode = "DRY-RUN" if filtered["dry_run"] else "GC"
+    removed = filtered["removed"]
+    stale = filtered["skipped"]
+    lines = [f"[{mode}] removable={len(removed)} stale={len(stale)}"]
+    for path in removed:
+        lines.append(f"  removable: {path}")
+    for entry in stale:
+        lines.append(f"  stale: {entry.get('path')} ({entry.get('reason')})")
+    return "\n".join(lines)
+
+
 def _format_summary(result: dict[str, Any]) -> str:
     skipped = result.get("skipped", [])
     reclaimable = len(result.get("removed", []))
@@ -491,6 +520,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit a compact one-line summary of clean, stale, dirty, and reclaimable worktrees.",
     )
+    parser.add_argument(
+        "--stale-only",
+        action="store_true",
+        help="Print only stale and removable worktrees, omitting dirty entries.",
+    )
     return parser
 
 
@@ -506,10 +540,14 @@ def main(argv: list[str] | None = None) -> int:
         base_branch=args.base_branch,
     )
 
+    output_result = _filter_stale_only(result) if args.stale_only else result
+
     if args.json_output:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(output_result, indent=2))
     elif args.summary:
-        print(_format_summary(result))
+        print(_format_summary(output_result))
+    elif args.stale_only:
+        print(_format_stale_only(result))
     else:
         mode = "DRY-RUN" if result["dry_run"] else "GC"
         print(

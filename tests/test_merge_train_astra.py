@@ -769,6 +769,7 @@ class TestGap3JevPrRiskCascade(unittest.TestCase):
         import urllib.request
 
         import config_loader
+        import jev_adapter
         import jev_gates
 
         http_calls: list[list[str]] = []
@@ -791,7 +792,16 @@ class TestGap3JevPrRiskCascade(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             with (
+                mock.patch.dict(
+                    sys.modules,
+                    {
+                        "config_loader": config_loader,
+                        "jev_adapter": jev_adapter,
+                        "jev_gates": jev_gates,
+                    },
+                ),
                 mock.patch.object(jev_gates.jev_adapter, "resolve_api_key", return_value=("offline-fixture", "env")),
+                mock.patch.object(jev_adapter, "resolve_api_key", return_value=("offline-fixture", "env")),
                 mock.patch.object(urllib.request, "urlopen", side_effect=fake_http),
                 mock.patch.object(config_loader, "resolve_jev_config", return_value=cfg),
             ):

@@ -141,6 +141,7 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 | `scripts/cul_cdp_multitab_bench.py` (sniper hotfix) | [PR `#1222`](https://github.com/josh-p-dev/Fractalpus/pull/1222) (`c96ce79476993c1f7672f1c2aa314add13eb0d8e`) | Sniper hotfix removing `sys.path.insert` from `scripts/cul_cdp_multitab_bench.py` | `unit_verified` / merged |
 | `scripts/cul_research_scout.py` (Wave 13 P-16a) | `#1223` / [PR `#1232`](https://github.com/josh-p-dev/Fractalpus/pull/1232) (`4220c65fa08d469f7ca2a169c6016cca88187c0f`) | Parallel multi-tab CDP web research scout (Wave 13 P-16a) | `unit_verified`: `6 passed` |
 | `scripts/cul_jev_parser.py` (Wave 13 P-16b) | `#1224` / [PR `#1233`](https://github.com/josh-p-dev/Fractalpus/pull/1233) (`aba84cba749b4c207c4462aab2812ca707e7a363`) | Jev System-1 semantic parser & evidence filter (Wave 13 P-16b) | `unit_verified`: `5 passed` |
+| `tests/test_cul_e2e_pipeline.py` (Wave 16 `W16b`) | `#1226` / [PR `#1260`](https://github.com/josh-p-dev/Fractalpus/pull/1260) (**MERGED** `d891d0f`) | E2E CLI pipeline test suite (`scout -> jev_parser -> web_rag`) | `unit_verified`: `30 passed` |
 
 ### `live_verified` (Real OS Desktop / Live GUI Windows)
 
@@ -155,6 +156,7 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 | `scripts/cul_cdp_multitab_bench.py` (Wave 11 P-14b) | `#1199` / [PR `#1206`](https://github.com/josh-p-dev/Fractalpus/pull/1206) (`4cdf868a6c36d824b3e60c78ce07b80ae0071f50`) | Real Chrome on Windows 11 multi-tab CDP benchmark (Wave 11 P-14b) | `1t=517.41`, `2t=1,140.51`, `4t=4,339.36`, `8t=5,861.32 cmds/sec`, `0` errors, `per_tab_isolation_ok: true` |
 | `scripts/cul_cdp_multitab_bench.py` (Wave 12 P-15b) | `#1211` / [PR `#1218`](https://github.com/josh-p-dev/Fractalpus/pull/1218) (`91cf7db47873bccbf88af46813544eb68669565e`) | Real Chrome on Windows 11 16-tab / 32-tab CDP benchmark (Wave 12 P-15b) | `live_verified`: `16t=3,579.21`, `32t=3,557.74 cmds/sec`, `0` errors, `per_tab_isolation_ok=true` |
 | Virtual desktop placement/teardown (Wave 12 P-15a) | `#1210` / [PR `#1217`](https://github.com/josh-p-dev/Fractalpus/pull/1217) (**MERGED** `52f540ba0c2f750c5b173527c6ef2e07b95baef6`) | Live virtual desktop placement and teardown check (Wave 12 P-15a) | `live_verified`: `foreground_stolen=false desktop_switched=false teardown_ok=true has_no_activate=true` (Wave 1–12 37/37 complete!) |
+| Wave 16 `W16a` live research scout + Jev fallback | `#1226` (`W16a`) | 3/3 real public docs URLs (`docs.python.org/3/library/asyncio.html`, `developer.mozilla.org/en-US/docs/Web/API/Document/readyState`, `docs.github.com/en/rest`) | `live_verified`: `SCOUT_EXIT=0`, `JEV_EXIT=0`, `7475 -> 489` chars (`93.46%` reduction), `kept=2, filtered=1`, `jev_mode=fallback` (`JEV_API_KEY` unset), `13 passed` |
 
 ### `docs_verified`
 
@@ -162,7 +164,8 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 |---|---|---|---|
 | `docs/cul/README.md` (Wave 11 P-15c) | `#1212` / [PR `#1216`](https://github.com/josh-p-dev/Fractalpus/pull/1216) (`7adc59e786141dc0a62cea82bc5f62d04c1965e1`) | Wave 11 Honesty Ladder docs | `docs_verified` / merged |
 | `docs/cul/README.md` (Wave 13 P-16c) | `#1225` / [PR `#1231`](https://github.com/josh-p-dev/Fractalpus/pull/1231) (`672211082addb34d194b9b47940601f7ce044000`) | Wave 12 docs + `/research-plan` scout docs | `docs_verified` / merged |
-| [`WAVE_14_15_HONESTY_LADDER_RECEIPT.md`](./WAVE_14_15_HONESTY_LADDER_RECEIPT.md) | `#1226` / PR `#1255` (`400023f`, `#1247`), PR `#1256` (`d330a72`, `#1248`), Issue `#1249` (OPEN) | Wave 14–15 Honesty Ladder receipts cross-link | `unit_verified` (`#1255` 7 passed, `#1256` 12 passed); `#1249` open / not live-verified |
+| [`WAVE_14_15_HONESTY_LADDER_RECEIPT.md`](./WAVE_14_15_HONESTY_LADDER_RECEIPT.md) (`W16c`) | `#1226` / [PR `#1259`](https://github.com/josh-p-dev/Fractalpus/pull/1259) (**MERGED** `293f501`); PR `#1255` (`400023f`, `#1247`), PR `#1256` (`d330a72`, `#1248`), Issue `#1249` (OPEN) | Wave 14–15 Honesty Ladder receipts cross-link | `docs_verified` (`67 passed, 0 failed`); `#1255` 7 passed, `#1256` 12 passed; `#1249` open / not live-verified |
+| [`WAVE_16_HONESTY_LADDER_RECEIPT.md`](./WAVE_16_HONESTY_LADDER_RECEIPT.md) | `#1226` (`W16a`–`W16c`) | Wave 16 Honesty Ladder receipts (`W16a` live fallback, `W16b` PR `#1260`, `W16c` PR `#1259`) | `docs_verified` |
 
 ### `blocked` / Pending Live Checks
 

@@ -3347,6 +3347,33 @@ def format_vitals_table(report: Mapping[str, Any]) -> str:
     return "\n".join([header, "", table_header, table_sep, *table_rows])
 
 
+def format_vitals_oneline(report: Mapping[str, Any]) -> str:
+    """Render a compact single-line KPI summary for hooks, headers, and CI logs."""
+    def _sanitize(value: Any) -> str:
+        return " ".join(str(value or "").splitlines()).strip()
+
+    status = _sanitize(report.get("status", "ok")).upper() or "OK"
+    health_state = _sanitize(report.get("health_state", "unknown")) or "unknown"
+    raw_alarms = report.get("alarms")
+    alarms = [a for a in raw_alarms if isinstance(a, Mapping)] if isinstance(raw_alarms, list) else []
+    codes = sorted({
+        _sanitize(a.get("code", ""))
+        for a in alarms
+        if _sanitize(a.get("code", ""))
+    })
+
+    parts = [
+        f"vitals={status}",
+        f"alarms={len(alarms)}",
+        f"health={health_state}",
+    ]
+    if codes:
+        parts.append(f"codes={','.join(codes)}")
+    if report.get("elapsed_ms") is not None:
+        parts.append(f"elapsed={_sanitize(report.get('elapsed_ms'))}ms")
+    return " ".join(parts)
+
+
 def format_vitals_json_summary(report: Mapping[str, Any]) -> dict[str, Any]:
     """Return a compact deterministic JSON KPI summary for shift handoffs."""
     status = str(report.get("status", "ok")).strip().lower() or "ok"
@@ -3412,9 +3439,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--format",
-        choices=("text", "json", "markdown", "table"),
+        choices=("text", "json", "markdown", "table", "oneline"),
         default=None,
-        help="Output format (text, json, markdown, or table). Defaults to text (or json if --json is set).",
+        help="Output format (text, json, markdown, table, or oneline). Defaults to text (or json if --json is set).",
     )
     parser.add_argument(
         "--repo-root",
@@ -3455,6 +3482,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(format_vitals_markdown(report))
         elif output_format == "table":
             print(format_vitals_table(report))
+        elif output_format == "oneline":
+            print(format_vitals_oneline(report))
         else:
             banner = format_vitals_banner(report)
             if banner:

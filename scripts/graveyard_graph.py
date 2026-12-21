@@ -852,6 +852,45 @@ def cmd_board_post(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_compact_board_summary(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    by_kind: dict[str, int] = {}
+    by_status: dict[str, int] = {}
+    by_scope: dict[str, int] = {}
+    receipt_verified_count = 0
+    superseded_count = 0
+    latest_created_utc = ""
+    for e in entries:
+        kind = str(e.get("kind") or "").strip().lower()
+        if kind:
+            by_kind[kind] = by_kind.get(kind, 0) + 1
+        status = str(e.get("status") or "").strip().lower()
+        if status:
+            by_status[status] = by_status.get(status, 0) + 1
+        scope = str(e.get("scope") or "").strip()
+        if scope:
+            by_scope[scope] = by_scope.get(scope, 0) + 1
+        if e.get("receipt_verified") is True:
+            receipt_verified_count += 1
+        if (
+            status == "superseded"
+            or _is_nonempty_str(e.get("superseded_by"))
+            or _is_nonempty_str(e.get("invalid_at"))
+        ):
+            superseded_count += 1
+        created = str(e.get("created_utc") or "").strip()
+        if created and created > latest_created_utc:
+            latest_created_utc = created
+    return {
+        "total": len(entries),
+        "by_kind": dict(sorted(by_kind.items())),
+        "by_status": dict(sorted(by_status.items())),
+        "by_scope": dict(sorted(by_scope.items())),
+        "receipt_verified_count": receipt_verified_count,
+        "superseded_count": superseded_count,
+        "latest_created_utc": latest_created_utc,
+    }
+
+
 def cmd_board_read(args: argparse.Namespace) -> int:
     try:
         entries = blackboard_read(
@@ -870,7 +909,10 @@ def cmd_board_read(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr, flush=True)
         return 2
-    print(json.dumps(entries, indent=2), flush=True)
+    if bool(getattr(args, "summary", False)):
+        print(json.dumps(_format_compact_board_summary(entries), separators=(",", ":")), flush=True)
+    else:
+        print(json.dumps(entries, indent=2), flush=True)
     return 0
 
 
@@ -1473,6 +1515,36 @@ def format_scars_for_launch(
     return out
 
 
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Blackboard and bi-temporal graveyard graph utilities.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    p_read = subparsers.add_parser("read", help="Read blackboard entries.")
+    p_read.add_argument("--scope", default="")
+    p_read.add_argument("--kind", default="")
+    p_read.add_argument("--type", dest="entry_type", default="")
+    p_read.add_argument("--status", default="")
+    p_read.add_argument("--key", default="")
+    p_read.add_argument("--since-utc", default="")
+    p_read.add_argument("--limit", type=int, default=0)
+    p_read.add_argument("--for-injection", action="store_true")
+    p_read.add_argument("--include-superseded", action="store_true")
+    p_read.add_argument("--ops-dir", default=None)
+    p_read.add_argument("--blackboard-dir", default=None)
+    p_read.add_argument(
+        "--summary",
+        action="store_true",
+        help="Print compact single-line JSON summary stats instead of full entries.",
+    )
+    p_read.set_defaults(func=cmd_board_read)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
 __all__ = [
     "BLACKBOARD_TYPED_SCHEMAS",
     "DEFAULT_MAX_INJECTED_CHARS",
@@ -1488,11 +1560,13 @@ __all__ = [
     "blackboard_post",
     "blackboard_read",
     "blackboard_supersede",
+    "build_parser",
     "cmd_board_clear",
     "cmd_board_post",
     "cmd_board_read",
     "compute_ast_hash",
     "format_scars_for_launch",
+    "main",
     "quarantine_graveyard_scar",
     "query_active_scars",
     "record_graveyard_scar",
@@ -1501,3 +1575,7 @@ __all__ = [
     "supersede_graveyard_scar",
     "update_guard_e_value",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

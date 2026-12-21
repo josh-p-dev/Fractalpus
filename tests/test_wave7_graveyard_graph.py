@@ -867,3 +867,102 @@ def test_org_bus_blackboard_post_monkeypatch_compat_and_atomic_rollback(
     assert after_files == orig_files
     assert orig_files[0].read_bytes() == orig_bytes
     assert not any(p.name.endswith(".tmp") for p in after_files)
+
+
+# ---------------------------------------------------------------------------
+# 8. CLI `read --summary` compact output tests
+# ---------------------------------------------------------------------------
+
+def test_cmd_board_read_summary_compact_and_default_unchanged(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bb_dir = tmp_path / "bb"
+    e1 = gg.blackboard_post(
+        scope="alpha",
+        kind="graveyard",
+        message="First graveyard entry",
+        payload={"hypothesis_tested": "retry=0", "falsifying_receipt": "exit=1"},
+        blackboard_dir=str(bb_dir),
+    )
+    e2 = gg.blackboard_post(
+        scope="alpha",
+        kind="graveyard",
+        message="Replacement graveyard entry",
+        payload={"hypothesis_tested": "retry=1", "falsifying_receipt": "exit=2"},
+        supersedes=e1["id"],
+        blackboard_dir=str(bb_dir),
+    )
+    e3 = gg.blackboard_post(
+        scope="beta",
+        kind="blocker",
+        message="Blocked on lock",
+        blackboard_dir=str(bb_dir),
+    )
+    e4 = gg.blackboard_post(
+        scope="beta",
+        kind="note",
+        message="FYI note",
+        status="active",
+        blackboard_dir=str(bb_dir),
+    )
+
+    expected_entries = gg.blackboard_read(
+        include_superseded=True,
+        blackboard_dir=str(bb_dir),
+    )
+    assert len(expected_entries) == 4
+    expected_latest = max(str(e.get("created_utc") or "") for e in (e1, e2, e3, e4))
+
+    rc_default = gg.main(["read", "--blackboard-dir", str(bb_dir), "--include-superseded"])
+    assert rc_default == 0
+    default_out = capsys.readouterr().out
+    assert default_out == json.dumps(expected_entries, indent=2) + "\n"
+
+    rc_summary = gg.main(
+        ["read", "--blackboard-dir", str(bb_dir), "--include-superseded", "--summary"]
+    )
+    assert rc_summary == 0
+    summary_out = capsys.readouterr().out
+    assert len(summary_out.strip().splitlines()) == 1
+    assert len(summary_out) < len(default_out)
+
+    summary = json.loads(summary_out)
+    assert summary == {
+        "total": 4,
+        "by_kind": {"blocker": 1, "graveyard": 2, "note": 1},
+        "by_status": {"active": 1, "open": 1, "superseded": 1},
+        "by_scope": {"alpha": 2, "beta": 2},
+        "receipt_verified_count": 2,
+        "superseded_count": 1,
+        "latest_created_utc": expected_latest,
+    }
+
+
+def test_cmd_board_read_summary_empty_board_and_help(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    empty_bb = tmp_path / "empty_bb"
+    rc = gg.main(["read", "--blackboard-dir", str(empty_bb), "--summary"])
+    assert rc == 0
+    summary_out = capsys.readouterr().out
+    assert len(summary_out.strip().splitlines()) == 1
+    assert json.loads(summary_out) == {
+        "total": 0,
+        "by_kind": {},
+        "by_status": {},
+        "by_scope": {},
+        "receipt_verified_count": 0,
+        "superseded_count": 0,
+        "latest_created_utc": "",
+    }
+
+    parser = gg.build_parser()
+    assert parser.parse_args(["read", "--summary"]).summary is True
+    read_help = ""
+    for action in parser._subparsers._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            read_help = action.choices["read"].format_help()
+            break
+    assert "--summary" in read_help

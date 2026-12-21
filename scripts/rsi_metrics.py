@@ -18,6 +18,7 @@ import difflib
 import fnmatch
 import hashlib
 import html as _html
+import importlib.util
 import json
 import math
 import os
@@ -322,14 +323,29 @@ def _infer_wave_from_output_dir(output_dir: str, ops_dir: Path) -> str:
     return ""
 
 
+def _load_sibling_module(module_name: str) -> Any:
+    """Load a sibling module from this script's directory without mutating sys.path."""
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        return existing
+    target = Path(__file__).resolve().parent / f"{module_name}.py"
+    spec = importlib.util.spec_from_file_location(module_name, target)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load sibling module {module_name} from {target}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+    return module
+
+
 def _load_config_loader() -> Any | None:
     """Import sibling config_loader module if available."""
-    scripts_dir = Path(__file__).resolve().parent
-    if str(scripts_dir) not in sys.path:
-        sys.path.insert(0, str(scripts_dir))
     try:
-        import config_loader  # type: ignore[import-not-found]
-        return config_loader
+        return _load_sibling_module("config_loader")
     except Exception:
         return None
 
@@ -4032,10 +4048,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     if args.summary:
-        scripts_dir = str(Path(__file__).resolve().parent)
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-        from summary_emitter import format_summary
+        format_summary = _load_sibling_module("summary_emitter").format_summary
         output = format_summary(_format_compact_summary(report)) + "\n"
     elif chosen_fmt == "json":
         output = json.dumps(report, indent=2) + "\n"

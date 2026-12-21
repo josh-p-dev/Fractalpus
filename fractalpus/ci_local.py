@@ -1063,6 +1063,60 @@ def build_json_summary(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def format_compact_summary(receipt: dict[str, Any]) -> str:
+    """Format a compact summary with aggregate stats, omitting command lines and passing step details."""
+    if receipt.get("dry_run"):
+        status = "DRY-RUN"
+    elif receipt.get("passed", receipt.get("status") == "pass"):
+        status = "PASS"
+    else:
+        status = "FAIL"
+
+    base_ref = receipt.get("base_ref", "unknown")
+    changed_files = receipt.get("changed_files")
+    changed_count = len(changed_files) if isinstance(changed_files, list) else int(receipt.get("changed_count", 0) or 0)
+    targets = receipt.get("pytest_targets")
+    if targets is None:
+        targets = receipt.get("selected_tests") or []
+    targets_count = len(targets) if isinstance(targets, list) else 0
+    total_dur = float(receipt.get("total_duration_seconds", 0.0) or 0.0)
+
+    lines = [
+        f"Fast Gate Local Summary ({status})",
+        f"Base: {base_ref} | Changed: {changed_count} | Targets: {targets_count} | Duration: {total_dur:.3f}s",
+    ]
+
+    steps = [s for s in (receipt.get("steps") or []) if isinstance(s, dict)]
+    dry_run_count = 0
+    passed_count = 0
+    failed_steps: list[dict[str, Any]] = []
+    for step in steps:
+        if step.get("dry_run"):
+            dry_run_count += 1
+        elif step.get("exit_code", 0 if step.get("passed") else 1) == 0:
+            passed_count += 1
+        else:
+            failed_steps.append(step)
+
+    failed_count = len(failed_steps)
+    if dry_run_count:
+        lines.append(
+            f"Steps: {len(steps)} (DRY-RUN={dry_run_count}, PASS={passed_count}, FAIL={failed_count})"
+        )
+    else:
+        lines.append(f"Steps: {len(steps)} (PASS={passed_count}, FAIL={failed_count})")
+
+    if failed_steps:
+        lines.append("Failed steps:")
+        for step in failed_steps:
+            name = step.get("name", "unknown")
+            exit_code = step.get("exit_code", 1)
+            dur = float(step.get("duration_seconds", 0.0) or 0.0)
+            lines.append(f"  - {name}: exit={exit_code} ({dur:.3f}s)")
+
+    return "\n".join(lines)
+
+
 def format_table_summary(data: dict[str, Any]) -> str:
     """Render a compact aligned-column table summary for per-stage results."""
     rows: list[tuple[str, str, str, str]] = []
@@ -1139,6 +1193,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Per-file timeout in seconds for --run-tests (default: 60).",
     )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON receipt.")
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit a compact summary with aggregate stats, omitting command lines and passing step details.",
+    )
     parser.add_argument(
         "--json-summary",
         action="store_true",
@@ -1238,6 +1297,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(build_json_summary(payload), separators=(",", ":"), sort_keys=True))
         elif args.json:
             print(json.dumps(payload, indent=2))
+        elif args.summary:
+            print(format_compact_summary(payload))
         elif args.format == "table":
             print(format_table_summary(payload))
         else:
@@ -1293,6 +1354,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(build_json_summary(receipt), separators=(",", ":"), sort_keys=True))
     elif args.json:
         print(json.dumps(receipt, indent=2))
+    elif args.summary:
+        print(format_compact_summary(receipt))
     elif args.format == "table":
         print(format_table_summary(receipt))
     elif args.compare_summary and "comparison" in receipt:

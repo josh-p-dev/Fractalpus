@@ -178,9 +178,44 @@ class TestHybridDispatcherRoutes:
         assert receipt.ok is False
         assert receipt.route_taken == "jev_dirty_tile_fallback"
         assert receipt.fallback_used is True
+        assert receipt.vlm_token_reduction_pct == 0.0
         assert receipt.error is not None
         assert len(receipt.error) > 0
         assert "cdp_invoke" in receipt.error
+
+    def test_no_backend_fails_with_zero_token_savings(self) -> None:
+        dispatcher = HybridDispatcher()
+        receipt = dispatcher.dispatch(tab="tab-1", target="button:Submit")
+
+        assert receipt.ok is False
+        assert receipt.vlm_token_reduction_pct == 0.0
+        assert receipt.to_dict()["vlm_token_reduction_pct"] == 0.0
+        assert receipt.error is not None
+
+    def test_backend_returning_ok_false_is_not_reported_as_success(self) -> None:
+        dispatcher = HybridDispatcher(
+            cdp_invoker=lambda **_: {"ok": False, "error": "cdp rejected"},
+            uia_invoker=lambda **_: {"ok": False, "error": "uia rejected"},
+            vision_fallback=lambda **_: {"ok": False, "error": "vision rejected"},
+        )
+        receipt = dispatcher.dispatch(tab="tab-1", target="button:Submit")
+
+        assert receipt.ok is False
+        assert receipt.vlm_token_reduction_pct == 0.0
+        assert receipt.error is not None
+        assert "cdp rejected" in receipt.error
+        assert "uia rejected" in receipt.error
+        assert "vision rejected" in receipt.error
+
+    def test_focus_theft_events_serialized_accurately(self) -> None:
+        dispatcher = HybridDispatcher(
+            cdp_invoker=lambda **_: {"ok": True, "focus_theft_events": 3},
+        )
+        receipt = dispatcher.dispatch(tab="tab-1", target="button:Submit")
+
+        assert receipt.ok is True
+        assert receipt.focus_theft_events == 3
+        assert receipt.to_dict()["focus_theft_events"] == 3
 
 
 class TestHybridDispatchBenchmarkAndFixture:

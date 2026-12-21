@@ -6202,12 +6202,30 @@ def cmd_cul_dispatch(args: argparse.Namespace) -> int:
     except Exception as exc:
         return _cul_emit_error("dispatch", exc, as_json)
 
+    store = None
     try:
         if args.fixture:
             dispatcher, _fixture = load_fixture_dispatcher(Path(str(args.fixture)))
         else:
+            from fractalpus.cul.cdp_channel import CDPChannelManager
+            from fractalpus.cul.native_bridge import NativeBridge
+
             store = ElementStore(args.db) if args.db else None
-            dispatcher = HybridDispatcher(element_store=store)
+            # Neither CDPChannelManager nor NativeBridge ships an unconfigured
+            # default transport; only pass them when explicitly constructed with
+            # an active invoke backend. Otherwise dispatch() fails loudly with
+            # ok=False and vlm_token_reduction_pct=0.0 (exit code 1).
+            cdp_manager = None
+            native_bridge = None
+            dispatcher = HybridDispatcher(
+                element_store=store,
+                cdp_manager=cdp_manager,
+                native_bridge=native_bridge,
+            )
+            if cdp_manager is None and native_bridge is None:
+                raise RuntimeError(
+                    f"no live CUL action backend configured for {CDPChannelManager.__name__} or {NativeBridge.__name__}; pass --fixture for offline dispatch"
+                )
 
         receipt = dispatcher.dispatch(
             tab=str(args.tab),
@@ -6220,6 +6238,9 @@ def cmd_cul_dispatch(args: argparse.Namespace) -> int:
         )
     except Exception as exc:
         return _cul_emit_error("dispatch", exc, as_json)
+    finally:
+        if store is not None:
+            store.close()
 
     payload = receipt.to_dict()
     if as_json:

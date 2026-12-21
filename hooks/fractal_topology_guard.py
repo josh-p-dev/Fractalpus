@@ -470,9 +470,12 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
 
     # Mode B leaf subagent handling (ONLY when caller has no shift card of its own).
     # Fail closed to L0 for unknown top-level conversations and L0/L1/unknown parents.
-    parent_cid = str(
-        payload.get("parentConversationId") or payload.get("parent_conversation_id") or ""
-    ).strip()
+    parent_cid = ""
+    for p_key in ("parentConversationId", "parent_conversation_id", "parent_cid", "parentId"):
+        p_val = payload.get(p_key)
+        if isinstance(p_val, str) and p_val.strip():
+            parent_cid = p_val.strip()
+            break
     if parent_cid:
         try:
             p_result = pcp_engine.resolve_shift_card(
@@ -488,25 +491,31 @@ def resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
                 p_card = p_result
                 p_source = ""
             if (p_source == "interactive_default" or not isinstance(p_card, dict)) and art_path is not None:
-                retry_result = pcp_engine.resolve_shift_card(
-                    conversation_id=parent_cid,
-                    artifact_dir=art_path,
-                    cwd=cwd,
-                    workspace_paths=ws_paths,
-                )
-                if isinstance(retry_result, tuple):
-                    r_card = retry_result[0] if len(retry_result) > 0 else None
-                    r_source = str(retry_result[1]) if len(retry_result) > 1 else ""
-                else:
-                    r_card = retry_result
-                    r_source = ""
-                if (
-                    r_source != "interactive_default"
-                    and isinstance(r_card, dict)
-                    and r_card.get("conversation_id") in (None, "", parent_cid)
-                ):
-                    p_card = r_card
-                    p_source = r_source
+                cand_arts: list[Path] = [art_path]
+                sibling_art = art_path.parent / parent_cid
+                if sibling_art != art_path and sibling_art.is_dir():
+                    cand_arts.append(sibling_art)
+                for cand_art in cand_arts:
+                    retry_result = pcp_engine.resolve_shift_card(
+                        conversation_id=parent_cid,
+                        artifact_dir=cand_art,
+                        cwd=cwd,
+                        workspace_paths=ws_paths,
+                    )
+                    if isinstance(retry_result, tuple):
+                        r_card = retry_result[0] if len(retry_result) > 0 else None
+                        r_source = str(retry_result[1]) if len(retry_result) > 1 else ""
+                    else:
+                        r_card = retry_result
+                        r_source = ""
+                    if (
+                        r_source != "interactive_default"
+                        and isinstance(r_card, dict)
+                        and r_card.get("conversation_id") in (None, "", parent_cid)
+                    ):
+                        p_card = r_card
+                        p_source = r_source
+                        break
             if p_source != "interactive_default" and isinstance(p_card, dict) and p_card.get("level"):
                 parent_lvl = _normalize_level(p_card.get("level"))
                 if parent_lvl in ("L2", "L3"):

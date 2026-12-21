@@ -18,6 +18,7 @@ Commands:
   fractalpus crosscheck <args...>  Forward commands verbatim to behavioral_crosscheck.
   fractalpus cul <subcmd>          Desktop/window CUL operator, capture, probe, topology, replay, auth, and kill-switch.
   fractalpus team <subcmd>         Multi-human co-swarm join, lease, renew, release, status, and branch.
+  fractalpus contribute <subcmd>   Contributor economy: claim issues, check status, verify PRs, reputation, and gates.
 """
 from __future__ import annotations
 
@@ -5979,6 +5980,115 @@ def cmd_team(args: argparse.Namespace) -> int:
         return 1
 
 
+def cmd_contribute(args: argparse.Namespace) -> int:
+    _pkg_root = str(Path(__file__).resolve().parent.parent)
+    if _pkg_root not in sys.path:
+        sys.path.insert(0, _pkg_root)
+
+    subcmd = str(getattr(args, "contribute_command", "") or "").strip()
+    claim_shortcut = getattr(args, "claim_issue", None)
+    if not subcmd and claim_shortcut:
+        subcmd = "claim"
+
+    if not subcmd:
+        print(
+            "usage: fractalpus contribute [--claim ISSUE_ID] {claim,status,verify-pr,reputation,gate} ...",
+            file=sys.stderr,
+        )
+        return 2
+
+    from fractalpus import contributor_economy as _ce
+
+    as_json = bool(getattr(args, "json", False))
+
+    def _emit(payload: dict[str, Any], text_line: str) -> None:
+        if as_json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(text_line)
+
+    try:
+        if subcmd == "claim":
+            issue_id = claim_shortcut or getattr(args, "issue_id", None) or getattr(args, "issue", None)
+            if not issue_id:
+                raise ValueError("Issue ID is required (positional <issue_id>, --issue, or --claim).")
+            globs = [g.strip() for g in str(getattr(args, "globs", None) or "").split(",") if g.strip()]
+            res = _ce.claim_issue(
+                issue_id=str(issue_id),
+                handle=getattr(args, "handle", None),
+                allowed_globs=globs or None,
+                ttl=getattr(args, "ttl", None),
+                ledger_path=getattr(args, "ledger", None),
+            )
+            _emit(
+                {"ok": True, "command": "contribute claim", **res},
+                f"contribute claim issue={res.get('issue_id', issue_id)} handle={res.get('handle')}",
+            )
+            return 0
+
+        if subcmd == "status":
+            res = _ce.get_status(
+                issue_id=getattr(args, "issue", None),
+                handle=getattr(args, "handle", None),
+                ledger_path=getattr(args, "ledger", None),
+            )
+            _emit(
+                {"ok": True, "command": "contribute status", **res},
+                f"contribute status claims={len(res.get('claims', []))}",
+            )
+            return 0
+
+        if subcmd == "verify-pr":
+            diff_files = [f.strip() for f in str(getattr(args, "diff_files", None) or "").split(",") if f.strip()]
+            res = _ce.verify_pr(
+                diff_files=diff_files or None,
+                handle=getattr(args, "handle", None),
+                diff_file=getattr(args, "diff_file", None),
+                ledger_path=getattr(args, "ledger", None),
+            )
+            ok = bool(res.get("ok", True))
+            _emit(
+                {"ok": ok, "command": "contribute verify-pr", **res},
+                f"contribute verify-pr ok={ok}",
+            )
+            return 0 if ok else 1
+
+        if subcmd == "reputation":
+            res = _ce.get_reputation(
+                handle=getattr(args, "handle", None),
+                ledger_path=getattr(args, "ledger", None),
+            )
+            _emit(
+                {"ok": True, "command": "contribute reputation", **res},
+                f"contribute reputation handle={res.get('handle')} score={res.get('score')}",
+            )
+            return 0
+
+        if subcmd == "gate":
+            diff_files = [f.strip() for f in str(getattr(args, "diff_files", None) or "").split(",") if f.strip()]
+            res = _ce.run_gate(
+                diff_files=diff_files or None,
+                handle=getattr(args, "handle", None),
+                diff_file=getattr(args, "diff_file", None),
+                ledger_path=getattr(args, "ledger", None),
+                no_borax=bool(getattr(args, "no_borax", False)),
+            )
+            ok = bool(res.get("ok", True))
+            _emit(
+                {"ok": ok, "command": "contribute gate", **res},
+                f"contribute gate ok={ok}",
+            )
+            return 0 if ok else 1
+
+        raise ValueError(f"Unknown contribute subcommand: {subcmd}")
+    except Exception as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "command": f"contribute {subcmd}", "error": str(exc)}, indent=2))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fractalpus",
@@ -6517,6 +6627,60 @@ def build_parser() -> argparse.ArgumentParser:
     p_team_branch.add_argument("--repo", default=".", help="Target repository directory (default: .).")
     p_team_branch.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_team_branch.set_defaults(func=cmd_team)
+
+    # contribute (contributor economy)
+    p_contribute = sub.add_parser(
+        "contribute",
+        help="Contributor economy: claim issues, check status, verify PRs, reputation, and gates.",
+    )
+    p_contribute.add_argument("--claim", dest="claim_issue", default=None, help="Shortcut to claim an issue ID.")
+    p_contribute.add_argument("--handle", default=None, help="Contributor GitHub handle.")
+    p_contribute.add_argument("--globs", default=None, help="Comma-separated list of owned file glob patterns.")
+    p_contribute.add_argument("--ttl", default=None, help="Claim TTL (seconds or duration like 60m, 1h).")
+    p_contribute.add_argument("--ledger", default=None, help="Path to contributor economy ledger.")
+    p_contribute.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_contribute.set_defaults(func=cmd_contribute, contribute_command=None)
+    contribute_sub = p_contribute.add_subparsers(dest="contribute_command", required=False)
+
+    p_contrib_claim = contribute_sub.add_parser("claim", help="Claim an issue for a contributor.")
+    p_contrib_claim.add_argument("issue_id", nargs="?", default=None, help="Issue ID to claim.")
+    p_contrib_claim.add_argument("--issue", default=None, help="Issue ID to claim.")
+    p_contrib_claim.add_argument("--handle", default=None, help="Contributor GitHub handle.")
+    p_contrib_claim.add_argument("--globs", default=None, help="Comma-separated list of owned file glob patterns.")
+    p_contrib_claim.add_argument("--ttl", default=None, help="Claim TTL (seconds or duration like 60m, 1h).")
+    p_contrib_claim.add_argument("--ledger", default=None, help="Path to contributor economy ledger.")
+    p_contrib_claim.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_contrib_claim.set_defaults(func=cmd_contribute)
+
+    p_contrib_status = contribute_sub.add_parser("status", help="Show contributor economy claim status.")
+    p_contrib_status.add_argument("--issue", default=None, help="Filter by issue ID.")
+    p_contrib_status.add_argument("--handle", default=None, help="Filter by contributor GitHub handle.")
+    p_contrib_status.add_argument("--ledger", default=None, help="Path to contributor economy ledger.")
+    p_contrib_status.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_contrib_status.set_defaults(func=cmd_contribute)
+
+    p_contrib_verify = contribute_sub.add_parser("verify-pr", help="Verify PR diff files against active claims.")
+    p_contrib_verify.add_argument("--diff-files", dest="diff_files", default=None, help="Comma-separated changed file paths.")
+    p_contrib_verify.add_argument("--handle", default=None, help="Contributor GitHub handle.")
+    p_contrib_verify.add_argument("--diff-file", dest="diff_file", default=None, help="Path to a unified diff file.")
+    p_contrib_verify.add_argument("--ledger", default=None, help="Path to contributor economy ledger.")
+    p_contrib_verify.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_contrib_verify.set_defaults(func=cmd_contribute)
+
+    p_contrib_rep = contribute_sub.add_parser("reputation", help="Inspect contributor reputation.")
+    p_contrib_rep.add_argument("--handle", default=None, help="Contributor GitHub handle.")
+    p_contrib_rep.add_argument("--ledger", default=None, help="Path to contributor economy ledger.")
+    p_contrib_rep.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_contrib_rep.set_defaults(func=cmd_contribute)
+
+    p_contrib_gate = contribute_sub.add_parser("gate", help="Run contributor economy & Borax gate checks.")
+    p_contrib_gate.add_argument("--diff-files", dest="diff_files", default=None, help="Comma-separated changed file paths.")
+    p_contrib_gate.add_argument("--contributor", "--handle", dest="handle", default=None, help="Contributor GitHub handle.")
+    p_contrib_gate.add_argument("--diff-file", dest="diff_file", default=None, help="Path to a unified diff file.")
+    p_contrib_gate.add_argument("--ledger", default=None, help="Path to contributor economy ledger.")
+    p_contrib_gate.add_argument("--no-borax", dest="no_borax", action="store_true", help="Skip Borax anti-slop gate check.")
+    p_contrib_gate.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_contrib_gate.set_defaults(func=cmd_contribute)
 
     return parser
 

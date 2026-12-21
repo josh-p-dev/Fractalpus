@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Mapping
 
 __all__ = [
     "ProjectScopeError",
@@ -26,6 +26,8 @@ __all__ = [
     "sync_project_v2",
     "render_roadmap_markdown",
     "export_roadmap",
+    "filter_claimable_tickets",
+    "list_claimable_tickets",
 ]
 
 GhRunner = Callable[..., str]
@@ -795,3 +797,86 @@ def export_roadmap(
         "milestones": len(milestones),
         "issues": len(issues),
     }
+
+
+def _extract_label_names(labels: Any) -> list[str]:
+    if not labels:
+        return []
+    names: list[str] = []
+    for lb in labels:
+        raw = lb.get("name") if isinstance(lb, Mapping) else lb
+        if isinstance(raw, str):
+            stripped = raw.strip().lower()
+            if stripped:
+                names.append(stripped)
+    return names
+
+
+def filter_claimable_tickets(
+    issues: Iterable[Mapping[str, Any]],
+    *,
+    label: str = "good-first-swarm",
+    include_in_progress: bool = False,
+) -> list[dict[str, Any]]:
+    """Filter GitHub issues to claimable contributor tickets sorted by number."""
+    required_label = label.strip().lower()
+    claimable: list[dict[str, Any]] = []
+
+    for issue in issues:
+        state = issue.get("state")
+        if state is not None and str(state).strip().upper() == "CLOSED":
+            continue
+
+        label_names = _extract_label_names(issue.get("labels"))
+        if required_label and required_label not in label_names:
+            continue
+
+        if any(lbl in ("type:epic", "type:mega-epic") for lbl in label_names):
+            continue
+
+        if any(
+            lbl == "status:in-review"
+            or lbl == "status:blocked"
+            or lbl.startswith("status:blocked-")
+            for lbl in label_names
+        ):
+            continue
+
+        if not include_in_progress and "status:in-progress" in label_names:
+            continue
+
+        claimable.append(dict(issue))
+
+    claimable.sort(key=lambda item: int(item.get("number", 0) or 0))
+    return claimable
+
+
+def list_claimable_tickets(
+    repo: str,
+    *,
+    label: str = "good-first-swarm",
+    include_in_progress: bool = False,
+    runner: GhRunner | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch open issues from GitHub and return filtered claimable tickets."""
+    raw = _call_runner(
+        runner,
+        [
+            "issue",
+            "list",
+            "-R",
+            repo,
+            "--state",
+            "open",
+            "--limit",
+            "200",
+            "--json",
+            "number,title,state,labels,milestone,url,body",
+        ],
+    )
+    issues = _parse_json_list(raw, context=f"{repo} claimable issues")
+    return filter_claimable_tickets(
+        issues,
+        label=label,
+        include_in_progress=include_in_progress,
+    )

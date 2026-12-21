@@ -67,6 +67,7 @@ STANDARD_LABELS: tuple[tuple[str, str, str], ...] = (
     ("status:blocked", "D93F0B", "Blocked on external dependency or decision"),
     ("status:blocked-decision", "E99695", "Awaiting explicit human / Board decision"),
     ("status:blocked-compute", "F9D0C4", "Awaiting external compute / GPU allocation"),
+    ("good-first-swarm", "0e8a16", "Safe starter scope for external contributor swarms"),
 )
 
 CONTAINER_ISSUE_LABELS: frozenset[str] = frozenset({

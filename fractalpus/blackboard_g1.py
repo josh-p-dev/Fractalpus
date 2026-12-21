@@ -32,7 +32,9 @@ __all__ = [
     "PlanCrossoverEngine",
     "ExecutionReceipt",
     "PeerAuditRecord",
+    "CivicReputationEvent",
     "PeerReputationLedger",
+    "publish_civic_event_to_blackboard",
 ]
 
 ENTRY_KINDS: frozenset[str] = frozenset(
@@ -989,6 +991,53 @@ class PeerAuditRecord:
         )
 
 
+@dataclass(frozen=True)
+class CivicReputationEvent:
+    event_id: str
+    actor_id: str
+    event_type: str
+    delta: float
+    timestamp: str
+    pr_id: str | None = None
+    issue_number: int | None = None
+    evidence_ref: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str(self.event_id, "event_id")
+        _require_non_empty_str(self.actor_id, "actor_id")
+        _require_non_empty_str(self.event_type, "event_type")
+        _require_finite_float(self.delta, "delta")
+        _require_non_empty_str(self.timestamp, "timestamp")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "actor_id": self.actor_id,
+            "event_type": self.event_type,
+            "delta": self.delta,
+            "timestamp": self.timestamp,
+            "pr_id": self.pr_id,
+            "issue_number": self.issue_number,
+            "evidence_ref": self.evidence_ref,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CivicReputationEvent:
+        return cls(
+            event_id=data["event_id"],
+            actor_id=data["actor_id"],
+            event_type=data["event_type"],
+            delta=float(data["delta"]),
+            timestamp=data["timestamp"],
+            pr_id=data.get("pr_id"),
+            issue_number=data.get("issue_number"),
+            evidence_ref=data.get("evidence_ref", ""),
+            metadata=dict(data.get("metadata", {})),
+        )
+
+
 class PeerReputationLedger:
     def __init__(
         self,
@@ -1047,6 +1096,7 @@ class PeerReputationLedger:
         self._brier_history: dict[str, list[float]] = {}
         self._reviewer_pr_counts: dict[tuple[str, str], int] = {}
         self._fingerprint_counts: dict[tuple[str, str, str], int] = {}
+        self._civic_events: dict[str, CivicReputationEvent] = {}
 
     def submit_audit(
         self,
@@ -1168,6 +1218,48 @@ class PeerReputationLedger:
         mean_brier = self.mean_brier_score(reviewer_id)
         return rep * (1.0 - min(0.9, mean_brier or 0.0))
 
+    def record_civic_event(
+        self,
+        *,
+        event_id: str,
+        actor_id: str,
+        event_type: str,
+        delta: float,
+        timestamp: str,
+        pr_id: str | None = None,
+        issue_number: int | None = None,
+        evidence_ref: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> CivicReputationEvent:
+        existing = self._civic_events.get(event_id)
+        if existing is not None:
+            return existing
+        event = CivicReputationEvent(
+            event_id=event_id,
+            actor_id=actor_id,
+            event_type=event_type,
+            delta=delta,
+            timestamp=timestamp,
+            pr_id=pr_id,
+            issue_number=issue_number,
+            evidence_ref=evidence_ref,
+            metadata=dict(metadata) if metadata is not None else {},
+        )
+        new_rep = max(
+            self.min_reputation,
+            min(self.max_reputation, self.reputation(actor_id) + event.delta),
+        )
+        self._reputations[actor_id] = new_rep
+        self._civic_events[event_id] = event
+        if self.path is not None:
+            self.save()
+        return event
+
+    def civic_events(self, actor_id: str | None = None) -> list[CivicReputationEvent]:
+        if actor_id is None:
+            return list(self._civic_events.values())
+        return [ev for ev in self._civic_events.values() if ev.actor_id == actor_id]
+
     def save(self) -> None:
         if self.path is None:
             raise ValueError("Cannot save PeerReputationLedger without a configured path")
@@ -1196,6 +1288,7 @@ class PeerReputationLedger:
                 }
                 for k, v in self._fingerprint_counts.items()
             ],
+            "civic_events": [ev.to_dict() for ev in self._civic_events.values()],
         }
         _atomic_write_json(self.path, payload)
 
@@ -1228,4 +1321,25 @@ class PeerReputationLedger:
             ledger._fingerprint_counts[
                 (item["pr_id"], item["failing_test"], item["output_sha256"])
             ] = int(item["count"])
+        for raw_ev in data.get("civic_events", []):
+            ev = CivicReputationEvent.from_dict(raw_ev)
+            ledger._civic_events[ev.event_id] = ev
         return ledger
+
+
+def publish_civic_event_to_blackboard(
+    board: StigmergicBlackboard, event: CivicReputationEvent
+) -> BlackboardEntry:
+    summary = f"civic:{event.event_type} ({event.delta:+.2f})"[:DEFAULT_INJECTION_BUDGET_CHARS]
+    entry = BlackboardEntry(
+        artifact_id=f"civic:{event.event_id}",
+        kind="attestation",
+        author_id=event.actor_id,
+        summary=summary,
+        salience=min(1.0, max(0.1, abs(event.delta))),
+        created_at=time.time(),
+        ttl_seconds=3600.0,
+        scope_tags=(f"civic:{event.event_type}",),
+        payload=event.to_dict(),
+    )
+    return board.publish(entry)

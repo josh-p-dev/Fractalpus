@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-21
+
+Minor release shipping **Wave 29 RSI** (`#727`, `#728`, `#729`).
+
+### Added
+- **Wave 29-B (`#727`, `#725`):** Incremental AST-based CI test selector for faster targeted validation.
+- **Wave 29-C (`#728`, `#726`):** Zero-dependency AST elegance gate.
+
+### Changed
+- **Wave 29-A (`#729`, `#724`):** Exempted `chief_of_staff` release/board ops and aligned Helium-low defaults.
+- **Version Bump:** Bumped package and plugin version from `2.1.0` to `2.2.0`.
+
 ## [2.1.0] - 2026-12-21
 
 Minor release shipping **Wave 28 RSI & Autonomous Capability Discovery** (`#720`, `#721`, `#722`) with `78/78 WIRED_LIVE` (`0 P0 / 0 P1`) Borax parity and `42` top-level CLI commands.

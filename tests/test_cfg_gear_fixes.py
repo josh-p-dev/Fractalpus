@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 from pathlib import Path
 import sys
 
 import pytest
 
-SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+_HELPER_PATH = Path(__file__).resolve().parent.parent / "scripts" / "_sibling_loader.py"
+_HELPER_MOD = sys.modules.get("_sibling_loader")
+if _HELPER_MOD is None:
+    _HELPER_SPEC = importlib.util.spec_from_file_location("_sibling_loader", _HELPER_PATH)
+    assert _HELPER_SPEC is not None and _HELPER_SPEC.loader is not None
+    _HELPER_MOD = importlib.util.module_from_spec(_HELPER_SPEC)
+    sys.modules["_sibling_loader"] = _HELPER_MOD
+    _HELPER_SPEC.loader.exec_module(_HELPER_MOD)
 
-import config_loader as cl  # noqa: E402
-import gear_shifting as gs  # noqa: E402
+cl = _HELPER_MOD.load_sibling_module("config_loader")
+gs = _HELPER_MOD.load_sibling_module("gear_shifting")
 
 
 def _make_isolated_env(

@@ -18,12 +18,15 @@ HARNESS_PATH = REPO_ROOT / "benchmarks" / "recursion_matrix.py"
 
 def _load_harness() -> Any:
     assert HARNESS_PATH.is_file(), f"Missing harness script: {HARNESS_PATH}"
-    spec = importlib.util.spec_from_file_location("recursion_matrix", HARNESS_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    helper_path = REPO_ROOT / "scripts" / "_sibling_loader.py"
+    helper_mod = sys.modules.get("_sibling_loader")
+    if helper_mod is None:
+        helper_spec = importlib.util.spec_from_file_location("_sibling_loader", helper_path)
+        assert helper_spec is not None and helper_spec.loader is not None
+        helper_mod = importlib.util.module_from_spec(helper_spec)
+        sys.modules["_sibling_loader"] = helper_mod
+        helper_spec.loader.exec_module(helper_mod)
+    return helper_mod.load_sibling_module("recursion_matrix", base_dir=HARNESS_PATH.parent, cache_name="recursion_matrix")
 
 
 def _is_sha256_hex(value: Any) -> bool:

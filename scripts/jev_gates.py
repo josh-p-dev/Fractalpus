@@ -700,6 +700,63 @@ def resolve_proportional_sniper_effort(
     }
 
 
+def build_effort_explain(
+    effort_result: Mapping[str, Any],
+    *,
+    files: Sequence[str] = (),
+    force_effort: str | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic JSON breakdown of a proportional effort routing decision."""
+    gear = str(effort_result.get("active_gear", "cruise"))
+    pass_index = int(effort_result.get("pass_index", 1))
+    deterministic_green = bool(effort_result.get("deterministic_green", False))
+    p0_rewrite = bool(effort_result.get("p0_rewrite", False))
+    verdicts = dict(effort_result.get("verdicts") or {})
+    if pass_index >= 2 and p0_rewrite:
+        cap: str | None = "medium" if float(verdicts.get("has_secret_or_leak", 0.0)) >= 0.70 else "low"
+    elif pass_index >= 2 and deterministic_green:
+        cap = "skip"
+    else:
+        cap = None
+    return {
+        "inputs": {
+            "files": [_normalize_posix_path(f) for f in files if str(f).strip()],
+            "file_count": int(effort_result.get("file_count", 0)),
+            "diff_loc": int(effort_result.get("diff_loc", 0)),
+            "risk_hit": bool(effort_result.get("risk_hit", False)),
+            "mechanical_only": bool(effort_result.get("mechanical_only", False)),
+            "pass_index": pass_index,
+            "deterministic_green": deterministic_green,
+            "p0_rewrite": p0_rewrite,
+            "force_effort": force_effort,
+            "active_gear": gear,
+            "verdicts": verdicts,
+        },
+        "matched_rule": {
+            "reason": str(effort_result.get("reason", "")),
+            "base_effort": str(effort_result.get("base_effort", "")),
+            "forced": bool(effort_result.get("forced", False)),
+            "uncertain_band": bool(effort_result.get("uncertain_band", False)),
+            "gear_envelope": {
+                "active_gear": gear,
+                "max_effort": _GEAR_MAX_EFFORT.get(gear, "high"),
+                "clamped_by_gear": bool(effort_result.get("clamped_by_gear", False)),
+            },
+        },
+        "pass_decay": {
+            "pass_index": pass_index,
+            "decay_applied": pass_index >= 2,
+            "deterministic_green": deterministic_green,
+            "p0_rewrite": p0_rewrite,
+            "cap": cap,
+        },
+        "result": {
+            "effort": str(effort_result.get("effort", "")),
+            "should_invoke": bool(effort_result.get("should_invoke", False)),
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # 3. Anti-Slop DONE.json Receipt Auditor
 # ---------------------------------------------------------------------------
@@ -1330,6 +1387,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--model", default=jev_adapter.DEFAULT_MODEL, help="Model identifier.")
     parser.add_argument("--base-url", default=jev_adapter.DEFAULT_BASE_URL, help="API base URL.")
+    parser.add_argument(
+        "--explain",
+        action="store_true",
+        help="Emit a deterministic JSON breakdown of inputs, matched rule/gear-shift envelope, pass_index decay, and resulting effort tier.",
+    )
     sub = parser.add_subparsers(dest="command")
 
     pr = sub.add_parser("pr-gate", help="Run Pre-CI / Pre-Astra PR gate.")
@@ -1362,6 +1424,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         diff_text = ""
         if args.diff_file:
             diff_text = Path(args.diff_file).read_text(encoding="utf-8-sig")
+        if args.explain:
+            effort_result = resolve_proportional_sniper_effort(
+                files=args.files,
+                diff_text=diff_text,
+                issue_contract=args.issue_contract,
+                live=bool(args.live),
+                model=args.model,
+                base_url=args.base_url,
+                ledger_path=None,
+            )
+            print(json.dumps(build_effort_explain(effort_result, files=args.files), indent=2, sort_keys=True))
+            return 0 if (not args.live or effort_result["jev_status"] == "ok") else 1
         result = evaluate_pr_gate(
             files=args.files,
             diff_text=diff_text,
@@ -1414,6 +1488,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if (result["passed"] and accuracy_ok) else 1
 
     # Default or "smoke"
+    if args.explain:
+        smoke_files = ["docs/JEV_SYSTEM1_GATES.md"]
+        effort_result = resolve_proportional_sniper_effort(
+            files=smoke_files,
+            diff_text="+ Added concise System-1 gate documentation.\n",
+            issue_contract="Smoke check for live Jev System-1 gate contract.",
+            live=bool(args.live),
+            model=args.model,
+            base_url=args.base_url,
+            ledger_path=None,
+        )
+        print(json.dumps(build_effort_explain(effort_result, files=smoke_files), indent=2, sort_keys=True))
+        return 0 if (not args.live or effort_result["jev_status"] == "ok") else 1
     result = evaluate_pr_gate(
         files=["docs/JEV_SYSTEM1_GATES.md"],
         diff_text="+ Added concise System-1 gate documentation.\n",

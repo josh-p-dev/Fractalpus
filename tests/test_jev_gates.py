@@ -219,5 +219,79 @@ class TestJevGates(unittest.TestCase):
             self.assertTrue(ledger.exists())
 
 
+class TestJevGatesExplain(unittest.TestCase):
+    def test_build_effort_explain_structure(self) -> None:
+        effort_res = jev_gates.resolve_proportional_sniper_effort(
+            files=["docs/README.md"],
+            diff_text="+ line\n",
+            live=False,
+            ledger_path=None,
+        )
+        explained = jev_gates.build_effort_explain(effort_res, files=["docs/README.md"])
+        self.assertEqual(set(explained.keys()), {"inputs", "matched_rule", "pass_decay", "result"})
+        self.assertIn("gear_envelope", explained["matched_rule"])
+        self.assertIn(explained["result"]["effort"], {"skip", "low", "medium", "high", "xhigh"})
+
+    def test_build_effort_explain_deterministic(self) -> None:
+        effort_res = jev_gates.resolve_proportional_sniper_effort(
+            files=["scripts/jev_gates.py"],
+            diff_text="+ change\n",
+            live=False,
+            ledger_path=None,
+        )
+        first = jev_gates.build_effort_explain(effort_res, files=["scripts/jev_gates.py"])
+        second = jev_gates.build_effort_explain(effort_res, files=["scripts/jev_gates.py"])
+        self.assertEqual(first, second)
+
+    def test_build_effort_explain_pass_decay_skip(self) -> None:
+        effort_res = jev_gates.resolve_proportional_sniper_effort(
+            files=["scripts/jev_gates.py"],
+            diff_text="+ change\n",
+            pass_index=2,
+            deterministic_green=True,
+            live=False,
+            ledger_path=None,
+        )
+        explained = jev_gates.build_effort_explain(effort_res, files=["scripts/jev_gates.py"])
+        self.assertTrue(explained["pass_decay"]["decay_applied"])
+        self.assertEqual(explained["pass_decay"]["cap"], "skip")
+        self.assertEqual(explained["result"]["effort"], "skip")
+
+    def test_cli_explain_pr_gate(self) -> None:
+        import contextlib
+        import io
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = jev_gates.main(["--explain", "pr-gate", "--files", "docs/README.md"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(set(payload.keys()), {"inputs", "matched_rule", "pass_decay", "result"})
+
+    def test_cli_explain_smoke(self) -> None:
+        import contextlib
+        import io
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = jev_gates.main(["--explain", "smoke"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(set(payload.keys()), {"inputs", "matched_rule", "pass_decay", "result"})
+
+    def test_cli_smoke_backward_compatible_without_explain(self) -> None:
+        import contextlib
+        import io
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = jev_gates.main(["smoke"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertIn("verdicts", payload)
+        self.assertIn("jev_status", payload)
+        self.assertNotIn("matched_rule", payload)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -189,6 +189,22 @@ def test_worktree_gc_dry_run_json(monkeypatch: pytest.MonkeyPatch, capsys: pytes
     assert out["ok"] is True
     assert out["dry_run"] is True
     mock_gc.assert_called_once()
+    assert "repo_root" in mock_gc.call_args.kwargs
+
+
+def test_worktree_gc_dry_run_unmocked_real_signature(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "--allow-empty", "-q", "-m", "init"], cwd=tmp_path, check=True)
+
+    rc = cli.main(["worktree", "gc", "--repo", str(tmp_path), "--dry-run", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert isinstance(out, dict)
+    assert out.get("ok") is not False
 
 
 def test_worktree_gc_unavailable_returns_clean_error_json(

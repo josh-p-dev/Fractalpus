@@ -1079,9 +1079,51 @@ def run_pr_gate_demo() -> dict[str, Any]:
     }
 
 
+def _summarize_demo_result(result: dict[str, Any]) -> dict[str, Any]:
+    counts = result.get("counts") if isinstance(result.get("counts"), dict) else {}
+    provenance = result.get("provenance") if isinstance(result.get("provenance"), dict) else {}
+    trace_validation = (
+        result.get("trace_validation") if isinstance(result.get("trace_validation"), dict) else {}
+    )
+    return {
+        "all_invariants_passed": bool(result.get("all_invariants_passed")),
+        "b901_effects": int(counts.get("total_b901_effects", 0)),
+        "b902_effects": int(counts.get("total_b902_effects", 0)),
+        "duplicate_effects": int(counts.get("duplicate_effects", 0)),
+        "event_count": int(trace_validation.get("event_count", 0)),
+        "gate_passed": bool(trace_validation.get("gate_passed")),
+        "run_id": str(provenance.get("run_id", "")),
+        "source": str(provenance.get("source", "")),
+        "wrong_effects": int(counts.get("wrong_effects", 0)),
+    }
+
+
+def _summarize_pr_gate_result(demo_res: dict[str, Any]) -> dict[str, Any]:
+    clean_pass = demo_res.get("clean_pass") if isinstance(demo_res.get("clean_pass"), dict) else {}
+    neg = (
+        demo_res.get("negative_controls")
+        if isinstance(demo_res.get("negative_controls"), dict)
+        else {}
+    )
+    broken = neg.get("broken_xml") if isinstance(neg.get("broken_xml"), dict) else {}
+    zero_vb = neg.get("zero_viewbox") if isinstance(neg.get("zero_viewbox"), dict) else {}
+    return {
+        "broken_xml_failed": bool(broken.get("gate_failed")),
+        "clean_verdict": str(clean_pass.get("verdict", "")),
+        "mode": "pr_gate_demo",
+        "passed": bool(demo_res.get("passed")),
+        "zero_viewbox_failed": bool(zero_vb.get("gate_failed")),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="North Star CUL demo harness")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit compact single-line summary output.",
+    )
     parser.add_argument("--emit-trace", type=str, default=None, help="Write NDJSON trace path")
     parser.add_argument(
         "--emit-provenance", type=str, default=None, help="Write provenance JSON path"
@@ -1105,7 +1147,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.pr_gate_demo:
         demo_res = run_pr_gate_demo()
-        if args.json:
+        if args.summary:
+            summary = _summarize_pr_gate_result(demo_res)
+            if args.json:
+                print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
+            else:
+                print(" ".join(f"{k}={summary[k]}" for k in sorted(summary)))
+        elif args.json:
             print(json.dumps(demo_res, indent=2))
         else:
             status = "PASS" if demo_res["passed"] else "FAIL"
@@ -1129,7 +1177,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             newline="\n",
         )
 
-    if args.json:
+    if args.summary:
+        summary = _summarize_demo_result(result)
+        if args.json:
+            print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
+        else:
+            print(" ".join(f"{k}={summary[k]}" for k in sorted(summary)))
+    elif args.json:
         print(json.dumps(result, indent=2))
     else:
         status = "PASS" if result["all_invariants_passed"] else "FAIL"

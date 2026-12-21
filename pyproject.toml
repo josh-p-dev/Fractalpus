@@ -5,7 +5,7 @@ backend-path = ["fractalpus"]
 
 [project]
 name = "fractalpus"
-version = "1.14.0"
+version = "2.0.0"
 description = "Portable multi-level agent organization (4-tier L0/L1/L2/L3 /swarm + atomic subagents, DRY 5x8 /pcp post-compaction recovery, shift handoffs, depth/verifier RSI telemetry, and single-file model-tier configuration) for any repository."
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"

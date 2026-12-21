@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-21
+
+Major release shipping **Wave 25 (`v2.0.0` Core)** and **Wave 26 (Field Reliability & Day-1 UX)** with `77/77 WIRED_LIVE` (`0 P0 / 0 P1`) Borax parity and `41` top-level CLI commands.
+
+### Added
+- **Wave 25-B (`#686`, `#615`):** Stable public API surface, zero-downtime schema `v1 -> v2` migrator, and `<30s` cold onboarding.
+- **Wave 25-A (`#688`, `#614`):** 6-stage closed-loop autonomous org benchmark and `5/5` fail-closed fault-injection gates.
+- **Wave 26-D (`#704`, `#693`):** Reusable web static-asset, route, and MIME contract-check proof-carrying capsule (`fractalpus.contracts.web_asset_contract`).
+- **Wave 26-A (`#706`, `#690`):** Fail-closed `bus launch --manifest` validation (schema hint on unknown keys such as `slots`), multi-directory `.ops/shifts/` discovery, `bus retire --slot` and `--all-completed`, and L0 rotation `--retire-old-cid`.
+- **Wave 26-B (`#705`, `#691`):** Strict read-only inspection exemption from the L1 `unbranched_cmd_steps >= 8` cap and pure-stdlib Windows-safe `scripts/worktree_gc.py`.
+- **Wave 26-C (`#703`, `#692` + `W26-E`):** `fractalpus ship <pr>` (with Mega-Epic close protection), `fractalpus worktree gc`, `fractalpus doctor --fix`, top-level `fractalpus onboard` and `fractalpus benchmark`, zero-drift `fractalpus init`, CLI/docs parity (`37 -> 41` commands), and complete eco-model migration to Helium (`0` active legacy hits).
+
+### Fixed
+- **Worktree GC Keyword Argument (`#708`, `3663014`):** Fixed `gc_worktrees(repo_root=...)` keyword argument mismatch in `fractalpus worktree gc` caught by the pre-tag `v2.0.0` live dogfood gate, and added an unmocked regression test.
+
+### Honesty Ladder (`v2.0.0`)
+- **`unit_verified` & `live_verified`:** 8-point pre-tag dogfood gate passed; `77/77 WIRED_LIVE` (`0 P0 / 0 P1`) in `borax_stub_audit.py --strict --fail-on-p0`; cold `onboard` measured at `28.7ms`; `check_public_hygiene.py` clean (`0` findings).
+- **`Mega-Epic M #360`:** honestly `MEASURED_BENEFIT` (no unverified claims).
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `1.14.0` to `2.0.0`.
+
 ## [1.14.0] - 2026-12-20
 
 Minor release shipping all 4 Wave 24 FOOM PRs (`#674`, `#677`, `#684`, `#685`).

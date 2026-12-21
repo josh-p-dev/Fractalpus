@@ -1096,6 +1096,84 @@ def verify_evaluator_separation(world: AlchemyWorld) -> dict[str, Any]:
     }
 
 
+def build_reproducibility_receipt(
+    world: AlchemyWorld,
+    *,
+    sample_probes: Sequence[tuple[str, str, float]] | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic world-seed reproducibility & evaluator-separation receipt.
+
+    Computes canonical SHA-256 digests for:
+    - ``public_behavior_sha256``: canonical JSON of ``PublicWorldView`` outputs
+      (``world_id``, ``tech_tree_milestones``, and deterministic reaction samples).
+    - ``sealed_mechanism_sha256``: canonical JSON of the sealed ``law_snapshot()``
+      plus ``world_seed``.
+
+    Also embeds ``verify_evaluator_separation(world)`` so callers can confirm
+    public behavior does not leak hidden mechanism attributes and digests are separated.
+    """
+    view = PublicWorldView(world)
+    probes = (
+        tuple(sample_probes)
+        if sample_probes is not None
+        else (
+            (ELEMENTS[0], ELEMENTS[1], 0.0),
+            (ELEMENTS[0], ELEMENTS[1], 50.0),
+            (ELEMENTS[0], ELEMENTS[1], 100.0),
+            (ELEMENTS[2], ELEMENTS[5], 25.0),
+            (ELEMENTS[7], ELEMENTS[12], 75.0),
+        )
+    )
+    public_reactions = [
+        view.react(el_a, el_b, theta)
+        for el_a, el_b, theta in probes
+    ]
+    public_payload = {
+        "world_id": view.world_id,
+        "tech_tree_milestones": view.tech_tree_milestones(),
+        "reactions": public_reactions,
+    }
+    sealed_payload = {
+        "world_seed": int(world.seed),
+        "law_snapshot": world.law_snapshot(),
+    }
+
+    public_behavior_sha256 = hashlib.sha256(
+        canonical_json(public_payload).encode("utf-8")
+    ).hexdigest()
+    sealed_mechanism_sha256 = hashlib.sha256(
+        canonical_json(sealed_payload).encode("utf-8")
+    ).hexdigest()
+
+    sep = verify_evaluator_separation(world)
+    leaked_hidden_keys = sorted(
+        key for key in _HIDDEN_MECHANISM_ATTRS if key in public_payload
+    )
+    digests_separated = public_behavior_sha256 != sealed_mechanism_sha256
+    evaluator_separated = (
+        bool(sep["separated"])
+        and len(leaked_hidden_keys) == 0
+        and digests_separated
+    )
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "world_id": world.world_id,
+        "world_seed": int(world.seed),
+        "public_behavior_sha256": public_behavior_sha256,
+        "sealed_mechanism_sha256": sealed_mechanism_sha256,
+        "evaluator_separation": {
+            "separated": evaluator_separated,
+            "digests_separated": digests_separated,
+            "leaked_attrs": list(sep["leaked_attrs"]),
+            "leaked_public_keys": leaked_hidden_keys,
+            "oracle_ok": bool(sep["oracle_ok"]),
+            "read_only": bool(sep["read_only"]),
+        },
+        "probe_count": len(public_reactions),
+    }
+
+
 class _WorldAblationView:
     """Read-only wrapper that suppresses exactly one invariant for negative controls."""
 

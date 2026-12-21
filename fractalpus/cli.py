@@ -15,6 +15,7 @@ from typing import Any
 
 from ._paths import load_plugin_script
 from .invention_synthesizer import CapsuleArchive
+from .stigmergy_compiler import PheromoneBlackboard, run_self_test
 
 _cli_mod = load_plugin_script("fractalpus_cli")
 
@@ -658,6 +659,24 @@ def main(argv: list[str] | None = None) -> int:
         for cap in archive.list_capsules():
             print(f"{cap.capsule_id} {cap.name} {cap.sha256[:12]}")
         return 0
+    if effective_argv and effective_argv[0] == "stigmergy":
+        stig_parser = argparse.ArgumentParser(prog="fractalpus stigmergy")
+        stig_sub = stig_parser.add_subparsers(dest="stig_command", required=True)
+        stig_sub.add_parser("self-test", help="Run stigmergy_compiler self-test.")
+        p_sense = stig_sub.add_parser("sense", help="Sense pheromone signal for a key.")
+        p_sense.add_argument("key")
+        p_sense.add_argument("--store-dir", default=".ops/pheromones")
+        p_sense.add_argument("--repo-id", default="Fractalpus")
+        args = stig_parser.parse_args(effective_argv[1:])
+        if args.stig_command == "self-test":
+            print(json.dumps(run_self_test(), sort_keys=True))
+            return 0
+        if args.stig_command == "sense":
+            bb = PheromoneBlackboard(args.store_dir, args.repo_id)
+            sig = bb.sense(args.key)
+            print(json.dumps(asdict(sig), sort_keys=True))
+            return 0
+        return 2
     return int(_cli_mod.main(argv))
 
 

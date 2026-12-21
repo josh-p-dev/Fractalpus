@@ -28,6 +28,11 @@ except ModuleNotFoundError:  # pragma: no cover - direct script invocation fallb
     from fractalpus.polyglot_onboard import preview_onboarding as _preview_onboarding
 
 try:
+    from scripts.summary_emitter import emit_summary
+except ImportError:
+    from summary_emitter import emit_summary
+
+try:
     import tomllib as _tomllib  # Python 3.11+
 except ModuleNotFoundError:  # Python 3.10 fallback
     _tomllib = None
@@ -1639,7 +1644,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     profile = profile_repo(target, max_depth=args.max_depth)
     if args.summary:
-        print(json.dumps(_format_compact_summary(profile), separators=(",", ":")))
+        emit_summary(_format_compact_summary(profile))
     elif args.json:
         print(json.dumps(profile, indent=2, ensure_ascii=False))
     else:

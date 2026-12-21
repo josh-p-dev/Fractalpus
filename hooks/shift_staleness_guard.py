@@ -32,8 +32,32 @@ import pcp_engine  # noqa: E402
 DEFAULT_THRESHOLDS = config_loader.resolve_shift_budgets()
 
 
+_EXTRA_BUDGET_DEFAULTS: dict[str, float] = {
+    "yellow_turns": 60.0,
+    "red_turns": 120.0,
+    "yellow_context_pct": 0.65,
+    "red_context_pct": 0.85,
+    "context_window_tokens": 1_000_000.0,
+}
+
+
 def _load_thresholds(cwd: str | None) -> dict[str, float]:
-    return config_loader.resolve_shift_budgets(cwd)
+    thresholds = dict(config_loader.resolve_shift_budgets(cwd))
+    for k, default_val in _EXTRA_BUDGET_DEFAULTS.items():
+        thresholds.setdefault(k, default_val)
+    try:
+        raw_cfg = config_loader.load_config(cwd)
+        raw_budgets = raw_cfg.get("shift_budgets") if isinstance(raw_cfg, dict) else None
+        if isinstance(raw_budgets, dict):
+            for k in _EXTRA_BUDGET_DEFAULTS:
+                if k in raw_budgets and raw_budgets[k] is not None:
+                    try:
+                        thresholds[k] = float(raw_budgets[k])
+                    except (TypeError, ValueError):
+                        pass
+    except Exception:
+        pass
+    return thresholds
 
 
 def _state_path(payload: dict[str, Any]) -> Path:
@@ -68,7 +92,12 @@ def _inspect_transcript(
     now: float,
     entry: dict[str, Any],
 ) -> tuple[dict[str, float], dict[str, Any]]:
-    stats = {"size_mb": 0.0, "age_hours": 0.0, "compactions": 0.0}
+    stats: dict[str, float] = {
+        "size_mb": 0.0,
+        "age_hours": 0.0,
+        "compactions": 0.0,
+        "has_transcript": 0.0,
+    }
     scan_meta = dict(entry.get("scan") or {})
 
     # Persisted explicit session-start timestamp (immune to POSIX st_ctime metadata updates!)
@@ -91,6 +120,7 @@ def _inspect_transcript(
         return stats, scan_meta
     try:
         st = p.stat()
+        stats["has_transcript"] = 1.0
         stats["size_mb"] = st.st_size / (1024.0 * 1024.0)
         prev_path = str(scan_meta.get("transcript_path") or "")
         same = prev_path == transcript_path
@@ -107,6 +137,48 @@ def _inspect_transcript(
             "last_offset": scan["new_offset"],
             "checkpoint_ids": scan["checkpoint_ids"],
         }
+
+        # Streaming line-by-line parse for real model turns & token/byte load
+        planner_responses = 0
+        user_inputs = 0
+        latest_token_total: float | None = None
+        total_text_bytes = 0
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                total_text_bytes += len(raw_line.encode("utf-8", errors="replace"))
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                src = rec.get("source")
+                rtype = rec.get("type")
+                role = rec.get("role")
+                is_planner = (src == "MODEL" and rtype == "PLANNER_RESPONSE") or role == "assistant"
+                is_user = (src in ("USER", "USER_EXPLICIT") and rtype == "USER_INPUT") or role == "user"
+                if is_planner:
+                    planner_responses += 1
+                    in_tok = rec.get("input_tokens")
+                    cache_tok = rec.get("cache_read_tokens")
+                    out_tok = rec.get("output_tokens")
+                    if any(isinstance(v, (int, float)) for v in (in_tok, cache_tok, out_tok)):
+                        tok_sum = 0.0
+                        for v in (in_tok, cache_tok, out_tok):
+                            if isinstance(v, (int, float)):
+                                tok_sum += float(v)
+                        latest_token_total = tok_sum
+                elif is_user:
+                    user_inputs += 1
+
+        real_turns = planner_responses if planner_responses > 0 else user_inputs
+        approx_tokens = latest_token_total if latest_token_total is not None else (total_text_bytes / 4.0)
+        stats["real_turns"] = float(real_turns)
+        stats["approx_tokens"] = float(approx_tokens)
+        stats["context_pct"] = float(approx_tokens) / _EXTRA_BUDGET_DEFAULTS["context_window_tokens"]
     except OSError:
         pass
     return stats, scan_meta
@@ -121,10 +193,32 @@ def evaluate_staleness(
     red_reasons: list[str] = []
     yellow_reasons: list[str] = []
 
-    if initial_num_steps >= thresholds["red_steps"]:
-        red_reasons.append(f"steps={initial_num_steps} >= {int(thresholds['red_steps'])}")
-    elif initial_num_steps >= thresholds["yellow_steps"]:
-        yellow_reasons.append(f"steps={initial_num_steps} >= {int(thresholds['yellow_steps'])}")
+    has_transcript = bool(transcript_stats.get("has_transcript")) and ("real_turns" in transcript_stats)
+    if has_transcript:
+        real_turns = transcript_stats.get("real_turns", 0.0)
+        red_turns = thresholds.get("red_turns", _EXTRA_BUDGET_DEFAULTS["red_turns"])
+        yellow_turns = thresholds.get("yellow_turns", _EXTRA_BUDGET_DEFAULTS["yellow_turns"])
+        if real_turns >= red_turns:
+            red_reasons.append(f"turns={int(real_turns)} >= {int(red_turns)}")
+        elif real_turns >= yellow_turns:
+            yellow_reasons.append(f"turns={int(real_turns)} >= {int(yellow_turns)}")
+
+        ctx_window = thresholds.get("context_window_tokens", _EXTRA_BUDGET_DEFAULTS["context_window_tokens"])
+        if "approx_tokens" in transcript_stats and ctx_window > 0:
+            context_pct = transcript_stats["approx_tokens"] / ctx_window
+        else:
+            context_pct = transcript_stats.get("context_pct", 0.0)
+        red_ctx = thresholds.get("red_context_pct", _EXTRA_BUDGET_DEFAULTS["red_context_pct"])
+        yellow_ctx = thresholds.get("yellow_context_pct", _EXTRA_BUDGET_DEFAULTS["yellow_context_pct"])
+        if context_pct >= red_ctx:
+            red_reasons.append(f"context={context_pct * 100:.0f}% >= {red_ctx * 100:.0f}%")
+        elif context_pct >= yellow_ctx:
+            yellow_reasons.append(f"context={context_pct * 100:.0f}% >= {yellow_ctx * 100:.0f}%")
+    else:
+        if initial_num_steps >= thresholds["red_steps"]:
+            red_reasons.append(f"steps={initial_num_steps} >= {int(thresholds['red_steps'])}")
+        elif initial_num_steps >= thresholds["yellow_steps"]:
+            yellow_reasons.append(f"steps={initial_num_steps} >= {int(thresholds['yellow_steps'])}")
 
     # Wall-clock session_age intentionally does NOT trigger Yellow/Red rotation:
     # idle/watching/overnight-paused shifts accumulate zero context rot from elapsed time.
@@ -243,7 +337,38 @@ def _run_self_test() -> int:
         r_cp4 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 50, "conversationId": "c2", "artifactDirectoryPath": str(art2), "transcriptPath": str(tr2)}, now=t0)
         assert "compactions=4 >= 4" in r_cp4["injectSteps"][0]["systemMessage"]["systemMessage"], r_cp4
 
-    print("PASS: all 7 shift_staleness_guard checks verified (single alert owner, zero wall-clock false triggers, step Yellow/Red, Red CP#4 ceiling, debounce).")
+        # 6. Transcript with 14 real turns + 170 micro-steps (initialNumSteps=185) MUST stay GREEN
+        art3 = Path(td) / "art3"
+        tr3 = Path(td) / "tr3.jsonl"
+        lines3 = []
+        for i in range(14):
+            lines3.append(json.dumps({"source": "USER", "type": "USER_INPUT", "content": f"turn {i}"}))
+            lines3.append(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"resp {i}", "input_tokens": 1000, "cache_read_tokens": 5000, "output_tokens": 500}))
+        for i in range(170):
+            lines3.append(json.dumps({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": f"micro {i}"}))
+        tr3.write_text("\n".join(lines3) + "\n", encoding="utf-8")
+        r_micro = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 185, "conversationId": "c3", "artifactDirectoryPath": str(art3), "transcriptPath": str(tr3)}, now=t0)
+        assert r_micro == {}, f"Expected green for 14 real turns + 170 micro-steps: {r_micro}"
+
+        # 7. Transcript exceeding yellow_turns (60) triggers YELLOW
+        art4 = Path(td) / "art4"
+        tr4 = Path(td) / "tr4.jsonl"
+        lines4 = [json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"r {i}"}) for i in range(60)]
+        tr4.write_text("\n".join(lines4) + "\n", encoding="utf-8")
+        r_turns = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4", "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4)}, now=t0)
+        assert "YELLOW" in r_turns["injectSteps"][0]["systemMessage"]["systemMessage"] and "turns=60" in r_turns["injectSteps"][0]["systemMessage"]["systemMessage"], r_turns
+
+        # 8. Transcript exceeding yellow_context_pct (0.65) triggers YELLOW
+        art5 = Path(td) / "art5"
+        tr5 = Path(td) / "tr5.jsonl"
+        tr5.write_text(
+            json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": 600_000, "cache_read_tokens": 50_000, "output_tokens": 5_000}) + "\n",
+            encoding="utf-8",
+        )
+        r_ctx = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 5, "conversationId": "c5", "artifactDirectoryPath": str(art5), "transcriptPath": str(tr5)}, now=t0)
+        assert "YELLOW" in r_ctx["injectSteps"][0]["systemMessage"]["systemMessage"] and "context=" in r_ctx["injectSteps"][0]["systemMessage"]["systemMessage"], r_ctx
+
+    print("PASS: all 10 shift_staleness_guard checks verified (single alert owner, zero wall-clock false triggers, step/turn/context Yellow/Red, micro-step immunity, Red CP#4 ceiling, debounce).")
     return 0
 
 

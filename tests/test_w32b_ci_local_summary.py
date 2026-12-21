@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
 from fractalpus import ci_local
 
@@ -114,12 +114,16 @@ def test_json_stdout_unchanged_with_github_summary(
 
 def test_ci_workflow_advisory_step_uses_github_summary() -> None:
     ci_yml = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-    data = yaml.safe_load(ci_yml.read_text(encoding="utf-8"))
-    steps = data["jobs"]["fast-gate"]["steps"]
-    matches = [
-        s for s in steps if s.get("name") == "Run ci-local incremental & elegance preflight (advisory)"
-    ]
+    text = ci_yml.read_text(encoding="utf-8")
+    step_name = "Run ci-local incremental & elegance preflight (advisory)"
+    pattern = re.compile(
+        rf"^\s*-\s+name:\s+{re.escape(step_name)}\s*\n(.*?)(?=^\s*-\s+name:|\Z)",
+        re.MULTILINE | re.DOTALL,
+    )
+    matches = pattern.findall(text)
     assert len(matches) == 1
-    step = matches[0]
-    assert step.get("continue-on-error") is True
-    assert "--github-summary" in step.get("run", "")
+    block = matches[0]
+    assert re.search(r"^\s*continue-on-error:\s*true\s*$", block, re.MULTILINE)
+    run_match = re.search(r"^\s*run:\s*(.+)$", block, re.MULTILINE)
+    assert run_match is not None
+    assert "--github-summary" in run_match.group(1)

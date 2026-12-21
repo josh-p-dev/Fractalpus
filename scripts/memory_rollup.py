@@ -20,6 +20,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    from scripts.summary_emitter import emit_summary as _emit_summary
+except ImportError:
+    try:
+        from summary_emitter import emit_summary as _emit_summary
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is None or _se_spec.loader is None:
+            raise ImportError(f"Unable to load summary_emitter from {_se_path}")
+        _se_mod = _importlib_util.module_from_spec(_se_spec)
+        _se_spec.loader.exec_module(_se_mod)
+        _emit_summary = _se_mod.emit_summary
+
 DEFAULT_DAILY_RETAIN = 45
 DEFAULT_WEEKLY_RETAIN = 16
 MAX_ROLLUP_BYTES = 20 * 1024
@@ -617,12 +633,7 @@ def main(argv: list[str] | None = None) -> int:
             max_rollup_bytes=args.max_rollup_bytes,
         )
         if args.summary:
-            print(
-                f"memory_rollup compact scope={stats['scope_id']} "
-                f"new={stats['new_records']} read={stats['bytes_read']} "
-                f"offset={stats['byte_offset']} daily={stats['daily_count']} "
-                f"weekly={stats['weekly_count']} bytes={stats['rollup_bytes']}"
-            )
+            _emit_summary(stats)
         else:
             print(json.dumps(stats, indent=2))
         return 0
@@ -638,9 +649,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.summary:
             total_chars = sum(len(str(item.get("summary", ""))) for item in results)
             top_score = results[0]["score"] if results else 0
-            print(
-                f"memory_rollup recall scope={args.scope_id} "
-                f"hits={len(results)} chars={total_chars} top_score={top_score}"
+            _emit_summary(
+                {
+                    "scope_id": args.scope_id,
+                    "hits": len(results),
+                    "chars": total_chars,
+                    "top_score": top_score,
+                }
             )
         else:
             print(json.dumps(results, indent=2))
@@ -679,12 +694,7 @@ def main(argv: list[str] | None = None) -> int:
                 "rollup_bytes": 0,
             }
         if args.summary:
-            print(
-                f"memory_rollup status scope={status_dict['scope_id']} "
-                f"exists={status_dict['exists']} entries={status_dict['entry_count']} "
-                f"daily={status_dict['daily_count']} weekly={status_dict['weekly_count']} "
-                f"offset={status_dict['byte_offset']} bytes={status_dict['rollup_bytes']}"
-            )
+            _emit_summary(status_dict)
         else:
             print(json.dumps(status_dict, indent=2))
         return 0

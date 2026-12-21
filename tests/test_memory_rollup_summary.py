@@ -57,9 +57,14 @@ def test_compact_json_vs_summary(tmp_path: Path, capsys) -> None:
     assert rc_summary == 0
     summary_out = capsys.readouterr().out.strip()
     assert len(summary_out.splitlines()) == 1
+    assert len(summary_out.encode("utf-8")) < 2048
     assert len(summary_out) < len(json_out)
-    for token in (f"scope={scope_id}", "new=", "daily=", "weekly=", "bytes="):
-        assert token in summary_out
+    summary_parsed = json.loads(summary_out)
+    assert summary_parsed["scope_id"] == scope_id
+    assert summary_parsed["new_records"] == 0
+    assert summary_parsed["daily_count"] == parsed["daily_count"]
+    assert summary_parsed["weekly_count"] == parsed["weekly_count"]
+    assert summary_parsed["rollup_bytes"] == parsed["rollup_bytes"]
 
 
 def test_recall_json_vs_summary(tmp_path: Path, capsys) -> None:
@@ -100,9 +105,13 @@ def test_recall_json_vs_summary(tmp_path: Path, capsys) -> None:
     assert rc_summary == 0
     summary_out = capsys.readouterr().out.strip()
     assert len(summary_out.splitlines()) == 1
+    assert len(summary_out.encode("utf-8")) < 2048
     assert len(summary_out) < len(json_out)
-    for token in (f"scope={scope_id}", "hits=", "chars=", "top_score="):
-        assert token in summary_out
+    summary_parsed = json.loads(summary_out)
+    assert summary_parsed["scope_id"] == scope_id
+    assert summary_parsed["hits"] == len(parsed)
+    assert summary_parsed["chars"] == sum(len(str(item.get("summary", ""))) for item in parsed)
+    assert summary_parsed["top_score"] == parsed[0]["score"]
 
 
 def test_status_missing_rollup_json_vs_summary(tmp_path: Path, capsys) -> None:
@@ -125,9 +134,13 @@ def test_status_missing_rollup_json_vs_summary(tmp_path: Path, capsys) -> None:
     assert rc_summary == 0
     summary_out = capsys.readouterr().out.strip()
     assert len(summary_out.splitlines()) == 1
+    assert len(summary_out.encode("utf-8")) < 2048
     assert len(summary_out) < len(json_out)
-    for token in (f"scope={scope_id}", "exists=", "entries=", "bytes="):
-        assert token in summary_out
+    summary_parsed = json.loads(summary_out)
+    assert summary_parsed["scope_id"] == scope_id
+    assert summary_parsed["exists"] is False
+    assert summary_parsed["entry_count"] == 0
+    assert summary_parsed["rollup_bytes"] == 0
 
 
 def test_status_existing_rollup_json_vs_summary(tmp_path: Path, capsys) -> None:
@@ -152,35 +165,44 @@ def test_status_existing_rollup_json_vs_summary(tmp_path: Path, capsys) -> None:
     assert rc_summary == 0
     summary_out = capsys.readouterr().out.strip()
     assert len(summary_out.splitlines()) == 1
+    assert len(summary_out.encode("utf-8")) < 2048
     assert len(summary_out) < len(json_out)
-    for token in (f"scope={scope_id}", "exists=", "entries=", "bytes="):
-        assert token in summary_out
+    summary_parsed = json.loads(summary_out)
+    assert summary_parsed["scope_id"] == scope_id
+    assert summary_parsed["exists"] is True
+    assert summary_parsed["entry_count"] == 2
+    assert summary_parsed["rollup_bytes"] > 0
 
 
 def test_subprocess_cli_status_summary(tmp_path: Path) -> None:
     scope_id = "subproc-scope"
     script_path = REPO_ROOT / "scripts" / "memory_rollup.py"
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-B",
-            str(script_path),
-            "status",
-            "--scope-id",
-            scope_id,
-            "--base-dir",
-            str(tmp_path),
-            "--summary",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    out = proc.stdout.strip()
-    assert len(out.splitlines()) == 1
-    for token in (f"scope={scope_id}", "exists=", "entries=", "bytes="):
-        assert token in out
+    for flag in ("-B", "-I"):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                flag,
+                str(script_path),
+                "status",
+                "--scope-id",
+                scope_id,
+                "--base-dir",
+                str(tmp_path),
+                "--summary",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"flag={flag}: {proc.stderr}"
+        out = proc.stdout.strip()
+        assert len(out.splitlines()) == 1
+        assert len(out.encode("utf-8")) < 2048
+        parsed = json.loads(out)
+        assert parsed["scope_id"] == scope_id
+        assert parsed["exists"] is False
+        assert parsed["entry_count"] == 0
+        assert parsed["rollup_bytes"] == 0
 
 
 def test_library_functions_unaffected(tmp_path: Path) -> None:

@@ -2423,7 +2423,58 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seeds", type=int, default=12, help="Number of paired seeds")
     parser.add_argument("--budget", type=int, default=2048, choices=list(BUDGET_TIERS), help="Token budget tier")
     parser.add_argument("--shift-type", type=str, default="phase_threshold", choices=list(SHIFT_TYPES), help="Invariant shift type")
+    parser.add_argument(
+        "--receipt",
+        "--reproducibility-receipt",
+        dest="receipt",
+        action="store_true",
+        help="Emit deterministic reproducibility receipt JSON for --seed",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Primary world seed for receipt/cross-seed checks")
+    parser.add_argument(
+        "--verify-cross-seed",
+        type=int,
+        default=None,
+        help="Compare --seed against this seed to verify cross-seed isolation and determinism",
+    )
     args = parser.parse_args(argv)
+
+    if args.verify_cross_seed is not None:
+        receipt_a = build_reproducibility_receipt(generate_world(args.seed))
+        receipt_a_repeat = build_reproducibility_receipt(generate_world(args.seed))
+        receipt_b = build_reproducibility_receipt(generate_world(args.verify_cross_seed))
+        deterministic = canonical_json(receipt_a) == canonical_json(receipt_a_repeat)
+        public_isolated = receipt_a["public_behavior_sha256"] != receipt_b["public_behavior_sha256"]
+        sealed_isolated = receipt_a["sealed_mechanism_sha256"] != receipt_b["sealed_mechanism_sha256"]
+        cross_seed_isolated = public_isolated and sealed_isolated
+        ok = deterministic and cross_seed_isolated
+        report = {
+            "schema_version": SCHEMA_VERSION,
+            "ok": ok,
+            "seed": int(args.seed),
+            "compare_seed": int(args.verify_cross_seed),
+            "deterministic": deterministic,
+            "public_isolated": public_isolated,
+            "sealed_isolated": sealed_isolated,
+            "cross_seed_isolated": cross_seed_isolated,
+            "receipt_a": receipt_a,
+            "receipt_b": receipt_b,
+        }
+        if args.json:
+            print(canonical_json(report))
+        else:
+            status = "PASS" if ok else "FAIL"
+            print(
+                f"AlchemyGrid-N cross-seed check: {status} "
+                f"(seed={args.seed}, compare_seed={args.verify_cross_seed}, "
+                f"deterministic={deterministic}, cross_seed_isolated={cross_seed_isolated})"
+            )
+        return 0 if ok else 1
+
+    if args.receipt:
+        receipt = build_reproducibility_receipt(generate_world(args.seed))
+        print(canonical_json(receipt))
+        return 0
 
     if args.self_test:
         report = run_self_test(

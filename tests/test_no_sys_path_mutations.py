@@ -1,11 +1,13 @@
-"""AST regression guard ensuring scripts/ has no sys.path.insert/append mutations."""
+"""AST regression guard ensuring scripts/ and hooks/ have no sys.path.insert/append mutations."""
 
 from __future__ import annotations
 
 import ast
 from pathlib import Path
 
-SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+HOOKS_DIR = REPO_ROOT / "hooks"
 FORBIDDEN_METHODS = frozenset({"insert", "append"})
 
 
@@ -29,18 +31,27 @@ def find_sys_path_mutations(source: str, label: str = "<string>") -> list[str]:
     return hits
 
 
-def test_no_sys_path_mutations_in_scripts() -> None:
-    """Lock in zero sys.path.insert and sys.path.append mutations in scripts/."""
-    assert SCRIPTS_DIR.is_dir(), f"Missing scripts directory: {SCRIPTS_DIR}"
-    repo_root = SCRIPTS_DIR.parent
+def _assert_no_sys_path_mutations_in_dir(target_dir: Path, dir_label: str) -> None:
+    """Assert zero sys.path.insert/append mutations under target_dir."""
+    assert target_dir.is_dir(), f"Missing {dir_label} directory: {target_dir}"
     offenders: list[str] = []
-    for py_file in sorted(SCRIPTS_DIR.rglob("*.py")):
-        rel_path = py_file.relative_to(repo_root).as_posix()
+    for py_file in sorted(target_dir.rglob("*.py")):
+        rel_path = py_file.relative_to(REPO_ROOT).as_posix()
         source = py_file.read_text(encoding="utf-8")
         offenders.extend(find_sys_path_mutations(source, label=rel_path))
     assert not offenders, (
-        "Forbidden sys.path mutations found in scripts/:\n" + "\n".join(offenders)
+        f"Forbidden sys.path mutations found in {dir_label}/:\n" + "\n".join(offenders)
     )
+
+
+def test_no_sys_path_mutations_in_scripts() -> None:
+    """Lock in zero sys.path.insert and sys.path.append mutations in scripts/."""
+    _assert_no_sys_path_mutations_in_dir(SCRIPTS_DIR, "scripts")
+
+
+def test_no_sys_path_mutations_in_hooks() -> None:
+    """Lock in zero sys.path.insert and sys.path.append mutations in hooks/."""
+    _assert_no_sys_path_mutations_in_dir(HOOKS_DIR, "hooks")
 
 
 def test_find_sys_path_mutations_detector() -> None:

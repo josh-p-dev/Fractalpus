@@ -23,7 +23,7 @@
         <a href="#deep-tech-architecture">Architecture</a> &middot;
         <a href="#control-plane--what-shipped-in-v1120">v1.12.0 Control Plane</a> &middot;
         <a href="#grand-experiment-honesty-ladder">Honesty Ladder</a> &middot;
-        <a href="#33-command-cli-reference">CLI</a> &middot;
+        <a href="#36-command-cli-reference">CLI</a> &middot;
         <a href="#16-bundled-skills">Skills</a>
       </p>
       <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.12.0/fractalpus-1.12.0-py3-none-any.whl
@@ -295,7 +295,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 
 ---
 
-## 33-Command CLI Reference
+## 36-Command CLI Reference
 
 *(Plus the `evolve` subparser in `fractalpus/cli.py`: `propose`, `shadow-run`, `prune`, `status`.)*
 
@@ -321,6 +321,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `fractalpus profile` | `[--ledger <path>]`, `[--json]` | Inspect cognitive trace profiler ledger and spend summaries |
 | `fractalpus script` | `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` | Record, compile, run, list, inspect, heal, rollback, and stat SmartScripts |
 | `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version (`1.10.0`), install mode, repo schema, and conflicts |
+| `fractalpus team` | `join`, `lease`, `renew`, `release`, `status`, `branch` | Multi-human co-swarm coordination with GitHub-native TTL leases, fencing tokens, and `swarm/<handle>/<slug>` branches ([`docs/W23E_MULTI_HUMAN_COSWARM.md`](docs/W23E_MULTI_HUMAN_COSWARM.md)) |
 | `fractalpus tablets` | `[--registry-dir <dir>]`, `[--json]` | Inspect `FederatedRegistry` tablets and bundle hygiene |
 | `fractalpus top` | `--ops-dir <dir>`, `--json` | Live supervisor & stall-recovery dashboard backed by `org_bus_supervisor.py` |
 | `fractalpus train` | `run --branches feature-a feature-b [--crosscheck\|--no-crosscheck] [--crosscheck-policy {advisory,gate,gate_p0}] [--crosscheck-cmd <cmd>] [--astra-audit] [--astra-policy {gate,warn,off}]` | Merge-train execution with `gate_p0` default for 2+ branches (`advisory` otherwise; [`docs/wave11_cli.md`](docs/wave11_cli.md)) |

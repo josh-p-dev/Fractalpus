@@ -559,6 +559,133 @@ def relate_issues(
     }
 
 
+_LEASE_COMMENT_RE = re.compile(
+    r"<!--\s*fractalpus:lease\s+(\{[^\r\n]*?\})\s*-->"
+)
+
+
+def format_lease_comment(payload: dict[str, Any]) -> str:
+    """Format a canonical single-line lease HTML marker plus human-readable summary line."""
+    if not isinstance(payload, dict):
+        raise ValueError(f"lease payload must be a dict, got {type(payload).__name__}")
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    marker = f"<!-- fractalpus:lease {encoded} -->"
+    parts: list[str] = []
+    for key in ("owner", "holder", "branch", "scope", "status", "expires_at"):
+        val = payload.get(key)
+        if val not in (None, ""):
+            parts.append(f"{key}=`{val}`")
+    summary = "- **lease**: " + (", ".join(parts) if parts else "active")
+    return f"{marker}\n{summary}"
+
+
+def parse_lease_comments(text: str) -> list[dict[str, Any]]:
+    """Extract valid JSON dict payloads from fractalpus lease comment markers."""
+    if not text:
+        return []
+    leases: list[dict[str, Any]] = []
+    for match in _LEASE_COMMENT_RE.finditer(text):
+        try:
+            data = json.loads(match.group(1))
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            leases.append(data)
+    return leases
+
+
+def _flatten_gh_pages(raw: str) -> list[dict[str, Any]]:
+    """Decode a gh api --paginate --slurp (or flat list) JSON response into dict items."""
+    if not raw or not raw.strip():
+        return []
+    data = json.loads(raw)
+    if not isinstance(data, list):
+        return []
+    items: list[dict[str, Any]] = []
+    for entry in data:
+        if isinstance(entry, list):
+            for sub in entry:
+                if isinstance(sub, dict):
+                    items.append(sub)
+        elif isinstance(entry, dict):
+            items.append(entry)
+    return items
+
+
+def list_issue_lease_comments(repo: str, *, runner=None) -> list[dict[str, Any]]:
+    """Fetch open issues and their comments via gh api, returning {issue, comment_id, payload}."""
+    run = runner or run_gh
+    issues_raw = run([
+        "api",
+        f"repos/{repo}/issues?state=open&per_page=100",
+        "--paginate",
+        "--slurp",
+    ])
+    results: list[dict[str, Any]] = []
+    for issue in _flatten_gh_pages(issues_raw):
+        if "pull_request" in issue:
+            continue
+        number = issue.get("number")
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            continue
+        if "comments" in issue and issue.get("comments") == 0:
+            continue
+        comments_raw = run([
+            "api",
+            f"repos/{repo}/issues/{number}/comments?per_page=100",
+            "--paginate",
+            "--slurp",
+        ])
+        for comment in _flatten_gh_pages(comments_raw):
+            comment_id = comment.get("id")
+            if isinstance(comment_id, bool) or not isinstance(comment_id, int):
+                continue
+            for payload in parse_lease_comments(comment.get("body") or ""):
+                results.append({
+                    "issue": number,
+                    "comment_id": comment_id,
+                    "payload": payload,
+                })
+    return results
+
+
+def create_issue_lease_comment(repo: str, issue: int, body: str, *, runner=None) -> int:
+    """Create a lease comment on an issue via gh api POST and return its comment_id."""
+    if isinstance(issue, bool) or not isinstance(issue, int) or issue <= 0:
+        raise ValueError(f"issue must be a positive int, got {issue!r}")
+    run = runner or run_gh
+    payload = json.dumps({"body": body})
+    out = run(
+        ["api", f"repos/{repo}/issues/{issue}/comments", "-X", "POST", "--input", "-"],
+        stdin_text=payload,
+    )
+    data = json.loads(out)
+    return int(data["id"])
+
+
+def update_issue_lease_comment(repo: str, comment_id: int, body: str, *, runner=None) -> int:
+    """Update an existing lease comment via gh api PATCH and return its comment_id."""
+    if isinstance(comment_id, bool) or not isinstance(comment_id, int) or comment_id <= 0:
+        raise ValueError(f"comment_id must be a positive int, got {comment_id!r}")
+    run = runner or run_gh
+    payload = json.dumps({"body": body})
+    out = run(
+        ["api", f"repos/{repo}/issues/comments/{comment_id}", "-X", "PATCH", "--input", "-"],
+        stdin_text=payload,
+    )
+    data = json.loads(out)
+    return int(data.get("id", comment_id))
+
+
+def delete_issue_lease_comment(repo: str, comment_id: int, *, runner=None) -> bool:
+    """Delete a lease comment via gh api DELETE and return True."""
+    if isinstance(comment_id, bool) or not isinstance(comment_id, int) or comment_id <= 0:
+        raise ValueError(f"comment_id must be a positive int, got {comment_id!r}")
+    run = runner or run_gh
+    run(["api", f"repos/{repo}/issues/comments/{comment_id}", "-X", "DELETE"])
+    return True
+
+
 def cmd_relate(args: argparse.Namespace) -> int:
     repo = resolve_repo(args.repo)
     result = relate_issues(

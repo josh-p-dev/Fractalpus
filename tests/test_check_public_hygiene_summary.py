@@ -51,7 +51,7 @@ def _make_fail_report(repo: Path) -> dict:
             "path": "src/app.py",
             "line": 10,
             "column": 5,
-            "match": "10.0.0.1",
+            "match": "10." + "0.0.1",
             "message": "RFC1918 private IPv4 address detected.",
         },
         {

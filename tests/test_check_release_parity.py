@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -41,12 +42,20 @@ def _write_fixture(repo: Path, version: str = "2.8.0", overrides: dict[str, str]
         target.write_text(content, encoding="utf-8")
 
 
-def _run_cli(repo: Path, *extra_args: str) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    repo: Path,
+    *extra_args: str,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    run_env = os.environ.copy() if env is not None else None
+    if run_env is not None and env is not None:
+        run_env.update(env)
     return subprocess.run(
         [sys.executable, "-B", str(SCRIPT), "--repo-root", str(repo), *extra_args],
         capture_output=True,
         text=True,
         check=False,
+        env=run_env,
     )
 
 
@@ -204,3 +213,73 @@ def test_markdown_output_dry_run_and_missing_files(tmp_path: Path) -> None:
     assert "Missing optional files (4):" in proc.stdout
     for rel in ("README.md", "llms.txt", "docs/AGENT-SETUP.md", "CHANGELOG.md"):
         assert rel in proc.stdout
+
+
+def test_step_summary_explicit_path_creates_dirs_and_appends(tmp_path: Path) -> None:
+    _write_fixture(tmp_path, version="2.8.0")
+    summary_file = tmp_path / "nested" / "dir" / "step_summary.md"
+
+    first = _run_cli(tmp_path, "--step-summary", str(summary_file))
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert summary_file.is_file()
+    first_content = summary_file.read_text(encoding="utf-8")
+    assert "### Release Version Parity Check" in first_content
+    assert "**Status:** `ok`" in first_content
+    assert "| OK | `pyproject.toml`" in first_content
+    assert first_content.endswith("\n")
+
+    second = _run_cli(tmp_path, "--step-summary", str(summary_file), "--dry-run")
+    assert second.returncode == 0, second.stdout + second.stderr
+    second_content = summary_file.read_text(encoding="utf-8")
+    assert second_content.count("### Release Version Parity Check") == 2
+    assert "### Release Version Parity Check [dry-run]" in second_content
+    assert second_content.startswith(first_content)
+
+
+def test_step_summary_uses_github_env_var(tmp_path: Path) -> None:
+    _write_fixture(tmp_path, version="2.8.0")
+    summary_file = tmp_path / "gh_summary.md"
+
+    first = _run_cli(
+        tmp_path,
+        "--step-summary",
+        env={"GITHUB_STEP_SUMMARY": str(summary_file)},
+    )
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert summary_file.is_file()
+    first_content = summary_file.read_text(encoding="utf-8")
+    assert "### Release Version Parity Check" in first_content
+    assert "| Status | File | Line | Label | Found | Expected |" in first_content
+
+    second = _run_cli(
+        tmp_path,
+        "--step-summary",
+        env={"GITHUB_STEP_SUMMARY": str(summary_file)},
+    )
+    assert second.returncode == 0, second.stdout + second.stderr
+    second_content = summary_file.read_text(encoding="utf-8")
+    assert second_content.count("### Release Version Parity Check") == 2
+
+
+def test_step_summary_unset_or_empty_is_noop(tmp_path: Path) -> None:
+    _write_fixture(tmp_path, version="2.8.0")
+    before = {p.relative_to(tmp_path) for p in tmp_path.rglob("*")}
+
+    unset_env = os.environ.copy()
+    unset_env.pop("GITHUB_STEP_SUMMARY", None)
+    proc_unset = subprocess.run(
+        [sys.executable, "-B", str(SCRIPT), "--repo-root", str(tmp_path), "--step-summary"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=unset_env,
+    )
+    assert proc_unset.returncode == 0, proc_unset.stdout + proc_unset.stderr
+    assert "Status: ok" in proc_unset.stdout
+
+    proc_empty = _run_cli(tmp_path, "--step-summary", env={"GITHUB_STEP_SUMMARY": "   "})
+    assert proc_empty.returncode == 0, proc_empty.stdout + proc_empty.stderr
+    assert "Status: ok" in proc_empty.stdout
+
+    after = {p.relative_to(tmp_path) for p in tmp_path.rglob("*")}
+    assert after == before

@@ -64,6 +64,7 @@ def render_markdown_capsule(result: Mapping[str, Any]) -> str:
     honesty_label = str(result.get("honesty_label") or "unit_verified")
     scout_mode = str(result.get("scout_mode") or "mock")
     jev_mode = str(result.get("jev_mode") or "fallback")
+    cache_hit = bool(result.get("cache_hit", False))
     raw_chars = int(result.get("raw_chars") or 0)
     capsule_chars = int(result.get("capsule_chars") or 0)
     reduction_pct = float(result.get("reduction_pct") or 0.0)
@@ -77,7 +78,8 @@ def render_markdown_capsule(result: Mapping[str, Any]) -> str:
         (
             f"- **honesty_label:** `{honesty_label}` | "
             f"**scout_mode:** `{scout_mode}` | "
-            f"**jev_mode:** `{jev_mode}`"
+            f"**jev_mode:** `{jev_mode}` | "
+            f"**cache_hit:** `{str(cache_hit).lower()}`"
         ),
         (
             f"- **compression:** `{raw_chars}` -> `{capsule_chars}` chars "
@@ -145,6 +147,7 @@ def run_web_rag(
         "honesty_label": honesty_label,
         "scout_mode": effective_scout_mode,
         "jev_mode": parsed["jev_mode"],
+        "cache_hit": bool(parsed.get("cache_hit", False)),
         "raw_chars": parsed["raw_chars"],
         "capsule_chars": parsed["capsule_chars"],
         "reduction_pct": parsed["reduction_pct"],

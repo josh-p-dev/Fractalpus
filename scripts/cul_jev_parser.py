@@ -395,6 +395,7 @@ def classify_capsule(
         "raw_chars": norm["raw_chars"],
         "capsule_chars": len(snippet),
         "jev_mode": jev_mode,
+        "cache_hit": False,
     }
 
 
@@ -412,12 +413,16 @@ def parse_capsules(
     capsule_chars = 0
     evidence: list[dict[str, Any]] = []
     any_live = False
+    any_cache_hit = False
 
     for item in capsules:
         result = classify_capsule(item, query, live=live, jev_fn=jev_fn)
         raw_chars += int(result["raw_chars"])
         if result["jev_mode"] == "live":
             any_live = True
+        item_cache_hit = bool(result.get("cache_hit", False))
+        if item_cache_hit:
+            any_cache_hit = True
         if result["category"] == "boilerplate" or result["score"] < min_score:
             continue
         compact = {
@@ -428,6 +433,8 @@ def parse_capsules(
             "snippet": result["snippet"],
             "raw_chars": result["raw_chars"],
             "capsule_chars": result["capsule_chars"],
+            "jev_mode": result["jev_mode"],
+            "cache_hit": item_cache_hit,
         }
         capsule_chars += compact["capsule_chars"]
         evidence.append(compact)
@@ -441,6 +448,7 @@ def parse_capsules(
     return {
         "query": query,
         "jev_mode": "live" if any_live else "fallback",
+        "cache_hit": any_cache_hit,
         "raw_chars": raw_chars,
         "capsule_chars": capsule_chars,
         "reduction_pct": reduction_pct,

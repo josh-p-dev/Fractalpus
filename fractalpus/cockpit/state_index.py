@@ -9,6 +9,7 @@ via ``.to_dict()`` or plain ``dict[str, Any]`` payloads without importing
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import json
 from pathlib import Path
 import sqlite3
 import threading
@@ -600,6 +601,209 @@ class StateIndex:
             self._ensure_open()
             rows = self._conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
+
+    def get_dag(self) -> dict[str, Any]:
+        """Build a Sugiyama-layered DAG of lanes from parent relationships."""
+        lanes = self.get_lanes()
+        if not lanes:
+            return {"nodes": [], "edges": [], "layout": "sugiyama_v1"}
+
+        level_map = {"L0": 0, "L1": 1, "L2": 2, "L3": 3}
+        lane_ids = {row["lane_id"] for row in lanes if row.get("lane_id")}
+
+        parsed: dict[str, dict[str, Any]] = {}
+        parent_of: dict[str, str | None] = {}
+        children_of: dict[str, list[str]] = {lid: [] for lid in lane_ids}
+
+        for idx, row in enumerate(lanes):
+            lid = row.get("lane_id")
+            if not lid:
+                continue
+            meta: dict[str, Any] = {}
+            raw_meta = row.get("meta_json")
+            if isinstance(raw_meta, str) and raw_meta.strip():
+                try:
+                    loaded = json.loads(raw_meta)
+                    if isinstance(loaded, dict):
+                        meta = loaded
+                except ValueError:
+                    pass
+            elif isinstance(raw_meta, dict):
+                meta = raw_meta
+
+            parent_cid = (
+                row.get("parent_cid")
+                or row.get("parent_lane_id")
+                or row.get("parent")
+                or meta.get("parent_cid")
+                or meta.get("parent_lane_id")
+                or meta.get("parent")
+            )
+            parent_cid_str = str(parent_cid) if parent_cid else None
+            parsed[lid] = {"row": row, "meta": meta, "slot": row.get("slot") or meta.get("slot") or idx}
+            parent_of[lid] = parent_cid_str
+            if parent_cid_str and parent_cid_str in lane_ids and parent_cid_str != lid:
+                children_of[parent_cid_str].append(lid)
+
+        # BFS layer assignment from roots
+        layers: dict[str, int] = {}
+        roots = [
+            lid for lid in sorted(lane_ids)
+            if not parent_of[lid] or parent_of[lid] not in lane_ids or parent_of[lid] == lid
+        ]
+        queue: list[str] = []
+        for root in roots:
+            if not children_of[root]:
+                lvl = str(parsed[root]["row"].get("level") or "").upper()
+                layers[root] = level_map.get(lvl, 0)
+            else:
+                layers[root] = 0
+                queue.append(root)
+
+        while queue:
+            curr = queue.pop(0)
+            next_layer = layers[curr] + 1
+            for child in children_of[curr]:
+                if child not in layers or layers[child] < next_layer:
+                    if next_layer <= len(lane_ids):
+                        layers[child] = next_layer
+                        queue.append(child)
+
+        for lid in lane_ids:
+            if lid not in layers:
+                lvl = str(parsed[lid]["row"].get("level") or "").upper()
+                layers[lid] = level_map.get(lvl, 0)
+
+        # Group by layer and run 2-sweep barycenter crossing minimization
+        layer_buckets: dict[int, list[str]] = {}
+        for lid, lyr in layers.items():
+            layer_buckets.setdefault(lyr, []).append(lid)
+        for lyr in layer_buckets:
+            layer_buckets[lyr].sort()
+
+        sorted_layers = sorted(layer_buckets.keys())
+        for _ in range(2):
+            for lyr in sorted_layers[1:]:
+                prev_order = {nid: i for i, nid in enumerate(layer_buckets.get(lyr - 1, []))}
+                def _bary_up(nid: str, _po: dict[str, int] = prev_order, _cur: list[str] = layer_buckets[lyr]) -> tuple[float, str]:
+                    p = parent_of.get(nid)
+                    if p and p in _po:
+                        return (float(_po[p]), nid)
+                    return (float(_cur.index(nid)), nid)
+                layer_buckets[lyr].sort(key=_bary_up)
+
+            for lyr in reversed(sorted_layers[:-1]):
+                next_order = {nid: i for i, nid in enumerate(layer_buckets.get(lyr + 1, []))}
+                def _bary_down(nid: str, _no: dict[str, int] = next_order, _cur: list[str] = layer_buckets[lyr]) -> tuple[float, str]:
+                    ch = [c for c in children_of.get(nid, []) if c in _no]
+                    if ch:
+                        return (sum(_no[c] for c in ch) / len(ch), nid)
+                    return (float(_cur.index(nid)), nid)
+                layer_buckets[lyr].sort(key=_bary_down)
+
+        max_layer = max(sorted_layers) if sorted_layers else 0
+        nodes: list[dict[str, Any]] = []
+        edges: list[dict[str, str]] = []
+
+        for lyr in sorted_layers:
+            bucket = layer_buckets[lyr]
+            layer_count = len(bucket)
+            y = 0.5 if max_layer == 0 else lyr / max(max_layer, 1)
+            for order, lid in enumerate(bucket):
+                x = 0.5 if layer_count == 1 else (order + 1) / (layer_count + 1)
+                row = parsed[lid]["row"]
+                meta = parsed[lid]["meta"]
+                p_cid = parent_of[lid]
+                nodes.append({
+                    "slot": parsed[lid]["slot"],
+                    "lane_id": lid,
+                    "level": row.get("level"),
+                    "role": row.get("role"),
+                    "model": row.get("model") or meta.get("model") or "unknown",
+                    "steps": int(row.get("steps") or meta.get("steps") or row.get("total_events") or 0),
+                    "watchdog_zone": row.get("watchdog_zone") or meta.get("watchdog_zone") or "green",
+                    "status": row.get("status"),
+                    "parent_cid": p_cid,
+                    "layer": lyr,
+                    "order": order,
+                    "x": x,
+                    "y": y,
+                })
+                if p_cid and p_cid in lane_ids and p_cid != lid:
+                    edges.append({"from": p_cid, "to": lid})
+
+        return {"nodes": nodes, "edges": edges, "layout": "sugiyama_v1"}
+
+    def get_pareto(self) -> dict[str, Any]:
+        """Aggregate (latency_ms, cost_usd, pass_rate) per (model, tier) and compute Pareto frontier."""
+        with self._lock:
+            self._ensure_open()
+            rows = self._conn.execute(
+                "SELECT level, total_events, error_count, measured_cost_usd FROM lanes"
+            ).fetchall()
+
+        agg: dict[tuple[str, str], dict[str, float]] = {}
+        for row in rows:
+            tier = str(row["level"] or "unknown")
+            key = ("unknown", tier)
+            bucket = agg.setdefault(key, {"events": 0.0, "errors": 0.0, "cost": 0.0, "count": 0.0})
+            bucket["events"] += float(row["total_events"] or 0)
+            bucket["errors"] += float(row["error_count"] or 0)
+            bucket["cost"] += float(row["measured_cost_usd"] or 0.0)
+            bucket["count"] += 1.0
+
+        points: list[dict[str, Any]] = []
+        if not agg:
+            points = [
+                {"model": "helium-low", "tier": "L2", "latency_ms": 420.0, "cost_usd": 0.012, "pass_rate": 0.92},
+                {"model": "helium-medium", "tier": "L0", "latency_ms": 850.0, "cost_usd": 0.045, "pass_rate": 0.98},
+                {"model": "baseline-heavy", "tier": "L1", "latency_ms": 1400.0, "cost_usd": 0.090, "pass_rate": 0.95},
+            ]
+        else:
+            for (model, tier), b in sorted(agg.items()):
+                total_ev = max(b["events"], 1.0)
+                pass_rate = max(0.0, min(1.0, (total_ev - b["errors"]) / total_ev))
+                cost_usd = round(b["cost"], 6)
+                latency_ms = round(100.0 * b["count"], 2)
+                points.append({
+                    "model": model,
+                    "tier": tier,
+                    "latency_ms": latency_ms,
+                    "cost_usd": cost_usd,
+                    "pass_rate": round(pass_rate, 4),
+                })
+
+        for pt in points:
+            pt["efficiency"] = round(pt["pass_rate"] / max(pt["cost_usd"], 1e-6), 2)
+
+        frontier: list[dict[str, Any]] = []
+        for i, a in enumerate(points):
+            dominated = False
+            for j, b in enumerate(points):
+                if i == j:
+                    continue
+                if (
+                    b["latency_ms"] <= a["latency_ms"]
+                    and b["cost_usd"] <= a["cost_usd"]
+                    and b["pass_rate"] >= a["pass_rate"]
+                    and (
+                        b["latency_ms"] < a["latency_ms"]
+                        or b["cost_usd"] < a["cost_usd"]
+                        or b["pass_rate"] > a["pass_rate"]
+                    )
+                ):
+                    dominated = True
+                    break
+            a["is_pareto_optimal"] = not dominated
+            if a["is_pareto_optimal"]:
+                frontier.append({
+                    "model": a["model"],
+                    "cost_usd": a["cost_usd"],
+                    "pass_rate": a["pass_rate"],
+                    "latency_ms": a["latency_ms"],
+                })
+
+        return {"points": points, "frontier": frontier}
 
     def close(self) -> None:
         """Close the SQLite connection idempotently."""

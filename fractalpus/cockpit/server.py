@@ -6,11 +6,18 @@ import asyncio
 import ipaddress
 import json
 import re
-from typing import Any
+import subprocess
+from pathlib import Path
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
 from fractalpus.cockpit.event_bus import format_sse_frame
 from fractalpus.cockpit.static_ui import get_cockpit_bundle_gzip, render_cockpit_html
+
+try:
+    from fractalpus import polyglot_onboard
+except ImportError:
+    polyglot_onboard = None  # type: ignore[assignment]
 
 MAX_HEADER_BYTES = 64 * 1024
 MAX_HEADERS = 128
@@ -44,6 +51,10 @@ _ROUTE_METHODS: dict[str, tuple[str, ...]] = {
     "/api/control/rollback/apply": ("POST",),
     "/api/control/directive": ("GET", "POST"),
     "/api/graph/impact": ("GET", "POST"),
+    "/api/dag": ("GET",),
+    "/api/pareto": ("GET",),
+    "/api/merge-radar": ("GET",),
+    "/api/onboard-preview": ("GET",),
 }
 
 
@@ -222,8 +233,24 @@ def _reason_phrase(status: int) -> str:
         413: "Payload Too Large",
         431: "Request Header Fields Too Large",
         500: "Internal Server Error",
+        501: "Not Implemented",
     }
     return phrases.get(status, "OK")
+
+
+def _normalize_ci_status(rollup: Any) -> str:
+    if not isinstance(rollup, list) or not rollup:
+        return "pending"
+    conclusions = {
+        str(item.get("conclusion") or item.get("status") or "").upper()
+        for item in rollup
+        if isinstance(item, dict)
+    }
+    if any(c in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "ERROR") for c in conclusions):
+        return "failure"
+    if any(c in ("IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "REQUESTED", "") for c in conclusions):
+        return "pending"
+    return "success"
 
 
 class CockpitServer:
@@ -240,6 +267,7 @@ class CockpitServer:
         port: int = 0,
         sse_keepalive_s: float = DEFAULT_SSE_KEEPALIVE_S,
         read_timeout_s: float = DEFAULT_READ_TIMEOUT_S,
+        merge_radar_provider: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         raw_host = host.strip()
         if raw_host.lower() not in _ALLOWED_BIND_HOSTS:
@@ -258,6 +286,7 @@ class CockpitServer:
         self._read_timeout_s = max(0.1, float(read_timeout_s))
         self._server: asyncio.AbstractServer | None = None
         self._client_tasks: set[asyncio.Task[None]] = set()
+        self._merge_radar_provider = merge_radar_provider
 
     @property
     def port(self) -> int:
@@ -477,7 +506,87 @@ class CockpitServer:
                 return _json_response(400, {"error": str(exc)})
             return _json_response(200, graph)
 
+        if route == "/api/dag" and method == "GET":
+            if hasattr(self.state_index, "get_dag"):
+                return _json_response(200, self.state_index.get_dag())
+            return _json_response(200, {"nodes": [], "edges": [], "layout": "sugiyama_v1"})
+
+        if route == "/api/pareto" and method == "GET":
+            if hasattr(self.state_index, "get_pareto"):
+                return _json_response(200, self.state_index.get_pareto())
+            return _json_response(200, {"points": [], "frontier": []})
+
+        if route == "/api/merge-radar" and method == "GET":
+            return _json_response(200, self._get_merge_radar())
+
+        if route == "/api/onboard-preview" and method == "GET":
+            repo = query.get("repo", [""])[-1].strip()
+            if not repo or not Path(repo).is_dir():
+                return _json_response(
+                    400,
+                    {"error": "repo query parameter must be an existing directory"},
+                )
+            po = polyglot_onboard
+            if po is None:
+                try:
+                    import fractalpus.polyglot_onboard as _po
+                    po = _po
+                except ImportError:
+                    return _json_response(
+                        501,
+                        {"error": "polyglot_onboard is not available"},
+                    )
+            return _json_response(200, po.preview_onboarding(Path(repo)))
+
         return _json_response(404, {"error": "not found"})
+
+    def _get_merge_radar(self) -> dict[str, Any]:
+        if self._merge_radar_provider is not None:
+            try:
+                return self._merge_radar_provider()
+            except Exception:
+                return {"prs": [], "source": "offline_fallback"}
+        try:
+            proc = subprocess.run(
+                [
+                    "gh",
+                    "pr",
+                    "list",
+                    "--json",
+                    "number,title,headRefName,baseRefName,statusCheckRollup,mergeable",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            if proc.returncode != 0:
+                return {"prs": [], "source": "offline_fallback"}
+            raw_prs = json.loads(proc.stdout or "[]")
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError, json.JSONDecodeError):
+            return {"prs": [], "source": "offline_fallback"}
+
+        prs: list[dict[str, Any]] = []
+        for pr in raw_prs if isinstance(raw_prs, list) else []:
+            if not isinstance(pr, dict):
+                continue
+            head_ref = str(pr.get("headRefName") or "")
+            base_ref = str(pr.get("baseRefName") or "")
+            mergeable = str(pr.get("mergeable") or "UNKNOWN")
+            rollup = pr.get("statusCheckRollup") or []
+            ci_status = _normalize_ci_status(rollup)
+            prs.append(
+                {
+                    "number": pr.get("number"),
+                    "title": str(pr.get("title") or ""),
+                    "head_ref": head_ref,
+                    "base_ref": base_ref,
+                    "ci_status": ci_status,
+                    "mergeable": mergeable,
+                    "ready": ci_status == "success" and mergeable == "MERGEABLE",
+                    "stack_parent": base_ref if base_ref not in ("main", "master", "") else None,
+                }
+            )
+        return {"prs": prs, "source": "live"}
 
     async def handle_raw_request(
         self,

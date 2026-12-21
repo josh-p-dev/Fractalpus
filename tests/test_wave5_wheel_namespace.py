@@ -69,11 +69,22 @@ def isolated_wheel_env(tmp_path_factory: pytest.TempPathFactory) -> dict[str, An
     assert len(wheels) == 1, f"Expected 1 wheel, found: {wheels}"
     wheel_path = wheels[0]
 
-    venv.EnvBuilder(with_pip=True).create(venv_dir)
+    venv.EnvBuilder(with_pip=False).create(venv_dir)
     vpy, vcli = _venv_binaries(venv_dir)
 
     install_proc = subprocess.run(
-        [str(vpy), "-m", "pip", "install", "--no-deps", str(wheel_path)],
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "--python",
+            str(vpy),
+            "install",
+            "--no-deps",
+            "--no-build-isolation",
+            "--no-index",
+            str(wheel_path),
+        ],
         cwd=str(empty_cwd),
         capture_output=True,
         text=True,

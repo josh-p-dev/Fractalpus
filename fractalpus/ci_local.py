@@ -1063,6 +1063,53 @@ def build_json_summary(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def format_table_summary(data: dict[str, Any]) -> str:
+    """Render a compact aligned-column table summary for per-stage results."""
+    rows: list[tuple[str, str, str, str]] = []
+    for s in data.get("steps") or []:
+        if not isinstance(s, dict):
+            continue
+        stage = str(s.get("name", ""))
+        status = (
+            "DRY-RUN"
+            if s.get("dry_run")
+            else ("PASS" if s.get("exit_code", 0 if s.get("passed") else 1) == 0 else "FAIL")
+        )
+        duration = f"{float(s.get('duration_seconds', 0.0) or 0.0):.3f}s"
+        if "exit_code" in s and s["exit_code"] is not None:
+            detail = f"exit={s['exit_code']}"
+        elif "returncode" in s and s["returncode"] is not None:
+            detail = f"rc={s['returncode']}"
+        else:
+            detail = "-"
+        rows.append((stage, status, duration, detail))
+
+    headers = ("STAGE", "STATUS", "DURATION", "DETAIL")
+    overall = (
+        "DRY-RUN"
+        if data.get("dry_run")
+        else ("PASS" if bool(data.get("passed", data.get("status") == "pass")) else "FAIL")
+    )
+    total_dur = float(data.get("total_duration_seconds", 0.0) or 0.0)
+
+    if not rows:
+        return f"(no stages)\nTotal: {overall} | {total_dur:.3f}s"
+
+    widths = [
+        max(len(headers[i]), *(len(r[i]) for r in rows))
+        for i in range(4)
+    ]
+    fmt = f"{{:<{widths[0]}}}  {{:<{widths[1]}}}  {{:>{widths[2]}}}  {{:<{widths[3]}}}"
+    lines = [
+        fmt.format(*headers),
+        "  ".join("-" * w for w in widths),
+    ]
+    for r in rows:
+        lines.append(fmt.format(*r))
+    lines.append(f"Total: {overall} | {total_dur:.3f}s")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Fractalpus Fast gate locally.")
     parser.add_argument("--self-test", action="store_true", help="Run deterministic offline self-test.")
@@ -1096,6 +1143,12 @@ def main(argv: list[str] | None = None) -> int:
         "--json-summary",
         action="store_true",
         help="Emit compact single-line deterministic JSON summary.",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "table"),
+        default="text",
+        help="Output format for non-JSON summaries (default: text).",
     )
     parser.add_argument(
         "--output-json",
@@ -1185,6 +1238,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(build_json_summary(payload), separators=(",", ":"), sort_keys=True))
         elif args.json:
             print(json.dumps(payload, indent=2))
+        elif args.format == "table":
+            print(format_table_summary(payload))
         else:
             print(f"Incremental CI Selector | Base ref: {resolved_base} | Changed: {len(changed)}")
             print(f"Fallback full suite: {selection['fallback_full_suite']}")
@@ -1238,6 +1293,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(build_json_summary(receipt), separators=(",", ":"), sort_keys=True))
     elif args.json:
         print(json.dumps(receipt, indent=2))
+    elif args.format == "table":
+        print(format_table_summary(receipt))
     elif args.compare_summary and "comparison" in receipt:
         print(format_comparison_markdown(receipt["comparison"]), end="")
     else:

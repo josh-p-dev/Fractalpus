@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-21
+
+Minor release shipping **Wave 30 RSI** (`#734`, `#735`, `#736`).
+
+### Added
+- **Wave 30-A (`#736`, `#731`):** Integrated `elegance_gate` into `ci_local` fast-gate (`--elegance` / `--elegance-strict`) with unit tests.
+- **Wave 30-C (`#735`, `#733`):** Exposed unified `fractalpus ci-local` and `fractalpus elegance` CLI subcommands with README docs and tests.
+
+### Fixed
+- **Wave 30-B (`#734`, `#732`):** Hardened incremental AST CI test selector for re-exports, deleted files, and fallback edge cases.
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `2.2.0` to `2.3.0`.
+
 ## [2.2.0] - 2026-12-21
 
 Minor release shipping **Wave 29 RSI** (`#727`, `#728`, `#729`).

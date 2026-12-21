@@ -709,7 +709,8 @@ def _resolve_dsl_value(value: Any, env: Mapping[str, Any]) -> tuple[bool, Any, s
 
 
 def execute_probe_dsl(world: Any, probe_dsl: Mapping[str, Any]) -> dict[str, Any]:
-    """Execute a validated declarative probe DSL against a world or ablation view."""
+    """Execute a validated declarative probe DSL against a sealed PublicWorldView."""
+    oracle = world if isinstance(world, PublicWorldView) else PublicWorldView(world)
     valid, errors = validate_probe_dsl(probe_dsl)
     if not valid:
         return {
@@ -735,7 +736,7 @@ def execute_probe_dsl(world: Any, probe_dsl: Mapping[str, Any]) -> dict[str, Any
         steps_executed += 1
 
         if op_name == "react":
-            res = world.react(step["element_a"], step["element_b"], float(step["theta"]))
+            res = oracle.react(step["element_a"], step["element_b"], float(step["theta"]))
             if "save_as" in step:
                 env[step["save_as"]] = res
             trace.append({"step": idx, "op": op_name, "result": res})
@@ -755,7 +756,7 @@ def execute_probe_dsl(world: Any, probe_dsl: Mapping[str, Any]) -> dict[str, Any
 
             for s_idx in range(n_steps):
                 theta = round(theta_min + (span * s_idx) / (n_steps - 1), 4)
-                out = world.react(step["element_a"], step["element_b"], theta)
+                out = oracle.react(step["element_a"], step["element_b"], theta)
                 regime = out["regime"]
                 product = out["product"]
                 samples.append(
@@ -796,8 +797,8 @@ def execute_probe_dsl(world: Any, probe_dsl: Mapping[str, Any]) -> dict[str, Any
 
         elif op_name == "check_commutativity":
             theta = float(step.get("theta", 50.0))
-            fwd = world.react(step["element_a"], step["element_b"], theta)
-            rev = world.react(step["element_b"], step["element_a"], theta)
+            fwd = oracle.react(step["element_a"], step["element_b"], theta)
+            rev = oracle.react(step["element_b"], step["element_a"], theta)
             yield_delta = round(abs(fwd["yield_score"] - rev["yield_score"]), 6)
             is_commutative = (fwd["product"] == rev["product"]) and (yield_delta == 0.0)
             res = {
@@ -820,7 +821,7 @@ def execute_probe_dsl(world: Any, probe_dsl: Mapping[str, Any]) -> dict[str, Any
             all_conserved_flag = True
 
             for el_a, el_b in pairs:
-                out = world.react(el_a, el_b, 0.0)
+                out = oracle.react(el_a, el_b, 0.0)
                 if not bool(out.get("conserved", False)):
                     all_conserved_flag = False
                 valence_sums.append(
@@ -2040,13 +2041,14 @@ def simulate_generation_discovery(
     probe_successes = 0
     eig_bonus = 0.0
 
+    world_view = world if isinstance(world, PublicWorldView) else PublicWorldView(world)
     for art in artifacts:
         probe = art.get("probe_dsl")
         if not isinstance(probe, Mapping):
             # Non-executable prose provides no diagnostic acceleration.
             continue
 
-        result = execute_probe_dsl(world, probe)
+        result = execute_probe_dsl(world_view, probe)
         ops = probe.get("ops", [])
         steps_used += max(1, min(len(ops) * 2, 10))
 

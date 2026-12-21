@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-20
+
+Minor release shipping all 4 Wave 24 FOOM PRs (`#674`, `#677`, `#684`, `#685`).
+
+### Added
+- **Wave 24-A (`#684`):** Signed Proof-Carrying Executable Knowledge Capsules.
+- **Wave 24-B (`#674`):** Heterogeneous Cross-Harness Routing Economy.
+- **Wave 24-C (`#677`):** Continuous Non-Ceiling Frontier Eval Arena v2.
+- **Wave 24-D (`#685`):** Mode 2 Zero-Trust Contributor Swarm Economy (`fractalpus contribute`).
+
+### Honesty Ladder (`v1.14.0`)
+- **`W23-A` `ReleaseTrainController`:** `LIVE_VERIFIED` (`4/4` cold isolated-venv canary receipt).
+- **`Mega-Epic M #360`:** honestly `MEASURED_BENEFIT` (`unit_verified`).
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `1.13.0` to `1.14.0`.
+
 ## [1.13.0] - 2026-12-20
 
 Minor release shipping all 5 Wave 23 FOOM PRs (`#654`, `#655`, `#657`, `#658`, `#659`) and the wheel namespace isolation fix (`#670`) with `70/70 WIRED_LIVE, 0 P0` Borax parity.

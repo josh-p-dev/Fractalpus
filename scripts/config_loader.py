@@ -1651,3 +1651,172 @@ def resolve_active_gear_models(
         "models": primary,
         "model_buckets": res["models"],
     }
+
+
+def _flatten_leaves(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    """Flatten nested dicts into dotted key -> leaf value pairs."""
+    out: dict[str, Any] = {}
+    for k, v in data.items():
+        path = f"{prefix}.{k}" if prefix else str(k)
+        if isinstance(v, dict) and v:
+            out.update(_flatten_leaves(v, path))
+        else:
+            out[path] = v
+    return out
+
+
+def _apply_layer_diff(
+    prev_cfg: dict[str, Any],
+    next_cfg: dict[str, Any],
+    layer_label: str,
+    overrides: dict[str, dict[str, Any]],
+) -> None:
+    """Record dotted keys whose value changed between prev_cfg and next_cfg."""
+    prev_flat = _flatten_leaves(prev_cfg)
+    next_flat = _flatten_leaves(next_cfg)
+    for key, val in next_flat.items():
+        if key not in prev_flat or prev_flat[key] != val:
+            base_val = overrides[key]["default"] if key in overrides else prev_flat.get(key)
+            overrides[key] = {
+                "key": key,
+                "layer": layer_label,
+                "default": base_val,
+                "value": val,
+            }
+
+
+def _env_override_sources() -> list[tuple[str, str, Any]]:
+    """Return active env overrides as (dotted_key, env_var_name, raw_value)."""
+    found: list[tuple[str, str, Any]] = []
+    for tier, env_key in (
+        ("l0", "FRACTALPUS_MODEL_L0"),
+        ("l1", "FRACTALPUS_MODEL_L1"),
+        ("l2", "FRACTALPUS_MODEL_L2"),
+        ("l3", "FRACTALPUS_MODEL_L3"),
+        ("l3_subagent", "FRACTALPUS_MODEL_L3_SUBAGENT"),
+        ("worker", "FRACTALPUS_MODEL_WORKER"),
+        ("subagent", "FRACTALPUS_MODEL_SUBAGENT"),
+        ("peer_sniper", "FRACTALPUS_MODEL_PEER_SNIPER"),
+        ("peer_sniper_effort", "FRACTALPUS_PEER_SNIPER_EFFORT"),
+    ):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            found.append((f"models.{tier}", env_key, val))
+    for pk, env_key in (
+        ("worktree_root", "FRACTALPUS_WORKTREE_ROOT"),
+        ("ops_runtime_dir", "FRACTALPUS_OPS_RUNTIME_DIR"),
+        ("current_state_path", "FRACTALPUS_CURRENT_STATE_PATH"),
+        ("shifts_dir", "FRACTALPUS_SHIFTS_DIR"),
+    ):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            found.append((f"paths.{pk}", env_key, val))
+    gh_repo = os.environ.get("FRACTALPUS_GITHUB_REPO", "").strip()
+    if gh_repo:
+        found.append(("github.repo", "FRACTALPUS_GITHUB_REPO", gh_repo))
+    proj_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+    if proj_id:
+        found.append(("antigravity_project_id", "ANTIGRAVITY_PROJECT_ID", proj_id))
+    return found
+
+
+def collect_config_overrides(
+    cwd: str | Path | None = None,
+    *,
+    plugin_root: Path | None = None,
+    user_config_path: str | Path | None = None,
+    explicit_config_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return sorted list of config keys overridden above plugin defaults."""
+    proot = resolve_plugin_root(plugin_root)
+    plugin_defaults = _read_json_dict(proot / "fractalpus.config.json")
+    cfg = _deep_merge(_FALLBACK_DEFAULTS, _normalize_legacy_keys(plugin_defaults))
+    overrides: dict[str, dict[str, Any]] = {}
+
+    ucfg_paths = [Path(user_config_path)] if user_config_path else _default_user_config_paths()
+    for ucfg_path in ucfg_paths:
+        ucfg = _read_json_dict(ucfg_path)
+        if ucfg:
+            nxt = _deep_merge(cfg, _normalize_legacy_keys(ucfg))
+            _apply_layer_diff(cfg, nxt, f"user:{ucfg_path}", overrides)
+            cfg = nxt
+
+    repo_root = find_repo_root(cwd) if cwd is not None else find_repo_root()
+    if repo_root is not None:
+        ops_dir = repo_root / ".ops"
+        for fname in REPO_CONFIG_FILENAMES:
+            fpath = ops_dir / fname
+            rcfg = _read_json_dict(fpath)
+            if rcfg:
+                nxt = _deep_merge(cfg, _normalize_legacy_keys(rcfg))
+                _apply_layer_diff(cfg, nxt, f"repo:.ops/{fname}", overrides)
+                cfg = nxt
+
+    exp = Path(explicit_config_path) if explicit_config_path else (
+        Path(os.environ["FRACTALPUS_CONFIG"]) if os.environ.get("FRACTALPUS_CONFIG", "").strip() else None
+    )
+    if exp is not None:
+        ecfg = _read_json_dict(exp)
+        if ecfg:
+            nxt = _deep_merge(cfg, _normalize_legacy_keys(ecfg))
+            _apply_layer_diff(cfg, nxt, f"explicit:{exp}", overrides)
+            cfg = nxt
+
+    env_nxt = _apply_env_overrides(cfg)
+    _apply_layer_diff(cfg, env_nxt, "env", overrides)
+    for dotted_key, env_var, _ in _env_override_sources():
+        if dotted_key in overrides:
+            overrides[dotted_key]["layer"] = f"env:{env_var}"
+
+    return [overrides[k] for k in sorted(overrides)]
+
+
+def _fmt_value(val: Any) -> str:
+    rendered = json.dumps(val, ensure_ascii=False)
+    if len(rendered) > 80:
+        return rendered[:77] + "..."
+    return rendered
+
+
+def format_config_overrides(overrides: list[dict[str, Any]]) -> str:
+    """Format override records into a compact multi-line diagnostic string."""
+    if not overrides:
+        return "No config overrides active (all values from defaults)."
+    lines = [f"Active config overrides ({len(overrides)}):"]
+    for item in overrides:
+        key = item["key"]
+        val = _fmt_value(item["value"])
+        default = _fmt_value(item["default"])
+        layer = item["layer"]
+        lines.append(f"  {key} = {val} (default {default}) [{layer}]")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="config_loader",
+        description="Inspect Fractalpus configuration resolution and overrides.",
+    )
+    parser.add_argument(
+        "--cwd",
+        default=None,
+        help="Working directory used to discover repo-level .ops/ configs.",
+    )
+    parser.add_argument(
+        "--show-overrides",
+        action="store_true",
+        help="Print a compact summary of config keys overridden above defaults.",
+    )
+    args = parser.parse_args(argv)
+    if args.show_overrides:
+        overrides = collect_config_overrides(cwd=args.cwd)
+        print(format_config_overrides(overrides))
+        return 0
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

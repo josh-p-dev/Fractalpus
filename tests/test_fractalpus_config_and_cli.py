@@ -1128,3 +1128,80 @@ def test_public_repo_hygiene_scanner() -> None:
                 line_no = content.count("\n", 0, match.start()) + 1
                 hits.append(f"{rel}:{line_no}: matched {label}")
     assert hits == [], "Public repo hygiene scanner found issues:\n" + "\n".join(hits)
+
+
+def test_show_overrides_none_active(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("ANTIGRAVITY_PROJECT_ID", raising=False)
+    empty_repo = tmp_path / "empty_repo"
+    (empty_repo / ".ops").mkdir(parents=True)
+    rc = config_loader.main(["--cwd", str(empty_repo), "--show-overrides"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "No config overrides active" in captured.out
+
+
+def test_show_overrides_layers_and_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    ops = repo / ".ops"
+    ops.mkdir(parents=True)
+    (ops / "fractalpus.json").write_text(
+        json.dumps({"models": {"l1": "gemini-repo-l1", "l2": "gemini-repo-l2"}}),
+        encoding="utf-8",
+    )
+    (ops / "fractalpus.local.json").write_text(
+        json.dumps({"models": {"l2": "gemini-local-l2"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("ANTIGRAVITY_PROJECT_ID", raising=False)
+    monkeypatch.setenv("FRACTALPUS_MODEL_L0", "gemini-env-l0")
+
+    rc = config_loader.main(["--cwd", str(repo), "--show-overrides"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "Active config overrides (3):" in out
+    assert 'models.l0 = "gemini-env-l0"' in out
+    assert "[env:FRACTALPUS_MODEL_L0]" in out
+    assert 'models.l1 = "gemini-repo-l1"' in out
+    assert "[repo:.ops/fractalpus.json]" in out
+    assert 'models.l2 = "gemini-local-l2"' in out
+    assert "[repo:.ops/fractalpus.local.json]" in out
+    # Must stay compact — unrelated keys like shift_budgets.yellow_steps must not appear.
+    assert "shift_budgets.yellow_steps" not in out
+
+
+def test_show_overrides_cli_subprocess(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "cli_repo"
+    (repo / ".ops").mkdir(parents=True)
+    (repo / ".ops" / "fractalpus.json").write_text(
+        json.dumps({"github": {"repo": "owner/sample-repo"}}),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["FRACTALPUS_USER_CONFIG"] = str(tmp_path / "no_user.json")
+    env["PLUGIN_ROOT"] = str(REPO_ROOT)
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "config_loader.py"), "--cwd", str(repo), "--show-overrides"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert 'github.repo = "owner/sample-repo"' in proc.stdout
+    assert "[repo:.ops/fractalpus.json]" in proc.stdout
+
+
+def test_config_loader_cli_help_without_flags(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = config_loader.main([])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "--show-overrides" in out
+

@@ -3872,7 +3872,10 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
                 add_check(
                     "config_lock_sync",
                     "WARN",
-                    f"version drift: lockfile installed_version={lock_ver} vs plugin={plugin_ver}",
+                    (
+                        f"version drift: lockfile {sync_lock_path} installed_version={lock_ver} vs plugin={plugin_ver}; "
+                        f"run 'fractalpus upgrade --repo \"{repo_dir}\"' to sync"
+                    ),
                 )
             else:
                 add_check(
@@ -3881,12 +3884,12 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
                     f"config and lockfile synced (schema={cfg_sv or 'unset'}, version={lock_ver or plugin_ver})",
                 )
     elif has_sync_cfg != has_sync_lock:
-        present = sync_cfg_path.name if has_sync_cfg else sync_lock_path.name
-        missing = sync_lock_path.name if has_sync_cfg else sync_cfg_path.name
+        present_path = sync_cfg_path if has_sync_cfg else sync_lock_path
+        missing_path = sync_lock_path if has_sync_cfg else sync_cfg_path
         add_check(
             "config_lock_sync",
             "WARN",
-            f"only {present} exists ({missing} missing); run 'fractalpus upgrade' to sync",
+            f"only {present_path} exists ({missing_path} missing); run 'fractalpus upgrade --repo \"{repo_dir}\"' to sync",
         )
 
     # 2c. Duplicate / legacy plugin detection (WARN only during cutover)

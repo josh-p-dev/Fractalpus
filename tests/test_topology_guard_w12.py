@@ -421,3 +421,46 @@ def test_coordinators_still_blocked_from_disallowed_invoke_subagent(
     res = guard.handle_payload(payload)
     assert res.get("decision") == "deny", (level, sub_type, res)
     assert "HARD BLOCK" in res["reason"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Issue #1012: Nested Mode A L3 worker sibling artifact dir & parent aliases
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "parent_key",
+    ["parentConversationId", "parent_conversation_id", "parent_cid", "parentId"],
+)
+def test_nested_l3_worker_parent_card_in_sibling_artifact_dir_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parent_key: str,
+) -> None:
+    brain_dir = tmp_path / "brain"
+    parent_cid = "w74b-l3-cid"
+    worker_cid = "w74b-l3-worker-cid"
+    parent_art = brain_dir / parent_cid
+    worker_art = brain_dir / worker_cid
+    parent_art.mkdir(parents=True, exist_ok=True)
+    worker_art.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.delenv("FRACTALPUS_LEVEL", raising=False)
+    monkeypatch.delenv("PCP_LEVEL", raising=False)
+
+    def _fake_resolve_shift_card(conversation_id="", artifact_dir=None, cwd=None, workspace_paths=None):
+        if conversation_id == parent_cid and artifact_dir == parent_art:
+            return ({"level": "L3", "conversation_id": parent_cid}, "artifact_dir")
+        return (None, "interactive_default")
+
+    monkeypatch.setattr(guard.pcp_engine, "resolve_shift_card", _fake_resolve_shift_card)
+
+    payload = {
+        "cwd": str(tmp_path),
+        "conversationId": worker_cid,
+        parent_key: parent_cid,
+        "artifactDirectoryPath": str(worker_art),
+        "toolCall": {"name": "edit_file", "args": {"Path": str(tmp_path / "scripts" / "leaf.py")}},
+    }
+    assert guard.resolve_caller_level(payload, tmp_path) == "worker"
+    res = guard.handle_payload(payload)
+    assert res.get("decision") == "allow", res

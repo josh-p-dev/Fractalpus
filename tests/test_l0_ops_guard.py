@@ -46,7 +46,7 @@ def guard():
         "python -m pytest tests/test_foo.py",
         "git commit -m 'wip'",
         "git push origin feat/x",
-        "fractalpus bus retire --archive --slot s1",
+        "fractalpus bus retire --slot s1",
         "while true; do sleep 5; gh pr checks 1; done",
         "for i in 1 2 3; do Start-Sleep 2; done",
         "gh pr checks 1; gh pr checks 1",
@@ -124,7 +124,7 @@ def test_handle_payload_l0_ops_progression_and_l1_allowed(guard, tmp_path: Path)
         "level": "L0",
         "conversationId": "conv-l0",
         "artifactDirectoryPath": str(art_dir),
-        "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest tests/test_x.py"}},
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "gh run view 102"}},
     })
     msg2 = r2["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "YELL (2x)" in msg2
@@ -134,7 +134,7 @@ def test_handle_payload_l0_ops_progression_and_l1_allowed(guard, tmp_path: Path)
         "level": "L0",
         "conversationId": "conv-l0",
         "artifactDirectoryPath": str(art_dir),
-        "toolCall": {"name": "run_command", "args": {"CommandLine": "git push origin main"}},
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "gh run view 103"}},
     })
     assert r3.get("decision") == "deny"
     assert "BLOCK (3x)" in r3["reason"]

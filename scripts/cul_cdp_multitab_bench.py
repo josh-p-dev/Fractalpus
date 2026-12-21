@@ -114,6 +114,7 @@ class MockCDPTransport:
         self.in_flight = 0
         self.max_in_flight = 0
         self.total_sent = 0
+        self._dom_markers: dict[str, str] = {}
 
     async def send(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.in_flight += 1
@@ -125,16 +126,28 @@ class MockCDPTransport:
                 await asyncio.sleep(self.delay_s)
             method = payload.get("method", "")
             params = payload.get("params") or {}
+            session_id = str(payload.get("sessionId", ""))
             if method == "Runtime.evaluate":
                 expr = str(params.get("expression", ""))
-                # Evaluate simple quoted string literal expressions deterministically.
-                value = expr[1:-1] if len(expr) >= 2 and expr[0] == expr[-1] and expr[0] in ("'", '"') else expr
+                # Simulate per-tab DOM marker write+readback expression.
+                dom_match = re.search(r"dataset\.culToken\s*=\s*'([^']*)'", expr)
+                if dom_match:
+                    val = dom_match.group(1)
+                    self._dom_markers[session_id] = val
+                    value = self._dom_markers[session_id]
+                else:
+                    # Evaluate simple quoted string literal expressions deterministically.
+                    value = (
+                        expr[1:-1]
+                        if len(expr) >= 2 and expr[0] == expr[-1] and expr[0] in ("'", '"')
+                        else expr
+                    )
                 result: dict[str, Any] = {"result": {"type": "string", "value": value}}
             else:
                 result = {"ok": True, "method": method}
             return {
                 "id": payload["id"],
-                "sessionId": payload.get("sessionId", ""),
+                "sessionId": session_id,
                 "result": result,
             }
         finally:
@@ -259,7 +272,13 @@ async def _measure_tier(
                 CDPCommand(
                     session_id=sid,
                     method="Runtime.evaluate",
-                    params={"expression": f"'{token}'", "returnByValue": True},
+                    params={
+                        "expression": (
+                            f"(() => {{ document.body.dataset.culToken = '{token}'; "
+                            f"return document.body.dataset.culToken; }})()"
+                        ),
+                        "returnByValue": True,
+                    },
                     timeout=15.0,
                 )
             )
@@ -458,8 +477,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--tabs",
-        default="1,2,4,8",
-        help="Comma-separated list of tab counts to test (default: 1,2,4,8)",
+        default="1,2,4,8,16,32",
+        help="Comma-separated list of tab counts to test (default: 1,2,4,8,16,32)",
     )
     parser.add_argument(
         "--commands-per-tab",

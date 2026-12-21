@@ -133,3 +133,49 @@ def test_summarize_latencies_ms_edge_cases() -> None:
     assert summary["p50"] == 6.0
     assert summary["max"] == 10.0
     assert summary["p50"] <= summary["p95"] <= summary["p99"] <= summary["max"]
+
+
+def test_mock_16_and_32_tabs_dom_isolation() -> None:
+    bench = _load_bench_module()
+    payload = bench.run_benchmark(
+        tab_counts=[16, 32],
+        commands_per_tab=3,
+        mode="mock",
+        mock_delay_ms=2.0,
+    )
+    assert payload["mode"] == "mock"
+    assert [t["tabs"] for t in payload["tiers"]] == [16, 32]
+    for tier in payload["tiers"]:
+        n = tier["tabs"]
+        assert tier["commands_total"] == n * 3
+        assert tier["commands_succeeded"] == n * 3
+        assert tier["errors"] == 0
+        assert tier["per_tab_isolation_ok"] is True
+        assert tier["max_in_flight"] == n
+        assert tier["throughput_cmds_per_sec"] > 0.0
+        assert set(tier["latency_ms"].keys()) == {"min", "p50", "p95", "p99", "max"}
+
+
+def test_per_tab_dom_isolation_detects_cross_tab_leak() -> None:
+    bench = _load_bench_module()
+
+    class LeakyTransport:
+        async def send(self, payload: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "id": payload["id"],
+                "sessionId": payload.get("sessionId", ""),
+                "result": {"result": {"type": "string", "value": "leaked-wrong-tab-token"}},
+            }
+
+    allowlist = TargetAllowlist(allowed_origins=("about:blank",))
+    mgr = CDPChannelManager(LeakyTransport(), allowlist)
+    mgr.register_tab("t-0", "s-0", "about:blank", url="about:blank")
+    mgr.register_tab("t-1", "s-1", "about:blank", url="about:blank")
+
+    tier, _lat, total_errors = asyncio.run(
+        bench._measure_tier(mgr, [(0, "t-0", "s-0"), (1, "t-1", "s-1")], commands_per_tab=2)
+    )
+    assert tier["per_tab_isolation_ok"] is False
+    assert total_errors == 4
+    assert tier["errors"] == 4
+    assert tier["commands_succeeded"] == 0

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -166,3 +167,34 @@ def test_corrupt_lockfile_fresh_and_stale(tmp_path: Path, capsys) -> None:
     lines = capsys.readouterr().out.strip().splitlines()
     assert len(lines) == 1
     assert "upgrade-lock state=stale locked=True stale=True" in lines[0]
+
+
+def test_isolated_mode_execution(tmp_path: Path) -> None:
+    lock_path = tmp_path / "missing.lock"
+    script = str(ROOT / "scripts" / "upgrade_lock.py")
+
+    res_summary = subprocess.run(
+        [sys.executable, "-I", script, "--lock-path", str(lock_path), "--summary"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_summary.returncode == 0
+    lines = res_summary.stdout.strip().splitlines()
+    assert len(lines) == 1
+    assert (
+        f"upgrade-lock state=unlocked locked=False stale=False lock_path={lock_path}"
+        in lines[0]
+    )
+
+    res_json = subprocess.run(
+        [sys.executable, "-I", script, "--lock-path", str(lock_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_json.returncode == 0
+    payload = json.loads(res_json.stdout)
+    assert payload["locked"] is False
+    assert payload["stale"] is False
+    assert payload["lock_path"] == str(lock_path)

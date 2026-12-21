@@ -16,6 +16,25 @@ import time
 from pathlib import Path
 from typing import Iterable, Iterator
 
+try:
+    from scripts.summary_emitter import emit_summary
+except ImportError:
+    try:
+        from summary_emitter import emit_summary
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is not None and _se_spec.loader is not None:
+            _se_mod = _importlib_util.module_from_spec(_se_spec)
+            _se_spec.loader.exec_module(_se_mod)
+            emit_summary = _se_mod.emit_summary
+        else:
+            def emit_summary(payload: object, stream: object = None) -> None:
+                target = sys.stdout if stream is None else stream
+                target.write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
+
 DEFAULT_LOCK_FILENAME = "fractalpus-upgrade.lock"
 DEFAULT_LOCK_TIMEOUT_SECONDS = 30.0
 DEFAULT_LOCK_STALE_TTL_SECONDS = 600.0
@@ -335,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.summary:
         print(format_upgrade_lock_summary(status))
     else:
-        print(json.dumps(status, sort_keys=True))
+        emit_summary(status)
     return 0
 
 

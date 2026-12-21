@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import random
 import re
 import sys
@@ -3061,6 +3062,22 @@ def validate_cli_config(
     }
 
 
+def write_step_summary(markdown: str, path: str | None = None) -> str | None:
+    """Append deterministic markdown summary to path or GITHUB_STEP_SUMMARY."""
+    target = path if path is not None else os.environ.get("GITHUB_STEP_SUMMARY")
+    if not target:
+        return None
+    target_str = str(target).strip()
+    if not target_str:
+        return None
+    parent = os.path.dirname(target_str)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(target_str, "a", encoding="utf-8") as fh:
+        fh.write(markdown.rstrip("\n") + "\n")
+    return target_str
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for AlchemyGrid-N."""
     parser = argparse.ArgumentParser(description="AlchemyGrid-N deterministic offline benchmark")
@@ -3126,6 +3143,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Emit a deterministic markdown summary for PR receipts or GITHUB_STEP_SUMMARY",
     )
+    parser.add_argument(
+        "--step-summary",
+        action="store_true",
+        help="Append deterministic markdown summary to GITHUB_STEP_SUMMARY when set",
+    )
     args = parser.parse_args(argv)
 
     if args.dry_run:
@@ -3150,6 +3172,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             for err in report["errors"]:
                 print(f"  - {err}")
+        if args.step_summary:
+            write_step_summary(format_markdown_summary(report))
         return 0 if report["ok"] else 1
 
     if args.baseline_diff is not None:
@@ -3165,6 +3189,8 @@ def main(argv: list[str] | None = None) -> int:
             print(format_markdown_summary(diff))
         else:
             print(canonical_json(diff))
+        if args.step_summary:
+            write_step_summary(format_markdown_summary(diff))
         return 0 if diff["ok"] else 1
 
     if args.baseline_eval:
@@ -3191,6 +3217,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"generalization_gap={report['generalization_gap']}, "
                 f"receipt_sha256={report['receipt_sha256']})"
             )
+        if args.step_summary:
+            write_step_summary(format_markdown_summary(report))
         return 0 if report["ok"] else 1
 
     if args.generalization_probe:
@@ -3290,6 +3318,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"  - {aid}: {entry['classification']} "
                     f"(delta_t_disc={entry['delta_t_disc_mean']}, p_adj={entry['p_adj']})"
                 )
+        if args.step_summary:
+            write_step_summary(format_markdown_summary(report))
         return 0 if report["ok"] else 1
 
     parser.print_help()

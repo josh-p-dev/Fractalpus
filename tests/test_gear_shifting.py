@@ -335,3 +335,121 @@ def test_live_config_allows_neon_xhigh_for_l0_only() -> None:
 
     assert "gemini-4-neon-xhigh" in cl.resolve_allowed_models(allow_l0=True, cfg=cfg)
     assert "gemini-4-neon-xhigh" not in cl.resolve_allowed_models(allow_l0=False, cfg=cfg)
+
+
+def test_explain_gear_default_resolution() -> None:
+    cfg = _base_cfg()
+    result = gs.explain_gear(cfg)
+
+    assert result["inputs"] == {
+        "slot": None,
+        "epic": None,
+        "path": None,
+        "requested_gear": None,
+        "override": False,
+    }
+    assert result["gear_order"] == list(gs.get_gear_order(cfg))
+    assert result["envelope"] == {
+        "default_gear": "cruise",
+        "min_gear": "eco",
+        "max_gear": "high",
+        "matched_scope": "org",
+        "base_gear": "cruise",
+    }
+    assert set(result["thresholds"].keys()) == {
+        "shift_up_when",
+        "shift_down_when",
+        "max_escalation_pct",
+        "intelligence_range",
+    }
+    assert result["current_gear"] == "cruise"
+    assert result["gear"] == "cruise"
+    assert isinstance(result["budget_multiplier"], (int, float))
+    assert not isinstance(result["budget_multiplier"], bool)
+    assert result["clamped"] is False
+    assert result["override"] is False
+    assert result["reason"] == "scope:org"
+    assert isinstance(result["rationale"], str)
+    assert isinstance(result["models"], dict)
+    assert isinstance(result["dropped_banned"], dict)
+    assert isinstance(result["fallback_reason"], dict)
+    assert json.loads(json.dumps(result)) == result
+
+
+def test_explain_gear_scope_precedence() -> None:
+    cfg = _base_cfg()
+    cfg["gear_state"]["scopes"] = {
+        "path:scripts/**": {"gear": "eco", "min_gear": "eco", "max_gear": "high"},
+        "epic:180": {"gear": "high", "min_gear": "eco", "max_gear": "high"},
+        "slot:l2_w85e_gears": {"gear": "overdrive", "min_gear": "cruise", "max_gear": "overdrive"},
+    }
+
+    res_org = gs.explain_gear(cfg)
+    assert res_org["envelope"]["matched_scope"] == "org"
+    assert res_org["envelope"]["base_gear"] == "cruise"
+    assert res_org["current_gear"] == "cruise"
+
+    res_path = gs.explain_gear(cfg, path="scripts/gear_shifting.py")
+    assert res_path["envelope"]["matched_scope"] == "path:scripts/**"
+    assert res_path["envelope"]["base_gear"] == "eco"
+    assert res_path["current_gear"] == "eco"
+
+    res_epic = gs.explain_gear(cfg, epic=180, path="scripts/gear_shifting.py")
+    assert res_epic["envelope"]["matched_scope"] == "epic:180"
+    assert res_epic["envelope"]["base_gear"] == "high"
+    assert res_epic["current_gear"] == "high"
+
+    res_slot = gs.explain_gear(cfg, slot="l2_w85e_gears", epic=180, path="scripts/gear_shifting.py")
+    assert res_slot["envelope"]["matched_scope"] == "slot:l2_w85e_gears"
+    assert res_slot["envelope"]["base_gear"] == "overdrive"
+    assert res_slot["current_gear"] == "overdrive"
+
+
+def test_explain_gear_clamped_autonomous_shift() -> None:
+    cfg = _base_cfg()
+    res = gs.explain_gear(cfg, requested_gear="overdrive", override=False)
+
+    assert res["current_gear"] == "high"
+    assert res["gear"] == "high"
+    assert res["clamped"] is True
+    assert res["override"] is False
+    assert res["reason"] == "autonomous_shift_clamped"
+
+
+def test_explain_gear_explicit_override() -> None:
+    cfg = _base_cfg()
+    res = gs.explain_gear(cfg, requested_gear="overdrive", override=True)
+
+    assert res["current_gear"] == "overdrive"
+    assert res["gear"] == "overdrive"
+    assert res["clamped"] is False
+    assert res["override"] is True
+    assert res["reason"] == "explicit_override"
+
+
+def test_gear_shifting_main_explain_with_custom_ratios(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = _custom_full_effort_cfg()
+    cfg["gears"]["full-effort"]["ratios"]["l0"] = 1.75
+    cfg_path = tmp_path / ".ops" / "fractalpus.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    rc = gs.main([
+        "--explain",
+        "--config", str(cfg_path),
+        "--requested-gear", "full-effort",
+        "--override",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["current_gear"] == "full-effort"
+    assert payload["gear"] == "full-effort"
+    assert payload["override"] is True
+    assert payload["clamped"] is False
+    assert payload["reason"] == "explicit_override"
+    assert payload["budget_multiplier"] == 1.75
+    assert payload["inputs"]["requested_gear"] == "full-effort"
+    assert payload["inputs"]["override"] is True

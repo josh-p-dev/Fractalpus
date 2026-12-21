@@ -1,0 +1,797 @@
+"""Milestone CRUD, GitHub Projects v2 sync, and deterministic Mermaid roadmap export.
+
+All external GitHub calls use pure argv lists (no ``shell=True``) and pass JSON
+payloads via stdin (``--input -``) so shell metacharacters such as ``$0.00``,
+``$env``, or ``$F$-gate`` are never interpolated or swallowed.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable
+
+__all__ = [
+    "ProjectScopeError",
+    "run_gh",
+    "read_text_arg",
+    "list_milestones",
+    "find_milestone",
+    "create_milestone",
+    "close_milestone",
+    "assign_milestone",
+    "sync_project_v2",
+    "render_roadmap_markdown",
+    "export_roadmap",
+]
+
+GhRunner = Callable[..., str]
+
+_SCOPE_ERROR_PATTERNS = (
+    "insufficient_scopes",
+    "read:project",
+    "project scope",
+    "scope not granted",
+    "requires one of the following scopes",
+    "missing required scope",
+)
+
+
+class ProjectScopeError(RuntimeError):
+    """Raised when the ``gh`` token lacks the ``project`` OAuth scope."""
+
+    missing_scope: str = "project"
+    remediation: str = "gh auth refresh -s project"
+
+    def __init__(self, message: str = "Missing required GitHub OAuth scope: project") -> None:
+        super().__init__(message)
+        self.missing_scope = "project"
+        self.remediation = "gh auth refresh -s project"
+
+
+def run_gh(args: list[str], stdin_text: str | None = None) -> str:
+    """Execute ``gh`` with an argv list and optional UTF-8 stdin text.
+
+    Never uses ``shell=True``. Raises ``RuntimeError`` on non-zero exit status.
+    """
+    proc = subprocess.run(
+        ["gh", *args],
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"gh {' '.join(args[:3])} failed (exit {proc.returncode}): {detail}")
+    return proc.stdout
+
+
+def _call_runner(
+    runner: GhRunner | None,
+    args: list[str],
+    stdin_text: str | None = None,
+) -> str:
+    fn = runner if runner is not None else run_gh
+    if stdin_text is None:
+        try:
+            return fn(args)
+        except TypeError:
+            return fn(args, None)
+    return fn(args, stdin_text)
+
+
+def read_text_arg(
+    value: str | None,
+    file_path: str | None,
+    *,
+    label: str,
+) -> str:
+    """Read a text argument from a literal string, file path, or ``-`` stdin.
+
+    Uses ``utf-8-sig`` when reading from files so UTF-8 BOMs are stripped cleanly.
+    Raises ``ValueError`` if neither or both of ``value`` and ``file_path`` are given.
+    """
+    has_value = value is not None
+    has_file = file_path is not None
+    if has_value and has_file:
+        raise ValueError(f"Provide either {label} or {label} file, not both.")
+    if not has_value and not has_file:
+        raise ValueError(f"Missing required {label} (literal value, file path, or '-').")
+
+    if has_file:
+        assert file_path is not None
+        if file_path == "-":
+            raw = sys.stdin.read()
+            return raw.lstrip("\ufeff")
+        return Path(file_path).read_text(encoding="utf-8-sig")
+
+    assert value is not None
+    if value == "-":
+        raw = sys.stdin.read()
+        return raw.lstrip("\ufeff")
+    return value
+
+
+def _parse_json_list(raw: str, *, context: str) -> list[dict[str, Any]]:
+    text = raw.strip()
+    if not text:
+        return []
+    parsed = json.loads(text)
+    if isinstance(parsed, list):
+        return [item for item in parsed if isinstance(item, dict)]
+    raise ValueError(f"Expected JSON list for {context}, got {type(parsed).__name__}.")
+
+
+def _parse_json_dict(raw: str, *, context: str) -> dict[str, Any]:
+    text = raw.strip()
+    if not text:
+        raise ValueError(f"Empty JSON response for {context}.")
+    parsed = json.loads(text)
+    if isinstance(parsed, dict):
+        return parsed
+    raise ValueError(f"Expected JSON object for {context}, got {type(parsed).__name__}.")
+
+
+def list_milestones(
+    repo: str,
+    *,
+    state: str = "open",
+    runner: GhRunner | None = None,
+) -> list[dict[str, Any]]:
+    """List milestones for ``repo`` filtered by ``state`` (``open``, ``closed``, ``all``)."""
+    raw = _call_runner(
+        runner,
+        ["api", f"repos/{repo}/milestones?state={state}&per_page=100"],
+    )
+    return _parse_json_list(raw, context=f"{repo} milestones")
+
+
+def find_milestone(
+    repo: str,
+    *,
+    number: int | None = None,
+    title: str | None = None,
+    runner: GhRunner | None = None,
+) -> dict[str, Any]:
+    """Find a milestone in ``repo`` (searching ``state=all``) by number or exact title."""
+    if number is None and title is None:
+        raise ValueError("Specify either number or title to find a milestone.")
+    if number is not None and title is not None:
+        raise ValueError("Specify either number or title, not both.")
+
+    milestones = list_milestones(repo, state="all", runner=runner)
+    if number is not None:
+        matches = [m for m in milestones if m.get("number") == number]
+        if not matches:
+            raise ValueError(f"Milestone #{number} not found in {repo}.")
+        return matches[0]
+
+    assert title is not None
+    matches = [m for m in milestones if m.get("title") == title]
+    if not matches:
+        raise ValueError(f"Milestone {title!r} not found in {repo}.")
+    if len(matches) > 1:
+        nums = ", ".join(f"#{m.get('number')}" for m in matches)
+        raise ValueError(f"Ambiguous milestone title {title!r} in {repo}: matched {nums}.")
+    return matches[0]
+
+
+def create_milestone(
+    repo: str,
+    *,
+    title: str,
+    description: str = "",
+    due_on: str | None = None,
+    runner: GhRunner | None = None,
+) -> dict[str, Any]:
+    """Create a milestone in ``repo`` via ``--input -`` JSON stdin."""
+    payload: dict[str, Any] = {
+        "title": title,
+        "description": description,
+    }
+    if due_on is not None:
+        payload["due_on"] = due_on
+
+    raw = _call_runner(
+        runner,
+        ["api", "--method", "POST", f"repos/{repo}/milestones", "--input", "-"],
+        json.dumps(payload),
+    )
+    return _parse_json_dict(raw, context=f"create milestone {title!r}")
+
+
+def close_milestone(
+    repo: str,
+    *,
+    number: int | None = None,
+    title: str | None = None,
+    runner: GhRunner | None = None,
+) -> dict[str, Any]:
+    """Close a milestone in ``repo`` by number or exact title."""
+    target_number = number
+    if target_number is None:
+        ms = find_milestone(repo, title=title, runner=runner)
+        target_number = int(ms["number"])
+
+    payload = {"state": "closed"}
+    raw = _call_runner(
+        runner,
+        ["api", "--method", "PATCH", f"repos/{repo}/milestones/{target_number}", "--input", "-"],
+        json.dumps(payload),
+    )
+    return _parse_json_dict(raw, context=f"close milestone #{target_number}")
+
+
+def assign_milestone(
+    repo: str,
+    *,
+    issue_number: int,
+    number: int | None = None,
+    title: str | None = None,
+    runner: GhRunner | None = None,
+) -> dict[str, Any]:
+    """Assign an issue to a milestone resolved by number or exact title."""
+    target_number = number
+    if target_number is None:
+        ms = find_milestone(repo, title=title, runner=runner)
+        target_number = int(ms["number"])
+
+    payload = {"milestone": target_number}
+    raw = _call_runner(
+        runner,
+        ["api", "--method", "PATCH", f"repos/{repo}/issues/{issue_number}", "--input", "-"],
+        json.dumps(payload),
+    )
+    return _parse_json_dict(raw, context=f"assign issue #{issue_number} to milestone #{target_number}")
+
+
+def _is_project_scope_error(message: str) -> bool:
+    lowered = message.lower()
+    return any(pattern in lowered for pattern in _SCOPE_ERROR_PATTERNS)
+
+
+def _scope_error_result(message: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "missing_scope": ProjectScopeError.missing_scope,
+        "remediation": ProjectScopeError.remediation,
+        "error": message,
+    }
+
+
+def _extract_label_names(issue: dict[str, Any]) -> list[str]:
+    labels = issue.get("labels") or []
+    names: list[str] = []
+    for lbl in labels:
+        if isinstance(lbl, str):
+            names.append(lbl)
+        elif isinstance(lbl, dict) and isinstance(lbl.get("name"), str):
+            names.append(lbl["name"])
+    return names
+
+
+def _extract_status_label(issue: dict[str, Any]) -> str | None:
+    for name in _extract_label_names(issue):
+        if name.startswith("status:"):
+            return name.split(":", 1)[1].strip()
+    return None
+
+
+def _normalize_status_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", value.lower())
+
+
+def sync_project_v2(
+    repo: str,
+    *,
+    project_number: int,
+    owner: str | None = None,
+    dry_run: bool = False,
+    runner: GhRunner | None = None,
+) -> dict[str, Any]:
+    """Synchronize open milestones, epics, and issues into a GitHub Project v2.
+
+    Returns a structured dict with ``ok: False`` and ``missing_scope: "project"``
+    when the ``gh`` token lacks the required ``project`` OAuth scope.
+    """
+    resolved_owner = owner if owner else repo.split("/", 1)[0]
+
+    # Fetch live open milestones and issues.
+    milestones = list_milestones(repo, state="open", runner=runner)
+    issues_raw = _call_runner(
+        runner,
+        [
+            "issue",
+            "list",
+            "-R",
+            repo,
+            "--state",
+            "open",
+            "--limit",
+            "200",
+            "--json",
+            "id,number,title,state,labels,milestone,url",
+        ],
+    )
+    issues = _parse_json_list(issues_raw, context=f"{repo} open issues")
+
+    # Query Project v2 metadata, fields, and existing items via GraphQL.
+    query = """
+query($owner: String!, $number: Int!) {
+  user(login: $owner) {
+    projectV2(number: $number) {
+      id
+      title
+      fields(first: 20) {
+        nodes {
+          ... on ProjectV2SingleSelectField {
+            id
+            name
+            options {
+              id
+              name
+            }
+          }
+        }
+      }
+      items(first: 100) {
+        nodes {
+          id
+          content {
+            ... on Issue {
+              id
+              number
+            }
+          }
+          fieldValues(first: 10) {
+            nodes {
+              ... on ProjectV2ItemFieldSingleSelectValue {
+                name
+                field {
+                  ... on ProjectV2SingleSelectField {
+                    name
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  organization(login: $owner) {
+    projectV2(number: $number) {
+      id
+      title
+      fields(first: 20) {
+        nodes {
+          ... on ProjectV2SingleSelectField {
+            id
+            name
+            options {
+              id
+              name
+            }
+          }
+        }
+      }
+      items(first: 100) {
+        nodes {
+          id
+          content {
+            ... on Issue {
+              id
+              number
+            }
+          }
+          fieldValues(first: 10) {
+            nodes {
+              ... on ProjectV2ItemFieldSingleSelectValue {
+                name
+                field {
+                  ... on ProjectV2SingleSelectField {
+                    name
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+""".strip()
+    gql_payload = {
+        "query": query,
+        "variables": {"owner": resolved_owner, "number": project_number},
+    }
+    try:
+        gql_raw = _call_runner(
+            runner,
+            ["api", "graphql", "--input", "-"],
+            json.dumps(gql_payload),
+        )
+    except RuntimeError as exc:
+        msg = str(exc)
+        if _is_project_scope_error(msg):
+            return _scope_error_result(msg)
+        raise
+
+    gql_data = _parse_json_dict(gql_raw, context="project v2 query")
+    errors = gql_data.get("errors")
+    if isinstance(errors, list) and errors:
+        combined = "; ".join(
+            str(err.get("message") or err) if isinstance(err, dict) else str(err)
+            for err in errors
+        )
+        if _is_project_scope_error(combined):
+            return _scope_error_result(combined)
+        return {
+            "ok": False,
+            "error": combined,
+        }
+
+    data = gql_data.get("data") or {}
+    project = (
+        (data.get("organization") or {}).get("projectV2")
+        or (data.get("user") or {}).get("projectV2")
+    )
+    if not isinstance(project, dict):
+        return {
+            "ok": False,
+            "error": f"Project v2 #{project_number} not found for owner {resolved_owner!r}.",
+        }
+
+    project_id = project.get("id")
+    existing_items = ((project.get("items") or {}).get("nodes")) or []
+
+    # Map existing issue number/id -> project item metadata.
+    existing_by_number: dict[int, dict[str, Any]] = {}
+    existing_by_content_id: dict[str, dict[str, Any]] = {}
+    for item in existing_items:
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content") or {}
+        if isinstance(content.get("number"), int):
+            existing_by_number[content["number"]] = item
+        if isinstance(content.get("id"), str):
+            existing_by_content_id[content["id"]] = item
+
+    # Locate optional Status single-select field and option map.
+    status_field_id: str | None = None
+    status_options: dict[str, dict[str, str]] = {}
+    for field in ((project.get("fields") or {}).get("nodes")) or []:
+        if not isinstance(field, dict):
+            continue
+        if str(field.get("name") or "").lower() == "status" and field.get("id"):
+            status_field_id = str(field["id"])
+            for opt in field.get("options") or []:
+                if isinstance(opt, dict) and opt.get("id") and opt.get("name"):
+                    status_options[_normalize_status_key(str(opt["name"]))] = {
+                        "id": str(opt["id"]),
+                        "name": str(opt["name"]),
+                    }
+            break
+
+    planned_additions: list[dict[str, Any]] = []
+    planned_status_updates: list[dict[str, Any]] = []
+
+    for issue in sorted(issues, key=lambda i: int(i.get("number") or 0)):
+        num = issue.get("number")
+        content_id = issue.get("id")
+        if not isinstance(num, int):
+            continue
+        existing = existing_by_number.get(num) or (
+            existing_by_content_id.get(content_id) if isinstance(content_id, str) else None
+        )
+        if existing is None:
+            planned_additions.append(
+                {
+                    "number": num,
+                    "title": issue.get("title", ""),
+                    "content_id": content_id,
+                    "labels": _extract_label_names(issue),
+                }
+            )
+            continue
+
+        if status_field_id and status_options:
+            status_label = _extract_status_label(issue)
+            if status_label:
+                desired_opt = status_options.get(_normalize_status_key(status_label))
+                if desired_opt:
+                    current_status = None
+                    for fv in ((existing.get("fieldValues") or {}).get("nodes")) or []:
+                        if not isinstance(fv, dict):
+                            continue
+                        field_name = str(((fv.get("field") or {}).get("name")) or "").lower()
+                        if field_name == "status":
+                            current_status = fv.get("name")
+                            break
+                    if current_status != desired_opt["name"] and existing.get("id"):
+                        planned_status_updates.append(
+                            {
+                                "number": num,
+                                "item_id": existing["id"],
+                                "field_id": status_field_id,
+                                "option_id": desired_opt["id"],
+                                "from": current_status,
+                                "to": desired_opt["name"],
+                            }
+                        )
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "owner": resolved_owner,
+            "project_number": project_number,
+            "project_id": project_id,
+            "milestones_count": len(milestones),
+            "existing_count": len(existing_items),
+            "planned_additions": planned_additions,
+            "planned_status_updates": planned_status_updates,
+        }
+
+    added_count = 0
+    updated_count = 0
+
+    add_mutation = """
+mutation($projectId: ID!, $contentId: ID!) {
+  addProjectV2ItemById(input: {projectId: $projectId, contentId: $contentId}) {
+    item {
+      id
+    }
+  }
+}
+""".strip()
+    for addition in planned_additions:
+        cid = addition.get("content_id")
+        if not project_id or not cid:
+            continue
+        _call_runner(
+            runner,
+            ["api", "graphql", "--input", "-"],
+            json.dumps(
+                {
+                    "query": add_mutation,
+                    "variables": {"projectId": project_id, "contentId": cid},
+                }
+            ),
+        )
+        added_count += 1
+
+    update_mutation = """
+mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+  updateProjectV2ItemFieldValue(
+    input: {
+      projectId: $projectId
+      itemId: $itemId
+      fieldId: $fieldId
+      value: {singleSelectOptionId: $optionId}
+    }
+  ) {
+    projectV2Item {
+      id
+    }
+  }
+}
+""".strip()
+    for update in planned_status_updates:
+        if not project_id:
+            continue
+        _call_runner(
+            runner,
+            ["api", "graphql", "--input", "-"],
+            json.dumps(
+                {
+                    "query": update_mutation,
+                    "variables": {
+                        "projectId": project_id,
+                        "itemId": update["item_id"],
+                        "fieldId": update["field_id"],
+                        "optionId": update["option_id"],
+                    },
+                }
+            ),
+        )
+        updated_count += 1
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "owner": resolved_owner,
+        "project_number": project_number,
+        "project_id": project_id,
+        "milestones_count": len(milestones),
+        "existing_count": len(existing_items),
+        "planned_additions": planned_additions,
+        "planned_status_updates": planned_status_updates,
+        "added_count": added_count,
+        "updated_count": updated_count,
+    }
+
+
+def _sanitize_mermaid_label(text: str) -> str:
+    """Sanitize a label so it is safe inside Mermaid ``id["..."]`` quotes."""
+    cleaned = re.sub(r"<[^>]*>", "", str(text))
+    cleaned = cleaned.replace("\r", " ").replace("\n", " ")
+    cleaned = cleaned.replace('"', "'")
+    cleaned = cleaned.replace("[", "(").replace("]", ")")
+    cleaned = cleaned.replace("<", "").replace(">", "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _format_issue_link(issue: dict[str, Any]) -> str:
+    num = issue.get("number")
+    url = issue.get("url")
+    if isinstance(url, str) and url.startswith(("http://", "https://")):
+        return f"[#{num}]({url})"
+    return f"#{num}"
+
+
+def _milestone_completion_pct(open_count: int, closed_count: int) -> str:
+    total = open_count + closed_count
+    if total == 0:
+        return "0%"
+    pct = round((closed_count / total) * 100)
+    return f"{pct}%"
+
+
+def render_roadmap_markdown(
+    repo: str,
+    *,
+    milestones: list[dict[str, Any]],
+    issues: list[dict[str, Any]],
+) -> str:
+    """Render a deterministic, zero-leakage Markdown roadmap with Mermaid flowchart."""
+    sorted_milestones = sorted(
+        milestones,
+        key=lambda m: (int(m.get("number") or 0), str(m.get("title") or "")),
+    )
+    sorted_issues = sorted(
+        issues,
+        key=lambda i: int(i.get("number") or 0),
+    )
+
+    lines: list[str] = [
+        f"# Roadmap — `{repo}`",
+        "",
+        "## Milestone Progress",
+        "",
+        "| Milestone | State | Open | Closed | Completion % |",
+        "| --- | --- | ---: | ---: | ---: |",
+    ]
+
+    if sorted_milestones:
+        for ms in sorted_milestones:
+            title = str(ms.get("title") or f"Milestone #{ms.get('number')}").replace("|", "\\|")
+            state = str(ms.get("state") or "open")
+            open_count = int(ms.get("open_issues") or 0)
+            closed_count = int(ms.get("closed_issues") or 0)
+            pct = _milestone_completion_pct(open_count, closed_count)
+            lines.append(f"| {title} | {state} | {open_count} | {closed_count} | {pct} |")
+    else:
+        lines.append("| (none) | - | 0 | 0 | 0% |")
+
+    mega_epics: list[dict[str, Any]] = []
+    epics: list[dict[str, Any]] = []
+    sub_issues: list[dict[str, Any]] = []
+    for issue in sorted_issues:
+        labels = set(_extract_label_names(issue))
+        if "type:mega-epic" in labels:
+            mega_epics.append(issue)
+        elif "type:epic" in labels:
+            epics.append(issue)
+        else:
+            sub_issues.append(issue)
+
+    lines.extend(["", "## Roadmap Graph", "", "```mermaid", "flowchart LR"])
+
+    for ms in sorted_milestones:
+        ms_num = int(ms.get("number") or 0)
+        ms_label = _sanitize_mermaid_label(
+            f"M{ms_num}: {ms.get('title') or f'Milestone {ms_num}'}"
+        )
+        lines.append(f'    M{ms_num}["{ms_label}"]')
+
+    for issue in sorted_issues:
+        num = int(issue.get("number") or 0)
+        issue_label = _sanitize_mermaid_label(f"#{num}: {issue.get('title') or ''}")
+        lines.append(f'    I{num}["{issue_label}"]')
+        ms_ref = issue.get("milestone")
+        if isinstance(ms_ref, dict) and isinstance(ms_ref.get("number"), int):
+            lines.append(f"    M{ms_ref['number']} --> I{num}")
+
+    if not sorted_milestones and not sorted_issues:
+        lines.append('    EMPTY["No milestones or issues"]')
+
+    lines.extend(["```", "", "## Hierarchy", ""])
+
+    def _render_group(heading: str, items: list[dict[str, Any]]) -> None:
+        lines.append(f"### {heading}")
+        lines.append("")
+        if not items:
+            lines.append("- (none)")
+            lines.append("")
+            return
+        for item in items:
+            link = _format_issue_link(item)
+            title = str(item.get("title") or "").strip()
+            status_labels = [lbl for lbl in _extract_label_names(item) if lbl.startswith("status:")]
+            suffix = f" ({', '.join(sorted(status_labels))})" if status_labels else ""
+            lines.append(f"- {link} {title}{suffix}")
+        lines.append("")
+
+    _render_group("Mega-Epics", mega_epics)
+    _render_group("Epics", epics)
+    _render_group("Sub-Issues", sub_issues)
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def export_roadmap(
+    repo: str,
+    *,
+    out_path: str | Path = "docs/ROADMAP.md",
+    check: bool = False,
+    runner: GhRunner | None = None,
+) -> dict[str, Any]:
+    """Export deterministic roadmap Markdown or check an existing file for drift."""
+    milestones = list_milestones(repo, state="all", runner=runner)
+    issues_raw = _call_runner(
+        runner,
+        [
+            "issue",
+            "list",
+            "-R",
+            repo,
+            "--state",
+            "all",
+            "--limit",
+            "200",
+            "--json",
+            "number,title,state,labels,milestone,url,body",
+        ],
+    )
+    issues = _parse_json_list(issues_raw, context=f"{repo} all issues")
+    rendered = render_roadmap_markdown(repo, milestones=milestones, issues=issues)
+
+    path = Path(out_path)
+    if check:
+        if not path.exists():
+            return {
+                "repo": repo,
+                "out_path": str(out_path),
+                "in_sync": False,
+                "exists": False,
+                "reason": "missing",
+            }
+        existing = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+        in_sync = existing == rendered
+        return {
+            "repo": repo,
+            "out_path": str(out_path),
+            "in_sync": in_sync,
+            "exists": True,
+            "reason": "ok" if in_sync else "drift",
+        }
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(rendered)
+
+    return {
+        "repo": repo,
+        "out_path": str(out_path),
+        "written": True,
+        "bytes": len(rendered.encode("utf-8")),
+        "milestones": len(milestones),
+        "issues": len(issues),
+    }

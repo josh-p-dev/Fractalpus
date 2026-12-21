@@ -172,6 +172,134 @@ def build_fast_gate_steps(repo_root: Path, pytest_targets: list[str]) -> list[di
     ]
 
 
+def format_elegance_delta(delta: int) -> str:
+    """Format an integer elegance score delta with explicit + sign when positive."""
+    if delta > 0:
+        return f"+{delta}"
+    return str(delta)
+
+
+def _extract_score_from_json(data: Any) -> int | None:
+    if not isinstance(data, dict):
+        return None
+    if isinstance(data.get("elegance_score"), (int, float)) and not isinstance(data.get("elegance_score"), bool):
+        return int(data["elegance_score"])
+    nested = data.get("elegance")
+    if isinstance(nested, dict) and isinstance(nested.get("elegance_score"), (int, float)) and not isinstance(nested.get("elegance_score"), bool):
+        return int(nested["elegance_score"])
+    return None
+
+
+def load_elegance_baseline(
+    repo_root: Path,
+    baseline: str,
+    changed_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Load baseline elegance score from a JSON file path or a git ref."""
+    candidate = Path(baseline)
+    if not candidate.is_absolute() and not candidate.is_file():
+        repo_candidate = repo_root / baseline
+        if repo_candidate.is_file():
+            candidate = repo_candidate
+
+    if candidate.is_file():
+        try:
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return {
+                "source": baseline,
+                "kind": "json",
+                "elegance_score": None,
+                "error": f"failed to read baseline JSON: {exc}",
+            }
+        score = _extract_score_from_json(raw)
+        if score is None:
+            return {
+                "source": baseline,
+                "kind": "json",
+                "elegance_score": None,
+                "error": "baseline JSON missing numeric elegance_score",
+            }
+        return {"source": baseline, "kind": "json", "elegance_score": score}
+
+    if not _git_ref_exists(repo_root, baseline):
+        return {
+            "source": baseline,
+            "kind": "git_ref",
+            "elegance_score": None,
+            "error": f"baseline ref or file not found: {baseline}",
+        }
+
+    py_files = [
+        f.replace("\\", "/").lstrip("./")
+        for f in (changed_files or [])
+        if f.endswith(".py")
+    ]
+    if not py_files:
+        return {"source": baseline, "kind": "git_ref", "elegance_score": 100, "files_checked": 0}
+
+    from fractalpus.elegance_gate import _compute_score, analyze_file_elegance
+
+    total_p1 = 0
+    total_p2 = 0
+    checked = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        for rel_path in py_files:
+            proc = subprocess.run(
+                ["git", "show", f"{baseline}:{rel_path}"],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if proc.returncode != 0:
+                continue
+            tmp_file = tmp_root / rel_path
+            tmp_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_file.write_text(proc.stdout, encoding="utf-8")
+            report = analyze_file_elegance(tmp_file)
+            total_p1 += int(report.get("p1_count", 0))
+            total_p2 += int(report.get("p2_count", 0))
+            checked += 1
+
+    return {
+        "source": baseline,
+        "kind": "git_ref",
+        "elegance_score": _compute_score(total_p1, total_p2),
+        "p1_count": total_p1,
+        "p2_count": total_p2,
+        "files_checked": checked,
+    }
+
+
+def apply_elegance_baseline(
+    elegance_summary: dict[str, Any],
+    baseline_info: dict[str, Any],
+) -> dict[str, Any]:
+    """Attach baseline score and +/- delta fields to an elegance summary dict."""
+    updated = dict(elegance_summary)
+    updated["baseline_source"] = baseline_info.get("source", "")
+    updated["baseline_kind"] = baseline_info.get("kind", "")
+    base_score = baseline_info.get("elegance_score")
+    if base_score is None:
+        updated["baseline_score"] = None
+        updated["delta"] = None
+        updated["delta_str"] = "n/a"
+        if baseline_info.get("error"):
+            updated["baseline_error"] = baseline_info["error"]
+        return updated
+
+    current_score = int(updated.get("elegance_score", 100))
+    delta = current_score - int(base_score)
+    updated["baseline_score"] = int(base_score)
+    updated["delta"] = delta
+    updated["delta_str"] = format_elegance_delta(delta)
+    return updated
+
+
 def run_fast_gate(
     repo_root: Path,
     base_ref: str = "origin/main",
@@ -180,6 +308,7 @@ def run_fast_gate(
     *,
     elegance: bool = False,
     elegance_strict: bool = False,
+    baseline: str | None = None,
 ) -> dict[str, Any]:
     """Run (or dry-run) the local Fast gate sequence and return a structured receipt."""
     workflow_meta = parse_ci_workflow(repo_root / ".github" / "workflows" / "ci.yml")
@@ -255,6 +384,9 @@ def run_fast_gate(
                 "strict": elegance_strict,
                 "ok": ok,
             }
+            if baseline:
+                baseline_info = load_elegance_baseline(repo_root, baseline, changed_files)
+                elegance_summary = apply_elegance_baseline(elegance_summary, baseline_info)
             step_results.append(
                 {
                     "name": "elegance_gate",
@@ -301,9 +433,13 @@ def _format_human_summary(receipt: dict[str, Any]) -> str:
         el = receipt["elegance"]
         mode = "strict" if el.get("strict") else "warn"
         status = "OK" if el.get("ok") else "FAIL"
+        delta_suffix = ""
+        if "delta_str" in el:
+            delta_suffix = f" | delta={el['delta_str']} (baseline={el.get('baseline_score')})"
         lines.append(
             f"Elegance ({mode}): {status} | score={el.get('elegance_score')} | "
             f"files={el.get('files_checked')} | p1={el.get('p1_count')} | p2={el.get('p2_count')}"
+            f"{delta_suffix}"
         )
     lines.append(f"Total duration: {receipt['total_duration_seconds']:.3f}s")
     return "\n".join(lines)
@@ -347,6 +483,20 @@ def format_github_step_summary(data: dict[str, Any]) -> str:
             f"| Elegance ({mode}) | {status} (score={el.get('elegance_score')}, "
             f"files={el.get('files_checked')}, p1={el.get('p1_count')}, p2={el.get('p2_count')}) |"
         )
+        if "delta_str" in el:
+            base_score = el.get("baseline_score")
+            base_label = str(base_score) if base_score is not None else "n/a"
+            src = el.get("baseline_source", "")
+            lines.extend(
+                [
+                    "",
+                    "| Metric | Current | Baseline | Delta |",
+                    "| --- | --- | --- | --- |",
+                    f"| Elegance score | {el.get('elegance_score')} | {base_label} | `{el['delta_str']}` |",
+                ]
+            )
+            if src:
+                lines.append(f"\n_Baseline source: `{src}`_")
     return "\n".join(lines) + "\n"
 
 
@@ -402,6 +552,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--changed", action="store_true", help="Select affected tests via incremental AST import graph.")
     parser.add_argument("--elegance", action="store_true", help="Run AST elegance audit on changed Python files (warning-only).")
     parser.add_argument("--elegance-strict", action="store_true", help="Run AST elegance audit and fail the gate on P1 findings.")
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        metavar="REF_OR_JSON",
+        help="Optional baseline git ref or JSON file path for elegance delta (+/-) scoring.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON receipt.")
     parser.add_argument(
         "--github-summary",
@@ -424,6 +580,26 @@ def main(argv: list[str] | None = None) -> int:
         changed = discover_changed_files(repo_root, resolved_base)
         selection = select_affected_tests(repo_root, changed, force_all=args.all)
         payload = {"repo_root": str(repo_root), "base_ref": resolved_base, **selection}
+        exit_code = 0
+        if args.elegance or args.elegance_strict:
+            from fractalpus.elegance_gate import audit_changed_elegance
+
+            audit = audit_changed_elegance(repo_root, strict=args.elegance_strict)
+            ok = bool(audit.get("ok", True))
+            if not ok:
+                exit_code = 1
+            elegance_summary: dict[str, Any] = {
+                "elegance_score": audit.get("elegance_score", 100),
+                "p1_count": audit.get("p1_count", 0),
+                "p2_count": audit.get("p2_count", 0),
+                "files_checked": len(audit.get("files", [])),
+                "strict": args.elegance_strict,
+                "ok": ok,
+            }
+            if args.baseline:
+                baseline_info = load_elegance_baseline(repo_root, args.baseline, changed)
+                elegance_summary = apply_elegance_baseline(elegance_summary, baseline_info)
+            payload["elegance"] = elegance_summary
         if args.github_summary is not None:
             write_github_step_summary(args.github_summary, format_github_step_summary(payload))
         if args.json:
@@ -438,7 +614,19 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  - {test_path}")
             else:
                 print("Selected tests: (none)")
-        return 0
+            if "elegance" in payload:
+                el = payload["elegance"]
+                mode = "strict" if el.get("strict") else "warn"
+                status = "OK" if el.get("ok") else "FAIL"
+                delta_suffix = ""
+                if "delta_str" in el:
+                    delta_suffix = f" | delta={el['delta_str']} (baseline={el.get('baseline_score')})"
+                print(
+                    f"Elegance ({mode}): {status} | score={el.get('elegance_score')} | "
+                    f"files={el.get('files_checked')} | p1={el.get('p1_count')} | p2={el.get('p2_count')}"
+                    f"{delta_suffix}"
+                )
+        return exit_code
 
     receipt = run_fast_gate(
         repo_root=repo_root,
@@ -447,6 +635,7 @@ def main(argv: list[str] | None = None) -> int:
         force_all=args.all,
         elegance=args.elegance,
         elegance_strict=args.elegance_strict,
+        baseline=args.baseline,
     )
     if args.github_summary is not None:
         write_github_step_summary(args.github_summary, format_github_step_summary(receipt))

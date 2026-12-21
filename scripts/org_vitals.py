@@ -3235,6 +3235,43 @@ def _has_failing_alarm(alarms: Any, *, strict_advisory: bool = False) -> bool:
     return False
 
 
+_WARNING_SEVERITIES: frozenset[str] = frozenset(
+    {"warning", "alarm", "error", "critical", "degraded"}
+)
+
+
+def filter_report_warnings(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of ``report`` keeping only warning/degraded/alarm entries."""
+    filtered_report = dict(report)
+    raw_alarms = report.get("alarms")
+    alarms = raw_alarms if isinstance(raw_alarms, list) else []
+    filtered_alarms = [
+        item
+        for item in alarms
+        if isinstance(item, Mapping)
+        and str(item.get("severity", "warning")).strip().lower() in _WARNING_SEVERITIES
+    ]
+    filtered_codes = {
+        str(item.get("code", "")).strip()
+        for item in filtered_alarms
+        if str(item.get("code", "")).strip()
+    }
+    raw_hints = report.get("remediation_hints")
+    if isinstance(raw_hints, Mapping):
+        filtered_hints = {
+            k: v
+            for k, v in raw_hints.items()
+            if str(k).strip() in filtered_codes
+        }
+    else:
+        filtered_hints = {}
+
+    filtered_report["alarms"] = filtered_alarms
+    filtered_report["remediation_hints"] = filtered_hints
+    filtered_report["status"] = "alarm" if filtered_alarms else "ok"
+    return filtered_report
+
+
 def format_vitals_banner(report: Mapping[str, Any]) -> str:
     """Render a compact ``[META-RSI VITALS]`` banner, or ``''`` when there are no alarms."""
     alarms = report.get("alarms")
@@ -3560,6 +3597,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Explicit JSON config file path (overrides default overlay search).",
     )
     parser.add_argument(
+        "--only-warnings",
+        action="store_true",
+        help="Filter displayed output to warning/alarm/error/critical/degraded entries only (does not alter exit-code gates).",
+    )
+    parser.add_argument(
         "--step-summary",
         nargs="?",
         const="",
@@ -3605,32 +3647,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         compute_baseline_diff(report, baseline) if baseline is not None else None
     )
 
+    display_report = filter_report_warnings(report) if args.only_warnings else report
+
     if args.json_summary:
-        summary = dict(format_vitals_json_summary(report))
+        summary = dict(format_vitals_json_summary(display_report))
         if baseline_diff is not None:
             summary["baseline_diff"] = baseline_diff
         print(json.dumps(summary, sort_keys=True))
     else:
         output_format = "json" if args.json else (args.format or "text")
         if output_format == "json":
-            payload = dict(report)
+            payload = dict(display_report)
             if baseline_diff is not None:
                 payload["baseline_diff"] = baseline_diff
             print(json.dumps(payload, indent=2, sort_keys=True))
         elif output_format == "markdown":
-            print(format_vitals_markdown(report))
+            print(format_vitals_markdown(display_report))
             if baseline_diff is not None:
                 print(format_baseline_diff(baseline_diff))
         elif output_format == "table":
-            print(format_vitals_table(report))
+            print(format_vitals_table(display_report))
             if baseline_diff is not None:
                 print(format_baseline_diff(baseline_diff))
         elif output_format == "oneline":
-            print(format_vitals_oneline(report))
+            print(format_vitals_oneline(display_report))
             if baseline_diff is not None:
                 print(format_baseline_diff(baseline_diff))
         else:
-            banner = format_vitals_banner(report)
+            banner = format_vitals_banner(display_report)
             if banner:
                 print(banner)
             else:
@@ -3645,7 +3689,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             summary_path = Path(args.step_summary)
         if summary_path is not None:
-            _append_step_summary(summary_path, format_vitals_markdown(report))
+            _append_step_summary(summary_path, format_vitals_markdown(display_report))
 
     if args.fail_on_alarm:
         raw_alarms = report.get("alarms")

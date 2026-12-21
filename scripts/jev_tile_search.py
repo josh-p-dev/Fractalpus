@@ -889,7 +889,27 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ledger", default=None, help="Path to routing_ledger.jsonl (default: <repo>/.ops/routing_ledger.jsonl)")
     parser.add_argument("--offline", action="store_true", help="Force deterministic offline mode")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
+    parser.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
     return parser
+
+
+def _summarize_result(
+    result: TileSearchResult,
+    *,
+    usd_cost: float,
+    latency_ms: int,
+) -> dict[str, Any]:
+    return {
+        "abstained": result.abstained,
+        "citations": len(result.citations),
+        "estimated_usd_cost": usd_cost,
+        "latency_ms": latency_ms,
+        "requests_used": result.requests_used,
+        "status": result.status,
+        "tiles_scanned": result.tiles_scanned,
+        "tiles_zoomed": result.tiles_zoomed,
+        "tokens_used": result.tokens_used,
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -987,7 +1007,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         "citation_count": len(result.citations),
     })
 
-    if args.json:
+    if args.summary:
+        summary = _summarize_result(result, usd_cost=usd_cost, latency_ms=latency_ms)
+        if args.json:
+            print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
+        else:
+            print(
+                f"status={summary['status']} abstained={summary['abstained']} "
+                f"tiles={summary['tiles_scanned']} zoomed={summary['tiles_zoomed']} "
+                f"citations={summary['citations']} requests={summary['requests_used']} "
+                f"tokens={summary['tokens_used']} latency_ms={summary['latency_ms']} "
+                f"cost=${summary['estimated_usd_cost']:.8f}"
+            )
+    elif args.json:
         payload = result.to_dict()
         payload["latency_ms"] = latency_ms
         payload["input_tokens"] = result.tokens_used

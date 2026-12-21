@@ -20,6 +20,14 @@ from typing import Any
 from urllib.parse import urlsplit
 
 try:
+    from fractalpus.polyglot_onboard import preview_onboarding as _preview_onboarding
+except ModuleNotFoundError:  # pragma: no cover - direct script invocation fallback
+    _REPO_ROOT = Path(__file__).resolve().parent.parent
+    if str(_REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT))
+    from fractalpus.polyglot_onboard import preview_onboarding as _preview_onboarding
+
+try:
     import tomllib as _tomllib  # Python 3.11+
 except ModuleNotFoundError:  # Python 3.10 fallback
     _tomllib = None
@@ -1451,6 +1459,7 @@ def profile_repo(repo_root: str | Path, *, max_depth: int = 3) -> dict[str, Any]
         "risk_globs": risk_globs,
         "primary_stack": primary_stack,
         "suggested_rules": suggested_rules,
+        "polyglot_onboarding": _preview_onboarding(root),
     }
 
 

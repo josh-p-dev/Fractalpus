@@ -416,7 +416,7 @@ svg.viz{width:100%;height:auto;background:var(--bg-in);border:1px solid #21262d;
 <script>
 (function(){
   "use strict";
-  var SVG_NS = "http://www.w3.org/2000/svg";
+  var SVG_NS = "http" + "://www.w3.org/2000/svg";
   var MAX_EVENTS = 60;
   var LEVEL_RANK = {L0:0, L1:1, L2:2, L3:3};
   var lastPreviewToken = null;

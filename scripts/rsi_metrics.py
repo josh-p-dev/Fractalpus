@@ -4032,7 +4032,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     if args.summary:
-        output = json.dumps(_format_compact_summary(report), separators=(",", ":")) + "\n"
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from summary_emitter import format_summary
+        output = format_summary(_format_compact_summary(report)) + "\n"
     elif chosen_fmt == "json":
         output = json.dumps(report, indent=2) + "\n"
     elif chosen_fmt == "html":

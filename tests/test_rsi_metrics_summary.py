@@ -34,42 +34,68 @@ EXPECTED_SUMMARY_KEYS: frozenset[str] = frozenset({
 })
 
 
-def _sample_report() -> dict:
+def _sample_report(*, ops_dir_name: str = "ops_runtime") -> dict:
     return {
-        "ops_dir": "D:/fake/ops_runtime",
+        "ops_dir_name": ops_dir_name,
         "generated_utc": "2026-12-21T00:00:00Z",
-        "summary": {
+        "discovery": {
             "unique_conversations": 12,
-            "completed_done_count": 9,
-            "wave_count": 3,
-            "max_tree_depth": 4,
-            "l3_utilization_pct": 66.7,
-            "verifier_separation_rate": 0.75,
-            "cost_per_verified_slice": 1.25,
             "backfill_coverage_pct": 80.0,
             "telemetry_coverage_pct": 90.0,
-            "cycles_detected": 0,
         },
-        "anomalies": [{"kind": "latency"}, {"kind": "cost"}],
+        "overall": {
+            "completed_done_count": 9,
+            "depth_telemetry": {
+                "max_tree_depth": 4,
+                "l3_utilization_pct": 66.7,
+                "verifier_separation_rate": 0.75,
+                "cost_per_verified_slice": 1.25,
+                "cycles_detected": 0,
+            },
+        },
+        "waves": {"wave-1": {}, "wave-2": {}, "wave-3": {}},
+        "parent_cid_anomalies": [{"kind": "orphan"}, {"kind": "missing_parent"}],
         "recommendations": [{"title": "tune tier"}],
         "mast_failure_buckets": {"timeout": 1, "scope_drift": 2},
-        "role_overrides": [{"role": "verifier"}],
+        "recommended_role_overrides": {"role_overrides": {"verifier": "worker"}},
     }
 
 
-def test_format_compact_summary_keys_and_size() -> None:
-    report = _sample_report()
-    summary = rsi_metrics._format_compact_summary(report)
+def test_default_markdown_output_preserved(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    tmp_ops = tmp_path / "ops_md"
+    tmp_ops.mkdir()
 
-    assert isinstance(summary, dict)
-    assert EXPECTED_SUMMARY_KEYS.issubset(summary.keys())
+    for extra_args in ([], ["--markdown"], ["--format", "md"]):
+        rc = rsi_metrics.main(["--ops-dir", str(tmp_ops), *extra_args])
+        assert rc == 0
+        md_out = capsys.readouterr().out
+        assert md_out.startswith("#")
+        assert "\n" in md_out
+        assert "## " in md_out
 
-    serialized = json.dumps(summary, separators=(",", ":"))
-    assert len(serialized.encode("utf-8")) < 2048
-    assert json.loads(serialized) == summary
+
+def test_json_output_without_summary_preserved(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    tmp_ops = tmp_path / "ops_json"
+    tmp_ops.mkdir()
+
+    rc = rsi_metrics.main(["--ops-dir", str(tmp_ops), "--json"])
+    assert rc == 0
+    json_out = capsys.readouterr().out
+    assert len(json_out.splitlines()) > 1
+
+    parsed = json.loads(json_out)
+    assert isinstance(parsed, dict)
+    for key in ("discovery", "overall", "waves"):
+        assert key in parsed
 
 
-def test_cli_summary_outputs_compact_single_line_json(
+def test_summary_emits_compact_sorted_single_line_json(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -87,37 +113,28 @@ def test_cli_summary_outputs_compact_single_line_json(
 
     data = json.loads(lines[0])
     assert EXPECTED_SUMMARY_KEYS.issubset(data.keys())
+    assert list(data.keys()) == sorted(data.keys())
+    assert data["ops_dir_name"] == "ops_runtime"
+    assert data["unique_conversations"] == 12
+    assert data["completed_done_count"] == 9
+    assert data["wave_count"] == 3
+    assert data["max_tree_depth"] == 4
+    assert data["anomalies_count"] == 2
+    assert data["recommendations_count"] == 1
+    assert data["mast_failure_bucket_count"] == 2
+    assert data["role_overrides_count"] == 1
 
 
-def test_cli_omitting_summary_preserves_markdown_and_json_output(
+def test_summary_truncates_oversized_payload(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    tmp_ops = tmp_path / "ops_default"
+    tmp_ops = tmp_path / "ops_huge"
     tmp_ops.mkdir()
+    report = _sample_report(ops_dir_name="x" * 4096)
 
-    rc_md = rsi_metrics.main(["--ops-dir", str(tmp_ops)])
-    assert rc_md == 0
-    md_out = capsys.readouterr().out
-    assert md_out.strip()
-    assert md_out.startswith("#") or "\n" in md_out
-
-    rc_json = rsi_metrics.main(["--ops-dir", str(tmp_ops), "--json"])
-    assert rc_json == 0
-    json_out = capsys.readouterr().out
-    parsed = json.loads(json_out)
-    assert isinstance(parsed, dict)
-    assert len(json_out.splitlines()) > 1
-
-
-def test_cli_summary_handles_empty_ops_dir(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    empty_ops = tmp_path / "ops_empty"
-    empty_ops.mkdir()
-
-    rc = rsi_metrics.main(["--ops-dir", str(empty_ops), "--summary"])
+    with mock.patch.object(rsi_metrics, "build_report", return_value=report):
+        rc = rsi_metrics.main(["--ops-dir", str(tmp_ops), "--summary"])
 
     assert rc == 0
     lines = capsys.readouterr().out.splitlines()
@@ -125,8 +142,32 @@ def test_cli_summary_handles_empty_ops_dir(
     assert len(lines[0].encode("utf-8")) < 2048
 
     data = json.loads(lines[0])
+    assert data.get("truncated") is True
+    assert list(data.keys()) == sorted(data.keys())
+
+
+def test_summary_writes_atomically_with_out_flag(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    tmp_ops = tmp_path / "ops_out"
+    tmp_ops.mkdir()
+    out_file = tmp_path / "nested" / "summary.json"
+    report = _sample_report(ops_dir_name="ops_out")
+
+    with mock.patch.object(rsi_metrics, "build_report", return_value=report):
+        rc = rsi_metrics.main(["--ops-dir", str(tmp_ops), "--summary", "--out", str(out_file)])
+
+    assert rc == 0
+    assert capsys.readouterr().out == ""
+    assert out_file.exists()
+
+    text = out_file.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    assert len(lines) == 1
+    assert len(lines[0].encode("utf-8")) < 2048
+
+    data = json.loads(lines[0])
     assert EXPECTED_SUMMARY_KEYS.issubset(data.keys())
-    assert data["ops_dir_name"] == "ops_empty"
-    assert data["unique_conversations"] == 0
-    assert data["completed_done_count"] == 0
-    assert data["wave_count"] == 0
+    assert list(data.keys()) == sorted(data.keys())
+    assert data["ops_dir_name"] == "ops_out"

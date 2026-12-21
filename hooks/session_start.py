@@ -58,6 +58,160 @@ except Exception:  # noqa: BLE001
     org_vitals = None  # type: ignore[assignment]
 
 MAX_CURRENT_CHARS = 4096
+_BASELINE_COMMENT_RE = re.compile(r"<!--\s*fractalpus:baseline=([0-9a-fA-F]{7,40})\s*-->")
+_BASELINE_MAIN_RE = re.compile(r"\bmain\s*@\s*([0-9a-fA-F]{7,40})\b")
+_GUARDRAILS_HEADER_RE = re.compile(
+    r"(?im)^#{1,6}\s+.*(?:guardrail|invariant|hard\s+lock|safety\s+rail).*$"
+)
+
+
+def parse_current_baseline_sha(body: str) -> str | None:
+    """Parse baseline commit SHA from `CURRENT.md` (`<!-- fractalpus:baseline=<sha> -->` or `main @ <sha>`)."""
+    m = _BASELINE_COMMENT_RE.search(body)
+    if m:
+        return m.group(1)
+    m = _BASELINE_MAIN_RE.search(body)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _resolve_git_dir(ws_root: Path) -> Path | None:
+    """Resolve the `.git` directory for `ws_root` (supports normal repos and linked worktrees)."""
+    dot_git = ws_root / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        try:
+            text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        if text.startswith("gitdir:"):
+            raw = text[len("gitdir:") :].strip()
+            git_dir = Path(raw)
+            if not git_dir.is_absolute():
+                git_dir = (ws_root / git_dir).resolve()
+            return git_dir if git_dir.is_dir() else None
+    return None
+
+
+def _read_git_head_log(ws_root: Path) -> list[tuple[str, str]]:
+    """Return `(sha, message)` entries from `.git/logs/HEAD` in oldest-to-newest order (pure Python)."""
+    git_dir = _resolve_git_dir(ws_root)
+    if git_dir is None:
+        return []
+    candidates = [git_dir / "logs" / "HEAD"]
+    commondir_file = git_dir / "commondir"
+    if commondir_file.is_file():
+        try:
+            rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+            common_dir = (git_dir / rel).resolve() if rel else None
+            if common_dir is not None:
+                candidates.append(common_dir / "logs" / "HEAD")
+        except OSError:
+            pass
+    log_path = next((p for p in candidates if p.is_file()), None)
+    if log_path is None:
+        return []
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    entries: list[tuple[str, str]] = []
+    for line in lines:
+        if "\t" not in line:
+            continue
+        meta, msg = line.split("\t", 1)
+        parts = meta.split()
+        if len(parts) < 2:
+            continue
+        new_sha = parts[1]
+        if not new_sha or set(new_sha) == {"0"}:
+            continue
+        # Strip leading reflog prefix like "commit: " / "commit (initial): "
+        if ": " in msg:
+            msg = msg.split(": ", 1)[1]
+        entries.append((new_sha, msg.strip()))
+    return entries
+
+
+def _get_current_staleness_banner(ws_root: Path, body: str) -> str:
+    """Return a staleness banner when `CURRENT.md`'s baseline SHA lags `HEAD`, else empty string.
+
+    Uses pure-Python `.git/logs/HEAD` parsing (zero subprocess/network imports).
+    """
+    baseline = parse_current_baseline_sha(body)
+    if not baseline:
+        return ""
+    baseline_lc = baseline.lower()
+    entries = _read_git_head_log(ws_root)
+    if not entries:
+        return ""
+    behind = 0
+    found = False
+    for sha, _msg in reversed(entries):
+        if sha.lower().startswith(baseline_lc):
+            found = True
+            break
+        behind += 1
+    if not found or behind <= 0:
+        return ""
+    recent_lines = [f"{sha[:7]} {msg}" for sha, msg in reversed(entries[-5:])]
+    banner = f"[STALE: {behind} commits behind HEAD]"
+    if recent_lines:
+        banner = f"{banner}\n" + "\n".join(recent_lines)
+    return banner
+
+
+def _split_guardrails_section(body: str) -> tuple[str, str]:
+    """Split bottom guardrails section (if present) from the main `CURRENT.md` body."""
+    matches = list(_GUARDRAILS_HEADER_RE.finditer(body))
+    if not matches:
+        return body, ""
+    last = matches[-1]
+    return body[: last.start()].rstrip(), body[last.start() :].strip()
+
+
+def _truncate_at_boundary(text: str, limit: int) -> str:
+    """Truncate `text` to at most `limit` chars on a section or newline boundary (never mid-word)."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    window = text[:limit]
+    # Prefer cutting at a markdown section boundary (`\n#` or `\n##`).
+    section_idx = max(window.rfind("\n## "), window.rfind("\n# "))
+    if section_idx > 0:
+        return window[:section_idx].rstrip()
+    # Next prefer a newline boundary.
+    nl_idx = window.rfind("\n")
+    if nl_idx > 0:
+        return window[:nl_idx].rstrip()
+    # Single-line fallback: cut on whitespace so we never slice mid-word.
+    ws_idx = window.rfind(" ")
+    if ws_idx > 0:
+        return window[:ws_idx].rstrip()
+    return window.rstrip()
+
+
+def _truncate_current_md(body: str, max_chars: int, filename: str) -> str:
+    """Truncate `CURRENT.md` cleanly at newline/section boundaries while preserving bottom guardrails."""
+    if len(body) <= max_chars:
+        return body
+    marker = f"\n...[truncated at {max_chars} chars; read `{filename}` directly]"
+    main_part, guardrails = _split_guardrails_section(body)
+    if guardrails:
+        # Reserve space for the preserved guardrails section + marker.
+        reserved = len(marker) + len(guardrails) + 2
+        if reserved < max_chars:
+            head_budget = max_chars - reserved
+            head = _truncate_at_boundary(main_part, head_budget)
+            return f"{head}{marker}\n\n{guardrails}"
+        # Guardrails alone are large: truncate main minimally and keep as much of guardrails as fits.
+        guardrails_budget = max(0, max_chars - len(marker))
+        return f"{_truncate_at_boundary(guardrails, guardrails_budget)}{marker}"
+    head = _truncate_at_boundary(body, max_chars)
+    return f"{head}{marker}"
 PORTFOLIO_CACHE_SCHEMA = "mega_epic_portfolio.v1"
 PORTFOLIO_CACHE_REFRESH_SEC = 1800
 PORTFOLIO_CACHE_STALE_SEC = 3600
@@ -934,8 +1088,10 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     if not body:
         return {}
     max_chars = int(config_loader.resolve_shift_budgets(cfg=cfg).get("max_current_chars", MAX_CURRENT_CHARS))
-    if len(body) > max_chars:
-        body = body[:max_chars].rstrip() + f"\n...[truncated at {max_chars} chars; read `{current_path.name}` directly]"
+    staleness_banner = _get_current_staleness_banner(ws_root, body)
+    body = _truncate_current_md(body, max_chars, current_path.name)
+    if staleness_banner:
+        body = f"{staleness_banner}\n\n{body}"
 
     msg = "\n".join(header_bits) + "\n\n" + body
     return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}

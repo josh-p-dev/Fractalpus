@@ -1099,6 +1099,84 @@ def _is_exempt_bus_control_cmd(cmd_text: str) -> bool:
     return saw_bus
 
 
+_READONLY_QUOTED_STR_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'')
+_READONLY_REDIRECT_RE = re.compile(r"(?:>>?|[0-9&]>>?)")
+_READONLY_SHELL_NAV_RE = re.compile(
+    r"^(?:set-location|cd|get-childitem|ls|dir|test-path|write-output|echo|pwd|"
+    r"get-content|cat|type|select-string|rg)(?:\s|$)",
+    re.IGNORECASE,
+)
+_READONLY_FRACTALPUS_PREFIX_RE = re.compile(
+    r"^(?:fractalpus|(?:python3?|py)\s+(?:-[BI]\s+)*-m\s+fractalpus(?:\.cli)?)\s+(.+)$",
+    re.IGNORECASE,
+)
+_READONLY_FRACTALPUS_SUBCMD_RE = re.compile(
+    r"^(?:(?:status|version|--version|metrics|vitals|top|"
+    r"models\s+show|bus\s+status|board\s+(?:list|show|board|audit)|gear\s+show|"
+    r"upgrade\s+(?:--check|--dry-run))(?:\s|$)|"
+    r"doctor(?:\s+(?!.*(?:--fix|--repair|--apply|--write|-f\b)).*)?$)",
+    re.IGNORECASE,
+)
+_READONLY_GH_RE = re.compile(
+    r"^gh\s+(?:pr\s+(?:list|view|status|checks)|issue\s+(?:list|view|status)|"
+    r"run\s+(?:list|view)|release\s+(?:list|view))(?:\s|$)",
+    re.IGNORECASE,
+)
+_READONLY_GIT_RE = re.compile(
+    r"^git\s+(?:-C\s+\S+\s+)?(status|log|diff|show|branch|rev-parse|worktree|remote)(?:\s+(.*))?$",
+    re.IGNORECASE,
+)
+_READONLY_GIT_BRANCH_MUT_RE = re.compile(
+    r"(?:^|\s)(?:-[dDmMcC]\b|--(?:delete|move|copy|edit-description|set-upstream-to|unset-upstream)\b)",
+)
+_READONLY_GIT_WORKTREE_LIST_RE = re.compile(r"^list(?:\s|$)", re.IGNORECASE)
+_READONLY_GIT_REMOTE_RO_RE = re.compile(r"^(?:-v|--verbose|show(?:\s+\S+)?)$", re.IGNORECASE)
+_READONLY_GIT_DIFF_OUT_RE = re.compile(r"(?:^|\s)--output(?:=|\s)", re.IGNORECASE)
+
+
+def _is_exempt_readonly_meta_cmd(cmd_text: str) -> bool:
+    """Return True if every non-empty segment is a strict read-only/meta command without redirects or subshells."""
+    if not cmd_text or not cmd_text.strip():
+        return False
+    norm = _normalize_line_continuations(cmd_text)
+    if "$(" in norm or "`" in norm:
+        return False
+    unquoted = _READONLY_QUOTED_STR_RE.sub("", norm)
+    if _READONLY_REDIRECT_RE.search(unquoted):
+        return False
+    saw_cmd = False
+    for seg in _CMD_SEGMENT_SPLIT_RE.split(norm):
+        stripped = _strip_unquoted_shell_comment(seg.strip())
+        if not stripped:
+            continue
+        saw_cmd = True
+        if _READONLY_SHELL_NAV_RE.match(stripped):
+            continue
+        if _READONLY_GH_RE.match(stripped):
+            continue
+        fp_m = _READONLY_FRACTALPUS_PREFIX_RE.match(stripped)
+        if fp_m:
+            sub = fp_m.group(1).strip()
+            if _READONLY_FRACTALPUS_SUBCMD_RE.match(sub):
+                continue
+            return False
+        git_m = _READONLY_GIT_RE.match(stripped)
+        if git_m:
+            subcmd = git_m.group(1).lower()
+            rest = (git_m.group(2) or "").strip()
+            if subcmd == "branch" and _READONLY_GIT_BRANCH_MUT_RE.search(rest):
+                return False
+            if subcmd == "worktree" and not _READONLY_GIT_WORKTREE_LIST_RE.match(rest):
+                return False
+            if subcmd == "remote" and rest and not _READONLY_GIT_REMOTE_RO_RE.match(rest):
+                return False
+            if subcmd == "diff" and _READONLY_GIT_DIFF_OUT_RE.search(rest):
+                return False
+            continue
+        return False
+    return saw_cmd
+
+
 def _count_launch_one_calls(cmd_text: str) -> int:
     """Count `launch-one` subcommand invocations inside `cmd_text`."""
     return sum(1 for ev in _iter_bus_launch_events(cmd_text) if ev["subcmd"] == "launch-one")
@@ -2804,7 +2882,7 @@ def _match_l1_execution_surface(cmd_text: str) -> str:
     """Return matched direct-execution command label at L1, or empty string if allowed/exempt."""
     if not cmd_text or not cmd_text.strip():
         return ""
-    if _is_exempt_bus_control_cmd(cmd_text):
+    if _is_exempt_bus_control_cmd(cmd_text) or _is_exempt_readonly_meta_cmd(cmd_text):
         return ""
     for label, pat in _L1_EXECUTION_PATTERNS:
         if pat.search(cmd_text):
@@ -2965,6 +3043,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     allow_l1_to_l3=(velocity_tier == "M"),
                 )
                 is_exempt_bus = _is_exempt_bus_control_cmd(cmd_text)
+                is_exempt_readonly = _is_exempt_readonly_meta_cmd(cmd_text)
                 l2_is_del, l2_is_verif = (
                     _is_l3_delegation_call(tool_name, args, l2_enforce_mode=l2_mode)
                     if (level == "L2" and l2_mode != "off")
@@ -2976,7 +3055,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     and _is_exempt_cos_ops_cmd(cmd_text)
                 )
                 track_unbranched = (
-                    ((level == "L1" and not is_cos_ops) or (level == "L2" and not is_l2_sniper and not is_cos_ops))
+                    ((level == "L1" and not is_cos_ops and not is_exempt_readonly) or (level == "L2" and not is_l2_sniper and not is_cos_ops))
                     and not is_exempt_bus
                     and not is_child_launch
                 )

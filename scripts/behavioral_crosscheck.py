@@ -24,6 +24,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
 
+try:
+    from scripts.summary_emitter import emit_summary
+except ImportError:
+    try:
+        from summary_emitter import emit_summary
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is not None and _se_spec.loader is not None:
+            _se_mod = _importlib_util.module_from_spec(_se_spec)
+            _se_spec.loader.exec_module(_se_mod)
+            emit_summary = _se_mod.emit_summary
+        else:
+            def emit_summary(payload: Any, stream: Any = None) -> None:
+                (stream or sys.stdout).write(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
+
 SCHEMA_VERSION = "1.0"
 CrosscheckVerdict = Literal[
     "interaction_found",
@@ -1090,14 +1108,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.summary:
         if args.json:
-            print(
-                json.dumps(
-                    _build_summary(result),
-                    separators=(",", ":"),
-                    sort_keys=True,
-                    allow_nan=False,
-                )
-            )
+            emit_summary(_build_summary(result))
         else:
             print(_render_summary(result))
     elif args.json:

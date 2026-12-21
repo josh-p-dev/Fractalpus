@@ -104,7 +104,7 @@ node docs/cul/check.mjs --self-test
 node docs/cul/replay-tests/run_replay_tests.mjs
 ```
 
-## 6. `[MEGA-EPIC P]` (`#1093`) Waves 1–11 Docs & Receipts
+## 6. `[MEGA-EPIC P]` (`#1093`) Waves 1–12 Docs & Receipts
 
 Index of architecture docs and verification receipts produced under `[MEGA-EPIC P]` (`#1093`). Per the **Honesty Ladder**, each artifact is categorized strictly by its evidence level (`measured`, `unit_verified`, `live_verified`, or `blocked` / pending live checks):
 
@@ -138,6 +138,7 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 | Rust `WorldState` + `MultiSurfaceArbiter` (Wave 7) | `#1168` (`#1159`, `338f5120`) | Multi-surface arbiter unit benchmark | `unit_verified`: 1s=`319k Hz`, 2s=`800.6k Hz`, 4s=`1.508M Hz`, 8s=`1.456M Hz`, `0` drops |
 | `crates/fractalpus-cul/src/platform/virtual_desktop.rs` (Wave 11 P-14a) | `#1198` / [PR `#1202`](https://github.com/josh-p-dev/Fractalpus/pull/1202) (`4e0d8434f7b431d9031eac0695300c3bf47f271d`) | `virtual_desktop.rs` placement/teardown helper + tests (Wave 11 P-14a) | `unit_verified`: `7/7` `cargo test --test virtual_desktop` |
 | `scripts/cul_cdp_multitab_bench.py` (Wave 11 P-14b) | `#1199` / [PR `#1206`](https://github.com/josh-p-dev/Fractalpus/pull/1206) (`4cdf868a6c36d824b3e60c78ce07b80ae0071f50`) | Multi-tab CDP benchmark harness unit tests (Wave 11 P-14b) | `unit_verified`: `11/11` pytest |
+| `scripts/cul_cdp_multitab_bench.py` (sniper hotfix) | [PR `#1222`](https://github.com/josh-p-dev/Fractalpus/pull/1222) (`c96ce79476993c1f7672f1c2aa314add13eb0d8e`) | Sniper hotfix removing `sys.path.insert` from `scripts/cul_cdp_multitab_bench.py` | `unit_verified` / merged |
 
 ### `live_verified` (Real OS Desktop / Live GUI Windows)
 
@@ -150,6 +151,14 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 | [`VISIBLE_MULTI_HWND_BENCH_RECEIPT.md`](./VISIBLE_MULTI_HWND_BENCH_RECEIPT.md) | `#1180` / [PR `#1187`](https://github.com/josh-p-dev/Fractalpus/pull/1187) (`c9beba06`) | Visible `SW_SHOWNOACTIVATE` multi-HWND `CuldClient` -> `culd.exe` (Wave 9 P-12b) | `4w=528 Hz` (`drops=0`, `cursor_stolen=False`, `foreground_stolen=True`, `fg_stolen_by_self=True`); `8w=592 Hz` (`drops=0`, `cursor_stolen=True`, `foreground_stolen=True`, `fg_stolen_by_self=True`) |
 | Visible `SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE` multi-HWND | `#1191` / [PR `#1197`](https://github.com/josh-p-dev/Fractalpus/pull/1197) (`8e78fdfb`) | Visible `SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE` multi-HWND (Wave 10 P-13a) | `4w=4,277 Hz` (`p50=460 us`, `drops=0`, `cursor_stolen=False`, `foreground_stolen=False`, `fg_stolen_by_self=False`); `8w=5,585 Hz` (`p50=720.90 us`, `drops=0`, `foreground_stolen=False`, `fg_stolen_by_self=False`; 1-px host cursor jitter) |
 | `scripts/cul_cdp_multitab_bench.py` (Wave 11 P-14b) | `#1199` / [PR `#1206`](https://github.com/josh-p-dev/Fractalpus/pull/1206) (`4cdf868a6c36d824b3e60c78ce07b80ae0071f50`) | Real Chrome on Windows 11 multi-tab CDP benchmark (Wave 11 P-14b) | `1t=517.41`, `2t=1,140.51`, `4t=4,339.36`, `8t=5,861.32 cmds/sec`, `0` errors, `per_tab_isolation_ok: true` |
+| `scripts/cul_cdp_multitab_bench.py` (Wave 12 P-15b) | `#1211` / [PR `#1218`](https://github.com/josh-p-dev/Fractalpus/pull/1218) (`91cf7db47873bccbf88af46813544eb68669565e`) | Real Chrome on Windows 11 16-tab / 32-tab CDP benchmark (Wave 12 P-15b) | `live_verified`: `16t=3,579.21`, `32t=3,557.74 cmds/sec`, `0` errors, `per_tab_isolation_ok=true` |
+| Virtual desktop placement/teardown (Wave 12 P-15a) | `#1210` / [PR `#1217`](https://github.com/josh-p-dev/Fractalpus/pull/1217) (`OPEN`, head `ebbc8719750ab9bc3ca7d8fddf0a4368b68acca3`, merge SHA pending) | Live virtual desktop placement and teardown check (Wave 12 P-15a) | `live_verified`: `foreground_stolen=false desktop_switched=false teardown_ok=true has_no_activate=true` |
+
+### `docs_verified`
+
+| Document / Component | Issue / PR | Scope | Key Result |
+|---|---|---|---|
+| `docs/cul/README.md` (Wave 11 P-15c) | `#1212` / [PR `#1216`](https://github.com/josh-p-dev/Fractalpus/pull/1216) (`7adc59e786141dc0a62cea82bc5f62d04c1965e1`) | Wave 11 Honesty Ladder docs | `docs_verified` / merged |
 
 ### `blocked` / Pending Live Checks
 
@@ -157,6 +166,16 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 - Live browser CDP endpoint (`http://127.0.0.1:9222/json/version`): timed out after 2s during Wave 5 (`#1141`) verification.
 - Live Python `CuldClient` -> `culd.exe` E2E bench (`#1129`): skipped in [`E2E_CULD_BRIDGE_RECEIPT.md`](./E2E_CULD_BRIDGE_RECEIPT.md) when `target/release/culd.exe` is absent.
 
-## 7. Rollback Condition
+## 7. `/research-plan` Phase 1 CUL+Jev Scout
+
+Phase 1 scouts invoke `scripts/cul_research_scout.py` and pipe the gathered multi-tab web research output into `scripts/cul_jev_parser.py` to compress findings before planning:
+
+```bash
+scripts/cul_research_scout.py -> scripts/cul_jev_parser.py
+```
+
+Wave 14 runs the first real live multi-tab web research + Jev compression dogfood pass.
+
+## 8. Rollback Condition
 
 All changes in this workstream are strictly scoped to `docs/cul/**`. To roll back, revert the `W11-O-2` commit or PR.

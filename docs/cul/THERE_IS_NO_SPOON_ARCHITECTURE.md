@@ -62,9 +62,9 @@ Every call to `ChannelRouter::dispatch(req, world)` enforces these gates in exac
 4. **Channel availability** — if no channel is registered for `req.channel` or `!channel.is_available()`, return `Err(DispatchError::ChannelUnavailable(req.channel))`.
 5. **Execute** — invoke `channel.execute(req, world)`.
 
-## 6. Honesty Ladder Status & Wave 6–11 Receipts
+## 6. Honesty Ladder Status & Wave 6–12 Receipts
 
-Summary of verified Wave 6, Wave 7, Wave 8, Wave 9, Wave 10, and Wave 11 evidence under `[MEGA-EPIC P]` (`#1093`):
+Summary of verified Wave 6, Wave 7, Wave 8, Wave 9, Wave 10, Wave 11, and Wave 12 evidence under `[MEGA-EPIC P]` (`#1093`):
 
 | Issue / Commit | Status | Key Result / Notes |
 |---|---|---|
@@ -81,3 +81,17 @@ Summary of verified Wave 6, Wave 7, Wave 8, Wave 9, Wave 10, and Wave 11 evidenc
 | `#1197` (`#1191`, P-13a, `8e78fdfb`) | `live_verified` | Wave 10 visible `SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE` multi-HWND: `4w=4,277 Hz` (`p50=460 us`, `drops=0`, `cursor_stolen=False`, `foreground_stolen=False`, `fg_stolen_by_self=False`); `8w=5,585 Hz` (`p50=720.90 us`, `drops=0`, `foreground_stolen=False`, `fg_stolen_by_self=False`; 1-px host cursor jitter). |
 | `#1202` (`#1198`, P-14a, `4e0d8434f7b431d9031eac0695300c3bf47f271d`) | `unit_verified` | Wave 11 `virtual_desktop.rs` placement/teardown helper + tests (`7/7` `cargo test --test virtual_desktop`). |
 | `#1206` (`#1199`, P-14b, `4cdf868a6c36d824b3e60c78ce07b80ae0071f50`) | `live_verified` | Wave 11 `scripts/cul_cdp_multitab_bench.py`: real Chrome on Windows 11 (`1t=517.41`, `2t=1,140.51`, `4t=4,339.36`, `8t=5,861.32 cmds/sec`, `0` errors, `per_tab_isolation_ok: true`); `unit_verified`: `11/11` pytest. |
+| `#1216` (`#1212`, P-15c, `7adc59e786141dc0a62cea82bc5f62d04c1965e1`) | `docs_verified` | Wave 11 Honesty Ladder docs (merged). |
+| `#1218` (`#1211`, P-15b, `91cf7db47873bccbf88af46813544eb68669565e`) | `live_verified` | Wave 12 real Chrome multi-tab CDP benchmark: `16t=3,579.21`, `32t=3,557.74 cmds/sec`, `0` errors, `per_tab_isolation_ok=true` (merged). |
+| `#1217` (`#1210`, P-15a, PR `OPEN`, head `ebbc8719750ab9bc3ca7d8fddf0a4368b68acca3`, merge SHA pending) | `live_verified` | Wave 12 virtual desktop placement/teardown: `foreground_stolen=false desktop_switched=false teardown_ok=true has_no_activate=true`. |
+| `#1222` (sniper hotfix, `c96ce79476993c1f7672f1c2aa314add13eb0d8e`) | `unit_verified` | Removed `sys.path.insert` from `scripts/cul_cdp_multitab_bench.py` (merged). |
+
+## 7. `/research-plan` Phase 1 CUL+Jev Scout
+
+Phase 1 read-only scouts in `/research-plan` gather and compress multi-tab web research by invoking `scripts/cul_research_scout.py` and piping the captured page payloads through `scripts/cul_jev_parser.py`:
+
+```text
+Phase 1 scout -> scripts/cul_research_scout.py -> scripts/cul_jev_parser.py -> compressed research brief
+```
+
+Wave 14 runs the first real live multi-tab web research + Jev compression dogfood pass.

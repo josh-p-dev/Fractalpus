@@ -6328,7 +6328,7 @@ def cmd_worktree_gc(args: argparse.Namespace) -> int:
         if not callable(gc_fn):
             raise ImportError("scripts/worktree_gc.py (gc_worktrees) is unavailable")
         res = gc_fn(
-            repo_dir=getattr(args, "repo", ".") or ".",
+            repo_root=getattr(args, "repo", ".") or ".",
             worktree_root=getattr(args, "worktree_root", None),
             merged_only=not bool(getattr(args, "all", False)),
             dry_run=bool(getattr(args, "dry_run", False)),

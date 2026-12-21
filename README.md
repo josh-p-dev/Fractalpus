@@ -415,6 +415,10 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 # Public hygiene, secret scanning, schema/version & doc-sync parity gate
 python -B scripts/check_public_hygiene.py
 
+# Incremental CI preflight & elegance check (dogfooded in fast-gate)
+fractalpus ci-local --changed --elegance
+fractalpus elegance --json
+
 # Test suite & local CLI doctor check
 python -B -m pytest -q
 fractalpus doctor --repo .

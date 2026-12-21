@@ -312,12 +312,32 @@ def _write_skip_receipt(
     return len(raw), hashlib.sha256(raw).hexdigest()
 
 
-def _write_meta_and_print(receipt: PortableAstraReceipt, meta_json: Path | None) -> int:
+def _summarize_receipt(receipt: PortableAstraReceipt) -> dict[str, object]:
+    return {
+        "mode": receipt.mode,
+        "model": receipt.model,
+        "effort": receipt.effort,
+        "exit_code": receipt.exit_code,
+        "elapsed_s": receipt.elapsed_s,
+        "session_id": receipt.session_id,
+        "output_bytes": receipt.output_bytes,
+        "skipped": receipt.skipped,
+        "error": receipt.error,
+        "effort_reason": receipt.effort_reason,
+    }
+
+
+def _write_meta_and_print(
+    receipt: PortableAstraReceipt, meta_json: Path | None, *, summary: bool = False
+) -> int:
     payload = asdict(receipt)
     if meta_json is not None:
         meta_json.parent.mkdir(parents=True, exist_ok=True)
         meta_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(payload), flush=True)
+    if summary:
+        print(json.dumps(_summarize_receipt(receipt), separators=(",", ":"), sort_keys=True), flush=True)
+    else:
+        print(json.dumps(payload), flush=True)
     return receipt.exit_code
 
 
@@ -523,6 +543,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
     ap.add_argument("-o", "--output", type=Path, default=None)
     ap.add_argument("--log", type=Path, default=None)
     ap.add_argument("--meta-json", type=Path, default=None)
+    ap.add_argument("--summary", action="store_true", help="Emit compact single-line JSON receipt summary (<2KB).")
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--ephemeral", action="store_true")
     ap.add_argument("--trust-repo-hooks", action="store_true", help="Pass --dangerously-bypass-hook-trust ONLY on already-vetted repos so .codex/hooks.json runs non-interactively")
@@ -639,7 +660,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
             skipped=True,
             effort_reason=effort_reason,
         )
-        return _write_meta_and_print(receipt, args.meta_json)
+        return _write_meta_and_print(receipt, args.meta_json, summary=args.summary)
 
     try:
         codex_exe = discover_codex_exe(args.codex_exe)
@@ -651,7 +672,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
             output_bytes=0, output_sha256=None, log_path=str(args.log) if args.log else None,
             argv=[], error="codex_not_found", effort_reason=effort_reason,
         )
-        return _write_meta_and_print(receipt, args.meta_json)
+        return _write_meta_and_print(receipt, args.meta_json, summary=args.summary)
 
     staged_out: Path | None = None
     if args.output is not None:
@@ -697,7 +718,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
                 output_bytes=0, output_sha256=None, log_path=str(args.log) if args.log else None,
                 argv=cmd, error="codex_not_found",
             )
-            return _write_meta_and_print(receipt, args.meta_json)
+            return _write_meta_and_print(receipt, args.meta_json, summary=args.summary)
         except OSError as exc:
             if args.log is not None:
                 args.log.parent.mkdir(parents=True, exist_ok=True)
@@ -709,7 +730,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
                 output_bytes=0, output_sha256=None, log_path=str(args.log) if args.log else None,
                 argv=cmd, error=f"os_error: {exc}",
             )
-            return _write_meta_and_print(receipt, args.meta_json)
+            return _write_meta_and_print(receipt, args.meta_json, summary=args.summary)
 
         try:
             stdout_b, stderr_b = proc.communicate(input=stdin_bytes, timeout=args.timeout)
@@ -741,7 +762,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
                 output_bytes=0, output_sha256=None, log_path=str(args.log) if args.log else None,
                 argv=cmd, error="timeout",
             )
-            return _write_meta_and_print(receipt, args.meta_json)
+            return _write_meta_and_print(receipt, args.meta_json, summary=args.summary)
         except OSError as exc:
             if args.log is not None:
                 args.log.parent.mkdir(parents=True, exist_ok=True)
@@ -753,7 +774,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
                 output_bytes=0, output_sha256=None, log_path=str(args.log) if args.log else None,
                 argv=cmd, error=f"os_error: {exc}",
             )
-            return _write_meta_and_print(receipt, args.meta_json)
+            return _write_meta_and_print(receipt, args.meta_json, summary=args.summary)
 
         combined = (stdout_b or b"").decode("utf-8", errors="replace") + "\n" + (stderr_b or b"").decode("utf-8", errors="replace")
         if args.log is not None:
@@ -779,7 +800,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
             output_bytes=out_bytes, output_sha256=out_sha, log_path=str(args.log) if args.log else None, argv=cmd,
             effort_reason=effort_reason,
         )
-        return _write_meta_and_print(receipt, args.meta_json)
+        return _write_meta_and_print(receipt, args.meta_json, summary=args.summary)
     finally:
         if staged_out is not None and staged_out.exists():
             try:

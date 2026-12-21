@@ -19,6 +19,11 @@ import sqlite3
 import sys
 from typing import Iterable
 
+try:
+    from scripts.summary_emitter import emit_summary
+except ImportError:
+    from summary_emitter import emit_summary
+
 IGNORED_DIRS: frozenset[str] = frozenset(
     {".git", ".ops", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
 )
@@ -1363,10 +1368,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.summary:
             summary = _summarize_output(output)
-            if args.json:
-                print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
-            else:
-                print(" ".join(f"{k}={v}" for k, v in summary.items()))
+            emit_summary(summary)
         elif args.json:
             print(json.dumps(output, indent=2))
         else:

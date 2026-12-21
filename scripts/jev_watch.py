@@ -16,6 +16,7 @@ import contextlib
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import inspect
 import json
 import os
@@ -27,43 +28,41 @@ import threading
 import time
 from typing import Any, Literal
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-_SCRIPTS_DIR = Path(__file__).resolve().parent
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+def _load_sibling_module(name: str, filename: str | None = None) -> Any:
+    """Load a sibling module from ``scripts/`` without mutating ``sys.path``."""
+    target = Path(__file__).resolve().parent / (filename or f"{name}.py")
+    spec = importlib.util.spec_from_file_location(name, target)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load {name} from {target}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(name, mod)
+    spec.loader.exec_module(mod)
+    return mod
+
 
 try:
     from scripts import jev_adapter
 except ImportError:  # pragma: no cover - script-mode import fallback
-    import jev_adapter  # type: ignore[no-redef]
+    jev_adapter = _load_sibling_module("jev_adapter")  # type: ignore[assignment]
 
 try:
     from scripts import jev_tile_search
 except ImportError:  # pragma: no cover - script-mode import fallback
-    import jev_tile_search  # type: ignore[no-redef]
+    jev_tile_search = _load_sibling_module("jev_tile_search")  # type: ignore[assignment]
 
 try:
     from scripts import config_loader as _config_loader
 except ImportError:  # pragma: no cover - optional in standalone environments
-    _config_loader = None  # type: ignore[assignment]
+    try:
+        _config_loader = _load_sibling_module("config_loader")  # type: ignore[assignment]
+    except Exception:
+        _config_loader = None  # type: ignore[assignment]
 
 try:
     from scripts.summary_emitter import emit_summary as _emit_summary
 except ImportError:
-    try:
-        from summary_emitter import emit_summary as _emit_summary
-    except ImportError:
-        import importlib.util as _importlib_util
-
-        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
-        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
-        if _se_spec is None or _se_spec.loader is None:
-            raise ImportError(f"Unable to load summary_emitter from {_se_path}")
-        _se_mod = _importlib_util.module_from_spec(_se_spec)
-        _se_spec.loader.exec_module(_se_mod)
-        _emit_summary = _se_mod.emit_summary
+    _emit_summary = _load_sibling_module("summary_emitter").emit_summary
 
 WatchOutcome = Literal[
     "match",
@@ -252,7 +251,10 @@ def _make_org_bus_wake_callback(
             try:
                 import org_bus as _org_bus  # type: ignore[import-not-found]
             except ImportError:
-                from scripts import org_bus as _org_bus  # type: ignore[no-redef]
+                try:
+                    from scripts import org_bus as _org_bus  # type: ignore[no-redef]
+                except ImportError:
+                    _org_bus = _load_sibling_module("org_bus")  # type: ignore[assignment]
             message = (
                 f"[jev_watch] watch_id={delivery.watch_id} delivery_id={delivery.delivery_id} "
                 f"outcome={delivery.outcome} transition={delivery.transition} "

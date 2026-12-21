@@ -17,6 +17,24 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    from scripts.summary_emitter import emit_summary
+except ImportError:
+    try:
+        from summary_emitter import emit_summary
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is not None and _se_spec.loader is not None:
+            _se_mod = _importlib_util.module_from_spec(_se_spec)
+            _se_spec.loader.exec_module(_se_mod)
+            emit_summary = _se_mod.emit_summary
+        else:
+            def emit_summary(payload: Any, stream: Any = None) -> None:
+                (stream or sys.stdout).write(json.dumps(payload, separators=(",", ":")) + "\n")
+
 
 def _norm_path(path: str | Path) -> str:
     """Return a case-normalized real path for safe cross-platform comparison."""
@@ -466,6 +484,24 @@ def _format_stale_only(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _build_summary_payload(result: dict[str, Any]) -> dict[str, Any]:
+    skipped = result.get("skipped", [])
+    reclaimable = len(result.get("removed", []))
+    dirty = sum(1 for s in skipped if "dirty" in str(s.get("reason", "")).lower())
+    stale = sum(1 for s in skipped if "dirty" not in str(s.get("reason", "")).lower())
+    clean = reclaimable
+    mode = "DRY-RUN" if result.get("dry_run") else "GC"
+    return {
+        "mode": mode,
+        "ok": bool(result.get("ok", True)),
+        "clean": clean,
+        "stale": stale,
+        "dirty": dirty,
+        "reclaimable": reclaimable,
+        "errors": len(result.get("errors", [])),
+    }
+
+
 def _format_summary(result: dict[str, Any]) -> str:
     skipped = result.get("skipped", [])
     reclaimable = len(result.get("removed", []))
@@ -542,7 +578,9 @@ def main(argv: list[str] | None = None) -> int:
 
     output_result = _filter_stale_only(result) if args.stale_only else result
 
-    if args.json_output:
+    if args.json_output and args.summary:
+        emit_summary(_build_summary_payload(output_result))
+    elif args.json_output:
         print(json.dumps(output_result, indent=2))
     elif args.summary:
         print(_format_summary(output_result))

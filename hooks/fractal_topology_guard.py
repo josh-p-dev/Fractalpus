@@ -3047,13 +3047,16 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
             allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
             allowed_dirs = _resolve_allowed_coordinator_dirs(payload, ws_root)
-            is_l2_sniper = level == "L2" and _resolve_is_sniper(payload, ws_root)
+            is_sniper_ctx, sniper_files = _resolve_sniper_context(payload, ws_root)
+            is_l2_sniper = level == "L2" and is_sniper_ctx
+            is_declared_l1_sniper = level == "L1" and is_sniper_ctx and bool(sniper_files)
 
-            # Shell file-write bypass guard (L0, L1 always; non-sniper L2 in strict mode)
+            # Shell file-write bypass guard (L0 always; L1 scoped to sniper_files if declared sniper; non-sniper L2 in strict mode)
             if level in ("L0", "L1") or (level == "L2" and l2_mode == "strict" and not is_l2_sniper):
+                effective_shell_globs = allowed_globs + sniper_files if is_declared_l1_sniper else allowed_globs
                 bad_write = _detect_shell_file_write_bypass(
                     cmd_text,
-                    allowed_globs,
+                    effective_shell_globs,
                     ws_root,
                     allowed_dirs=allowed_dirs,
                 )
@@ -3085,7 +3088,10 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     and _is_exempt_cos_ops_cmd(cmd_text)
                 )
                 track_unbranched = (
-                    ((level == "L1" and not is_cos_ops and not is_exempt_readonly) or (level == "L2" and not is_l2_sniper and not is_cos_ops))
+                    (
+                        (level == "L1" and not is_declared_l1_sniper and not is_cos_ops and not is_exempt_readonly)
+                        or (level == "L2" and not is_l2_sniper and not is_cos_ops)
+                    )
                     and not is_exempt_bus
                     and not is_child_launch
                 )
@@ -3153,7 +3159,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                         "injectSteps": [{"systemMessage": {"systemMessage": ops_dec["message"]}}],
                         "terminationBehavior": "",
                     }
-            elif level == "L1":
+            elif level == "L1" and not is_declared_l1_sniper:
                 sid = str(
                     payload.get("conversationId")
                     or payload.get("session_id")
@@ -3218,6 +3224,56 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     topo,
                 )
                 return _deny_response(msg, harness)
+
+            if level == "L1":
+                l1_is_sniper, l1_sniper_files = _resolve_sniper_context(payload, ws_root)
+                if l1_is_sniper:
+                    l1_product_targets: list[str] = []
+                    for target in extracted_targets:
+                        if is_allowed_coordinator_path(
+                            target,
+                            allowed_globs,
+                            ws_root,
+                            allowed_dirs=allowed_dirs,
+                        ):
+                            continue
+                        cands = _candidate_paths(target, ws_root)
+                        norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
+                        if norm_target:
+                            l1_product_targets.append(norm_target)
+                    if not l1_product_targets:
+                        return _allow_response(harness)
+                    if l1_sniper_files:
+                        for norm_target in l1_product_targets:
+                            if not _matches_any_glob(norm_target, l1_sniper_files, ws_root):
+                                return _deny_response(
+                                    f"HARD BLOCK: Sniper L1 edit '{norm_target}' is not in declared sniper_files.",
+                                    harness,
+                                )
+
+                        def _track_l1_sniper_edit(st: dict[str, Any]) -> tuple[bool, str | None]:
+                            edited_files = list(st.get("edited_files") or [])
+                            for norm_target in l1_product_targets:
+                                if norm_target not in edited_files:
+                                    edited_files.append(norm_target)
+                            if len(edited_files) > 3:
+                                return False, (
+                                    f"HARD BLOCK: Sniper L1 edit cap exceeded ({len(edited_files)} > 3 files). "
+                                    "Delegate via `fractalpus bus launch-one --level L2`."
+                                )
+                            st["edited_files"] = edited_files
+                            return True, None
+
+                        _, l1_sniper_deny = _modify_l2_state(payload, _track_l1_sniper_edit)
+                        if l1_sniper_deny is not None:
+                            return _deny_response(l1_sniper_deny, harness)
+                        return _allow_response(harness)
+                    for norm_target in l1_product_targets:
+                        if _is_critical_governance_path(norm_target, ws_root):
+                            return _deny_response(
+                                f"HARD BLOCK: Legacy sniper L1 edit denied on critical governance/hook file '{norm_target}'.",
+                                harness,
+                            )
 
             if velocity_tier == "S":
                 card = _resolve_shift_card_dict(payload, ws_root)

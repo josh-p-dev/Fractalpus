@@ -1611,6 +1611,37 @@ def _is_sniper_record(record: Mapping[str, Any]) -> bool:
     return role == "sniper" or mode == "sniper" or "sniper" in slot
 
 
+def _is_chief_of_staff_record(record: Mapping[str, Any]) -> bool:
+    """Return True if a record is explicitly marked with the chief_of_staff role."""
+    return str(record.get("role") or "").strip().lower() == "chief_of_staff"
+
+
+def _has_real_leaf_fanout_or_small_scope(
+    rec: Mapping[str, Any] | None,
+    cur_children: set[str],
+) -> bool:
+    """Return True if a chain terminus shows real atomic subagent fanout or <4-file scope."""
+    if len(cur_children) >= 2:
+        return True
+    if not isinstance(rec, Mapping):
+        return False
+    for key in ("l3_subagents_count", "subagents_spawned", "subagent_spawns"):
+        val = _safe_int(rec.get(key))
+        if val is not None and val >= 1:
+            return True
+    for key in ("files_changed", "changed_files", "owned_files", "sniper_files"):
+        raw = rec.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            if int(raw) < 4:
+                return True
+        elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            if len(raw) < 4:
+                return True
+    return False
+
+
 def _normalize_level(raw: Any) -> str:
     text = str(raw or "").strip().upper()
     if text in {"L0", "L1", "L2", "L3", "L4"}:
@@ -2001,7 +2032,12 @@ def _check_topology_parallelism(
     # 2. HOLLOW_TELEPHONE_CHAIN
     seen_chains: set[tuple[str, ...]] = set()
     for node_id, rec in node_by_id.items():
-        if node_id in retired_node_ids or _is_retired_record(rec) or _is_sniper_record(rec):
+        if (
+            node_id in retired_node_ids
+            or _is_retired_record(rec)
+            or _is_sniper_record(rec)
+            or _is_chief_of_staff_record(rec)
+        ):
             continue
         level = _normalize_level(rec.get("level") or rec.get("tier"))
         if level not in _TOPO_COORDINATOR_TIERS:
@@ -2016,17 +2052,26 @@ def _check_topology_parallelism(
         widths = [1]
         cur_id = next(iter(direct_children))
         visited = {node_id}
+        terminal_rec: Mapping[str, Any] | None = None
+        terminal_children: set[str] = set()
         while cur_id not in visited:
             visited.add(cur_id)
             if cur_id in retired_node_ids:
                 break
             cur_rec = node_by_id.get(cur_id)
-            if cur_rec is None or _is_retired_record(cur_rec) or _is_sniper_record(cur_rec):
+            if (
+                cur_rec is None
+                or _is_retired_record(cur_rec)
+                or _is_sniper_record(cur_rec)
+                or _is_chief_of_staff_record(cur_rec)
+            ):
                 break
             cur_level = _normalize_level(cur_rec.get("level") or cur_rec.get("tier"))
             cur_children = {
                 c for c in children_by_parent.get(cur_id, set()) if c not in retired_node_ids
             }
+            terminal_rec = cur_rec
+            terminal_children = cur_children
             chain_ids.append(cur_id)
             chain_tiers.append(cur_level or "?")
             if len(cur_children) == 1 and cur_level in _TOPO_COORDINATOR_TIERS:
@@ -2035,6 +2080,8 @@ def _check_topology_parallelism(
             else:
                 break
         if len(widths) >= 2:
+            if _has_real_leaf_fanout_or_small_scope(terminal_rec, terminal_children):
+                continue
             key = tuple(chain_ids)
             if key not in seen_chains:
                 seen_chains.add(key)

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-21
+
+Minor release shipping **Wave 28 RSI & Autonomous Capability Discovery** (`#720`, `#721`, `#722`) with `78/78 WIRED_LIVE` (`0 P0 / 0 P1`) Borax parity and `42` top-level CLI commands.
+
+### Added
+- **Wave 28-C (`#722`, `#719`, Epic `#328` / Mega-Epic `#318`):** Added **Autonomous Capability Discovery & Cross-Harness Portability** (`fractalpus/capability_discovery.py`, `fractalpus discover` CLI subcommand, `docs/CROSS_HARNESS_DISCOVERY.md`): safe zero-leakage environment/harness/toolchain probing (`antigravity`, `codex`, `claude-code`, `cursor`, `gemini-cli`, `opencode`), deterministic research-to-primitive gap analyzer, and idempotent cross-harness bridge generation with `--dry-run` and `--check` drift verification (`exit 2` on drift); updated live CLI command count parity (`41 -> 42`).
+
+### Fixed
+- **Wave 28-A (`#720`, `#717`, Epic `#313`):** Fixed `bus watch --manifest` false-positive `INVALID_DONE` mismatches by normalizing `"done"`/`"completed"` case-insensitively, adding non-strict sentinel tolerance for omitted `completed_utc` / sibling `deliverable.md`, and surfacing exact diagnostic failure reasons in `INVALID_DONE(...)` supervisor events while preserving strict fail-closed validation.
+
+### Changed
+- **Wave 28-B (`#721`, `#718`, Epic `#317`):** Extended declared `--sniper` guard exemptions (`sniper: true` + declared `sniper_files`) cleanly to both `L1` and `L2` in `hooks/fractal_topology_guard.py` (exempting declared L1 snipers from L1's 8-shell-command cap, `[L1-EXEC GUARD]`, and declared-file edit blocks while keeping non-sniper L0/L1 and undeclared files strictly locked), and refined `HOLLOW_TELEPHONE_CHAIN` in `scripts/org_vitals.py` to exempt strict-topology single-PR lanes with `>= 2` parallel leaf subagents while preserving detection of true 1x1x1 hollow chains.
+- **Version Bump:** Bumped package and plugin version from `2.0.1` to `2.1.0`.
+
 ## [2.0.1] - 2026-12-21
 
 Patch release shipping **Wave 27 RSI Field-Hardening** (`#713`, `#714`, `#715`).

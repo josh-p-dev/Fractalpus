@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.10.1] - 2026-12-21
+
+Patch release shipping the `#931` hook fix for snake_case `conversation_id` in `hooks/fractal_topology_guard.py` and compact `--summary` CLI ergonomics across Waves 55–61.
+
+### Fixed
+- **Topology Guard Hook (`#931`):** Resolved snake_case `conversation_id` in `hooks/fractal_topology_guard.py` (`#921`).
+
+### Added
+- **Compact `--summary` Ergonomics (Waves 55–61):** Added `--summary` compact output flags across `jev-watch` (`#937`), `jev-gates` (`#935`), `repo-graph` (`#934`), `quick-onboard` (`#933`), `pcp-engine` (`#932`), `org-vitals` (`#923`), `ci-router` (`#924`), `check_public_hygiene` (`#922`), `blind-excerpt` (`#917`), `gh-board` (`#918`), `memory-rollup` (`#914`), `behavioral-crosscheck` (`#915`), `mutation_check` (`#910`), `fact-card` (`#906`), `fast-gate-local` (`#901`), and `rolling-ledger` (`#897`).
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `2.10.0` to `2.10.1`.
+
 ## [2.10.0] - 2026-12-21
 
 Minor release shipping the critical `#875` L3 `invoke_subagent` hook fix and compact `--summary`/`--quiet`/`--only-*` CLI ergonomics across Waves 49–54.

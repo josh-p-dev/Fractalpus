@@ -12,6 +12,7 @@ Implements Epic E / Sub-Issue #181:
 
 from __future__ import annotations
 
+import argparse
 import copy
 from datetime import datetime, timezone
 import fnmatch
@@ -450,6 +451,38 @@ def _scope_matches(
     return False, -1, 0
 
 
+def _match_gear_scope(
+    state: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    slot: str | None = None,
+    epic: str | int | None = None,
+    path: str | None = None,
+) -> tuple[str, str, str, str]:
+    """Return ``(matched_scope, base_gear, min_gear, max_gear)`` for the given target."""
+    matched_scope = "org"
+    base_gear = state["default"]
+    min_gear = state["min_gear"]
+    max_gear = state["max_gear"]
+    best_rank = (-1, -1)
+
+    for scope_key, entry in state["scopes"].items():
+        if not isinstance(entry, dict):
+            continue
+        ok, rank, spec = _scope_matches(scope_key, slot=slot, epic=epic, path=path)
+        if not ok:
+            continue
+        if (rank, spec) > best_rank:
+            best_rank = (rank, spec)
+            matched_scope = normalize_scope(scope_key)
+            if entry.get("gear"):
+                base_gear = validate_gear_name(entry["gear"], cfg=cfg)
+            min_gear = validate_gear_name(entry.get("min_gear", state["min_gear"]), cfg=cfg)
+            max_gear = validate_gear_name(entry.get("max_gear", state["max_gear"]), cfg=cfg)
+
+    return matched_scope, base_gear, min_gear, max_gear
+
+
 def resolve_gear(
     cfg: dict[str, Any] | None = None,
     *,
@@ -471,25 +504,13 @@ def resolve_gear(
     state = get_gear_state(cfg)
     catalog = get_gears_catalog(cfg)
 
-    matched_scope = "org"
-    base_gear = state["default"]
-    min_gear = state["min_gear"]
-    max_gear = state["max_gear"]
-    best_rank = (-1, -1)
-
-    for scope_key, entry in state["scopes"].items():
-        if not isinstance(entry, dict):
-            continue
-        ok, rank, spec = _scope_matches(scope_key, slot=slot, epic=epic, path=path)
-        if not ok:
-            continue
-        if (rank, spec) > best_rank:
-            best_rank = (rank, spec)
-            matched_scope = normalize_scope(scope_key)
-            if entry.get("gear"):
-                base_gear = validate_gear_name(entry["gear"], cfg=cfg)
-            min_gear = validate_gear_name(entry.get("min_gear", state["min_gear"]), cfg=cfg)
-            max_gear = validate_gear_name(entry.get("max_gear", state["max_gear"]), cfg=cfg)
+    matched_scope, base_gear, min_gear, max_gear = _match_gear_scope(
+        state,
+        cfg,
+        slot=slot,
+        epic=epic,
+        path=path,
+    )
 
     clamped = False
     reason = f"scope:{matched_scope}"
@@ -722,3 +743,129 @@ def apply_gear_set(
     if "gears" not in cfg:
         cfg["gears"] = json.loads(json.dumps(DEFAULT_GEARS))
     return receipt
+
+
+def _compute_budget_multiplier(gear_def: dict[str, Any]) -> float:
+    """Derive a deterministic numeric budget multiplier from a gear definition."""
+    ratios = gear_def.get("ratios")
+    if isinstance(ratios, dict) and ratios:
+        numeric_ratios = [
+            float(v)
+            for v in ratios.values()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        ]
+        if numeric_ratios:
+            return round(max(numeric_ratios), 4)
+    max_esc = gear_def.get("max_escalation_pct")
+    if isinstance(max_esc, (int, float)) and not isinstance(max_esc, bool):
+        return round(float(max_esc) / 100.0, 4)
+    return 1.0
+
+
+def explain_gear(
+    cfg: dict[str, Any] | None = None,
+    *,
+    slot: str | None = None,
+    epic: str | int | None = None,
+    path: str | None = None,
+    requested_gear: str | None = None,
+    override: bool = False,
+) -> dict[str, Any]:
+    """Return a deterministic, JSON-serializable explanation of gear resolution."""
+    cfg = cfg or {}
+    state = get_gear_state(cfg)
+    catalog = get_gears_catalog(cfg)
+    _, base_gear, _, _ = _match_gear_scope(
+        state,
+        cfg,
+        slot=slot,
+        epic=epic,
+        path=path,
+    )
+    resolved = resolve_gear(
+        cfg,
+        slot=slot,
+        epic=epic,
+        path=path,
+        requested_gear=requested_gear,
+        override=override,
+    )
+    effective_gear = resolved["gear"]
+    gear_def = catalog[effective_gear]
+
+    return {
+        "inputs": {
+            "slot": slot,
+            "epic": epic,
+            "path": path,
+            "requested_gear": requested_gear,
+            "override": bool(override),
+        },
+        "gear_order": list(get_gear_order(cfg)),
+        "envelope": {
+            "default_gear": state["default"],
+            "min_gear": resolved["min_gear"],
+            "max_gear": resolved["max_gear"],
+            "matched_scope": resolved["scope"],
+            "base_gear": base_gear,
+        },
+        "thresholds": {
+            "shift_up_when": copy.deepcopy(gear_def.get("shift_up_when", {})),
+            "shift_down_when": copy.deepcopy(gear_def.get("shift_down_when", {})),
+            "max_escalation_pct": gear_def.get("max_escalation_pct"),
+            "intelligence_range": list(gear_def.get("intelligence_range", [])),
+        },
+        "current_gear": effective_gear,
+        "gear": effective_gear,
+        "budget_multiplier": _compute_budget_multiplier(gear_def),
+        "clamped": resolved["clamped"],
+        "override": resolved["override"],
+        "reason": resolved["reason"],
+        "rationale": resolved["rationale"],
+        "models": resolved["models"],
+        "dropped_banned": resolved["dropped_banned"],
+        "fallback_reason": resolved["fallback_reason"],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for inspecting or explaining gear resolution."""
+    parser = argparse.ArgumentParser(prog="gear_shifting")
+    parser.add_argument("--explain", action="store_true")
+    parser.add_argument("--config")
+    parser.add_argument("--slot")
+    parser.add_argument("--epic")
+    parser.add_argument("--path")
+    parser.add_argument("--requested-gear")
+    parser.add_argument("--override", action="store_true")
+    args = parser.parse_args(argv)
+
+    cfg: dict[str, Any] = {}
+    if args.config:
+        cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+
+    if args.explain:
+        result = explain_gear(
+            cfg,
+            slot=args.slot,
+            epic=args.epic,
+            path=args.path,
+            requested_gear=args.requested_gear,
+            override=args.override,
+        )
+    else:
+        result = resolve_gear(
+            cfg,
+            slot=args.slot,
+            epic=args.epic,
+            path=args.path,
+            requested_gear=args.requested_gear,
+            override=args.override,
+        )
+
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

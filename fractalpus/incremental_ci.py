@@ -175,6 +175,13 @@ def _is_test_file(rel_path: str) -> bool:
     return rel_path.startswith("tests/") and rel_path.endswith(".py")
 
 
+def _parent_init_path(rel_path: str) -> str | None:
+    parts = rel_path.split("/")
+    if len(parts) <= 1:
+        return None
+    return "/".join(parts[:-1]) + "/__init__.py"
+
+
 def _bfs_reverse(seeds: set[str], reverse_graph: dict[str, set[str]]) -> set[str]:
     visited = set(seeds)
     queue: deque[str] = deque(seeds)
@@ -233,14 +240,42 @@ def select_affected_tests(
             reverse_graph.setdefault(tgt, set()).add(src)
 
     changed_py = [f for f in norm_changed if f.endswith(".py")]
-    affected = _bfs_reverse(set(changed_py), reverse_graph)
+    existing_py: list[str] = []
+    deleted_non_test_py: list[str] = []
+    for f in changed_py:
+        if (repo_root / f).exists():
+            existing_py.append(f)
+        elif not _is_test_file(f):
+            deleted_non_test_py.append(f)
+
+    seed_files: set[str] = set(existing_py)
+    unresolvable_deleted: list[str] = []
+    for f in deleted_non_test_py:
+        parent_init = _parent_init_path(f)
+        if parent_init and parent_init in graph and reverse_graph.get(parent_init):
+            seed_files.add(parent_init)
+        else:
+            unresolvable_deleted.append(f)
+
+    if unresolvable_deleted:
+        return {
+            "changed_files": norm_changed,
+            "selected_tests": all_tests,
+            "fallback_full_suite": True,
+            "rationale": (
+                "Fail-closed fallback triggered by deleted Python module(s) "
+                f"without provable package dependents: {', '.join(unresolvable_deleted)}."
+            ),
+        }
+
+    affected = _bfs_reverse(seed_files, reverse_graph)
 
     selected_tests: set[str] = {f for f in affected if f in all_tests_set}
-    for f in changed_py:
+    for f in existing_py:
         if _is_test_file(f):
             selected_tests.add(f)
 
-    non_test_changed_py = [f for f in changed_py if not _is_test_file(f)]
+    non_test_changed_py = [f for f in seed_files if not _is_test_file(f)]
     for src in non_test_changed_py:
         reachable = _bfs_reverse({src}, reverse_graph)
         reached_tests = {f for f in reachable if f in all_tests_set}

@@ -1792,6 +1792,30 @@ def format_config_overrides(overrides: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _summarize_config(overrides: list[dict[str, Any]], cfg: dict[str, Any]) -> dict[str, Any]:
+    gear_state = cfg.get("gear_state") if isinstance(cfg.get("gear_state"), dict) else {}
+    github = cfg.get("github") if isinstance(cfg.get("github"), dict) else {}
+    models = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
+    layer_prefixes = sorted(
+        {
+            str(item.get("layer", "")).split(":", 1)[0]
+            for item in overrides
+            if item.get("layer")
+        }
+    )
+    return {
+        "gear": str(gear_state.get("active_gear") or gear_state.get("default") or ""),
+        "github_repo": str(github.get("repo", "") or "none"),
+        "l0_model": str(models.get("l0", "")),
+        "l1_model": str(models.get("l1", "")),
+        "l2_model": str(models.get("l2", "")),
+        "l3_model": str(models.get("l3", "")),
+        "layers": ",".join(layer_prefixes) if layer_prefixes else "defaults",
+        "overrides_count": len(overrides),
+        "worker_model": str(models.get("worker", "")),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -1809,7 +1833,26 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Print a compact summary of config keys overridden above defaults.",
     )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit compact single-line summary output.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit compact sorted JSON when used with --summary.",
+    )
     args = parser.parse_args(argv)
+    if args.summary:
+        cfg = load_config(cwd=args.cwd)
+        overrides = collect_config_overrides(cwd=args.cwd)
+        summary = _summarize_config(overrides, cfg)
+        if args.json:
+            print(json.dumps(summary, separators=(",", ":"), sort_keys=True))
+        else:
+            print(" ".join(f"{k}={summary[k]}" for k in sorted(summary)))
+        return 0
     if args.show_overrides:
         overrides = collect_config_overrides(cwd=args.cwd)
         print(format_config_overrides(overrides))

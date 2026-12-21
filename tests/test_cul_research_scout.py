@@ -251,3 +251,98 @@ def test_wait_for_dom_ready_before_capsule_eval():
     eval_exprs = [p["expression"] for m, p in mgr.calls if m == "Runtime.evaluate"]
     assert eval_exprs[-1] == mod._CAPSULE_JS
     assert eval_exprs[:-1] == [mod._DOM_READY_JS] * 4
+
+
+def test_cache_miss_then_hit_and_url_order_normalization(tmp_path: Path):
+    mod = _load_module()
+    cache_dir = tmp_path / "scout_cache"
+    urls_a = ["https://b.example/2", "https://a.example/1"]
+    urls_b = ["https://a.example/1", "https://b.example/2"]
+
+    t1 = mod.MockScoutCDPTransport()
+    r1 = mod.scout_urls(urls_a, mode="mock", cache_dir=cache_dir, mock_transport=t1)
+    assert r1["cache_hit"] is False
+    assert isinstance(r1["cache_key"], str) and len(r1["cache_key"]) == 64
+    assert t1.total_sent > 0
+
+    t2 = mod.MockScoutCDPTransport()
+    r2 = mod.scout_urls(urls_b, mode="mock", cache_dir=cache_dir, mock_transport=t2)
+    assert r2["cache_hit"] is True
+    assert r2["cache_key"] == r1["cache_key"]
+    assert t2.total_sent == 0
+    assert r2["capsules"] == r1["capsules"]
+
+
+def test_cache_different_inputs_different_hash():
+    mod = _load_module()
+    k1 = mod.compute_cache_key(["https://a.example"], mode="mock", timeout_s=15.0, max_concurrency=8)
+    k2 = mod.compute_cache_key(["https://b.example"], mode="mock", timeout_s=15.0, max_concurrency=8)
+    k3 = mod.compute_cache_key(["https://a.example"], mode="live", timeout_s=15.0, max_concurrency=8)
+    k4 = mod.compute_cache_key(["https://a.example"], mode="mock", timeout_s=30.0, max_concurrency=8)
+    k5 = mod.compute_cache_key(["https://a.example"], mode="mock", timeout_s=15.0, max_concurrency=4)
+    assert len({k1, k2, k3, k4, k5}) == 5
+
+
+def test_cache_ttl_expiry(tmp_path: Path):
+    mod = _load_module()
+    cache_dir = tmp_path / "ttl_cache"
+    urls = ["https://ttl.example/page"]
+    key = mod.compute_cache_key(urls, mode="mock", browser_path="", timeout_s=15.0, max_concurrency=8)
+    mod.write_cache(cache_dir, key, {"tool": "cul_research_scout", "capsules": []}, now=1000.0)
+
+    assert mod.read_cache(cache_dir, key, ttl_s=60.0, now=1050.0) is not None
+    assert mod.read_cache(cache_dir, key, ttl_s=60.0, now=1061.0) is None
+    assert mod.read_cache(cache_dir, key, ttl_s=0.0, now=1001.0) is None
+
+
+def test_cache_corrupt_entry_recovery(tmp_path: Path):
+    mod = _load_module()
+    cache_dir = tmp_path / "corrupt_cache"
+    cache_dir.mkdir()
+    urls = ["https://corrupt.example/page"]
+    key = mod.compute_cache_key(urls, mode="mock", browser_path="", timeout_s=15.0, max_concurrency=8)
+    corrupt_file = cache_dir / f"{key}.json"
+    corrupt_file.write_text("{not valid json", encoding="utf-8")
+
+    t = mod.MockScoutCDPTransport()
+    res = mod.scout_urls(urls, mode="mock", cache_dir=cache_dir, mock_transport=t)
+    assert res["cache_hit"] is False
+    assert res["cache_key"] == key
+    assert t.total_sent > 0
+    assert mod.read_cache(cache_dir, key, ttl_s=3600.0) is not None
+
+
+def test_cache_no_cache_bypass(tmp_path: Path):
+    mod = _load_module()
+    cache_dir = tmp_path / "bypass_cache"
+    urls = ["https://bypass.example/page"]
+
+    t1 = mod.MockScoutCDPTransport()
+    r1 = mod.scout_urls(urls, mode="mock", cache_dir=cache_dir, mock_transport=t1)
+    assert r1["cache_hit"] is False
+
+    t2 = mod.MockScoutCDPTransport()
+    r2 = mod.scout_urls(urls, mode="mock", cache_dir=cache_dir, no_cache=True, mock_transport=t2)
+    assert "cache_hit" not in r2
+    assert t2.total_sent > 0
+
+
+def test_cli_cache_flags(tmp_path: Path):
+    mod = _load_module()
+    cache_dir = tmp_path / "cli_cache"
+    out1 = tmp_path / "out1.json"
+    out2 = tmp_path / "out2.json"
+    out3 = tmp_path / "out3.json"
+
+    assert mod.main(["--urls", "https://cli.example", "--mode", "mock", "--cache-dir", str(cache_dir), "--cache-ttl", "120", "--out", str(out1)]) == 0
+    d1 = json.loads(out1.read_text(encoding="utf-8"))
+    assert d1["cache_hit"] is False
+
+    assert mod.main(["--urls", "https://cli.example", "--mode", "mock", "--cache-dir", str(cache_dir), "--cache-ttl", "120", "--out", str(out2)]) == 0
+    d2 = json.loads(out2.read_text(encoding="utf-8"))
+    assert d2["cache_hit"] is True
+    assert d2["cache_key"] == d1["cache_key"]
+
+    assert mod.main(["--urls", "https://cli.example", "--mode", "mock", "--cache-dir", str(cache_dir), "--no-cache", "--out", str(out3)]) == 0
+    d3 = json.loads(out3.read_text(encoding="utf-8"))
+    assert "cache_hit" not in d3

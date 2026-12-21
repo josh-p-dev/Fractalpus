@@ -119,26 +119,34 @@ def _log_error(repo_root: str | None, exc: BaseException) -> None:
         pass
 
 
-def _ensure_scripts_on_path(repo_root: str) -> None:
+def _load_script_module(module_name: str, repo_root: str):
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    try:
+        return __import__(f"scripts.{module_name}", fromlist=[module_name])
+    except ImportError:
+        pass
+    import importlib.util
+
     hook_repo_scripts = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"
     )
     target_repo_scripts = os.path.join(repo_root, "scripts")
-    for candidate in (hook_repo_scripts, target_repo_scripts):
-        if os.path.isdir(candidate) and candidate not in sys.path:
-            sys.path.insert(0, candidate)
+    for scripts_dir in (hook_repo_scripts, target_repo_scripts):
+        candidate = os.path.join(scripts_dir, f"{module_name}.py")
+        if os.path.isfile(candidate):
+            spec = importlib.util.spec_from_file_location(module_name, candidate)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    raise ImportError(f"Could not locate {module_name}.py")
 
 
 def _import_guard_modules(repo_root: str):
-    _ensure_scripts_on_path(repo_root)
-    try:
-        import symbol_guard  # type: ignore[import-not-found]
-    except ImportError:
-        from scripts import symbol_guard  # type: ignore[import-not-found]
-    try:
-        import repo_graph  # type: ignore[import-not-found]
-    except ImportError:
-        from scripts import repo_graph  # type: ignore[import-not-found]
+    symbol_guard = _load_script_module("symbol_guard", repo_root)
+    repo_graph = _load_script_module("repo_graph", repo_root)
     return symbol_guard, repo_graph
 
 

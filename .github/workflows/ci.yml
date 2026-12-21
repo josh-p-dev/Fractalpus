@@ -87,7 +87,7 @@ jobs:
       - name: Run ci-local incremental & elegance preflight (advisory)
         continue-on-error: true
         timeout-minutes: 3
-        run: if git rev-parse --verify --quiet origin/main >/dev/null; then fractalpus ci-local --changed --elegance --baseline origin/main --run-tests --github-summary --json; else fractalpus ci-local --changed --elegance --run-tests --github-summary --json; fi
+        run: if git rev-parse --verify --quiet origin/main >/dev/null; then fractalpus ci-local --changed --elegance --baseline origin/main --run-tests --github-summary --json --output-json "${RUNNER_TEMP:-/tmp}/ci-local-receipt.json"; else fractalpus ci-local --changed --elegance --run-tests --github-summary --json --output-json "${RUNNER_TEMP:-/tmp}/ci-local-receipt.json"; fi
 
       - name: Run selected pytest suite
         env:

@@ -2479,13 +2479,51 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
         return 0
 
     try:
-        if need_force_reinstall:
-            try:
-                pip_ok, pip_detail = _pip_install_from_github(package_spec, force_reinstall=True)
-            except TypeError:
+        from upgrade_lock import UpgradeLockError, acquire_upgrade_lock, cleanup_pip_debris
+    except ImportError:
+        from scripts.upgrade_lock import UpgradeLockError, acquire_upgrade_lock, cleanup_pip_debris
+
+    try:
+        with acquire_upgrade_lock():
+            cleanup_pip_debris()
+            if need_force_reinstall:
+                try:
+                    pip_ok, pip_detail = _pip_install_from_github(package_spec, force_reinstall=True)
+                except TypeError:
+                    pip_ok, pip_detail = _pip_install_from_github(package_spec)
+            else:
                 pip_ok, pip_detail = _pip_install_from_github(package_spec)
+    except UpgradeLockError as exc:
+        if wheel_tmp_dir is not None:
+            wheel_tmp_dir.cleanup()
+        err_msg = str(exc)
+        payload_lock_err: dict[str, Any] = {
+            "repo_dir": str(repo_dir),
+            "from_github": True,
+            "auto_upgrade": auto_upgrade,
+            "dry_run": False,
+            "status": "error",
+            "changed": False,
+            "repo": repo_slug,
+            "ref": ref,
+            "commit_sha": commit_sha,
+            "previous_commit_sha": prev_sha,
+            "previous_version": previous_version,
+            "installed_version": previous_version,
+            "package_spec": package_spec,
+            "wheel_sha256_verified": wheel_sha256_verified,
+            "install_source": install_source,
+            "lockfile_path": str(lock_path),
+            "lockfile_written": False,
+            "pip": {"ok": False, "skipped": True, "detail": err_msg},
+            "doctor": {"ok": False, "skipped": True, "checks": []},
+            "error": err_msg,
+        }
+        if args.json:
+            print(json.dumps(payload_lock_err, indent=2))
         else:
-            pip_ok, pip_detail = _pip_install_from_github(package_spec)
+            print(f"error: {err_msg}", file=sys.stderr)
+        return 1
     finally:
         if wheel_tmp_dir is not None:
             wheel_tmp_dir.cleanup()

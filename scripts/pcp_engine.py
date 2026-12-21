@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -35,10 +36,22 @@ from pathlib import Path
 from typing import Any
 
 _THIS_DIR = Path(__file__).resolve().parent
-if str(_THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(_THIS_DIR))
 
-import config_loader  # noqa: E402
+
+def _load_config_loader() -> Any:
+    if "config_loader" in sys.modules:
+        return sys.modules["config_loader"]
+    cfg_path = _THIS_DIR / "config_loader.py"
+    spec = importlib.util.spec_from_file_location("config_loader", cfg_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load config_loader from {cfg_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["config_loader"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+config_loader = _load_config_loader()
 
 VALID_LEVELS = ("l0", "l1", "l2", "l3", "worker")
 VALID_ROLES: tuple[str, ...] = (

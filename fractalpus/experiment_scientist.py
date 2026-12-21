@@ -11,8 +11,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from fractalpus.anytime_scientist import (
+    AnytimeConfig,
+    AnytimeScientist,
+    BettingEProcess,
+    ScientistCycleReceipt,
+    StoppedEBHController,
+)
 from fractalpus.eval_firewall import SymmetricEProcess
 from fractalpus.evolve_calibration import evaluate_paired_eprocess
+from fractalpus.evolve_engine import (
+    MutationProposal,
+    NegativeResultLedger,
+    PromotionArtifact,
+    ShadowTrialReceipt,
+    promote_winner,
+)
 from fractalpus.rsi.telemetry_miner import SanitizedTraceRecord, TelemetryMiner, TraceBundle
 
 VALID_VERDICTS = frozenset({"PROMOTE", "REJECT", "INCONCLUSIVE"})
@@ -227,6 +241,16 @@ class ExperimentReceipt:
 class ExperimentScientist:
     """Runs pre-registered, paired randomized blind evaluations with anytime-valid e-processes."""
 
+    def __init__(
+        self,
+        anytime_config: AnytimeConfig | None = None,
+        state_dir: Path | str | None = None,
+    ) -> None:
+        self.anytime_config = anytime_config or AnytimeConfig()
+        self.state_dir = Path(state_dir) if state_dir is not None else None
+        self.anytime_scientist = AnytimeScientist(config=self.anytime_config, state_dir=self.state_dir)
+        self.ebh_controller: StoppedEBHController = self.anytime_scientist.ebh
+
     def pre_register(
         self,
         *,
@@ -348,6 +372,86 @@ class ExperimentScientist:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(receipt.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
         return path
+
+    def step_evaluate(
+        self,
+        hypothesis_id: str,
+        observations: Sequence[float],
+        *,
+        ess: float = 100.0,
+        clipping_rate: float = 0.0,
+        proposal: MutationProposal | Mapping[str, Any] | None = None,
+        trial_receipt: ShadowTrialReceipt | None = None,
+        dry_run: bool = True,
+    ) -> ScientistCycleReceipt:
+        """Stream observations through AnytimeScientist with early abort and e-BH FDR control."""
+        return self.anytime_scientist.evaluate_stream(
+            hypothesis_id=hypothesis_id,
+            observations=observations,
+            ess=ess,
+            clipping_rate=clipping_rate,
+            proposal=proposal,
+            trial_receipt=trial_receipt,
+            dry_run=dry_run,
+        )
+
+    def negative_ledger(self, state_dir: Path | str | None = None) -> NegativeResultLedger:
+        """Return a NegativeResultLedger bound to state_dir."""
+        target_dir = Path(state_dir) if state_dir is not None else self.state_dir
+        if target_dir is None:
+            raise ValueError("state_dir must be provided either on ExperimentScientist or negative_ledger()")
+        return NegativeResultLedger(target_dir)
+
+    def record_negative_result(
+        self,
+        proposal_id: str,
+        proposal_digest: str,
+        reasons: Sequence[str],
+        *,
+        state_dir: Path | str | None = None,
+        behavioral_digest: str = "",
+        trial_id: str = "",
+        trial_digest: str = "",
+        metadata: Mapping[str, Any] | None = None,
+        timestamp_utc: str | None = None,
+    ) -> dict[str, Any]:
+        """Record a rejected/failed mutation proposal in NegativeResultLedger."""
+        ledger = self.negative_ledger(state_dir=state_dir)
+        return ledger.record_negative(
+            proposal_id=proposal_id,
+            proposal_digest=proposal_digest,
+            reasons=reasons,
+            behavioral_digest=behavioral_digest,
+            trial_id=trial_id,
+            trial_digest=trial_digest,
+            metadata=metadata,
+            timestamp_utc=timestamp_utc,
+        )
+
+    def promote_winner(
+        self,
+        proposal: MutationProposal | Mapping[str, Any],
+        trial_receipt: ShadowTrialReceipt,
+        *,
+        state_dir: Path | str | None = None,
+        dry_run: bool = False,
+        promotion_id: str | None = None,
+        now_utc: str | None = None,
+        current_wave: int | None = None,
+    ) -> PromotionArtifact:
+        """Promote a winning mutation proposal via evolve_engine.promote_winner."""
+        target_dir = Path(state_dir) if state_dir is not None else self.state_dir
+        if target_dir is None:
+            raise ValueError("state_dir must be provided either on ExperimentScientist or promote_winner()")
+        return promote_winner(
+            target_dir,
+            proposal,
+            trial_receipt,
+            dry_run=dry_run,
+            promotion_id=promotion_id,
+            now_utc=now_utc,
+            current_wave=current_wave,
+        )
 
 
 def _load_benchmark_input(path: Path) -> TraceBundle | list[Any]:

@@ -230,7 +230,7 @@ def test_org_bus_launch_one_happy_path_and_repo_root_project_id(
     assert method == "CreateConversation"
     assert payload["projectId"] == "proj-from-repo-root"
     assert payload["title"] == "L2-QA: Tests"
-    assert payload["model"] == "gemini-helium-high"
+    assert payload["model"] == "gemini-helium-medium"
     assert payload["tags"] == ["l2", "qa"]
     assert payload["prompt"] == [{"text": "/swarm\n# Task\nDo work.\n"}]
     pin_calls = [(m, p) for m, p in calls if m == "UpdateConversation"]
@@ -1279,11 +1279,11 @@ def test_org_bus_l3_routing_and_hard_l4_reject(
     _write_repo_config(repo, {"antigravity_project_id": "proj-l3"})
 
     # Default L3 model routing (works even before Wave 6A updates fractalpus.config.json)
-    assert org_bus.DEFAULT_MODELS_BY_LEVEL["l3"] == "gemini-helium-medium"
+    assert org_bus.DEFAULT_MODELS_BY_LEVEL["l3"] == "gemini-helium-low"
     for raw in ("L3", "l3", "3", "level3", "level-3", "level_3"):
         assert org_bus.normalize_bus_level(raw) == "l3"
-        assert org_bus.resolve_default_model(raw, cwd=repo) == "gemini-helium-medium"
-    assert org_bus.route_model_for_role("L3", "builder", cwd=repo) == "gemini-helium-medium"
+        assert org_bus.resolve_default_model(raw, cwd=repo) == "gemini-helium-low"
+    assert org_bus.route_model_for_role("L3", "builder", cwd=repo) == "gemini-helium-low"
 
     # Respects models.l3 config override and role_overrides
     custom_repo = tmp_path / "custom_repo"
@@ -1377,7 +1377,7 @@ def test_org_bus_launch_one_l3_inheritance_and_l4_reject(
     assert org_bus.main() == 0
     rec = json.loads(capsys.readouterr().out)
     assert rec["pcp_level"] == "L3"
-    assert rec["effective_model_arg"] == "gemini-helium-medium"
+    assert rec["effective_model_arg"] == "gemini-helium-low"
     assert rec.get("no_gh_issue") is None
     card = json.loads((out_dir / "pcp_card.json").read_text(encoding="utf-8"))
     assert card["level"] == "L3"

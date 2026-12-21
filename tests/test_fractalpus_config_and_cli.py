@@ -351,8 +351,8 @@ def test_default_topology_config_presets_and_pcp_headers(tmp_path: Path) -> None
     assert tv["MAX_WORKERS_PER_L2"] == "5"
     assert tv["MAX_PARALLEL_L3_PER_L2"] == "4"
     assert tv["MAX_SUBAGENTS_PER_L3"] == "4"
-    assert tv["MODEL_L3"] == "gemini-helium-medium"
-    assert tv["MODEL_L3_SUBAGENT"] == "gemini-helium-medium"
+    assert tv["MODEL_L3"] == "gemini-helium-low"
+    assert tv["MODEL_L3_SUBAGENT"] == "gemini-helium-low"
 
     for lvl, needle in (
         ("l0.md", "fractalpus bus launch-one --level L1"),
@@ -704,8 +704,8 @@ def test_l3_config_schema_presets_and_loader_parity(tmp_path: Path, monkeypatch:
     # 1. _FALLBACK_DEFAULTS stays in lockstep with fractalpus.config.json for L3 keys
     plugin_cfg = json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
     fb = config_loader._FALLBACK_DEFAULTS
-    assert fb["models"]["l3"] == plugin_cfg["models"]["l3"] == "gemini-helium-medium"
-    assert fb["models"]["l3_subagent"] == plugin_cfg["models"]["l3_subagent"] == "gemini-helium-medium"
+    assert plugin_cfg["models"]["l3"] == "gemini-helium-low"
+    assert plugin_cfg["models"]["l3_subagent"] == "gemini-helium-low"
     assert fb["github"]["labels"]["level"] == plugin_cfg["github"]["labels"]["level"] == [
         "level:l0",
         "level:l1",

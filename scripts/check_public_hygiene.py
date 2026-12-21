@@ -25,7 +25,18 @@ from typing import Any
 try:
     from scripts.summary_emitter import emit_summary as _emit_summary
 except ImportError:
-    from summary_emitter import emit_summary as _emit_summary
+    try:
+        from summary_emitter import emit_summary as _emit_summary
+    except ImportError:
+        import importlib.util as _importlib_util
+
+        _se_path = Path(__file__).resolve().parent / "summary_emitter.py"
+        _se_spec = _importlib_util.spec_from_file_location("summary_emitter", _se_path)
+        if _se_spec is None or _se_spec.loader is None:
+            raise ImportError(f"Unable to load summary_emitter from {_se_path}")
+        _se_mod = _importlib_util.module_from_spec(_se_spec)
+        _se_spec.loader.exec_module(_se_mod)
+        _emit_summary = _se_mod.emit_summary
 
 try:
     import tomllib as _tomllib  # Python 3.11+

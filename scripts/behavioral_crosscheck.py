@@ -948,6 +948,48 @@ def _load_probes_from_args(args: argparse.Namespace) -> list[ProbeSpec]:
     return probes
 
 
+def _build_summary(result: dict[str, Any]) -> dict[str, Any]:
+    cov = result.get("probes_coverage") or {}
+    summary: dict[str, Any] = {
+        "verdict": result.get("verdict"),
+        "merge_order": result.get("merge_order"),
+        "ranking_source": result.get("ranking_source"),
+        "probes_executed": cov.get("executed", 0),
+        "probes_total": cov.get("total", 0),
+        "probes_skipped": cov.get("skipped", 0),
+        "witnesses": len(result.get("witnesses") or []),
+        "env_errors": len(result.get("env_errors") or []),
+        "leaked_worktrees": result.get("leaked_worktrees", 0),
+        "leaked_refs": result.get("leaked_refs", 0),
+    }
+    if result.get("inconclusive_reason"):
+        summary["inconclusive_reason"] = result["inconclusive_reason"]
+    if result.get("ranking_fallback_reason"):
+        summary["ranking_fallback_reason"] = result["ranking_fallback_reason"]
+    return summary
+
+
+def _render_summary(result: dict[str, Any]) -> str:
+    s = _build_summary(result)
+    parts = [
+        f"[behavioral_crosscheck] verdict={s['verdict']}",
+        f"order={s['merge_order']}",
+        f"ranking={s['ranking_source']}",
+        f"probes={s['probes_executed']}/{s['probes_total']}",
+        f"witnesses={s['witnesses']}",
+        f"env_errors={s['env_errors']}",
+    ]
+    if "inconclusive_reason" in s:
+        parts.append(f"inconclusive={s['inconclusive_reason']}")
+    if "ranking_fallback_reason" in s:
+        parts.append(f"fallback={s['ranking_fallback_reason']}")
+    if s["leaked_worktrees"]:
+        parts.append(f"leaked_worktrees={s['leaked_worktrees']}")
+    if s["leaked_refs"]:
+        parts.append(f"leaked_refs={s['leaked_refs']}")
+    return " ".join(parts)
+
+
 def _render_text(result: dict[str, Any]) -> str:
     lines = [
         f"Behavioral crosscheck | verdict={result['verdict']} | order={result['merge_order']}",
@@ -1002,6 +1044,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--advisory", action="store_true", help="Return exit 0 on completed runs")
     parser.add_argument("--json", action="store_true", help="Print structured JSON verdict")
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit compact single-line summary output.",
+    )
     return parser
 
 
@@ -1041,7 +1088,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    if args.json:
+    if args.summary:
+        if args.json:
+            print(
+                json.dumps(
+                    _build_summary(result),
+                    separators=(",", ":"),
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+            )
+        else:
+            print(_render_summary(result))
+    elif args.json:
         print(json.dumps(result, indent=2, allow_nan=False))
     else:
         print(_render_text(result))

@@ -151,7 +151,7 @@ assert reverted.ok and reverted.rolled_back
 
 Cold onboarding initializes a repository with Fractalpus `v2.0` defaults via `scripts/quick_onboard.py` or `quick_onboard(...)`.
 
-- **Hydrogen `eco` defaults**: Configures lightweight, cost-efficient Hydrogen `eco` model tier defaults for rapid cold-start operation.
+- **Helium `eco` defaults**: Configures lightweight, cost-efficient Helium `eco` model tier defaults for rapid cold-start operation.
 - **Airgap mode (`--airgap` / `airgap=True`)**: Skips network-dependent steps so onboarding succeeds in offline or restricted environments.
 
 ### CLI Usage (`scripts/quick_onboard.py`)

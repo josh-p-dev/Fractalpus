@@ -1811,11 +1811,11 @@ def _resolve_is_chief_of_staff(payload: dict[str, Any], ws_root: Path | None) ->
 
 _COS_OPS_CMD_RE = re.compile(
     r"^(?:\$[A-Za-z_][A-Za-z0-9_]*\s*=|"
-    r"(?:set-location|cd|pushd|popd|git|gh|rg|ls|dir|cat|type|head|tail|pwd|whoami|echo|write-output|write-host|"
+    r"(?:set-location|cd|pushd|popd|git|gh|rg|pytest|ls|dir|cat|type|head|tail|pwd|whoami|echo|write-output|write-host|"
     r"select-string|get-content|get-childitem|get-item|test-path|measure-object|"
-    r"fractalpus\s+(?:board|bus|borax|status|version|models|config|metrics|vitals|train|doctor|gear|ship)|"
-    r"(?:python3?|py)\s+(?:-\S+\s+)*(?:-m\s+(?:pytest|scripts\.org_bus|fractalpus(?:\.cli)?\s+(?:board|bus|borax|metrics|status|vitals|train|doctor|gear|ship))|"
-    r"[\"']?(?:[A-Za-z]:[/\\])?[^\"']*?(?:org_bus|org_vitals|borax|board|ci_router)\.py[\"']?))\b)",
+    r"fractalpus\s+(?:board|bus|borax|status|version|models|config|metrics|vitals|train|doctor|gear|ship|release)|"
+    r"(?:python3?|py)\s+(?:-\S+\s+)*(?:-m\s+(?:pytest|scripts\.org_bus|fractalpus(?:\.cli)?\s+(?:board|bus|borax|metrics|status|vitals|train|doctor|gear|ship|release))|"
+    r"[\"']?(?:[A-Za-z]:[/\\])?[^\"']*?(?:org_bus|org_vitals|borax|board|ci_router|release|bump_version|version_bump)\.py[\"']?))\b)",
     re.IGNORECASE,
 )
 
@@ -1825,7 +1825,10 @@ _QUOTED_MSG_ARG_RE = re.compile(
 )
 
 _GIT_PUSH_RE = re.compile(r"\bgit\s+push\b", re.IGNORECASE)
-_GIT_PUSH_ORIGIN_TAG_RE = re.compile(r"\bgit\s+push\s+origin\s+(?:refs/tags/)?v\S+", re.IGNORECASE)
+_GIT_PUSH_ORIGIN_TAG_RE = re.compile(
+    r"\bgit\s+push(?:\s+(?:-u|--set-upstream))?\s+origin\s+(?:(?:refs/tags/)?v\S+|(?:refs/heads/)?(?:release|chore|feat|fix)/\S+)",
+    re.IGNORECASE,
+)
 _GIT_PUSH_FORBIDDEN_RE = re.compile(r"(?:--force|\s-f\b|\b(?:main|master)\b)", re.IGNORECASE)
 
 

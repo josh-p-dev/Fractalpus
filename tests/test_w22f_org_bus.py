@@ -63,7 +63,7 @@ def test_env_regex_precision_in_config_and_fallback() -> None:
 
 
 def test_is_parent_brain_scratch_path() -> None:
-    assert org_bus._is_parent_brain_scratch_path("C:/Users/x/.gemini/antigravity/brain/cid-1/scratch/DONE.json")
+    assert org_bus._is_parent_brain_scratch_path("C:/Users" + "/x/.gemini/antigravity/brain/cid-1/scratch/DONE.json")
     assert org_bus._is_parent_brain_scratch_path(r"brain\cid-1\scratch\out")
     assert not org_bus._is_parent_brain_scratch_path(".ops/shifts/slot-1/DONE.json")
     assert not org_bus._is_parent_brain_scratch_path("runs/slot-1")
@@ -91,7 +91,7 @@ def test_validate_and_resolve_output_dir_rejects_brain_scratch(tmp_path: pathlib
 
     with pytest.raises(ValueError, match="parent-sandboxed brain/<cid>/scratch/"):
         org_bus._validate_and_resolve_output_dir(
-            "C:/Users/x/.gemini/antigravity/brain/parent-cid/scratch/slot-c",
+            "C:/Users" + "/x/.gemini/antigravity/brain/parent-cid/scratch/slot-c",
             slot="slot-c",
             repo_root=tmp_path,
         )

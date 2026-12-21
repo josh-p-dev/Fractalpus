@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Stdlib-only unit tests for org_vitals --format markdown dashboard output."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import org_vitals  # noqa: E402
+
+
+class TestOrgVitalsMarkdownFormat(unittest.TestCase):
+    def test_format_vitals_markdown_clean_no_alarms(self) -> None:
+        report = {
+            "status": "ok",
+            "health_state": "healthy",
+            "alarms": [],
+            "elapsed_ms": 12.5,
+        }
+        md = org_vitals.format_vitals_markdown(report)
+        self.assertIn("## Meta-RSI Vitals", md)
+        self.assertIn("| Status | `OK` |", md)
+        self.assertIn("| Health State | `healthy` |", md)
+        self.assertIn("| Active Alarms | `0` |", md)
+        self.assertIn("| Elapsed | `12.5 ms` |", md)
+        self.assertIn("No active alarms.", md)
+        self.assertNotIn("| Severity | Code | Detail | Remediation |", md)
+
+    def test_format_vitals_markdown_with_alarms_and_hints(self) -> None:
+        report = {
+            "status": "alarm",
+            "health_state": "degraded",
+            "alarms": [
+                {
+                    "code": "HOLLOW_TELEPHONE_CHAIN",
+                    "severity": "alarm",
+                    "detail": "Hollow chain | a->b->c",
+                },
+                {
+                    "code": "CUSTOM_CODE",
+                    "severity": "warning",
+                    "detail": "Custom detail\nline 2",
+                    "remediation": "Run custom fix.",
+                },
+                {
+                    "code": "MYSTERY_CODE",
+                    "severity": "advisory",
+                    "detail": "Unknown issue.",
+                },
+            ],
+        }
+        md = org_vitals.format_vitals_markdown(report)
+        self.assertIn("| Status | `ALARM` |", md)
+        self.assertIn("| Health State | `degraded` |", md)
+        self.assertIn("| Active Alarms | `3` |", md)
+        self.assertIn("| Severity | Code | Detail | Remediation |", md)
+        self.assertIn("Hollow chain \\| a->b->c", md)
+        self.assertIn("launch-sniper", md)
+        self.assertIn("| `WARNING` | `CUSTOM_CODE` | Custom detail line 2 | Run custom fix. |", md)
+        self.assertIn("| `ADVISORY` | `MYSTERY_CODE` | Unknown issue. | - |", md)
+
+    def test_cli_format_markdown_clean_and_alarm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "org_vitals.py"),
+                    "--format",
+                    "markdown",
+                    "--repo-root",
+                    str(root),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("## Meta-RSI Vitals", proc.stdout)
+            self.assertIn("| Status |", proc.stdout)
+            self.assertIn("| Active Alarms |", proc.stdout)
+
+            # Construct a minimal 1->1->1 hollow telephone chain to trigger an alarm.
+            shifts = root / ".ops" / "shifts"
+            (shifts / "l0").mkdir(parents=True)
+            (shifts / "l1").mkdir(parents=True)
+            (shifts / "l2").mkdir(parents=True)
+            (shifts / "l0" / "shift.json").write_text(
+                json.dumps(
+                    {
+                        "conversation_id": "cid-l0",
+                        "level": "L0",
+                        "slot": "l0",
+                        "child_cids": ["cid-l1"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (shifts / "l1" / "shift.json").write_text(
+                json.dumps(
+                    {
+                        "conversation_id": "cid-l1",
+                        "parent_cid": "cid-l0",
+                        "level": "L1",
+                        "slot": "l1",
+                        "child_cids": ["cid-l2"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (shifts / "l2" / "shift.json").write_text(
+                json.dumps(
+                    {
+                        "conversation_id": "cid-l2",
+                        "parent_cid": "cid-l1",
+                        "level": "L2",
+                        "slot": "l2",
+                        "child_cids": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            proc_alarm = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "org_vitals.py"),
+                    "--format",
+                    "markdown",
+                    "--repo-root",
+                    str(root),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_alarm.returncode, 0, msg=proc_alarm.stderr)
+            self.assertIn("| Status | `ALARM` |", proc_alarm.stdout)
+            self.assertIn("| Severity | Code | Detail | Remediation |", proc_alarm.stdout)
+            self.assertIn("HOLLOW_TELEPHONE_CHAIN", proc_alarm.stdout)
+            self.assertIn("launch-sniper", proc_alarm.stdout)
+
+    def test_cli_default_and_json_backwards_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_json = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "org_vitals.py"),
+                    "--json",
+                    "--repo-root",
+                    tmp,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_json.returncode, 0, msg=proc_json.stderr)
+            payload = json.loads(proc_json.stdout)
+            self.assertIn("status", payload)
+            self.assertIn("alarms", payload)
+
+
+if __name__ == "__main__":
+    unittest.main()

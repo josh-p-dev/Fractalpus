@@ -360,11 +360,11 @@ def test_level_registry_parity_live_and_drift_detection(tmp_path: Path) -> None:
 def test_v140_version_and_docs_sync_consistency() -> None:
     plugin = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
     meta = _parse_pyproject_metadata(REPO_ROOT / "pyproject.toml")
-    assert plugin["version"] == "1.11.0"
-    assert meta["version"] == "1.11.0"
+    assert plugin["version"] == "1.12.0"
+    assert meta["version"] == "1.12.0"
 
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "## [1.11.0]" in changelog
+    assert "## [1.12.0]" in changelog
     assert "## [1.9.0]" in changelog
     assert "## [1.8.0]" in changelog
     assert "## [1.7.0]" in changelog
@@ -378,7 +378,7 @@ def test_v140_version_and_docs_sync_consistency() -> None:
 
     for rel_doc in ("README.md", "llms.txt"):
         text = (REPO_ROOT / rel_doc).read_text(encoding="utf-8")
-        assert "1.11.0" in text, f"{rel_doc} missing 1.11.0"
+        assert "1.12.0" in text, f"{rel_doc} missing 1.12.0"
         assert "level:L3" in text, f"{rel_doc} missing level:L3"
         assert "--l3" in text and "--l3-subagent" in text, f"{rel_doc} missing --l3/--l3-subagent"
         assert "--tree" in text, f"{rel_doc} missing --tree"

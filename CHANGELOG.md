@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-20
+
+Minor release shipping Wave 21-A/B/C/D/E and Wave 22-A/B/C/D/V1/V2/V3/S/R/F with `65/65 WIRED_LIVE` and `0 P0 / 0 P1` Borax parity.
+
+### Added
+- **Wave 21-A (`a0060eb`, `#577`, `#592`):** Causal Agent Replay & Counterfactual Off-Policy RSI.
+- **Wave 21-B (`9d480f2`, `#578`, `#593`):** Proof-carrying verifier and proof-gated capsules.
+- **Wave 21-C (`9c19fee`, `#579`, `#586`, `#588`, `#361`, `#596`):** AZR self-play autocurriculum with ZPD ratchet.
+- **Wave 21-D (`5bb9464`, `#580`, `#594`):** Stigmergic Zero-Token Workflow Compiler.
+- **Wave 21-E (`9ccc898`, `#597`, `#628`):** Wire all 54 CLI/config/docs/skill surfaces live.
+- **Wave 22-A (`a7e4d3a`, `#598`, `#630`):** Wake-Sleep `LibraryCompressor` + ShinkaEvolve `HierarchicalCEGISSynthesizer`.
+- **Wave 22-B (`dfc8a1a`, `#599`, `#624`):** `AnytimeScientist` sequential e-process, MEL-OPE CS, se-BH FDR & closed-loop falsification.
+- **Wave 22-C (`ae1f148`, `#600`, `#626`):** `StigmergicBusBridge` — live `org_bus` routing, F-gate zero-token FSM & Pareto economics.
+- **Wave 22-D (`acce2eb`, `#629`):** `CoevolutionForge` — Dual-Population Solver & Adversarial Verifier Co-Evolution.
+- **Wave 22-V1 (`1950108`, `#625`):** Local fast-gate mirror and deflaked WAL stress test.
+- **Wave 22-V2 (`f48c51d`, `#603`, `#631`):** Zero-token train autopilot, CI diagnosis sniper, and speculative stack.
+- **Wave 22-V3 (`d77aea0`, `#632`):** Adaptive Tier-S/M/L topology guard, parallel async bus RPC & turn/token shift watchdog.
+- **Wave 22-S (`f7b9df1`, `#618`, `#633`):** Day-1 Zero-Trust OSS Security Shield & Contributor Pack.
+- **Wave 22-R (`6c574b9`, `#622`, `#636`):** Native GitHub roadmapping CLI in `fractalpus board`.
+- **Wave 22-F (`d32345a`, `#621`, `#647`):** Field-Test P0/P1 Ergonomics, Jev Extractor, Doctor Parity & Multi-Manifest Bus DX.
+
+### Fixed
+- **Markdown Integrity Guard (`21574dc`, `#638`):** Removed stray README fence restoring SVGs and added markdown integrity guard.
+- **Borax Wiring Audit (`9016d85`, `#637`):** Traced `_dispatch_script_main` and `import_module` in wiring audit.
+- **CI Ratchet (`af7bb9a`, `#627`):** Used monotone `WIRED_LIVE >= 50` ratchet in `test_borax_stub_audit_isolated`.
+
+### Honesty Ladder (`v1.12.0`)
+- `65/65 WIRED_LIVE` with `0 P0 / 0 P1` Borax parity across Wave 21-A/B/C/D/E and Wave 22-A/B/C/D/V1/V2/V3/S/R/F.
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `1.11.0` to `1.12.0`.
+
 ## [1.11.0] - 2026-12-20
 
 Minor release ("The Adaptive Organism") shipping Wave 20 adaptive topology routing, AST EVOLVE-BLOCK shadow RSI, CEGIS/SyGuS invention synthesis, and 6-hour stall upstream immunity with zero shelfware.

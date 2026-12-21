@@ -37,6 +37,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+def _load_train_autopilot():
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    return importlib.import_module("fractalpus.train_autopilot")
+
 # High-risk security and orchestration paths requiring adversarial review under --risk-gate.
 HIGH_RISK_EXACT_FILES: frozenset[str] = frozenset({
     "scripts/fractalpus_cli.py",
@@ -3153,6 +3159,26 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--crosscheck-cmd", default=None, help="Optional probe command override for behavioral crosscheck.")
     run_p.add_argument("--astra-audit", action="store_true", default=False, help="Run post-test/crosscheck System-2 Astra audit pass.")
     run_p.add_argument("--astra-policy", choices=("gate", "warn", "off"), default=None, help="Policy for System-2 Astra audit (default: gear-dependent).")
+    p_auto = sub.add_parser("autopilot", help="Run PR autopilot state machine.")
+    p_auto.add_argument("--repo", default=None, help="GitHub repository (owner/name).")
+    p_auto.add_argument("--pr", type=int, action="append", dest="prs", help="Explicit PR number(s) to evaluate.")
+    p_auto.add_argument("--branch-prefix", default=None, help="Filter open PRs by head branch prefix.")
+    p_auto.add_argument("--interval", type=float, default=15.0, help="Polling interval in seconds (default: 15.0).")
+    p_auto.add_argument("--max-cycles", type=int, default=None, help="Maximum polling cycles before exiting.")
+    p_auto.add_argument("--once", action="store_true", help="Run a single evaluation cycle and exit.")
+    p_auto.add_argument("--execute", action="store_true", help="Execute live merges (default is dry-run).")
+    p_auto.add_argument("--require-receipt", action="append", dest="receipts", help="Required receipt name(s) in PR body/metadata.")
+
+    p_diag = sub.add_parser("diagnose-pr", help="Diagnose failed CI checks on a PR.")
+    p_diag.add_argument("--pr", type=int, required=True, help="PR number to diagnose.")
+    p_diag.add_argument("--repo", default=None, help="GitHub repository (owner/name).")
+    p_diag.add_argument("--output-dir", default=None, help="Directory to write diagnosis.json and sniper_brief.md.")
+
+    p_stack = sub.add_parser("speculative-stack", help="Build speculative integration ref.")
+    p_stack.add_argument("--base-ref", required=True, help="Base git ref (e.g. origin/main).")
+    p_stack.add_argument("--branch", action="append", required=True, dest="branches", help="Branch(es) to stack speculatively.")
+    p_stack.add_argument("--target-ref", default="refs/heads/speculative/next", help="Target ref to update on success.")
+    p_stack.add_argument("--repo-dir", default=".", help="Git repository directory (default: .).")
     return parser
 
 
@@ -3190,6 +3216,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run:
             return 0
         return 0 if receipt["status"] == "pass" else 1
+
+    if args.command == "autopilot":
+        ta = _load_train_autopilot()
+        engine = ta.AutopilotEngine(
+            repo=args.repo,
+            pr_numbers=args.prs,
+            branch_prefix=args.branch_prefix,
+            required_receipts=args.receipts,
+            dry_run=not args.execute,
+            interval=args.interval,
+            max_cycles=args.max_cycles,
+        )
+        events = engine.run(once=args.once)
+        print(json.dumps(events, indent=2), flush=True)
+        return 0
+
+    if args.command == "diagnose-pr":
+        ta = _load_train_autopilot()
+        diag = ta.diagnose_failed_pr(args.pr, repo=args.repo, output_dir=args.output_dir)
+        print(json.dumps(diag, indent=2), flush=True)
+        return 0
+
+    if args.command == "speculative-stack":
+        ta = _load_train_autopilot()
+        res = ta.build_speculative_stack(
+            args.base_ref,
+            args.branches,
+            target_ref=args.target_ref,
+            repo_dir=args.repo_dir,
+        )
+        print(json.dumps(res, indent=2), flush=True)
+        return 0 if res.get("ok") else 1
 
     return 2
 

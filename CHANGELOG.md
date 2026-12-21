@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-21
+
+Minor release shipping **Wave 32 RSI** (`#748`, `#749`, `#750`).
+
+### Added
+- **Wave 32-A (`#748`, `#747`):** Exposed `fractalpus vitals` enhancements for live organizational vitals reporting.
+- **Wave 32-B (`#749`, `#745`):** Added `assert_no_owned_glob_overlaps` guard to prevent disjoint ownership collisions.
+- **Wave 32-C (`#750`, `#746`):** Added `ci-local --github-summary` to emit Markdown step summaries to `GITHUB_STEP_SUMMARY`.
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `2.4.0` to `2.5.0`.
+
 ## [2.4.0] - 2026-12-21
 
 Minor release shipping **Wave 31 RSI** (`#741`, `#742`, `#743`).

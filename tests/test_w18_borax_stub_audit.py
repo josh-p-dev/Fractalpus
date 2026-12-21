@@ -159,6 +159,29 @@ class TestDeadShelfwareEngine:
         entries = {e.path: e for e in report.wiring_scorecard}
         assert entries["fractalpus/orphan.py"].status == "DEAD_SHELFWARE"
 
+    def test_import_fractalpus_module_traced(self, tmp_path: Path) -> None:
+        _write(tmp_path, "fractalpus/__init__.py", "")
+        _write(tmp_path, "fractalpus/dyn_mod.py", "def main() -> int:\n    return 0\n")
+        _write(tmp_path, "fractalpus/unused_mod.py", "X = 1\n")
+        _write(
+            tmp_path,
+            "scripts/fractalpus_cli.py",
+            (
+                "def run(name: str) -> None:\n"
+                "    _import_fractalpus_module('dyn_mod').main()\n"
+                "    _import_fractalpus_module(name)\n"
+                "    _import_fractalpus_module('.relative')\n"
+            ),
+        )
+
+        report = run_borax_stub_audit(tmp_path)
+        alarms = _alarms_by_class(report, "DEAD_SHELFWARE_ENGINE")
+        assert not any("dyn_mod.py" in a.path for a in alarms)
+        assert any("unused_mod.py" in a.path for a in alarms)
+        entries = {e.path: e for e in report.wiring_scorecard}
+        assert entries["fractalpus/dyn_mod.py"].status == "WIRED_LIVE"
+        assert entries["fractalpus/unused_mod.py"].status == "DEAD_SHELFWARE"
+
 
 # ---------------------------------------------------------------------------
 # 2. STUB_HANDLER_IN_PROD

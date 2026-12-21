@@ -36,7 +36,18 @@ from typing import Any
 try:
     from _sibling_loader import load_sibling_module, try_load_sibling_module
 except ImportError:
-    from ._sibling_loader import load_sibling_module, try_load_sibling_module
+    if __package__:
+        from ._sibling_loader import load_sibling_module, try_load_sibling_module
+    else:
+        import importlib.util as _ilu
+
+        _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+        _sl_spec = _ilu.spec_from_file_location("_sibling_loader", _sl_path)
+        assert _sl_spec is not None and _sl_spec.loader is not None
+        _sl_mod = _ilu.module_from_spec(_sl_spec)
+        _sl_spec.loader.exec_module(_sl_mod)
+        load_sibling_module = _sl_mod.load_sibling_module
+        try_load_sibling_module = _sl_mod.try_load_sibling_module
 
 ci_router = load_sibling_module("ci_router")
 graveyard_graph = try_load_sibling_module("graveyard_graph")

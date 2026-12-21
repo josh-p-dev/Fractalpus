@@ -176,6 +176,9 @@ def run_fast_gate(
     base_ref: str = "origin/main",
     dry_run: bool = False,
     force_all: bool = False,
+    *,
+    elegance: bool = False,
+    elegance_strict: bool = False,
 ) -> dict[str, Any]:
     """Run (or dry-run) the local Fast gate sequence and return a structured receipt."""
     workflow_meta = parse_ci_workflow(repo_root / ".github" / "workflows" / "ci.yml")
@@ -218,8 +221,51 @@ def run_fast_gate(
             }
         )
 
+    elegance_summary: dict[str, Any] | None = None
+    if elegance or elegance_strict:
+        cmd = [sys.executable, "-m", "fractalpus.elegance_gate"]
+        if elegance_strict:
+            cmd.append("--strict")
+        if dry_run:
+            step_results.append(
+                {
+                    "name": "elegance_gate",
+                    "command": cmd,
+                    "exit_code": 0,
+                    "duration_seconds": 0.0,
+                    "dry_run": True,
+                }
+            )
+        else:
+            from fractalpus.elegance_gate import audit_changed_elegance
+
+            t0 = time.monotonic()
+            audit = audit_changed_elegance(repo_root, strict=elegance_strict)
+            elapsed = round(time.monotonic() - t0, 3)
+            ok = bool(audit.get("ok", True))
+            exit_code = 0 if ok else 1
+            if not ok:
+                all_passed = False
+            elegance_summary = {
+                "elegance_score": audit.get("elegance_score", 100),
+                "p1_count": audit.get("p1_count", 0),
+                "p2_count": audit.get("p2_count", 0),
+                "files_checked": len(audit.get("files", [])),
+                "strict": elegance_strict,
+                "ok": ok,
+            }
+            step_results.append(
+                {
+                    "name": "elegance_gate",
+                    "command": cmd,
+                    "exit_code": exit_code,
+                    "duration_seconds": elapsed,
+                    "dry_run": False,
+                }
+            )
+
     total_duration = round(time.monotonic() - total_start, 3)
-    return {
+    receipt: dict[str, Any] = {
         "repo_root": str(repo_root),
         "base_ref": resolved_base,
         "workflow": workflow_meta,
@@ -232,6 +278,9 @@ def run_fast_gate(
         "total_duration_seconds": total_duration,
         "steps": step_results,
     }
+    if elegance_summary is not None:
+        receipt["elegance"] = elegance_summary
+    return receipt
 
 
 def _format_human_summary(receipt: dict[str, Any]) -> str:
@@ -246,6 +295,14 @@ def _format_human_summary(receipt: dict[str, Any]) -> str:
         cmd_str = " ".join(step["command"])
         lines.append(
             f"  - {step['name']}: exit={step['exit_code']} ({step['duration_seconds']:.3f}s) | {cmd_str}"
+        )
+    if "elegance" in receipt:
+        el = receipt["elegance"]
+        mode = "strict" if el.get("strict") else "warn"
+        status = "OK" if el.get("ok") else "FAIL"
+        lines.append(
+            f"Elegance ({mode}): {status} | score={el.get('elegance_score')} | "
+            f"files={el.get('files_checked')} | p1={el.get('p1_count')} | p2={el.get('p2_count')}"
         )
     lines.append(f"Total duration: {receipt['total_duration_seconds']:.3f}s")
     return "\n".join(lines)
@@ -283,6 +340,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Print selected tests and commands without running.")
     parser.add_argument("--all", action="store_true", help="Force full tests suite.")
     parser.add_argument("--changed", action="store_true", help="Select affected tests via incremental AST import graph.")
+    parser.add_argument("--elegance", action="store_true", help="Run AST elegance audit on changed Python files (warning-only).")
+    parser.add_argument("--elegance-strict", action="store_true", help="Run AST elegance audit and fail the gate on P1 findings.")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON receipt.")
     args = parser.parse_args(argv)
 
@@ -316,6 +375,8 @@ def main(argv: list[str] | None = None) -> int:
         base_ref=args.base,
         dry_run=args.dry_run,
         force_all=args.all,
+        elegance=args.elegance,
+        elegance_strict=args.elegance_strict,
     )
     if args.json:
         print(json.dumps(receipt, indent=2))

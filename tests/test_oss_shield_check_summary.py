@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
 import subprocess
 import sys
+
+from scripts._sibling_loader import load_sibling_module
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCRIPT_PATH = _REPO_ROOT / "scripts" / "oss_shield_check.py"
 
 
 def _load_module():
-    spec = importlib.util.spec_from_file_location("oss_shield_check_test_mod", _SCRIPT_PATH)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return load_sibling_module(
+        "oss_shield_check",
+        base_dir=_SCRIPT_PATH.parent,
+        cache_name="oss_shield_check_test_mod",
+    )
 
 
 oss_shield_check = _load_module()

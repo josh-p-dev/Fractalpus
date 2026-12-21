@@ -2,22 +2,15 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
-import sys
 
 import pytest
 
+from scripts._sibling_loader import load_sibling_module
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_SCRIPT_PATH = _REPO_ROOT / "scripts" / "borax_stub_audit.py"
-if str(_REPO_ROOT / "scripts") not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT / "scripts"))
-_spec = importlib.util.spec_from_file_location("borax_stub_audit", _SCRIPT_PATH)
-assert _spec is not None and _spec.loader is not None
-borax_stub_audit = importlib.util.module_from_spec(_spec)
-sys.modules["borax_stub_audit"] = borax_stub_audit
-_spec.loader.exec_module(borax_stub_audit)
+borax_stub_audit = load_sibling_module("borax_stub_audit", base_dir=_REPO_ROOT / "scripts")
 
 
 def _make_clean_repo(root: Path) -> Path:

@@ -1,22 +1,18 @@
 """Standalone unit tests for the --summary compact output flag on scripts/gh_board.py."""
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
 
 import pytest
 
+from scripts._sibling_loader import load_sibling_module
 
 SCRIPT_PATH = Path(__file__).resolve().parent.parent / "scripts" / "gh_board.py"
 
 
 def _load_gh_board():
-    spec = importlib.util.spec_from_file_location("gh_board_under_test", SCRIPT_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_sibling_module("gh_board", base_dir=SCRIPT_PATH.parent, cache_name="gh_board_under_test")
 
 
 def _sample_board_issues() -> list[dict]:

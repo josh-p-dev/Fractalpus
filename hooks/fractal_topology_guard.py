@@ -1826,7 +1826,7 @@ _QUOTED_MSG_ARG_RE = re.compile(
 
 _GIT_PUSH_RE = re.compile(r"\bgit\s+push\b", re.IGNORECASE)
 _GIT_PUSH_ORIGIN_TAG_RE = re.compile(
-    r"\bgit\s+push(?:\s+(?:-u|--set-upstream))?\s+origin\s+(?:(?:refs/tags/)?v\S+|(?:refs/heads/)?(?:release|chore|feat|fix)/\S+)",
+    r"\bgit\s+push(?:\s+(?:-u|--set-upstream))?\s+origin\s+(?:(?:refs/tags/)?v\S+|(?:refs/heads/)?(?:release/\S+|chore/release-\S+))",
     re.IGNORECASE,
 )
 _GIT_PUSH_FORBIDDEN_RE = re.compile(r"(?:--force|\s-f\b|\b(?:main|master)\b)", re.IGNORECASE)

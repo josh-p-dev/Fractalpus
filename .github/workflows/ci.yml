@@ -98,6 +98,63 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Append ci-local receipt summary to GITHUB_STEP_SUMMARY
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+          if not summary_path:
+              raise SystemExit(0)
+
+          receipt_path = Path(os.environ.get("RUNNER_TEMP") or "/tmp") / "ci-local-receipt.json"
+          if not receipt_path.is_file():
+              raise SystemExit(0)
+
+          try:
+              data = json.loads(receipt_path.read_text(encoding="utf-8"))
+          except Exception:
+              raise SystemExit(0)
+
+          if not isinstance(data, dict):
+              raise SystemExit(0)
+
+          summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+
+          def pick(*keys, default="-"):
+              for source in (data, summary):
+                  for key in keys:
+                      if key in source and source[key] is not None:
+                          return source[key]
+              return default
+
+          passed = pick("passed", "pass_count", "ok_count")
+          failed = pick("failed", "fail_count", "error_count")
+          skipped = pick("skipped", "skip_count")
+          duration = pick("duration_s", "elapsed_s", "runtime_s")
+          timing_delta = pick("timing_delta_s", "delta_s")
+          status = pick("status", "verdict")
+
+          lines = [
+              "### ci-local receipt summary",
+              "",
+              "| Metric | Value |",
+              "| --- | --- |",
+              f"| Status | `{status}` |",
+              f"| Passed | `{passed}` |",
+              f"| Failed | `{failed}` |",
+              f"| Skipped | `{skipped}` |",
+              f"| Duration (s) | `{duration}` |",
+              f"| Timing delta (s) | `{timing_delta}` |",
+              "",
+          ]
+          with open(summary_path, "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines))
+          PY
+
       - name: Run selected pytest suite
         env:
           PYTEST_TARGETS: ${{ needs.classify-risk.outputs.pytest_targets }}

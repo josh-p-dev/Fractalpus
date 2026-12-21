@@ -104,7 +104,7 @@ node docs/cul/check.mjs --self-test
 node docs/cul/replay-tests/run_replay_tests.mjs
 ```
 
-## 6. `[MEGA-EPIC P]` (`#1093`) Waves 1–12 Docs & Receipts
+## 6. `[MEGA-EPIC P]` (`#1093`) Waves 1–13 Docs & Receipts
 
 Index of architecture docs and verification receipts produced under `[MEGA-EPIC P]` (`#1093`). Per the **Honesty Ladder**, each artifact is categorized strictly by its evidence level (`measured`, `unit_verified`, `live_verified`, or `blocked` / pending live checks):
 
@@ -139,6 +139,8 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 | `crates/fractalpus-cul/src/platform/virtual_desktop.rs` (Wave 11 P-14a) | `#1198` / [PR `#1202`](https://github.com/josh-p-dev/Fractalpus/pull/1202) (`4e0d8434f7b431d9031eac0695300c3bf47f271d`) | `virtual_desktop.rs` placement/teardown helper + tests (Wave 11 P-14a) | `unit_verified`: `7/7` `cargo test --test virtual_desktop` |
 | `scripts/cul_cdp_multitab_bench.py` (Wave 11 P-14b) | `#1199` / [PR `#1206`](https://github.com/josh-p-dev/Fractalpus/pull/1206) (`4cdf868a6c36d824b3e60c78ce07b80ae0071f50`) | Multi-tab CDP benchmark harness unit tests (Wave 11 P-14b) | `unit_verified`: `11/11` pytest |
 | `scripts/cul_cdp_multitab_bench.py` (sniper hotfix) | [PR `#1222`](https://github.com/josh-p-dev/Fractalpus/pull/1222) (`c96ce79476993c1f7672f1c2aa314add13eb0d8e`) | Sniper hotfix removing `sys.path.insert` from `scripts/cul_cdp_multitab_bench.py` | `unit_verified` / merged |
+| `scripts/cul_research_scout.py` (Wave 13 P-16a) | `#1223` / [PR `#1232`](https://github.com/josh-p-dev/Fractalpus/pull/1232) (`4220c65fa08d469f7ca2a169c6016cca88187c0f`) | Parallel multi-tab CDP web research scout (Wave 13 P-16a) | `unit_verified`: `6 passed` |
+| `scripts/cul_jev_parser.py` (Wave 13 P-16b) | `#1224` / [PR `#1233`](https://github.com/josh-p-dev/Fractalpus/pull/1233) (`aba84cba749b4c207c4462aab2812ca707e7a363`) | Jev System-1 semantic parser & evidence filter (Wave 13 P-16b) | `unit_verified`: `5 passed` |
 
 ### `live_verified` (Real OS Desktop / Live GUI Windows)
 
@@ -152,13 +154,14 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 | Visible `SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE` multi-HWND | `#1191` / [PR `#1197`](https://github.com/josh-p-dev/Fractalpus/pull/1197) (`8e78fdfb`) | Visible `SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE` multi-HWND (Wave 10 P-13a) | `4w=4,277 Hz` (`p50=460 us`, `drops=0`, `cursor_stolen=False`, `foreground_stolen=False`, `fg_stolen_by_self=False`); `8w=5,585 Hz` (`p50=720.90 us`, `drops=0`, `foreground_stolen=False`, `fg_stolen_by_self=False`; 1-px host cursor jitter) |
 | `scripts/cul_cdp_multitab_bench.py` (Wave 11 P-14b) | `#1199` / [PR `#1206`](https://github.com/josh-p-dev/Fractalpus/pull/1206) (`4cdf868a6c36d824b3e60c78ce07b80ae0071f50`) | Real Chrome on Windows 11 multi-tab CDP benchmark (Wave 11 P-14b) | `1t=517.41`, `2t=1,140.51`, `4t=4,339.36`, `8t=5,861.32 cmds/sec`, `0` errors, `per_tab_isolation_ok: true` |
 | `scripts/cul_cdp_multitab_bench.py` (Wave 12 P-15b) | `#1211` / [PR `#1218`](https://github.com/josh-p-dev/Fractalpus/pull/1218) (`91cf7db47873bccbf88af46813544eb68669565e`) | Real Chrome on Windows 11 16-tab / 32-tab CDP benchmark (Wave 12 P-15b) | `live_verified`: `16t=3,579.21`, `32t=3,557.74 cmds/sec`, `0` errors, `per_tab_isolation_ok=true` |
-| Virtual desktop placement/teardown (Wave 12 P-15a) | `#1210` / [PR `#1217`](https://github.com/josh-p-dev/Fractalpus/pull/1217) (`OPEN`, head `ebbc8719750ab9bc3ca7d8fddf0a4368b68acca3`, merge SHA pending) | Live virtual desktop placement and teardown check (Wave 12 P-15a) | `live_verified`: `foreground_stolen=false desktop_switched=false teardown_ok=true has_no_activate=true` |
+| Virtual desktop placement/teardown (Wave 12 P-15a) | `#1210` / [PR `#1217`](https://github.com/josh-p-dev/Fractalpus/pull/1217) (**MERGED** `52f540ba0c2f750c5b173527c6ef2e07b95baef6`) | Live virtual desktop placement and teardown check (Wave 12 P-15a) | `live_verified`: `foreground_stolen=false desktop_switched=false teardown_ok=true has_no_activate=true` (Wave 1–12 37/37 complete!) |
 
 ### `docs_verified`
 
 | Document / Component | Issue / PR | Scope | Key Result |
 |---|---|---|---|
 | `docs/cul/README.md` (Wave 11 P-15c) | `#1212` / [PR `#1216`](https://github.com/josh-p-dev/Fractalpus/pull/1216) (`7adc59e786141dc0a62cea82bc5f62d04c1965e1`) | Wave 11 Honesty Ladder docs | `docs_verified` / merged |
+| `docs/cul/README.md` (Wave 13 P-16c) | `#1225` / [PR `#1231`](https://github.com/josh-p-dev/Fractalpus/pull/1231) (`672211082addb34d194b9b47940601f7ce044000`) | Wave 12 docs + `/research-plan` scout docs | `docs_verified` / merged |
 
 ### `blocked` / Pending Live Checks
 
@@ -175,6 +178,11 @@ scripts/cul_research_scout.py -> scripts/cul_jev_parser.py
 ```
 
 Wave 14 runs the first real live multi-tab web research + Jev compression dogfood pass.
+
+### Related Persistent Mega-Epics
+
+- `[MEGA-EPIC Q]` (`#1226`) — CUL Dogfooding (parallel CDP web research, Jev semantic parsing, visual QA)
+- `[MEGA-EPIC R]` (`#1227`) — Superhuman Foom Lab
 
 ## 8. Rollback Condition
 

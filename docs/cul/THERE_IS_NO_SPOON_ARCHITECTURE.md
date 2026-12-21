@@ -62,9 +62,9 @@ Every call to `ChannelRouter::dispatch(req, world)` enforces these gates in exac
 4. **Channel availability** — if no channel is registered for `req.channel` or `!channel.is_available()`, return `Err(DispatchError::ChannelUnavailable(req.channel))`.
 5. **Execute** — invoke `channel.execute(req, world)`.
 
-## 6. Honesty Ladder Status & Wave 6–12 Receipts
+## 6. Honesty Ladder Status & Wave 6–13 Receipts
 
-Summary of verified Wave 6, Wave 7, Wave 8, Wave 9, Wave 10, Wave 11, and Wave 12 evidence under `[MEGA-EPIC P]` (`#1093`):
+Summary of verified Wave 6, Wave 7, Wave 8, Wave 9, Wave 10, Wave 11, Wave 12, and Wave 13 evidence under `[MEGA-EPIC P]` (`#1093`):
 
 | Issue / Commit | Status | Key Result / Notes |
 |---|---|---|
@@ -83,8 +83,11 @@ Summary of verified Wave 6, Wave 7, Wave 8, Wave 9, Wave 10, Wave 11, and Wave 1
 | `#1206` (`#1199`, P-14b, `4cdf868a6c36d824b3e60c78ce07b80ae0071f50`) | `live_verified` | Wave 11 `scripts/cul_cdp_multitab_bench.py`: real Chrome on Windows 11 (`1t=517.41`, `2t=1,140.51`, `4t=4,339.36`, `8t=5,861.32 cmds/sec`, `0` errors, `per_tab_isolation_ok: true`); `unit_verified`: `11/11` pytest. |
 | `#1216` (`#1212`, P-15c, `7adc59e786141dc0a62cea82bc5f62d04c1965e1`) | `docs_verified` | Wave 11 Honesty Ladder docs (merged). |
 | `#1218` (`#1211`, P-15b, `91cf7db47873bccbf88af46813544eb68669565e`) | `live_verified` | Wave 12 real Chrome multi-tab CDP benchmark: `16t=3,579.21`, `32t=3,557.74 cmds/sec`, `0` errors, `per_tab_isolation_ok=true` (merged). |
-| `#1217` (`#1210`, P-15a, PR `OPEN`, head `ebbc8719750ab9bc3ca7d8fddf0a4368b68acca3`, merge SHA pending) | `live_verified` | Wave 12 virtual desktop placement/teardown: `foreground_stolen=false desktop_switched=false teardown_ok=true has_no_activate=true`. |
+| `#1217` (`#1210`, P-15a, **MERGED** `52f540ba0c2f750c5b173527c6ef2e07b95baef6`) | `live_verified` | Wave 12 virtual desktop placement/teardown: `foreground_stolen=false desktop_switched=false teardown_ok=true has_no_activate=true` (Wave 1–12 37/37 complete!). |
 | `#1222` (sniper hotfix, `c96ce79476993c1f7672f1c2aa314add13eb0d8e`) | `unit_verified` | Removed `sys.path.insert` from `scripts/cul_cdp_multitab_bench.py` (merged). |
+| `#1231` (`#1225`, P-16c, `672211082addb34d194b9b47940601f7ce044000`) | `docs_verified` | Wave 12 docs + `/research-plan` scout docs (merged). |
+| `#1232` (`#1223`, P-16a, `4220c65fa08d469f7ca2a169c6016cca88187c0f`) | `unit_verified` | `scripts/cul_research_scout.py` parallel multi-tab CDP web research scout (`6 passed`, merged). |
+| `#1233` (`#1224`, P-16b, `aba84cba749b4c207c4462aab2812ca707e7a363`) | `unit_verified` | `scripts/cul_jev_parser.py` Jev System-1 semantic parser & evidence filter (`5 passed`, merged). |
 
 ## 7. `/research-plan` Phase 1 CUL+Jev Scout
 
@@ -95,3 +98,8 @@ Phase 1 scout -> scripts/cul_research_scout.py -> scripts/cul_jev_parser.py -> c
 ```
 
 Wave 14 runs the first real live multi-tab web research + Jev compression dogfood pass.
+
+### Related Persistent Mega-Epics
+
+- `[MEGA-EPIC Q]` (`#1226`) — CUL Dogfooding (parallel CDP web research, Jev semantic parsing, visual QA)
+- `[MEGA-EPIC R]` (`#1227`) — Superhuman Foom Lab

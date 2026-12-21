@@ -1079,6 +1079,32 @@ def run_full_evaluation(
     }
 
 
+def format_eval_summary(report: Mapping[str, Any]) -> str:
+    """Format a compact, single-line summary for CLI output."""
+    gate = report.get("decision_gate") if isinstance(report.get("decision_gate"), Mapping) else {}
+    transfer = (
+        report.get("transfer_benchmark")
+        if isinstance(report.get("transfer_benchmark"), Mapping)
+        else {}
+    )
+    ledger = report.get("metric_ledger") if isinstance(report.get("metric_ledger"), Mapping) else {}
+    manifest_sha = str(report.get("heldout_manifest_sha256") or "")[:12]
+    line = (
+        f"schema_version={report.get('schema_version', '')} "
+        f"seed={report.get('seed', '')} "
+        f"verdict={gate.get('verdict', '')} "
+        f"delta_verified_rate={transfer.get('delta_verified_rate', '')} "
+        f"speedup_valid={ledger.get('speedup_valid', False)} "
+        f"wrong_effects={ledger.get('wrong_effects', 0)} "
+        f"duplicate_effects={ledger.get('duplicate_effects', 0)} "
+        f"abstentions={ledger.get('abstentions', 0)} "
+        f"stale_rejections={ledger.get('stale_rejections', 0)} "
+        f"unchanged_control_passed={transfer.get('unchanged_control_passed', False)} "
+        f"manifest_sha256={manifest_sha}"
+    )
+    return " ".join(line.splitlines())
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -1101,6 +1127,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional output path to write JSON report.",
     )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        default=False,
+        help="Emit compact single-line summary output.",
+    )
     return parser
 
 
@@ -1115,7 +1147,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_path = Path(args.out)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(serialized + "\n", encoding="utf-8")
-        if args.json:
+        if args.summary:
+            print(format_eval_summary(report))
+        elif args.json:
             print(serialized)
         else:
             gate = report["decision_gate"]

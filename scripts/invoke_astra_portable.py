@@ -36,7 +36,10 @@ _DEFAULT_POLICY_ROOT = _THIS_DIR.parent
 
 def _load_sibling_module(name: str):
     """Import a sibling module in scripts/ without mutating sys.path."""
-    for mod_name in (f"scripts.{name}", name):
+    for mod_name in (name, f"scripts.{name}"):
+        if mod_name in sys.modules:
+            return sys.modules[mod_name]
+    for mod_name in (name, f"scripts.{name}"):
         try:
             return __import__(mod_name, fromlist=["*"])
         except ImportError:

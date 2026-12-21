@@ -53,6 +53,13 @@ stateDiagram-v2
 
 All release train subcommands support `--dry-run` (default safe preview), `--execute` (perform side effects), and `--json` (machine-readable output). Use `--draft-notes` to generate draft release notes.
 
+### Standalone Dry-Run Plan (Zero Git / GitHub Mutation)
+
+```bash
+# Emit a compact, deterministic JSON merge-order and gate plan without mutating state
+python -m fractalpus.release_train --version 1.12.0 --dry-run --json
+```
+
 ### Run the Full Autonomous Release Train
 
 ```bash

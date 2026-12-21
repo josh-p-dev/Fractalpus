@@ -22,6 +22,8 @@ from fractalpus.release_train import (
     _check_markdown_fences,
     _sha256_file,
     _verify_wheel_zero_runtime_deps,
+    build_dry_run_plan,
+    main as release_train_main,
     validate_semver,
 )
 from fractalpus.train_autopilot import (
@@ -513,3 +515,47 @@ def test_run_cmd_with_env_uses_default_runner(tmp_path: Path) -> None:
     )
     assert res.returncode == 0
     assert "ok" in res.stdout
+
+
+def test_dry_run_plan_is_deterministic_and_non_mutating(tmp_path: Path) -> None:
+    def fail_if_called(cmd: list[str], cwd: str | None = None) -> CommandResult:
+        raise AssertionError(f"dry_run_plan must not execute commands: {cmd}")
+
+    cfg = ReleaseTrainConfig(
+        version="1.12.0",
+        repo_root=tmp_path,
+        dist_dir=tmp_path / "dist",
+        dry_run=True,
+        skip_canary=True,
+    )
+    plan_from_ctrl = ReleaseTrainController(cfg, runner=fail_if_called).dry_run_plan()
+    plan_from_helper = build_dry_run_plan(cfg)
+
+    assert plan_from_ctrl == plan_from_helper
+    assert plan_from_ctrl["dry_run"] is True
+    assert plan_from_ctrl["mutates_state"] is False
+    assert plan_from_ctrl["order"] == [
+        "cut_branch",
+        "sync_versions",
+        "build_and_attest",
+        "run_cold_canary",
+        "publish_tag",
+    ]
+    assert len(plan_from_ctrl["gates"]) == 5
+    canary_gate = next(g for g in plan_from_ctrl["gates"] if g["phase"] == "run_cold_canary")
+    assert canary_gate["enabled"] is False
+
+
+def test_release_train_cli_dry_run_json(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = release_train_main(["--version", "1.12.0", "--dry-run", "--json"])
+    assert rc == 0
+    out = capsys.readouterr().out.strip()
+    assert "\n" not in out
+    payload = json.loads(out)
+    assert payload["version"] == "1.12.0"
+    assert payload["tag"] == "v1.12.0"
+    assert payload["mutates_state"] is False
+
+    bad_rc = release_train_main(["--version", "bad", "--dry-run", "--json"])
+    assert bad_rc == 2
+

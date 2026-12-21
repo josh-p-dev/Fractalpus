@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -806,6 +807,59 @@ class ReleaseTrainController:
         finally:
             self._cleanup_worktree()
 
+    def dry_run_plan(self) -> dict[str, Any]:
+        """Return a deterministic, non-mutating release train merge-order and gate plan."""
+        validate_semver(self.config.version)
+        return {
+            "schema_version": "1.0",
+            "version": self.config.version,
+            "tag": self.tag,
+            "release_branch": self.release_branch,
+            "base_ref": self.config.base_ref,
+            "dry_run": True,
+            "mutates_state": False,
+            "order": [
+                "cut_branch",
+                "sync_versions",
+                "build_and_attest",
+                "run_cold_canary",
+                "publish_tag",
+            ],
+            "gates": [
+                {
+                    "phase": "cut_branch",
+                    "state": ReleaseState.BRANCH_CUT.value,
+                    "enabled": True,
+                    "mutates_git": not self.config.dry_run,
+                },
+                {
+                    "phase": "sync_versions",
+                    "state": ReleaseState.VERSION_BUMP.value,
+                    "enabled": True,
+                    "draft_notes": self.config.draft_notes,
+                    "mutates_git": not self.config.dry_run,
+                },
+                {
+                    "phase": "build_and_attest",
+                    "state": ReleaseState.BUILD_AND_ATTEST.value,
+                    "enabled": True,
+                    "mutates_git": False,
+                },
+                {
+                    "phase": "run_cold_canary",
+                    "state": ReleaseState.COLD_CANARY.value,
+                    "enabled": not self.config.skip_canary,
+                    "mutates_git": False,
+                },
+                {
+                    "phase": "publish_tag",
+                    "state": ReleaseState.TAG_AND_PUBLISH.value,
+                    "enabled": not self.config.dry_run,
+                    "mutates_git": not self.config.dry_run,
+                },
+            ],
+        }
+
     def export_stage_telemetry(self) -> dict[str, Any]:
         """Return a defensive read-only snapshot of current stage telemetry."""
         return {
@@ -852,3 +906,81 @@ def export_stage_telemetry(
     raise TypeError(
         f"Expected ReleaseTrainController or ReleaseTrainResult, got {type(target).__name__}"
     )
+
+
+def build_dry_run_plan(config: ReleaseTrainConfig) -> dict[str, Any]:
+    """Build a deterministic, non-mutating release train plan for the given config."""
+    return ReleaseTrainController(config).dry_run_plan()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the standalone CLI parser for release train dry-run planning."""
+    parser = argparse.ArgumentParser(
+        prog="python -m fractalpus.release_train",
+        description="Emit a deterministic, non-mutating release train merge-order and gate plan.",
+    )
+    parser.add_argument(
+        "--version",
+        required=True,
+        help="Target strict semver release version (e.g. 1.12.0).",
+    )
+    parser.add_argument(
+        "--base-ref",
+        default="origin/main",
+        help="Base git ref for the release branch (default: origin/main).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=True,
+        help="Emit a deterministic non-mutating plan without modifying git or GitHub state.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Output a compact single-line JSON plan summary.",
+    )
+    parser.add_argument(
+        "--draft-notes",
+        action="store_true",
+        default=False,
+        help="Include draft changelog note generation in the sync_versions gate plan.",
+    )
+    parser.add_argument(
+        "--skip-canary",
+        action="store_true",
+        default=False,
+        help="Mark the run_cold_canary gate as disabled in the plan.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint emitting a deterministic non-mutating release train plan."""
+    args = build_parser().parse_args(argv)
+    cfg = ReleaseTrainConfig(
+        version=args.version,
+        base_ref=args.base_ref,
+        dry_run=True,
+        draft_notes=args.draft_notes,
+        skip_canary=args.skip_canary,
+        json_output=args.json,
+    )
+    try:
+        plan = build_dry_run_plan(cfg)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(plan, separators=(",", ":"), sort_keys=True))
+    else:
+        print(f"Release plan for {plan['version']} ({plan['tag']})")
+        print(f"Branch: {plan['release_branch']} from {plan['base_ref']}")
+        print(f"Mutates state: {plan['mutates_state']}")
+        print("Order: " + " -> ".join(plan["order"]))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

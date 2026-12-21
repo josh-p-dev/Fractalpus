@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import sys
 
 import pytest
 
-from benchmarks.alchemy_grid import BUDGET_TIERS, main, validate_cli_config
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.alchemy_grid import BUDGET_TIERS, main, validate_cli_config  # noqa: E402
 
 
 class TestValidateCliConfig:

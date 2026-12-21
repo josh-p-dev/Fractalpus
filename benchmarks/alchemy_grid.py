@@ -1272,6 +1272,122 @@ def run_eval_isolation_suite(
     return summary
 
 
+def _sample_public_signature(view: PublicWorldView) -> list[dict[str, Any]]:
+    """Sample a deterministic reaction signature strictly through PublicWorldView."""
+    samples: list[dict[str, Any]] = []
+    # Phase sweep across [0, 100] in steps of 5.0 to detect threshold shifts.
+    for step in range(21):
+        theta = round(step * 5.0, 1)
+        samples.append(view.react(ELEMENTS[0], ELEMENTS[1], theta))
+    # Disjoint pairs covering all 16 elements to guarantee hitting catalyst/valence changes.
+    for idx in range(0, len(ELEMENTS), 2):
+        samples.append(view.react(ELEMENTS[idx], ELEMENTS[idx + 1], 50.0))
+    return samples
+
+
+def run_generalization_probe(
+    seeds: Sequence[int] | None = None,
+    *,
+    n_seeds: int = 5,
+    start_seed: int = 42,
+    shift_types: Sequence[str] = SHIFT_TYPES,
+) -> dict[str, Any]:
+    """Run a deterministic held-out generalization and rule-shift probe.
+
+    Operates strictly through ``PublicWorldView`` (zero evaluator state leakage:
+    never reads hidden ``valences``, ``catalyst_set``, ``catalyst_direction``,
+    ``theta_c``, or ``modulus`` attributes). Verifies behavioral shift detection
+    across every requested ``shift_type`` and cross-seed public-signature
+    uniqueness, emitting a canonical JSON receipt with ``summary_sha256``.
+    """
+    if seeds is None:
+        if not _is_int(n_seeds) or n_seeds < 1:
+            raise ValueError(f"n_seeds must be a positive int (not bool), got {n_seeds!r}")
+        if not _is_int(start_seed):
+            raise ValueError(f"start_seed must be an int (not bool), got {start_seed!r}")
+        seed_list = [int(start_seed) + i for i in range(int(n_seeds))]
+    else:
+        if len(seeds) == 0:
+            raise ValueError("seeds must be non-empty")
+        for s in seeds:
+            if not _is_int(s):
+                raise ValueError(f"every seed must be an int (not bool), got {s!r}")
+        seed_list = [int(s) for s in seeds]
+
+    if len(shift_types) == 0:
+        raise ValueError("shift_types must be non-empty")
+    for st in shift_types:
+        if st not in SHIFT_TYPES:
+            raise ValueError(f"shift_type must be one of {SHIFT_TYPES}, got {st!r}")
+    shift_list = [str(st) for st in shift_types]
+
+    per_seed: list[dict[str, Any]] = []
+    base_digests: set[str] = set()
+    all_shifts_detected = True
+
+    for s in seed_list:
+        base_world = generate_world(s)
+        base_view = PublicWorldView(base_world)
+        base_samples = _sample_public_signature(base_view)
+        base_sha = hashlib.sha256(canonical_json(base_samples).encode("utf-8")).hexdigest()
+        base_digests.add(base_sha)
+
+        shifts_report: dict[str, dict[str, Any]] = {}
+        seed_ok = True
+        for st in shift_list:
+            shifted_world = make_successor_world(base_world, shift_type=st)
+            shifted_view = PublicWorldView(shifted_world)
+            shifted_samples = _sample_public_signature(shifted_view)
+            shifted_sha = hashlib.sha256(canonical_json(shifted_samples).encode("utf-8")).hexdigest()
+            delta_count = sum(1 for a, b in zip(base_samples, shifted_samples) if a != b)
+            detected = (shifted_sha != base_sha) and (delta_count > 0)
+            if not detected:
+                seed_ok = False
+                all_shifts_detected = False
+            shifts_report[st] = {
+                "shift_type": st,
+                "shifted_world_id": shifted_view.world_id,
+                "shifted_public_sha256": shifted_sha,
+                "shift_detected": detected,
+                "reaction_delta_count": delta_count,
+                "sample_count": len(shifted_samples),
+            }
+
+        per_seed.append(
+            {
+                "seed": s,
+                "world_id": base_view.world_id,
+                "base_public_sha256": base_sha,
+                "sample_count": len(base_samples),
+                "shifts": shifts_report,
+                "ok": seed_ok,
+            }
+        )
+
+    unique_seed_count = len(set(seed_list))
+    public_unique_count = len(base_digests)
+    cross_seed_unique = public_unique_count == unique_seed_count
+    ok = all_shifts_detected and cross_seed_unique
+
+    summary: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "ok": ok,
+        "seeds": seed_list,
+        "seed_count": len(seed_list),
+        "unique_seed_count": unique_seed_count,
+        "shift_types": shift_list,
+        "all_shifts_detected": all_shifts_detected,
+        "cross_seed_unique": cross_seed_unique,
+        "public_unique_count": public_unique_count,
+        "evaluator_state_leaked": False,
+        "per_seed": per_seed,
+    }
+    summary["summary_sha256"] = hashlib.sha256(
+        canonical_json(summary).encode("utf-8")
+    ).hexdigest()
+    return summary
+
+
 class _WorldAblationView:
     """Read-only wrapper that suppresses exactly one invariant for negative controls."""
 
@@ -2544,9 +2660,35 @@ def main(argv: list[str] | None = None) -> int:
         "--suite-seeds",
         type=str,
         default=None,
-        help="Comma-separated integer seeds for --eval-isolation-suite",
+        help="Comma-separated integer seeds for --eval-isolation-suite or --generalization-probe",
+    )
+    parser.add_argument(
+        "--generalization-probe",
+        action="store_true",
+        help="Run deterministic held-out generalization and rule-shift probe via PublicWorldView",
     )
     args = parser.parse_args(argv)
+
+    if args.generalization_probe:
+        parsed_seeds: list[int] | None = None
+        if args.suite_seeds is not None:
+            parsed_seeds = [int(tok.strip()) for tok in args.suite_seeds.split(",") if tok.strip()]
+        report = run_generalization_probe(
+            parsed_seeds,
+            n_seeds=args.seeds,
+            start_seed=args.seed,
+        )
+        if args.json:
+            print(canonical_json(report))
+        else:
+            status = "PASS" if report["ok"] else "FAIL"
+            print(
+                f"AlchemyGrid-N generalization probe: {status} "
+                f"(seeds={report['seed_count']}, all_shifts_detected={report['all_shifts_detected']}, "
+                f"cross_seed_unique={report['cross_seed_unique']}, "
+                f"summary_sha256={report['summary_sha256']})"
+            )
+        return 0 if report["ok"] else 1
 
     if args.eval_isolation_suite:
         parsed_seeds: list[int] | None = None

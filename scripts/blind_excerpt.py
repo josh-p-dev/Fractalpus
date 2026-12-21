@@ -7,6 +7,7 @@ TTL expiry, and hard-deletes excerpt payloads on finalization or expiry.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import copy
 import hashlib
@@ -323,12 +324,173 @@ def purge_expired(*, queue_path: str | Path, now: float | None = None) -> int:
         return purged
 
 
+def _emit(
+    payload: dict[str, Any],
+    *,
+    as_json: bool = False,
+    summary: bool = False,
+) -> None:
+    if summary:
+        summary_payload: dict[str, Any] = {
+            "action": payload.get("action", "unknown"),
+            "status": payload.get("status", "unknown"),
+        }
+        for key in (
+            "review_id",
+            "verdict",
+            "excerpt_purged",
+            "purged_count",
+            "redacted_len",
+        ):
+            if key in payload and payload[key] is not None:
+                summary_payload[key] = payload[key]
+        if as_json:
+            print(json.dumps(summary_payload, separators=(",", ":"), sort_keys=True))
+            return
+        parts = [
+            f"[blind_excerpt] action={summary_payload['action']}",
+            f"status={summary_payload['status']}",
+        ]
+        for key in (
+            "review_id",
+            "verdict",
+            "excerpt_purged",
+            "purged_count",
+            "redacted_len",
+        ):
+            if key in summary_payload:
+                parts.append(f"{key}={summary_payload[key]}")
+        print(" ".join(parts))
+        return
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return
+    parts = [
+        f"[blind_excerpt] action={payload.get('action', 'unknown')}",
+        f"status={payload.get('status', 'unknown')}",
+    ]
+    for key, value in payload.items():
+        if key in ("action", "status"):
+            continue
+        parts.append(f"{key}={value}")
+    print(" ".join(parts))
+
+
+def _add_output_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit machine-readable JSON output.",
+    )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Emit compact single-line summary output.",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Blind excerpt redaction and ephemeral review queue CLI."
+    )
+    _add_output_flags(parser)
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_redact = sub.add_parser("redact", help="Redact secrets, emails, and user paths.")
+    p_redact.add_argument("--text", required=True, help="Input text to redact.")
+    p_redact.add_argument("--max-chars", type=int, default=MAX_EXCERPT_CHARS)
+    _add_output_flags(p_redact)
+
+    p_create = sub.add_parser("create", help="Create a pending blind excerpt entry.")
+    p_create.add_argument("--text", required=True, help="Input excerpt text.")
+    p_create.add_argument("--queue", required=True, help="Path to queue JSON file.")
+    p_create.add_argument("--review-id", default=None)
+    p_create.add_argument("--ttl", type=int, default=DEFAULT_TTL_SECONDS)
+    p_create.add_argument("--max-chars", type=int, default=MAX_EXCERPT_CHARS)
+    _add_output_flags(p_create)
+
+    p_finalize = sub.add_parser(
+        "finalize", help="Finalize a review entry and purge its excerpt."
+    )
+    p_finalize.add_argument("--review-id", required=True)
+    p_finalize.add_argument("--queue", required=True, help="Path to queue JSON file.")
+    p_finalize.add_argument("--verdict", default="approved")
+    p_finalize.add_argument("--notes", default="")
+    _add_output_flags(p_finalize)
+
+    p_purge = sub.add_parser("purge", help="Purge expired blind excerpt entries.")
+    p_purge.add_argument("--queue", required=True, help="Path to queue JSON file.")
+    _add_output_flags(p_purge)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    as_json = bool(args.as_json)
+    summary = bool(args.summary)
+
+    if args.action == "redact":
+        redacted = redact_excerpt(args.text, max_chars=args.max_chars)
+        payload: dict[str, Any] = {
+            "action": "redact",
+            "status": "ok",
+            "excerpt": redacted,
+            "redacted_len": len(redacted),
+        }
+    elif args.action == "create":
+        entry = create_blind_excerpt(
+            args.text,
+            queue_path=args.queue,
+            review_id=args.review_id,
+            ttl_seconds=args.ttl,
+            max_chars=args.max_chars,
+        )
+        payload = {
+            "action": "create",
+            "redacted_len": len(entry.get("excerpt", "")),
+            **entry,
+        }
+    elif args.action == "finalize":
+        entry = finalize_review(
+            args.review_id,
+            verdict=args.verdict,
+            queue_path=args.queue,
+            notes=args.notes,
+        )
+        payload = {
+            "action": "finalize",
+            **entry,
+        }
+    elif args.action == "purge":
+        purged = purge_expired(queue_path=args.queue)
+        payload = {
+            "action": "purge",
+            "status": "ok",
+            "purged_count": purged,
+        }
+    else:  # pragma: no cover - enforced by argparse
+        parser.error(f"Unknown action: {args.action}")
+        return 2
+
+    _emit(payload, as_json=as_json, summary=summary)
+    return 0
+
+
 __all__ = [
     "DEFAULT_TTL_SECONDS",
     "MAX_EXCERPT_CHARS",
     "SCHEMA_VERSION",
+    "build_parser",
     "create_blind_excerpt",
     "finalize_review",
+    "main",
     "purge_expired",
     "redact_excerpt",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

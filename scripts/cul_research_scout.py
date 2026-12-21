@@ -259,6 +259,48 @@ def load_urls(
     return collected
 
 
+_DOM_READY_JS = (
+    "(() => ({ readyState: document.readyState || '', href: (location && location.href) || '' }))()"
+)
+
+
+async def _wait_for_dom_ready(
+    mgr: CDPChannelManager,
+    session_id: str,
+    url: str,
+    *,
+    timeout_s: float,
+    poll_interval_s: float = 0.05,
+) -> bool:
+    """Poll document.readyState until the navigated page finishes loading."""
+    target_is_blank = (url or "").strip().lower() == "about:blank"
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        res = await mgr.send_command(
+            session_id,
+            "Runtime.evaluate",
+            {"expression": _DOM_READY_JS, "returnByValue": True},
+            timeout=max(0.1, remaining),
+        )
+        val = (
+            res.get("result", {}).get("result", {}).get("value")
+            if isinstance(res, dict)
+            else None
+        )
+        if isinstance(val, dict):
+            ready_state = str(val.get("readyState", ""))
+            href = str(val.get("href", "")).strip().lower()
+            navigated = target_is_blank or (href != "" and href != "about:blank")
+            if navigated and ready_state == "complete":
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(min(poll_interval_s, max(0.0, deadline - time.monotonic())))
+
+
 async def _scout_single_tab(
     mgr: CDPChannelManager,
     session_id: str,
@@ -271,6 +313,8 @@ async def _scout_single_tab(
     try:
         await mgr.send_command(session_id, "Runtime.enable", {}, timeout=timeout_s)
         await mgr.send_command(session_id, "Page.navigate", {"url": url}, timeout=timeout_s)
+        if not is_mock:
+            await _wait_for_dom_ready(mgr, session_id, url, timeout_s=timeout_s)
         eval_res = await mgr.send_command(
             session_id,
             "Runtime.evaluate",

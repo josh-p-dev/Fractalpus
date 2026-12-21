@@ -1,0 +1,327 @@
+"""Multi-tab cursor-free Chrome DevTools Protocol (CDP) channel manager.
+
+Enables simultaneous command dispatch across multiple ``sessionId`` / ``targetId``
+tabs without stealing window or cursor focus. Enforces a fail-closed kill switch
+and target/origin allowlist using the typed exceptions from ``fractalpus.cul.errors``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+from urllib.parse import urlparse
+
+from fractalpus.cul.errors import (
+    BlockedOriginError,
+    BridgeError,
+    KillSwitchError,
+    PermissionDeniedError,
+)
+
+
+class CDPTransport(Protocol):
+    """Minimal async transport contract for sending CDP JSON payloads."""
+
+    async def send(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Transmit a CDP command payload and return the decoded response."""
+        ...
+
+
+@dataclass(frozen=True)
+class CDPTabSession:
+    """Registered CDP tab binding ``targetId`` to a flattened ``sessionId``."""
+
+    target_id: str
+    session_id: str
+    origin: str
+    title: str = ""
+    url: str = ""
+
+
+@dataclass(frozen=True)
+class CDPCommand:
+    """Single command targeted at a specific tab ``session_id``."""
+
+    session_id: str
+    method: str
+    params: dict[str, Any] = field(default_factory=dict)
+    timeout: float | None = None
+
+
+def _normalize_origin(value: str) -> str:
+    """Normalize an origin or URL string to ``scheme://netloc`` (lowercase)."""
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return raw.lower().rstrip("/")
+
+
+class TargetAllowlist:
+    """Fail-closed allowlist for CDP origins and target IDs.
+
+    By default, an empty allowlist denies all origins. Explicit ``allow_all_origins``
+    must be passed to opt out of origin filtering.
+    """
+
+    def __init__(
+        self,
+        allowed_origins: Iterable[str] = (),
+        allowed_target_ids: Iterable[str] | None = None,
+        *,
+        allow_all_origins: bool = False,
+    ) -> None:
+        self.allowed_origins: frozenset[str] = frozenset(
+            norm for item in allowed_origins if (norm := _normalize_origin(item))
+        )
+        self.allowed_target_ids: frozenset[str] | None = (
+            frozenset(tid.strip() for tid in allowed_target_ids if tid.strip())
+            if allowed_target_ids is not None
+            else None
+        )
+        self.allow_all_origins = allow_all_origins
+
+    def check_target(self, target_id: str, origin: str) -> None:
+        """Validate *target_id* and *origin*; raise CUL terminal errors on denial."""
+        clean_tid = (target_id or "").strip()
+        if not clean_tid:
+            raise PermissionDeniedError(
+                "CDP target_id must be non-empty",
+                details={"target_id": target_id},
+            )
+        if self.allowed_target_ids is not None and clean_tid not in self.allowed_target_ids:
+            raise PermissionDeniedError(
+                f"CDP target_id not allowlisted: {clean_tid}",
+                details={"target_id": clean_tid},
+            )
+
+        norm_origin = _normalize_origin(origin)
+        if self.allow_all_origins:
+            return
+        if not norm_origin or norm_origin not in self.allowed_origins:
+            raise BlockedOriginError(
+                f"CDP origin blocked by allowlist: {origin!r}",
+                details={"target_id": clean_tid, "origin": origin},
+            )
+
+
+class CDPChannelManager:
+    """Lightweight concurrent multi-tab CDP channel manager.
+
+    Routes commands strictly by ``sessionId`` (flattened CDP session mode) so
+    multiple tabs can be driven in parallel without focus steal.
+    """
+
+    def __init__(
+        self,
+        transport: CDPTransport,
+        allowlist: TargetAllowlist | None = None,
+        *,
+        kill_switch: Callable[[], bool] | None = None,
+    ) -> None:
+        self._transport = transport
+        self._allowlist = allowlist if allowlist is not None else TargetAllowlist()
+        self._external_kill_switch = kill_switch
+        self._killed = False
+        self._kill_reason = ""
+        self._id_counter = itertools.count(1)
+        self._sessions: dict[str, CDPTabSession] = {}
+        self._target_to_session: dict[str, str] = {}
+
+    def engage_kill_switch(self, reason: str = "kill switch engaged") -> None:
+        """Immediately halt all future CDP registrations and dispatches."""
+        self._killed = True
+        self._kill_reason = reason
+
+    def reset_kill_switch(self) -> None:
+        """Clear the internal kill switch flag."""
+        self._killed = False
+        self._kill_reason = ""
+
+    def _assert_not_killed(self) -> None:
+        """Fail-closed kill switch check.
+
+        If an external kill-switch predicate raises, treat it as engaged and
+        raise :class:`KillSwitchError`.
+        """
+        if self._killed:
+            raise KillSwitchError(
+                self._kill_reason or "CDP channel kill switch is engaged",
+                details={"source": "internal"},
+            )
+        if self._external_kill_switch is not None:
+            try:
+                engaged = bool(self._external_kill_switch())
+            except Exception as exc:
+                raise KillSwitchError(
+                    f"CDP kill switch check failed closed: {exc}",
+                    details={"source": "external_error"},
+                ) from exc
+            if engaged:
+                raise KillSwitchError(
+                    "CDP channel halted by external kill switch",
+                    details={"source": "external"},
+                )
+
+    def register_tab(
+        self,
+        target_id: str,
+        session_id: str,
+        origin: str,
+        *,
+        title: str = "",
+        url: str = "",
+    ) -> CDPTabSession:
+        """Register an allowlisted tab binding ``target_id`` <-> ``session_id``."""
+        self._assert_not_killed()
+        self._allowlist.check_target(target_id, origin)
+
+        clean_tid = target_id.strip()
+        clean_sid = (session_id or "").strip()
+        if not clean_sid:
+            raise PermissionDeniedError(
+                "CDP session_id must be non-empty",
+                details={"target_id": clean_tid},
+            )
+
+        session = CDPTabSession(
+            target_id=clean_tid,
+            session_id=clean_sid,
+            origin=_normalize_origin(origin),
+            title=title,
+            url=url,
+        )
+        old_sid = self._target_to_session.get(clean_tid)
+        if old_sid and old_sid != clean_sid:
+            self._sessions.pop(old_sid, None)
+        self._sessions[clean_sid] = session
+        self._target_to_session[clean_tid] = clean_sid
+        return session
+
+    def unregister_tab(self, session_id: str) -> CDPTabSession | None:
+        """Remove a registered tab session if present."""
+        session = self._sessions.pop(session_id, None)
+        if session is not None and self._target_to_session.get(session.target_id) == session_id:
+            self._target_to_session.pop(session.target_id, None)
+        return session
+
+    def list_tabs(self) -> tuple[CDPTabSession, ...]:
+        """Return an immutable snapshot of all registered tab sessions."""
+        return tuple(self._sessions.values())
+
+    def _get_session(self, session_id: str) -> CDPTabSession:
+        session = self._sessions.get(session_id)
+        if session is None:
+            raise PermissionDeniedError(
+                f"Unknown CDP session_id: {session_id!r}",
+                details={"session_id": session_id},
+            )
+        return session
+
+    def resolve_session_id(self, target_id: str) -> str:
+        """Return the ``session_id`` bound to *target_id*."""
+        sid = self._target_to_session.get(target_id)
+        if sid is None or sid not in self._sessions:
+            raise PermissionDeniedError(
+                f"Unknown CDP target_id: {target_id!r}",
+                details={"target_id": target_id},
+            )
+        return sid
+
+    async def send_command(
+        self,
+        session_id: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Send a single CDP command scoped strictly to *session_id*."""
+        self._assert_not_killed()
+        session = self._get_session(session_id)
+        self._allowlist.check_target(session.target_id, session.origin)
+
+        cmd_id = next(self._id_counter)
+        payload: dict[str, Any] = {
+            "id": cmd_id,
+            "sessionId": session.session_id,
+            "method": method,
+            "params": dict(params) if params is not None else {},
+        }
+        try:
+            coro = self._transport.send(payload)
+            if timeout is not None:
+                response = await asyncio.wait_for(coro, timeout=timeout)
+            else:
+                response = await coro
+        except (KillSwitchError, BlockedOriginError, PermissionDeniedError, BridgeError):
+            raise
+        except Exception as exc:
+            raise BridgeError(
+                f"CDP transport failure for session {session.session_id}: {exc}",
+                details={
+                    "session_id": session.session_id,
+                    "target_id": session.target_id,
+                    "method": method,
+                },
+            ) from exc
+
+        if isinstance(response, dict) and "error" in response:
+            err = response["error"]
+            raise BridgeError(
+                f"CDP command {method!r} returned error: {err}",
+                details={
+                    "session_id": session.session_id,
+                    "target_id": session.target_id,
+                    "method": method,
+                    "cdp_error": err,
+                },
+            )
+        return response
+
+    async def send_to_target(
+        self,
+        target_id: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Resolve *target_id* to its ``sessionId`` and dispatch *method*."""
+        self._assert_not_killed()
+        session_id = self.resolve_session_id(target_id)
+        return await self.send_command(session_id, method, params, timeout=timeout)
+
+    async def dispatch_batch(
+        self,
+        commands: Sequence[CDPCommand],
+        *,
+        return_exceptions: bool = False,
+    ) -> list[dict[str, Any] | BaseException]:
+        """Dispatch multiple tab commands concurrently without focus steal."""
+        self._assert_not_killed()
+        tasks = [
+            self.send_command(
+                cmd.session_id,
+                cmd.method,
+                cmd.params,
+                timeout=cmd.timeout,
+            )
+            for cmd in commands
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=return_exceptions)
+        return list(results)
+
+
+__all__ = [
+    "CDPChannelManager",
+    "CDPCommand",
+    "CDPTabSession",
+    "CDPTransport",
+    "TargetAllowlist",
+]

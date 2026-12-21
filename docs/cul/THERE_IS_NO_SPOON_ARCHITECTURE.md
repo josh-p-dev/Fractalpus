@@ -62,9 +62,9 @@ Every call to `ChannelRouter::dispatch(req, world)` enforces these gates in exac
 4. **Channel availability** — if no channel is registered for `req.channel` or `!channel.is_available()`, return `Err(DispatchError::ChannelUnavailable(req.channel))`.
 5. **Execute** — invoke `channel.execute(req, world)`.
 
-## 6. Honesty Ladder Status & Wave 6–9 Receipts
+## 6. Honesty Ladder Status & Wave 6–10 Receipts
 
-Summary of verified Wave 6, Wave 7, Wave 8, and Wave 9 evidence under `[MEGA-EPIC P]` (`#1093`):
+Summary of verified Wave 6, Wave 7, Wave 8, Wave 9, and Wave 10 evidence under `[MEGA-EPIC P]` (`#1093`):
 
 | Issue / Commit | Status | Key Result / Notes |
 |---|---|---|
@@ -77,3 +77,5 @@ Summary of verified Wave 6, Wave 7, Wave 8, and Wave 9 evidence under `[MEGA-EPI
 | `#1175` (`#1170`, `c9fb52c0`) | `live_verified` | Wave 8 head-to-head visible-window (`SW_SHOWNOACTIVATE`) probe: `PostMessageW(BM_CLICK)` `94,268.48 Hz` (`p50=2 us`, `p95=7 us`, `p99=8 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`); `PostMessageW(WM_CHAR)` `144,508.67 Hz` (`p50=3 us`, `p95=4 us`, `p99=7 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`); `UIA InvokePattern` `226.70 Hz` (`p50=3,863 us`, `p95=7,605 us`, `p99=10,707 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`). |
 | `#1186` (`#1179`, P-12a, `8d9491a5`) | `unit_verified` | Wave 9 `culd` router protocol + `CuldClient` helpers (`ActionChannelRouter` + `PostMessageW` `BM_CLICK`/`WM_CHAR`): cargo `3/3` passed, pytest `3/3` passed. |
 | `#1187` (`#1180`, P-12b, `c9beba06`) | `live_verified` | Wave 9 visible `SW_SHOWNOACTIVATE` multi-HWND `CuldClient` -> `culd.exe`: `4w=528 Hz` (`drops=0`, `cursor_stolen=False`, `fg_stolen_by_self=True`), `8w=592 Hz` (`drops=0`, `cursor_stolen=True`, `fg_stolen_by_self=True`). |
+| `#1196` (`#1192`, P-13b, `c65a1e68`) | `unit_verified` | Wave 10 `tests/test_culd_router_e2e.py` live `culd.exe` smoke test (`6/6` pytest, `3/3` cargo test). |
+| `#1197` (`#1191`, P-13a, `8e78fdfb`) | `live_verified` | Wave 10 visible `SW_SHOWNOACTIVATE` + `WS_EX_NOACTIVATE` multi-HWND: `4w=4,277 Hz` (`p50=460 us`, `drops=0`, `cursor_stolen=False`, `foreground_stolen=False`, `fg_stolen_by_self=False`); `8w=5,585 Hz` (`p50=720.90 us`, `drops=0`, `foreground_stolen=False`, `fg_stolen_by_self=False`; 1-px host cursor jitter). |

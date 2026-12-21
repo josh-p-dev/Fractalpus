@@ -1,0 +1,766 @@
+"""Proof-carrying capsules for zero-leakage, cryptographically signed primitive exchange.
+
+Pure-stdlib, ``python -I`` compatible implementation of Contract B1:
+- Canonical SHA-256 content addressing (``sha256:<hex>``)
+- Detached HMAC-SHA256 signatures + extensible ``ed25519-envelope`` verifier hook
+- Zero-leakage payload scanning via ``fractalpus.eval_firewall``
+- Proof certificate verification via ``fractalpus.proof_verifier``
+- Isolated pure-Python bounded AST replay sandbox for golden vectors
+- Content-addressed ``CapsuleLedger`` with optional JSON/JSONL persistence
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+import time
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
+
+from fractalpus import eval_firewall, proof_verifier
+from fractalpus.library_compressor import (
+    CompressedPrimitive,
+    primitive_from_dict,
+    primitive_to_dict,
+)
+
+CAPSULE_SCHEMA_VERSION = "1.0"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_utc(ts: str) -> datetime:
+    raw = str(ts).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _canonical_json_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def _canonical_capsule_id(payload_without_id_and_sig: Mapping[str, Any]) -> str:
+    digest = hashlib.sha256(_canonical_json_bytes(payload_without_id_and_sig)).hexdigest()
+    return f"sha256:{digest}"
+
+
+@dataclass(frozen=True)
+class CapsuleTrustPolicy:
+    """Fail-closed trust policy governing capsule admission."""
+
+    trusted_key_ids: tuple[str, ...] = ()
+    revoked_key_ids: tuple[str, ...] = ()
+    revoked_capsule_ids: tuple[str, ...] = ()
+    require_signature: bool = True
+    allow_expired: bool = False
+    max_replay_steps: int = 250
+    max_replay_budget_ms: float = 50.0
+    forbidden_slugs: tuple[str, ...] = ()
+    forbidden_usernames: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CapsuleVerificationReceipt:
+    """Structured receipt emitted by ``verify_and_import_capsule``."""
+
+    status: Literal["ACCEPTED", "REJECTED"]
+    capsule_id: str
+    reject_reason: str
+    latency_ms: float
+    witness_pass_count: int
+    witness_total_count: int
+    leakage_clean: bool
+    signature_valid: bool
+    proof_valid: bool
+    verified_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "capsule_id": self.capsule_id,
+            "reject_reason": self.reject_reason,
+            "latency_ms": float(self.latency_ms),
+            "witness_pass_count": int(self.witness_pass_count),
+            "witness_total_count": int(self.witness_total_count),
+            "leakage_clean": bool(self.leakage_clean),
+            "signature_valid": bool(self.signature_valid),
+            "proof_valid": bool(self.proof_valid),
+            "verified_utc": self.verified_utc,
+        }
+
+
+class CapsuleKeyring:
+    """Pure-stdlib HMAC-SHA256 keyring with extensible ed25519-envelope verifier hook."""
+
+    def __init__(
+        self,
+        hmac_keys: Mapping[str, bytes | str] | None = None,
+        ed25519_verifiers: Mapping[str, Callable[[bytes, bytes], bool]] | None = None,
+    ) -> None:
+        self._hmac_keys: dict[str, bytes] = {}
+        self._ed25519_verifiers: dict[str, Callable[[bytes, bytes], bool]] = {}
+        if hmac_keys:
+            for key_id, secret in hmac_keys.items():
+                self.add_hmac_key(key_id, secret)
+        if ed25519_verifiers:
+            for key_id, verifier in ed25519_verifiers.items():
+                self.register_ed25519_verifier(key_id, verifier)
+
+    def add_hmac_key(self, key_id: str, secret: bytes | str) -> None:
+        raw = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+        self._hmac_keys[str(key_id)] = raw
+
+    def register_ed25519_verifier(
+        self,
+        key_id: str,
+        verifier: Callable[[bytes, bytes], bool],
+    ) -> None:
+        if not callable(verifier):
+            raise TypeError("ed25519 verifier must be callable")
+        self._ed25519_verifiers[str(key_id)] = verifier
+
+    def sign_hmac(self, key_id: str, payload: bytes) -> str:
+        secret = self._hmac_keys.get(str(key_id))
+        if secret is None:
+            raise KeyError(f"unknown HMAC key_id: {key_id}")
+        return hmac.new(secret, payload, hashlib.sha256).hexdigest()
+
+    def verify(self, algorithm: str, key_id: str, payload: bytes, sig_hex: str) -> bool:
+        alg = str(algorithm).strip().lower()
+        kid = str(key_id)
+        if alg == "hmac-sha256":
+            secret = self._hmac_keys.get(kid)
+            if secret is None:
+                return False
+            expected = hmac.new(secret, payload, hashlib.sha256).hexdigest()
+            return hmac.compare_digest(expected, str(sig_hex).lower())
+        if alg == "ed25519-envelope":
+            verifier = self._ed25519_verifiers.get(kid)
+            if verifier is None:
+                return False
+            try:
+                sig_bytes = bytes.fromhex(str(sig_hex))
+            except ValueError:
+                return False
+            try:
+                return bool(verifier(payload, sig_bytes))
+            except Exception:
+                return False
+        return False
+
+
+@dataclass(frozen=True)
+class ProofCarryingCapsule:
+    """Self-contained, content-addressed, proof-carrying primitive capsule."""
+
+    schema_version: str
+    capsule_id: str
+    publisher_id: str
+    created_utc: str
+    expiry_utc: str
+    min_fractalpus_version: str
+    parent_capsule_ids: tuple[str, ...]
+    primitives: tuple[dict[str, Any], ...]
+    proof_certificate: dict[str, Any]
+    leakage_attestation_digest: str
+    signature: dict[str, Any] | None = None
+
+    def canonical_body(self) -> dict[str, Any]:
+        """Payload excluding ``capsule_id`` and ``signature`` for content hashing."""
+        return {
+            "schema_version": str(self.schema_version),
+            "publisher_id": str(self.publisher_id),
+            "created_utc": str(self.created_utc),
+            "expiry_utc": str(self.expiry_utc),
+            "min_fractalpus_version": str(self.min_fractalpus_version),
+            "parent_capsule_ids": [str(pid) for pid in self.parent_capsule_ids],
+            "primitives": [dict(p) for p in self.primitives],
+            "proof_certificate": dict(self.proof_certificate),
+            "leakage_attestation_digest": str(self.leakage_attestation_digest),
+        }
+
+    def signing_bytes(self) -> bytes:
+        """Canonical bytes covered by detached signature."""
+        payload = self.canonical_body()
+        payload["capsule_id"] = str(self.capsule_id)
+        return _canonical_json_bytes(payload)
+
+    def to_dict(self) -> dict[str, Any]:
+        data = self.canonical_body()
+        data["capsule_id"] = str(self.capsule_id)
+        data["signature"] = dict(self.signature) if self.signature is not None else None
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ProofCarryingCapsule:
+        if not isinstance(data, Mapping):
+            raise ValueError("capsule data must be a mapping")
+        sig_raw = data.get("signature")
+        sig = dict(sig_raw) if isinstance(sig_raw, Mapping) else None
+        return cls(
+            schema_version=str(data.get("schema_version", CAPSULE_SCHEMA_VERSION)),
+            capsule_id=str(data["capsule_id"]),
+            publisher_id=str(data["publisher_id"]),
+            created_utc=str(data["created_utc"]),
+            expiry_utc=str(data["expiry_utc"]),
+            min_fractalpus_version=str(data.get("min_fractalpus_version", "0.1.0")),
+            parent_capsule_ids=tuple(str(pid) for pid in data.get("parent_capsule_ids", ())),
+            primitives=tuple(dict(p) for p in data.get("primitives", ())),
+            proof_certificate=dict(data.get("proof_certificate", {})),
+            leakage_attestation_digest=str(data.get("leakage_attestation_digest", "")),
+            signature=sig,
+        )
+
+
+def build_proof_capsule(
+    *,
+    publisher_id: str,
+    primitives: Sequence[CompressedPrimitive | Mapping[str, Any]],
+    proof_certificate: Mapping[str, Any],
+    expiry_utc: str,
+    created_utc: str | None = None,
+    min_fractalpus_version: str = "0.1.0",
+    parent_capsule_ids: Sequence[str] = (),
+    leakage_attestation_digest: str | None = None,
+    schema_version: str = CAPSULE_SCHEMA_VERSION,
+) -> ProofCarryingCapsule:
+    """Construct a content-addressed ``ProofCarryingCapsule``."""
+    prim_dicts = tuple(
+        primitive_to_dict(p) if isinstance(p, CompressedPrimitive) else dict(p)
+        for p in primitives
+    )
+    created = created_utc or _utc_now_iso()
+    cert_dict = dict(proof_certificate)
+    if leakage_attestation_digest is None:
+        leakage_report = eval_firewall.scan_capsule_payload_zero_leakage(
+            {
+                "publisher_id": str(publisher_id),
+                "primitives": list(prim_dicts),
+                "proof_certificate": cert_dict,
+            }
+        )
+        leakage_digest = leakage_report.digest_sha256
+    else:
+        leakage_digest = str(leakage_attestation_digest)
+
+    draft = ProofCarryingCapsule(
+        schema_version=str(schema_version),
+        capsule_id="",
+        publisher_id=str(publisher_id),
+        created_utc=str(created),
+        expiry_utc=str(expiry_utc),
+        min_fractalpus_version=str(min_fractalpus_version),
+        parent_capsule_ids=tuple(str(pid) for pid in parent_capsule_ids),
+        primitives=prim_dicts,
+        proof_certificate=cert_dict,
+        leakage_attestation_digest=leakage_digest,
+        signature=None,
+    )
+    capsule_id = _canonical_capsule_id(draft.canonical_body())
+    return replace(draft, capsule_id=capsule_id)
+
+
+def sign_proof_capsule(
+    capsule: ProofCarryingCapsule,
+    keyring: CapsuleKeyring,
+    key_id: str,
+) -> ProofCarryingCapsule:
+    """Attach a detached HMAC-SHA256 signature to ``capsule``."""
+    sig_hex = keyring.sign_hmac(key_id, capsule.signing_bytes())
+    return replace(
+        capsule,
+        signature={
+            "algorithm": "hmac-sha256",
+            "key_id": str(key_id),
+            "sig_hex": sig_hex,
+        },
+    )
+
+
+class _SandboxBudgetExceeded(RuntimeError):
+    """Raised when AST replay exceeds step or wall-clock budget."""
+
+
+def _eval_ast_sandboxed(
+    node: Any,
+    env: Mapping[str, float],
+    *,
+    max_steps: int,
+    deadline_ns: int,
+) -> float:
+    """Pure-Python bounded AST evaluator with zero builtins/OS/network/file access."""
+    steps = 0
+
+    def _eval(cur: ASTNode) -> float:
+        nonlocal steps
+        steps += 1
+        if steps > max_steps:
+            raise _SandboxBudgetExceeded("max_replay_steps_exceeded")
+        if time.perf_counter_ns() > deadline_ns:
+            raise _SandboxBudgetExceeded("max_replay_budget_ms_exceeded")
+
+        op = str(getattr(cur, "op", "")).lower()
+        args = getattr(cur, "args", ())
+        if op == "const":
+            val = args[0] if args else getattr(cur, "value", 0.0)
+            return float(val)
+        if op == "var":
+            name = str(args[0] if args else getattr(cur, "name", ""))
+            if name not in env:
+                raise KeyError(f"unbound variable: {name}")
+            return float(env[name])
+        if op in ("neg", "abs", "sin", "cos", "tanh", "exp", "sqrt"):
+            child = args[0] if args else getattr(cur, "left", None)
+            val = _eval(child)
+            if op == "neg":
+                return -val
+            if op == "abs":
+                return abs(val)
+            if op == "sin":
+                return math.sin(val)
+            if op == "cos":
+                return math.cos(val)
+            if op == "tanh":
+                return math.tanh(val)
+            if op == "exp":
+                return math.exp(max(-50.0, min(50.0, val)))
+            if op == "sqrt":
+                if val < 0.0:
+                    raise ValueError("sqrt_domain_error")
+                return math.sqrt(val)
+        if op in ("add", "sub", "mul", "div", "min", "max"):
+            left = args[0] if len(args) >= 1 else getattr(cur, "left", None)
+            right = args[1] if len(args) >= 2 else getattr(cur, "right", None)
+            lv = _eval(left)
+            rv = _eval(right)
+            if op == "add":
+                return lv + rv
+            if op == "sub":
+                return lv - rv
+            if op == "mul":
+                return lv * rv
+            if op == "div":
+                if abs(rv) < 1e-12:
+                    raise ZeroDivisionError("division_by_zero")
+                return lv / rv
+            if op == "min":
+                return min(lv, rv)
+            if op == "max":
+                return max(lv, rv)
+        raise ValueError(f"unsupported_ast_op:{op}")
+
+    result = _eval(node)
+    if not math.isfinite(result):
+        raise ValueError("non_finite_result")
+    return result
+
+
+def _replay_golden_vectors(
+    primitives: Sequence[CompressedPrimitive],
+    proof_certificate: Mapping[str, Any],
+    *,
+    max_replay_steps: int,
+    max_replay_budget_ms: float,
+) -> tuple[bool, int, int, str]:
+    """Replay golden vectors against each primitive AST in an isolated sandbox."""
+    vectors = proof_certificate.get("golden_vectors", ())
+    if not isinstance(vectors, Sequence) or isinstance(vectors, (str, bytes)):
+        return (False, 0, 0, "invalid_golden_vectors")
+
+    prim_by_id = {p.primitive_id: p for p in primitives}
+    prim_by_name = {p.name: p for p in primitives}
+    total = len(vectors)
+    passed = 0
+    deadline_ns = time.perf_counter_ns() + int(max_replay_budget_ms * 1_000_000)
+
+    for vec in vectors:
+        if not isinstance(vec, Mapping):
+            return (False, passed, total, "invalid_golden_vector_entry")
+        target = None
+        if "primitive_id" in vec:
+            target = prim_by_id.get(str(vec["primitive_id"]))
+        elif "primitive_name" in vec:
+            target = prim_by_name.get(str(vec["primitive_name"]))
+        elif len(primitives) == 1:
+            target = primitives[0]
+        if target is None:
+            return (False, passed, total, "golden_vector_target_not_found")
+
+        raw_inputs = vec.get("inputs", {})
+        if isinstance(raw_inputs, Mapping):
+            env = {str(k): float(v) for k, v in raw_inputs.items()}
+        elif isinstance(raw_inputs, Sequence) and not isinstance(raw_inputs, (str, bytes)):
+            env = {f"_hole_{i}": float(v) for i, v in enumerate(raw_inputs)}
+        else:
+            return (False, passed, total, "invalid_golden_vector_inputs")
+        expected = float(vec["expected"])
+        tol = float(vec.get("tol", 1e-6))
+
+        try:
+            actual = _eval_ast_sandboxed(
+                target.body,
+                env,
+                max_steps=max_replay_steps,
+                deadline_ns=deadline_ns,
+            )
+        except Exception as exc:
+            return (False, passed, total, f"replay_error:{exc}")
+
+        if abs(actual - expected) > tol:
+            return (False, passed, total, "golden_vector_mismatch")
+        passed += 1
+
+    return (True, passed, total, "ok")
+
+
+def _import_into_library(
+    target_library: Any,
+    primitives: Sequence[CompressedPrimitive],
+) -> None:
+    if target_library is None:
+        return
+    if hasattr(target_library, "add_primitive") and callable(target_library.add_primitive):
+        for prim in primitives:
+            target_library.add_primitive(prim)
+        return
+    if isinstance(target_library, list):
+        target_library.extend(primitives)
+        return
+    if isinstance(target_library, dict):
+        for prim in primitives:
+            target_library[prim.primitive_id] = prim
+        return
+    raise TypeError(f"unsupported target_library type: {type(target_library).__name__}")
+
+
+def verify_and_import_capsule(
+    bundle: ProofCarryingCapsule | Mapping[str, Any],
+    trust_policy: CapsuleTrustPolicy,
+    target_library: Any = None,
+    *,
+    keyring: CapsuleKeyring | None = None,
+    now_utc: str | None = None,
+) -> tuple[CapsuleVerificationReceipt, list[CompressedPrimitive]]:
+    """Verify a proof-carrying capsule in 3 fail-closed steps and optionally import primitives."""
+    start_ns = time.perf_counter_ns()
+    verified_ts = now_utc or _utc_now_iso()
+
+    def _reject(
+        capsule_id: str,
+        reason: str,
+        *,
+        witness_pass: int = 0,
+        witness_total: int = 0,
+        leakage_clean: bool = False,
+        signature_valid: bool = False,
+        proof_valid: bool = False,
+    ) -> tuple[CapsuleVerificationReceipt, list[CompressedPrimitive]]:
+        elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+        return (
+            CapsuleVerificationReceipt(
+                status="REJECTED",
+                capsule_id=capsule_id,
+                reject_reason=reason,
+                latency_ms=elapsed_ms,
+                witness_pass_count=witness_pass,
+                witness_total_count=witness_total,
+                leakage_clean=leakage_clean,
+                signature_valid=signature_valid,
+                proof_valid=proof_valid,
+                verified_utc=verified_ts,
+            ),
+            [],
+        )
+
+    try:
+        capsule = (
+            bundle
+            if isinstance(bundle, ProofCarryingCapsule)
+            else ProofCarryingCapsule.from_dict(bundle)
+        )
+    except Exception as exc:
+        return _reject("sha256:invalid", f"malformed_capsule:{exc}")
+
+    # Step 1: Canonical SHA-256 capsule_id + detached signature + trust policy
+    expected_id = _canonical_capsule_id(capsule.canonical_body())
+    if capsule.capsule_id != expected_id:
+        return _reject(capsule.capsule_id, "capsule_id_mismatch")
+
+    if capsule.capsule_id in trust_policy.revoked_capsule_ids:
+        return _reject(capsule.capsule_id, "capsule_revoked")
+
+    if not trust_policy.allow_expired:
+        try:
+            now_dt = _parse_iso_utc(verified_ts)
+            exp_dt = _parse_iso_utc(capsule.expiry_utc)
+        except Exception:
+            return _reject(capsule.capsule_id, "invalid_expiry_timestamp")
+        if now_dt > exp_dt:
+            return _reject(capsule.capsule_id, "capsule_expired")
+
+    sig_valid = False
+    if capsule.signature is None:
+        if trust_policy.require_signature:
+            return _reject(capsule.capsule_id, "missing_signature")
+        sig_valid = True
+    else:
+        key_id = str(capsule.signature.get("key_id", ""))
+        alg = str(capsule.signature.get("algorithm", ""))
+        sig_hex = str(capsule.signature.get("sig_hex", ""))
+        if key_id in trust_policy.revoked_key_ids:
+            return _reject(capsule.capsule_id, "key_revoked")
+        if trust_policy.trusted_key_ids and key_id not in trust_policy.trusted_key_ids:
+            return _reject(capsule.capsule_id, "untrusted_key")
+        if keyring is None:
+            return _reject(capsule.capsule_id, "missing_keyring")
+        if not keyring.verify(alg, key_id, capsule.signing_bytes(), sig_hex):
+            return _reject(capsule.capsule_id, "invalid_signature")
+        sig_valid = True
+
+    # Step 2: Zero-leakage scan
+    leakage_report = eval_firewall.scan_capsule_payload_zero_leakage(
+        capsule.canonical_body(),
+        forbidden_slugs=trust_policy.forbidden_slugs,
+        forbidden_usernames=trust_policy.forbidden_usernames,
+    )
+    if not leakage_report.clean:
+        return _reject(
+            capsule.capsule_id,
+            "leakage_detected",
+            leakage_clean=False,
+            signature_valid=sig_valid,
+        )
+
+    # Step 3: Proof certificate verification + isolated bounded replay sandbox
+    try:
+        primitives = [primitive_from_dict(p) for p in capsule.primitives]
+    except Exception as exc:
+        return _reject(
+            capsule.capsule_id,
+            f"invalid_primitive:{exc}",
+            leakage_clean=True,
+            signature_valid=sig_valid,
+        )
+
+    verify_prim_fn = getattr(proof_verifier, "verify_primitive_certificate", None)
+    if callable(verify_prim_fn):
+        try:
+            prim_cert_cls = getattr(proof_verifier, "PrimitiveProofCertificate", None)
+            raw_certs = capsule.proof_certificate
+            if isinstance(raw_certs, Sequence) and not isinstance(raw_certs, (str, bytes)):
+                cert_list = list(raw_certs)
+            else:
+                cert_list = [raw_certs]
+
+            cert_by_id: dict[str, Any] = {}
+            for raw_c in cert_list:
+                c_obj = (
+                    prim_cert_cls.from_dict(raw_c)
+                    if prim_cert_cls is not None and isinstance(raw_c, Mapping)
+                    else raw_c
+                )
+                cid = getattr(c_obj, "primitive_id", None)
+                if cid is not None:
+                    cert_by_id[str(cid)] = c_obj
+
+            for idx, prim in enumerate(primitives):
+                c_obj = cert_by_id.get(prim.primitive_id)
+                if c_obj is None and idx < len(cert_list):
+                    raw_c = cert_list[idx]
+                    c_obj = (
+                        prim_cert_cls.from_dict(raw_c)
+                        if prim_cert_cls is not None and isinstance(raw_c, Mapping)
+                        else raw_c
+                    )
+                if c_obj is None:
+                    return _reject(
+                        capsule.capsule_id,
+                        "proof_certificate_rejected:missing_primitive_certificate",
+                        leakage_clean=True,
+                        signature_valid=sig_valid,
+                    )
+                cert_ok, cert_reason = verify_prim_fn(c_obj, prim)
+                if not cert_ok:
+                    return _reject(
+                        capsule.capsule_id,
+                        f"proof_certificate_rejected:{cert_reason}",
+                        leakage_clean=True,
+                        signature_valid=sig_valid,
+                    )
+        except Exception as exc:
+            return _reject(
+                capsule.capsule_id,
+                f"proof_verifier_error:{exc}",
+                leakage_clean=True,
+                signature_valid=sig_valid,
+            )
+    else:
+        for prim in primitives:
+            safety_report = proof_verifier.verify_ast_node_safety(prim.body, {})
+            if not safety_report.proved:
+                return _reject(
+                    capsule.capsule_id,
+                    "primitive_safety_failed",
+                    leakage_clean=True,
+                    signature_valid=sig_valid,
+                )
+
+    replay_ok, pass_count, total_count, replay_reason = _replay_golden_vectors(
+        primitives,
+        capsule.proof_certificate,
+        max_replay_steps=trust_policy.max_replay_steps,
+        max_replay_budget_ms=trust_policy.max_replay_budget_ms,
+    )
+    if not replay_ok:
+        return _reject(
+            capsule.capsule_id,
+            replay_reason,
+            witness_pass=pass_count,
+            witness_total=total_count,
+            leakage_clean=True,
+            signature_valid=sig_valid,
+            proof_valid=False,
+        )
+
+    _import_into_library(target_library, primitives)
+    elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+    return (
+        CapsuleVerificationReceipt(
+            status="ACCEPTED",
+            capsule_id=capsule.capsule_id,
+            reject_reason="",
+            latency_ms=elapsed_ms,
+            witness_pass_count=pass_count,
+            witness_total_count=total_count,
+            leakage_clean=True,
+            signature_valid=sig_valid,
+            proof_valid=True,
+            verified_utc=verified_ts,
+        ),
+        primitives,
+    )
+
+
+class CapsuleLedger:
+    """Content-addressed capsule ledger with revocation, lineage, and optional JSON/JSONL persistence."""
+
+    def __init__(self, storage_path: str | Path | None = None) -> None:
+        self._storage_path = Path(storage_path) if storage_path is not None else None
+        self._capsules: dict[str, ProofCarryingCapsule] = {}
+        self._receipts: dict[str, CapsuleVerificationReceipt] = {}
+        self._revoked: set[str] = set()
+        if self._storage_path is not None and self._storage_path.exists():
+            self._load()
+
+    def admit_verified(
+        self,
+        capsule: ProofCarryingCapsule,
+        receipt: CapsuleVerificationReceipt,
+    ) -> bool:
+        if receipt.status != "ACCEPTED" or receipt.capsule_id != capsule.capsule_id:
+            return False
+        if capsule.capsule_id in self._revoked:
+            return False
+        self._capsules[capsule.capsule_id] = capsule
+        self._receipts[capsule.capsule_id] = receipt
+        self._persist()
+        return True
+
+    def revoke(self, capsule_id: str) -> bool:
+        cid = str(capsule_id)
+        already = cid in self._revoked
+        self._revoked.add(cid)
+        self._persist()
+        return not already
+
+    def is_revoked(self, capsule_id: str) -> bool:
+        return str(capsule_id) in self._revoked
+
+    def get(self, capsule_id: str) -> ProofCarryingCapsule | None:
+        return self._capsules.get(str(capsule_id))
+
+    def lineage_of(self, capsule_id: str) -> tuple[str, ...]:
+        visited: list[str] = []
+        seen: set[str] = set()
+        stack = [str(capsule_id)]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            cap = self._capsules.get(cur)
+            if cap is None:
+                continue
+            for pid in cap.parent_capsule_ids:
+                if pid not in seen:
+                    visited.append(pid)
+                    stack.append(pid)
+        return tuple(visited)
+
+    def list_active(self) -> list[ProofCarryingCapsule]:
+        return [
+            cap
+            for cid, cap in self._capsules.items()
+            if cid not in self._revoked
+        ]
+
+    def _persist(self) -> None:
+        if self._storage_path is None:
+            return
+        self._storage_path.parent.mkdir(parents=True, exist_ok=True)
+        if self._storage_path.suffix.lower() == ".jsonl":
+            lines = [
+                json.dumps(
+                    {
+                        "capsule": cap.to_dict(),
+                        "receipt": self._receipts[cid].to_dict(),
+                        "revoked": cid in self._revoked,
+                    },
+                    sort_keys=True,
+                )
+                for cid, cap in self._capsules.items()
+            ]
+            self._storage_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        else:
+            payload = {
+                "capsules": {cid: cap.to_dict() for cid, cap in self._capsules.items()},
+                "receipts": {cid: rec.to_dict() for cid, rec in self._receipts.items()},
+                "revoked": sorted(self._revoked),
+            }
+            self._storage_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+
+    def _load(self) -> None:
+        if self._storage_path is None or not self._storage_path.exists():
+            return
+        text = self._storage_path.read_text(encoding="utf-8").strip()
+        if not text:
+            return
+        if self._storage_path.suffix.lower() == ".jsonl":
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                cap = ProofCarryingCapsule.from_dict(row["capsule"])
+                rec_data = row["receipt"]
+                rec = CapsuleVerificationReceipt(**rec_data)
+                self._capsules[cap.capsule_id] = cap
+                self._receipts[cap.capsule_id] = rec
+                if row.get("revoked"):
+                    self._revoked.add(cap.capsule_id)
+        else:
+            data = json.loads(text)
+            for cid, cap_dict in data.get("capsules", {}).items():
+                self._capsules[cid] = ProofCarryingCapsule.from_dict(cap_dict)
+            for cid, rec_dict in data.get("receipts", {}).items():
+                self._receipts[cid] = CapsuleVerificationReceipt(**rec_dict)
+            self._revoked.update(str(cid) for cid in data.get("revoked", ()))

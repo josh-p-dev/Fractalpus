@@ -29,6 +29,7 @@ from fractalpus.invention_synthesizer import (
     InventionCapsule,
     MAX_AST_DEPTH,
     _validate_ast_node,
+    ast_from_dict,
     ast_to_dict,
     build_capsule,
     verify_capsule_integrity,
@@ -53,6 +54,38 @@ class CompressedPrimitive:
     compression_utility: float
     source_capsule_ids: tuple[str, ...]
     certificate_sha256: str
+
+
+def primitive_to_dict(primitive: CompressedPrimitive) -> dict[str, Any]:
+    """Serialize a CompressedPrimitive into a JSON-compatible dictionary."""
+    return {
+        "primitive_id": str(primitive.primitive_id),
+        "name": str(primitive.name),
+        "arity": int(primitive.arity),
+        "body": ast_to_dict(primitive.body),
+        "depth_saved": int(primitive.depth_saved),
+        "compression_utility": float(primitive.compression_utility),
+        "source_capsule_ids": [str(cid) for cid in primitive.source_capsule_ids],
+        "certificate_sha256": str(primitive.certificate_sha256),
+    }
+
+
+def primitive_from_dict(data: Mapping[str, Any]) -> CompressedPrimitive:
+    """Deserialize a CompressedPrimitive from a dictionary."""
+    if not isinstance(data, Mapping):
+        raise ValueError("primitive data must be a mapping")
+    body = ast_from_dict(data["body"])
+    _validate_ast_node(body)
+    return CompressedPrimitive(
+        primitive_id=str(data["primitive_id"]),
+        name=str(data["name"]),
+        arity=int(data["arity"]),
+        body=body,
+        depth_saved=int(data["depth_saved"]),
+        compression_utility=float(data["compression_utility"]),
+        source_capsule_ids=tuple(str(cid) for cid in data.get("source_capsule_ids", ())),
+        certificate_sha256=str(data["certificate_sha256"]),
+    )
 
 
 @dataclass(frozen=True)
@@ -447,6 +480,108 @@ class LibraryCompressor:
                 "certificate_sha256": primitive.certificate_sha256,
             },
         )
+
+    def to_proof_carrying_capsule(
+        self,
+        primitive: CompressedPrimitive,
+        *,
+        publisher_id: str,
+        golden_vectors: Sequence[Mapping[str, Any]] = (),
+        input_domains: Mapping[str, Any] | None = None,
+        key_id: str | None = None,
+        signing_secret: bytes | None = None,
+        expiry_utc: str = "",
+        parent_capsule_ids: Sequence[str] = (),
+        forbidden_slugs: Sequence[str] = (),
+    ) -> Any:
+        """Mint a ProofCarryingCapsule for a CompressedPrimitive (lazy import)."""
+        from fractalpus.eval_firewall import scan_capsule_payload_zero_leakage
+        from fractalpus.proof_carrying_capsules import (
+            CapsuleKeyring,
+            build_proof_capsule,
+            sign_proof_capsule,
+        )
+        from fractalpus.proof_verifier import certify_compressed_primitive
+
+        cert = certify_compressed_primitive(
+            primitive,
+            input_domains=input_domains,
+            golden_vectors=golden_vectors,
+        )
+        leakage = scan_capsule_payload_zero_leakage(
+            primitive_to_dict(primitive),
+            forbidden_slugs=forbidden_slugs,
+        )
+        if not leakage.clean:
+            raise ValueError(
+                f"Proof-carrying capsule payload failed zero-leakage scan: {leakage.findings!r}"
+            )
+        resolved_parents = (
+            tuple(parent_capsule_ids)
+            if parent_capsule_ids
+            else primitive.source_capsule_ids
+        )
+        capsule = build_proof_capsule(
+            publisher_id=publisher_id,
+            primitives=[primitive],
+            proof_certificate=cert.to_dict(),
+            expiry_utc=expiry_utc,
+            parent_capsule_ids=resolved_parents,
+            leakage_attestation_digest=leakage.digest_sha256,
+        )
+        if key_id and signing_secret is not None:
+            keyring = CapsuleKeyring(hmac_keys={key_id: signing_secret})
+            capsule = sign_proof_capsule(capsule, keyring, key_id)
+        return capsule
+
+    @classmethod
+    def from_proof_carrying_capsule(
+        cls,
+        capsule: Any,
+        *,
+        trust_policy: Any | None = None,
+        keyring: Any | None = None,
+    ) -> tuple[CompressedPrimitive, Any]:
+        """Verify a ProofCarryingCapsule and extract its CompressedPrimitive."""
+        from fractalpus.proof_carrying_capsules import (
+            CapsuleTrustPolicy,
+            verify_and_import_capsule,
+        )
+
+        policy = trust_policy
+        if policy is None:
+            sig = (
+                capsule.get("signature")
+                if isinstance(capsule, Mapping)
+                else getattr(capsule, "signature", None)
+            )
+            trusted_key_ids: tuple[str, ...] = ()
+            if keyring is not None and isinstance(sig, Mapping) and sig.get("key_id"):
+                trusted_key_ids = (str(sig["key_id"]),)
+            expiry_utc = (
+                capsule.get("expiry_utc", "")
+                if isinstance(capsule, Mapping)
+                else getattr(capsule, "expiry_utc", "")
+            )
+            policy = CapsuleTrustPolicy(
+                trusted_key_ids=trusted_key_ids,
+                require_signature=(keyring is not None),
+                allow_expired=not bool(expiry_utc),
+            )
+
+        receipt, primitives = verify_and_import_capsule(
+            capsule,
+            policy,
+            keyring=keyring,
+        )
+        if receipt.status != "ACCEPTED" or not primitives:
+            raise ValueError(
+                f"Proof-carrying capsule verification failed: {receipt.reject_reason or receipt!r}"
+            )
+        prim = primitives[0]
+        if isinstance(prim, Mapping):
+            prim = primitive_from_dict(prim)
+        return prim, receipt
 
 
 def _run_self_test() -> int:

@@ -6,6 +6,7 @@ Pure Python 3.10+ standard library only.
 
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass
 import hashlib
 import json
@@ -13,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import tempfile
 from typing import Any, Callable, Mapping, Sequence
@@ -1073,3 +1075,301 @@ def loo_mdl_prune(
                 )
             )
     return decisions
+
+
+# ---------------------------------------------------------------------------
+# 5. Proof-Carrying Capsule Zero-Leakage Firewall (Contract A2)
+# ---------------------------------------------------------------------------
+
+_WINDOWS_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|/)[^\s\"'<>|]*")
+_POSIX_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home)/[^\s\"'<>|]+")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("secret_gh_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}\b")),
+    ("secret_gh_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}\b")),
+    ("secret_sk_token", re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")),
+    ("secret_aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("secret_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("secret_bearer", re.compile(r"\bBearer\s+[A-Za-z0-9._\-+/=]{8,}")),
+    (
+        "secret_kv_assignment",
+        re.compile(r"(?i)\b(?:token|secret|api_key|apikey|password|passwd|auth)\s*[:=]\s*['\"]?[A-Za-z0-9._\-+/=]{6,}"),
+    ),
+)
+_FORBIDDEN_AST_MODULES = frozenset({"subprocess", "socket"})
+_FORBIDDEN_AST_BUILTINS = frozenset({"open", "eval", "exec", "__import__"})
+
+
+@dataclass(frozen=True)
+class CapsuleLeakageFinding:
+    """Single zero-leakage firewall finding for a capsule payload."""
+
+    code: str
+    field_path: str
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "field_path": self.field_path,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class CapsuleLeakageReport:
+    """Structured result of :func:`scan_capsule_payload_zero_leakage`."""
+
+    clean: bool
+    findings: tuple[CapsuleLeakageFinding, ...]
+    digest_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "clean": self.clean,
+            "findings": [f.to_dict() for f in self.findings],
+            "digest_sha256": self.digest_sha256,
+        }
+
+
+def _scan_ast_constructs(text: str, field_path: str, findings: list[CapsuleLeakageFinding]) -> None:
+    """Fail-closed AST scan on any string that parses as Python code."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top_mod = alias.name.split(".", 1)[0]
+                if top_mod in _FORBIDDEN_AST_MODULES:
+                    findings.append(
+                        CapsuleLeakageFinding(
+                            code="forbidden_ast_import",
+                            field_path=field_path,
+                            detail=f"forbidden import: {alias.name}",
+                        )
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            top_mod = mod.split(".", 1)[0]
+            if top_mod in _FORBIDDEN_AST_MODULES:
+                findings.append(
+                    CapsuleLeakageFinding(
+                        code="forbidden_ast_import",
+                        field_path=field_path,
+                        detail=f"forbidden import from: {mod}",
+                    )
+                )
+            elif top_mod == "os":
+                for alias in node.names:
+                    if alias.name == "system":
+                        findings.append(
+                            CapsuleLeakageFinding(
+                                code="forbidden_ast_import",
+                                field_path=field_path,
+                                detail="forbidden import: os.system",
+                            )
+                        )
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_AST_BUILTINS:
+                findings.append(
+                    CapsuleLeakageFinding(
+                        code="forbidden_ast_call",
+                        field_path=field_path,
+                        detail=f"forbidden call: {node.func.id}()",
+                    )
+                )
+            elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                target = f"{node.func.value.id}.{node.func.attr}"
+                if target == "os.system" or node.func.value.id in _FORBIDDEN_AST_MODULES:
+                    findings.append(
+                        CapsuleLeakageFinding(
+                            code="forbidden_ast_call",
+                            field_path=field_path,
+                            detail=f"forbidden call: {target}()",
+                        )
+                    )
+
+
+def _scan_text_zero_leakage(
+    text: str,
+    field_path: str,
+    findings: list[CapsuleLeakageFinding],
+    *,
+    username_patterns: Sequence[tuple[str, re.Pattern[str]]],
+    slugs: Sequence[str],
+    compiled_extra: Sequence[tuple[str, re.Pattern[str]]],
+) -> None:
+    if _WINDOWS_DRIVE_PATH_RE.search(text):
+        findings.append(
+            CapsuleLeakageFinding(
+                code="windows_drive_path",
+                field_path=field_path,
+                detail="Windows drive path detected",
+            )
+        )
+    if _POSIX_HOME_PATH_RE.search(text):
+        findings.append(
+            CapsuleLeakageFinding(
+                code="posix_home_path",
+                field_path=field_path,
+                detail="POSIX home path detected",
+            )
+        )
+    if _EMAIL_RE.search(text):
+        findings.append(
+            CapsuleLeakageFinding(
+                code="email_detected",
+                field_path=field_path,
+                detail="Email address detected",
+            )
+        )
+    for code, pat in _SECRET_PATTERNS:
+        if pat.search(text):
+            findings.append(
+                CapsuleLeakageFinding(
+                    code=code,
+                    field_path=field_path,
+                    detail=f"Secret/token pattern matched ({code})",
+                )
+            )
+    for uname, pat in username_patterns:
+        if pat.search(text):
+            findings.append(
+                CapsuleLeakageFinding(
+                    code="forbidden_username",
+                    field_path=field_path,
+                    detail=f"Forbidden or OS username detected ({len(uname)} chars)",
+                )
+            )
+    lowered = text.lower()
+    for slug in slugs:
+        if slug.lower() in lowered:
+            findings.append(
+                CapsuleLeakageFinding(
+                    code="forbidden_slug",
+                    field_path=field_path,
+                    detail="Forbidden repository slug detected",
+                )
+            )
+    for raw_pat, pat in compiled_extra:
+        if pat.search(text):
+            findings.append(
+                CapsuleLeakageFinding(
+                    code="extra_pattern_match",
+                    field_path=field_path,
+                    detail=f"Extra pattern matched: {raw_pat}",
+                )
+            )
+    _scan_ast_constructs(text, field_path, findings)
+
+
+def scan_capsule_payload_zero_leakage(
+    payload: Mapping[str, Any],
+    *,
+    forbidden_slugs: Sequence[str] = (),
+    forbidden_usernames: Sequence[str] = (),
+    extra_patterns: Sequence[str] = (),
+) -> CapsuleLeakageReport:
+    """Fail-closed static + regex + AST scan rejecting leakage in a capsule payload."""
+    findings: list[CapsuleLeakageFinding] = []
+
+    try:
+        digest = sha256_canonical(payload)
+    except (TypeError, ValueError):
+        digest = sha256_bytes(repr(payload).encode("utf-8", errors="replace"))
+
+    if not isinstance(payload, Mapping):
+        findings.append(
+            CapsuleLeakageFinding(
+                code="invalid_payload_type",
+                field_path="$",
+                detail=f"expected Mapping, got {type(payload).__name__}",
+            )
+        )
+        return CapsuleLeakageReport(clean=False, findings=tuple(findings), digest_sha256=digest)
+
+    env_users = [
+        os.environ.get("USERNAME", ""),
+        os.environ.get("USER", ""),
+        os.environ.get("LOGNAME", ""),
+    ]
+    all_usernames = _normalize_str_tuple([*forbidden_usernames, *env_users])
+    username_patterns: list[tuple[str, re.Pattern[str]]] = [
+        (u, re.compile(rf"(?i)(?<![A-Za-z0-9_]){re.escape(u)}(?![A-Za-z0-9_])"))
+        for u in all_usernames
+        if len(u) >= 3
+    ]
+    slugs = _normalize_str_tuple(forbidden_slugs)
+
+    compiled_extra: list[tuple[str, re.Pattern[str]]] = []
+    for raw_pat in extra_patterns:
+        try:
+            compiled_extra.append((str(raw_pat), re.compile(str(raw_pat))))
+        except re.error as exc:
+            findings.append(
+                CapsuleLeakageFinding(
+                    code="invalid_extra_pattern",
+                    field_path="$",
+                    detail=f"invalid regex {raw_pat!r}: {exc}",
+                )
+            )
+
+    def _walk(obj: Any, path: str) -> None:
+        if obj is None or isinstance(obj, (bool, int, float)):
+            return
+        if isinstance(obj, str):
+            _scan_text_zero_leakage(
+                obj,
+                path,
+                findings,
+                username_patterns=username_patterns,
+                slugs=slugs,
+                compiled_extra=compiled_extra,
+            )
+            return
+        if isinstance(obj, (bytes, bytearray)):
+            _scan_text_zero_leakage(
+                bytes(obj).decode("utf-8", errors="replace"),
+                path,
+                findings,
+                username_patterns=username_patterns,
+                slugs=slugs,
+                compiled_extra=compiled_extra,
+            )
+            return
+        if isinstance(obj, Mapping):
+            for k, v in sorted(obj.items(), key=lambda kv: str(kv[0])):
+                k_str = str(k)
+                child_path = f"{path}.{k_str}" if path != "$" else k_str
+                if isinstance(k, str):
+                    _scan_text_zero_leakage(
+                        k,
+                        f"{child_path}<key>",
+                        findings,
+                        username_patterns=username_patterns,
+                        slugs=slugs,
+                        compiled_extra=compiled_extra,
+                    )
+                _walk(v, child_path)
+            return
+        if isinstance(obj, (list, tuple, set, frozenset)):
+            for idx, item in enumerate(obj):
+                _walk(item, f"{path}[{idx}]")
+            return
+        _scan_text_zero_leakage(
+            str(obj),
+            path,
+            findings,
+            username_patterns=username_patterns,
+            slugs=slugs,
+            compiled_extra=compiled_extra,
+        )
+
+    _walk(payload, "$")
+    return CapsuleLeakageReport(
+        clean=len(findings) == 0,
+        findings=tuple(findings),
+        digest_sha256=digest,
+    )

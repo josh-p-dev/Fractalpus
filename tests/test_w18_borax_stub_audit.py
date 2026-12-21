@@ -117,6 +117,48 @@ class TestDeadShelfwareEngine:
         alarms = _alarms_by_class(report, "DEAD_SHELFWARE_ENGINE")
         assert any("tc_only.py" in a.path for a in alarms)
 
+    def test_dispatch_script_main_and_import_module_traced(self, tmp_path: Path) -> None:
+        _write(tmp_path, "fractalpus/__init__.py", "")
+        _write(tmp_path, "fractalpus/bar.py", "def run() -> int:\n    return 1\n")
+        _write(
+            tmp_path,
+            "scripts/foo.py",
+            "import importlib\nmod = importlib.import_module('fractalpus.bar')\n",
+        )
+        _write(
+            tmp_path,
+            "scripts/fractalpus_cli.py",
+            (
+                "def main() -> int:\n"
+                "    return _dispatch_script_main('foo', ['--flag'])\n"
+            ),
+        )
+
+        report = run_borax_stub_audit(tmp_path)
+        alarms = _alarms_by_class(report, "DEAD_SHELFWARE_ENGINE")
+        assert not any("bar.py" in a.path for a in alarms)
+        entries = {e.path: e for e in report.wiring_scorecard}
+        assert entries["fractalpus/bar.py"].status == "WIRED_LIVE"
+
+    def test_dynamic_dispatch_and_import_module_args_safe(self, tmp_path: Path) -> None:
+        _write(tmp_path, "fractalpus/__init__.py", "")
+        _write(tmp_path, "fractalpus/orphan.py", "X = 1\n")
+        _write(
+            tmp_path,
+            "scripts/fractalpus_cli.py",
+            (
+                "import importlib\n"
+                "def run(name: str) -> None:\n"
+                "    _dispatch_script_main(name, [])\n"
+                "    importlib.import_module(name)\n"
+                "    importlib.import_module('.relative')\n"
+            ),
+        )
+
+        report = run_borax_stub_audit(tmp_path)
+        entries = {e.path: e for e in report.wiring_scorecard}
+        assert entries["fractalpus/orphan.py"].status == "DEAD_SHELFWARE"
+
 
 # ---------------------------------------------------------------------------
 # 2. STUB_HANDLER_IN_PROD
@@ -489,3 +531,9 @@ def test_live_repo_scan_schema_and_no_abs_paths() -> None:
     for entry in report.wiring_scorecard:
         assert isinstance(entry, EngineWiringEntry)
         assert entry.status in {"WIRED_LIVE", "PARTIALLY_WIRED_STUB", "DEAD_SHELFWARE"}
+
+
+def test_live_repo_train_autopilot_wired_live() -> None:
+    report = run_borax_stub_audit(REPO_ROOT)
+    entries = {e.path: e for e in report.wiring_scorecard}
+    assert entries["fractalpus/train_autopilot.py"].status == "WIRED_LIVE"

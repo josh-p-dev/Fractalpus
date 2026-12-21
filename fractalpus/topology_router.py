@@ -397,20 +397,32 @@ def _compute_density_penalty(
 
 
 def _try_jev_features(task: dict[str, Any]) -> tuple[dict[str, float] | None, str | None]:
-    """Attempt optional Jev System-1 Router feature extraction."""
+    """Attempt System-1 Router feature extraction via local jev_features or jev_adapter."""
+    extractor = None
     try:
-        from fractalpus._paths import load_plugin_script
+        from fractalpus.jev_features import extract_topology_features as _local_extractor
 
-        jev_adapter = load_plugin_script("jev_adapter")
-    except Exception as exc:
-        return None, f"jev_adapter_unavailable:{type(exc).__name__}"
+        extractor = _local_extractor
+    except ImportError:
+        try:
+            from jev_features import extract_topology_features as _sibling_extractor  # type: ignore[import-not-found]
+
+            extractor = _sibling_extractor
+        except ImportError:
+            try:
+                from fractalpus._paths import load_plugin_script
+
+                jev_adapter = load_plugin_script("jev_adapter")
+                candidate = getattr(jev_adapter, "extract_topology_features", None)
+                if callable(candidate):
+                    extractor = candidate
+            except Exception:
+                extractor = None
+
+    if not callable(extractor):
+        return None, "jev_extractor_missing"
 
     try:
-        if not callable(getattr(jev_adapter, "is_configured", None)) or not jev_adapter.is_configured():
-            return None, "jev_not_configured"
-        extractor = getattr(jev_adapter, "extract_topology_features", None)
-        if not callable(extractor):
-            return None, "jev_extractor_missing"
         result = extractor(task)
         if not isinstance(result, dict):
             return None, "jev_invalid_response"
@@ -576,10 +588,20 @@ def _run_self_test() -> int:
     restored = LinUCBBandit.from_dict(updated.to_dict())
     assert restored.pulls["flat_peer_guild"] == 1
 
-    # 5. Jev fallback when unconfigured/offline
-    d_jev = route_topology({"file_count": 2}, use_jev=True)
-    assert d_jev.jev_used is False
-    assert d_jev.fallback_reason is not None
+    # 5. Jev local System-1 feature extraction (works offline without JEV_API_KEY)
+    d_jev_small = route_topology({"file_count": 2, "title": "fix typo"}, use_jev=True)
+    d_jev_large = route_topology(
+        {
+            "file_count": 14,
+            "title": "distributed concurrency migration",
+            "edges": [("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")],
+        },
+        use_jev=True,
+    )
+    assert d_jev_small.jev_used is True, f"Expected jev_used=True, got {d_jev_small.fallback_reason}"
+    assert d_jev_small.fallback_reason is None
+    assert d_jev_large.jev_used is True
+    assert d_jev_small.features != d_jev_large.features
 
     print(
         json.dumps(
@@ -588,7 +610,8 @@ def _run_self_test() -> int:
                 "parallel_topology": d_par.topology,
                 "sequential_topology": d_seq.topology,
                 "hierarchical_topology": d_hier.topology,
-                "jev_fallback_reason": d_jev.fallback_reason,
+                "jev_used": d_jev_small.jev_used,
+                "jev_fallback_reason": d_jev_small.fallback_reason,
             },
             indent=2,
         )
@@ -599,7 +622,18 @@ def _run_self_test() -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fractalpus Adaptive Topology Router")
     parser.add_argument("--self-test", action="store_true", help="Run built-in self-tests")
-    parser.add_argument("--task-json", type=str, default=None, help="JSON string of task_spec")
+    parser.add_argument(
+        "--task-json",
+        type=str,
+        default=None,
+        help="JSON string of task_spec, or '-' to read JSON from stdin",
+    )
+    parser.add_argument(
+        "--task-file",
+        type=str,
+        default=None,
+        help="Path to a JSON file containing task_spec",
+    )
     parser.add_argument("--use-jev", action="store_true", help="Attempt Jev System-1 feature extraction")
     parser.add_argument("--state-path", type=str, default=None, help="Path to bandit JSON state")
     args = parser.parse_args(argv)
@@ -607,11 +641,29 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return _run_self_test()
 
-    if args.task_json is None:
+    if args.task_file is not None and args.task_json is not None:
+        print("Error: specify either --task-file or --task-json, not both.", file=sys.stderr)
+        return 1
+
+    if args.task_file is None and args.task_json is None:
         parser.print_help()
         return 1
 
-    task = json.loads(args.task_json)
+    try:
+        if args.task_file is not None:
+            raw_json = Path(args.task_file).read_text(encoding="utf-8-sig")
+        elif args.task_json == "-":
+            raw_json = sys.stdin.read()
+        else:
+            raw_json = args.task_json
+        task = json.loads(raw_json)
+    except OSError as exc:
+        print(f"Error reading task input: {exc}", file=sys.stderr)
+        return 1
+    except json.JSONDecodeError as exc:
+        print(f"Error parsing task JSON: {exc}", file=sys.stderr)
+        return 1
+
     decision = route_topology(
         task,
         bandit_state=args.state_path,

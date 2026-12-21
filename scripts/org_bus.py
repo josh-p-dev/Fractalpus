@@ -444,14 +444,25 @@ def _resolve_tier_model_safe(
     return config_loader.resolve_model(key, cfg=loaded)
 
 
+def _resolve_default_model_for_import(tier: str, cfg: dict[str, Any]) -> str:
+    """Resolve a tier model for module-level defaults without aborting non-launch commands (e.g., retire)."""
+    try:
+        return _resolve_tier_model_safe(tier, cfg=cfg)
+    except ValueError:
+        models = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
+        key = str(tier or "").strip().lower()
+        raw = str(models.get(key) or "").strip()
+        return config_loader.resolve_model_alias(raw, cfg) if raw else ""
+
+
 # Single-source defaults loaded from fractalpus.config.json (overridable per-user, per-repo, or via env).
 _DEFAULT_CFG = config_loader.load_config()
 DEFAULT_MODELS_BY_LEVEL: dict[str, str] = {
-    "l0": config_loader.resolve_model("l0", cfg=_DEFAULT_CFG),
-    "l1": config_loader.resolve_model("l1", cfg=_DEFAULT_CFG),
-    "l2": config_loader.resolve_model("l2", cfg=_DEFAULT_CFG),
-    "l3": _resolve_tier_model_safe("l3", cfg=_DEFAULT_CFG),
-    "worker": config_loader.resolve_model("worker", cfg=_DEFAULT_CFG),
+    "l0": _resolve_default_model_for_import("l0", _DEFAULT_CFG),
+    "l1": _resolve_default_model_for_import("l1", _DEFAULT_CFG),
+    "l2": _resolve_default_model_for_import("l2", _DEFAULT_CFG),
+    "l3": _resolve_default_model_for_import("l3", _DEFAULT_CFG),
+    "worker": _resolve_default_model_for_import("worker", _DEFAULT_CFG),
 }
 ALLOWED_CHILD_MODELS = config_loader.resolve_allowed_models(allow_l0=False, cfg=_DEFAULT_CFG)
 ALLOWED_L0_MODELS = config_loader.resolve_allowed_models(allow_l0=True, cfg=_DEFAULT_CFG)

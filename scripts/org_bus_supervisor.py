@@ -3178,10 +3178,11 @@ def discover_descendant_cids(
                 loaded_manifest = loaded
 
     rshifts = resolve_shifts_dir_fn or _resolve_shifts_dir_for_manifest
-    resolved_shifts_dir = rshifts(
+    all_shifts_dirs = _resolve_all_shifts_dirs_for_manifest(
         loaded_manifest,
         shifts_dir=shifts_dir,
         repo_root=repo_root,
+        resolve_shifts_dir_fn=rshifts,
     )
 
     # Phase 1: Pre-collect and merge all reachable card and manifest/registry metadata per CID.
@@ -3231,13 +3232,14 @@ def discover_descendant_cids(
                 implicit_manifest_parents.setdefault(e_cid, []).append(owner_cid)
             _enqueue_record_for_scan(e_cid, entry)
 
-    if resolved_shifts_dir is not None and resolved_shifts_dir.is_dir():
-        try:
-            card_paths = sorted(resolved_shifts_dir.glob("*.json"))
-        except OSError:
-            card_paths = []
-        for cp in card_paths:
-            _load_card_file(cp)
+    for sdir in all_shifts_dirs:
+        if sdir is not None and sdir.is_dir():
+            try:
+                card_paths = sorted(sdir.glob("*.json")) + sorted(sdir.glob("*/pcp_card.json"))
+            except OSError:
+                card_paths = []
+            for cp in card_paths:
+                _load_card_file(cp)
 
     for entry in _extract_child_entries(loaded_manifest):
         e_cid = str(entry.get("conversation_id") or "").strip()
@@ -3989,6 +3991,36 @@ def _resolve_shifts_dir_for_manifest(
         return None
 
 
+def _resolve_all_shifts_dirs_for_manifest(
+    manifest: dict[str, Any],
+    *,
+    shifts_dir: str = "",
+    repo_root: str = "",
+    resolve_shifts_dir_fn: Callable[..., pathlib.Path | None] | None = None,
+) -> list[pathlib.Path]:
+    """Return deduplicated shift directories: configured `shifts_dir` plus `<repo_root>/.ops/shifts`."""
+    rshifts = resolve_shifts_dir_fn or _resolve_shifts_dir_for_manifest
+    candidates: list[pathlib.Path] = []
+    primary = rshifts(manifest, shifts_dir=shifts_dir, repo_root=repo_root)
+    if primary is not None:
+        candidates.append(primary)
+    repo_root_hint = str(repo_root or _safe_dict(manifest).get("repo_root") or "").strip()
+    if repo_root_hint:
+        ws_shifts = pathlib.Path(repo_root_hint) / ".ops" / "shifts"
+        try:
+            candidates.append(ws_shifts.resolve())
+        except OSError:
+            candidates.append(ws_shifts)
+    deduped: list[pathlib.Path] = []
+    seen_keys: set[str] = set()
+    for cand in candidates:
+        key = _norm_dedup_path_key(cand)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            deduped.append(cand)
+    return deduped
+
+
 def _norm_dedup_path_key(path: pathlib.Path) -> str:
     try:
         return os.path.normcase(str(path.resolve()))
@@ -4159,10 +4191,11 @@ def _discover_card_paths_for_cid(
             if isinstance(loaded, dict):
                 manifest = loaded
 
-    resolved_shifts_dir = rshifts(
+    all_shifts_dirs = _resolve_all_shifts_dirs_for_manifest(
         manifest,
         shifts_dir=shifts_dir,
         repo_root=repo_root,
+        resolve_shifts_dir_fn=rshifts,
     )
 
     queue: list[pathlib.Path] = []
@@ -4199,26 +4232,28 @@ def _discover_card_paths_for_cid(
         if _is_nonempty_str(rec.get("deliverable_path")):
             _enqueue(pathlib.Path(str(rec["deliverable_path"])).parent / "pcp_card.json")
 
-    if resolved_shifts_dir is not None and resolved_shifts_dir.is_dir():
-        _enqueue(resolved_shifts_dir / f"{clean_cid}.json")
-        try:
-            card_files = sorted(resolved_shifts_dir.glob("*.json"))
-        except OSError:
-            card_files = []
-        for cp in card_files:
-            card = _read_json_dict_quiet(cp)
-            if card is None:
-                continue
-            if str(card.get("conversation_id") or "").strip() == clean_cid:
-                _enqueue(cp)
+    for sdir in all_shifts_dirs:
+        if sdir is not None and sdir.is_dir():
+            _enqueue(sdir / f"{clean_cid}.json")
+            try:
+                card_files = sorted(sdir.glob("*.json")) + sorted(sdir.glob("*/pcp_card.json"))
+            except OSError:
+                card_files = []
+            for cp in card_files:
+                card = _read_json_dict_quiet(cp)
+                if card is None:
+                    continue
+                if str(card.get("conversation_id") or "").strip() == clean_cid:
+                    _enqueue(cp)
 
     for entry in _safe_list(manifest.get("conversations")):
         if not isinstance(entry, dict):
             continue
         if str(entry.get("conversation_id") or "").strip() != clean_cid:
             continue
-        for cand, _ in _collect_deduped_card_paths(entry, clean_cid, resolved_shifts_dir):
-            _enqueue(cand)
+        for sdir in (all_shifts_dirs or [None]):
+            for cand, _ in _collect_deduped_card_paths(entry, clean_cid, sdir):
+                _enqueue(cand)
         _enqueue_derived_from_record(entry)
 
     found: list[tuple[pathlib.Path, dict[str, Any]]] = []
@@ -4401,10 +4436,11 @@ def rebind_children(
         if not isinstance(manifest, dict) or not isinstance(manifest.get("conversations"), list):
             return {"action": "rebind", "error": f"Manifest must be a JSON object with a 'conversations' list: {mp}"}, 2
 
-    resolved_shifts_dir = rshifts(
+    all_shifts_dirs = _resolve_all_shifts_dirs_for_manifest(
         manifest,
         shifts_dir=shifts_dir,
         repo_root=repo_root,
+        resolve_shifts_dir_fn=rshifts,
     )
     old_manifest_parent = str(manifest.get("parent_conversation_id") or "").strip()
     slot_filter = str(slot or "").strip()
@@ -4425,23 +4461,24 @@ def rebind_children(
         discovered_count = len(targets)
     else:
         targets = []
-        if resolved_shifts_dir is not None and resolved_shifts_dir.is_dir():
-            try:
-                card_paths = sorted(resolved_shifts_dir.glob("*.json"))
-            except OSError:
-                card_paths = []
-            seen_cids: set[str] = set()
-            for cp in card_paths:
-                card = _read_json_dict_quiet(cp)
-                if card is None:
-                    continue
-                if str(card.get("parent_conversation_id") or "").strip() != clean_from_parent:
-                    continue
-                card_cid = str(card.get("conversation_id") or cp.stem).strip()
-                if not card_cid or card_cid in seen_cids:
-                    continue
-                seen_cids.add(card_cid)
-                targets.append(_build_manifest_entry_from_card(card, card_cid, cp))
+        seen_cids: set[str] = set()
+        for sdir in all_shifts_dirs:
+            if sdir is not None and sdir.is_dir():
+                try:
+                    card_paths = sorted(sdir.glob("*.json"))
+                except OSError:
+                    card_paths = []
+                for cp in card_paths:
+                    card = _read_json_dict_quiet(cp)
+                    if card is None:
+                        continue
+                    if str(card.get("parent_conversation_id") or "").strip() != clean_from_parent:
+                        continue
+                    card_cid = str(card.get("conversation_id") or cp.stem).strip()
+                    if not card_cid or card_cid in seen_cids:
+                        continue
+                    seen_cids.add(card_cid)
+                    targets.append(_build_manifest_entry_from_card(card, card_cid, cp))
         if slot_filter:
             targets = [e for e in targets if str(e.get("slot") or "").strip() == slot_filter]
             if not targets:
@@ -4508,7 +4545,13 @@ def rebind_children(
                     skipped.append({"slot": e_slot, "conversation_id": cid, "reason": "done_sentinel"})
                     continue
 
-        card_candidates = _collect_deduped_card_paths(entry, cid, resolved_shifts_dir)
+        card_candidates: list[tuple[pathlib.Path, bool]] = []
+        seen_card_paths: set[pathlib.Path] = set()
+        for sdir in (all_shifts_dirs or [None]):
+            for cand, explicit in _collect_deduped_card_paths(entry, cid, sdir):
+                if cand not in seen_card_paths:
+                    seen_card_paths.add(cand)
+                    card_candidates.append((cand, explicit))
         card_records: list[tuple[pathlib.Path, dict[str, Any]]] = []
         card_skip_reason = ""
         entry_warnings: list[str] = []

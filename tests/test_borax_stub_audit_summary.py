@@ -154,3 +154,26 @@ def test_default_output_clean_and_alarm_repo(
     assert "Borax Stub Audit (" in alarm_out
     assert "Alarms: 1 (P0=1, P1=0)" in alarm_out
     assert "[P0] STUB_HANDLER_IN_PROD fractalpus/stub_mod.py:" in alarm_out
+
+
+def test_empty_repo_returns_skipped_cleanly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir()
+    report = borax_stub_audit.run_borax_stub_audit(empty_repo)
+    assert report.wiring_scorecard == ()
+    assert report.alarms == ()
+    assert report.summary["status"] == "skipped"
+    assert report.summary["reason"] == "no_scannable_files"
+    assert report.summary["total_modules"] == 0
+    assert report.summary["total_alarms"] == 0
+    assert report.summary["p0_count"] == 0
+    assert report.summary["p1_count"] == 0
+
+    rc = borax_stub_audit.main(["--repo-root", str(empty_repo), "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["alarms"] == []
+    assert data["summary"]["status"] == "skipped"
+    assert data["summary"]["total_alarms"] == 0

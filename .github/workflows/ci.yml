@@ -86,7 +86,7 @@ jobs:
 
       - name: Run ci-local incremental & elegance preflight (advisory)
         continue-on-error: true
-        run: fractalpus ci-local --changed --elegance --dry-run
+        run: fractalpus ci-local --changed --elegance --dry-run --github-summary
 
       - name: Run selected pytest suite
         env:

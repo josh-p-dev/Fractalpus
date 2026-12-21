@@ -111,22 +111,22 @@ def test_wire_subcommands_mounted(wire_sub: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. fractalpus.config.json Hydrogen-4 models & eco gear
+# 4. fractalpus.config.json Helium models & eco gear
 # ---------------------------------------------------------------------------
 
 
-def test_config_hydrogen4_models_and_eco_gear() -> None:
+def test_config_helium_models_and_eco_gear() -> None:
     cfg_path = REPO_ROOT / "fractalpus.config.json"
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
 
     models = cfg["models"]
-    h4_models = {"gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low"}
-    assert h4_models.issubset(set(models["allowed_l0_models"]))
-    assert h4_models.issubset(set(models["allowed_child_models"]))
+    helium_models = {"gemini-helium-medium", "gemini-helium-low"}
+    assert helium_models.issubset(set(models["allowed_l0_models"]))
+    assert helium_models.issubset(set(models["allowed_child_models"]))
 
     assert cfg["gear_state"]["min_gear"] == "eco"
     eco = cfg["gears"]["eco"]
-    assert "gemini-4-hydrogen-medium" in eco["models"]["l1"]
-    assert "gemini-4-hydrogen-medium" in eco["models"]["l2"]
-    assert "gemini-4-hydrogen-low" in eco["models"]["l3"]
-    assert "gemini-4-hydrogen-low" in eco["models"]["worker"]
+    assert "gemini-helium-medium" in eco["models"]["l1"]
+    assert "gemini-helium-medium" in eco["models"]["l2"]
+    assert "gemini-helium-low" in eco["models"]["l3"]
+    assert "gemini-helium-low" in eco["models"]["worker"]

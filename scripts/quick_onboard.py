@@ -15,14 +15,14 @@ from typing import Any
 
 VALID_SCHEMAS = ("1.0", "2.0")
 
-HYDROGEN_ECO_MODELS: dict[str, str] = {
+HELIUM_ECO_MODELS: dict[str, str] = {
     "l0": "gemini-helium-medium",
-    "l1": "gemini-4-hydrogen-low",
-    "l2": "gemini-4-hydrogen-low",
-    "l3": "gemini-4-hydrogen-low",
-    "worker": "gemini-4-hydrogen-low",
-    "subagent": "gemini-4-hydrogen-low",
-    "l3_subagent": "gemini-4-hydrogen-low",
+    "l1": "gemini-helium-medium",
+    "l2": "gemini-helium-medium",
+    "l3": "gemini-helium-low",
+    "worker": "gemini-helium-low",
+    "subagent": "gemini-helium-low",
+    "l3_subagent": "gemini-helium-low",
 }
 
 LOCAL_PATH_PATTERNS = (
@@ -56,7 +56,7 @@ def _build_fractalpus_config(*, airgap: bool, target_schema: str) -> dict[str, A
     config: dict[str, Any] = {
         "schema_version": target_schema,
         "preset": "eco",
-        "models": dict(HYDROGEN_ECO_MODELS),
+        "models": dict(HELIUM_ECO_MODELS),
     }
     if airgap:
         config["privacy"] = {"airgap_mode": True}
@@ -203,10 +203,10 @@ def quick_onboard_repo(
         "SCOPE_REPO": project_name,
         "MISSION_TEXT": "Initialize Fractalpus org orchestration and engineering guardrails.",
         "CREATED_AT": created_at,
-        "MODEL_L0": HYDROGEN_ECO_MODELS["l0"],
-        "MODEL_L1": HYDROGEN_ECO_MODELS["l1"],
-        "MODEL_L2": HYDROGEN_ECO_MODELS["l2"],
-        "MODEL_WORKER": HYDROGEN_ECO_MODELS["worker"],
+        "MODEL_L0": HELIUM_ECO_MODELS["l0"],
+        "MODEL_L1": HELIUM_ECO_MODELS["l1"],
+        "MODEL_L2": HELIUM_ECO_MODELS["l2"],
+        "MODEL_WORKER": HELIUM_ECO_MODELS["worker"],
     }
 
     fractalpus_cfg = _build_fractalpus_config(airgap=airgap, target_schema=target_schema)

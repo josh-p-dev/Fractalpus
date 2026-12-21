@@ -92,7 +92,7 @@ def test_discounted_linucb_convergence_and_persistence(tmp_path: Path) -> None:
         ArmSpec(
             arm_id="strong_arm",
             harness=HarnessKind.GEMINI,
-            model_or_tool="gemini_hydrogen_medium",
+            model_or_tool="gemini_helium_medium",
             cost_units=2.0,
             base_quality=0.95,
             min_risk_floor=0.0,
@@ -166,7 +166,7 @@ def test_lagrangian_budget_dual_respect_and_p0_non_starvation() -> None:
     # Budget exhaustion: RoutingEconomy must not overrun remaining_budget
     econ = RoutingEconomy(total_budget=1.0, mode="active")
     # Spend the entire 1.0 budget
-    econ.record_outcome({"risk": 0.2}, "gemini_hydrogen_low", quality=0.8, cost_units=1.0)
+    econ.record_outcome({"risk": 0.2}, "gemini_helium_low", quality=0.8, cost_units=1.0)
     # Next low-risk task must fall back to $0 local_jev_rule (zero overrun)
     low_risk_dec = econ.select_arm({"risk": 0.1, "file_count": 1})
     assert low_risk_dec.expected_cost == 0.0
@@ -352,9 +352,9 @@ def test_seeded_pareto_simulation_benchmark() -> None:
         is_hard = task["is_hard"]
         if arm_id == "local_jev_rule":
             return (0.35 if is_hard else 0.92), 0.0
-        if arm_id == "gemini_hydrogen_low":
+        if arm_id == "gemini_helium_low":
             return (0.65 if is_hard else 0.94), 0.5
-        if arm_id == "gemini_hydrogen_medium":
+        if arm_id == "gemini_helium_medium":
             return (0.95 if is_hard else 0.96), 2.0
         return 0.90, 1.5
 
@@ -362,7 +362,7 @@ def test_seeded_pareto_simulation_benchmark() -> None:
     strong_cost = 0.0
     strong_qual = 0.0
     for t in workload:
-        q, c = oracle_outcome(t, "gemini_hydrogen_medium")
+        q, c = oracle_outcome(t, "gemini_helium_medium")
         strong_qual += q
         strong_cost += c
 
@@ -370,7 +370,7 @@ def test_seeded_pareto_simulation_benchmark() -> None:
     static_cost = 0.0
     static_qual = 0.0
     for t in workload:
-        arm = "gemini_hydrogen_medium" if t["risk"] >= 0.5 else "local_jev_rule"
+        arm = "gemini_helium_medium" if t["risk"] >= 0.5 else "local_jev_rule"
         q, c = oracle_outcome(t, arm)
         static_qual += q
         static_cost += c
@@ -379,7 +379,7 @@ def test_seeded_pareto_simulation_benchmark() -> None:
     econ_arms = [
         a
         for a in DEFAULT_ARMS
-        if a.arm_id in {"local_jev_rule", "gemini_hydrogen_low", "gemini_hydrogen_medium"}
+        if a.arm_id in {"local_jev_rule", "gemini_helium_low", "gemini_helium_medium"}
     ]
     econ = RoutingEconomy(arms=econ_arms, total_budget=120.0, mode="active")
     econ_cost = 0.0

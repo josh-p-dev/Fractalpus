@@ -190,7 +190,7 @@ flowchart LR
     I589["#589: W21-B.1: Core Proof Verifier & Test Suite (fractalpus/proof_verifier.py)"]
     I590["#590: W21-B.2: Blind Held-Out Proof-Gated Benchmark & Docs"]
     I591["#591: W21-B.3: Chief of Staff Ops, Astra Audit & PR Prep"]
-    I597["#597: feat(w21e): mount Wave 21 CLI subcommands (54/54 WIRED_LIVE) & align Hydrogen eco gear"]
+    I597["#597: feat(w21e): mount Wave 21 CLI subcommands (54/54 WIRED_LIVE) & align Helium eco gear"]
     M1 --> I597
     I598["#598: feat(w22a): wake-sleep LibraryCompressor & HierarchicalCEGISSynthesizer (Epic H to LIVE_VERIFIED)"]
     M1 --> I598
@@ -427,7 +427,7 @@ flowchart LR
 - [#589](https://github.com/josh-p-dev/Fractalpus/issues/589) W21-B.1: Core Proof Verifier & Test Suite (fractalpus/proof_verifier.py) (status:in-review)
 - [#590](https://github.com/josh-p-dev/Fractalpus/issues/590) W21-B.2: Blind Held-Out Proof-Gated Benchmark & Docs (status:in-review)
 - [#591](https://github.com/josh-p-dev/Fractalpus/issues/591) W21-B.3: Chief of Staff Ops, Astra Audit & PR Prep (status:in-review)
-- [#597](https://github.com/josh-p-dev/Fractalpus/issues/597) feat(w21e): mount Wave 21 CLI subcommands (54/54 WIRED_LIVE) & align Hydrogen eco gear (status:in-review)
+- [#597](https://github.com/josh-p-dev/Fractalpus/issues/597) feat(w21e): mount Wave 21 CLI subcommands (54/54 WIRED_LIVE) & align Helium eco gear (status:in-review)
 - [#598](https://github.com/josh-p-dev/Fractalpus/issues/598) feat(w22a): wake-sleep LibraryCompressor & HierarchicalCEGISSynthesizer (Epic H to LIVE_VERIFIED) (status:in-review)
 - [#599](https://github.com/josh-p-dev/Fractalpus/issues/599) feat(w22b): AnytimeScientist — ONS BettingEProcess, MEL-OPE CS & se-BH Online FDR (Epic I to LIVE_VERIFIED) (status:in-review)
 - [#600](https://github.com/josh-p-dev/Fractalpus/issues/600) feat(w22c): StigmergicBusBridge — live org_bus routing, F-gate zero-token FSM & Pareto economics (Epic M to LIVE_VERIFIED) (status:in-review)

@@ -38,7 +38,7 @@ def _load_quick_onboard() -> Any:
 # ---------------------------------------------------------------------------
 
 
-def test_quick_onboard_hydrogen_eco_defaults_and_airgap(tmp_path: Path) -> None:
+def test_quick_onboard_helium_eco_defaults_and_airgap(tmp_path: Path) -> None:
     qo = _load_quick_onboard()
     repo = tmp_path / "repo_eco"
     repo.mkdir()
@@ -52,9 +52,11 @@ def test_quick_onboard_hydrogen_eco_defaults_and_airgap(tmp_path: Path) -> None:
 
     models = cfg.get("models", {})
     assert models.get("l0") == "gemini-helium-medium"
-    for tier in ("l1", "l2", "worker", "subagent"):
+    assert models.get("l1") == "gemini-helium-medium"
+    assert models.get("l2") == "gemini-helium-medium"
+    for tier in ("worker", "subagent"):
         if tier in models:
-            assert models[tier] == "gemini-4-hydrogen-low"
+            assert models[tier] == "gemini-helium-low"
 
     assert cfg.get("privacy", {}).get("airgap_mode") is True
 

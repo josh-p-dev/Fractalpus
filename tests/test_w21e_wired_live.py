@@ -45,17 +45,16 @@ def test_wave21_cli_mounts_registered_and_dispatched(monkeypatch: pytest.MonkeyP
         assert rc == 0, f"{mount} --help exited with {rc}"
 
 
-def test_hydrogen_gear_alignment_in_config() -> None:
+def test_helium_gear_alignment_in_config() -> None:
     config_path = REPO_ROOT / "fractalpus.config.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
     models = config["models"]
 
-    hydrogen_models = [
-        "gemini-4-hydrogen-high",
-        "gemini-4-hydrogen-medium",
-        "gemini-4-hydrogen-low",
+    helium_models = [
+        "gemini-helium-medium",
+        "gemini-helium-low",
     ]
-    for model in hydrogen_models:
+    for model in helium_models:
         assert model in models["allowed_l0_models"], f"{model} missing from allowed_l0_models"
         assert model in models["allowed_child_models"], f"{model} missing from allowed_child_models"
 
@@ -64,14 +63,10 @@ def test_hydrogen_gear_alignment_in_config() -> None:
         assert gear_name in gears, f"Missing gear: {gear_name}"
         gear_models = gears[gear_name]["models"]
         for role in ("l0", "l1", "l2"):
-            assert gear_models[role] == ["gemini-4-hydrogen-medium"], f"{gear_name}.{role} mismatch"
+            assert gear_models[role] == ["gemini-helium-medium"], f"{gear_name}.{role} mismatch"
         for role in ("l3", "worker"):
-            assert gear_models[role] == ["gemini-4-hydrogen-low"], f"{gear_name}.{role} mismatch"
+            assert gear_models[role] == ["gemini-helium-low"], f"{gear_name}.{role} mismatch"
         assert gear_models["peer_sniper"] == ["gpt-6.3-astra"], f"{gear_name}.peer_sniper mismatch"
-        for role, role_models in gear_models.items():
-            assert not any("gemini-helium-" in m for m in role_models), (
-                f"{gear_name}.{role} contains banned helium model: {role_models}"
-            )
 
 
 def test_upgrade_check_json_and_latest_offline_mocked(

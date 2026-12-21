@@ -39,7 +39,9 @@ fractalpus upgrade --all-repos
 - `L3` (Mode A Leads): `swarm:subagent`, `models.l3` / `models.l3_subagent`, `max_subagents_per_l3: 4`, label `level:L3`. Mandatory read-only verifier separation (`verifier` / `skeptic`).
 - `L4+`: Rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`.
 
-## 37 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+## 41 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)
+
+- `fractalpus benchmark`: `[--json] [options]` — run Fractalpus benchmark suites and report deterministic metrics
 
 - `fractalpus blackboard`: `[--state-dir <dir>] [--json]` — inspect `StigmergicBlackboard` and `CausalGraveyard` state
 
@@ -49,19 +51,21 @@ fractalpus upgrade --all-repos
 - `fractalpus contribute`: `[subcmd] [options]` — contributor economy ledger, bounty/attestation, and reward accounting
 - `fractalpus crosscheck`: `--base <sha> --a <sha> --b <sha>` — 4-variant behavioral crosscheck backed by `behavioral_crosscheck` (exits `0` `no_interaction_in_probes`, `1` `interaction_found`/`branch_already_broken`, `2` invalid args, `3` `inconclusive_merge_conflict`/`inconclusive_env_error`)
 - `fractalpus cul`: `status`, `topology`, `operator --owned-window-demo`, `capture --hwnd owned-demo`, `probe --text <query>`, `find --image <path> --query <text>`, `replay`, `auth`, `kill-switch {engage|status|clear}` — fail-closed Computer Use Layer wrapper (safety hook + optional Rust `cul_cli` binary) with atomic kill-switch and `.ops/cul_outcomes.jsonl` telemetry (see `skills/cul/SKILL.md`)
-- `fractalpus doctor`: validate config, `git`, `gh`, `hooks.json`, core scripts, `.ops/` state (`--repo`, `--json`)
+- `fractalpus doctor`: validate config, `git`, `gh`, `hooks.json`, core scripts, `.ops/` state (`--repo`, `--json`, `--fix` to auto-repair drift)
 - `fractalpus dogfood`: `run` (`--ops-dir`, `--repo-root`, `--unit-only`, `--json`, `--json-out`) — run the self-host 6-engine dogfood cycle
 - `fractalpus fleet`: `add`, `list`, `remove`
 - `fractalpus gear`: `show|set <eco|cruise|high|overdrive>` with `--scope`, `--min-gear`, `--max-gear`, `--override` (see `docs/GEAR_SHIFTING.md`)
-- `fractalpus init`: `[repo_dir]` (default `.`); stamp `AGENTS.md`, `.ops/` (incl. Day-1 `.ops/fractalpus.lock.json` for immediate `doctor` `config_lock_sync` pass), optional `.codex/` (`--auto`, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--preset`, `--codex-hooks`, `--force`)
+- `fractalpus init`: `[repo_dir]` (default `.`); stamp `AGENTS.md`, `.ops/` (incl. Day-1 `.ops/fractalpus.lock.json` for immediate `doctor` `config_lock_sync` pass), optional `.codex/` (`--auto` for zero-drift init, `--interactive`, `--github-repo`, `--worktree-root`, `--ops-runtime-dir`, `--preset`, `--codex-hooks`, `--force`)
 - `fractalpus install`: link/copy plugin into Antigravity plugins dir (`--target`, `--mode symlink|copy`, `--force`)
 - `fractalpus jit`: `[--trials <n>] [--json]` — run Trace JIT stack-descent ablation and guard checks
 - `fractalpus metrics`: Swarm RSI metrics & depth/verifier telemetry (`--ops-dir`, `--json`, `--markdown`, `--out`; HTML cockpit via `rsi_metrics.py --format html`)
+- `fractalpus onboard`: `[repo_dir] [--auto] [--json]` — guided repository onboarding and readiness verification
 - `fractalpus models`: `set` (`--l0`..`--l3-subagent`, `--worker`, `--ban`), `show`
 - `fractalpus oss-shield`: run OSS hygiene and zero-leakage shield checks (`--repo`, `--json`)
 - `fractalpus preset`: list/apply `balanced`, `frontier-heavy`, `budget-fast` (`--list`, `--repo`, `--config`)
 - `fractalpus profile`: `[--ledger <path>] [--json]` — inspect cognitive trace profiler ledger and spend summaries
 - `fractalpus script`: `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` — record, compile, run, list, inspect, heal, rollback, and stat SmartScripts
+- `fractalpus ship`: `[--repo <dir>] [--json] [options]` — end-to-end PR, verification, and release shipping workflow
 - `fractalpus status`: report version `1.14.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
 - `fractalpus team`: `join`, `lease`, `renew`, `release`, `status`, `branch` — multi-human co-swarm coordination via GitHub-native TTL leases, monotonic fencing tokens, `.ops/fractalpus.local.json` gitignore firewall, and `swarm/<handle>/<slug>` branches (see `docs/W23E_MULTI_HUMAN_COSWARM.md`)
 - `fractalpus tablets`: `[--registry-dir <dir>] [--json]` — inspect `FederatedRegistry` tablets and bundle hygiene
@@ -71,6 +75,7 @@ fractalpus upgrade --all-repos
 - `fractalpus vitals`: `[--assert-live] [--strict-advisory] [--json] [--repo-root <path>] [--config <path>]` — organizational vitals, anti-dormancy, and `borax_stub_audit` checker with `--assert-live` enforcement (`CRITICAL` alarm on `p0_count > 0`), backed by `org_vitals.py` (see `docs/META_RSI_VITALS.md`, `docs/borax_anti_stub_enforcer.md`)
 - `fractalpus watch`: `<subcmd>` — standing evidence watch and idempotent wake CLI backed by `jev_watch` (exits `0` clean, `1` error/`jev_watch` unavailable/`budget_exhausted`, `2` invalid args)
 - `fractalpus wire`: `protocol`, `bridge` — run wire protocol (`wire_protocol`) or shadow fleet bridge (`wire_fleet_bridge`) commands
+- `fractalpus worktree`: `gc`, `[subcmd]`, `[options]` — manage isolated agent git worktrees (`fractalpus worktree gc` prunes stale worktrees)
 - `fractalpus quorum`: `[--json]` — run quorum consensus and voting checks
 - `fractalpus shadow-rsi`: `[--json]` — run shadow RSI cycle and telemetry checks
 - `fractalpus experiment-scientist`: `--baseline <path> --candidate <path> --output <path>` — run pre-registered, paired randomized blind evaluation (`SymmetricEProcess`)
@@ -119,7 +124,7 @@ Friction is a gift. Hone autonomic reflex. Improve through the work. Channel the
   - **Real Live `jev-1.16.0` Coarse-to-Fine Visual Pyramid (`W18-J` + `W18-L` + `W18-O`):** `IoU=0.924`, `83%` tile pruning, `100%` absent abstention, `542×` Tier-3->Tier-0 speedup (`414.88 ms ($0.01) -> 0.7645 ms ($0.00)`) mounted live in `VisualQaEngine` Tier-3, Rust `VisionClient`, and `fractalpus cul find`.
   - **Real Self-Healing SmartScripts (`W18-M` + `W18-O`):** `fractalpus script record|compile|run|heal|rollback`, `v1 -> heal -> v2` `$0`-token execution.
   - **Mechanical Anti-Stub & Anti-Theater Enforcer (`W18-N` + `W18-O`):** `scripts/borax_stub_audit.py --fail-on-p0` EXIT `0` LIVE in `org_vitals --assert-live` + CI, plus honest `self_host_dogfood.py`.
-  - **Consumer Auto-Upgrade (`W18-K`) & Hydrogen/`eco` Slugs:** Automatic wheel->plugin `SessionStart` self-upgrade (`1.9.0 -> 1.10.0`) + Hydrogen/`eco` verified model slugs (`gemini-4-hydrogen-high|medium|low`) in `fractalpus.config.json`.
+  - **Consumer Auto-Upgrade (`W18-K`) & Hydrogen/`eco` Slugs:** Automatic wheel->plugin `SessionStart` self-upgrade (`1.9.0 -> 1.10.0`) + Hydrogen/`eco` verified model slugs (`gemini-4-hydrogen-high|medium|low`; `eco` defaults: `gemini-4-hydrogen-medium` / `gemini-4-hydrogen-low`) in `fractalpus.config.json`.
 - **Historical `1.9.0` ("The Agent-Native Control Plane", 11 PRs `#450`–`#461`):**
   - `BudgetLedger` SQLite-WAL & 3-class circuit breakers (`#458`, `#413`, `M-3`), incremental AST call graph / BM25F clarity search / `symbol_guard.py` / `fact_card.py` (`#459`, `#414`, `C-2`), `OrgPhysicsContract` / `PivotController` FSM / `QuorumBallot` / `PolicyGate` / `CalibrationStore` (`#452`, `#415`, `F-3`)
   - Zero-stealth CUL `ElementStore` / `NativeBridge` / `PoolScheduler` / `CulModalityRouter` (`#456`, `#416`, `B-3`), pure `RoleOverlay` / `O(1)`-delta `MemoryRollup` / LOO `BaselineScorer` / `BlindExcerpt` (`#454`, `#417`, `G-3`), localhost live SSE Swarm Cockpit (`7,678 B` gzipped) & adaptive RSI anomaly detector (`#461`, `#418`, `A-2`)

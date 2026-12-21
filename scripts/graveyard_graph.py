@@ -18,6 +18,7 @@ import argparse
 import ast
 import fnmatch
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -32,10 +33,26 @@ from datetime import datetime, timezone
 from typing import Any
 
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
-if str(_THIS_DIR) not in sys.path:
-    sys.path.insert(0, str(_THIS_DIR))
 
-import config_loader  # noqa: E402
+
+def _load_sibling_module(name: str):
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, _THIS_DIR / f"{name}.py")
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load sibling module {name!r} from {_THIS_DIR}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
+    return mod
+
+
+config_loader = _load_sibling_module("config_loader")
 
 # ---------------------------------------------------------------------------
 # Constants & Schemas

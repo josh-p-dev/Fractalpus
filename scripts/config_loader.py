@@ -75,16 +75,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
     },
     "banned_models": {
         "mode": "merge",
-        "universal_substrings": [
-            "flash_lite",
-            "flash-lite",
-            "claude",
-            "anthropic",
-            "opus",
-            "sonnet",
-            "haiku",
-            "hydrogen",
-        ],
+        "universal_substrings": [],
         "child_only_substrings": [],
         "unban_substrings": [],
         "child_only_unban_substrings": [],

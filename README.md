@@ -11,7 +11,7 @@
       </p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-8b5cf6.svg" /></a>
-        <img alt="Version: 1.13.0" src="https://img.shields.io/badge/version-1.13.0-a855f7.svg" />
+        <img alt="Version: 1.14.0" src="https://img.shields.io/badge/version-1.14.0-a855f7.svg" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-22d3ee.svg" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-34d399.svg" />
         <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-c084fc.svg" /></a>
@@ -21,12 +21,12 @@
         <a href="#60-second-quickstart"><strong>Quickstart</strong></a> &middot;
         <a href="#upgrading--auto-upgrading">Upgrading</a> &middot;
         <a href="#deep-tech-architecture">Architecture</a> &middot;
-        <a href="#control-plane--what-shipped-in-v1130">v1.13.0 Control Plane</a> &middot;
+        <a href="#control-plane--what-shipped-in-v1140">v1.14.0 Control Plane</a> &middot;
         <a href="#grand-experiment-honesty-ladder">Honesty Ladder</a> &middot;
         <a href="#37-command-cli-reference">CLI</a> &middot;
         <a href="#16-bundled-skills">Skills</a>
       </p>
-      <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.13.0/fractalpus-1.13.0-py3-none-any.whl
+      <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.14.0/fractalpus-1.14.0-py3-none-any.whl
 # Or track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto  # zero-config setup in your current repo
@@ -69,8 +69,8 @@ Ever started a big coding session with an AI, felt unstoppable for 20 minutes, a
 ## 60-Second Quickstart
 
 ```bash
-# 1. Install the zero-dependency v1.13.0 wheel (Python 3.10+)
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.13.0/fractalpus-1.13.0-py3-none-any.whl
+# 1. Install the zero-dependency v1.14.0 wheel (Python 3.10+)
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v1.14.0/fractalpus-1.14.0-py3-none-any.whl
 # Or install directly from main:
 # pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -167,13 +167,15 @@ Everything below explains *how* Fractalpus guarantees speed, safety, and honesty
 
 ---
 
-### 2. Control Plane & What Shipped in `v1.13.0`
+### 2. Control Plane & What Shipped in `v1.14.0`
 *Plain English: Opt-in SQLite budget caps, fast AST code maps, zero-stub enforcement, and a tiny live dashboard so you can keep runs bounded.*
 
 <p align="center">
   <img src="assets/control-plane-architecture-animated.svg" alt="Fractalpus Control Plane Architecture and Dogfood Singularity" width="100%" /><br/>
   <sub><em>Control Plane Architecture &amp; Dogfood Singularity — SQLite-WAL budgets, 3-class circuit breakers, sub-15ms AST symbol guard, and a <code>7,678 B</code> gzipped live SSE dashboard.</em></sub>
 </p>
+
+**`v1.14.0`** builds on `v1.13.0` with **Wave 24 FOOM PRs** (`#674` Heterogeneous Cross-Harness Routing Economy, `#677` Continuous Non-Ceiling Frontier Eval Arena v2, `#684` Signed Proof-Carrying Executable Knowledge Capsules, `#685` Mode 2 Zero-Trust Contributor Swarm Economy).
 
 **`v1.13.0`** builds on `v1.12.0` with **Wave 23 FOOM PRs** (`#654` Multi-Human Co-Swarming, `#655` Zero-Touch Autonomous Release Train, `#657` Live Web Cockpit v2 + Cold Polyglot Onboarding, `#658` 2nd-Order Meta-RSI Loop + Calibrated Mega-Epic M + Anchored CoevolutionForge, `#659` CUL v2 Visual PR Verification Gate) and the wheel namespace isolation fix (`#670`).
 

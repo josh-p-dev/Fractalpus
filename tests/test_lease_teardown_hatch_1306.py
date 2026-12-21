@@ -156,7 +156,9 @@ def test_expired_or_revoked_lease_does_not_grant_escape_hatch(tmp_path: Path) ->
     )
     ops_lease.revoke_lease("lease-rev-1", repo_root=ws, reason="finished")
 
-    assert guard._find_active_ops_leases(ws) == []
+    leases, err = guard._find_active_ops_leases(ws)
+    assert leases == []
+    assert err == ""
     # Trigger a hard block via L1 illegal tier launch (L1 -> L4)
     res = guard.handle_payload(
         _make_payload(ws, "fractalpus bus launch-one --level L4 --role worker", level="L1")
@@ -254,4 +256,153 @@ def test_stranded_gpu_incident_replay_end_to_end_fake_provider(tmp_path: Path) -
 
     # 4. Revoke lease after teardown
     ops_lease.revoke_lease(lease["lease_id"], repo_root=ws, reason="incident teardown complete")
+    assert ops_lease.find_active_leases(ws) == []
+
+
+def test_malformed_lease_does_not_wipe_discovery(tmp_path: Path) -> None:
+    ws = _seed_workspace(tmp_path)
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+    bad_path = ws / ".ops" / "leases" / "lease-bad-ts.json"
+    bad_path.parent.mkdir(parents=True, exist_ok=True)
+    bad_path.write_text(
+        json.dumps({"lease_id": "lease-bad-ts", "status": "active", "expires_at": "NOT-A-TIMESTAMP"}),
+        encoding="utf-8",
+    )
+    good = ops_lease.create_lease(
+        role="executor",
+        lease_shell=True,
+        ttl="30m",
+        target_box="vastai://777",
+        owner_cid="parent-ok",
+        lease_id="lease-good",
+        repo_root=ws,
+        now=now,
+    )
+    found = ops_lease.find_active_leases(ws, now=now)
+    assert [r["lease_id"] for r in found] == [good["lease_id"]]
+
+
+def test_non_entitled_lease_denied_teardown(tmp_path: Path) -> None:
+    ws = _seed_workspace(tmp_path)
+    ops_lease.create_lease(
+        role="executor",
+        lease_shell=False,
+        ttl="30m",
+        target_box="vastai://555",
+        owner_cid="owner-a",
+        lease_id="lease-no-shell",
+        repo_root=ws,
+    )
+    assert not guard._lease_entitled_for_teardown(
+        ops_lease.load_lease("lease-no-shell", ws),
+        caller_cid="owner-a",
+        cmd_text="vastai stop instance 555",
+    )
+    ops_lease.create_lease(
+        role="executor",
+        lease_shell=True,
+        ttl="30m",
+        target_box="vastai://555",
+        owner_cid="owner-a",
+        lease_id="lease-other-owner",
+        repo_root=ws,
+    )
+    assert not guard._lease_entitled_for_teardown(
+        ops_lease.load_lease("lease-other-owner", ws),
+        caller_cid="owner-b",
+        cmd_text="vastai stop instance 999",
+    )
+
+
+def test_failed_escalation_write_reports_failure_truthfully(tmp_path: Path) -> None:
+    ws = _seed_workspace(tmp_path)
+    ops_lease.create_lease(
+        role="executor",
+        lease_shell=True,
+        ttl="30m",
+        target_box="vastai://888",
+        owner_cid="parent-fail",
+        lease_id="lease-esc-fail",
+        repo_root=ws,
+    )
+    # Create a directory at escalations.jsonl so open(..., "a") raises OSError.
+    (ws / ".ops" / "leases" / "escalations.jsonl").mkdir(parents=True, exist_ok=True)
+    res = guard.handle_payload(
+        _make_payload(ws, "fractalpus bus launch-one --level L4 --role worker", level="L1", cid="c-fail")
+    )
+    reason = res.get("reason") or res.get("hookSpecificOutput", {}).get("permissionDecisionReason", "")
+    assert "[LEASE AUTO-ESCALATION FAILED]" in reason
+    assert "parent escalation recorded in" not in reason
+
+
+def test_concurrent_revocation_blocks_stale_teardown(tmp_path: Path, monkeypatch) -> None:
+    ws = _seed_workspace(tmp_path)
+    lease = ops_lease.create_lease(
+        role="executor",
+        lease_shell=True,
+        ttl="30m",
+        target_box="vastai://321",
+        owner_cid="c-race",
+        lease_id="lease-race",
+        repo_root=ws,
+    )
+    calls = {"n": 0}
+    orig_find = guard._find_active_ops_leases
+
+    def racing_find(root):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            # Simulate concurrent revocation before final authorization grant.
+            ops_lease.revoke_lease(lease["lease_id"], repo_root=ws, reason="race")
+            return [], ""
+        return orig_find(root)
+
+    monkeypatch.setattr(guard, "_find_active_ops_leases", racing_find)
+    guard.reset_l1_execution_guard_state()
+    res = guard.handle_payload(_make_payload(ws, "vastai stop instance 321", level="L1", cid="c-race"))
+    assert calls["n"] == 2
+    assert res != {"decision": "allow"}
+
+
+def test_provider_stop_failure_and_still_running_keeps_lease_active(tmp_path: Path) -> None:
+    ws = _seed_workspace(tmp_path)
+    lease = ops_lease.create_lease(
+        role="executor",
+        lease_shell=True,
+        ttl="30m",
+        target_box="vastai://654",
+        owner_cid="c-prov",
+        lease_id="lease-prov",
+        repo_root=ws,
+    )
+
+    provider = {"status": "running", "stop_should_fail": True, "stop_lies": False}
+
+    def exec_teardown(cmd: str) -> bool:
+        if cmd.startswith("vastai stop "):
+            if provider["stop_should_fail"]:
+                return False
+            if not provider["stop_lies"]:
+                provider["status"] = "stopped"
+            return True
+        if cmd.startswith("vastai show "):
+            return provider["status"] == "stopped"
+        return False
+
+    # Case 1: stop command fails -> lease remains active
+    assert exec_teardown("vastai stop instance 654") is False
+    assert len(ops_lease.find_active_leases(ws)) == 1
+
+    # Case 2: stop returns ok, but show confirms GPU still running -> lease remains active
+    provider["stop_should_fail"] = False
+    provider["stop_lies"] = True
+    assert exec_teardown("vastai stop instance 654") is True
+    assert exec_teardown("vastai show instance 654") is False
+    assert len(ops_lease.find_active_leases(ws)) == 1
+
+    # Case 3: stop succeeds and show confirms stopped -> revoke lease
+    provider["stop_lies"] = False
+    assert exec_teardown("vastai stop instance 654") is True
+    assert exec_teardown("vastai show instance 654") is True
+    ops_lease.revoke_lease(lease["lease_id"], repo_root=ws, reason="confirmed stopped")
     assert ops_lease.find_active_leases(ws) == []

@@ -144,9 +144,10 @@ def find_active_leases(
     for path in sorted(leases_dir.glob("*.json")):
         try:
             record = json.loads(path.read_text(encoding="utf-8-sig"))
+            valid = is_lease_valid(record, now=current)
         except Exception:
             continue
-        if is_lease_valid(record, now=current):
+        if valid:
             active.append(record)
     return active
 

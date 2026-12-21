@@ -46,6 +46,12 @@ LiveWebSocketCDPTransport = _bench.LiveWebSocketCDPTransport
 _extract_ws_url = _bench._extract_ws_url
 _terminate_pid = _bench._terminate_pid
 
+_cache = load_sibling_module("cul_scout_cache")
+DEFAULT_CACHE_TTL_S = _cache.DEFAULT_CACHE_TTL_S
+compute_cache_key = _cache.compute_cache_key
+read_cache = _cache.read_cache
+write_cache = _cache.write_cache
+
 from fractalpus.cul.cdp_channel import (  # noqa: E402
     CDPChannelManager,
     CDPCommand,
@@ -472,6 +478,9 @@ def scout_urls(
     timeout_s: float = 15.0,
     max_concurrency: int = 8,
     mock_transport: MockScoutCDPTransport | None = None,
+    cache_dir: str | Path | None = None,
+    cache_ttl_s: float = DEFAULT_CACHE_TTL_S,
+    no_cache: bool = False,
 ) -> dict[str, Any]:
     """Scout *urls* concurrently over CDP and return structured research capsules."""
     resolved_browser = find_browser_binary(browser_path)
@@ -479,6 +488,22 @@ def scout_urls(
         effective_mode = "live" if (resolved_browser and _websockets_available()) else "mock"
     else:
         effective_mode = mode
+
+    use_cache = (not no_cache) and (cache_dir is not None)
+    cache_key: str | None = None
+    if use_cache:
+        cache_key = compute_cache_key(
+            urls,
+            mode=effective_mode,
+            browser_path=resolved_browser if effective_mode == "live" else "",
+            timeout_s=timeout_s,
+            max_concurrency=max_concurrency,
+        )
+        cached = read_cache(cache_dir, cache_key, ttl_s=cache_ttl_s)
+        if cached is not None:
+            cached["cache_hit"] = True
+            cached["cache_key"] = cache_key
+            return cached
 
     if effective_mode == "live":
         if not resolved_browser:
@@ -505,7 +530,7 @@ def scout_urls(
 
     err_count = sum(1 for c in capsules if c.get("error"))
     ok_count = len(capsules) - err_count
-    return {
+    payload: dict[str, Any] = {
         "tool": "cul_research_scout",
         "mode": effective_mode,
         "honesty_label": "live_verified" if effective_mode == "live" else "unit_verified",
@@ -514,6 +539,11 @@ def scout_urls(
         "urls_failed": err_count,
         "capsules": capsules,
     }
+    if use_cache and cache_key is not None:
+        payload["cache_hit"] = False
+        payload["cache_key"] = cache_key
+        write_cache(cache_dir, cache_key, payload)
+    return payload
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -559,6 +589,22 @@ def main(argv: list[str] | None = None) -> int:
         default=8,
         help="Maximum concurrent browser tabs (default: 8)",
     )
+    parser.add_argument(
+        "--cache-dir",
+        default="",
+        help="Optional directory for content-hashed research capsule cache",
+    )
+    parser.add_argument(
+        "--cache-ttl",
+        type=float,
+        default=DEFAULT_CACHE_TTL_S,
+        help=f"Cache TTL in seconds (default: {int(DEFAULT_CACHE_TTL_S)})",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Bypass the cache for this run",
+    )
     args = parser.parse_args(argv)
 
     target_urls = load_urls(urls=args.urls, urls_file=args.urls_file)
@@ -568,6 +614,9 @@ def main(argv: list[str] | None = None) -> int:
         browser_path=args.browser_path,
         timeout_s=args.timeout,
         max_concurrency=args.max_concurrency,
+        cache_dir=args.cache_dir or None,
+        cache_ttl_s=args.cache_ttl,
+        no_cache=args.no_cache,
     )
     text = json.dumps(payload, indent=2)
     if args.out:

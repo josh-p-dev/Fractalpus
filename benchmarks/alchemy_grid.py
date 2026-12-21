@@ -16,6 +16,7 @@ import os
 import random
 import re
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -3077,6 +3078,51 @@ def validate_cli_config(
     }
 
 
+def build_json_summary(
+    report: Mapping[str, Any],
+    *,
+    elapsed_ms: float | None = None,
+) -> dict[str, Any]:
+    """Build a compact deterministic JSON summary (pass/fail, score, runtime_ms)."""
+    ok = bool(report.get("ok", False))
+    assertions = report.get("assertions")
+    if isinstance(assertions, Mapping) and len(assertions) > 0:
+        total = len(assertions)
+        passed = sum(1 for v in assertions.values() if bool(v))
+        score = round(passed / total, 6)
+    elif _is_number(report.get("accuracy")):
+        total = 1
+        passed = 1 if ok else 0
+        score = round(float(report["accuracy"]), 6)
+    else:
+        total = 1
+        passed = 1 if ok else 0
+        score = 1.0 if ok else 0.0
+
+    runtime_ms = (
+        round(float(elapsed_ms), 3)
+        if elapsed_ms is not None and _is_number(elapsed_ms) and float(elapsed_ms) >= 0.0
+        else None
+    )
+
+    summary: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "ok": ok,
+        "status": "PASS" if ok else "FAIL",
+        "score": score,
+        "passed": passed,
+        "total": total,
+        "runtime_ms": runtime_ms,
+    }
+    if _is_int(report.get("seed_count")):
+        summary["seed_count"] = int(report["seed_count"])
+    if isinstance(report.get("receipt_sha256"), str):
+        summary["receipt_sha256"] = report["receipt_sha256"]
+    if isinstance(report.get("summary_sha256"), str):
+        summary["summary_sha256"] = report["summary_sha256"]
+    return summary
+
+
 def write_step_summary(markdown: str, path: str | None = None) -> str | None:
     """Append deterministic markdown summary to path or GITHUB_STEP_SUMMARY."""
     target = path if path is not None else os.environ.get("GITHUB_STEP_SUMMARY")
@@ -3174,7 +3220,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Append deterministic markdown summary to GITHUB_STEP_SUMMARY when set",
     )
+    parser.add_argument(
+        "--json-summary",
+        action="store_true",
+        help="Emit compact deterministic JSON summary (pass/fail, score, runtime_ms)",
+    )
     args = parser.parse_args(argv)
+    t0 = time.perf_counter()
 
     if args.dry_run:
         report = validate_cli_config(
@@ -3192,6 +3244,8 @@ def main(argv: list[str] | None = None) -> int:
             report["ok"] = False
         if args.json:
             print(canonical_json(report))
+        elif args.json_summary:
+            print(canonical_json(build_json_summary(report, elapsed_ms=(time.perf_counter() - t0) * 1000.0)))
         elif args.markdown_summary:
             print(format_markdown_summary(report))
         else:
@@ -3226,6 +3280,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.json:
             print(canonical_json(diff))
+        elif args.json_summary:
+            print(canonical_json(build_json_summary(diff, elapsed_ms=(time.perf_counter() - t0) * 1000.0)))
         elif args.markdown_summary:
             print(format_markdown_summary(diff))
         else:
@@ -3247,6 +3303,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.json:
             print(canonical_json(report))
+        elif args.json_summary:
+            print(canonical_json(build_json_summary(report, elapsed_ms=(time.perf_counter() - t0) * 1000.0)))
         elif args.markdown_summary:
             print(format_markdown_summary(report))
         elif args.summary_table:
@@ -3275,6 +3333,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.json:
             print(canonical_json(report))
+        elif args.json_summary:
+            print(canonical_json(build_json_summary(report, elapsed_ms=(time.perf_counter() - t0) * 1000.0)))
         else:
             status = "PASS" if report["ok"] else "FAIL"
             print(
@@ -3296,6 +3356,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.json:
             print(canonical_json(report))
+        elif args.json_summary:
+            print(canonical_json(build_json_summary(report, elapsed_ms=(time.perf_counter() - t0) * 1000.0)))
         else:
             status = "PASS" if report["ok"] else "FAIL"
             print(
@@ -3329,6 +3391,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         if args.json:
             print(canonical_json(report))
+        elif args.json_summary:
+            print(canonical_json(build_json_summary(report, elapsed_ms=(time.perf_counter() - t0) * 1000.0)))
         else:
             status = "PASS" if ok else "FAIL"
             print(
@@ -3351,6 +3415,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.json:
             print(canonical_json(report))
+        elif args.json_summary:
+            print(canonical_json(build_json_summary(report, elapsed_ms=(time.perf_counter() - t0) * 1000.0)))
         elif args.markdown_summary:
             print(format_markdown_summary(report))
         else:

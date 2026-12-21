@@ -934,8 +934,76 @@ def verify_enforcement_manifest(
 # ---------------------------------------------------------------------------
 
 
-def _print_result(obj: dict[str, Any], as_json: bool) -> None:
-    if as_json:
+def format_registry_summary(command: str, payload: dict[str, Any]) -> str:
+    """Format a compact, single-line summary for CLI output."""
+    if command == "bootstrap":
+        reg_sha = str(payload.get("registry_sha256") or "")[:12]
+        src_sha = str(payload.get("source_live_receipt_sha256") or "")[:12]
+        line = (
+            f"bootstrap out={payload.get('out', '')} "
+            f"registry_sha256={reg_sha} "
+            f"source_live_receipt_sha256={src_sha}"
+        )
+    elif command == "ingest":
+        parts = [
+            f"ingest lesson_id={payload.get('lesson_id', '')}",
+            f"status={payload.get('status', '')}",
+            f"accepted={payload.get('accepted', False)}",
+            f"duplicate={payload.get('duplicate_ignored', False)}",
+            f"rev={payload.get('policy_revision', '')}",
+        ]
+        if payload.get("resurrected"):
+            parts.append("resurrected=True")
+        if payload.get("auto_demoted"):
+            parts.append("auto_demoted=True")
+        reason = payload.get("rejected_reason")
+        if reason:
+            parts.append(f"reason={reason}")
+        line = " ".join(parts)
+    elif command == "resolve":
+        query = payload.get("query") if isinstance(payload.get("query"), dict) else {}
+        checks = (
+            payload.get("enforcement_checks")
+            if isinstance(payload.get("enforcement_checks"), dict)
+            else {}
+        )
+        injected = payload.get("injected_lessons") if isinstance(payload.get("injected_lessons"), list) else []
+        excluded = payload.get("excluded_lessons") if isinstance(payload.get("excluded_lessons"), list) else []
+        man_sha = str(checks.get("manifest_sha256") or "")[:12]
+        line = (
+            f"resolve domain={query.get('domain', '')} "
+            f"worker_gen={payload.get('worker_generation', '')} "
+            f"eval_only={payload.get('eval_only_arm', False)} "
+            f"rev={payload.get('policy_revision', '')} "
+            f"injected={len(injected)} "
+            f"excluded={len(excluded)} "
+            f"manifest_sha256={man_sha}"
+        )
+    elif command == "verify":
+        violations = payload.get("violations") if isinstance(payload.get("violations"), list) else []
+        parts = [
+            f"verify valid={payload.get('valid', False)}",
+            f"violations={len(violations)}",
+        ]
+        if violations:
+            parts.append(f"details={','.join(str(v) for v in violations)}")
+        line = " ".join(parts)
+    else:
+        line = f"{command} payload={type(payload).__name__}"
+
+    return " ".join(line.splitlines())
+
+
+def _print_result(
+    obj: dict[str, Any],
+    as_json: bool,
+    *,
+    command: str | None = None,
+    summary: bool = False,
+) -> None:
+    if summary and command is not None:
+        print(format_registry_summary(command, obj))
+    elif as_json:
         print(json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False))
     else:
         print(json.dumps(obj, sort_keys=True, ensure_ascii=False))
@@ -943,6 +1011,12 @@ def _print_result(obj: dict[str, Any], as_json: bool) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="RSI lesson registry and context manifest enforcer.")
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        default=False,
+        help="Emit compact single-line summary output.",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_boot = sub.add_parser("bootstrap", help="Bootstrap a new lesson registry from a live revert receipt.")
@@ -950,11 +1024,13 @@ def main(argv: list[str] | None = None) -> int:
     p_boot.add_argument("--out", required=True)
     p_boot.add_argument("--expected-sha256", default=None)
     p_boot.add_argument("--json", action="store_true")
+    p_boot.add_argument("--summary", action="store_true", default=argparse.SUPPRESS)
 
     p_ing = sub.add_parser("ingest", help="Ingest a verdict receipt into an existing registry.")
     p_ing.add_argument("--registry", required=True)
     p_ing.add_argument("--receipt", required=True)
     p_ing.add_argument("--json", action="store_true")
+    p_ing.add_argument("--summary", action="store_true", default=argparse.SUPPRESS)
 
     p_res = sub.add_parser("resolve", help="Resolve a context manifest from a registry.")
     p_res.add_argument("--registry", required=True)
@@ -964,14 +1040,17 @@ def main(argv: list[str] | None = None) -> int:
     p_res.add_argument("--eval-only-arm", action="store_true")
     p_res.add_argument("--out", required=True)
     p_res.add_argument("--json", action="store_true")
+    p_res.add_argument("--summary", action="store_true", default=argparse.SUPPRESS)
 
     p_ver = sub.add_parser("verify", help="Verify a context manifest against registry and live receipt.")
     p_ver.add_argument("--registry", required=True)
     p_ver.add_argument("--manifest", required=True)
     p_ver.add_argument("--live-receipt", required=True)
     p_ver.add_argument("--json", action="store_true")
+    p_ver.add_argument("--summary", action="store_true", default=argparse.SUPPRESS)
 
     args = parser.parse_args(argv)
+    use_summary = bool(getattr(args, "summary", False))
 
     if args.command == "bootstrap":
         reg = build_default_registry(args.live_receipt, expected_receipt_sha256=args.expected_sha256)
@@ -984,6 +1063,8 @@ def main(argv: list[str] | None = None) -> int:
                 "source_live_receipt_sha256": reg["source_live_receipt_sha256"],
             },
             args.json,
+            command="bootstrap",
+            summary=use_summary,
         )
         return 0
 
@@ -992,7 +1073,7 @@ def main(argv: list[str] | None = None) -> int:
         res = ingest_verdict_receipt(reg, args.receipt)
         if res.get("accepted") or not res.get("duplicate_ignored"):
             atomic_write_json(args.registry, reg)
-        _print_result(res, args.json)
+        _print_result(res, args.json, command="ingest", summary=use_summary)
         return 0 if (res.get("accepted") or res.get("duplicate_ignored")) else 1
 
     if args.command == "resolve":
@@ -1006,7 +1087,7 @@ def main(argv: list[str] | None = None) -> int:
             eval_only_arm=args.eval_only_arm,
             out_path=args.out,
         )
-        _print_result(manifest, args.json)
+        _print_result(manifest, args.json, command="resolve", summary=use_summary)
         return 0
 
     if args.command == "verify":
@@ -1015,9 +1096,14 @@ def main(argv: list[str] | None = None) -> int:
             manifest = load_json(args.manifest)
             res = verify_enforcement_manifest(reg, manifest, args.live_receipt)
         except Exception as exc:
-            _print_result({"valid": False, "violations": [str(exc)], "checks": {}}, args.json)
+            _print_result(
+                {"valid": False, "violations": [str(exc)], "checks": {}},
+                args.json,
+                command="verify",
+                summary=use_summary,
+            )
             return 1
-        _print_result(res, args.json)
+        _print_result(res, args.json, command="verify", summary=use_summary)
         return 0 if res["valid"] else 1
 
     return 2

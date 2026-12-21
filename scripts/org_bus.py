@@ -2452,6 +2452,7 @@ _LAUNCH_MANIFEST_ALLOWED_KEYS = frozenset({
     "parent_conversation_id",
     "parent_cid",
     "repo_root",
+    "cwd",
     "shifts_dir",
     "epic_issue",
     "parent_issue",

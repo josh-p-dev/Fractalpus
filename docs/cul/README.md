@@ -104,7 +104,7 @@ node docs/cul/check.mjs --self-test
 node docs/cul/replay-tests/run_replay_tests.mjs
 ```
 
-## 6. `[MEGA-EPIC P]` (`#1093`) Waves 1–8 Docs & Receipts
+## 6. `[MEGA-EPIC P]` (`#1093`) Waves 1–9 Docs & Receipts
 
 Index of architecture docs and verification receipts produced under `[MEGA-EPIC P]` (`#1093`). Per the **Honesty Ladder**, each artifact is categorized strictly by its evidence level (`measured`, `unit_verified`, `live_verified`, or `blocked` / pending live checks):
 
@@ -133,6 +133,7 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 | [`MULTI_APP_UIA_CDP_DOGFOOD_RECEIPT.md`](./MULTI_APP_UIA_CDP_DOGFOOD_RECEIPT.md) | `#1141` (Wave 5) | Multi-app UIA & CDP dogfood receipt | `unit_verified` for UIA (`4/4`), virtual desktop (`4/4`), CDP (`5/5`); live OS UIA & live CDP (`127.0.0.1:9222`) remain `blocked` / unmeasured (`cursor_stolen: null`, `foreground_stolen: null`) |
 | `ActionChannelRouter` (Wave 7) | `#1167` (`#1158`, `c6c944e2`) | Action channel router unit tests | `unit_verified`, `6/6` passed |
 | `ActionChannelRouter` public export (Wave 8) | `#1174` (`#1169`, `a5bfc073`) | Export `ActionChannelRouter` from `fractalpus-cul` + public API routing tests | `unit_verified` |
+| [`CULD_ROUTER_PROTO_RECEIPT.md`](./CULD_ROUTER_PROTO_RECEIPT.md) | `#1179` / [PR `#1186`](https://github.com/josh-p-dev/Fractalpus/pull/1186) (`8d9491a5`) | `culd` router protocol + `CuldClient` helpers (Wave 9 P-12a) | `unit_verified`: `ActionChannelRouter` + `PostMessageW` (`BM_CLICK`/`WM_CHAR`), cargo `3/3` passed, pytest `3/3` passed |
 | Rust `WorldState` + `MultiSurfaceArbiter` (Wave 7) | `#1168` (`#1159`, `338f5120`) | Multi-surface arbiter unit benchmark | `unit_verified`: 1s=`319k Hz`, 2s=`800.6k Hz`, 4s=`1.508M Hz`, 8s=`1.456M Hz`, `0` drops |
 
 ### `live_verified` (Real OS Desktop / Live GUI Windows)
@@ -143,6 +144,7 @@ Index of architecture docs and verification receipts produced under `[MEGA-EPIC 
 | `PostMessageW` scaling (Wave 6 P-9c) | `#1152` (`f459f600`) | Real Win32 `PostMessageW` multi-worker scaling | 1w=`133.477 kHz`, 2w=`56.843 kHz`, 4w=`50.377 kHz`, 8w=`45.391 kHz`, `0` drops, `cursor_stolen=false`, `foreground_stolen=false` |
 | Python `CuldClient` -> `culd.exe` -> Win32 `HWND_MESSAGE` (Wave 7) | `#1168` (`#1159`, `338f5120`) | Real Win32 `HWND_MESSAGE` multi-HWND `PostMessageW` | 1w=`5,529 Hz`, 2w=`24,075 Hz`, 4w=`16,297 Hz`, 8w=`9,324 Hz`, `0` drops, `cursor_stolen=False`, `foreground_stolen=False` |
 | Visible `SW_SHOWNOACTIVATE` `PostMessageW` vs `UIA` head-to-head probe (Wave 8) | `#1175` (`#1170`, `c9fb52c0`) | Real visible Win32 window (`50` iterations each) | `PostMessageW(BM_CLICK)`: `94,268.48 Hz` (`p50=2 us`, `p95=7 us`, `p99=8 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`); `PostMessageW(WM_CHAR)`: `144,508.67 Hz` (`p50=3 us`, `p95=4 us`, `p99=7 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`); `UIA InvokePattern`: `226.70 Hz` (`p50=3,863 us`, `p95=7,605 us`, `p99=10,707 us`, `cursor_stolen=false 0/50`, `foreground_stolen=false 0/50`) |
+| [`VISIBLE_MULTI_HWND_BENCH_RECEIPT.md`](./VISIBLE_MULTI_HWND_BENCH_RECEIPT.md) | `#1180` / [PR `#1187`](https://github.com/josh-p-dev/Fractalpus/pull/1187) (`c9beba06`) | Visible `SW_SHOWNOACTIVATE` multi-HWND `CuldClient` -> `culd.exe` (Wave 9 P-12b) | `4w=528 Hz` (`drops=0`, `cursor_stolen=False`, `foreground_stolen=True`, `fg_stolen_by_self=True`); `8w=592 Hz` (`drops=0`, `cursor_stolen=True`, `foreground_stolen=True`, `fg_stolen_by_self=True`) |
 
 ### `blocked` / Pending Live Checks
 

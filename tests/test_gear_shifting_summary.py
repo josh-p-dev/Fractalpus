@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -109,3 +110,31 @@ def test_default_and_table_backward_compatible(
     assert rc_table == 0
     header = out_table.splitlines()[0]
     assert "Field" in header and "|" in header and "Value" in header
+
+
+def test_summary_isolated_mode_subprocess() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-I", str(_REPO_ROOT / "scripts" / "gear_shifting.py"), "--summary"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    lines = proc.stdout.splitlines()
+    assert len(lines) == 1
+    raw = lines[0]
+
+    data = json.loads(raw)
+    assert raw == json.dumps(data, separators=(",", ":"), sort_keys=True)
+    assert len(raw.encode("utf-8")) < 2048
+    assert data["mode"] == "resolve"
+
+
+def test_help_isolated_mode_subprocess() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-I", str(_REPO_ROOT / "scripts" / "gear_shifting.py"), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0

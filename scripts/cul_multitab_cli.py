@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""Single runnable multi-tab / multi-window concurrency CLI for Fractalpus CUL.
+
+Wraps the existing CUL multi-tab and WebRAG stack behind one command:
+- ``run``: Run N parallel isolated research/QA lanes via ``cul_web_rag``
+  (``cul_research_scout`` -> ``cul_jev_parser``) with wall-clock speedup
+  measurement, ``focus_stolen`` verification, and char/token compression stats.
+- ``bench-cdp``: Delegate to ``cul_cdp_multitab_bench.run_benchmark``.
+- ``bench-hwnd``: Delegate to ``cul_hwnd_scaling_bench.main`` (Windows Win32).
+
+Zero ``sys.path`` mutations; sibling scripts load via ``_sibling_loader``.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+try:
+    from scripts._sibling_loader import load_sibling_module
+except ImportError:
+    try:
+        from _sibling_loader import load_sibling_module  # type: ignore[no-redef]
+    except ImportError:
+        _loader_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+        _loader_spec = importlib.util.spec_from_file_location("_sibling_loader", _loader_path)
+        if _loader_spec is None or _loader_spec.loader is None:
+            raise ImportError(f"Could not load _sibling_loader from {_loader_path}")
+        _loader_mod = importlib.util.module_from_spec(_loader_spec)
+        _loader_spec.loader.exec_module(_loader_mod)
+        load_sibling_module = _loader_mod.load_sibling_module
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_web_rag = load_sibling_module("cul_web_rag", base_dir=_SCRIPTS_DIR)
+_cdp_bench = load_sibling_module("cul_cdp_multitab_bench", base_dir=_SCRIPTS_DIR)
+_hwnd_bench = load_sibling_module("cul_hwnd_scaling_bench", base_dir=_SCRIPTS_DIR)
+
+
+@dataclass(frozen=True)
+class LaneSpec:
+    """Specification for one isolated multi-tab research/QA lane."""
+
+    lane_id: str
+    query: str
+    urls: list[str]
+    scout_mode: str = "mock"
+    jev_live: bool = False
+    min_score: float = 0.25
+
+
+def _default_focus_probe() -> int:
+    """Return the current Win32 foreground HWND as an int, or 0 on non-Windows."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+
+        hwnd = ctypes.windll.user32.GetForegroundWindow()
+        return int(hwnd) if hwnd else 0
+    except Exception:
+        return 0
+
+
+def parse_lane_spec_arg(
+    raw: str,
+    index: int,
+    *,
+    scout_mode: str = "mock",
+    jev_live: bool = False,
+    min_score: float = 0.25,
+) -> LaneSpec:
+    """Parse ``"query|url1,url2"`` or ``"lane_id::query|url1,url2"`` into a ``LaneSpec``."""
+    text = str(raw or "").strip()
+    if "|" not in text:
+        raise ValueError(f"Invalid --lane spec (expected 'query|url1,url2'): {raw!r}")
+    left, right = text.split("|", 1)
+    left = left.strip()
+    if "::" in left:
+        lane_id, query = left.split("::", 1)
+        lane_id = lane_id.strip() or f"lane-{index + 1}"
+        query = query.strip()
+    else:
+        lane_id = f"lane-{index + 1}"
+        query = left
+    urls = [u.strip() for u in right.split(",") if u.strip()]
+    if not query:
+        raise ValueError(f"Invalid --lane spec (empty query): {raw!r}")
+    if not urls:
+        raise ValueError(f"Invalid --lane spec (empty urls): {raw!r}")
+    return LaneSpec(
+        lane_id=lane_id,
+        query=query,
+        urls=urls,
+        scout_mode=scout_mode,
+        jev_live=jev_live,
+        min_score=min_score,
+    )
+
+
+def _coerce_lane_urls(raw_urls: Any) -> list[str]:
+    if isinstance(raw_urls, str):
+        return [u.strip() for u in raw_urls.split(",") if u.strip()]
+    if isinstance(raw_urls, Sequence) and not isinstance(raw_urls, (str, bytes)):
+        return [str(u).strip() for u in raw_urls if str(u).strip()]
+    return []
+
+
+def load_lanes(
+    *,
+    lane_args: Sequence[str] | None = None,
+    lanes_file: str | Path | None = None,
+    query: str | None = None,
+    urls: Sequence[str] | None = None,
+    scout_mode: str = "mock",
+    jev_live: bool = False,
+    min_score: float = 0.25,
+) -> list[LaneSpec]:
+    """Load lane specs from ``--lanes-file``, repeatable ``--lane``, or ``--query``/``--urls``."""
+    specs: list[LaneSpec] = []
+
+    if lanes_file is not None:
+        raw_text = Path(lanes_file).read_text(encoding="utf-8")
+        payload = json.loads(raw_text)
+        items = payload.get("lanes") if isinstance(payload, Mapping) else payload
+        if not isinstance(items, list):
+            raise ValueError("lanes-file must contain a JSON list or an object with a 'lanes' list")
+        for idx, item in enumerate(items):
+            if not isinstance(item, Mapping):
+                raise ValueError(f"Lane entry at index {idx} must be a JSON object")
+            lane_id = str(item.get("lane_id") or item.get("id") or f"lane-{len(specs) + 1}").strip()
+            lane_query = str(item.get("query") or "").strip()
+            lane_urls = _coerce_lane_urls(item.get("urls"))
+            if not lane_query or not lane_urls:
+                raise ValueError(f"Lane entry {lane_id!r} requires non-empty 'query' and 'urls'")
+            specs.append(
+                LaneSpec(
+                    lane_id=lane_id,
+                    query=lane_query,
+                    urls=lane_urls,
+                    scout_mode=str(item.get("scout_mode") or scout_mode),
+                    jev_live=bool(item.get("jev_live", jev_live)),
+                    min_score=float(item.get("min_score", min_score)),
+                )
+            )
+
+    if lane_args:
+        for raw in lane_args:
+            specs.append(
+                parse_lane_spec_arg(
+                    raw,
+                    len(specs),
+                    scout_mode=scout_mode,
+                    jev_live=jev_live,
+                    min_score=min_score,
+                )
+            )
+
+    if query and urls:
+        clean_urls: list[str] = []
+        for entry in urls:
+            clean_urls.extend(u.strip() for u in str(entry).split(",") if u.strip())
+        if clean_urls:
+            specs.append(
+                LaneSpec(
+                    lane_id=f"lane-{len(specs) + 1}",
+                    query=str(query).strip(),
+                    urls=clean_urls,
+                    scout_mode=scout_mode,
+                    jev_live=jev_live,
+                    min_score=min_score,
+                )
+            )
+
+    if not specs:
+        raise ValueError("No lanes provided; supply --lane, --lanes-file, or --query with --urls")
+    return specs
+
+
+def _execute_one_lane(
+    lane: LaneSpec,
+    runner: Callable[[LaneSpec], Mapping[str, Any]],
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    try:
+        res = runner(lane)
+        elapsed_s = round(time.perf_counter() - t0, 6)
+        raw_chars = int(res.get("raw_chars") or 0)
+        capsule_chars = int(res.get("capsule_chars") or 0)
+        reduction_pct = float(res.get("reduction_pct") or 0.0)
+        return {
+            "lane_id": lane.lane_id,
+            "query": lane.query,
+            "urls": list(lane.urls),
+            "ok": True,
+            "error": None,
+            "elapsed_s": elapsed_s,
+            "scout_mode": str(res.get("scout_mode") or lane.scout_mode),
+            "jev_mode": str(res.get("jev_mode") or "fallback"),
+            "cache_hit": bool(res.get("cache_hit", False)),
+            "honesty_label": str(res.get("honesty_label") or "unit_verified"),
+            "raw_chars": raw_chars,
+            "capsule_chars": capsule_chars,
+            "reduction_pct": reduction_pct,
+            "kept_count": int(res.get("kept_count") or 0),
+            "total_capsules": int(res.get("total_capsules") or 0),
+            "evidence": list(res.get("evidence") or []),
+        }
+    except Exception as exc:
+        elapsed_s = round(time.perf_counter() - t0, 6)
+        return {
+            "lane_id": lane.lane_id,
+            "query": lane.query,
+            "urls": list(lane.urls),
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "elapsed_s": elapsed_s,
+            "scout_mode": lane.scout_mode,
+            "jev_mode": "fallback",
+            "cache_hit": False,
+            "honesty_label": "unit_verified",
+            "raw_chars": 0,
+            "capsule_chars": 0,
+            "reduction_pct": 0.0,
+            "kept_count": 0,
+            "total_capsules": 0,
+            "evidence": [],
+        }
+
+
+def render_markdown_report(result: Mapping[str, Any]) -> str:
+    """Render a ``run_parallel_lanes`` result dict as a compact Markdown report."""
+    lines: list[str] = [
+        "# Multi-Tab Concurrency CLI Report",
+        "",
+        (
+            f"- **honesty_label:** `{result.get('honesty_label', 'unit_verified')}` | "
+            f"**lanes:** `{result.get('lanes_succeeded', 0)}/{result.get('lanes_total', 0)}` ok | "
+            f"**max_workers:** `{result.get('max_workers', 1)}`"
+        ),
+        (
+            f"- **parallel_elapsed_s:** `{result.get('parallel_elapsed_s', 0.0):.4f}s` | "
+            f"**serial_elapsed_s ({result.get('serial_mode', 'estimated_sum')}):** "
+            f"`{result.get('serial_elapsed_s', 0.0):.4f}s` | "
+            f"**speedup:** `{result.get('wall_clock_speedup_x', 0.0):.2f}x`"
+        ),
+        (
+            f"- **focus_stolen:** `{result.get('focus_stolen', 0)}` "
+            f"(`{result.get('foreground_before', 0)}` -> `{result.get('foreground_after', 0)}`)"
+        ),
+        (
+            f"- **compression:** `{result.get('raw_chars', 0)}` -> `{result.get('capsule_chars', 0)}` chars "
+            f"(`{result.get('reduction_pct', 0.0):.2f}%` reduction, "
+            f"`{result.get('chars_saved', 0)}` chars / ~`{result.get('estimated_tokens_saved', 0)}` tokens saved)"
+        ),
+        "",
+        "## Lanes",
+        "",
+        "| Lane | Status | Scout/Jev | Elapsed (s) | Chars (raw->cap) | Kept | Query |",
+        "| --- | --- | --- | ---: | --- | ---: | --- |",
+    ]
+    for lane in result.get("lanes", []):
+        status = "ok" if lane.get("ok") else f"err: {lane.get('error')}"
+        lines.append(
+            f"| `{lane.get('lane_id')}` | {status} | "
+            f"`{lane.get('scout_mode')}/{lane.get('jev_mode')}` | "
+            f"{float(lane.get('elapsed_s', 0.0)):.3f} | "
+            f"{lane.get('raw_chars', 0)}->{lane.get('capsule_chars', 0)} | "
+            f"{lane.get('kept_count', 0)}/{lane.get('total_capsules', 0)} | "
+            f"{lane.get('query')} |"
+        )
+    lines.append("")
+    lines.append("## Findings")
+    lines.append("")
+    for lane in result.get("lanes", []):
+        lines.append(f"### `{lane.get('lane_id')}` — {lane.get('query')}")
+        evidence = lane.get("evidence") or []
+        if not evidence:
+            lines.append("- _No evidence retained._")
+        else:
+            for item in evidence:
+                url = str(item.get("url") or "").strip()
+                title = str(item.get("title") or "").strip() or url
+                category = str(item.get("category") or "relevant")
+                score = float(item.get("score") or 0.0)
+                snippet = str(item.get("snippet") or "").strip()
+                lines.append(f"- [{title}]({url}) — `{category}` (score: {score:.2f}): {snippet}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def run_parallel_lanes(
+    lanes: Sequence[LaneSpec],
+    *,
+    max_workers: int | None = None,
+    timeout_s: float = 15.0,
+    browser_path: str = "",
+    measure_serial: bool = False,
+    lane_runner: Callable[[LaneSpec], Mapping[str, Any]] | None = None,
+    focus_probe: Callable[[], int] | None = None,
+) -> dict[str, Any]:
+    """Execute ``lanes`` concurrently across threads and aggregate telemetry."""
+    if not lanes:
+        raise ValueError("lanes must be non-empty")
+
+    probe = focus_probe if focus_probe is not None else _default_focus_probe
+    runner = lane_runner if lane_runner is not None else (
+        lambda lane: _web_rag.run_web_rag(
+            lane.query,
+            urls=lane.urls,
+            scout_mode=lane.scout_mode,
+            jev_live=lane.jev_live,
+            min_score=lane.min_score,
+            browser_path=browser_path,
+            timeout_s=timeout_s,
+        )
+    )
+    workers = max(1, min(len(lanes), max_workers if max_workers else len(lanes)))
+
+    fg_before = int(probe())
+    t_par_start = time.perf_counter()
+    results_by_idx: dict[int, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_execute_one_lane, lane, runner): idx
+            for idx, lane in enumerate(lanes)
+        }
+        for fut in as_completed(futures):
+            idx = futures[fut]
+            results_by_idx[idx] = fut.result()
+    parallel_elapsed_s = time.perf_counter() - t_par_start
+    fg_after = int(probe())
+
+    ordered = [results_by_idx[i] for i in range(len(lanes))]
+
+    if measure_serial:
+        t_ser_start = time.perf_counter()
+        for lane in lanes:
+            _execute_one_lane(lane, runner)
+        serial_elapsed_s = time.perf_counter() - t_ser_start
+        serial_mode = "measured"
+    else:
+        serial_elapsed_s = sum(float(r["elapsed_s"]) for r in ordered)
+        serial_mode = "estimated_sum"
+
+    speedup = round(serial_elapsed_s / parallel_elapsed_s, 3) if parallel_elapsed_s > 0 else 0.0
+    raw_chars = sum(int(r["raw_chars"]) for r in ordered)
+    capsule_chars = sum(int(r["capsule_chars"]) for r in ordered)
+    chars_saved = max(0, raw_chars - capsule_chars)
+    reduction_pct = round((chars_saved / raw_chars) * 100.0, 2) if raw_chars > 0 else 0.0
+    lanes_succeeded = sum(1 for r in ordered if r["ok"])
+    lanes_failed = len(ordered) - lanes_succeeded
+    any_live = any(r["ok"] and r["scout_mode"] == "live" for r in ordered)
+
+    result: dict[str, Any] = {
+        "tool": "cul_multitab_cli",
+        "command": "run",
+        "honesty_label": "live_verified" if any_live else "unit_verified",
+        "lanes_total": len(ordered),
+        "lanes_succeeded": lanes_succeeded,
+        "lanes_failed": lanes_failed,
+        "max_workers": workers,
+        "parallel_elapsed_s": round(parallel_elapsed_s, 6),
+        "serial_elapsed_s": round(serial_elapsed_s, 6),
+        "serial_mode": serial_mode,
+        "wall_clock_speedup_x": speedup,
+        "focus_stolen": 1 if fg_before != fg_after else 0,
+        "foreground_before": fg_before,
+        "foreground_after": fg_after,
+        "raw_chars": raw_chars,
+        "capsule_chars": capsule_chars,
+        "chars_saved": chars_saved,
+        "reduction_pct": reduction_pct,
+        "estimated_tokens_saved": chars_saved // 4,
+        "lanes": ordered,
+    }
+    result["markdown"] = render_markdown_report(result)
+    return result
+
+
+def _write_output(text: str, out_path: str) -> None:
+    if out_path:
+        path = Path(out_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Unified multi-tab / multi-window concurrency CLI for Fractalpus CUL"
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_run = sub.add_parser("run", help="Run N parallel isolated WebRAG + Jev lanes")
+    p_run.add_argument(
+        "--lane",
+        action="append",
+        default=None,
+        help="Repeatable lane spec: 'query|url1,url2' or 'id::query|url1,url2'.",
+    )
+    p_run.add_argument("--lanes-file", default=None, help="JSON file of lane specs.")
+    p_run.add_argument("--query", default=None, help="Single-lane query (used with --urls).")
+    p_run.add_argument("--urls", nargs="*", default=None, help="URLs for --query.")
+    p_run.add_argument(
+        "--scout-mode",
+        choices=("mock", "live", "auto"),
+        default="mock",
+        help="Scout mode for cul_web_rag (default: mock).",
+    )
+    p_run.add_argument("--jev-live", action="store_true", help="Enable live Jev API calls.")
+    p_run.add_argument("--min-score", type=float, default=0.25, help="Minimum relevance score.")
+    p_run.add_argument("--max-workers", type=int, default=None, help="Max concurrent lane threads.")
+    p_run.add_argument("--timeout", type=float, default=15.0, help="Per-command timeout in seconds.")
+    p_run.add_argument("--browser-path", default="", help="Optional Chromium/Edge binary path.")
+    p_run.add_argument(
+        "--measure-serial",
+        action="store_true",
+        help="Run a sequential baseline pass to measure exact wall-clock speedup.",
+    )
+    p_run.add_argument(
+        "--format",
+        choices=("markdown", "json"),
+        default="markdown",
+        help="Output format (default: markdown).",
+    )
+    p_run.add_argument("--json", action="store_true", help="Shorthand for --format json.")
+    p_run.add_argument("--out", default="", help="Optional path to write output.")
+
+    p_cdp = sub.add_parser("bench-cdp", help="Run multi-tab CDP concurrency benchmark")
+    p_cdp.add_argument("--tabs", default="1,2,4,8", help="Comma-separated tab counts.")
+    p_cdp.add_argument("--commands-per-tab", type=int, default=20, help="Commands per tab.")
+    p_cdp.add_argument("--mode", choices=("mock", "live", "auto"), default="auto")
+    p_cdp.add_argument("--browser-path", default="")
+    p_cdp.add_argument("--mock-delay-ms", type=float, default=0.0)
+    p_cdp.add_argument("--output", default="")
+
+    p_hwnd = sub.add_parser("bench-hwnd", help="Run Win32 multi-window PostMessageW benchmark")
+    p_hwnd.add_argument("--windows", default="1,2,4,8", help="Comma-separated window counts.")
+    p_hwnd.add_argument("--messages-per-window", type=int, default=5000)
+    p_hwnd.add_argument("--baseline-khz", type=float, default=26.9)
+    p_hwnd.add_argument("--output", default="")
+
+    args = parser.parse_args(argv)
+
+    if args.subcommand == "run":
+        lanes = load_lanes(
+            lane_args=args.lane,
+            lanes_file=args.lanes_file,
+            query=args.query,
+            urls=args.urls,
+            scout_mode=args.scout_mode,
+            jev_live=args.jev_live,
+            min_score=args.min_score,
+        )
+        result = run_parallel_lanes(
+            lanes,
+            max_workers=args.max_workers,
+            timeout_s=args.timeout,
+            browser_path=args.browser_path,
+            measure_serial=args.measure_serial,
+        )
+        fmt = "json" if args.json else args.format
+        text = (json.dumps(result, indent=2) + "\n") if fmt == "json" else result["markdown"]
+        _write_output(text, args.out)
+        print(text, end="")
+        return 0 if result["lanes_succeeded"] > 0 else 1
+
+    if args.subcommand == "bench-cdp":
+        tab_counts = [int(x.strip()) for x in args.tabs.split(",") if x.strip()]
+        if not tab_counts or any(n <= 0 for n in tab_counts):
+            parser.error("--tabs must contain positive integers")
+        payload = _cdp_bench.run_benchmark(
+            tab_counts=tab_counts,
+            commands_per_tab=args.commands_per_tab,
+            mode=args.mode,
+            browser_path=args.browser_path,
+            mock_delay_ms=args.mock_delay_ms,
+        )
+        text = json.dumps(payload, indent=2) + "\n"
+        _write_output(text, args.output)
+        print(text, end="")
+        return 0
+
+    if args.subcommand == "bench-hwnd":
+        hwnd_argv = [
+            "--windows",
+            args.windows,
+            "--messages-per-window",
+            str(args.messages_per_window),
+            "--baseline-khz",
+            str(args.baseline_khz),
+        ]
+        if args.output:
+            hwnd_argv.extend(["--output", args.output])
+        return int(_hwnd_bench.main(hwnd_argv))
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

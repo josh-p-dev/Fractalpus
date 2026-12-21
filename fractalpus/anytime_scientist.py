@@ -333,6 +333,167 @@ class AnytimeScientist:
             _require_finite_float(term, field_name=f"dr_term[{idx}]")
         return dr_terms, ope_res.ess, ope_res.clipping_rate
 
+    def prescreen_mutation_candidates(
+        self,
+        candidates: Sequence[Any],
+        logged_traces: Sequence[LoggedTrace | Mapping[str, Any]],
+        baseline_policy: Callable[[dict[str, Any]], str] | Mapping[str, str],
+    ) -> list[dict[str, Any]]:
+        """Pre-screen candidate mutations against logged traces and a baseline policy
+        using DR-OPE paired deltas and an anytime-valid BettingEProcess.
+        """
+        if not candidates:
+            return []
+
+        if not logged_traces:
+            results: list[dict[str, Any]] = []
+            for idx, cand in enumerate(candidates):
+                cand_id = self._extract_candidate_id(cand, idx)
+                results.append(
+                    {
+                        "candidate_id": cand_id,
+                        "passed": False,
+                        "status": "REJECT",
+                        "verdict": "INCONCLUSIVE",
+                        "e_value": 1.0,
+                        "estimated_value": None,
+                        "baseline_value": None,
+                        "estimated_delta": None,
+                        "cs_low": self.config.value_bounds[0],
+                        "cs_high": self.config.value_bounds[1],
+                        "ess": 0.0,
+                        "clipping_rate": 0.0,
+                        "reason": "empty_logged_traces",
+                    }
+                )
+            return results
+
+        base_terms, base_ess, base_clip = self.prescreen_dr_ope(
+            logged_traces=logged_traces,
+            target_policy=baseline_policy,
+        )
+        baseline_value = sum(base_terms) / len(base_terms) if base_terms else 0.0
+        threshold = 1.0 / self.config.alpha
+
+        results = []
+        for idx, cand in enumerate(candidates):
+            cand_id = self._extract_candidate_id(cand, idx)
+            target_policy = self._extract_candidate_policy(cand)
+            if target_policy is None:
+                results.append(
+                    {
+                        "candidate_id": cand_id,
+                        "passed": False,
+                        "status": "REJECT",
+                        "verdict": "INCONCLUSIVE",
+                        "e_value": 1.0,
+                        "estimated_value": None,
+                        "baseline_value": baseline_value,
+                        "estimated_delta": None,
+                        "cs_low": self.config.value_bounds[0],
+                        "cs_high": self.config.value_bounds[1],
+                        "ess": 0.0,
+                        "clipping_rate": 0.0,
+                        "reason": "missing_target_policy",
+                    }
+                )
+                continue
+
+            cand_terms, ess, clipping_rate = self.prescreen_dr_ope(
+                logged_traces=logged_traces,
+                target_policy=target_policy,
+            )
+            deltas = [c - b for c, b in zip(cand_terms, base_terms)]
+            estimated_value = sum(cand_terms) / len(cand_terms) if cand_terms else 0.0
+            estimated_delta = sum(deltas) / len(deltas) if deltas else 0.0
+
+            proc = BettingEProcess(
+                mu0=0.0,
+                bounds=self.config.value_bounds,
+                eta=self.config.ons_eta,
+            )
+            for d_t in deltas:
+                proc.step(d_t)
+            e_value = proc.e_value
+            cs_low, cs_high = proc.confidence_sequence(alpha=self.config.alpha)
+
+            if (
+                ess < self.config.min_ess
+                or base_ess < self.config.min_ess
+                or clipping_rate > self.config.max_clipping_rate
+                or base_clip > self.config.max_clipping_rate
+            ):
+                passed = False
+                status = "REJECT"
+                verdict: VerdictType = "INCONCLUSIVE"
+                reason = "ope_prescreen_failed"
+            elif cs_high < 0.0:
+                passed = False
+                status = "REJECT"
+                verdict = "GRAVEYARDED"
+                reason = "negative_delta_cs"
+            elif e_value >= threshold and cs_low > 0.0:
+                passed = True
+                status = "PASS"
+                verdict = "CONFIRMED"
+                reason = "ville_threshold_crossed"
+            else:
+                passed = False
+                status = "REJECT"
+                verdict = "INCONCLUSIVE"
+                reason = "insufficient_evidence"
+
+            results.append(
+                {
+                    "candidate_id": cand_id,
+                    "passed": passed,
+                    "status": status,
+                    "verdict": verdict,
+                    "e_value": e_value,
+                    "estimated_value": estimated_value,
+                    "baseline_value": baseline_value,
+                    "estimated_delta": estimated_delta,
+                    "cs_low": cs_low,
+                    "cs_high": cs_high,
+                    "ess": ess,
+                    "clipping_rate": clipping_rate,
+                    "reason": reason,
+                }
+            )
+        return results
+
+    @staticmethod
+    def _extract_candidate_id(candidate: Any, index: int) -> str:
+        if isinstance(candidate, Mapping):
+            for key in ("candidate_id", "id", "proposal_id", "name"):
+                val = candidate.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val
+        else:
+            for attr in ("candidate_id", "id", "proposal_id", "name"):
+                val = getattr(candidate, attr, None)
+                if isinstance(val, str) and val.strip():
+                    return val
+        return f"candidate-{index}"
+
+    @staticmethod
+    def _extract_candidate_policy(
+        candidate: Any,
+    ) -> Callable[[dict[str, Any]], str] | Mapping[str, str] | None:
+        if isinstance(candidate, Mapping):
+            for key in ("target_policy", "policy"):
+                val = candidate.get(key)
+                if callable(val) or isinstance(val, Mapping):
+                    return val
+        elif callable(candidate):
+            return candidate
+        else:
+            for attr in ("target_policy", "policy"):
+                val = getattr(candidate, attr, None)
+                if callable(val) or isinstance(val, Mapping):
+                    return val
+        return None
+
     def _is_ceiling_saturated(self, window: Sequence[float]) -> bool:
         if len(window) < self.config.ceiling_window:
             return False

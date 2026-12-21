@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import math
+import os
 from pathlib import Path
+import random
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from fractalpus.budget.ledger import InsufficientBudgetError
 from fractalpus.stigmergy_compiler import (
@@ -31,8 +34,11 @@ from fractalpus.topology_router import (
 
 __all__ = [
     "BridgeLaunchResult",
+    "CalibratedBenchmarkConfig",
+    "CalibratedMegaMReport",
     "StigmergicBusBridge",
     "main",
+    "run_calibrated_mega_m_benchmark",
 ]
 
 _DEFAULT_FREEDOM_THRESHOLD = 0.35
@@ -359,6 +365,327 @@ def _run_self_test() -> int:
             bridge.blackboard.sense = orig_sense  # type: ignore[method-assign]
 
     return 0
+
+
+@dataclass(frozen=True)
+class CalibratedBenchmarkConfig:
+    """Configuration for the calibrated non-ceiling Mega-Epic M benchmark."""
+
+    n_tasks: int = 40
+    seed: int = 42
+    target_band: tuple[float, float] = (0.30, 0.65)
+    mode: Literal["deterministic_calibrated", "live_model"] = "deterministic_calibrated"
+    model_slug: str = "gemini-4-hydrogen-low"
+
+
+@dataclass(frozen=True)
+class CalibratedMegaMReport:
+    """Paired accuracy and cost report for the calibrated Mega-Epic M benchmark."""
+
+    mode: str
+    honesty_label: Literal["unit_verified", "live_verified"]
+    n_tasks: int
+    baseline_solve_rate: float
+    stigmergic_solve_rate: float
+    calibration_in_band: bool
+    baseline_mean_cost: float
+    stigmergic_mean_cost: float
+    cost_reduction: float
+    cost_p_value: float
+    mcnemar_accuracy_p: float
+    accuracy_preserved: bool
+    verdict: Literal[
+        "LIVE_VERIFIED",
+        "MEASURED_BENEFIT",
+        "INCONCLUSIVE_CALIBRATION_OUT_OF_BAND",
+        "REJECTED",
+    ]
+    trace_jit_hits: int
+    profiler_budget_blocks: int
+
+
+def _exact_mcnemar_p(b: int, c: int) -> float:
+    """Exact two-sided binomial McNemar p-value on discordant pairs (b, c)."""
+    n = b + c
+    if n == 0:
+        return 1.0
+    k = min(b, c)
+    tail = sum(math.comb(n, i) * (0.5**n) for i in range(k + 1))
+    return min(1.0, 2.0 * tail)
+
+
+def _paired_cost_p_value(baseline_costs: Sequence[float], stigmergic_costs: Sequence[float]) -> float:
+    """Two-sided paired test p-value for cost differences (scipy if available, else normal approx)."""
+    n = len(baseline_costs)
+    if n < 2:
+        return 1.0
+    diffs = [b - s for b, s in zip(baseline_costs, stigmergic_costs)]
+    mean_d = sum(diffs) / n
+    var_d = sum((d - mean_d) ** 2 for d in diffs) / (n - 1)
+    if var_d <= 0.0:
+        return 0.0 if mean_d != 0.0 else 1.0
+    se = math.sqrt(var_d / n)
+    t_stat = abs(mean_d) / se
+    try:
+        from scipy import stats  # type: ignore[import-not-found]
+
+        return float(stats.t.sf(t_stat, df=n - 1) * 2.0)
+    except Exception:
+        return math.erfc(t_stat / math.sqrt(2.0))
+
+
+def _try_live_model_step(model_slug: str, prompt: str) -> tuple[bool, int]:
+    """Attempt a real model call; return (succeeded, tokens_used). Never fakes live_verified."""
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
+        return False, 0
+    try:
+        from google import genai  # type: ignore[import-not-found]
+
+        client = genai.Client(api_key=api_key)
+        resp = client.models.generate_content(model=model_slug, contents=prompt)
+        text = getattr(resp, "text", "") or ""
+        usage = getattr(resp, "usage_metadata", None)
+        tokens = int(getattr(usage, "total_token_count", 0) or max(1, len(text.split())))
+        return bool(text), tokens
+    except Exception:
+        return False, 0
+
+
+def run_calibrated_mega_m_benchmark(
+    config: CalibratedBenchmarkConfig | None = None,
+) -> CalibratedMegaMReport:
+    """Run paired calibrated non-ceiling benchmark of StigmergicBusBridge + TraceJIT + CognitiveProfiler."""
+    from fractalpus.cognitive_profiler import (
+        BindingClassification,
+        CognitiveTraceLedger,
+        CognitiveTraceRecord,
+        SpendBudgetGate,
+    )
+    from fractalpus.trace_jit import GuardedTrace, IRTGuard, ReadSetMemoGraph, TraceStep
+
+    cfg = config or CalibratedBenchmarkConfig()
+    rng = random.Random(cfg.seed)
+    n_tasks = max(1, int(cfg.n_tasks))
+    is_live_mode = cfg.mode == "live_model"
+    live_all_ok = is_live_mode
+
+    baseline_solved: list[bool] = []
+    stigmergic_solved: list[bool] = []
+    baseline_costs: list[float] = []
+    stigmergic_costs: list[float] = []
+    trace_jit_hits = 0
+    profiler_budget_blocks = 0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        bridge = StigmergicBusBridge(ops_dir=tmp_path / ".ops", repo_id="mega_m")
+        ledger = CognitiveTraceLedger(tmp_path / ".ops" / "cognitive_traces.jsonl")
+        memo = ReadSetMemoGraph()
+
+        memo.set_input("policy_version", "v1")
+        memo.define_node("shared_plan", ("policy_version",), lambda inp: f"plan:{inp['policy_version']}")
+
+        guarded_trace = GuardedTrace(
+            "invariant_check_1",
+            steps=(
+                TraceStep(
+                    name="check_policy",
+                    guards=(
+                        IRTGuard(
+                            name="policy_v1",
+                            predicate=lambda state: state.get("policy_version") == "v1",
+                            expected_description="state['policy_version'] == 'v1'",
+                        ),
+                    ),
+                    action=lambda state: {**state, "checked": True},
+                ),
+            ),
+        )
+
+        fsm_traces = [
+            {
+                "steps": [
+                    {"action": "solve_step", "args": {"stage": 1}},
+                    {"action": "verify_step", "args": {"stage": 2}},
+                ]
+            }
+            for _ in range(3)
+        ]
+        fsm, _ = try_compile_fsm_smartscript(fsm_traces)
+
+        budget_tokens = 580
+
+        for idx in range(n_tasks):
+            difficulty = rng.random()
+
+            # --- Baseline arm: 5-step budgeted solver without FSM/memo/JIT/gate ---
+            if is_live_mode:
+                ok_p, tok_p = _try_live_model_step(
+                    cfg.model_slug, f"Task {idx}: plan step (difficulty={difficulty:.2f}). Reply concisely."
+                )
+                ok_d, tok_d = _try_live_model_step(
+                    cfg.model_slug, f"Task {idx}: solve step (difficulty={difficulty:.2f}). Reply concisely."
+                )
+                if not (ok_p and ok_d):
+                    live_all_ok = False
+                base_step_costs = [tok_p, 85, 85, tok_d, 70]
+            else:
+                plan_cost = 120 + int(round(difficulty * 80))
+                dyn_cost = 110 + int(round(difficulty * 140))
+                base_step_costs = [plan_cost, 85, 85, dyn_cost, 70]
+
+            base_cost = float(sum(base_step_costs))
+            base_ok = (base_cost <= budget_tokens) and (live_all_ok if is_live_mode else True)
+            baseline_solved.append(base_ok)
+            baseline_costs.append(base_cost)
+
+            # --- Stigmergic arm: Bridge + ReadSetMemoGraph + GuardedTrace + SpendBudgetGate ---
+            freedom = 0.20 if (idx % 2 == 0) else 0.45
+            launch = bridge.pre_launch_route_and_claim(
+                {"task_id": f"mega_m_{idx}", "difficulty": difficulty},
+                task_key=f"mega_m_{idx}",
+                fsm_workflow=fsm,
+                fsm_inputs={"idx": idx},
+                tool_handlers={
+                    "solve_step": lambda inp: {"ok": True, "idx": inp.get("idx")},
+                    "verify_step": lambda inp: {"ok": True, "idx": inp.get("idx")},
+                },
+                max_freedom=0.35 if freedom <= 0.35 else 0.10,
+                bandit_state_path=tmp_path / "bandit.json",
+            )
+
+            # 1. Plan step via ReadSetMemoGraph
+            hits_before = memo.total_cache_hits
+            _ = memo.get("shared_plan")
+            memo_hit = memo.total_cache_hits > hits_before
+            stig_plan_cost = 0 if memo_hit else base_step_costs[0]
+
+            # 2. Invariant check 1 via GuardedTrace (with real SNAP bailout on idx % 5 == 0)
+            trace_state = {"policy_version": "v2" if (idx % 5 == 0) else "v1"}
+            trace_res = guarded_trace.execute(
+                trace_state,
+                fallback_t4=lambda bailout: {**bailout.snapshot_state, "checked": True, "t4": True},
+                fallback_tokens=85,
+            )
+            stig_inv1_cost = trace_res.tokens_used
+
+            # 3. Invariant check 2 & Verify step via FSM bypass
+            stig_inv2_cost = 0 if launch.fsm_bypassed else base_step_costs[2]
+            stig_verify_cost = 0 if launch.fsm_bypassed else base_step_costs[4]
+
+            # 4. Dynamic step gated by SpendBudgetGate
+            gate = SpendBudgetGate(max_microdollars=budget_tokens, max_tokens=budget_tokens)
+            pre_spent = stig_plan_cost + stig_inv1_cost + stig_inv2_cost + stig_verify_cost
+            if pre_spent > 0:
+                gate.check_preflight(pre_spent, pre_spent)
+            dyn_est = base_step_costs[3]
+            decision = gate.check_preflight(dyn_est, dyn_est)
+            budget_blocked = not decision.allowed
+            if budget_blocked:
+                profiler_budget_blocks += 1
+                stig_dyn_cost = 0
+            elif is_live_mode:
+                ok_sd, tok_sd = _try_live_model_step(
+                    cfg.model_slug, f"Task {idx}: stigmergic solve (difficulty={difficulty:.2f}). Reply concisely."
+                )
+                if not ok_sd:
+                    live_all_ok = False
+                stig_dyn_cost = tok_sd
+            else:
+                stig_dyn_cost = dyn_est
+
+            stig_cost = float(stig_plan_cost + stig_inv1_cost + stig_inv2_cost + stig_dyn_cost + stig_verify_cost)
+            stig_ok = (not budget_blocked) and (stig_cost <= budget_tokens) and (live_all_ok if is_live_mode else True)
+
+            stigmergic_solved.append(stig_ok)
+            stigmergic_costs.append(stig_cost)
+
+            ledger.record_safely(
+                CognitiveTraceRecord(
+                    trace_signature_hash=guarded_trace.trace_signature_hash,
+                    tier="T1" if launch.fsm_bypassed else "T3",
+                    perception_input_hash=f"task_{idx}",
+                    perception_diff_bytes=0 if memo_hit else 64,
+                    read_set_keys=("policy_version",),
+                    binding_classification=BindingClassification(
+                        constants=["policy_version"],
+                        inputs=["difficulty"],
+                        transforms=["fsm_bypass" if launch.fsm_bypassed else "guarded_trace"],
+                        residual_llm_slots=0 if launch.fsm_bypassed else 1,
+                    ),
+                    guard_result=trace_res.guard_result,
+                    bailout_reason=trace_res.bailout.guard_name if trace_res.bailout else None,
+                    tokens_in=int(stig_cost),
+                    tokens_out=0,
+                    wall_clock_ms=trace_res.wall_clock_ms,
+                    outcome_verified=stig_ok,
+                )
+            )
+
+        trace_jit_hits = memo.total_cache_hits
+
+    honesty_label: Literal["unit_verified", "live_verified"] = (
+        "live_verified" if (is_live_mode and live_all_ok) else "unit_verified"
+    )
+
+    baseline_solve_rate = sum(baseline_solved) / n_tasks
+    stigmergic_solve_rate = sum(stigmergic_solved) / n_tasks
+    calibration_in_band = cfg.target_band[0] <= baseline_solve_rate <= cfg.target_band[1]
+
+    baseline_mean_cost = sum(baseline_costs) / n_tasks
+    stigmergic_mean_cost = sum(stigmergic_costs) / n_tasks
+    cost_reduction = (
+        (baseline_mean_cost - stigmergic_mean_cost) / baseline_mean_cost
+        if baseline_mean_cost > 0.0
+        else 0.0
+    )
+    cost_p_value = _paired_cost_p_value(baseline_costs, stigmergic_costs)
+
+    b_disc = sum(1 for b_ok, s_ok in zip(baseline_solved, stigmergic_solved) if b_ok and not s_ok)
+    c_disc = sum(1 for b_ok, s_ok in zip(baseline_solved, stigmergic_solved) if not b_ok and s_ok)
+    mcnemar_accuracy_p = _exact_mcnemar_p(b_disc, c_disc)
+    accuracy_preserved = (stigmergic_solve_rate >= baseline_solve_rate) and (b_disc <= c_disc)
+
+    if is_live_mode and not live_all_ok:
+        verdict: Literal[
+            "LIVE_VERIFIED",
+            "MEASURED_BENEFIT",
+            "INCONCLUSIVE_CALIBRATION_OUT_OF_BAND",
+            "REJECTED",
+        ] = "REJECTED"
+    elif not calibration_in_band:
+        verdict = "INCONCLUSIVE_CALIBRATION_OUT_OF_BAND"
+    elif (
+        is_live_mode
+        and honesty_label == "live_verified"
+        and accuracy_preserved
+        and cost_reduction > 0.0
+        and cost_p_value < 0.05
+    ):
+        verdict = "LIVE_VERIFIED"
+    elif accuracy_preserved and cost_reduction > 0.0 and cost_p_value < 0.05:
+        verdict = "MEASURED_BENEFIT"
+    else:
+        verdict = "REJECTED"
+
+    return CalibratedMegaMReport(
+        mode=cfg.mode,
+        honesty_label=honesty_label,
+        n_tasks=n_tasks,
+        baseline_solve_rate=round(baseline_solve_rate, 6),
+        stigmergic_solve_rate=round(stigmergic_solve_rate, 6),
+        calibration_in_band=calibration_in_band,
+        baseline_mean_cost=round(baseline_mean_cost, 6),
+        stigmergic_mean_cost=round(stigmergic_mean_cost, 6),
+        cost_reduction=round(cost_reduction, 6),
+        cost_p_value=cost_p_value,
+        mcnemar_accuracy_p=mcnemar_accuracy_p,
+        accuracy_preserved=accuracy_preserved,
+        verdict=verdict,
+        trace_jit_hits=trace_jit_hits,
+        profiler_budget_blocks=profiler_budget_blocks,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

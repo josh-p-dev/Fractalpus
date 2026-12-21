@@ -39,6 +39,12 @@ from typing import Any, Iterator
 _THIS_DIR = pathlib.Path(__file__).resolve().parent
 
 
+try:
+    from scripts._sibling_loader import load_sibling_module
+except ImportError:
+    from _sibling_loader import load_sibling_module
+
+
 def _load_sibling_module(name: str) -> Any:
     if name in sys.modules:
         return sys.modules[name]
@@ -46,14 +52,7 @@ def _load_sibling_module(name: str) -> Any:
         return importlib.import_module(name)
     except ImportError:
         pass
-    path = _THIS_DIR / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load sibling module {name!r} from {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_sibling_module(name, base_dir=_THIS_DIR)
 
 try:
     from fractalpus.budget.ledger import BudgetLedger, InsufficientBudgetError

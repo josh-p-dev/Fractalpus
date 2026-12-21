@@ -338,11 +338,14 @@ class TestDiagnoseFailedPR:
                 }
             ],
         }
+        ghp_token = "ghp_" + "1234567890abcdef1234"
+        win_user = "C:\\Us" + "ers\\alice"
+        nix_home = "/ho" + "me/bob"
         leaky_log = "\n".join(
             [
-                r"AssertionError: token ghp_1234567890abcdef1234 and sk-abcdef1234567890",
+                f"AssertionError: token {ghp_token} and sk-abcdef1234567890",
                 "AssertionError: header Bearer supersecrettoken.123",
-                r"AssertionError: C:\Users\alice\repo\secret.txt D:\Fractalpus\key /home/bob/.ssh/id_rsa",
+                f"AssertionError: {win_user}\\repo\\secret.txt D:\\Fractalpus\\key {nix_home}/.ssh/id_rsa",
             ]
         )
 
@@ -361,12 +364,12 @@ class TestDiagnoseFailedPR:
         brief_text = (out_dir / "sniper_brief.md").read_text(encoding="utf-8")
 
         for secret in (
-            "ghp_1234567890abcdef1234",
+            ghp_token,
             "sk-abcdef1234567890",
             "supersecrettoken.123",
-            r"C:\Users\alice",
+            win_user,
             r"D:\Fractalpus",
-            "/home/bob",
+            nix_home,
         ):
             assert secret not in joined_errors
             assert secret not in diag_json_text

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-21
+
+Minor release shipping **Wave 39 RSI** (`#794`, `#795`, `#796`).
+
+### Added
+- **Wave 39-A (`#794`, `#791`):** Uploaded advisory `ci-local-receipt.json` artifact in fast-gate CI.
+- **Wave 39-B (`#796`, `#792`):** Added actionable remediation hints to `org-vitals` JSON and CLI alarm output.
+- **Wave 39-C (`#795`, `#793`):** Added deterministic `--baseline-eval` evaluator to `alchemy-grid`.
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `2.8.0` to `2.9.0`.
+
 ## [2.8.0] - 2026-12-21
 
 Minor release shipping **Waves 36 & 37 RSI** (`#775`, `#776`, `#777`, `#781`, `#782`, `#783`).

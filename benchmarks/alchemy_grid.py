@@ -1495,6 +1495,148 @@ def run_baseline_eval(
     return summary
 
 
+def format_baseline_eval_summary_table(report: Mapping[str, Any]) -> str:
+    """Render a deterministic, concise markdown comparison table for --baseline-eval."""
+    status = "PASS" if report.get("ok") else "FAIL"
+    lines: list[str] = [
+        f"### AlchemyGrid-N Baseline Eval ({status})",
+        "",
+        "| Seed | World | Baseline | Train Acc | Eval Acc | Gap | Zero Leakage |",
+        "| ---: | :--- | :--- | ---: | ---: | ---: | :--- |",
+    ]
+    for entry in report.get("per_seed", []):
+        lines.append(
+            f"| {entry['seed']} "
+            f"| {entry['world_id']} "
+            f"| {entry['baseline_product']} "
+            f"| {entry['train_accuracy']:.6f} "
+            f"| {entry['eval_accuracy']:.6f} "
+            f"| {entry['generalization_gap']:.6f} "
+            f"| {entry['zero_evaluator_state_leakage']} |"
+        )
+    lines.append(
+        f"| **Aggregate ({report['seed_count']})** "
+        f"| - "
+        f"| - "
+        f"| **{report['train_accuracy']:.6f}** "
+        f"| **{report['eval_accuracy']:.6f}** "
+        f"| **{report['generalization_gap']:.6f}** "
+        f"| **{report['zero_evaluator_state_leakage']}** |"
+    )
+    lines.append("")
+    lines.append(
+        f"Accuracy: `{report['accuracy']:.6f}` | Receipt: `{report['receipt_sha256']}`"
+    )
+    return "\n".join(lines)
+
+
+def diff_baseline_eval(
+    baseline_report: Mapping[str, Any],
+    candidate_report: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compare two --baseline-eval JSON receipts and emit a deterministic diff report."""
+
+    def _metric_delta(
+        baseline_val: Any,
+        candidate_val: Any,
+        *,
+        higher_is_better: bool,
+    ) -> dict[str, Any]:
+        b = float(baseline_val)
+        c = float(candidate_val)
+        delta = round(c - b, 6)
+        if delta == 0.0:
+            status = "unchanged"
+        elif higher_is_better:
+            status = "improved" if delta > 0 else "regressed"
+        else:
+            status = "improved" if delta < 0 else "regressed"
+        return {
+            "baseline": b,
+            "candidate": c,
+            "delta": delta,
+            "status": status,
+        }
+
+    regressions: list[str] = []
+    improvements: list[str] = []
+
+    aggregate_metrics = (
+        ("accuracy", True),
+        ("train_accuracy", True),
+        ("eval_accuracy", True),
+        ("generalization_gap", False),
+    )
+    aggregate_deltas: dict[str, dict[str, Any]] = {}
+    for metric, higher_is_better in aggregate_metrics:
+        entry = _metric_delta(
+            baseline_report[metric],
+            candidate_report[metric],
+            higher_is_better=higher_is_better,
+        )
+        aggregate_deltas[metric] = entry
+        if entry["status"] == "regressed":
+            regressions.append(f"aggregate.{metric}")
+        elif entry["status"] == "improved":
+            improvements.append(f"aggregate.{metric}")
+
+    baseline_by_seed = {
+        int(item["seed"]): item for item in baseline_report.get("per_seed", [])
+    }
+    candidate_by_seed = {
+        int(item["seed"]): item for item in candidate_report.get("per_seed", [])
+    }
+    baseline_seeds = set(baseline_by_seed)
+    candidate_seeds = set(candidate_by_seed)
+    shared_seeds = sorted(baseline_seeds & candidate_seeds)
+    missing_in_candidate = sorted(baseline_seeds - candidate_seeds)
+    added_in_candidate = sorted(candidate_seeds - baseline_seeds)
+
+    seed_metrics = (
+        ("train_accuracy", True),
+        ("eval_accuracy", True),
+        ("generalization_gap", False),
+    )
+    per_seed: list[dict[str, Any]] = []
+    for seed in shared_seeds:
+        b_item = baseline_by_seed[seed]
+        c_item = candidate_by_seed[seed]
+        deltas: dict[str, dict[str, Any]] = {}
+        for metric, higher_is_better in seed_metrics:
+            entry = _metric_delta(
+                b_item[metric],
+                c_item[metric],
+                higher_is_better=higher_is_better,
+            )
+            deltas[metric] = entry
+            if entry["status"] == "regressed":
+                regressions.append(f"seed:{seed}.{metric}")
+            elif entry["status"] == "improved":
+                improvements.append(f"seed:{seed}.{metric}")
+        per_seed.append({"seed": seed, "deltas": deltas})
+
+    regressions.sort()
+    improvements.sort()
+    has_regression = bool(regressions)
+    payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "ok": not has_regression,
+        "has_regression": has_regression,
+        "baseline_receipt_sha256": str(baseline_report.get("receipt_sha256", "")),
+        "candidate_receipt_sha256": str(candidate_report.get("receipt_sha256", "")),
+        "aggregate_deltas": aggregate_deltas,
+        "per_seed": per_seed,
+        "missing_in_candidate": missing_in_candidate,
+        "added_in_candidate": added_in_candidate,
+        "regressions": regressions,
+        "improvements": improvements,
+    }
+    payload["summary_sha256"] = hashlib.sha256(
+        canonical_json(payload).encode("utf-8")
+    ).hexdigest()
+    return payload
+
+
 class _WorldAblationView:
     """Read-only wrapper that suppresses exactly one invariant for negative controls."""
 
@@ -2779,7 +2921,29 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run deterministic baseline evaluator via PublicWorldView",
     )
+    parser.add_argument(
+        "--baseline-diff",
+        nargs=2,
+        metavar=("BASELINE", "CANDIDATE"),
+        default=None,
+        help="Compare two --baseline-eval JSON receipts and emit deterministic diff JSON",
+    )
+    parser.add_argument(
+        "--summary-table",
+        action="store_true",
+        help="Render a deterministic markdown summary table for --baseline-eval",
+    )
     args = parser.parse_args(argv)
+
+    if args.baseline_diff is not None:
+        baseline_path, candidate_path = args.baseline_diff
+        with open(baseline_path, "r", encoding="utf-8") as fh:
+            baseline_report = json.load(fh)
+        with open(candidate_path, "r", encoding="utf-8") as fh:
+            candidate_report = json.load(fh)
+        diff = diff_baseline_eval(baseline_report, candidate_report)
+        print(canonical_json(diff))
+        return 0 if diff["ok"] else 1
 
     if args.baseline_eval:
         parsed_seeds: list[int] | None = None
@@ -2792,6 +2956,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if args.json:
             print(canonical_json(report))
+        elif args.summary_table:
+            print(format_baseline_eval_summary_table(report))
         else:
             status = "PASS" if report["ok"] else "FAIL"
             print(

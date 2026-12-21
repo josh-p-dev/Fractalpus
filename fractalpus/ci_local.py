@@ -399,6 +399,191 @@ def format_run_tests_summary(run_tests: dict[str, Any]) -> str:
     )
 
 
+def load_receipt(path: str | Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Load and validate a saved schema_version=1.0 JSON receipt."""
+    target = Path(path)
+    if not target.is_file():
+        return None, f"baseline receipt not found: {target}"
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"failed to parse baseline receipt JSON: {exc}"
+    if not isinstance(data, dict):
+        return None, "baseline receipt JSON must be an object"
+    schema_version = data.get("schema_version")
+    if schema_version != RECEIPT_SCHEMA_VERSION:
+        return (
+            None,
+            f"unsupported baseline receipt schema_version: {schema_version!r} "
+            f"(expected {RECEIPT_SCHEMA_VERSION!r})",
+        )
+    return data, None
+
+
+def compare_receipts(
+    baseline: dict[str, Any],
+    current: dict[str, Any],
+    *,
+    baseline_source: str = "",
+) -> dict[str, Any]:
+    """Compare baseline and current schema_version=1.0 receipts for deltas and regressions."""
+    regressions: list[str] = []
+    base_status = baseline.get("status")
+    curr_status = current.get("status")
+    if (base_status == "pass" and curr_status == "fail") or (
+        baseline.get("passed") is True and current.get("passed") is False
+    ):
+        regressions.append(f"status regressed: {base_status} -> {curr_status}")
+
+    base_steps = baseline.get("steps")
+    curr_steps = current.get("steps")
+    if isinstance(base_steps, list) and isinstance(curr_steps, list):
+        base_step_map = {
+            s.get("name"): s.get("exit_code")
+            for s in base_steps
+            if isinstance(s, dict) and s.get("name")
+        }
+        for s in curr_steps:
+            if not isinstance(s, dict):
+                continue
+            name = s.get("name")
+            curr_exit = s.get("exit_code")
+            base_exit = base_step_map.get(name)
+            if name and base_exit == 0 and isinstance(curr_exit, int) and curr_exit != 0:
+                regressions.append(f"step '{name}' regressed: exit 0 -> {curr_exit}")
+
+    comparison: dict[str, Any] = {
+        "baseline_source": baseline_source,
+        "baseline_status": base_status,
+        "current_status": curr_status,
+    }
+
+    base_el = baseline.get("elegance") if isinstance(baseline.get("elegance"), dict) else None
+    curr_el = current.get("elegance") if isinstance(current.get("elegance"), dict) else None
+    if base_el is not None or curr_el is not None:
+        if base_el is not None and curr_el is not None:
+            base_score = int(base_el.get("elegance_score", 0))
+            curr_score = int(curr_el.get("elegance_score", 0))
+            score_delta = curr_score - base_score
+            base_p1 = int(base_el.get("p1_count", 0))
+            curr_p1 = int(curr_el.get("p1_count", 0))
+            p1_delta = curr_p1 - base_p1
+            base_p2 = int(base_el.get("p2_count", 0))
+            curr_p2 = int(curr_el.get("p2_count", 0))
+            p2_delta = curr_p2 - base_p2
+            el_regressed = score_delta < 0 or p1_delta > 0
+            if score_delta < 0:
+                regressions.append(
+                    f"elegance score regressed: {base_score} -> {curr_score} "
+                    f"({format_elegance_delta(score_delta)})"
+                )
+            if p1_delta > 0:
+                regressions.append(
+                    f"elegance p1_count increased: {base_p1} -> {curr_p1} (+{p1_delta})"
+                )
+            comparison["elegance"] = {
+                "baseline_score": base_score,
+                "current_score": curr_score,
+                "score_delta": score_delta,
+                "p1_delta": p1_delta,
+                "p2_delta": p2_delta,
+                "regressed": el_regressed,
+            }
+        else:
+            comparison["elegance"] = {
+                "baseline_score": base_el.get("elegance_score") if base_el else None,
+                "current_score": curr_el.get("elegance_score") if curr_el else None,
+                "score_delta": None,
+                "p1_delta": None,
+                "p2_delta": None,
+                "regressed": False,
+            }
+
+    base_rt = baseline.get("run_tests") if isinstance(baseline.get("run_tests"), dict) else None
+    curr_rt = current.get("run_tests") if isinstance(current.get("run_tests"), dict) else None
+    if base_rt is not None or curr_rt is not None:
+        if base_rt is not None and curr_rt is not None:
+            passed_delta = int(curr_rt.get("passed", 0)) - int(base_rt.get("passed", 0))
+            base_failed = int(base_rt.get("failed", 0))
+            curr_failed = int(curr_rt.get("failed", 0))
+            failed_delta = curr_failed - base_failed
+            base_to = int(base_rt.get("timed_out", 0))
+            curr_to = int(curr_rt.get("timed_out", 0))
+            timed_out_delta = curr_to - base_to
+            rt_regressed = failed_delta > 0 or timed_out_delta > 0
+            if failed_delta > 0:
+                regressions.append(
+                    f"run_tests failed increased: {base_failed} -> {curr_failed} (+{failed_delta})"
+                )
+            if timed_out_delta > 0:
+                regressions.append(
+                    f"run_tests timed_out increased: {base_to} -> {curr_to} (+{timed_out_delta})"
+                )
+            comparison["run_tests"] = {
+                "passed_delta": passed_delta,
+                "failed_delta": failed_delta,
+                "timed_out_delta": timed_out_delta,
+                "regressed": rt_regressed,
+            }
+        else:
+            comparison["run_tests"] = {
+                "passed_delta": None,
+                "failed_delta": None,
+                "timed_out_delta": None,
+                "regressed": False,
+            }
+
+    comparison["regressed"] = bool(regressions)
+    comparison["regressions"] = regressions
+    return comparison
+
+
+def apply_receipt_comparison(
+    receipt: dict[str, Any],
+    baseline_path: str | Path,
+) -> tuple[dict[str, Any], bool]:
+    """Attach comparison dict to receipt. Returns (receipt, ok) where ok=False on error/regression."""
+    source = str(baseline_path)
+    baseline, error = load_receipt(baseline_path)
+    if error is not None or baseline is None:
+        receipt["comparison"] = {
+            "baseline_source": source,
+            "error": error or "unknown error",
+            "regressed": False,
+            "regressions": [],
+        }
+        return receipt, False
+    comp = compare_receipts(baseline, receipt, baseline_source=source)
+    receipt["comparison"] = comp
+    return receipt, not comp["regressed"]
+
+
+def format_comparison_summary(comparison: dict[str, Any]) -> str:
+    """Format a concise human-readable summary of a receipt comparison."""
+    if comparison.get("error"):
+        return f"Receipt comparison: ERROR | {comparison['error']}"
+    status = "REGRESSED" if comparison.get("regressed") else "OK"
+    parts = [f"Receipt comparison: {status}"]
+    el = comparison.get("elegance")
+    if isinstance(el, dict) and el.get("score_delta") is not None:
+        parts.append(
+            f"elegance_score={format_elegance_delta(el['score_delta'])} "
+            f"p1={format_elegance_delta(el['p1_delta'])} "
+            f"p2={format_elegance_delta(el['p2_delta'])}"
+        )
+    rt = comparison.get("run_tests")
+    if isinstance(rt, dict) and rt.get("passed_delta") is not None:
+        parts.append(
+            f"tests_passed={format_elegance_delta(rt['passed_delta'])} "
+            f"tests_failed={format_elegance_delta(rt['failed_delta'])} "
+            f"tests_timed_out={format_elegance_delta(rt['timed_out_delta'])}"
+        )
+    lines = [" | ".join(parts)]
+    for item in comparison.get("regressions") or []:
+        lines.append(f"  - REGRESSION: {item}")
+    return "\n".join(lines)
+
+
 def run_fast_gate(
     repo_root: Path,
     base_ref: str = "origin/main",
@@ -561,6 +746,8 @@ def _format_human_summary(receipt: dict[str, Any]) -> str:
         )
     if "run_tests" in receipt and isinstance(receipt["run_tests"], dict):
         lines.append(format_run_tests_summary(receipt["run_tests"]))
+    if "comparison" in receipt and isinstance(receipt["comparison"], dict):
+        lines.append(format_comparison_summary(receipt["comparison"]))
     lines.append(f"Total duration: {receipt['total_duration_seconds']:.3f}s")
     return "\n".join(lines)
 
@@ -626,6 +813,14 @@ def format_github_step_summary(data: dict[str, Any]) -> str:
             f"passed={rt.get('passed', 0)}, failed={rt.get('failed', 0)}, "
             f"timed_out={rt.get('timed_out', 0)}) |"
         )
+    if "comparison" in data and isinstance(data["comparison"], dict):
+        comp = data["comparison"]
+        if comp.get("error"):
+            lines.append(f"| Receipt comparison | ERROR ({comp['error']}) |")
+        elif comp.get("regressed"):
+            lines.append(f"| Receipt comparison | REGRESSED ({len(comp.get('regressions') or [])}) |")
+        else:
+            lines.append("| Receipt comparison | OK |")
     return "\n".join(lines) + "\n"
 
 
@@ -719,6 +914,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Write structured JSON receipt to PATH (creates parent directories).",
     )
     parser.add_argument(
+        "--compare-receipt",
+        default=None,
+        metavar="PATH",
+        help="Compare generated receipt against a saved schema_version=1.0 JSON receipt at PATH.",
+    )
+    parser.add_argument(
         "--github-summary",
         nargs="?",
         const="",
@@ -777,6 +978,10 @@ def main(argv: list[str] | None = None) -> int:
             if not rt_summary["ok"]:
                 exit_code = 1
         payload["status"] = "pass" if exit_code == 0 else "fail"
+        if args.compare_receipt:
+            payload, comp_ok = apply_receipt_comparison(payload, args.compare_receipt)
+            if not comp_ok:
+                exit_code = 1
         if args.output_json:
             write_json_receipt(args.output_json, payload)
         if args.github_summary is not None:
@@ -807,6 +1012,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             if "run_tests" in payload:
                 print(format_run_tests_summary(payload["run_tests"]))
+            if "comparison" in payload:
+                print(format_comparison_summary(payload["comparison"]))
         return exit_code
 
     receipt = run_fast_gate(
@@ -820,6 +1027,9 @@ def main(argv: list[str] | None = None) -> int:
         run_tests=args.run_tests,
         test_timeout=args.test_timeout,
     )
+    comp_ok = True
+    if args.compare_receipt:
+        receipt, comp_ok = apply_receipt_comparison(receipt, args.compare_receipt)
     if args.output_json:
         write_json_receipt(args.output_json, receipt)
     if args.github_summary is not None:
@@ -829,7 +1039,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(_format_human_summary(receipt))
 
-    return 0 if receipt["passed"] else 1
+    return 0 if (receipt["passed"] and comp_ok) else 1
 
 
 if __name__ == "__main__":

@@ -13,12 +13,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.astra_scar_harvester import (  # noqa: E402
+    apply_draft_actions,
+    build_draft_actions_plan,
     dedupe_records,
     harvest_dirs,
     main,
     merge_records,
     parse_receipt_file,
     sanitize_path,
+    validate_draft_actions_plan,
     validate_record,
 )
 
@@ -311,3 +314,275 @@ class TestSeedEvalPack:
         assert "C:\\Users\\" not in raw_text
         assert "D:\\Fractalpus-ops\\" not in raw_text
         assert "/home/" not in raw_text
+
+
+class TestDraftActions:
+    def _seed_dir(self, directory: Path) -> Path:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "astra_pr1348.md").write_text(
+            "# PR #1348\n"
+            "Verdict: FAIL\n\n"
+            "1. **P0 — Critical guard missing.** Fails on empty payload in `scripts/guard.py:10`.\n"
+            "2. **P1 — Stale cache read.** Reads old state in `scripts/cache.py:22`.\n"
+            "3. **P2 — Minor typo.** Cosmetic doc typo in `scripts/docs.py:5`.\n",
+            encoding="utf-8",
+        )
+        return directory
+
+    def test_schema_validation_and_determinism(self) -> None:
+        records = [
+            _make_record(record_id="bbbbbbbbbbbbbbbb", severity="P1", status="open", title="P1 item"),
+            _make_record(record_id="cccccccccccccccc", severity="P0", status="open", title="P0 second"),
+            _make_record(record_id="aaaaaaaaaaaaaaaa", severity="P0", status="open", title="P0 first"),
+        ]
+        plan_first = build_draft_actions_plan(records)
+        plan_second = build_draft_actions_plan(records)
+
+        assert plan_first == plan_second
+        assert validate_draft_actions_plan(plan_first) == []
+
+        actions = plan_first["actions"]
+        assert [(a["severity"], a["scar_id"]) for a in actions] == [
+            ("P0", "aaaaaaaaaaaaaaaa"),
+            ("P0", "cccccccccccccccc"),
+            ("P1", "bbbbbbbbbbbbbbbb"),
+        ]
+
+    def test_deduplication_by_record_id(self) -> None:
+        r1 = _make_record(record_id="1111111111111111", severity="P0", status="open", title="Original")
+        r2 = _make_record(record_id="1111111111111111", severity="P0", status="open", title="Duplicate")
+        r3 = _make_record(record_id="2222222222222222", severity="P1", status="open", title="Distinct")
+
+        plan = build_draft_actions_plan([r1, r2, r3])
+        assert validate_draft_actions_plan(plan) == []
+        actions = plan["actions"]
+        assert len(actions) == 2
+        assert [a["scar_id"] for a in actions] == ["1111111111111111", "2222222222222222"]
+        assert len({a["dedupe_key"] for a in actions}) == 2
+        assert actions[0]["dedupe_key"] == build_draft_actions_plan([r1])["actions"][0]["dedupe_key"]
+
+    def test_filters_only_open_p0_and_p1(self) -> None:
+        records = [
+            _make_record(record_id="0000000000000001", severity="P0", status="open"),
+            _make_record(record_id="0000000000000002", severity="P1", status="open"),
+            _make_record(record_id="0000000000000003", severity="P2", status="open"),
+            _make_record(record_id="0000000000000004", severity="P0", status="fixed"),
+            _make_record(record_id="0000000000000005", severity="P1", status="verified"),
+        ]
+        plan = build_draft_actions_plan(records)
+        assert validate_draft_actions_plan(plan) == []
+        assert [a["scar_id"] for a in plan["actions"]] == [
+            "0000000000000001",
+            "0000000000000002",
+        ]
+
+    def test_cli_dry_run_default_never_invokes_subprocess(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        src = self._seed_dir(tmp_path / "receipts")
+        out_json = tmp_path / "pack.json"
+        draft_out = tmp_path / "draft_actions.json"
+
+        def _forbid_run(*args, **kwargs):  # type: ignore[no-untyped-def]
+            raise AssertionError("subprocess.run must not be called in dry-run mode")
+
+        monkeypatch.setattr("scripts.astra_scar_harvester.subprocess.run", _forbid_run)
+
+        rc = main(
+            [
+                "--input-dir",
+                str(src),
+                "--out",
+                str(out_json),
+                "--draft-actions-out",
+                str(draft_out),
+            ]
+        )
+        assert rc == 0
+        plan = json.loads(draft_out.read_text(encoding="utf-8"))
+        assert plan["dry_run"] is True
+        assert validate_draft_actions_plan(plan) == []
+        assert len(plan["actions"]) == 2
+        for action in plan["actions"]:
+            ticket = action["gh_ticket_draft"]
+            assert "status:ready" in ticket["labels"]
+            assert "--dry-run" in ticket["board_cmd"]
+
+    def test_apply_draft_actions_gating_and_idempotency(self, tmp_path: Path) -> None:
+        from types import SimpleNamespace
+
+        rec = _make_record(record_id="deadbeefcafebabe", severity="P0", status="open")
+        dry_plan = build_draft_actions_plan([rec], dry_run=True)
+        live_plan = build_draft_actions_plan([rec], dry_run=False)
+        calls: list[list[str]] = []
+
+        def _fake_runner(cmd, **kwargs):  # type: ignore[no-untyped-def]
+            calls.append(list(cmd))
+            if cmd[:3] == ["gh", "issue", "list"]:
+                return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+        # dry_run=True plan does nothing
+        assert apply_draft_actions(dry_plan, repo_root=tmp_path, runner=_fake_runner) == []
+        assert calls == []
+        assert list(tmp_path.rglob("*.py")) == []
+
+        # dry_run=False plan writes pytest_stub idempotently and strips --dry-run
+        res1 = apply_draft_actions(live_plan, repo_root=tmp_path, runner=_fake_runner)
+        assert len(res1) == 1 and res1[0]["stub_written"] is True and res1[0]["returncode"] == 0
+        create_calls = [c for c in calls if c[:3] == ["fractalpus", "board", "create"]]
+        assert len(create_calls) == 1
+        assert "--dry-run" not in create_calls[0]
+        written_files = list(tmp_path.rglob("*.py"))
+        assert len(written_files) == 1
+        first_content = written_files[0].read_text(encoding="utf-8")
+
+        # Re-running is idempotent
+        res2 = apply_draft_actions(live_plan, repo_root=tmp_path, runner=_fake_runner)
+        assert len(res2) == 1 and res2[0]["stub_written"] is False
+        assert written_files[0].read_text(encoding="utf-8") == first_content
+
+    def test_cli_apply_uses_subprocess_without_dry_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        src = self._seed_dir(tmp_path / "receipts")
+        out_json = tmp_path / "pack.json"
+        draft_out = tmp_path / "draft_actions.json"
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd, **kwargs):  # type: ignore[no-untyped-def]
+            calls.append(list(cmd))
+            if cmd[:3] == ["gh", "issue", "list"]:
+                return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr("scripts.astra_scar_harvester.subprocess.run", _fake_run)
+
+        rc = main(
+            [
+                "--input-dir",
+                str(src),
+                "--out",
+                str(out_json),
+                "--draft-actions-out",
+                str(draft_out),
+                "--apply",
+            ]
+        )
+        assert rc == 0
+        create_calls = [c for c in calls if c[:3] == ["fractalpus", "board", "create"]]
+        assert len(create_calls) == 2
+        for cmd in create_calls:
+            assert "--dry-run" not in cmd
+
+    def test_abbreviated_apply_flag_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        src = self._seed_dir(tmp_path / "receipts")
+        out_json = tmp_path / "pack.json"
+        draft_out = tmp_path / "draft_actions.json"
+
+        def _boom(*args, **kwargs):  # type: ignore[no-untyped-def]
+            raise AssertionError("subprocess.run must never be invoked for --a")
+
+        monkeypatch.setattr("scripts.astra_scar_harvester.subprocess.run", _boom)
+        with pytest.raises(SystemExit) as exc_info:
+            main(
+                [
+                    "--input-dir",
+                    str(src),
+                    "--out",
+                    str(out_json),
+                    "--draft-actions-out",
+                    str(draft_out),
+                    "--a",
+                ]
+            )
+        assert exc_info.value.code == 2
+
+    def test_quoted_secret_sanitized_in_draft_plan(self) -> None:
+        rec = _make_record(
+            record_id="0011223344556677",
+            severity="P0",
+            status="open",
+            title='Leak token="DUMMY" here',
+            counterexample="Uses secret='XYZ123' in request.",
+        )
+        plan = build_draft_actions_plan([rec], dry_run=True)
+        serialized = json.dumps(plan)
+        assert "DUMMY" not in serialized
+        assert "XYZ123" not in serialized
+        assert "token=<REDACTED>" in serialized
+        assert "secret=<REDACTED>" in serialized
+        assert validate_draft_actions_plan(plan) == []
+
+    def test_triple_quotes_in_scar_produce_valid_python_stub(self) -> None:
+        rec = _make_record(
+            record_id="8899aabbccddeeff",
+            severity="P1",
+            status="open",
+            title='Bad """triple quotes""" title',
+            counterexample='Input contains """closing docstring"""',
+        )
+        plan = build_draft_actions_plan([rec], dry_run=True)
+        assert validate_draft_actions_plan(plan) == []
+        stub = plan["actions"][0]["pytest_stub"]
+        compile(stub, "<stub>", "exec")
+        assert "{scar_id}" not in stub
+
+    def test_apply_skips_existing_github_issue_duplicate(self, tmp_path: Path) -> None:
+        from types import SimpleNamespace
+
+        rec = _make_record(record_id="deadbeefcafebabe", severity="P0", status="open")
+        live_plan = build_draft_actions_plan([rec], dry_run=False)
+        calls: list[list[str]] = []
+
+        def _fake_runner(cmd, **kwargs):  # type: ignore[no-untyped-def]
+            calls.append(list(cmd))
+            if cmd[:3] == ["gh", "issue", "list"]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps([{"number": 42, "title": "Existing scar:deadbeefcafebabe", "body": ""}]),
+                    stderr="",
+                )
+            raise AssertionError("board create must be skipped for duplicate scar:<id>")
+
+        results = apply_draft_actions(live_plan, repo_root=tmp_path, runner=_fake_runner)
+        assert len(results) == 1
+        assert results[0]["returncode"] == 0
+        assert results[0]["skipped_duplicate"] is True
+        assert all(c[:3] != ["fractalpus", "board", "create"] for c in calls)
+
+    def test_cli_apply_propagates_nonzero_returncode(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        src = self._seed_dir(tmp_path / "receipts")
+        out_json = tmp_path / "pack.json"
+        draft_out = tmp_path / "draft_actions.json"
+
+        def _fake_run(cmd, **kwargs):  # type: ignore[no-untyped-def]
+            if cmd[:3] == ["gh", "issue", "list"]:
+                return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+            return SimpleNamespace(returncode=1, stdout="", stderr="boom")
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr("scripts.astra_scar_harvester.subprocess.run", _fake_run)
+
+        rc = main(
+            [
+                "--input-dir",
+                str(src),
+                "--out",
+                str(out_json),
+                "--draft-actions-out",
+                str(draft_out),
+                "--apply",
+            ]
+        )
+        assert rc == 1
+

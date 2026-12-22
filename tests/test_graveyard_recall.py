@@ -1,6 +1,7 @@
 """Focused unit and CLI tests for scripts/graveyard_recall.py."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import pathlib
@@ -11,9 +12,13 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-from scripts import graveyard_recall as gr
-
 SCRIPT_PATH = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "graveyard_recall.py"
+
+_SPEC = importlib.util.spec_from_file_location("graveyard_recall", SCRIPT_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+gr = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = gr
+_SPEC.loader.exec_module(gr)
 
 
 def _write_jsonl(path: pathlib.Path, records: list[dict | str]) -> None:

@@ -21,6 +21,14 @@ REQUIRED_TOP_LEVEL_KEYS = {
     "curve_verdict",
     "rationale",
     "limitations",
+    "evidence_mode",
+    "ablated_discovery",
+    "verified_outcomes_per_usd",
+    "time_to_correct_result",
+    "failures",
+    "capability_delta",
+    "cost_delta",
+    "failure_delta",
 }
 
 REQUIRED_TASK_SIDE_KEYS = {"score", "passed", "latency_ms", "mode", "notes"}
@@ -68,6 +76,8 @@ def test_cli_json_out_schema_and_symmetry(tmp_path: Path):
     assert REQUIRED_TOP_LEVEL_KEYS.issubset(data.keys())
 
     assert data["curve_verdict"] in VALID_VERDICTS
+    assert data["evidence_mode"] == "simulated"
+    assert data["ablated_discovery"] is None
 
     equal_budget = data["equal_budget"]
     per_task_results = data["per_task_results"]
@@ -82,3 +92,39 @@ def test_cli_json_out_schema_and_symmetry(tmp_path: Path):
             entry = task[side]
             assert isinstance(entry, dict)
             assert REQUIRED_TASK_SIDE_KEYS.issubset(entry.keys())
+
+
+def test_cli_ablate_discovery(tmp_path: Path):
+    out_file = tmp_path / "ablated.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--ablate-discovery",
+            "graveyard_recall",
+            "--json-out",
+            str(out_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"
+    assert out_file.is_file()
+
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    assert data["ablated_discovery"] == "graveyard_recall"
+    assert data["failures"]["gen_n1"] >= 1
+
+    matching = [
+        task
+        for task in data["per_task_results"]
+        if task.get("task_id") == "graveyard_recall"
+        or task.get("name") == "graveyard_recall"
+        or task.get("discovery") == "graveyard_recall"
+        or "graveyard_recall" in json.dumps(task)
+    ]
+    assert matching, "expected graveyard_recall task in per_task_results"
+    task = matching[0]
+    assert task["gen_n1"]["mode"] == "ablated"
+    assert task["gen_n1"]["passed"] is False

@@ -86,6 +86,16 @@ def _missing_result() -> dict[str, Any]:
     }
 
 
+def _ablated_result(task_id: str) -> dict[str, Any]:
+    return {
+        "score": 0.0,
+        "passed": False,
+        "latency_ms": 0.0,
+        "mode": "ablated",
+        "notes": f"ablated via --ablate-discovery {task_id}",
+    }
+
+
 def _error_result(latency_ms: float, note: str) -> dict[str, Any]:
     return {
         "score": 0.0,
@@ -439,8 +449,21 @@ def run_experiment(
     gen_n_ref: str = "962a6a2",
     gen_n1_ref: str = "b7c7446",
     timeout_sec: float = 15.0,
+    ablate_discovery: str | None = None,
+    evidence_mode: str = "simulated",
 ) -> dict[str, Any]:
     """Run the frozen Gen N vs Gen N+1 comparison in temporary directories."""
+    valid_task_ids = {task_id for task_id, _ in TASK_SPECS}
+    if ablate_discovery is not None and ablate_discovery not in valid_task_ids:
+        raise ValueError(
+            f"Invalid ablate_discovery={ablate_discovery!r}; "
+            f"expected one of {sorted(valid_task_ids)}"
+        )
+    if evidence_mode not in {"simulated", "live"}:
+        raise ValueError(
+            f"Invalid evidence_mode={evidence_mode!r}; expected 'simulated' or 'live'"
+        )
+
     repo_root = Path(repo_root).resolve()
     gen_n_commit = _git_rev_parse(repo_root, gen_n_ref)
     gen_n1_commit = _git_rev_parse(repo_root, gen_n1_ref)
@@ -473,7 +496,10 @@ def run_experiment(
         per_task_results: list[dict[str, Any]] = []
         for task_id, module_path in TASK_SPECS:
             res_n = _run_task(task_id, gen_n_dir, work_n_dir, timeout_sec)
-            res_n1 = _run_task(task_id, gen_n1_dir, work_n1_dir, timeout_sec)
+            if ablate_discovery == task_id:
+                res_n1 = _ablated_result(task_id)
+            else:
+                res_n1 = _run_task(task_id, gen_n1_dir, work_n1_dir, timeout_sec)
             per_task_results.append(
                 {
                     "task_id": task_id,
@@ -486,6 +512,8 @@ def run_experiment(
     task_count = len(TASK_SPECS)
     gen_n_passed = sum(1 for row in per_task_results if row["gen_n"]["passed"])
     gen_n1_passed = sum(1 for row in per_task_results if row["gen_n1"]["passed"])
+    gen_n_failures = task_count - gen_n_passed
+    gen_n1_failures = task_count - gen_n1_passed
     gen_n_score = round(
         sum(float(row["gen_n"]["score"]) for row in per_task_results) / task_count,
         6,
@@ -495,6 +523,23 @@ def run_experiment(
         6,
     )
     delta = round(gen_n1_score - gen_n_score, 6)
+    capability_delta = round(gen_n1_score - gen_n_score, 4)
+    gen_n_ms = round(
+        sum(
+            float(row["gen_n"]["latency_ms"])
+            for row in per_task_results
+            if row["gen_n"]["passed"]
+        ),
+        3,
+    )
+    gen_n1_ms = round(
+        sum(
+            float(row["gen_n1"]["latency_ms"])
+            for row in per_task_results
+            if row["gen_n1"]["passed"]
+        ),
+        3,
+    )
     verdict, rationale = classify_curve(
         gen_n_score,
         gen_n1_score,
@@ -503,6 +548,8 @@ def run_experiment(
 
     return {
         "schema_version": SCHEMA_VERSION,
+        "evidence_mode": evidence_mode,
+        "ablated_discovery": ablate_discovery,
         "gen_n_commit": gen_n_commit,
         "gen_n1_commit": gen_n1_commit,
         "module_presence_diff": module_presence_diff,
@@ -510,6 +557,22 @@ def run_experiment(
             "task_count": task_count,
             "timeout_sec_per_task": float(timeout_sec),
         },
+        "verified_outcomes_per_usd": {
+            "gen_n": None,
+            "gen_n1": None,
+            "note": "zero_api_simulated_usd_0",
+        },
+        "time_to_correct_result": {
+            "gen_n_ms": gen_n_ms,
+            "gen_n1_ms": gen_n1_ms,
+        },
+        "failures": {
+            "gen_n": gen_n_failures,
+            "gen_n1": gen_n1_failures,
+        },
+        "capability_delta": capability_delta,
+        "cost_delta": 0.0,
+        "failure_delta": gen_n1_failures - gen_n_failures,
         "per_task_results": per_task_results,
         "summary": {
             "gen_n_score": gen_n_score,
@@ -561,6 +624,18 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         help="Per-task timeout in seconds (default: 15.0).",
     )
+    parser.add_argument(
+        "--ablate-discovery",
+        default=None,
+        choices=[task_id for task_id, _ in TASK_SPECS],
+        help="Disable/skip a specific Wave II module in the Gen N+1 snapshot.",
+    )
+    parser.add_argument(
+        "--evidence-mode",
+        default="simulated",
+        choices=["simulated", "live"],
+        help="Evidence mode label recorded in output JSON (default: simulated).",
+    )
     return parser
 
 
@@ -572,6 +647,8 @@ def main(argv: list[str] | None = None) -> int:
         gen_n_ref=args.gen_n_ref,
         gen_n1_ref=args.gen_n1_ref,
         timeout_sec=args.timeout_sec,
+        ablate_discovery=args.ablate_discovery,
+        evidence_mode=args.evidence_mode,
     )
     args.json_out.parent.mkdir(parents=True, exist_ok=True)
     args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

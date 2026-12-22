@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from fractalpus.cul.errors import BlockedOriginError
+from fractalpus.cul import visual_hunt
 from fractalpus.cul.visual_hunt import (
     detect_html_defects,
     run_visual_hunt,
@@ -159,3 +160,66 @@ def test_cli_cul_hunt_subcommand_json(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_hidden_button_display_none_fails_with_visibility_defect(tmp_path: Path) -> None:
+    baseline_html = '<html><body><button id="merge-radar-btn">Merge Radar</button></body></html>'
+    candidate_html = (
+        '<html><body><button id="merge-radar-btn" style="display:none;">Merge Radar</button></body></html>'
+    )
+    receipt = run_visual_hunt(
+        out_dir=tmp_path / "hidden_btn",
+        verify_locked=False,
+        source_html=candidate_html,
+        baseline_html=baseline_html,
+    )
+    categories = {d["category"] for d in receipt.defects_ranked}
+    assert "hidden_control" in categories
+    assert "visibility_regression" in categories
+    assert receipt.verdict == "FAIL"
+    assert receipt.visibility_regressions_count >= 2
+
+
+def test_css_style_block_hidden_control_detected(tmp_path: Path) -> None:
+    html = (
+        "<html><head><style>#merge-radar-btn { display: none; }</style></head>"
+        '<body><button id="merge-radar-btn">Merge Radar</button></body></html>'
+    )
+    defects = detect_html_defects(html)
+    assert any(d.category == "hidden_control" and d.severity == "P0" for d in defects)
+    receipt = run_visual_hunt(
+        out_dir=tmp_path / "css_hidden",
+        verify_locked=False,
+        source_html=html,
+    )
+    assert receipt.verdict == "FAIL"
+
+
+def test_structural_preview_labeled_honestly(tmp_path: Path) -> None:
+    html = '<html><body><button id="ok-btn">OK</button></body></html>'
+    receipt = run_visual_hunt(
+        out_dir=tmp_path / "honest_label",
+        verify_locked=False,
+        source_html=html,
+    )
+    assert receipt.render_mode == "structural_preview"
+    assert receipt.is_rendered_browser is False
+    patch_data = json.loads(Path(receipt.artifacts["patch_receipt_json"]).read_text(encoding="utf-8"))
+    assert patch_data["render_mode"] == "structural_preview"
+    assert patch_data["is_rendered_browser"] is False
+
+
+def test_require_rendered_browser_fails_loudly_when_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(visual_hunt, "probe_rendered_browser", lambda: (False, "playwright_unavailable"))
+    html = '<html><body><button id="ok-btn">OK</button></body></html>'
+    receipt = run_visual_hunt(
+        out_dir=tmp_path / "no_browser",
+        verify_locked=False,
+        source_html=html,
+        require_rendered_browser=True,
+    )
+    assert receipt.verdict == "FAIL"
+    assert receipt.rendered_browser_status == "unavailable"
+    assert receipt.is_rendered_browser is False

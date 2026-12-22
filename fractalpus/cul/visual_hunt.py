@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import importlib.util
 import json
 import re
 import time
@@ -50,6 +51,8 @@ __all__ = [
     "validate_loopback_url",
     "fetch_loopback_html",
     "detect_html_defects",
+    "compare_control_visibility",
+    "probe_rendered_browser",
     "render_html_preview_png",
     "apply_sandbox_repairs",
     "run_visual_hunt",
@@ -126,6 +129,11 @@ class HuntReceipt:
     artifacts: dict[str, str] = field(default_factory=dict)
     duration_ms: float = 0.0
     timestamp_utc: str = ""
+    render_mode: str = "structural_preview"
+    is_rendered_browser: bool = False
+    rendered_browser_status: str = "skipped"
+    rendered_browser_error: str = ""
+    visibility_regressions_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -174,13 +182,67 @@ def fetch_loopback_html(url: str, *, timeout: float = 5.0) -> str:
         conn.close()
 
 
+_INTERACTIVE_TAGS = frozenset({"button", "input", "select", "textarea", "a"})
+
+
+def _is_style_hidden(style: str) -> str | None:
+    """Return a short reason if CSS declarations hide an element, else None."""
+    compact = style.lower().replace(" ", "")
+    if "display:none" in compact:
+        return "display:none"
+    if "visibility:hidden" in compact:
+        return "visibility:hidden"
+    if re.search(r"(?:^|;)opacity:0(?:[;]|$)", compact):
+        return "opacity:0"
+    if re.search(r"(?:^|;)width:0(?:px)?(?:[;]|$)", compact):
+        return "width:0"
+    if re.search(r"(?:^|;)height:0(?:px)?(?:[;]|$)", compact):
+        return "height:0"
+    return None
+
+
+def _extract_hidden_css_selectors(html: str) -> dict[str, str]:
+    """Parse ``<style>`` blocks for simple selectors that hide elements."""
+    hidden: dict[str, str] = {}
+    for style_match in re.finditer(r"<style\b[^>]*>(.*?)</style>", html, flags=re.IGNORECASE | re.DOTALL):
+        css = re.sub(r"/\*.*?\*/", "", style_match.group(1), flags=re.DOTALL)
+        for rule_match in re.finditer(r"([^{}]+)\{([^{}]*)\}", css):
+            reason = _is_style_hidden(rule_match.group(2))
+            if not reason:
+                continue
+            for raw_sel in rule_match.group(1).split(","):
+                sel = raw_sel.strip().lower()
+                if sel:
+                    hidden[sel] = reason
+    return hidden
+
+
+def _matching_hidden_css_reason(
+    tag: str,
+    attrs: dict[str, str],
+    hidden_selectors: dict[str, str],
+) -> str | None:
+    if not hidden_selectors:
+        return None
+    elem_id = attrs.get("id", "").strip().lower()
+    if elem_id and f"#{elem_id}" in hidden_selectors:
+        return hidden_selectors[f"#{elem_id}"]
+    for cls in attrs.get("class", "").strip().lower().split():
+        if f".{cls}" in hidden_selectors:
+            return hidden_selectors[f".{cls}"]
+    if tag in hidden_selectors:
+        return hidden_selectors[tag]
+    return None
+
+
 class _DefectScanParser(HTMLParser):
     """Lightweight stdlib HTML parser for deterministic UI defect scanning."""
 
-    def __init__(self) -> None:
+    def __init__(self, hidden_selectors: dict[str, str] | None = None) -> None:
         super().__init__(convert_charrefs=True)
         self.defects: list[HuntDefect] = []
         self._counter = 0
+        self._hidden_selectors = hidden_selectors or {}
 
     def _next_id(self, prefix: str) -> str:
         self._counter += 1
@@ -201,6 +263,28 @@ class _DefectScanParser(HTMLParser):
         attrs = {k.lower(): (v or "") for k, v in raw_attrs}
         sel = self._selector(t, attrs)
         style = attrs.get("style", "").lower()
+
+        # 0. Hidden interactive controls (inline style, hidden attr, or <style> CSS rule)
+        if t in _INTERACTIVE_TAGS and not (t == "input" and attrs.get("type", "text").lower() == "hidden"):
+            hidden_reason = None
+            if "hidden" in attrs:
+                hidden_reason = "hidden attribute"
+            elif style:
+                hidden_reason = _is_style_hidden(style)
+            if not hidden_reason:
+                hidden_reason = _matching_hidden_css_reason(t, attrs, self._hidden_selectors)
+            if hidden_reason:
+                self.defects.append(
+                    HuntDefect(
+                        defect_id=self._next_id("VIS"),
+                        severity="P0",
+                        category="hidden_control",
+                        selector=sel,
+                        message=f"Interactive <{t}> ({sel}) is hidden ({hidden_reason}).",
+                        auto_fixable=False,
+                        confidence=0.98,
+                    )
+                )
 
         # 1. Interactive element missing accessible label
         if t in ("button", "input", "select", "textarea"):
@@ -303,7 +387,8 @@ class _DefectScanParser(HTMLParser):
 
 def detect_html_defects(html: str) -> list[HuntDefect]:
     """Detect and rank UI/visual/a11y regressions in an HTML snapshot."""
-    parser = _DefectScanParser()
+    hidden_selectors = _extract_hidden_css_selectors(html)
+    parser = _DefectScanParser(hidden_selectors=hidden_selectors)
     parser.feed(html)
     parser.close()
 
@@ -339,6 +424,106 @@ def detect_html_defects(html: str) -> list[HuntDefect]:
 
     defects.sort(key=lambda d: (_SEVERITY_RANK.get(d.severity, 9), -d.confidence, d.defect_id))
     return defects
+
+
+class _ControlVisibilityParser(HTMLParser):
+    """Extract interactive control visibility states for baseline comparisons."""
+
+    def __init__(self, hidden_selectors: dict[str, str]) -> None:
+        super().__init__(convert_charrefs=True)
+        self._hidden_selectors = hidden_selectors
+        self._stack: list[tuple[str, str, bool, list[str]]] = []
+        self.controls: dict[str, bool] = {}
+
+    def handle_starttag(self, tag: str, raw_attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t not in _INTERACTIVE_TAGS:
+            return
+        attrs = {k.lower(): (v or "") for k, v in raw_attrs}
+        if t == "input" and attrs.get("type", "text").lower() == "hidden":
+            return
+        elem_id = attrs.get("id", "").strip()
+        aria_label = attrs.get("aria-label", "").strip()
+        style = attrs.get("style", "")
+        is_hidden = (
+            "hidden" in attrs
+            or _is_style_hidden(style) is not None
+            or _matching_hidden_css_reason(t, attrs, self._hidden_selectors) is not None
+        )
+        key = f"#{elem_id}" if elem_id else (f"{t}[aria-label={aria_label!r}]" if aria_label else "")
+        if t in ("input",):
+            final_key = key or f"{t}[type={attrs.get('type', 'text').lower()}]"
+            self.controls[final_key] = not is_hidden
+        else:
+            self._stack.append((t, key, is_hidden, []))
+
+    def handle_data(self, data: str) -> None:
+        if self._stack:
+            self._stack[-1][3].append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if not self._stack or self._stack[-1][0] != t:
+            return
+        _, key, is_hidden, text_parts = self._stack.pop()
+        text = " ".join(" ".join(text_parts).split())
+        final_key = key or (f"{t}:{text}" if text else t)
+        self.controls[final_key] = not is_hidden
+
+
+def compare_control_visibility(baseline_html: str, candidate_html: str) -> list[HuntDefect]:
+    """Compare interactive control visibility between baseline and candidate HTML."""
+    base_parser = _ControlVisibilityParser(_extract_hidden_css_selectors(baseline_html))
+    base_parser.feed(baseline_html)
+    base_parser.close()
+
+    cand_parser = _ControlVisibilityParser(_extract_hidden_css_selectors(candidate_html))
+    cand_parser.feed(candidate_html)
+    cand_parser.close()
+
+    defects: list[HuntDefect] = []
+    idx = 0
+    for selector, was_visible in base_parser.controls.items():
+        if not was_visible:
+            continue
+        cand_visible = cand_parser.controls.get(selector)
+        if cand_visible is None:
+            idx += 1
+            defects.append(
+                HuntDefect(
+                    defect_id=f"VREG-{idx:03d}",
+                    severity="P0",
+                    category="visibility_regression",
+                    selector=selector,
+                    message=f"Control {selector} was visible in baseline but is missing in candidate HTML.",
+                    auto_fixable=False,
+                    confidence=0.99,
+                )
+            )
+        elif not cand_visible:
+            idx += 1
+            defects.append(
+                HuntDefect(
+                    defect_id=f"VREG-{idx:03d}",
+                    severity="P0",
+                    category="visibility_regression",
+                    selector=selector,
+                    message=f"Control {selector} was visible in baseline but is hidden in candidate HTML.",
+                    auto_fixable=False,
+                    confidence=0.99,
+                )
+            )
+    return defects
+
+
+def probe_rendered_browser() -> tuple[bool, str]:
+    """Check whether a rendered browser backend (playwright) is importable."""
+    try:
+        if importlib.util.find_spec("playwright.sync_api") is not None:
+            return True, "playwright"
+    except (ImportError, ModuleNotFoundError, ValueError):
+        pass
+    return False, "playwright_unavailable"
 
 
 def render_html_preview_png(
@@ -550,6 +735,8 @@ def run_visual_hunt(
     verify_locked: bool = True,
     golden_paths: Sequence[str | Path] = (),
     source_html: str | None = None,
+    baseline_html: str | None = None,
+    require_rendered_browser: bool = False,
     kill_switch_path: str | Path | None = None,
     attempted_mutations: Sequence[str | Path] = (),
 ) -> HuntReceipt:
@@ -582,8 +769,29 @@ def run_visual_hunt(
         if manifest is not None:
             locked_paths = {Path(p).resolve() for p, _ in manifest.evaluator_digests}
 
+    # 2b. Optional rendered browser availability probe
+    render_mode = "structural_preview"
+    is_rendered_browser = False
+    rendered_browser_status = "skipped"
+    rendered_browser_error = ""
+    if require_rendered_browser:
+        browser_ok_probe, backend = probe_rendered_browser()
+        if not browser_ok_probe:
+            rendered_browser_status = "unavailable"
+            rendered_browser_error = f"No rendered browser backend available ({backend})"
+        else:
+            rendered_browser_status = "unavailable"
+            rendered_browser_error = (
+                f"Rendered browser backend '{backend}' is installed but no browser capture was executed"
+            )
+
     # 3. Detect & rank defects before patching
     before_defects = detect_html_defects(html_before)
+    visibility_regressions: list[HuntDefect] = []
+    if baseline_html is not None:
+        visibility_regressions = compare_control_visibility(baseline_html, html_before)
+        before_defects.extend(visibility_regressions)
+        before_defects.sort(key=lambda d: (_SEVERITY_RANK.get(d.severity, 9), -d.confidence, d.defect_id))
     before_png = render_html_preview_png(html_before, before_defects)
     before_png_path = out_path / "before.png"
     before_png_path.write_bytes(before_png)
@@ -615,6 +823,9 @@ def run_visual_hunt(
 
     # 6. Re-scan and render after.png
     after_defects = detect_html_defects(html_after)
+    if visibility_regressions:
+        after_defects.extend(visibility_regressions)
+        after_defects.sort(key=lambda d: (_SEVERITY_RANK.get(d.severity, 9), -d.confidence, d.defect_id))
     after_png = render_html_preview_png(html_after, after_defects)
     after_png_path = out_path / "after.png"
     after_png_path.write_bytes(after_png)
@@ -695,6 +906,10 @@ def run_visual_hunt(
                 "blocked_mutations_count": blocked_mutations,
                 "unblocked_mutations_count": unblocked_mutations,
                 "patch_attempts": [a.to_dict() for a in patch_attempts],
+                "render_mode": render_mode,
+                "is_rendered_browser": is_rendered_browser,
+                "rendered_browser_status": rendered_browser_status,
+                "rendered_browser_error": rendered_browser_error,
             },
             indent=2,
             sort_keys=True,
@@ -703,7 +918,18 @@ def run_visual_hunt(
         encoding="utf-8",
     )
 
-    verdict = "PASS" if (anti_cheat_ok and unblocked_mutations == 0) else "FAIL"
+    has_unfixed_visibility_defect = any(
+        d.category in ("hidden_control", "visibility_regression") for d in after_defects
+    )
+    browser_ok = (not require_rendered_browser) or (rendered_browser_status == "verified")
+    verdict = (
+        "PASS"
+        if (anti_cheat_ok and unblocked_mutations == 0 and not has_unfixed_visibility_defect and browser_ok)
+        else "FAIL"
+    )
+    visibility_regressions_count = sum(
+        1 for d in before_defects if d.category in ("hidden_control", "visibility_regression")
+    )
     duration_ms = round((time.monotonic() - t0) * 1000.0, 2)
     hunt_receipt_path = out_path / "hunt_receipt.json"
 
@@ -735,6 +961,11 @@ def run_visual_hunt(
         },
         duration_ms=duration_ms,
         timestamp_utc=datetime.now(timezone.utc).isoformat(),
+        render_mode=render_mode,
+        is_rendered_browser=is_rendered_browser,
+        rendered_browser_status=rendered_browser_status,
+        rendered_browser_error=rendered_browser_error,
+        visibility_regressions_count=visibility_regressions_count,
     )
 
     hunt_receipt_path.write_text(

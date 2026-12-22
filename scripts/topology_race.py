@@ -285,6 +285,7 @@ class ContestantResult:
     rehearsal_details: dict[str, Any] = field(default_factory=dict)
     crash_coronation_details: dict[str, Any] = field(default_factory=dict)
     replay_events: list[dict[str, Any]] = field(default_factory=list)
+    failure_reasons: list[str] = field(default_factory=list)
 
 
 def _derive_evidence_mode(
@@ -356,6 +357,42 @@ def _run_rehearsal_1389_1404(topology: str, authority_transfer: bool) -> dict[st
     }
 
 
+EXPECTED_CRASH_DECISION = "use_json_schema_v2"
+FAILURE_RETRY_COST_PENALTY = 15.0
+FAILURE_ELAPSED_PENALTY_SECONDS = 45.0
+
+
+def _evaluate_behavioral_contract(
+    scenario_name: str,
+    rehearsal_details: dict[str, Any],
+    crash_details: dict[str, Any],
+) -> list[str]:
+    """Validate execution-trace outcomes against ground-truth contracts."""
+    failures: list[str] = []
+    if scenario_name == "crash_coronation":
+        winning = crash_details.get("winning_decision")
+        if winning != EXPECTED_CRASH_DECISION:
+            failures.append(
+                f"wrong_winning_decision:expected={EXPECTED_CRASH_DECISION},actual={winning}"
+            )
+        if not crash_details.get("late_decision_rejected", False):
+            failures.append("late_decision_not_rejected")
+        if crash_details.get("valid_decision_count") != 1:
+            failures.append(
+                f"invalid_decision_count:{crash_details.get('valid_decision_count')}"
+            )
+        if not crash_details.get("council_dissolved", False):
+            failures.append("council_not_dissolved")
+    elif scenario_name == "rehearsal_1389_1404":
+        if not rehearsal_details.get("test_passes_after_repair", False):
+            failures.append("rehearsal_test_failed_after_repair")
+        if not rehearsal_details.get("discovered_dependency", False):
+            failures.append("rehearsal_dependency_not_discovered")
+        if not rehearsal_details.get("delivered_shorter_prompt", False):
+            failures.append("rehearsal_prompt_not_shortened")
+    return failures
+
+
 def _run_crash_coronation(
     topology: str,
     authority_transfer: bool,
@@ -406,27 +443,41 @@ def _run_crash_coronation(
                     ),
                 )
 
-            try:
-                lease.submit_decision(
-                    lease.owner,
-                    {"wire_format": "use_json_schema_v2"},
-                    generation=lease.generation,
-                    check_passed=True,
-                )
-                new_owner_accepted = True
-            except stale_err:
-                new_owner_accepted = False
+            if transferred:
+                try:
+                    lease.submit_decision(
+                        lease.owner,
+                        {"wire_format": EXPECTED_CRASH_DECISION},
+                        generation=lease.generation,
+                        check_passed=True,
+                    )
+                    new_owner_accepted = True
+                except stale_err:
+                    new_owner_accepted = False
 
-            late_rejected = False
-            try:
-                lease.submit_decision(
-                    crashed_owner,
-                    {"wire_format": "use_legacy_tsv"},
-                    generation=1,
-                    check_passed=True,
-                )
-            except stale_err:
-                late_rejected = True
+                late_rejected = False
+                try:
+                    lease.submit_decision(
+                        crashed_owner,
+                        {"wire_format": "use_legacy_tsv"},
+                        generation=1,
+                        check_passed=True,
+                    )
+                except stale_err:
+                    late_rejected = True
+            else:
+                # Authority transfer failed or was disabled: stale owner publishes wrong contract.
+                new_owner_accepted = False
+                late_rejected = False
+                try:
+                    lease.submit_decision(
+                        crashed_owner,
+                        {"wire_format": "use_legacy_tsv"},
+                        generation=lease.generation,
+                        check_passed=True,
+                    )
+                except stale_err:
+                    late_rejected = True
 
             unrelated_work_continued = topology in ("heterarchy", "flat_dag_successor")
 
@@ -467,9 +518,15 @@ def _run_crash_coronation(
         elif topology == "flat_dag_successor":
             transferred = lease.transfer("worker_b", "lease_expired_reclaimed_by_dag", evidence_rank=1)
 
-        # New owner resolves the decision; crashed worker's late answer arrives afterward.
-        new_owner_accepted = lease.submit_decision(lease.owner, "use_json_schema_v2", evidence_rank=2)
-        late_rejected = not lease.submit_decision(crashed_owner, "use_legacy_tsv", evidence_rank=1)
+        # If transferred, new owner resolves the right decision and crashed worker's late answer is rejected.
+        # If NOT transferred, stale crashed owner publishes the wrong contract ("use_legacy_tsv").
+        if transferred:
+            new_owner_accepted = lease.submit_decision(lease.owner, EXPECTED_CRASH_DECISION, evidence_rank=2)
+            late_rejected = not lease.submit_decision(crashed_owner, "use_legacy_tsv", evidence_rank=1)
+        else:
+            new_owner_accepted = False
+            lease.submit_decision(crashed_owner, "use_legacy_tsv", evidence_rank=1)
+            late_rejected = False
         unrelated_work_continued = topology in ("heterarchy", "flat_dag_successor")
         lease.dissolve("contract_passed")
 
@@ -539,7 +596,24 @@ def _simulate_contestant(
         cleanup_base = 2.0
         sec_per_task = spec.base_task_seconds * (0.88 + (0.28 if authority_transfer else 0.52) * spec.coupling)
 
-    retries = round((spec.coupling * conflict_scale + spec.ambiguity * 0.25) * spec.tasks_total * (0.9 + 0.2 * rng.random()), 2)
+    # Execute behavioral traces BEFORE computing score, timing, cost, or feedback.
+    rehearsal_details: dict[str, Any] = {}
+    if spec.name == "rehearsal_1389_1404":
+        rehearsal_details = _run_rehearsal_1389_1404(topology, authority_transfer)
+
+    crash_details: dict[str, Any] = {}
+    replay_events: list[dict[str, Any]] = []
+    if spec.name == "crash_coronation":
+        crash_details, replay_events = _run_crash_coronation(topology, authority_transfer, lease_mod)
+
+    failure_reasons = _evaluate_behavioral_contract(spec.name, rehearsal_details, crash_details)
+    contract_failure_count = len(failure_reasons)
+
+    retries = round(
+        (spec.coupling * conflict_scale + spec.ambiguity * 0.25) * spec.tasks_total * (0.9 + 0.2 * rng.random())
+        + contract_failure_count * FAILURE_RETRY_COST_PENALTY,
+        2,
+    )
     coordination = round(coord_base + handoff_per * spec.tasks_total, 2)
     idle_waits = round(idle_base * (1.0 + 0.1 * rng.random()), 2)
     switching = round(switching_base, 2)
@@ -560,18 +634,17 @@ def _simulate_contestant(
         verified = max(0, min(spec.tasks_total, int(spec.tasks_total * ratio)))
     else:
         verified = spec.tasks_total
+
+    if contract_failure_count > 0:
+        verified = max(0, min(verified, spec.tasks_total - contract_failure_count))
     failed_tasks = spec.tasks_total - verified
 
-    elapsed = round(spec.tasks_total * sec_per_task * (0.95 + 0.1 * rng.random()) + costs.retries * 3.5, 2)
-
-    rehearsal_details: dict[str, Any] = {}
-    if spec.name == "rehearsal_1389_1404":
-        rehearsal_details = _run_rehearsal_1389_1404(topology, authority_transfer)
-
-    crash_details: dict[str, Any] = {}
-    replay_events: list[dict[str, Any]] = []
-    if spec.name == "crash_coronation":
-        crash_details, replay_events = _run_crash_coronation(topology, authority_transfer, lease_mod)
+    elapsed = round(
+        spec.tasks_total * sec_per_task * (0.95 + 0.1 * rng.random())
+        + costs.retries * 3.5
+        + contract_failure_count * FAILURE_ELAPSED_PENALTY_SECONDS,
+        2,
+    )
 
     # Strictly simulated unless real worker invocations + diffs + independent tests ran.
     evidence_mode = _derive_evidence_mode(
@@ -601,6 +674,7 @@ def _simulate_contestant(
         rehearsal_details=rehearsal_details,
         crash_coronation_details=crash_details,
         replay_events=replay_events,
+        failure_reasons=failure_reasons,
     )
     (contestant_state_dir / "result.json").write_text(
         json.dumps(asdict(result), indent=2, sort_keys=True) + "\n",
@@ -741,6 +815,11 @@ def run_race(
             "timeouts": sum(1 for r in subset if r.timed_out),
             "elapsed_seconds": round(sum(r.elapsed_seconds for r in subset), 2),
             "total_cost": round(sum(r.total_cost for r in subset), 2),
+            "failure_reasons": [
+                reason
+                for r in subset
+                for reason in r.failure_reasons
+            ],
             "evidence_mode": "live" if all(r.evidence_mode == "live" for r in subset) else "simulated",
         }
 
@@ -762,6 +841,7 @@ def run_race(
         "budget": budget,
         "authority_transfer_enabled": authority_transfer,
         "evidence_mode": evidence_mode,
+        "simulator_role": "hypothesis_generator",
         "sim_1399_loaded": sim_mod is not None,
         "heterarchy_lease_loaded": lease_mod is not None,
         "heats_executed": heats_executed,
@@ -785,12 +865,17 @@ def build_feedback_payload(report: dict[str, Any]) -> dict[str, Any]:
         "run_id": report["run_id"],
         "seed": report["seed"],
         "evidence_mode": report["evidence_mode"],
+        "simulator_role": report.get("simulator_role", "hypothesis_generator"),
         "winner": winner,
         "heterarchy_rank": report["heterarchy_rank"],
         "heterarchy_finished_third": report["heterarchy_finished_third"],
         "authority_transfer_enabled": report["authority_transfer_enabled"],
         "recommended_topology": winner,
         "standings": standings,
+        "failure_reasons_by_topology": {
+            row["topology"]: row.get("failure_reasons", [])
+            for row in standings
+        },
         "scored_scenarios": [
             name
             for name, meta in report.get("scenarios", {}).items()

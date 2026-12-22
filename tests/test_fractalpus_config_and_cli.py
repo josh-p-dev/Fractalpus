@@ -334,11 +334,11 @@ def test_default_topology_config_presets_and_pcp_headers(tmp_path: Path) -> None
     assert topo["enforce_topology_hook"] is True
     assert topo["forbid_direct_code_edits_at"] == ["L0", "L1"]
     assert ".ops/**" in topo["allowed_coordinator_edit_globs"]
-    assert topo["max_parallel_l1"] == 8
-    assert topo["max_parallel_l2_per_l1"] == 6
-    assert topo["max_workers_per_l2"] == 5
-    assert topo["max_parallel_l3_per_l2"] == 4
-    assert topo["max_subagents_per_l3"] == 4
+    assert topo["max_parallel_l1"] is None
+    assert topo["max_parallel_l2_per_l1"] is None
+    assert topo["max_workers_per_l2"] is None
+    assert topo["max_parallel_l3_per_l2"] is None
+    assert topo["max_subagents_per_l3"] is None
     assert topo["l2_direct_edit_soft_limit"] == 0
     assert topo["l2_enforce_mode"] == "strict"
 
@@ -347,11 +347,11 @@ def test_default_topology_config_presets_and_pcp_headers(tmp_path: Path) -> None
         assert data.get("topology") == topo, preset_name
 
     tv = config_loader.template_vars(cwd=empty)
-    assert tv["MAX_PARALLEL_L1"] == "8"
-    assert tv["MAX_PARALLEL_L2_PER_L1"] == "6"
-    assert tv["MAX_WORKERS_PER_L2"] == "5"
-    assert tv["MAX_PARALLEL_L3_PER_L2"] == "4"
-    assert tv["MAX_SUBAGENTS_PER_L3"] == "4"
+    assert tv["MAX_PARALLEL_L1"] == "unlimited"
+    assert tv["MAX_PARALLEL_L2_PER_L1"] == "unlimited"
+    assert tv["MAX_WORKERS_PER_L2"] == "unlimited"
+    assert tv["MAX_PARALLEL_L3_PER_L2"] == "unlimited"
+    assert tv["MAX_SUBAGENTS_PER_L3"] == "unlimited"
     assert tv["MODEL_L3"] == "gemini-helium-low"
     assert tv["MODEL_L3_SUBAGENT"] == "gemini-helium-low"
 
@@ -385,9 +385,9 @@ def test_fractal_topology_guard_enforcement(tmp_path: Path) -> None:
         assert "[FRACTAL-TOPOLOGY GUARD]" in reason
         assert f"fractalpus bus launch-one --level {expected_target}" in reason
         assert "isolated context windows" in reason
-        assert "max_parallel_l1=8" in reason
-        assert "max_parallel_l2_per_l1=6" in reason
-        assert "max_workers_per_l2=5" in reason
+        assert "max_parallel_l1=unbounded (physics-bounded)" in reason
+        assert "max_parallel_l2_per_l1=unbounded (physics-bounded)" in reason
+        assert "max_workers_per_l2=unbounded (physics-bounded)" in reason
 
         # Flat swarm add at L0/L1 is also blocked
         sw = fractal_topology_guard.handle_payload({
@@ -735,8 +735,8 @@ def test_l3_config_schema_presets_and_loader_parity(tmp_path: Path, monkeypatch:
     assert topo_schema["additionalProperties"] is False
     assert topo_schema["properties"]["fanout_law"]["additionalProperties"] is False
     assert "L3" in topo_schema["properties"]["fanout_law"]["properties"]
-    assert topo_schema["properties"]["max_parallel_l3_per_l2"]["minimum"] == 1
-    assert topo_schema["properties"]["max_subagents_per_l3"]["minimum"] == 1
+    assert topo_schema["properties"]["max_parallel_l3_per_l2"]["minimum"] == 0
+    assert topo_schema["properties"]["max_subagents_per_l3"]["minimum"] == 0
     assert topo_schema["properties"]["l2_direct_edit_soft_limit"]["minimum"] == 0
     assert topo_schema["properties"]["l2_enforce_mode"]["enum"] == ["off", "nudge", "strict"]
 
@@ -775,8 +775,8 @@ def test_l3_config_schema_presets_and_loader_parity(tmp_path: Path, monkeypatch:
     tv = config_loader.template_vars(cwd=empty, cfg=loaded)
     assert tv["MODEL_L3"] == "gemini-helium-low"
     assert tv["MODEL_L3_SUBAGENT"] == "gemini-4-neon-low"
-    assert tv["MAX_PARALLEL_L3_PER_L2"] == "4"
-    assert tv["MAX_SUBAGENTS_PER_L3"] == "4"
+    assert tv["MAX_PARALLEL_L3_PER_L2"] == "unlimited"
+    assert tv["MAX_SUBAGENTS_PER_L3"] == "unlimited"
 
     # 6. resolve_role_model_override and resolve_allowed_models include l3 & l3_subagent
     role_cfg = json.loads(json.dumps(plugin_cfg))
@@ -816,8 +816,8 @@ def test_l3_config_schema_presets_and_loader_parity(tmp_path: Path, monkeypatch:
         }
     }
     bad_topo = config_loader.resolve_topology(cwd=empty, cfg=bad_topo_cfg)
-    assert bad_topo["max_parallel_l3_per_l2"] == 4
-    assert bad_topo["max_subagents_per_l3"] == 4
+    assert bad_topo["max_parallel_l3_per_l2"] is None
+    assert bad_topo["max_subagents_per_l3"] is None
     assert bad_topo["l2_direct_edit_soft_limit"] == 0
     assert bad_topo["l2_enforce_mode"] == "strict"
 

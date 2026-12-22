@@ -230,8 +230,8 @@ def test_wave6a_l3_config_schema_presets_and_loader_lockstep(tmp_path: Path) -> 
     assert "level:l3" in cfg["github"]["labels"]["level"]
     topo = cfg["topology"]
     assert topo["fanout_law"]["L3"] == "swarm:subagent"
-    assert isinstance(topo.get("max_parallel_l3_per_l2"), int) and topo["max_parallel_l3_per_l2"] >= 1
-    assert isinstance(topo.get("max_subagents_per_l3"), int) and topo["max_subagents_per_l3"] >= 1
+    assert topo.get("max_parallel_l3_per_l2") is None
+    assert topo.get("max_subagents_per_l3") is None
     assert isinstance(topo.get("l2_direct_edit_soft_limit"), int) and topo["l2_direct_edit_soft_limit"] >= 0
     assert topo.get("l2_enforce_mode") in ("off", "nudge", "strict")
 

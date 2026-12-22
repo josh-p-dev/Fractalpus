@@ -125,11 +125,11 @@
       "**/DONE.json",
       "**/*_brief.md"
     ],
-    "max_parallel_l1": 8,
-    "max_parallel_l2_per_l1": 6,
-    "max_workers_per_l2": 5,
-    "max_parallel_l3_per_l2": 4,
-    "max_subagents_per_l3": 4,
+    "max_parallel_l1": null,
+    "max_parallel_l2_per_l1": null,
+    "max_workers_per_l2": null,
+    "max_parallel_l3_per_l2": null,
+    "max_subagents_per_l3": null,
     "l2_direct_edit_soft_limit": 0,
     "l2_enforce_mode": "strict"
   },
@@ -137,7 +137,7 @@
     "enabled": true,
     "auto_research_before_plan": true,
     "require_issue_plan": false,
-    "default_max_l2_per_l1": 6
+    "default_max_l2_per_l1": null
   },
   "routing": {
     "mode": "budget-fast",

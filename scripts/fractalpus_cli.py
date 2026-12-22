@@ -152,11 +152,11 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
             "**/DONE.json",
             "**/*_brief.md",
         ],
-        "max_parallel_l1": 8,
-        "max_parallel_l2_per_l1": 6,
-        "max_workers_per_l2": 5,
-        "max_parallel_l3_per_l2": 4,
-        "max_subagents_per_l3": 4,
+        "max_parallel_l1": None,
+        "max_parallel_l2_per_l1": None,
+        "max_workers_per_l2": None,
+        "max_parallel_l3_per_l2": None,
+        "max_subagents_per_l3": None,
         "l2_direct_edit_soft_limit": 2,
         "l2_enforce_mode": "nudge",
     },
@@ -164,7 +164,7 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": True,
         "auto_research_before_plan": True,
         "require_issue_plan": False,
-        "default_max_l2_per_l1": 6,
+        "default_max_l2_per_l1": None,
     },
     "routing": {
         "mode": "balanced",
@@ -4106,19 +4106,21 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
                 topo_errors.append("allowed_coordinator_edit_globs must be a list")
             for k in ("max_parallel_l1", "max_parallel_l2_per_l1", "max_workers_per_l2"):
                 v = topo.get(k)
-                if not (isinstance(v, int) and not isinstance(v, bool) and v >= 1):
-                    topo_errors.append(f"{k} must be a positive integer")
+                if not (v is None or (isinstance(v, int) and not isinstance(v, bool) and v >= 0)):
+                    topo_errors.append(f"{k} must be null, 0 (unlimited), or a positive integer")
             for k in ("max_parallel_l3_per_l2", "max_subagents_per_l3", "l2_direct_edit_soft_limit"):
-                min_val = 0 if k == "l2_direct_edit_soft_limit" else 1
                 if k in topo:
                     v = topo[k]
-                    if not (isinstance(v, int) and not isinstance(v, bool) and v >= min_val):
-                        if min_val == 0:
+                    if k == "l2_direct_edit_soft_limit":
+                        if not (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
                             topo_errors.append(f"{k} must be a non-negative integer (>= 0)")
                         else:
-                            topo_errors.append(f"{k} must be a positive integer (>= 1)")
+                            l3_topo_summary.append(f"{k}={v}")
                     else:
-                        l3_topo_summary.append(f"{k}={v}")
+                        if not (v is None or (isinstance(v, int) and not isinstance(v, bool) and v >= 0)):
+                            topo_errors.append(f"{k} must be null, 0 (unlimited), or a positive integer")
+                        else:
+                            l3_topo_summary.append(f"{k}={'unlimited' if not v else v}")
                 else:
                     l3_topo_summary.append(f"{k}=unset")
             if "l2_enforce_mode" in topo:

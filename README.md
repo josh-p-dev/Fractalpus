@@ -159,8 +159,8 @@ Everything below explains *how* Fractalpus guarantees speed, safety, and honesty
 | :--- | :--- | :--- | :--- |
 | **L0** | **Central Mantle** | `org_bus:L1` | Executive orchestrator (`models.l0`). Strategy, wave planning, routing. **No direct code edits; zero native `/swarm` workers.** |
 | **L1** | **Primary Arms** | `org_bus:L2` | Independent domain & shift leads (`models.l1`). Parallel width bounded by disjoint `--owned-glob` slices. **No direct code edits; zero native `/swarm` workers.** |
-| **L2** | **Fractal Sub-Branches** | `org_bus:L3` | Scoped coordination leads (`models.l2`, `max_parallel_l2_per_l1: 6`). Under strict mode, **L2 only** delegates execution to Top-Level Mode A **L3** leads. |
-| **L3** | **Top-Level Mode A Leads** | `swarm:subagent` | Execution leads (`/l3`, `models.l3`, `max_parallel_l3_per_l2: 4`, label `level:L3`). Fan out native `/swarm` atomic subagents (`models.l3_subagent`, `max_subagents_per_l3: 4`) with mandatory read-only verifier separation (`verifier` / `skeptic`). |
+| **L2** | **Fractal Sub-Branches** | `org_bus:L3` | Scoped coordination leads (`models.l2`, `max_parallel_l2_per_l1: null` / unlimited by default). Under strict mode, **L2 only** delegates execution to Top-Level Mode A **L3** leads. |
+| **L3** | **Top-Level Mode A Leads** | `swarm:subagent` | Execution leads (`/l3`, `models.l3`, `max_parallel_l3_per_l2: null` / unlimited by default, label `level:L3`). Fan out native `/swarm` atomic subagents (`models.l3_subagent`, `max_subagents_per_l3: null` / unlimited by default) with mandatory read-only verifier separation (`verifier` / `skeptic`). |
 | **L4+** | **Blocked Ceiling** | *(rejected)* | Rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`. |
 
 - **Mechanical Enforcement (`hooks/fractal_topology_guard.py`):** Hooks `SessionStart`, `PreInvocation`, and `PreToolUse` across edits, `swarm`, `run_command`, and `invoke_subagent`. Forbids direct code edits at `L0`/`L1`, enforces strict `L2 -> org_bus:L3`, and hard-blocks `L4+`.
@@ -407,7 +407,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
   "schema_version": "1.0",
   "org_name": "MyProject",
   "models": { "l1": "gemini-4-neon-medium" },
-  "topology": { "max_parallel_l2_per_l1": 4, "l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 0 },
+  "topology": { "max_parallel_l2_per_l1": null, "l2_enforce_mode": "strict", "l2_direct_edit_soft_limit": 0 },
   "github": { "repo": "your-org/your-repo", "enforce_issue_binding": true, "require_sub_issues_per_wave": true }
 }
 ```

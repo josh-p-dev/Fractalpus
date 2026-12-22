@@ -281,11 +281,11 @@
           "type": "array",
           "items": { "type": "string" }
         },
-        "max_parallel_l1": { "type": "integer", "minimum": 1 },
-        "max_parallel_l2_per_l1": { "type": "integer", "minimum": 1 },
-        "max_workers_per_l2": { "type": "integer", "minimum": 1 },
-        "max_parallel_l3_per_l2": { "type": "integer", "minimum": 1 },
-        "max_subagents_per_l3": { "type": "integer", "minimum": 1 },
+        "max_parallel_l1": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Maximum concurrent L1 agents; null or 0 means unlimited." },
+        "max_parallel_l2_per_l1": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Maximum concurrent L2 agents per L1; null or 0 means unlimited." },
+        "max_workers_per_l2": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Maximum concurrent workers per L2; null or 0 means unlimited." },
+        "max_parallel_l3_per_l2": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Maximum concurrent L3 agents per L2; null or 0 means unlimited." },
+        "max_subagents_per_l3": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Maximum concurrent subagents per L3; null or 0 means unlimited." },
         "l2_direct_edit_soft_limit": { "type": "integer", "minimum": 0, "default": 0 },
         "l2_enforce_mode": {
           "type": "string",
@@ -302,7 +302,7 @@
         "enabled": { "type": "boolean", "default": true },
         "auto_research_before_plan": { "type": "boolean", "default": true },
         "require_issue_plan": { "type": "boolean", "default": false },
-        "default_max_l2_per_l1": { "type": "integer", "minimum": 1, "default": 6 }
+        "default_max_l2_per_l1": { "type": ["integer", "null"], "minimum": 0, "default": null, "description": "Default maximum L2 agents per L1 during planning; null or 0 means unlimited." }
       }
     },
     "routing": {

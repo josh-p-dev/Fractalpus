@@ -19,7 +19,7 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`
 - **ZERO direct product edits and ZERO native `/swarm` workers (`swarm{action:"add"}`) at L2 in strict mode.**
 - **ONLY L3** spawns native `/swarm` atomic workers & `invoke_subagent` leaf helpers (`l3_subagents_count >= 1`).
-- Launch up to `max_parallel_l3_per_l2` Mode A L3s (inherit issue via `--parent-issue <M>`):
+- Launch Mode A L3s (uncapped by default when `max_parallel_l3_per_l2` is `null` / `0`; honors explicit positive integer caps; inherit issue via `--parent-issue <M>`):
   ```bash
   fractalpus bus launch-one --slot "<slot>" --title "[L3-X] <Title>" --level L3 \
     --role builder --auto-role-layer --epic "<N>" --parent-issue "<M>" --parent-cid "<L2_CID>" \

@@ -191,11 +191,11 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
             "**/DONE.json",
             "**/*_brief.md",
         ],
-        "max_parallel_l1": 8,
-        "max_parallel_l2_per_l1": 6,
-        "max_workers_per_l2": 5,
-        "max_parallel_l3_per_l2": 4,
-        "max_subagents_per_l3": 4,
+        "max_parallel_l1": None,
+        "max_parallel_l2_per_l1": None,
+        "max_workers_per_l2": None,
+        "max_parallel_l3_per_l2": None,
+        "max_subagents_per_l3": None,
         "l2_direct_edit_soft_limit": 0,
         "l2_enforce_mode": "strict",
     },
@@ -204,7 +204,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "enabled": True,
         "auto_research_before_plan": True,
         "require_issue_plan": False,
-        "default_max_l2_per_l1": 6,
+        "default_max_l2_per_l1": None,
     },
     "routing": {
         "mode": "balanced",
@@ -1274,11 +1274,22 @@ def resolve_topology(
         ):
             if key in ov:
                 raw = ov[key]
-                if not isinstance(raw, bool):
+                if key == "l2_direct_edit_soft_limit":
+                    if not isinstance(raw, bool):
+                        try:
+                            parsed = int(raw)
+                            if parsed >= 0:
+                                base[key] = parsed
+                        except (TypeError, ValueError):
+                            pass
+                elif raw is None:
+                    base[key] = None
+                elif not isinstance(raw, bool):
                     try:
                         parsed = int(raw)
-                        min_val = 0 if key == "l2_direct_edit_soft_limit" else 1
-                        if parsed >= min_val:
+                        if parsed == 0:
+                            base[key] = None
+                        elif parsed >= 1:
                             base[key] = parsed
                     except (TypeError, ValueError):
                         pass
@@ -1610,11 +1621,11 @@ def template_vars(
         "RED_COMPACTIONS": str(int(sb["red_compactions"])),
         "YELLOW_STEPS": str(int(sb["yellow_steps"])),
         "RED_STEPS": str(int(sb["red_steps"])),
-        "MAX_PARALLEL_L1": str(int(topo["max_parallel_l1"])),
-        "MAX_PARALLEL_L2_PER_L1": str(int(topo["max_parallel_l2_per_l1"])),
-        "MAX_WORKERS_PER_L2": str(int(topo["max_workers_per_l2"])),
-        "MAX_PARALLEL_L3_PER_L2": str(int(topo["max_parallel_l3_per_l2"])),
-        "MAX_SUBAGENTS_PER_L3": str(int(topo["max_subagents_per_l3"])),
+        "MAX_PARALLEL_L1": "unlimited" if not topo.get("max_parallel_l1") else str(int(topo["max_parallel_l1"])),
+        "MAX_PARALLEL_L2_PER_L1": "unlimited" if not topo.get("max_parallel_l2_per_l1") else str(int(topo["max_parallel_l2_per_l1"])),
+        "MAX_WORKERS_PER_L2": "unlimited" if not topo.get("max_workers_per_l2") else str(int(topo["max_workers_per_l2"])),
+        "MAX_PARALLEL_L3_PER_L2": "unlimited" if not topo.get("max_parallel_l3_per_l2") else str(int(topo["max_parallel_l3_per_l2"])),
+        "MAX_SUBAGENTS_PER_L3": "unlimited" if not topo.get("max_subagents_per_l3") else str(int(topo["max_subagents_per_l3"])),
     }
 
 

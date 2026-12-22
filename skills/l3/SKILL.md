@@ -11,13 +11,13 @@ You are **L3** (`models.l3`), the **deepest independent conversation tier** in `
 Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 
 ## 1. Mode A vs. Mode B Execution
-- **Mode A — Top-Level Independent L3:** Launched by L2 with `--owned-glob` and inherited issue (max `topology.max_parallel_l3_per_l2`):
+- **Mode A — Top-Level Independent L3:** Launched by L2 with `--owned-glob` and inherited issue (uncapped by default when `topology.max_parallel_l3_per_l2` is `null` / `0`; honors explicit positive integer caps):
   ```bash
   fractalpus bus launch-one --level L3 --slot "<slot>" --title "[L3] <Slice>" --role <role> \
     --auto-role-layer --epic <N> --parent-issue <M> --parent-cid "<L2_CID>" \
     --owned-glob "<glob>" --brief-file "<ops_dir>/briefs/<slot>.md" --output-dir "<ops_dir>/<slot>"
   ```
-- **Mode B — Atomic Workers & Subagents (ONLY L3 spawns these!):** Max `topology.max_subagents_per_l3` (default `4`). Spawn via `swarm{action:"add", model:"{{MODEL_L3_SUBAGENT}}", workspace:"inherit"}` or `invoke_subagent` (`l3_subagents_count >= 1`):
+- **Mode B — Atomic Workers & Subagents (ONLY L3 spawns these!):** Uncapped by default when `topology.max_subagents_per_l3` is `null` / `0` (honors explicit positive integer caps). Spawn via `swarm{action:"add", model:"{{MODEL_L3_SUBAGENT}}", workspace:"inherit"}` or `invoke_subagent` (`l3_subagents_count >= 1`):
   - `l3-impl` (edits in `--owned-glob`), `l3-test` (targeted tests), `l3-docs` (scoped docs), `l3-verifier`/`l3-skeptic` (**mandatory read-only**).
 
 ## 2. Hard L4+ Ceiling & Hygiene

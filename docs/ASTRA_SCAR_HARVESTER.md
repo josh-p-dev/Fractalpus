@@ -6,26 +6,26 @@ The **Astra Scar Harvester** parses Astra Pass-1 markdown review receipts into a
 
 ```bash
 # Harvest receipts from the default docs/receipts directory into JSON
-python scripts/harvest_astra_scars.py \
+python scripts/astra_scar_harvester.py \
   --input-dir docs/receipts \
   --out benchmarks/astra_scar_eval_pack.json \
   --format json
 
 # Export only P0/P1 findings as JSONL
-python scripts/harvest_astra_scars.py \
+python scripts/astra_scar_harvester.py \
   --input-dir docs/receipts \
   --out benchmarks/astra_scar_eval_pack.jsonl \
   --format jsonl \
   --min-severity P1
 
 # Merge newly harvested scars into an existing pack (deduplicated by id)
-python scripts/harvest_astra_scars.py \
+python scripts/astra_scar_harvester.py \
   --input-dir docs/receipts \
   --out benchmarks/astra_scar_eval_pack.json \
   --merge-existing
 
 # Strict mode: fail with exit code 2 if any record fails schema validation or sanitization
-python scripts/harvest_astra_scars.py \
+python scripts/astra_scar_harvester.py \
   --input-dir docs/receipts \
   --out benchmarks/astra_scar_eval_pack.json \
   --strict

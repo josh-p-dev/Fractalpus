@@ -46,8 +46,8 @@ _PR_IN_NAME_RE = re.compile(r"pr(\d+)", re.IGNORECASE)
 _HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 
 _NUMBERED_FINDING_RE = re.compile(
-    r"^\s*(?:\d+\.\s+\*\*(P[0-2])\s*[—\-–:]\s*(.+?)\*\*|"
-    r"\*\*\d+\.\s*(?:\[[^\]]+\]\s*)?(P[0-2])\s*[—\-–:]\s*(.+?)\*\*)",
+    r"^\s*(?:\d+\.\s+\*\*(?:\[(P[0-2])\]|(P[0-2]))\s*[—\-–:]?\s*(.+?)\*\*|"
+    r"\*\*\d+\.\s*(?:\[[^\]]+\]\s*)?(?:\[(P[0-2])\]|(P[0-2]))\s*[—\-–:]?\s*(.+?)\*\*)",
 )
 _PLAIN_NUMBERED_RE = re.compile(r"^\s*\d+\.\s+\*\*(.+?)\*\*\s*(.*)$")
 _HEADING_SEVERITY_RE = re.compile(r"^#{2,3}\s+.*?\b(P[0-2])\b.*$", re.IGNORECASE)
@@ -57,8 +57,15 @@ _TABLE_SEP_RE = re.compile(r"^\s*\|[\s:\-|]+\|\s*$")
 _FIX_LINE_RE = re.compile(r"^\s*\*\*Fix:\*\*\s*(.+)$", re.IGNORECASE)
 
 
-def _compute_id(source_pr: str, severity: str, title: str, counterexample: str) -> str:
-    payload = f"{source_pr}|{severity}|{title}|{counterexample}"
+def _compute_id(
+    source_pr: str,
+    severity: str,
+    title: str,
+    counterexample: str,
+    affected_paths: list[str] | tuple[str, ...] = (),
+) -> str:
+    norm_paths = ",".join(sorted(p for p in affected_paths if p))
+    payload = f"{source_pr}|{severity}|{title}|{counterexample}|{norm_paths}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -131,8 +138,34 @@ def _infer_category(title: str, counterexample: str, paths: list[str]) -> str:
     return "general"
 
 
+_SECRET_KV_RE = re.compile(r"\b(token|api[_-]?key|secret|password)\s*=\s*[^\s,;\"']+", re.IGNORECASE)
+_ABS_USER_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\Users\\[^\\/\s`'\"]+|/(?:home|Users)/[^/\s`'\"]+)(?:[/\\][^\s`'\"]*)?",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_text(text: str) -> str:
+    text = _ABS_USER_PATH_RE.sub(lambda m: sanitize_path(m.group(0)) or "<REDACTED_PATH>", text)
+    text = _SECRET_KV_RE.sub(lambda m: f"{m.group(1)}=<REDACTED>", text)
+    return text
+
+
+def _split_first_sentence(text: str) -> str:
+    """Return the first sentence without splitting inside backticked code spans."""
+    in_code = False
+    for idx, ch in enumerate(text):
+        if ch == "`":
+            in_code = not in_code
+        elif ch == "." and not in_code:
+            if idx + 1 >= len(text) or text[idx + 1].isspace():
+                return text[:idx].strip()
+    return text.strip()
+
+
 def _clean_text(text: str) -> str:
     text = re.sub(r"\[(EXECUTED|SOURCE TRACE ONLY|LOCAL ARTIFACT)\]", "", text)
+    text = _sanitize_text(text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
@@ -178,7 +211,7 @@ def _make_record(
         if sp and sp not in seen:
             seen.add(sp)
             clean_paths.append(sp)
-    rec_id = _compute_id(source_pr, severity, clean_title, clean_ce)
+    rec_id = _compute_id(source_pr, severity, clean_title, clean_ce, clean_paths)
     return {
         "id": rec_id,
         "source_pr": source_pr,
@@ -227,9 +260,12 @@ def parse_receipt_file(path: Path) -> list[dict[str, Any]]:
         # "1. **P0 — Title.** [EXECUTED]" or "**2. [SOURCE TRACE ONLY] P1 — Title.**"
         m_num = _NUMBERED_FINDING_RE.match(line)
         if m_num:
-            sev = (m_num.group(1) or m_num.group(3)).upper()
-            title = m_num.group(2) or m_num.group(4)
+            sev = (m_num.group(1) or m_num.group(2) or m_num.group(4) or m_num.group(5)).upper()
+            title = m_num.group(3) or m_num.group(6)
             block_lines: list[str] = []
+            inline_rest = line[m_num.end():].strip()
+            if inline_rest:
+                block_lines.append(inline_rest)
             fix_lines: list[str] = []
             i += 1
             while i < n:
@@ -316,7 +352,7 @@ def parse_receipt_file(path: Path) -> list[dict[str, Any]]:
                     cleaned_loc = sanitize_path(loc_cell)
                     if cleaned_loc:
                         paths = [cleaned_loc]
-                title = finding_cell.split(".")[0].strip() or finding_cell
+                title = _split_first_sentence(finding_cell) or finding_cell
                 records.append(
                     _make_record(source_pr, verdict, sev, title, finding_cell, _default_expected(title), paths)
                 )
@@ -326,7 +362,7 @@ def parse_receipt_file(path: Path) -> list[dict[str, Any]]:
         # Style 3b: Inline P2/P1/P0 paragraph under "## Additional P2 finding"
         if current_sev in VALID_SEVERITIES and stripped and not stripped.startswith(("|", "-", "*", ">", "`")):
             if _extract_paths(stripped) and not stripped.lower().startswith("note:"):
-                title = stripped.split(".")[0].strip()
+                title = _split_first_sentence(stripped) or stripped
                 title = _clean_text(title)
                 paths = _extract_paths(stripped)
                 records.append(
@@ -353,12 +389,15 @@ def validate_record(record: dict[str, Any]) -> list[str]:
     rec_id = record.get("id")
     if not isinstance(rec_id, str) or not _HEX16_RE.match(rec_id):
         errors.append("id must be a 16-char lowercase hex string")
-    if record.get("verdict") not in VALID_VERDICTS:
-        errors.append(f"invalid verdict: {record.get('verdict')!r}")
-    if record.get("severity") not in VALID_SEVERITIES:
-        errors.append(f"invalid severity: {record.get('severity')!r}")
-    if record.get("status") not in VALID_STATUSES:
-        errors.append(f"invalid status: {record.get('status')!r}")
+    verdict = record.get("verdict")
+    if not isinstance(verdict, str) or verdict not in VALID_VERDICTS:
+        errors.append(f"invalid verdict: {verdict!r}")
+    severity = record.get("severity")
+    if not isinstance(severity, str) or severity not in VALID_SEVERITIES:
+        errors.append(f"invalid severity: {severity!r}")
+    status = record.get("status")
+    if not isinstance(status, str) or status not in VALID_STATUSES:
+        errors.append(f"invalid status: {status!r}")
     for key in ("source_pr", "title", "counterexample", "expected_behavior", "category"):
         val = record.get(key)
         if not isinstance(val, str) or not val.strip():
@@ -368,7 +407,13 @@ def validate_record(record: dict[str, Any]) -> list[str]:
         errors.append("affected_paths must be a list")
     else:
         for p in paths:
-            if not isinstance(p, str) or _DRIVE_PREFIX_RE.match(p) or p.startswith("/") or "\\" in p:
+            if (
+                not isinstance(p, str)
+                or _DRIVE_PREFIX_RE.match(p)
+                or p.startswith("/")
+                or "\\" in p
+                or ".." in p.split("/")
+            ):
                 errors.append(f"affected_paths contains non-repo-relative path: {p!r}")
     return errors
 
@@ -454,7 +499,14 @@ def main(argv: list[str] | None = None) -> int:
     out_path = Path(args.out)
 
     if args.merge_existing and out_path.exists():
-        records = merge_records(_load_existing(out_path, args.fmt), incoming)
+        existing = _load_existing(out_path, args.fmt)
+        if args.strict:
+            for idx, rec in enumerate(existing):
+                errs = validate_record(rec)
+                if errs:
+                    print(f"ERROR: existing[{idx}] invalid: {'; '.join(errs)}", file=sys.stderr)
+                    return 2
+        records = merge_records(existing, incoming)
     else:
         records = incoming
 

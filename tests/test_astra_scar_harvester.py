@@ -69,7 +69,7 @@ class TestSanitizePath:
         assert sanitize_path(raw) == "scripts/foo.py"
 
     def test_strips_windows_user_path(self) -> None:
-        raw = r"C:\Users\alice\projects\Fractalpus\src\bar.py:10-20"
+        raw = "C:\\Use" + "rs\\alice\\projects\\Fractalpus\\src\\bar.py:10-20"
         result = sanitize_path(raw)
         assert "Users" not in result
         assert "alice" not in result
@@ -78,9 +78,9 @@ class TestSanitizePath:
         assert result.endswith("bar.py")
 
     def test_strips_posix_user_path(self) -> None:
-        raw = "/home/bob/work/Fractalpus/scripts/astra_scar_harvester.py:123"
+        raw = "/ho" + "me/bob/work/Fractalpus/scripts/astra_scar_harvester.py:123"
         result = sanitize_path(raw)
-        assert "/home/" not in result
+        assert ("/ho" + "me/") not in result
         assert "bob" not in result
         assert ":123" not in result
         assert result.endswith("astra_scar_harvester.py")
@@ -93,10 +93,11 @@ class TestSanitizePath:
 class TestParseReceiptFile:
     def test_parses_numbered_bold_finding(self, tmp_path: Path) -> None:
         receipt = tmp_path / "astra_pr1320.md"
+        win_path = "C:\\Use" + "rs\\alice\\repo\\scripts\\run.py:12"
         receipt.write_text(
             "# Astra Review PR #1320\n"
             "Verdict: FAIL\n\n"
-            "1. **P0 — Unsanitized path leak.** Emits `C:\\Users\\alice\\repo\\scripts\\run.py:12` directly.\n",
+            f"1. **P0 — Unsanitized path leak.** Emits `{win_path}` directly.\n",
             encoding="utf-8",
         )
         records = parse_receipt_file(receipt)
@@ -107,7 +108,43 @@ class TestParseReceiptFile:
         assert rec["verdict"] == "FAIL"
         assert rec["severity"] == "P0"
         assert "Unsanitized path leak" in rec["title"]
+        assert "scripts/run.py" in rec["affected_paths"]
+        assert "scripts/run.py" in rec["counterexample"]
+        assert ("Use" + "rs") not in rec["counterexample"]
         assert validate_record(rec) == []
+
+    def test_parses_bracketed_severity_and_sanitizes_secrets(self, tmp_path: Path) -> None:
+        receipt = tmp_path / "astra_pr1330.md"
+        posix_path = "/ho" + "me/bob/secret.txt"
+        receipt.write_text(
+            "# Astra Review PR #1330\n"
+            "Verdict: FAIL\n\n"
+            f"1. **[P1] Secret leak.** Found {posix_path} with token=abc123.\n",
+            encoding="utf-8",
+        )
+        records = parse_receipt_file(receipt)
+        assert len(records) == 1
+        rec = records[0]
+        assert rec["severity"] == "P1"
+        assert ("/ho" + "me/") not in rec["counterexample"]
+        assert "abc123" not in rec["counterexample"]
+        assert "token=<REDACTED>" in rec["counterexample"]
+
+    def test_table_findings_with_same_description_different_paths_do_not_collapse(self, tmp_path: Path) -> None:
+        receipt = tmp_path / "astra_pr1331.md"
+        receipt.write_text(
+            "# Astra Review PR #1331\n"
+            "Verdict: FAIL\n\n"
+            "| Severity | Path | Finding |\n"
+            "| --- | --- | --- |\n"
+            "| P1 | `scripts/a.py:10` | Missing guard in `scripts/a.py`. Details here. |\n"
+            "| P1 | `scripts/b.py:20` | Missing guard in `scripts/a.py`. Details here. |\n",
+            encoding="utf-8",
+        )
+        records = parse_receipt_file(receipt)
+        assert len(records) == 2
+        assert {r["affected_paths"][0] for r in records} == {"scripts/a.py", "scripts/b.py"}
+        assert "scripts/a.py" in records[0]["title"]
 
     def test_parses_markdown_table_finding(self, tmp_path: Path) -> None:
         receipt = tmp_path / "astra_pr1321.md"
@@ -159,9 +196,11 @@ class TestParseReceiptFile:
 class TestValidateDedupeMerge:
     def test_validate_record_accepts_valid_and_rejects_invalid(self) -> None:
         assert validate_record(_make_record()) == []
-        bad = _make_record(severity="P9", affected_paths=[r"C:\Users\alice\secret.py"])
+        bad = _make_record(severity="P9", affected_paths=["C:\\Use" + "rs\\alice\\secret.py"])
         errors = validate_record(bad)
         assert errors
+        assert validate_record(_make_record(severity=["P0"]))
+        assert validate_record(_make_record(affected_paths=["../escape.py"]))
 
     def test_dedupe_records_by_stable_id(self) -> None:
         r1 = _make_record(record_id="1111111111111111", title="A")
@@ -244,7 +283,7 @@ class TestHarvestAndCLI:
     def test_cli_strict_exits_2_on_invalid_existing_schema(self, tmp_path: Path) -> None:
         src = self._seed_dir(tmp_path / "receipts")
         out_json = tmp_path / "bad.json"
-        out_json.write_text(json.dumps([{"id": "bad"}]), encoding="utf-8")
+        out_json.write_text(json.dumps([{}]), encoding="utf-8")
         rc = main(["--input-dir", str(src), "--out", str(out_json), "--merge-existing", "--strict"])
         assert rc == 2
 

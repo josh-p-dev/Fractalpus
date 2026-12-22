@@ -156,11 +156,25 @@ def _is_safe_relative_path(raw_path: str) -> bool:
     return ".." not in parts
 
 
+def _import_validate_record():
+    try:
+        from scripts.astra_scar_harvester import validate_record
+        return validate_record
+    except ImportError:
+        import importlib.util
+
+        module_path = REPO_ROOT / "scripts" / "astra_scar_harvester.py"
+        spec = importlib.util.spec_from_file_location("astra_scar_harvester", module_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Could not load {module_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.validate_record
+
+
 def load_astra_scar_eval_pack(pack_path: Path | None = None) -> list[dict[str, Any]]:
     """Load and validate the Astra Pass-1 scar eval pack JSON (fail closed)."""
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
-    from scripts.astra_scar_harvester import validate_record
+    validate_record = _import_validate_record()
 
     target = Path(pack_path) if pack_path is not None else DEFAULT_ASTRA_SCAR_PACK
     if not target.is_file():

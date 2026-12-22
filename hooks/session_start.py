@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -927,6 +928,94 @@ def validate_mission_authority(mission: Any, workspace_root: Path) -> tuple[bool
     return pcp_engine.validate_mission_authority(mission, workspace_root)
 
 
+_ASTRA_DOCS_EXTS = (".md", ".rst", ".txt", ".png", ".jpg", ".jpeg", ".svg", ".gif")
+_ASTRA_TIMEOUT_SEC = 1.5
+
+
+def _is_docs_only_path(path: str) -> bool:
+    norm = path.replace("\\", "/").strip().lower()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm:
+        return True
+    if norm.startswith("docs/"):
+        return True
+    return norm.endswith(_ASTRA_DOCS_EXTS)
+
+
+def _has_local_astra_pass1_receipt(ws_root: Path) -> bool:
+    """Return True if a local astra_pass1 receipt artifact exists (offline, fast)."""
+    candidates = [
+        ws_root / ".ops",
+        ws_root / ".ops" / "receipts",
+        ws_root,
+    ]
+    for base in candidates:
+        if not base.is_dir():
+            continue
+        try:
+            for p in base.iterdir():
+                name = p.name.lower()
+                if p.is_file() and name.startswith("astra_pass1") and name.endswith(".json"):
+                    return True
+        except OSError:
+            continue
+    done_path = ws_root / ".ops" / "DONE.json"
+    if done_path.is_file():
+        try:
+            data = json.loads(done_path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                for key in ("astra_pass1_receipt", "astra_pass1_verdict"):
+                    val = data.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
+def build_astra_pass1_banner(ws_root: Path) -> str:
+    """Return a concise non-blocking 1-line Astra Pass-1 reminder if needed, else ''."""
+    try:
+        br_proc = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(ws_root),
+            capture_output=True,
+            text=True,
+            timeout=_ASTRA_TIMEOUT_SEC,
+            check=False,
+        )
+        if br_proc.returncode != 0:
+            return ""
+        branch = br_proc.stdout.strip()
+        if not branch or branch in ("main", "master", "HEAD"):
+            return ""
+        diff_proc = subprocess.run(
+            ["git", "diff", "--name-only", "main...HEAD"],
+            cwd=str(ws_root),
+            capture_output=True,
+            text=True,
+            timeout=_ASTRA_TIMEOUT_SEC,
+            check=False,
+        )
+        if diff_proc.returncode != 0:
+            return ""
+        changed = [line.strip() for line in diff_proc.stdout.splitlines() if line.strip()]
+        if not changed:
+            return ""
+        non_docs = [p for p in changed if not _is_docs_only_path(p)]
+        if not non_docs:
+            return ""
+        if _has_local_astra_pass1_receipt(ws_root):
+            return ""
+        return (
+            f"[ASTRA PASS-1 REMINDER] Branch `{branch}` has {len(non_docs)} non-docs file(s) ahead of main "
+            "with no astra_pass1 receipt — run 1 Pass-1 audit before PR merge (cap: max_astra_audits_per_pr=1; no Round-2+ loops)."
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
@@ -962,6 +1051,9 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
                 header_bits.append(vitals_banner)
         except Exception:  # noqa: BLE001
             pass
+    astra_banner = build_astra_pass1_banner(ws_root)
+    if astra_banner:
+        header_bits.append(astra_banner)
     header_prefix = "\n".join(header_bits)
 
     # Fail closed if `.ops/MISSION.json` is missing or unreadable!

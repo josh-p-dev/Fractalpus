@@ -92,6 +92,7 @@ _TOPOLOGY_TO_TIER: dict[str, str] = {
 CONCRETE_CODEX_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 EFFORT_RANK: dict[str, int] = {"skip": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
 RISK_GLOBS: tuple[str, ...] = ("hooks/**", "*secret*", "*auth*", "scripts/org_bus*.py", "crates/**/arbiter.rs")
+CORE_CODE_GLOBS: tuple[str, ...] = ("scripts/**", "hooks/**", "**/cul/**", "*cul*", "**/*bus*")
 MECHANICAL_GLOBS: tuple[str, ...] = ("docs/**", "assets/*.svg", "README.md", "*.md")
 _GEAR_MAX_EFFORT: dict[str, str] = {
     "eco": "medium",
@@ -618,7 +619,8 @@ def resolve_proportional_sniper_effort(
     file_count = len(norm_files)
     diff_loc = _count_diff_loc(diff_text)
     risk_hit = any(match_glob(p, g) for p in norm_files for g in RISK_GLOBS)
-    mechanical_only = bool(norm_files) and not risk_hit and all(
+    core_code_hit = any(match_glob(p, g) for p in norm_files for g in CORE_CODE_GLOBS)
+    mechanical_only = bool(norm_files) and not risk_hit and not core_code_hit and all(
         any(match_glob(p, g) for g in MECHANICAL_GLOBS) for p in norm_files
     )
 
@@ -670,11 +672,16 @@ def resolve_proportional_sniper_effort(
             reason = "mechanical_only_low_risk"
         elif (
             0.50 <= needs_astra < 0.75
+            or (core_code_hit and pass_index == 1)
             or (needs_astra < 0.50 and diff_loc > 80)
             or (uncertain_band and (slop_score >= 2.0 or file_count > 3))
         ):
             base_effort = "medium"
-            reason = "pass1_medium_scope"
+            reason = (
+                "pass1_core_code_floor"
+                if (core_code_hit and pass_index == 1 and not (0.50 <= needs_astra < 0.75))
+                else "pass1_medium_scope"
+            )
         else:
             base_effort = "low"
             reason = "pass1_low_default"

@@ -285,6 +285,14 @@ def _collect_git_diff(
         if line.strip()
     ]
     diff_text = (diff_res.stdout if diff_res and diff_res.returncode == 0 else "") or ""
+    if not commit and not base and not files:
+        for ref in ("origin/main", "main"):
+            fb_names = _run_git(["diff", "--name-only", f"{ref}...HEAD"])
+            if fb_names is not None and fb_names.returncode == 0 and fb_names.stdout.strip():
+                fb_diff = _run_git(["diff", f"{ref}...HEAD"])
+                files = [line.strip() for line in fb_names.stdout.splitlines() if line.strip()]
+                diff_text = (fb_diff.stdout if fb_diff and fb_diff.returncode == 0 else "") or ""
+                break
     return files, diff_text
 
 
@@ -580,14 +588,16 @@ def main(argv_in: Sequence[str] | None = None) -> int:
     if args.mode in ("audit", "challenger") and not caller_prompt.strip():
         if args.review_base:
             caller_prompt = (
-                f"Audit the git diff `{args.review_base}...HEAD` for correctness, "
-                "regressions, security issues, and test gaps. Run `git diff "
+                f"Review the git diff `{args.review_base}...HEAD` for correctness, "
+                "edge cases, state transitions, contract adherence, error handling, "
+                "and test coverage. Run `git diff "
                 f"{args.review_base}...HEAD` first and cite exact file:line evidence."
             )
         elif args.review_uncommitted:
             caller_prompt = (
-                "Audit the uncommitted git diff (`git diff HEAD` and `git status -s`) "
-                "for correctness, regressions, security issues, and test gaps. "
+                "Review the uncommitted git diff (`git diff HEAD` and `git status -s`) "
+                "for correctness, edge cases, state transitions, contract adherence, "
+                "error handling, and test coverage. "
                 "Cite exact file:line evidence."
             )
         else:

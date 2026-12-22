@@ -125,6 +125,11 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
     "shift_budgets": {
         "yellow_steps": 160,
         "red_steps": 280,
+        "yellow_turns": 60,
+        "red_turns": 120,
+        "yellow_context_pct": 0.65,
+        "red_context_pct": 0.85,
+        "context_window_tokens": 1_000_000,
         "yellow_age_hours": 4.0,
         "red_age_hours": 8.0,
         "yellow_transcript_mb": 4.0,
@@ -1120,17 +1125,73 @@ def resolve_paths(
     return base
 
 
+_VALID_SHIFT_BUDGET_LEVELS: dict[str, str] = {
+    "l0": "L0",
+    "l1": "L1",
+    "l2": "L2",
+    "l3": "L3",
+    "worker": "worker",
+}
+
+
+def normalize_shift_budget_level(level: Any) -> str | None:
+    """Normalize a tier key to canonical ``L0``, ``L1``, ``L2``, ``L3``, or ``worker``."""
+    if not isinstance(level, str):
+        return None
+    return _VALID_SHIFT_BUDGET_LEVELS.get(level.strip().lower())
+
+
+def validate_shift_budgets_by_level(raw_budgets: Any) -> list[str]:
+    """Validate optional ``shift_budgets.by_level`` overrides and return error strings."""
+    if not isinstance(raw_budgets, dict):
+        return []
+    by_level = raw_budgets.get("by_level")
+    if by_level is None:
+        return []
+    if not isinstance(by_level, dict):
+        return ["shift_budgets.by_level must be an object"]
+    allowed_keys = set(_FALLBACK_DEFAULTS["shift_budgets"].keys())
+    errors: list[str] = []
+    for raw_lvl, tier_ov in by_level.items():
+        norm_lvl = normalize_shift_budget_level(raw_lvl)
+        if norm_lvl is None:
+            errors.append(
+                f"shift_budgets.by_level has unknown level key {raw_lvl!r} "
+                "(expected L0, L1, L2, L3, or worker)"
+            )
+            continue
+        if not isinstance(tier_ov, dict):
+            errors.append(f"shift_budgets.by_level.{raw_lvl} must be an object")
+            continue
+        for k, v in tier_ov.items():
+            if k not in allowed_keys:
+                errors.append(f"shift_budgets.by_level.{raw_lvl}.{k} is not a recognized shift_budgets key")
+            elif not isinstance(v, (int, float)) or isinstance(v, bool):
+                errors.append(f"shift_budgets.by_level.{raw_lvl}.{k} must be a number")
+    return errors
+
+
 def resolve_shift_budgets(
     cwd: str | Path | None = None,
     cfg: dict[str, Any] | None = None,
+    level: str | None = None,
 ) -> dict[str, float]:
     loaded = cfg if cfg is not None else load_config(cwd)
-    base = dict(_FALLBACK_DEFAULTS["shift_budgets"])
+    base = {k: float(v) for k, v in _FALLBACK_DEFAULTS["shift_budgets"].items()}
     ov = loaded.get("shift_budgets")
     if isinstance(ov, dict):
         for k in base:
             if k in ov and isinstance(ov[k], (int, float)) and not isinstance(ov[k], bool):
                 base[k] = float(ov[k])
+        norm_level = normalize_shift_budget_level(level)
+        by_level = ov.get("by_level")
+        if norm_level is not None and isinstance(by_level, dict):
+            for raw_lvl, tier_ov in by_level.items():
+                if normalize_shift_budget_level(raw_lvl) == norm_level and isinstance(tier_ov, dict):
+                    for k in base:
+                        if k in tier_ov and isinstance(tier_ov[k], (int, float)) and not isinstance(tier_ov[k], bool):
+                            base[k] = float(tier_ov[k])
+                    break
     return base
 
 

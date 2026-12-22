@@ -386,6 +386,9 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | Key | Default | Description |
 | :--- | :--- | :--- |
 | `yellow_steps` / `red_steps` | `160` / `280` | Trajectory step rubric thresholds |
+| `yellow_turns` / `red_turns` | `60` / `120` | Real model turn count thresholds |
+| `yellow_context_pct` / `red_context_pct` | `0.65` / `0.85` | Context utilization fraction thresholds |
+| `context_window_tokens` | `1000000` | Denominator for context utilization calculation |
 | `yellow_age_hours` / `red_age_hours` | `4.0` / `8.0` | Shift wall-clock age thresholds |
 | `yellow_transcript_mb` / `red_transcript_mb` | `4.0` / `10.0` | Transcript size thresholds |
 | `pcp_rotation_compactions` | `2` | Compaction count triggering `[SHIFT_ROTATION_TRIGGER]` |
@@ -393,6 +396,7 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | `max_pcp_chars` | `8192` | Budget for compiled `/pcp` overlay |
 | `max_single_pin_chars` / `max_pins_block_chars` | `400` / `1600` | Caps for pinned breadcrumbs |
 | `max_current_chars` | `4096` | Cap for `.ops/CURRENT.md` injected on `SessionStart` |
+| `by_level` | `{}` | Optional per-tier overrides keyed case-insensitively by `L0`, `L1`, `L2`, `L3`, or `worker` |
 
 ### `github`
 

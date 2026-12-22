@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPT_PATH = Path(__file__).resolve().parent.parent / "scripts" / "grand_experiment_1397.py"
+
+REQUIRED_TOP_LEVEL_KEYS = {
+    "schema_version",
+    "gen_n_commit",
+    "gen_n1_commit",
+    "module_presence_diff",
+    "equal_budget",
+    "per_task_results",
+    "summary",
+    "curve_verdict",
+    "rationale",
+    "limitations",
+}
+
+REQUIRED_TASK_SIDE_KEYS = {"score", "passed", "latency_ms", "mode", "notes"}
+VALID_VERDICTS = {"accelerating", "plateauing", "regressing", "inconclusive"}
+
+
+def _load_module():
+    spec = importlib.util.spec_from_file_location("grand_experiment_1397", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("gen_n_score", "gen_n1_score", "new_modules", "expected"),
+    [
+        (0.0, 1.0, 5, "accelerating"),
+        (0.8, 0.2, 0, "regressing"),
+        (0.6, 0.65, 0, "plateauing"),
+        (0.0, 0.5, 0, "inconclusive"),
+    ],
+)
+def test_classify_curve_verdicts(gen_n_score, gen_n1_score, new_modules, expected):
+    mod = _load_module()
+    verdict, rationale = mod.classify_curve(gen_n_score, gen_n1_score, new_modules)
+    assert verdict == expected
+    assert isinstance(rationale, str) and len(rationale) > 0
+
+
+def test_cli_json_out_schema_and_symmetry(tmp_path: Path):
+    out_file = tmp_path / "results.json"
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--json-out", str(out_file)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"
+    assert out_file.is_file()
+
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    assert REQUIRED_TOP_LEVEL_KEYS.issubset(data.keys())
+
+    assert data["curve_verdict"] in VALID_VERDICTS
+
+    equal_budget = data["equal_budget"]
+    per_task_results = data["per_task_results"]
+    assert isinstance(equal_budget, dict)
+    assert isinstance(per_task_results, list)
+    assert len(per_task_results) == equal_budget["task_count"] == 5
+
+    for task in per_task_results:
+        assert isinstance(task, dict)
+        for side in ("gen_n", "gen_n1"):
+            assert side in task
+            entry = task[side]
+            assert isinstance(entry, dict)
+            assert REQUIRED_TASK_SIDE_KEYS.issubset(entry.keys())

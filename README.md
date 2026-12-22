@@ -11,7 +11,7 @@
       </p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-8b5cf6.svg" /></a>
-        <img alt="Version: 2.12.0" src="https://img.shields.io/badge/version-2.12.0-a855f7.svg" />
+        <img alt="Version: 2.13.0" src="https://img.shields.io/badge/version-2.13.0-a855f7.svg" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-22d3ee.svg" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-34d399.svg" />
         <a href="llms.txt"><img alt="Agent-Native: llms.txt" src="https://img.shields.io/badge/agent--native-llms.txt-c084fc.svg" /></a>
@@ -21,12 +21,12 @@
         <a href="#60-second-quickstart"><strong>Quickstart</strong></a> &middot;
         <a href="#upgrading--auto-upgrading">Upgrading</a> &middot;
         <a href="#deep-tech-architecture">Architecture</a> &middot;
-        <a href="#control-plane--what-shipped-in-v2120">v2.12.0 Control Plane</a> &middot;
+        <a href="#control-plane--what-shipped-in-v2130">v2.13.0 Control Plane</a> &middot;
         <a href="#grand-experiment-honesty-ladder">Honesty Ladder</a> &middot;
         <a href="#37-command-cli-reference">CLI</a> &middot;
         <a href="#16-bundled-skills">Skills</a>
       </p>
-      <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.12.0/fractalpus-2.12.0-py3-none-any.whl
+      <pre><code>pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.13.0/fractalpus-2.13.0-py3-none-any.whl
 # Or track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
 fractalpus init --auto  # zero-config setup in your current repo
@@ -53,7 +53,7 @@ Ever started a big coding session with an AI, felt unstoppable for 20 minutes, a
 | **Runaway loops drain API budgets** | **SQLite `BudgetLedger` reserve/commit/rollback API (`fractalpus/budget/ledger.py`, opt-in) + backoff breakers + a tiny live localhost dashboard** (`7,678 B` gzipped) so you can watch &amp; pause anything. |
 | **Can't see your UI without burning vision tokens** | **Built-in local desktop/UI visual QA** (`$0` local perception first, vision fallback only when needed). |
 
-> **Real-World Proof:** Fractalpus builds itself this way (now at `v2.12.0+`). For example, `v1.9.0` shipped via 11 real PRs (`#450`–`#461`) coordinated across parallel agent teams, with its own self-hosting loop passing `6/6` stages (`live_verified: true`) and a fail-open telemetry hook running in `1.093ms`.
+> **Real-World Proof:** Fractalpus builds itself this way (now at `v2.13.0+`). For example, `v1.9.0` shipped via 11 real PRs (`#450`–`#461`) coordinated across parallel agent teams, with its own self-hosting loop passing `6/6` stages (`live_verified: true`) and a fail-open telemetry hook running in `1.093ms`.
 
 ---
 
@@ -69,8 +69,8 @@ Ever started a big coding session with an AI, felt unstoppable for 20 minutes, a
 ## 60-Second Quickstart
 
 ```bash
-# 1. Install the zero-dependency v2.12.0 wheel (Python 3.10+)
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.12.0/fractalpus-2.12.0-py3-none-any.whl
+# 1. Install the zero-dependency v2.13.0 wheel (Python 3.10+)
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.13.0/fractalpus-2.13.0-py3-none-any.whl
 # Or install directly from main:
 # pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -168,7 +168,7 @@ Everything below explains *how* Fractalpus guarantees speed, safety, and honesty
 
 ---
 
-### 2. Control Plane & What Shipped in `v2.12.0`
+### 2. Control Plane & What Shipped in `v2.13.0`
 *Plain English: Opt-in SQLite budget caps, fast AST code maps, zero-stub enforcement, and a tiny live dashboard so you can keep runs bounded.*
 
 <p align="center">
@@ -343,7 +343,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `fractalpus profile` | `[--ledger <path>]`, `[--json]` | Inspect cognitive trace profiler ledger and spend summaries |
 | `fractalpus script` | `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` | Record, compile, run, list, inspect, heal, rollback, and stat SmartScripts |
 | `fractalpus ship` | `[--repo <dir>]`, `[--json]`, `[options]` | End-to-end PR, verification, and release shipping workflow |
-| `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version (`2.12.0`), install mode, repo schema, and conflicts |
+| `fractalpus status` | `--repo <dir>`, `--json` | Report plugin version (`2.13.0`), install mode, repo schema, and conflicts |
 | `fractalpus team` | `join`, `lease`, `renew`, `release`, `status`, `branch` | Multi-human co-swarm coordination with GitHub-native TTL leases, fencing tokens, and `swarm/<handle>/<slug>` branches ([`docs/W23E_MULTI_HUMAN_COSWARM.md`](docs/W23E_MULTI_HUMAN_COSWARM.md)) |
 | `fractalpus tablets` | `[--registry-dir <dir>]`, `[--json]` | Inspect `FederatedRegistry` tablets and bundle hygiene |
 | `fractalpus top` | `--ops-dir <dir>`, `--json` | Live supervisor & stall-recovery dashboard backed by `org_bus_supervisor.py` |
@@ -364,7 +364,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `fractalpus stigmergy` | `[args...]` | Forwards commands to `fractalpus.stigmergy_compiler` |
 
 ### Self-Contained Packaging
-`fractalpus-2.12.0-py3-none-any.whl` is a zero-dependency wheel bundling `_plugin_root/` and `share/fractalpus/` (including `share/fractalpus/assets/logo.svg`).
+`fractalpus-2.13.0-py3-none-any.whl` is a zero-dependency wheel bundling `_plugin_root/` and `share/fractalpus/` (including `share/fractalpus/assets/logo.svg`).
 
 ---
 

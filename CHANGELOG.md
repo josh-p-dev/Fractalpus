@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.13.0] - 2026-12-21
+
+Minor release spanning 33 merged PRs since `v2.12.0`, shipping the Addendum IV Octopus Cycle integrator CLI, Addendum V `--topology heterarchy` with `DecisionLease` and `topology_race.py`, and Addendum VI execution-trace scoring with 3-arch judge mutation tests, real counterfactual ablation, and `live_topology_race.py`.
+
+### Added
+- **Addendum IV Octopus Cycle Integrator CLI (`#1403`, `#1408`, `6e88fb0`):** Added the Addendum IV Octopus Cycle integrator CLI.
+- **Addendum V Heterarchy Topology, `DecisionLease` & `topology_race.py` (`#1227`, `#1411`, `#1412`, `#1414`, `1c220d7`, `ad20e75`, `43ec376`):** Added `--topology heterarchy`, the `DecisionLease` context-manager engine (`heterarchy_lease`), and the three-way `topology_race.py` CLI wired to `DecisionLease`.
+- **Addendum VI Live Topology Race Harness (`#1417`, `#1420`, `f323da7`):** Added `live_topology_race.py`, a real 3-way live engineering race harness.
+- **Frontier, Holdout Gate, Rotation & CUL Tooling (`#1359`, `#1360`, `#1365`, `#1367`, `#1371`, `#1379`, `#1380`, `#1381`, `#1382`, `#1383`, `#1384`, `#1385`, `#1387`, `#1388`, `#1394`, `#1395`, `#1402`, `#1405`, `#1406`, `#1407`):** Shipped Possibility Frontier scanner, frontier holdout pack & receipt-bound promotion gate, uncapped parallel-agent defaults, deterministic `merge_queue_drain` CLI, rotation handoff ACK & descendant smoke guard, CI failure classifier, scar-to-bench draft compiler, release-train readiness verdict & wheel SHA-256 check, Merge Radar verifier & live JSON channel, autonomous experimental scientist CLI, zero-trust co-swarm policy check, graveyard discovery & scout brief injector, and Grand Experiment v2.12.0 vs HEAD report.
+
+### Fixed
+- **Addendum VI Execution-Trace Scoring & 3-Arch Judge Mutation Tests (`#1415`, `#1418`, `ad04dd4`):** Updated `topology_race.py` to score from execution traces and mutation-test the judge across 3 architectures.
+- **Real Counterfactual Ablation (`#1419`, `460740b`):** Replaced the hardcoded `_ablated_result` stub with real counterfactual execution.
+- **`topology_race` Module Reuse & Runtime Fixes (`#1227`, `#1421`, `480eeb1`; `#1361`, `#1393`, `#1404`):** Reused `sys.modules` entry in `_load_module_from_path`, fixed `jev-watch` `replay_pending limit=0`, guarded against bare `scripts` imports under `PYTHONPATH=''`, and restored `swarm{action:add` token in `l2.md`.
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `2.12.0` to `2.13.0` (33 merged PRs since `v2.12.0`).
+
 ## [2.12.0] - 2026-12-21
 
 Minor release shipping parallel side-by-side main-vs-PR CDP tab diff runner, 10-variant real-browser counterfactual harness, dry-run/gated harvester draft-actions, and 33 Astra scars wired into the generational RSI benchmark with strict rubric schema enforcement.

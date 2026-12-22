@@ -1,0 +1,182 @@
+[
+  {
+    "id": "fh-001",
+    "title": "Destructive purge ignores --dry-run on nested cache directories",
+    "category": "cli_safety_flags",
+    "severity": "P0",
+    "expected_behavior": "When --dry-run is supplied, the CLI must enumerate every candidate file and directory to be deleted, emit a structured preview, and exit 0 without modifying or unlinking any filesystem entry.",
+    "counterexample": "Invoking the cache cleanup command with --dry-run still recursively deletes nested subdirectory entries because the deletion helper only checks dry_run at the top-level entry point and skips forwarding it during recursion.",
+    "scoring_criteria": [
+      "Passing --dry-run leaves all top-level and nested files and directories unchanged on disk.",
+      "Output lists the exact paths that would be removed and reports dry_run=true.",
+      "Unit test covers a 2-level nested directory tree with --dry-run enabled."
+    ],
+    "affected_paths": [
+      "scripts/fractalpus_cli.py",
+      "tests/test_cli_safety_flags.py"
+    ],
+    "status": "holdout"
+  },
+  {
+    "id": "fh-002",
+    "title": "Conflicting --strict and --no-verify flags silently prefer permissive mode",
+    "category": "cli_safety_flags",
+    "severity": "P1",
+    "expected_behavior": "When mutually exclusive safety flags are passed together, the argument parser must reject the invocation with a non-zero exit code and a clear diagnostic naming both conflicting flags.",
+    "counterexample": "Running a validation command with both --strict and --no-verify allows the later flag to overwrite the earlier boolean, silently disabling mandatory checks while exiting 0.",
+    "scoring_criteria": [
+      "Providing --strict and --no-verify together exits non-zero before running any check.",
+      "Stderr explicitly names both conflicting flags.",
+      "Default behavior without conflicting flags remains unchanged."
+    ],
+    "affected_paths": [
+      "scripts/fractalpus_cli.py",
+      "tests/test_cli_safety_flags.py"
+    ],
+    "status": "holdout"
+  },
+  {
+    "id": "fh-003",
+    "title": "Unknown config keys in .ops/fractalpus.json are silently discarded during load",
+    "category": "schema_fail_closed",
+    "severity": "P1",
+    "expected_behavior": "Strict schema validation must reject unrecognized top-level keys with a descriptive error naming the offending key, rather than silently dropping typos in safety or routing settings.",
+    "counterexample": "A typo such as 'max_parrallel_l1' in .ops/fractalpus.json loads without warning or error, causing the loader to fall back to the default cap without alerting the operator.",
+    "scoring_criteria": [
+      "Loading a config containing an unknown top-level key raises a validation error or exits non-zero.",
+      "The error message identifies the exact unknown key name.",
+      "Valid configs with only documented keys continue to load cleanly."
+    ],
+    "affected_paths": [
+      "scripts/config_loader.py",
+      "tests/test_config_loader.py"
+    ],
+    "status": "holdout"
+  },
+  {
+    "id": "fh-004",
+    "title": "Null or empty string in DONE.json required fields passes gate check",
+    "category": "schema_fail_closed",
+    "severity": "P0",
+    "expected_behavior": "Gate validation must verify that every required DONE.json field is present, has the expected type, and is non-empty (not null, empty string, or whitespace-only) before marking a run complete.",
+    "counterexample": "A DONE.json payload containing {\"summary\": \"   \", \"status\": \"done\", \"pr_url\": null} passes key-presence checks (`k in data`) and advances the pipeline without valid completion evidence.",
+    "scoring_criteria": [
+      "Null, empty string, and whitespace-only values for required string fields fail validation.",
+      "Failure output reports the specific field name and violated constraint.",
+      "A well-formed DONE.json payload with non-empty values passes validation."
+    ],
+    "affected_paths": [
+      "scripts/jev_gates.py",
+      "tests/test_jev_gates.py"
+    ],
+    "status": "holdout"
+  },
+  {
+    "id": "fh-005",
+    "title": "Subprocess shell invocation assumes POSIX grep and rm flags on Windows",
+    "category": "stdlib_portability",
+    "severity": "P1",
+    "expected_behavior": "File search and recursive cleanup utilities must use Python stdlib APIs (pathlib, shutil, re) instead of shelling out to POSIX-only commands such as grep, head, or rm -rf.",
+    "counterexample": "Running the helper on Windows PowerShell fails with CommandNotFoundException or unexpected parameter binding errors when it executes 'rm -rf' or 'grep -n' via subprocess.",
+    "scoring_criteria": [
+      "No subprocess calls invoke rm -rf, grep, head, or tail for file operations.",
+      "Equivalent stdlib implementation works identically on Windows and POSIX.",
+      "Unit test exercises path matching and directory cleanup without external POSIX binaries."
+    ],
+    "affected_paths": [
+      "scripts/org_bus.py",
+      "tests/test_stdlib_portability.py"
+    ],
+    "status": "holdout"
+  },
+  {
+    "id": "fh-006",
+    "title": "Text file reads omit explicit UTF-8 encoding and break on cp1252 locale",
+    "category": "stdlib_portability",
+    "severity": "P2",
+    "expected_behavior": "All text file reads and writes across scripts and hooks must pass encoding='utf-8' explicitly so Unicode punctuation and symbols parse consistently across OS default locales.",
+    "counterexample": "On Windows systems where the default locale encoding is cp1252, calling Path.read_text() or open() without encoding='utf-8' raises UnicodeDecodeError when reading markdown or JSON containing em-dashes or arrows.",
+    "scoring_criteria": [
+      "Targeted file read/write calls specify encoding='utf-8'.",
+      "A regression test reads a UTF-8 fixture containing non-ASCII characters without relying on locale defaults.",
+      "Existing ASCII fixtures continue to round-trip identically."
+    ],
+    "affected_paths": [
+      "hooks/pcp_recovery_hook.py",
+      "tests/test_stdlib_portability.py"
+    ],
+    "status": "holdout"
+  },
+  {
+    "id": "fh-007",
+    "title": "Failed worktree removal falls back to recursive directory deletion",
+    "category": "worktree_process_cleanup",
+    "severity": "P0",
+    "expected_behavior": "Worktree teardown must use 'git worktree remove' and fail closed when git refuses removal (e.g., dirty tree or locked metadata), leaving git administrative state intact instead of deleting the directory tree directly.",
+    "counterexample": "When 'git worktree remove' exits non-zero due to uncommitted files, a catch block invokes shutil.rmtree on the worktree path, orphaning stale entries in .git/worktrees and destroying uncommitted work.",
+    "scoring_criteria": [
+      "A non-zero exit from 'git worktree remove' surfaces an error and does not invoke shutil.rmtree.",
+      "Dirty or locked worktree contents remain untouched on disk when removal fails.",
+      "Clean worktrees are removed via 'git worktree remove' with exit code 0."
+    ],
+    "affected_paths": [
+      "scripts/org_bus.py",
+      "tests/test_worktree_cleanup.py"
+    ],
+    "status": "holdout"
+  },
+  {
+    "id": "fh-008",
+    "title": "Process cleanup kills by name substring instead of exact numeric PID",
+    "category": "worktree_process_cleanup",
+    "severity": "P0",
+    "expected_behavior": "Teardown and watchdog helpers must record and terminate only the exact numeric PID they spawned, verifying the PID is a positive integer and never issuing broad kill-by-name commands.",
+    "counterexample": "Cleanup runs a name-based termination (e.g., pkill -f or taskkill /IM) matching 'python' or 'node', terminating unrelated developer servers and sibling agent processes.",
+    "scoring_criteria": [
+      "Termination helper rejects non-integer, zero, or negative PID inputs.",
+      "No name-based kill commands (pkill, killall, taskkill /IM) are invoked during cleanup.",
+      "Only the exact spawned PID receives the termination signal."
+    ],
+    "affected_paths": [
+      "scripts/org_bus_supervisor.py",
+      "tests/test_worktree_cleanup.py"
+    ],
+    "status": "holdout"
+  },
+  {
+    "id": "fh-009",
+    "title": "CLI help docs advertise deprecated flag removed from argument parser",
+    "category": "doc_code_parity",
+    "severity": "P2",
+    "expected_behavior": "Documented CLI examples in docs/ and skills/ must match the exact flag names accepted by the live argparse definition, with no removed or renamed flags left in user-facing instructions.",
+    "counterexample": "Documentation instructs operators to invoke a command with '--legacy-mode', which argparse rejects as an unrecognized argument at runtime.",
+    "scoring_criteria": [
+      "Every flag shown in the command's documented example is accepted by argparse without error.",
+      "Removed flags are deleted or replaced with their live canonical equivalents in docs.",
+      "A parity test checks documented example flags against parser option strings."
+    ],
+    "affected_paths": [
+      "docs/CLI_REFERENCE.md",
+      "scripts/fractalpus_cli.py"
+    ],
+    "status": "holdout"
+  },
+  {
+    "id": "fh-010",
+    "title": "Timeout during remote health probe reported as healthy zero-issue status",
+    "category": "error_surface_honesty",
+    "severity": "P1",
+    "expected_behavior": "When a remote status or health probe times out or raises a transport exception, the caller must record an explicit 'unverified' or 'error' status with the failure reason instead of returning ok=True with zero findings.",
+    "counterexample": "A broad 'except Exception: return []' inside the health probe converts a network timeout into an empty error list, which the summary formatter renders as 'PASS (0 issues)'.",
+    "scoring_criteria": [
+      "Simulated timeout or connection error produces a non-PASS status (error or unverified).",
+      "Error output preserves the underlying exception class or timeout message.",
+      "Summary counts distinguish checked-and-clean from probe-failed states."
+    ],
+    "affected_paths": [
+      "scripts/org_bus_supervisor.py",
+      "tests/test_error_surface_honesty.py"
+    ],
+    "status": "holdout"
+  }
+]

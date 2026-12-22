@@ -650,6 +650,7 @@ def main(argv: list[str] | None = None) -> int:
             "status": "completed",
             "json_out": str(grand_exp_abl_path),
             "ablate_discovery": args.ablate_discovery,
+            "ablation_mode": "executed_without_discovery",
             "capability_delta_diff": cap_diff,
             "failure_delta_diff": fail_diff,
             "gain_survived_removal": gain_survived_removal,

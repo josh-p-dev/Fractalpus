@@ -86,16 +86,6 @@ def _missing_result() -> dict[str, Any]:
     }
 
 
-def _ablated_result(task_id: str) -> dict[str, Any]:
-    return {
-        "score": 0.0,
-        "passed": False,
-        "latency_ms": 0.0,
-        "mode": "ablated",
-        "notes": f"ablated via --ablate-discovery {task_id}",
-    }
-
-
 def _error_result(latency_ms: float, note: str) -> dict[str, Any]:
     return {
         "score": 0.0,
@@ -497,7 +487,12 @@ def run_experiment(
         for task_id, module_path in TASK_SPECS:
             res_n = _run_task(task_id, gen_n_dir, work_n_dir, timeout_sec)
             if ablate_discovery == task_id:
-                res_n1 = _ablated_result(task_id)
+                target_module = gen_n1_dir / module_path
+                if target_module.exists():
+                    target_module.unlink()
+                res_n1 = dict(_run_task(task_id, gen_n1_dir, work_n1_dir, timeout_sec))
+                res_n1["mode"] = "ablated_executed"
+                res_n1["removed_module"] = module_path
             else:
                 res_n1 = _run_task(task_id, gen_n1_dir, work_n1_dir, timeout_sec)
             per_task_results.append(
@@ -508,6 +503,17 @@ def run_experiment(
                     "gen_n1": res_n1,
                 }
             )
+
+    executed_modes = {"executed", "ablated_executed"}
+    any_real_execution = any(
+        row["gen_n"].get("mode") in executed_modes
+        or row["gen_n1"].get("mode") in executed_modes
+        for row in per_task_results
+    )
+    if evidence_mode == "live" and not any_real_execution:
+        raise ValueError(
+            "Cannot claim evidence_mode='live' when no tasks actually executed"
+        )
 
     task_count = len(TASK_SPECS)
     gen_n_passed = sum(1 for row in per_task_results if row["gen_n"]["passed"])

@@ -223,6 +223,7 @@ def test_ablation_delta_reporting_when_ablation_hurts(tmp_path: Path) -> None:
     ckpt = json.loads((state_dir / "checkpoint.json").read_text(encoding="utf-8"))
     ablation = ckpt["stages"]["stage4_ablation_c"]
     assert ablation["gain_survived_removal"] is False
+    assert ablation["ablation_mode"] == "executed_without_discovery"
     assert abs(ablation["capability_delta_diff"] - 0.3) < 1e-6
     assert abs(ablation["failure_delta_diff"] - 0.3) < 1e-6
 
@@ -238,6 +239,7 @@ def test_honest_refusal_when_gain_survives_removal(tmp_path: Path) -> None:
     ckpt = json.loads((state_dir / "checkpoint.json").read_text(encoding="utf-8"))
     ablation = ckpt["stages"]["stage4_ablation_c"]
     assert ablation["gain_survived_removal"] is True
+    assert ablation["ablation_mode"] == "executed_without_discovery"
     assert data.get("refused_sentence")
     assert "REFUSED" in data["refused_sentence"]
 

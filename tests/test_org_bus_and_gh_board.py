@@ -1293,12 +1293,12 @@ def test_org_bus_l3_routing_and_hard_l4_reject(
     repo = tmp_path / "repo"
     _write_repo_config(repo, {"antigravity_project_id": "proj-l3"})
 
-    # Default L3 model routing (works even before Wave 6A updates fractalpus.config.json)
-    assert org_bus.DEFAULT_MODELS_BY_LEVEL["l3"] == "gemini-helium-low"
+    # Default L3 model routing (v2.14.0 canonical default)
+    assert org_bus.DEFAULT_MODELS_BY_LEVEL["l3"] == "gemini-helium-medium"
     for raw in ("L3", "l3", "3", "level3", "level-3", "level_3"):
         assert org_bus.normalize_bus_level(raw) == "l3"
-        assert org_bus.resolve_default_model(raw, cwd=repo) == "gemini-helium-low"
-    assert org_bus.route_model_for_role("L3", "builder", cwd=repo) == "gemini-helium-low"
+        assert org_bus.resolve_default_model(raw, cwd=repo) == "gemini-helium-medium"
+    assert org_bus.route_model_for_role("L3", "builder", cwd=repo) == "gemini-helium-medium"
 
     # Respects models.l3 config override and role_overrides
     custom_repo = tmp_path / "custom_repo"

@@ -1213,8 +1213,12 @@ def promote_winner(
     promotion_id: str | None = None,
     now_utc: str | None = None,
     current_wave: int | None = None,
+    holdout_receipt: Any = None,
+    holdout_pack_path: Path | str | None = None,
 ) -> PromotionArtifact:
     """Promote a winning :class:`MutationProposal` after a passing shadow trial."""
+    from fractalpus.holdout_gate import verify_holdout_receipt
+
     prop = validate_mutation_proposal(proposal)
     if trial_receipt.verdict != "promote":
         raise ValueError(f"cannot_promote_non_winning_trial: verdict={trial_receipt.verdict!r}")
@@ -1232,6 +1236,16 @@ def promote_winner(
         raise ValueError("missing_current_wave_for_wave_expiry")
     if prop.is_expired(now_utc=ts_utc, current_wave=current_wave):
         raise ValueError("cannot_promote_expired_proposal")
+
+    if not dry_run or holdout_receipt is not None:
+        verify_holdout_receipt(
+            holdout_receipt,
+            proposal_id=prop.proposal_id,
+            proposal_digest=prop.proposal_digest,
+            trial_digest=trial_receipt.trial_digest,
+            holdout_pack_path=holdout_pack_path,
+            require_binding=True,
+        )
     sdir = Path(state_dir)
     state = _load_active_rules_state(sdir)
     rules = state["rules"]

@@ -77,6 +77,12 @@ def _add_evolve_subparser(parser: argparse.ArgumentParser) -> None:
         help="Path to verified EvaluationReceipt JSON file required for live promotion.",
     )
     p_shadow.add_argument(
+        "--holdout-receipt",
+        type=str,
+        default=None,
+        help="Path to verified HoldoutGateReceipt JSON for live promotion.",
+    )
+    p_shadow.add_argument(
         "--current-wave",
         type=int,
         default=None,
@@ -369,11 +375,15 @@ def _handle_evolve(args: argparse.Namespace) -> int:
                         raise ValueError(
                             "Live promotion requires both --manifest-file and a verified --receipt."
                         )
+                    if not args.holdout_receipt:
+                        raise ValueError("Live promotion requires --holdout-receipt.")
+                    holdout_receipt = _load_json(args.holdout_receipt)
                     ee.promote_winner(
                         state_dir=args.state_dir,
                         proposal=proposal,
                         trial_receipt=result,
                         current_wave=current_wave,
+                        holdout_receipt=holdout_receipt,
                     )
                     action_taken = "promote"
                 elif verdict == "reject":

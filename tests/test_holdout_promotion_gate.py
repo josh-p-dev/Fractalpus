@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +19,7 @@ from fractalpus.holdout_gate import (
     evaluate_holdout_gate,
     load_holdout_pack_readonly,
     sanitize_tasks_for_candidate,
+    verify_holdout_receipt,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -176,3 +178,140 @@ def test_contradictory_astra_status_fails_closed() -> None:
     assert receipt.action == "auto_revert"
     assert receipt.astra_status == "fail"
     assert "pass1_astra_failed" in receipt.reasons
+
+
+def test_valid_bound_receipt_roundtrip_and_sha256_stability() -> None:
+    receipt = evaluate_holdout_gate(
+        baseline_score=0.70,
+        candidate_score=0.85,
+        astra_passed=True,
+        holdout_pack_path=HOLDOUT_PACK,
+        evaluated_utc="2026-12-22T00:00:00Z",
+        proposal_id="prop-1386",
+        proposal_digest="sha256:prop-digest-1386",
+        trial_digest="sha256:trial-digest-1386",
+    )
+
+    digest_1 = receipt.compute_receipt_sha256()
+    digest_2 = receipt.compute_receipt_sha256()
+    assert digest_1 == digest_2
+    assert receipt.receipt_sha256 == digest_1
+
+    roundtripped = HoldoutGateReceipt.from_dict(receipt.to_dict())
+    assert roundtripped == receipt
+    assert roundtripped.compute_receipt_sha256() == digest_1
+
+    verified = verify_holdout_receipt(
+        roundtripped,
+        proposal_id="prop-1386",
+        proposal_digest="sha256:prop-digest-1386",
+        trial_digest="sha256:trial-digest-1386",
+        holdout_pack_path=HOLDOUT_PACK,
+        require_binding=True,
+    )
+    assert verified == receipt
+
+
+def test_missing_receipt_fails_closed(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="missing_holdout_receipt"):
+        verify_holdout_receipt(None)
+
+    scientist = ExperimentScientist(state_dir=tmp_path / "state")
+    with patch("fractalpus.experiment_scientist.promote_winner") as mock_promote:
+        with pytest.raises(ValueError, match="missing_holdout_receipt"):
+            scientist.promote_winner(
+                proposal={"proposal_id": "prop-1386", "proposal_digest": "p-dig"},
+                trial_receipt={"trial_digest": "t-dig"},  # type: ignore[arg-type]
+                holdout_receipt=None,
+                dry_run=False,
+            )
+        mock_promote.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("override_kwargs", "expected_error"),
+    [
+        ({"proposal_id": "prop-other"}, "holdout_receipt_proposal_id_mismatch"),
+        ({"proposal_digest": "sha256:other-prop"}, "holdout_receipt_proposal_digest_mismatch"),
+        ({"trial_digest": "sha256:other-trial"}, "holdout_receipt_trial_digest_mismatch"),
+    ],
+)
+def test_mismatched_receipt_binding_fails_closed(
+    override_kwargs: dict[str, str],
+    expected_error: str,
+) -> None:
+    receipt = evaluate_holdout_gate(
+        baseline_score=0.70,
+        candidate_score=0.85,
+        astra_passed=True,
+        holdout_pack_path=HOLDOUT_PACK,
+        evaluated_utc="2026-12-22T00:00:00Z",
+        proposal_id="prop-1386",
+        proposal_digest="sha256:prop-digest-1386",
+        trial_digest="sha256:trial-digest-1386",
+    )
+
+    verify_kwargs = {
+        "proposal_id": "prop-1386",
+        "proposal_digest": "sha256:prop-digest-1386",
+        "trial_digest": "sha256:trial-digest-1386",
+        "holdout_pack_path": HOLDOUT_PACK,
+        "require_binding": True,
+    }
+    verify_kwargs.update(override_kwargs)
+
+    with pytest.raises(ValueError, match=expected_error):
+        verify_holdout_receipt(receipt, **verify_kwargs)
+
+
+def test_tampered_receipt_fails_closed() -> None:
+    receipt = evaluate_holdout_gate(
+        baseline_score=0.70,
+        candidate_score=0.85,
+        astra_passed=True,
+        holdout_pack_path=HOLDOUT_PACK,
+        evaluated_utc="2026-12-22T00:00:00Z",
+        proposal_id="prop-1386",
+        proposal_digest="sha256:prop-digest-1386",
+        trial_digest="sha256:trial-digest-1386",
+    )
+
+    tampered = replace(receipt, candidate_score=0.99)
+    assert tampered.receipt_sha256 == receipt.receipt_sha256
+    assert tampered.compute_receipt_sha256() != tampered.receipt_sha256
+
+    with pytest.raises(ValueError, match="holdout_receipt_tampered"):
+        verify_holdout_receipt(
+            tampered,
+            proposal_id="prop-1386",
+            proposal_digest="sha256:prop-digest-1386",
+            trial_digest="sha256:trial-digest-1386",
+            holdout_pack_path=HOLDOUT_PACK,
+        )
+
+
+def test_stale_pack_sha256_fails_closed(tmp_path: Path) -> None:
+    receipt = evaluate_holdout_gate(
+        baseline_score=0.70,
+        candidate_score=0.85,
+        astra_passed=True,
+        holdout_pack_path=HOLDOUT_PACK,
+        evaluated_utc="2026-12-22T00:00:00Z",
+        proposal_id="prop-1386",
+        proposal_digest="sha256:prop-digest-1386",
+        trial_digest="sha256:trial-digest-1386",
+    )
+
+    modified_pack = tmp_path / "modified_holdout_pack.json"
+    tasks = json.loads(HOLDOUT_PACK.read_text(encoding="utf-8"))
+    tasks.append({"id": "tampered-task", "title": "Added after signing"})
+    modified_pack.write_text(json.dumps(tasks), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="holdout_receipt_stale_pack_sha256"):
+        verify_holdout_receipt(
+            receipt,
+            proposal_id="prop-1386",
+            proposal_digest="sha256:prop-digest-1386",
+            trial_digest="sha256:trial-digest-1386",
+            holdout_pack_path=modified_pack,
+        )

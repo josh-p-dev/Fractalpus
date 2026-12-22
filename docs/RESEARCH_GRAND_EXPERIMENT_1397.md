@@ -4,7 +4,7 @@
 - **Branch:** `research/grand-experiment-1397`
 - **Compared Snapshots:** Gen N `v2.12.0` (`962a6a21579344ffadfbb1e5b2bf9099266b3387`) vs. Gen N+1 `HEAD` (`b7c7446aa5f949d5d7bc270247109f01e8e3a4e6`)
 - **Harness Commit:** `cde01885e6a109844264b4368b938bc127a41e6d` (`PYTHONPATH="" pytest tests/test_grand_experiment_1397.py` -> `5 passed`)
-- **Results Artifact:** `C:\Users\filiu\.gemini\antigravity\brain\f73e0a2e-d40a-4366-a474-bb0af88c0222\scratch\grand_exp_results.json` (`schema_version: "1.0"`)
+- **Results Artifact:** `<artifact-dir>/scratch/grand_exp_results.json` (`schema_version: "1.0"`)
 - **Report Author:** `grand_exp_report_l3` (Mode A L3, delegated Wave II inspection to `research` subagent `7401f244-2bab-4605-96cd-d2202de43571`)
 - **Updated:** `2026-12-22T03:28:00Z`
 
@@ -87,7 +87,7 @@ To discriminate cleanly between **structural capability expansion** and **regres
 
 ### Dead End 2: Assuming `#1397` Runner Scripts Existed on the Report Worktree Before Harness Commit
 - **Failure Signature:** Earlier drafts / briefs assuming `scripts/grand_experiment_1397.py` and `tests/test_grand_experiment_1397.py` were already present on `research/grand-experiment-1397` at `b7c7446`.
-- **Boundary Conditions:** Worktree `D:\Fractalpus-ops\worktrees\council-grand-exp-1397` checked out at `b7c7446` prior to integrating harness commit `cde01885e6a109844264b4368b938bc127a41e6d`.
+- **Boundary Conditions:** Isolated worktree checked out at `b7c7446` prior to integrating harness commit `cde01885e6a109844264b4368b938bc127a41e6d`.
 - **Falsifying Receipt:** Initial `Test-Path "scripts\grand_experiment_1397.py"` and `Test-Path "tests\test_grand_experiment_1397.py"` returned `False` at `b7c7446` (`2026-12-22T03:25:06Z`).
 - **`valid_from`:** `2026-12-22T03:25:06Z` | **`superseded_by`:** `cde01885e6a109844264b4368b938bc127a41e6d` (harness committed by `grand_exp_harness_l2`).
 

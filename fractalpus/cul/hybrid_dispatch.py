@@ -57,6 +57,7 @@ __all__ = [
     "cdp_semantic_click_and_verify",
     "discover_cdp_targets",
     "get_foreground_window",
+    "get_window_pid",
     "load_fixture_dispatcher",
     "parse_target",
 ]
@@ -68,6 +69,18 @@ def get_foreground_window() -> int | None:
         return None
     try:
         return int(ctypes.windll.user32.GetForegroundWindow())
+    except Exception:
+        return None
+
+
+def get_window_pid(hwnd: int | None) -> int | None:
+    """Return the owning process ID for *hwnd* on Windows, else ``None``."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        pid = ctypes.c_ulong(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(ctypes.c_void_p(int(hwnd)), ctypes.byref(pid))
+        return int(pid.value) if pid.value else None
     except Exception:
         return None
 
@@ -575,6 +588,7 @@ async def _cdp_semantic_click_and_verify_async(
     kill_switch: Callable[[], bool] | None = None,
     allowlist: TargetAllowlist | None = None,
     connect_timeout: float = 10.0,
+    owned_pids: set[int] | list[int] | tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """Attach to *target_id* over flattened CDP, click a semantic control, and verify state change."""
     role, name = parse_target(target)
@@ -587,10 +601,12 @@ async def _cdp_semantic_click_and_verify_async(
     result: dict[str, Any] = {
         "ok": False,
         "focus_theft_events": 0,
+        "external_focus_change_events": 0,
         "focus_theft_verified": False,
         "state_changed": False,
         "before_hwnd": None,
         "after_hwnd": None,
+        "after_hwnd_pid": None,
         "matched_count": 0,
         "target": target or (selector or ""),
         "details": {},
@@ -775,9 +791,23 @@ async def _cdp_semantic_click_and_verify_async(
         after_hwnd = get_foreground_window()
         result["after_hwnd"] = after_hwnd
         focus_theft_verified = before_hwnd is not None and after_hwnd is not None
-        focus_theft_events = 1 if (focus_theft_verified and before_hwnd != after_hwnd) else 0
+        focus_theft_events = 0
+        external_focus_change_events = 0
+        after_hwnd_pid: int | None = None
+        if focus_theft_verified and before_hwnd != after_hwnd:
+            after_hwnd_pid = get_window_pid(after_hwnd)
+            if owned_pids is not None:
+                owned_set = {int(p) for p in owned_pids}
+                if after_hwnd_pid in owned_set:
+                    focus_theft_events = 1
+                else:
+                    external_focus_change_events = 1
+            else:
+                focus_theft_events = 1
+        result["after_hwnd_pid"] = after_hwnd_pid
         result["focus_theft_verified"] = focus_theft_verified
         result["focus_theft_events"] = focus_theft_events
+        result["external_focus_change_events"] = external_focus_change_events
         result["state_changed"] = state_changed
         result["details"] = {
             "resolve": resolve_val,
@@ -819,6 +849,7 @@ def cdp_semantic_click_and_verify(
     kill_switch: Callable[[], bool] | None = None,
     allowlist: TargetAllowlist | None = None,
     connect_timeout: float = 10.0,
+    owned_pids: set[int] | list[int] | tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """Synchronous wrapper for :func:`_cdp_semantic_click_and_verify_async`."""
     return asyncio.run(
@@ -834,5 +865,6 @@ def cdp_semantic_click_and_verify(
             kill_switch=kill_switch,
             allowlist=allowlist,
             connect_timeout=connect_timeout,
+            owned_pids=owned_pids,
         )
     )

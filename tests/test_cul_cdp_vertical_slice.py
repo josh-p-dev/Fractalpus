@@ -112,6 +112,7 @@ class TestCdpSemanticClickAndVerify:
                 verify_selector="#status",
                 expect_active_class="active",
                 settle_timeout=3.0,
+                owned_pids={browser.pid},
             )
         finally:
             browser.close()
@@ -195,3 +196,82 @@ class TestCdpSemanticClickAndVerify:
         assert res["ok"] is False
         assert res["matched_count"] == 0
         assert "not found" in str(res.get("error") or "").lower()
+
+    def test_break_detect_repair_recover_drill(self) -> None:
+        """Step 6: deliberate breakage -> FAIL -> repair -> PASS recovery."""
+        broken_html = b"""<!doctype html>
+<html><head><meta charset="utf-8"><title>Drill</title></head>
+<body>
+  <nav style="display:none"><button class="tab" data-tab="radar" type="button">Merge Radar</button></nav>
+  <div id="tab-radar" class="tab-pane"></div>
+</body></html>"""
+        repaired_html = b"""<!doctype html>
+<html><head><meta charset="utf-8"><title>Drill</title></head>
+<body>
+  <nav><button class="tab" data-tab="radar" type="button">Merge Radar</button></nav>
+  <div id="tab-radar" class="tab-pane"></div>
+  <script>
+    document.querySelector('[data-tab="radar"]').addEventListener("click", () => {
+      document.getElementById("tab-radar").classList.add("active");
+    });
+  </script>
+</body></html>"""
+        state = {"html": broken_html}
+
+        class _DrillHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = state["html"]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), _DrillHandler)
+        port = int(srv.server_address[1])
+        origin = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        browser = OwnedBrowser(headless=True, startup_timeout=15.0)
+        try:
+            # 1. Broken state -> FAIL
+            t1 = browser.new_target(f"{origin}/")
+            time.sleep(0.25)
+            r_broken = cdp_semantic_click_and_verify(
+                browser_ws_url=browser.browser_ws_url,
+                target_id=str(t1["id"]),
+                origin=origin,
+                target="button:Merge Radar",
+                verify_selector="#tab-radar",
+                expect_active_class="active",
+                settle_timeout=1.0,
+                owned_pids={browser.pid},
+            )
+            assert r_broken["ok"] is False
+            assert "hidden" in str(r_broken.get("error") or "").lower()
+
+            # 2. Repaired state -> PASS
+            state["html"] = repaired_html
+            t2 = browser.new_target(f"{origin}/")
+            time.sleep(0.25)
+            r_fixed = cdp_semantic_click_and_verify(
+                browser_ws_url=browser.browser_ws_url,
+                target_id=str(t2["id"]),
+                origin=origin,
+                target="button:Merge Radar",
+                verify_selector="#tab-radar",
+                expect_active_class="active",
+                settle_timeout=2.0,
+                owned_pids={browser.pid},
+            )
+            assert r_fixed["ok"] is True, r_fixed
+            assert r_fixed["state_changed"] is True
+            assert r_fixed["focus_theft_events"] == 0
+        finally:
+            browser.close()
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2.0)

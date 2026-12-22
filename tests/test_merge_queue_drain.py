@@ -41,20 +41,22 @@ def _pr_view_payload(
     is_draft: bool = False,
     mergeable: str = "MERGEABLE",
     merge_state_status: str = "CLEAN",
+    head_ref_oid: str | None = "abcdef0123456789",
     merge_commit: dict | None = None,
     checks: list[dict] | None = None,
 ) -> str:
-    return json.dumps(
-        {
-            "number": number,
-            "state": state,
-            "isDraft": is_draft,
-            "mergeable": mergeable,
-            "mergeStateStatus": merge_state_status,
-            "mergeCommit": merge_commit,
-            "statusCheckRollup": checks if checks is not None else [],
-        }
-    )
+    payload: dict = {
+        "number": number,
+        "state": state,
+        "isDraft": is_draft,
+        "mergeable": mergeable,
+        "mergeStateStatus": merge_state_status,
+        "mergeCommit": merge_commit,
+        "statusCheckRollup": checks if checks is not None else [],
+    }
+    if head_ref_oid is not None:
+        payload["headRefOid"] = head_ref_oid
+    return json.dumps(payload)
 
 
 class TestParsePrList(unittest.TestCase):
@@ -98,7 +100,14 @@ class TestDrainPrs(unittest.TestCase):
                             ],
                         )
                     )
-                return _proc(json.dumps({"mergeCommit": {"oid": "deadbeef12345678"}}))
+                return _proc(
+                    json.dumps(
+                        {
+                            "state": "MERGED",
+                            "mergeCommit": {"oid": "deadbeef12345678"},
+                        }
+                    )
+                )
             if "merge" in cmd:
                 return _proc("Merged PR #101\n")
             raise AssertionError(f"Unexpected command: {cmd}")
@@ -113,6 +122,8 @@ class TestDrainPrs(unittest.TestCase):
         self.assertEqual(len(merge_calls), 1)
         self.assertIn("101", merge_calls[0])
         self.assertIn("--squash", merge_calls[0])
+        self.assertIn("--match-head-commit", merge_calls[0])
+        self.assertIn("abcdef0123456789", merge_calls[0])
 
     def test_already_merged(self):
         calls: list[list[str]] = []
@@ -191,6 +202,8 @@ class TestDrainPrs(unittest.TestCase):
         self.assertIn("104", merge_calls[0])
         self.assertIn("--auto", merge_calls[0])
         self.assertIn("--squash", merge_calls[0])
+        self.assertIn("--match-head-commit", merge_calls[0])
+        self.assertIn("abcdef0123456789", merge_calls[0])
 
     def test_failed_never_merges_even_with_auto_merge(self):
         calls: list[list[str]] = []
@@ -291,6 +304,59 @@ class TestDrainPrs(unittest.TestCase):
         self.assertEqual(item["action"], "dry_run_merge")
         self.assertTrue(item["dry_run"])
         self.assertEqual([c for c in calls if "merge" in c], [])
+
+    def test_missing_head_ref_oid_is_blocked(self):
+        calls: list[list[str]] = []
+
+        def runner(cmd, **_kwargs):
+            calls.append(list(cmd))
+            return _proc(
+                _pr_view_payload(
+                    302,
+                    head_ref_oid=None,
+                    checks=[
+                        {
+                            "name": "ci/test",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                        }
+                    ],
+                )
+            )
+
+        result = self.mod.drain_prs([302], runner=runner)
+        self.assertEqual(result["counts"]["BLOCKED"], 1)
+        self.assertEqual(result["prs"][0]["category"], "BLOCKED")
+        self.assertEqual([c for c in calls if "merge" in c], [])
+
+    def test_follow_up_view_open_is_in_progress(self):
+        calls: list[list[str]] = []
+
+        def runner(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if "view" in cmd:
+                if len([c for c in calls if "view" in c]) == 1:
+                    return _proc(
+                        _pr_view_payload(
+                            303,
+                            checks=[
+                                {
+                                    "name": "ci/test",
+                                    "status": "COMPLETED",
+                                    "conclusion": "SUCCESS",
+                                }
+                            ],
+                        )
+                    )
+                return _proc(json.dumps({"state": "OPEN", "mergeCommit": None}))
+            if "merge" in cmd:
+                return _proc("Queued for merge\n")
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        result = self.mod.drain_prs([303], runner=runner)
+        self.assertEqual(result["counts"]["IN_PROGRESS"], 1)
+        self.assertEqual(result["counts"]["MERGED"], 0)
+        self.assertEqual(result["prs"][0]["category"], "IN_PROGRESS")
 
 
 class TestMainCli(unittest.TestCase):

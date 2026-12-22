@@ -229,7 +229,27 @@ def drain_prs(
                 if dry_run:
                     rec["action"] = "dry_run_auto_merge"
                 else:
-                    am_cmd = ["gh", "pr", "merge", str(pr), "--auto", "--squash", *repo_flags]
+                    if not head_sha:
+                        rec = {
+                            "pr": pr,
+                            "category": "BLOCKED",
+                            "reason": "missing headRefOid",
+                            "head_sha": head_sha,
+                        }
+                        buckets["BLOCKED"].append(rec)
+                        pr_records.append(rec)
+                        continue
+                    am_cmd = [
+                        "gh",
+                        "pr",
+                        "merge",
+                        str(pr),
+                        "--auto",
+                        "--squash",
+                        "--match-head-commit",
+                        str(head_sha),
+                        *repo_flags,
+                    ]
                     am_proc = run(am_cmd, capture_output=True, text=True, check=False)
                     if am_proc.returncode == 0:
                         rec["auto_merge_enabled"] = True
@@ -268,7 +288,22 @@ def drain_prs(
             pr_records.append(rec)
             continue
 
-        merge_cmd = ["gh", "pr", "merge", str(pr), "--squash", *repo_flags]
+        if not head_sha:
+            rec = {"pr": pr, "category": "BLOCKED", "reason": "missing headRefOid", "head_sha": head_sha}
+            buckets["BLOCKED"].append(rec)
+            pr_records.append(rec)
+            continue
+
+        merge_cmd = [
+            "gh",
+            "pr",
+            "merge",
+            str(pr),
+            "--squash",
+            "--match-head-commit",
+            str(head_sha),
+            *repo_flags,
+        ]
         merge_proc = run(merge_cmd, capture_output=True, text=True, check=False)
         if merge_proc.returncode != 0:
             reason = (
@@ -279,10 +314,11 @@ def drain_prs(
             pr_records.append(rec)
             continue
 
-        # Best-effort fetch of mergeCommit OID.
+        # Confirm the PR actually merged and fetch mergeCommit OID.
+        post_state = "UNKNOWN"
         merge_sha: str | None = None
         sha_proc = run(
-            ["gh", "pr", "view", str(pr), *repo_flags, "--json", "mergeCommit"],
+            ["gh", "pr", "view", str(pr), *repo_flags, "--json", "state,mergeCommit"],
             capture_output=True,
             text=True,
             check=False,
@@ -290,19 +326,32 @@ def drain_prs(
         if sha_proc.returncode == 0:
             try:
                 sha_data = json.loads(sha_proc.stdout or "")
+                post_state = str(sha_data.get("state") or "UNKNOWN").upper()
                 merge_sha = _extract_merge_sha(sha_data)
             except json.JSONDecodeError:
+                post_state = "UNKNOWN"
                 merge_sha = None
 
-        rec = {
-            "pr": pr,
-            "category": "MERGED",
-            "action": "merged",
-            "merge_sha": merge_sha,
-            "head_sha": head_sha,
-        }
-        buckets["MERGED"].append(rec)
-        pr_records.append(rec)
+        if post_state == "MERGED":
+            rec = {
+                "pr": pr,
+                "category": "MERGED",
+                "action": "merged",
+                "merge_sha": merge_sha,
+                "head_sha": head_sha,
+            }
+            buckets["MERGED"].append(rec)
+            pr_records.append(rec)
+        else:
+            rec = {
+                "pr": pr,
+                "category": "IN_PROGRESS",
+                "reason": f"merge command succeeded but state={post_state}",
+                "merge_sha": merge_sha,
+                "head_sha": head_sha,
+            }
+            buckets["IN_PROGRESS"].append(rec)
+            pr_records.append(rec)
 
     counts = {k: len(v) for k, v in buckets.items()}
     return {

@@ -98,7 +98,7 @@ class TestCdpSemanticClickAndVerify:
         browser = OwnedBrowser(headless=True, startup_timeout=15.0)
         target = browser.new_target(srv.url)
         target_id = str(target["id"])
-        time.sleep(0.3)
+        time.sleep(0.8)
         return srv, browser, target_id
 
     def test_connected_button_clicks_and_verifies_state_change(self) -> None:
@@ -239,7 +239,7 @@ class TestCdpSemanticClickAndVerify:
         try:
             # 1. Broken state -> FAIL
             t1 = browser.new_target(f"{origin}/")
-            time.sleep(0.25)
+            time.sleep(0.6)
             r_broken = cdp_semantic_click_and_verify(
                 browser_ws_url=browser.browser_ws_url,
                 target_id=str(t1["id"]),
@@ -256,7 +256,7 @@ class TestCdpSemanticClickAndVerify:
             # 2. Repaired state -> PASS
             state["html"] = repaired_html
             t2 = browser.new_target(f"{origin}/")
-            time.sleep(0.25)
+            time.sleep(0.6)
             r_fixed = cdp_semantic_click_and_verify(
                 browser_ws_url=browser.browser_ws_url,
                 target_id=str(t2["id"]),

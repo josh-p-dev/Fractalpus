@@ -790,20 +790,34 @@ async def _cdp_semantic_click_and_verify_async(
 
         after_hwnd = get_foreground_window()
         result["after_hwnd"] = after_hwnd
-        focus_theft_verified = before_hwnd is not None and after_hwnd is not None
+        valid_hwnds = (
+            before_hwnd is not None
+            and after_hwnd is not None
+            and before_hwnd != 0
+            and after_hwnd != 0
+        )
+        focus_theft_verified = False
         focus_theft_events = 0
         external_focus_change_events = 0
         after_hwnd_pid: int | None = None
-        if focus_theft_verified and before_hwnd != after_hwnd:
-            after_hwnd_pid = get_window_pid(after_hwnd)
-            if owned_pids is not None:
-                owned_set = {int(p) for p in owned_pids}
-                if after_hwnd_pid in owned_set:
-                    focus_theft_events = 1
-                else:
-                    external_focus_change_events = 1
+        if valid_hwnds:
+            if before_hwnd == after_hwnd:
+                focus_theft_verified = True
             else:
-                focus_theft_events = 1
+                after_hwnd_pid = get_window_pid(after_hwnd)
+                if after_hwnd_pid is None:
+                    # Unresolved ownership cannot exonerate the browser.
+                    focus_theft_verified = False
+                elif owned_pids is not None:
+                    focus_theft_verified = True
+                    owned_set = {int(p) for p in owned_pids}
+                    if after_hwnd_pid in owned_set:
+                        focus_theft_events = 1
+                    else:
+                        external_focus_change_events = 1
+                else:
+                    focus_theft_verified = True
+                    focus_theft_events = 1
         result["after_hwnd_pid"] = after_hwnd_pid
         result["focus_theft_verified"] = focus_theft_verified
         result["focus_theft_events"] = focus_theft_events

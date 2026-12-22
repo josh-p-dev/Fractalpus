@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -440,6 +441,11 @@ class OwnedBrowser:
             "--no-default-browser-check",
             "--disable-gpu",
             "--disable-extensions",
+            *(
+                ("--no-sandbox", "--disable-dev-shm-usage")
+                if sys.platform.startswith("linux")
+                else ()
+            ),
             "--headless=new" if self._headless else "--window-position=-32000,-32000",
             *self._extra_args,
             "about:blank",
@@ -508,6 +514,7 @@ class OwnedBrowser:
             return
         self._closed = True
         proc = self._proc
+        errors: list[str] = []
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -516,16 +523,20 @@ class OwnedBrowser:
                 try:
                     proc.kill()
                     proc.wait(timeout=3.0)
-                except Exception:
-                    pass
-            except Exception:
-                pass
+                except Exception as exc:
+                    errors.append(f"kill failed: {exc}")
+            except Exception as exc:
+                errors.append(f"terminate failed: {exc}")
+        if proc is not None and proc.poll() is None:
+            errors.append(f"owned browser PID {self.pid} still running after close")
         if proc is not None and proc.stderr is not None:
             try:
                 proc.stderr.close()
             except Exception:
                 pass
         shutil.rmtree(self.user_data_dir, ignore_errors=True)
+        if errors:
+            raise BridgeError("; ".join(errors))
 
     def __enter__(self) -> OwnedBrowser:
         return self
@@ -537,10 +548,18 @@ class OwnedBrowser:
 class WebSocketCDPTransport:
     """Async WebSocket transport implementing :class:`CDPTransport`."""
 
-    def __init__(self, ws_url: str, *, connect_timeout: float = 10.0) -> None:
+    def __init__(
+        self,
+        ws_url: str,
+        *,
+        connect_timeout: float = 10.0,
+        command_timeout: float = 10.0,
+    ) -> None:
         self.ws_url = ws_url
         self._connect_timeout = connect_timeout
+        self._command_timeout = command_timeout
         self._ws: Any = None
+        self._send_lock = asyncio.Lock()
 
     async def connect(self) -> None:
         """Establish the underlying WebSocket connection."""
@@ -573,12 +592,16 @@ class WebSocketCDPTransport:
             await self.connect()
         assert self._ws is not None
         target_id = payload.get("id")
-        await self._ws.send(json.dumps(payload))
-        while True:
-            raw = await self._ws.recv()
-            msg = json.loads(raw)
-            if isinstance(msg, dict) and msg.get("id") == target_id:
-                return msg
+        async with self._send_lock:
+            async def _round_trip() -> dict[str, Any]:
+                await self._ws.send(json.dumps(payload))
+                while True:
+                    raw = await self._ws.recv()
+                    msg = json.loads(raw)
+                    if isinstance(msg, dict) and msg.get("id") == target_id:
+                        return msg
+
+            return await asyncio.wait_for(_round_trip(), timeout=self._command_timeout)
 
     async def __aenter__(self) -> WebSocketCDPTransport:
         await self.connect()

@@ -6301,6 +6301,8 @@ def cmd_cul_verify_cockpit(args: argparse.Namespace) -> int:
         }
 
         # Step 2 & 3: Real semantic click on Merge Radar tab & rendered DOM transition.
+        owned_pids = {int(browser.pid)} if browser.pid else set()
+        owned_pids.add(int(os.getpid()))
         click_res = cdp_semantic_click_and_verify(
             browser_ws_url=browser.browser_ws_url,
             target_id=target_id,
@@ -6311,6 +6313,7 @@ def cmd_cul_verify_cockpit(args: argparse.Namespace) -> int:
             settle_timeout=min(5.0, timeout),
             allowlist=TargetAllowlist(allowed_origins=[origin]),
             connect_timeout=timeout,
+            owned_pids=owned_pids,
         )
         receipt["focus_theft_events"] = int(click_res.get("focus_theft_events", 0))
         receipt["focus_theft_verified"] = bool(click_res.get("focus_theft_verified", False))
@@ -6323,9 +6326,13 @@ def cmd_cul_verify_cockpit(args: argparse.Namespace) -> int:
             "error": click_res.get("error"),
         }
 
-        # Inspect #radar-source and #radar-body rows over CDP.
+        # Inspect #radar-source and #radar-body rows over CDP (poll briefly for async fetch).
         async def _read_radar_dom() -> dict[str, Any]:
-            transport = WebSocketCDPTransport(browser.browser_ws_url, connect_timeout=timeout)
+            transport = WebSocketCDPTransport(
+                browser.browser_ws_url,
+                connect_timeout=timeout,
+                command_timeout=min(5.0, timeout),
+            )
             await transport.connect()
             try:
                 att = await transport.send(
@@ -6336,24 +6343,34 @@ def cmd_cul_verify_cockpit(args: argparse.Namespace) -> int:
                     }
                 )
                 sid = str((att.get("result") or {}).get("sessionId") or "")
-                ev = await transport.send(
-                    {
-                        "id": 910002,
-                        "sessionId": sid,
-                        "method": "Runtime.evaluate",
-                        "params": {
-                            "expression": (
-                                "(() => ({"
-                                "active: Boolean(document.querySelector('#tab-radar.tab-pane.active')),"
-                                "source: (document.querySelector('#radar-source')?.textContent || '').trim(),"
-                                "row_count: document.querySelectorAll('#radar-body tr').length"
-                                "}))()"
-                            ),
-                            "returnByValue": True,
-                        },
-                    }
-                )
-                return dict(((ev.get("result") or {}).get("result") or {}).get("value") or {})
+                deadline = time.monotonic() + min(3.0, timeout)
+                val: dict[str, Any] = {}
+                while True:
+                    ev = await transport.send(
+                        {
+                            "id": 910002,
+                            "sessionId": sid,
+                            "method": "Runtime.evaluate",
+                            "params": {
+                                "expression": (
+                                    "(() => ({"
+                                    "active: Boolean(document.querySelector('#tab-radar.tab-pane.active')),"
+                                    "source: (document.querySelector('#radar-source')?.textContent || '').trim(),"
+                                    "row_count: document.querySelectorAll('#radar-body tr').length"
+                                    "}))()"
+                                ),
+                                "returnByValue": True,
+                            },
+                        }
+                    )
+                    val = dict(((ev.get("result") or {}).get("result") or {}).get("value") or {})
+                    src = str(val.get("source") or "")
+                    if src and src != "source: --":
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    await asyncio.sleep(0.1)
+                return val
             finally:
                 await transport.close()
 
@@ -6412,10 +6429,17 @@ def cmd_cul_verify_cockpit(args: argparse.Namespace) -> int:
                 teardown_errors.append(f"cockpit_loop.stop: {exc}")
         if cockpit_thread is not None:
             cockpit_thread.join(timeout=5.0)
+            if cockpit_thread.is_alive():
+                teardown_errors.append("cockpit_thread still alive after join timeout")
+        teardown_ok = len(teardown_errors) == 0
         receipt["steps"]["5_teardown"] = {
-            "ok": len(teardown_errors) == 0,
+            "ok": teardown_ok,
             "errors": teardown_errors,
         }
+        if not teardown_ok:
+            receipt["ok"] = False
+            if not receipt["error"]:
+                receipt["error"] = f"teardown failed: {'; '.join(teardown_errors)}"
 
     # Step 6: Print structured JSON receipt.
     if as_json:

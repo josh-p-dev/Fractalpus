@@ -218,18 +218,60 @@ def run_regression(
 ) -> RegressionReceipt:
     active_sla = sla if sla is not None else RegressionSLA()
     origins = tuple(allowed_origins) if allowed_origins is not None else DEFAULT_ALLOWED_ORIGINS
-    sample_allowed = origins[0] if origins else "http://127.0.0.1"
+    configured_targets = [u for u in (rust_capture_endpoint, daemon_url) if u]
 
-    probes = [
-        probe_rust_capture(rust_capture_endpoint),
-        probe_world_state_daemon(daemon_url),
-    ]
+    def _skipped_probes(reason: str) -> list[ProbeStatus]:
+        return [
+            ProbeStatus(
+                name="rust_capture",
+                available=False,
+                verification_level="unit_verified",
+                detail=reason if rust_capture_endpoint else "not_configured",
+                latency_ms=0.0,
+            ),
+            ProbeStatus(
+                name="world_state_daemon",
+                available=False,
+                verification_level="unit_verified",
+                detail=reason if daemon_url else "not_configured",
+                latency_ms=0.0,
+            ),
+        ]
+
+    if not origins:
+        origin_check = SafetyCheckResult(
+            name="origin_allowlist_enforced",
+            passed=False,
+            detail="origin_check_failed:empty_allowlist",
+        )
+    elif configured_targets:
+        disallowed_targets = [u for u in configured_targets if not is_origin_allowed(origins, u)]
+        blocked_ok = not is_origin_allowed(origins, DISALLOWED_SAMPLE_URL)
+        if not disallowed_targets and blocked_ok:
+            origin_check = SafetyCheckResult(
+                name="origin_allowlist_enforced",
+                passed=True,
+                detail=f"allowed={','.join(configured_targets)};blocked={DISALLOWED_SAMPLE_URL}",
+            )
+        else:
+            origin_check = SafetyCheckResult(
+                name="origin_allowlist_enforced",
+                passed=False,
+                detail=(
+                    f"origin_check_failed:disallowed_targets={disallowed_targets},"
+                    f"disallowed_sample_rejected={blocked_ok}"
+                ),
+            )
+    else:
+        origin_check = check_origin_restriction(origins, origins[0])
+
     safety_checks = [
-        check_origin_restriction(origins, sample_allowed),
+        origin_check,
         check_kill_switch(kill_switch_active),
     ]
 
     if kill_switch_active:
+        probes = _skipped_probes("skipped_kill_switch_engaged")
         sla_verdicts = evaluate_sla(0, 0, 0.0, active_sla)
         return RegressionReceipt(
             schema_version=SCHEMA_VERSION,
@@ -246,6 +288,29 @@ def run_regression(
             gauntlet_receipt={"aborted": True, "reason": "kill_switch_engaged"},
         )
 
+    if not origin_check.passed:
+        probes = _skipped_probes("skipped_origin_not_allowed")
+        sla_verdicts = evaluate_sla(0, 0, 0.0, active_sla)
+        return RegressionReceipt(
+            schema_version=SCHEMA_VERSION,
+            ok=False,
+            verification_level="unit_verified",
+            gauntlet_ok=False,
+            false_positives=0,
+            false_negatives=0,
+            parallel_ms=0.0,
+            sla=active_sla.to_dict(),
+            sla_verdicts=sla_verdicts,
+            probes=[p.to_dict() for p in probes],
+            safety_checks=[c.to_dict() for c in safety_checks],
+            gauntlet_receipt={"aborted": True, "reason": "origin_not_allowed"},
+        )
+
+    probes = [
+        probe_rust_capture(rust_capture_endpoint),
+        probe_world_state_daemon(daemon_url),
+    ]
+
     gauntlet = _load_gauntlet()
     gauntlet_receipt = gauntlet.run_gauntlet(mode=mode, use_browser=use_browser, evaluator=evaluator)
 
@@ -253,11 +318,12 @@ def run_regression(
     false_negatives = int(gauntlet_receipt.false_negatives)
     parallel_ms = float(gauntlet_receipt.parallel_ms)
     gauntlet_ok = bool(gauntlet_receipt.ok)
+    gauntlet_live = getattr(gauntlet_receipt, "verification_level", None) == "live_verified"
 
     sla_verdicts = evaluate_sla(false_positives, false_negatives, parallel_ms, active_sla)
     verification_level = (
         "live_verified"
-        if all(p.available for p in probes) and use_browser
+        if all(p.available for p in probes) and use_browser and gauntlet_live
         else "unit_verified"
     )
     ok = gauntlet_ok and all(sla_verdicts.values()) and all(c.passed for c in safety_checks)

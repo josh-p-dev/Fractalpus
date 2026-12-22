@@ -152,3 +152,27 @@ def test_readonly_integrity_and_sanitize_tasks() -> None:
         assert FORBIDDEN_LEAK_FIELDS.isdisjoint(item.keys())
         assert "id" in item
         assert "title" in item
+
+
+def test_non_finite_scores_and_tolerance_rejected() -> None:
+    with pytest.raises(ValueError, match="candidate_score must be finite"):
+        evaluate_holdout_gate(0.8, float("nan"), astra_passed=True, holdout_pack_path=HOLDOUT_PACK)
+    with pytest.raises(ValueError, match="baseline_score must be finite"):
+        evaluate_holdout_gate(float("inf"), 0.8, astra_passed=True, holdout_pack_path=HOLDOUT_PACK)
+    with pytest.raises(ValueError, match="tolerance must be finite and non-negative"):
+        evaluate_holdout_gate(0.8, 0.1, astra_passed=True, tolerance=float("nan"), holdout_pack_path=HOLDOUT_PACK)
+
+
+def test_contradictory_astra_status_fails_closed() -> None:
+    receipt = evaluate_holdout_gate(
+        0.8,
+        0.9,
+        astra_passed=True,
+        astra_status="fail",
+        holdout_pack_path=HOLDOUT_PACK,
+        evaluated_utc="2026-12-22T00:00:00Z",
+    )
+    assert receipt.allowed is False
+    assert receipt.action == "auto_revert"
+    assert receipt.astra_status == "fail"
+    assert "pass1_astra_failed" in receipt.reasons

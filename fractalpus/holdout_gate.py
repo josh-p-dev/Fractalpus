@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -117,8 +118,16 @@ def evaluate_holdout_gate(
     """Evaluate a candidate promotion against the read-only holdout pack and Pass-1 Astra."""
     if action_on_fail not in {"auto_revert", "blocked"}:
         raise ValueError(f"action_on_fail must be 'auto_revert' or 'blocked', got {action_on_fail!r}")
-    if tolerance < 0.0:
-        raise ValueError(f"tolerance must be non-negative, got {tolerance!r}")
+
+    base_val = float(baseline_score)
+    cand_val = float(candidate_score)
+    tol_val = float(tolerance)
+    if not math.isfinite(base_val):
+        raise ValueError(f"baseline_score must be finite, got {baseline_score!r}")
+    if not math.isfinite(cand_val):
+        raise ValueError(f"candidate_score must be finite, got {candidate_score!r}")
+    if not math.isfinite(tol_val) or tol_val < 0.0:
+        raise ValueError(f"tolerance must be finite and non-negative, got {tolerance!r}")
 
     path = Path(holdout_pack_path)
     _, actual_sha256 = load_holdout_pack_readonly(path)
@@ -127,15 +136,17 @@ def evaluate_holdout_gate(
     if expected_holdout_sha256 is not None and actual_sha256 != expected_holdout_sha256:
         reasons.append("holdout_sha256_mismatch")
 
-    base_val = float(baseline_score)
-    cand_val = float(candidate_score)
     delta = round(cand_val - base_val, 12)
-    regressed = delta < -tolerance
+    regressed = delta < -tol_val
     if regressed:
         reasons.append(f"holdout_regression:{delta:+.6f}")
 
-    resolved_astra_status = astra_status if astra_status is not None else ("pass" if astra_passed else "fail")
-    if not astra_passed:
+    resolved_astra_status = (
+        astra_status.strip().lower()
+        if isinstance(astra_status, str) and astra_status.strip()
+        else ("pass" if astra_passed else "fail")
+    )
+    if not astra_passed or resolved_astra_status != "pass":
         reasons.append("pass1_astra_failed")
 
     allowed = len(reasons) == 0

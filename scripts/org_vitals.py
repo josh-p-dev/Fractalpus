@@ -223,8 +223,9 @@ ALARM_REMEDIATION_HINTS: dict[str, str] = {
         "issues (or add `board:protect` if intentionally parked)."
     ),
     "BOARD_MEGA_EPIC_STARVED": (
-        "Seed ready child issues under starved mega-epics via `fractalpus board` so active "
-        "lanes have runnable work."
+        "Seed next-generation child issues under starved persistent mega-epics via "
+        "`fractalpus board create --epic <N>` (never close persistent mega-epics just "
+        "because old child PRs referenced them)."
     ),
 }
 
@@ -3621,6 +3622,16 @@ def _parse_board_audit_payload(data: dict[str, Any]) -> dict[str, Any]:
     by_kind = summary.get("by_kind") if isinstance(summary.get("by_kind"), Mapping) else {}
     findings = data.get("findings") if isinstance(data.get("findings"), list) else []
 
+    def _is_mega_epic_finding(item: Mapping[str, Any]) -> bool:
+        raw_labels = item.get("labels")
+        if isinstance(raw_labels, list):
+            for lbl in raw_labels:
+                name = str(lbl.get("name") if isinstance(lbl, Mapping) else lbl).strip().lower()
+                if name in {"type:mega-epic", "type:epic"}:
+                    return True
+        title = str(item.get("title") or "").strip().upper()
+        return title.startswith("[MEGA")
+
     def _count_kind(kind: str, *, skip_protected: bool = False) -> int:
         raw_count = by_kind.get(kind)
         if isinstance(raw_count, int) and not isinstance(raw_count, bool):
@@ -3640,6 +3651,25 @@ def _parse_board_audit_payload(data: dict[str, Any]) -> dict[str, Any]:
     starved_mega_epics = _count_kind("mega_epic_starvation")
     mega_epic_close_readiness = _count_kind("mega_epic_close_readiness")
     mega_epic_unlinked_epic = _count_kind("mega_epic_unlinked_epic")
+
+    # Persistent type:mega-epic containers with 0 open sub-issues are starved for
+    # next-generation sub-issues, not close candidates when old child PRs referenced them.
+    suppressed_mega_epic_closes = 0
+    reclassified_starved = 0
+    if findings:
+        for item in findings:
+            if not isinstance(item, Mapping):
+                continue
+            if not _is_mega_epic_finding(item):
+                continue
+            kind = str(item.get("kind") or "").strip()
+            if kind == "merged_pr_unclosed_issue":
+                suppressed_mega_epic_closes += 1
+            elif kind == "mega_epic_close_readiness":
+                reclassified_starved += 1
+        if reclassified_starved:
+            mega_epic_close_readiness = max(0, mega_epic_close_readiness - reclassified_starved)
+            starved_mega_epics += reclassified_starved
 
     raw_total = summary.get("total_findings")
     if isinstance(raw_total, int) and not isinstance(raw_total, bool):
@@ -3663,6 +3693,7 @@ def _parse_board_audit_payload(data: dict[str, Any]) -> dict[str, Any]:
         "starved_mega_epics": starved_mega_epics,
         "mega_epic_close_readiness": mega_epic_close_readiness,
         "mega_epic_unlinked_epic": mega_epic_unlinked_epic,
+        "suppressed_mega_epic_closes": suppressed_mega_epic_closes,
         "total_findings": total_findings,
         "source": "org_vitals",
     }

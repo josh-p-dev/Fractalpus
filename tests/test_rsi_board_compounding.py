@@ -166,3 +166,37 @@ def test_session_start_board_audit_cache_reader(tmp_path: Path) -> None:
     assert "stale_in_progress=12" in digest
     assert "starved_mega_epics=2" in digest
     assert "total=34" in digest
+
+
+def test_persistent_mega_epic_not_treated_as_close_noise() -> None:
+    sample = {
+        "summary": {
+            "total_findings": 2,
+            "by_kind": {
+                "merged_pr_unclosed_issue": 1,
+                "mega_epic_close_readiness": 1,
+            },
+        },
+        "findings": [
+            {
+                "kind": "merged_pr_unclosed_issue",
+                "issue": 1227,
+                "title": "[MEGA-EPIC R] RSI Loop",
+                "labels": ["type:mega-epic"],
+            },
+            {
+                "kind": "mega_epic_close_readiness",
+                "issue": 346,
+                "title": "[MEGA-EPIC] Core",
+                "labels": [{"name": "type:mega-epic"}],
+            },
+        ],
+    }
+    parsed = org_vitals._parse_board_audit_payload(sample)
+    assert parsed["suppressed_mega_epic_closes"] == 1
+    assert parsed["mega_epic_close_readiness"] == 0
+    assert parsed["starved_mega_epics"] == 1
+    assert "fractalpus board create --epic" in org_vitals.get_remediation_hint(
+        "BOARD_MEGA_EPIC_STARVED"
+    )
+

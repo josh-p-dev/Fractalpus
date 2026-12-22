@@ -21,10 +21,7 @@ from typing import Any
 try:
     from scripts import dispatch_topology_router as dtr
 except ImportError:
-    _REPO_ROOT = Path(__file__).resolve().parent.parent
-    if str(_REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(_REPO_ROOT))
-    from scripts import dispatch_topology_router as dtr
+    import dispatch_topology_router as dtr  # type: ignore[no-redef]
 
 TOPOLOGIES = dtr.TOPOLOGIES
 ALLOWED_FEATURE_FIELDS = dtr.ALLOWED_FEATURE_FIELDS

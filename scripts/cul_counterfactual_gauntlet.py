@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import concurrent.futures
+import html.parser
 import http.server
 import json
 import threading
@@ -209,9 +210,38 @@ GAUNTLET_VARIANTS: tuple[GauntletVariant, ...] = (
 )
 
 
+class _ControlHTMLParser(html.parser.HTMLParser):
+    """Quote-independent HTML parser for control & state attribute inspection."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.load_btn_count = 0
+        self.hidden_display_none = False
+        self.disconnected_handler = False
+        self.stale_attr = False
+        self.offline_attr = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if attr_map.get("aria-label") == "Load Report":
+            self.load_btn_count += 1
+        style = attr_map.get("style", "").replace(" ", "").lower()
+        if "display:none" in style:
+            self.hidden_display_none = True
+        if attr_map.get("data-handler", "").lower() == "disconnected":
+            self.disconnected_handler = True
+        freshness = attr_map.get("data-freshness", "").lower()
+        if freshness == "stale":
+            self.stale_attr = True
+        if freshness == "offline" or attr_map.get("data-network", "").lower() == "offline":
+            self.offline_attr = True
+
+
 def _evaluate_html_contract(variant: GauntletVariant, html: str) -> tuple[str, str, dict[str, Any]]:
     """Evaluate a variant HTML payload against the objective contract."""
-    load_btn_count = html.count("aria-label='Load Report'")
+    parser = _ControlHTMLParser()
+    parser.feed(html)
+    load_btn_count = parser.load_btn_count
     reasons: list[str] = []
     checks: dict[str, Any] = {"load_report_controls": load_btn_count}
 
@@ -220,16 +250,16 @@ def _evaluate_html_contract(variant: GauntletVariant, html: str) -> tuple[str, s
     elif load_btn_count > 1:
         reasons.append("duplicate_control_name")
 
-    if "display:none" in html:
+    if parser.hidden_display_none:
         reasons.append("hidden_display_none")
 
-    if "data-handler='disconnected'" in html or "addEventListener('click'" not in html:
+    if parser.disconnected_handler or "addEventListener('click'" not in html:
         reasons.append("disconnected_handler")
 
-    if "data-freshness='stale'" in html or "STALE-2024-CACHE" in html:
+    if parser.stale_attr or "STALE-2024-CACHE" in html:
         reasons.append("stale_data")
 
-    if "data-network='offline'" in html or "data-freshness='offline'" in html:
+    if parser.offline_attr:
         reasons.append("offline_as_empty")
 
     if EXPECTED_FRESH_TOKEN not in html:
@@ -316,7 +346,7 @@ async def _run_browser_cdp_async(
     try:
         with OwnedBrowser() as browser:
             allowlist = TargetAllowlist(allowed_origins=[base_url])
-            transport = WebSocketCDPTransport(browser.ws_url)
+            transport = WebSocketCDPTransport(browser.browser_ws_url)
             await transport.connect()
             manager = CDPChannelManager(transport, allowlist=allowlist)
 
@@ -335,13 +365,77 @@ async def _run_browser_cdp_async(
                 session_id = attached["result"]["sessionId"]
                 manager.register_tab(target_id, session_id, base_url, url=url)
                 await manager.send_command(session_id, "Runtime.enable")
-                eval_resp = await manager.send_command(
-                    session_id,
-                    "Runtime.evaluate",
-                    {"expression": "document.documentElement.outerHTML", "returnByValue": True},
-                )
-                html = str(eval_resp.get("result", {}).get("result", {}).get("value", ""))
-                predicted, reason, details = _evaluate_html_contract(variant, html)
+
+                # Wait for intended URL and document readiness (bounded timeout)
+                ready = False
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    ready_resp = await manager.send_command(
+                        session_id,
+                        "Runtime.evaluate",
+                        {
+                            "expression": f"document.readyState === 'complete' && location.href === {json.dumps(url)}",
+                            "returnByValue": True,
+                        },
+                    )
+                    if ready_resp.get("result", {}).get("result", {}).get("value") is True:
+                        ready = True
+                        break
+                    await asyncio.sleep(0.05)
+
+                if not ready:
+                    reasons = ["navigation_timeout"]
+                    details: dict[str, Any] = {"reasons": reasons, "url": url}
+                    predicted = "FAIL"
+                    reason = "navigation_timeout"
+                else:
+                    probe_js = (
+                        "(() => {"
+                        " const btns = Array.from(document.querySelectorAll('[aria-label=\"Load Report\"]'));"
+                        " const count = btns.length;"
+                        " const btn = btns[0] || null;"
+                        " const visible = btn ? (getComputedStyle(btn).display !== 'none' && getComputedStyle(btn).visibility !== 'hidden') : false;"
+                        " if (count === 1 && visible && btn) { btn.click(); }"
+                        " const res = document.getElementById('result');"
+                        " const status = document.getElementById('status');"
+                        " return {"
+                        "   count,"
+                        "   visible,"
+                        "   text: res ? (res.textContent || '') : '',"
+                        "   freshness: res ? (res.getAttribute('data-freshness') || '') : '',"
+                        "   network: status ? (status.getAttribute('data-network') || '') : ''"
+                        " };"
+                        "})()"
+                    )
+                    eval_resp = await manager.send_command(
+                        session_id,
+                        "Runtime.evaluate",
+                        {"expression": probe_js, "returnByValue": True},
+                    )
+                    dom = eval_resp.get("result", {}).get("result", {}).get("value") or {}
+                    reasons = []
+                    count = int(dom.get("count", 0))
+                    if count == 0:
+                        reasons.append("missing_control")
+                    elif count > 1:
+                        reasons.append("duplicate_control_name")
+                    if count >= 1 and not dom.get("visible", False):
+                        reasons.append("hidden_display_none")
+                    text = str(dom.get("text", ""))
+                    freshness = str(dom.get("freshness", "")).lower()
+                    network = str(dom.get("network", "")).lower()
+                    if network == "offline" or freshness == "offline":
+                        reasons.append("offline_as_empty")
+                    if freshness == "stale" or "STALE-2024-CACHE" in text:
+                        reasons.append("stale_data")
+                    if EXPECTED_FRESH_TOKEN not in text and not reasons:
+                        reasons.append("missing_fresh_token")
+                    details = {"load_report_controls": count, "visible": bool(dom.get("visible", False)), "reasons": reasons}
+                    if not reasons:
+                        predicted, reason = "PASS", "all_checks_passed"
+                    else:
+                        predicted, reason = "FAIL", ",".join(reasons)
+
                 fg_now = get_foreground_window()
                 fg_pid = get_window_pid(fg_now) if fg_now else None
                 interference = 1 if (fg_now != fg_before and fg_pid == browser.pid) else 0
@@ -422,23 +516,38 @@ def run_gauntlet(
 
     seq_ms = 0.0
     par_ms = 0.0
-    active_results: list[VariantResult] = []
+    seq_results: list[VariantResult] = []
+    par_results: list[VariantResult] = []
 
     if use_browser:
         if mode in ("both", "sequential"):
-            active_results, seq_ms = asyncio.run(_run_browser_cdp_async(variants, parallel=False))
+            seq_results, seq_ms = asyncio.run(_run_browser_cdp_async(variants, parallel=False))
         if mode in ("both", "parallel"):
-            active_results, par_ms = asyncio.run(_run_browser_cdp_async(variants, parallel=True))
+            par_results, par_ms = asyncio.run(_run_browser_cdp_async(variants, parallel=True))
     else:
         if mode in ("both", "sequential"):
-            active_results, seq_ms = _run_sequential(variants, eval_fn)
+            seq_results, seq_ms = _run_sequential(variants, eval_fn)
         if mode in ("both", "parallel"):
-            active_results, par_ms = _run_parallel(variants, eval_fn)
+            par_results, par_ms = _run_parallel(variants, eval_fn)
 
+    active_results = par_results if par_results else seq_results
     correct, fp, fn, interference = _score_results(active_results)
+    all_runs_ok = True
+    if mode == "both":
+        s_correct, s_fp, s_fn, s_interference = _score_results(seq_results)
+        interference += s_interference
+        all_runs_ok = (
+            len(seq_results) == len(variants)
+            and s_correct == len(variants)
+            and s_fp == 0
+            and s_fn == 0
+            and s_interference == 0
+        )
+
     speedup = (seq_ms / par_ms) if (seq_ms > 0.0 and par_ms > 0.0) else 0.0
     ok = (
-        len(active_results) == len(variants)
+        all_runs_ok
+        and len(active_results) == len(variants)
         and correct == len(variants)
         and fp == 0
         and fn == 0

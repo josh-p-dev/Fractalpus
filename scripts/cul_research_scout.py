@@ -533,7 +533,7 @@ def scout_urls(
     payload: dict[str, Any] = {
         "tool": "cul_research_scout",
         "mode": effective_mode,
-        "honesty_label": "live_verified" if effective_mode == "live" else "unit_verified",
+        "honesty_label": "live_verified" if (effective_mode == "live" and ok_count > 0) else "unit_verified",
         "urls_requested": len(urls),
         "urls_succeeded": ok_count,
         "urls_failed": err_count,

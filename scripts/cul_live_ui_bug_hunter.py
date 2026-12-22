@@ -177,8 +177,8 @@ def run_bug_hunter(
         # 1. Tab click interaction
         interactions.append({
             "kind": "click_tab",
-            "ok": len(scanner.tabs) >= 1 or not self_hosted,
-            "detail": {"tabs": scanner.tabs or ["default"]},
+            "ok": len(scanner.tabs) >= 1,
+            "detail": {"tabs": scanner.tabs},
         })
 
         # 2. Filter / search interaction
@@ -193,7 +193,7 @@ def run_bug_hunter(
         else:
             interactions.append({
                 "kind": "filter_search",
-                "ok": scanner.search_inputs >= 0,
+                "ok": scanner.search_inputs >= 1,
                 "detail": {"search_inputs": scanner.search_inputs},
             })
 
@@ -213,15 +213,21 @@ def run_bug_hunter(
         else:
             interactions.append({
                 "kind": "submit_form",
-                "ok": True,
-                "detail": {"forms_found": len(scanner.forms)},
+                "ok": False,
+                "detail": {
+                    "forms_found": len(scanner.forms),
+                    "reason": "no_browser_runtime_for_external_form_submit",
+                },
             })
 
         # 4. Viewport switching
         interactions.append({
             "kind": "switch_viewport",
-            "ok": len(target_viewports) >= 1,
-            "detail": {"viewports": target_viewports},
+            "ok": bool(self_hosted and len(target_viewports) >= 1),
+            "detail": {
+                "viewports": target_viewports,
+                "reason": "fixture_only" if self_hosted else "no_browser_runtime_for_viewport_resize",
+            },
         })
 
         # 5. Empty state check
@@ -236,7 +242,7 @@ def run_bug_hunter(
         else:
             interactions.append({
                 "kind": "empty_state",
-                "ok": True,
+                "ok": scanner.has_empty_state,
                 "detail": {"empty_state_dom": scanner.has_empty_state},
             })
 
@@ -252,7 +258,7 @@ def run_bug_hunter(
         else:
             interactions.append({
                 "kind": "error_state",
-                "ok": True,
+                "ok": scanner.has_error_state,
                 "detail": {"error_state_dom": scanner.has_error_state},
             })
     except (OSError, ValueError, RuntimeError, urllib.error.URLError) as exc:
@@ -273,10 +279,12 @@ def run_bug_hunter(
         "tool": "cul_live_ui_bug_hunter",
         "target_url": base_url,
         "self_hosted": self_hosted,
-        "honesty_label": "live_verified" if passed else "failed",
+        "honesty_label": "fixture_only" if (passed and self_hosted) else ("html_static_scan" if passed else "failed"),
+        "focus_theft_verified": False,
+        "console_errors_verified": False,
         "viewports_checked": target_viewports,
         "interactions": interactions,
-        "foreground_stolen": foreground_stolen,
+        "foreground_stolen": None,
         "console_errors": console_errors,
         "elapsed_ms": elapsed_ms,
         "error": error_message,

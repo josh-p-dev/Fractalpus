@@ -102,7 +102,10 @@ When `--draft-actions-out` is passed, the harvester writes a deterministic JSON 
 - Only `open` `P0`/`P1` scars are emitted.
 - Actions are deduplicated by `dedupe_key` (`scar:<scar_id>`).
 - Actions are sorted deterministically by `(severity, scar_id)`.
-- No GitHub mutations occur without explicit `--apply`.
+- No GitHub mutations occur without literal `--apply` (`allow_abbrev=False` rejects abbreviated flags such as `--a`).
+- Before creating an issue, `--apply` queries `gh issue list --search <dedupe_key> --state all` and skips duplicates matching `scar:<scar_id>`.
+- Generated `pytest_stub` code is rendered with `repr()` and syntax-checked via `ast.parse()`.
+- Any non-zero subprocess exit code from lookup or `fractalpus board create` fails closed by exiting non-zero.
 
 ## Sanitization & Zero-PII Guarantees
 
@@ -110,7 +113,7 @@ Before writing any record, the harvester enforces strict hygiene:
 
 - **Repo-relative POSIX paths only:** All entries in `affected_paths` are normalized to forward slashes (`/`) relative to the repository root. Absolute paths (Windows drive prefixes, POSIX root paths) are stripped or rejected under `--strict`.
 - **No hardcoded local usernames or paths:** Personal directory prefixes, machine-local usernames, and temporary OS paths are rejected or sanitized.
-- **No secrets or credentials:** Output packs are intended for version control and benchmark replay, so tokens and private credentials must never appear in receipt text or harvested fields.
+- **Secret key-value redaction:** Key-value patterns (`token`, `api_key`, `secret`, `password`, including quoted values) are redacted to `<REDACTED>` during parsing and again when building draft action plans (including merged records). This is pattern-based redaction, not a guarantee against arbitrary secret formats.
 
 ## Supported Receipt Formats
 

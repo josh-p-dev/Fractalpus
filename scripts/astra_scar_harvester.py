@@ -9,6 +9,7 @@ rows, and heading-based findings under severity sections while skipping
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import re
@@ -150,7 +151,10 @@ def _infer_category(title: str, counterexample: str, paths: list[str]) -> str:
     return "general"
 
 
-_SECRET_KV_RE = re.compile(r"\b(token|api[_-]?key|secret|password)\s*=\s*[^\s,;\"']+", re.IGNORECASE)
+_SECRET_KV_RE = re.compile(
+    r"""\b(token|api[_-]?key|secret|password)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)""",
+    re.IGNORECASE,
+)
 _ABS_USER_PATH_RE = re.compile(
     r"(?:[A-Za-z]:\\Users\\[^\\/\s`'\"]+|/(?:home|Users)/[^/\s`'\"]+)(?:[/\\][^\s`'\"]*)?",
     re.IGNORECASE,
@@ -496,7 +500,14 @@ def build_draft_actions_plan(records: list[dict[str, Any]], *, dry_run: bool = T
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
-        candidates.append(rec)
+        sanitized = dict(rec)
+        for text_key in ("title", "counterexample", "expected_behavior"):
+            if isinstance(sanitized.get(text_key), str):
+                sanitized[text_key] = _sanitize_text(sanitized[text_key])
+        sanitized["affected_paths"] = [
+            sp for sp in (sanitize_path(p) for p in (rec.get("affected_paths") or [])) if sp
+        ]
+        candidates.append(sanitized)
 
     candidates.sort(key=lambda r: (SEVERITY_RANK.get(r["severity"], 99), r["id"]))
 
@@ -522,15 +533,16 @@ def build_draft_actions_plan(records: list[dict[str, Any]], *, dry_run: bool = T
             f"Expected behavior: {expected_behavior}",
             f"Affected paths: {paths_display}",
         ]
-        docstring = "\n    ".join(doc_lines)
+        doc_text = "\n".join(doc_lines)
+        skip_reason = f"TODO: implement regression for scar {scar_id}"
         pytest_stub = (
             "import pytest\n"
             "\n"
             "\n"
-            f'@pytest.mark.skip(reason="TODO: implement regression for scar {scar_id}")\n'
+            f"@pytest.mark.skip(reason={skip_reason!r})\n"
             f"def test_scar_{scar_id}():\n"
-            f'    """{docstring}\n    """\n'
-            "    assert False, f\"TODO: implement regression for scar {scar_id}\"\n"
+            f"    {doc_text!r}\n"
+            f"    assert False, {skip_reason!r}\n"
         )
 
         ticket_title = f"[Scar][{severity}] {title_text} ({scar_id})"
@@ -636,6 +648,11 @@ def validate_draft_actions_plan(plan: dict[str, Any]) -> list[str]:
         pytest_stub = action.get("pytest_stub")
         if not isinstance(pytest_stub, str) or not pytest_stub.strip():
             errors.append(f"{prefix}.pytest_stub must be a non-empty string")
+        else:
+            try:
+                ast.parse(pytest_stub)
+            except SyntaxError as exc:
+                errors.append(f"{prefix}.pytest_stub is not valid Python: {exc.msg}")
         ticket = action.get("gh_ticket_draft")
         if not isinstance(ticket, dict):
             errors.append(f"{prefix}.gh_ticket_draft must be a dict")
@@ -683,12 +700,53 @@ def apply_draft_actions(
                 stub_path.parent.mkdir(parents=True, exist_ok=True)
                 stub_path.write_text(action["pytest_stub"], encoding="utf-8")
                 stub_written = True
+        dedupe_key = action["dedupe_key"]
+        lookup_cmd = [
+            "gh",
+            "issue",
+            "list",
+            "--search",
+            dedupe_key,
+            "--state",
+            "all",
+            "--json",
+            "number,title,body",
+        ]
+        lookup_proc = exec_fn(lookup_cmd, check=False, capture_output=True, text=True)
+        if lookup_proc.returncode != 0:
+            results.append({
+                "scar_id": action["scar_id"],
+                "returncode": lookup_proc.returncode,
+                "stub_written": stub_written,
+                "skipped_duplicate": False,
+                "error": getattr(lookup_proc, "stderr", "") or "gh issue lookup failed",
+            })
+            continue
+        stdout = getattr(lookup_proc, "stdout", "") or "[]"
+        try:
+            existing_issues = json.loads(stdout)
+        except json.JSONDecodeError:
+            existing_issues = []
+        if isinstance(existing_issues, list) and any(
+            isinstance(item, dict)
+            and (dedupe_key in str(item.get("title", "")) or dedupe_key in str(item.get("body", "")))
+            for item in existing_issues
+        ):
+            results.append({
+                "scar_id": action["scar_id"],
+                "returncode": 0,
+                "stub_written": stub_written,
+                "skipped_duplicate": True,
+            })
+            continue
         cmd = [part for part in action["gh_ticket_draft"]["board_cmd"] if part != "--dry-run"]
         proc = exec_fn(cmd, check=False, capture_output=True, text=True)
         results.append({
             "scar_id": action["scar_id"],
             "returncode": proc.returncode,
             "stub_written": stub_written,
+            "skipped_duplicate": False,
+            "error": getattr(proc, "stderr", "") if proc.returncode != 0 else "",
         })
     return results
 
@@ -706,7 +764,10 @@ def _load_existing(out_path: Path, fmt: str) -> list[dict[str, Any]]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Harvest Astra Pass-1 receipts into a scar eval pack.")
+    parser = argparse.ArgumentParser(
+        description="Harvest Astra Pass-1 receipts into a scar eval pack.",
+        allow_abbrev=False,
+    )
     parser.add_argument("--input-dir", action="append", default=[], help="Directory containing Astra markdown receipts (repeatable).")
     parser.add_argument("--out", required=True, help="Output file path (.json or .jsonl).")
     parser.add_argument("--format", dest="fmt", choices=("json", "jsonl"), default="json", help="Output format.")
@@ -758,14 +819,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.draft_actions_out:
         plan = build_draft_actions_plan(records, dry_run=not args.apply)
         plan_errs = validate_draft_actions_plan(plan)
-        if args.strict and plan_errs:
+        if plan_errs and (args.strict or args.apply):
             print(f"ERROR: draft actions plan invalid: {'; '.join(plan_errs)}", file=sys.stderr)
             return 2
         plan_path = Path(args.draft_actions_out)
         plan_path.parent.mkdir(parents=True, exist_ok=True)
         plan_path.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if args.apply:
-            apply_draft_actions(plan, repo_root=Path.cwd())
+            results = apply_draft_actions(plan, repo_root=Path.cwd())
+            failed = [r for r in results if r.get("returncode", 0) != 0]
+            if failed:
+                for item in failed:
+                    print(
+                        f"ERROR: apply failed for scar {item.get('scar_id')}: "
+                        f"rc={item.get('returncode')} {item.get('error', '')}".strip(),
+                        file=sys.stderr,
+                    )
+                return failed[0]["returncode"] or 1
 
     return 0
 

@@ -86,6 +86,18 @@ def _pin_dummy_manifest(tmp_path: Path) -> tuple[ef.EvaluatorManifest, Path]:
     return manifest, eval_file
 
 
+def _make_bound_holdout_receipt(proposal, trial_receipt):
+    from fractalpus.holdout_gate import evaluate_holdout_gate
+    return evaluate_holdout_gate(
+        baseline_score=0.70,
+        candidate_score=0.85,
+        astra_passed=True,
+        proposal_id=proposal.proposal_id,
+        proposal_digest=proposal.proposal_digest,
+        trial_digest=trial_receipt.trial_digest,
+    )
+
+
 def _make_valid_eval_receipt(
     prop: ee.MutationProposal,
     manifest: ef.EvaluatorManifest,
@@ -541,6 +553,7 @@ class TestRollbackRestoration:
             tmp_path,
             prop,
             trial,
+            holdout_receipt=_make_bound_holdout_receipt(prop, trial),
             current_wave=prop.created_wave,
             now_utc="2026-01-02T00:01:00Z",
         )
@@ -579,6 +592,7 @@ class TestRollbackRestoration:
             tmp_path,
             prop_v1,
             trial_v1,
+            holdout_receipt=_make_bound_holdout_receipt(prop_v1, trial_v1),
             current_wave=prop_v1.created_wave,
             now_utc="2026-01-02T00:01:00Z",
         )
@@ -597,6 +611,7 @@ class TestRollbackRestoration:
             tmp_path,
             prop_v2,
             trial_v2,
+            holdout_receipt=_make_bound_holdout_receipt(prop_v2, trial_v2),
             current_wave=prop_v2.created_wave,
             now_utc="2026-01-02T00:03:00Z",
         )
@@ -1002,7 +1017,8 @@ class TestAstraPass1Regressions:
         assert unv_data["action_taken"] == "record_negative"
         assert not (unverified_state / "active_rules.json").exists()
 
-        # With valid --manifest-file, --receipt, and --current-wave: must promote
+        # With valid --manifest-file, --receipt, and --current-wave, but missing --holdout-receipt:
+        # passes shadow trial validation and fails closed at the holdout promotion gate
         verified_state = tmp_path / "cli_verified_state"
         ver_proc = _run_cli(
             "evolve", "shadow-run",
@@ -1015,12 +1031,11 @@ class TestAstraPass1Regressions:
             "--state-dir", str(verified_state),
             "--json",
         )
-        assert ver_proc.returncode == 0, ver_proc.stderr
+        assert ver_proc.returncode != 0
         ver_data = json.loads(ver_proc.stdout)
-        assert ver_data["verdict"] == "promote"
-        assert ver_data["action_taken"] == "promote"
-        active = json.loads((verified_state / "active_rules.json").read_text(encoding="utf-8"))
-        assert prop.proposal_id in active["rules"]
+        assert ver_data["ok"] is False
+        assert "Live promotion requires --holdout-receipt." in ver_data["message"]
+        assert not (verified_state / "active_rules.json").exists()
 
     def test_finding3_incomplete_heldout_coverage_rejected(self, tmp_path: Path) -> None:
         prop = _make_proposal(proposal_id="prop-partial")
@@ -1204,6 +1219,7 @@ class TestAstraPass1Regressions:
             tmp_path,
             prop_a,
             trial_a,
+            holdout_receipt=_make_bound_holdout_receipt(prop_a, trial_a),
             current_wave=prop_a.created_wave,
             now_utc="2026-01-02T00:01:00Z",
         )
@@ -1222,6 +1238,7 @@ class TestAstraPass1Regressions:
             tmp_path,
             prop_b,
             trial_b,
+            holdout_receipt=_make_bound_holdout_receipt(prop_b, trial_b),
             current_wave=prop_b.created_wave,
             now_utc="2026-01-02T00:03:00Z",
         )
@@ -1328,9 +1345,15 @@ class TestAstraPass1Regressions:
         monkeypatch.setattr(ee, "_append_jsonl", tracked_append)
         monkeypatch.setattr(ee, "_write_active_rules_state", tracked_write)
 
+        holdout_receipt = _make_bound_holdout_receipt(prop, trial)
         order_dir = tmp_path / "wal_order"
         ee.promote_winner(
-            order_dir, prop, trial, current_wave=prop.created_wave, now_utc="2026-01-02T00:01:00Z"
+            order_dir,
+            prop,
+            trial,
+            holdout_receipt=holdout_receipt,
+            current_wave=prop.created_wave,
+            now_utc="2026-01-02T00:01:00Z",
         )
         assert call_order == ["append:promotions.jsonl", "write_active_rules_state"]
 
@@ -1347,6 +1370,7 @@ class TestAstraPass1Regressions:
                 fail_log_dir,
                 prop,
                 trial,
+                holdout_receipt=holdout_receipt,
                 current_wave=prop.created_wave,
                 now_utc="2026-01-02T00:02:00Z",
             )
@@ -1365,6 +1389,7 @@ class TestAstraPass1Regressions:
                 fail_state_dir,
                 prop,
                 trial,
+                holdout_receipt=holdout_receipt,
                 current_wave=prop.created_wave,
                 now_utc="2026-01-02T00:03:00Z",
             )

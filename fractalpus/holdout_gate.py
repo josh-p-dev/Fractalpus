@@ -127,6 +127,9 @@ class HoldoutGateReceipt:
             reasons = (reasons_raw,)
         else:
             reasons = tuple(str(r) for r in reasons_raw)
+        raw_sha = data.get("receipt_sha256")
+        if not isinstance(raw_sha, str) or not raw_sha.strip():
+            raise ValueError("holdout_receipt_tampered")
         return cls(
             action=str(data["action"]),
             allowed=bool(data["allowed"]),
@@ -143,7 +146,7 @@ class HoldoutGateReceipt:
             proposal_id=str(data["proposal_id"]) if data.get("proposal_id") is not None else None,
             proposal_digest=str(data["proposal_digest"]) if data.get("proposal_digest") is not None else None,
             trial_digest=str(data["trial_digest"]) if data.get("trial_digest") is not None else None,
-            receipt_sha256=str(data.get("receipt_sha256", "")),
+            receipt_sha256=raw_sha.strip(),
         )
 
 

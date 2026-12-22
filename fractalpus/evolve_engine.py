@@ -1224,15 +1224,6 @@ def promote_winner(
         raise ValueError(f"cannot_promote_non_winning_trial: verdict={trial_receipt.verdict!r}")
     if trial_receipt.proposal_digest != prop.proposal_digest:
         raise ValueError("proposal_digest_mismatch_with_trial_receipt")
-    if not dry_run or holdout_receipt is not None:
-        verify_holdout_receipt(
-            holdout_receipt,
-            proposal_id=prop.proposal_id,
-            proposal_digest=prop.proposal_digest,
-            trial_digest=trial_receipt.trial_digest,
-            holdout_pack_path=holdout_pack_path,
-            require_binding=True,
-        )
     if not dry_run:
         if (
             trial_receipt.promotion_receipt.get("outcome") != "promote"
@@ -1245,6 +1236,16 @@ def promote_winner(
         raise ValueError("missing_current_wave_for_wave_expiry")
     if prop.is_expired(now_utc=ts_utc, current_wave=current_wave):
         raise ValueError("cannot_promote_expired_proposal")
+
+    if not dry_run or holdout_receipt is not None:
+        verify_holdout_receipt(
+            holdout_receipt,
+            proposal_id=prop.proposal_id,
+            proposal_digest=prop.proposal_digest,
+            trial_digest=trial_receipt.trial_digest,
+            holdout_pack_path=holdout_pack_path,
+            require_binding=True,
+        )
     sdir = Path(state_dir)
     state = _load_active_rules_state(sdir)
     rules = state["rules"]

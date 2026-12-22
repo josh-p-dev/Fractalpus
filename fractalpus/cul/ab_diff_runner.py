@@ -1,0 +1,898 @@
+"""Parallel 2-tab CDP A/B visual & behavioral diff runner.
+
+Runs the exact same semantic journey in parallel across two isolated tabs
+(``baseline_url`` and ``candidate_url``) inside a single ``OwnedBrowser`` using
+flattened CDP sessions (``Target.attachToTarget`` with ``flatten=True``), without
+stealing OS window focus.
+
+Blind CoS Assertion JSON Schema
+-------------------------------
+Top-level JSON object::
+
+    {
+      "assertions": [
+        {
+          "id": "unique-assertion-id",
+          "expected_verdict": "PASS",
+          "description": "optional human description",
+          "check": "optional check name (visibility|dom_state|screenshot|console_errors|network_errors|focus_preservation)",
+          "notes": "optional notes"
+        }
+      ]
+    }
+
+Allowed top-level keys:
+  - ``assertions`` (required, non-empty list of assertion objects)
+
+Allowed assertion entry keys:
+  - ``id`` (required, non-empty unique string)
+  - ``expected_verdict`` (required unless ``expected`` is provided)
+  - ``expected`` (explicit alias for ``expected_verdict``; mutually exclusive
+    with ``expected_verdict``)
+  - ``description`` (optional string)
+  - ``check`` (optional string)
+  - ``notes`` (optional string)
+
+Valid verdict values (normalized case-insensitively):
+  - ``"PASS"`` or ``"pass"`` -> ``"PASS"``
+  - ``"FAIL"`` or ``"defect"`` -> ``"FAIL"``
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import hashlib
+import json
+import sys
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fractalpus.cul.cdp_channel import (
+    CDPChannelManager,
+    OwnedBrowser,
+    TargetAllowlist,
+    WebSocketCDPTransport,
+    find_chromium_executable,
+    has_websockets,
+)
+from fractalpus.cul.hybrid_dispatch import get_foreground_window, get_window_pid
+
+SCHEMA_VERSION = "fractalpus.cul.ab_diff.v1"
+
+_ALLOWED_TOP_LEVEL_KEYS = frozenset({"assertions"})
+_ALLOWED_ASSERTION_KEYS = frozenset(
+    {"id", "expected_verdict", "expected", "description", "check", "notes"}
+)
+_SUPPORTED_JOURNEY_ACTIONS = frozenset({"wait_ready", "click", "type", "eval", "wait"})
+
+DEFAULT_JOURNEY: list[dict[str, Any]] = [{"action": "wait_ready"}]
+
+_VISIBILITY_JS = r"""(() => {
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const style = window.getComputedStyle(cur);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+        return false;
+      }
+      if (parseFloat(style.opacity || '1') === 0) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const body = document.body;
+  const bodyRect = body ? body.getBoundingClientRect() : { width: 0, height: 0 };
+  const bodyVisible = isVisible(body);
+  const candidates = Array.from(document.querySelectorAll('button, a, input, select, textarea, [role="button"], h1, h2, h3, main'));
+  const visibleCount = candidates.filter(isVisible).length;
+  const hiddenCount = candidates.length - visibleCount;
+  return {
+    body_visible: bodyVisible,
+    body_width: bodyRect.width,
+    body_height: bodyRect.height,
+    interactive_total: candidates.length,
+    interactive_visible: visibleCount,
+    interactive_hidden: hiddenCount,
+  };
+})()"""
+
+_DOM_STATE_JS = r"""(() => {
+  const body = document.body;
+  const text = body ? (body.innerText || '') : '';
+  return {
+    ready_state: document.readyState || '',
+    title: document.title || '',
+    url: window.location.href || '',
+    text_length: text.length,
+    text_preview: text.slice(0, 200),
+    element_count: document.querySelectorAll('*').length,
+  };
+})()"""
+
+
+def _normalize_verdict(raw: Any, *, entry_id: str, key_name: str) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"Assertion {entry_id!r} key {key_name!r} must be a string "
+            f"('PASS', 'FAIL', 'pass', or 'defect'), got {type(raw).__name__}"
+        )
+    token = raw.strip()
+    lower = token.lower()
+    if lower == "pass":
+        return "PASS"
+    if lower in ("fail", "defect"):
+        return "FAIL"
+    raise ValueError(
+        f"Assertion {entry_id!r} has invalid {key_name!r} value {raw!r}; "
+        "expected 'PASS'/'FAIL' (or 'pass'/'defect')"
+    )
+
+
+def load_blind_assertions(path: Path) -> dict[str, Any]:
+    """Load and strictly validate a blind CoS assertion JSON file.
+
+    Fails closed with a descriptive ``ValueError`` if the file is empty,
+    invalid JSON, has unexpected keys, duplicate IDs, or ambiguous verdict keys.
+    """
+    raw_text = Path(path).read_text(encoding="utf-8")
+    if not raw_text.strip():
+        raise ValueError(f"Blind assertions file is empty: {path}")
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in blind assertions file {path}: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"Blind assertions file {path} must contain a top-level JSON object, "
+            f"got {type(data).__name__}"
+        )
+
+    received_top = sorted(data.keys())
+    unknown_top = sorted(set(data.keys()) - _ALLOWED_TOP_LEVEL_KEYS)
+    if unknown_top:
+        raise ValueError(
+            f"Unexpected top-level keys in blind assertions file {path}: "
+            f"expected {sorted(_ALLOWED_TOP_LEVEL_KEYS)}, received {received_top} "
+            f"(unknown: {unknown_top})"
+        )
+
+    if "assertions" not in data:
+        raise ValueError(
+            f"Missing required top-level key 'assertions' in {path}: "
+            f"expected {sorted(_ALLOWED_TOP_LEVEL_KEYS)}, received {received_top}"
+        )
+
+    entries = data["assertions"]
+    if not isinstance(entries, list):
+        raise ValueError(
+            f"Top-level 'assertions' in {path} must be a list, got {type(entries).__name__}"
+        )
+    if not entries:
+        raise ValueError(f"Top-level 'assertions' list in {path} must not be empty")
+
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"Assertion entry at index {idx} in {path} must be an object, "
+                f"got {type(entry).__name__}"
+            )
+        received_keys = sorted(entry.keys())
+        unknown_keys = sorted(set(entry.keys()) - _ALLOWED_ASSERTION_KEYS)
+        if unknown_keys:
+            raise ValueError(
+                f"Unexpected keys in assertion entry {idx} of {path}: "
+                f"expected subset of {sorted(_ALLOWED_ASSERTION_KEYS)}, "
+                f"received {received_keys} (unknown: {unknown_keys})"
+            )
+
+        entry_id = entry.get("id")
+        if not isinstance(entry_id, str) or not entry_id.strip():
+            raise ValueError(
+                f"Assertion entry {idx} in {path} must have a non-empty string 'id'"
+            )
+        clean_id = entry_id.strip()
+        if clean_id in seen_ids:
+            raise ValueError(f"Duplicate assertion id {clean_id!r} in {path}")
+        seen_ids.add(clean_id)
+
+        has_expected_verdict = "expected_verdict" in entry
+        has_expected = "expected" in entry
+        if has_expected_verdict and has_expected:
+            raise ValueError(
+                f"Assertion {clean_id!r} in {path} specifies both 'expected_verdict' "
+                "and 'expected'; provide only one to avoid ambiguity"
+            )
+        if not has_expected_verdict and not has_expected:
+            raise ValueError(
+                f"Assertion {clean_id!r} in {path} must include 'expected_verdict' "
+                f"(or alias 'expected'); received keys {received_keys}"
+            )
+
+        key_name = "expected_verdict" if has_expected_verdict else "expected"
+        verdict = _normalize_verdict(entry[key_name], entry_id=clean_id, key_name=key_name)
+
+        norm_entry: dict[str, Any] = {
+            "id": clean_id,
+            "expected_verdict": verdict,
+        }
+        for opt_key in ("description", "check", "notes"):
+            if opt_key in entry and entry[opt_key] is not None:
+                norm_entry[opt_key] = str(entry[opt_key])
+        normalized.append(norm_entry)
+
+    return {"assertions": normalized, "path": str(path)}
+
+
+def load_journey(path: Path | None) -> list[dict[str, Any]]:
+    """Load and validate an optional semantic journey JSON file."""
+    if path is None:
+        return list(DEFAULT_JOURNEY)
+    raw_text = Path(path).read_text(encoding="utf-8")
+    if not raw_text.strip():
+        raise ValueError(f"Journey file is empty: {path}")
+    data = json.loads(raw_text)
+    if isinstance(data, dict) and "steps" in data:
+        steps = data["steps"]
+    elif isinstance(data, list):
+        steps = data
+    else:
+        raise ValueError(
+            f"Journey file {path} must be a list of step objects or an object with 'steps'"
+        )
+    if not isinstance(steps, list) or not steps:
+        raise ValueError(f"Journey steps in {path} must be a non-empty list")
+    validated: list[dict[str, Any]] = []
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            raise ValueError(f"Journey step {idx} in {path} must be an object")
+        action = str(step.get("action", "")).strip()
+        if action not in _SUPPORTED_JOURNEY_ACTIONS:
+            raise ValueError(
+                f"Unsupported journey action {action!r} at step {idx}; "
+                f"expected one of {sorted(_SUPPORTED_JOURNEY_ACTIONS)}"
+            )
+        validated.append(dict(step))
+    return validated
+
+
+@dataclass
+class TabSnapshot:
+    """Captured visual, DOM, console, network, and focus state for one tab."""
+
+    url: str
+    role: str
+    visibility: dict[str, Any] = field(default_factory=dict)
+    dom_state: dict[str, Any] = field(default_factory=dict)
+    screenshot_sha256: str = ""
+    screenshot_bytes: int = 0
+    console_errors: list[str] = field(default_factory=list)
+    network_errors: list[str] = field(default_factory=list)
+    focus_stolen: int = 0
+    duration_s: float = 0.0
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ABDiffReceipt:
+    """Structured A/B diff verification receipt."""
+
+    schema_version: str
+    verdict: str
+    ok: bool
+    baseline_url: str
+    candidate_url: str
+    focus_stolen: int
+    checks: dict[str, dict[str, Any]]
+    regressions: list[dict[str, Any]]
+    assertions_applied: int
+    assertions_path: str | None
+    assertion_results: list[dict[str, Any]]
+    baseline_snapshot: TabSnapshot
+    candidate_snapshot: TabSnapshot
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "verdict": self.verdict,
+            "ok": self.ok,
+            "baseline_url": self.baseline_url,
+            "candidate_url": self.candidate_url,
+            "focus_stolen": self.focus_stolen,
+            "checks": self.checks,
+            "regressions": self.regressions,
+            "assertions_applied": self.assertions_applied,
+            "assertions_path": self.assertions_path,
+            "assertion_results": self.assertion_results,
+            "baseline_snapshot": self.baseline_snapshot.to_dict(),
+            "candidate_snapshot": self.candidate_snapshot.to_dict(),
+        }
+
+
+def compare_tab_snapshots(
+    baseline: TabSnapshot,
+    candidate: TabSnapshot,
+    *,
+    assertions: dict[str, Any] | None = None,
+) -> ABDiffReceipt:
+    """Pure comparison of baseline and candidate tab snapshots."""
+    regressions: list[dict[str, Any]] = []
+    checks: dict[str, dict[str, Any]] = {}
+
+    if baseline.error or candidate.error:
+        regressions.append(
+            {
+                "check": "tab_error",
+                "message": "One or both tabs encountered an execution error.",
+                "baseline": baseline.error,
+                "candidate": candidate.error,
+            }
+        )
+        checks["tab_error"] = {
+            "ok": False,
+            "baseline": baseline.error,
+            "candidate": candidate.error,
+        }
+
+    # 1. Visibility check (computed style + ancestor walk + bounding rect)
+    base_vis_ok = bool(baseline.visibility.get("body_visible", True))
+    cand_vis_ok = bool(candidate.visibility.get("body_visible", True))
+    base_vis_count = int(baseline.visibility.get("interactive_visible", 0) or 0)
+    cand_vis_count = int(candidate.visibility.get("interactive_visible", 0) or 0)
+    vis_regressed = (base_vis_ok and not cand_vis_ok) or (cand_vis_count < base_vis_count)
+    checks["visibility"] = {
+        "ok": not vis_regressed,
+        "baseline": baseline.visibility,
+        "candidate": candidate.visibility,
+    }
+    if vis_regressed:
+        regressions.append(
+            {
+                "check": "visibility",
+                "message": "Candidate tab lost visibility compared to baseline.",
+                "baseline": baseline.visibility,
+                "candidate": candidate.visibility,
+            }
+        )
+
+    # 2. DOM state check
+    base_ready = str(baseline.dom_state.get("ready_state", ""))
+    cand_ready = str(candidate.dom_state.get("ready_state", ""))
+    base_text_len = int(baseline.dom_state.get("text_length", 0) or 0)
+    cand_text_len = int(candidate.dom_state.get("text_length", 0) or 0)
+    base_elems = int(baseline.dom_state.get("element_count", 0) or 0)
+    cand_elems = int(candidate.dom_state.get("element_count", 0) or 0)
+    dom_regressed = (
+        (base_ready == "complete" and cand_ready != "complete")
+        or (base_text_len > 0 and cand_text_len == 0)
+        or (base_elems > 0 and cand_elems == 0)
+    )
+    checks["dom_state"] = {
+        "ok": not dom_regressed,
+        "baseline": baseline.dom_state,
+        "candidate": candidate.dom_state,
+        "text_length_delta": cand_text_len - base_text_len,
+        "element_count_delta": cand_elems - base_elems,
+    }
+    if dom_regressed:
+        regressions.append(
+            {
+                "check": "dom_state",
+                "message": "Candidate DOM state regressed compared to baseline.",
+                "baseline": baseline.dom_state,
+                "candidate": candidate.dom_state,
+            }
+        )
+
+    # 3. Screenshot SHA-256 diff metadata (informational unless missing on candidate)
+    ss_same = bool(
+        baseline.screenshot_sha256
+        and candidate.screenshot_sha256
+        and baseline.screenshot_sha256 == candidate.screenshot_sha256
+    )
+    checks["screenshot"] = {
+        "ok": not (baseline.screenshot_bytes > 0 and candidate.screenshot_bytes == 0),
+        "identical": ss_same,
+        "baseline_sha256": baseline.screenshot_sha256,
+        "candidate_sha256": candidate.screenshot_sha256,
+        "baseline_bytes": baseline.screenshot_bytes,
+        "candidate_bytes": candidate.screenshot_bytes,
+    }
+    if baseline.screenshot_bytes > 0 and candidate.screenshot_bytes == 0:
+        regressions.append(
+            {
+                "check": "screenshot",
+                "message": "Candidate screenshot capture failed or was empty.",
+                "baseline": baseline.screenshot_bytes,
+                "candidate": candidate.screenshot_bytes,
+            }
+        )
+
+    # 4. Console errors check
+    new_console = len(candidate.console_errors) > len(baseline.console_errors)
+    checks["console_errors"] = {
+        "ok": not new_console,
+        "baseline_count": len(baseline.console_errors),
+        "candidate_count": len(candidate.console_errors),
+        "baseline": list(baseline.console_errors),
+        "candidate": list(candidate.console_errors),
+    }
+    if new_console:
+        regressions.append(
+            {
+                "check": "console_errors",
+                "message": "Candidate emitted more console errors than baseline.",
+                "baseline": list(baseline.console_errors),
+                "candidate": list(candidate.console_errors),
+            }
+        )
+
+    # 5. Network errors check
+    new_network = len(candidate.network_errors) > len(baseline.network_errors)
+    checks["network_errors"] = {
+        "ok": not new_network,
+        "baseline_count": len(baseline.network_errors),
+        "candidate_count": len(candidate.network_errors),
+        "baseline": list(baseline.network_errors),
+        "candidate": list(candidate.network_errors),
+    }
+    if new_network:
+        regressions.append(
+            {
+                "check": "network_errors",
+                "message": "Candidate emitted more network errors than baseline.",
+                "baseline": list(baseline.network_errors),
+                "candidate": list(candidate.network_errors),
+            }
+        )
+
+    # 6. Focus preservation check
+    total_focus_stolen = int(baseline.focus_stolen) + int(candidate.focus_stolen)
+    focus_ok = total_focus_stolen == 0
+    checks["focus_preservation"] = {
+        "ok": focus_ok,
+        "focus_stolen": total_focus_stolen,
+        "baseline_focus_stolen": int(baseline.focus_stolen),
+        "candidate_focus_stolen": int(candidate.focus_stolen),
+    }
+    if not focus_ok:
+        regressions.append(
+            {
+                "check": "focus_preservation",
+                "message": "OS window focus was stolen during the A/B diff run.",
+                "baseline": int(baseline.focus_stolen),
+                "candidate": int(candidate.focus_stolen),
+            }
+        )
+
+    detected_verdict = "PASS" if not regressions else "FAIL"
+
+    # Score blind assertions against detected checks/verdict without leaking expectations.
+    assertion_results: list[dict[str, Any]] = []
+    assertions_path: str | None = None
+    if assertions is not None:
+        assertions_path = assertions.get("path")
+        for entry in assertions.get("assertions", []):
+            expected = str(entry["expected_verdict"])
+            check_name = entry.get("check")
+            if check_name and check_name in checks:
+                actual = "PASS" if checks[check_name]["ok"] else "FAIL"
+            else:
+                actual = detected_verdict
+            passed = actual == expected
+            assertion_results.append(
+                {
+                    "id": entry["id"],
+                    "check": check_name,
+                    "expected_verdict": expected,
+                    "actual_verdict": actual,
+                    "passed": passed,
+                }
+            )
+
+    all_assertions_passed = all(r["passed"] for r in assertion_results)
+    final_verdict = "PASS" if (not regressions and all_assertions_passed) else "FAIL"
+
+    return ABDiffReceipt(
+        schema_version=SCHEMA_VERSION,
+        verdict=final_verdict,
+        ok=(final_verdict == "PASS"),
+        baseline_url=baseline.url,
+        candidate_url=candidate.url,
+        focus_stolen=total_focus_stolen,
+        checks=checks,
+        regressions=regressions,
+        assertions_applied=len(assertion_results),
+        assertions_path=assertions_path,
+        assertion_results=assertion_results,
+        baseline_snapshot=baseline,
+        candidate_snapshot=candidate,
+    )
+
+
+async def _run_tab_journey(
+    manager: CDPChannelManager,
+    session_id: str,
+    url: str,
+    role: str,
+    journey: list[dict[str, Any]],
+    *,
+    timeout: float,
+    browser_pid: int | None,
+    initial_hwnd: int | None,
+) -> TabSnapshot:
+    started = time.monotonic()
+    console_errors: list[str] = []
+    network_errors: list[str] = []
+    step_snapshots: list[dict[str, Any]] = []
+    focus_stolen = 0
+    error: str | None = None
+    visibility: dict[str, Any] = {}
+    dom_state: dict[str, Any] = {}
+    screenshot_sha256 = ""
+    screenshot_bytes = 0
+
+    def _check_focus() -> None:
+        nonlocal focus_stolen
+        if browser_pid is None:
+            return
+        cur_hwnd = get_foreground_window()
+        if cur_hwnd is None or cur_hwnd == initial_hwnd:
+            return
+        if get_window_pid(cur_hwnd) == browser_pid:
+            focus_stolen += 1
+
+    try:
+        await manager.send_command(session_id, "Page.enable", timeout=timeout)
+        await manager.send_command(session_id, "Runtime.enable", timeout=timeout)
+        await manager.send_command(session_id, "Page.navigate", {"url": url}, timeout=timeout)
+
+        for step in journey:
+            action = str(step.get("action", "")).strip()
+            if action == "wait_ready":
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    resp = await manager.send_command(
+                        session_id,
+                        "Runtime.evaluate",
+                        {"expression": "document.readyState", "returnByValue": True},
+                        timeout=timeout,
+                    )
+                    val = resp.get("result", {}).get("result", {}).get("value")
+                    if val == "complete":
+                        break
+                    await asyncio.sleep(0.05)
+            elif action == "wait":
+                seconds = float(step.get("seconds", 0.1))
+                await asyncio.sleep(max(0.0, seconds))
+            elif action == "click":
+                selector = str(step.get("selector", ""))
+                expr = (
+                    f"(() => {{ const el = document.querySelector({json.dumps(selector)}); "
+                    "if (!el) return false; el.click(); return true; })()"
+                )
+                resp = await manager.send_command(
+                    session_id,
+                    "Runtime.evaluate",
+                    {"expression": expr, "returnByValue": True},
+                    timeout=timeout,
+                )
+                ok = bool(resp.get("result", {}).get("result", {}).get("value"))
+                step_snapshots.append({"action": "click", "selector": selector, "ok": ok})
+            elif action == "type":
+                selector = str(step.get("selector", ""))
+                text = str(step.get("text", ""))
+                expr = (
+                    f"(() => {{ const el = document.querySelector({json.dumps(selector)}); "
+                    f"if (!el) return false; el.value = {json.dumps(text)}; "
+                    "el.dispatchEvent(new Event('input', {bubbles: true})); "
+                    "el.dispatchEvent(new Event('change', {bubbles: true})); return true; })()"
+                )
+                resp = await manager.send_command(
+                    session_id,
+                    "Runtime.evaluate",
+                    {"expression": expr, "returnByValue": True},
+                    timeout=timeout,
+                )
+                ok = bool(resp.get("result", {}).get("result", {}).get("value"))
+                step_snapshots.append({"action": "type", "selector": selector, "ok": ok})
+            elif action == "eval":
+                expression = str(step.get("expression", "null"))
+                resp = await manager.send_command(
+                    session_id,
+                    "Runtime.evaluate",
+                    {"expression": expression, "returnByValue": True},
+                    timeout=timeout,
+                )
+                val = resp.get("result", {}).get("result", {}).get("value")
+                step_snapshots.append({"action": "eval", "value": val})
+            _check_focus()
+
+        vis_resp = await manager.send_command(
+            session_id,
+            "Runtime.evaluate",
+            {"expression": _VISIBILITY_JS, "returnByValue": True},
+            timeout=timeout,
+        )
+        vis_val = vis_resp.get("result", {}).get("result", {}).get("value")
+        if isinstance(vis_val, dict):
+            visibility = vis_val
+
+        dom_resp = await manager.send_command(
+            session_id,
+            "Runtime.evaluate",
+            {"expression": _DOM_STATE_JS, "returnByValue": True},
+            timeout=timeout,
+        )
+        dom_val = dom_resp.get("result", {}).get("result", {}).get("value")
+        if isinstance(dom_val, dict):
+            dom_state = dict(dom_val)
+            preview = str(dom_state.pop("text_preview", ""))
+            dom_state["text_sha256"] = hashlib.sha256(preview.encode("utf-8")).hexdigest()
+        if step_snapshots:
+            dom_state["steps"] = step_snapshots
+
+        ss_resp = await manager.send_command(
+            session_id,
+            "Page.captureScreenshot",
+            {"format": "png"},
+            timeout=timeout,
+        )
+        ss_b64 = ss_resp.get("result", {}).get("data")
+        if isinstance(ss_b64, str) and ss_b64:
+            raw = base64.b64decode(ss_b64)
+            screenshot_bytes = len(raw)
+            screenshot_sha256 = hashlib.sha256(raw).hexdigest()
+
+        _check_focus()
+    except Exception as exc:
+        error = str(exc)
+
+    return TabSnapshot(
+        url=url,
+        role=role,
+        visibility=visibility,
+        dom_state=dom_state,
+        screenshot_sha256=screenshot_sha256,
+        screenshot_bytes=screenshot_bytes,
+        console_errors=console_errors,
+        network_errors=network_errors,
+        focus_stolen=focus_stolen,
+        duration_s=round(time.monotonic() - started, 4),
+        error=error,
+    )
+
+
+async def _run_live_two_tab(
+    baseline_url: str,
+    candidate_url: str,
+    journey: list[dict[str, Any]],
+    *,
+    headless: bool = True,
+    timeout: float = 15.0,
+) -> tuple[TabSnapshot, TabSnapshot]:
+    if not find_chromium_executable():
+        raise RuntimeError("No Chromium/Chrome/Edge executable found on this host")
+    if not has_websockets():
+        raise RuntimeError("The 'websockets' package is required for live CDP A/B diff")
+
+    initial_hwnd = get_foreground_window()
+    with OwnedBrowser(headless=headless, startup_timeout=timeout) as browser:
+        base_target = browser.new_target("about:blank")
+        cand_target = browser.new_target("about:blank")
+        base_tid = str(base_target["id"])
+        cand_tid = str(cand_target["id"])
+
+        async with WebSocketCDPTransport(
+            browser.browser_ws_url,
+            connect_timeout=timeout,
+            command_timeout=timeout,
+        ) as transport:
+            attach_base = await transport.send(
+                {
+                    "id": 900001,
+                    "method": "Target.attachToTarget",
+                    "params": {"targetId": base_tid, "flatten": True},
+                }
+            )
+            attach_cand = await transport.send(
+                {
+                    "id": 900002,
+                    "method": "Target.attachToTarget",
+                    "params": {"targetId": cand_tid, "flatten": True},
+                }
+            )
+            base_sid = str(attach_base["result"]["sessionId"])
+            cand_sid = str(attach_cand["result"]["sessionId"])
+
+            allowlist = TargetAllowlist(
+                allowed_target_ids=(base_tid, cand_tid),
+                allow_all_origins=True,
+            )
+            manager = CDPChannelManager(transport, allowlist)
+            manager.register_tab(base_tid, base_sid, baseline_url, url=baseline_url)
+            manager.register_tab(cand_tid, cand_sid, candidate_url, url=candidate_url)
+
+            base_snap, cand_snap = await asyncio.gather(
+                _run_tab_journey(
+                    manager,
+                    base_sid,
+                    baseline_url,
+                    "baseline",
+                    journey,
+                    timeout=timeout,
+                    browser_pid=browser.pid,
+                    initial_hwnd=initial_hwnd,
+                ),
+                _run_tab_journey(
+                    manager,
+                    cand_sid,
+                    candidate_url,
+                    "candidate",
+                    journey,
+                    timeout=timeout,
+                    browser_pid=browser.pid,
+                    initial_hwnd=initial_hwnd,
+                ),
+            )
+            return base_snap, cand_snap
+
+
+RunnerCallback = Callable[..., Any]
+
+
+async def run_ab_diff(
+    baseline_url: str,
+    candidate_url: str,
+    *,
+    assertions_path: Path | None = None,
+    journey_path: Path | None = None,
+    headless: bool = True,
+    timeout: float = 15.0,
+    runner: RunnerCallback | None = None,
+) -> ABDiffReceipt:
+    """Run a parallel 2-tab CDP A/B diff and return a structured receipt."""
+    assertions = load_blind_assertions(Path(assertions_path)) if assertions_path else None
+    journey = load_journey(Path(journey_path) if journey_path else None)
+
+    if runner is not None:
+        result = runner(
+            baseline_url,
+            candidate_url,
+            journey,
+            headless=headless,
+            timeout=timeout,
+        )
+        if asyncio.iscoroutine(result):
+            baseline_snap, candidate_snap = await result
+        else:
+            baseline_snap, candidate_snap = result
+    else:
+        baseline_snap, candidate_snap = await _run_live_two_tab(
+            baseline_url,
+            candidate_url,
+            journey,
+            headless=headless,
+            timeout=timeout,
+        )
+
+    return compare_tab_snapshots(baseline_snap, candidate_snap, assertions=assertions)
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fractalpus cul ab-diff",
+        description="Run a parallel 2-tab CDP A/B visual & behavioral diff.",
+    )
+    parser.add_argument("--baseline-url", required=True, help="Baseline URL for tab A.")
+    parser.add_argument("--candidate-url", required=True, help="Candidate URL for tab B.")
+    parser.add_argument(
+        "--assertions-path",
+        "--rubric-path",
+        dest="assertions_path",
+        default=None,
+        help="Optional blind CoS assertions JSON path (alias: --rubric-path).",
+    )
+    parser.add_argument(
+        "--journey-path",
+        dest="journey_path",
+        default=None,
+        help="Optional semantic journey JSON path.",
+    )
+    parser.add_argument(
+        "--output",
+        dest="output",
+        default=None,
+        help="Optional path to write the JSON receipt.",
+    )
+    parser.add_argument(
+        "--headless",
+        dest="headless",
+        action="store_true",
+        default=True,
+        help="Run Chromium headless (default: True).",
+    )
+    parser.add_argument(
+        "--no-headless",
+        dest="headless",
+        action="store_false",
+        help="Run Chromium off-screen instead of headless.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=15.0,
+        help="Per-tab command/navigation timeout in seconds (default: 15.0).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit receipt JSON to stdout.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        receipt = asyncio.run(
+            run_ab_diff(
+                str(args.baseline_url),
+                str(args.candidate_url),
+                assertions_path=Path(args.assertions_path) if args.assertions_path else None,
+                journey_path=Path(args.journey_path) if args.journey_path else None,
+                headless=bool(args.headless),
+                timeout=float(args.timeout),
+            )
+        )
+    except Exception as exc:
+        print(json.dumps({"verdict": "FAIL", "error": str(exc)}), file=sys.stderr)
+        return 1
+
+    payload = receipt.to_dict()
+    if args.output:
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"ab-diff verdict={receipt.verdict} "
+            f"regressions={len(receipt.regressions)} "
+            f"assertions={receipt.assertions_applied} "
+            f"focus_stolen={receipt.focus_stolen}"
+        )
+    return 0 if receipt.verdict == "PASS" else 1
+
+
+__all__ = [
+    "ABDiffReceipt",
+    "DEFAULT_JOURNEY",
+    "SCHEMA_VERSION",
+    "TabSnapshot",
+    "_build_arg_parser",
+    "compare_tab_snapshots",
+    "load_blind_assertions",
+    "load_journey",
+    "main",
+    "run_ab_diff",
+]

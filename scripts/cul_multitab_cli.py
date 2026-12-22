@@ -195,12 +195,19 @@ def _execute_one_lane(
         raw_chars = int(res.get("raw_chars") or 0)
         capsule_chars = int(res.get("capsule_chars") or 0)
         reduction_pct = float(res.get("reduction_pct") or 0.0)
+        urls_succeeded = res.get("urls_succeeded")
+        urls_failed = res.get("urls_failed")
+        lane_ok = True
+        lane_error: str | None = None
+        if urls_failed is not None and int(urls_failed) > 0 and (urls_succeeded is None or int(urls_succeeded) == 0):
+            lane_ok = False
+            lane_error = f"all {int(urls_failed)} url(s) failed"
         return {
             "lane_id": lane.lane_id,
             "query": lane.query,
             "urls": list(lane.urls),
-            "ok": True,
-            "error": None,
+            "ok": lane_ok,
+            "error": lane_error,
             "elapsed_s": elapsed_s,
             "scout_mode": str(res.get("scout_mode") or lane.scout_mode),
             "jev_mode": str(res.get("jev_mode") or "fallback"),
@@ -357,12 +364,13 @@ def run_parallel_lanes(
     reduction_pct = round((chars_saved / raw_chars) * 100.0, 2) if raw_chars > 0 else 0.0
     lanes_succeeded = sum(1 for r in ordered if r["ok"])
     lanes_failed = len(ordered) - lanes_succeeded
+    all_ok = bool(ordered) and all(r["ok"] for r in ordered)
     any_live = any(r["ok"] and r["scout_mode"] == "live" for r in ordered)
 
     result: dict[str, Any] = {
         "tool": "cul_multitab_cli",
         "command": "run",
-        "honesty_label": "live_verified" if any_live else "unit_verified",
+        "honesty_label": "live_verified" if (all_ok and any_live) else "unit_verified",
         "lanes_total": len(ordered),
         "lanes_succeeded": lanes_succeeded,
         "lanes_failed": lanes_failed,

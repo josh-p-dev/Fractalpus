@@ -80,6 +80,72 @@ def _summarize_report(
     }
 
 
+def _check_file_contains(path: Path, needles: tuple[str, ...]) -> tuple[bool, list[str]]:
+    if not path.is_file():
+        return False, list(needles)
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    missing = [n for n in needles if n not in text]
+    return len(missing) == 0, missing
+
+
+def run_scar_replay_suite(worktree_path: Path) -> dict[str, Any]:
+    """Run 4 deterministic Shift 62-63 production scar-replay checks on `worktree_path`.
+
+    Checks static presence of the production guard/fix contracts (no network, no live LLM):
+    - #1306: stranded GPU lease safe-teardown escape hatch
+    - #1320: CDP discovery-only false-success fail-closed guard
+    - #1323: bus rotate handoff, successor ACK, and descendant-error gate
+    - #1324: CSS hidden button detection & honest structural preview labeling
+    """
+    specs = [
+        (
+            "scar_1306_stranded_lease_teardown",
+            "#1306",
+            "hooks/fractal_topology_guard.py",
+            ("teardown", "lease"),
+        ),
+        (
+            "scar_1320_cdp_discovery_only_guard",
+            "#1320",
+            "fractalpus/cul/hybrid_dispatch.py",
+            ("discover", "cdp"),
+        ),
+        (
+            "scar_1323_bus_rotate_ack_gate",
+            "#1323",
+            "scripts/org_bus_supervisor.py",
+            ("ack", "handoff"),
+        ),
+        (
+            "scar_1324_css_hidden_button_detection",
+            "#1324",
+            "fractalpus/cul/visual_hunt.py",
+            ("hidden", "display"),
+        ),
+    ]
+    checks: list[dict[str, Any]] = []
+    passed = 0
+    for check_id, issue, rel_path, needles in specs:
+        ok, missing = _check_file_contains(worktree_path / rel_path, needles)
+        if ok:
+            passed += 1
+        checks.append(
+            {
+                "id": check_id,
+                "issue": issue,
+                "path": rel_path,
+                "passed": ok,
+                "missing_markers": missing,
+            }
+        )
+    return {
+        "passed_count": passed,
+        "total_count": len(checks),
+        "score": f"{passed}/{len(checks)}",
+        "checks": checks,
+    }
+
+
 def _run_in_subprocess(
     worktree_path: Path,
     *,
@@ -169,6 +235,7 @@ def run_comparison(
             base_report, base_ms = _run_in_subprocess(
                 wt_path, waves=waves, budget_cap_usd=budget_cap_usd
             )
+            base_scars = run_scar_replay_suite(wt_path)
         finally:
             subprocess.run(
                 ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt_path)],
@@ -180,6 +247,7 @@ def run_comparison(
     head_report, head_ms = _run_in_subprocess(
         repo_root, waves=waves, budget_cap_usd=budget_cap_usd
     )
+    head_scars = run_scar_replay_suite(repo_root)
 
     base_summary = _summarize_report(
         base_report,
@@ -189,6 +257,7 @@ def run_comparison(
         model_label=model_label,
         budget_cap_usd=budget_cap_usd,
     )
+    base_summary["scar_replay"] = base_scars
     head_summary = _summarize_report(
         head_report,
         label=f"{head_ref}",
@@ -197,6 +266,7 @@ def run_comparison(
         model_label=model_label,
         budget_cap_usd=budget_cap_usd,
     )
+    head_summary["scar_replay"] = head_scars
 
     regressions: list[str] = []
     if head_summary["verified_objectives"] < base_summary["verified_objectives"]:
@@ -214,6 +284,10 @@ def run_comparison(
     if head_summary["fault_injection_passed"] < base_summary["fault_injection_passed"]:
         regressions.append(
             f"fault_injection_passed regressed: {head_summary['fault_injection_passed']} < {base_summary['fault_injection_passed']}"
+        )
+    if head_scars["passed_count"] < base_scars["passed_count"]:
+        regressions.append(
+            f"scar_replay regressed: {head_scars['passed_count']} < {base_scars['passed_count']}"
         )
 
     return {
@@ -236,6 +310,7 @@ def run_comparison(
             "fault_injection_passed": (
                 head_summary["fault_injection_passed"] - base_summary["fault_injection_passed"]
             ),
+            "scar_replay_passed": head_scars["passed_count"] - base_scars["passed_count"],
         },
         "regressions": regressions,
     }
@@ -265,11 +340,25 @@ def render_markdown(payload: dict[str, Any]) -> str:
             f"| Monotonic Compounding | `{b['monotonic_compounding']}` | `{h['monotonic_compounding']}` | - |",
             f"| Human Interventions | `{b['human_interventions']}` | `{h['human_interventions']}` | `0` |",
             f"| Fault-Injection Recovery | `{b['fault_injection_recovery']}` | `{h['fault_injection_recovery']}` | `{d['fault_injection_passed']:+d}` |",
+            f"| Shift 62-63 Scar Replay | `{b.get('scar_replay', {}).get('score', 'N/A')}` | `{h.get('scar_replay', {}).get('score', 'N/A')}` | `{d.get('scar_replay_passed', 0):+d}` |",
             f"| Honesty Label | `{b['honesty_label']}` | `{h['honesty_label']}` | - |",
+            "",
+            "## Shift 62-63 Production Scar Replay (`#1306`, `#1320`, `#1323`, `#1324`)",
+            "",
+            "| Issue | Check ID | Base | Head |",
+            "| --- | --- | --- | --- |",
+        ]
+        b_checks = {c["id"]: c for c in b.get("scar_replay", {}).get("checks", [])}
+        for hc in h.get("scar_replay", {}).get("checks", []):
+            bc = b_checks.get(hc["id"], {})
+            b_status = "PASS" if bc.get("passed") else "FAIL"
+            h_status = "PASS" if hc.get("passed") else "FAIL"
+            lines.append(f"| `{hc['issue']}` | `{hc['id']}` | `{b_status}` | `{h_status}` |")
+        lines.extend([
             "",
             "## Regressions",
             "",
-        ]
+        ])
         regs = payload.get("regressions", [])
         if regs:
             lines.extend(f"- {r}" for r in regs)

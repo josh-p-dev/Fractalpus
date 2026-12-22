@@ -19,18 +19,60 @@
       2.4375,
       3.225
     ],
+    "scar_replay": {
+      "checks": [
+        {
+          "id": "scar_1306_stranded_lease_teardown",
+          "issue": "#1306",
+          "missing_markers": [
+            "teardown"
+          ],
+          "passed": false,
+          "path": "hooks/fractal_topology_guard.py"
+        },
+        {
+          "id": "scar_1320_cdp_discovery_only_guard",
+          "issue": "#1320",
+          "missing_markers": [
+            "discover"
+          ],
+          "passed": false,
+          "path": "fractalpus/cul/hybrid_dispatch.py"
+        },
+        {
+          "id": "scar_1323_bus_rotate_ack_gate",
+          "issue": "#1323",
+          "missing_markers": [],
+          "passed": true,
+          "path": "scripts/org_bus_supervisor.py"
+        },
+        {
+          "id": "scar_1324_css_hidden_button_detection",
+          "issue": "#1324",
+          "missing_markers": [
+            "display"
+          ],
+          "passed": false,
+          "path": "fractalpus/cul/visual_hunt.py"
+        }
+      ],
+      "passed_count": 1,
+      "score": "1/4",
+      "total_count": 4
+    },
     "total_objectives": 18,
     "unit_verified": true,
     "verified_objectives": 18,
-    "wall_clock_ms": 1194.75
+    "wall_clock_ms": 644.61
   },
   "budget_cap_usd": 10.0,
   "deltas": {
     "cost_usd": 0.0,
     "fault_injection_passed": 0,
     "quality_per_dollar_final": 0.0,
+    "scar_replay_passed": 3,
     "verified_objectives": 0,
-    "wall_clock_ms": -637.015
+    "wall_clock_ms": -246.631
   },
   "head": {
     "budget_cap_usd": 10.0,
@@ -38,7 +80,7 @@
     "fault_injection_passed": 5,
     "fault_injection_recovery": "5/5",
     "fault_injection_total": 5,
-    "git_ref": "HEAD (24a5d6a)",
+    "git_ref": "HEAD (96d3d3a)",
     "honesty_label": "unit_verified",
     "human_interventions": 0,
     "label": "HEAD",
@@ -52,16 +94,51 @@
       2.4375,
       3.225
     ],
+    "scar_replay": {
+      "checks": [
+        {
+          "id": "scar_1306_stranded_lease_teardown",
+          "issue": "#1306",
+          "missing_markers": [],
+          "passed": true,
+          "path": "hooks/fractal_topology_guard.py"
+        },
+        {
+          "id": "scar_1320_cdp_discovery_only_guard",
+          "issue": "#1320",
+          "missing_markers": [],
+          "passed": true,
+          "path": "fractalpus/cul/hybrid_dispatch.py"
+        },
+        {
+          "id": "scar_1323_bus_rotate_ack_gate",
+          "issue": "#1323",
+          "missing_markers": [],
+          "passed": true,
+          "path": "scripts/org_bus_supervisor.py"
+        },
+        {
+          "id": "scar_1324_css_hidden_button_detection",
+          "issue": "#1324",
+          "missing_markers": [],
+          "passed": true,
+          "path": "fractalpus/cul/visual_hunt.py"
+        }
+      ],
+      "passed_count": 4,
+      "score": "4/4",
+      "total_count": 4
+    },
     "total_objectives": 18,
     "unit_verified": true,
     "verified_objectives": 18,
-    "wall_clock_ms": 557.735
+    "wall_clock_ms": 397.979
   },
   "honesty_note": "Deterministic unit_verified benchmark (no live LLM calls; human_interventions=0 in automated mode).",
   "mode": "head_to_head_comparison",
   "model_label": "gemini-helium-low",
   "regressions": [],
   "schema_version": "1.0.0",
-  "timestamp_utc": "2026-12-22T00:37:55.369192Z",
+  "timestamp_utc": "2026-12-22T00:41:32.331279Z",
   "waves": 3
 }

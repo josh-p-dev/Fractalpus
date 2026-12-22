@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.11.1] - 2026-12-21
+
+Patch release wiring live CDP HTTP discovery in `cmd_cul_dispatch`, honest hidden-control/structural preview labeling, Pass-1 Astra core-code effort floor/receipt surfacing, and gated `bus-rotate` retirement safety.
+
+### Added
+- **Live CDP HTTP Discovery in `cmd_cul_dispatch` (`#1318`, `#1320`, `6d2bd67`):** Wired live CDP HTTP discovery backend in `cmd_cul_dispatch`.
+- **Astra Pass-1 Core-Code Effort Floor (`#1322`, `#1326`, `ae106da`):** Enforced Pass-1 core-code effort floor and surfaced effort receipts.
+
+### Fixed
+- **CUL Hidden Control & Structural Preview Labeling (`#1324`, `#1325`, `b12aa8c`):** Detected hidden controls and labeled structural previews honestly.
+- **Gated `bus-rotate` Retirement (`#1323`, `#1327`, `24a5d6a`):** Gated retirement on valid handoff, successor ACK, and descendant error checks.
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `2.11.0` to `2.11.1`.
+
 ## [2.11.0] - 2026-12-21
 
 Minor release shipping `_sibling_loader` migration completion and inline bootstrap hardening, `borax_stub_audit` loader adoption, and `cul`/`culd` `ActionChannelRouter` + `SW_SHOWNOACTIVATE` performance/smoke improvements across Waves 91–96.

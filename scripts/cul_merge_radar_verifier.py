@@ -12,6 +12,9 @@ import argparse
 import json
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -115,13 +118,49 @@ def _index_prs(entries: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
     return indexed
 
 
-def _load_json_list(path: Path) -> list[dict[str, Any]]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+def _extract_pr_list(data: Any, source_label: str) -> list[dict[str, Any]]:
     if isinstance(data, list):
         return data
     if isinstance(data, dict) and isinstance(data.get("prs"), list):
         return data["prs"]
-    raise ValueError(f"Expected JSON array (or object with 'prs' array) in {path}")
+    raise ValueError(f"Expected JSON array (or object with 'prs' array) from {source_label}")
+
+
+def _load_json_list(path: Path) -> list[dict[str, Any]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return _extract_pr_list(data, str(path))
+
+
+def fetch_rendered_url(
+    url: str,
+    timeout: float = 5.0,
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Fetch rendered Merge Radar PR JSON from a Cockpit ``/api/merge-radar`` URL."""
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None, f"invalid rendered_url (expected http/https): {url}"
+
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        return None, f"rendered_url HTTP {exc.code}: {exc.reason}"
+    except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError) as exc:
+        return None, f"failed to fetch rendered_url {url}: {exc}"
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return None, f"invalid JSON from rendered_url {url}: {exc}"
+
+    if isinstance(payload, dict) and payload.get("source") == "offline_fallback":
+        return None, f"rendered_url {url} returned offline_fallback"
+
+    try:
+        return _extract_pr_list(payload, url), None
+    except ValueError as exc:
+        return None, str(exc)
 
 
 def fetch_gh_truth(repo: str | None = None) -> tuple[list[dict[str, Any]] | None, str | None]:
@@ -195,15 +234,20 @@ def verify_merge_radar(
     mode: str = "unit",
     truth_json: str | None = None,
     rendered_json: str | None = None,
+    rendered_url: str | None = None,
     foreground_interference: int | None = None,
     repo: str | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run Merge Radar verification and return ``(receipt, exit_code)``."""
     reasons: list[str] = []
+    rendered_entries: list[dict[str, Any]] | None = None
 
-    # Live mode requires rendered channel and foreground_interference measurement.
+    # Live mode requires a rendered channel (--rendered-json or --rendered-url)
+    # and foreground_interference measurement.
     if mode == "live":
-        if not rendered_json or not Path(rendered_json).is_file():
+        has_file = bool(rendered_json and Path(rendered_json).is_file())
+        has_url = bool(rendered_url and rendered_url.strip())
+        if not has_file and not has_url:
             reasons.append("missing rendered Merge Radar JSON channel in live mode")
         if foreground_interference is None:
             reasons.append("missing foreground_interference measurement in live mode")
@@ -229,6 +273,19 @@ def verify_merge_radar(
                 "reasons": reasons,
             }
             return receipt, 2
+
+        if not has_file and has_url:
+            rendered_entries, url_error = fetch_rendered_url(rendered_url.strip())  # type: ignore[union-attr]
+            if url_error or rendered_entries is None:
+                receipt = {
+                    "mode": mode,
+                    "status": "blocked",
+                    "verification_level": "unverified",
+                    "foreground_interference": foreground_interference,
+                    "parity": None,
+                    "reasons": [url_error or "rendered_url returned no data"],
+                }
+                return receipt, 2
 
         truth_entries, gh_error = fetch_gh_truth(repo=repo)
         if gh_error or truth_entries is None:
@@ -268,7 +325,8 @@ def verify_merge_radar(
             )
         truth_entries = _load_json_list(Path(truth_json))
 
-    rendered_entries = _load_json_list(Path(rendered_json))
+    if rendered_entries is None:
+        rendered_entries = _load_json_list(Path(rendered_json))  # type: ignore[arg-type]
     parity = compare_pr_sets(truth_entries, rendered_entries)
 
     interference_ok = (
@@ -308,6 +366,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--truth-json", default=None, help="Fixture JSON path (unit mode).")
     parser.add_argument("--rendered-json", default=None, help="Rendered Merge Radar JSON path.")
     parser.add_argument(
+        "--rendered-url",
+        default=None,
+        help="Live Cockpit /api/merge-radar URL (used in live mode when --rendered-json is omitted).",
+    )
+    parser.add_argument(
         "--foreground-interference",
         type=int,
         default=None,
@@ -324,6 +387,7 @@ def main(argv: list[str] | None = None) -> int:
         mode=args.mode,
         truth_json=args.truth_json,
         rendered_json=args.rendered_json,
+        rendered_url=args.rendered_url,
         foreground_interference=args.foreground_interference,
         repo=args.repo,
     )

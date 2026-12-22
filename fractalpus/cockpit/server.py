@@ -553,7 +553,7 @@ class CockpitServer:
                     "pr",
                     "list",
                     "--json",
-                    "number,title,headRefName,baseRefName,statusCheckRollup,mergeable",
+                    "number,title,state,isDraft,headRefName,baseRefName,statusCheckRollup,mergeable",
                 ],
                 capture_output=True,
                 text=True,
@@ -574,10 +574,14 @@ class CockpitServer:
             mergeable = str(pr.get("mergeable") or "UNKNOWN")
             rollup = pr.get("statusCheckRollup") or []
             ci_status = _normalize_ci_status(rollup)
+            is_draft = bool(pr.get("isDraft", False))
+            state = str(pr.get("state") or "OPEN").upper()
             prs.append(
                 {
                     "number": pr.get("number"),
                     "title": str(pr.get("title") or ""),
+                    "state": state,
+                    "isDraft": is_draft,
                     "head_ref": head_ref,
                     "base_ref": base_ref,
                     "ci_status": ci_status,

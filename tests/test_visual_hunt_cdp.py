@@ -4,10 +4,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+from fractalpus.cul.cdp_channel import find_chromium_executable, has_websockets
 from fractalpus.cul.visual_hunt import (
     capture_rendered_page_cdp,
     probe_rendered_browser,
     run_visual_hunt,
+)
+
+pytestmark = pytest.mark.skipif(
+    not find_chromium_executable() or not has_websockets(),
+    reason="Chromium or websockets not available",
 )
 
 

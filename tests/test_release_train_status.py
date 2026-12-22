@@ -14,11 +14,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.release_train import (
+    _format_summary,
     collect_release_train_status,
     compute_artifact_identity,
     compute_oldest_verified_fix_missing,
     compute_readiness_and_blockers,
     compute_unreleased_user_facing_age,
+    compute_wheel_artifact_identity,
     main,
     parse_commits,
 )
@@ -194,7 +196,7 @@ def test_compute_readiness_and_blockers_states() -> None:
         ahead_by=0,
         oldest_fix_missing=None,
     )
-    assert ready == {"ready": True, "blockers": []}
+    assert ready == {"ready": True, "verdict": "ready", "blockers": []}
 
     blocked = compute_readiness_and_blockers(
         is_dirty=True,
@@ -403,3 +405,87 @@ def test_standalone_cli_subprocess_json(tmp_path: Path) -> None:
     assert payload["latest_tag"] == "v2.11.0"
     assert payload["artifact_identity"]["aligned"] is True
     assert payload["readiness_and_blockers"]["ready"] is True
+
+
+def test_readiness_verdict_ready_and_blocked() -> None:
+    ready = compute_readiness_and_blockers(
+        is_dirty=False,
+        pyproject_version="2.11.1",
+        latest_tag="v2.11.1",
+        ahead_by=0,
+        oldest_fix_missing=None,
+    )
+    assert ready["ready"] is True
+    assert ready["verdict"] == "ready"
+    assert ready["blockers"] == []
+
+    blocked = compute_readiness_and_blockers(
+        is_dirty=True,
+        pyproject_version="2.11.1",
+        latest_tag="v2.11.1",
+        ahead_by=0,
+        oldest_fix_missing=None,
+    )
+    assert blocked["ready"] is False
+    assert blocked["verdict"] == "blocked"
+    assert len(blocked["blockers"]) >= 1
+
+
+def test_target_version_flows_through_report_readiness_and_summary(tmp_path: Path) -> None:
+    repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
+    status = collect_release_train_status(repo, target_version="2.12.0")
+    assert status["target_version"] == "2.12.0"
+    assert status["readiness_and_blockers"]["target_version"] == "2.12.0"
+    summary = _format_summary(status)
+    assert "2.12.0" in summary
+
+
+def test_compute_wheel_artifact_identity_cases(tmp_path: Path) -> None:
+    import hashlib
+
+    omitted = compute_wheel_artifact_identity()
+    assert omitted["internal_wheels"] == []
+    assert omitted["matches_public"] is None
+
+    missing = compute_wheel_artifact_identity(wheel_dir=tmp_path / "does-not-exist")
+    assert missing["internal_wheels"] == []
+    assert missing["matches_public"] is None
+
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    wheel_bytes = b"fake-wheel-contents-for-sha256-test"
+    wheel_path = dist_dir / "demo-2.11.0-py3-none-any.whl"
+    wheel_path.write_bytes(wheel_bytes)
+    expected_sha = hashlib.sha256(wheel_bytes).hexdigest()
+
+    matched = compute_wheel_artifact_identity(
+        wheel_dir=dist_dir,
+        public_wheel_sha256=expected_sha,
+    )
+    assert len(matched["internal_wheels"]) == 1
+    assert matched["matches_public"] is True
+
+    mismatched = compute_wheel_artifact_identity(
+        wheel_dir=dist_dir,
+        public_wheel_sha256="0" * 64,
+    )
+    assert len(mismatched["internal_wheels"]) == 1
+    assert mismatched["matches_public"] is False
+
+
+def test_collect_status_wheel_sha_mismatch_blocks(tmp_path: Path) -> None:
+    repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    (dist_dir / "demo-2.11.0-py3-none-any.whl").write_bytes(b"actual-wheel-bytes")
+
+    status = collect_release_train_status(
+        repo,
+        wheel_dir=dist_dir,
+        public_wheel_sha256="f" * 64,
+    )
+    wheel_identity = status["artifact_identity"]["wheel"]
+    assert wheel_identity["matches_public"] is False
+    assert status["readiness_and_blockers"]["verdict"] == "blocked"
+    assert status["readiness_and_blockers"]["ready"] is False
+    assert len(status["readiness_and_blockers"]["blockers"]) >= 1

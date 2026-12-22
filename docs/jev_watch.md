@@ -116,7 +116,7 @@ Exit codes:
 ## 6. Config-Gated Live Hook & Verification Status
 
 - Live ingestion is gated behind `jev.live_hooks.watch_ingest` (default: `False`, offline).
-- **Verification status:** Offline unit tests exercise coalescing, privacy, persistence, replay, deduplication, expiry, budget exhaustion, and CLI behavior. **Live bus wake is unverified** in offline unit tests.
+- **Verification status:** Offline unit tests exercise coalescing, privacy, persistence, replay, deduplication, expiry, budget exhaustion, and CLI behavior. Wakeup contract edges (org_bus receipt mapping/redaction, `ack_delivery` errors and clock-skew clamp, `replay_pending` limit clamping, `metrics_snapshot` isolation, CLI missing `--state` / `inspect` errors / UTF-8 BOM spec loading) are covered by `tests/test_jev_watch_wakeup_contract.py`. **Live bus wake is unverified** in offline unit tests.
 
 ## 7. Reproducible 4-Stage Mutation Gate Commands
 

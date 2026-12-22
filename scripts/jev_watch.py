@@ -1584,6 +1584,8 @@ class WatchService:
 
     def replay_pending(self, *, max_items: int = 50) -> list[WakeDelivery]:
         limit = max(0, int(max_items))
+        if limit == 0:
+            return []
         with self._lock:
             pending: list[WakeDelivery] = []
             for rec in self._state["deliveries"].values():

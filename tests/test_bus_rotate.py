@@ -456,6 +456,8 @@ class TestBusRotate(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertEqual(res.get("error"), "descendant_retire_failed")
             self.assertTrue(res.get("descendant_errors"))
+            self.assertNotIn("old-l1", retired_order)
+            self.assertTrue(res.get("retire_result", {}).get("root_aborted"))
             self._assert_adopted_intact(shifts_dir)
 
             orig_call_cs = org_bus.call_cs
@@ -609,6 +611,361 @@ class TestBusRotate(unittest.TestCase):
             self.assertTrue(res_ok["ok"])
             self.assertNotIn("child-adopted", retired_order_2)
             self._assert_adopted_intact(shifts_dir)
+
+    def test_rotate_blocks_anonymous_and_self_successor_ack(self) -> None:
+        """Anonymous ACK or self-successor (new_cid == from_cid) must be blocked."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            handoff_dir, shifts_dir = self._setup_rotation_fixture(
+                tmp_path,
+                handoff_json=json.dumps({"from_cid": "old-l1", "new_cid": "new-l1"}),
+                handoff_md="# Handoff\n",
+                ack_json=json.dumps({"acknowledged": True}),
+            )
+            update_calls: list[str] = []
+            fake_cs = self._make_fake_cs(retired_order=[], update_calls=update_calls)
+            with self.assertRaises(ValueError):
+                org_bus_supervisor.rotate_conversation(
+                    "old-l1",
+                    str(handoff_dir),
+                    "yellow",
+                    new_cid="new-l1",
+                    shifts_dir=str(shifts_dir),
+                    repo_root=tmp,
+                    call_cs_fn=fake_cs,
+                )
+            self.assertEqual(update_calls, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            handoff_dir, shifts_dir = self._setup_rotation_fixture(
+                tmp_path,
+                handoff_json=json.dumps({"from_cid": "old-l1", "new_cid": "old-l1"}),
+                handoff_md="# Handoff\n",
+                ack_json=json.dumps(
+                    {"from_cid": "old-l1", "successor_cid": "old-l1", "acknowledged": True}
+                ),
+            )
+            update_calls = []
+            fake_cs = self._make_fake_cs(retired_order=[], update_calls=update_calls)
+            with self.assertRaises(ValueError):
+                org_bus_supervisor.rotate_conversation(
+                    "old-l1",
+                    str(handoff_dir),
+                    "yellow",
+                    new_cid="old-l1",
+                    shifts_dir=str(shifts_dir),
+                    repo_root=tmp,
+                    call_cs_fn=fake_cs,
+                )
+            self.assertEqual(update_calls, [])
+
+    def test_rotate_blocks_mismatched_or_rejected_callback_ack(self) -> None:
+        """Mismatched callback dict or explicit callback rejection must not fall back to file ACK."""
+        cases = (
+            ("wrong_from", {"from_cid": "other-old", "successor_cid": "new-l1", "acknowledged": True}),
+            ("wrong_successor", {"from_cid": "old-l1", "successor_cid": "other-new", "acknowledged": True}),
+            ("explicit_false", False),
+            ("explicit_dict_false", {"from_cid": "old-l1", "successor_cid": "new-l1", "acknowledged": False}),
+        )
+        for label, cb_result in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    handoff_dir, shifts_dir = self._setup_rotation_fixture(
+                        tmp_path,
+                        handoff_json=json.dumps(
+                            {"from_cid": "old-l1", "new_cid": "new-l1", "acknowledged": True}
+                        ),
+                        handoff_md="# Handoff\n",
+                        ack_json=json.dumps(
+                            {"from_cid": "old-l1", "successor_cid": "new-l1", "acknowledged": True}
+                        ),
+                    )
+                    update_calls: list[str] = []
+                    fake_cs = self._make_fake_cs(retired_order=[], update_calls=update_calls)
+                    with self.assertRaises(ValueError):
+                        org_bus_supervisor.rotate_conversation(
+                            "old-l1",
+                            str(handoff_dir),
+                            "yellow",
+                            new_cid="new-l1",
+                            shifts_dir=str(shifts_dir),
+                            repo_root=tmp,
+                            call_cs_fn=fake_cs,
+                            ack_fn=lambda *_a, _r=cb_result, **_kw: _r,
+                        )
+                    self.assertEqual(update_calls, [])
+
+    def test_rotate_blocks_stale_generation_or_handoff_id(self) -> None:
+        """Mismatched generation or handoff_id between handoff and ACK must be blocked."""
+        cases = (
+            (
+                "generation_mismatch",
+                {"from_cid": "old-l1", "new_cid": "new-l1", "generation": 2},
+                {"from_cid": "old-l1", "successor_cid": "new-l1", "acknowledged": True, "generation": 1},
+            ),
+            (
+                "handoff_id_mismatch",
+                {"from_cid": "old-l1", "new_cid": "new-l1", "handoff_id": "h-2"},
+                {"from_cid": "old-l1", "successor_cid": "new-l1", "acknowledged": True, "handoff_id": "h-1"},
+            ),
+        )
+        for label, handoff_obj, ack_obj in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    handoff_dir, shifts_dir = self._setup_rotation_fixture(
+                        tmp_path,
+                        handoff_json=json.dumps(handoff_obj),
+                        handoff_md="# Handoff\n",
+                        ack_json=json.dumps(ack_obj),
+                    )
+                    update_calls: list[str] = []
+                    fake_cs = self._make_fake_cs(retired_order=[], update_calls=update_calls)
+                    with self.assertRaises(ValueError):
+                        org_bus_supervisor.rotate_conversation(
+                            "old-l1",
+                            str(handoff_dir),
+                            "yellow",
+                            new_cid="new-l1",
+                            shifts_dir=str(shifts_dir),
+                            repo_root=tmp,
+                            call_cs_fn=fake_cs,
+                        )
+                    self.assertEqual(update_calls, [])
+
+    def test_rotate_backend_route_not_found_is_real_error(self) -> None:
+        """RuntimeError('backend route not found') must not be swallowed as 404."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            handoff_dir, shifts_dir = self._setup_rotation_fixture(
+                tmp_path,
+                handoff_json=json.dumps(
+                    {"from_cid": "old-l1", "new_cid": "new-l1", "acknowledged": True}
+                ),
+                handoff_md="# Handoff\n",
+            )
+            retired_order: list[str] = []
+
+            def route_err_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+                cid = str(payload.get("conversationId") or "")
+                if method == "GetConversation":
+                    return {
+                        "conversation": {
+                            "conversationId": cid,
+                            "annotations": {"title": f"Shift {cid}", "pinned": False, "archived": False, "tags": []},
+                            "state": {},
+                            "metadata": {},
+                        }
+                    }
+                if method == "UpdateConversation":
+                    if cid == "child-unadopted":
+                        raise RuntimeError("backend route not found")
+                    retired_order.append(cid)
+                    return {"conversationId": cid, "ok": True}
+                return {}
+
+            res = org_bus_supervisor.rotate_conversation(
+                "old-l1",
+                str(handoff_dir),
+                "yellow",
+                new_cid="new-l1",
+                shifts_dir=str(shifts_dir),
+                repo_root=tmp,
+                call_cs_fn=route_err_cs,
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(res.get("descendant_errors"))
+            self.assertNotIn("old-l1", retired_order)
+
+            orig_call_cs = org_bus.call_cs
+            try:
+                org_bus.call_cs = route_err_cs
+                args = self._make_rotate_args(handoff_dir, shifts_dir, tmp_path)
+                out_buf = io.StringIO()
+                with redirect_stdout(out_buf):
+                    rc = org_bus.cmd_rotate(args)
+            finally:
+                org_bus.call_cs = orig_call_cs
+            self.assertEqual(rc, 1)
+            payload = json.loads(out_buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertTrue(payload.get("descendant_errors"))
+
+    def test_rotate_adoption_toctou_recheck_skips_newly_adopted_child(self) -> None:
+        """If child-unadopted is adopted during GetConversation, UpdateConversation must skip it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            handoff_dir, shifts_dir = self._setup_rotation_fixture(
+                tmp_path,
+                handoff_json=json.dumps(
+                    {"from_cid": "old-l1", "new_cid": "new-l1", "acknowledged": True}
+                ),
+                handoff_md="# Handoff\n",
+            )
+            update_calls: list[str] = []
+            retired_order: list[str] = []
+
+            def toctou_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+                cid = str(payload.get("conversationId") or "")
+                if method == "GetConversation":
+                    if cid == "child-unadopted":
+                        card_path = shifts_dir / "child-unadopted.json"
+                        card = json.loads(card_path.read_text(encoding="utf-8"))
+                        card.update(
+                            {
+                                "parent_conversation_id": "new-l1",
+                                "rebound_from": "old-l1",
+                                "adopted": True,
+                            }
+                        )
+                        card_path.write_text(json.dumps(card), encoding="utf-8")
+                    return {
+                        "conversation": {
+                            "conversationId": cid,
+                            "annotations": {"title": f"Shift {cid}", "pinned": False, "archived": False, "tags": []},
+                            "state": {},
+                            "metadata": {},
+                        }
+                    }
+                if method == "UpdateConversation":
+                    update_calls.append(cid)
+                    retired_order.append(cid)
+                    return {"conversationId": cid, "ok": True}
+                return {}
+
+            res = org_bus_supervisor.rotate_conversation(
+                "old-l1",
+                str(handoff_dir),
+                "yellow",
+                new_cid="new-l1",
+                shifts_dir=str(shifts_dir),
+                repo_root=tmp,
+                call_cs_fn=toctou_cs,
+            )
+            self.assertTrue(res["ok"])
+            self.assertNotIn("child-unadopted", update_calls)
+            child_card = json.loads((shifts_dir / "child-unadopted.json").read_text(encoding="utf-8"))
+            self.assertTrue(child_card.get("active", True))
+            self.assertFalse(child_card.get("retired", False))
+
+    def test_rotate_persistent_fake_interruption_and_card_stamp_recovery(self) -> None:
+        """One persistent fake preserves old-l1 on descendant fail and recovers from card stamp fail."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            handoff_dir, shifts_dir = self._setup_rotation_fixture(
+                tmp_path,
+                handoff_json=json.dumps(
+                    {"from_cid": "old-l1", "new_cid": "new-l1", "acknowledged": True}
+                ),
+                handoff_md="# Handoff\n",
+            )
+            retired_order: list[str] = []
+            fault_state = {"fail_child": True, "fail_stamp_once": True}
+
+            def persistent_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+                cid = str(payload.get("conversationId") or "")
+                if method == "GetConversation":
+                    return {
+                        "conversation": {
+                            "conversationId": cid,
+                            "annotations": {"title": f"Shift {cid}", "pinned": False, "archived": False, "tags": []},
+                            "state": {},
+                            "metadata": {},
+                        }
+                    }
+                if method == "UpdateConversation":
+                    if fault_state["fail_child"] and cid == "child-unadopted":
+                        raise RuntimeError("transient descendant failure")
+                    retired_order.append(cid)
+                    return {"conversationId": cid, "ok": True}
+                return {}
+
+            res_1 = org_bus_supervisor.rotate_conversation(
+                "old-l1",
+                str(handoff_dir),
+                "yellow",
+                new_cid="new-l1",
+                shifts_dir=str(shifts_dir),
+                repo_root=tmp,
+                call_cs_fn=persistent_cs,
+            )
+            self.assertFalse(res_1["ok"])
+            self.assertNotIn("old-l1", retired_order)
+
+            fault_state["fail_child"] = False
+            orig_atomic = org_bus_supervisor._atomic_write_json
+
+            def flaky_atomic_write(path: Path, data: Any) -> None:
+                if fault_state["fail_stamp_once"] and Path(path).name == "old-l1.json":
+                    fault_state["fail_stamp_once"] = False
+                    raise OSError("disk hiccup on root card")
+                orig_atomic(path, data)
+
+            with self.assertRaises(OSError):
+                org_bus_supervisor.rotate_conversation(
+                    "old-l1",
+                    str(handoff_dir),
+                    "yellow",
+                    new_cid="new-l1",
+                    shifts_dir=str(shifts_dir),
+                    repo_root=tmp,
+                    call_cs_fn=persistent_cs,
+                    atomic_write_json_fn=flaky_atomic_write,
+                )
+
+            res_2 = org_bus_supervisor.rotate_conversation(
+                "old-l1",
+                str(handoff_dir),
+                "yellow",
+                new_cid="new-l1",
+                shifts_dir=str(shifts_dir),
+                repo_root=tmp,
+                call_cs_fn=persistent_cs,
+            )
+            self.assertTrue(res_2["ok"])
+            self.assertIn("old-l1", retired_order)
+            self._assert_adopted_intact(shifts_dir)
+
+    def test_rotate_adopted_child_completes_successor_task(self) -> None:
+        """After rotation, child-adopted stays active under new-l1 and can complete work."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            handoff_dir, shifts_dir = self._setup_rotation_fixture(
+                tmp_path,
+                handoff_json=json.dumps(
+                    {"from_cid": "old-l1", "new_cid": "new-l1", "acknowledged": True}
+                ),
+                handoff_md="# Handoff\n",
+            )
+            retired_order: list[str] = []
+            fake_cs = self._make_fake_cs(retired_order=retired_order)
+
+            res = org_bus_supervisor.rotate_conversation(
+                "old-l1",
+                str(handoff_dir),
+                "yellow",
+                new_cid="new-l1",
+                shifts_dir=str(shifts_dir),
+                repo_root=tmp,
+                call_cs_fn=fake_cs,
+            )
+            self.assertTrue(res["ok"])
+            self._assert_adopted_intact(shifts_dir)
+
+            adopted_path = shifts_dir / "child-adopted.json"
+            adopted_card = json.loads(adopted_path.read_text(encoding="utf-8"))
+            adopted_card["task_status"] = "completed"
+            adopted_card["completed_by"] = "child-adopted"
+            adopted_path.write_text(json.dumps(adopted_card), encoding="utf-8")
+
+            updated = json.loads(adopted_path.read_text(encoding="utf-8"))
+            self.assertTrue(updated["active"])
+            self.assertFalse(updated["retired"])
+            self.assertEqual(updated["parent_conversation_id"], "new-l1")
+            self.assertEqual(updated["task_status"], "completed")
+            self.assertEqual(updated["completed_by"], "child-adopted")
 
 
 if __name__ == "__main__":

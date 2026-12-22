@@ -3017,7 +3017,14 @@ def update_current_md(
 def _is_not_found_error(exc: BaseException) -> bool:
     """Return True if an exception indicates a missing/404 conversation."""
     msg = str(exc or "").lower()
-    return "http 404" in msg or "not_found" in msg or "not found" in msg
+    if any(tok in msg for tok in ("route not found", "endpoint not found", "method not found")):
+        return False
+    return (
+        "http 404" in msg
+        or "status 404" in msg
+        or ("grpc" in msg and "not_found" in msg)
+        or ("conversation" in msg and ("not found" in msg or "not_found" in msg))
+    )
 
 
 def _should_auto_pin_level(
@@ -3058,10 +3065,13 @@ def _retire_conversation_quiet(
     archive: bool = True,
     prefix: str = "[SHIFT-ENDED]",
     call_cs_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    should_abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     if call_cs_fn is None:
         raise RuntimeError("call_cs_fn is required to retire conversations.")
     d = _safe_dict(call_cs_fn("GetConversation", {"conversationId": cid}))
+    if should_abort_fn is not None and should_abort_fn():
+        return {"retired": "", "skipped_protected": cid, "archived": False}
     c = _safe_dict(d.get("conversation")) if "conversation" in d else d
     annotations = _safe_dict(c.get("annotations"))
     state = _safe_dict(c.get("state"))
@@ -3471,6 +3481,7 @@ def retire_conversation_tree(
     manifest: dict[str, Any] | None = None,
     now_utc: str = "",
     exclude_cids: Iterable[str] | None = None,
+    abort_root_on_descendant_error: bool = False,
     call_cs_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     resolve_shifts_dir_fn: Callable[..., pathlib.Path | None] | None = None,
     atomic_write_json_fn: Callable[[pathlib.Path, Any], None] | None = None,
@@ -3508,6 +3519,61 @@ def retire_conversation_tree(
         skipped_sorted = sorted(set(skipped_shift_successors))
         target_desc_cids = [cid for cid in desc_cids if cid not in excluded_set]
 
+        resolved_sdir: pathlib.Path | None = None
+        if shifts_dir:
+            sdir_path = pathlib.Path(shifts_dir)
+            if sdir_path.is_dir():
+                resolved_sdir = sdir_path
+        elif resolve_shifts_dir_fn is not None:
+            try:
+                resolved_sdir = resolve_shifts_dir_fn(manifest, shifts_dir=shifts_dir, repo_root=repo_root)
+            except TypeError:
+                try:
+                    ws = pathlib.Path(repo_root) if repo_root else None
+                    resolved_sdir = resolve_shifts_dir_fn(ws_root=ws, explicit_shifts_dir=shifts_dir or None)
+                except Exception:
+                    resolved_sdir = None
+            except Exception:
+                resolved_sdir = None
+
+        def _is_descendant_adopted_now(desc_cid: str) -> bool:
+            if resolved_sdir is None or not resolved_sdir.is_dir():
+                return False
+            try:
+                card_paths = sorted(resolved_sdir.glob("*.json"))
+            except OSError:
+                return False
+            for card_path in card_paths:
+                try:
+                    if "_card_file_lock" in globals():
+                        with _card_file_lock(card_path):
+                            card_data = _read_json_dict_quiet(card_path)
+                    else:
+                        card_data = _read_json_dict_quiet(card_path)
+                except Exception:
+                    continue
+                if not isinstance(card_data, dict):
+                    continue
+                card_cid = str(card_data.get("conversation_id") or card_data.get("cid") or "").strip()
+                if card_cid != desc_cid:
+                    continue
+                if card_data.get("adopted") is True or card_data.get("surviving") is True:
+                    return True
+                prev_parents = {
+                    str(card_data.get(k) or "").strip()
+                    for k in ("adopted_by", "rebound_from", "previous_parent_cid")
+                    if str(card_data.get(k) or "").strip()
+                }
+                if root_cid in prev_parents:
+                    cur_parents = {
+                        str(card_data.get(k) or "").strip()
+                        for k in ("parent_conversation_id", "parent_cid", "adopted_by")
+                        if str(card_data.get(k) or "").strip()
+                    }
+                    if any(p != root_cid for p in cur_parents):
+                        return True
+            return False
+
         def _retire_one_desc(desc_cid: str) -> tuple[str, Any]:
             try:
                 d_rec = _retire_conversation_quiet(
@@ -3515,7 +3581,10 @@ def retire_conversation_tree(
                     archive=archive,
                     prefix=prefix,
                     call_cs_fn=call_cs_fn,
+                    should_abort_fn=lambda: _is_descendant_adopted_now(desc_cid),
                 )
+                if d_rec.get("skipped_protected"):
+                    return ("skipped_protected", d_rec)
                 return ("ok", d_rec)
             except Exception as exc:
                 if _is_not_found_error(exc):
@@ -3528,6 +3597,8 @@ def retire_conversation_tree(
                 descendant_errors.append({"conversation_id": desc_cid, "error": res.error or "unknown error"})
                 continue
             status_tag, payload = res.value
+            if status_tag == "skipped_protected":
+                continue
             if status_tag == "not_found":
                 descendants_skipped_404.append(desc_cid)
                 _stamp_retired_shift_cards(
@@ -3556,6 +3627,22 @@ def retire_conversation_tree(
                 atomic_write_json_fn=atomic_write_json_fn,
             )
             descendants_retired.append({**d_rec, "cards_updated": d_cards})
+
+    if abort_root_on_descendant_error and descendant_errors:
+        result: dict[str, Any] = {
+            "retired": "",
+            "root_aborted": True,
+            "cards_updated": [],
+            "retired_utc": ts,
+            "descendant_errors": descendant_errors,
+        }
+        if skipped_sorted:
+            result["skipped_shift_successors"] = skipped_sorted
+        if descendants_retired:
+            result["descendants_retired"] = descendants_retired
+        if descendants_skipped_404:
+            result["descendants_skipped_404"] = descendants_skipped_404
+        return result
 
     # Retire root last (bottom-up) so descendants are cleaned up before their parent.
     root_rec = _retire_conversation_quiet(
@@ -3594,13 +3681,23 @@ def retire_conversation_tree(
 
 VALID_ROTATE_TRIGGERS: frozenset[str] = frozenset({"yellow", "red", "phase_boundary"})
 _VALID_ACK_STATUSES: frozenset[str] = frozenset({"ok", "ack", "acknowledged", "accepted", "ready"})
+_REJECTED_ACK_STATUSES: frozenset[str] = frozenset({"rejected", "denied", "error", "failed", "nack"})
 
 
-def _is_ack_dict_valid(d: dict[str, Any], from_cid: str, new_cid: str) -> bool:
-    ack_ok = (
-        d.get("acknowledged") is True
-        or str(d.get("status") or "").strip().lower() in _VALID_ACK_STATUSES
-    )
+def _is_ack_dict_valid(
+    d: dict[str, Any],
+    from_cid: str,
+    new_cid: str,
+    handoff_data: dict[str, Any] | None = None,
+) -> bool:
+    if d.get("acknowledged") is False:
+        return False
+    status = str(d.get("status") or "").strip().lower()
+    if status in _REJECTED_ACK_STATUSES:
+        return False
+    ack_ok = d.get("acknowledged") is True or status in _VALID_ACK_STATUSES
+    if not ack_ok:
+        return False
     ack_succ = str(
         d.get("successor_cid")
         or d.get("new_cid")
@@ -3611,7 +3708,14 @@ def _is_ack_dict_valid(d: dict[str, Any], from_cid: str, new_cid: str) -> bool:
     ack_from = str(
         d.get("from_cid") or d.get("old_cid") or d.get("previous_cid") or ""
     ).strip()
-    return ack_ok and ack_succ == new_cid and (not ack_from or ack_from == from_cid)
+    if ack_succ != new_cid or ack_from != from_cid:
+        return False
+    if isinstance(handoff_data, dict):
+        for key in ("generation", "handoff_id", "shift_id", "handoff_utc"):
+            expected = str(handoff_data.get(key) or "").strip()
+            if expected and str(d.get(key) or "").strip() != expected:
+                return False
+    return True
 
 
 def _is_successor_ack_valid(
@@ -3622,35 +3726,27 @@ def _is_successor_ack_valid(
     ack_fn: Callable[[str, str, pathlib.Path], bool | dict[str, Any]] | None,
 ) -> bool:
     if ack_fn is not None:
-        ack_res = ack_fn(from_cid, new_cid, hdir)
+        try:
+            ack_res = ack_fn(from_cid, new_cid, hdir)
+        except Exception:
+            return False
         if ack_res is True:
             return True
-        if isinstance(ack_res, dict) and (
-            ack_res.get("acknowledged") is True
-            or str(ack_res.get("status") or "").strip().lower() in _VALID_ACK_STATUSES
-        ):
-            return True
+        if isinstance(ack_res, dict):
+            return _is_ack_dict_valid(ack_res, from_cid, new_cid, handoff_data)
+        return False
     ack_file = hdir / "SHIFT_HANDOFF_ACK.json"
     if ack_file.is_file():
         ack_data = _read_json_dict_quiet(ack_file)
-        if isinstance(ack_data, dict) and _is_ack_dict_valid(ack_data, from_cid, new_cid):
+        if isinstance(ack_data, dict) and _is_ack_dict_valid(ack_data, from_cid, new_cid, handoff_data):
             return True
     if isinstance(handoff_data, dict):
         for ack_key in ("successor_ack", "handoff_ack"):
             sub = handoff_data.get(ack_key)
-            if isinstance(sub, dict) and _is_ack_dict_valid(sub, from_cid, new_cid):
+            if isinstance(sub, dict) and _is_ack_dict_valid(sub, from_cid, new_cid, handoff_data):
                 return True
         if handoff_data.get("acknowledged") is True:
-            succ_val = str(
-                handoff_data.get("successor_cid")
-                or handoff_data.get("new_cid")
-                or handoff_data.get("new_conversation_id")
-                or ""
-            ).strip()
-            from_val = str(handoff_data.get("from_cid") or "").strip()
-            succ_ok = (not succ_val) or (succ_val == new_cid)
-            from_ok = (not from_val) or (from_val == from_cid)
-            if succ_ok and from_ok:
+            if _is_ack_dict_valid(handoff_data, from_cid, new_cid, handoff_data):
                 return True
     return False
 
@@ -3713,6 +3809,8 @@ def rotate_conversation(
             if cand:
                 cleaned_new = cand
                 break
+    if cleaned_new and cleaned_new == cleaned_from:
+        raise ValueError("new_cid must be distinct from from_cid (self-successorship is not allowed).")
 
     explicit_excludes = {
         str(x or "").strip() for x in (exclude_cids or ()) if str(x or "").strip()
@@ -3763,8 +3861,13 @@ def rotate_conversation(
             resolved_sdir = sdir_path
     elif resolve_shifts_dir_fn is not None:
         try:
-            ws = pathlib.Path(repo_root) if repo_root else None
-            resolved_sdir = resolve_shifts_dir_fn(ws_root=ws, explicit_shifts_dir=shifts_dir or None)
+            resolved_sdir = resolve_shifts_dir_fn(manifest, shifts_dir=shifts_dir, repo_root=repo_root)
+        except TypeError:
+            try:
+                ws = pathlib.Path(repo_root) if repo_root else None
+                resolved_sdir = resolve_shifts_dir_fn(ws_root=ws, explicit_shifts_dir=shifts_dir or None)
+            except Exception:
+                resolved_sdir = None
         except Exception:
             resolved_sdir = None
 
@@ -3834,6 +3937,8 @@ def rotate_conversation(
     if not cleaned_new and launch_fn is not None:
         cleaned_new = str(launch_fn() or "").strip()
         if cleaned_new:
+            if cleaned_new == cleaned_from:
+                raise ValueError("new_cid must be distinct from from_cid (self-successorship is not allowed).")
             protected_cids.add(cleaned_new)
 
     if not cleaned_new:
@@ -3858,6 +3963,7 @@ def rotate_conversation(
         manifest=manifest,
         now_utc=ts,
         exclude_cids=protected_cids,
+        abort_root_on_descendant_error=True,
         call_cs_fn=call_cs_fn,
         resolve_shifts_dir_fn=resolve_shifts_dir_fn,
         atomic_write_json_fn=atomic_write_json_fn,

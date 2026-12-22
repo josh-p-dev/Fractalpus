@@ -53,3 +53,10 @@ $env:PYTHONPATH=""
 pytest tests/test_octopus_cycle.py -v
 # 5 passed in 6.10s
 ```
+
+## Addendum VI (`#1430`): Discovery-Specific Counterfactual Deltas
+
+`stage4_ablation_c` previously attributed any aggregate drop from `grand_experiment_1397.py --ablate-discovery <A>` directly to problem `C` without checking whether `<A>` actually linked to `C`'s `matched_primitives`.
+
+- **Fail-Closed Probe Validation:** `EXECUTABLE_ABLATION_PROBES` maps each supported discovery (`graveyard_recall`, `ci_failure_triage`, `holdout_gate`, `prompt_retirement`, `scar_bench`) to its canonical primitive aliases. Unknown `--ablate-discovery` values exit non-zero with an explicit error on stderr before any stage runs.
+- **Causal Gating (`causal_link_to_c`):** `stage4_ablation_c` always records `raw_capability_delta_diff`, `raw_failure_delta_diff`, and `matched_c_primitives`. When `matched_c_primitives` does not intersect `EXECUTABLE_ABLATION_PROBES[ablate_discovery]`, `capability_delta_diff` and `failure_delta_diff` are gated to `0.0` and `gain_survived_removal` is set to `true`, triggering the honest `REFUSED:` line in `_format_story`.

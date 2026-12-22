@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -169,10 +171,56 @@ def test_main_single_run_writes_json_and_md(tmp_path: Path) -> None:
     assert "# Closed-Loop Org Benchmark — Single Run" in md_text
 
 
-def test_run_comparison_v2_11_0_vs_head() -> None:
+def test_run_comparison_v2_11_0_vs_head(tmp_path: Path) -> None:
     mod = _load_script_module()
+    has_tag = (
+        subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", "v2.11.0"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    if has_tag:
+        repo_dir = REPO_ROOT
+    else:
+        repo_dir = tmp_path / "shallow_repo"
+        shutil.copytree(REPO_ROOT / "fractalpus", repo_dir / "fractalpus")
+        subprocess.run(["git", "init", str(repo_dir)], capture_output=True, text=True, check=True)
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "config", "user.email", "ci@example.com"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "config", "user.name", "CI Test"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "add", "-A"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "commit", "-m", "init"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "tag", "v2.11.0"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
     payload = mod.run_comparison(
-        REPO_ROOT,
+        repo_dir,
         base_ref="v2.11.0",
         head_ref="HEAD",
         waves=1,

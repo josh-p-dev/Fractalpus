@@ -108,7 +108,7 @@ _PATH_MUTATION_RE = re.compile(
     + "insert"
     + r"|"
     + "append"
-    + r")\s*\(|\s*\[\s*0\s*\]\s*=)"
+    + r")\s*\(|\s*\[\s*0\s*\]\s*=(?!=))"
 )
 
 
@@ -175,10 +175,19 @@ def extract_diff_paths(diff_text: str) -> list[str]:
         if line.startswith("diff --git "):
             parts = line.split()
             if len(parts) >= 4:
-                b_path = parts[3]
-                if b_path.startswith("b/"):
-                    b_path = b_path[2:]
-                norm = _normalize_posix_path(b_path)
+                for raw_part, prefix in ((parts[2], "a/"), (parts[3], "b/")):
+                    if raw_part == "/dev/null":
+                        continue
+                    candidate = raw_part[2:] if raw_part.startswith(prefix) else raw_part
+                    norm = _normalize_posix_path(candidate)
+                    if norm:
+                        paths.add(norm)
+        elif line.startswith("--- "):
+            source = line[4:].strip()
+            if source != "/dev/null":
+                if source.startswith("a/"):
+                    source = source[2:]
+                norm = _normalize_posix_path(source)
                 if norm:
                     paths.add(norm)
         elif line.startswith("+++ "):
@@ -364,8 +373,11 @@ def run_policy_check(
 
     # 5. Disjoint file ownership vs active lanes
     if active_lanes:
+        materialized_lanes = {
+            lane_name: tuple(patterns) for lane_name, patterns in active_lanes.items()
+        }
         for path in checked_files:
-            for lane_name, patterns in active_lanes.items():
+            for lane_name, patterns in materialized_lanes.items():
                 for raw_pat in patterns:
                     norm_pat = _normalize_posix_path(str(raw_pat))
                     if norm_pat and fnmatch.fnmatch(path, norm_pat):
@@ -447,7 +459,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--diff-file", help="Path to unified diff file, or '-' for stdin.")
     parser.add_argument("--files-json", help="Path to JSON file listing changed file paths.")
-    parser.add_argument("--files", help="Comma-separated list of changed file paths.")
+    parser.add_argument(
+        "--files",
+        nargs="+",
+        help="Changed file paths (space- or comma-separated).",
+    )
     parser.add_argument("--metadata-json", help="Path to JSON file with PR/commit metadata.")
     parser.add_argument(
         "--active-lanes-json",
@@ -508,7 +524,8 @@ def main(argv: list[str] | None = None) -> int:
             files.extend(loaded_files)
 
         if args.files:
-            files.extend(part.strip() for part in args.files.split(",") if part.strip())
+            for item in args.files:
+                files.extend(part.strip() for part in item.split(",") if part.strip())
 
         metadata: Mapping[str, Any] | None = None
         if args.metadata_json:
@@ -546,6 +563,11 @@ def main(argv: list[str] | None = None) -> int:
                 if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
                     raise ValueError(f"active-lanes-json[{k!r}] must be a list of strings.")
                 active_lanes[str(k)] = list(v)
+
+        if not (args.diff_file or args.files_json or args.files or args.metadata_json):
+            raise ValueError(
+                "No contribution inputs supplied; provide --diff-file, --files, --files-json, or --metadata-json."
+            )
 
         result = run_policy_check(
             diff_text=diff_text,

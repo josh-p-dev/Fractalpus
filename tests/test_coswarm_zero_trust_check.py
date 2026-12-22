@@ -169,9 +169,9 @@ def test_workflow_escalation_default_warn_and_allow(workflow_path: str) -> None:
 @pytest.mark.parametrize(
     "mutation_line",
     [
-        "sys.path.insert(0, '/tmp/evil')",
-        "sys.path.append('/tmp/evil')",
-        "sys.path[0] = '/tmp/evil'",
+        "sys" + ".path." + "insert(0, '/tmp/evil')",
+        "sys" + ".path." + "append('/tmp/evil')",
+        "sys" + ".path[0]" + " = '/tmp/evil'",
     ],
 )
 def test_sys_path_mutation_in_added_lines_blocked(mutation_line: str) -> None:
@@ -181,6 +181,45 @@ def test_sys_path_mutation_in_added_lines_blocked(mutation_line: str) -> None:
     assert payload["verdict"] == "block"
     assert "SYS_PATH_MUTATION" in payload["reason_codes"]
     assert any(f["code"] == "SYS_PATH_MUTATION" for f in payload["findings"])
+
+
+def test_sys_path_comparison_is_not_flagged_as_mutation() -> None:
+    diff = _make_diff("scripts/example.py", added_lines=["if sys" + ".path[0] == root:"])
+    proc, payload = _run_cli("--diff-file", "-", stdin_text=diff)
+    assert proc.returncode == 0
+    assert payload["verdict"] == "allow"
+    assert "SYS_PATH_MUTATION" not in payload["reason_codes"]
+
+
+def test_cli_no_inputs_fails_closed() -> None:
+    proc, payload = _run_cli()
+    assert proc.returncode == 2
+    assert payload["verdict"] == "block"
+    assert "INPUT_ERROR" in payload["reason_codes"]
+
+
+def test_cli_files_multi_arg_syntax() -> None:
+    proc, payload = _run_cli("--files", "src/a.py", "src/b.py")
+    assert proc.returncode == 0
+    assert payload["verdict"] == "allow"
+    assert payload["checked_files"] == ["src/a.py", "src/b.py"]
+
+
+def test_rename_source_path_is_checked() -> None:
+    diff = "\n".join(
+        [
+            "diff --git a/pyproject.toml b/old.toml",
+            "similarity index 100%",
+            "rename from pyproject.toml",
+            "rename to old.toml",
+        ]
+    ) + "\n"
+    proc, payload = _run_cli("--diff-file", "-", stdin_text=diff)
+    assert proc.returncode == 2
+    assert payload["verdict"] == "block"
+    assert "DEPENDENCY_ESCALATION" in payload["reason_codes"]
+    assert "pyproject.toml" in payload["checked_files"]
+    assert "old.toml" in payload["checked_files"]
 
 
 def test_sys_path_mutation_not_flagged_in_removed_context_or_header() -> None:

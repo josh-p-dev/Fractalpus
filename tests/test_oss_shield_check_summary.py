@@ -7,9 +7,11 @@ from pathlib import Path
 import subprocess
 import sys
 
-from scripts._sibling_loader import load_sibling_module
-
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts._sibling_loader import load_sibling_module
 _SCRIPT_PATH = _REPO_ROOT / "scripts" / "oss_shield_check.py"
 
 

@@ -48,3 +48,14 @@ python -B scripts/merge_train.py speculative-stack --base-ref origin/main --bran
 ```bash
 python -B scripts/merge_train.py run --branches feat/a feat/b --base main --json
 ```
+
+### 5. Deterministic Merge Queue Drain (`scripts/merge_queue_drain.py`)
+One-pass deterministic PR merge queue drain (no LLM polling/sleep loops). Evaluates each PR once and returns a structured JSON receipt categorizing PRs into `MERGED`, `IN_PROGRESS`, `FAILED`, or `BLOCKED`.
+
+```bash
+# Via Fractalpus CLI
+fractalpus train drain --prs 101 102 --repo owner/name [--auto-merge] [--dry-run] [--json]
+
+# Direct script invocation
+python -B scripts/merge_queue_drain.py --prs 101,102 --repo owner/name [--auto-merge] [--dry-run]
+```

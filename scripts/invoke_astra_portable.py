@@ -355,6 +355,17 @@ def _summarize_receipt(receipt: PortableAstraReceipt) -> dict[str, object]:
     }
 
 
+def _coerce_positive_issue_id(val: object) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    if isinstance(val, str):
+        cleaned = val.strip().lstrip("#").strip()
+        if cleaned.isascii() and cleaned.isdigit():
+            parsed = int(cleaned)
+            return parsed if parsed > 0 else None
+    return None
+
+
 def _detect_shift_card_issue(cwd: Path) -> int | None:
     """Return positive int ``ticket_issue`` from `.ops/SHIFT_CARD.json` or `pcp_engine`, else None."""
     card_path = cwd / ".ops" / "SHIFT_CARD.json"
@@ -362,21 +373,39 @@ def _detect_shift_card_issue(cwd: Path) -> int | None:
         try:
             raw = json.loads(card_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                val = raw.get("ticket_issue")
-                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                    return val
+                parsed = _coerce_positive_issue_id(raw.get("ticket_issue"))
+                if parsed is not None:
+                    return parsed
         except (OSError, json.JSONDecodeError, ValueError, TypeError):
             pass
     if pcp_engine is not None:
         try:
             card, _, _ = pcp_engine.resolve_shift_card(cwd=cwd)
             if isinstance(card, dict):
-                val = card.get("ticket_issue")
-                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                    return val
+                parsed = _coerce_positive_issue_id(card.get("ticket_issue"))
+                if parsed is not None:
+                    return parsed
         except Exception:
             pass
     return None
+
+
+def _parse_astra_verdict(output_text: str, exit_code: int) -> str:
+    """Separate process exit status from semantic review verdict (PASS/FAIL/UNKNOWN)."""
+    if exit_code != 0:
+        return "FAIL"
+    text = output_text or ""
+    if re.search(r"(?im)^\s*#{0,6}\s*verdict\s*[:\-\u2013\u2014]+\s*\*{0,2}\s*FAIL\b", text):
+        return "FAIL"
+    if re.search(r"(?im)^\s*#{0,6}\s*verdict\s*[:\-\u2013\u2014]+\s*\*{0,2}\s*PASS\b", text):
+        return "PASS"
+    if re.search(r"(?im)\bblock\s+merge\b", text):
+        return "FAIL"
+    if re.search(r"(?im)^\s*(?:-\s*)?PASS\b", text):
+        return "PASS"
+    if re.search(r"(?im)^\s*(?:-\s*)?FAIL\b", text):
+        return "FAIL"
+    return "UNKNOWN"
 
 
 def _summarize_astra_findings(output_text: str, *, max_chars: int = 500) -> str:
@@ -408,11 +437,13 @@ def _post_astra_gh_receipt(
     """Post a structured markdown Astra receipt comment to a GitHub issue (strictly fail-open)."""
     if not isinstance(issue, int) or isinstance(issue, bool) or issue <= 0:
         return False
-    verdict = "PASS" if receipt.exit_code == 0 else "FAIL"
+    verdict = _parse_astra_verdict(output_text, receipt.exit_code)
+    exec_status = "OK" if receipt.exit_code == 0 else "ERROR"
     lines = [
         f"### Astra Receipt ({verdict})",
         "",
         f"- **verdict:** `{verdict}`",
+        f"- **exec_status:** `{exec_status}`",
         f"- **mode:** `{receipt.mode}`",
         f"- **model:** `{receipt.model}`",
         f"- **effort:** `{receipt.effort}`",
@@ -899,12 +930,14 @@ def main(argv_in: Sequence[str] | None = None) -> int:
             args.log.parent.mkdir(parents=True, exist_ok=True)
             args.log.write_text(combined, encoding="utf-8")
         out_bytes, out_sha = 0, None
+        fresh_output_text = ""
         exit_code = proc.returncode
         if exit_code == 0 and staged_out is not None and args.output is not None and staged_out.is_file():
             raw = staged_out.read_bytes()
             if raw.strip():
                 out_bytes = len(raw)
                 out_sha = hashlib.sha256(raw).hexdigest()
+                fresh_output_text = raw.decode("utf-8", errors="replace")
                 os.replace(str(staged_out), str(args.output))
                 staged_out = None
             else:
@@ -921,16 +954,10 @@ def main(argv_in: Sequence[str] | None = None) -> int:
         if args.mode in VALID_MODES and (args.pass_index == 1 or args.gh_issue is not None):
             target_issue = args.gh_issue if args.gh_issue is not None else _detect_shift_card_issue(cwd)
             if isinstance(target_issue, int) and not isinstance(target_issue, bool) and target_issue > 0:
-                output_text = ""
-                if args.output is not None and args.output.is_file():
-                    try:
-                        output_text = args.output.read_text(encoding="utf-8", errors="replace")
-                    except OSError:
-                        output_text = ""
                 _post_astra_gh_receipt(
                     target_issue,
                     receipt=receipt,
-                    output_text=output_text,
+                    output_text=fresh_output_text,
                     rsi_epic=args.rsi_epic,
                     cwd=cwd,
                 )

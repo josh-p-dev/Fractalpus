@@ -51,8 +51,12 @@ def test_detect_shift_card_issue(tmp_path: Path) -> None:
     assert astra._detect_shift_card_issue(tmp_path) is None
     ops = tmp_path / ".ops"
     ops.mkdir()
-    (ops / "SHIFT_CARD.json").write_text(json.dumps({"ticket_issue": 1329}), encoding="utf-8")
+    (ops / "SHIFT_CARD.json").write_text(json.dumps({"ticket_issue": "1329"}), encoding="utf-8")
     assert astra._detect_shift_card_issue(tmp_path) == 1329
+    assert astra._parse_astra_verdict("## Verdict — FAIL\n- P1: bug", 0) == "FAIL"
+    assert astra._parse_astra_verdict("## Verdict — PASS\n- clean", 0) == "PASS"
+    assert astra._parse_astra_verdict("some neutral text", 0) == "UNKNOWN"
+    assert astra._parse_astra_verdict("## Verdict — PASS", 1) == "FAIL"
     (ops / "SHIFT_CARD.json").write_text("{bad json", encoding="utf-8")
     with mock.patch.object(astra, "pcp_engine", None):
         assert astra._detect_shift_card_issue(tmp_path) is None

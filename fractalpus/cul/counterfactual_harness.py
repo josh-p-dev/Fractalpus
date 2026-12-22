@@ -35,6 +35,7 @@ from fractalpus.cul.visual_hunt import detect_html_defects, probe_rendered_brows
 
 __all__ = [
     "COUNTERFACTUAL_VARIANTS",
+    "RUBRIC_SCHEMA_DOC",
     "CounterfactualReceipt",
     "CounterfactualVariant",
     "VariantOutcome",
@@ -43,6 +44,26 @@ __all__ = [
     "main",
     "run_counterfactual_harness",
 ]
+
+RUBRIC_SCHEMA_DOC = """Canonical strict external rubric JSON schema:
+  - {"variants": [{"id": "<variant_id>", "expected": "pass"|"defect"}, ...]}
+  - {"<variant_id>": {"expected": "pass"|"defect"}}
+  - {"<variant_id>": "pass"|"defect"}
+Constraints:
+  - Use canonical key "expected" (never "expected_verdict").
+  - Values for "expected" must be strictly "pass" or "defect" (case-insensitive).
+  - Duplicate JSON keys and duplicate variant IDs are rejected (fail closed).
+  - At least one variant entry is required.
+"""
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key in rubric: {key!r}")
+        obj[key] = value
+    return obj
 
 
 @dataclass(frozen=True)
@@ -401,18 +422,14 @@ def evaluate_variant_dom_defects(html: str, cdp_categories: Sequence[str] = ()) 
 def load_external_rubric(rubric_path: Path) -> dict[str, Any]:
     """Load and strictly validate an external rubric JSON file.
 
-    Does not leak expected labels into detection. Validates that:
-      - Every label is strictly ``"pass"`` or ``"defect"``.
-      - No duplicate variant IDs exist.
-      - At least one entry is present.
-
-    Supports either:
-      - ``{"variants": [{"id": "...", "expected": "pass"|"defect"}, ...]}``
-      - ``{"<variant_id>": {"expected": "pass"|"defect"}}``
-      - ``{"<variant_id>": "pass"|"defect"}``
+    Does not leak expected labels into detection. See ``RUBRIC_SCHEMA_DOC`` for
+    the canonical schema and fail-closed validation rules.
     """
     path = Path(rubric_path)
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = json.loads(
+        path.read_text(encoding="utf-8"),
+        object_pairs_hook=_reject_duplicate_json_keys,
+    )
     if not isinstance(raw, dict):
         raise ValueError(f"Rubric JSON must be an object: {path}")
 
@@ -430,11 +447,18 @@ def load_external_rubric(rubric_path: Path) -> dict[str, Any]:
         if not isinstance(entries, list):
             raise ValueError(f"Rubric 'variants' field must be a list: {path}")
         for entry in entries:
-            if not isinstance(entry, dict) or not entry.get("id") or "expected" not in entry:
+            if not isinstance(entry, dict) or not entry.get("id"):
                 raise ValueError(f"Invalid rubric entry (requires 'id' and 'expected'): {entry!r}")
             vid = str(entry["id"]).strip()
             if not vid:
                 raise ValueError(f"Rubric entry has empty id: {entry!r}")
+            if "expected_verdict" in entry:
+                raise ValueError(
+                    f"Invalid rubric entry for {vid}: found unsupported key 'expected_verdict'; "
+                    "use canonical key 'expected' with value 'pass' or 'defect' (see RUBRIC_SCHEMA_DOC)."
+                )
+            if "expected" not in entry:
+                raise ValueError(f"Invalid rubric entry (requires 'id' and 'expected'): {entry!r}")
             if vid in expected_map:
                 raise ValueError(f"Duplicate rubric variant id: {vid!r}")
             expected_map[vid] = _validate_label(vid, entry["expected"])
@@ -447,7 +471,14 @@ def load_external_rubric(rubric_path: Path) -> dict[str, Any]:
                 raise ValueError(f"Duplicate rubric variant id: {vid!r}")
             if isinstance(val, str):
                 expected_map[vid] = _validate_label(vid, val)
-            elif isinstance(val, dict) and "expected" in val:
+            elif isinstance(val, dict):
+                if "expected_verdict" in val:
+                    raise ValueError(
+                        f"Invalid rubric entry for {vid}: found unsupported key 'expected_verdict'; "
+                        "use canonical key 'expected' with value 'pass' or 'defect' (see RUBRIC_SCHEMA_DOC)."
+                    )
+                if "expected" not in val:
+                    raise ValueError(f"Invalid rubric value for {vid!r}: {val!r}")
                 expected_map[vid] = _validate_label(vid, val["expected"])
             else:
                 raise ValueError(f"Invalid rubric value for {vid!r}: {val!r}")

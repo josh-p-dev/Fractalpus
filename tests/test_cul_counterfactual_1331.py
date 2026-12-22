@@ -438,3 +438,66 @@ def test_regression_sequential_failure_in_both_mode_fails_overall(tmp_path: Path
         rc = main(["--mode", "both", "--headless", "--output", str(out_path)])
     assert rc != 0
 
+
+def test_rubric_expected_verdict_fails_closed_with_hint(tmp_path: Path) -> None:
+    rubric = tmp_path / "bad_key_list.json"
+    rubric.write_text(
+        json.dumps({"variants": [{"id": "v01_baseline_healthy", "expected_verdict": "pass"}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"Invalid rubric entry for v01_baseline_healthy: found unsupported key 'expected_verdict'; use canonical key 'expected'",
+    ):
+        load_external_rubric(rubric)
+
+    flat_rubric = tmp_path / "bad_key_flat.json"
+    flat_rubric.write_text(
+        json.dumps({"v01_baseline_healthy": {"expected_verdict": "defect"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"found unsupported key 'expected_verdict'; use canonical key 'expected'",
+    ):
+        load_external_rubric(flat_rubric)
+
+
+def test_rubric_duplicate_json_keys_fail_closed(tmp_path: Path) -> None:
+    rubric = tmp_path / "dup_keys.json"
+    rubric.write_text(
+        '{"v01_baseline_healthy": "pass", "v01_baseline_healthy": "defect"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        load_external_rubric(rubric)
+
+
+def test_rubric_duplicate_variant_ids_fail_closed(tmp_path: Path) -> None:
+    rubric = tmp_path / "dup_ids.json"
+    rubric.write_text(
+        json.dumps(
+            {
+                "variants": [
+                    {"id": "v01_baseline_healthy", "expected": "pass"},
+                    {"id": "v01_baseline_healthy", "expected": "defect"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate rubric variant id"):
+        load_external_rubric(rubric)
+
+
+def test_rubric_canonical_variants_schema_loads_cleanly(tmp_path: Path) -> None:
+    rubric = tmp_path / "canonical.json"
+    rubric.write_text(
+        json.dumps({"variants": [{"id": "v01_baseline_healthy", "expected": "pass"}]}),
+        encoding="utf-8",
+    )
+    loaded = load_external_rubric(rubric)
+    assert loaded["rubric_loaded"] is True
+    assert loaded["expected_by_id"] == {"v01_baseline_healthy": "pass"}
+
+

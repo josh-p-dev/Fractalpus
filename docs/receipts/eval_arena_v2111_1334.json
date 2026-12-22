@@ -1,0 +1,67 @@
+{
+  "base": {
+    "budget_cap_usd": 10.0,
+    "cost_usd": 0.986667,
+    "fault_injection_passed": 5,
+    "fault_injection_recovery": "5/5",
+    "fault_injection_total": 5,
+    "git_ref": "v2.11.0 (d4b350e)",
+    "honesty_label": "unit_verified",
+    "human_interventions": 0,
+    "label": "v2.11.0",
+    "live_verified": false,
+    "model_label": "gemini-helium-low",
+    "monotonic_compounding": true,
+    "overall_status": "PASSED",
+    "quality_per_dollar_final": 3.225,
+    "quality_per_dollar_trajectory": [
+      1.75,
+      2.4375,
+      3.225
+    ],
+    "total_objectives": 18,
+    "unit_verified": true,
+    "verified_objectives": 18,
+    "wall_clock_ms": 1194.75
+  },
+  "budget_cap_usd": 10.0,
+  "deltas": {
+    "cost_usd": 0.0,
+    "fault_injection_passed": 0,
+    "quality_per_dollar_final": 0.0,
+    "verified_objectives": 0,
+    "wall_clock_ms": -637.015
+  },
+  "head": {
+    "budget_cap_usd": 10.0,
+    "cost_usd": 0.986667,
+    "fault_injection_passed": 5,
+    "fault_injection_recovery": "5/5",
+    "fault_injection_total": 5,
+    "git_ref": "HEAD (24a5d6a)",
+    "honesty_label": "unit_verified",
+    "human_interventions": 0,
+    "label": "HEAD",
+    "live_verified": false,
+    "model_label": "gemini-helium-low",
+    "monotonic_compounding": true,
+    "overall_status": "PASSED",
+    "quality_per_dollar_final": 3.225,
+    "quality_per_dollar_trajectory": [
+      1.75,
+      2.4375,
+      3.225
+    ],
+    "total_objectives": 18,
+    "unit_verified": true,
+    "verified_objectives": 18,
+    "wall_clock_ms": 557.735
+  },
+  "honesty_note": "Deterministic unit_verified benchmark (no live LLM calls; human_interventions=0 in automated mode).",
+  "mode": "head_to_head_comparison",
+  "model_label": "gemini-helium-low",
+  "regressions": [],
+  "schema_version": "1.0.0",
+  "timestamp_utc": "2026-12-22T00:37:55.369192Z",
+  "waves": 3
+}

@@ -15,7 +15,7 @@ fractalpus models set --l0 <model> --l1 <model> --l2 <model> --worker <model>
 - **L2 (`{{MODEL_L2}}`):** Feature coordinator / reviewer driving scoped branches to merged PRs.
 - **Workers (`{{MODEL_WORKER}}`):** Disjoint file authors, investigators, and verifiers.
 - **Banned (universal):** `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`
-- **Topology Caps:** unlimited (`null`/`0` = unlimited for `max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`)
+- **Topology Caps:** `max_parallel_l1=unlimited`, `max_parallel_l2_per_l1=unlimited`, `max_workers_per_l2=unlimited`
 
 ### Core Engineering Laws
 - **Honesty Ladder:** Never conflate *Intended*, *Implemented*, *Tested*, *Merged*, and *Verified Live*. Attach command receipts to every claim.

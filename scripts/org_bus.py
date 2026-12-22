@@ -4709,14 +4709,14 @@ def cmd_rotate(args: argparse.Namespace) -> int:
             registry_json=str(getattr(args, "registry_json", "") or ""),
             dry_run=bool(getattr(args, "dry_run", False)),
             call_cs_fn=call_cs,
-            resolve_shifts_dir_fn=pcp_engine.resolve_shifts_dir,
+            resolve_shifts_dir_fn=_resolve_shifts_dir_for_manifest,
             atomic_write_json_fn=_atomic_write_json,
         )
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr, flush=True)
         return 2
     print(json.dumps(result, indent=2), flush=True)
-    return 0
+    return 0 if result.get("ok", False) else 1
 
 
 def cmd_retire(args: argparse.Namespace) -> int:

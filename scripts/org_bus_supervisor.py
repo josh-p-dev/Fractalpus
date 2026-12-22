@@ -3593,6 +3593,66 @@ def retire_conversation_tree(
 
 
 VALID_ROTATE_TRIGGERS: frozenset[str] = frozenset({"yellow", "red", "phase_boundary"})
+_VALID_ACK_STATUSES: frozenset[str] = frozenset({"ok", "ack", "acknowledged", "accepted", "ready"})
+
+
+def _is_ack_dict_valid(d: dict[str, Any], from_cid: str, new_cid: str) -> bool:
+    ack_ok = (
+        d.get("acknowledged") is True
+        or str(d.get("status") or "").strip().lower() in _VALID_ACK_STATUSES
+    )
+    ack_succ = str(
+        d.get("successor_cid")
+        or d.get("new_cid")
+        or d.get("new_conversation_id")
+        or d.get("conversation_id")
+        or ""
+    ).strip()
+    ack_from = str(
+        d.get("from_cid") or d.get("old_cid") or d.get("previous_cid") or ""
+    ).strip()
+    return ack_ok and ack_succ == new_cid and (not ack_from or ack_from == from_cid)
+
+
+def _is_successor_ack_valid(
+    from_cid: str,
+    new_cid: str,
+    hdir: pathlib.Path,
+    handoff_data: dict[str, Any] | None,
+    ack_fn: Callable[[str, str, pathlib.Path], bool | dict[str, Any]] | None,
+) -> bool:
+    if ack_fn is not None:
+        ack_res = ack_fn(from_cid, new_cid, hdir)
+        if ack_res is True:
+            return True
+        if isinstance(ack_res, dict) and (
+            ack_res.get("acknowledged") is True
+            or str(ack_res.get("status") or "").strip().lower() in _VALID_ACK_STATUSES
+        ):
+            return True
+    ack_file = hdir / "SHIFT_HANDOFF_ACK.json"
+    if ack_file.is_file():
+        ack_data = _read_json_dict_quiet(ack_file)
+        if isinstance(ack_data, dict) and _is_ack_dict_valid(ack_data, from_cid, new_cid):
+            return True
+    if isinstance(handoff_data, dict):
+        for ack_key in ("successor_ack", "handoff_ack"):
+            sub = handoff_data.get(ack_key)
+            if isinstance(sub, dict) and _is_ack_dict_valid(sub, from_cid, new_cid):
+                return True
+        if handoff_data.get("acknowledged") is True:
+            succ_val = str(
+                handoff_data.get("successor_cid")
+                or handoff_data.get("new_cid")
+                or handoff_data.get("new_conversation_id")
+                or ""
+            ).strip()
+            from_val = str(handoff_data.get("from_cid") or "").strip()
+            succ_ok = (not succ_val) or (succ_val == new_cid)
+            from_ok = (not from_val) or (from_val == from_cid)
+            if succ_ok and from_ok:
+                return True
+    return False
 
 
 def rotate_conversation(
@@ -3613,6 +3673,7 @@ def rotate_conversation(
     dry_run: bool = False,
     now_utc: str = "",
     launch_fn: Callable[[], str] | None = None,
+    ack_fn: Callable[[str, str, pathlib.Path], bool | dict[str, Any]] | None = None,
     call_cs_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     resolve_shifts_dir_fn: Callable[..., pathlib.Path | None] | None = None,
     atomic_write_json_fn: Callable[[pathlib.Path, Any], None] | None = None,
@@ -3634,17 +3695,24 @@ def rotate_conversation(
     handoff_json_path = hdir / "SHIFT_HANDOFF.json"
     handoff_md_path = hdir / "SHIFT_HANDOFF.md"
     handoff_json_found = handoff_json_path.is_file()
+    handoff_data = _read_json_dict_quiet(handoff_json_path) if handoff_json_found else None
+    handoff_json_valid = isinstance(handoff_data, dict) and len(handoff_data) > 0
     handoff_md_found = handoff_md_path.is_file()
+    md_text = ""
+    if handoff_md_found:
+        try:
+            md_text = handoff_md_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            md_text = ""
+    handoff_md_valid = bool(md_text.strip())
 
     cleaned_new = str(new_cid or "").strip()
-    if handoff_json_found:
-        handoff_data = _read_json_dict_quiet(handoff_json_path)
-        if isinstance(handoff_data, dict) and not cleaned_new:
-            for key in ("new_conversation_id", "new_cid", "successor_cid"):
-                cand = str(handoff_data.get(key) or "").strip()
-                if cand:
-                    cleaned_new = cand
-                    break
+    if isinstance(handoff_data, dict) and not cleaned_new:
+        for key in ("new_conversation_id", "new_cid", "successor_cid"):
+            cand = str(handoff_data.get(key) or "").strip()
+            if cand:
+                cleaned_new = cand
+                break
 
     explicit_excludes = {
         str(x or "").strip() for x in (exclude_cids or ()) if str(x or "").strip()
@@ -3734,6 +3802,11 @@ def rotate_conversation(
         protected_cids.discard(cleaned_from)
 
     if dry_run:
+        successor_ack_valid = (
+            _is_successor_ack_valid(cleaned_from, cleaned_new, hdir, handoff_data, ack_fn)
+            if cleaned_new
+            else False
+        )
         return {
             "ok": True,
             "action": "rotate",
@@ -3743,17 +3816,36 @@ def rotate_conversation(
             "trigger": cleaned_trigger,
             "handoff_dir": str(hdir),
             "handoff_json_found": handoff_json_found,
+            "handoff_json_valid": handoff_json_valid,
             "handoff_md_found": handoff_md_found,
+            "handoff_md_valid": handoff_md_valid,
+            "successor_ack_valid": successor_ack_valid,
             "protected_cids": sorted(protected_cids),
             "planned_archive": bool(archive),
             "planned_recursive": bool(recursive),
             "timestamp_utc": ts,
         }
 
+    if not handoff_json_found or not handoff_json_valid:
+        raise ValueError(f"Missing or invalid SHIFT_HANDOFF.json in {hdir}")
+    if not handoff_md_found or not handoff_md_valid:
+        raise ValueError(f"Missing or empty SHIFT_HANDOFF.md in {hdir}")
+
     if not cleaned_new and launch_fn is not None:
         cleaned_new = str(launch_fn() or "").strip()
         if cleaned_new:
             protected_cids.add(cleaned_new)
+
+    if not cleaned_new:
+        raise ValueError("Missing successor conversation_id (new_cid) for rotation.")
+
+    successor_ack_valid = _is_successor_ack_valid(
+        cleaned_from, cleaned_new, hdir, handoff_data, ack_fn
+    )
+    if not successor_ack_valid:
+        raise ValueError(
+            f"Missing or mismatched successor ACK for {cleaned_new!r} (from {cleaned_from!r})."
+        )
 
     retire_result = retire_conversation_tree(
         cleaned_from,
@@ -3770,8 +3862,10 @@ def rotate_conversation(
         resolve_shifts_dir_fn=resolve_shifts_dir_fn,
         atomic_write_json_fn=atomic_write_json_fn,
     )
-    return {
-        "ok": True,
+    descendant_errors = list(retire_result.get("descendant_errors") or [])
+    ok = len(descendant_errors) == 0
+    result: dict[str, Any] = {
+        "ok": ok,
         "action": "rotate",
         "dry_run": False,
         "from_cid": cleaned_from,
@@ -3779,11 +3873,18 @@ def rotate_conversation(
         "trigger": cleaned_trigger,
         "handoff_dir": str(hdir),
         "handoff_json_found": handoff_json_found,
+        "handoff_json_valid": handoff_json_valid,
         "handoff_md_found": handoff_md_found,
+        "handoff_md_valid": handoff_md_valid,
+        "successor_ack_valid": successor_ack_valid,
         "protected_cids": sorted(protected_cids),
         "retire_result": retire_result,
         "timestamp_utc": ts,
     }
+    if descendant_errors:
+        result["error"] = "descendant_retire_failed"
+        result["descendant_errors"] = descendant_errors
+    return result
 
 
 def _default_validate_handoff_minimal(path: pathlib.Path, _kind: str) -> list[str]:

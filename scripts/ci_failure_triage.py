@@ -34,7 +34,8 @@ _CLASSIFICATION_RULES: tuple[tuple[str, float, str, str, re.Pattern[str]], ...] 
         "oss_shield_pi001",
         "Detected OSS-Shield PI-001 prompt-injection fixture violation.",
         re.compile(
-            r"(?:\bPI-001\b|\bOSS[-_\s]?Shield\b|\boss_shield\b)",
+            r"(?:\bPI-001\b|"
+            r"(?:\bOSS[-_\s]?Shield\b|\boss_shield\b)[^\r\n]*(?:\bfail\w*|\berror\b|\bviolat\w*|\bblock\w*|\bdetect\w*))",
             re.IGNORECASE,
         ),
     ),
@@ -64,9 +65,10 @@ _CLASSIFICATION_RULES: tuple[tuple[str, float, str, str, re.Pattern[str]], ...] 
         "lint_hygiene",
         "Detected lint, formatting, typing, or repository hygiene failure.",
         re.compile(
-            r"(?:\b(?:ruff|flake8|mypy|eslint|black|isort|hygiene)\b|"
-            r"(?:[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+:\d+(?::\d+)?\s*:?\s*\b[EFW]\d{3}\b)|"
-            r"(?:\b[EFW]\d{3}\b.*(?:lint|style|format|unused|undefined|indentation)))",
+            r"(?:(?:[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+:\d+(?::\d+)?\s*:?\s*\b[EFW]\d{3}\b)|"
+            r"(?:\b[EFW]\d{3}\b.*(?:lint|style|format|unused|undefined|indentation))|"
+            r"(?:\b(?:ruff|flake8|mypy|eslint|black|isort|hygiene)\b[^\r\n]*"
+            r"(?:\bfail\w*|\berror\b|\bviolat\w*|\bforbidden\b|\bfound\s+\d+\s+(?:error|issue|problem)s?\b)))",
             re.IGNORECASE,
         ),
     ),
@@ -205,10 +207,21 @@ def _build_sniper_brief(
     verification_command: str,
 ) -> dict[str, Any]:
     title = f"CI triage: {failure_class}"
-    anchor_hint = anchors[0] if anchors else "no-anchor"
+    slot = f"sniper_{failure_class}"
+    brief_file = f".ops/shifts/{slot}/brief.md"
+    sniper_files: list[str] = []
+    for anchor in anchors:
+        file_path = anchor.rsplit(":", 1)[0]
+        if file_path and file_path not in sniper_files:
+            sniper_files.append(file_path)
+        if len(sniper_files) >= 3:
+            break
+    if not sniper_files:
+        sniper_files = ["<target-file>"]
+    sniper_file_flags = " ".join(f'--sniper-file "{p}"' for p in sniper_files)
     launch_command = (
-        f'fractalpus bus launch-sniper --title "{title}" '
-        f'--note "Fix {failure_class} at {anchor_hint}; verify with: {verification_command}"'
+        f'fractalpus bus launch-sniper --slot "{slot}" --title "{title}" '
+        f'--brief-file "{brief_file}" {sniper_file_flags}'
     )
     instructions = (
         f"{reason} Focus on the extracted anchors, apply the smallest root-cause fix, "
@@ -216,6 +229,9 @@ def _build_sniper_brief(
     )
     return {
         "title": title,
+        "slot": slot,
+        "brief_file": brief_file,
+        "sniper_files": sniper_files,
         "failure_class": failure_class,
         "anchors": anchors,
         "verification_command": verification_command,

@@ -86,7 +86,10 @@ For deterministic CI/test fixups touching **fewer than 4 files**, use the 1-hop 
 
 ```bash
 fractalpus bus launch-sniper \
-  --brief "<sniper_brief from scripts/ci_failure_triage.py>"
+  --slot "sniper_<failure_class>" \
+  --title "CI triage: <failure_class>" \
+  --brief-file ".ops/shifts/sniper_<failure_class>/brief.md" \
+  --sniper-file "<target-file>"
 ```
 
 Pair the generated `sniper_brief` and `verification_command` so the sniper conversation boots once, applies the targeted fix, runs the verification command, pushes the fixup, and auto-archives on completion.

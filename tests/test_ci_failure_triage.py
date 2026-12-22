@@ -179,3 +179,32 @@ def test_cli_no_input_and_no_stdin_returns_exit_code_2() -> None:
     """Calling the CLI with neither a file argument nor --stdin exits with code 2."""
     proc = _run_cli()
     assert proc.returncode == 2
+
+
+def test_passing_hygiene_banner_does_not_override_test_regression() -> None:
+    """A passing hygiene or OSS-Shield step banner must not mask a later AssertionError."""
+    log_text = (
+        "Run public hygiene check\n"
+        "public hygiene check passed\n"
+        "Run OSS-Shield check\n"
+        "FAILED tests/test_example.py::test_x - AssertionError: assert 1 == 2\n"
+    )
+    payload = _triage_json(log_text)
+    assert _extract_class(payload) == "test_regression"
+
+
+def test_launch_command_uses_valid_sniper_cli_flags() -> None:
+    """Generated launch-sniper command matches org_bus parser required flags."""
+    log_text = (
+        'File "scripts/example.py", line 12, in main\n'
+        "ModuleNotFoundError: No module named 'missing_dep'\n"
+    )
+    payload = _triage_json(log_text)
+    cmd = payload["sniper_brief"]["launch_command"]
+    assert "fractalpus bus launch-sniper" in cmd
+    assert "--slot " in cmd
+    assert "--title " in cmd
+    assert "--brief-file " in cmd
+    assert "--sniper-file " in cmd
+    assert "--note " not in cmd
+

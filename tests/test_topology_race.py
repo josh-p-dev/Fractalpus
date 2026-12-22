@@ -117,8 +117,14 @@ def test_crash_coronation_and_authority_transfer_ablation(tmp_path: Path) -> Non
     assert len(en_row["replay_events"]) >= 4
 
     assert dis_row["crash_coronation_details"]["transferred"] is False
+    assert dis_row["crash_coronation_details"]["winning_decision"] == "use_legacy_tsv"
+    assert dis_row["crash_coronation_details"]["late_decision_rejected"] is False
     assert dis_row["crash_coronation_details"]["council_dissolved"] is True
+    assert dis_row["verified_completions"] < dis_row["tasks_total"]
+    assert dis_row["failed_tasks"] > 0
+    assert any("wrong_winning_decision" in r for r in dis_row["failure_reasons"])
     assert dis_row["total_cost"] > en_row["total_cost"]
+    assert dis_row["elapsed_seconds"] > en_row["elapsed_seconds"]
 
 
 def test_honest_third_place_reporting_first_line() -> None:
@@ -178,5 +184,102 @@ def test_cli_feedback_json_and_pythonpath_empty(tmp_path: Path) -> None:
     assert feedback_path.is_file()
     fb = json.loads(feedback_path.read_text(encoding="utf-8"))
     assert fb["schema_version"] == "octopus_feedback.v1"
+    assert fb["simulator_role"] == "hypothesis_generator"
+    assert "failure_reasons_by_topology" in fb
     assert "rehearsal_1389_1404" in fb["rehearsal_scenarios"]
     assert "rehearsal_1389_1404" not in fb["scored_scenarios"]
+
+
+def _row_for(report: dict, topology: str) -> dict:
+    return next(row for row in report["overall_standings"] if row["topology"] == topology)
+
+
+def test_mutation_judge_catches_all_three_architectures(tmp_path: Path, monkeypatch) -> None:
+    """Mutation-test the judge itself: breaking lease/recovery on ANY topology must fail it."""
+    baseline = topology_race.run_race(
+        topologies=list(topology_race.TOPOLOGIES),
+        scenarios=["disjoint_fixes", "coupled_changes", "mixed_emergent", "crash_coronation"],
+        state_dir=tmp_path / "baseline",
+        resume=False,
+        seed=42,
+        budget=200,
+        disable_authority_transfer=False,
+    )
+    baseline_fb = topology_race.build_feedback_payload(baseline)
+    for topo in topology_race.TOPOLOGIES:
+        row = _row_for(baseline, topo)
+        assert row["verified_completions"] == 36
+        assert row["failed_tasks"] == 0
+        assert row["failure_reasons"] == []
+
+    # Mutation 1 (heterarchy): force DecisionLease.transfer_if_stronger to return False.
+    lease_mod = topology_race.load_heterarchy_lease()
+    assert lease_mod is not None, "expected scripts/heterarchy_lease.py to be present"
+    orig_load = topology_race.load_heterarchy_lease
+    orig_transfer = lease_mod.DecisionLease.transfer_if_stronger
+
+    def _run_with_transfer_blocked(name: str, predicate) -> tuple[dict, dict]:
+        def patched_transfer(self, new_owner, evidence):
+            if predicate(new_owner, evidence):
+                return False
+            return orig_transfer(self, new_owner, evidence)
+
+        monkeypatch.setattr(lease_mod.DecisionLease, "transfer_if_stronger", patched_transfer)
+        monkeypatch.setattr(topology_race, "load_heterarchy_lease", lambda: lease_mod)
+        rep = topology_race.run_race(
+            topologies=list(topology_race.TOPOLOGIES),
+            scenarios=["disjoint_fixes", "coupled_changes", "mixed_emergent", "crash_coronation"],
+            state_dir=tmp_path / name,
+            resume=False,
+            seed=42,
+            budget=200,
+            disable_authority_transfer=False,
+        )
+        return rep, topology_race.build_feedback_payload(rep)
+
+    # Mutation 1: heterarchy (new_owner == worker_b, summary mentions worker_a_crashed)
+    m1_rep, m1_fb = _run_with_transfer_blocked(
+        "mut_heterarchy",
+        lambda new_owner, ev: new_owner == "worker_b" and "worker_a_crashed" in getattr(ev, "summary", ""),
+    )
+    m1_row = _row_for(m1_rep, "heterarchy")
+    b1_row = _row_for(baseline, "heterarchy")
+    assert m1_row["verified_completions"] < 36
+    assert m1_row["failed_tasks"] > 0
+    assert any("wrong_winning_decision" in r for r in m1_row["failure_reasons"])
+    assert m1_row["total_cost"] > b1_row["total_cost"]
+    assert m1_row["elapsed_seconds"] > b1_row["elapsed_seconds"]
+    assert m1_fb["standings"] != baseline_fb["standings"]
+    assert m1_fb["failure_reasons_by_topology"]["heterarchy"]
+
+    # Mutation 2: flat_dag_successor (new_owner == worker_b, summary mentions lease_expired_reclaimed_by_dag)
+    m2_rep, m2_fb = _run_with_transfer_blocked(
+        "mut_flat_dag",
+        lambda new_owner, ev: new_owner == "worker_b" and "lease_expired_reclaimed_by_dag" in getattr(ev, "summary", ""),
+    )
+    m2_row = _row_for(m2_rep, "flat_dag_successor")
+    b2_row = _row_for(baseline, "flat_dag_successor")
+    assert m2_row["verified_completions"] < 36
+    assert m2_row["failed_tasks"] > 0
+    assert any("wrong_winning_decision" in r for r in m2_row["failure_reasons"])
+    assert m2_row["total_cost"] > b2_row["total_cost"]
+    assert m2_row["elapsed_seconds"] > b2_row["elapsed_seconds"]
+    assert m2_fb["standings"] != baseline_fb["standings"]
+    assert m2_fb["failure_reasons_by_topology"]["flat_dag_successor"]
+
+    # Mutation 3: fractalpus_4tier (new_owner == l2_fallback)
+    m3_rep, m3_fb = _run_with_transfer_blocked(
+        "mut_fractalpus",
+        lambda new_owner, ev: new_owner == "l2_fallback",
+    )
+    m3_row = _row_for(m3_rep, "fractalpus_4tier")
+    b3_row = _row_for(baseline, "fractalpus_4tier")
+    assert m3_row["verified_completions"] < 36
+    assert m3_row["failed_tasks"] > 0
+    assert any("wrong_winning_decision" in r for r in m3_row["failure_reasons"])
+    assert m3_row["total_cost"] > b3_row["total_cost"]
+    assert m3_row["elapsed_seconds"] > b3_row["elapsed_seconds"]
+    assert m3_fb["standings"] != baseline_fb["standings"]
+    assert m3_fb["failure_reasons_by_topology"]["fractalpus_4tier"]
+
+    monkeypatch.setattr(topology_race, "load_heterarchy_lease", orig_load)

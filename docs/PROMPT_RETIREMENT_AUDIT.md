@@ -1,0 +1,328 @@
+# Prompt-Rule Retirement Audit
+
+## Summary
+- Total rules scanned: 119
+- Retirement candidates: 100
+- Estimated tokens saved: 5640
+
+## Per-File Breakdown
+| Prompt File | Rules Scanned | Candidates | Est. Tokens Saved |
+| --- | ---: | ---: | ---: |
+| `pcp/base.md` | 8 | 5 | 295 |
+| `pcp/levels/l0.md` | 12 | 12 | 621 |
+| `pcp/levels/l1.md` | 11 | 11 | 576 |
+| `pcp/levels/l2.md` | 13 | 11 | 568 |
+| `pcp/levels/l3.md` | 6 | 6 | 342 |
+| `pcp/levels/worker.md` | 3 | 1 | 55 |
+| `pcp/roles/architect.md` | 4 | 3 | 178 |
+| `pcp/roles/builder.md` | 4 | 3 | 171 |
+| `pcp/roles/chief_of_staff.md` | 7 | 6 | 195 |
+| `pcp/roles/coordinator.md` | 3 | 1 | 45 |
+| `pcp/roles/integrator.md` | 4 | 3 | 209 |
+| `pcp/roles/mutation_verifier.md` | 4 | 4 | 238 |
+| `pcp/roles/researcher.md` | 5 | 5 | 221 |
+| `pcp/roles/skeptic.md` | 4 | 4 | 215 |
+| `pcp/roles/verifier.md` | 4 | 4 | 224 |
+| `rules/AGENTS.md` | 27 | 21 | 1487 |
+
+## Retirement Candidates
+- **[HIGH]** `rules/AGENTS.md:15` (~154 tok) -> `tests/test_astra_scar_post_hook.py:28` (`test`)
+  - Rule: - **Leaf Subagents & 1-Pass Peer Sniper Cap:** `invoke_subagent` (`models.subagent`) strictly for browser UI, image gen, or quick read-only lookups — never coordinators. Cap `scripts/invoke_astra_portable.py` (`/astra-sniper`, `models.peer_sniper`) at **1 audit pass per PR** (`max_astra_audits_per_pr = 1`): once Pass-1 P0/P1s are fixed with passing deterministic tests/probes, NEVER block PR open/merge on Round-2+ Astra nitpick loops or re-run `--astra-audit` in `fractalpus train` *(Reason: adversarial re-audits exhibit rapid diminishing returns and stall velocity; re-audit only on P0 architectural rewrite)*.
+  - Reason: Matched test evidence (anchors: invoke_astra_portable, scripts/invoke_astra_portable.py)
+- **[HIGH]** `rules/AGENTS.md:13` (~145 tok) -> `tests/test_bus_rotate.py:757` (`test`)
+  - Rule: - **Sidebar Pinning & Recursive Auto-Archive Hygiene:** Auto-pin **ONLY** active `L0` and active `L1` conversations (`annotations.pinned = true`); keep `L2`/`L3`/sniper/trial chats unpinned. Every completion, retirement, or shift rotation MUST recursively unpin and archive (`pinned = false, archived = true`) the conversation and all descendant `L2`/`L3` chats, and ephemeral benchmark/trial runners MUST archive trial chats in `try/finally` *(Reason: prevents operator sidebar & `ListConversations` bloat; valid while `ConversationService` annotations govern UI visibility)*.
+  - Reason: Matched test evidence (anchors: pinned; keywords: annotations, archived, false, shift)
+- **[HIGH]** `rules/AGENTS.md:37` (~112 tok) -> `tests/test_hooks_e2e.py:1675` (`test`)
+  - Rule: 5. No fake "quota-conservation" excuses. `hooks/pcp_recovery_hook.py` restores PCP (`CHECKPOINT #1`) and emits `[SHIFT_ROTATION_TRIGGER]` at `shift_budgets.pcp_rotation_compactions`+. Rotate **automatically** on yellow (`shift_budgets`) via `fractalpus bus launch-one` (auto-pinning new `L0`/`L1`) + recursive `fractalpus bus retire --archive` (auto-unpinning & archiving old shift + descendants) — never ask the human to copy-paste a boot prompt.
+  - Reason: Matched test evidence (anchors: pcp_rotation_compactions, shift_budgets)
+- **[HIGH]** `rules/AGENTS.md:26` (~102 tok) -> `tests/test_w15_rsi_hygiene.py:202` (`test`)
+  - Rule: - **Pipelined Parallelism (Zero Waterfall / Zero Head-of-Line Blocking):** Stream-merge CI-green disjoint PRs immediately (`fractalpus train run --prs <green_subset>`) rather than holding green lanes behind slower benchmarks/fixes; batch-gate ONLY coupled branches sharing an integration probe. Pipeline next-wave disjoint `L1`s on stacked worktrees while tail CI finishes so builder capacity never idles.
+  - Reason: Matched test evidence (anchors: fractalpus; keywords: fractalpus, worktrees)
+- **[HIGH]** `pcp/levels/l3.md:5` (~97 tok) -> `tests/test_topology_guard_w12.py:366` (`test`)
+  - Rule: - **Mode B Atomic Subagents (Max `{{MAX_SUBAGENTS_PER_L3}}`):** **ONLY L3** spawns native `/swarm` workers (`swarm{action:"add", workspace:"inherit"}`, model `{{MODEL_L3_SUBAGENT}}`) or `invoke_subagent` helpers (`l3-impl`, `l3-test`, `l3-docs`, read-only `l3-verifier`/`l3-skeptic`). Physics **hard-blocks** solo multi-file edits when `l3_subagents_count == 0` — fan out atomic workers.
+  - Reason: Matched test evidence (anchors: l3-impl, l3-test)
+- **[HIGH]** `rules/AGENTS.md:21` (~95 tok) -> `tests/test_pcp_engine_summary.py:27` (`test`)
+  - Rule: - **Core Invariants (`pcp/base.md`):** Honesty Ladder (separate receipts, deductions, hypotheses; `unit_verified` ≠ `live_verified`), memory/docs as fallible evidence (`.ops/MISSION.json` governs only when `status == "active"`, matching `scope_repo`, `superseded_by == null`), Anti-Monkey-Paw / Box A+Z ambition, Programs vs. Intelligence, and Reason+Expiry + Hedge Preservation.
+  - Reason: Matched test evidence (anchors: scope_repo, status, superseded_by)
+- **[HIGH]** `pcp/levels/l1.md:16` (~93 tok) -> `tests/test_w15_rsi_hygiene.py:203` (`test`)
+  - Rule: - **Closeout, RSI & Handoff:** Sync ticket (`fractalpus board transition --issue <M> --status in-review --comment "PR #<pr> (<sha>)..."`) + `"gh_issue_updated": true` in `DONE.json`. Write `deliverable.md` (`/rsi-loop`: *Friction is a gift.*) FIRST, atomic `DONE.json` SECOND, `fractalpus bus validate`, `send_message` `L0`. On triggers, seal `SHIFT_HANDOFF.{md,json}`.
+  - Reason: Matched test evidence (anchors: done.json, fractalpus)
+- **[HIGH]** `pcp/roles/integrator.md:5` (~90 tok) -> `tests/test_wave5_multishift_bus.py:1193` (`test`)
+  - Rule: - **Unsacredness & Capability-Accounting Deletion:** Nothing pre-launch is sacred. Every deletion/refactor must account for `removed_capability -> new_home | retired_reason`. Prune stale worktrees, branches, dead shims, and redundant docs. Enforce L0/L1/L2 zero-native-worker lock under strict defaults (`fractalpus bus` only; ONLY L3 spawns atomic workers).
+  - Reason: Matched test evidence (anchors: new_home, removed_capability)
+- **[HIGH]** `pcp/levels/l0.md:13` (~89 tok) -> `tests/test_research_and_planning.py:302` (`test`)
+  - Rule: - **Razor-Thin Pipelined Ops (`< 30` steps/wave):** Delegate board/PR/train ops to `L1-Chief-of-Staff` (`fractalpus bus launch-one --level L1 --role chief_of_staff`; `/chief-of-staff`, `/ops-delegate`). Stream-merge CI-green disjoint PRs immediately, pipeline next-wave `L1`s on stacked worktrees, and use 1-hop `launch-sniper` for `< 4`-file CI hotfixes.
+  - Reason: Matched test evidence (anchors: chief_of_staff, fractalpus)
+- **[HIGH]** `pcp/levels/l2.md:18` (~89 tok) -> `tests/test_w15_rsi_hygiene.py:203` (`test`)
+  - Rule: - **Closeout & RSI:** If `ticket_issue` in `pcp_card.json`, run `fractalpus board transition --issue <M> --status in-review --comment "PR #<pr> (<sha>)"` + `"gh_issue_updated": true` in `DONE.json`. Write `deliverable.md` (`/rsi-loop`) FIRST -> `swarm{action:"kill"}` -> atomic `DONE.json` -> `fractalpus bus validate --kind done` -> `send_message` parent.
+  - Reason: Matched test evidence (anchors: done.json, fractalpus)
+- **[HIGH]** `rules/AGENTS.md:38` (~87 tok) -> `tests/test_wave5_wheel_namespace.py:326` (`test`)
+  - Rule: 6. **GitHub Issues Board (`fractalpus board`):** When `github.repo` is set, Issues are live truth: plan Epics/Sub-Issues before spawning, claim distinct `--epic <N> --issue <M>` -> `status:in-progress`, transition -> `status:in-review` with PR URL+SHA (set `"gh_issue_updated": true` in `DONE.json`), and post merged `main` SHA / close on merge.
+  - Reason: Matched test evidence (anchors: done.json, fractalpus, main)
+- **[HIGH]** `rules/AGENTS.md:10` (~86 tok) -> `tests/test_hooks_e2e.py:1024` (`test`)
+  - Rule: - **L2** spawns **ONLY** top-level Mode A `L3` conversations via `fractalpus bus launch-one --level L3 --role <role> --auto-role-layer` (zero direct product code edits and zero native `/swarm` workers at L0, L1, or L2 under default `l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`; explicit `--sniper` hotfix escape hatch remains).
+  - Reason: Matched test evidence (anchors: l2_direct_edit_soft_limit, l2_enforce_mode)
+- **[HIGH]** `pcp/levels/l0.md:14` (~82 tok) -> `tests/test_research_and_planning.py:282` (`test`)
+  - Rule: - **Phase 1 `/research-plan`, Jev `--effort auto` & 1-Pass Sniper Cap:** Read-only scouts -> disjoint `plan.md` before non-trivial epics. Route `{{MODEL_PEER_SNIPER}}` via `--effort auto` (Jev + Gear), **1-pass cap/PR** (zero Round-2+ nitpick loops; omit `--astra-audit` on `train` after Pass 1). Fold friction via `/rsi-loop`.
+  - Reason: Matched test evidence (anchors: /research-plan, /rsi-loop)
+- **[HIGH]** `pcp/roles/mutation_verifier.md:3` (~82 tok) -> `tests/test_cross_harness_transfer_critique.py:16` (`test`)
+  - Rule: - **Core Mutation Rule:** Every claimed capability must have at least one test that fails when that capability is deliberately broken or bypassed. Run `scripts/mutation_check.py` in a parallel `gemini-helium-low` lane on PRs to prove tests turn red on real faults and that the target file is restored byte-for-byte (SHA-256).
+  - Reason: Matched test evidence (anchors: mutation_check; keywords: mutation, scripts)
+- **[HIGH]** `pcp/levels/l1.md:13` (~79 tok) -> `tests/test_research_and_planning.py:282` (`test`)
+  - Rule: - **Razor-Thin (`< 30` steps/wave), `/research-plan` & Offload:** Read-only scouts -> disjoint `plan.md` before non-trivial builds. Delegate ops to `L2-Chief-of-Staff` (`fractalpus bus launch-one --level L2 --role chief_of_staff`; `/chief-of-staff`, `/ops-delegate`). Re-check `l2_registry.json` & `DONE.json` first.
+  - Reason: Matched test evidence (anchors: /chief-of-staff, /ops-delegate, /research-plan)
+- **[HIGH]** `rules/AGENTS.md:12` (~79 tok) -> `tests/test_org_bus_and_gh_board.py:1702` (`test`)
+  - Rule: - **ONLY L3** spawns native `/swarm` atomic workers (`workspace:"inherit"`, `models.l3_subagent` / `models.worker`) and `invoke_subagent` leaf helpers for disjoint atomic slices — and L3s MUST delegate atomic leaf slices and record `l3_subagents_count >= 1` in `DONE.json`. **Hard L4 ceiling** (never launch `L4`).
+  - Reason: Matched test evidence (anchors: l3_subagent, l3_subagents_count)
+- **[HIGH]** `rules/AGENTS.md:23` (~79 tok) -> `tests/test_research_and_planning.py:302` (`test`)
+  - Rule: - Offload board sync, verbatim issues, briefs, worktrees, and PR prep to `chief_of_staff` (`/chief-of-staff`, `/ops-delegate`): L0 launches `fractalpus bus launch-one --level L1 --role chief_of_staff`; L1 launches `--level L2 --role chief_of_staff`; L2 launches `--level L3 --role chief_of_staff --auto-role-layer`.
+  - Reason: Matched test evidence (anchors: --level, chief_of_staff, fractalpus)
+- **[HIGH]** `pcp/levels/l0.md:15` (~76 tok) -> `tests/test_w15_rsi_hygiene.py:196` (`test`)
+  - Rule: - **Parity, Docs & Continuity:** Check `fractalpus bus status` first. Keep `>= min_ready_feature_tickets` `owner:<peer>` lanes ready if configured. Retire old shift (`--archive`, unpin) only after `[HANDOFF_ACK]`. Update code+docs in the same PR. Keep `.ops/CURRENT.md` & `.ops/MISSION.json` truthful.
+  - Reason: Matched test evidence (anchors: --archive, fractalpus)
+- **[HIGH]** `pcp/levels/l1.md:12` (~76 tok) -> `tests/test_org_bus_and_gh_board.py:1320` (`test`)
+  - Rule: - **Hard Topology, 1-Hop Sniper & Archive Hygiene:** Spawn `L2`s via manifest (`{{MODEL_L2}}`, unpinned), or 1-hop `launch-sniper` for `< 4`-file CI hotfixes. **ZERO native `/swarm` workers at L1!** Recursively archive (`bus retire --archive`) child `L2`/`L3`s and `try/finally`-archive ephemeral chats.
+  - Reason: Matched test evidence (anchors: /swarm, bus)
+- **[HIGH]** `rules/AGENTS.md:39` (~76 tok) -> `tests/test_wave6_l3_bus_cli.py:593` (`test`)
+  - Rule: 7. **Peer-Swarm Co-Ownership (Opt-In):** When `github.peer_swarms` is non-empty, keep `>= min_ready_feature_tickets` creative `feature` tickets (`owner:<peer>`, disjoint files) ready — never relegate peers to grunt work. `fractalpus bus` blocks poaching and local launches when the peer queue is starved.
+  - Reason: Matched test evidence (anchors: min_ready_feature_tickets, peer_swarms)
+- **[HIGH]** `pcp/roles/architect.md:5` (~75 tok) -> `tests/test_hooks_e2e.py:1188` (`test`)
+  - Rule: - **Boundaries & Topology:** Specify schemas, fail-closed states, budgets (`max_pcp_chars`, `max_current_chars`), and read-only vs. mutating scopes. Enforce L0->L1, L1->L2, L2->L3 via `fractalpus bus` (zero native workers at L0/L1/L2 under strict defaults; DRY `--level <L1|L2|L3> --role architect`).
+  - Reason: Matched test evidence (anchors: --level, fractalpus)
+- **[HIGH]** `pcp/roles/integrator.md:3` (~75 tok) -> `tests/test_w22v2_train_autopilot.py:533` (`test`)
+  - Rule: - **Merge-Conflict, Ownership & Speculation Gate:** Verify `git diff --name-only` across child branches is strictly disjoint inside owned globs before merging; reconcile overlaps first. On bounded speculative forks (`k <= 3`), merge the first clean oracle win and prune losing branches immediately.
+  - Reason: Matched test evidence (anchors: git; keywords: speculative, verify)
+- **[HIGH]** `rules/AGENTS.md:6` (~75 tok) -> `tests/test_w15_rsi_hygiene.py:196` (`test`)
+  - Rule: - **Independent Conversations (`fractalpus bus`):** Canonical launcher (`ConversationService/CreateConversation`, line 1 = `/swarm`, OS `watch`, `retire`) for `L0->L1`, `L1->L2`, `L2->L3`, and shift rotations needing isolated context and `/swarm` boards. Built-in subagents are for leaf helpers only.
+  - Reason: Matched test evidence (anchors: fractalpus, retire)
+- **[HIGH]** `pcp/levels/l2.md:15` (~72 tok) -> `tests/test_topology_guard_w12.py:366` (`test`)
+  - Rule: - **Mode B (Inside L3 — Atomic Subagents):** **ONLY L3** fans out orthogonal slices (`l3-impl`, `l3-test`, `l3-docs`, read-only `l3-verifier`/`l3-skeptic`) via `invoke_subagent` or `swarm{action:"add", model:"{{MODEL_L3_SUBAGENT}}", workspace:"inherit"}` (max `{{MAX_SUBAGENTS_PER_L3}}`).
+  - Reason: Matched test evidence (anchors: l3-impl, l3-test)
+- **[HIGH]** `pcp/base.md:10` (~71 tok) -> `tests/test_fractalpus_config_and_cli.py:912` (`test`)
+  - Rule: - **Zero Polling & Hard Rails:** Wait reactively via `fractalpus bus watch` (`WaitMsBeforeAsync=500`) or `swarm_wait`. Verify `git status`/files/PIDs first; zero secrets; numeric PID kills only; `git worktree remove` (never `rm -rf`); no force-push/`main` push; no unapproved spend.
+  - Reason: Matched test evidence (anchors: fractalpus, git, main)
+- **[HIGH]** `pcp/base.md:12` (~71 tok) -> `tests/test_fractalpus_config_and_cli.py:166` (`test`)
+  - Rule: - **Models (`fractalpus.config.json`):** `L0`=`{{MODEL_L0}}`; `L1`=`{{MODEL_L1}}`; `L2`=`{{MODEL_L2}}`; `L3`=`{{MODEL_L3}}`; L3 subagent=`{{MODEL_L3_SUBAGENT}}`; worker=`{{MODEL_WORKER}}`; subagent=`{{MODEL_SUBAGENT}}`; peer sniper=`{{MODEL_PEER_SNIPER}}`. Banned: {{BANNED_MODELS}}.
+  - Reason: Matched test evidence (anchors: model_l0, model_l1, model_l2, model_worker)
+- **[HIGH]** `pcp/levels/l3.md:8` (~71 tok) -> `tests/test_done_schema_rsi.py:74` (`test`)
+  - Rule: - **Canonical `DONE.json`:** `{"schema_version":"1.0","slot":"...","conversation_id":"...","level":"L3","role":"...","status":"completed","deliverable_path":"...","completed_utc":"YYYY-MM-DDTHH:MM:SSZ","gh_issue_updated":true}` -> `fractalpus bus validate --kind done --file <path>`.
+  - Reason: Matched test evidence (anchors: completed_utc, conversation_id, deliverable_path, gh_issue_updated)
+- **[HIGH]** `rules/AGENTS.md:25` (~71 tok) -> `skills/l1/SKILL.md:25` (`manifest`)
+  - Rule: - Run `/rsi-loop` (*"Friction is a gift. Signal-to-noisemaxx... Reduce, Reuse, Recycle."*) to fold wave friction into minimal, MAST-tagged PRs and delete superseded rules. Wait reactively via `fractalpus bus watch` (`WaitMsBeforeAsync=500`) or `swarm_wait` — never LLM polling loops.
+  - Reason: Matched manifest evidence (anchors: /rsi-loop; keywords: fold, friction, wave)
+- **[HIGH]** `pcp/levels/l3.md:7` (~70 tok) -> `tests/test_w15_rsi_hygiene.py:203` (`test`)
+  - Rule: - **Closeout Order:** Verify diffs/exit codes (independent verifier) -> `deliverable.md` -> `swarm{action:"kill"}` -> atomic `DONE.json` (`l3_subagents_count`, `independent_verifier_used`, `delegation_mode`) -> `fractalpus bus validate --kind done` -> `send_message` parent L2.
+  - Reason: Matched test evidence (anchors: done.json, fractalpus)
+- **[HIGH]** `pcp/levels/l1.md:14` (~69 tok) -> `skills/l0/SKILL.md:38` (`manifest`)
+  - Rule: - **Verification, 1-Pass Sniper Cap & Docs Gate:** Spot-check diffs, exit codes & `file:line` receipts. Route `peer_sniper` via `--effort auto` (**1-pass cap/PR** — never block PR open on Round-2+ nitpick loops once tests/probes pass!). Update matching docs in the same PR.
+  - Reason: Matched manifest evidence (anchors: --effort; keywords: 1-pass, auto, effort, loops)
+- **[HIGH]** `pcp/roles/verifier.md:3` (~67 tok) -> `skills/research-plan/SKILL.md:42` (`manifest`)
+  - Rule: - **ColMAD Independent Reproduction:** Reproduce Round-1 checks independently (anti-sycophancy; never trust summaries or cached logs). Run tests and hygiene checks on the raw checkout; verdicts flip ONLY on reproducible exit codes, commands, or `file:line` evidence.
+  - Reason: Matched manifest evidence (anchors: file:line; keywords: codes, exit, flip, verdicts)
+- **[HIGH]** `pcp/roles/verifier.md:5` (~67 tok) -> `tests/test_hooks_e2e.py:620` (`test`)
+  - Rule: - **Contract & Topology Audit:** Check criteria, budgets, cross-OS paths (UTF-8/BOM), and fail-closed errors. Flag native `/swarm` workers at L0/L1/L2 under strict defaults (`fractalpus bus` only; ONLY L3 spawns atomic workers; DRY `--level <L1|L2|L3> --role <role>`).
+  - Reason: Matched test evidence (anchors: --level, fractalpus)
+- **[HIGH]** `pcp/roles/skeptic.md:5` (~64 tok) -> `tests/test_wave5_multishift_bus.py:1193` (`test`)
+  - Rule: - **Swarm, Scope & Burial Audits:** Flag coupled over-parallelization (Brooks's Law), `cake_v3+` cardboard, MVP amputations, and proxy-metric burials. Enforce Unsacredness (`removed_capability -> new_home | retired_reason`) and L0/L1/L2 zero-worker lock.
+  - Reason: Matched test evidence (anchors: new_home, removed_capability)
+- **[HIGH]** `pcp/roles/chief_of_staff.md:5` (~61 tok) -> `tests/test_research_and_planning.py:302` (`test`)
+  - Rule: - **L1 Fan-Out:** Given >=2 independent ops lanes (merge, board, hygiene), L1 MUST fan out parallel L2 `chief_of_staff` via `fractalpus bus launch --manifest`, not 30+ serial turns. *(Reason: cuts L1 ops latency; valid while L2 slots remain)*
+  - Reason: Matched test evidence (anchors: chief_of_staff, fractalpus)
+- **[HIGH]** `pcp/roles/builder.md:6` (~60 tok) -> `tests/test_wave3_physics.py:136` (`test`)
+  - Rule: - **Real E2E Verification & Hygiene:** Verify with real end-to-end tests and exact edge-case assertions (never weaken tests to match broken output). Check `git status`, `git diff --stat`, and portability/hygiene boundaries before review.
+  - Reason: Matched test evidence (anchors: git; keywords: diff, stat, status)
+- **[HIGH]** `rules/AGENTS.md:11` (~60 tok) -> `tests/test_w15_rsi_hygiene.py:203` (`test`)
+  - Rule: - **1-Hop CI/Hotfix Fast Path (`< 4` files):** Use `fractalpus bus launch-sniper` (`1` boot, auto-archived immediately on push) for `< 4`-file deterministic CI/test fixups instead of spawning multi-tier `L2 -> Mode A L3 -> worker` chains.
+  - Reason: Matched test evidence (anchors: -file, fractalpus)
+- **[HIGH]** `pcp/roles/verifier.md:4` (~59 tok) -> `tests/test_cul_multitab_cli.py:79` (`test`)
+  - Rule: - **Honesty Ladder & "Is It On?":** Separate `unit_verified` from `live_verified` — mocked unit tests never satisfy live verification. Verify replaced code is deleted (not shadowed/disabled) and live paths report `activated_live: true`.
+  - Reason: Matched test evidence (anchors: live_verified, unit_verified)
+- **[HIGH]** `pcp/roles/architect.md:3` (~58 tok) -> `skills/research-plan/SKILL.md:20` (`manifest`)
+  - Rule: - **Contract-First Stigmergic Speculation:** Freeze disjoint ownership, schemas, CLI flags, and hook contracts on `plan.md` BEFORE L2 execution. Allow bounded branching (`k <= 3`) with oracle tests; prune losing forks on first win.
+  - Reason: Matched manifest evidence (anchors: plan.md; keywords: contract-first, disjoint, hook, oracle)
+- **[HIGH]** `pcp/roles/researcher.md:4` (~58 tok) -> `tests/test_incremental_ci.py:134` (`test`)
+  - Rule: - **Exact `file:line` & Limits:** Cite evidence, impacted tests, and hard limits (`max_current_chars`, `max_pcp_chars`, hygiene, L0->L1, L1->L2, L2->L3 via `fractalpus bus`; zero native workers at L0/L1/L2 under strict defaults).
+  - Reason: Matched test evidence (anchors: fractalpus; keywords: fractalpus, tests)
+- **[HIGH]** `pcp/levels/l0.md:8` (~55 tok) -> `skills/pcp/SKILL.md:8` (`manifest`)
+  - Rule: > **WHY Fractalpus Parallelism Works:** Isolated contexts/boards, `L0 -> L1 -> L2 -> L3 -> atomic subagents` (`{{MAX_PARALLEL_L1}}`×`{{MAX_PARALLEL_L2_PER_L1}}`×`{{MAX_PARALLEL_L3_PER_L2}}`×`{{MAX_SUBAGENTS_PER_L3}}`).
+  - Reason: Matched manifest evidence (anchors: max_parallel_l3_per_l2, max_subagents_per_l3)
+- **[HIGH]** `pcp/levels/l0.md:11` (~55 tok) -> `tests/test_w15_rsi_hygiene.py:404` (`test`)
+  - Rule: - **GitHub Issues Law:** Plan Epics/Sub-Issues (`fractalpus board`) before spawning; bind L1/L2 to distinct `--epic <N> --issue <M>` + disjoint files (L3 inherits parent); sync `in-progress`, `in-review`, `close`/SHA.
+  - Reason: Matched test evidence (anchors: close, fractalpus)
+- **[HIGH]** `pcp/levels/l0.md:12` (~55 tok) -> `tests/test_org_bus_and_gh_board.py:1320` (`test`)
+  - Rule: - **Hard Topology & Pin Hygiene:** Spawn **ONLY** `L1`s (`{{MODEL_L1}}`, line 1 = `/swarm`, auto-pinned). **ZERO native `/swarm` workers at L0!** Recursively archive completed L1s/descendants (`bus retire --archive`).
+  - Reason: Matched test evidence (anchors: /swarm, bus)
+- **[HIGH]** `pcp/levels/l0.md:16` (~55 tok) -> `skills/chief-of-staff/SKILL.md:29` (`manifest`)
+  - Rule: - **Zero-Unwatched-Wait Law:** NEVER end a turn waiting on delegated agents without arming either `fractalpus bus watch` OR `schedule(DurationSeconds=300..600, TimerCondition="any")`, and NEVER hand-type your own UUID.
+  - Reason: Matched manifest evidence (anchors: fractalpus, schedule(durationseconds=300..600)
+- **[HIGH]** `pcp/levels/l1.md:8` (~55 tok) -> `skills/pcp/SKILL.md:8` (`manifest`)
+  - Rule: > **WHY Fractalpus Parallelism Works:** Isolated contexts/boards, `L0 -> L1 -> L2 -> L3 -> atomic subagents` (`{{MAX_PARALLEL_L1}}`×`{{MAX_PARALLEL_L2_PER_L1}}`×`{{MAX_PARALLEL_L3_PER_L2}}`×`{{MAX_SUBAGENTS_PER_L3}}`).
+  - Reason: Matched manifest evidence (anchors: max_parallel_l3_per_l2, max_subagents_per_l3)
+- **[HIGH]** `pcp/levels/l1.md:15` (~55 tok) -> `skills/chief-of-staff/SKILL.md:29` (`manifest`)
+  - Rule: - **Zero-Unwatched-Wait Law:** NEVER end a turn waiting on delegated agents without arming either `fractalpus bus watch` OR `schedule(DurationSeconds=300..600, TimerCondition="any")`, and NEVER hand-type your own UUID.
+  - Reason: Matched manifest evidence (anchors: fractalpus, schedule(durationseconds=300..600)
+- **[HIGH]** `pcp/levels/l2.md:8` (~55 tok) -> `skills/pcp/SKILL.md:8` (`manifest`)
+  - Rule: > **WHY Fractalpus Parallelism Works:** Isolated contexts/boards, `L0 -> L1 -> L2 -> L3 -> atomic subagents` (`{{MAX_PARALLEL_L1}}`×`{{MAX_PARALLEL_L2_PER_L1}}`×`{{MAX_PARALLEL_L3_PER_L2}}`×`{{MAX_SUBAGENTS_PER_L3}}`).
+  - Reason: Matched manifest evidence (anchors: max_parallel_l3_per_l2, max_subagents_per_l3)
+- **[HIGH]** `pcp/levels/l2.md:13` (~55 tok) -> `tests/test_hooks_e2e.py:1024` (`test`)
+  - Rule: - **Strict Default:** Under `l2_enforce_mode: "strict"` & `l2_direct_edit_soft_limit: 0`, L2 spawns **ONLY** Mode A `L3`s — zero direct edits, zero native `/swarm` workers (explicit **1 file** `--sniper` hotfix only).
+  - Reason: Matched test evidence (anchors: l2_direct_edit_soft_limit, l2_enforce_mode)
+- **[HIGH]** `pcp/levels/l2.md:17` (~55 tok) -> `skills/chief-of-staff/SKILL.md:29` (`manifest`)
+  - Rule: - **Zero-Unwatched-Wait Law:** NEVER end a turn waiting on delegated agents without arming either `fractalpus bus watch` OR `schedule(DurationSeconds=300..600, TimerCondition="any")`, and NEVER hand-type your own UUID.
+  - Reason: Matched manifest evidence (anchors: fractalpus, schedule(durationseconds=300..600)
+- **[HIGH]** `pcp/roles/skeptic.md:4` (~55 tok) -> `tests/test_wave5_frontier_research.py:272` (`test`)
+  - Rule: - **Cure-the-Source & Live Truth:** Audit 3-line causal checks (cure vs. band-aid); flag receipt-free RLHF theater. Enforce Anti-TDD: mocks != live; ban "delete -> disable" (confirm deletion & `activated_live: true`).
+  - Reason: Matched test evidence (anchors: activated_live; keywords: anti-tdd, true)
+- **[HIGH]** `pcp/roles/mutation_verifier.md:5` (~54 tok) -> `tests/test_ci_failure_repro_draft.py:10` (`test`)
+  - Rule: - **Assertions Outside Exception Handlers:** Verify test assertions and mock failures sit outside production `except Exception` handlers so `AssertionError` is never swallowed into a return string or fallback value.
+  - Reason: Matched test evidence (anchors: assertionerror; keywords: assertionerror, failures, test, value)
+- **[HIGH]** `rules/AGENTS.md:34` (~54 tok) -> `tests/test_guard_parity_1299.py:65` (`test`)
+  - Rule: 2. Feature branch -> real PR -> merge -> `git pull --ff-only origin main`. No force-push, history rewrite, `--no-verify`, direct `main` push, commits on merged branches, or blobs `> safety_rails.max_staged_blob_mb`.
+  - Reason: Matched test evidence (anchors: git, main)
+- **[HIGH]** `pcp/roles/mutation_verifier.md:4` (~53 tok) -> `tests/test_jev_judgment_cache.py:414` (`test`)
+  - Rule: - **Anti-Silent-Fallback Telemetry:** Graceful fallbacks must emit explicit telemetry (`invoked`, `status`, `fallback_reason`). Treat silent `unavailable`, no-op, or exit-`0` degradation as a `BLOCKED` finding.
+  - Reason: Matched test evidence (anchors: status, unavailable)
+- **[HIGH]** `pcp/roles/skeptic.md:6` (~53 tok) -> `skills/astra-sniper/SKILL.md:28` (`manifest`)
+  - Rule: - **Fail-Closed Edge Hunting:** Probe missing configs, bad JSON, truncation, OS/path skew, and drift. Rank P0/P1 blockers vs. P2/P3 follow-ups with `file:line`, repro cmd, expected vs. actual, and minimal fix.
+  - Reason: Matched manifest evidence (anchors: file:line; keywords: edge, line)
+- **[HIGH]** `pcp/base.md:9` (~52 tok) -> `skills/rsi-loop/SKILL.md:37` (`manifest`)
+  - Rule: - **Reason+Expiry & Hedge Preservation:** Every new rule carries *why* + *expiry/validity precondition* (Anti-Pendulum check). Keep tentative hedges (`"maybe"`/`"?"`) as open questions, not permanent bans.
+  - Reason: Matched manifest evidence (anchors: maybe; keywords: expiry, hedges, keep, open)
+- **[HIGH]** `pcp/levels/l2.md:14` (~52 tok) -> `tests/test_w15_rsi_hygiene.py:513` (`test`)
+  - Rule: - **Mode A (Top-Level L3):** `--manifest` (rotation: `fractalpus bus launch-one --level L3 --role <role> --auto-role-layer ...`), up to `{{MAX_PARALLEL_L3_PER_L2}}` L3s (`{{MODEL_L3}}`), strict `owned_globs`.
+  - Reason: Matched test evidence (anchors: --manifest, fractalpus)
+- **[HIGH]** `rules/AGENTS.md:24` (~52 tok) -> `skills/l2/SKILL.md:16` (`manifest`)
+  - Rule: - Run `/research-plan` (Phase 1 read-only scouts -> disjoint `plan.md`, contract-first, Prior-Art Pyramid + graveyard scan) before non-trivial multi-L1/L2/L3 coding (escape hatch: 1-file `--sniper` hotfix).
+  - Reason: Matched manifest evidence (anchors: /research-plan, plan.md)
+- **[HIGH]** `pcp/levels/l2.md:16` (~50 tok) -> `skills/l3/SKILL.md:21` (`manifest`)
+  - Rule: - **Independent Verifier Separation:** Builder never grades its own edits. Require read-only `l3-verifier`/`l3-skeptic` checks with exit codes, SHA/byte receipts, and `file:line` citations before PR.
+  - Reason: Matched manifest evidence (anchors: l3-skeptic, l3-verifier)
+- **[HIGH]** `pcp/levels/l0.md:10` (~49 tok) -> `tests/test_wave5_frontier_research.py:274` (`test`)
+  - Rule: - **Minimum-Viable-Topology (Brooks's Law & "The Cake Is a Lie"):** Parallelize **ONLY** disjoint files/causes; single owner on coupled loops. Reject `cake_v3+` plans; ship verifiable slices now.
+  - Reason: Matched test evidence (anchors: cake_v3; keywords: brooks, cake, minimum-viable-topology)
+- **[HIGH]** `pcp/roles/mutation_verifier.md:6` (~49 tok) -> `tests/test_wave7_merge_train.py:451` (`test`)
+  - Rule: - **Escalation & Verdict:** Emit `PASS`/`BLOCKED` with the `--file`/`--find`/`--replace`/`--cmd`, exit code, and SHA-256 restore receipt. Escalate to `peer_sniper` only when results are ambiguous.
+  - Reason: Matched test evidence (anchors: blocked, pass)
+- **[HIGH]** `pcp/levels/l2.md:10` (~48 tok) -> `tests/test_w15_rsi_hygiene.py:404` (`test`)
+  - Rule: - **GitHub Issues Law:** Verify `--epic <N> --issue <M>` + disjoint file boundary before editing; sync via `fractalpus board` on claim (`in-progress`), PR (`in-review`), merge (`close`/SHA).
+  - Reason: Matched test evidence (anchors: close, fractalpus)
+- **[HIGH]** `pcp/levels/l2.md:11` (~45 tok) -> `skills/l2/SKILL.md:16` (`manifest`)
+  - Rule: - **Scope & Disjointness Lock:** **Read-Only Recon** (zero edits) vs **PR Feature-Branch** (worktree/branch). Run `/research-plan` (Prior-Art Pyramid); respect frozen `plan.md`.
+  - Reason: Matched manifest evidence (anchors: /research-plan, plan.md)
+- **[HIGH]** `pcp/levels/l3.md:3` (~45 tok) -> `tests/test_cfg_gear_fixes.py:41` (`test`)
+  - Rule: - **Identity & Launch:** Independent top-level conversation (`{{MODEL_L3}}`) via `fractalpus bus launch-one --level L3 --role <role> --auto-role-layer` with strict `owned_globs`.
+  - Reason: Matched test evidence (anchors: fractalpus, model_l3)
+- **[HIGH]** `pcp/roles/architect.md:6` (~45 tok) -> `skills/rsi-loop/SKILL.md:37` (`manifest`)
+  - Rule: - **Reason+Expiry & Criteria:** Attach *why* + *expiry* (Anti-Pendulum; preserve hedges `"maybe"`/`"?"`). Pair contracts with acceptance commands, exit codes, and rollback safety.
+  - Reason: Matched manifest evidence (anchors: maybe; keywords: expiry, hedges, reason)
+- **[HIGH]** `pcp/roles/coordinator.md:4` (~45 tok) -> `tests/test_wave7_otp_supervisor.py:708` (`test`)
+  - Rule: - After compaction, immediately reconcile disk state (`git status`, active manifests/registries, deliverables on disk) against the compaction summary before making the next move.
+  - Reason: Matched test evidence (anchors: git; keywords: active, state)
+- **[HIGH]** `pcp/roles/integrator.md:6` (~44 tok) -> `tests/test_fractalpus_config_and_cli.py:912` (`test`)
+  - Rule: - **PR & Board Sync:** Author concise PR bodies citing SHAs/receipts; sync GitHub issues via `fractalpus board` (`in-review` on PR open, close/update with merged `main` SHA).
+  - Reason: Matched test evidence (anchors: fractalpus, main)
+- **[HIGH]** `pcp/levels/l1.md:10` (~43 tok) -> `tests/test_wave5_frontier_research.py:274` (`test`)
+  - Rule: - **Minimum-Viable-Topology (Brooks's Law & "The Cake Is a Lie"):** Parallelize **ONLY** disjoint files/causes; single owner on coupled loops. Reject `cake_v3+` staging.
+  - Reason: Matched test evidence (anchors: cake_v3; keywords: brooks, cake, minimum-viable-topology)
+- **[HIGH]** `pcp/roles/skeptic.md:3` (~43 tok) -> `skills/research-plan/SKILL.md:42` (`manifest`)
+  - Rule: - **ColMAD Dual-Check:** Independent Round-1 red-team (anti-sycophancy; never parrot claims). Verdicts flip ONLY on reproducible exit codes, repro cmds, or raw `file:line`.
+  - Reason: Matched manifest evidence (anchors: file:line; keywords: codes, exit, flip, repro)
+- **[HIGH]** `pcp/levels/l1.md:11` (~40 tok) -> `tests/test_w15_rsi_hygiene.py:404` (`test`)
+  - Rule: - **GitHub Issues Law:** Bind L1/L2 to distinct `--epic <N> --issue <M>` + disjoint files (`fractalpus board`); sync `in-progress`, `in-review`, `close`/SHA.
+  - Reason: Matched test evidence (anchors: close, fractalpus)
+- **[HIGH]** `pcp/roles/researcher.md:7` (~40 tok) -> `tests/test_wave5_frontier_research.py:194` (`test`)
+  - Rule: - **Bi-Temporal Episodic Graveyard:** Log falsified dead ends with failure signature, boundary conditions, falsifying receipt, and `valid_from`/`superseded_by`.
+  - Reason: Matched test evidence (anchors: superseded_by, valid_from)
+- **[HIGH]** `pcp/levels/l0.md:17` (~39 tok) -> `tests/test_org_vitals_meta_rsi.py:24` (`test`)
+  - Rule: - **No Passive Closeout:** Never close a wave while `python scripts/org_vitals.py --assert-live` alarms or any P0/P1 Astra counterexample stays un-ticketed.
+  - Reason: Matched test evidence (anchors: org_vitals; keywords: org_vitals.py, scripts)
+- **[HIGH]** `pcp/roles/researcher.md:3` (~39 tok) -> `tests/test_wave6_l3_bus_cli.py:783` (`test`)
+  - Rule: - **Prior-Art Pyramid & Live Lookup:** Scan code/tests/graveyards -> `git log`/issues -> full primary sources (never snippets) before designing mechanisms.
+  - Reason: Matched test evidence (anchors: git; keywords: code, primary)
+- **[HIGH]** `rules/AGENTS.md:14` (~37 tok) -> `tests/test_hooks_e2e.py:210` (`test`)
+  - Rule: - **DRY Roles:** Define each role once in `pcp/roles/<role>.md` and compose at any level (`--level <L1|L2|L3> --role <role>` or L3 leaf workers).
+  - Reason: Matched test evidence (anchors: --level; keywords: role, roles)
+- **[HIGH]** `pcp/levels/l2.md:7` (~34 tok) -> `tests/test_research_and_planning.py:302` (`test`)
+  - Rule: > (`launch-one` only for `chief_of_staff`/rotation; physics **hard-blocks** serial shell churn (`child_launches == 0`) & tier-skipping.)
+  - Reason: Matched test evidence (anchors: chief_of_staff, launch-one)
+- **[HIGH]** `pcp/levels/l3.md:4` (~34 tok) -> `tests/test_org_bus_atomic_w12.py:759` (`test`)
+  - Rule: - **Issue Inheritance:** Inherit parent L2's `--epic <N> --issue <M>` (or `--parent-issue <N>`) — never mint redundant sub-sub-issues.
+  - Reason: Matched test evidence (anchors: --epic; keywords: issue, parent)
+- **[HIGH]** `pcp/roles/verifier.md:6` (~31 tok) -> `tests/test_wave7_merge_train.py:451` (`test`)
+  - Rule: - **Minimal Verdict:** Emit `PASS` or `BLOCKED` backed by `file:line`, command, expected vs. actual output, and exit code.
+  - Reason: Matched test evidence (anchors: blocked, pass)
+- **[HIGH]** `pcp/roles/chief_of_staff.md:3` (~30 tok) -> `tests/test_research_and_planning.py:298` (`test`)
+  - Rule: - **DRY Role:** `skills/chief-of-staff/SKILL.md`; `fractalpus bus launch-one --level <L1|L2|L3> --role chief_of_staff`.
+  - Reason: Matched test evidence (anchors: chief_of_staff, fractalpus)
+- **[HIGH]** `pcp/roles/chief_of_staff.md:7` (~30 tok) -> `tests/test_ci_router.py:215` (`test`)
+  - Rule: - **Active Wave Watch:** `scripts/ci_router.py` (`60-90s` `schedule`) until `open_prs==0`; never yield "standing by".
+  - Reason: Matched test evidence (anchors: ci_router, scripts/ci_router.py)
+- **[HIGH]** `rules/AGENTS.md:35` (~27 tok) -> `tests/test_hooks_e2e.py:1428` (`test`)
+  - Rule: 3. Kill processes by exact numeric PID only. Remove worktrees via `git worktree remove` (never `rm -rf`).
+  - Reason: Matched test evidence (anchors: git; keywords: remove, worktree, worktrees)
+- **[HIGH]** `rules/AGENTS.md:8` (~26 tok) -> `tests/test_w15_rsi_hygiene.py:244` (`test`)
+  - Rule: - **L0** spawns **ONLY** `L1` conversations via `fractalpus bus launch-one --level L1 --role <role>`.
+  - Reason: Matched test evidence (anchors: fractalpus; keywords: fractalpus, launch-one, level, role)
+- **[HIGH]** `rules/AGENTS.md:9` (~26 tok) -> `tests/test_w15_rsi_hygiene.py:244` (`test`)
+  - Rule: - **L1** spawns **ONLY** `L2` conversations via `fractalpus bus launch-one --level L2 --role <role>`.
+  - Reason: Matched test evidence (anchors: fractalpus; keywords: fractalpus, launch-one, level, role)
+- **[HIGH]** `pcp/levels/l3.md:6` (~25 tok) -> `tests/test_fractalpus_config_and_cli.py:468` (`test`)
+  - Rule: - **Hard L4 Ceiling:** **NEVER** launch `L4` (`fractalpus bus` & topology guard block depth > L3).
+  - Reason: Matched test evidence (anchors: fractalpus; keywords: guard, launch, topology)
+- **[HIGH]** `pcp/levels/l0.md:3` (~24 tok) -> `tests/test_research_and_planning.py:302` (`test`)
+  - Rule: > **FAN-OUT FIRST — Batch Manifest for L1s (`launch-one` only for `chief_of_staff`/rotation):**
+  - Reason: Matched test evidence (anchors: chief_of_staff, launch-one)
+- **[HIGH]** `pcp/levels/l1.md:3` (~24 tok) -> `tests/test_research_and_planning.py:302` (`test`)
+  - Rule: > **FAN-OUT FIRST — Batch Manifest for L2s (`launch-one` only for `chief_of_staff`/rotation):**
+  - Reason: Matched test evidence (anchors: chief_of_staff, launch-one)
+- **[HIGH]** `rules/AGENTS.md:7` (~24 tok) -> `tests/test_research_and_planning.py:269` (`test`)
+  - Rule: - **Hard Topology Lock (Zero Native `/swarm` Workers at L0, L1, or L2 under strict defaults):**
+  - Reason: Matched test evidence (anchors: /swarm; keywords: native, zero)
+- **[HIGH]** `pcp/roles/chief_of_staff.md:6` (~21 tok) -> `tests/test_fractalpus_config_and_cli.py:934` (`test`)
+  - Rule: - **Ops:** `fractalpus board`, verbatim dumps, worktrees, briefs, PR prep, receipts.
+  - Reason: Matched test evidence (anchors: fractalpus; keywords: dumps, fractalpus)
+- **[HIGH]** `rules/AGENTS.md:33` (~20 tok) -> `tests/test_hooks_e2e.py:1488` (`test`)
+  - Rule: 1. Zero secrets, credentials, or `safety_rails.forbidden_path_patterns` access.
+  - Reason: Matched test evidence (anchors: forbidden_path_patterns, safety_rails)
+- **[HIGH]** `pcp/roles/chief_of_staff.md:4` (~19 tok) -> `skills/l3/SKILL.md:20` (`manifest`)
+  - Rule: - **Topology Lock:** No `/swarm` L0-L2; only L3 spawns `inherit` workers.
+  - Reason: Matched manifest evidence (anchors: inherit; keywords: spawns, swarm, topology, workers)
+- **[HIGH]** `pcp/levels/l0.md:5` (~13 tok) -> `tests/test_w15_rsi_hygiene.py:513` (`test`)
+  - Rule: > fractalpus bus launch --manifest <MANIFEST.json>
+  - Reason: Matched test evidence (anchors: manifest.json; keywords: fractalpus, launch, manifest)
+- **[HIGH]** `pcp/levels/l1.md:5` (~13 tok) -> `tests/test_w15_rsi_hygiene.py:513` (`test`)
+  - Rule: > fractalpus bus launch --manifest <MANIFEST.json>
+  - Reason: Matched test evidence (anchors: manifest.json; keywords: fractalpus, launch, manifest)
+- **[HIGH]** `pcp/levels/l2.md:5` (~13 tok) -> `tests/test_w15_rsi_hygiene.py:513` (`test`)
+  - Rule: > fractalpus bus launch --manifest <MANIFEST.json>
+  - Reason: Matched test evidence (anchors: manifest.json; keywords: fractalpus, launch, manifest)
+- **[MEDIUM]** `pcp/base.md:11` (~63 tok) -> `skills/chief-of-staff/SKILL.md:43` (`manifest`)
+  - Rule: - **Work Efficiently (Batch Every Turn):** Batch parallel reads/edits per turn; combine shell checks in one call (`;` + `$LASTEXITCODE` on PS 5.1, never `&&`). Never one call/turn, re-read unchanged content, or re-run passing tests without new edits.
+  - Reason: Matched manifest evidence (keywords: parallel, shell, turn, work)
+- **[MEDIUM]** `pcp/roles/builder.md:4` (~56 tok) -> `tests/test_wave5_frontier_research.py:268` (`test`)
+  - Rule: - **Forced Metacognition ("Cure the Source"):** Before any workaround or PR, run a 3-line self-audit (aligns with Impulse-Gate hooks): (1) real end-user outcome, (2) first upstream causal failure, (3) root cure vs. band-aid.
+  - Reason: Matched test evidence (keywords: cure, forced, impulse-gate, metacognition)
+- **[MEDIUM]** `pcp/levels/worker.md:3` (~55 tok) -> `skills/l3/SKILL.md:20` (`manifest`)
+  - Rule: - **Strict File Ownership:** Edit ONLY the exact files or directories assigned in your board brief (`workspace:"inherit"`). Never silently modify another worker's owned files or expand scope without posting on the board.
+  - Reason: Matched manifest evidence (anchors: workspace:"inherit; keywords: worker)
+- **[MEDIUM]** `pcp/roles/builder.md:3` (~55 tok) -> `skills/astra-sniper/SKILL.md:49` (`manifest`)
+  - Rule: - **Primary-Source & Live-Lookup Pre-Flight:** Inspect exact rendered inputs, payloads, diffs, tests, and schemas directly; live-lookup fast-moving docs/APIs/papers and read full primary sources before prescribing fixes.
+  - Reason: Matched manifest evidence (keywords: diffs, directly, full, inspect)
+- **[MEDIUM]** `pcp/roles/researcher.md:5` (~48 tok) -> `tests/test_wave5_frontier_research.py:277` (`test`)
+  - Rule: - **4D Ambition & Anti-Proxy Burial:** Challenge premises via Box A + Box Z; reject toy MVPs. Before burying a contender, prove the cutoff reflects real human outcomes, not an arbitrary proxy.
+  - Reason: Matched test evidence (keywords: anti-proxy, arbitrary, burial, proxy)
+- **[MEDIUM]** `pcp/base.md:7` (~38 tok) -> `tests/test_ci_local_format_table.py:34` (`test`)
+  - Rule: - **Box A + Box Z Ambition:** Work backward from real human outcomes. Never cut required capability, fake fixtures, or emit hollow `EXIT=0` receipts.
+  - Reason: Matched test evidence (anchors: exit=0)
+- **[MEDIUM]** `pcp/roles/researcher.md:6` (~36 tok) -> `tests/test_north_star_demo.py:259` (`test`)
+  - Rule: - **Receipts vs. Hypotheses:** Split *observed receipts*, *deductions*, and *rival hypotheses*; audit splits for leakage and `null`-vs-`0` bugs.
+  - Reason: Matched test evidence (anchors: null; keywords: null)
+- **[MEDIUM]** `pcp/roles/chief_of_staff.md:8` (~34 tok) -> `tests/test_wave5_frontier_research.py:301` (`test`)
+  - Rule: - **Signal-First:** Receipts (exit codes, SHAs, paths) first; flag receipt-free memos as *RLHF Productivity Theater*. Plain + `IMHO`.
+  - Reason: Matched test evidence (anchors: imho; keywords: rlhf)
+- **[MEDIUM]** `pcp/levels/l0.md:7` (~29 tok) -> `tests/test_w15_rsi_hygiene.py:539` (`test`)
+  - Rule: > Physics **hard-blocks** serial single-tier shell churn (`child_launches == 0`) & illegal tier-skipping launches.
+  - Reason: Matched test evidence (anchors: child_launches; keywords: child_launches)
+- **[MEDIUM]** `pcp/levels/l1.md:7` (~29 tok) -> `tests/test_w15_rsi_hygiene.py:539` (`test`)
+  - Rule: > Physics **hard-blocks** serial single-tier shell churn (`child_launches == 0`) & illegal tier-skipping launches.
+  - Reason: Matched test evidence (anchors: child_launches; keywords: child_launches)

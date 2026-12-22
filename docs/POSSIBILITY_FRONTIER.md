@@ -30,6 +30,7 @@ python scripts/possibility_frontier.py --since v2.12.0 --capabilities ci_triage,
 | `--range` | *(none)* | Optional explicit git range `A..B` overriding `--since`. |
 | `--capabilities` | *(none)* | Comma-separated explicit capability tokens. |
 | `--issues-json` | *(none)* | Offline JSON file path containing issue dicts. When omitted, runs `gh issue list --repo <repo> --state all --limit 200 --json number,title,state,labels,body,url`. |
+| `--feedback-json` | *(none)* | Optional verified capability/cost/failure delta JSON (from `#1396`/`#1397`) to rerank the same frozen backlog with `rank_delta`, `score_delta`, and isolated `experimental_capabilities`. |
 | `--repo` | `josh-p-dev/Fractalpus` | Target GitHub repository (`owner/repo`). |
 | `--top` | `5` | Maximum number of ranked hypotheses to emit. |
 | `--format` | `markdown` | Output format: `markdown` or `json`. |
@@ -47,12 +48,20 @@ The scanner performs zero writes to the repository or GitHub; all output goes st
 3. **Deterministic Ordering:** Candidates with `score > 0` are sorted by `(-score, issue_number)` and truncated to `--top N`.
 
 Each emitted hypothesis includes:
-- `issue_number`, `issue_title`, `issue_url`, `issue_state`
+- `problem_id` (`"issue-<number>"`), `issue_number`, `issue_title`, `issue_url`, `issue_state`
 - `unlock_commits` (real short SHAs + subjects)
 - `matched_primitives`, `matched_tokens`
 - `score`, `confidence` (`high` / `medium` / `low`)
 - `estimated_cost_before`, `estimated_cost_after`
+- `old_blocker`, `candidate_change`, `cheapest_falsifying_experiment`
+- `predicted_cost_delta` (deterministic string, e.g. `"-40%"`)
+- `predicted_speedup_ratio` (deterministic float `>= 1.0`)
 - `falsification_check`
+- `rank_delta` (int: `baseline_rank - new_rank`, positive = moved up, `0` = unchanged)
+- `score_delta` (float: `round(new_score - baseline_score, 4)`)
+- `experimental_capabilities` (list isolated from baseline git-derived capabilities)
+
+Top-level JSON output also includes `feedback_applied` (bool) and `experimental_capabilities` (list).
 
 ## Live Top-5 Discoveries (`v2.12.0..HEAD`)
 

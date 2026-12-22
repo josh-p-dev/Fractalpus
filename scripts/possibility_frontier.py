@@ -292,14 +292,74 @@ def _confidence_for_score(score: float) -> str:
     return "low"
 
 
-def rank_hypotheses(
+def load_feedback_from_json(path: str | Path) -> dict[str, Any]:
+    """Load verified capability/cost/failure feedback JSON (from #1396/#1397)."""
+    raw = Path(path).read_text(encoding="utf-8")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {path}, got {type(data).__name__}")
+    return data
+
+
+def _extract_feedback_caps(feedback: dict[str, Any] | None) -> list[str]:
+    if not feedback:
+        return []
+    caps: list[str] = []
+    for key in ("capabilities", "verified_capabilities", "experimental_capabilities"):
+        val = feedback.get(key)
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    caps.append(item.strip())
+    return _normalize_explicit_caps(caps)
+
+
+def _feedback_score_adjustment(
+    issue_number: int,
+    matched_prims: list[str],
+    feedback: dict[str, Any] | None,
+) -> float:
+    if not feedback:
+        return 0.0
+    pid_key = f"issue-{issue_number}"
+    num_key = str(issue_number)
+    delta = 0.0
+
+    cost_deltas = feedback.get("cost_deltas")
+    if isinstance(cost_deltas, dict):
+        if num_key in cost_deltas:
+            delta += float(cost_deltas[num_key])
+        elif pid_key in cost_deltas:
+            delta += float(cost_deltas[pid_key])
+        for prim in matched_prims:
+            if prim in cost_deltas:
+                delta += float(cost_deltas[prim])
+
+    failure_deltas = feedback.get("failure_deltas")
+    if isinstance(failure_deltas, dict):
+        if num_key in failure_deltas:
+            delta -= abs(float(failure_deltas[num_key]))
+        elif pid_key in failure_deltas:
+            delta -= abs(float(failure_deltas[pid_key]))
+
+    penalized = feedback.get("penalized_issues")
+    if isinstance(penalized, list):
+        pen_set = {str(x) for x in penalized}
+        if num_key in pen_set or pid_key in pen_set:
+            delta -= 0.25
+
+    return round(delta, 4)
+
+
+def _score_issues(
     commits: list[dict[str, str]],
     issues: list[dict[str, Any]],
     explicit_caps: list[str] | None = None,
-    top_n: int = 5,
+    experimental_caps: list[str] | None = None,
+    feedback: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank candidate unlocked issues deterministically by (-score, issue_number)."""
-    caps = extract_capabilities(commits, explicit_caps=explicit_caps)
+    combined_caps = list(explicit_caps or []) + list(experimental_caps or [])
+    caps = extract_capabilities(commits, explicit_caps=combined_caps)
     active_primitive_ids = set(caps["matched_primitives"])
     primitive_commits: dict[str, list[dict[str, str]]] = caps["primitive_commits"]
     cap_tokens = set(caps["tokens"])
@@ -309,6 +369,7 @@ def rank_hypotheses(
         for c in commits
     }
     rules_by_id = {r["id"]: r for r in PRIMITIVE_RULES}
+    exp_caps_norm = _normalize_explicit_caps(experimental_caps or [])
 
     hypotheses: list[dict[str, Any]] = []
 
@@ -348,11 +409,12 @@ def rank_hypotheses(
             if cap in lower_text:
                 explicit_bonus = min(explicit_bonus + 0.15, 0.3)
 
-        score = round(prim_score + token_score + explicit_bonus, 3)
+        sorted_prims = sorted(matched_prims)
+        fb_adj = _feedback_score_adjustment(issue_number, sorted_prims, feedback)
+        score = round(prim_score + token_score + explicit_bonus + fb_adj, 4)
         if score <= 0:
             continue
 
-        sorted_prims = sorted(matched_prims)
         unlock_commits = [
             {"sha": sha, "subject": unlock_commits_map[sha]}
             for sha in sorted(unlock_commits_map.keys())
@@ -373,8 +435,14 @@ def rank_hypotheses(
                 f"actually unblock #{issue_number}."
             )
 
+        cost_reduction_pct = int(
+            round(min(0.85, 0.2 * max(len(sorted_prims), 1) + 0.05 * min(len(matched_tokens), 5)) * 100)
+        )
+        speedup_ratio = round(1.0 + 0.35 * len(sorted_prims) + 0.05 * min(len(matched_tokens), 6), 2)
+
         hypotheses.append(
             {
+                "problem_id": f"issue-{issue_number}",
                 "issue_number": issue_number,
                 "issue_title": issue_title,
                 "issue_url": issue_url,
@@ -386,14 +454,56 @@ def rank_hypotheses(
                 "confidence": _confidence_for_score(score),
                 "estimated_cost_before": cost_before,
                 "estimated_cost_after": cost_after,
+                "old_blocker": cost_before,
+                "candidate_change": cost_after,
+                "cheapest_falsifying_experiment": falsification_check,
+                "predicted_cost_delta": f"-{cost_reduction_pct}%",
+                "predicted_speedup_ratio": speedup_ratio,
                 "falsification_check": falsification_check,
+                "experimental_capabilities": list(exp_caps_norm),
             }
         )
 
     hypotheses.sort(key=lambda h: (-h["score"], h["issue_number"]))
+    return hypotheses
+
+
+def rank_hypotheses(
+    commits: list[dict[str, str]],
+    issues: list[dict[str, Any]],
+    explicit_caps: list[str] | None = None,
+    top_n: int = 5,
+    feedback: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Rank candidate unlocked issues deterministically by (-score, issue_number)."""
+    baseline = _score_issues(commits, issues, explicit_caps=explicit_caps)
+    baseline_rank = {h["issue_number"]: idx for idx, h in enumerate(baseline, start=1)}
+    baseline_score = {h["issue_number"]: h["score"] for h in baseline}
+
+    if feedback is None:
+        results = baseline
+        for h in results:
+            h["rank_delta"] = 0
+            h["score_delta"] = 0.0
+    else:
+        exp_caps = _extract_feedback_caps(feedback)
+        results = _score_issues(
+            commits,
+            issues,
+            explicit_caps=explicit_caps,
+            experimental_caps=exp_caps,
+            feedback=feedback,
+        )
+        for new_rank, h in enumerate(results, start=1):
+            num = h["issue_number"]
+            old_rank = baseline_rank.get(num, len(baseline) + 1)
+            old_score = baseline_score.get(num, 0.0)
+            h["rank_delta"] = old_rank - new_rank
+            h["score_delta"] = round(h["score"] - old_score, 4)
+
     if top_n < 0:
         top_n = 0
-    return hypotheses[:top_n]
+    return results[:top_n]
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -484,6 +594,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--range", dest="rev_range", default=None, help="Explicit git range A..B (overrides --since..HEAD)")
     parser.add_argument("--capabilities", default="", help="Optional comma-separated explicit capabilities")
     parser.add_argument("--issues-json", default=None, help="Optional path to JSON file of issues")
+    parser.add_argument("--feedback-json", default=None, help="Optional path to verified capability/cost/failure feedback JSON")
     parser.add_argument("--repo", default="josh-p-dev/Fractalpus", help="GitHub owner/repo (default: josh-p-dev/Fractalpus)")
     parser.add_argument("--top", type=int, default=5, help="Maximum number of hypotheses to emit (default: 5)")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown", help="Output format (default: markdown)")
@@ -503,15 +614,18 @@ def main(argv: list[str] | None = None) -> int:
             issues = load_issues_from_json(args.issues_json)
         else:
             issues = _fetch_gh_issues(args.repo)
+        feedback = load_feedback_from_json(args.feedback_json) if args.feedback_json else None
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
+    exp_caps = _extract_feedback_caps(feedback)
     hypotheses = rank_hypotheses(
         commits=commits,
         issues=issues,
         explicit_caps=explicit_caps,
         top_n=args.top,
+        feedback=feedback,
     )
 
     report: dict[str, Any] = {
@@ -519,6 +633,8 @@ def main(argv: list[str] | None = None) -> int:
         "repo": args.repo,
         "rev_range": rev_range,
         "explicit_capabilities": _normalize_explicit_caps(explicit_caps),
+        "experimental_capabilities": exp_caps,
+        "feedback_applied": feedback is not None,
         "commits_scanned": len(commits),
         "issues_scanned": len(issues),
         "hypotheses": hypotheses,

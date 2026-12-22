@@ -240,3 +240,95 @@ def test_main_cli_json_and_markdown(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert rc_md == 0
     out_md = capsys.readouterr().out
     assert isinstance(out_md, str) and out_md.strip() != ""
+
+
+def test_addendum_iv_fields_and_feedback_rerank(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    issues = [
+        {
+            "number": 101,
+            "title": "Add CI triage classifier",
+            "body": "Automate deterministic CI failure triage.",
+            "state": "OPEN",
+            "labels": [{"name": "ci"}],
+            "url": "https://example.com/issues/101",
+        },
+        {
+            "number": 202,
+            "title": "Add holdout regression eval",
+            "body": "Track regression eval pack scores.",
+            "state": "OPEN",
+            "labels": [{"name": "eval"}],
+            "url": "https://example.com/issues/202",
+        },
+    ]
+    issues_file = tmp_path / "issues.json"
+    issues_file.write_text(json.dumps(issues), encoding="utf-8")
+
+    # Baseline without feedback
+    rc = pf.main([
+        "--range",
+        "HEAD..HEAD",
+        "--issues-json",
+        str(issues_file),
+        "--capabilities",
+        "ci_triage",
+        "--format",
+        "json",
+        "--top",
+        "2",
+    ])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["feedback_applied"] is False
+    assert data["experimental_capabilities"] == []
+    h = data["hypotheses"][0]
+    for field in (
+        "problem_id",
+        "old_blocker",
+        "candidate_change",
+        "cheapest_falsifying_experiment",
+        "predicted_cost_delta",
+        "predicted_speedup_ratio",
+        "rank_delta",
+        "score_delta",
+        "experimental_capabilities",
+    ):
+        assert field in h
+    assert h["problem_id"] == f"issue-{h['issue_number']}"
+    assert isinstance(h["predicted_speedup_ratio"], float)
+    assert h["predicted_speedup_ratio"] >= 1.0
+    assert h["rank_delta"] == 0
+    assert h["score_delta"] == 0.0
+
+    # With feedback-json reranking
+    feedback = {
+        "experimental_capabilities": ["eval_pack"],
+        "cost_deltas": {"202": 0.6},
+        "penalized_issues": [101],
+    }
+    feedback_file = tmp_path / "feedback.json"
+    feedback_file.write_text(json.dumps(feedback), encoding="utf-8")
+    rc_fb = pf.main([
+        "--range",
+        "HEAD..HEAD",
+        "--issues-json",
+        str(issues_file),
+        "--capabilities",
+        "ci_triage",
+        "--feedback-json",
+        str(feedback_file),
+        "--format",
+        "json",
+        "--top",
+        "2",
+    ])
+    assert rc_fb == 0
+    data_fb = json.loads(capsys.readouterr().out)
+    assert data_fb["feedback_applied"] is True
+    assert data_fb["experimental_capabilities"] == ["eval_pack"]
+    assert data_fb["explicit_capabilities"] == ["ci_triage"]
+    top_fb = data_fb["hypotheses"][0]
+    assert top_fb["issue_number"] == 202
+    assert top_fb["rank_delta"] > 0
+    assert top_fb["score_delta"] > 0
+    assert top_fb["experimental_capabilities"] == ["eval_pack"]

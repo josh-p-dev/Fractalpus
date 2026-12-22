@@ -374,13 +374,18 @@ class HybridDispatcher:
         except Exception as exc:
             errors.append(f"jev_dirty_tile_fallback: {exc}")
 
+        fallback_configured = (
+            self.vision_fallback is not None
+            or (self.vision_pyramid is not None and hasattr(self.vision_pyramid, "search"))
+            or (self.modality_router is not None and hasattr(self.modality_router, "route"))
+        )
         return self._make_receipt(
             tab=tab,
             target=target,
-            route_taken="jev_dirty_tile_fallback",
+            route_taken="jev_dirty_tile_fallback" if fallback_configured else "unavailable",
             start_ns=start_ns,
             ok=False,
-            fallback_used=True,
+            fallback_used=fallback_configured,
             vlm_tokens_used=0,
             focus_theft_events=focus_theft_events,
             error="; ".join(errors) if errors else f"no route matched target {target!r} ({fallback_reason})",
@@ -398,11 +403,14 @@ def discover_cdp_targets(
     try:
         with urllib.request.urlopen(endpoint, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
+    except Exception as exc:
+        raise RuntimeError(f"CDP endpoint unreachable at {cdp_url}: {exc}") from exc
+    try:
         data = json.loads(raw)
         if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
             raise ValueError("expected a JSON list of target objects")
-    except Exception as exc:
-        raise RuntimeError(f"CDP endpoint unreachable at {cdp_url}: {exc}") from exc
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise RuntimeError(f"CDP discovery returned invalid response from {cdp_url}: {exc}") from exc
     return data
 
 
@@ -428,24 +436,24 @@ def build_live_cdp_backend(
     allowlist = TargetAllowlist(allowed_origins=[origin])
     cdp_manager = CDPChannelManager(transport=_HttpDiscoveryCDPTransport(), allowlist=allowlist)
     norm_origin = _normalize_origin(origin)
+    registered_pages: list[dict[str, Any]] = []
 
     for entry in targets:
+        target_type = str(entry.get("type") or "").strip().lower()
         target_id = str(entry.get("id") or "").strip()
         target_url = str(entry.get("url") or "").strip()
         target_title = str(entry.get("title") or "")
         target_origin = _normalize_origin(target_url)
-        if not target_id or not target_origin or target_origin != norm_origin:
+        if target_type != "page" or not target_id or not target_origin or target_origin != norm_origin:
             continue
-        try:
-            cdp_manager.register_tab(
-                target_id=target_id,
-                session_id=f"http:{target_id}",
-                origin=target_origin,
-                title=target_title,
-                url=target_url,
-            )
-        except Exception:
-            continue
+        cdp_manager.register_tab(
+            target_id=target_id,
+            session_id=f"http:{target_id}",
+            origin=target_origin,
+            title=target_title,
+            url=target_url,
+        )
+        registered_pages.append(entry)
 
     def cdp_invoker(
         *,
@@ -456,38 +464,44 @@ def build_live_cdp_backend(
         origin: str,
         a11y_hit: Any,
     ) -> dict[str, Any]:
-        del target, role, name, a11y_hit
+        del role, name, origin, a11y_hit
         tab_key = str(tab or "")
         matched: dict[str, Any] | None = None
-        for entry in targets:
-            eid = str(entry.get("id") or "")
-            eurl = str(entry.get("url") or "")
-            etitle = str(entry.get("title") or "")
-            if tab_key == "active" or eid == tab_key or (tab_key and (tab_key in eurl or tab_key in etitle)):
+        for entry in registered_pages:
+            if str(entry.get("id") or "") == tab_key:
                 matched = entry
                 break
+        if matched is None and tab_key:
+            for entry in registered_pages:
+                eurl = str(entry.get("url") or "")
+                etitle = str(entry.get("title") or "")
+                if tab_key in eurl or tab_key in etitle:
+                    matched = entry
+                    break
         if matched is None:
             return {
                 "ok": False,
                 "error": f"no live CDP target matched tab={tab!r} at {cdp_url}",
-                "focus_theft_events": 0,
+                "focus_theft_verified": False,
             }
         target_id = str(matched.get("id") or "").strip()
         target_url = str(matched.get("url") or "").strip()
         target_title = str(matched.get("title") or "")
         ws_url = str(matched.get("webSocketDebuggerUrl") or "")
         target_origin = _normalize_origin(target_url)
-        TargetAllowlist(allowed_origins=[origin]).check_target(target_id, target_origin)
+        allowlist.check_target(target_id, target_origin)
         return {
-            "ok": True,
+            "ok": False,
+            "error": "CDP discovery succeeded; action transport unavailable",
             "backend": "cdp_http_discovery",
             "cdp_url": cdp_url,
             "target_id": target_id,
             "url": target_url,
             "title": target_title,
             "webSocketDebuggerUrl": ws_url,
-            "focus_theft_events": 0,
-            "background": True,
+            "requested_target": target,
+            "background": None,
+            "focus_theft_verified": False,
         }
 
     return cdp_manager, cdp_invoker

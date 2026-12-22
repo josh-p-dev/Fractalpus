@@ -7387,12 +7387,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Live Chrome/CDP debugging HTTP endpoint URL (env: FRACTALPUS_CDP_URL, default: http://127.0.0.1:9222).",
     )
-    p_cul_dispatch.add_argument(
-        "--native-hwnd",
-        type=int,
-        default=None,
-        help="Optional native window handle (HWND) for UIA targeting (env: FRACTALPUS_NATIVE_HWND).",
-    )
     p_cul_dispatch.add_argument("--force-vision", action="store_true", help="Force Jev dirty-tile vision fallback.")
     p_cul_dispatch.add_argument("--occluded", action="store_true", help="Signal that the target is occluded.")
     p_cul_dispatch.add_argument("--canvas", action="store_true", help="Signal that the target is inside a canvas.")

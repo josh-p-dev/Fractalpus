@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from fractalpus.cul.cdp_channel import CDPChannelManager
 from fractalpus.cul.element_store import ElementStore
 from fractalpus.cul.hybrid_dispatch import (
     DEFAULT_VISION_BASELINE_TOKENS,
@@ -426,12 +427,14 @@ class TestLiveCDPBackend:
                 target="button:Open",
                 origin="http://127.0.0.1:8765",
             )
-        assert receipt.ok is True
-        assert receipt.route_taken == "cdp_invoke"
+        assert receipt.ok is False
+        assert receipt.route_taken == "unavailable"
+        assert receipt.fallback_used is False
         assert receipt.focus_theft_events == 0
-        assert receipt.vlm_token_reduction_pct == 100.0
-        assert receipt.details["background"] is True
-        assert receipt.details["backend"] == "cdp_http_discovery"
+        assert receipt.vlm_token_reduction_pct == 0.0
+        assert receipt.error is not None
+        assert "action transport unavailable" in receipt.error
+        assert receipt.details.get("background") is not True
 
     def test_build_live_cdp_backend_unmatched_tab_fails_loudly(self) -> None:
         with _MockCDPServer(_MOCK_CDP_TARGETS) as srv:
@@ -446,6 +449,8 @@ class TestLiveCDPBackend:
                 origin="http://127.0.0.1:8765",
             )
         assert receipt.ok is False
+        assert receipt.route_taken == "unavailable"
+        assert receipt.fallback_used is False
         assert receipt.vlm_token_reduction_pct == 0.0
         assert receipt.error is not None
         assert "no live CDP target matched" in receipt.error
@@ -475,7 +480,7 @@ class TestLiveCDPBackend:
         assert proc.returncode == 1
         assert "unreachable" in (proc.stdout + proc.stderr)
 
-    def test_cli_dispatch_live_cdp_mock_server_succeeds(self) -> None:
+    def test_cli_dispatch_live_cdp_mock_server_fails_closed(self) -> None:
         with _MockCDPServer(_MOCK_CDP_TARGETS) as srv:
             proc = subprocess.run(
                 [
@@ -499,8 +504,108 @@ class TestLiveCDPBackend:
                 text=True,
                 check=False,
             )
-        assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+        assert proc.returncode == 1, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
         payload = json.loads(proc.stdout)
-        assert payload["ok"] is True
-        assert payload["focus_theft_events"] == 0
-        assert payload["vlm_token_reduction_pct"] == 100.0
+        assert payload["ok"] is False
+        assert payload["vlm_token_reduction_pct"] == 0.0
+        assert "action transport unavailable" in str(payload.get("error") or "")
+
+    def test_worker_target_not_matched(self) -> None:
+        worker_targets: list[dict[str, object]] = [
+            {
+                "id": "target-worker",
+                "type": "worker",
+                "title": "Merge Radar Worker",
+                "url": "http://127.0.0.1:8765/merge-radar-worker.js",
+            }
+        ]
+        with _MockCDPServer(worker_targets) as srv:
+            cdp_manager, cdp_invoker = build_live_cdp_backend(
+                f"http://127.0.0.1:{srv.port}",
+                origin="http://127.0.0.1:8765",
+            )
+            dispatcher = HybridDispatcher(cdp_manager=cdp_manager, cdp_invoker=cdp_invoker)
+            receipt = dispatcher.dispatch(
+                tab="merge-radar",
+                target="button:Open",
+                origin="http://127.0.0.1:8765",
+            )
+        assert receipt.ok is False
+        assert receipt.error is not None
+        assert "no live CDP target matched" in receipt.error
+        assert receipt.vlm_token_reduction_pct == 0.0
+
+    def test_nonexistent_button_not_reported_ok(self) -> None:
+        with _MockCDPServer(_MOCK_CDP_TARGETS) as srv:
+            cdp_manager, cdp_invoker = build_live_cdp_backend(
+                f"http://127.0.0.1:{srv.port}",
+                origin="http://127.0.0.1:8765",
+            )
+            dispatcher = HybridDispatcher(cdp_manager=cdp_manager, cdp_invoker=cdp_invoker)
+            receipt = dispatcher.dispatch(
+                tab="merge-radar",
+                target="button:DoesNotExist",
+                origin="http://127.0.0.1:8765",
+            )
+        assert receipt.ok is False
+        assert receipt.vlm_token_reduction_pct == 0.0
+
+    def test_registration_failure_not_swallowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def _boom(self: object, *args: object, **kwargs: object) -> None:
+            raise RuntimeError("reg boom")
+
+        monkeypatch.setattr(CDPChannelManager, "register_tab", _boom)
+        with _MockCDPServer(_MOCK_CDP_TARGETS) as srv:
+            with pytest.raises(RuntimeError, match="reg boom"):
+                build_live_cdp_backend(
+                    f"http://127.0.0.1:{srv.port}",
+                    origin="http://127.0.0.1:8765",
+                )
+
+    def test_discover_cdp_targets_malformed_json_raises_invalid_response(self) -> None:
+        class _BadJSONHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = b"{not-json"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), _BadJSONHandler)
+        port = int(server.server_address[1])
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with pytest.raises(RuntimeError, match="invalid response"):
+                discover_cdp_targets(f"http://127.0.0.1:{port}")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_cli_native_hwnd_removed(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "scripts/fractalpus_cli.py",
+                "cul",
+                "dispatch",
+                "--tab",
+                "t",
+                "--target",
+                "button:X",
+                "--native-hwnd",
+                "123",
+            ],
+            cwd=str(REPO_ROOT),
+            env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        assert "unrecognized arguments: --native-hwnd" in (proc.stdout + proc.stderr)

@@ -676,13 +676,12 @@ def _harvest_scars_post_pass1(
     output_path: Path,
     *,
     plan_out: Path,
-    apply: bool,
-    cwd: Path,
     harvester_mod=None,
 ) -> dict[str, object]:
-    """Invoke astra_scar_harvester on a freshly written Pass-1 Astra report.
+    """Invoke astra_scar_harvester (strictly dry-run) on a freshly written Pass-1 Astra report.
 
     Never duplicates scar parsing, sanitization, or draft schema logic.
+    Mutations are reserved for the standalone ``astra_scar_harvester.py --apply`` CLI.
     Errors are surfaced explicitly in ``error`` rather than swallowed.
     """
     mod = harvester_mod if harvester_mod is not None else astra_scar_harvester
@@ -695,7 +694,7 @@ def _harvest_scars_post_pass1(
         }
     try:
         records = mod.parse_receipt_file(output_path)
-        plan = mod.build_draft_actions_plan(records, dry_run=not apply)
+        plan = mod.build_draft_actions_plan(records, dry_run=True)
         plan_errs = mod.validate_draft_actions_plan(plan)
         if plan_errs:
             return {
@@ -706,27 +705,11 @@ def _harvest_scars_post_pass1(
             }
         plan_out.parent.mkdir(parents=True, exist_ok=True)
         plan_out.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        applied = False
-        if apply:
-            results = mod.apply_draft_actions(plan, repo_root=cwd)
-            applied = True
-            failed = [r for r in results if r.get("returncode", 0) != 0]
-            if failed:
-                err_msg = "; ".join(
-                    f"{item.get('scar_id')}: rc={item.get('returncode')} {item.get('error', '')}".strip()
-                    for item in failed
-                )
-                return {
-                    "path": str(plan_out),
-                    "count": len(plan.get("actions", [])),
-                    "error": f"apply_failed: {err_msg}",
-                    "applied": applied,
-                }
         return {
             "path": str(plan_out),
             "count": len(plan.get("actions", [])),
             "error": None,
-            "applied": applied,
+            "applied": False,
         }
     except Exception as exc:
         return {
@@ -774,13 +757,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
         "--harvest-scars-out",
         type=Path,
         default=None,
-        help="Optional output path to emit a deduplicated draft-actions JSON plan via astra_scar_harvester after a Pass-1 report is written.",
-    )
-    ap.add_argument(
-        "--harvest-scars-apply",
-        action="store_true",
-        default=False,
-        help="Apply harvested scar draft actions (writes test stubs and runs GH issue creation). Default is dry-run (False).",
+        help="Optional output path to emit a deduplicated dry-run draft-actions JSON plan via astra_scar_harvester after a Pass-1 report is written.",
     )
     args = ap.parse_args(argv_in)
 
@@ -1039,8 +1016,6 @@ def main(argv_in: Sequence[str] | None = None) -> int:
             harvest = _harvest_scars_post_pass1(
                 args.output,
                 plan_out=args.harvest_scars_out,
-                apply=args.harvest_scars_apply,
-                cwd=cwd,
             )
             scar_harvest_path = str(harvest["path"])
             scar_harvest_count = int(harvest["count"])

@@ -139,33 +139,27 @@ def test_harvest_error_is_surfaced_honestly(tmp_path: Path, capsys) -> None:
     assert meta["scar_harvest_applied"] is False
 
 
-def test_apply_is_strictly_gated(tmp_path: Path) -> None:
-    """apply_draft_actions is called only when --harvest-scars-apply is explicitly passed."""
+def test_dispatcher_rejects_harvest_scars_apply_flag(tmp_path: Path) -> None:
+    """Dispatcher post-hook is strictly dry-run; --harvest-scars-apply is rejected."""
+    import pytest
+
     fake_exe = _write_fake_codex_script(tmp_path, _SAMPLE_FAIL_RECEIPT)
     out_md = tmp_path / "astra_report.md"
     plan_json = tmp_path / "scar_plan.json"
-    meta_json = tmp_path / "meta.json"
 
-    with (
-        mock.patch.object(iap.subprocess, "Popen", side_effect=_make_fake_popen(_SAMPLE_FAIL_RECEIPT)),
-        mock.patch.object(harvester, "apply_draft_actions", return_value=[]) as mock_apply,
-    ):
-        rc = iap.main([
-            "--codex-exe", str(fake_exe),
-            "--cwd", str(tmp_path),
-            "--prompt", "audit diff",
-            "--effort", "low",
-            "--output", str(out_md),
-            "--meta-json", str(meta_json),
-            "--harvest-scars-out", str(plan_json),
-            "--harvest-scars-apply",
-        ])
-
-    assert rc == 0
-    mock_apply.assert_called_once()
-    called_plan = mock_apply.call_args.args[0]
-    assert called_plan["dry_run"] is False
-
-    meta = json.loads(meta_json.read_text(encoding="utf-8"))
-    assert meta["scar_harvest_applied"] is True
-    assert meta["scar_harvest_error"] is None
+    for bad_flag in ("--harvest-scars-apply", "--harvest-scars-a"):
+        with (
+            mock.patch.object(harvester, "apply_draft_actions") as mock_apply,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            iap.main([
+                "--codex-exe", str(fake_exe),
+                "--cwd", str(tmp_path),
+                "--prompt", "audit diff",
+                "--effort", "low",
+                "--output", str(out_md),
+                "--harvest-scars-out", str(plan_json),
+                bad_flag,
+            ])
+        assert exc_info.value.code == 2
+        mock_apply.assert_not_called()

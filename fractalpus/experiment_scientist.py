@@ -31,6 +31,7 @@ from fractalpus.frontier_arena_v2 import FrontierArenaV2
 from fractalpus.holdout_gate import (
     HoldoutGateReceipt,
     emit_holdout_gate_receipt,
+    verify_holdout_receipt,
 )
 from fractalpus.rsi.telemetry_miner import SanitizedTraceRecord, TelemetryMiner, TraceBundle
 
@@ -465,6 +466,7 @@ class ExperimentScientist:
         current_wave: int | None = None,
         holdout_receipt: HoldoutGateReceipt | None = None,
         holdout_receipt_path: Path | str | None = None,
+        holdout_pack_path: Path | str | None = None,
     ) -> PromotionArtifact:
         """Promote a winning mutation proposal via evolve_engine.promote_winner.
 
@@ -478,6 +480,18 @@ class ExperimentScientist:
             raise ValueError(
                 f"Holdout promotion gate {holdout_receipt.action}: {', '.join(holdout_receipt.reasons)}"
             )
+        if not dry_run or holdout_receipt is not None:
+            prop_id = proposal.get("proposal_id") if isinstance(proposal, Mapping) else getattr(proposal, "proposal_id", None)
+            prop_digest = proposal.get("proposal_digest") if isinstance(proposal, Mapping) else getattr(proposal, "proposal_digest", None)
+            t_digest = trial_receipt.get("trial_digest") if isinstance(trial_receipt, Mapping) else getattr(trial_receipt, "trial_digest", None)
+            verify_holdout_receipt(
+                holdout_receipt,
+                proposal_id=prop_id,
+                proposal_digest=prop_digest,
+                trial_digest=t_digest,
+                holdout_pack_path=holdout_pack_path,
+                require_binding=True,
+            )
         target_dir = Path(state_dir) if state_dir is not None else self.state_dir
         if target_dir is None:
             raise ValueError("state_dir must be provided either on ExperimentScientist or promote_winner()")
@@ -489,6 +503,8 @@ class ExperimentScientist:
             promotion_id=promotion_id,
             now_utc=now_utc,
             current_wave=current_wave,
+            holdout_receipt=holdout_receipt,
+            holdout_pack_path=holdout_pack_path,
         )
 
 

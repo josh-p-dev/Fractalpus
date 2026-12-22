@@ -76,6 +76,10 @@ class HoldoutGateReceipt:
     reasons: tuple[str, ...]
     evaluated_utc: str
     schema_version: str = "1.0"
+    proposal_id: str | None = None
+    proposal_digest: str | None = None
+    trial_digest: str | None = None
+    receipt_sha256: str = ""
 
     def __post_init__(self) -> None:
         if self.action not in ALLOWED_ACTIONS:
@@ -84,6 +88,15 @@ class HoldoutGateReceipt:
             raise ValueError("allowed=True requires action='allow'")
         if not self.allowed and self.action == "allow":
             raise ValueError("allowed=False cannot use action='allow'")
+        if not self.receipt_sha256:
+            object.__setattr__(self, "receipt_sha256", self.compute_receipt_sha256())
+
+    def compute_receipt_sha256(self) -> str:
+        """Compute canonical SHA-256 over receipt fields excluding ``receipt_sha256``."""
+        payload = self.to_dict()
+        payload.pop("receipt_sha256", None)
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize receipt to a JSON-compatible dictionary."""
@@ -100,7 +113,38 @@ class HoldoutGateReceipt:
             "holdout_pack_path": self.holdout_pack_path,
             "reasons": list(self.reasons),
             "evaluated_utc": self.evaluated_utc,
+            "proposal_id": self.proposal_id,
+            "proposal_digest": self.proposal_digest,
+            "trial_digest": self.trial_digest,
+            "receipt_sha256": self.receipt_sha256,
         }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HoldoutGateReceipt:
+        """Deserialize a receipt from a mapping."""
+        reasons_raw = data.get("reasons", ())
+        if isinstance(reasons_raw, str):
+            reasons = (reasons_raw,)
+        else:
+            reasons = tuple(str(r) for r in reasons_raw)
+        return cls(
+            action=str(data["action"]),
+            allowed=bool(data["allowed"]),
+            baseline_score=float(data["baseline_score"]),
+            candidate_score=float(data["candidate_score"]),
+            regression_delta=float(data["regression_delta"]),
+            holdout_regressed=bool(data["holdout_regressed"]),
+            astra_status=str(data["astra_status"]),
+            holdout_sha256=str(data["holdout_sha256"]),
+            holdout_pack_path=str(data["holdout_pack_path"]),
+            reasons=reasons,
+            evaluated_utc=str(data["evaluated_utc"]),
+            schema_version=str(data.get("schema_version", "1.0")),
+            proposal_id=str(data["proposal_id"]) if data.get("proposal_id") is not None else None,
+            proposal_digest=str(data["proposal_digest"]) if data.get("proposal_digest") is not None else None,
+            trial_digest=str(data["trial_digest"]) if data.get("trial_digest") is not None else None,
+            receipt_sha256=str(data.get("receipt_sha256", "")),
+        )
 
 
 def evaluate_holdout_gate(
@@ -114,6 +158,9 @@ def evaluate_holdout_gate(
     tolerance: float = 0.0,
     action_on_fail: str = "auto_revert",
     evaluated_utc: str | None = None,
+    proposal_id: str | None = None,
+    proposal_digest: str | None = None,
+    trial_digest: str | None = None,
 ) -> HoldoutGateReceipt:
     """Evaluate a candidate promotion against the read-only holdout pack and Pass-1 Astra."""
     if action_on_fail not in {"auto_revert", "blocked"}:
@@ -164,7 +211,68 @@ def evaluate_holdout_gate(
         holdout_pack_path=path.as_posix(),
         reasons=tuple(reasons),
         evaluated_utc=evaluated_utc or _utc_now_iso(),
+        proposal_id=proposal_id,
+        proposal_digest=proposal_digest,
+        trial_digest=trial_digest,
     )
+
+
+def verify_holdout_receipt(
+    receipt: HoldoutGateReceipt | Mapping[str, Any] | None,
+    *,
+    proposal_id: str | None = None,
+    proposal_digest: str | None = None,
+    trial_digest: str | None = None,
+    holdout_pack_path: Path | str | None = None,
+    require_binding: bool = True,
+) -> HoldoutGateReceipt:
+    """Strictly verify a holdout gate receipt before allowing promotion."""
+    if receipt is None:
+        raise ValueError("missing_holdout_receipt")
+    if isinstance(receipt, Mapping):
+        raw_sha = receipt.get("receipt_sha256")
+        if not isinstance(raw_sha, str) or not raw_sha.strip():
+            raise ValueError("holdout_receipt_tampered")
+        try:
+            parsed = HoldoutGateReceipt.from_dict(receipt)
+        except Exception as exc:
+            raise ValueError(f"invalid_holdout_receipt: {exc}") from exc
+    elif isinstance(receipt, HoldoutGateReceipt):
+        parsed = receipt
+    else:
+        raise ValueError("invalid_holdout_receipt")
+
+    if not parsed.allowed or parsed.action != "allow":
+        raise ValueError(
+            f"Holdout promotion gate {parsed.action}: {', '.join(parsed.reasons)}"
+        )
+
+    if parsed.receipt_sha256 != parsed.compute_receipt_sha256():
+        raise ValueError("holdout_receipt_tampered")
+
+    if proposal_id is not None:
+        if (require_binding and not parsed.proposal_id) or (
+            parsed.proposal_id is not None and parsed.proposal_id != proposal_id
+        ) or (require_binding and parsed.proposal_id != proposal_id):
+            raise ValueError("holdout_receipt_proposal_id_mismatch")
+
+    if proposal_digest is not None:
+        if (require_binding and not parsed.proposal_digest) or (
+            parsed.proposal_digest is not None and parsed.proposal_digest != proposal_digest
+        ) or (require_binding and parsed.proposal_digest != proposal_digest):
+            raise ValueError("holdout_receipt_proposal_digest_mismatch")
+
+    if trial_digest is not None:
+        if (require_binding and not parsed.trial_digest) or (
+            parsed.trial_digest is not None and parsed.trial_digest != trial_digest
+        ) or (require_binding and parsed.trial_digest != trial_digest):
+            raise ValueError("holdout_receipt_trial_digest_mismatch")
+
+    if holdout_pack_path is not None:
+        if compute_holdout_sha256(holdout_pack_path) != parsed.holdout_sha256:
+            raise ValueError("holdout_receipt_stale_pack_sha256")
+
+    return parsed
 
 
 def emit_holdout_gate_receipt(receipt: HoldoutGateReceipt, output_path: Path | str) -> Path:

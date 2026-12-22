@@ -1213,13 +1213,26 @@ def promote_winner(
     promotion_id: str | None = None,
     now_utc: str | None = None,
     current_wave: int | None = None,
+    holdout_receipt: Any = None,
+    holdout_pack_path: Path | str | None = None,
 ) -> PromotionArtifact:
     """Promote a winning :class:`MutationProposal` after a passing shadow trial."""
+    from fractalpus.holdout_gate import verify_holdout_receipt
+
     prop = validate_mutation_proposal(proposal)
     if trial_receipt.verdict != "promote":
         raise ValueError(f"cannot_promote_non_winning_trial: verdict={trial_receipt.verdict!r}")
     if trial_receipt.proposal_digest != prop.proposal_digest:
         raise ValueError("proposal_digest_mismatch_with_trial_receipt")
+    if not dry_run or holdout_receipt is not None:
+        verify_holdout_receipt(
+            holdout_receipt,
+            proposal_id=prop.proposal_id,
+            proposal_digest=prop.proposal_digest,
+            trial_digest=trial_receipt.trial_digest,
+            holdout_pack_path=holdout_pack_path,
+            require_binding=True,
+        )
     if not dry_run:
         if (
             trial_receipt.promotion_receipt.get("outcome") != "promote"

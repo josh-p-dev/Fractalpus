@@ -513,6 +513,8 @@ class AnytimeScientist:
         proposal: MutationProposal | Mapping[str, Any] | None = None,
         trial_receipt: ShadowTrialReceipt | None = None,
         dry_run: bool = True,
+        holdout_receipt: Any = None,
+        holdout_pack_path: Path | str | None = None,
     ) -> ScientistCycleReceipt:
         """Stream observations through BettingEProcess with early abort & MEL-OPE CS."""
         proc = BettingEProcess(
@@ -597,6 +599,8 @@ class AnytimeScientist:
                 proposal,
                 trial_receipt,
                 dry_run=dry_run,
+                holdout_receipt=holdout_receipt,
+                holdout_pack_path=holdout_pack_path,
             )
             promotion_artifact_id = artifact.promotion_id
 

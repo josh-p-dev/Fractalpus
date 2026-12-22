@@ -29,6 +29,19 @@ python scripts/astra_scar_harvester.py \
   --input-dir docs/receipts \
   --out benchmarks/astra_scar_eval_pack.json \
   --strict
+
+# Generate draft follow-up actions for open P0/P1 scars (dry-run default; no GitHub mutations)
+python scripts/astra_scar_harvester.py \
+  --input-dir docs/receipts \
+  --out benchmarks/astra_scar_eval_pack.json \
+  --draft-actions-out benchmarks/astra_scar_draft_actions.json
+
+# Explicit opt-in: apply draft actions (still requires explicit --apply to mutate GitHub)
+python scripts/astra_scar_harvester.py \
+  --input-dir docs/receipts \
+  --out benchmarks/astra_scar_eval_pack.json \
+  --draft-actions-out benchmarks/astra_scar_draft_actions.json \
+  --apply
 ```
 
 ### Flags
@@ -41,6 +54,8 @@ python scripts/astra_scar_harvester.py \
 | `--min-severity` | Minimum severity threshold to include: `P0`, `P1`, or `P2`. |
 | `--merge-existing` | Load an existing output pack and merge new scars without duplicating existing `id` entries. |
 | `--strict` | Enforce schema validation and sanitization checks; exits with code `2` on violation. |
+| `--draft-actions-out` | Output path for deterministic draft follow-up actions JSON for `open` P0/P1 scars (dry-run by default). |
+| `--apply` | Explicit opt-in to execute GitHub mutations for generated draft actions. Without `--apply`, `dry_run` stays `true` and no GitHub mutations occur. |
 
 ## Record Schema
 
@@ -58,6 +73,36 @@ Each harvested scar record conforms to the following schema:
 | `category` | `string` | Defect category classification (e.g., `security`, `logic`, `schema`, `docs`). |
 | `affected_paths` | `string[]` | List of repo-relative POSIX paths touched by the finding. |
 | `status` | `string` | Current lifecycle status of the scar record (e.g., `open`, `verified`, `fixed`). |
+
+## Draft Actions JSON Schema
+
+When `--draft-actions-out` is passed, the harvester writes a deterministic JSON document containing follow-up drafts for unresolved high-severity scars.
+
+### Top-Level Fields
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `schema_version` | `string` | Schema version identifier (`"1.0"`). |
+| `dry_run` | `bool` | Whether draft generation ran in dry-run mode (default `true`; `false` only with explicit `--apply`). |
+| `actions` | `array` | Deterministically sorted list of draft action objects. |
+
+### Action Fields
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `scar_id` | `string` | Harvested scar `id` corresponding to the action. |
+| `dedupe_key` | `string` | Stable deduplication key in the form `scar:<scar_id>`. |
+| `severity` | `string` | Scar severity level (`P0` or `P1`). |
+| `target_test_path` | `string` | Repo-relative POSIX path for the suggested regression test file. |
+| `pytest_stub` | `string` | Deterministic skipped `pytest` stub targeting the scar counterexample. |
+| `gh_ticket_draft` | `object` | Draft GitHub issue payload containing `title`, `body`, `labels` (including `status:ready`), and `board_cmd` (invokes `fractalpus board create --dry-run` when `dry_run` is `true`). |
+
+### Filtering, Ordering & Safety
+
+- Only `open` `P0`/`P1` scars are emitted.
+- Actions are deduplicated by `dedupe_key` (`scar:<scar_id>`).
+- Actions are sorted deterministically by `(severity, scar_id)`.
+- No GitHub mutations occur without explicit `--apply`.
 
 ## Sanitization & Zero-PII Guarantees
 

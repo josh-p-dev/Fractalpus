@@ -46,6 +46,9 @@ SCENARIOS: tuple[str, ...] = (
 
 
 def _load_module_from_path(name: str, path: Path) -> Any | None:
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
     if not path.is_file():
         return None
     spec = importlib.util.spec_from_file_location(name, str(path))

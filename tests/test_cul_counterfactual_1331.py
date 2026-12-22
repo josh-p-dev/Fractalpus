@@ -108,9 +108,9 @@ def test_scoring_metrics_with_mock_runner() -> None:
     assert payload["mode"] == "both"
     assert payload["false_positives"] == 1
     assert payload["false_negatives"] == 1
-    assert payload["owned_pid_focus_theft_events"] == 1
+    assert payload["owned_pid_focus_theft_events"] == 2
     assert payload["total_cost"] == 0.0
-    assert payload["sequential_vs_parallel_speedup"] == pytest.approx(3.0, rel=1e-3)
+    assert payload["sequential_vs_parallel_speedup"] == 0.0
     # 8 correct out of 10 in 2.0s => 240.0 outcomes/min
     assert payload["correct_outcomes_per_min"] == pytest.approx(240.0, rel=1e-3)
     assert len(payload["variants"]) == 10
@@ -276,7 +276,165 @@ def test_fractalpus_cli_cul_counterfactual_help() -> None:
 )
 def test_live_cdp_counterfactual_both_modes() -> None:
     receipt = run_counterfactual_harness(mode="both", headless=True).to_dict()
+    assert receipt["ok"] is True
+    assert receipt["errors_count"] == 0
     assert receipt["false_positives"] == 0
     assert receipt["false_negatives"] == 0
     assert receipt["owned_pid_focus_theft_events"] == 0
     assert len(receipt["variants"]) == 10
+
+
+def test_regression_empty_cdp_evidence_fails() -> None:
+    """Empty CDP evidence / missing observation must fail (no static HTML fallback)."""
+    def _empty_cdp_runner(*, variants, parallel: bool, headless: bool):
+        outcomes = [
+            VariantOutcome(
+                id=v.id,
+                expected=v.expected,
+                predicted="error",
+                passed=False,
+                duration_s=0.01,
+                focus_theft_events=0,
+                error="Runtime.evaluate returned malformed DOM invariant payload: None",
+                defect_count=0,
+                categories=[],
+            )
+            for v in variants
+        ]
+        return outcomes, 0.5
+
+    receipt = run_counterfactual_harness(mode="parallel", runner=_empty_cdp_runner).to_dict()
+    assert receipt["ok"] is False
+    assert receipt["errors_count"] == 10
+    assert all(row["pass"] is False for row in receipt["variants"])
+
+
+def test_regression_all_browser_errors_return_nonzero_cli(tmp_path: Path) -> None:
+    """10 browser errors must return nonzero CLI exit code."""
+    error_receipt = run_counterfactual_harness(
+        mode="both",
+        runner=lambda *, variants, parallel, headless: (
+            [
+                VariantOutcome(
+                    id=v.id,
+                    expected=v.expected,
+                    predicted="error",
+                    passed=False,
+                    duration_s=0.01,
+                    focus_theft_events=0,
+                    error="browser.new_target() failed",
+                    defect_count=0,
+                    categories=[],
+                )
+                for v in variants
+            ],
+            0.5,
+        ),
+    )
+    assert error_receipt.ok is False
+    assert error_receipt.errors_count > 0
+
+    out_path = tmp_path / "err_receipt.json"
+    with patch(
+        "fractalpus.cul.counterfactual_harness.run_counterfactual_harness",
+        return_value=error_receipt,
+    ):
+        rc = main(["--mode", "both", "--headless", "--output", str(out_path)])
+    assert rc != 0
+
+
+def test_regression_unmatched_rubric_challenge_fails_explicitly(tmp_path: Path) -> None:
+    """Unmatched synthetic 11th challenge in --rubric-path must raise ValueError / nonzero CLI."""
+    rubric = tmp_path / "unmatched_rubric.json"
+    rubric.write_text(json.dumps({"v11": "defect"}), encoding="utf-8")
+
+    def _ok_runner(*, variants, parallel: bool, headless: bool):
+        return (
+            [
+                VariantOutcome(
+                    id=v.id,
+                    expected=v.expected,
+                    predicted=v.expected,
+                    passed=True,
+                    duration_s=0.01,
+                    focus_theft_events=0,
+                    error=None,
+                    defect_count=0 if v.expected == "pass" else 1,
+                    categories=[] if v.expected == "pass" else ["cat"],
+                )
+                for v in variants
+            ],
+            0.5,
+        )
+
+    with pytest.raises(ValueError, match="Unmatched rubric challenge ID"):
+        run_counterfactual_harness(mode="parallel", rubric_path=rubric, runner=_ok_runner)
+
+    out_path = tmp_path / "unmatched_out.json"
+    with patch(
+        "fractalpus.cul.counterfactual_harness.run_counterfactual_harness",
+        side_effect=ValueError("Unmatched rubric challenge ID(s): ['v11']"),
+    ):
+        rc = main(
+            [
+                "--mode",
+                "parallel",
+                "--rubric-path",
+                str(rubric),
+                "--output",
+                str(out_path),
+            ]
+        )
+    assert rc != 0
+    assert not out_path.exists()
+
+
+def test_regression_sequential_failure_in_both_mode_fails_overall(tmp_path: Path) -> None:
+    """Sequential failure in mode='both' must fail overall even if parallel succeeds."""
+    def _seq_fail_runner(*, variants, parallel: bool, headless: bool):
+        if not parallel:
+            outcomes = [
+                VariantOutcome(
+                    id=v.id,
+                    expected=v.expected,
+                    predicted="error",
+                    passed=False,
+                    duration_s=0.05,
+                    focus_theft_events=0,
+                    error="sequential CDP navigation timeout",
+                    defect_count=0,
+                    categories=[],
+                )
+                for v in variants
+            ]
+            return outcomes, 2.0
+        outcomes = [
+            VariantOutcome(
+                id=v.id,
+                expected=v.expected,
+                predicted=v.expected,
+                passed=True,
+                duration_s=0.05,
+                focus_theft_events=0,
+                error=None,
+                defect_count=0 if v.expected == "pass" else 1,
+                categories=[] if v.expected == "pass" else ["cat"],
+            )
+            for v in variants
+        ]
+        return outcomes, 1.0
+
+    receipt = run_counterfactual_harness(mode="both", runner=_seq_fail_runner)
+    payload = receipt.to_dict()
+    assert payload["ok"] is False
+    assert payload["errors_count"] > 0
+    assert payload["sequential_vs_parallel_speedup"] == 0.0
+
+    out_path = tmp_path / "seq_fail.json"
+    with patch(
+        "fractalpus.cul.counterfactual_harness.run_counterfactual_harness",
+        return_value=receipt,
+    ):
+        rc = main(["--mode", "both", "--headless", "--output", str(out_path)])
+    assert rc != 0
+

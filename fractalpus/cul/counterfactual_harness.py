@@ -89,22 +89,28 @@ class CounterfactualReceipt:
 
     schema_version: str = "1.0"
     mode: str = "both"
+    ok: bool = False
+    errors_count: int = 0
     correct_outcomes_per_min: float = 0.0
     false_positives: int = 0
     false_negatives: int = 0
     owned_pid_focus_theft_events: int = 0
     total_cost: float = 0.0
-    sequential_vs_parallel_speedup: float = 1.0
+    sequential_vs_parallel_speedup: float = 0.0
     variants: list[dict[str, Any]] = field(default_factory=list)
     rubric_applied: bool = False
     rubric_path: str | None = None
     sequential_duration_s: float | None = None
     parallel_duration_s: float | None = None
+    sequential_receipt: dict[str, Any] | None = None
+    parallel_receipt: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "mode": self.mode,
+            "ok": bool(self.ok),
+            "errors_count": int(self.errors_count),
             "correct_outcomes_per_min": round(self.correct_outcomes_per_min, 3),
             "false_positives": int(self.false_positives),
             "false_negatives": int(self.false_negatives),
@@ -120,6 +126,10 @@ class CounterfactualReceipt:
             payload["sequential_duration_s"] = round(self.sequential_duration_s, 6)
         if self.parallel_duration_s is not None:
             payload["parallel_duration_s"] = round(self.parallel_duration_s, 6)
+        if self.sequential_receipt is not None:
+            payload["sequential_receipt"] = self.sequential_receipt
+        if self.parallel_receipt is not None:
+            payload["parallel_receipt"] = self.parallel_receipt
         return payload
 
 
@@ -332,12 +342,16 @@ _DOM_INVARIANT_JS = r"""(() => {
     }
   }
 
-  // 5. Clipped overflow:hidden with narrow fixed width
+  // 5. Clipped overflow:hidden/clip with real layout overflow
   for (const el of Array.from(document.querySelectorAll('div, section, button'))) {
     const cs = window.getComputedStyle(el);
-    if (cs.overflow === 'hidden' || cs.overflowX === 'hidden') {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.width < 40) add('clipped_overflow');
+    const clips = (
+      cs.overflow === 'hidden' || cs.overflow === 'clip' ||
+      cs.overflowX === 'hidden' || cs.overflowX === 'clip' ||
+      cs.overflowY === 'hidden' || cs.overflowY === 'clip'
+    );
+    if (clips && (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1)) {
+      add('clipped_overflow');
     }
   }
 
@@ -349,7 +363,15 @@ _DOM_INVARIANT_JS = r"""(() => {
     if (!hasAny) add('missing_aria_label');
   }
 
-  return { categories, ready_state: document.readyState };
+  // 7. Unbalanced/broken <script> tag detected from browser DOM/execution state
+  const swallowedClosing = Array.from(document.scripts).some(
+    (s) => /<\/(body|html)\s*>/i.test(s.textContent || '')
+  );
+  if (swallowedClosing || window.__cockpitReady !== true) {
+    add('unbalanced_script');
+  }
+
+  return { categories, ready_state: document.readyState, url: String(document.location.href || '') };
 })()"""
 
 
@@ -377,7 +399,12 @@ def evaluate_variant_dom_defects(html: str, cdp_categories: Sequence[str] = ()) 
 
 
 def load_external_rubric(rubric_path: Path) -> dict[str, Any]:
-    """Load an external rubric JSON file without leaking expected labels into detection.
+    """Load and strictly validate an external rubric JSON file.
+
+    Does not leak expected labels into detection. Validates that:
+      - Every label is strictly ``"pass"`` or ``"defect"``.
+      - No duplicate variant IDs exist.
+      - At least one entry is present.
 
     Supports either:
       - ``{"variants": [{"id": "...", "expected": "pass"|"defect"}, ...]}``
@@ -389,17 +416,44 @@ def load_external_rubric(rubric_path: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"Rubric JSON must be an object: {path}")
 
+    def _validate_label(vid: str, label: Any) -> str:
+        if not isinstance(label, str):
+            raise ValueError(f"Rubric label for {vid!r} must be a string ('pass' or 'defect'), got {type(label).__name__}")
+        norm = label.strip().lower()
+        if norm not in ("pass", "defect"):
+            raise ValueError(f"Invalid rubric label for {vid!r}: {label!r} (expected 'pass' or 'defect')")
+        return norm
+
     expected_map: dict[str, str] = {}
-    if isinstance(raw.get("variants"), list):
-        for entry in raw["variants"]:
-            if isinstance(entry, dict) and entry.get("id") and entry.get("expected"):
-                expected_map[str(entry["id"])] = str(entry["expected"]).strip().lower()
+    if "variants" in raw:
+        entries = raw["variants"]
+        if not isinstance(entries, list):
+            raise ValueError(f"Rubric 'variants' field must be a list: {path}")
+        for entry in entries:
+            if not isinstance(entry, dict) or not entry.get("id") or "expected" not in entry:
+                raise ValueError(f"Invalid rubric entry (requires 'id' and 'expected'): {entry!r}")
+            vid = str(entry["id"]).strip()
+            if not vid:
+                raise ValueError(f"Rubric entry has empty id: {entry!r}")
+            if vid in expected_map:
+                raise ValueError(f"Duplicate rubric variant id: {vid!r}")
+            expected_map[vid] = _validate_label(vid, entry["expected"])
     else:
         for key, val in raw.items():
-            if isinstance(val, str) and val.strip().lower() in ("pass", "defect"):
-                expected_map[str(key)] = val.strip().lower()
-            elif isinstance(val, dict) and val.get("expected"):
-                expected_map[str(key)] = str(val["expected"]).strip().lower()
+            vid = str(key).strip()
+            if not vid:
+                raise ValueError("Rubric contains an empty variant id key.")
+            if vid in expected_map:
+                raise ValueError(f"Duplicate rubric variant id: {vid!r}")
+            if isinstance(val, str):
+                expected_map[vid] = _validate_label(vid, val)
+            elif isinstance(val, dict) and "expected" in val:
+                expected_map[vid] = _validate_label(vid, val["expected"])
+            else:
+                raise ValueError(f"Invalid rubric value for {vid!r}: {val!r}")
+
+    if not expected_map:
+        raise ValueError(f"Rubric contains no variant entries: {path}")
 
     return {
         "rubric_loaded": True,
@@ -492,9 +546,17 @@ async def _evaluate_single_tab(
         manager.register_tab(target_id, session_id, target_url, url=target_url)
 
         await manager.send_command(session_id, "Page.enable", timeout=timeout)
-        await manager.send_command(session_id, "Page.navigate", {"url": target_url}, timeout=timeout)
+        nav_resp = await manager.send_command(
+            session_id, "Page.navigate", {"url": target_url}, timeout=timeout
+        )
+        if "error" in nav_resp:
+            raise RuntimeError(f"Page.navigate failed: {nav_resp['error']}")
+        nav_err = (nav_resp.get("result") or {}).get("errorText")
+        if nav_err:
+            raise RuntimeError(f"Page.navigate returned errorText: {nav_err}")
 
         deadline = time.monotonic() + timeout
+        ready: Any = None
         while time.monotonic() < deadline:
             ready_resp = await manager.send_command(
                 session_id,
@@ -506,6 +568,8 @@ async def _evaluate_single_tab(
             if ready == "complete":
                 break
             await asyncio.sleep(0.05)
+        if ready != "complete":
+            raise RuntimeError(f"Timed out waiting for document.readyState == 'complete' (got {ready!r})")
 
         eval_resp = await manager.send_command(
             session_id,
@@ -513,9 +577,18 @@ async def _evaluate_single_tab(
             {"expression": _DOM_INVARIANT_JS, "returnByValue": True},
             timeout=timeout,
         )
-        val = eval_resp.get("result", {}).get("result", {}).get("value")
-        if isinstance(val, dict) and isinstance(val.get("categories"), list):
-            cdp_categories = [str(c) for c in val["categories"] if c]
+        eval_result = eval_resp.get("result") or {}
+        if "exceptionDetails" in eval_result:
+            raise RuntimeError(f"Runtime.evaluate raised exception: {eval_result['exceptionDetails']}")
+        val = (eval_result.get("result") or {}).get("value")
+        if not isinstance(val, dict) or not isinstance(val.get("categories"), list):
+            raise RuntimeError(f"Runtime.evaluate returned malformed DOM invariant payload: {val!r}")
+        if val.get("ready_state") != "complete":
+            raise RuntimeError(f"Document not complete during evaluation: {val.get('ready_state')!r}")
+        actual_url = str(val.get("url") or "")
+        if not actual_url.startswith(target_url):
+            raise RuntimeError(f"Document URL mismatch: expected {target_url!r}, got {actual_url!r}")
+        cdp_categories = [str(c) for c in val["categories"] if c]
     except Exception as exc:
         error = str(exc)
     finally:
@@ -524,8 +597,8 @@ async def _evaluate_single_tab(
         if session_id:
             manager.unregister_tab(session_id)
 
-    categories = evaluate_variant_dom_defects(variant.html, cdp_categories)
-    predicted = "defect" if categories else "pass"
+    categories = sorted(set(cdp_categories))
+    predicted = "error" if error is not None else ("defect" if categories else "pass")
     duration_s = time.perf_counter() - t0
     return VariantOutcome(
         id=variant.id,
@@ -577,12 +650,24 @@ async def _run_browser_mode_async(
 def _score_outcomes(
     outcomes: Sequence[VariantOutcome],
     *,
+    expected_ids: set[str] | None = None,
     rubric_expected: dict[str, str] | None = None,
-) -> tuple[list[dict[str, Any]], int, int, int, int]:
+) -> tuple[list[dict[str, Any]], int, int, int, int, int]:
+    outcome_ids = {item.id for item in outcomes}
+    if rubric_expected is not None:
+        unmatched = sorted(set(rubric_expected.keys()) - outcome_ids)
+        if unmatched:
+            raise ValueError(f"Unmatched rubric challenge ID(s): {unmatched}")
+    if expected_ids is not None:
+        missing = sorted(expected_ids - outcome_ids)
+        if missing:
+            raise ValueError(f"Incomplete outcome set; missing variant ID(s): {missing}")
+
     rows: list[dict[str, Any]] = []
     fp = 0
     fn = 0
     correct = 0
+    errors_count = 0
     focus_theft_total = 0
 
     for item in outcomes:
@@ -591,12 +676,14 @@ def _score_outcomes(
             if (rubric_expected is not None and item.id in rubric_expected)
             else item.expected
         )
+        if item.error is not None:
+            errors_count += 1
         passed = item.error is None and item.predicted == expected
         if passed:
             correct += 1
-        elif item.predicted == "defect" and expected == "pass":
+        elif item.error is None and item.predicted == "defect" and expected == "pass":
             fp += 1
-        elif item.predicted == "pass" and expected == "defect":
+        elif item.error is None and item.predicted == "pass" and expected == "defect":
             fn += 1
         focus_theft_total += item.focus_theft_events
         rows.append(
@@ -612,7 +699,30 @@ def _score_outcomes(
                 "categories": list(item.categories),
             }
         )
-    return rows, correct, fp, fn, focus_theft_total
+    return rows, correct, fp, fn, errors_count, focus_theft_total
+
+
+def _summarize_mode_receipt(
+    outcomes: Sequence[VariantOutcome],
+    duration_s: float,
+    *,
+    expected_ids: set[str],
+    rubric_expected: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], int, int, int, int, int]:
+    rows, correct, fp, fn, errors_count, focus_theft = _score_outcomes(
+        outcomes, expected_ids=expected_ids, rubric_expected=rubric_expected
+    )
+    mode_ok = errors_count == 0 and fp == 0 and fn == 0 and len(rows) == len(expected_ids)
+    summary = {
+        "variants": rows,
+        "duration_s": round(duration_s, 6),
+        "false_positives": fp,
+        "false_negatives": fn,
+        "owned_pid_focus_theft_events": focus_theft,
+        "errors_count": errors_count,
+        "ok": mode_ok,
+    }
+    return summary, correct, fp, fn, errors_count, focus_theft
 
 
 def run_counterfactual_harness(
@@ -633,6 +743,8 @@ def run_counterfactual_harness(
     if rubric_path is not None:
         rubric_info = load_external_rubric(rubric_path)
         rubric_expected = rubric_info["expected_by_id"]
+
+    expected_ids = {v.id for v in variants}
 
     if runner is None:
         if not has_websockets() or not find_chromium_executable():
@@ -671,33 +783,77 @@ def run_counterfactual_harness(
         if mode in ("parallel", "both"):
             par_outcomes, par_s = runner(variants=variants, parallel=True, headless=headless)
 
-    primary_outcomes = par_outcomes if par_outcomes is not None else (seq_outcomes or [])
-    primary_duration_s = par_s if par_s is not None else (seq_s or 1e-6)
-    speedup = (
-        (seq_s / max(par_s, 1e-6))
-        if (seq_s is not None and par_s is not None)
-        else 1.0
-    )
+    seq_receipt: dict[str, Any] | None = None
+    par_receipt: dict[str, Any] | None = None
+    seq_errors = 0
+    par_errors = 0
+    seq_theft = 0
+    par_theft = 0
 
-    rows, correct, fp, fn, focus_theft_total = _score_outcomes(
-        primary_outcomes, rubric_expected=rubric_expected
-    )
-    outcomes_per_min = (correct / max(primary_duration_s, 1e-6)) * 60.0
+    if seq_outcomes is not None and seq_s is not None:
+        seq_receipt, seq_correct, seq_fp, seq_fn, seq_errors, seq_theft = _summarize_mode_receipt(
+            seq_outcomes, seq_s, expected_ids=expected_ids, rubric_expected=rubric_expected
+        )
+    if par_outcomes is not None and par_s is not None:
+        par_receipt, par_correct, par_fp, par_fn, par_errors, par_theft = _summarize_mode_receipt(
+            par_outcomes, par_s, expected_ids=expected_ids, rubric_expected=rubric_expected
+        )
+
+    if mode == "both":
+        assert seq_receipt is not None and par_receipt is not None
+        assert seq_s is not None and par_s is not None
+        primary_rows = par_receipt["variants"]
+        primary_duration_s = par_s
+        primary_correct = par_correct
+        fp = par_fp
+        fn = par_fn
+        total_errors = seq_errors + par_errors
+        total_theft = seq_theft + par_theft
+        overall_ok = bool(seq_receipt["ok"] and par_receipt["ok"])
+        speedup = (seq_s / max(par_s, 1e-6)) if overall_ok else 0.0
+    elif mode == "parallel":
+        assert par_receipt is not None and par_s is not None
+        primary_rows = par_receipt["variants"]
+        primary_duration_s = par_s
+        primary_correct = par_correct
+        fp = par_fp
+        fn = par_fn
+        total_errors = par_errors
+        total_theft = par_theft
+        overall_ok = bool(par_receipt["ok"])
+        speedup = 1.0
+    else:
+        assert seq_receipt is not None and seq_s is not None
+        primary_rows = seq_receipt["variants"]
+        primary_duration_s = seq_s
+        primary_correct = seq_correct
+        fp = seq_fp
+        fn = seq_fn
+        total_errors = seq_errors
+        total_theft = seq_theft
+        overall_ok = bool(seq_receipt["ok"])
+        speedup = 1.0
+
+    outcomes_per_min = (primary_correct / max(primary_duration_s, 1e-6)) * 60.0
 
     return CounterfactualReceipt(
         schema_version="1.0",
         mode=mode,
+        ok=overall_ok,
+        errors_count=total_errors,
         correct_outcomes_per_min=outcomes_per_min,
         false_positives=fp,
         false_negatives=fn,
-        owned_pid_focus_theft_events=focus_theft_total,
+        owned_pid_focus_theft_events=total_theft,
         total_cost=0.0,
         sequential_vs_parallel_speedup=speedup,
-        variants=rows,
+        variants=primary_rows,
         rubric_applied=bool(rubric_info and rubric_info.get("rubric_loaded")),
         rubric_path=str(rubric_info["rubric_path"]) if rubric_info else None,
         sequential_duration_s=seq_s,
         parallel_duration_s=par_s,
+        sequential_receipt=seq_receipt,
+        parallel_receipt=par_receipt,
     )
 
 
@@ -759,7 +915,7 @@ def main(argv: list[str] | None = None) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(rendered + "\n", encoding="utf-8")
     print(rendered)
-    return 0 if (receipt.false_positives == 0 and receipt.false_negatives == 0) else 1
+    return 0 if (receipt.ok and receipt.errors_count == 0 and receipt.false_positives == 0 and receipt.false_negatives == 0) else 1
 
 
 if __name__ == "__main__":

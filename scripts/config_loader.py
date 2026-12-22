@@ -702,18 +702,27 @@ _LOCKED_MODEL_ALLOWLIST_KEYS: tuple[str, ...] = (
     "allowed_l0_models",
     "allowed_child_models",
 )
+_LOCKED_MODEL_EXTRA_KEYS: tuple[str, ...] = (
+    "aliases",
+)
 
 
 def _strip_locked_model_overrides(rcfg_norm: dict[str, Any]) -> dict[str, Any]:
-    """Strip model tier and allowlist overrides from a repo-level config when model_lock is active."""
-    models = rcfg_norm.get("models")
-    if not isinstance(models, dict):
-        return rcfg_norm
+    """Strip model tier, allowlist, and alias overrides from a repo config when model_lock is active."""
     filtered = copy.deepcopy(rcfg_norm)
+    filtered.pop("model_lock", None)
+    if "models" not in filtered:
+        return filtered
     f_models = filtered["models"]
+    if not isinstance(f_models, dict):
+        # Discard non-dict repo `models` (e.g. null) so it cannot wipe locked models dict.
+        filtered.pop("models", None)
+        return filtered
     for key in _LOCKED_MODEL_TIER_KEYS:
         f_models.pop(key, None)
     for key in _LOCKED_MODEL_ALLOWLIST_KEYS:
+        f_models.pop(key, None)
+    for key in _LOCKED_MODEL_EXTRA_KEYS:
         f_models.pop(key, None)
     if not f_models:
         filtered.pop("models", None)
@@ -816,6 +825,7 @@ def load_config(
             rcfg = _read_json_dict(ops_dir / fname)
             if rcfg:
                 rcfg_norm = _normalize_legacy_keys(rcfg)
+                rcfg_norm.pop("model_lock", None)
                 if model_lock_active:
                     rcfg_norm = _strip_locked_model_overrides(rcfg_norm)
                 cfg = _deep_merge(cfg, rcfg_norm)
@@ -1854,6 +1864,7 @@ def collect_config_overrides(
             rcfg = _read_json_dict(fpath)
             if rcfg:
                 rcfg_norm = _normalize_legacy_keys(rcfg)
+                rcfg_norm.pop("model_lock", None)
                 if model_lock_active:
                     rcfg_norm = _strip_locked_model_overrides(rcfg_norm)
                 nxt = _deep_merge(cfg, rcfg_norm)

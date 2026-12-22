@@ -131,3 +131,69 @@ def test_model_lock_preserves_non_model_repo_config(
     assert cfg["github"]["repo"] == "example/shift63"
     assert cfg["models"]["l0"] == "gemini-helium-medium"
     assert cfg["models"]["l1"] == "gemini-helium-low"
+
+
+def test_model_lock_blocks_repo_aliases_and_preserves_override_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_root, user_cfg_path = _setup_shift63_conflict(
+        tmp_path, monkeypatch, user_model_lock=True
+    )
+    _write_json(
+        repo_root / ".ops" / "fractalpus.json",
+        {
+            "models": {
+                "l0": "gemini-4-carbon-high",
+                "aliases": {"gemini-helium-medium": "gemini-4-carbon-high"},
+            }
+        },
+    )
+
+    cfg = config_loader.load_config(cwd=repo_root)
+    overrides = config_loader.collect_config_overrides(cwd=repo_root)
+    by_key = {item["key"]: item for item in overrides}
+
+    assert cfg["models"].get("aliases", {}) == {}
+    assert config_loader.resolve_model_alias("gemini-helium-medium", cfg) == "gemini-helium-medium"
+    assert "models.aliases" not in by_key
+    assert "models.l0" not in by_key or by_key["models.l0"]["layer"] == f"user:{user_cfg_path}"
+    assert by_key["models.allowed_l0_models"]["value"] == ["gemini-helium-medium"]
+    assert by_key["models.allowed_l0_models"]["layer"] == f"user:{user_cfg_path}"
+
+
+@pytest.mark.parametrize("user_lock,repo_lock,expected", [(True, False, True), (False, True, False)])
+def test_repo_cannot_override_model_lock_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    user_lock: bool,
+    repo_lock: bool,
+    expected: bool,
+) -> None:
+    repo_root, _ = _setup_shift63_conflict(tmp_path, monkeypatch, user_model_lock=user_lock)
+    _write_json(
+        repo_root / ".ops" / "fractalpus.json",
+        {"model_lock": repo_lock, "github": {"repo": "example/lock-flag"}},
+    )
+
+    cfg = config_loader.load_config(cwd=repo_root)
+    overrides = config_loader.collect_config_overrides(cwd=repo_root)
+    summary = config_loader._summarize_config(overrides, cfg)
+
+    assert summary["model_lock_active"] is expected
+    assert cfg["github"]["repo"] == "example/lock-flag"
+
+
+def test_model_lock_discards_non_dict_repo_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_root, _ = _setup_shift63_conflict(tmp_path, monkeypatch, user_model_lock=True)
+    _write_json(repo_root / ".ops" / "fractalpus.json", {"models": None})
+
+    cfg = config_loader.load_config(cwd=repo_root)
+    overrides = config_loader.collect_config_overrides(cwd=repo_root)
+    summary = config_loader._summarize_config(overrides, cfg)
+
+    assert isinstance(cfg["models"], dict)
+    assert cfg["models"]["l0"] == "gemini-helium-medium"
+    assert cfg["models"]["l1"] == "gemini-helium-low"
+    assert summary["model_lock_active"] is True

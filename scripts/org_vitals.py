@@ -156,6 +156,8 @@ _SHOWCASE_STALE_THRESHOLD = 3
 _ADVISORY_SEVERITY = "advisory"
 _OBSERVER_EXPECTED_FILENAME = "observer_expected.jsonl"
 _OBSERVER_WITNESSED_FILENAME = "observer_witnessed.jsonl"
+BOARD_AUDIT_CACHE_SCHEMA = "board_audit_cache.v1"
+BOARD_AUDIT_CACHE_RELPATH = Path(".ops") / "board_audit_cache.json"
 
 ALARM_REMEDIATION_HINTS: dict[str, str] = {
     "HOLLOW_TELEPHONE_CHAIN": (
@@ -215,6 +217,14 @@ ALARM_REMEDIATION_HINTS: dict[str, str] = {
     ),
     "TELEMETRY_UNKNOWN": (
         "Verify the upstream observer heartbeat is running and writing recent timestamps to `.ops/`."
+    ),
+    "BOARD_STALE_IN_PROGRESS": (
+        "Run `python scripts/gh_board.py audit --json` and move or refresh stale `in_progress` "
+        "issues (or add `board:protect` if intentionally parked)."
+    ),
+    "BOARD_MEGA_EPIC_STARVED": (
+        "Seed ready child issues under starved mega-epics via `fractalpus board` so active "
+        "lanes have runnable work."
     ),
 }
 
@@ -3605,6 +3615,134 @@ def format_baseline_diff(diff: Mapping[str, Any]) -> str:
     return " ".join(parts)
 
 
+def _parse_board_audit_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a ``gh_board.py audit --json`` payload into the cache schema."""
+    summary = data.get("summary") if isinstance(data.get("summary"), Mapping) else {}
+    by_kind = summary.get("by_kind") if isinstance(summary.get("by_kind"), Mapping) else {}
+    findings = data.get("findings") if isinstance(data.get("findings"), list) else []
+
+    def _count_kind(kind: str, *, skip_protected: bool = False) -> int:
+        raw_count = by_kind.get(kind)
+        if isinstance(raw_count, int) and not isinstance(raw_count, bool):
+            return max(0, raw_count)
+        count = 0
+        for item in findings:
+            if not isinstance(item, Mapping):
+                continue
+            if str(item.get("kind") or "").strip() != kind:
+                continue
+            if skip_protected and bool(item.get("protected")):
+                continue
+            count += 1
+        return count
+
+    stale_in_progress = _count_kind("stale_in_progress", skip_protected=True)
+    starved_mega_epics = _count_kind("mega_epic_starvation")
+    mega_epic_close_readiness = _count_kind("mega_epic_close_readiness")
+    mega_epic_unlinked_epic = _count_kind("mega_epic_unlinked_epic")
+
+    raw_total = summary.get("total_findings")
+    if isinstance(raw_total, int) and not isinstance(raw_total, bool):
+        total_findings = max(0, raw_total)
+    elif findings:
+        total_findings = len(findings)
+    else:
+        total_findings = (
+            stale_in_progress
+            + starved_mega_epics
+            + mega_epic_close_readiness
+            + mega_epic_unlinked_epic
+        )
+
+    now = time.time()
+    return {
+        "schema": BOARD_AUDIT_CACHE_SCHEMA,
+        "generated_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
+        "generated_at_epoch": now,
+        "stale_in_progress": stale_in_progress,
+        "starved_mega_epics": starved_mega_epics,
+        "mega_epic_close_readiness": mega_epic_close_readiness,
+        "mega_epic_unlinked_epic": mega_epic_unlinked_epic,
+        "total_findings": total_findings,
+        "source": "org_vitals",
+    }
+
+
+def check_board_drift(
+    repo_root: Path | str,
+    *,
+    run_audit: bool = False,
+    cache_path: Path | None = None,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    """Read or refresh ``.ops/board_audit_cache.json`` and emit drift alarms."""
+    root = Path(repo_root)
+    target_cache = cache_path if cache_path is not None else (root / BOARD_AUDIT_CACHE_RELPATH)
+    cache_data: dict[str, Any] | None = None
+    refreshed = False
+
+    if run_audit:
+        gh_board_script = Path(__file__).resolve().parent / "gh_board.py"
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(gh_board_script), "audit", "--json"],
+                cwd=str(root),
+                timeout=timeout,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            stdout = (proc.stdout or "").strip()
+            if stdout:
+                raw = json.loads(stdout)
+                if isinstance(raw, dict) and (proc.returncode == 0 or "findings" in raw or "summary" in raw):
+                    cache_data = _parse_board_audit_payload(raw)
+                    target_cache.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_path = target_cache.with_name(f".{target_cache.name}.{os.getpid()}.tmp")
+                    tmp_path.write_text(
+                        json.dumps(cache_data, indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_path, target_cache)
+                    refreshed = True
+        except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+            cache_data = None
+
+    if cache_data is None:
+        cache_data = _read_json_object(target_cache)
+
+    alarms: list[dict[str, Any]] = []
+    if isinstance(cache_data, Mapping):
+        stale = int(cache_data.get("stale_in_progress") or 0)
+        starved = int(cache_data.get("starved_mega_epics") or 0)
+        if stale > 0:
+            alarms.append(
+                {
+                    "code": "BOARD_STALE_IN_PROGRESS",
+                    "severity": _ADVISORY_SEVERITY,
+                    "message": f"{stale} non-protected stale in_progress issue(s) detected on board.",
+                    "remediation": get_remediation_hint("BOARD_STALE_IN_PROGRESS"),
+                }
+            )
+        if starved > 0:
+            alarms.append(
+                {
+                    "code": "BOARD_MEGA_EPIC_STARVED",
+                    "severity": _ADVISORY_SEVERITY,
+                    "message": f"{starved} starved mega-epic(s) detected on board.",
+                    "remediation": get_remediation_hint("BOARD_MEGA_EPIC_STARVED"),
+                }
+            )
+
+    return {
+        "schema": BOARD_AUDIT_CACHE_SCHEMA,
+        "cache_path": str(target_cache),
+        "refreshed": refreshed,
+        "cache": cache_data,
+        "alarms": alarms,
+    }
+
+
 def _append_step_summary(target: Path, markdown: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("a", encoding="utf-8") as fh:
@@ -3682,6 +3820,11 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Compare current vitals against a baseline JSON report at PATH.",
     )
+    parser.add_argument(
+        "--check-board",
+        action="store_true",
+        help="Run board audit, update .ops/board_audit_cache.json, and report stale/starved drift alarms.",
+    )
     return parser
 
 
@@ -3709,6 +3852,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         config_path=args.config_path,
         fast_local_only=False,
     )
+
+    if args.check_board:
+        drift = check_board_drift(args.repo_root or Path.cwd(), run_audit=True)
+        report["board_drift"] = drift
+        drift_alarms = drift.get("alarms")
+        if isinstance(drift_alarms, list) and drift_alarms:
+            existing_alarms = report.get("alarms")
+            if isinstance(existing_alarms, list):
+                existing_alarms.extend(drift_alarms)
+            else:
+                report["alarms"] = list(drift_alarms)
 
     baseline_diff = (
         compute_baseline_diff(report, baseline) if baseline is not None else None

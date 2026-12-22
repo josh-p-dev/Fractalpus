@@ -209,6 +209,8 @@ def test_main_cli_json_and_markdown(tmp_path: Path, capsys: pytest.CaptureFixtur
     issues_file.write_text(json.dumps(issues), encoding="utf-8")
 
     rc_json = pf.main([
+        "--range",
+        "HEAD..HEAD",
         "--issues-json",
         str(issues_file),
         "--capabilities",
@@ -228,6 +230,8 @@ def test_main_cli_json_and_markdown(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert len(items) <= 1
 
     rc_md = pf.main([
+        "--range",
+        "HEAD..HEAD",
         "--issues-json",
         str(issues_file),
         "--capabilities",

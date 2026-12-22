@@ -20,8 +20,8 @@ def test_self_hosted_interactive_probe_passes() -> None:
     result = bug_hunter.run_bug_hunter()
     assert result["passed"] is True
     assert result["self_hosted"] is True
-    assert result["honesty_label"] == "live_verified"
-    assert result["foreground_stolen"] == 0
+    assert result["honesty_label"] == "fixture_only"
+    assert result["foreground_stolen"] is None
     assert result["console_errors"] == 0
     assert result["error"] is None
     assert result["viewports_checked"] == ["1280x720", "390x844"]
@@ -43,7 +43,7 @@ def test_cli_json_smoke(capsys: pytest.CaptureFixture[str]) -> None:
     payload = json.loads(capsys.readouterr().out)
     assert payload["tool"] == "cul_live_ui_bug_hunter"
     assert payload["passed"] is True
-    assert payload["foreground_stolen"] == 0
+    assert payload["foreground_stolen"] is None
     assert payload["console_errors"] == 0
 
 

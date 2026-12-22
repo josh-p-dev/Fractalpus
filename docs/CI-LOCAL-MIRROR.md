@@ -39,6 +39,26 @@
 - Otherwise, if `xdist` is installed, it runs `python -m pytest -n auto --dist loadfile -q <targets...>`.
 - If `xdist` is not installed, it falls back to `python -m pytest -q <targets...>`.
 
+## Avoiding Bare `scripts` Imports Under `PYTHONPATH=""`
+
+Bare `from scripts import ...` or `import scripts...` statements in `tests/` fail in CI when `PYTHONPATH=""` because the repository root is not on `sys.path`, raising `ModuleNotFoundError: No module named 'scripts'`.
+
+Load script modules directly via `importlib.util.spec_from_file_location` (see `tests/test_graveyard_recall.py`, commit `517237c`):
+
+```python
+SCRIPT_PATH = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "graveyard_recall.py"
+_SPEC = importlib.util.spec_from_file_location("graveyard_recall", SCRIPT_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+gr = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = gr
+_SPEC.loader.exec_module(gr)
+```
+
+`tests/test_no_bare_scripts_import.py` enforces this rule with an AST guard. Run it locally with:
+
+- **POSIX:** `PYTHONPATH="" pytest tests/test_no_bare_scripts_import.py -v`
+- **PowerShell:** `$env:PYTHONPATH = ""; pytest tests/test_no_bare_scripts_import.py -v`
+
 ## Live Dogfooding Wall-Clock Receipt
 
 _Pending live run completion._

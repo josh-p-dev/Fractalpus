@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from hooks.fractal_topology_guard import (
     _is_exempt_cos_ops_cmd,
@@ -12,8 +17,6 @@ from hooks.fractal_topology_guard import (
     handle_payload,
 )
 from scripts import config_loader, fractalpus_cli
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize(

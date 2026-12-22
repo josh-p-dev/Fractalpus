@@ -173,6 +173,11 @@ def test_live_cockpit_qa_pr_verify_and_cli(tmp_path: Path) -> None:
 
 
 def test_north_star_cul_demo_pr_gate_demo_and_cli() -> None:
+    import sys
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
     from scripts import north_star_cul_demo
 
     summary = north_star_cul_demo.run_pr_gate_demo()

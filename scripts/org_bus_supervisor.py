@@ -3022,6 +3022,7 @@ def _is_not_found_error(exc: BaseException) -> bool:
     return (
         "http 404" in msg
         or "status 404" in msg
+        or "code = not_found" in msg
         or ("grpc" in msg and "not_found" in msg)
         or ("conversation" in msg and ("not found" in msg or "not_found" in msg))
     )
@@ -3576,13 +3577,25 @@ def retire_conversation_tree(
 
         def _retire_one_desc(desc_cid: str) -> tuple[str, Any]:
             try:
-                d_rec = _retire_conversation_quiet(
-                    desc_cid,
-                    archive=archive,
-                    prefix=prefix,
-                    call_cs_fn=call_cs_fn,
-                    should_abort_fn=lambda: _is_descendant_adopted_now(desc_cid),
-                )
+                if _is_descendant_adopted_now(desc_cid):
+                    return ("skipped_protected", {"retired": "", "skipped_protected": desc_cid, "archived": False})
+                try:
+                    d_rec = _retire_conversation_quiet(
+                        desc_cid,
+                        archive=archive,
+                        prefix=prefix,
+                        call_cs_fn=call_cs_fn,
+                        should_abort_fn=lambda: _is_descendant_adopted_now(desc_cid),
+                    )
+                except TypeError as exc:
+                    if "should_abort_fn" not in str(exc):
+                        raise
+                    d_rec = _retire_conversation_quiet(
+                        desc_cid,
+                        archive=archive,
+                        prefix=prefix,
+                        call_cs_fn=call_cs_fn,
+                    )
                 if d_rec.get("skipped_protected"):
                     return ("skipped_protected", d_rec)
                 return ("ok", d_rec)

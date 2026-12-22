@@ -158,8 +158,11 @@ def sweep_worktrees(
     base_ref: str = "origin/main",
     protect_globs: list[str] | None = None,
     apply: bool = False,
+    max_remove: int | None = None,
 ) -> dict[str, Any]:
     """Inspect all worktrees for ``repo_root`` and optionally reap eligible ones."""
+    if max_remove is not None and max_remove < 0:
+        raise ValueError(f"max_remove must be non-negative, got {max_remove}")
     globs = list(protect_globs or [])
     proc = _run_git(["worktree", "list", "--porcelain"], cwd=repo_root)
     if proc.returncode != 0:
@@ -175,6 +178,7 @@ def sweep_worktrees(
     dirty_skipped: list[dict[str, Any]] = []
     unmerged_skipped: list[dict[str, Any]] = []
     removed: list[dict[str, Any]] = []
+    capped_skipped: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
 
     for rec in records:
@@ -211,6 +215,9 @@ def sweep_worktrees(
 
     if apply:
         for entry in would_remove:
+            if max_remove is not None and len(removed) >= max_remove:
+                capped_skipped.append({**entry, "reason": f"max_remove_cap:{max_remove}"})
+                continue
             wt_path = Path(entry["path"])
             rm_proc = _run_git(["worktree", "remove", str(wt_path)], cwd=repo_root)
             if rm_proc.returncode == 0:
@@ -232,6 +239,7 @@ def sweep_worktrees(
         "dirty_skipped": dirty_skipped,
         "unmerged_skipped": unmerged_skipped,
         "removed": removed,
+        "capped_skipped": capped_skipped,
         "failed": failed,
         "counts": {
             "total": len(records),
@@ -240,6 +248,7 @@ def sweep_worktrees(
             "dirty_skipped": len(dirty_skipped),
             "unmerged_skipped": len(unmerged_skipped),
             "removed": len(removed),
+            "capped_skipped": len(capped_skipped),
             "failed": len(failed),
         },
     }
@@ -255,10 +264,19 @@ def format_summary(report: dict[str, Any]) -> str:
             f"total={counts['total']} would_remove={counts['would_remove']} "
             f"protected={counts['protected']} dirty_skipped={counts['dirty_skipped']} "
             f"unmerged_skipped={counts['unmerged_skipped']} "
-            f"removed={counts['removed']} failed={counts['failed']}"
+            f"removed={counts['removed']} capped_skipped={counts['capped_skipped']} "
+            f"failed={counts['failed']}"
         ),
     ]
-    for key in ("would_remove", "protected", "dirty_skipped", "unmerged_skipped", "removed", "failed"):
+    for key in (
+        "would_remove",
+        "protected",
+        "dirty_skipped",
+        "unmerged_skipped",
+        "removed",
+        "capped_skipped",
+        "failed",
+    ):
         items = report[key]
         if not items:
             continue
@@ -269,6 +287,16 @@ def format_summary(report: dict[str, Any]) -> str:
             suffix = f" ({detail})" if detail else ""
             lines.append(f"  - {item['path']} [{branch}]{suffix}")
     return "\n".join(lines)
+
+
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected non-negative integer, got {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"--max-remove must be non-negative, got {parsed}")
+    return parsed
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -303,6 +331,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remove clean, merged, unprotected worktrees via 'git worktree remove'.",
     )
     parser.add_argument(
+        "--max-remove",
+        type=_non_negative_int,
+        default=None,
+        help="Maximum number of eligible worktrees to remove during --apply (non-negative int).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -320,6 +354,7 @@ def main(argv: list[str] | None = None) -> int:
         base_ref=args.base_ref,
         protect_globs=args.protect,
         apply=bool(args.apply),
+        max_remove=args.max_remove,
     )
     if args.as_json:
         print(json.dumps(report, indent=2))

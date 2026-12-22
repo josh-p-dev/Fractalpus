@@ -355,6 +355,121 @@ def _summarize_receipt(receipt: PortableAstraReceipt) -> dict[str, object]:
     }
 
 
+def _coerce_positive_issue_id(val: object) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    if isinstance(val, str):
+        cleaned = val.strip().lstrip("#").strip()
+        if cleaned.isascii() and cleaned.isdigit():
+            parsed = int(cleaned)
+            return parsed if parsed > 0 else None
+    return None
+
+
+def _detect_shift_card_issue(cwd: Path) -> int | None:
+    """Return positive int ``ticket_issue`` from `.ops/SHIFT_CARD.json` or `pcp_engine`, else None."""
+    card_path = cwd / ".ops" / "SHIFT_CARD.json"
+    if card_path.is_file():
+        try:
+            raw = json.loads(card_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                parsed = _coerce_positive_issue_id(raw.get("ticket_issue"))
+                if parsed is not None:
+                    return parsed
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            pass
+    if pcp_engine is not None:
+        try:
+            card, _, _ = pcp_engine.resolve_shift_card(cwd=cwd)
+            if isinstance(card, dict):
+                parsed = _coerce_positive_issue_id(card.get("ticket_issue"))
+                if parsed is not None:
+                    return parsed
+        except Exception:
+            pass
+    return None
+
+
+def _parse_astra_verdict(output_text: str, exit_code: int) -> str:
+    """Separate process exit status from semantic review verdict (PASS/FAIL/UNKNOWN)."""
+    if exit_code != 0:
+        return "FAIL"
+    text = output_text or ""
+    if re.search(r"(?im)^\s*#{0,6}\s*verdict\s*[:\-\u2013\u2014]+\s*\*{0,2}\s*FAIL\b", text):
+        return "FAIL"
+    if re.search(r"(?im)^\s*#{0,6}\s*verdict\s*[:\-\u2013\u2014]+\s*\*{0,2}\s*PASS\b", text):
+        return "PASS"
+    if re.search(r"(?im)\bblock\s+merge\b", text):
+        return "FAIL"
+    if re.search(r"(?im)^\s*(?:-\s*)?PASS\b", text):
+        return "PASS"
+    if re.search(r"(?im)^\s*(?:-\s*)?FAIL\b", text):
+        return "FAIL"
+    return "UNKNOWN"
+
+
+def _summarize_astra_findings(output_text: str, *, max_chars: int = 500) -> str:
+    """Extract a concise clamped top-findings summary from Astra output text."""
+    lines = [line.strip() for line in (output_text or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    bullets = [
+        line for line in lines
+        if line.startswith(("- ", "* ")) or re.match(r"^\d+\.\s+", line)
+    ]
+    selected = bullets if bullets else lines
+    summary = "\n".join(selected[:8])
+    if len(summary) > max_chars:
+        if max_chars <= 3:
+            return summary[:max_chars]
+        return summary[: max_chars - 3].rstrip() + "..."
+    return summary
+
+
+def _post_astra_gh_receipt(
+    issue: int,
+    *,
+    receipt: PortableAstraReceipt,
+    output_text: str,
+    rsi_epic: int | None = None,
+    cwd: Path | None = None,
+) -> bool:
+    """Post a structured markdown Astra receipt comment to a GitHub issue (strictly fail-open)."""
+    if not isinstance(issue, int) or isinstance(issue, bool) or issue <= 0:
+        return False
+    verdict = _parse_astra_verdict(output_text, receipt.exit_code)
+    exec_status = "OK" if receipt.exit_code == 0 else "ERROR"
+    lines = [
+        f"### Astra Receipt ({verdict})",
+        "",
+        f"- **verdict:** `{verdict}`",
+        f"- **exec_status:** `{exec_status}`",
+        f"- **mode:** `{receipt.mode}`",
+        f"- **model:** `{receipt.model}`",
+        f"- **effort:** `{receipt.effort}`",
+        f"- **exit_code:** `{receipt.exit_code}`",
+        f"- **session_id:** `{receipt.session_id or 'none'}`",
+    ]
+    if isinstance(rsi_epic, int) and not isinstance(rsi_epic, bool) and rsi_epic > 0:
+        lines.append(f"- **rsi_epic:** `#{rsi_epic}`")
+    summary = _summarize_astra_findings(output_text)
+    if summary:
+        lines.extend(["", "**Top Findings:**", summary])
+    body = "\n".join(lines)
+    try:
+        res = subprocess.run(
+            ["gh", "issue", "comment", str(issue), "--body", body],
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        return res.returncode == 0
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _write_meta_and_print(
     receipt: PortableAstraReceipt, meta_json: Path | None, *, summary: bool = False
 ) -> int:
@@ -583,6 +698,8 @@ def main(argv_in: Sequence[str] | None = None) -> int:
     ap.add_argument("--commit", dest="review_commit", default=None)
     ap.add_argument("--uncommitted", dest="review_uncommitted", action="store_true")
     ap.add_argument("--title", dest="review_title", default=None)
+    ap.add_argument("--gh-issue", type=int, default=None, help="GitHub issue number to post structured Astra receipt comment to")
+    ap.add_argument("--rsi-epic", type=int, default=None, help="Optional RSI epic number to reference in the receipt comment")
     args = ap.parse_args(argv_in)
 
     if args.self_test:
@@ -813,12 +930,14 @@ def main(argv_in: Sequence[str] | None = None) -> int:
             args.log.parent.mkdir(parents=True, exist_ok=True)
             args.log.write_text(combined, encoding="utf-8")
         out_bytes, out_sha = 0, None
+        fresh_output_text = ""
         exit_code = proc.returncode
         if exit_code == 0 and staged_out is not None and args.output is not None and staged_out.is_file():
             raw = staged_out.read_bytes()
             if raw.strip():
                 out_bytes = len(raw)
                 out_sha = hashlib.sha256(raw).hexdigest()
+                fresh_output_text = raw.decode("utf-8", errors="replace")
                 os.replace(str(staged_out), str(args.output))
                 staged_out = None
             else:
@@ -832,6 +951,16 @@ def main(argv_in: Sequence[str] | None = None) -> int:
             output_bytes=out_bytes, output_sha256=out_sha, log_path=str(args.log) if args.log else None, argv=cmd,
             effort_reason=effort_reason,
         )
+        if args.mode in VALID_MODES and (args.pass_index == 1 or args.gh_issue is not None):
+            target_issue = args.gh_issue if args.gh_issue is not None else _detect_shift_card_issue(cwd)
+            if isinstance(target_issue, int) and not isinstance(target_issue, bool) and target_issue > 0:
+                _post_astra_gh_receipt(
+                    target_issue,
+                    receipt=receipt,
+                    output_text=fresh_output_text,
+                    rsi_epic=args.rsi_epic,
+                    cwd=cwd,
+                )
         return _write_meta_and_print(receipt, args.meta_json, summary=args.summary)
     finally:
         if staged_out is not None and staged_out.exists():

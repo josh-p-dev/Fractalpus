@@ -185,64 +185,161 @@ def fetch_loopback_html(url: str, *, timeout: float = 5.0) -> str:
 _INTERACTIVE_TAGS = frozenset({"button", "input", "select", "textarea", "a"})
 
 
-def _is_style_hidden(style: str) -> str | None:
-    """Return a short reason if CSS declarations hide an element, else None."""
-    compact = style.lower().replace(" ", "")
-    if "display:none" in compact:
+_VOID_TAGS = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+_IMPORTANT_RE = re.compile(r"\s*!\s*important\s*$", flags=re.IGNORECASE)
+_CSS_NUM_RE = re.compile(r"^([+-]?(?:\d+\.?\d*|\.\d+))")
+_TRANSFORM_ZERO_SCALE_RE = re.compile(
+    r"\bscale(?:x|y)?\s*\(\s*0+(?:\.0+)?(?:\s*[,)])|\bscale\s*\([^)]*,\s*0+(?:\.0+)?\s*\)",
+    flags=re.IGNORECASE,
+)
+
+
+def _merge_css_decls(
+    base: dict[str, tuple[str, bool]],
+    override: dict[str, tuple[str, bool]],
+) -> dict[str, tuple[str, bool]]:
+    """Merge CSS declarations honoring ``!important`` then later-wins precedence."""
+    merged = dict(base)
+    for prop, (val, is_imp) in override.items():
+        if prop not in merged:
+            merged[prop] = (val, is_imp)
+        else:
+            _, cur_imp = merged[prop]
+            if is_imp or not cur_imp:
+                merged[prop] = (val, is_imp)
+    return merged
+
+
+def _parse_css_declarations(style: str) -> dict[str, tuple[str, bool]]:
+    """Parse CSS declarations into ``{prop: (normalized_value, is_important)}``."""
+    cleaned = re.sub(r"/\*.*?\*/", "", style, flags=re.DOTALL)
+    decls: dict[str, tuple[str, bool]] = {}
+    for part in cleaned.split(";"):
+        if ":" not in part:
+            continue
+        raw_prop, raw_val = part.split(":", 1)
+        prop = raw_prop.strip().lower()
+        val = " ".join(raw_val.strip().lower().split())
+        if not prop or not val:
+            continue
+        is_imp = False
+        if _IMPORTANT_RE.search(val):
+            is_imp = True
+            val = _IMPORTANT_RE.sub("", val).strip()
+        if not val:
+            continue
+        if prop not in decls or is_imp or not decls[prop][1]:
+            decls[prop] = (val, is_imp)
+    return decls
+
+
+def _parse_css_number(val: str) -> float | None:
+    m = _CSS_NUM_RE.match(val.strip())
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
+def _evaluate_hidden_decls(decls: dict[str, tuple[str, bool]]) -> str | None:
+    """Return a short reason if merged CSS declarations hide an element, else None."""
+    if not decls:
+        return None
+    disp = decls.get("display", ("", False))[0]
+    if disp == "none":
         return "display:none"
-    if "visibility:hidden" in compact:
-        return "visibility:hidden"
-    if re.search(r"(?:^|;)opacity:0(?:[;]|$)", compact):
-        return "opacity:0"
-    if re.search(r"(?:^|;)width:0(?:px)?(?:[;]|$)", compact):
-        return "width:0"
-    if re.search(r"(?:^|;)height:0(?:px)?(?:[;]|$)", compact):
-        return "height:0"
+    vis = decls.get("visibility", ("", False))[0]
+    if vis in ("hidden", "collapse"):
+        return f"visibility:{vis}"
+    if "opacity" in decls:
+        op = _parse_css_number(decls["opacity"][0])
+        if op is not None and op <= 0.0:
+            return "opacity:0"
+    if "width" in decls:
+        w = _parse_css_number(decls["width"][0])
+        min_w = _parse_css_number(decls["min-width"][0]) if "min-width" in decls else None
+        if w is not None and w == 0.0 and not (min_w is not None and min_w > 0.0):
+            return "width:0"
+    if "height" in decls:
+        h = _parse_css_number(decls["height"][0])
+        min_h = _parse_css_number(decls["min-height"][0]) if "min-height" in decls else None
+        if h is not None and h == 0.0 and not (min_h is not None and min_h > 0.0):
+            return "height:0"
+    if "transform" in decls and _TRANSFORM_ZERO_SCALE_RE.search(decls["transform"][0]):
+        return "transform:scale(0)"
     return None
 
 
-def _extract_hidden_css_selectors(html: str) -> dict[str, str]:
-    """Parse ``<style>`` blocks for simple selectors that hide elements."""
-    hidden: dict[str, str] = {}
+def _is_style_hidden(style: str) -> str | None:
+    """Return a short reason if CSS declarations hide an element, else None."""
+    return _evaluate_hidden_decls(_parse_css_declarations(style))
+
+
+def _extract_hidden_css_selectors(html: str) -> list[tuple[str, dict[str, tuple[str, bool]]]]:
+    """Parse ``<style>`` blocks into ordered ``(selector, decls)`` rules."""
+    rules: list[tuple[str, dict[str, tuple[str, bool]]]] = []
     for style_match in re.finditer(r"<style\b[^>]*>(.*?)</style>", html, flags=re.IGNORECASE | re.DOTALL):
         css = re.sub(r"/\*.*?\*/", "", style_match.group(1), flags=re.DOTALL)
         for rule_match in re.finditer(r"([^{}]+)\{([^{}]*)\}", css):
-            reason = _is_style_hidden(rule_match.group(2))
-            if not reason:
+            decls = _parse_css_declarations(rule_match.group(2))
+            if not decls:
                 continue
             for raw_sel in rule_match.group(1).split(","):
-                sel = raw_sel.strip().lower()
+                sel = " ".join(raw_sel.strip().lower().split())
                 if sel:
-                    hidden[sel] = reason
-    return hidden
+                    rules.append((sel, decls))
+    return rules
 
 
-def _matching_hidden_css_reason(
+def _selector_matches(sel: str, tag: str, attrs: dict[str, str]) -> bool:
+    """Match simple and compound selectors (``tag#id``, ``tag.class``, ``#id``, ``.class``, ``tag``)."""
+    m = re.fullmatch(r"([a-z][a-z0-9_-]*)?((?:[#.][a-z0-9_-]+)*)", sel)
+    if not m:
+        return False
+    sel_tag, qualifiers = m.group(1), m.group(2)
+    if sel_tag and sel_tag != tag:
+        return False
+    if qualifiers:
+        elem_id = attrs.get("id", "").strip().lower()
+        elem_classes = set(attrs.get("class", "").strip().lower().split())
+        for kind, name in re.findall(r"([#.])([a-z0-9_-]+)", qualifiers):
+            if kind == "#" and elem_id != name:
+                return False
+            if kind == "." and name not in elem_classes:
+                return False
+    return bool(sel_tag or qualifiers)
+
+
+def _element_hidden_reason(
     tag: str,
     attrs: dict[str, str],
-    hidden_selectors: dict[str, str],
+    css_rules: Sequence[tuple[str, dict[str, tuple[str, bool]]]],
 ) -> str | None:
-    if not hidden_selectors:
-        return None
-    elem_id = attrs.get("id", "").strip().lower()
-    if elem_id and f"#{elem_id}" in hidden_selectors:
-        return hidden_selectors[f"#{elem_id}"]
-    for cls in attrs.get("class", "").strip().lower().split():
-        if f".{cls}" in hidden_selectors:
-            return hidden_selectors[f".{cls}"]
-    if tag in hidden_selectors:
-        return hidden_selectors[tag]
-    return None
+    if "hidden" in attrs:
+        return "hidden attribute"
+    merged: dict[str, tuple[str, bool]] = {}
+    for sel, decls in css_rules:
+        if _selector_matches(sel, tag, attrs):
+            merged = _merge_css_decls(merged, decls)
+    inline_style = attrs.get("style", "")
+    if inline_style:
+        merged = _merge_css_decls(merged, _parse_css_declarations(inline_style))
+    return _evaluate_hidden_decls(merged)
 
 
 class _DefectScanParser(HTMLParser):
     """Lightweight stdlib HTML parser for deterministic UI defect scanning."""
 
-    def __init__(self, hidden_selectors: dict[str, str] | None = None) -> None:
+    def __init__(self, css_rules: Sequence[tuple[str, dict[str, tuple[str, bool]]]] = ()) -> None:
         super().__init__(convert_charrefs=True)
         self.defects: list[HuntDefect] = []
         self._counter = 0
-        self._hidden_selectors = hidden_selectors or {}
+        self._css_rules = css_rules
+        self._ancestor_hidden: list[tuple[str, str | None]] = []
 
     def _next_id(self, prefix: str) -> str:
         self._counter += 1
@@ -264,15 +361,12 @@ class _DefectScanParser(HTMLParser):
         sel = self._selector(t, attrs)
         style = attrs.get("style", "").lower()
 
-        # 0. Hidden interactive controls (inline style, hidden attr, or <style> CSS rule)
+        own_hidden = _element_hidden_reason(t, attrs, self._css_rules)
+        ancestor_hidden = next((r for _, r in reversed(self._ancestor_hidden) if r), None)
+        hidden_reason = own_hidden or ancestor_hidden
+
+        # 0. Hidden interactive controls (inline style, hidden attr, <style> CSS rule, or hidden ancestor)
         if t in _INTERACTIVE_TAGS and not (t == "input" and attrs.get("type", "text").lower() == "hidden"):
-            hidden_reason = None
-            if "hidden" in attrs:
-                hidden_reason = "hidden attribute"
-            elif style:
-                hidden_reason = _is_style_hidden(style)
-            if not hidden_reason:
-                hidden_reason = _matching_hidden_css_reason(t, attrs, self._hidden_selectors)
             if hidden_reason:
                 self.defects.append(
                     HuntDefect(
@@ -285,6 +379,9 @@ class _DefectScanParser(HTMLParser):
                         confidence=0.98,
                     )
                 )
+
+        if t not in _VOID_TAGS:
+            self._ancestor_hidden.append((t, own_hidden))
 
         # 1. Interactive element missing accessible label
         if t in ("button", "input", "select", "textarea"):
@@ -385,10 +482,18 @@ class _DefectScanParser(HTMLParser):
                 )
 
 
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        for idx in range(len(self._ancestor_hidden) - 1, -1, -1):
+            if self._ancestor_hidden[idx][0] == t:
+                del self._ancestor_hidden[idx:]
+                break
+
+
 def detect_html_defects(html: str) -> list[HuntDefect]:
     """Detect and rank UI/visual/a11y regressions in an HTML snapshot."""
-    hidden_selectors = _extract_hidden_css_selectors(html)
-    parser = _DefectScanParser(hidden_selectors=hidden_selectors)
+    css_rules = _extract_hidden_css_selectors(html)
+    parser = _DefectScanParser(css_rules=css_rules)
     parser.feed(html)
     parser.close()
 
@@ -429,27 +534,28 @@ def detect_html_defects(html: str) -> list[HuntDefect]:
 class _ControlVisibilityParser(HTMLParser):
     """Extract interactive control visibility states for baseline comparisons."""
 
-    def __init__(self, hidden_selectors: dict[str, str]) -> None:
+    def __init__(self, css_rules: Sequence[tuple[str, dict[str, tuple[str, bool]]]]) -> None:
         super().__init__(convert_charrefs=True)
-        self._hidden_selectors = hidden_selectors
+        self._css_rules = css_rules
+        self._ancestor_hidden: list[tuple[str, str | None]] = []
         self._stack: list[tuple[str, str, bool, list[str]]] = []
         self.controls: dict[str, bool] = {}
 
     def handle_starttag(self, tag: str, raw_attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
+        attrs = {k.lower(): (v or "") for k, v in raw_attrs}
+        own_hidden = _element_hidden_reason(t, attrs, self._css_rules)
+        ancestor_hidden = next((r for _, r in reversed(self._ancestor_hidden) if r), None)
+        is_hidden = bool(own_hidden or ancestor_hidden)
+        if t not in _VOID_TAGS:
+            self._ancestor_hidden.append((t, own_hidden))
+
         if t not in _INTERACTIVE_TAGS:
             return
-        attrs = {k.lower(): (v or "") for k, v in raw_attrs}
         if t == "input" and attrs.get("type", "text").lower() == "hidden":
             return
         elem_id = attrs.get("id", "").strip()
         aria_label = attrs.get("aria-label", "").strip()
-        style = attrs.get("style", "")
-        is_hidden = (
-            "hidden" in attrs
-            or _is_style_hidden(style) is not None
-            or _matching_hidden_css_reason(t, attrs, self._hidden_selectors) is not None
-        )
         key = f"#{elem_id}" if elem_id else (f"{t}[aria-label={aria_label!r}]" if aria_label else "")
         if t in ("input",):
             final_key = key or f"{t}[type={attrs.get('type', 'text').lower()}]"
@@ -463,6 +569,10 @@ class _ControlVisibilityParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
+        for idx in range(len(self._ancestor_hidden) - 1, -1, -1):
+            if self._ancestor_hidden[idx][0] == t:
+                del self._ancestor_hidden[idx:]
+                break
         if not self._stack or self._stack[-1][0] != t:
             return
         _, key, is_hidden, text_parts = self._stack.pop()
@@ -823,9 +933,11 @@ def run_visual_hunt(
 
     # 6. Re-scan and render after.png
     after_defects = detect_html_defects(html_after)
-    if visibility_regressions:
-        after_defects.extend(visibility_regressions)
-        after_defects.sort(key=lambda d: (_SEVERITY_RANK.get(d.severity, 9), -d.confidence, d.defect_id))
+    if baseline_html is not None:
+        after_visibility_regressions = compare_control_visibility(baseline_html, html_after)
+        if after_visibility_regressions:
+            after_defects.extend(after_visibility_regressions)
+            after_defects.sort(key=lambda d: (_SEVERITY_RANK.get(d.severity, 9), -d.confidence, d.defect_id))
     after_png = render_html_preview_png(html_after, after_defects)
     after_png_path = out_path / "after.png"
     after_png_path.write_bytes(after_png)
@@ -892,6 +1004,18 @@ def run_visual_hunt(
         encoding="utf-8",
     )
 
+    has_unfixed_visibility_defect = any(
+        d.category in ("hidden_control", "visibility_regression") for d in after_defects
+    )
+    browser_ok = (not require_rendered_browser) or (rendered_browser_status == "verified")
+    verdict = (
+        "PASS"
+        if (anti_cheat_ok and unblocked_mutations == 0 and not has_unfixed_visibility_defect and browser_ok)
+        else "FAIL"
+    )
+    effective_pr_gate_verdict = "FAIL" if verdict == "FAIL" else gate_receipt.verdict
+    visibility_regressions_count = len({d.selector for d in visibility_regressions})
+
     patch_receipt_path = out_path / "patch_receipt.json"
     patch_receipt_path.write_text(
         json.dumps(
@@ -901,7 +1025,7 @@ def run_visual_hunt(
                 "before_png_sha256": hashlib.sha256(before_png).hexdigest(),
                 "after_png_sha256": hashlib.sha256(after_png).hexdigest(),
                 "pixel_diff_ratio": pixel_diff,
-                "pr_gate_verdict": gate_receipt.verdict,
+                "pr_gate_verdict": effective_pr_gate_verdict,
                 "anti_cheat_ok": anti_cheat_ok,
                 "blocked_mutations_count": blocked_mutations,
                 "unblocked_mutations_count": unblocked_mutations,
@@ -918,18 +1042,6 @@ def run_visual_hunt(
         encoding="utf-8",
     )
 
-    has_unfixed_visibility_defect = any(
-        d.category in ("hidden_control", "visibility_regression") for d in after_defects
-    )
-    browser_ok = (not require_rendered_browser) or (rendered_browser_status == "verified")
-    verdict = (
-        "PASS"
-        if (anti_cheat_ok and unblocked_mutations == 0 and not has_unfixed_visibility_defect and browser_ok)
-        else "FAIL"
-    )
-    visibility_regressions_count = sum(
-        1 for d in before_defects if d.category in ("hidden_control", "visibility_regression")
-    )
     duration_ms = round((time.monotonic() - t0) * 1000.0, 2)
     hunt_receipt_path = out_path / "hunt_receipt.json"
 
@@ -950,7 +1062,7 @@ def run_visual_hunt(
         unblocked_mutations_count=unblocked_mutations,
         manifest_digest=manifest.manifest_digest if manifest is not None else "",
         pixel_diff_ratio=pixel_diff,
-        pr_gate_verdict=gate_receipt.verdict,
+        pr_gate_verdict=effective_pr_gate_verdict,
         patch_attempts=[a.to_dict() for a in patch_attempts],
         artifacts={
             "defects_json": str(defects_json_path),

@@ -177,7 +177,8 @@ def test_hidden_button_display_none_fails_with_visibility_defect(tmp_path: Path)
     assert "hidden_control" in categories
     assert "visibility_regression" in categories
     assert receipt.verdict == "FAIL"
-    assert receipt.visibility_regressions_count >= 2
+    assert receipt.pr_gate_verdict == "FAIL"
+    assert receipt.visibility_regressions_count == 1
 
 
 def test_css_style_block_hidden_control_detected(tmp_path: Path) -> None:
@@ -223,3 +224,62 @@ def test_require_rendered_browser_fails_loudly_when_unavailable(
     assert receipt.verdict == "FAIL"
     assert receipt.rendered_browser_status == "unavailable"
     assert receipt.is_rendered_browser is False
+
+
+@pytest.mark.parametrize(
+    ("name", "candidate_html", "expected_verdict"),
+    [
+        ("display_none", '<html><body><button id="go" style="display:none">Go</button></body></html>', "FAIL"),
+        ("visibility_hidden", '<html><body><button id="go" style="visibility:hidden">Go</button></body></html>', "FAIL"),
+        ("opacity_zero", '<html><body><button id="go" style="opacity:0">Go</button></body></html>', "FAIL"),
+        (
+            "zero_box",
+            '<html><body><button id="go" style="width:0;height:0;padding:0;border:0">Go</button></body></html>',
+            "FAIL",
+        ),
+        ("opacity_zero_float", '<html><body><button id="go" style="opacity:0.0">Go</button></body></html>', "FAIL"),
+        (
+            "opacity_zero_important",
+            '<html><body><button id="go" style="opacity:0!important">Go</button></body></html>',
+            "FAIL",
+        ),
+        ("display_newline_none", '<html><body><button id="go" style="display:\nnone">Go</button></body></html>', "FAIL"),
+        (
+            "compound_style_selector",
+            '<html><head><style>button#go { display:none }</style></head><body><button id="go">Go</button></body></html>',
+            "FAIL",
+        ),
+        (
+            "hidden_ancestor",
+            '<html><body><div style="display:none"><button id="go">Go</button></div></body></html>',
+            "FAIL",
+        ),
+        ("transform_scale_zero", '<html><body><button id="go" style="transform:scale(0)">Go</button></body></html>', "FAIL"),
+        (
+            "display_none_then_block",
+            '<html><body><button id="go" style="display:none;display:block">Go</button></body></html>',
+            "PASS",
+        ),
+        (
+            "width_zero_with_min_width",
+            '<html><body><button id="go" style="width:0;min-width:100px">Go</button></body></html>',
+            "PASS",
+        ),
+    ],
+)
+def test_css_visibility_matrix(
+    tmp_path: Path, name: str, candidate_html: str, expected_verdict: str
+) -> None:
+    baseline_html = '<html><body><button id="go">Go</button></body></html>'
+    receipt = run_visual_hunt(
+        out_dir=tmp_path / f"matrix_{name}",
+        verify_locked=False,
+        source_html=candidate_html,
+        baseline_html=baseline_html,
+    )
+    assert receipt.verdict == expected_verdict
+    if expected_verdict == "FAIL":
+        assert receipt.pr_gate_verdict == "FAIL"
+        assert receipt.visibility_regressions_count == 1
+        patch_data = json.loads(Path(receipt.artifacts["patch_receipt_json"]).read_text(encoding="utf-8"))
+        assert patch_data["pr_gate_verdict"] == "FAIL"

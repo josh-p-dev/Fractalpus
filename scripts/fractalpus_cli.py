@@ -6207,6 +6207,228 @@ def cmd_cul_pool(args: argparse.Namespace) -> int:
     return 0 if bool(result.get("ok")) else 1
 
 
+def cmd_cul_verify_cockpit(args: argparse.Namespace) -> int:
+    """Run the 6-step CUL+CDP vertical slice against a live Cockpit server."""
+    import asyncio
+    import threading
+    import urllib.parse
+
+    ctx = _cul_load_context(args)
+    as_json = bool(ctx.get("as_json", False)) or bool(getattr(args, "json", False))
+    timeout = float(getattr(args, "timeout", 15.0))
+    req_url = str(getattr(args, "url", "") or "").strip()
+    req_port = int(getattr(args, "port", 0) or 0)
+
+    receipt: dict[str, Any] = {
+        "ok": False,
+        "url": req_url,
+        "focus_theft_events": 0,
+        "focus_theft_verified": False,
+        "steps": {},
+        "error": None,
+    }
+
+    cockpit_loop: asyncio.AbstractEventLoop | None = None
+    cockpit_server: Any = None
+    cockpit_thread: threading.Thread | None = None
+    browser: Any = None
+
+    try:
+        from fractalpus.cul.cdp_channel import OwnedBrowser, TargetAllowlist, WebSocketCDPTransport
+        from fractalpus.cul.hybrid_dispatch import cdp_semantic_click_and_verify
+
+        # Step 1: Owned browser + live Cockpit server.
+        cockpit_url = req_url
+        if not cockpit_url:
+            import tempfile
+            from fractalpus.cockpit.controls import ControlPlane
+            from fractalpus.cockpit.event_bus import EventBus
+            from fractalpus.cockpit.server import CockpitServer
+            from fractalpus.cockpit.state_index import StateIndex
+
+            ready = threading.Event()
+            bound_port_holder: list[int] = []
+            cockpit_tmp = tempfile.TemporaryDirectory(prefix="fractalpus_cockpit_verify_")
+
+            def _run_cockpit() -> None:
+                nonlocal cockpit_loop, cockpit_server
+                base = Path(cockpit_tmp.name)
+                eb = EventBus(base / "events.jsonl")
+                si = StateIndex(base / "state.sqlite3")
+                cp = ControlPlane(base / "controls", event_bus=eb, state_index=si)
+                cockpit_loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(cockpit_loop)
+                cockpit_server = CockpitServer(
+                    eb,
+                    si,
+                    cp,
+                    host="127.0.0.1",
+                    port=req_port,
+                )
+                cockpit_loop.run_until_complete(cockpit_server.start())
+                bound_port_holder.append(int(cockpit_server.port))
+                ready.set()
+                try:
+                    cockpit_loop.run_forever()
+                finally:
+                    cockpit_loop.run_until_complete(cockpit_server.stop())
+                    cockpit_loop.close()
+                    if hasattr(si, "close"):
+                        si.close()
+                    cockpit_tmp.cleanup()
+
+            cockpit_thread = threading.Thread(target=_run_cockpit, daemon=True)
+            cockpit_thread.start()
+            if not ready.wait(timeout=min(10.0, timeout)):
+                raise RuntimeError("ephemeral Cockpit server failed to start in time")
+            cockpit_url = f"http://127.0.0.1:{bound_port_holder[0]}/"
+
+        receipt["url"] = cockpit_url
+        parsed = urllib.parse.urlsplit(cockpit_url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+
+        browser = OwnedBrowser(headless=True, startup_timeout=timeout)
+        target_info = browser.new_target(cockpit_url)
+        target_id = str(target_info.get("id") or "").strip()
+        if not target_id:
+            raise RuntimeError(f"OwnedBrowser.new_target returned no id: {target_info!r}")
+        time.sleep(0.5)
+        receipt["steps"]["1_boot"] = {
+            "ok": True,
+            "cockpit_url": cockpit_url,
+            "browser_pid": browser.pid,
+            "target_id": target_id,
+        }
+
+        # Step 2 & 3: Real semantic click on Merge Radar tab & rendered DOM transition.
+        click_res = cdp_semantic_click_and_verify(
+            browser_ws_url=browser.browser_ws_url,
+            target_id=target_id,
+            origin=origin,
+            target="button:Merge Radar",
+            verify_selector="#tab-radar",
+            expect_active_class="active",
+            settle_timeout=min(5.0, timeout),
+            allowlist=TargetAllowlist(allowed_origins=[origin]),
+            connect_timeout=timeout,
+        )
+        receipt["focus_theft_events"] = int(click_res.get("focus_theft_events", 0))
+        receipt["focus_theft_verified"] = bool(click_res.get("focus_theft_verified", False))
+        receipt["steps"]["2_discover_and_3_click"] = {
+            "ok": bool(click_res.get("ok")),
+            "matched_count": click_res.get("matched_count"),
+            "state_changed": click_res.get("state_changed"),
+            "focus_theft_events": receipt["focus_theft_events"],
+            "focus_theft_verified": receipt["focus_theft_verified"],
+            "error": click_res.get("error"),
+        }
+
+        # Inspect #radar-source and #radar-body rows over CDP.
+        async def _read_radar_dom() -> dict[str, Any]:
+            transport = WebSocketCDPTransport(browser.browser_ws_url, connect_timeout=timeout)
+            await transport.connect()
+            try:
+                att = await transport.send(
+                    {
+                        "id": 910001,
+                        "method": "Target.attachToTarget",
+                        "params": {"targetId": target_id, "flatten": True},
+                    }
+                )
+                sid = str((att.get("result") or {}).get("sessionId") or "")
+                ev = await transport.send(
+                    {
+                        "id": 910002,
+                        "sessionId": sid,
+                        "method": "Runtime.evaluate",
+                        "params": {
+                            "expression": (
+                                "(() => ({"
+                                "active: Boolean(document.querySelector('#tab-radar.tab-pane.active')),"
+                                "source: (document.querySelector('#radar-source')?.textContent || '').trim(),"
+                                "row_count: document.querySelectorAll('#radar-body tr').length"
+                                "}))()"
+                            ),
+                            "returnByValue": True,
+                        },
+                    }
+                )
+                return dict(((ev.get("result") or {}).get("result") or {}).get("value") or {})
+            finally:
+                await transport.close()
+
+        radar_dom = asyncio.run(_read_radar_dom())
+
+        # Step 4: Cross-check #radar-body rows vs live gh pr list (best-effort) + focus_theft_events == 0.
+        gh_pr_count: int | None = None
+        gh_error: str | None = None
+        try:
+            proc = subprocess.run(
+                ["gh", "pr", "list", "--state", "open", "--json", "number", "--limit", "20"],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                prs = json.loads(proc.stdout)
+                if isinstance(prs, list):
+                    gh_pr_count = len(prs)
+            else:
+                gh_error = (proc.stderr or f"exit {proc.returncode}").strip()
+        except Exception as exc:
+            gh_error = str(exc)
+
+        focus_ok = receipt["focus_theft_events"] == 0
+        receipt["steps"]["4_crosscheck"] = {
+            "ok": focus_ok and bool(radar_dom.get("active")),
+            "radar_dom": radar_dom,
+            "gh_open_pr_count": gh_pr_count,
+            "gh_error": gh_error,
+            "focus_theft_events": receipt["focus_theft_events"],
+        }
+        receipt["ok"] = (
+            bool(click_res.get("ok"))
+            and bool(radar_dom.get("active"))
+            and focus_ok
+        )
+        if not receipt["ok"] and not receipt["error"]:
+            receipt["error"] = str(click_res.get("error") or "cockpit verification failed")
+    except Exception as exc:
+        receipt["ok"] = False
+        receipt["error"] = str(exc)
+    finally:
+        # Step 5: Clean teardown (zero leaked PIDs/temp dirs).
+        teardown_errors: list[str] = []
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception as exc:
+                teardown_errors.append(f"browser.close: {exc}")
+        if cockpit_loop is not None and cockpit_loop.is_running():
+            try:
+                cockpit_loop.call_soon_threadsafe(cockpit_loop.stop)
+            except Exception as exc:
+                teardown_errors.append(f"cockpit_loop.stop: {exc}")
+        if cockpit_thread is not None:
+            cockpit_thread.join(timeout=5.0)
+        receipt["steps"]["5_teardown"] = {
+            "ok": len(teardown_errors) == 0,
+            "errors": teardown_errors,
+        }
+
+    # Step 6: Print structured JSON receipt.
+    if as_json:
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+    else:
+        print(
+            f"verify-cockpit ok={receipt['ok']} url={receipt['url']} "
+            f"focus_theft_events={receipt['focus_theft_events']} "
+            f"focus_theft_verified={receipt['focus_theft_verified']}"
+        )
+    return 0 if receipt["ok"] else 1
+
+
 def cmd_cul_dispatch(args: argparse.Namespace) -> int:
     ctx = _cul_load_context(args)
     as_json = bool(ctx.get("as_json", False))
@@ -7429,6 +7651,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cul_cockpit_qa.add_argument("cockpit_qa_args", nargs=argparse.REMAINDER)
     p_cul_cockpit_qa.set_defaults(func=cmd_cul_cockpit_qa)
+
+    p_cul_verify_cockpit = cul_sub.add_parser(
+        "verify-cockpit",
+        help="Run the 6-step CUL+CDP vertical slice against a live Cockpit server.",
+    )
+    p_cul_verify_cockpit.add_argument("--json", action="store_true", help="Emit JSON receipt.")
+    p_cul_verify_cockpit.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Port for ephemeral Cockpit server (default: 0).",
+    )
+    p_cul_verify_cockpit.add_argument(
+        "--url",
+        default="",
+        help="Optional existing Cockpit URL instead of spawning an ephemeral server.",
+    )
+    p_cul_verify_cockpit.add_argument(
+        "--timeout",
+        type=float,
+        default=15.0,
+        help="Startup/action timeout in seconds (default: 15.0).",
+    )
+    p_cul_verify_cockpit.set_defaults(func=cmd_cul_verify_cockpit)
 
     # bus
     p_bus = sub.add_parser("bus", add_help=False, help="Forward commands verbatim to org_bus.")

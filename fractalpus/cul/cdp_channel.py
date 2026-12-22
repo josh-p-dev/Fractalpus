@@ -8,9 +8,22 @@ and target/origin allowlist using the typed exceptions from ``fractalpus.cul.err
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import itertools
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
@@ -318,10 +331,271 @@ class CDPChannelManager:
         return list(results)
 
 
+_CHROMIUM_COMMANDS = (
+    "chrome.exe",
+    "msedge.exe",
+    "chromium",
+    "google-chrome",
+)
+
+_WINDOWS_CHROMIUM_PATHS = (
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+)
+
+_DEVTOOLS_WS_RE = re.compile(r"DevTools listening on (ws://127\.0\.0\.1:(\d+)\S*)")
+
+
+def find_chromium_executable() -> str | None:
+    """Auto-locate a local Chromium, Chrome, or Edge executable."""
+    for name in _CHROMIUM_COMMANDS:
+        found = shutil.which(name)
+        if found:
+            return found
+    for candidate in _WINDOWS_CHROMIUM_PATHS:
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def has_websockets() -> bool:
+    """Return True if the optional ``websockets`` package is importable."""
+    return importlib.util.find_spec("websockets") is not None
+
+
+class OwnedBrowser:
+    """Context-managed Chromium subprocess with isolated profile and cleanup."""
+
+    def __init__(
+        self,
+        executable: str | None = None,
+        *,
+        headless: bool = True,
+        startup_timeout: float = 15.0,
+        extra_args: Sequence[str] = (),
+    ) -> None:
+        exe = executable or find_chromium_executable()
+        if not exe:
+            raise BridgeError("No Chromium/Chrome/Edge executable found on this host")
+        self._executable = exe
+        self._headless = headless
+        self._startup_timeout = startup_timeout
+        self._extra_args = tuple(extra_args)
+
+        self.user_data_dir = Path(tempfile.mkdtemp(prefix="fractalpus_cdp_"))
+        self._proc: subprocess.Popen[str] | None = None
+        self.pid: int | None = None
+        self.port: int | None = None
+        self.debug_url: str = ""
+        self.browser_ws_url: str = ""
+        self._stderr_lines: list[str] = []
+        self._stderr_lock = threading.Lock()
+        self._stderr_thread: threading.Thread | None = None
+        self._closed = False
+
+        try:
+            self._start()
+        except Exception:
+            self.close()
+            raise
+
+    def _read_stderr(self, stream: Any) -> None:
+        try:
+            for line in iter(stream.readline, ""):
+                with self._stderr_lock:
+                    self._stderr_lines.append(line)
+        except Exception:
+            pass
+
+    def _discover_port(self) -> int | None:
+        active_port_file = self.user_data_dir / "DevToolsActivePort"
+        if active_port_file.is_file():
+            try:
+                first_line = active_port_file.read_text(encoding="utf-8").splitlines()[0].strip()
+                if first_line.isdigit():
+                    return int(first_line)
+            except (OSError, IndexError, ValueError):
+                pass
+        with self._stderr_lock:
+            for line in self._stderr_lines:
+                match = _DEVTOOLS_WS_RE.search(line)
+                if match:
+                    return int(match.group(2))
+        return None
+
+    def _http_get_json(self, path: str, *, method: str = "GET") -> Any:
+        url = f"{self.debug_url}{path}"
+        req = urllib.request.Request(url, method=method)
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _start(self) -> None:
+        args = [
+            self._executable,
+            f"--user-data-dir={self.user_data_dir}",
+            "--remote-debugging-port=0",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--headless=new" if self._headless else "--window-position=-32000,-32000",
+            *self._extra_args,
+            "about:blank",
+        ]
+        self._proc = subprocess.Popen(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.pid = self._proc.pid
+        if self._proc.stderr is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._read_stderr,
+                args=(self._proc.stderr,),
+                daemon=True,
+            )
+            self._stderr_thread.start()
+
+        deadline = time.monotonic() + self._startup_timeout
+        last_error: str = ""
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                with self._stderr_lock:
+                    tail = "".join(self._stderr_lines[-20:])
+                raise BridgeError(
+                    f"Owned browser exited early with code {self._proc.returncode}: {tail.strip()}"
+                )
+            port = self._discover_port()
+            if port is not None:
+                self.port = port
+                self.debug_url = f"http://127.0.0.1:{port}"
+                try:
+                    version = self._http_get_json("/json/version")
+                    ws_url = version.get("webSocketDebuggerUrl") if isinstance(version, dict) else None
+                    if ws_url:
+                        self.browser_ws_url = str(ws_url)
+                        return
+                except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+                    last_error = str(exc)
+            time.sleep(0.05)
+
+        raise BridgeError(
+            f"Owned browser did not expose CDP endpoint within {self._startup_timeout}s"
+            + (f" ({last_error})" if last_error else "")
+        )
+
+    def list_targets(self) -> list[dict[str, Any]]:
+        """List CDP targets exposed by ``/json/list``."""
+        data = self._http_get_json("/json/list")
+        return list(data) if isinstance(data, list) else []
+
+    def new_target(self, url: str = "about:blank") -> dict[str, Any]:
+        """Open a new target tab via ``/json/new``."""
+        encoded = urllib.parse.quote(url, safe="")
+        data = self._http_get_json(f"/json/new?{encoded}", method="PUT")
+        if not isinstance(data, dict):
+            raise BridgeError(f"Unexpected /json/new response: {data!r}")
+        return data
+
+    def close(self) -> None:
+        """Deterministically terminate the owned browser PID and delete its profile dir."""
+        if self._closed:
+            return
+        self._closed = True
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        if proc is not None and proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+        shutil.rmtree(self.user_data_dir, ignore_errors=True)
+
+    def __enter__(self) -> OwnedBrowser:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+class WebSocketCDPTransport:
+    """Async WebSocket transport implementing :class:`CDPTransport`."""
+
+    def __init__(self, ws_url: str, *, connect_timeout: float = 10.0) -> None:
+        self.ws_url = ws_url
+        self._connect_timeout = connect_timeout
+        self._ws: Any = None
+
+    async def connect(self) -> None:
+        """Establish the underlying WebSocket connection."""
+        if self._ws is not None:
+            return
+        try:
+            from websockets.asyncio.client import connect as ws_connect  # type: ignore[import-not-found]
+        except ImportError:
+            try:
+                from websockets import connect as ws_connect  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise BridgeError(
+                    "The 'websockets' package is required for WebSocketCDPTransport"
+                ) from exc
+        self._ws = await asyncio.wait_for(
+            ws_connect(self.ws_url, max_size=None),
+            timeout=self._connect_timeout,
+        )
+
+    async def close(self) -> None:
+        """Close the WebSocket connection if open."""
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            await ws.close()
+
+    async def send(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Send a CDP JSON command and wait for the frame matching ``payload['id']``."""
+        if self._ws is None:
+            await self.connect()
+        assert self._ws is not None
+        target_id = payload.get("id")
+        await self._ws.send(json.dumps(payload))
+        while True:
+            raw = await self._ws.recv()
+            msg = json.loads(raw)
+            if isinstance(msg, dict) and msg.get("id") == target_id:
+                return msg
+
+    async def __aenter__(self) -> WebSocketCDPTransport:
+        await self.connect()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+
 __all__ = [
     "CDPChannelManager",
     "CDPCommand",
     "CDPTabSession",
     "CDPTransport",
+    "OwnedBrowser",
     "TargetAllowlist",
+    "WebSocketCDPTransport",
+    "find_chromium_executable",
+    "has_websockets",
 ]

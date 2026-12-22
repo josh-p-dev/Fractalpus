@@ -14,6 +14,7 @@ imports cleanly on both Windows and Linux.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import time
@@ -23,7 +24,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fractalpus.cul.cdp_channel import CDPChannelManager, TargetAllowlist, _normalize_origin
+from fractalpus.cul.cdp_channel import (
+    CDPChannelManager,
+    TargetAllowlist,
+    WebSocketCDPTransport,
+    _normalize_origin,
+)
 from fractalpus.cul.element_store import ElementStore
 from fractalpus.cul.jev_vision_pyramid import JevVisualPyramid
 from fractalpus.cul.modality_router import CulModalityRouter
@@ -48,10 +54,22 @@ __all__ = [
     "DispatchReceipt",
     "HybridDispatcher",
     "build_live_cdp_backend",
+    "cdp_semantic_click_and_verify",
     "discover_cdp_targets",
+    "get_foreground_window",
     "load_fixture_dispatcher",
     "parse_target",
 ]
+
+
+def get_foreground_window() -> int | None:
+    """Return the active OS foreground window handle (HWND) on Windows, else ``None``."""
+    if sys.platform != "win32":
+        return None
+    try:
+        return int(ctypes.windll.user32.GetForegroundWindow())
+    except Exception:
+        return None
 
 
 def parse_target(target: str) -> tuple[str, str]:
@@ -542,3 +560,279 @@ def load_fixture_dispatcher(fixture_path: Path) -> tuple[HybridDispatcher, dict[
         vision_baseline_tokens=baseline,
     )
     return dispatcher, data
+
+
+async def _cdp_semantic_click_and_verify_async(
+    *,
+    browser_ws_url: str,
+    target_id: str,
+    origin: str,
+    target: str = "",
+    selector: str | None = None,
+    verify_selector: str | None = None,
+    expect_active_class: str | None = None,
+    settle_timeout: float = 3.0,
+    kill_switch: Callable[[], bool] | None = None,
+    allowlist: TargetAllowlist | None = None,
+    connect_timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Attach to *target_id* over flattened CDP, click a semantic control, and verify state change."""
+    role, name = parse_target(target)
+    effective_allowlist = allowlist if allowlist is not None else TargetAllowlist(allowed_origins=[origin])
+    transport = WebSocketCDPTransport(browser_ws_url, connect_timeout=connect_timeout)
+    manager = CDPChannelManager(transport, allowlist=effective_allowlist, kill_switch=kill_switch)
+
+    before_hwnd: int | None = None
+    after_hwnd: int | None = None
+    result: dict[str, Any] = {
+        "ok": False,
+        "focus_theft_events": 0,
+        "focus_theft_verified": False,
+        "state_changed": False,
+        "before_hwnd": None,
+        "after_hwnd": None,
+        "matched_count": 0,
+        "target": target or (selector or ""),
+        "details": {},
+        "error": None,
+    }
+
+    try:
+        # Enforce allowlist + kill switch before connecting/attaching.
+        manager._assert_not_killed()
+        effective_allowlist.check_target(target_id, origin)
+
+        await transport.connect()
+        attach_resp = await transport.send(
+            {
+                "id": 900001,
+                "method": "Target.attachToTarget",
+                "params": {"targetId": target_id, "flatten": True},
+            }
+        )
+        if "error" in attach_resp:
+            result["error"] = f"Target.attachToTarget failed: {attach_resp['error']}"
+            return result
+        session_id = str((attach_resp.get("result") or {}).get("sessionId") or "").strip()
+        if not session_id:
+            result["error"] = "Target.attachToTarget returned empty sessionId"
+            return result
+
+        manager.register_tab(target_id=target_id, session_id=session_id, origin=origin)
+
+        # Resolve semantic target in DOM and fail closed on any ambiguity/hidden/disabled/zero-rect.
+        resolve_js = f"""
+(() => {{
+  const sel = {json.dumps(selector)};
+  const role = {json.dumps(role.lower())};
+  const name = {json.dumps(name)};
+
+  let matches = [];
+  if (sel) {{
+    matches = Array.from(document.querySelectorAll(sel));
+  }} else {{
+    const candidates = role === "button"
+      ? Array.from(document.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"]'))
+      : role
+        ? Array.from(document.querySelectorAll(`[role="${{role}}"], ${{role}}`))
+        : Array.from(document.querySelectorAll('button, a, [role="button"], [role="tab"], input, select'));
+    const normName = (name || "").trim().toLowerCase();
+    matches = candidates.filter((el) => {{
+      const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
+      const txt = (el.textContent || el.innerText || el.value || "").replace(/\\s+/g, " ").trim().toLowerCase();
+      return !normName || aria === normName || txt === normName;
+    }});
+  }}
+
+  if (matches.length === 0) {{
+    return {{ ok: false, matched_count: 0, error: "control not found" }};
+  }}
+  if (matches.length > 1) {{
+    return {{ ok: false, matched_count: matches.length, error: "ambiguous duplicate controls" }};
+  }}
+
+  const el = matches[0];
+  if (el.disabled || el.getAttribute("aria-disabled") === "true") {{
+    return {{ ok: false, matched_count: 1, error: "control is disabled" }};
+  }}
+
+  let node = el;
+  while (node && node.nodeType === 1) {{
+    const st = window.getComputedStyle(node);
+    if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse" || parseFloat(st.opacity) === 0) {{
+      return {{ ok: false, matched_count: 1, error: "control or ancestor is hidden" }};
+    }}
+    node = node.parentElement;
+  }}
+
+  if (typeof el.scrollIntoView === "function") {{
+    el.scrollIntoView({{ block: "center", inline: "center" }});
+  }}
+  const rect = el.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) {{
+    return {{ ok: false, matched_count: 1, error: "control has zero rect" }};
+  }}
+
+  return {{
+    ok: true,
+    matched_count: 1,
+    x: rect.left + rect.width / 2,
+    y: rect.top + rect.height / 2,
+    tag: el.tagName,
+    text: (el.innerText || el.textContent || "").trim().slice(0, 120),
+    class_name: String(el.className || ""),
+  }};
+}})()
+"""
+        eval_resp = await manager.send_command(
+            session_id,
+            "Runtime.evaluate",
+            {"expression": resolve_js, "returnByValue": True},
+        )
+        resolve_val = ((eval_resp.get("result") or {}).get("result") or {}).get("value")
+        if not isinstance(resolve_val, dict):
+            result["error"] = f"unexpected resolve result: {resolve_val!r}"
+            return result
+        result["matched_count"] = int(resolve_val.get("matched_count", 0))
+        if not resolve_val.get("ok"):
+            result["error"] = str(resolve_val.get("error") or "control resolution failed")
+            return result
+
+        snap_js = f"""
+(() => {{
+  const vsel = {json.dumps(verify_selector)};
+  const expectClass = {json.dumps(expect_active_class)};
+  const activePanes = Array.from(document.querySelectorAll('.tab-pane.active')).map((n) => n.id || n.className);
+  const bodyText = (document.body ? (document.body.innerText || document.body.textContent || "") : "");
+  let verifyEl = null;
+  let verifyClass = "";
+  let verifyText = "";
+  let verifyRowCount = 0;
+  let hasExpectClass = false;
+  if (vsel) {{
+    verifyEl = document.querySelector(vsel);
+    if (verifyEl) {{
+      verifyClass = String(verifyEl.className || "");
+      verifyText = (verifyEl.innerText || verifyEl.textContent || "").trim().slice(0, 400);
+      verifyRowCount = verifyEl.querySelectorAll("tr").length;
+      if (expectClass) {{
+        hasExpectClass = verifyEl.classList ? verifyEl.classList.contains(expectClass) : verifyClass.split(/\\s+/).includes(expectClass);
+      }}
+    }}
+  }}
+  return {{
+    active_panes: activePanes,
+    body_len: bodyText.length,
+    body_sig: bodyText.slice(0, 200) + ":" + bodyText.slice(-200),
+    verify_exists: Boolean(verifyEl),
+    verify_class: verifyClass,
+    verify_text: verifyText,
+    verify_row_count: verifyRowCount,
+    has_expect_class: hasExpectClass,
+  }};
+}})()
+"""
+
+        async def _take_snapshot() -> dict[str, Any]:
+            r = await manager.send_command(
+                session_id,
+                "Runtime.evaluate",
+                {"expression": snap_js, "returnByValue": True},
+            )
+            val = ((r.get("result") or {}).get("result") or {}).get("value")
+            return dict(val) if isinstance(val, dict) else {}
+
+        before_hwnd = get_foreground_window()
+        result["before_hwnd"] = before_hwnd
+        before_snapshot = await _take_snapshot()
+
+        x = float(resolve_val["x"])
+        y = float(resolve_val["y"])
+        await manager.send_command(
+            session_id,
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
+        )
+        await manager.send_command(
+            session_id,
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+        )
+
+        deadline = time.monotonic() + max(0.1, float(settle_timeout))
+        after_snapshot = before_snapshot
+        state_changed = False
+        while True:
+            await asyncio.sleep(0.1)
+            after_snapshot = await _take_snapshot()
+            state_changed = after_snapshot != before_snapshot
+            expect_ok = (not expect_active_class) or bool(after_snapshot.get("has_expect_class"))
+            if state_changed and expect_ok:
+                break
+            if time.monotonic() >= deadline:
+                break
+
+        after_hwnd = get_foreground_window()
+        result["after_hwnd"] = after_hwnd
+        focus_theft_verified = before_hwnd is not None and after_hwnd is not None
+        focus_theft_events = 1 if (focus_theft_verified and before_hwnd != after_hwnd) else 0
+        result["focus_theft_verified"] = focus_theft_verified
+        result["focus_theft_events"] = focus_theft_events
+        result["state_changed"] = state_changed
+        result["details"] = {
+            "resolve": resolve_val,
+            "before_snapshot": before_snapshot,
+            "after_snapshot": after_snapshot,
+            "target_id": target_id,
+            "session_id": session_id,
+        }
+
+        if not state_changed:
+            result["ok"] = False
+            result["error"] = "no state change detected after CDP click"
+            return result
+        if expect_active_class and not after_snapshot.get("has_expect_class"):
+            result["ok"] = False
+            result["error"] = f"expected class {expect_active_class!r} not active on {verify_selector!r}"
+            return result
+
+        result["ok"] = True
+        return result
+    except Exception as exc:
+        result["ok"] = False
+        result["error"] = str(exc)
+        return result
+    finally:
+        await transport.close()
+
+
+def cdp_semantic_click_and_verify(
+    *,
+    browser_ws_url: str,
+    target_id: str,
+    origin: str,
+    target: str = "",
+    selector: str | None = None,
+    verify_selector: str | None = None,
+    expect_active_class: str | None = None,
+    settle_timeout: float = 3.0,
+    kill_switch: Callable[[], bool] | None = None,
+    allowlist: TargetAllowlist | None = None,
+    connect_timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Synchronous wrapper for :func:`_cdp_semantic_click_and_verify_async`."""
+    return asyncio.run(
+        _cdp_semantic_click_and_verify_async(
+            browser_ws_url=browser_ws_url,
+            target_id=target_id,
+            origin=origin,
+            target=target,
+            selector=selector,
+            verify_selector=verify_selector,
+            expect_active_class=expect_active_class,
+            settle_timeout=settle_timeout,
+            kill_switch=kill_switch,
+            allowlist=allowlist,
+            connect_timeout=connect_timeout,
+        )
+    )

@@ -60,10 +60,57 @@ def test_classify_curve_verdicts(gen_n_score, gen_n1_score, new_modules, expecte
     assert isinstance(rationale, str) and len(rationale) > 0
 
 
+def _make_fixture_repo(tmp_path: Path) -> tuple[Path, str, str]:
+    """Create a tiny 2-commit temp git repo that works on shallow CI clones."""
+    mod = _load_module()
+    source_root = SCRIPT_PATH.parent.parent
+    repo = tmp_path / "fixture_repo"
+    repo.mkdir()
+
+    def _git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    _git("init")
+    _git("config", "user.email", "test@example.com")
+    _git("config", "user.name", "Test Runner")
+    (repo / "README.md").write_text("fixture\n", encoding="utf-8")
+    _git("add", "README.md")
+    _git("commit", "-m", "gen_n baseline")
+    gen_n_ref = _git("rev-parse", "HEAD")
+
+    for relpath in mod.WAVE_II_MODULES:
+        src = source_root / relpath
+        dst = repo / relpath
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(src.read_bytes())
+    _git("add", ".")
+    _git("commit", "-m", "gen_n1 wave ii")
+    gen_n1_ref = _git("rev-parse", "HEAD")
+    return repo, gen_n_ref, gen_n1_ref
+
+
 def test_cli_json_out_schema_and_symmetry(tmp_path: Path):
+    repo, gen_n_ref, gen_n1_ref = _make_fixture_repo(tmp_path)
     out_file = tmp_path / "results.json"
     proc = subprocess.run(
-        [sys.executable, str(SCRIPT_PATH), "--json-out", str(out_file)],
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--repo-root",
+            str(repo),
+            "--gen-n-ref",
+            gen_n_ref,
+            "--gen-n1-ref",
+            gen_n1_ref,
+            "--json-out",
+            str(out_file),
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -95,11 +142,18 @@ def test_cli_json_out_schema_and_symmetry(tmp_path: Path):
 
 
 def test_cli_ablate_discovery(tmp_path: Path):
+    repo, gen_n_ref, gen_n1_ref = _make_fixture_repo(tmp_path)
     out_file = tmp_path / "ablated.json"
     proc = subprocess.run(
         [
             sys.executable,
             str(SCRIPT_PATH),
+            "--repo-root",
+            str(repo),
+            "--gen-n-ref",
+            gen_n_ref,
+            "--gen-n1-ref",
+            gen_n1_ref,
             "--ablate-discovery",
             "graveyard_recall",
             "--json-out",

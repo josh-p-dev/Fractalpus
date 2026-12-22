@@ -145,17 +145,54 @@ def run_scar_replay_suite(worktree_path: Path) -> dict[str, Any]:
     }
 
 
+def _is_safe_relative_path(raw_path: str) -> bool:
+    p = raw_path.strip()
+    if not p or p.startswith(("/", "\\")):
+        return False
+    # Reject Windows drive letters like C:\ or C:/
+    if len(p) >= 2 and p[1] == ":" and p[0].isalpha():
+        return False
+    parts = p.replace("\\", "/").split("/")
+    return ".." not in parts
+
+
 def load_astra_scar_eval_pack(pack_path: Path | None = None) -> list[dict[str, Any]]:
     """Load and validate the Astra Pass-1 scar eval pack JSON (fail closed)."""
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from scripts.astra_scar_harvester import validate_record
+
     target = Path(pack_path) if pack_path is not None else DEFAULT_ASTRA_SCAR_PACK
     if not target.is_file():
         raise FileNotFoundError(f"Astra scar eval pack not found: {target}")
     data = json.loads(target.read_text(encoding="utf-8"))
     if not isinstance(data, list) or not data:
         raise ValueError(f"Astra scar eval pack must be a non-empty JSON list: {target}")
+    seen_ids: set[str] = set()
     for idx, item in enumerate(data):
         if not isinstance(item, dict):
             raise ValueError(f"Astra scar eval pack entry {idx} must be a JSON object: {target}")
+        errors = validate_record(item)
+        if errors:
+            raise ValueError(
+                f"Astra scar eval pack entry {idx} failed schema validation ({target}): {'; '.join(errors)}"
+            )
+        scar_id = str(item.get("id", "")).strip()
+        if not scar_id:
+            raise ValueError(f"Astra scar eval pack entry {idx} has empty id: {target}")
+        if scar_id in seen_ids:
+            raise ValueError(f"Duplicate scar id in eval pack ({target}): {scar_id!r}")
+        seen_ids.add(scar_id)
+        raw_paths = item.get("affected_paths")
+        if isinstance(raw_paths, str) or not isinstance(raw_paths, list):
+            raise ValueError(
+                f"Astra scar eval pack entry {scar_id!r} field 'affected_paths' must be a list, not {type(raw_paths).__name__}"
+            )
+        for p in raw_paths:
+            if not isinstance(p, str) or not _is_safe_relative_path(p):
+                raise ValueError(
+                    f"Astra scar eval pack entry {scar_id!r} contains unsafe or non-relative path: {p!r}"
+                )
     return data
 
 
@@ -275,9 +312,10 @@ def _run_single(
         model_label=model_label,
         budget_cap_usd=budget_cap_usd,
     )
-    pack_target = Path(scar_pack_path) if scar_pack_path is not None else DEFAULT_ASTRA_SCAR_PACK
-    if pack_target.is_file():
-        summary["astra_scar_pack"] = run_astra_scar_pack_suite(repo_root, pack_target)
+    if scar_pack_path is not None:
+        summary["astra_scar_pack"] = run_astra_scar_pack_suite(repo_root, Path(scar_pack_path))
+    elif DEFAULT_ASTRA_SCAR_PACK.is_file():
+        summary["astra_scar_pack"] = run_astra_scar_pack_suite(repo_root, DEFAULT_ASTRA_SCAR_PACK)
     return summary
 
 
@@ -307,32 +345,47 @@ def run_comparison(
     pack_target = Path(scar_pack_path) if scar_pack_path is not None else DEFAULT_ASTRA_SCAR_PACK
 
     with tempfile.TemporaryDirectory(prefix="fractalpus_eval_arena_") as tmp:
-        wt_path = Path(tmp) / "base_wt"
+        base_wt = Path(tmp) / "base_wt"
+        head_wt = Path(tmp) / "head_wt"
         subprocess.run(
-            ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(wt_path), base_ref],
+            ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(base_wt), base_ref],
             capture_output=True,
             text=True,
             check=True,
         )
         try:
             base_report, base_ms = _run_in_subprocess(
-                wt_path, waves=waves, budget_cap_usd=budget_cap_usd
+                base_wt, waves=waves, budget_cap_usd=budget_cap_usd
             )
-            base_scars = run_scar_replay_suite(wt_path)
-            base_astra_pack = run_astra_scar_pack_suite(wt_path, pack_target)
+            base_scars = run_scar_replay_suite(base_wt)
+            base_astra_pack = run_astra_scar_pack_suite(base_wt, pack_target)
         finally:
             subprocess.run(
-                ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt_path)],
+                ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(base_wt)],
                 capture_output=True,
                 text=True,
                 check=False,
             )
 
-    head_report, head_ms = _run_in_subprocess(
-        repo_root, waves=waves, budget_cap_usd=budget_cap_usd
-    )
-    head_scars = run_scar_replay_suite(repo_root)
-    head_astra_pack = run_astra_scar_pack_suite(repo_root, pack_target)
+        subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(head_wt), head_ref],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        try:
+            head_report, head_ms = _run_in_subprocess(
+                head_wt, waves=waves, budget_cap_usd=budget_cap_usd
+            )
+            head_scars = run_scar_replay_suite(head_wt)
+            head_astra_pack = run_astra_scar_pack_suite(head_wt, pack_target)
+        finally:
+            subprocess.run(
+                ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(head_wt)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
 
     base_summary = _summarize_report(
         base_report,
@@ -412,6 +465,7 @@ def render_markdown(payload: dict[str, Any]) -> str:
         b = payload["base"]
         h = payload["head"]
         d = payload["deltas"]
+        total_scars = h.get("astra_scar_pack", {}).get("total_scars", b.get("astra_scar_pack", {}).get("total_scars", 0))
         lines = [
             "# Closed-Loop Org Benchmark — Head-to-Head Comparison",
             "",
@@ -431,7 +485,7 @@ def render_markdown(payload: dict[str, Any]) -> str:
             f"| Human Interventions | `{b['human_interventions']}` | `{h['human_interventions']}` | `0` |",
             f"| Fault-Injection Recovery | `{b['fault_injection_recovery']}` | `{h['fault_injection_recovery']}` | `{d['fault_injection_passed']:+d}` |",
             f"| Shift 62-63 Scar Replay | `{b.get('scar_replay', {}).get('score', 'N/A')}` | `{h.get('scar_replay', {}).get('score', 'N/A')}` | `{d.get('scar_replay_passed', 0):+d}` |",
-            f"| Astra Scar Eval Pack (33 Scars) | `{b.get('astra_scar_pack', {}).get('score', 'N/A')}` | `{h.get('astra_scar_pack', {}).get('score', 'N/A')}` | `{d.get('astra_scar_paths_present', 0):+d}` |",
+            f"| Astra Scar Eval Pack ({total_scars} Scars) | `{b.get('astra_scar_pack', {}).get('score', 'N/A')}` | `{h.get('astra_scar_pack', {}).get('score', 'N/A')}` | `{d.get('astra_scar_paths_present', 0):+d}` |",
             f"| Honesty Label | `{b['honesty_label']}` | `{h['honesty_label']}` | - |",
             "",
             "## Shift 62-63 Production Scar Replay (`#1306`, `#1320`, `#1323`, `#1324`)",

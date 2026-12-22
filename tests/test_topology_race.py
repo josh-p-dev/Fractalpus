@@ -283,3 +283,44 @@ def test_mutation_judge_catches_all_three_architectures(tmp_path: Path, monkeypa
     assert m3_fb["failure_reasons_by_topology"]["fractalpus_4tier"]
 
     monkeypatch.setattr(topology_race, "load_heterarchy_lease", orig_load)
+
+
+def test_run_race_respects_direct_sys_modules_monkeypatch(tmp_path: Path, monkeypatch) -> None:
+    """External QA harnesses monkeypatch heterarchy_lease directly without patching load_heterarchy_lease."""
+    import heterarchy_lease  # noqa: E402
+
+    baseline = topology_race.run_race(
+        topologies=list(topology_race.TOPOLOGIES),
+        scenarios=["disjoint_fixes", "coupled_changes", "mixed_emergent", "crash_coronation"],
+        state_dir=tmp_path / "baseline_direct",
+        resume=False,
+        seed=42,
+        budget=200,
+        disable_authority_transfer=False,
+    )
+
+    monkeypatch.setattr(
+        heterarchy_lease.DecisionLease,
+        "transfer_if_stronger",
+        lambda self, new_owner, ev: False,
+    )
+    mutated = topology_race.run_race(
+        topologies=list(topology_race.TOPOLOGIES),
+        scenarios=["disjoint_fixes", "coupled_changes", "mixed_emergent", "crash_coronation"],
+        state_dir=tmp_path / "mutated_direct",
+        resume=False,
+        seed=42,
+        budget=200,
+        disable_authority_transfer=False,
+    )
+
+    for topo in topology_race.TOPOLOGIES:
+        b_row = _row_for(baseline, topo)
+        m_row = _row_for(mutated, topo)
+        assert b_row["verified_completions"] == 36
+        assert b_row["failed_tasks"] == 0
+        assert m_row["verified_completions"] < 36
+        assert m_row["failed_tasks"] > 0
+        assert m_row["elapsed_seconds"] > b_row["elapsed_seconds"]
+        assert m_row["total_cost"] > b_row["total_cost"]
+        assert m_row["failure_reasons"]

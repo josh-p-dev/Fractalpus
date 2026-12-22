@@ -180,5 +180,70 @@ def test_cli_ablate_discovery(tmp_path: Path):
     ]
     assert matching, "expected graveyard_recall task in per_task_results"
     task = matching[0]
-    assert task["gen_n1"]["mode"] == "ablated"
+    assert task["gen_n1"]["mode"] == "ablated_executed"
+    assert task["gen_n1"]["mode"] != "ablated"
+    assert task["gen_n1"]["removed_module"] == "scripts/graveyard_recall.py"
     assert task["gen_n1"]["passed"] is False
+    assert "module absent" in task["gen_n1"]["notes"]
+
+
+def test_ablation_no_hardcoded_stub_invokes_run_task_on_modified_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    mod = _load_module()
+    assert not hasattr(mod, "_ablated_result")
+
+    repo, gen_n_ref, gen_n1_ref = _make_fixture_repo(tmp_path)
+    calls: list[tuple[str, bool]] = []
+    real_run_task = mod._run_task
+
+    def spy_run_task(task_id: str, snapshot_dir: Path, work_dir: Path, timeout_sec: float):
+        if snapshot_dir.name == "gen_n1" and task_id == "graveyard_recall":
+            exists = (snapshot_dir / "scripts/graveyard_recall.py").exists()
+            calls.append((task_id, exists))
+        return real_run_task(task_id, snapshot_dir, work_dir, timeout_sec)
+
+    monkeypatch.setattr(mod, "_run_task", spy_run_task)
+    report = mod.run_experiment(
+        repo,
+        gen_n_ref=gen_n_ref,
+        gen_n1_ref=gen_n1_ref,
+        ablate_discovery="graveyard_recall",
+    )
+    assert calls == [("graveyard_recall", False)]
+    task = next(t for t in report["per_task_results"] if t["task_id"] == "graveyard_recall")
+    assert task["gen_n1"]["mode"] == "ablated_executed"
+    assert task["gen_n1"]["passed"] is False
+
+
+def test_ablation_redundant_discovery_records_real_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    mod = _load_module()
+    repo, gen_n_ref, gen_n1_ref = _make_fixture_repo(tmp_path)
+    real_run_task = mod._run_task
+
+    def fallback_run_task(task_id: str, snapshot_dir: Path, work_dir: Path, timeout_sec: float):
+        if snapshot_dir.name == "gen_n1" and task_id == "graveyard_recall":
+            assert not (snapshot_dir / "scripts/graveyard_recall.py").exists()
+            return {
+                "score": 1.0,
+                "passed": True,
+                "latency_ms": 1.25,
+                "mode": "executed",
+                "notes": "passed via fallback primitive",
+            }
+        return real_run_task(task_id, snapshot_dir, work_dir, timeout_sec)
+
+    monkeypatch.setattr(mod, "_run_task", fallback_run_task)
+    report = mod.run_experiment(
+        repo,
+        gen_n_ref=gen_n_ref,
+        gen_n1_ref=gen_n1_ref,
+        ablate_discovery="graveyard_recall",
+    )
+    task = next(t for t in report["per_task_results"] if t["task_id"] == "graveyard_recall")
+    assert task["gen_n1"]["mode"] == "ablated_executed"
+    assert task["gen_n1"]["passed"] is True
+    assert task["gen_n1"]["score"] == 1.0
+    assert task["gen_n1"]["removed_module"] == "scripts/graveyard_recall.py"

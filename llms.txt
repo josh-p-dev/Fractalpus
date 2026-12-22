@@ -33,10 +33,10 @@ fractalpus upgrade --all-repos
 
 `fanout_law`: `L0: "org_bus:L1"`, `L1: "org_bus:L2"`, `L2: "org_bus:L3"`, `L3: "swarm:subagent"` (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`, `enforce_topology_hook: true`).
 
-- `L0` (Central Mantle): `org_bus:L1`, `models.l0`, configurable `max_parallel_l1: 8` default (width is physics-bounded by disjoint `--owned-glob` slices and host/budget backpressure, not a rigid fixed cap). Zero direct code edits; zero native `/swarm` workers.
-- `L1` (Primary Arms): `org_bus:L2`, `models.l1`, `max_parallel_l2_per_l1: 6`. Zero direct code edits; zero native `/swarm` workers.
-- `L2` (Sub-Branches): `org_bus:L3`, `models.l2`, `max_parallel_l3_per_l2: 4`. Under strict mode (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`), L2 only delegates execution to Top-Level Mode A L3 leads.
-- `L3` (Mode A Leads): `swarm:subagent`, `models.l3` / `models.l3_subagent`, `max_subagents_per_l3: 4`, label `level:L3`. Mandatory read-only verifier separation (`verifier` / `skeptic`).
+- `L0` (Central Mantle): `org_bus:L1`, `models.l0`, `max_parallel_l1: null` (unlimited by default; width is physics-bounded by disjoint `--owned-glob` slices and host/budget backpressure; positive integers still supported). Zero direct code edits; zero native `/swarm` workers.
+- `L1` (Primary Arms): `org_bus:L2`, `models.l1`, `max_parallel_l2_per_l1: null` (unlimited by default; positive integers still supported). Zero direct code edits; zero native `/swarm` workers.
+- `L2` (Sub-Branches): `org_bus:L3`, `models.l2`, `max_parallel_l3_per_l2: null` (unlimited by default; positive integers still supported). Under strict mode (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`), L2 only delegates execution to Top-Level Mode A L3 leads.
+- `L3` (Mode A Leads): `swarm:subagent`, `models.l3` / `models.l3_subagent`, `max_subagents_per_l3: null` (unlimited by default; positive integers still supported), label `level:L3`. Mandatory read-only verifier separation (`verifier` / `skeptic`).
 - `L4+`: Rejected by `scripts/org_bus.py` and hard-blocked by `hooks/fractal_topology_guard.py`.
 
 ## 41 Top-Level CLI Commands (`scripts/fractalpus_cli.py`)

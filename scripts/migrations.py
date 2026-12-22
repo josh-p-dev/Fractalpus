@@ -501,9 +501,9 @@ def render_managed_agents_block(
         f"- **Banned (universal):** `{univ_banned}`",
         (
             "- **Topology Caps:** "
-            f"`max_parallel_l1={int(topo['max_parallel_l1'])}`, "
-            f"`max_parallel_l2_per_l1={int(topo['max_parallel_l2_per_l1'])}`, "
-            f"`max_workers_per_l2={int(topo['max_workers_per_l2'])}`"
+            f"`max_parallel_l1={'unlimited' if not topo.get('max_parallel_l1') else int(topo['max_parallel_l1'])}`, "
+            f"`max_parallel_l2_per_l1={'unlimited' if not topo.get('max_parallel_l2_per_l1') else int(topo['max_parallel_l2_per_l1'])}`, "
+            f"`max_workers_per_l2={'unlimited' if not topo.get('max_workers_per_l2') else int(topo['max_workers_per_l2'])}`"
         ),
     ]
     if gh_repo:

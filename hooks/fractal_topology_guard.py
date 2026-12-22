@@ -74,11 +74,11 @@ _DEFAULT_TOPOLOGY: dict[str, Any] = {
         "**/DONE.json",
         "**/*_brief.md",
     ],
-    "max_parallel_l1": 8,
-    "max_parallel_l2_per_l1": 6,
-    "max_workers_per_l2": 5,
-    "max_parallel_l3_per_l2": 4,
-    "max_subagents_per_l3": 4,
+    "max_parallel_l1": None,
+    "max_parallel_l2_per_l1": None,
+    "max_workers_per_l2": None,
+    "max_parallel_l3_per_l2": None,
+    "max_subagents_per_l3": None,
     "l2_direct_edit_soft_limit": 2,
     "l2_enforce_mode": "nudge",
     "adaptive_depth": False,
@@ -2024,7 +2024,7 @@ def _format_max_suffix(val: Any, unit: str = "") -> str:
 
 
 def _build_l2_strict_swarm_add_block_message(topo: dict[str, Any]) -> str:
-    max_l3 = topo.get("max_parallel_l3_per_l2", 4)
+    max_l3 = topo.get("max_parallel_l3_per_l2")
     return (
         '[FRACTAL-TOPOLOGY GUARD] STRICT L2->L3 BLOCK: L2 must not call native `swarm{action:"add"}` '
         'when `l2_enforce_mode == "strict"`.\n'
@@ -2037,7 +2037,7 @@ def _build_l2_strict_swarm_add_block_message(topo: dict[str, Any]) -> str:
 
 
 def _build_l2_soft_limit_zero_block_message(target: str, topo: dict[str, Any]) -> str:
-    max_l3 = topo.get("max_parallel_l3_per_l2", 4)
+    max_l3 = topo.get("max_parallel_l3_per_l2")
     return (
         f"[FRACTAL-TOPOLOGY GUARD] STRICT L2->L3 BLOCK: Direct L2 product edit to `{target}` is forbidden "
         "when `l2_enforce_mode == \"strict\"` and `l2_direct_edit_soft_limit=0`.\n"
@@ -2315,8 +2315,8 @@ def _build_l4_block_message(bad_level: str) -> str:
 
 
 def _build_l2_pre_invocation_reminder(topo: dict[str, Any]) -> str:
-    max_l3 = topo.get("max_parallel_l3_per_l2", 4)
-    max_sub = topo.get("max_subagents_per_l3", 4)
+    max_l3 = topo.get("max_parallel_l3_per_l2")
+    max_sub = topo.get("max_subagents_per_l3")
     soft = topo.get("l2_direct_edit_soft_limit", 2)
     return (
         "[FRACTAL-TOPOLOGY GUARD] L2->L3 Decomposition Contract:\n"
@@ -2330,7 +2330,7 @@ def _build_l2_pre_invocation_reminder(topo: dict[str, Any]) -> str:
 def _build_l2_pending_nudge(state: dict[str, Any], topo: dict[str, Any]) -> str:
     files = list(state.get("edited_files") or [])
     buckets = list(state.get("concern_buckets") or [])
-    max_l3 = topo.get("max_parallel_l3_per_l2", 4)
+    max_l3 = topo.get("max_parallel_l3_per_l2")
     return (
         f"[FRACTAL-TOPOLOGY L2->L3 NUDGE] Direct L2 edits crossed threshold "
         f"(files={len(files)}: {', '.join(files[:5])}; concerns={', '.join(buckets) or 'none'}; l3_delegations=0).\n"
@@ -2381,9 +2381,9 @@ def build_guard_message(
     """Build actionable `[FRACTAL-TOPOLOGY GUARD]` message for blocks and reminders."""
     next_level = _target_level_for(level, topo)
     law = str(topo.get("fanout_law", {}).get(level, f"org_bus:{next_level}"))
-    max_l1 = topo.get("max_parallel_l1", 8)
-    max_l2 = topo.get("max_parallel_l2_per_l1", 6)
-    max_w = topo.get("max_workers_per_l2", 5)
+    max_l1 = topo.get("max_parallel_l1")
+    max_l2 = topo.get("max_parallel_l2_per_l1")
+    max_w = topo.get("max_workers_per_l2")
     role_choices = (
         "chief_of_staff|researcher|architect|builder|coordinator|verifier|integrator|skeptic"
         if next_level == "L1"

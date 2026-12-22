@@ -1030,7 +1030,10 @@ class TestPackagingAndConfig:
             assert "enabled" in cfg["planning"]
             assert "auto_research_before_plan" in cfg["planning"]
             assert "require_issue_plan" in cfg["planning"]
-            assert cfg["planning"]["default_max_l2_per_l1"] >= 1
+            default_max_l2 = cfg["planning"]["default_max_l2_per_l1"]
+            assert default_max_l2 is None or default_max_l2 == 0 or (
+                isinstance(default_max_l2, int) and default_max_l2 >= 1
+            )
 
             assert isinstance(cfg.get("routing"), dict), f"Missing routing in {path.name}"
             assert cfg["routing"]["mode"] in ("balanced", "budget-fast", "frontier-heavy")

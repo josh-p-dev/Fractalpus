@@ -1377,10 +1377,17 @@ def test_cli_w7f_doctor_topology_config_l2_soft_limit_zero_and_l3_zero(
     )
     assert _find_check(cli._run_doctor_checks(r_ok, plugins_dir), "topology_config")["status"] == "PASS"
 
+    r_ok_zero = tmp_path / "ok_topo_zero"
+    _write_json(
+        r_ok_zero / ".ops" / "fractalpus.json",
+        {"schema_version": "1.0", "topology": {"max_parallel_l3_per_l2": 0}},
+    )
+    assert _find_check(cli._run_doctor_checks(r_ok_zero, plugins_dir), "topology_config")["status"] == "PASS"
+
     r_fail = tmp_path / "fail_topo"
     _write_json(
         r_fail / ".ops" / "fractalpus.json",
-        {"schema_version": "1.0", "topology": {"max_parallel_l3_per_l2": 0}},
+        {"schema_version": "1.0", "topology": {"max_parallel_l3_per_l2": -1}},
     )
     assert _find_check(cli._run_doctor_checks(r_fail, plugins_dir), "topology_config")["status"] == "FAIL"
 

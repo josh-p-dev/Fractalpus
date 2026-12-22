@@ -373,11 +373,11 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | `enforce_topology_hook` | `boolean` | `true` | Master toggle for `hooks/fractal_topology_guard.py` |
 | `forbid_direct_code_edits_at` | `string[]` | `["L0", "L1"]` | Levels prohibited from editing source code directly |
 | `allowed_coordinator_edit_globs` | `string[]` | `[".ops/**", "**/SHIFT_HANDOFF.*", "**/deliverable.md", "**/DONE.json", "**/*_brief.md"]` | Orchestration metadata globs coordinators may write |
-| `max_parallel_l1` | `integer` | `8` | Configurable default concurrent L1 arm hint (not a rigid limit — actual width is physics-bounded by disjoint `--owned-glob` slices and host/budget backpressure) |
-| `max_parallel_l2_per_l1` | `integer` | `6` | Configurable ceiling on concurrent L2 sub-branches per L1 arm |
-| `max_workers_per_l2` | `integer` | `5` | Configurable ceiling on concurrent worker slices per L2 branch |
-| `max_parallel_l3_per_l2` | `integer` | `4` | Configurable ceiling on concurrent Mode A `L3` conversations per `L2` |
-| `max_subagents_per_l3` | `integer` | `4` | Configurable ceiling on concurrent Mode B atomic subagents per `L3` |
+| `max_parallel_l1` | `integer \| null` | `null` | Uncapped by default (`null` / `0` = unlimited, physics-bounded by disjoint `--owned-glob` slices and host/budget backpressure); set a positive integer to enforce a custom cap |
+| `max_parallel_l2_per_l1` | `integer \| null` | `null` | Uncapped by default (`null` / `0` = unlimited); set a positive integer to cap concurrent L2 sub-branches per L1 arm |
+| `max_workers_per_l2` | `integer \| null` | `null` | Uncapped by default (`null` / `0` = unlimited); set a positive integer to cap concurrent worker slices per L2 branch |
+| `max_parallel_l3_per_l2` | `integer \| null` | `null` | Uncapped by default (`null` / `0` = unlimited); set a positive integer to cap concurrent Mode A `L3` conversations per `L2` |
+| `max_subagents_per_l3` | `integer \| null` | `null` | Uncapped by default (`null` / `0` = unlimited); set a positive integer to cap concurrent Mode B atomic subagents per `L3` |
 | `l2_direct_edit_soft_limit` | `integer` | `0` | Direct-edit threshold before `L2 -> L3` strict enforcement triggers |
 | `l2_enforce_mode` | `string` | `"strict"` | `L2 -> L3` enforcement mode (`"strict"` default since `v1.4.0`; `"nudge"` supported as override) |
 

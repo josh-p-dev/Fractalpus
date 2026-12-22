@@ -1176,14 +1176,14 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         raw_topo = cfg.get("topology") if isinstance(cfg.get("topology"), dict) else {}
         topo = {
-            "max_parallel_l1": raw_topo.get("max_parallel_l1", 8),
-            "max_parallel_l2_per_l1": raw_topo.get("max_parallel_l2_per_l1", 6),
-            "max_workers_per_l2": raw_topo.get("max_workers_per_l2", 5),
+            "max_parallel_l1": raw_topo.get("max_parallel_l1"),
+            "max_parallel_l2_per_l1": raw_topo.get("max_parallel_l2_per_l1"),
+            "max_workers_per_l2": raw_topo.get("max_workers_per_l2"),
             "forbid_direct_code_edits_at": raw_topo.get("forbid_direct_code_edits_at", ["L0", "L1"]),
         }
-    max_l1 = topo.get("max_parallel_l1", 8)
-    max_l2 = topo.get("max_parallel_l2_per_l1", 6)
-    max_wk = topo.get("max_workers_per_l2", 5)
+    max_l1 = "unlimited" if not topo.get("max_parallel_l1") else topo["max_parallel_l1"]
+    max_l2 = "unlimited" if not topo.get("max_parallel_l2_per_l1") else topo["max_parallel_l2_per_l1"]
+    max_wk = "unlimited" if not topo.get("max_workers_per_l2") else topo["max_workers_per_l2"]
     no_edit = ",".join(str(x).upper() for x in (topo.get("forbid_direct_code_edits_at") or ["l0", "l1"]))
     header_bits.append(
         f"Fractal Topology Mandate (limits: {max_l1} L1 | {max_l2} L2/L1 | {max_wk} workers/L2; no direct code edits at {no_edit}): "

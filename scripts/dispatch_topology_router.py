@@ -254,6 +254,14 @@ def predict_topology(
             f"{rule_id}: files={files}, prior_art_hit={prior_art}, risk={risk}, "
             f"estimated_steps={steps} favors fractalpus_4tier."
         )
+    elif shared >= 1 and files >= 2 and risk == "medium":
+        chosen = "fractalpus_4tier"
+        base_confidence = 0.64
+        rule_id = "rule_coupled_medium_risk_4tier"
+        rationale = (
+            f"{rule_id}: files={files} (>=2), shared_contracts={shared} (>=1), risk={risk} "
+            "favors structured tier verification via fractalpus_4tier over flat_dag_successor."
+        )
     else:
         chosen = "flat_dag_successor"
         base_confidence = 0.66 if prior_art else 0.60

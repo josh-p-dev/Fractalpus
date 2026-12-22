@@ -126,6 +126,63 @@ class TestDispatchTopologyRouter(unittest.TestCase):
             self.assertEqual(report["per_topology_wins"]["flat_dag_successor"], 1)
             self.assertEqual(report["sample_size_honesty"], "low_confidence_few_samples")
 
+    def test_coupled_medium_risk_prefers_4tier_and_2race_eval(self) -> None:
+        race2_features = {
+            "files": 2,
+            "shared_contracts": 1,
+            "prior_art_hit": True,
+            "estimated_steps": 15,
+            "risk": "medium",
+        }
+        pred = dtr.predict_topology(race2_features)
+        self.assertEqual(pred["topology"], "fractalpus_4tier")
+        self.assertEqual(pred["rule_id"], "rule_coupled_medium_risk_4tier")
+        self.assertLessEqual(pred["confidence"], 0.65)
+        self.assertEqual(pred["sample_size_honesty"], "low_confidence_few_samples")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "races_2.jsonl"
+            dtr.record_outcome(
+                ledger,
+                task_id="1413",
+                features={
+                    "files": 1,
+                    "shared_contracts": 0,
+                    "prior_art_hit": True,
+                    "estimated_steps": 10,
+                    "risk": "low",
+                },
+                outcomes={
+                    "flat_dag_successor": 103.6,
+                    "fractalpus_4tier": 152.39,
+                    "heterarchy": 222.268,
+                },
+            )
+            dtr.record_outcome(
+                ledger,
+                task_id="1430",
+                features=race2_features,
+                outcomes={
+                    "fractalpus_4tier": 35.94,
+                    "heterarchy": 38.84,
+                    "flat_dag_successor": 49.00,
+                },
+            )
+
+            report = dtr.evaluate_ledger(ledger)
+            self.assertEqual(report["total_races"], 2)
+            self.assertEqual(report["hit_rate"], 1.0)
+            self.assertEqual(report["avg_regret_seconds"], 0.0)
+            self.assertEqual(report["sample_size_honesty"], "low_confidence_few_samples")
+            self.assertEqual(
+                report["per_topology_wins"],
+                {
+                    "flat_dag_successor": 1,
+                    "fractalpus_4tier": 1,
+                    "heterarchy": 0,
+                },
+            )
+
     def test_sample_size_honesty_threshold(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ledger = Path(tmp) / "ledger.jsonl"

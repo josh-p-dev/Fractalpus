@@ -11,14 +11,25 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 from typing import Any
 
-from fractalpus.release_train import (
-    PYPROJECT_VERSION_RE,
-    _atomic_write_text,
-    validate_semver,
-)
+try:
+    from fractalpus.release_train import (
+        PYPROJECT_VERSION_RE,
+        _atomic_write_text,
+        validate_semver,
+    )
+except ImportError:
+    _repo_root_hint = str(Path(__file__).resolve().parent.parent)
+    if _repo_root_hint not in sys.path:
+        sys.path.insert(0, _repo_root_hint)
+    from fractalpus.release_train import (
+        PYPROJECT_VERSION_RE,
+        _atomic_write_text,
+        validate_semver,
+    )
 
 USER_FACING_RE = re.compile(r"^(feat|fix|perf)(\([^)]*\))?!?:")
 FIX_COMMIT_RE = re.compile(r"^fix(\([^)]*\))?!?:")
@@ -107,6 +118,7 @@ def compute_oldest_verified_fix_missing(
         "subject": oldest["subject"],
         "age_hours": age_hours,
         "age_days": age_days,
+        "provenance": "conventional_commit_heuristic",
     }
 
 
@@ -148,12 +160,17 @@ def compute_readiness_and_blockers(
     ahead_by: int | None,
     oldest_fix_missing: dict[str, Any] | None,
     tag_error: str | None = None,
+    behind_by: int | None = None,
+    version_error: str | None = None,
+    extra_blockers: list[str] | None = None,
 ) -> dict[str, Any]:
     """Evaluate release readiness and return concrete blocker messages."""
-    blockers: list[str] = []
+    blockers: list[str] = list(extra_blockers) if extra_blockers else []
     if is_dirty:
         blockers.append("Working tree has uncommitted changes.")
-    if not pyproject_version:
+    if version_error:
+        blockers.append(f"Invalid version in pyproject.toml: {version_error}")
+    elif not pyproject_version:
         blockers.append("Missing version in pyproject.toml.")
     if tag_error:
         blockers.append(f"Release tag error: {tag_error}")
@@ -169,6 +186,10 @@ def compute_readiness_and_blockers(
     if ahead_by and ahead_by > 0:
         blockers.append(
             f"Current ref is ahead of latest tag by {ahead_by} commit(s)."
+        )
+    if behind_by and behind_by > 0:
+        blockers.append(
+            f"Current ref is behind latest tag by {behind_by} commit(s)."
         )
     if oldest_fix_missing is not None:
         blockers.append(
@@ -223,10 +244,20 @@ def collect_release_train_status(
 ) -> dict[str, Any]:
     """Collect a JSON-serializable release train status report for ``repo_root``."""
     root = Path(repo_root).resolve()
+    extra_blockers: list[str] = []
     pyproject_version = _read_pyproject_version(root)
+    version_error: str | None = None
+    if pyproject_version is not None:
+        try:
+            validate_semver(pyproject_version)
+        except ValueError as exc:
+            version_error = str(exc)
 
-    head_proc = _run_git(root, ["rev-parse", base_ref])
+    head_proc = _run_git(root, ["rev-parse", f"{base_ref}^{{commit}}"])
     head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+    if not head_sha:
+        err = head_proc.stderr.strip() or f"could not resolve {base_ref}^{{commit}}"
+        extra_blockers.append(f"Failed to resolve base_ref '{base_ref}': {err}")
 
     branch_proc = _run_git(root, ["branch", "--show-current"])
     branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
@@ -234,22 +265,44 @@ def collect_release_train_status(
         branch = None
 
     status_proc = _run_git(root, ["status", "--porcelain"])
-    is_dirty = status_proc.returncode == 0 and bool(status_proc.stdout.strip())
+    if status_proc.returncode != 0:
+        is_dirty = False
+        err = status_proc.stderr.strip() or "git status --porcelain failed"
+        extra_blockers.append(f"Failed to check working tree status: {err}")
+    else:
+        is_dirty = bool(status_proc.stdout.strip())
 
     resolved_tag = latest_tag
     tag_error: str | None = None
     if resolved_tag is None:
-        tag_proc = _run_git(root, ["describe", "--tags", "--abbrev=0", base_ref])
+        tag_proc = _run_git(
+            root,
+            [
+                "describe",
+                "--tags",
+                "--match",
+                "v[0-9]*.[0-9]*.[0-9]*",
+                "--abbrev=0",
+                base_ref,
+            ],
+        )
         if tag_proc.returncode == 0 and tag_proc.stdout.strip():
             resolved_tag = tag_proc.stdout.strip()
         else:
-            tag_error = tag_proc.stderr.strip() or "no tags reachable"
+            tag_error = tag_proc.stderr.strip() or "no semver release tags reachable"
 
     tag_commit_sha: str | None = None
     ahead_by: int | None = None
     behind_by: int | None = None
     commits: list[dict[str, Any]] = []
     if resolved_tag:
+        normalized_tag = _normalize_tag_version(resolved_tag)
+        if normalized_tag:
+            try:
+                validate_semver(normalized_tag)
+            except ValueError as exc:
+                tag_error = str(exc)
+
         tag_sha_proc = _run_git(root, ["rev-parse", f"{resolved_tag}^{{commit}}"])
         if tag_sha_proc.returncode == 0 and tag_sha_proc.stdout.strip():
             tag_commit_sha = tag_sha_proc.stdout.strip()
@@ -259,10 +312,16 @@ def collect_release_train_status(
         ahead_proc = _run_git(root, ["rev-list", "--count", f"{resolved_tag}..{base_ref}"])
         if ahead_proc.returncode == 0 and ahead_proc.stdout.strip().isdigit():
             ahead_by = int(ahead_proc.stdout.strip())
+        else:
+            err = ahead_proc.stderr.strip() or f"git rev-list failed for {resolved_tag}..{base_ref}"
+            extra_blockers.append(f"Failed to compute ahead_by count: {err}")
 
         behind_proc = _run_git(root, ["rev-list", "--count", f"{base_ref}..{resolved_tag}"])
         if behind_proc.returncode == 0 and behind_proc.stdout.strip().isdigit():
             behind_by = int(behind_proc.stdout.strip())
+        else:
+            err = behind_proc.stderr.strip() or f"git rev-list failed for {base_ref}..{resolved_tag}"
+            extra_blockers.append(f"Failed to compute behind_by count: {err}")
 
         log_proc = _run_git(
             root,
@@ -270,6 +329,9 @@ def collect_release_train_status(
         )
         if log_proc.returncode == 0:
             commits = parse_commits(log_proc.stdout)
+        else:
+            err = log_proc.stderr.strip() or f"git log failed for {resolved_tag}..{base_ref}"
+            extra_blockers.append(f"Failed to read commit log since tag: {err}")
 
     oldest_fix_missing = compute_oldest_verified_fix_missing(commits, now_epoch=now_epoch)
     user_facing_age = compute_unreleased_user_facing_age(commits, now_epoch=now_epoch)
@@ -280,6 +342,9 @@ def collect_release_train_status(
         ahead_by=ahead_by,
         oldest_fix_missing=oldest_fix_missing,
         tag_error=tag_error,
+        behind_by=behind_by,
+        version_error=version_error,
+        extra_blockers=extra_blockers,
     )
     identity = compute_artifact_identity(
         head_sha=head_sha,

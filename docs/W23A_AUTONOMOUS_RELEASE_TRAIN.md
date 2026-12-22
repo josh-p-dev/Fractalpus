@@ -156,7 +156,7 @@ Whenever any FSM state fails to satisfy its exit condition, the release train ha
 | `--repo-root` | Path to the repository root to inspect. |
 | `--base-ref` | Base Git ref to compare against for unreleased changes. |
 | `--latest-tag` | Override the latest release tag used as the baseline. |
-| `--output` | Write the rendered report to a file path instead of stdout. |
+| `--output` | Atomically write the JSON report to a file path (stdout still emits JSON when `--json` is set, or the text summary otherwise). |
 
 ### Output Sections
 

@@ -116,6 +116,7 @@ def test_compute_oldest_verified_fix_missing_returns_oldest_or_none() -> None:
         "subject": "fix(cli): oldest fix",
         "age_hours": 36.0,
         "age_days": 1.5,
+        "provenance": "conventional_commit_heuristic",
     }
 
     non_fix = [
@@ -296,3 +297,109 @@ def test_collect_and_cli_json_and_output_file(
     direct = collect_release_train_status(repo)
     assert direct["latest_tag"] == "v2.11.1"
     assert direct["artifact_identity"]["aligned"] is False
+
+
+def test_missing_base_ref_fails_closed(tmp_path: Path) -> None:
+    repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
+    status = collect_release_train_status(repo, base_ref="refs/heads/does-not-exist")
+    assert status["readiness_and_blockers"]["ready"] is False
+    assert any(
+        "base_ref" in b for b in status["readiness_and_blockers"]["blockers"]
+    )
+
+
+def test_behind_by_blocks_readiness() -> None:
+    res = compute_readiness_and_blockers(
+        is_dirty=False,
+        pyproject_version="2.11.0",
+        latest_tag="v2.11.0",
+        ahead_by=0,
+        behind_by=1,
+        oldest_fix_missing=None,
+    )
+    assert res["ready"] is False
+    assert any("behind" in b.lower() for b in res["blockers"])
+
+
+def test_failed_git_status_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.release_train as rt
+
+    repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
+    orig_run_git = rt._run_git
+
+    def fake_run_git(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["status", "--porcelain"]:
+            return subprocess.CompletedProcess(args, 128, "", "fatal: status failed")
+        return orig_run_git(repo_root, args)
+
+    monkeypatch.setattr(rt, "_run_git", fake_run_git)
+    status = collect_release_train_status(repo)
+    assert status["readiness_and_blockers"]["ready"] is False
+    assert any(
+        "working tree status" in b.lower()
+        for b in status["readiness_and_blockers"]["blockers"]
+    )
+
+
+def test_failed_rev_list_and_log_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.release_train as rt
+
+    repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
+    orig_run_git = rt._run_git
+
+    def fake_run_git(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+        if args[0] in ("rev-list", "log"):
+            return subprocess.CompletedProcess(args, 128, "", f"fatal: {args[0]} failed")
+        return orig_run_git(repo_root, args)
+
+    monkeypatch.setattr(rt, "_run_git", fake_run_git)
+    status = collect_release_train_status(repo)
+    assert status["readiness_and_blockers"]["ready"] is False
+    blockers_text = " ".join(status["readiness_and_blockers"]["blockers"]).lower()
+    assert "ahead_by" in blockers_text
+    assert "behind_by" in blockers_text
+    assert "commit log" in blockers_text
+
+
+def test_annotated_tag_matches_commit_sha(tmp_path: Path) -> None:
+    repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
+    status = collect_release_train_status(repo, base_ref="v2.11.0", latest_tag="v2.11.0")
+    identity = status["artifact_identity"]
+    assert identity["aligned"] is True
+    assert identity["internal"]["head_sha"] == identity["public"]["tag_commit_sha"]
+    assert status["readiness_and_blockers"]["ready"] is True
+
+
+def test_non_semver_tag_ignored_in_baseline_discovery(tmp_path: Path) -> None:
+    repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
+    (repo / "notes.txt").write_text("hi\n", encoding="utf-8")
+    _git(repo, "add", "notes.txt")
+    _git(repo, "commit", "-m", "chore: internal checkpoint")
+    _git(repo, "tag", "-a", "nightly-2026-12-21", "-m", "non-semver tag")
+
+    status = collect_release_train_status(repo)
+    assert status["latest_tag"] == "v2.11.0"
+
+
+def test_standalone_cli_subprocess_json(tmp_path: Path) -> None:
+    repo = _init_temp_repo(tmp_path, version="2.11.0", tag="v2.11.0")
+    script_path = REPO_ROOT / "scripts" / "release_train.py"
+    proc = subprocess.run(
+        [sys.executable, str(script_path), "--repo-root", str(repo), "--json"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["latest_tag"] == "v2.11.0"
+    assert payload["artifact_identity"]["aligned"] is True
+    assert payload["readiness_and_blockers"]["ready"] is True

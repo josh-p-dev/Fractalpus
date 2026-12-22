@@ -50,3 +50,12 @@ In closed-loop evaluation runs driven by `closed_loop_org_benchmark.py`, the hol
 1. **Scar-derived regression packs** verify that previously observed failures stay fixed.
 2. **`benchmarks/frontier_holdout_pack.json`** checks whether those same fixes generalize to unseen tasks without introducing regressions or overfitting to known prompts.
 3. A candidate change should only be treated as broadly validated when it passes both the regression suite and the holdout gate.
+
+## 6. Hard Auto-Revert Promotion Gate
+
+`fractalpus/holdout_gate.py` enforces a read-only, fail-closed promotion gate before winning proposals are promoted:
+
+- **`evaluate_holdout_gate(...)`** compares `candidate_score` against `baseline_score` against the frozen holdout pack, checks Pass-1 Astra (`astra_passed`), verifies `expected_holdout_sha256` when supplied, and emits a `HoldoutGateReceipt` (`action="allow"` or `"auto_revert"`/`"blocked"`).
+- **`ExperimentScientist.promote_winner(..., holdout_receipt=..., holdout_receipt_path=...)`** hard-blocks promotion by raising `ValueError` whenever `holdout_receipt.allowed` is `False`, and writes the JSON receipt when `holdout_receipt_path` is provided.
+- **JSON receipt fields (`HoldoutGateReceipt.to_dict()`):** `schema_version`, `action`, `allowed`, `baseline_score`, `candidate_score`, `regression_delta`, `holdout_regressed`, `astra_status`, `holdout_sha256`, `holdout_pack_path`, `reasons`, and `evaluated_utc`.
+- **Read-only & anti-leak guarantees:** `load_holdout_pack_readonly()` and `compute_holdout_sha256()` never mutate the holdout pack, any `expected_holdout_sha256` mismatch fails closed with `"holdout_sha256_mismatch"`, and `sanitize_tasks_for_candidate()` strips `expected_behavior`, `counterexample`, and `scoring_criteria` before candidate generation.

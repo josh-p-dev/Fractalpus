@@ -15,21 +15,11 @@ import sys
 import time
 from typing import Any
 
-try:
-    from fractalpus.release_train import (
-        PYPROJECT_VERSION_RE,
-        _atomic_write_text,
-        validate_semver,
-    )
-except ImportError:
-    _repo_root_hint = str(Path(__file__).resolve().parent.parent)
-    if _repo_root_hint not in sys.path:
-        sys.path.insert(0, _repo_root_hint)
-    from fractalpus.release_train import (
-        PYPROJECT_VERSION_RE,
-        _atomic_write_text,
-        validate_semver,
-    )
+from fractalpus.release_train import (
+    PYPROJECT_VERSION_RE,
+    _atomic_write_text,
+    validate_semver,
+)
 
 USER_FACING_RE = re.compile(r"^(feat|fix|perf)(\([^)]*\))?!?:")
 FIX_COMMIT_RE = re.compile(r"^fix(\([^)]*\))?!?:")

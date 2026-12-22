@@ -213,6 +213,7 @@ def _truncate_current_md(body: str, max_chars: int, filename: str) -> str:
     head = _truncate_at_boundary(body, max_chars)
     return f"{head}{marker}"
 PORTFOLIO_CACHE_SCHEMA = "mega_epic_portfolio.v1"
+BOARD_AUDIT_CACHE_SCHEMA = "board_audit_cache.v1"
 PORTFOLIO_CACHE_REFRESH_SEC = 1800
 PORTFOLIO_CACHE_STALE_SEC = 3600
 PORTFOLIO_REFRESH_TIMEOUT_SEC = 2.5
@@ -237,6 +238,37 @@ _AUTONOMIC_REFLEX = (
 _COMPOUNDING_HEARTBEAT = (
     "[COMPOUNDING ACTIVE] symbol_guard | dogfood_telemetry/graveyard scars | BudgetLedger | CUL visual-qa | Swarm Cockpit"
 )
+
+
+def _read_board_audit_cache(ws_root: Path) -> dict[str, Any] | None:
+    """Read `<ws_root>/.ops/board_audit_cache.json` using pure stdlib; return dict or None."""
+    cache_path = Path(ws_root) / ".ops" / "board_audit_cache.json"
+    try:
+        if not cache_path.is_file():
+            return None
+        data = json.loads(cache_path.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def format_board_audit_digest(cache: dict[str, Any] | None) -> str:
+    """Format a concise single-line board drift banner from cached audit counts, or empty string."""
+    if not isinstance(cache, dict):
+        return ""
+    try:
+        stale_in_progress = int(cache.get("stale_in_progress") or 0)
+        starved_mega_epics = int(cache.get("starved_mega_epics") or 0)
+        total_findings = int(cache.get("total_findings") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if stale_in_progress <= 0 and starved_mega_epics <= 0 and total_findings <= 0:
+        return ""
+    return (
+        f"[BOARD DRIFT] stale_in_progress={stale_in_progress} "
+        f"starved_mega_epics={starved_mega_epics} total={total_findings} "
+        "(run: python scripts/org_vitals.py --check-board)"
+    )
 
 
 def build_compounding_heartbeat() -> str:
@@ -1083,6 +1115,9 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     astra_banner = build_astra_pass1_banner(ws_root)
     if astra_banner:
         header_bits.append(astra_banner)
+    board_drift_banner = format_board_audit_digest(_read_board_audit_cache(ws_root))
+    if board_drift_banner:
+        header_bits.append(board_drift_banner)
     header_prefix = "\n".join(header_bits)
 
     # Fail closed if `.ops/MISSION.json` is missing or unreadable!

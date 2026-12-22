@@ -682,6 +682,58 @@ def _default_user_config_path() -> Path:
     return _default_user_config_paths()[0]
 
 
+def _is_truthy_env(env_key: str) -> bool:
+    """Return True when env var is set to a truthy boolean string."""
+    return os.environ.get(env_key, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+_LOCKED_MODEL_TIER_KEYS: tuple[str, ...] = (
+    "l0",
+    "l1",
+    "l2",
+    "l3",
+    "l3_subagent",
+    "worker",
+    "subagent",
+    "peer_sniper",
+    "peer_sniper_effort",
+)
+_LOCKED_MODEL_ALLOWLIST_KEYS: tuple[str, ...] = (
+    "allowed_l0_models",
+    "allowed_child_models",
+)
+_LOCKED_MODEL_EXTRA_KEYS: tuple[str, ...] = (
+    "aliases",
+)
+
+
+def _strip_locked_model_overrides(rcfg_norm: dict[str, Any]) -> dict[str, Any]:
+    """Strip model tier, allowlist, and alias overrides from a repo config when model_lock is active."""
+    filtered = copy.deepcopy(rcfg_norm)
+    filtered.pop("model_lock", None)
+    if "models" not in filtered:
+        return filtered
+    f_models = filtered["models"]
+    if not isinstance(f_models, dict):
+        # Discard non-dict repo `models` (e.g. null) so it cannot wipe locked models dict.
+        filtered.pop("models", None)
+        return filtered
+    for key in _LOCKED_MODEL_TIER_KEYS:
+        f_models.pop(key, None)
+    for key in _LOCKED_MODEL_ALLOWLIST_KEYS:
+        f_models.pop(key, None)
+    for key in _LOCKED_MODEL_EXTRA_KEYS:
+        f_models.pop(key, None)
+    if not f_models:
+        filtered.pop("models", None)
+    return filtered
+
+
+def _is_model_lock_active(cfg: dict[str, Any]) -> bool:
+    """Return True when user config sets model_lock=true or FRACTALPUS_MODEL_LOCK is truthy."""
+    return bool(cfg.get("model_lock")) or _is_truthy_env("FRACTALPUS_MODEL_LOCK")
+
+
 def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
     out = copy.deepcopy(cfg)
     models = out.setdefault("models", {})
@@ -765,13 +817,18 @@ def load_config(
 
     # 3. Committed repo-level config (.ops/ORG_CONFIG.json then .ops/fractalpus.json)
     # 4. Machine-local gitignored repo override (.ops/fractalpus.local.json)
+    model_lock_active = _is_model_lock_active(cfg)
     repo_root = find_repo_root(cwd) if cwd is not None else find_repo_root()
     if repo_root is not None:
         ops_dir = repo_root / ".ops"
         for fname in REPO_CONFIG_FILENAMES:
             rcfg = _read_json_dict(ops_dir / fname)
             if rcfg:
-                cfg = _deep_merge(cfg, _normalize_legacy_keys(rcfg))
+                rcfg_norm = _normalize_legacy_keys(rcfg)
+                rcfg_norm.pop("model_lock", None)
+                if model_lock_active:
+                    rcfg_norm = _strip_locked_model_overrides(rcfg_norm)
+                cfg = _deep_merge(cfg, rcfg_norm)
 
     # 5. Explicit override JSON ($FRACTALPUS_CONFIG or arg)
     exp = Path(explicit_config_path) if explicit_config_path else (
@@ -1798,6 +1855,7 @@ def collect_config_overrides(
             _apply_layer_diff(cfg, nxt, f"user:{ucfg_path}", overrides)
             cfg = nxt
 
+    model_lock_active = _is_model_lock_active(cfg)
     repo_root = find_repo_root(cwd) if cwd is not None else find_repo_root()
     if repo_root is not None:
         ops_dir = repo_root / ".ops"
@@ -1805,7 +1863,11 @@ def collect_config_overrides(
             fpath = ops_dir / fname
             rcfg = _read_json_dict(fpath)
             if rcfg:
-                nxt = _deep_merge(cfg, _normalize_legacy_keys(rcfg))
+                rcfg_norm = _normalize_legacy_keys(rcfg)
+                rcfg_norm.pop("model_lock", None)
+                if model_lock_active:
+                    rcfg_norm = _strip_locked_model_overrides(rcfg_norm)
+                nxt = _deep_merge(cfg, rcfg_norm)
                 _apply_layer_diff(cfg, nxt, f"repo:.ops/{fname}", overrides)
                 cfg = nxt
 
@@ -1868,6 +1930,7 @@ def _summarize_config(overrides: list[dict[str, Any]], cfg: dict[str, Any]) -> d
         "l2_model": str(models.get("l2", "")),
         "l3_model": str(models.get("l3", "")),
         "layers": ",".join(layer_prefixes) if layer_prefixes else "defaults",
+        "model_lock_active": _is_model_lock_active(cfg),
         "overrides_count": len(overrides),
         "worker_model": str(models.get("worker", "")),
     }

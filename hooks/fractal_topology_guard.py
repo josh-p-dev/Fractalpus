@@ -3122,6 +3122,131 @@ def _deny_response(reason: str, harness: str) -> dict[str, Any]:
     }
 
 
+_SAFE_TEARDOWN_SEGMENT_RE = re.compile(
+    r"^\s*(?:vastai\s+(?:stop|show)\b|scp\b)",
+    re.IGNORECASE,
+)
+_SAFE_TEARDOWN_FORBIDDEN_RE = re.compile(r"(?:>>?|\$\(|`)")
+
+
+def _is_safe_teardown_cmd(cmd_text: str) -> bool:
+    """Return True iff every non-empty shell segment is an authorized safe-teardown command.
+
+    Allowed safe-teardown commands: ``vastai stop ...``, ``vastai show ...``, ``scp ...``.
+    Rejects chained destructive/non-teardown commands, redirections, and command substitutions.
+    """
+    if not cmd_text or not cmd_text.strip():
+        return False
+    if _SAFE_TEARDOWN_FORBIDDEN_RE.search(cmd_text):
+        return False
+    segments = [seg.strip() for seg in _CMD_SEGMENT_SPLIT_RE.split(cmd_text) if seg.strip()]
+    if not segments:
+        return False
+    return all(_SAFE_TEARDOWN_SEGMENT_RE.match(seg) for seg in segments)
+
+
+def _find_active_ops_leases(ws_root: Path | None) -> tuple[list[dict[str, Any]], str]:
+    """Return ``(active_leases, error_msg)`` under ``<ws_root>/.ops/leases/*.json``."""
+    if ws_root is None:
+        return [], ""
+    try:
+        ops_lease = _load_script_module("ops_lease")
+        return list(ops_lease.find_active_leases(ws_root)), ""
+    except Exception as exc:
+        return [], f"{type(exc).__name__}: {exc}"
+
+
+def _lease_entitled_for_teardown(
+    lease: dict[str, Any],
+    *,
+    caller_cid: str,
+    cmd_text: str,
+) -> bool:
+    """Require explicit shell lease entitlement and owner/target matching for teardown."""
+    if lease.get("lease_shell") is not True:
+        return False
+    owner_cid = str(lease.get("owner_cid") or "").strip()
+    if owner_cid and caller_cid and owner_cid != caller_cid:
+        # Allow if target_box explicitly matches the command target.
+        target_box = str(lease.get("target_box") or "").strip()
+        target_id = target_box.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+        if not target_id or target_id.lower() == "local" or target_id not in cmd_text:
+            return False
+    return True
+
+
+def _record_lease_escalation(
+    ws_root: Path | None,
+    payload: dict[str, Any],
+    *,
+    level: str,
+    reason: str,
+    active_leases: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, str]:
+    """Append a structured parent auto-escalation event; returns ``(event, error_msg)``."""
+    if ws_root is None or not active_leases:
+        return None, ""
+    cid = str(
+        payload.get("conversationId")
+        or payload.get("session_id")
+        or payload.get("sessionId")
+        or ""
+    ).strip()
+    event: dict[str, Any] = {
+        "event": "lease_hard_block_escalation",
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "conversation_id": cid,
+        "level": level,
+        "reason": reason,
+        "active_lease_ids": [str(item.get("lease_id") or "") for item in active_leases],
+        "target_boxes": [str(item.get("target_box") or "") for item in active_leases],
+        "owner_cids": [str(item.get("owner_cid") or "") for item in active_leases],
+    }
+    esc_path = ws_root / ".ops" / "leases" / "escalations.jsonl"
+    try:
+        esc_path.parent.mkdir(parents=True, exist_ok=True)
+        with esc_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event) + "\n")
+    except OSError as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    return event, ""
+
+
+def _deny_with_lease_escalation(
+    reason: str,
+    harness: str,
+    *,
+    ws_root: Path | None,
+    payload: dict[str, Any],
+    level: str,
+    active_leases: list[dict[str, Any]],
+    lease_error: str = "",
+) -> dict[str, Any]:
+    """Return a deny response, truthfully reporting lease discovery or escalation status."""
+    if lease_error:
+        reason = f"{reason}\n[LEASE DISCOVERY ERROR] Failed to inspect active leases: {lease_error}"
+    if active_leases:
+        event, esc_err = _record_lease_escalation(
+            ws_root,
+            payload,
+            level=level,
+            reason=reason,
+            active_leases=active_leases,
+        )
+        ids = ", ".join(str(item.get("lease_id") or "?") for item in active_leases)
+        if event is not None:
+            reason = (
+                f"{reason}\n[LEASE AUTO-ESCALATION] Active lease(s) detected ({ids}); "
+                "parent escalation recorded in .ops/leases/escalations.jsonl."
+            )
+        else:
+            reason = (
+                f"{reason}\n[LEASE AUTO-ESCALATION FAILED] Active lease(s) detected ({ids}); "
+                f"failed to persist escalation to .ops/leases/escalations.jsonl: {esc_err}"
+            )
+    return _deny_response(reason, harness)
+
+
 def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Route `PreToolUse` and `PreInvocation` hook payloads."""
     ws_root = _resolve_workspace_root(payload)
@@ -3139,8 +3264,24 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     l2_mode = str(topo.get("l2_enforce_mode", "nudge")).lower()
 
     if tool_name is not None:
+        active_leases, lease_error = _find_active_ops_leases(ws_root)
+        caller_cid = str(
+            payload.get("conversationId")
+            or payload.get("session_id")
+            or payload.get("sessionId")
+            or ""
+        ).strip()
         if _is_command_tool(tool_name):
             cmd_text = _extract_command_text(args)
+            if active_leases and _is_safe_teardown_cmd(cmd_text):
+                # Re-read right before authorization to guard against concurrent revocation/expiry.
+                fresh_leases, fresh_err = _find_active_ops_leases(ws_root)
+                active_leases, lease_error = fresh_leases, fresh_err
+                if not fresh_err and any(
+                    _lease_entitled_for_teardown(lease, caller_cid=caller_cid, cmd_text=cmd_text)
+                    for lease in fresh_leases
+                ):
+                    return _allow_response(harness)
             tier_block = _detect_illegal_tier_launch(
                 level,
                 cmd_text,
@@ -3148,7 +3289,14 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             )
             if tier_block is not None:
                 _tier_code, tier_reason = tier_block
-                return _deny_response(tier_reason, harness)
+                return _deny_with_lease_escalation(
+                    tier_reason,
+                    harness,
+                    ws_root=ws_root,
+                    payload=payload,
+                    level=level,
+                    active_leases=active_leases,
+                )
 
             allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
             allowed_dirs = _resolve_allowed_coordinator_dirs(payload, ws_root)
@@ -3166,9 +3314,13 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     allowed_dirs=allowed_dirs,
                 )
                 if bad_write is not None:
-                    return _deny_response(
+                    return _deny_with_lease_escalation(
                         build_guard_message(level, "direct_edit", bad_write, topo),
                         harness,
+                        ws_root=ws_root,
+                        payload=payload,
+                        level=level,
+                        active_leases=active_leases,
                     )
 
             anti_serial_msg = ""
@@ -3250,7 +3402,14 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
                     _, (unbranched_deny, anti_serial_msg) = _modify_l2_state(payload, _update_cmd_state)
                 if unbranched_deny is not None:
-                    return _deny_response(unbranched_deny, harness)
+                    return _deny_with_lease_escalation(
+                        unbranched_deny,
+                        harness,
+                        ws_root=ws_root,
+                        payload=payload,
+                        level=level,
+                        active_leases=active_leases,
+                    )
 
             if level == "L0":
                 sid = str(
@@ -3267,7 +3426,14 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 )
                 ops_dec = l0_ops_guard_decision(cmd_text, session_id=sid, state_path=ops_state_path)
                 if ops_dec["block"]:
-                    return _deny_response(ops_dec["message"], harness)
+                    return _deny_with_lease_escalation(
+                        ops_dec["message"],
+                        harness,
+                        ws_root=ws_root,
+                        payload=payload,
+                        level=level,
+                        active_leases=active_leases,
+                    )
                 if ops_dec["message"]:
                     return {
                         "injectSteps": [{"systemMessage": {"systemMessage": ops_dec["message"]}}],
@@ -3288,7 +3454,14 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 )
                 l1_dec = l1_execution_guard_decision(cmd_text, session_id=sid, state_path=l1_state_path)
                 if l1_dec["block"]:
-                    return _deny_response(l1_dec["message"], harness)
+                    return _deny_with_lease_escalation(
+                        l1_dec["message"],
+                        harness,
+                        ws_root=ws_root,
+                        payload=payload,
+                        level=level,
+                        active_leases=active_leases,
+                    )
                 if l1_dec["message"]:
                     return {
                         "injectSteps": [{"systemMessage": {"systemMessage": l1_dec["message"]}}],
@@ -3309,12 +3482,17 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 if sub_type and (sub_type == "self" or sub_type not in _ALLOWED_COORDINATOR_SUBAGENT_TYPES):
                     next_lvl = _target_level_for(level, topo)
                     allowlist_str = ", ".join(sorted(_ALLOWED_COORDINATOR_SUBAGENT_TYPES))
-                    return _deny_response(
+                    return _deny_with_lease_escalation(
                         f"[FRACTAL-TOPOLOGY GUARD] HARD BLOCK: {level} must not call "
                         f'`invoke_subagent(TypeName="{sub_type}")`. '
                         f"Allowed coordinator subagent types: {allowlist_str}. "
                         f"Delegate implementation via `fractalpus bus launch-one --level {next_lvl} ...`.",
                         harness,
+                        ws_root=ws_root,
+                        payload=payload,
+                        level=level,
+                        active_leases=active_leases,
+                        lease_error=lease_error,
                     )
 
         is_direct_edit = tool_name.strip().lower() in _DIRECT_EDIT_TOOLS_LOWER
@@ -3323,7 +3501,15 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             if extracted_targets:
                 lock_deny = _check_contract_lock(extracted_targets, payload, ws_root)
                 if lock_deny is not None:
-                    return _deny_response(lock_deny, harness)
+                    return _deny_with_lease_escalation(
+                        lock_deny,
+                        harness,
+                        ws_root=ws_root,
+                        payload=payload,
+                        level=level,
+                        active_leases=active_leases,
+                        lease_error=lease_error,
+                    )
         else:
             extracted_targets = []
 
@@ -3337,7 +3523,15 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     f"{tool_name} (missing target path)",
                     topo,
                 )
-                return _deny_response(msg, harness)
+                return _deny_with_lease_escalation(
+                    msg,
+                    harness,
+                    ws_root=ws_root,
+                    payload=payload,
+                    level=level,
+                    active_leases=active_leases,
+                    lease_error=lease_error,
+                )
 
             if level == "L1":
                 l1_is_sniper, l1_sniper_files = _resolve_sniper_context(payload, ws_root)

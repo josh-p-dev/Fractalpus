@@ -131,6 +131,27 @@ def is_lease_valid(lease: dict, now: datetime | None = None) -> bool:
     return current < _parse_iso(expires_raw)
 
 
+def find_active_leases(
+    repo_root: Path | str = ".",
+    now: datetime | None = None,
+) -> list[dict]:
+    """Return all active, non-expired lease records under ``<repo_root>/.ops/leases``."""
+    leases_dir = Path(repo_root) / ".ops" / "leases"
+    if not leases_dir.is_dir():
+        return []
+    current = (now or _utc_now()).astimezone(timezone.utc)
+    active: list[dict] = []
+    for path in sorted(leases_dir.glob("*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8-sig"))
+            valid = is_lease_valid(record, now=current)
+        except Exception:
+            continue
+        if valid:
+            active.append(record)
+    return active
+
+
 def revoke_lease(
     lease_id: str,
     repo_root: Path | str = ".",

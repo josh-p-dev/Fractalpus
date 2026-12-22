@@ -33,6 +33,7 @@ def test_core_diff_pass1_escalates_effort(files: list[str], expected_min_effort:
     result = jev_gates.resolve_proportional_sniper_effort(
         files=files,
         pass_index=1,
+        active_gear="cruise",
         ledger_path=None,
         live=False,
     )

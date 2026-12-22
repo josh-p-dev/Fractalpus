@@ -20,7 +20,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -957,7 +956,11 @@ def _has_local_astra_pass1_receipt(ws_root: Path) -> bool:
             for p in base.iterdir():
                 name = p.name.lower()
                 if p.is_file() and (
-                    (name.startswith("astra_pass1") and name.endswith(".json"))
+                    (
+                        name.startswith("astra_pass1")
+                        and name.endswith(".json")
+                        and name != "astra_pass1_status.json"
+                    )
                     or name == "sniper_audit.meta.json"
                 ):
                     return True
@@ -983,33 +986,50 @@ def _has_local_astra_pass1_receipt(ws_root: Path) -> bool:
     return False
 
 
-def build_astra_pass1_banner(ws_root: Path) -> str:
-    """Return a concise non-blocking 1-line Astra Pass-1 reminder if needed, else ''."""
+def _read_current_git_branch(ws_root: Path) -> str:
+    """Read current branch name from `.git/HEAD` using pure Python (zero subprocess)."""
+    git_dir = _resolve_git_dir(ws_root)
+    if git_dir is None:
+        return ""
+    head_path = git_dir / "HEAD"
     try:
-        br_proc = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=str(ws_root),
-            capture_output=True,
-            text=True,
-            timeout=_ASTRA_TIMEOUT_SEC,
-            check=False,
-        )
-        if br_proc.returncode != 0:
+        raw = head_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if raw.startswith("ref: refs/heads/"):
+        return raw[len("ref: refs/heads/") :].strip()
+    return ""
+
+
+def _read_cached_changed_files(ws_root: Path) -> list[str]:
+    """Read cached changed files from `.ops/DONE.json` or `.ops/astra_pass1_status.json` (pure Python)."""
+    for rel in ("DONE.json", "astra_pass1_status.json"):
+        p = ws_root / ".ops" / rel
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(data, dict):
+            continue
+        raw = data.get("files_changed")
+        if not isinstance(raw, list):
+            raw = data.get("changed_files")
+        if isinstance(raw, list):
+            files = [str(f).strip() for f in raw if isinstance(f, str) and f.strip()]
+            if files:
+                return files
+    return []
+
+
+def build_astra_pass1_banner(ws_root: Path) -> str:
+    """Return a concise non-blocking 1-line Astra Pass-1 reminder if needed, else '' (zero subprocess)."""
+    try:
+        branch = _read_current_git_branch(ws_root)
+        if not branch or branch in ("main", "master"):
             return ""
-        branch = br_proc.stdout.strip()
-        if not branch or branch in ("main", "master", "HEAD"):
-            return ""
-        diff_proc = subprocess.run(
-            ["git", "diff", "--name-only", "main...HEAD"],
-            cwd=str(ws_root),
-            capture_output=True,
-            text=True,
-            timeout=_ASTRA_TIMEOUT_SEC,
-            check=False,
-        )
-        if diff_proc.returncode != 0:
-            return ""
-        changed = [line.strip() for line in diff_proc.stdout.splitlines() if line.strip()]
+        changed = _read_cached_changed_files(ws_root)
         if not changed:
             return ""
         non_docs = [p for p in changed if not _is_docs_only_path(p)]

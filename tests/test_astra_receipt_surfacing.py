@@ -5,10 +5,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
-
-import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -28,16 +25,18 @@ session_start = _load_module("test_session_start_astra_mod", "hooks/session_star
 org_bus = _load_module("test_org_bus_astra_mod", "scripts/org_bus.py")
 
 
-def _fake_git_runner(branch: str, diff_files: list[str]):
-    def _run(cmd, **_kwargs):
-        if cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
-            return SimpleNamespace(returncode=0, stdout=f"{branch}\n", stderr="")
-        if cmd[:3] == ["git", "diff", "--name-only"]:
-            stdout = "\n".join(diff_files) + ("\n" if diff_files else "")
-            return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
-        return SimpleNamespace(returncode=1, stdout="", stderr="unexpected command")
-
-    return _run
+def _setup_fake_repo(root: Path, branch: str, changed_files: list[str] | None = None) -> Path:
+    git_dir = root / ".git"
+    git_dir.mkdir(parents=True, exist_ok=True)
+    (git_dir / "HEAD").write_text(f"ref: refs/heads/{branch}\n", encoding="utf-8")
+    ops_dir = root / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    if changed_files is not None:
+        (ops_dir / "astra_pass1_status.json").write_text(
+            json.dumps({"changed_files": changed_files}),
+            encoding="utf-8",
+        )
+    return ops_dir
 
 
 def _write_minimal_done(path: Path, extra: dict[str, Any]) -> None:
@@ -55,55 +54,29 @@ def _write_minimal_done(path: Path, extra: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def test_build_astra_pass1_banner_non_docs_without_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        session_start.subprocess,
-        "run",
-        _fake_git_runner("feat/astra-check", ["scripts/org_bus.py", "README.md"]),
-    )
+def test_build_astra_pass1_banner_non_docs_without_receipt(tmp_path: Path) -> None:
+    _setup_fake_repo(tmp_path, "feat/astra-check", ["scripts/org_bus.py", "README.md"])
     banner = session_start.build_astra_pass1_banner(tmp_path)
     assert "ASTRA PASS-1 REMINDER" in banner
     assert "max_astra_audits_per_pr=1" in banner
     assert "feat/astra-check" in banner
 
 
-def test_build_astra_pass1_banner_docs_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        session_start.subprocess,
-        "run",
-        _fake_git_runner("feat/docs-update", ["README.md", "docs/guide.md"]),
-    )
+def test_build_astra_pass1_banner_docs_only(tmp_path: Path) -> None:
+    _setup_fake_repo(tmp_path, "feat/docs-update", ["README.md", "docs/guide.md"])
     assert session_start.build_astra_pass1_banner(tmp_path) == ""
 
 
-def test_build_astra_pass1_banner_with_receipt_present(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    ops_dir = tmp_path / ".ops"
-    ops_dir.mkdir(parents=True, exist_ok=True)
+def test_build_astra_pass1_banner_with_receipt_present(tmp_path: Path) -> None:
+    ops_dir = _setup_fake_repo(tmp_path, "feat/astra-audited", ["scripts/org_bus.py"])
     (ops_dir / "astra_pass1_receipt.json").write_text(
         json.dumps({"verdict": "pass"}), encoding="utf-8"
     )
-    monkeypatch.setattr(
-        session_start.subprocess,
-        "run",
-        _fake_git_runner("feat/astra-audited", ["scripts/org_bus.py"]),
-    )
     assert session_start.build_astra_pass1_banner(tmp_path) == ""
 
 
-def test_build_astra_pass1_banner_on_main_branch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        session_start.subprocess,
-        "run",
-        _fake_git_runner("main", ["scripts/org_bus.py"]),
-    )
+def test_build_astra_pass1_banner_on_main_branch(tmp_path: Path) -> None:
+    _setup_fake_repo(tmp_path, "main", ["scripts/org_bus.py"])
     assert session_start.build_astra_pass1_banner(tmp_path) == ""
 
 
@@ -145,16 +118,8 @@ def test_validate_done_sentinel_docs_only_not_required(tmp_path: Path) -> None:
     assert not any("astra_pass1" in w for w in res["warnings"])
 
 
-def test_build_astra_pass1_banner_with_done_dict_and_sniper_meta(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        session_start.subprocess,
-        "run",
-        _fake_git_runner("feat/astra-dict", ["scripts/org_bus.py"]),
-    )
-    ops_dir = tmp_path / ".ops"
-    ops_dir.mkdir(parents=True, exist_ok=True)
+def test_build_astra_pass1_banner_with_done_dict_and_sniper_meta(tmp_path: Path) -> None:
+    ops_dir = _setup_fake_repo(tmp_path, "feat/astra-dict", ["scripts/org_bus.py"])
     done_path = ops_dir / "DONE.json"
     done_path.write_text(
         json.dumps(

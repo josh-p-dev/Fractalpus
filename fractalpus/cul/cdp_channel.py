@@ -554,10 +554,12 @@ class WebSocketCDPTransport:
         *,
         connect_timeout: float = 10.0,
         command_timeout: float = 10.0,
+        event_handler: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.ws_url = ws_url
         self._connect_timeout = connect_timeout
         self._command_timeout = command_timeout
+        self._event_handler = event_handler
         self._ws: Any = None
         self._send_lock = asyncio.Lock()
 
@@ -600,6 +602,13 @@ class WebSocketCDPTransport:
                     msg = json.loads(raw)
                     if isinstance(msg, dict) and msg.get("id") == target_id:
                         return msg
+                    if (
+                        isinstance(msg, dict)
+                        and "method" in msg
+                        and "id" not in msg
+                        and self._event_handler is not None
+                    ):
+                        self._event_handler(msg)
 
             return await asyncio.wait_for(_round_trip(), timeout=self._command_timeout)
 

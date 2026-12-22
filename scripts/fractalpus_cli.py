@@ -6569,6 +6569,31 @@ def cmd_cul_counterfactual(args: argparse.Namespace) -> int:
     return int(counterfactual_main(argv))
 
 
+def cmd_cul_ab_diff(args: argparse.Namespace) -> int:
+    try:
+        from fractalpus.cul.ab_diff_runner import main as ab_diff_main
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+    argv: list[str] = [
+        "--baseline-url",
+        str(args.baseline_url),
+        "--candidate-url",
+        str(args.candidate_url),
+    ]
+    if args.assertions_path:
+        argv.extend(["--assertions-path", str(args.assertions_path)])
+    if args.journey_path:
+        argv.extend(["--journey-path", str(args.journey_path)])
+    if args.output:
+        argv.extend(["--output", str(args.output)])
+    if not bool(args.headless):
+        argv.append("--no-headless")
+    if bool(getattr(args, "json", False)):
+        argv.append("--json")
+    return int(ab_diff_main(argv))
+
+
 def cmd_dogfood_run(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     repo_root = (
@@ -7720,6 +7745,62 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run Chromium off-screen instead of headless.",
     )
     p_cul_counterfactual.set_defaults(func=cmd_cul_counterfactual)
+
+    p_cul_ab_diff = cul_sub.add_parser(
+        "ab-diff",
+        help="Run a parallel 2-tab CDP A/B visual and behavioral diff.",
+    )
+    p_cul_ab_diff.add_argument(
+        "--baseline-url",
+        dest="baseline_url",
+        required=True,
+        help="Baseline URL for tab A.",
+    )
+    p_cul_ab_diff.add_argument(
+        "--candidate-url",
+        dest="candidate_url",
+        required=True,
+        help="Candidate URL for tab B.",
+    )
+    p_cul_ab_diff.add_argument(
+        "--assertions-path",
+        "--rubric-path",
+        dest="assertions_path",
+        default=None,
+        help="Optional blind CoS assertions JSON path (alias: --rubric-path).",
+    )
+    p_cul_ab_diff.add_argument(
+        "--journey-path",
+        dest="journey_path",
+        default=None,
+        help="Optional semantic journey JSON path.",
+    )
+    p_cul_ab_diff.add_argument(
+        "--output",
+        dest="output",
+        default=None,
+        help="Optional path to write the JSON receipt.",
+    )
+    p_cul_ab_diff.add_argument(
+        "--headless",
+        dest="headless",
+        action="store_true",
+        default=True,
+        help="Run Chromium headless (default: True).",
+    )
+    p_cul_ab_diff.add_argument(
+        "--no-headless",
+        dest="headless",
+        action="store_false",
+        help="Run Chromium off-screen instead of headless.",
+    )
+    p_cul_ab_diff.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit receipt JSON to stdout.",
+    )
+    p_cul_ab_diff.set_defaults(func=cmd_cul_ab_diff)
 
     p_cul_cockpit_qa = cul_sub.add_parser(
         "cockpit-qa",

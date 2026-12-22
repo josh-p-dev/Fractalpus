@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.12.0] - 2026-12-21
+
+Minor release shipping parallel side-by-side main-vs-PR CDP tab diff runner, 10-variant real-browser counterfactual harness, dry-run/gated harvester draft-actions, and 33 Astra scars wired into the generational RSI benchmark with strict rubric schema enforcement.
+
+### Added
+- **Parallel Side-by-Side CDP Tab AB-Diff Runner (`#1340`, `#1346`, `0f6332f`):** Added parallel side-by-side main-vs-PR real-browser CDP tab diff runner with 4 Astra Pass-1 P1 fixes.
+- **Harvester Dry-Run Draft-Actions & Gated `--apply` (`#1348`, `#1349`, `ea0c800`):** Added dry-run draft-actions JSON plan and gated `--apply` with 5 Astra Pass-1 P1 fixes.
+- **Generational RSI Benchmark 33 Astra Scars & Strict Rubric (`#1347`, `#1350`, `f19bd8b`):** Wired 33 Astra scars into generational benchmark and enforced strict rubric schema.
+- **10-Variant Real-Browser Counterfactual Harness (`#1331`, `#1345`, `6d6c7f2`):** Added 10-variant real-browser counterfactual harness and CLI.
+
+### Changed
+- **Version Bump:** Bumped package and plugin version from `2.11.1` to `2.12.0`.
+
 ## [2.11.1] - 2026-12-21
 
 Patch release wiring live CDP HTTP discovery in `cmd_cul_dispatch`, honest hidden-control/structural preview labeling, Pass-1 Astra core-code effort floor/receipt surfacing, and gated `bus-rotate` retirement safety.

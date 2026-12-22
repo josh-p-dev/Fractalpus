@@ -1269,6 +1269,7 @@ def _run_stage_modality_and_skill_compiler(repo_root: Path, ops_dir: Path, live_
         ]
 
     if ok:
+        r1_5_manifest_path = skills_dir / "public_hygiene_gate_r1_5.manifest.json"
         r1_5_result = run_skill_compiler_r1_5(
             workflow_name="public_hygiene_gate_r1_5",
             step_action="check_hygiene_presence",
@@ -1284,9 +1285,19 @@ def _run_stage_modality_and_skill_compiler(repo_root: Path, ops_dir: Path, live_
                 "fallback_to_system2": route_receipt_1.fallback_to_system2,
                 "latency_ms": route_receipt_1.latency_ms,
             },
+            manifest_out_path=r1_5_manifest_path,
             receipt_log_path=exec_receipts_path,
         )
+        r1_5_ok = bool(
+            r1_5_result["run_2_variable_extraction"]["extracted_params"]
+            and r1_5_result["run_3_held_out_operator"]["success"]
+            and r1_5_result["run_3_held_out_operator"]["execution_mode"] == "system1_compiled"
+            and r1_5_result["run_4_invalid_assumption_recovery"]["detected"]
+            and r1_5_result["run_4_invalid_assumption_recovery"]["recovered"]
+            and r1_5_result["run_5_cross_lane_reuse"]["cross_lane_hits"] >= 1
+        )
         r1_5_summary = {
+            "ok": r1_5_ok,
             "skill_id": r1_5_result["skill_id"],
             "manifest_sha256": r1_5_result["manifest_sha256"],
             "extracted_params": r1_5_result["run_2_variable_extraction"]["extracted_params"],
@@ -1299,14 +1310,23 @@ def _run_stage_modality_and_skill_compiler(repo_root: Path, ops_dir: Path, live_
                 and r1_5_result["run_4_invalid_assumption_recovery"]["recovered"]
             ),
             "cross_lane_hits": r1_5_result["run_5_cross_lane_reuse"]["cross_lane_hits"],
+            "baseline_reasoning_calls": r1_5_result["run_5_cross_lane_reuse"]["baseline_reasoning_calls"],
+            "compiled_reasoning_calls": r1_5_result["run_5_cross_lane_reuse"]["compiled_reasoning_calls"],
             "reasoning_calls_eliminated": r1_5_result["run_5_cross_lane_reuse"]["reasoning_calls_eliminated"],
         }
+        if not r1_5_ok:
+            ok = False
+            stage_evidence_class = "degraded"
+            stage_live_verified = False
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
     else:
         r1_5_summary = {
+            "ok": False,
             "skipped": True,
             "reason": "stage_not_ok",
             "reasoning_calls_eliminated": 0,
         }
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     return EngineStageReceipt(
         engine_id="modality_router_skill_compiler",

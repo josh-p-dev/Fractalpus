@@ -22,3 +22,7 @@ python scripts/anti_theater_guard.py [--repo-root .] [--format json|text] [--str
 
 - Exits `0` when clean or when `--strict` is not set.
 - Exits `1` when findings are detected and `--strict` is set.
+
+## CI Integration
+
+`scripts/anti_theater_guard.py --repo-root . --format text --strict` (with `PYTHONPATH=""`) runs in the `Fast gate` job of `.github/workflows/ci.yml` on every pull request and push to `main`.

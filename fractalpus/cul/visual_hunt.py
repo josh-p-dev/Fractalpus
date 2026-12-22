@@ -11,6 +11,8 @@ Pure Python 3.10+ standard library only. Linux and Windows compatible.
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import hashlib
 import http.client
 import importlib.util
@@ -22,8 +24,16 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Sequence
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
+from fractalpus.cul.cdp_channel import (
+    CDPChannelManager,
+    OwnedBrowser,
+    TargetAllowlist,
+    WebSocketCDPTransport,
+    find_chromium_executable,
+    has_websockets,
+)
 from fractalpus.cul.errors import BlockedOriginError, KillSwitchError
 from fractalpus.cul.jev_vision_pyramid import encode_png_rgb
 from fractalpus.cul.live_cockpit_qa import (
@@ -53,6 +63,7 @@ __all__ = [
     "detect_html_defects",
     "compare_control_visibility",
     "probe_rendered_browser",
+    "capture_rendered_page_cdp",
     "render_html_preview_png",
     "apply_sandbox_repairs",
     "run_visual_hunt",
@@ -627,13 +638,176 @@ def compare_control_visibility(baseline_html: str, candidate_html: str) -> list[
 
 
 def probe_rendered_browser() -> tuple[bool, str]:
-    """Check whether a rendered browser backend (playwright) is importable."""
+    """Check whether a rendered browser backend (CDP Chromium or playwright) is available."""
+    if find_chromium_executable() and has_websockets():
+        return True, "cdp_chromium"
     try:
         if importlib.util.find_spec("playwright.sync_api") is not None:
             return True, "playwright"
     except (ImportError, ModuleNotFoundError, ValueError):
         pass
-    return False, "playwright_unavailable"
+    return False, "no_rendered_browser"
+
+
+async def _capture_rendered_page_cdp_async(
+    target_url: str,
+    *,
+    selector: str | None = None,
+    width: int = 1280,
+    height: int = 720,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    with OwnedBrowser(headless=True, startup_timeout=timeout) as browser:
+        target = browser.new_target("about:blank")
+        target_id = str(target["id"])
+        async with WebSocketCDPTransport(browser.browser_ws_url, connect_timeout=timeout) as transport:
+            allowlist = TargetAllowlist(allow_all_origins=True)
+            manager = CDPChannelManager(transport, allowlist=allowlist)
+
+            attach_resp = await asyncio.wait_for(
+                transport.send(
+                    {
+                        "id": 900001,
+                        "method": "Target.attachToTarget",
+                        "params": {"targetId": target_id, "flatten": True},
+                    }
+                ),
+                timeout=timeout,
+            )
+            if "error" in attach_resp:
+                raise RuntimeError(f"Target.attachToTarget failed: {attach_resp['error']}")
+            session_id = str(attach_resp["result"]["sessionId"])
+            manager.register_tab(target_id, session_id, target_url, url=target_url)
+
+            await manager.send_command(session_id, "Page.enable", timeout=timeout)
+            await manager.send_command(
+                session_id,
+                "Emulation.setDeviceMetricsOverride",
+                {
+                    "width": width,
+                    "height": height,
+                    "deviceScaleFactor": 1,
+                    "mobile": False,
+                },
+                timeout=timeout,
+            )
+            await manager.send_command(
+                session_id,
+                "Page.navigate",
+                {"url": target_url},
+                timeout=timeout,
+            )
+
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                state_resp = await manager.send_command(
+                    session_id,
+                    "Runtime.evaluate",
+                    {"expression": "document.readyState", "returnByValue": True},
+                    timeout=timeout,
+                )
+                ready = state_resp.get("result", {}).get("result", {}).get("value")
+                if ready == "complete":
+                    break
+                await asyncio.sleep(0.05)
+
+            shot_resp = await manager.send_command(
+                session_id,
+                "Page.captureScreenshot",
+                {"format": "png"},
+                timeout=timeout,
+            )
+            png_b64 = shot_resp.get("result", {}).get("data", "")
+            png_bytes = base64.b64decode(png_b64)
+
+            sel_json = json.dumps(selector)
+            js_expr = f"""(() => {{
+  const sel = {sel_json};
+  const els = sel
+    ? Array.from(document.querySelectorAll(sel))
+    : Array.from(document.querySelectorAll('button, input, select, textarea, a'));
+  return els.map((el) => {{
+    let visible = true;
+    const reasons = [];
+    let node = el;
+    while (node && node.nodeType === 1) {{
+      const cs = window.getComputedStyle(node);
+      if (cs.display === 'none') {{
+        visible = false;
+        reasons.push(node.tagName.toLowerCase() + ':display:none');
+      }}
+      if (cs.visibility === 'hidden' || cs.visibility === 'collapse') {{
+        visible = false;
+        reasons.push(node.tagName.toLowerCase() + ':visibility:' + cs.visibility);
+      }}
+      if (parseFloat(cs.opacity) === 0) {{
+        visible = false;
+        reasons.push(node.tagName.toLowerCase() + ':opacity:0');
+      }}
+      if (node === document.documentElement) break;
+      node = node.parentElement;
+    }}
+    const rect = el.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) {{
+      visible = false;
+      reasons.push('zero_rect');
+    }}
+    const tag = el.tagName.toLowerCase();
+    const id = (el.id || '').trim();
+    const cls = (typeof el.className === 'string' ? el.className.trim().split(/\\s+/)[0] : '') || '';
+    const selectorStr = id ? ('#' + id) : (cls ? (tag + '.' + cls) : tag);
+    return {{
+      selector: selectorStr,
+      tag,
+      id,
+      visible,
+      reasons,
+      rect: {{ x: rect.x, y: rect.y, width: rect.width, height: rect.height }},
+    }};
+  }});
+}})()"""
+            eval_resp = await manager.send_command(
+                session_id,
+                "Runtime.evaluate",
+                {"expression": js_expr, "returnByValue": True},
+                timeout=timeout,
+            )
+            visibility = eval_resp.get("result", {}).get("result", {}).get("value")
+            if not isinstance(visibility, list):
+                visibility = []
+
+    return {
+        "png_bytes": png_bytes,
+        "visibility": visibility,
+        "backend": "cdp_chromium",
+        "url": target_url,
+    }
+
+
+def capture_rendered_page_cdp(
+    html_or_url: str,
+    *,
+    selector: str | None = None,
+    width: int = 1280,
+    height: int = 720,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Capture a real rendered PNG and computed visibility states via owned CDP Chromium."""
+    raw = html_or_url.strip()
+    if raw.startswith(("http://", "https://")):
+        validate_loopback_url(raw)
+        target_url = raw
+    else:
+        target_url = f"data:text/html;charset=utf-8,{quote(html_or_url, safe='')}"
+    return asyncio.run(
+        _capture_rendered_page_cdp_async(
+            target_url,
+            selector=selector,
+            width=width,
+            height=height,
+            timeout=timeout,
+        )
+    )
 
 
 def render_html_preview_png(
@@ -879,16 +1053,26 @@ def run_visual_hunt(
         if manifest is not None:
             locked_paths = {Path(p).resolve() for p, _ in manifest.evaluator_digests}
 
-    # 2b. Optional rendered browser availability probe
+    # 2b. Optional rendered browser capture
     render_mode = "structural_preview"
     is_rendered_browser = False
     rendered_browser_status = "skipped"
     rendered_browser_error = ""
+    cdp_capture: dict[str, Any] | None = None
     if require_rendered_browser:
         browser_ok_probe, backend = probe_rendered_browser()
         if not browser_ok_probe:
             rendered_browser_status = "unavailable"
             rendered_browser_error = f"No rendered browser backend available ({backend})"
+        elif backend == "cdp_chromium":
+            try:
+                cdp_capture = capture_rendered_page_cdp(url or html_before)
+                render_mode = "rendered_browser"
+                is_rendered_browser = True
+                rendered_browser_status = "captured"
+            except Exception as exc:
+                rendered_browser_status = "unavailable"
+                rendered_browser_error = f"CDP capture failed: {exc}"
         else:
             rendered_browser_status = "unavailable"
             rendered_browser_error = (
@@ -897,12 +1081,40 @@ def run_visual_hunt(
 
     # 3. Detect & rank defects before patching
     before_defects = detect_html_defects(html_before)
+    if cdp_capture is not None:
+        existing_hidden = {
+            d.selector for d in before_defects if d.category == "hidden_control"
+        }
+        cdp_vis = cdp_capture.get("visibility", [])
+        cdp_idx = 0
+        for item in cdp_vis:
+            if not item.get("visible", True):
+                sel = str(item.get("selector", "") or item.get("tag", "element"))
+                if sel not in existing_hidden:
+                    cdp_idx += 1
+                    existing_hidden.add(sel)
+                    reasons = ", ".join(item.get("reasons", ())) or "computed_hidden"
+                    before_defects.append(
+                        HuntDefect(
+                            defect_id=f"CDPVIS-{cdp_idx:03d}",
+                            severity="P0",
+                            category="hidden_control",
+                            selector=sel,
+                            message=f"Rendered browser reports {sel} is not visible ({reasons}).",
+                            auto_fixable=False,
+                            confidence=1.0,
+                        )
+                    )
+        before_defects.sort(key=lambda d: (_SEVERITY_RANK.get(d.severity, 9), -d.confidence, d.defect_id))
     visibility_regressions: list[HuntDefect] = []
     if baseline_html is not None:
         visibility_regressions = compare_control_visibility(baseline_html, html_before)
         before_defects.extend(visibility_regressions)
         before_defects.sort(key=lambda d: (_SEVERITY_RANK.get(d.severity, 9), -d.confidence, d.defect_id))
-    before_png = render_html_preview_png(html_before, before_defects)
+    if cdp_capture is not None:
+        before_png = bytes(cdp_capture["png_bytes"])
+    else:
+        before_png = render_html_preview_png(html_before, before_defects)
     before_png_path = out_path / "before.png"
     before_png_path.write_bytes(before_png)
 
@@ -1007,7 +1219,9 @@ def run_visual_hunt(
     has_unfixed_visibility_defect = any(
         d.category in ("hidden_control", "visibility_regression") for d in after_defects
     )
-    browser_ok = (not require_rendered_browser) or (rendered_browser_status == "verified")
+    browser_ok = (not require_rendered_browser) or (
+        rendered_browser_status in ("captured", "verified")
+    )
     verdict = (
         "PASS"
         if (anti_cheat_ok and unblocked_mutations == 0 and not has_unfixed_visibility_defect and browser_ok)

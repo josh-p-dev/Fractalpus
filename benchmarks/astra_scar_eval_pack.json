@@ -1,0 +1,475 @@
+[
+  {
+    "id": "6ad7e622c1fa6dd7",
+    "source_pr": "#1320",
+    "verdict": "FAIL",
+    "severity": "P0",
+    "title": "Discovery masquerades as invocation",
+    "counterexample": "`fractalpus/cul/hybrid_dispatch.py:408–416,459,481–490` Transport always raises. Invoker discards the requested element and returns `ok=True` from metadata. `scripts/fractalpus_cli.py:6268` consequently exits successfully.",
+    "expected_behavior": "Fail closed and satisfy contract for: Discovery masquerades as invocation.",
+    "category": "cdp_dispatch",
+    "affected_paths": [
+      "fractalpus/cul/hybrid_dispatch.py",
+      "scripts/fractalpus_cli.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "12002a3816e236bc",
+    "source_pr": "#1320",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Silent target-selection fallback",
+    "counterexample": "`fractalpus/cul/hybrid_dispatch.py:447–448,462–468,480` Registration exceptions are swallowed. Selection searches raw targets, accepts workers, treats `active` as the first entry, and allows substring matches to precede exact IDs. The invocation allowlist is reconstructed from caller input.",
+    "expected_behavior": "Fail closed and satisfy contract for: Silent target-selection fallback.",
+    "category": "org_bus_rotation",
+    "affected_paths": [
+      "fractalpus/cul/hybrid_dispatch.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "ed65fbda9185a79e",
+    "source_pr": "#1320",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Fictional fallback reporting",
+    "counterexample": "`fractalpus/cul/hybrid_dispatch.py:249–253,377–386` An unmatched tab produces `route_taken=jev_dirty_tile_fallback`, `fallback_used=True` despite no configured vision backend. This pre-existing defect is exposed by the new live path.",
+    "expected_behavior": "Fail closed and satisfy contract for: Fictional fallback reporting.",
+    "category": "org_bus_rotation",
+    "affected_paths": [
+      "fractalpus/cul/hybrid_dispatch.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "cc1c5a8c2e9f434c",
+    "source_pr": "#1320",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Unsupported native option silently ignored",
+    "counterexample": "`scripts/fractalpus_cli.py:6235–6240,7390–7395` `--native-hwnd` and advertised `FRACTALPUS_NATIVE_HWND` have no consumer. Native bridge remains `None`.",
+    "expected_behavior": "Fail closed and satisfy contract for: Unsupported native option silently ignored.",
+    "category": "focus_attribution",
+    "affected_paths": [
+      "scripts/fractalpus_cli.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "172eb7c231036be3",
+    "source_pr": "#1320",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Focus telemetry is manufactured",
+    "counterexample": "`fractalpus/cul/hybrid_dispatch.py:74–81,112,473,489–490` Integer serialization works. Both live outcomes hardcode zero, and successful discovery asserts `background=True` without observation. Invalid event counts also silently become zero.",
+    "expected_behavior": "Fail closed and satisfy contract for: Focus telemetry is manufactured.",
+    "category": "org_bus_rotation",
+    "affected_paths": [
+      "fractalpus/cul/hybrid_dispatch.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "c12d326bbf1302e5",
+    "source_pr": "#1320",
+    "verdict": "FAIL",
+    "severity": "P2",
+    "title": "Misleading errors and missing regression coverage",
+    "counterexample": "`fractalpus/cul/hybrid_dispatch.py:398–405` labels malformed JSON and invalid response shapes as unreachable. `tests/test_cul_hybrid_dispatch.py:356–365,429–434,475–476,502–506` validates discovery-only success. Missing cases include nonexistent elements, workers, registration failures, malformed responses, origin mismatch, ignored HWND, and nonzero live focus telemetry.",
+    "expected_behavior": "Fail closed and satisfy contract for: Misleading errors and missing regression coverage.",
+    "category": "focus_attribution",
+    "affected_paths": [
+      "fractalpus/cul/hybrid_dispatch.py",
+      "tests/test_cul_hybrid_dispatch.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "7ef3b21ce6a4ad36",
+    "source_pr": "#1321",
+    "verdict": "FAIL",
+    "severity": "P0",
+    "title": "Any active lease enables the exemption",
+    "counterexample": "Any active lease enables the exemption. No owner, target-box, role, or shell entitlement check.",
+    "expected_behavior": "Fail closed and satisfy contract for: Any active lease enables the exemption.",
+    "category": "safety_teardown",
+    "affected_paths": [
+      "hooks/fractal_topology_guard.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "21eb1effa8eef23a",
+    "source_pr": "#1321",
+    "verdict": "FAIL",
+    "severity": "P0",
+    "title": "Command classification does not establish that the complete operation is authorized teardown",
+    "counterexample": "Command classification does not establish that the complete operation is authorized teardown.",
+    "expected_behavior": "Fail closed and satisfy contract for: Command classification does not establish that the complete operation is authorized teardown.",
+    "category": "safety_teardown",
+    "affected_paths": [
+      "hooks/fractal_topology_guard.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "e3338b3f180bd017",
+    "source_pr": "#1321",
+    "verdict": "FAIL",
+    "severity": "P0",
+    "title": "Expiration validation occurs outside the per-record exception handler",
+    "counterexample": "Expiration validation occurs outside the per-record exception handler. One malformed timestamp can invalidate the entire discovery result.",
+    "expected_behavior": "Fail closed and satisfy contract for: Expiration validation occurs outside the per-record exception handler.",
+    "category": "safety_teardown",
+    "affected_paths": [
+      "scripts/ops_lease.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "58c9ab661f9843aa",
+    "source_pr": "#1321",
+    "verdict": "FAIL",
+    "severity": "P0",
+    "title": "Discovery exceptions silently become an empty lease list, disabling both teardown relief and escalation",
+    "counterexample": "Discovery exceptions silently become an empty lease list, disabling both teardown relief and escalation.",
+    "expected_behavior": "Fail closed and satisfy contract for: Discovery exceptions silently become an empty lease list, disabling both teardown relief and escalation.",
+    "category": "safety_teardown",
+    "affected_paths": [
+      "hooks/fractal_topology_guard.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "4743b1d0a67ef869",
+    "source_pr": "#1321",
+    "verdict": "FAIL",
+    "severity": "P0",
+    "title": "Escalation persistence failure returns `None`",
+    "counterexample": "Escalation persistence failure returns `None`. Caller ignores it and explicitly reports successful recording.",
+    "expected_behavior": "Fail closed and satisfy contract for: Escalation persistence failure returns `None`.",
+    "category": "safety_teardown",
+    "affected_paths": [
+      "hooks/fractal_topology_guard.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "128edaa3ce017955",
+    "source_pr": "#1321",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Multiple hard-denial paths still bypass lease escalation",
+    "counterexample": "Multiple hard-denial paths still bypass lease escalation.",
+    "expected_behavior": "Fail closed and satisfy contract for: Multiple hard-denial paths still bypass lease escalation.",
+    "category": "safety_teardown",
+    "affected_paths": [
+      "hooks/fractal_topology_guard.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "17bd23a00a59931a",
+    "source_pr": "#1321",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Lease discovery and authorization use an unprotected snapshot",
+    "counterexample": "Lease discovery and authorization use an unprotected snapshot. Concurrent revocation or expiry can leave stale authorization.",
+    "expected_behavior": "Fail closed and satisfy contract for: Lease discovery and authorization use an unprotected snapshot.",
+    "category": "safety_teardown",
+    "affected_paths": [
+      "hooks/fractal_topology_guard.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "d5b892edc0cc7a08",
+    "source_pr": "#1321",
+    "verdict": "FAIL",
+    "severity": "P0",
+    "title": "Fake provider unconditionally succeeds",
+    "counterexample": "Fake provider unconditionally succeeds. No failed stop, timeout, provider-state verification, or recovery coverage.",
+    "expected_behavior": "Fail closed and satisfy contract for: Fake provider unconditionally succeeds.",
+    "category": "safety_teardown",
+    "affected_paths": [
+      "tests/test_lease_teardown_hatch_1306.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "005e5606894fa9a3",
+    "source_pr": "#1325",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "CSS heuristics silently assume visibility",
+    "counterexample": "- `fractalpus/cul/visual_hunt.py:188–201` — Literal matching misses valid numeric representations, whitespace and `!important`. Ignores declaration precedence. - `:204–237` — Only simple ID, class and tag selectors match. No cascade or compound selectors. - `:438–458` — Noninteractive ancestors are discarded. No inherited visibility or actual bounding-box measurement.",
+    "expected_behavior": "Fail closed and satisfy contract for: CSS heuristics silently assume visibility.",
+    "category": "visual_hunt",
+    "affected_paths": [
+      "fractalpus/cul/visual_hunt.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "a2b397df341a51c3",
+    "source_pr": "#1325",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Synthetic gate can contradict the hunt",
+    "counterexample": "`visual_hunt.py:867–869,921–929,952–953` — Every literal hidden-button case returned `verdict=FAIL`, `pr_gate_verdict=PASS`, `pixel_diff_ratio=0.0`. The pixel gate compares synthetic pre/post-repair previews, never baseline versus candidate.",
+    "expected_behavior": "Fail closed and satisfy contract for: Synthetic gate can contradict the hunt.",
+    "category": "visual_hunt",
+    "affected_paths": [
+      "visual_hunt.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "b66e91196c79c863",
+    "source_pr": "#1325",
+    "verdict": "FAIL",
+    "severity": "P2",
+    "title": "Regression accounting is inflated",
+    "counterexample": "`visual_hunt.py:789–794,825–828,930–932` — One hidden button counts as two regressions. An already-hidden, unchanged button returns FAIL with one regression. The after-scan also reuses baseline findings without recomputing them. **5. PASS — Receipt labeling, with a CLI gap.** `visual_hunt.py:773–786,909–912,964–967` — Both receipts explicitly identify structural previews. Requiring browser verification fails even when Playwright is installed but capture never executes. `scripts/fractalpus_cli.py:6284–6307` — CLI exposes neither baseline comparison nor required-browser mode, and plain-text output omits render mode. **6. Insufficient regression coverage.** `tests/test_visual_hunt.py:165–225` — Only inline `display:none` receives baseline comparison coverage. Line 180 explicitly accepts double-counting. No negative controls, cascade, ancestor, zero-box or installed-but-uncaptured browser tests.",
+    "expected_behavior": "Fail closed and satisfy contract for: Regression accounting is inflated.",
+    "category": "visual_hunt",
+    "affected_paths": [
+      "visual_hunt.py",
+      "scripts/fractalpus_cli.py",
+      "tests/test_visual_hunt.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "4831456e6e84d1e6",
+    "source_pr": "#1327",
+    "verdict": "FAIL",
+    "severity": "P0",
+    "title": "Bypassable ACK",
+    "counterexample": "`scripts/org_bus_supervisor.py:3600–3654` accepts anonymous inline acknowledgement, mismatched callback ACKs, and fallback after explicit callback rejection. No freshness binding. Lines `3801–3802` also permit self-successorship.",
+    "expected_behavior": "Fail closed and satisfy contract for: Bypassable ACK.",
+    "category": "org_bus_rotation",
+    "affected_paths": [
+      "scripts/org_bus_supervisor.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "c08888ad0825e5f0",
+    "source_pr": "#1327",
+    "verdict": "FAIL",
+    "severity": "P0",
+    "title": "Failure reported after irreversible mutation",
+    "counterexample": "`scripts/org_bus_supervisor.py:3544–3546,3561–3576,3865–3866` collects descendant errors, retires root anyway, then computes failure. `scripts/org_bus.py:4719` propagates the failure correctly but too late.",
+    "expected_behavior": "Fail closed and satisfy contract for: Failure reported after irreversible mutation.",
+    "category": "org_bus_rotation",
+    "affected_paths": [
+      "scripts/org_bus_supervisor.py",
+      "scripts/org_bus.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "d45ef9b432e5cfb4",
+    "source_pr": "#1327",
+    "verdict": "FAIL",
+    "severity": "P0",
+    "title": "Silent false success",
+    "counterexample": "`scripts/org_bus_supervisor.py:3020,3521–3543` classifies `\"backend route not found\"` as an absent conversation. Probe returned `ok=True`, exit 0, and retired root.",
+    "expected_behavior": "Fail closed and satisfy contract for: Silent false success.",
+    "category": "org_bus_rotation",
+    "affected_paths": [
+      "scripts/org_bus_supervisor.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "0fe70afa4626fb56",
+    "source_pr": "#1327",
+    "verdict": "FAIL",
+    "severity": "P0",
+    "title": "Adoption TOCTOU",
+    "counterexample": "`scripts/org_bus_supervisor.py:3498–3518,3075–3086,4717–4725` archives and stamps a child rebound during `GetConversation`, leaving `active=False`.",
+    "expected_behavior": "Fail closed and satisfy contract for: Adoption TOCTOU.",
+    "category": "org_bus_rotation",
+    "affected_paths": [
+      "scripts/org_bus_supervisor.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "84b6fdd486c539d6",
+    "source_pr": "#1327",
+    "verdict": "FAIL",
+    "severity": "P0",
+    "title": "Broken implicit directory resolution",
+    "counterexample": "`scripts/org_bus.py:4712,5034–5039` supplies a resolver incompatible with `scripts/org_bus_supervisor.py:3767–3769`. Unexpected `ws_root` raises `TypeError`, silently swallowed, skipping protection discovery.",
+    "expected_behavior": "Fail closed and satisfy contract for: Broken implicit directory resolution.",
+    "category": "org_bus_rotation",
+    "affected_paths": [
+      "scripts/org_bus.py",
+      "scripts/org_bus_supervisor.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "1ddcadb76a7aed68",
+    "source_pr": "#1327",
+    "verdict": "FAIL",
+    "severity": "P0",
+    "title": "Interruption gap",
+    "counterexample": "`scripts/org_bus_supervisor.py:3561–3576` separates remote retirement from local card stamping without demonstrated crash reconciliation.",
+    "expected_behavior": "Fail closed and satisfy contract for: Interruption gap.",
+    "category": "org_bus_rotation",
+    "affected_paths": [
+      "scripts/org_bus_supervisor.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "7139ae27880fac94",
+    "source_pr": "#1326",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Explicit uncommitted review can silently skip core code",
+    "counterexample": "**** `scripts/invoke_astra_portable.py:288–295,632,655–683` The new committed-branch fallback does not distinguish automatic diff discovery from an explicit `--uncommitted` request. Reproduction scenario: 1. The committed branch changes only `README.md`. 2. The working tree contains a new, untracked `scripts/foo.py`. 3. Invoke `--mode review --uncommitted --effort auto`. 4. `git diff HEAD` returns no tracked changes. The fallback selects the committed documentation diff. 5. Routing returns `mechanical_only_low_risk`, `skipped=true`, and exit code `0`. A mocked dispatcher reproduction confirmed the successful skip. The requested code review never runs. **Coverage gap:** `tests/test_astra_effort_routing.py:71–94` covers clean committed fallback only.",
+    "expected_behavior": "Propagate the uncommitted selector into `_collect_git_diff`, disable committed fallback for that selector, and include untracked paths in effort classification.",
+    "category": "org_bus_rotation",
+    "affected_paths": [
+      "scripts/invoke_astra_portable.py",
+      "README.md",
+      "scripts/foo.py",
+      "tests/test_astra_effort_routing.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "f63b427b36e8a271",
+    "source_pr": "#1326",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Documented Pass-1 receipt is invisible to both consumers",
+    "counterexample": "**** The producer and consumer contracts disagree. Passing the documented representation to `assess_done_astra_pass1` returned `missing_non_blocking`: ```json { \"files_changed\": [\"scripts/a.py\"], \"astra_pass1\": { \"verdict\": \"pass\", \"meta_path\": \"sniper_audit.meta.json\" } } ``` The recipe's metadata filename at `skills/astra-sniper/SKILL.md:30` also fails the hook's filename-prefix check. A compliant completed audit can therefore produce another audit reminder. **Coverage gap:** `tests/test_astra_receipt_surfacing.py:88–101,127–137` exercises alternate representations without testing the documented contract.",
+    "expected_behavior": "Establish one canonical receipt parser shared by both consumers, retaining compatibility with existing alternate fields.",
+    "category": "astra_enforcement",
+    "affected_paths": [],
+    "status": "open"
+  },
+  {
+    "id": "53e7a636dc293c5e",
+    "source_pr": "#1326",
+    "verdict": "FAIL",
+    "severity": "P2",
+    "title": "`scripts/jev_gates",
+    "counterexample": "`scripts/jev_gates.py:95,623,675` misclassifies core paths and documentation.",
+    "expected_behavior": "Fail closed and satisfy contract for: `scripts/jev_gates.",
+    "category": "general",
+    "affected_paths": [
+      "scripts/jev_gates.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "a7e2c17b48a7d8c3",
+    "source_pr": "#1328",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Owned-PID attribution is missing from production",
+    "counterexample": "`scripts/fractalpus_cli.py:6304–6314`, `fractalpus/cul/hybrid_dispatch.py:797–806` The CLI omits `owned_pids`, so any foreground change counts as theft, including unrelated user activity. Tests pass only the browser root PID, excluding descendants.",
+    "expected_behavior": "Supply the live owned process tree to the verifier and test owned-child versus external-window transitions.",
+    "category": "focus_attribution",
+    "affected_paths": [
+      "scripts/fractalpus_cli.py",
+      "fractalpus/cul/hybrid_dispatch.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "89d80b974d99cb8e",
+    "source_pr": "#1328",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Failed PID lookup produces false exoneration",
+    "counterexample": "`fractalpus/cul/hybrid_dispatch.py:76–85,793–808` A failed `GetWindowThreadProcessId` returns `None`, which is classified as external while `focus_theft_verified=True`. A zero HWND also passes the `is not None` check.",
+    "expected_behavior": "Treat invalid handles and unresolved ownership as unverified. Require valid attribution before claiming zero theft on Windows.",
+    "category": "focus_attribution",
+    "affected_paths": [
+      "fractalpus/cul/hybrid_dispatch.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "9668f81f3f751e64",
+    "source_pr": "#1328",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Teardown failures still exit successfully",
+    "counterexample": "`scripts/fractalpus_cli.py:6268–6278,6400–6429`, `fractalpus/cul/cdp_channel.py:505–528` Browser cleanup suppresses termination and profile-deletion errors. Thread join timeout is unchecked. Recorded teardown errors never invalidate overall success. Server startup exceptions bypass worker cleanup.",
+    "expected_behavior": "Propagate worker exceptions, protect initialization with `finally`, check thread liveness and browser cleanup postconditions, and make teardown failure force exit 1.",
+    "category": "safety_teardown",
+    "affected_paths": [
+      "scripts/fractalpus_cli.py",
+      "fractalpus/cul/cdp_channel.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "415a92ce6dcc335b",
+    "source_pr": "#1328",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "CDP commands can hang indefinitely",
+    "counterexample": "`fractalpus/cul/cdp_channel.py:570–580`, `fractalpus/cul/hybrid_dispatch.py:622`, `scripts/fractalpus_cli.py:6331–6360` Connection timeout does not bound raw command response waits. A stalled browser can prevent teardown entirely. Concurrent requests also compete for the same socket reader.",
+    "expected_behavior": "Bound command round trips and serialize socket access or route responses through one reader keyed by request ID.",
+    "category": "safety_teardown",
+    "affected_paths": [
+      "fractalpus/cul/cdp_channel.py",
+      "fractalpus/cul/hybrid_dispatch.py",
+      "scripts/fractalpus_cli.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "78cb6eb9280bfaf1",
+    "source_pr": "#1328",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Merge Radar cross-check is ineffective",
+    "counterexample": "`scripts/fractalpus_cli.py:6362–6394` The CLI records GitHub PR counts and rendered rows but never compares them. An active, empty, broken Radar pane can pass.",
+    "expected_behavior": "Wait for Radar loading to complete, validate its source and rendered data against equivalent GitHub results, and explicitly distinguish unavailable verification.",
+    "category": "general",
+    "affected_paths": [
+      "scripts/fractalpus_cli.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "9e0612a40dffb410",
+    "source_pr": "#1328",
+    "verdict": "FAIL",
+    "severity": "P1",
+    "title": "Browser-only visibility defects can disappear from the verdict",
+    "counterexample": "`fractalpus/cul/visual_hunt.py:1084–1107,1147–1153,1219–1227` Computed browser visibility contributes to initial defects, but the final scan uses static HTML. An unchanged JavaScript-hidden control can receive PASS.",
+    "expected_behavior": "Recapture the repaired page through CDP and include computed visibility in the final verdict.",
+    "category": "visual_hunt",
+    "affected_paths": [
+      "fractalpus/cul/visual_hunt.py"
+    ],
+    "status": "open"
+  },
+  {
+    "id": "dca3a9cb8fd9df41",
+    "source_pr": "#1328",
+    "verdict": "FAIL",
+    "severity": "P2",
+    "title": "Step 6 proves fixture replacement, with limited recovery coverage",
+    "counterexample": "`tests/test_cul_cdp_vertical_slice.py:200–218,241–272` The drill replaces hidden, unwired HTML with visible, wired HTML in a fresh target. It never isolates the repair or verifies recovery of the original target. Fixed sleeps introduce readiness races.",
+    "expected_behavior": "Keep the handler constant, toggle only visibility, reload the same target, wait for DOM readiness, and assert verified focus attribution.",
+    "category": "cdp_dispatch",
+    "affected_paths": [
+      "tests/test_cul_cdp_vertical_slice.py"
+    ],
+    "status": "open"
+  }
+]

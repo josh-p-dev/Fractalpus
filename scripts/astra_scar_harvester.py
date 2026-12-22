@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""Harvest Astra Pass-1 markdown receipts into a structured scar eval pack.
+
+Pure-stdlib CLI and library that parses numbered-list findings, markdown table
+rows, and heading-based findings under severity sections while skipping
+``NOT ASSESSED`` receipts cleanly.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+REQUIRED_KEYS = (
+    "id",
+    "source_pr",
+    "verdict",
+    "severity",
+    "title",
+    "counterexample",
+    "expected_behavior",
+    "category",
+    "affected_paths",
+    "status",
+)
+VALID_VERDICTS = {"FAIL", "PASS", "NOT ASSESSED"}
+VALID_SEVERITIES = {"P0", "P1", "P2"}
+VALID_STATUSES = {"open", "fixed", "verified"}
+SEVERITY_RANK = {"P0": 0, "P1": 1, "P2": 2}
+
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_WIN_USERS_RE = re.compile(r"^(?:/)?(?:Users|home)/[^/]+/", re.IGNORECASE)
+_REPO_MARKER_RE = re.compile(
+    r"(?:^|/)(?:fractalpus|scripts|hooks|tests|skills|benchmarks|docs|src)/.+",
+    re.IGNORECASE,
+)
+_LINE_SUFFIX_RE = re.compile(r":\d+(?:[–\-]\d+)?(?:,\d+(?:[–\-]\d+)?)*$")
+_BACKTICK_PATH_RE = re.compile(r"`([^`]+)`")
+_PR_IN_TEXT_RE = re.compile(r"\bPR\s*#(\d+)\b", re.IGNORECASE)
+_PR_IN_NAME_RE = re.compile(r"pr(\d+)", re.IGNORECASE)
+_HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+
+_NUMBERED_FINDING_RE = re.compile(
+    r"^\s*(?:\d+\.\s+\*\*(P[0-2])\s*[—\-–:]\s*(.+?)\*\*|"
+    r"\*\*\d+\.\s*(?:\[[^\]]+\]\s*)?(P[0-2])\s*[—\-–:]\s*(.+?)\*\*)",
+)
+_PLAIN_NUMBERED_RE = re.compile(r"^\s*\d+\.\s+\*\*(.+?)\*\*\s*(.*)$")
+_HEADING_SEVERITY_RE = re.compile(r"^#{2,3}\s+.*?\b(P[0-2])\b.*$", re.IGNORECASE)
+_SUBHEADING_FINDING_RE = re.compile(r"^###\s+(?:\d+\.\s*)?(.+?)\s*$")
+_TABLE_ROW_RE = re.compile(r"^\s*\|(.+)\|\s*$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|[\s:\-|]+\|\s*$")
+_FIX_LINE_RE = re.compile(r"^\s*\*\*Fix:\*\*\s*(.+)$", re.IGNORECASE)
+
+
+def _compute_id(source_pr: str, severity: str, title: str, counterexample: str) -> str:
+    payload = f"{source_pr}|{severity}|{title}|{counterexample}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def sanitize_path(raw: str) -> str:
+    """Normalize a raw path string into a repo-relative POSIX path.
+
+    Strips line/range suffixes, backticks, surrounding quotes, drive prefixes,
+    and user home prefixes. Returns an empty string if the input is unsafe or
+    does not look like a repo-relative file path.
+    """
+    if not raw:
+        return ""
+    value = raw.strip().strip("`'\"").strip()
+    if not value or " " in value or "://" in value:
+        return ""
+    value = _LINE_SUFFIX_RE.sub("", value)
+    value = value.replace("\\", "/")
+    while value.startswith("./"):
+        value = value[2:]
+    if _DRIVE_PREFIX_RE.match(value):
+        marker = _REPO_MARKER_RE.search(value)
+        if not marker:
+            return ""
+        value = marker.group(0).lstrip("/")
+    elif value.startswith("/"):
+        marker = _REPO_MARKER_RE.search(value)
+        if not marker:
+            return ""
+        value = marker.group(0).lstrip("/")
+    if _WIN_USERS_RE.match(value):
+        marker = _REPO_MARKER_RE.search(value)
+        if not marker:
+            return ""
+        value = marker.group(0).lstrip("/")
+    value = value.lstrip("/")
+    if not value or ".." in value.split("/"):
+        return ""
+    if value.startswith(":"):
+        return ""
+    if "/" not in value and not value.endswith((".py", ".md", ".json", ".yml", ".yaml", ".sh", ".toml")):
+        return ""
+    return value
+
+
+def _extract_paths(text: str) -> list[str]:
+    paths: list[str] = []
+    seen: set[str] = set()
+    for match in _BACKTICK_PATH_RE.findall(text):
+        cleaned = sanitize_path(match)
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            paths.append(cleaned)
+    return paths
+
+
+def _infer_category(title: str, counterexample: str, paths: list[str]) -> str:
+    blob = f"{title} {counterexample} {' '.join(paths)}".lower()
+    if any(k in blob for k in ("lease", "teardown", "escalation", "revocation", "entitlement")):
+        return "safety_teardown"
+    if any(k in blob for k in ("ack", "retirement", "successor", "toctou", "adoption", "supervisor")):
+        return "org_bus_rotation"
+    if any(k in blob for k in ("focus", "hwnd", "pid", "owned_pid")):
+        return "focus_attribution"
+    if any(k in blob for k in ("css", "opacity", "visibility", "display:none", "visual_hunt", "pixel")):
+        return "visual_hunt"
+    if any(k in blob for k in ("cdp", "discovery", "websocket", "fallback", "route_taken")):
+        return "cdp_dispatch"
+    if any(k in blob for k in ("uncommitted", "glob", "receipt", "pass-1", "pass1", "effort")):
+        return "astra_enforcement"
+    return "general"
+
+
+def _clean_text(text: str) -> str:
+    text = re.sub(r"\[(EXECUTED|SOURCE TRACE ONLY|LOCAL ARTIFACT)\]", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def _detect_verdict(text: str) -> str:
+    head = "\n".join(text.splitlines()[:10]).upper()
+    if "NOT ASSESSED" in head:
+        return "NOT ASSESSED"
+    if re.search(r"\bFAIL\b", head):
+        return "FAIL"
+    if re.search(r"\bPASS\b", head):
+        return "PASS"
+    return "NOT ASSESSED"
+
+
+def _detect_source_pr(path: Path, text: str) -> str:
+    name_match = _PR_IN_NAME_RE.search(path.stem)
+    if name_match:
+        return f"#{name_match.group(1)}"
+    text_match = _PR_IN_TEXT_RE.search(text)
+    if text_match:
+        return f"#{text_match.group(1)}"
+    return "#0"
+
+
+def _make_record(
+    source_pr: str,
+    verdict: str,
+    severity: str,
+    title: str,
+    counterexample: str,
+    expected_behavior: str,
+    affected_paths: list[str],
+    status: str = "open",
+) -> dict[str, Any]:
+    clean_title = _clean_text(title).rstrip(".")
+    clean_ce = _clean_text(counterexample)
+    clean_exp = _clean_text(expected_behavior)
+    clean_paths = []
+    seen: set[str] = set()
+    for p in affected_paths:
+        sp = sanitize_path(p)
+        if sp and sp not in seen:
+            seen.add(sp)
+            clean_paths.append(sp)
+    rec_id = _compute_id(source_pr, severity, clean_title, clean_ce)
+    return {
+        "id": rec_id,
+        "source_pr": source_pr,
+        "verdict": verdict,
+        "severity": severity,
+        "title": clean_title,
+        "counterexample": clean_ce,
+        "expected_behavior": clean_exp,
+        "category": _infer_category(clean_title, clean_ce, clean_paths),
+        "affected_paths": clean_paths,
+        "status": status,
+    }
+
+
+def _default_expected(title: str) -> str:
+    return f"Fail closed and satisfy contract for: {_clean_text(title).rstrip('.')}."
+
+
+def parse_receipt_file(path: Path) -> list[dict[str, Any]]:
+    """Parse a single Astra Pass-1 markdown receipt file into scar records."""
+    path = Path(path)
+    text = path.read_text(encoding="utf-8", errors="replace")
+    verdict = _detect_verdict(text)
+    if verdict == "NOT ASSESSED":
+        return []
+
+    source_pr = _detect_source_pr(path, text)
+    lines = text.splitlines()
+    records: list[dict[str, Any]] = []
+    current_sev: str | None = None
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+
+        # Section heading tracking (e.g. "## P0 findings", "## P1 findings", "## Additional P2 finding")
+        if stripped.startswith("## ") and not stripped.startswith("### "):
+            m_sev = _HEADING_SEVERITY_RE.match(stripped)
+            current_sev = m_sev.group(1).upper() if m_sev else None
+            i += 1
+            continue
+
+        # Style 1: Numbered finding with explicit severity, e.g.:
+        # "1. **P0 — Title.** [EXECUTED]" or "**2. [SOURCE TRACE ONLY] P1 — Title.**"
+        m_num = _NUMBERED_FINDING_RE.match(line)
+        if m_num:
+            sev = (m_num.group(1) or m_num.group(3)).upper()
+            title = m_num.group(2) or m_num.group(4)
+            block_lines: list[str] = []
+            fix_lines: list[str] = []
+            i += 1
+            while i < n:
+                nxt = lines[i]
+                if not nxt.strip():
+                    # Stop on blank line if next non-empty line starts a new finding/heading
+                    j = i + 1
+                    while j < n and not lines[j].strip():
+                        j += 1
+                    if j >= n or _NUMBERED_FINDING_RE.match(lines[j]) or lines[j].lstrip().startswith("#"):
+                        i = j
+                        break
+                    i += 1
+                    continue
+                if _NUMBERED_FINDING_RE.match(nxt) or nxt.lstrip().startswith("#"):
+                    break
+                m_fix = _FIX_LINE_RE.match(nxt)
+                if m_fix:
+                    fix_lines.append(m_fix.group(1))
+                else:
+                    block_lines.append(nxt.strip())
+                i += 1
+            block = " ".join(block_lines)
+            paths = _extract_paths(block)
+            ce = block if block else title
+            exp = " ".join(fix_lines) if fix_lines else _default_expected(title)
+            records.append(_make_record(source_pr, verdict, sev, title, ce, exp, paths))
+            continue
+
+        # Style 1b: Plain numbered finding under a severity heading (e.g. "### P0 findings")
+        if stripped.startswith("### "):
+            m_hsev = _HEADING_SEVERITY_RE.match(stripped)
+            if m_hsev:
+                current_sev = m_hsev.group(1).upper()
+                i += 1
+                continue
+            # Style 3: Subheading finding under a severity heading (e.g. "### 1. Title" under "## P1 findings")
+            if current_sev in VALID_SEVERITIES:
+                m_sub = _SUBHEADING_FINDING_RE.match(stripped)
+                if m_sub:
+                    title = m_sub.group(1)
+                    block_lines = []
+                    fix_lines = []
+                    i += 1
+                    while i < n:
+                        nxt = lines[i]
+                        if nxt.lstrip().startswith("##"):
+                            break
+                        m_fix = _FIX_LINE_RE.match(nxt)
+                        if m_fix:
+                            fix_lines.append(m_fix.group(1))
+                        elif nxt.strip() and not nxt.strip().startswith("|"):
+                            block_lines.append(nxt.strip())
+                        i += 1
+                    block = " ".join(block_lines)
+                    paths = _extract_paths(block)
+                    ce = block if block else title
+                    exp = " ".join(fix_lines) if fix_lines else _default_expected(title)
+                    records.append(_make_record(source_pr, verdict, current_sev, title, ce, exp, paths))
+                    continue
+
+        if current_sev in VALID_SEVERITIES:
+            m_plain = _PLAIN_NUMBERED_RE.match(line)
+            if m_plain:
+                title = m_plain.group(1)
+                rest = m_plain.group(2)
+                paths = _extract_paths(rest)
+                ce = rest if rest else title
+                records.append(
+                    _make_record(source_pr, verdict, current_sev, title, ce, _default_expected(title), paths)
+                )
+                i += 1
+                continue
+
+        # Style 2: Markdown table row like "| P0 | `path:line` | Finding |"
+        if _TABLE_ROW_RE.match(line) and not _TABLE_SEP_RE.match(line):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if len(cells) >= 3 and cells[0].upper() in VALID_SEVERITIES:
+                sev = cells[0].upper()
+                loc_cell = cells[1]
+                finding_cell = cells[2]
+                paths = _extract_paths(loc_cell)
+                if not paths:
+                    cleaned_loc = sanitize_path(loc_cell)
+                    if cleaned_loc:
+                        paths = [cleaned_loc]
+                title = finding_cell.split(".")[0].strip() or finding_cell
+                records.append(
+                    _make_record(source_pr, verdict, sev, title, finding_cell, _default_expected(title), paths)
+                )
+                i += 1
+                continue
+
+        # Style 3b: Inline P2/P1/P0 paragraph under "## Additional P2 finding"
+        if current_sev in VALID_SEVERITIES and stripped and not stripped.startswith(("|", "-", "*", ">", "`")):
+            if _extract_paths(stripped) and not stripped.lower().startswith("note:"):
+                title = stripped.split(".")[0].strip()
+                title = _clean_text(title)
+                paths = _extract_paths(stripped)
+                records.append(
+                    _make_record(source_pr, verdict, current_sev, title, stripped, _default_expected(title), paths)
+                )
+                current_sev = None
+
+        i += 1
+
+    return dedupe_records(records)
+
+
+def validate_record(record: dict[str, Any]) -> list[str]:
+    """Validate a scar record against the canonical schema. Returns error strings."""
+    errors: list[str] = []
+    if not isinstance(record, dict):
+        return ["record must be a dict"]
+    missing = [k for k in REQUIRED_KEYS if k not in record]
+    if missing:
+        errors.append(f"missing keys: {', '.join(missing)}")
+    extra = [k for k in record.keys() if k not in REQUIRED_KEYS]
+    if extra:
+        errors.append(f"unexpected keys: {', '.join(extra)}")
+    rec_id = record.get("id")
+    if not isinstance(rec_id, str) or not _HEX16_RE.match(rec_id):
+        errors.append("id must be a 16-char lowercase hex string")
+    if record.get("verdict") not in VALID_VERDICTS:
+        errors.append(f"invalid verdict: {record.get('verdict')!r}")
+    if record.get("severity") not in VALID_SEVERITIES:
+        errors.append(f"invalid severity: {record.get('severity')!r}")
+    if record.get("status") not in VALID_STATUSES:
+        errors.append(f"invalid status: {record.get('status')!r}")
+    for key in ("source_pr", "title", "counterexample", "expected_behavior", "category"):
+        val = record.get(key)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"{key} must be a non-empty string")
+    paths = record.get("affected_paths")
+    if not isinstance(paths, list):
+        errors.append("affected_paths must be a list")
+    else:
+        for p in paths:
+            if not isinstance(p, str) or _DRIVE_PREFIX_RE.match(p) or p.startswith("/") or "\\" in p:
+                errors.append(f"affected_paths contains non-repo-relative path: {p!r}")
+    return errors
+
+
+def dedupe_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate records by ``id`` preserving first-seen order."""
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for rec in records:
+        rid = rec.get("id")
+        if rid in seen:
+            continue
+        seen.add(rid)
+        out.append(rec)
+    return out
+
+
+def merge_records(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge incoming records into existing records, keeping existing status on id collisions."""
+    merged: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for rec in existing:
+        rid = rec["id"]
+        if rid not in merged:
+            order.append(rid)
+        merged[rid] = dict(rec)
+    for rec in incoming:
+        rid = rec["id"]
+        if rid in merged:
+            preserved_status = merged[rid].get("status", rec.get("status", "open"))
+            updated = dict(rec)
+            updated["status"] = preserved_status
+            merged[rid] = updated
+        else:
+            order.append(rid)
+            merged[rid] = dict(rec)
+    return [merged[rid] for rid in order]
+
+
+def harvest_dirs(input_dirs: list[Path], min_severity: str = "P2") -> list[dict[str, Any]]:
+    """Parse all markdown receipt files in ``input_dirs`` and filter by ``min_severity``."""
+    threshold = SEVERITY_RANK.get(min_severity.upper(), 2)
+    collected: list[dict[str, Any]] = []
+    for d in input_dirs:
+        p = Path(d)
+        if p.is_file() and p.suffix.lower() == ".md":
+            collected.extend(parse_receipt_file(p))
+            continue
+        if not p.is_dir():
+            continue
+        for md_file in sorted(p.glob("*.md")):
+            if "astra" not in md_file.name.lower():
+                continue
+            collected.extend(parse_receipt_file(md_file))
+    filtered = [r for r in collected if SEVERITY_RANK.get(r["severity"], 99) <= threshold]
+    return dedupe_records(filtered)
+
+
+def _load_existing(out_path: Path, fmt: str) -> list[dict[str, Any]]:
+    if not out_path.exists():
+        return []
+    raw = out_path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return []
+    if fmt == "jsonl":
+        return [json.loads(line) for line in raw.splitlines() if line.strip()]
+    data = json.loads(raw)
+    return data if isinstance(data, list) else data.get("records", [])
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Harvest Astra Pass-1 receipts into a scar eval pack.")
+    parser.add_argument("--input-dir", action="append", default=[], help="Directory containing Astra markdown receipts (repeatable).")
+    parser.add_argument("--out", required=True, help="Output file path (.json or .jsonl).")
+    parser.add_argument("--format", dest="fmt", choices=("json", "jsonl"), default="json", help="Output format.")
+    parser.add_argument("--min-severity", choices=("P0", "P1", "P2"), default="P2", help="Minimum severity to include.")
+    parser.add_argument("--merge-existing", action="store_true", help="Merge with existing output file.")
+    parser.add_argument("--strict", action="store_true", help="Exit 2 on zero records or schema errors.")
+    args = parser.parse_args(argv)
+
+    input_dirs = [Path(d) for d in args.input_dir]
+    incoming = harvest_dirs(input_dirs, min_severity=args.min_severity)
+    out_path = Path(args.out)
+
+    if args.merge_existing and out_path.exists():
+        records = merge_records(_load_existing(out_path, args.fmt), incoming)
+    else:
+        records = incoming
+
+    if args.strict:
+        if not records:
+            print("ERROR: zero records harvested under --strict", file=sys.stderr)
+            return 2
+        for idx, rec in enumerate(records):
+            errs = validate_record(rec)
+            if errs:
+                print(f"ERROR: record[{idx}] invalid: {'; '.join(errs)}", file=sys.stderr)
+                return 2
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if args.fmt == "jsonl":
+        payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + ("\n" if records else "")
+    else:
+        payload = json.dumps(records, indent=2, ensure_ascii=False) + "\n"
+    out_path.write_text(payload, encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

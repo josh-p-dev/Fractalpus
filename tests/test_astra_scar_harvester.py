@@ -1,0 +1,274 @@
+"""Regression tests for scripts/astra_scar_harvester.py and benchmarks/astra_scar_eval_pack.json."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.astra_scar_harvester import (  # noqa: E402
+    dedupe_records,
+    harvest_dirs,
+    main,
+    merge_records,
+    parse_receipt_file,
+    sanitize_path,
+    validate_record,
+)
+
+REQUIRED_KEYS = {
+    "id",
+    "source_pr",
+    "verdict",
+    "severity",
+    "title",
+    "counterexample",
+    "expected_behavior",
+    "category",
+    "affected_paths",
+    "status",
+}
+
+
+def _make_record(
+    *,
+    record_id: str = "abcdef0123456789",
+    source_pr: str = "#1320",
+    verdict: str = "FAIL",
+    severity: str = "P0",
+    title: str = "Missing guard",
+    counterexample: str = "Passes empty input without error.",
+    expected_behavior: str = "Reject empty input with exit 2.",
+    category: str = "validation",
+    affected_paths: list[str] | None = None,
+    status: str = "open",
+) -> dict:
+    return {
+        "id": record_id,
+        "source_pr": source_pr,
+        "verdict": verdict,
+        "severity": severity,
+        "title": title,
+        "counterexample": counterexample,
+        "expected_behavior": expected_behavior,
+        "category": category,
+        "affected_paths": ["scripts/foo.py"] if affected_paths is None else affected_paths,
+        "status": status,
+    }
+
+
+class TestSanitizePath:
+    def test_strips_windows_drive_and_backslashes(self) -> None:
+        raw = r"D:\Fractalpus-ops\worktrees\branch\scripts\foo.py:42"
+        assert sanitize_path(raw) == "scripts/foo.py"
+
+    def test_strips_windows_user_path(self) -> None:
+        raw = r"C:\Users\alice\projects\Fractalpus\src\bar.py:10-20"
+        result = sanitize_path(raw)
+        assert "Users" not in result
+        assert "alice" not in result
+        assert "\\" not in result
+        assert ":10" not in result
+        assert result.endswith("bar.py")
+
+    def test_strips_posix_user_path(self) -> None:
+        raw = "/home/bob/work/Fractalpus/scripts/astra_scar_harvester.py:123"
+        result = sanitize_path(raw)
+        assert "/home/" not in result
+        assert "bob" not in result
+        assert ":123" not in result
+        assert result.endswith("astra_scar_harvester.py")
+
+    def test_preserves_repo_relative_posix_path(self) -> None:
+        assert sanitize_path("scripts/astra_scar_harvester.py") == "scripts/astra_scar_harvester.py"
+        assert sanitize_path("`scripts/astra_scar_harvester.py:77`") == "scripts/astra_scar_harvester.py"
+
+
+class TestParseReceiptFile:
+    def test_parses_numbered_bold_finding(self, tmp_path: Path) -> None:
+        receipt = tmp_path / "astra_pr1320.md"
+        receipt.write_text(
+            "# Astra Review PR #1320\n"
+            "Verdict: FAIL\n\n"
+            "1. **P0 — Unsanitized path leak.** Emits `C:\\Users\\alice\\repo\\scripts\\run.py:12` directly.\n",
+            encoding="utf-8",
+        )
+        records = parse_receipt_file(receipt)
+        assert len(records) == 1
+        rec = records[0]
+        assert set(rec.keys()) == REQUIRED_KEYS
+        assert rec["source_pr"] == "#1320"
+        assert rec["verdict"] == "FAIL"
+        assert rec["severity"] == "P0"
+        assert "Unsanitized path leak" in rec["title"]
+        assert validate_record(rec) == []
+
+    def test_parses_markdown_table_finding(self, tmp_path: Path) -> None:
+        receipt = tmp_path / "astra_pr1321.md"
+        receipt.write_text(
+            "# Astra Review PR #1321\n"
+            "Verdict: FAIL\n\n"
+            "| Severity | Path | Finding |\n"
+            "| --- | --- | --- |\n"
+            "| P0 | `scripts/check.py:55` | Missing schema guard allows empty list |\n",
+            encoding="utf-8",
+        )
+        records = parse_receipt_file(receipt)
+        assert len(records) == 1
+        rec = records[0]
+        assert rec["source_pr"] == "#1321"
+        assert rec["severity"] == "P0"
+        assert "scripts/check.py" in rec["affected_paths"]
+        assert validate_record(rec) == []
+
+    def test_parses_heading_finding_under_severity_section(self, tmp_path: Path) -> None:
+        receipt = tmp_path / "astra_pr1325.md"
+        receipt.write_text(
+            "# Astra Review PR #1325\n"
+            "Verdict: FAIL\n\n"
+            "## P1 findings\n\n"
+            "### 1. Duplicate record emitted on rerun\n"
+            "Running twice appends the same item in `scripts/harvester.py:88`.\n",
+            encoding="utf-8",
+        )
+        records = parse_receipt_file(receipt)
+        assert len(records) == 1
+        rec = records[0]
+        assert rec["source_pr"] == "#1325"
+        assert rec["severity"] == "P1"
+        assert "Duplicate record emitted on rerun" in rec["title"]
+        assert validate_record(rec) == []
+
+    def test_skips_not_assessed_receipt(self, tmp_path: Path) -> None:
+        receipt = tmp_path / "astra_pr1399.md"
+        receipt.write_text(
+            "# Astra Review PR #1399\n"
+            "Verdict: NOT ASSESSED\n\n"
+            "1. **P0 — Should be skipped.** No verdict issued.\n",
+            encoding="utf-8",
+        )
+        assert parse_receipt_file(receipt) == []
+
+
+class TestValidateDedupeMerge:
+    def test_validate_record_accepts_valid_and_rejects_invalid(self) -> None:
+        assert validate_record(_make_record()) == []
+        bad = _make_record(severity="P9", affected_paths=[r"C:\Users\alice\secret.py"])
+        errors = validate_record(bad)
+        assert errors
+
+    def test_dedupe_records_by_stable_id(self) -> None:
+        r1 = _make_record(record_id="1111111111111111", title="A")
+        r2 = _make_record(record_id="1111111111111111", title="A duplicate")
+        r3 = _make_record(record_id="2222222222222222", title="B")
+        deduped = dedupe_records([r1, r2, r3])
+        assert [r["id"] for r in deduped] == ["1111111111111111", "2222222222222222"]
+
+    def test_merge_records_is_idempotent(self) -> None:
+        existing = [_make_record(record_id="1111111111111111", status="fixed")]
+        incoming = [
+            _make_record(record_id="1111111111111111", status="open"),
+            _make_record(record_id="2222222222222222", status="open"),
+        ]
+        merged = merge_records(existing, incoming)
+        assert len(merged) == 2
+        merged_again = merge_records(merged, incoming)
+        assert merged_again == merged
+
+
+class TestHarvestAndCLI:
+    def _seed_dir(self, directory: Path) -> Path:
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "astra_pr1320.md").write_text(
+            "# PR #1320\n"
+            "Verdict: FAIL\n\n"
+            "1. **P0 — Critical bug.** Fails on empty input in `scripts/a.py:1`.\n"
+            "2. **P1 — High bug.** Fails on bad encoding in `scripts/b.py:2`.\n"
+            "3. **P2 — Low bug.** Minor typo in `scripts/c.py:3`.\n",
+            encoding="utf-8",
+        )
+        return directory
+
+    @pytest.mark.parametrize(
+        ("min_sev", "expected_sevs"),
+        [
+            ("P0", {"P0"}),
+            ("P1", {"P0", "P1"}),
+            ("P2", {"P0", "P1", "P2"}),
+        ],
+    )
+    def test_min_severity_filtering(self, tmp_path: Path, min_sev: str, expected_sevs: set[str]) -> None:
+        src = self._seed_dir(tmp_path / "receipts")
+        records = harvest_dirs([src], min_severity=min_sev)
+        assert {r["severity"] for r in records} == expected_sevs
+
+    def test_cli_json_and_jsonl_output(self, tmp_path: Path) -> None:
+        src = self._seed_dir(tmp_path / "receipts")
+        out_json = tmp_path / "out.json"
+        out_jsonl = tmp_path / "out.jsonl"
+
+        assert main(["--input-dir", str(src), "--out", str(out_json), "--format", "json"]) == 0
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+        assert isinstance(data, list) and len(data) == 3
+
+        assert main(["--input-dir", str(src), "--out", str(out_jsonl), "--format", "jsonl"]) == 0
+        lines = [line for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(lines) == 3
+        for line in lines:
+            assert set(json.loads(line).keys()) == REQUIRED_KEYS
+
+    def test_cli_merge_existing_is_idempotent(self, tmp_path: Path) -> None:
+        src = self._seed_dir(tmp_path / "receipts")
+        out_json = tmp_path / "pack.json"
+
+        assert main(["--input-dir", str(src), "--out", str(out_json)]) == 0
+        first = json.loads(out_json.read_text(encoding="utf-8"))
+
+        assert main(["--input-dir", str(src), "--out", str(out_json), "--merge-existing"]) == 0
+        second = json.loads(out_json.read_text(encoding="utf-8"))
+        assert second == first
+
+    def test_cli_strict_exits_2_on_zero_receipts(self, tmp_path: Path) -> None:
+        empty_dir = tmp_path / "empty"
+        empty_dir.mkdir()
+        out_json = tmp_path / "out.json"
+        rc = main(["--input-dir", str(empty_dir), "--out", str(out_json), "--strict"])
+        assert rc == 2
+
+    def test_cli_strict_exits_2_on_invalid_existing_schema(self, tmp_path: Path) -> None:
+        src = self._seed_dir(tmp_path / "receipts")
+        out_json = tmp_path / "bad.json"
+        out_json.write_text(json.dumps([{"id": "bad"}]), encoding="utf-8")
+        rc = main(["--input-dir", str(src), "--out", str(out_json), "--merge-existing", "--strict"])
+        assert rc == 2
+
+
+class TestSeedEvalPack:
+    def test_eval_pack_schema_prs_and_zero_user_paths(self) -> None:
+        pack_path = REPO_ROOT / "benchmarks" / "astra_scar_eval_pack.json"
+        assert pack_path.exists(), f"Missing {pack_path}"
+        records = json.loads(pack_path.read_text(encoding="utf-8"))
+        assert isinstance(records, list) and len(records) >= 6
+
+        for rec in records:
+            assert set(rec.keys()) == REQUIRED_KEYS
+            assert validate_record(rec) == []
+            for p in rec["affected_paths"]:
+                assert not p.startswith("/"), f"Absolute POSIX path found: {p}"
+                assert "\\" not in p, f"Backslash path found: {p}"
+                assert ":\\" not in p, f"Absolute Windows path found: {p}"
+
+        prs = {rec["source_pr"] for rec in records}
+        expected_prs = {"#1320", "#1321", "#1325", "#1326", "#1327", "#1328"}
+        assert expected_prs.issubset(prs), f"Missing PRs: {expected_prs - prs}"
+
+        raw_text = pack_path.read_text(encoding="utf-8")
+        assert "C:\\Users\\" not in raw_text
+        assert "D:\\Fractalpus-ops\\" not in raw_text
+        assert "/home/" not in raw_text

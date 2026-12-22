@@ -524,3 +524,208 @@ def test_huge_integer_json_handled_gracefully(tmp_path: pathlib.Path) -> None:
         ]
     )
     assert proc.returncode == 0
+
+
+def test_discover_graveyard_paths_canonical_order_and_dedup(tmp_path: pathlib.Path) -> None:
+    repo_root = tmp_path / "repo"
+    runtime_dir = tmp_path / "runtime"
+    home_dir = tmp_path / "home"
+
+    discovered = gr.discover_graveyard_paths(
+        repo_root,
+        ops_runtime_dir=runtime_dir,
+        home_dir=home_dir,
+    )
+    expected = [
+        (repo_root / ".ops" / "graveyard.jsonl").resolve(),
+        (runtime_dir / ".ops" / "graveyard.jsonl").resolve(),
+        (runtime_dir / "graveyard.jsonl").resolve(),
+        (home_dir / ".config" / "fractalpus" / "graveyard.jsonl").resolve(),
+    ]
+    assert [p.resolve() for p in discovered] == expected
+
+    # When ops_runtime_dir == repo_root, duplicate .ops/graveyard.jsonl is deduplicated preserving order.
+    deduped = gr.discover_graveyard_paths(
+        repo_root,
+        ops_runtime_dir=repo_root,
+        home_dir=home_dir,
+    )
+    expected_deduped = [
+        (repo_root / ".ops" / "graveyard.jsonl").resolve(),
+        (repo_root / "graveyard.jsonl").resolve(),
+        (home_dir / ".config" / "fractalpus" / "graveyard.jsonl").resolve(),
+    ]
+    assert [p.resolve() for p in deduped] == expected_deduped
+
+
+def test_multi_path_discovery_deduplicates_by_id_repo_wins(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_root = tmp_path / "repo"
+    runtime_dir = tmp_path / "runtime"
+    home_dir = tmp_path / "home"
+    monkeypatch.setattr(pathlib.Path, "home", lambda: home_dir)
+
+    repo_gy = repo_root / ".ops" / "graveyard.jsonl"
+    runtime_gy = runtime_dir / "graveyard.jsonl"
+    global_gy = home_dir / ".config" / "fractalpus" / "graveyard.jsonl"
+
+    _write_jsonl(
+        repo_gy,
+        [
+            {
+                "id": "gy-shared",
+                "summary": "Repo-local summary wins",
+                "trust_tier": "receipt_verified",
+                "falsifying_receipt": "pytest repo rc=1",
+            },
+        ],
+    )
+    _write_jsonl(
+        runtime_gy,
+        [
+            {
+                "id": "gy-shared",
+                "summary": "Runtime summary should lose",
+                "trust_tier": "receipt_verified",
+                "falsifying_receipt": "pytest runtime rc=1",
+            },
+            {
+                "id": "gy-runtime-only",
+                "summary": "Runtime unique entry",
+                "trust_tier": "receipt_verified",
+                "falsifying_receipt": "pytest runtime-only rc=1",
+            },
+        ],
+    )
+    _write_jsonl(
+        global_gy,
+        [
+            {
+                "id": "gy-shared",
+                "summary": "Global summary should lose",
+                "trust_tier": "receipt_verified",
+                "falsifying_receipt": "pytest global rc=1",
+            },
+            {
+                "id": "gy-global-only",
+                "summary": "Global unique entry",
+                "trust_tier": "receipt_verified",
+                "falsifying_receipt": "pytest global-only rc=1",
+            },
+        ],
+    )
+
+    result = gr.query_graveyard_recall(repo_root, ops_runtime_dir=runtime_dir)
+    by_id = {e["id"]: e for e in result["verified_dead_ends"]}
+    assert set(by_id.keys()) == {"gy-shared", "gy-runtime-only", "gy-global-only"}
+    assert by_id["gy-shared"]["summary"] == "Repo-local summary wins"
+
+    checked_resolved = {pathlib.Path(p).resolve() for p in result["sources_checked"]}
+    assert repo_gy.resolve() in checked_resolved
+    assert runtime_gy.resolve() in checked_resolved
+    assert global_gy.resolve() in checked_resolved
+
+    xml_text = gr.render_graveyard_recall(result)
+    root = ET.fromstring(xml_text)
+    assert root.tag == "graveyard_recall"
+    assert "gy-shared" in xml_text
+    assert "gy-runtime-only" in xml_text
+    assert "gy-global-only" in xml_text
+    assert re.search(r"\[cite: .+ id=gy-shared\]", xml_text)
+    assert re.search(r"\[cite: .+ id=gy-runtime-only\]", xml_text)
+    assert re.search(r"\[cite: .+ id=gy-global-only\]", xml_text)
+
+
+def test_multi_path_fail_soft_when_partial_or_none_exist(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_root = tmp_path / "repo"
+    runtime_dir = tmp_path / "runtime"
+    home_dir = tmp_path / "home"
+    monkeypatch.setattr(pathlib.Path, "home", lambda: home_dir)
+
+    none_result = gr.query_graveyard_recall(repo_root, ops_runtime_dir=runtime_dir)
+    assert none_result["verified_dead_ends"] == []
+    assert none_result["stale_entries"] == []
+    assert none_result["astra_scars"] == []
+    assert any("missing graveyard file" in w for w in none_result["warnings"])
+
+    runtime_gy = runtime_dir / "graveyard.jsonl"
+    _write_jsonl(
+        runtime_gy,
+        [
+            {
+                "id": "gy-rt-only",
+                "summary": "Only runtime exists",
+                "trust_tier": "receipt_verified",
+                "falsifying_receipt": "pytest rt rc=1",
+            },
+        ],
+    )
+    partial_result = gr.query_graveyard_recall(repo_root, ops_runtime_dir=runtime_dir)
+    assert [e["id"] for e in partial_result["verified_dead_ends"]] == ["gy-rt-only"]
+    assert not any("missing graveyard file" in w for w in partial_result["warnings"])
+
+
+def test_seed_graveyard_entry_idempotent(tmp_path: pathlib.Path) -> None:
+    target = tmp_path / "nested" / "dir" / "graveyard.jsonl"
+    entry_1 = {
+        "id": "gy-seed-1",
+        "summary": "First seeded entry",
+        "trust_tier": "receipt_verified",
+        "falsifying_receipt": "pytest seed rc=1",
+    }
+    entry_2 = {
+        "id": "gy-seed-2",
+        "summary": "Second seeded entry",
+        "trust_tier": "receipt_verified",
+        "falsifying_receipt": "pytest seed rc=2",
+    }
+
+    assert gr.seed_graveyard_entry(entry_1, path=target) is True
+    assert target.exists()
+    content_after_first = target.read_text(encoding="utf-8")
+
+    # Duplicate id is a no-op returning False.
+    assert gr.seed_graveyard_entry(entry_1, path=target) is False
+    assert target.read_text(encoding="utf-8") == content_after_first
+
+    # New id appends returning True.
+    assert gr.seed_graveyard_entry(entry_2, path=target) is True
+    lines = [json.loads(line) for line in target.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [rec["id"] for rec in lines] == ["gy-seed-1", "gy-seed-2"]
+
+    # Invalid inputs raise ValueError.
+    with pytest.raises(ValueError):
+        gr.seed_graveyard_entry({"summary": "missing id"}, path=target)
+    with pytest.raises(ValueError):
+        gr.seed_graveyard_entry({"id": "   ", "summary": "blank id"}, path=target)
+    with pytest.raises(ValueError):
+        gr.seed_graveyard_entry("not-a-dict", path=target)  # type: ignore[arg-type]
+
+
+def test_cli_ops_runtime_dir_flag(tmp_path: pathlib.Path) -> None:
+    repo_root = tmp_path / "repo"
+    runtime_dir = tmp_path / "runtime"
+    repo_root.mkdir(parents=True, exist_ok=True)
+    runtime_gy = runtime_dir / "graveyard.jsonl"
+    _write_jsonl(
+        runtime_gy,
+        [
+            {
+                "id": "gy-cli-rt-1",
+                "summary": "CLI runtime graveyard entry",
+                "trust_tier": "receipt_verified",
+                "falsifying_receipt": "pytest cli-rt rc=1",
+            },
+        ],
+    )
+
+    proc = _run_cli(["--repo-root", str(repo_root), "--ops-runtime-dir", str(runtime_dir)])
+    assert proc.returncode == 0
+    root = ET.fromstring(proc.stdout.strip())
+    assert root.tag == "graveyard_recall"
+    assert "gy-cli-rt-1" in proc.stdout

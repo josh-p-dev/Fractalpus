@@ -12,6 +12,7 @@ import argparse
 from datetime import datetime, timezone
 import fnmatch
 import json
+import os
 import pathlib
 import sys
 from typing import Any, Sequence
@@ -335,25 +336,151 @@ def classify_graveyard_entry(
     return ("verified", "active")
 
 
+def _resolve_ops_runtime_dir(
+    repo_root: pathlib.Path,
+    ops_runtime_dir: pathlib.Path | str | None,
+) -> pathlib.Path | None:
+    if ops_runtime_dir is not None:
+        raw = str(ops_runtime_dir).strip()
+        return pathlib.Path(raw) if raw else None
+
+    env_val = os.environ.get("FRACTALPUS_OPS_RUNTIME_DIR", "").strip()
+    if env_val:
+        return pathlib.Path(env_val)
+
+    try:
+        try:
+            import config_loader  # type: ignore[import-not-found]
+        except ImportError:
+            scripts_dir = str(repo_root / "scripts")
+            inserted = False
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+                inserted = True
+            try:
+                import config_loader  # type: ignore[import-not-found]
+            finally:
+                if inserted and scripts_dir in sys.path:
+                    sys.path.remove(scripts_dir)
+
+        cfg = None
+        for loader_name in ("load_config", "get_config"):
+            loader = getattr(config_loader, loader_name, None)
+            if callable(loader):
+                try:
+                    cfg = loader(repo_root)
+                except TypeError:
+                    cfg = loader()
+                break
+        if isinstance(cfg, dict):
+            raw_dir = None
+            if isinstance(cfg.get("paths"), dict):
+                raw_dir = cfg["paths"].get("ops_runtime_dir")
+            if not raw_dir:
+                raw_dir = cfg.get("ops_runtime_dir")
+            if not raw_dir and isinstance(cfg.get("ops"), dict):
+                raw_dir = cfg["ops"].get("runtime_dir")
+            if isinstance(raw_dir, str) and raw_dir.strip():
+                return pathlib.Path(raw_dir.strip())
+    except Exception:
+        return None
+    return None
+
+
+def discover_graveyard_paths(
+    repo_root: pathlib.Path | str,
+    *,
+    ops_runtime_dir: pathlib.Path | str | None = None,
+    home_dir: pathlib.Path | str | None = None,
+) -> list[pathlib.Path]:
+    """Return canonical ordered, deduplicated candidate graveyard JSONL paths."""
+    root = pathlib.Path(repo_root)
+    runtime_dir = _resolve_ops_runtime_dir(root, ops_runtime_dir)
+    home = pathlib.Path(home_dir) if home_dir is not None else pathlib.Path.home()
+
+    raw_candidates: list[pathlib.Path] = [root / GRAVEYARD_JSONL_RELPATH]
+    if runtime_dir is not None and str(runtime_dir).strip():
+        raw_candidates.append(runtime_dir / GRAVEYARD_JSONL_RELPATH)
+        raw_candidates.append(runtime_dir / "graveyard.jsonl")
+    raw_candidates.append(home / ".config" / "fractalpus" / "graveyard.jsonl")
+
+    seen: set[str] = set()
+    ordered: list[pathlib.Path] = []
+    for candidate in raw_candidates:
+        key = str(candidate.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(candidate)
+    return ordered
+
+
+def seed_graveyard_entry(
+    entry: dict[str, Any],
+    path: pathlib.Path | str | None = None,
+    *,
+    repo_root: pathlib.Path | str = ".",
+) -> bool:
+    """Idempotently append a graveyard entry if its ID is not already present."""
+    if not isinstance(entry, dict):
+        raise ValueError("graveyard entry must be a dict")
+    rec_id = _entry_id(entry)
+    if rec_id == "unknown":
+        raise ValueError("graveyard entry must have a non-empty id/scar_id/target_id/entry_id")
+
+    target = pathlib.Path(path) if path is not None else pathlib.Path(repo_root) / GRAVEYARD_JSONL_RELPATH
+    if target.is_file():
+        existing, _ = load_graveyard_entries(target)
+        if any(_entry_id(item) == rec_id for item in existing):
+            return False
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, sort_keys=True) + "\n")
+    return True
+
+
 def query_graveyard_recall(
     repo_root: pathlib.Path | str,
     *,
     paths: Sequence[str] = (),
     keywords: Sequence[str] = (),
     graveyard_path: pathlib.Path | str | None = None,
+    ops_runtime_dir: pathlib.Path | str | None = None,
     scar_paths: Sequence[pathlib.Path | str] = (),
     now_utc: str | None = None,
 ) -> dict[str, Any]:
     """Run a pure read-only recall query across graveyard and Astra scar packs."""
     root = pathlib.Path(repo_root)
-    gy_path = pathlib.Path(graveyard_path) if graveyard_path is not None else root / GRAVEYARD_JSONL_RELPATH
     now_dt = _parse_utc(now_utc) if now_utc else datetime.now(timezone.utc)
 
     warnings: list[str] = []
-    sources_checked: list[str] = [str(gy_path)]
+    sources_checked: list[str] = []
+    gy_entries: list[dict[str, Any]] = []
 
-    gy_entries, gy_warnings = load_graveyard_entries(gy_path)
-    warnings.extend(gy_warnings)
+    if graveyard_path is not None:
+        gy_path = pathlib.Path(graveyard_path)
+        sources_checked.append(str(gy_path))
+        gy_entries, gy_warnings = load_graveyard_entries(gy_path)
+        warnings.extend(gy_warnings)
+    else:
+        candidates = discover_graveyard_paths(root, ops_runtime_dir=ops_runtime_dir)
+        sources_checked.extend(str(p) for p in candidates)
+        existing_candidates = [p for p in candidates if p.is_file()]
+        if not existing_candidates:
+            warnings.append(f"missing graveyard file: {root / GRAVEYARD_JSONL_RELPATH}")
+        else:
+            seen_ids: set[str] = set()
+            for candidate in existing_candidates:
+                loaded, cand_warnings = load_graveyard_entries(candidate)
+                warnings.extend(cand_warnings)
+                for entry in loaded:
+                    rec_id = _entry_id(entry)
+                    if rec_id != "unknown":
+                        if rec_id in seen_ids:
+                            continue
+                        seen_ids.add(rec_id)
+                    gy_entries.append(entry)
 
     verified_dead_ends: list[dict[str, Any]] = []
     stale_entries: list[dict[str, Any]] = []
@@ -511,6 +638,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit path to graveyard.jsonl (overrides --repo-root/.ops/graveyard.jsonl).",
     )
     parser.add_argument(
+        "--ops-runtime-dir",
+        default=None,
+        help="Optional runtime directory containing graveyard.jsonl or .ops/graveyard.jsonl.",
+    )
+    parser.add_argument(
         "--scar-pack",
         action="append",
         default=[],
@@ -562,6 +694,7 @@ def main(argv: list[str] | None = None) -> int:
         paths=args.path,
         keywords=args.keyword,
         graveyard_path=args.graveyard_path,
+        ops_runtime_dir=args.ops_runtime_dir,
         scar_paths=args.scar_pack,
         now_utc=args.now_utc,
     )

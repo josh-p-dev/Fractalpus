@@ -7,6 +7,7 @@ its FSM logic.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -142,6 +143,48 @@ def compute_unreleased_user_facing_age(
     }
 
 
+def compute_wheel_artifact_identity(
+    *,
+    wheel_dir: Path | str | None = None,
+    public_wheel_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Compute SHA-256 identity of local wheel artifacts and compare to a public digest."""
+    internal_wheels: list[dict[str, Any]] = []
+    if wheel_dir is not None:
+        wheel_path = Path(wheel_dir)
+        if wheel_path.is_dir():
+            for p in sorted(
+                (item for item in wheel_path.glob("*.whl") if item.is_file()),
+                key=lambda item: item.name,
+            ):
+                digest = hashlib.sha256()
+                with p.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(65536), b""):
+                        digest.update(chunk)
+                internal_wheels.append(
+                    {
+                        "filename": p.name,
+                        "sha256": digest.hexdigest().lower(),
+                        "size_bytes": p.stat().st_size,
+                    }
+                )
+    normalized_public = (
+        public_wheel_sha256.strip().lower()
+        if public_wheel_sha256 and public_wheel_sha256.strip()
+        else None
+    )
+    matches_public: bool | None = (
+        None
+        if normalized_public is None
+        else any(w["sha256"] == normalized_public for w in internal_wheels)
+    )
+    return {
+        "internal_wheels": internal_wheels,
+        "public_wheel_sha256": normalized_public,
+        "matches_public": matches_public,
+    }
+
+
 def compute_readiness_and_blockers(
     *,
     is_dirty: bool,
@@ -153,6 +196,7 @@ def compute_readiness_and_blockers(
     behind_by: int | None = None,
     version_error: str | None = None,
     extra_blockers: list[str] | None = None,
+    target_version: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate release readiness and return concrete blocker messages."""
     blockers: list[str] = list(extra_blockers) if extra_blockers else []
@@ -186,10 +230,14 @@ def compute_readiness_and_blockers(
             f"Unreleased fix commit present: {oldest_fix_missing['sha']} "
             f"({oldest_fix_missing['subject']})."
         )
-    return {
+    result: dict[str, Any] = {
         "ready": len(blockers) == 0,
+        "verdict": "ready" if len(blockers) == 0 else "blocked",
         "blockers": blockers,
     }
+    if target_version is not None:
+        result["target_version"] = target_version
+    return result
 
 
 def compute_artifact_identity(
@@ -231,6 +279,9 @@ def collect_release_train_status(
     base_ref: str = "HEAD",
     latest_tag: str | None = None,
     now_epoch: float | None = None,
+    target_version: str | None = None,
+    wheel_dir: Path | str | None = None,
+    public_wheel_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Collect a JSON-serializable release train status report for ``repo_root``."""
     root = Path(repo_root).resolve()
@@ -323,6 +374,16 @@ def collect_release_train_status(
             err = log_proc.stderr.strip() or f"git log failed for {resolved_tag}..{base_ref}"
             extra_blockers.append(f"Failed to read commit log since tag: {err}")
 
+    wheel_identity = compute_wheel_artifact_identity(
+        wheel_dir=wheel_dir,
+        public_wheel_sha256=public_wheel_sha256,
+    )
+    if wheel_identity["matches_public"] is False:
+        extra_blockers.append(
+            f"Wheel artifact SHA-256 mismatch: expected {wheel_identity['public_wheel_sha256']}, "
+            f"found {len(wheel_identity['internal_wheels'])} wheel(s)."
+        )
+
     oldest_fix_missing = compute_oldest_verified_fix_missing(commits, now_epoch=now_epoch)
     user_facing_age = compute_unreleased_user_facing_age(commits, now_epoch=now_epoch)
     readiness = compute_readiness_and_blockers(
@@ -335,6 +396,7 @@ def collect_release_train_status(
         behind_by=behind_by,
         version_error=version_error,
         extra_blockers=extra_blockers,
+        target_version=target_version,
     )
     identity = compute_artifact_identity(
         head_sha=head_sha,
@@ -345,8 +407,9 @@ def collect_release_train_status(
         ahead_by=ahead_by,
         behind_by=behind_by,
     )
+    identity["wheel"] = wheel_identity
 
-    return {
+    report: dict[str, Any] = {
         "repo_root": str(root),
         "base_ref": base_ref,
         "latest_tag": resolved_tag,
@@ -356,6 +419,9 @@ def collect_release_train_status(
         "artifact_identity": identity,
         "commits_since_tag_count": len(commits),
     }
+    if target_version is not None:
+        report["target_version"] = target_version
+    return report
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -389,6 +455,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to atomically write the JSON report.",
     )
+    parser.add_argument(
+        "--target-version",
+        default=None,
+        help="Optional target release version to include in the report.",
+    )
+    parser.add_argument(
+        "--wheel-dir",
+        default=None,
+        help="Optional directory containing built *.whl artifacts to hash.",
+    )
+    parser.add_argument(
+        "--public-wheel-sha256",
+        default=None,
+        help="Optional expected SHA-256 hex digest of the public wheel artifact.",
+    )
     return parser
 
 
@@ -396,13 +477,18 @@ def _format_summary(report: dict[str, Any]) -> str:
     readiness = report["readiness_and_blockers"]
     identity = report["artifact_identity"]
     uf = report["unreleased_user_facing_age"]
+    wheel = identity.get("wheel") or {}
     lines = [
         f"repo_root: {report['repo_root']}",
         f"base_ref: {report['base_ref']} | latest_tag: {report['latest_tag']}",
         f"aligned: {identity['aligned']} | ahead_by: {identity['ahead_by']} | commits_since_tag: {report['commits_since_tag_count']}",
         f"unreleased_user_facing: {uf['count']} (oldest age_days={uf['age_days']})",
-        f"ready: {readiness['ready']}",
+        f"ready: {readiness['ready']} | verdict: {readiness['verdict']}",
     ]
+    if "target_version" in report:
+        lines.append(f"target_version: {report['target_version']}")
+    if wheel.get("matches_public") is not None:
+        lines.append(f"wheel_matches_public: {wheel['matches_public']}")
     for blocker in readiness["blockers"]:
         lines.append(f"  - blocker: {blocker}")
     return "\n".join(lines)
@@ -415,6 +501,9 @@ def main(argv: list[str] | None = None) -> int:
         args.repo_root,
         base_ref=args.base_ref,
         latest_tag=args.latest_tag,
+        target_version=args.target_version,
+        wheel_dir=args.wheel_dir,
+        public_wheel_sha256=args.public_wheel_sha256,
     )
     rendered_json = json.dumps(report, indent=2) + "\n"
     if args.output:

@@ -117,6 +117,52 @@ When `--draft-actions-out` is passed, the harvester writes a deterministic JSON 
 - **Honest error surfacing:** If the harvester fails (non-zero exit code, missing report, or schema/sanitization error), the failure is surfaced directly rather than silently swallowed.
 - **Pure-stdlib & zero `sys.path.insert` invariant:** The hook invokes the harvester via standard-library subprocess execution with no `sys.path.insert` mutations or third-party runtime dependencies.
 
+## Scar-to-Bench Compiler
+
+`scripts/scar_to_bench_compiler.py` compiles harvested scars or draft-action plans into skipped regression test stubs and draft benchmark entries. It accepts either `benchmarks/astra_scar_eval_pack.json` or the JSON emitted by `astra_scar_harvester.py --draft-actions-out`.
+
+### CLI Usage
+
+```bash
+# Dry-run (default): preview stub and benchmark entries from a scar eval pack
+python scripts/scar_to_bench_compiler.py \
+  --input benchmarks/astra_scar_eval_pack.json \
+  --stubs-dir tests/scar_stubs \
+  --bench-out benchmarks/scar_regression_draft.json
+
+# Compile from draft-actions JSON and write files (fails if targets already exist)
+python scripts/scar_to_bench_compiler.py \
+  --input benchmarks/astra_scar_draft_actions.json \
+  --stubs-dir tests/scar_stubs \
+  --bench-out benchmarks/scar_regression_draft.json \
+  --statuses open \
+  --severities P0,P1 \
+  --write
+```
+
+### Flags
+
+| Flag | Description |
+| :--- | :--- |
+| `--input` | Path to either `benchmarks/astra_scar_eval_pack.json` or `astra_scar_harvester.py --draft-actions-out` JSON. |
+| `--stubs-dir` | Target directory for generated draft pytest regression stub files. |
+| `--bench-out` | Output path for the compiled draft benchmark JSON entries. |
+| `--statuses` | Filter scars by lifecycle status (e.g., `open`). |
+| `--severities` | Filter scars by severity level (e.g., `P0,P1`). |
+| `--dry-run` | Preview output without writing files (default behavior). |
+| `--write` | Write generated stub files and draft benchmark JSON to disk. |
+| `--overwrite` | Allow overwriting existing stub or benchmark output files (disabled by default). |
+
+### Safety Guarantees
+
+- **Dry-run by default:** No files are written unless `--write` is explicitly passed.
+- **Pure-stdlib & zero `sys.path.insert`:** Uses only the Python standard library with no `sys.path.insert` mutations.
+- **Syntax-validated stubs:** Every generated pytest stub is checked with `ast.parse()` before emission.
+- **Skipped by default:** Each stub is decorated with `@pytest.mark.skip(reason="draft scar regression stub — requires human/PR review")`.
+- **Draft-flagged benchmark entries:** Compiled benchmark entries include `draft: true` and `requires_human_review: true`.
+- **No-overwrite default:** Existing files are preserved unless `--overwrite` is explicitly specified.
+- **Holdout protection:** Hard refusal with exit code `2` if `--bench-out` or `--stubs-dir` resolves to `frontier_holdout_pack.json`.
+
 ## Sanitization & Zero-PII Guarantees
 
 Before writing any record, the harvester enforces strict hygiene:

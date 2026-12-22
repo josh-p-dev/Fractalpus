@@ -28,6 +28,10 @@ from fractalpus.evolve_engine import (
     promote_winner,
 )
 from fractalpus.frontier_arena_v2 import FrontierArenaV2
+from fractalpus.holdout_gate import (
+    HoldoutGateReceipt,
+    emit_holdout_gate_receipt,
+)
 from fractalpus.rsi.telemetry_miner import SanitizedTraceRecord, TelemetryMiner, TraceBundle
 
 VALID_VERDICTS = frozenset({"PROMOTE", "REJECT", "INCONCLUSIVE"})
@@ -459,8 +463,21 @@ class ExperimentScientist:
         promotion_id: str | None = None,
         now_utc: str | None = None,
         current_wave: int | None = None,
+        holdout_receipt: HoldoutGateReceipt | None = None,
+        holdout_receipt_path: Path | str | None = None,
     ) -> PromotionArtifact:
-        """Promote a winning mutation proposal via evolve_engine.promote_winner."""
+        """Promote a winning mutation proposal via evolve_engine.promote_winner.
+
+        When ``holdout_receipt`` is supplied and ``holdout_receipt.allowed`` is False,
+        promotion is hard-blocked (and the deterministic receipt is written if
+        ``holdout_receipt_path`` is provided).
+        """
+        if holdout_receipt is not None and not holdout_receipt.allowed:
+            if holdout_receipt_path is not None:
+                emit_holdout_gate_receipt(holdout_receipt, holdout_receipt_path)
+            raise ValueError(
+                f"Holdout promotion gate {holdout_receipt.action}: {', '.join(holdout_receipt.reasons)}"
+            )
         target_dir = Path(state_dir) if state_dir is not None else self.state_dir
         if target_dir is None:
             raise ValueError("state_dir must be provided either on ExperimentScientist or promote_winner()")

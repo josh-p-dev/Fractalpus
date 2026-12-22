@@ -37,7 +37,6 @@ from typing import Any
 SCHEMA_VERSION = "fractalpus.cul.counterfactual_gauntlet.v1"
 OBJECTIVE_NAME = "load_fresh_report"
 EXPECTED_FRESH_TOKEN = "FRESH-2026-OK"
-SIMULATED_VARIANT_LATENCY_S = 0.03
 
 
 @dataclass(frozen=True)
@@ -61,7 +60,7 @@ class VariantResult:
     correct: bool
     reason: str
     duration_ms: float
-    foreground_interference: int = 0
+    foreground_interference: int | None = None
     defect_code: str = ""
     details: dict[str, Any] = field(default_factory=dict)
 
@@ -84,9 +83,10 @@ class GauntletReceipt:
     sequential_ms: float
     parallel_ms: float
     speedup_ratio: float
-    foreground_interference: int
+    foreground_interference: int | None
     backend: str
     variants: list[dict[str, Any]]
+    verification_level: str = "fixture_only"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -274,7 +274,6 @@ def _evaluate_html_contract(variant: GauntletVariant, html: str) -> tuple[str, s
 def _default_local_evaluator(variant: GauntletVariant) -> VariantResult:
     """Deterministic local evaluator used in unit tests and ``--self-test``."""
     t0 = time.perf_counter()
-    time.sleep(SIMULATED_VARIANT_LATENCY_S)
     predicted, reason, details = _evaluate_html_contract(variant, variant.html)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return VariantResult(
@@ -284,7 +283,7 @@ def _default_local_evaluator(variant: GauntletVariant) -> VariantResult:
         correct=(predicted == variant.expected),
         reason=reason,
         duration_ms=round(elapsed_ms, 3),
-        foreground_interference=0,
+        foreground_interference=None,
         defect_code=variant.defect_code,
         details=details,
     )
@@ -465,13 +464,16 @@ async def _run_browser_cdp_async(
     return results, total_ms
 
 
-def _score_results(results: Sequence[VariantResult]) -> tuple[int, int, int, int]:
+def _score_results(results: Sequence[VariantResult]) -> tuple[int, int, int, int | None]:
     correct = 0
     false_positives = 0
     false_negatives = 0
-    interference = 0
+    interference: int | None = 0
     for r in results:
-        interference += int(r.foreground_interference)
+        if r.foreground_interference is None:
+            interference = None
+        elif interference is not None:
+            interference += int(r.foreground_interference)
         if r.predicted == r.expected:
             correct += 1
         elif r.expected == "PASS" and r.predicted == "FAIL":
@@ -512,6 +514,7 @@ def run_gauntlet(
         raise ValueError(f"Unsupported mode: {mode!r}")
 
     backend = "cdp_browser" if use_browser else "local_deterministic"
+    verification_level = "live_verified" if use_browser else "fixture_only"
     eval_fn = evaluator or _default_local_evaluator
 
     seq_ms = 0.0
@@ -535,13 +538,16 @@ def run_gauntlet(
     all_runs_ok = True
     if mode == "both":
         s_correct, s_fp, s_fn, s_interference = _score_results(seq_results)
-        interference += s_interference
+        if interference is None or s_interference is None:
+            interference = None
+        else:
+            interference += s_interference
         all_runs_ok = (
             len(seq_results) == len(variants)
             and s_correct == len(variants)
             and s_fp == 0
             and s_fn == 0
-            and s_interference == 0
+            and (s_interference is None or s_interference == 0)
         )
 
     speedup = (seq_ms / par_ms) if (seq_ms > 0.0 and par_ms > 0.0) else 0.0
@@ -551,7 +557,7 @@ def run_gauntlet(
         and correct == len(variants)
         and fp == 0
         and fn == 0
-        and interference == 0
+        and (interference is None or interference == 0)
     )
 
     return GauntletReceipt(
@@ -569,6 +575,7 @@ def run_gauntlet(
         foreground_interference=interference,
         backend=backend,
         variants=[r.to_dict() for r in active_results],
+        verification_level=verification_level,
     )
 
 

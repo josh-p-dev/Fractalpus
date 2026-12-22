@@ -143,3 +143,42 @@ def test_validate_done_sentinel_docs_only_not_required(tmp_path: Path) -> None:
     assert res["valid"] is True
     assert res["astra_pass1"]["status"] == "not_required"
     assert not any("astra_pass1" in w for w in res["warnings"])
+
+
+def test_build_astra_pass1_banner_with_done_dict_and_sniper_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        session_start.subprocess,
+        "run",
+        _fake_git_runner("feat/astra-dict", ["scripts/org_bus.py"]),
+    )
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    done_path = ops_dir / "DONE.json"
+    done_path.write_text(
+        json.dumps(
+            {"astra_pass1": {"verdict": "pass", "meta_path": "sniper_audit.meta.json"}}
+        ),
+        encoding="utf-8",
+    )
+    assert session_start.build_astra_pass1_banner(tmp_path) == ""
+
+    done_path.unlink()
+    (ops_dir / "sniper_audit.meta.json").write_text("{}", encoding="utf-8")
+    assert session_start.build_astra_pass1_banner(tmp_path) == ""
+
+
+def test_validate_done_sentinel_non_docs_with_astra_pass1_dict(tmp_path: Path) -> None:
+    done_path = tmp_path / "DONE.json"
+    _write_minimal_done(
+        done_path,
+        {
+            "files_changed": ["scripts/org_bus.py"],
+            "astra_pass1": {"verdict": "pass", "meta_path": "sniper_audit.meta.json"},
+        },
+    )
+    res = org_bus.validate_done_sentinel(done_path)
+    assert res["valid"] is True
+    assert res["astra_pass1"]["status"] == "present"
+    assert not any("astra_pass1" in w for w in res["warnings"])

@@ -92,7 +92,7 @@ _TOPOLOGY_TO_TIER: dict[str, str] = {
 CONCRETE_CODEX_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 EFFORT_RANK: dict[str, int] = {"skip": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
 RISK_GLOBS: tuple[str, ...] = ("hooks/**", "*secret*", "*auth*", "scripts/org_bus*.py", "crates/**/arbiter.rs")
-CORE_CODE_GLOBS: tuple[str, ...] = ("scripts/**", "hooks/**", "**/cul/**", "*cul*", "**/*bus*")
+CORE_CODE_GLOBS: tuple[str, ...] = ("scripts/**", "hooks/**", "**/cul/**", "*cul*", "**/*bus*", "**/bus/**", "bus/**")
 MECHANICAL_GLOBS: tuple[str, ...] = ("docs/**", "assets/*.svg", "README.md", "*.md")
 _GEAR_MAX_EFFORT: dict[str, str] = {
     "eco": "medium",
@@ -620,7 +620,7 @@ def resolve_proportional_sniper_effort(
     diff_loc = _count_diff_loc(diff_text)
     risk_hit = any(match_glob(p, g) for p in norm_files for g in RISK_GLOBS)
     core_code_hit = any(match_glob(p, g) for p in norm_files for g in CORE_CODE_GLOBS)
-    mechanical_only = bool(norm_files) and not risk_hit and not core_code_hit and all(
+    mechanical_only = bool(norm_files) and not risk_hit and all(
         any(match_glob(p, g) for g in MECHANICAL_GLOBS) for p in norm_files
     )
 

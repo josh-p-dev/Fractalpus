@@ -5576,6 +5576,13 @@ def assess_done_astra_pass1(data: dict[str, Any]) -> dict[str, Any]:
         _is_nonempty_str(data.get(k))
         for k in ("astra_pass1_receipt", "astra_pass1_verdict")
     )
+    if not has_receipt:
+        ap1 = data.get("astra_pass1")
+        if isinstance(ap1, dict):
+            has_receipt = any(
+                _is_nonempty_str(ap1.get(k))
+                for k in ("verdict", "meta_path", "receipt", "status")
+            )
     raw_files = data.get("files_changed")
     files = [str(f).strip() for f in raw_files if isinstance(f, str) and f.strip()] if isinstance(raw_files, list) else []
     non_docs = [f for f in files if not _is_docs_only_file(f)]

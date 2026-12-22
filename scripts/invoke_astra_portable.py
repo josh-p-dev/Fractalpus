@@ -248,6 +248,7 @@ def _collect_git_diff(
     *,
     base: str | None = None,
     commit: str | None = None,
+    uncommitted: bool = False,
 ) -> tuple[list[str], str]:
     """Collect changed file paths and unified diff from git with safe empty fallback."""
     if not (cwd / ".git").exists():
@@ -285,7 +286,16 @@ def _collect_git_diff(
         if line.strip()
     ]
     diff_text = (diff_res.stdout if diff_res and diff_res.returncode == 0 else "") or ""
-    if not commit and not base and not files:
+    if not commit and not base:
+        untracked_res = _run_git(["ls-files", "--others", "--exclude-standard"])
+        if untracked_res is not None and untracked_res.returncode == 0 and untracked_res.stdout:
+            seen = set(files)
+            for line in untracked_res.stdout.splitlines():
+                item = line.strip()
+                if item and item not in seen:
+                    files.append(item)
+                    seen.add(item)
+    if not commit and not base and not uncommitted and not files:
         for ref in ("origin/main", "main"):
             fb_names = _run_git(["diff", "--name-only", f"{ref}...HEAD"])
             if fb_names is not None and fb_names.returncode == 0 and fb_names.stdout.strip():
@@ -629,7 +639,9 @@ def main(argv_in: Sequence[str] | None = None) -> int:
         effort_reason = "pass_decay_deterministic_green"
     elif args.effort == "auto":
         if jev_gates is not None:
-            git_files, git_diff = _collect_git_diff(cwd, base=args.review_base, commit=args.review_commit)
+            git_files, git_diff = _collect_git_diff(
+                cwd, base=args.review_base, commit=args.review_commit, uncommitted=args.review_uncommitted
+            )
             route = jev_gates.resolve_proportional_sniper_effort(
                 files=git_files,
                 diff_text=git_diff,

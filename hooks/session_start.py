@@ -956,7 +956,10 @@ def _has_local_astra_pass1_receipt(ws_root: Path) -> bool:
         try:
             for p in base.iterdir():
                 name = p.name.lower()
-                if p.is_file() and name.startswith("astra_pass1") and name.endswith(".json"):
+                if p.is_file() and (
+                    (name.startswith("astra_pass1") and name.endswith(".json"))
+                    or name == "sniper_audit.meta.json"
+                ):
                     return True
         except OSError:
             continue
@@ -969,6 +972,12 @@ def _has_local_astra_pass1_receipt(ws_root: Path) -> bool:
                     val = data.get(key)
                     if isinstance(val, str) and val.strip():
                         return True
+                ap1 = data.get("astra_pass1")
+                if isinstance(ap1, dict):
+                    for key in ("verdict", "meta_path", "receipt", "status"):
+                        val = ap1.get(key)
+                        if isinstance(val, str) and val.strip():
+                            return True
         except Exception:  # noqa: BLE001
             pass
     return False

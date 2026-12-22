@@ -107,6 +107,16 @@ When `--draft-actions-out` is passed, the harvester writes a deterministic JSON 
 - Generated `pytest_stub` code is rendered with `repr()` and syntax-checked via `ast.parse()`.
 - Any non-zero subprocess exit code from lookup or `fractalpus board create` fails closed by exiting non-zero.
 
+## Post-Astra Pass-1 Dry-Run Hook (`scripts/invoke_astra_portable.py`)
+
+`scripts/invoke_astra_portable.py` supports an **opt-in** post-Astra Pass-1 hook that invokes `scripts/astra_scar_harvester.py` on the saved Pass-1 markdown report to emit a dry-run draft-action plan JSON without mutating GitHub or writing regression test files.
+
+- **Opt-in activation:** Disabled by default; enabled only when the caller explicitly passes the post-Astra scar-draft flag (`--scar-draft-out <path>`).
+- **Default dry-run guarantee:** The hook always runs in dry-run mode (`dry_run: true`). It performs **zero GitHub mutations** (every generated `board_cmd` includes `--dry-run`) and **zero test-file writes** (regression stubs remain embedded as strings in the JSON plan).
+- **Strictly gated `--apply`:** Mutating GitHub issues is never triggered automatically by `invoke_astra_portable.py`; applying draft actions requires an explicit, standalone invocation of `scripts/astra_scar_harvester.py` with literal `--apply` (`allow_abbrev=False`).
+- **Honest error surfacing:** If the harvester fails (non-zero exit code, missing report, or schema/sanitization error), the failure is surfaced directly rather than silently swallowed.
+- **Pure-stdlib & zero `sys.path.insert` invariant:** The hook invokes the harvester via standard-library subprocess execution with no `sys.path.insert` mutations or third-party runtime dependencies.
+
 ## Sanitization & Zero-PII Guarantees
 
 Before writing any record, the harvester enforces strict hygiene:

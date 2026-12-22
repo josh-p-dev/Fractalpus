@@ -55,6 +55,7 @@ _emit_summary = _load_sibling_module("summary_emitter").emit_summary
 
 pcp_engine = _try_load_sibling_module("pcp_engine")
 jev_gates = _try_load_sibling_module("jev_gates")
+astra_scar_harvester = _try_load_sibling_module("astra_scar_harvester")
 
 DEFAULT_MODEL = config_loader.resolve_model("peer_sniper", cwd=_DEFAULT_POLICY_ROOT)
 DEFAULT_EFFORT = str(
@@ -85,6 +86,10 @@ class PortableAstraReceipt:
     error: str | None = None
     skipped: bool = False
     effort_reason: str | None = None
+    scar_harvest_path: str | None = None
+    scar_harvest_count: int = 0
+    scar_harvest_error: str | None = None
+    scar_harvest_applied: bool = False
 
 
 def load_forbidden_patterns(cwd: Path, *, policy_root: Path | None = None) -> list[re.Pattern[str]]:
@@ -667,6 +672,71 @@ def _run_self_test() -> int:
     return 0
 
 
+def _harvest_scars_post_pass1(
+    output_path: Path,
+    *,
+    plan_out: Path,
+    apply: bool,
+    cwd: Path,
+    harvester_mod=None,
+) -> dict[str, object]:
+    """Invoke astra_scar_harvester on a freshly written Pass-1 Astra report.
+
+    Never duplicates scar parsing, sanitization, or draft schema logic.
+    Errors are surfaced explicitly in ``error`` rather than swallowed.
+    """
+    mod = harvester_mod if harvester_mod is not None else astra_scar_harvester
+    if mod is None:
+        return {
+            "path": str(plan_out),
+            "count": 0,
+            "error": "astra_scar_harvester_unavailable",
+            "applied": False,
+        }
+    try:
+        records = mod.parse_receipt_file(output_path)
+        plan = mod.build_draft_actions_plan(records, dry_run=not apply)
+        plan_errs = mod.validate_draft_actions_plan(plan)
+        if plan_errs:
+            return {
+                "path": str(plan_out),
+                "count": len(plan.get("actions", [])),
+                "error": f"draft_actions_plan_invalid: {'; '.join(plan_errs)}",
+                "applied": False,
+            }
+        plan_out.parent.mkdir(parents=True, exist_ok=True)
+        plan_out.write_text(json.dumps(plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        applied = False
+        if apply:
+            results = mod.apply_draft_actions(plan, repo_root=cwd)
+            applied = True
+            failed = [r for r in results if r.get("returncode", 0) != 0]
+            if failed:
+                err_msg = "; ".join(
+                    f"{item.get('scar_id')}: rc={item.get('returncode')} {item.get('error', '')}".strip()
+                    for item in failed
+                )
+                return {
+                    "path": str(plan_out),
+                    "count": len(plan.get("actions", [])),
+                    "error": f"apply_failed: {err_msg}",
+                    "applied": applied,
+                }
+        return {
+            "path": str(plan_out),
+            "count": len(plan.get("actions", [])),
+            "error": None,
+            "applied": applied,
+        }
+    except Exception as exc:
+        return {
+            "path": str(plan_out),
+            "count": 0,
+            "error": f"{type(exc).__name__}: {exc}",
+            "applied": False,
+        }
+
+
 def main(argv_in: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Portable GPT-6.3 Astra Sniper Dispatcher")
     ap.add_argument("--self-test", action="store_true")
@@ -700,6 +770,18 @@ def main(argv_in: Sequence[str] | None = None) -> int:
     ap.add_argument("--title", dest="review_title", default=None)
     ap.add_argument("--gh-issue", type=int, default=None, help="GitHub issue number to post structured Astra receipt comment to")
     ap.add_argument("--rsi-epic", type=int, default=None, help="Optional RSI epic number to reference in the receipt comment")
+    ap.add_argument(
+        "--harvest-scars-out",
+        type=Path,
+        default=None,
+        help="Optional output path to emit a deduplicated draft-actions JSON plan via astra_scar_harvester after a Pass-1 report is written.",
+    )
+    ap.add_argument(
+        "--harvest-scars-apply",
+        action="store_true",
+        default=False,
+        help="Apply harvested scar draft actions (writes test stubs and runs GH issue creation). Default is dry-run (False).",
+    )
     args = ap.parse_args(argv_in)
 
     if args.self_test:
@@ -735,7 +817,7 @@ def main(argv_in: Sequence[str] | None = None) -> int:
                 flush=True,
             )
             return 2
-    all_paths = [cwd, *args.images, *(p for p in (args.prompt_file, args.output, args.log, args.meta_json) if p is not None)]
+    all_paths = [cwd, *args.images, *(p for p in (args.prompt_file, args.output, args.log, args.meta_json, args.harvest_scars_out) if p is not None)]
     prompt_text = prepare_dispatch_prompt(
         caller_prompt=caller_prompt,
         cwd=cwd,
@@ -943,6 +1025,33 @@ def main(argv_in: Sequence[str] | None = None) -> int:
             else:
                 # Never overwrite a target output with an empty pre-created temp file (Astra P2 #17!)
                 exit_code = 1
+        scar_harvest_path: str | None = None
+        scar_harvest_count = 0
+        scar_harvest_error: str | None = None
+        scar_harvest_applied = False
+        if (
+            exit_code == 0
+            and args.output is not None
+            and fresh_output_text
+            and args.harvest_scars_out is not None
+            and args.pass_index == 1
+        ):
+            harvest = _harvest_scars_post_pass1(
+                args.output,
+                plan_out=args.harvest_scars_out,
+                apply=args.harvest_scars_apply,
+                cwd=cwd,
+            )
+            scar_harvest_path = str(harvest["path"])
+            scar_harvest_count = int(harvest["count"])
+            scar_harvest_error = str(harvest["error"]) if harvest["error"] else None
+            scar_harvest_applied = bool(harvest["applied"])
+            if scar_harvest_error:
+                print(
+                    f"ERROR: scar harvest failed for {args.output}: {scar_harvest_error}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         m = _SESSION_ID_RE.search(combined)
         receipt = PortableAstraReceipt(
             mode=args.mode, model=args.model, effort=args.effort, codex_exe=str(codex_exe), cwd=str(cwd),
@@ -950,6 +1059,10 @@ def main(argv_in: Sequence[str] | None = None) -> int:
             session_id=m.group(1) if m else None, output_path=str(args.output) if args.output else None,
             output_bytes=out_bytes, output_sha256=out_sha, log_path=str(args.log) if args.log else None, argv=cmd,
             effort_reason=effort_reason,
+            scar_harvest_path=scar_harvest_path,
+            scar_harvest_count=scar_harvest_count,
+            scar_harvest_error=scar_harvest_error,
+            scar_harvest_applied=scar_harvest_applied,
         )
         if args.mode in VALID_MODES and (args.pass_index == 1 or args.gh_issue is not None):
             target_issue = args.gh_issue if args.gh_issue is not None else _detect_shift_card_issue(cwd)

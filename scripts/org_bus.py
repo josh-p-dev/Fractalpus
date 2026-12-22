@@ -5556,6 +5556,61 @@ def _is_strict_done_schema_version(val: Any) -> bool:
         return False
 
 
+_ASTRA_DOCS_EXTS = (".md", ".rst", ".txt", ".png", ".jpg", ".jpeg", ".svg", ".gif")
+
+
+def _is_docs_only_file(path: str) -> bool:
+    norm = path.replace("\\", "/").strip().lower()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm:
+        return True
+    if norm.startswith("docs/"):
+        return True
+    return norm.endswith(_ASTRA_DOCS_EXTS)
+
+
+def assess_done_astra_pass1(data: dict[str, Any]) -> dict[str, Any]:
+    """Compute non-blocking Astra Pass-1 receipt status for DONE.json (cap: max_astra_audits_per_pr=1)."""
+    has_receipt = any(
+        _is_nonempty_str(data.get(k))
+        for k in ("astra_pass1_receipt", "astra_pass1_verdict")
+    )
+    if not has_receipt:
+        ap1 = data.get("astra_pass1")
+        if isinstance(ap1, dict):
+            has_receipt = any(
+                _is_nonempty_str(ap1.get(k))
+                for k in ("verdict", "meta_path", "receipt", "status")
+            )
+    raw_files = data.get("files_changed")
+    files = [str(f).strip() for f in raw_files if isinstance(f, str) and f.strip()] if isinstance(raw_files, list) else []
+    non_docs = [f for f in files if not _is_docs_only_file(f)]
+    if has_receipt:
+        return {
+            "status": "present",
+            "max_astra_audits_per_pr": 1,
+            "has_receipt": True,
+            "warning": None,
+        }
+    if non_docs:
+        return {
+            "status": "missing_non_blocking",
+            "max_astra_audits_per_pr": 1,
+            "has_receipt": False,
+            "warning": (
+                f"astra_pass1 receipt missing for {len(non_docs)} non-docs file(s) "
+                "(non-blocking; cap: max_astra_audits_per_pr=1, no Round-2+ loops)."
+            ),
+        }
+    return {
+        "status": "not_required",
+        "max_astra_audits_per_pr": 1,
+        "has_receipt": False,
+        "warning": None,
+    }
+
+
 def validate_done_sentinel(
     path: pathlib.Path,
     *,
@@ -5577,14 +5632,24 @@ def validate_done_sentinel(
         "signal_first": None,
         "honesty_score": None,
     }
+    astra_info = assess_done_astra_pass1(data) if data is not None else {
+        "status": "not_required",
+        "max_astra_audits_per_pr": 1,
+        "has_receipt": False,
+        "warning": None,
+    }
+    warnings = list(honesty["warnings"])
+    if astra_info.get("warning"):
+        warnings.append(str(astra_info["warning"]))
     return {
         "valid": len(errs) == 0,
         "file": str(path),
         "kind": "done",
         "errors": errs,
-        "warnings": honesty["warnings"],
+        "warnings": warnings,
         "signal_first": honesty["signal_first"],
         "honesty_score": honesty["honesty_score"],
+        "astra_pass1": astra_info,
     }
 def _is_valid_iso_utc(val: Any) -> bool:
     if not _is_nonempty_str(val):
@@ -5740,6 +5805,11 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 out["warnings"] = report["warnings"]
                 out["signal_first"] = report["signal_first"]
                 out["honesty_score"] = report["honesty_score"]
+            astra_info = report.get("astra_pass1") or {}
+            if astra_info.get("status") != "not_required":
+                out["astra_pass1"] = astra_info
+                if astra_info.get("warning") and "warnings" not in out:
+                    out["warnings"] = list(report.get("warnings") or [])
             cid = str(data.get("conversation_id") or "").strip()
             artifact_dir = str(getattr(args, "artifact_dir", "") or "").strip()
             pcp_tel = load_pcp_telemetry(cid, search_dirs=[path.parent], artifact_dir=artifact_dir)

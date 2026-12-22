@@ -248,6 +248,7 @@ def _collect_git_diff(
     *,
     base: str | None = None,
     commit: str | None = None,
+    uncommitted: bool = False,
 ) -> tuple[list[str], str]:
     """Collect changed file paths and unified diff from git with safe empty fallback."""
     if not (cwd / ".git").exists():
@@ -285,6 +286,23 @@ def _collect_git_diff(
         if line.strip()
     ]
     diff_text = (diff_res.stdout if diff_res and diff_res.returncode == 0 else "") or ""
+    if not commit and not base:
+        untracked_res = _run_git(["ls-files", "--others", "--exclude-standard"])
+        if untracked_res is not None and untracked_res.returncode == 0 and untracked_res.stdout:
+            seen = set(files)
+            for line in untracked_res.stdout.splitlines():
+                item = line.strip()
+                if item and item not in seen:
+                    files.append(item)
+                    seen.add(item)
+    if not commit and not base and not uncommitted and not files:
+        for ref in ("origin/main", "main"):
+            fb_names = _run_git(["diff", "--name-only", f"{ref}...HEAD"])
+            if fb_names is not None and fb_names.returncode == 0 and fb_names.stdout.strip():
+                fb_diff = _run_git(["diff", f"{ref}...HEAD"])
+                files = [line.strip() for line in fb_names.stdout.splitlines() if line.strip()]
+                diff_text = (fb_diff.stdout if fb_diff and fb_diff.returncode == 0 else "") or ""
+                break
     return files, diff_text
 
 
@@ -580,14 +598,16 @@ def main(argv_in: Sequence[str] | None = None) -> int:
     if args.mode in ("audit", "challenger") and not caller_prompt.strip():
         if args.review_base:
             caller_prompt = (
-                f"Audit the git diff `{args.review_base}...HEAD` for correctness, "
-                "regressions, security issues, and test gaps. Run `git diff "
+                f"Review the git diff `{args.review_base}...HEAD` for correctness, "
+                "edge cases, state transitions, contract adherence, error handling, "
+                "and test coverage. Run `git diff "
                 f"{args.review_base}...HEAD` first and cite exact file:line evidence."
             )
         elif args.review_uncommitted:
             caller_prompt = (
-                "Audit the uncommitted git diff (`git diff HEAD` and `git status -s`) "
-                "for correctness, regressions, security issues, and test gaps. "
+                "Review the uncommitted git diff (`git diff HEAD` and `git status -s`) "
+                "for correctness, edge cases, state transitions, contract adherence, "
+                "error handling, and test coverage. "
                 "Cite exact file:line evidence."
             )
         else:
@@ -619,7 +639,9 @@ def main(argv_in: Sequence[str] | None = None) -> int:
         effort_reason = "pass_decay_deterministic_green"
     elif args.effort == "auto":
         if jev_gates is not None:
-            git_files, git_diff = _collect_git_diff(cwd, base=args.review_base, commit=args.review_commit)
+            git_files, git_diff = _collect_git_diff(
+                cwd, base=args.review_base, commit=args.review_commit, uncommitted=args.review_uncommitted
+            )
             route = jev_gates.resolve_proportional_sniper_effort(
                 files=git_files,
                 diff_text=git_diff,

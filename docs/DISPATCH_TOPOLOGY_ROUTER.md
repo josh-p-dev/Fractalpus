@@ -56,3 +56,13 @@ Using `#1413` numbers (`flat_dag_successor` `103.6s` 1st, `fractalpus_4tier` `15
 python scripts/dispatch_topology_router.py evaluate --ledger races.jsonl --json
 ```
 Reports `hit_rate: 1.0`, `avg_regret_seconds: 0.0`, `per_topology_wins: {"flat_dag_successor": 1, "fractalpus_4tier": 0, "heterarchy": 0}`, and `sample_size_honesty: "low_confidence_few_samples"`.
+
+## Rule Update: `rule_coupled_medium_risk_4tier` (`#1452`)
+Added immediately before the `rule_default_low_overhead_flat` fallback in `predict_topology`:
+- Condition: `shared_contracts >= 1 and files >= 2 and risk == "medium"`
+- Recommendation: `fractalpus_4tier` (`base_confidence = 0.64`, capped at `<= 0.65` while ledger has `< 10` real races)
+- `sample_size_honesty`: preserved as `"low_confidence_few_samples"` when `< MIN_CALIBRATED_SAMPLES` (10)
+
+### 2-Race Evaluation Summary (`#1413` + `#1430`)
+- **Before:** `hit_rate=0.5`, `avg_regret=6.53s` (Race #2 `#1430` missed with `regret=13.06s` via `rule_default_low_overhead_flat`).
+- **After:** `hit_rate=1.0`, `avg_regret=0.0s`, `sample_size_honesty="low_confidence_few_samples"`, `per_topology_wins: {"flat_dag_successor": 1, "fractalpus_4tier": 1, "heterarchy": 0}`.

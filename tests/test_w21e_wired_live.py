@@ -62,9 +62,11 @@ def test_helium_gear_alignment_in_config() -> None:
     for gear_name in ("eco", "cruise", "high", "overdrive"):
         assert gear_name in gears, f"Missing gear: {gear_name}"
         gear_models = gears[gear_name]["models"]
-        assert gear_models["l0"] == ["gemini-helium-medium"], f"{gear_name}.l0 mismatch"
-        for role in ("l1", "l2", "l3", "worker"):
-            assert gear_models[role] == ["gemini-helium-low"], f"{gear_name}.{role} mismatch"
+        assert gear_models["l0"] == ["gemini-4-neon-high"], f"{gear_name}.l0 mismatch"
+        assert gear_models["l1"] == ["gemini-helium-high"], f"{gear_name}.l1 mismatch"
+        for role in ("l2", "l3"):
+            assert gear_models[role] == ["gemini-helium-medium"], f"{gear_name}.{role} mismatch"
+        assert gear_models["worker"] == ["gemini-helium-low"], f"{gear_name}.worker mismatch"
         assert gear_models["peer_sniper"] == ["gpt-6.3-astra"], f"{gear_name}.peer_sniper mismatch"
 
 

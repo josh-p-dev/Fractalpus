@@ -216,7 +216,7 @@
         "confidence_min": 0.85
       },
       "max_escalation_pct": 5,
-      "rationale": "Quota-stretch default: L0 on gemini-helium-medium, L1/L2/L3/worker on gemini-helium-low; escalate only critical hooks/secrets/contracts (<5%) to peer_sniper (gpt-6.3-astra)."
+      "rationale": "Quota-stretch default: L0 on gemini-4-neon-high, L1 on gemini-helium-high, L2/L3 on gemini-helium-medium, worker on gemini-helium-low; escalate only critical hooks/secrets/contracts (<5%) to peer_sniper (gpt-6.3-astra)."
     },
     "cruise": {
       "models": {
@@ -239,7 +239,7 @@
         "confidence_min": 0.8
       },
       "max_escalation_pct": 15,
-      "rationale": "Balanced default: L0 on gemini-helium-medium, L1/L2/L3/worker on gemini-helium-low; auto-shift up on elevated 0.50-0.79 risk or repeated failures (up to 15% escalation to peer_sniper gpt-6.3-astra)."
+      "rationale": "Balanced default: L0 on gemini-4-neon-high, L1 on gemini-helium-high, L2/L3 on gemini-helium-medium, worker on gemini-helium-low; auto-shift up on elevated 0.50-0.79 risk or repeated failures (up to 15% escalation to peer_sniper gpt-6.3-astra)."
     },
     "high": {
       "models": {
@@ -262,7 +262,7 @@
         "confidence_min": 0.9
       },
       "max_escalation_pct": 35,
-      "rationale": "Tighter-gate complex work: L0 on gemini-helium-medium, L1/L2/L3/worker on gemini-helium-low; tighter Jev PR/receipt gates and proactive peer_sniper (gpt-6.3-astra) audits (up to 35% escalation)."
+      "rationale": "Tighter-gate complex work: L0 on gemini-4-neon-high, L1 on gemini-helium-high, L2/L3 on gemini-helium-medium, worker on gemini-helium-low; tighter Jev PR/receipt gates and proactive peer_sniper (gpt-6.3-astra) audits (up to 35% escalation)."
     },
     "overdrive": {
       "models": {
@@ -285,7 +285,7 @@
         "confidence_min": 1.0
       },
       "max_escalation_pct": 100,
-      "rationale": "Full-escalation sprint (explicit human opt-in): L0 on gemini-helium-medium, L1/L2/L3/worker on gemini-helium-low; 100% risk-glob escalation to peer_sniper (gpt-6.3-astra) within banned_models."
+      "rationale": "Full-escalation sprint (explicit human opt-in): L0 on gemini-4-neon-high, L1 on gemini-helium-high, L2/L3 on gemini-helium-medium, worker on gemini-helium-low; 100% risk-glob escalation to peer_sniper (gpt-6.3-astra) within banned_models."
     }
   },
   "antigravity_project_id": "",

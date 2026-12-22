@@ -67,7 +67,7 @@ fractalpus upgrade --all-repos
 - `fractalpus profile`: `[--ledger <path>] [--json]` — inspect cognitive trace profiler ledger and spend summaries
 - `fractalpus script`: `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` — record, compile, run, list, inspect, heal, rollback, and stat SmartScripts
 - `fractalpus ship`: `[--repo <dir>] [--json] [options]` — end-to-end PR, verification, and release shipping workflow
-- `fractalpus status`: report version `2.3.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
+- `fractalpus status`: report version `2.13.0`, install mode, repo schema, conflicts (`--repo`, `--json`)
 - `fractalpus team`: `join`, `lease`, `renew`, `release`, `status`, `branch` — multi-human co-swarm coordination via GitHub-native TTL leases, monotonic fencing tokens, `.ops/fractalpus.local.json` gitignore firewall, and `swarm/<handle>/<slug>` branches (see `docs/W23E_MULTI_HUMAN_COSWARM.md`)
 - `fractalpus tablets`: `[--registry-dir <dir>] [--json]` — inspect `FederatedRegistry` tablets and bundle hygiene
 - `fractalpus top`: live supervisor and org-bus dashboard backed by `org_bus_supervisor.py`

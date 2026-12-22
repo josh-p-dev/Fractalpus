@@ -20,6 +20,7 @@ from scripts.rotation_resilience import (  # noqa: E402
     RotationError,
     RotationJournal,
     atomic_write_json,
+    compute_handoff_digest,
     validate_descendant_smokes,
     validate_handoff_payload,
     validate_successor_ack,
@@ -31,18 +32,23 @@ def _make_handoff(**overrides):
         "old_cid": "old-001",
         "new_cid": "new-002",
         "phase": "handoff_written",
-        "handoff_digest": "sha256:abcdef0123456789",
         "adopted_descendants": ["child-1", "child-2"],
     }
+    explicit_digest = overrides.pop("handoff_digest", None)
     payload.update(overrides)
+    if explicit_digest is not None:
+        payload["handoff_digest"] = explicit_digest
+    else:
+        payload["handoff_digest"] = compute_handoff_digest(payload)
     return payload
 
 
 def _make_ack(**overrides):
+    handoff = _make_handoff()
     ack = {
-        "old_cid": "old-001",
-        "new_cid": "new-002",
-        "handoff_digest": "sha256:abcdef0123456789",
+        "old_cid": handoff["old_cid"],
+        "new_cid": handoff["new_cid"],
+        "handoff_digest": handoff["handoff_digest"],
         "recorded_epoch": time.time(),
     }
     ack.update(overrides)
@@ -148,16 +154,17 @@ def test_validate_successor_ack_valid_epoch():
 
 def test_validate_successor_ack_valid_iso8601_utc():
     now = time.time()
+    handoff = _make_handoff()
     ack = {
-        "old_cid": "old-001",
-        "new_cid": "new-002",
-        "handoff_digest": "sha256:abcdef0123456789",
+        "old_cid": handoff["old_cid"],
+        "new_cid": handoff["new_cid"],
+        "handoff_digest": handoff["handoff_digest"],
         "ack_utc": datetime.fromtimestamp(now, tz=timezone.utc)
         .isoformat()
         .replace("+00:00", "Z"),
     }
     errors = validate_successor_ack(
-        _make_handoff(),
+        handoff,
         ack,
         max_age_seconds=300,
         now_utc=now,
@@ -171,19 +178,29 @@ def test_validate_successor_ack_valid_iso8601_utc():
 
 
 def test_validate_descendant_smokes_empty_passes():
-    assert validate_descendant_smokes(_make_handoff(adopted_descendants=[]), {}) == []
+    assert (
+        validate_descendant_smokes(
+            _make_handoff(adopted_descendants=[]),
+            {"new-002": {"ok": True}},
+        )
+        == []
+    )
+    assert (
+        validate_descendant_smokes(_make_handoff(adopted_descendants=[]), {})
+        != []
+    )
 
 
 def test_validate_descendant_smokes_missing_and_failed_blocks():
     missing_errors = validate_descendant_smokes(
         _make_handoff(adopted_descendants=["c1", "c2"]),
-        {"c1": {"ok": True}},
+        {"new-002": {"ok": True}, "c1": {"ok": True}},
     )
     assert any("c2" in e for e in missing_errors)
 
     failed_errors = validate_descendant_smokes(
         _make_handoff(adopted_descendants=["c1"]),
-        {"c1": {"ok": False}},
+        {"new-002": {"ok": True}, "c1": {"ok": False}},
     )
     assert failed_errors
 
@@ -192,14 +209,14 @@ def test_validate_descendant_smokes_dict_formats():
     assert (
         validate_descendant_smokes(
             _make_handoff(adopted_descendants=["c1", "c2"]),
-            {"c1": {"ok": True}, "c2": {"status": "passed"}},
+            {"new-002": {"ok": True}, "c1": {"ok": True}, "c2": {"status": "passed"}},
         )
         == []
     )
 
     fail_errors = validate_descendant_smokes(
         _make_handoff(adopted_descendants=["c1", "c2"]),
-        {"c1": {"ok": False}, "c2": {"status": "failed"}},
+        {"new-002": {"ok": True}, "c1": {"ok": False}, "c2": {"status": "failed"}},
     )
     assert len(fail_errors) == 2
 
@@ -213,24 +230,30 @@ def _run_happy_path(
     journal: RotationJournal,
     old_cid: str = "old-001",
     new_cid: str = "new-002",
-    digest: str = "sha256:abc123",
+    digest: str | None = None,
     now: float | None = None,
 ):
     ts = time.time() if now is None else now
     descendants = ["child-1", "child-2"]
-    handoff = _make_handoff(
+    kwargs = dict(
         old_cid=old_cid,
         new_cid=new_cid,
-        handoff_digest=digest,
         adopted_descendants=descendants,
     )
+    if digest is not None:
+        kwargs["handoff_digest"] = digest
+    handoff = _make_handoff(**kwargs)
     ack = {
         "old_cid": old_cid,
         "new_cid": new_cid,
-        "handoff_digest": digest,
+        "handoff_digest": handoff["handoff_digest"],
         "recorded_epoch": ts,
     }
-    smoke = {"child-1": {"ok": True}, "child-2": {"status": "passed"}}
+    smoke = {
+        new_cid: {"ok": True},
+        "child-1": {"ok": True},
+        "child-2": {"status": "passed"},
+    }
 
     for phase in ROTATION_PHASES:
         journal.record_phase(
@@ -348,7 +371,7 @@ def test_interruption_recovery_at_every_phase(tmp_path: Path, stop_index: int):
     descendants = ["child-1", "child-2"]
     handoff = _make_handoff(adopted_descendants=descendants)
     ack = _make_ack(recorded_epoch=now)
-    smoke = {"child-1": {"ok": True}, "child-2": {"ok": True}}
+    smoke = {"new-002": {"ok": True}, "child-1": {"ok": True}, "child-2": {"ok": True}}
 
     for phase in ROTATION_PHASES[: stop_index + 1]:
         journal.record_phase(
@@ -366,8 +389,12 @@ def test_interruption_recovery_at_every_phase(tmp_path: Path, stop_index: int):
 
     if expected_phase == "retire_allowed":
         assert rec["next_phase"] is None
-        assert rec["action"] == "noop_already_retired"
+        assert rec["action"] == "retire_pending"
         assert rec["stranded_descendants"] == []
+        journal.mark_retired("old-001", now_utc=now)
+        rec_done = journal.recover("old-001", now_utc=now)
+        assert rec_done["action"] == "noop_already_retired"
+        assert journal.verify_retire_allowed("old-001", now_utc=now)["allowed"] is False
     else:
         assert rec["next_phase"] == ROTATION_PHASES[stop_index + 1]
         assert rec["action"] == "resume"
@@ -431,3 +458,50 @@ def test_cli_verify_and_recover(tmp_path: Path):
 
     recover_missing = _run_cli("recover", "--journal", str(journal_path), "--old-cid", "does-not-exist")
     assert recover_missing.returncode == 1
+
+
+# ---------------------------------------------------------------------------
+# 10. Astra P1 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_cannot_skip_phases_on_empty_journal(tmp_path: Path):
+    now = time.time()
+    journal = RotationJournal(tmp_path / "journal.json")
+    handoff = _make_handoff(adopted_descendants=[])
+    ack = _make_ack(
+        handoff_digest=handoff["handoff_digest"],
+        recorded_epoch=now,
+    )
+    with pytest.raises(RotationError):
+        journal.record_phase(
+            handoff,
+            "retire_allowed",
+            ack=ack,
+            smoke_results={"new-002": {"ok": True}},
+            now_utc=now,
+        )
+
+
+def test_ack_refresh_after_expiry_preserves_phase(tmp_path: Path):
+    t0 = time.time() - 600
+    journal = RotationJournal(tmp_path / "journal.json")
+    handoff, _, _, _ = _run_happy_path(journal, now=t0)
+
+    now = t0 + 600
+    assert journal.verify_retire_allowed("old-001", now_utc=now)["allowed"] is False
+
+    fresh_ack = {
+        "old_cid": handoff["old_cid"],
+        "new_cid": handoff["new_cid"],
+        "handoff_digest": handoff["handoff_digest"],
+        "recorded_epoch": now,
+    }
+    updated = journal.record_phase(
+        dict(handoff, phase="ack_recorded"),
+        "ack_recorded",
+        ack=fresh_ack,
+        now_utc=now,
+    )
+    assert updated["phase"] == "retire_allowed"
+    assert journal.verify_retire_allowed("old-001", now_utc=now)["allowed"] is True

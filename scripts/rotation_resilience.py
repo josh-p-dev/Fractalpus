@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -10,7 +11,12 @@ import os
 from pathlib import Path
 import tempfile
 import time
-from typing import Any
+from typing import Any, Iterator
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 SCHEMA_VERSION = "1.0"
 ROTATION_PHASES = (
@@ -77,8 +83,10 @@ def _is_passing_smoke(entry: Any) -> bool:
 
 
 def compute_handoff_digest(payload: dict[str, Any]) -> str:
-    """Compute a deterministic SHA-256 hex digest excluding 'handoff_digest'."""
-    canonical = {k: v for k, v in payload.items() if k != "handoff_digest"}
+    """Compute a deterministic SHA-256 hex digest of immutable handoff fields."""
+    canonical = {
+        k: v for k, v in payload.items() if k not in ("handoff_digest", "phase")
+    }
     encoded = json.dumps(
         canonical,
         sort_keys=True,
@@ -157,6 +165,13 @@ def validate_handoff_payload(payload: Any) -> list[str]:
                     f"handoff.adopted_descendants[{idx}] must be a non-empty string"
                 )
 
+    if not errors:
+        expected_digest = compute_handoff_digest(payload)
+        if payload.get("handoff_digest") != expected_digest:
+            errors.append(
+                "handoff.handoff_digest does not match canonical handoff contents"
+            )
+
     return errors
 
 
@@ -203,16 +218,21 @@ def validate_descendant_smokes(
     handoff: dict[str, Any],
     smoke_results: Any,
 ) -> list[str]:
-    """Validate that every adopted descendant has a passing smoke entry."""
+    """Validate that the successor and every adopted descendant have passing smoke entries."""
     adopted = handoff.get("adopted_descendants", [])
     if not isinstance(adopted, list):
         return ["handoff.adopted_descendants must be a list"]
-    if not adopted:
-        return []
     if not isinstance(smoke_results, dict):
-        return ["smoke_results must be a dict mapping descendant CID to pass status"]
+        return ["smoke_results must be a dict mapping CID to pass status"]
 
     errors: list[str] = []
+    new_cid = handoff.get("new_cid")
+    if _is_non_empty_str(new_cid):
+        if new_cid not in smoke_results:
+            errors.append(f"missing smoke result for successor {new_cid!r}")
+        elif not _is_passing_smoke(smoke_results[new_cid]):
+            errors.append(f"smoke check failed for successor {new_cid!r}")
+
     for cid in adopted:
         if cid not in smoke_results:
             errors.append(f"missing smoke result for adopted descendant {cid!r}")
@@ -243,6 +263,31 @@ class RotationJournal:
 
     def __init__(self, journal_path: Path | str) -> None:
         self.journal_path = Path(journal_path)
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Serialize journal read-modify-write transactions across processes."""
+        lock_path = self.journal_path.with_suffix(self.journal_path.suffix + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+b") as lock_file:
+            if os.name == "nt":
+                lock_file.seek(0)
+                if lock_path.stat().st_size == 0:
+                    lock_file.write(b"\0")
+                    lock_file.flush()
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def load(self) -> dict[str, Any]:
         """Load the journal from disk, returning an empty v1.0 structure if absent."""
@@ -276,83 +321,159 @@ class RotationJournal:
                 f"Invalid phase {phase!r}; expected one of {ROTATION_PHASES}"
             )
 
-        data = self.load()
-        records: dict[str, Any] = data["records"]
-        old_cid = handoff["old_cid"]
-        new_cid = handoff["new_cid"]
-        digest = handoff["handoff_digest"]
-        existing = records.get(old_cid)
+        with self._locked():
+            data = self.load()
+            records: dict[str, Any] = data["records"]
+            old_cid = handoff["old_cid"]
+            new_cid = handoff["new_cid"]
+            digest = handoff["handoff_digest"]
+            existing = records.get(old_cid)
 
-        target_idx = _PHASE_INDEX[phase]
-        if isinstance(existing, dict):
-            existing_phase = existing.get("phase")
-            existing_idx = _PHASE_INDEX.get(existing_phase, -1)
-            same_identity = (
-                existing.get("new_cid") == new_cid
-                and existing.get("handoff_digest") == digest
-            )
-            if existing_phase == "retire_allowed" and not same_identity:
-                raise RotationError(
-                    f"old_cid {old_cid!r} is already retired with a different "
-                    f"new_cid/handoff_digest"
+            target_idx = _PHASE_INDEX[phase]
+            if isinstance(existing, dict):
+                existing_phase = existing.get("phase")
+                existing_idx = _PHASE_INDEX.get(existing_phase, -1)
+                same_identity = (
+                    existing.get("new_cid") == new_cid
+                    and existing.get("handoff_digest") == digest
                 )
-            if same_identity and existing_idx >= target_idx:
-                return existing
+                if not same_identity:
+                    raise RotationError(
+                        f"old_cid {old_cid!r} already has a rotation record with a "
+                        f"different new_cid/handoff_digest"
+                    )
+                if existing_idx >= target_idx:
+                    # Allow explicit ACK evidence refresh without regressing phase.
+                    if phase == "ack_recorded" and ack is not None:
+                        ack_errors = validate_successor_ack(
+                            handoff,
+                            ack,
+                            max_age_seconds=max_age_seconds,
+                            now_utc=now_utc,
+                        )
+                        if ack_errors:
+                            raise RotationError("; ".join(ack_errors))
+                        updated = dict(existing)
+                        updated["ack"] = dict(ack)
+                        updated["updated_epoch"] = (
+                            time.time() if now_utc is None else float(now_utc)
+                        )
+                        records[old_cid] = updated
+                        data["schema_version"] = SCHEMA_VERSION
+                        self.save(data)
+                        return updated
+                    return existing
+                if target_idx != existing_idx + 1:
+                    expected_next = ROTATION_PHASES[existing_idx + 1]
+                    raise RotationError(
+                        f"Cannot transition old_cid {old_cid!r} from {existing_phase!r} "
+                        f"to {phase!r}; expected {expected_next!r}"
+                    )
+            else:
+                if target_idx != 0:
+                    raise RotationError(
+                        f"Cannot start old_cid {old_cid!r} at {phase!r}; "
+                        f"must begin at {ROTATION_PHASES[0]!r}"
+                    )
 
-        effective_ack = (
-            ack
-            if ack is not None
-            else (existing.get("ack") if isinstance(existing, dict) else None)
-        )
-        effective_smokes = (
-            smoke_results
-            if smoke_results is not None
-            else (existing.get("smoke_results") if isinstance(existing, dict) else None)
-        )
-
-        if target_idx >= _PHASE_INDEX["ack_recorded"]:
-            ack_errors = validate_successor_ack(
-                handoff,
-                effective_ack,
-                max_age_seconds=max_age_seconds,
-                now_utc=now_utc,
+            effective_ack = (
+                ack
+                if ack is not None
+                else (existing.get("ack") if isinstance(existing, dict) else None)
             )
-            if ack_errors:
-                raise RotationError("; ".join(ack_errors))
+            effective_smokes = (
+                smoke_results
+                if smoke_results is not None
+                else (existing.get("smoke_results") if isinstance(existing, dict) else None)
+            )
 
-        if target_idx >= _PHASE_INDEX["smoke_verified"]:
-            smoke_errors = validate_descendant_smokes(handoff, effective_smokes)
-            if smoke_errors:
-                raise RotationError("; ".join(smoke_errors))
+            if target_idx >= _PHASE_INDEX["ack_recorded"]:
+                ack_errors = validate_successor_ack(
+                    handoff,
+                    effective_ack,
+                    max_age_seconds=max_age_seconds,
+                    now_utc=now_utc,
+                )
+                if ack_errors:
+                    raise RotationError("; ".join(ack_errors))
 
-        if phase == "retire_allowed":
-            retire_errors = validate_successor_ack(
-                handoff,
-                effective_ack,
-                max_age_seconds=max_age_seconds,
-                now_utc=now_utc,
-            ) + validate_descendant_smokes(handoff, effective_smokes)
-            if retire_errors:
-                raise RotationError("; ".join(retire_errors))
+            if target_idx >= _PHASE_INDEX["smoke_verified"]:
+                smoke_errors = validate_descendant_smokes(handoff, effective_smokes)
+                if smoke_errors:
+                    raise RotationError("; ".join(smoke_errors))
 
-        recorded_at = time.time() if now_utc is None else float(now_utc)
-        record: dict[str, Any] = {
-            "old_cid": old_cid,
-            "new_cid": new_cid,
-            "phase": phase,
-            "handoff_digest": digest,
-            "handoff": dict(handoff),
-            "adopted_descendants": list(handoff["adopted_descendants"]),
-            "ack": dict(effective_ack) if isinstance(effective_ack, dict) else None,
-            "smoke_results": (
-                dict(effective_smokes) if isinstance(effective_smokes, dict) else None
-            ),
-            "updated_epoch": recorded_at,
-        }
-        records[old_cid] = record
-        data["schema_version"] = SCHEMA_VERSION
-        self.save(data)
-        return record
+            if phase == "retire_allowed":
+                retire_errors = validate_successor_ack(
+                    handoff,
+                    effective_ack,
+                    max_age_seconds=max_age_seconds,
+                    now_utc=now_utc,
+                ) + validate_descendant_smokes(handoff, effective_smokes)
+                if retire_errors:
+                    raise RotationError("; ".join(retire_errors))
+
+            recorded_at = time.time() if now_utc is None else float(now_utc)
+            record: dict[str, Any] = {
+                "old_cid": old_cid,
+                "new_cid": new_cid,
+                "phase": phase,
+                "handoff_digest": digest,
+                "handoff": dict(handoff),
+                "adopted_descendants": list(handoff["adopted_descendants"]),
+                "ack": dict(effective_ack) if isinstance(effective_ack, dict) else None,
+                "smoke_results": (
+                    dict(effective_smokes) if isinstance(effective_smokes, dict) else None
+                ),
+                "retire_completed": False,
+                "updated_epoch": recorded_at,
+            }
+            records[old_cid] = record
+            data["schema_version"] = SCHEMA_VERSION
+            self.save(data)
+            return record
+
+    def mark_retired(
+        self,
+        old_cid: str,
+        *,
+        max_age_seconds: float = DEFAULT_MAX_ACK_AGE_SECONDS,
+        now_utc: float | None = None,
+    ) -> dict[str, Any]:
+        """Durably record that teardown for old_cid has completed."""
+        with self._locked():
+            data = self.load()
+            record = data["records"].get(old_cid)
+            if not isinstance(record, dict):
+                raise RotationError(f"no rotation record found for old_cid {old_cid!r}")
+            if record.get("retire_completed") is True:
+                return record
+            if record.get("phase") != "retire_allowed":
+                raise RotationError(
+                    f"phase is {record.get('phase')!r}; must be 'retire_allowed' before marking retired"
+                )
+            handoff = record.get("handoff")
+            errors = validate_handoff_payload(handoff)
+            if not errors:
+                assert isinstance(handoff, dict)
+                errors.extend(
+                    validate_successor_ack(
+                        handoff,
+                        record.get("ack"),
+                        max_age_seconds=max_age_seconds,
+                        now_utc=now_utc,
+                    )
+                )
+                errors.extend(
+                    validate_descendant_smokes(handoff, record.get("smoke_results"))
+                )
+            if errors:
+                raise RotationError("; ".join(errors))
+            record["retire_completed"] = True
+            record["retired_epoch"] = time.time() if now_utc is None else float(now_utc)
+            record["updated_epoch"] = record["retired_epoch"]
+            data["schema_version"] = SCHEMA_VERSION
+            self.save(data)
+            return record
 
     def verify_retire_allowed(
         self,
@@ -395,6 +516,8 @@ class RotationJournal:
             errors.append(
                 f"phase is {phase!r}; must be 'retire_allowed' before retiring"
             )
+        if record.get("retire_completed") is True:
+            errors.append(f"old_cid {old_cid!r} has already completed retirement")
 
         return {
             "allowed": len(errors) == 0,
@@ -482,11 +605,21 @@ class RotationJournal:
                     "stranded_descendants": stranded,
                     "errors": errors,
                 }
+            if record.get("retire_completed") is True:
+                return {
+                    "old_cid": old_cid,
+                    "current_phase": phase,
+                    "next_phase": None,
+                    "action": "noop_already_retired",
+                    "adopted_descendants": adopted,
+                    "stranded_descendants": [],
+                    "errors": [],
+                }
             return {
                 "old_cid": old_cid,
                 "current_phase": phase,
                 "next_phase": None,
-                "action": "noop_already_retired",
+                "action": "retire_pending",
                 "adopted_descendants": adopted,
                 "stranded_descendants": [],
                 "errors": [],
@@ -548,7 +681,7 @@ def main(argv: list[str] | None = None) -> int:
 
     result = journal.recover(args.old_cid, max_age_seconds=args.max_age_seconds)
     print(json.dumps(result, indent=2, sort_keys=True))
-    return 0 if result["action"] in ("resume", "noop_already_retired") else 1
+    return 0 if result["action"] in ("resume", "retire_pending", "noop_already_retired") else 1
 
 
 if __name__ == "__main__":

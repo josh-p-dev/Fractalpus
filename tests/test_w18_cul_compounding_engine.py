@@ -15,11 +15,16 @@ from __future__ import annotations
 import functools
 import http.server
 import json
+import sys
 import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from fractalpus.cul.modality_router import TerminalUIError
 from fractalpus.cul.native_bridge import BlockedOriginError
@@ -32,8 +37,6 @@ from fractalpus.cul.visual_qa_engine import (
     verify_kill_switch_fail_closed,
 )
 from scripts import fractalpus_cli
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
 CUL_LAB_HTML = REPO_ROOT / "docs" / "cul" / "Fractalpus-CUL-Lab.html"
 TOPOLOGY_SVG = REPO_ROOT / "assets" / "fractal-topology-animated.svg"
 CUL_ANIMATED_SVG = REPO_ROOT / "assets" / "fractalpus-cul-animated.svg"

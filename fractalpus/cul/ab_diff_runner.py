@@ -68,7 +68,64 @@ _ALLOWED_TOP_LEVEL_KEYS = frozenset({"assertions"})
 _ALLOWED_ASSERTION_KEYS = frozenset(
     {"id", "expected_verdict", "expected", "description", "check", "notes"}
 )
+_ALLOWED_CHECK_NAMES = frozenset(
+    {
+        "visibility",
+        "dom_state",
+        "screenshot",
+        "console_errors",
+        "network_errors",
+        "focus_preservation",
+    }
+)
 _SUPPORTED_JOURNEY_ACTIONS = frozenset({"wait_ready", "click", "type", "eval", "wait"})
+
+
+def _no_duplicate_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key {key!r} is not allowed")
+        obj[key] = value
+    return obj
+
+
+def _extract_session_errors(events: Sequence[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """Extract (console_errors, network_errors) from CDP event dicts for one session."""
+    console_errors: list[str] = []
+    network_errors: list[str] = []
+    for evt in events:
+        method = evt.get("method")
+        params = evt.get("params") if isinstance(evt.get("params"), dict) else {}
+        if method == "Runtime.consoleAPICalled":
+            if params.get("type") == "error":
+                args = params.get("args") or []
+                parts = [
+                    str(a.get("value") if "value" in a else a.get("description", ""))
+                    for a in args
+                    if isinstance(a, dict)
+                ]
+                msg = " ".join(p for p in parts if p).strip() or "console.error"
+                console_errors.append(msg)
+        elif method == "Runtime.exceptionThrown":
+            details = params.get("exceptionDetails") if isinstance(params.get("exceptionDetails"), dict) else {}
+            exc = details.get("exception") if isinstance(details.get("exception"), dict) else {}
+            desc = str(exc.get("description") or details.get("text") or "Runtime.exceptionThrown")
+            console_errors.append(desc)
+        elif method == "Log.entryAdded":
+            entry = params.get("entry") if isinstance(params.get("entry"), dict) else {}
+            if entry.get("level") == "error":
+                console_errors.append(str(entry.get("text") or "Log.entryAdded error"))
+        elif method == "Network.loadingFailed":
+            err_text = str(params.get("errorText") or "loadingFailed")
+            network_errors.append(f"loadingFailed: {err_text}")
+        elif method == "Network.responseReceived":
+            resp = params.get("response") if isinstance(params.get("response"), dict) else {}
+            status = resp.get("status")
+            if isinstance(status, (int, float)) and status >= 400:
+                resp_url = str(resp.get("url") or "")
+                network_errors.append(f"HTTP {int(status)}: {resp_url}")
+    return console_errors, network_errors
 
 DEFAULT_JOURNEY: list[dict[str, Any]] = [{"action": "wait_ready"}]
 
@@ -147,8 +204,8 @@ def load_blind_assertions(path: Path) -> dict[str, Any]:
     if not raw_text.strip():
         raise ValueError(f"Blind assertions file is empty: {path}")
     try:
-        data = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+        data = json.loads(raw_text, object_pairs_hook=_no_duplicate_keys_hook)
+    except ValueError as exc:
         raise ValueError(f"Invalid JSON in blind assertions file {path}: {exc}") from exc
 
     if not isinstance(data, dict):
@@ -230,7 +287,22 @@ def load_blind_assertions(path: Path) -> dict[str, Any]:
         }
         for opt_key in ("description", "check", "notes"):
             if opt_key in entry and entry[opt_key] is not None:
-                norm_entry[opt_key] = str(entry[opt_key])
+                val = entry[opt_key]
+                if not isinstance(val, str):
+                    raise ValueError(
+                        f"Assertion {clean_id!r} in {path} key {opt_key!r} must be a string, "
+                        f"got {type(val).__name__}"
+                    )
+                if opt_key == "check":
+                    clean_check = val.strip()
+                    if clean_check not in _ALLOWED_CHECK_NAMES:
+                        raise ValueError(
+                            f"Assertion {clean_id!r} in {path} has invalid 'check' value "
+                            f"{val!r}; expected one of {sorted(_ALLOWED_CHECK_NAMES)}"
+                        )
+                    norm_entry[opt_key] = clean_check
+                else:
+                    norm_entry[opt_key] = val
         normalized.append(norm_entry)
 
     return {"assertions": normalized, "path": str(path)}
@@ -350,11 +422,12 @@ def compare_tab_snapshots(
         }
 
     # 1. Visibility check (computed style + ancestor walk + bounding rect)
-    base_vis_ok = bool(baseline.visibility.get("body_visible", True))
-    cand_vis_ok = bool(candidate.visibility.get("body_visible", True))
+    vis_missing = not baseline.visibility or not candidate.visibility
+    base_vis_ok = bool(baseline.visibility.get("body_visible", False))
+    cand_vis_ok = bool(candidate.visibility.get("body_visible", False))
     base_vis_count = int(baseline.visibility.get("interactive_visible", 0) or 0)
     cand_vis_count = int(candidate.visibility.get("interactive_visible", 0) or 0)
-    vis_regressed = (base_vis_ok and not cand_vis_ok) or (cand_vis_count < base_vis_count)
+    vis_regressed = vis_missing or (base_vis_ok and not cand_vis_ok) or (cand_vis_count < base_vis_count)
     checks["visibility"] = {
         "ok": not vis_regressed,
         "baseline": baseline.visibility,
@@ -364,21 +437,31 @@ def compare_tab_snapshots(
         regressions.append(
             {
                 "check": "visibility",
-                "message": "Candidate tab lost visibility compared to baseline.",
+                "message": (
+                    "Visibility probe data missing."
+                    if vis_missing
+                    else "Candidate tab lost visibility compared to baseline."
+                ),
                 "baseline": baseline.visibility,
                 "candidate": candidate.visibility,
             }
         )
 
     # 2. DOM state check
+    dom_missing = not baseline.dom_state or not candidate.dom_state
     base_ready = str(baseline.dom_state.get("ready_state", ""))
     cand_ready = str(candidate.dom_state.get("ready_state", ""))
     base_text_len = int(baseline.dom_state.get("text_length", 0) or 0)
     cand_text_len = int(candidate.dom_state.get("text_length", 0) or 0)
     base_elems = int(baseline.dom_state.get("element_count", 0) or 0)
     cand_elems = int(candidate.dom_state.get("element_count", 0) or 0)
+    base_steps = baseline.dom_state.get("steps") or []
+    cand_steps = candidate.dom_state.get("steps") or []
+    step_failed = any(isinstance(s, dict) and s.get("ok") is False for s in cand_steps)
     dom_regressed = (
-        (base_ready == "complete" and cand_ready != "complete")
+        dom_missing
+        or step_failed
+        or (base_ready == "complete" and cand_ready != "complete")
         or (base_text_len > 0 and cand_text_len == 0)
         or (base_elems > 0 and cand_elems == 0)
     )
@@ -393,31 +476,36 @@ def compare_tab_snapshots(
         regressions.append(
             {
                 "check": "dom_state",
-                "message": "Candidate DOM state regressed compared to baseline.",
+                "message": (
+                    "DOM state probe data missing."
+                    if dom_missing
+                    else "Candidate DOM state regressed compared to baseline."
+                ),
                 "baseline": baseline.dom_state,
                 "candidate": candidate.dom_state,
             }
         )
 
-    # 3. Screenshot SHA-256 diff metadata (informational unless missing on candidate)
+    # 3. Screenshot SHA-256 diff metadata (fail closed if either capture is empty)
     ss_same = bool(
         baseline.screenshot_sha256
         and candidate.screenshot_sha256
         and baseline.screenshot_sha256 == candidate.screenshot_sha256
     )
+    ss_missing = baseline.screenshot_bytes <= 0 or candidate.screenshot_bytes <= 0
     checks["screenshot"] = {
-        "ok": not (baseline.screenshot_bytes > 0 and candidate.screenshot_bytes == 0),
+        "ok": not ss_missing,
         "identical": ss_same,
         "baseline_sha256": baseline.screenshot_sha256,
         "candidate_sha256": candidate.screenshot_sha256,
         "baseline_bytes": baseline.screenshot_bytes,
         "candidate_bytes": candidate.screenshot_bytes,
     }
-    if baseline.screenshot_bytes > 0 and candidate.screenshot_bytes == 0:
+    if ss_missing:
         regressions.append(
             {
                 "check": "screenshot",
-                "message": "Candidate screenshot capture failed or was empty.",
+                "message": "Screenshot capture failed or was empty on one or both tabs.",
                 "baseline": baseline.screenshot_bytes,
                 "candidate": candidate.screenshot_bytes,
             }
@@ -490,7 +578,12 @@ def compare_tab_snapshots(
         for entry in assertions.get("assertions", []):
             expected = str(entry["expected_verdict"])
             check_name = entry.get("check")
-            if check_name and check_name in checks:
+            if check_name is not None:
+                if check_name not in checks:
+                    raise ValueError(
+                        f"Assertion {entry['id']!r} references unknown check {check_name!r}; "
+                        f"expected one of {sorted(_ALLOWED_CHECK_NAMES)}"
+                    )
                 actual = "PASS" if checks[check_name]["ok"] else "FAIL"
             else:
                 actual = detected_verdict
@@ -535,6 +628,7 @@ async def _run_tab_journey(
     timeout: float,
     browser_pid: int | None,
     initial_hwnd: int | None,
+    events_by_session: dict[str, list[dict[str, Any]]] | None = None,
 ) -> TabSnapshot:
     started = time.monotonic()
     console_errors: list[str] = []
@@ -560,12 +654,20 @@ async def _run_tab_journey(
     try:
         await manager.send_command(session_id, "Page.enable", timeout=timeout)
         await manager.send_command(session_id, "Runtime.enable", timeout=timeout)
-        await manager.send_command(session_id, "Page.navigate", {"url": url}, timeout=timeout)
+        await manager.send_command(session_id, "Log.enable", timeout=timeout)
+        await manager.send_command(session_id, "Network.enable", timeout=timeout)
+        nav_resp = await manager.send_command(
+            session_id, "Page.navigate", {"url": url}, timeout=timeout
+        )
+        nav_err = (nav_resp.get("result") or {}).get("errorText")
+        if nav_err:
+            raise RuntimeError(f"Page.navigate failed for {url!r}: {nav_err}")
 
         for step in journey:
             action = str(step.get("action", "")).strip()
             if action == "wait_ready":
                 deadline = time.monotonic() + timeout
+                ready_val: Any = None
                 while time.monotonic() < deadline:
                     resp = await manager.send_command(
                         session_id,
@@ -573,10 +675,19 @@ async def _run_tab_journey(
                         {"expression": "document.readyState", "returnByValue": True},
                         timeout=timeout,
                     )
-                    val = resp.get("result", {}).get("result", {}).get("value")
-                    if val == "complete":
+                    eval_result = resp.get("result") or {}
+                    if "exceptionDetails" in eval_result:
+                        raise RuntimeError(
+                            f"Runtime.evaluate exception during wait_ready: {eval_result['exceptionDetails']}"
+                        )
+                    ready_val = (eval_result.get("result") or {}).get("value")
+                    if ready_val == "complete":
                         break
                     await asyncio.sleep(0.05)
+                if ready_val != "complete":
+                    raise RuntimeError(
+                        f"Timed out waiting for document.readyState == 'complete' (got {ready_val!r})"
+                    )
             elif action == "wait":
                 seconds = float(step.get("seconds", 0.1))
                 await asyncio.sleep(max(0.0, seconds))
@@ -592,8 +703,15 @@ async def _run_tab_journey(
                     {"expression": expr, "returnByValue": True},
                     timeout=timeout,
                 )
-                ok = bool(resp.get("result", {}).get("result", {}).get("value"))
+                eval_result = resp.get("result") or {}
+                if "exceptionDetails" in eval_result:
+                    raise RuntimeError(
+                        f"Journey click raised JS exception for {selector!r}: {eval_result['exceptionDetails']}"
+                    )
+                ok = bool((eval_result.get("result") or {}).get("value"))
                 step_snapshots.append({"action": "click", "selector": selector, "ok": ok})
+                if not ok:
+                    raise RuntimeError(f"Journey click failed: selector {selector!r} not found")
             elif action == "type":
                 selector = str(step.get("selector", ""))
                 text = str(step.get("text", ""))
@@ -609,8 +727,15 @@ async def _run_tab_journey(
                     {"expression": expr, "returnByValue": True},
                     timeout=timeout,
                 )
-                ok = bool(resp.get("result", {}).get("result", {}).get("value"))
+                eval_result = resp.get("result") or {}
+                if "exceptionDetails" in eval_result:
+                    raise RuntimeError(
+                        f"Journey type raised JS exception for {selector!r}: {eval_result['exceptionDetails']}"
+                    )
+                ok = bool((eval_result.get("result") or {}).get("value"))
                 step_snapshots.append({"action": "type", "selector": selector, "ok": ok})
+                if not ok:
+                    raise RuntimeError(f"Journey type failed: selector {selector!r} not found")
             elif action == "eval":
                 expression = str(step.get("expression", "null"))
                 resp = await manager.send_command(
@@ -619,7 +744,12 @@ async def _run_tab_journey(
                     {"expression": expression, "returnByValue": True},
                     timeout=timeout,
                 )
-                val = resp.get("result", {}).get("result", {}).get("value")
+                eval_result = resp.get("result") or {}
+                if "exceptionDetails" in eval_result:
+                    raise RuntimeError(
+                        f"Journey eval raised JS exception: {eval_result['exceptionDetails']}"
+                    )
+                val = (eval_result.get("result") or {}).get("value")
                 step_snapshots.append({"action": "eval", "value": val})
             _check_focus()
 
@@ -629,9 +759,13 @@ async def _run_tab_journey(
             {"expression": _VISIBILITY_JS, "returnByValue": True},
             timeout=timeout,
         )
-        vis_val = vis_resp.get("result", {}).get("result", {}).get("value")
-        if isinstance(vis_val, dict):
-            visibility = vis_val
+        vis_result = vis_resp.get("result") or {}
+        if "exceptionDetails" in vis_result:
+            raise RuntimeError(f"Visibility probe raised JS exception: {vis_result['exceptionDetails']}")
+        vis_val = (vis_result.get("result") or {}).get("value")
+        if not isinstance(vis_val, dict) or not vis_val:
+            raise RuntimeError(f"Visibility probe returned empty/malformed payload: {vis_val!r}")
+        visibility = vis_val
 
         dom_resp = await manager.send_command(
             session_id,
@@ -639,11 +773,15 @@ async def _run_tab_journey(
             {"expression": _DOM_STATE_JS, "returnByValue": True},
             timeout=timeout,
         )
-        dom_val = dom_resp.get("result", {}).get("result", {}).get("value")
-        if isinstance(dom_val, dict):
-            dom_state = dict(dom_val)
-            preview = str(dom_state.pop("text_preview", ""))
-            dom_state["text_sha256"] = hashlib.sha256(preview.encode("utf-8")).hexdigest()
+        dom_result = dom_resp.get("result") or {}
+        if "exceptionDetails" in dom_result:
+            raise RuntimeError(f"DOM state probe raised JS exception: {dom_result['exceptionDetails']}")
+        dom_val = (dom_result.get("result") or {}).get("value")
+        if not isinstance(dom_val, dict) or not dom_val:
+            raise RuntimeError(f"DOM state probe returned empty/malformed payload: {dom_val!r}")
+        dom_state = dict(dom_val)
+        preview = str(dom_state.pop("text_preview", ""))
+        dom_state["text_sha256"] = hashlib.sha256(preview.encode("utf-8")).hexdigest()
         if step_snapshots:
             dom_state["steps"] = step_snapshots
 
@@ -654,14 +792,20 @@ async def _run_tab_journey(
             timeout=timeout,
         )
         ss_b64 = ss_resp.get("result", {}).get("data")
-        if isinstance(ss_b64, str) and ss_b64:
-            raw = base64.b64decode(ss_b64)
-            screenshot_bytes = len(raw)
-            screenshot_sha256 = hashlib.sha256(raw).hexdigest()
+        if not (isinstance(ss_b64, str) and ss_b64):
+            raise RuntimeError("Page.captureScreenshot returned empty payload")
+        raw = base64.b64decode(ss_b64)
+        screenshot_bytes = len(raw)
+        screenshot_sha256 = hashlib.sha256(raw).hexdigest()
 
         _check_focus()
     except Exception as exc:
         error = str(exc)
+
+    if events_by_session is not None:
+        c_errs, n_errs = _extract_session_errors(events_by_session.get(session_id, ()))
+        console_errors.extend(c_errs)
+        network_errors.extend(n_errs)
 
     return TabSnapshot(
         url=url,
@@ -693,64 +837,111 @@ async def _run_live_two_tab(
 
     initial_hwnd = get_foreground_window()
     with OwnedBrowser(headless=headless, startup_timeout=timeout) as browser:
-        base_target = browser.new_target("about:blank")
-        cand_target = browser.new_target("about:blank")
-        base_tid = str(base_target["id"])
-        cand_tid = str(cand_target["id"])
+        events_by_session: dict[str, list[dict[str, Any]]] = {}
+
+        def _on_event(msg: dict[str, Any]) -> None:
+            sid = msg.get("sessionId")
+            if isinstance(sid, str) and sid:
+                events_by_session.setdefault(sid, []).append(msg)
 
         async with WebSocketCDPTransport(
             browser.browser_ws_url,
             connect_timeout=timeout,
             command_timeout=timeout,
+            event_handler=_on_event,
         ) as transport:
-            attach_base = await transport.send(
-                {
-                    "id": 900001,
-                    "method": "Target.attachToTarget",
-                    "params": {"targetId": base_tid, "flatten": True},
-                }
-            )
-            attach_cand = await transport.send(
-                {
-                    "id": 900002,
-                    "method": "Target.attachToTarget",
-                    "params": {"targetId": cand_tid, "flatten": True},
-                }
-            )
-            base_sid = str(attach_base["result"]["sessionId"])
-            cand_sid = str(attach_cand["result"]["sessionId"])
+            base_ctx_id: str | None = None
+            cand_ctx_id: str | None = None
+            try:
+                base_ctx = await transport.send(
+                    {"id": 899001, "method": "Target.createBrowserContext", "params": {}}
+                )
+                cand_ctx = await transport.send(
+                    {"id": 899002, "method": "Target.createBrowserContext", "params": {}}
+                )
+                base_ctx_id = str(base_ctx["result"]["browserContextId"])
+                cand_ctx_id = str(cand_ctx["result"]["browserContextId"])
 
-            allowlist = TargetAllowlist(
-                allowed_target_ids=(base_tid, cand_tid),
-                allow_all_origins=True,
-            )
-            manager = CDPChannelManager(transport, allowlist)
-            manager.register_tab(base_tid, base_sid, baseline_url, url=baseline_url)
-            manager.register_tab(cand_tid, cand_sid, candidate_url, url=candidate_url)
+                base_target = await transport.send(
+                    {
+                        "id": 899003,
+                        "method": "Target.createTarget",
+                        "params": {"url": "about:blank", "browserContextId": base_ctx_id},
+                    }
+                )
+                cand_target = await transport.send(
+                    {
+                        "id": 899004,
+                        "method": "Target.createTarget",
+                        "params": {"url": "about:blank", "browserContextId": cand_ctx_id},
+                    }
+                )
+                base_tid = str(base_target["result"]["targetId"])
+                cand_tid = str(cand_target["result"]["targetId"])
 
-            base_snap, cand_snap = await asyncio.gather(
-                _run_tab_journey(
-                    manager,
-                    base_sid,
-                    baseline_url,
-                    "baseline",
-                    journey,
-                    timeout=timeout,
-                    browser_pid=browser.pid,
-                    initial_hwnd=initial_hwnd,
-                ),
-                _run_tab_journey(
-                    manager,
-                    cand_sid,
-                    candidate_url,
-                    "candidate",
-                    journey,
-                    timeout=timeout,
-                    browser_pid=browser.pid,
-                    initial_hwnd=initial_hwnd,
-                ),
-            )
-            return base_snap, cand_snap
+                attach_base = await transport.send(
+                    {
+                        "id": 900001,
+                        "method": "Target.attachToTarget",
+                        "params": {"targetId": base_tid, "flatten": True},
+                    }
+                )
+                attach_cand = await transport.send(
+                    {
+                        "id": 900002,
+                        "method": "Target.attachToTarget",
+                        "params": {"targetId": cand_tid, "flatten": True},
+                    }
+                )
+                base_sid = str(attach_base["result"]["sessionId"])
+                cand_sid = str(attach_cand["result"]["sessionId"])
+
+                allowlist = TargetAllowlist(
+                    allowed_target_ids=(base_tid, cand_tid),
+                    allow_all_origins=True,
+                )
+                manager = CDPChannelManager(transport, allowlist)
+                manager.register_tab(base_tid, base_sid, baseline_url, url=baseline_url)
+                manager.register_tab(cand_tid, cand_sid, candidate_url, url=candidate_url)
+
+                base_snap, cand_snap = await asyncio.gather(
+                    _run_tab_journey(
+                        manager,
+                        base_sid,
+                        baseline_url,
+                        "baseline",
+                        journey,
+                        timeout=timeout,
+                        browser_pid=browser.pid,
+                        initial_hwnd=initial_hwnd,
+                        events_by_session=events_by_session,
+                    ),
+                    _run_tab_journey(
+                        manager,
+                        cand_sid,
+                        candidate_url,
+                        "candidate",
+                        journey,
+                        timeout=timeout,
+                        browser_pid=browser.pid,
+                        initial_hwnd=initial_hwnd,
+                        events_by_session=events_by_session,
+                    ),
+                )
+                return base_snap, cand_snap
+            finally:
+                for idx, ctx_id in enumerate((base_ctx_id, cand_ctx_id)):
+                    if ctx_id:
+                        try:
+                            await transport.send(
+                                {
+                                    "id": 899900 + idx,
+                                    "method": "Target.disposeBrowserContext",
+                                    "params": {"browserContextId": ctx_id},
+                                }
+                            )
+                        except Exception:
+                            pass
 
 
 RunnerCallback = Callable[..., Any]

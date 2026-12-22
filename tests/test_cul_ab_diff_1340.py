@@ -447,3 +447,158 @@ def test_live_browser_ab_diff_pass_and_visibility_regression() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+class TestAstraP1Regressions:
+    """Regression tests for Astra 6.3 Pass-1 P1 findings on PR #1346."""
+
+    def test_p1_1_empty_probes_fail_closed(self) -> None:
+        base = TabSnapshot(url="http://a", role="baseline")
+        cand = TabSnapshot(url="http://b", role="candidate")
+        receipt = compare_tab_snapshots(base, cand)
+        assert receipt.verdict == "FAIL"
+        checks = {r["check"] for r in receipt.regressions}
+        assert "visibility" in checks
+        assert "dom_state" in checks
+        assert "screenshot" in checks
+
+    def test_p1_1_failed_candidate_step_fails_dom_state(self) -> None:
+        vis = {"body_visible": True, "interactive_visible": 1}
+        base = TabSnapshot(url="http://a", role="baseline", visibility=vis, dom_state={"ready_state": "complete", "text_length": 10, "element_count": 5, "steps": [{"action": "click", "selector": "#btn", "ok": True}]}, screenshot_sha256="aaa", screenshot_bytes=10)
+        cand = TabSnapshot(url="http://b", role="candidate", visibility=vis, dom_state={"ready_state": "complete", "text_length": 10, "element_count": 5, "steps": [{"action": "click", "selector": "#btn", "ok": False}]}, screenshot_sha256="aaa", screenshot_bytes=10)
+        receipt = compare_tab_snapshots(base, cand)
+        assert receipt.verdict == "FAIL"
+        assert receipt.checks["dom_state"]["ok"] is False
+
+    def test_p1_1_journey_nav_error_and_timeout_fail_closed(self) -> None:
+        from fractalpus.cul.ab_diff_runner import _run_tab_journey
+
+        class _FakeManager:
+            def __init__(self, mode: str) -> None:
+                self.mode = mode
+
+            async def send_command(self, session_id: str, method: str, params=None, timeout=None):
+                if method == "Page.navigate" and self.mode == "nav_error":
+                    return {"result": {"errorText": "net::ERR_CONNECTION_REFUSED"}}
+                if method == "Runtime.evaluate" and self.mode == "timeout":
+                    return {"result": {"result": {"value": "loading"}}}
+                if method == "Runtime.evaluate" and self.mode == "click_miss":
+                    return {"result": {"result": {"value": False}}}
+                return {"result": {}}
+
+        snap_nav = asyncio.run(
+            _run_tab_journey(_FakeManager("nav_error"), "s1", "http://x", "candidate", [{"action": "wait_ready"}], timeout=0.2, browser_pid=None, initial_hwnd=None)
+        )
+        assert snap_nav.error and "ERR_CONNECTION_REFUSED" in snap_nav.error
+
+        snap_to = asyncio.run(
+            _run_tab_journey(_FakeManager("timeout"), "s1", "http://x", "candidate", [{"action": "wait_ready"}], timeout=0.1, browser_pid=None, initial_hwnd=None)
+        )
+        assert snap_to.error and "Timed out" in snap_to.error
+
+        snap_click = asyncio.run(
+            _run_tab_journey(_FakeManager("click_miss"), "s1", "http://x", "candidate", [{"action": "click", "selector": "#missing"}], timeout=0.2, browser_pid=None, initial_hwnd=None)
+        )
+        assert snap_click.error and "#missing" in snap_click.error
+
+    def test_p1_2_cdp_console_and_network_events_trigger_regression(self) -> None:
+        from fractalpus.cul.ab_diff_runner import _extract_session_errors
+
+        events = [
+            {"method": "Runtime.consoleAPICalled", "params": {"type": "error", "args": [{"value": "boom"}]}},
+            {"method": "Runtime.exceptionThrown", "params": {"exceptionDetails": {"text": "Uncaught TypeError"}}},
+            {"method": "Network.loadingFailed", "params": {"errorText": "net::ERR_FAILED"}},
+            {"method": "Network.responseReceived", "params": {"response": {"status": 500, "url": "http://cand/api"}}},
+        ]
+        c_errs, n_errs = _extract_session_errors(events)
+        assert len(c_errs) == 2
+        assert len(n_errs) == 2
+
+        vis = {"body_visible": True, "interactive_visible": 1}
+        dom = {"ready_state": "complete", "text_length": 10, "element_count": 5}
+        base = TabSnapshot(url="http://a", role="baseline", visibility=vis, dom_state=dom, screenshot_sha256="aaa", screenshot_bytes=10)
+        cand = TabSnapshot(url="http://b", role="candidate", visibility=vis, dom_state=dom, screenshot_sha256="aaa", screenshot_bytes=10, console_errors=c_errs, network_errors=n_errs)
+        receipt = compare_tab_snapshots(base, cand)
+        assert receipt.verdict == "FAIL"
+        assert receipt.checks["console_errors"]["ok"] is False
+        assert receipt.checks["network_errors"]["ok"] is False
+
+    def test_p1_3_duplicate_keys_numeric_meta_and_misspelled_check_rejected(self, tmp_path: Path) -> None:
+        dup = tmp_path / "dup.json"
+        dup.write_text('{"assertions":[{"id":"a1","expected":"PASS","expected":"FAIL"}]}', encoding="utf-8")
+        with pytest.raises(ValueError, match="Duplicate JSON key"):
+            load_blind_assertions(dup)
+
+        num = tmp_path / "num.json"
+        num.write_text(json.dumps({"assertions": [{"id": "a1", "expected_verdict": "PASS", "notes": 123}]}), encoding="utf-8")
+        with pytest.raises(ValueError, match="must be a string"):
+            load_blind_assertions(num)
+
+        typo = tmp_path / "typo.json"
+        typo.write_text(json.dumps({"assertions": [{"id": "a1", "expected_verdict": "PASS", "check": "visiblity"}]}), encoding="utf-8")
+        with pytest.raises(ValueError, match="invalid 'check'"):
+            load_blind_assertions(typo)
+
+    def test_p1_4_separate_browser_contexts_created_and_disposed(self) -> None:
+        from contextlib import nullcontext
+        from unittest.mock import patch
+
+        from fractalpus.cul.ab_diff_runner import _run_live_two_tab
+
+        methods_seen: list[tuple[str, dict]] = []
+
+        class _FakeBrowser:
+            def __init__(self, **kwargs) -> None:
+                self.browser_ws_url = "ws://127.0.0.1:9999/devtools/browser/fake"
+                self.pid = 12345
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+        class _FakeTransport:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def send(self, payload: dict) -> dict:
+                method = payload.get("method", "")
+                params = payload.get("params") or {}
+                methods_seen.append((method, params))
+                if method == "Target.createBrowserContext":
+                    return {"result": {"browserContextId": f"ctx-{len(methods_seen)}"}}
+                if method == "Target.createTarget":
+                    return {"result": {"targetId": f"tid-{len(methods_seen)}"}}
+                if method == "Target.attachToTarget":
+                    return {"result": {"sessionId": f"sid-{len(methods_seen)}"}}
+                if method == "Runtime.evaluate":
+                    expr = params.get("expression", "")
+                    if expr == "document.readyState":
+                        return {"result": {"result": {"value": "complete"}}}
+                    return {"result": {"result": {"value": {"body_visible": True, "interactive_visible": 1, "ready_state": "complete", "text_length": 5, "element_count": 3}}}}
+                if method == "Page.captureScreenshot":
+                    return {"result": {"data": "iVBORw0KGgo="}}
+                return {"result": {}}
+
+        with (
+            patch("fractalpus.cul.ab_diff_runner.find_chromium_executable", return_value="chrome"),
+            patch("fractalpus.cul.ab_diff_runner.has_websockets", return_value=True),
+            patch("fractalpus.cul.ab_diff_runner.OwnedBrowser", _FakeBrowser),
+            patch("fractalpus.cul.ab_diff_runner.WebSocketCDPTransport", _FakeTransport),
+            patch("fractalpus.cul.ab_diff_runner.get_foreground_window", return_value=None),
+        ):
+            asyncio.run(_run_live_two_tab("http://a", "http://b", [{"action": "wait_ready"}], headless=True, timeout=5.0))
+
+        created_ctxs = [m for m, _ in methods_seen if m == "Target.createBrowserContext"]
+        disposed_ctxs = [p.get("browserContextId") for m, p in methods_seen if m == "Target.disposeBrowserContext"]
+        target_ctxs = [p.get("browserContextId") for m, p in methods_seen if m == "Target.createTarget"]
+        assert len(created_ctxs) == 2
+        assert len(set(target_ctxs)) == 2
+        assert set(disposed_ctxs) == set(target_ctxs)

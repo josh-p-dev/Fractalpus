@@ -9,7 +9,7 @@ Safety invariants:
 - Never touches the main repository root (the first/primary worktree),
   ``release-*`` branches/worktrees, active race worktrees (``*race*``),
   or any path/branch matching ``--protect`` globs.
-- Never skips dirty worktrees or unmerged worktrees.
+- Always skips dirty worktrees and unmerged worktrees.
 - When ``--apply`` is passed, removes candidates strictly via
   ``git worktree remove <path>`` (never ``rm -rf`` or ``shutil.rmtree``).
 """

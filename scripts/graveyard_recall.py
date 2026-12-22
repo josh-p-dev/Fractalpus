@@ -352,16 +352,7 @@ def _resolve_ops_runtime_dir(
         try:
             import config_loader  # type: ignore[import-not-found]
         except ImportError:
-            scripts_dir = str(repo_root / "scripts")
-            inserted = False
-            if scripts_dir not in sys.path:
-                sys.path.insert(0, scripts_dir)
-                inserted = True
-            try:
-                import config_loader  # type: ignore[import-not-found]
-            finally:
-                if inserted and scripts_dir in sys.path:
-                    sys.path.remove(scripts_dir)
+            from . import config_loader  # type: ignore[no-redef]
 
         cfg = None
         for loader_name in ("load_config", "get_config"):

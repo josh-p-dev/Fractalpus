@@ -127,6 +127,17 @@
           "type": "object",
           "description": "Optional per-tier shift budget overrides keyed case-insensitively by L0, L1, L2, L3, or worker.",
           "additionalProperties": false,
+          "properties": {
+            "L0": { "type": "object", "additionalProperties": true },
+            "l0": { "type": "object", "additionalProperties": true },
+            "L1": { "type": "object", "additionalProperties": true },
+            "l1": { "type": "object", "additionalProperties": true },
+            "L2": { "type": "object", "additionalProperties": true },
+            "l2": { "type": "object", "additionalProperties": true },
+            "L3": { "type": "object", "additionalProperties": true },
+            "l3": { "type": "object", "additionalProperties": true },
+            "worker": { "type": "object", "additionalProperties": true }
+          },
           "patternProperties": {
             "^([Ll][0-3]|[Ww][Oo][Rr][Kk][Ee][Rr])$": {
               "type": "object",

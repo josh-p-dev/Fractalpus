@@ -1,8 +1,8 @@
-# Fractalpus (`v2.13.0`) — Agent-Native Setup & Configuration Reference
+# Fractalpus (`v2.14.0`) — Agent-Native Setup & Configuration Reference
 
 **Plain-English intro:** If you've ever watched a single AI coding session lose the plot halfway through a big feature, overwrite its own work, or burn tokens re-explaining the repo, Fractalpus fixes that. It turns any repository into a coordinated multi-agent team with strict file ownership, automatic context recovery, built-in safety guardrails, and GitHub Issues as shared memory — using pure Python 3.10+ stdlib with zero third-party dependencies.
 
-This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v2.13.0`** (*Octopus fractalis agenticus*).
+This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v2.14.0`** (*Octopus fractalis agenticus*).
 
 > **Flagship docs:** [`../README.md`](../README.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`FRONTIER-RESEARCH.md`](FRONTIER-RESEARCH.md) · [`../llms.txt`](../llms.txt) (ultra-compact machine manifest).
 
@@ -23,10 +23,10 @@ This guide is for both human maintainers and autonomous AI agents (Antigravity, 
 
 Fractalpus packages a collision-free `fractalpus/` Python namespace (`fractalpus.cli`, `fractalpus.org_bus`, `fractalpus.gh_board`, `fractalpus.config_loader`, `fractalpus.migrations`, `fractalpus.hooks`) with the complete plugin tree bundled inside `fractalpus/_plugin_root/` via the in-tree PEP 517 backend (`fractalpus/_build_backend.py`) and wheel data files including `share/fractalpus/assets/logo.svg` (sourced from `assets/logo.svg`). Top-level `scripts/` and `hooks/` packages are never installed into downstream `site-packages/`.
 
-**Option A — Pinned `v2.13.0` Release Wheel (One-Liner):**
+**Option A — Pinned `v2.14.0` Release Wheel (One-Liner):**
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.13.0/fractalpus-2.13.0-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.14.0/fractalpus-2.14.0-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus doctor --repo /path/to/your-repo
 ```
@@ -341,13 +341,13 @@ All fields are validated by [`../fractalpus.config.schema.json`](../fractalpus.c
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `l0` | `string` | `"gemini-4-neon-xhigh"` | Executive coordinator model (**Central Mantle**) |
-| `l1` | `string` | `"gemini-4-neon-medium"` | Domain lead / shift lead model (**Primary Arms**) |
-| `l2` | `string` | `"gemini-helium-high"` | Coordination & execution lead model (**Sub-Branches**) |
+| `l0` | `string` | `"gemini-4-neon-high"` | Executive coordinator model (**Central Mantle**) |
+| `l1` | `string` | `"gemini-helium-high"` | Domain lead / shift lead model (**Primary Arms**) |
+| `l2` | `string` | `"gemini-helium-medium"` | Coordination & execution lead model (**Sub-Branches**) |
 | `l3` | `string` | `"gemini-helium-medium"` | Mode A scoped `L3` execution & verification lead model |
-| `l3_subagent` | `string` | `"gemini-helium-medium"` | Default atomic subagent model spawned by `L3` |
-| `worker` | `string` | `"gemini-helium-medium"` | Default leaf `/swarm` worker model |
-| `subagent` | `string` | `"gemini-helium-medium"` | Default leaf subagent model |
+| `l3_subagent` | `string` | `"gemini-helium-low"` | Default atomic subagent model spawned by `L3` (`L4` leaf) |
+| `worker` | `string` | `"gemini-helium-low"` | Default leaf `/swarm` worker model (`L4` leaf) |
+| `subagent` | `string` | `"gemini-helium-low"` | Default leaf subagent model (`L4` leaf) |
 | `peer_sniper` | `string` | `"gpt-6.3-astra"` | Cross-harness read-only red-team / audit peer model |
 | `peer_sniper_effort` | `enum` | `"high"` | One of `low`, `medium`, `high`, `xhigh`, `max` |
 | `allowed_l0_models` | `string[]` | `["gemini-4-carbon-high", "gemini-carbon-high", "gemini-4-neon-xhigh", "gemini-neon-xhigh", "gemini-4-neon-high", "gemini-helium-medium", "gemini-helium-low"]` | Explicit allowlist for `L0` |
@@ -386,7 +386,7 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | Key | Default | Description |
 | :--- | :--- | :--- |
 | `yellow_steps` / `red_steps` | `160` / `280` | Trajectory step rubric thresholds |
-| `yellow_turns` / `red_turns` | `60` / `120` | Real model turn count thresholds |
+| `yellow_turns` / `red_turns` | `150` / `240` | Real model turn count thresholds (lower-tier flat default) |
 | `yellow_context_pct` / `red_context_pct` | `0.65` / `0.85` | Context utilization fraction thresholds |
 | `context_window_tokens` | `1000000` | Denominator for context utilization calculation |
 | `yellow_age_hours` / `red_age_hours` | `4.0` / `8.0` | Shift wall-clock age thresholds |
@@ -396,7 +396,7 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | `max_pcp_chars` | `8192` | Budget for compiled `/pcp` overlay |
 | `max_single_pin_chars` / `max_pins_block_chars` | `400` / `1600` | Caps for pinned breadcrumbs |
 | `max_current_chars` | `4096` | Cap for `.ops/CURRENT.md` injected on `SessionStart` |
-| `by_level` | `{}` | Optional per-tier overrides keyed case-insensitively by `L0`, `L1`, `L2`, `L3`, or `worker` |
+| `by_level` | `{"L0": {"yellow_turns": 300, "red_turns": 450}}` | Optional per-tier overrides keyed case-insensitively by `L0`, `L1`, `L2`, `L3`, or `worker` |
 
 ### `github`
 

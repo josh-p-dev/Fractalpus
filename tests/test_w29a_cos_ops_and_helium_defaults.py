@@ -99,28 +99,39 @@ def test_handle_payload_l1_chief_of_staff_allows_ops_cmds(cmd: str) -> None:
 def test_fractalpus_config_json_helium_defaults() -> None:
     cfg = json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
     models = cfg["models"]
-    assert models["l0"] == "gemini-helium-medium"
-    for key in ("l1", "l2", "l3", "l3_subagent", "worker", "subagent"):
+    assert models["l0"] == "gemini-4-neon-high"
+    assert models["l1"] == "gemini-helium-high"
+    assert models["l2"] == "gemini-helium-medium"
+    assert models["l3"] == "gemini-helium-medium"
+    for key in ("l3_subagent", "worker", "subagent"):
         assert models[key] == "gemini-helium-low", f"models[{key!r}] != gemini-helium-low"
 
     assert cfg["gear_state"]["default"] == "eco"
     for gear in ("eco", "cruise", "high", "overdrive"):
         g_models = cfg["gears"][gear]["models"]
-        assert g_models["l0"] == ["gemini-helium-medium"]
-        for key in ("l1", "l2", "l3", "worker"):
-            assert g_models[key] == ["gemini-helium-low"], f"gears[{gear}].models[{key!r}] mismatch"
+        assert g_models["l0"] == ["gemini-4-neon-high"]
+        assert g_models["l1"] == ["gemini-helium-high"]
+        assert g_models["l2"] == ["gemini-helium-medium"]
+        assert g_models["l3"] == ["gemini-helium-medium"]
+        assert g_models["worker"] == ["gemini-helium-low"]
 
     assert "hydrogen" in cfg["banned_models"]["universal_substrings"]
 
 
 def test_fallback_defaults_match_helium_defaults() -> None:
     cl = config_loader._FALLBACK_DEFAULTS
-    assert cl["models"]["l0"] == "gemini-helium-medium"
-    for key in ("l1", "l2", "l3", "l3_subagent", "worker", "subagent"):
+    assert cl["models"]["l0"] == "gemini-4-neon-high"
+    assert cl["models"]["l1"] == "gemini-helium-high"
+    assert cl["models"]["l2"] == "gemini-helium-medium"
+    assert cl["models"]["l3"] == "gemini-helium-medium"
+    for key in ("l3_subagent", "worker", "subagent"):
         assert cl["models"][key] == "gemini-helium-low"
     assert cl["gear_state"]["default"] == "eco"
 
     cli = fractalpus_cli._FALLBACK_DEFAULT_CONFIG
-    assert cli["models"]["l0"] == "gemini-helium-medium"
-    for key in ("l1", "l2", "l3", "l3_subagent", "worker", "subagent"):
+    assert cli["models"]["l0"] == "gemini-4-neon-high"
+    assert cli["models"]["l1"] == "gemini-helium-high"
+    assert cli["models"]["l2"] == "gemini-helium-medium"
+    assert cli["models"]["l3"] == "gemini-helium-medium"
+    for key in ("l3_subagent", "worker", "subagent"):
         assert cli["models"][key] == "gemini-helium-low"

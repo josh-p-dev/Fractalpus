@@ -767,7 +767,7 @@ def test_launch_one_l0_auto_enables_allow_l0_for_neon_xhigh(tmp_path, monkeypatc
         ],
     )
     assert org_bus.main() == 0
-    assert calls[-1]["model"] == "gemini-helium-medium"
+    assert calls[-1]["model"] == "gemini-4-neon-high"
 
     # Explicit --model gemini-4-neon-xhigh on L0 without --allow-l0-model also succeeds
     monkeypatch.setattr(

@@ -115,10 +115,10 @@ def test_hydrogen_in_banned_models_universal_substrings() -> None:
 def test_default_model_tiers_helium() -> None:
     cfg = json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
     models = cfg["models"]
-    assert models["l0"] == "gemini-helium-medium"
-    assert models["l1"] == "gemini-helium-low"
-    assert models["l2"] == "gemini-helium-low"
-    assert models["l3"] == "gemini-helium-low"
+    assert models["l0"] == "gemini-4-neon-high"
+    assert models["l1"] == "gemini-helium-high"
+    assert models["l2"] == "gemini-helium-medium"
+    assert models["l3"] == "gemini-helium-medium"
     assert models["l3_subagent"] == "gemini-helium-low"
     assert models["worker"] == "gemini-helium-low"
     assert models["subagent"] == "gemini-helium-low"

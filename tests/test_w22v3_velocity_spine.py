@@ -431,7 +431,7 @@ def test_watchdog_exceeding_yellow_turns_triggers_yellow(tmp_path: Path) -> None
     transcript = tmp_path / "transcript_turns.jsonl"
     records = [
         {"source": "MODEL", "type": "PLANNER_RESPONSE", "input_tokens": 1000, "output_tokens": 100}
-        for _ in range(60)
+        for _ in range(300)
     ]
     _write_transcript(transcript, records)
 
@@ -439,14 +439,14 @@ def test_watchdog_exceeding_yellow_turns_triggers_yellow(tmp_path: Path) -> None
     art_dir.mkdir()
     res = ssg.handle_pre_invocation({
         "invocationNum": 0,
-        "initialNumSteps": 60,
+        "initialNumSteps": 300,
         "transcriptPath": str(transcript),
         "artifactDirectoryPath": str(art_dir),
         "conversationId": "conv-yellow-turns",
         "cwd": str(tmp_path),
     })
     msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "YELLOW" in msg.upper() or "turns=60" in msg
+    assert "YELLOW" in msg.upper() or "turns=300" in msg
 
 
 def test_watchdog_exceeding_yellow_context_pct_triggers_yellow(tmp_path: Path) -> None:

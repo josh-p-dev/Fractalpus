@@ -17,8 +17,12 @@ explicitly requested.
 from __future__ import annotations
 
 import argparse
+import ast
+import io
 import json
 import re
+import sys
+import tokenize
 from pathlib import Path
 from typing import Any
 
@@ -137,9 +141,9 @@ def _estimate_tokens(text: str) -> int:
 def _discover_prompt_files(repo_root: Path) -> list[Path]:
     found: dict[str, Path] = {}
 
-    agents_md = repo_root / "AGENTS.md"
-    if agents_md.is_file():
-        found[_posix_rel(agents_md, repo_root)] = agents_md
+    for rel_candidate in (repo_root / "AGENTS.md", repo_root / "rules" / "AGENTS.md"):
+        if rel_candidate.is_file():
+            found[_posix_rel(rel_candidate, repo_root)] = rel_candidate
 
     pcp_dir = repo_root / "pcp"
     if pcp_dir.is_dir():
@@ -255,14 +259,77 @@ def _discover_evidence_files(repo_root: Path) -> list[tuple[Path, str]]:
     return [found[key] for key in sorted(found)]
 
 
+def _extract_executable_test_lines(path: Path) -> list[tuple[int, str]]:
+    """Return ``(line_no, executable_text)`` excluding comments and docstrings."""
+    try:
+        source = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+
+    docstring_lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                doc_node = node.body[0]
+                start = getattr(doc_node, "lineno", 0)
+                end = getattr(doc_node, "end_lineno", start)
+                for ln in range(start, end + 1):
+                    docstring_lines.add(ln)
+
+    per_line: dict[int, list[str]] = {}
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type in (
+                tokenize.COMMENT,
+                tokenize.NL,
+                tokenize.NEWLINE,
+                tokenize.INDENT,
+                tokenize.DEDENT,
+                tokenize.ENDMARKER,
+                tokenize.ENCODING,
+            ):
+                continue
+            line_no = tok.start[0]
+            if tok.type == tokenize.STRING and line_no in docstring_lines:
+                continue
+            per_line.setdefault(line_no, []).append(tok.string)
+    except (tokenize.TokenError, IndentationError):
+        return []
+
+    return [(ln, " ".join(parts)) for ln, parts in sorted(per_line.items())]
+
+
 def _build_evidence_index(repo_root: Path) -> list[dict[str, Any]]:
     """Read evidence files into a deterministic list of line records."""
     entries: list[dict[str, Any]] = []
     for path, ev_type in _discover_evidence_files(repo_root):
+        rel_path = _posix_rel(path, repo_root)
+        if ev_type == "test":
+            for line_no, exec_text in _extract_executable_test_lines(path):
+                stripped = exec_text.strip()
+                if not stripped:
+                    continue
+                entries.append(
+                    {
+                        "path": rel_path,
+                        "line": line_no,
+                        "type": ev_type,
+                        "lower": stripped.lower(),
+                    }
+                )
+            continue
         lines = _safe_read_lines(path)
         if lines is None:
             continue
-        rel_path = _posix_rel(path, repo_root)
         for line_no, raw_line in enumerate(lines, start=1):
             stripped = raw_line.strip()
             if not stripped:
@@ -278,6 +345,29 @@ def _build_evidence_index(repo_root: Path) -> list[dict[str, Any]]:
     return entries
 
 
+def _select_non_overlapping_matches(
+    line_lower: str,
+    terms: list[str],
+    occupied_spans: list[tuple[int, int]],
+) -> list[str]:
+    """Select terms whose first non-overlapping match does not overlap occupied_spans."""
+    selected: list[str] = []
+    # Match longer terms first so e.g. `scripts/ci_router.py` claims its span before `ci_router`.
+    for term in sorted(terms, key=lambda t: (-len(t), t)):
+        start = 0
+        while True:
+            idx = line_lower.find(term, start)
+            if idx == -1:
+                break
+            end = idx + len(term)
+            if not any(idx < occ_end and end > occ_start for occ_start, occ_end in occupied_spans):
+                occupied_spans.append((idx, end))
+                selected.append(term)
+                break
+            start = idx + 1
+    return sorted(selected)
+
+
 def _match_rule_to_evidence(
     rule: dict[str, Any], evidence_entries: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
@@ -290,8 +380,13 @@ def _match_rule_to_evidence(
 
     for entry in evidence_entries:
         line_lower = entry["lower"]
-        matched_anchors = [a for a in anchors if a in line_lower]
-        matched_keywords = [k for k in keywords if k in line_lower]
+        occupied_spans: list[tuple[int, int]] = []
+        matched_anchors = _select_non_overlapping_matches(
+            line_lower, anchors, occupied_spans
+        )
+        matched_keywords = _select_non_overlapping_matches(
+            line_lower, keywords, occupied_spans
+        )
 
         confidence: str | None = None
         if len(matched_anchors) >= 2:
@@ -476,7 +571,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    report = audit_repo(Path(args.repo_root))
+    repo_root = Path(args.repo_root)
+    if args.output:
+        out_path = Path(args.output)
+        resolved_out = out_path.resolve()
+        prompt_paths = {p.resolve() for p in _discover_prompt_files(repo_root)}
+        if resolved_out in prompt_paths:
+            print(
+                f"Refusing to overwrite audited prompt file: {out_path}",
+                file=sys.stderr,
+            )
+            return 2
+
+    report = audit_repo(repo_root)
     rendered = _render_output(report, args.format)
 
     if args.output:

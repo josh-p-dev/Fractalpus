@@ -82,8 +82,7 @@ def _create_synthetic_repo(root: Path) -> dict[str, Path]:
     test_sample = root / "tests" / "test_sample.py"
     test_sample.write_text(
         "def test_no_sys_path_mutations():\n"
-        "    # Enforces rule from tests/test_sample.py: never mutate sys.path\n"
-        "    assert True\n",
+        '    assert "sys.path" in "never mutate sys.path in tests/test_sample.py"\n',
         encoding="utf-8",
     )
 
@@ -260,3 +259,63 @@ def test_real_repo_smoke():
     payload = json.loads(proc.stdout)
     assert set(payload["summary"].keys()) == EXPECTED_SUMMARY_KEYS
     assert payload["summary"]["total_rules_scanned"] > 0
+    assert "rules/AGENTS.md" in payload["summary"]["per_file_breakdown"]
+
+
+def test_excludes_test_comments_and_docstrings(tmp_path: Path):
+    (tmp_path / "tests").mkdir(parents=True)
+    (tmp_path / "AGENTS.md").write_text(
+        "- Always invoke `scripts/prose_only_guard.py` before release.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_prose.py").write_text(
+        '"""Module docstring mentioning scripts/prose_only_guard.py only."""\n'
+        "def test_nothing():\n"
+        '    """Docstring mentioning scripts/prose_only_guard.py."""\n'
+        "    # Comment mentioning scripts/prose_only_guard.py\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    report = audit_mod.audit_repo(tmp_path)
+    assert report["summary"]["total_rules_scanned"] == 1
+    assert report["candidates"] == []
+
+
+def test_lone_filename_does_not_earn_high_confidence(tmp_path: Path):
+    (tmp_path / "tests").mkdir(parents=True)
+    (tmp_path / "AGENTS.md").write_text(
+        "- Check `scripts/ci_router.py`.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_router.py").write_text(
+        "def test_router():\n"
+        '    target = "scripts/ci_router.py"\n'
+        "    assert target\n",
+        encoding="utf-8",
+    )
+    report = audit_mod.audit_repo(tmp_path)
+    assert len(report["candidates"]) == 1
+    assert report["candidates"][0]["confidence"] == "medium"
+
+
+def test_output_refuses_to_overwrite_prompt_file(tmp_path: Path):
+    prompt = tmp_path / "AGENTS.md"
+    original = "- Never overwrite audited prompt files.\n"
+    prompt.write_text(original, encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--repo-root",
+            str(tmp_path),
+            "--format",
+            "markdown",
+            "--output",
+            str(prompt),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert prompt.read_text(encoding="utf-8") == original

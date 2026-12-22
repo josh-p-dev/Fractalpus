@@ -230,7 +230,7 @@ def test_org_bus_launch_one_happy_path_and_repo_root_project_id(
     assert method == "CreateConversation"
     assert payload["projectId"] == "proj-from-repo-root"
     assert payload["title"] == "L2-QA: Tests"
-    assert payload["model"] == "gemini-helium-low"
+    assert payload["model"] == "gemini-helium-medium"
     assert payload["tags"] == ["l2", "qa"]
     assert payload["prompt"] == [{"text": "/swarm\n# Task\nDo work.\n"}]
     pin_calls = [(m, p) for m, p in calls if m == "UpdateConversation"]
@@ -1392,7 +1392,7 @@ def test_org_bus_launch_one_l3_inheritance_and_l4_reject(
     assert org_bus.main() == 0
     rec = json.loads(capsys.readouterr().out)
     assert rec["pcp_level"] == "L3"
-    assert rec["effective_model_arg"] == "gemini-helium-low"
+    assert rec["effective_model_arg"] == "gemini-helium-medium"
     assert rec.get("no_gh_issue") is None
     card = json.loads((out_dir / "pcp_card.json").read_text(encoding="utf-8"))
     assert card["level"] == "L3"

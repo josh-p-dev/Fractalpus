@@ -197,10 +197,10 @@
   "gears": {
     "eco": {
       "models": {
-        "l0": ["gemini-helium-medium"],
-        "l1": ["gemini-helium-low"],
-        "l2": ["gemini-helium-low"],
-        "l3": ["gemini-helium-low"],
+        "l0": ["gemini-4-neon-high"],
+        "l1": ["gemini-helium-high"],
+        "l2": ["gemini-helium-medium"],
+        "l3": ["gemini-helium-medium"],
         "worker": ["gemini-helium-low"],
         "peer_sniper": ["gpt-6.3-astra"]
       },
@@ -220,10 +220,10 @@
     },
     "cruise": {
       "models": {
-        "l0": ["gemini-helium-medium"],
-        "l1": ["gemini-helium-low"],
-        "l2": ["gemini-helium-low"],
-        "l3": ["gemini-helium-low"],
+        "l0": ["gemini-4-neon-high"],
+        "l1": ["gemini-helium-high"],
+        "l2": ["gemini-helium-medium"],
+        "l3": ["gemini-helium-medium"],
         "worker": ["gemini-helium-low"],
         "peer_sniper": ["gpt-6.3-astra"]
       },
@@ -243,10 +243,10 @@
     },
     "high": {
       "models": {
-        "l0": ["gemini-helium-medium"],
-        "l1": ["gemini-helium-low"],
-        "l2": ["gemini-helium-low"],
-        "l3": ["gemini-helium-low"],
+        "l0": ["gemini-4-neon-high"],
+        "l1": ["gemini-helium-high"],
+        "l2": ["gemini-helium-medium"],
+        "l3": ["gemini-helium-medium"],
         "worker": ["gemini-helium-low"],
         "peer_sniper": ["gpt-6.3-astra"]
       },
@@ -266,10 +266,10 @@
     },
     "overdrive": {
       "models": {
-        "l0": ["gemini-helium-medium"],
-        "l1": ["gemini-helium-low"],
-        "l2": ["gemini-helium-low"],
-        "l3": ["gemini-helium-low"],
+        "l0": ["gemini-4-neon-high"],
+        "l1": ["gemini-helium-high"],
+        "l2": ["gemini-helium-medium"],
+        "l3": ["gemini-helium-medium"],
         "worker": ["gemini-helium-low"],
         "peer_sniper": ["gpt-6.3-astra"]
       },

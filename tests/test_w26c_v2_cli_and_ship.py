@@ -333,19 +333,19 @@ def test_init_auto_zero_drift_with_upgrade_dry_run(
 
 def test_helium_eco_default_lock() -> None:
     fallback_models = cli._FALLBACK_DEFAULT_CONFIG["models"]
-    assert fallback_models["l0"] == "gemini-helium-medium"
-    assert fallback_models["l1"] == "gemini-helium-low"
-    assert fallback_models["l2"] == "gemini-helium-low"
-    assert fallback_models["l3"] == "gemini-helium-low"
+    assert fallback_models["l0"] == "gemini-4-neon-high"
+    assert fallback_models["l1"] == "gemini-helium-high"
+    assert fallback_models["l2"] == "gemini-helium-medium"
+    assert fallback_models["l3"] == "gemini-helium-medium"
     assert fallback_models["worker"] == "gemini-helium-low"
 
     cfg_path = REPO_ROOT / "fractalpus.config.json"
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     cfg_models = cfg["models"]
-    assert cfg_models["l0"] == "gemini-helium-medium"
-    assert cfg_models["l1"] == "gemini-helium-low"
-    assert cfg_models["l2"] == "gemini-helium-low"
-    assert cfg_models["l3"] == "gemini-helium-low"
+    assert cfg_models["l0"] == "gemini-4-neon-high"
+    assert cfg_models["l1"] == "gemini-helium-high"
+    assert cfg_models["l2"] == "gemini-helium-medium"
+    assert cfg_models["l3"] == "gemini-helium-medium"
     assert cfg_models["worker"] == "gemini-helium-low"
 
     eco_models = cfg["gears"]["eco"]["models"]

@@ -1,12 +1,28 @@
 """Deterministic unit tests for proportional Astra effort routing and git diff fallback."""
 from __future__ import annotations
 
+import importlib.util
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from scripts import invoke_astra_portable, jev_gates
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_script_module(name: str, filename: str):
+    path = REPO_ROOT / "scripts" / filename
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+invoke_astra_portable = _load_script_module("invoke_astra_portable", "invoke_astra_portable.py")
+jev_gates = _load_script_module("jev_gates", "jev_gates.py")
 
 
 def _run_git(cwd: Path, *args: str) -> None:

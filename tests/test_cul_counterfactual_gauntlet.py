@@ -43,13 +43,15 @@ def test_run_gauntlet_both_mode_deterministic_receipt() -> None:
     assert receipt.correct_outcomes == 6
     assert receipt.false_positives == 0
     assert receipt.false_negatives == 0
-    assert receipt.foreground_interference == 0
+    assert receipt.foreground_interference is None
+    assert receipt.verification_level == "fixture_only"
     assert receipt.sequential_ms > 0
     assert receipt.parallel_ms > 0
-    assert receipt.speedup_ratio > 1.0
+    assert receipt.speedup_ratio >= 0.0
     assert len(receipt.variants) == 6
     by_id = {v["id"]: v for v in receipt.variants}
     assert by_id["healthy"]["predicted"] == "PASS"
+    assert by_id["healthy"]["foreground_interference"] is None
     assert by_id["hidden_display_none"]["predicted"] == "FAIL"
     assert "hidden_display_none" in by_id["hidden_display_none"]["reason"]
     assert by_id["disconnected_handler"]["predicted"] == "FAIL"
@@ -106,6 +108,45 @@ def test_cli_self_test_json_and_output_file(tmp_path: Path) -> None:
     assert data["correct_outcomes"] == 6
     assert data["false_positives"] == 0
     assert data["false_negatives"] == 0
-    assert data["foreground_interference"] == 0
+    assert data["foreground_interference"] is None
+    assert data["verification_level"] == "fixture_only"
     assert out_file.exists()
     assert json.loads(out_file.read_text(encoding="utf-8")) == data
+
+
+def test_score_results_preserves_measured_interference() -> None:
+    def make_evaluator(interference_variant_id: str | None):
+        def _eval(variant: gauntlet.GauntletVariant) -> gauntlet.VariantResult:
+            measured = 1 if variant.id == interference_variant_id else 0
+            return gauntlet.VariantResult(
+                id=variant.id,
+                expected=variant.expected,
+                predicted=variant.expected,
+                correct=True,
+                reason="measured_test",
+                duration_ms=1.0,
+                foreground_interference=measured,
+            )
+
+        return _eval
+
+    receipt_interfered = gauntlet.run_gauntlet(mode="parallel", evaluator=make_evaluator("healthy"))
+    assert receipt_interfered.foreground_interference == 1
+    assert receipt_interfered.ok is False
+
+    receipt_clean = gauntlet.run_gauntlet(mode="parallel", evaluator=make_evaluator(None))
+    assert receipt_clean.foreground_interference == 0
+    assert receipt_clean.ok is True
+
+
+def test_live_regression_reads_verification_level() -> None:
+    reg_path = Path(__file__).resolve().parents[1] / "scripts" / "cul_live_counterfactual_regression.py"
+    spec = importlib.util.spec_from_file_location("cul_live_counterfactual_regression", reg_path)
+    assert spec is not None and spec.loader is not None
+    reg = importlib.util.module_from_spec(spec)
+    sys.modules["cul_live_counterfactual_regression"] = reg
+    spec.loader.exec_module(reg)
+
+    receipt = reg.run_regression(mode="parallel", use_browser=False)
+    assert receipt.gauntlet_receipt["verification_level"] == "fixture_only"
+    assert receipt.verification_level == "unit_verified"

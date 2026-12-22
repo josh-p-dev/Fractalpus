@@ -6553,6 +6553,22 @@ def cmd_cul_hunt(args: argparse.Namespace) -> int:
     return 0 if receipt.verdict == "PASS" else 1
 
 
+def cmd_cul_counterfactual(args: argparse.Namespace) -> int:
+    try:
+        from fractalpus.cul.counterfactual_harness import main as counterfactual_main
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+    argv: list[str] = ["--mode", str(args.mode)]
+    if args.rubric_path:
+        argv.extend(["--rubric-path", str(args.rubric_path)])
+    if args.output:
+        argv.extend(["--output", str(args.output)])
+    if not bool(args.headless):
+        argv.append("--no-headless")
+    return int(counterfactual_main(argv))
+
+
 def cmd_dogfood_run(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     repo_root = (
@@ -7667,6 +7683,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional candidate mutation path to verify firewall blocking.",
     )
     p_cul_hunt.set_defaults(func=cmd_cul_hunt)
+
+    p_cul_counterfactual = cul_sub.add_parser(
+        "counterfactual",
+        help="Run the 10-variant CDP counterfactual UI verification harness.",
+    )
+    p_cul_counterfactual.add_argument(
+        "--rubric-path",
+        dest="rubric_path",
+        default=None,
+        help="Optional external JSON rubric path for blind scoring.",
+    )
+    p_cul_counterfactual.add_argument(
+        "--output",
+        dest="output",
+        default=None,
+        help="Optional path to write the JSON receipt.",
+    )
+    p_cul_counterfactual.add_argument(
+        "--mode",
+        choices=("sequential", "parallel", "both"),
+        default="both",
+        help="Execution mode (default: both).",
+    )
+    p_cul_counterfactual.add_argument(
+        "--headless",
+        dest="headless",
+        action="store_true",
+        default=True,
+        help="Run Chromium headless (default: True).",
+    )
+    p_cul_counterfactual.add_argument(
+        "--no-headless",
+        dest="headless",
+        action="store_false",
+        help="Run Chromium off-screen instead of headless.",
+    )
+    p_cul_counterfactual.set_defaults(func=cmd_cul_counterfactual)
 
     p_cul_cockpit_qa = cul_sub.add_parser(
         "cockpit-qa",

@@ -3330,6 +3330,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel_pub.add_argument("--dist-dir", type=Path, default=None, help="Distribution output directory.")
     p_rel_pub.add_argument("--repo-root", type=Path, default=Path("."), help="Target git repository root (default: .).")
     p_rel_pub.add_argument("--json", action="store_true", help="Print JSON result to stdout.")
+
+    p_drain = sub.add_parser("drain", help="One-pass deterministic PR merge queue drain.")
+    p_drain.add_argument("--prs", nargs="+", required=True, help="PR numbers (space- or comma-separated).")
+    p_drain.add_argument("--repo", default=None, help="GitHub repository (owner/name).")
+    p_drain.add_argument("--auto-merge", action="store_true", help="Enable auto-merge for IN_PROGRESS PRs.")
+    p_drain.add_argument("--dry-run", action="store_true", help="Evaluate PRs without merging.")
+    p_drain.add_argument("--json", action="store_true", help="Emit JSON receipt to stdout.")
     return parser
 
 
@@ -3425,6 +3432,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2), flush=True)
         return 0 if res.get("ok") else 1
+
+    if args.command == "drain":
+        mqd = _load_sibling_module("merge_queue_drain", base_dir=Path(__file__).resolve().parent)
+        fwd: list[str] = ["--prs", *args.prs]
+        if args.repo is not None:
+            fwd.extend(["--repo", args.repo])
+        if args.auto_merge:
+            fwd.append("--auto-merge")
+        if args.dry_run:
+            fwd.append("--dry-run")
+        if args.json:
+            fwd.append("--json")
+        return int(mqd.main(fwd))
 
     if args.command in ("release", "release-cut", "release-verify", "release-publish"):
         ta = _load_train_autopilot()

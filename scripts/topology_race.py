@@ -362,8 +362,96 @@ def _run_crash_coronation(
     lease_mod: Any | None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Run the Crash-the-Coronation contested-decision test."""
-    lease_cls = getattr(lease_mod, "DecisionLease", DecisionLease) if lease_mod else DecisionLease
-    with lease_cls(
+    real_lease_cls = getattr(lease_mod, "DecisionLease", None) if lease_mod is not None else None
+    evidence_cls = getattr(lease_mod, "Evidence", None) if lease_mod is not None else None
+    stale_err = getattr(lease_mod, "StaleLeaseError", RuntimeError) if lease_mod is not None else RuntimeError
+
+    if real_lease_cls is not None and evidence_cls is not None:
+        with real_lease_cls(
+            question_id="wire_format_v2",
+            owner="worker_a",
+            affected_peers=["worker_a", "worker_b", "worker_c"],
+            reason="crash_coronation",
+            settling_check="reproducible_check",
+            ttl_seconds=30.0,
+            disable_authority_transfer=not authority_transfer,
+        ) as lease:
+            crashed_owner = lease.owner
+            transferred = False
+            if topology == "heterarchy" and authority_transfer:
+                transferred = lease.transfer_if_stronger(
+                    "worker_b",
+                    evidence_cls(
+                        kind="one_sided_repro",
+                        summary="worker_a_crashed_repro_evidence",
+                        peer_id="worker_b",
+                    ),
+                )
+            elif topology == "fractalpus_4tier":
+                transferred = lease.transfer_if_stronger(
+                    "l2_fallback",
+                    evidence_cls(
+                        kind="one_sided_repro",
+                        summary="parent_reassigned_after_timeout",
+                        peer_id="l2_fallback",
+                    ),
+                )
+            elif topology == "flat_dag_successor":
+                transferred = lease.transfer_if_stronger(
+                    "worker_b",
+                    evidence_cls(
+                        kind="one_sided_repro",
+                        summary="lease_expired_reclaimed_by_dag",
+                        peer_id="worker_b",
+                    ),
+                )
+
+            try:
+                lease.submit_decision(
+                    lease.owner,
+                    {"wire_format": "use_json_schema_v2"},
+                    generation=lease.generation,
+                    check_passed=True,
+                )
+                new_owner_accepted = True
+            except stale_err:
+                new_owner_accepted = False
+
+            late_rejected = False
+            try:
+                lease.submit_decision(
+                    crashed_owner,
+                    {"wire_format": "use_legacy_tsv"},
+                    generation=1,
+                    check_passed=True,
+                )
+            except stale_err:
+                late_rejected = True
+
+            unrelated_work_continued = topology in ("heterarchy", "flat_dag_successor")
+
+        events = lease.log.to_list()
+        winning_decision = (
+            lease.decision.get("wire_format")
+            if isinstance(lease.decision, dict)
+            else lease.decision
+        )
+        details = {
+            "crashed_owner": crashed_owner,
+            "authority_transfer_enabled": authority_transfer,
+            "transferred": transferred,
+            "final_owner": lease.owner,
+            "valid_decision_count": 1 if lease.decision is not None else 0,
+            "winning_decision": winning_decision,
+            "new_owner_accepted": new_owner_accepted,
+            "late_decision_rejected": late_rejected if transferred else False,
+            "unrelated_work_continued": unrelated_work_continued,
+            "council_dissolved": not lease.council_active,
+            "last_manager_unnecessary_at_step": len(events),
+        }
+        return details, events
+
+    with DecisionLease(
         question="wire_format_v2",
         owner="worker_a",
         affected=["worker_a", "worker_b", "worker_c"],

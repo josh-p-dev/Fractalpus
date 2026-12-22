@@ -32,6 +32,14 @@ FALLBACK_GRAND_EXP_SCRIPT = Path(
     r"D:\Fractalpus-ops\worktrees\council-grand-exp-1397\scripts\grand_experiment_1397.py"
 )
 
+EXECUTABLE_ABLATION_PROBES: dict[str, frozenset[str]] = {
+    "graveyard_recall": frozenset({"graveyard_recall"}),
+    "ci_failure_triage": frozenset({"ci_failure_triage", "ci_triage"}),
+    "holdout_gate": frozenset({"holdout_gate"}),
+    "prompt_retirement": frozenset({"prompt_retirement", "prompt_audit"}),
+    "scar_bench": frozenset({"scar_bench"}),
+}
+
 STAGE_ORDER: tuple[str, ...] = (
     "stage1_frontier_b",
     "stage2_sim_b",
@@ -315,6 +323,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.ablate_discovery not in EXECUTABLE_ABLATION_PROBES:
+        supported = ", ".join(sorted(EXECUTABLE_ABLATION_PROBES))
+        print(
+            f"ERROR: unsupported --ablate-discovery {args.ablate_discovery!r}. "
+            f"Supported probes: {supported}",
+            file=sys.stderr,
+        )
+        return 2
     repo_root = Path(args.repo_root).resolve()
     state_dir = Path(args.state_dir).resolve()
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -643,14 +659,28 @@ def main(argv: list[str] | None = None) -> int:
         c_fail = _extract_metric(report_c, "failure_delta", 0.0)
         abl_cap = _extract_metric(report_abl, "capability_delta", 0.0)
         abl_fail = _extract_metric(report_abl, "failure_delta", 0.0)
-        cap_diff = round(c_cap - abl_cap, 6)
-        fail_diff = round(abl_fail - c_fail, 6)
-        gain_survived_removal = abl_cap >= c_cap
+        raw_cap_diff = round(c_cap - abl_cap, 6)
+        raw_fail_diff = round(abl_fail - c_fail, 6)
+        matched_c_primitives = list(problem_c.get("matched_primitives", []))
+        probe_aliases = EXECUTABLE_ABLATION_PROBES[args.ablate_discovery]
+        causal_link_to_c = bool(set(matched_c_primitives) & probe_aliases)
+        if not causal_link_to_c:
+            cap_diff = 0.0
+            fail_diff = 0.0
+            gain_survived_removal = True
+        else:
+            cap_diff = raw_cap_diff
+            fail_diff = raw_fail_diff
+            gain_survived_removal = abl_cap >= c_cap
         stages["stage4_ablation_c"] = {
             "status": "completed",
             "json_out": str(grand_exp_abl_path),
             "ablate_discovery": args.ablate_discovery,
             "ablation_mode": "executed_without_discovery",
+            "causal_link_to_c": causal_link_to_c,
+            "matched_c_primitives": matched_c_primitives,
+            "raw_capability_delta_diff": raw_cap_diff,
+            "raw_failure_delta_diff": raw_fail_diff,
             "capability_delta_diff": cap_diff,
             "failure_delta_diff": fail_diff,
             "gain_survived_removal": gain_survived_removal,

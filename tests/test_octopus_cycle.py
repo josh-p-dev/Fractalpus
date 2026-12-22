@@ -143,6 +143,7 @@ def _run_cycle(
     *,
     resume: bool = False,
     fmt: str = "json",
+    ablate_discovery: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PYTHONPATH"] = ""
@@ -162,6 +163,8 @@ def _run_cycle(
         "--format",
         fmt,
     ]
+    if ablate_discovery is not None:
+        cmd.extend(["--ablate-discovery", ablate_discovery])
     if resume:
         cmd.append("--resume")
     return subprocess.run(cmd, env=env, capture_output=True, text=True)
@@ -217,11 +220,12 @@ def test_ablation_delta_reporting_when_ablation_hurts(tmp_path: Path) -> None:
     stubs = _make_stub_scripts(tmp_path, c_cap=0.5, c_fail=0.1, abl_cap=0.2, abl_fail=0.4)
     state_dir = tmp_path / "state"
 
-    res = _run_cycle(state_dir, stubs)
+    res = _run_cycle(state_dir, stubs, ablate_discovery="ci_failure_triage")
     assert res.returncode == 0, res.stderr
 
     ckpt = json.loads((state_dir / "checkpoint.json").read_text(encoding="utf-8"))
     ablation = ckpt["stages"]["stage4_ablation_c"]
+    assert ablation["causal_link_to_c"] is True
     assert ablation["gain_survived_removal"] is False
     assert ablation["ablation_mode"] == "executed_without_discovery"
     assert abs(ablation["capability_delta_diff"] - 0.3) < 1e-6
@@ -257,3 +261,38 @@ def test_honest_failure_handling_records_failed_stage(tmp_path: Path) -> None:
     assert ckpt["stages"]["stage1_frontier_b"]["status"] == "completed"
     assert ckpt["stages"]["stage2_sim_b"]["status"] == "failed"
     assert "stage2_sim_b" not in ckpt.get("completed_stages", [])
+
+
+def test_causal_ablation_discrimination_for_problem_c(tmp_path: Path) -> None:
+    stubs = _make_stub_scripts(tmp_path, c_cap=0.5, c_fail=0.1, abl_cap=0.2, abl_fail=0.4)
+
+    res_linked = _run_cycle(tmp_path / "state_linked", stubs, ablate_discovery="ci_failure_triage")
+    assert res_linked.returncode == 0, res_linked.stderr
+    data_linked = json.loads(res_linked.stdout)
+    abl_linked = data_linked["ablation"]
+    assert abl_linked["causal_link_to_c"] is True
+    assert abl_linked["gain_survived_removal"] is False
+    assert abl_linked["capability_delta_diff"] > 0
+    assert data_linked["refused_sentence"] is None
+
+    for unrelated in ("graveyard_recall", "holdout_gate"):
+        res_unrel = _run_cycle(tmp_path / f"state_{unrelated}", stubs, ablate_discovery=unrelated)
+        assert res_unrel.returncode == 0, res_unrel.stderr
+        data_unrel = json.loads(res_unrel.stdout)
+        abl_unrel = data_unrel["ablation"]
+        assert abl_unrel["causal_link_to_c"] is False
+        assert abl_unrel["gain_survived_removal"] is True
+        assert abl_unrel["capability_delta_diff"] == 0.0
+        assert abl_unrel["failure_delta_diff"] == 0.0
+        assert data_unrel["refused_sentence"] is not None
+        assert "REFUSED" in data_unrel["refused_sentence"]
+
+
+def test_fail_closed_on_unknown_ablate_discovery(tmp_path: Path) -> None:
+    stubs = _make_stub_scripts(tmp_path)
+    state_dir = tmp_path / "state_unknown"
+
+    res = _run_cycle(state_dir, stubs, ablate_discovery="unknown_probe")
+    assert res.returncode != 0
+    assert "unsupported --ablate-discovery" in res.stderr
+    assert "unknown_probe" in res.stderr

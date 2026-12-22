@@ -50,10 +50,10 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
     "schema_version": "1.0",
     "org_name": "Fractalpus",
     "models": {
-        "l0": "gemini-helium-medium",
-        "l1": "gemini-helium-low",
-        "l2": "gemini-helium-low",
-        "l3": "gemini-helium-low",
+        "l0": "gemini-4-neon-high",
+        "l1": "gemini-helium-high",
+        "l2": "gemini-helium-medium",
+        "l3": "gemini-helium-medium",
         "l3_subagent": "gemini-helium-low",
         "worker": "gemini-helium-low",
         "subagent": "gemini-helium-low",
@@ -61,6 +61,7 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "peer_sniper_effort": "high",
         "allowed_l0_models": [
             "gemini-4-neon-xhigh",
+            "gemini-4-neon-high",
             "gemini-helium-medium",
             "gemini-helium-low",
         ],
@@ -94,8 +95,8 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
     "shift_budgets": {
         "yellow_steps": 160,
         "red_steps": 280,
-        "yellow_turns": 60,
-        "red_turns": 120,
+        "yellow_turns": 150,
+        "red_turns": 240,
         "yellow_context_pct": 0.65,
         "red_context_pct": 0.85,
         "context_window_tokens": 1_000_000,
@@ -109,6 +110,12 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "max_single_pin_chars": 400,
         "max_pins_block_chars": 1600,
         "max_current_chars": 4096,
+        "by_level": {
+            "L0": {
+                "yellow_turns": 300,
+                "red_turns": 450,
+            },
+        },
     },
     "paths": {
         "worktree_root": "",

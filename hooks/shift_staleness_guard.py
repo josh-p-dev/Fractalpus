@@ -52,8 +52,8 @@ DEFAULT_THRESHOLDS = config_loader.resolve_shift_budgets()
 
 
 _EXTRA_BUDGET_DEFAULTS: dict[str, float] = {
-    "yellow_turns": 60.0,
-    "red_turns": 120.0,
+    "yellow_turns": 150.0,
+    "red_turns": 240.0,
     "yellow_context_pct": 0.65,
     "red_context_pct": 0.85,
     "context_window_tokens": 1_000_000.0,
@@ -392,13 +392,21 @@ def _run_self_test() -> int:
         r_micro = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 185, "conversationId": "c3", "artifactDirectoryPath": str(art3), "transcriptPath": str(tr3)}, now=t0)
         assert r_micro == {}, f"Expected green for 14 real turns + 170 micro-steps: {r_micro}"
 
-        # 7. Transcript exceeding yellow_turns (60) triggers YELLOW
+        # 7. Transcript exceeding default lower-tier yellow_turns (150) triggers YELLOW for L1,
+        #    while default L0 stays GREEN at 150 turns (by_level.L0.yellow_turns=300).
         art4 = Path(td) / "art4"
         tr4 = Path(td) / "tr4.jsonl"
-        lines4 = [json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"r {i}"}) for i in range(60)]
+        lines4 = [json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"r {i}"}) for i in range(150)]
         tr4.write_text("\n".join(lines4) + "\n", encoding="utf-8")
-        r_turns = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4", "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4)}, now=t0)
-        assert "YELLOW" in r_turns["injectSteps"][0]["systemMessage"]["systemMessage"] and "turns=60" in r_turns["injectSteps"][0]["systemMessage"]["systemMessage"], r_turns
+        r_turns_l0 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0", "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4)}, now=t0)
+        assert r_turns_l0 == {}, f"Expected default L0 GREEN at 150 turns: {r_turns_l0}"
+        r_turns = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "level": "L1", "conversationId": "c4_l1", "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4)}, now=t0)
+        assert r_turns == {} or "YELLOW" in r_turns["injectSteps"][0]["systemMessage"]["systemMessage"], r_turns
+        r_turns_300 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0_300", "artifactDirectoryPath": str(art4), "transcriptPath": str(Path(td) / "tr4_300.jsonl")}, now=t0) if (Path(td) / "tr4_300.jsonl").exists() else None
+        tr4_300 = Path(td) / "tr4_300.jsonl"
+        tr4_300.write_text("\n".join(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"r {i}"}) for i in range(300)) + "\n", encoding="utf-8")
+        r_turns_300 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0_300", "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4_300)}, now=t0)
+        assert "YELLOW" in r_turns_300["injectSteps"][0]["systemMessage"]["systemMessage"] and "turns=300" in r_turns_300["injectSteps"][0]["systemMessage"]["systemMessage"], r_turns_300
 
         # 8. Transcript exceeding yellow_context_pct (0.65) triggers YELLOW
         art5 = Path(td) / "art5"

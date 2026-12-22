@@ -125,3 +125,59 @@ def test_apply_removes_only_clean_merged_unprotected(tmp_path: Path) -> None:
     assert release_wt.exists()
     assert race_wt.exists()
     assert pinned_wt.exists()
+
+
+def test_apply_max_remove_zero(tmp_path: Path) -> None:
+    repo, wt_dir = _init_repo(tmp_path)
+    wt1 = wt_dir / "merged-1"
+    wt2 = wt_dir / "merged-2"
+    _git(["worktree", "add", "-b", "feat/merged-1", str(wt1), "main"], cwd=repo)
+    _git(["worktree", "add", "-b", "feat/merged-2", str(wt2), "main"], cwd=repo)
+
+    proc = _run_reaper(["--repo-root", str(repo), "--apply", "--max-remove", "0", "--json"])
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+
+    assert report["mode"] == "apply"
+    assert report["counts"]["would_remove"] == 2
+    assert report["counts"]["removed"] == 0
+    assert report["counts"]["capped_skipped"] == 2
+    assert report["counts"]["failed"] == 0
+    assert len(report["capped_skipped"]) == 2
+    assert wt1.exists()
+    assert wt2.exists()
+
+
+def test_apply_max_remove_one_caps_remaining(tmp_path: Path) -> None:
+    repo, wt_dir = _init_repo(tmp_path)
+    wt1 = wt_dir / "merged-1"
+    wt2 = wt_dir / "merged-2"
+    _git(["worktree", "add", "-b", "feat/merged-1", str(wt1), "main"], cwd=repo)
+    _git(["worktree", "add", "-b", "feat/merged-2", str(wt2), "main"], cwd=repo)
+
+    proc = _run_reaper(["--repo-root", str(repo), "--apply", "--max-remove", "1", "--json"])
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+
+    assert report["mode"] == "apply"
+    assert report["counts"]["would_remove"] == 2
+    assert report["counts"]["removed"] == 1
+    assert report["counts"]["capped_skipped"] == 1
+    assert report["counts"]["failed"] == 0
+    assert len(report["removed"]) == 1
+    assert len(report["capped_skipped"]) == 1
+    remaining = sum(1 for p in (wt1, wt2) if p.exists())
+    assert remaining == 1
+
+    # Also verify human-readable text summary reports capped_skipped.
+    text_proc = _run_reaper(["--repo-root", str(repo), "--apply", "--max-remove", "0"])
+    assert text_proc.returncode == 0, text_proc.stderr
+    assert "capped_skipped=1" in text_proc.stdout
+    assert "[capped_skipped] (1)" in text_proc.stdout
+
+
+def test_max_remove_rejects_negative(tmp_path: Path) -> None:
+    repo, _ = _init_repo(tmp_path)
+    proc = _run_reaper(["--repo-root", str(repo), "--apply", "--max-remove", "-1"])
+    assert proc.returncode != 0
+    assert "non-negative" in proc.stderr.lower()

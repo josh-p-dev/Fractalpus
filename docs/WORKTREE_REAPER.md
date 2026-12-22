@@ -24,7 +24,8 @@ Pure-stdlib, `PYTHONPATH=""`-safe CLI helper for sweeping and optionally reaping
 | `--protect` | *(none)* | Repeatable glob pattern for protected worktrees or branches. |
 | `--dry-run` | *(default)* | Report candidates without removing any worktree. |
 | `--apply` | `False` | Remove only clean, merged, unprotected worktrees via `git worktree remove`. |
-| `--json` | `False` | Emit structured JSON with `would_remove`, `protected`, `dirty_skipped`, `unmerged_skipped`, `removed`, `failed`, and `counts`. |
+| `--max-remove` | *(unlimited)* | Non-negative integer cap on how many eligible worktrees `--apply` removes; remaining eligible worktrees are reported as `capped_skipped`. |
+| `--json` | `False` | Emit structured JSON with `would_remove`, `protected`, `dirty_skipped`, `unmerged_skipped`, `removed`, `capped_skipped`, `failed`, and `counts`. |
 
 ## Examples
 
@@ -44,4 +45,10 @@ Apply removal to clean, merged, unprotected worktrees:
 
 ```powershell
 python scripts/worktree_reaper.py --repo-root D:\Fractalpus --apply
+```
+
+Apply removal with a safety cap (stops after removing at most 5 worktrees, reporting remaining eligible ones as `capped_skipped`):
+
+```powershell
+python scripts/worktree_reaper.py --repo-root D:\Fractalpus --apply --max-remove 5 --json
 ```

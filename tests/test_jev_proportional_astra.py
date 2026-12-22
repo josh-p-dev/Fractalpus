@@ -81,9 +81,9 @@ class TestJevProportionalEffortRouter(unittest.TestCase):
             self.assertTrue(r_skip["mechanical_only"])
             self.assertFalse(r_skip["risk_hit"])
 
-            # low: non-mechanical, small diff, low risk
+            # low: non-mechanical, non-core, small diff, low risk
             r_low = self._route(
-                files=["scripts/helper.py"],
+                files=["src/helper.py"],
                 diff_text="+ return 1\n",
                 active_gear="cruise",
                 transport=_make_jev_transport(needs_astra=0.20, has_secret=0.05),
@@ -91,6 +91,17 @@ class TestJevProportionalEffortRouter(unittest.TestCase):
             )
             self.assertEqual(r_low["effort"], "low")
             self.assertTrue(r_low["should_invoke"])
+
+            # core code floor: scripts/** escalates to at least medium even with low needs_astra
+            r_core_med = self._route(
+                files=["scripts/helper.py"],
+                diff_text="+ return 1\n",
+                active_gear="cruise",
+                transport=_make_jev_transport(needs_astra=0.20, has_secret=0.05),
+                ledger_path=ledger,
+            )
+            self.assertEqual(r_core_med["effort"], "medium")
+            self.assertTrue(r_core_med["should_invoke"])
 
             # medium: 0.50 <= needs_astra < 0.75
             r_med = self._route(
@@ -333,7 +344,7 @@ class TestJevProportionalEffortRouter(unittest.TestCase):
             self.assertEqual(len(lines), 1)
             entry = json.loads(lines[0])
             self.assertEqual(entry["record_type"], "astra_effort_route")
-            self.assertEqual(entry["effort"], "low")
+            self.assertEqual(entry["effort"], "medium")
             self.assertEqual(entry["active_gear"], "cruise")
 
             # OSError must be a safe no-op returning ledger_written=False

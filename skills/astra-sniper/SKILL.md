@@ -21,21 +21,23 @@ Pair strict 4-tier orchestration (`L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Nati
 ## 2. Recipes (`scripts/invoke_astra_portable.py`)
 Auto-discovers `codex` on `PATH`/standard dirs (zero hardcoded paths).
 
-### A. Forensic Audit (`--mode audit`)
+### A. Functional Review / Audit (`--mode audit`)
 ```bash
 python -X utf8 "<PLUGIN_ROOT>/scripts/invoke_astra_portable.py" \
   --mode audit --effort auto --pass-index 1 --cwd "<repo_root>" \
-  --prompt "Audit git diff main...HEAD for races, fallbacks, shortcuts, missing tests. PASS/FAIL, file:line, smallest fix (<= 60 lines)." \
+  --prompt "Review git diff main...HEAD for correctness, edge cases, state transitions, contract adherence, error handling, and test coverage. PASS/FAIL, file:line, smallest fix (<= 60 lines)." \
   --output "<ops_runtime_dir>/sniper_audit.md" \
   --meta-json "<ops_runtime_dir>/sniper_audit.meta.json"
 ```
+
+> **Prompt Framing Law (Avoid False Refusals):** Frame prompts as **functional reviews** (correctness, edge cases, state transitions, contract adherence, error handling, test coverage). Avoid generic `"vulnerability hunt"` / `"SSRF/origin validation"` adversarial trigger phrasing, which caused false `NOT ASSESSED` refusals on PR `#1320` v1.
 
 ### B. Diff Review (`--mode review`)
 Use **one** selector (`--base`, `--commit`, `--uncommitted`, or custom prompt):
 ```bash
 python -X utf8 "<PLUGIN_ROOT>/scripts/invoke_astra_portable.py" \
   --mode review --effort auto --pass-index 1 --cwd "<repo_root>" --base main \
-  --title "Adversarial PR Red-Team" \
+  --title "Functional PR Diff Review" \
   --output "<ops_runtime_dir>/sniper_review.md"
 ```
 
@@ -48,7 +50,9 @@ Run 2-3 audits as background tasks (`WaitMsBeforeAsync=500`, `NotificationTimeou
 3. **Privacy:** Exclude credentials, PII, `safety_rails.forbidden_path_patterns`.
 4. **Verify citations:** Check `file:line` and rerun targeted local tests.
 5. **Jev Proportional Effort (`--effort auto` default — never hardcode `xhigh`):** Let `jev_gates.py` (`jev-1.16.0` System-1 `noul`, uncertainty, blast radius) + active Gear (`gear_shifting.py`) choose:
-   - `skip` (`0s`): docs/SVG/mechanical diffs (`needs_astra_sniper < 0.30`) or `pass_index >= 2` with deterministic tests green.
-   - `low` (`~35s`) / `medium` (`~90s`): localized diffs or `eco`/`cruise` ceiling.
+   - `skip` (`0s`): docs-only/SVG/mechanical diffs (`needs_astra_sniper < 0.30`) or `pass_index >= 2` anti-nitpick decay with deterministic tests green (`max_astra_audits_per_pr = 1`).
+   - `low` (`~35s`): localized non-core diffs.
+   - `medium` (`~90s`): **Pass-1 core-diff effort floor (`>= medium`)** on `scripts/`, `hooks/`, `cul`, and `bus` diffs, or `eco`/`cruise` ceiling.
    - `high` (`~3m`): core state/hook/bus diffs (`0.75–0.90` risk).
    - `xhigh` (`~8m`): **Pass-1 ONLY** on critical security/secret/concurrency forensics (`has_secret_or_leak >= 0.70` or `needs_astra_sniper >= 0.90` in `high`/`overdrive`, or explicit human `--force-effort xhigh`).
+6. **`astra_pass1` Receipt Surfacing:** Record the Pass-1 audit outcome (`pass` / `skip` / `fail` + meta path) as `astra_pass1` in `DONE.json` so `SessionStart` surfaces prior-pass receipts and prevents redundant Round-2+ re-audits.

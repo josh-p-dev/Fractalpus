@@ -213,6 +213,7 @@ def _truncate_current_md(body: str, max_chars: int, filename: str) -> str:
     head = _truncate_at_boundary(body, max_chars)
     return f"{head}{marker}"
 PORTFOLIO_CACHE_SCHEMA = "mega_epic_portfolio.v1"
+BOARD_AUDIT_CACHE_SCHEMA = "board_audit_cache.v1"
 PORTFOLIO_CACHE_REFRESH_SEC = 1800
 PORTFOLIO_CACHE_STALE_SEC = 3600
 PORTFOLIO_REFRESH_TIMEOUT_SEC = 2.5
@@ -237,6 +238,37 @@ _AUTONOMIC_REFLEX = (
 _COMPOUNDING_HEARTBEAT = (
     "[COMPOUNDING ACTIVE] symbol_guard | dogfood_telemetry/graveyard scars | BudgetLedger | CUL visual-qa | Swarm Cockpit"
 )
+
+
+def _read_board_audit_cache(ws_root: Path) -> dict[str, Any] | None:
+    """Read `<ws_root>/.ops/board_audit_cache.json` using pure stdlib; return dict or None."""
+    cache_path = Path(ws_root) / ".ops" / "board_audit_cache.json"
+    try:
+        if not cache_path.is_file():
+            return None
+        data = json.loads(cache_path.read_text(encoding="utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def format_board_audit_digest(cache: dict[str, Any] | None) -> str:
+    """Format a concise single-line board drift banner from cached audit counts, or empty string."""
+    if not isinstance(cache, dict):
+        return ""
+    try:
+        stale_in_progress = int(cache.get("stale_in_progress") or 0)
+        starved_mega_epics = int(cache.get("starved_mega_epics") or 0)
+        total_findings = int(cache.get("total_findings") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if stale_in_progress <= 0 and starved_mega_epics <= 0 and total_findings <= 0:
+        return ""
+    return (
+        f"[BOARD DRIFT] stale_in_progress={stale_in_progress} "
+        f"starved_mega_epics={starved_mega_epics} total={total_findings} "
+        "(run: python scripts/org_vitals.py --check-board)"
+    )
 
 
 def build_compounding_heartbeat() -> str:
@@ -927,6 +959,124 @@ def validate_mission_authority(mission: Any, workspace_root: Path) -> tuple[bool
     return pcp_engine.validate_mission_authority(mission, workspace_root)
 
 
+_ASTRA_DOCS_EXTS = (".md", ".rst", ".txt", ".png", ".jpg", ".jpeg", ".svg", ".gif")
+_ASTRA_TIMEOUT_SEC = 1.5
+
+
+def _is_docs_only_path(path: str) -> bool:
+    norm = path.replace("\\", "/").strip().lower()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm:
+        return True
+    if norm.startswith("docs/"):
+        return True
+    return norm.endswith(_ASTRA_DOCS_EXTS)
+
+
+def _has_local_astra_pass1_receipt(ws_root: Path) -> bool:
+    """Return True if a local astra_pass1 receipt artifact exists (offline, fast)."""
+    candidates = [
+        ws_root / ".ops",
+        ws_root / ".ops" / "receipts",
+        ws_root,
+    ]
+    for base in candidates:
+        if not base.is_dir():
+            continue
+        try:
+            for p in base.iterdir():
+                name = p.name.lower()
+                if p.is_file() and (
+                    (
+                        name.startswith("astra_pass1")
+                        and name.endswith(".json")
+                        and name != "astra_pass1_status.json"
+                    )
+                    or name == "sniper_audit.meta.json"
+                ):
+                    return True
+        except OSError:
+            continue
+    done_path = ws_root / ".ops" / "DONE.json"
+    if done_path.is_file():
+        try:
+            data = json.loads(done_path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                for key in ("astra_pass1_receipt", "astra_pass1_verdict"):
+                    val = data.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return True
+                ap1 = data.get("astra_pass1")
+                if isinstance(ap1, dict):
+                    for key in ("verdict", "meta_path", "receipt", "status"):
+                        val = ap1.get(key)
+                        if isinstance(val, str) and val.strip():
+                            return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
+def _read_current_git_branch(ws_root: Path) -> str:
+    """Read current branch name from `.git/HEAD` using pure Python (zero subprocess)."""
+    git_dir = _resolve_git_dir(ws_root)
+    if git_dir is None:
+        return ""
+    head_path = git_dir / "HEAD"
+    try:
+        raw = head_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if raw.startswith("ref: refs/heads/"):
+        return raw[len("ref: refs/heads/") :].strip()
+    return ""
+
+
+def _read_cached_changed_files(ws_root: Path) -> list[str]:
+    """Read cached changed files from `.ops/DONE.json` or `.ops/astra_pass1_status.json` (pure Python)."""
+    for rel in ("DONE.json", "astra_pass1_status.json"):
+        p = ws_root / ".ops" / rel
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(data, dict):
+            continue
+        raw = data.get("files_changed")
+        if not isinstance(raw, list):
+            raw = data.get("changed_files")
+        if isinstance(raw, list):
+            files = [str(f).strip() for f in raw if isinstance(f, str) and f.strip()]
+            if files:
+                return files
+    return []
+
+
+def build_astra_pass1_banner(ws_root: Path) -> str:
+    """Return a concise non-blocking 1-line Astra Pass-1 reminder if needed, else '' (zero subprocess)."""
+    try:
+        branch = _read_current_git_branch(ws_root)
+        if not branch or branch in ("main", "master"):
+            return ""
+        changed = _read_cached_changed_files(ws_root)
+        if not changed:
+            return ""
+        non_docs = [p for p in changed if not _is_docs_only_path(p)]
+        if not non_docs:
+            return ""
+        if _has_local_astra_pass1_receipt(ws_root):
+            return ""
+        return (
+            f"[ASTRA PASS-1 REMINDER] Branch `{branch}` has {len(non_docs)} non-docs file(s) ahead of main "
+            "with no astra_pass1 receipt — run 1 Pass-1 audit before PR merge (cap: max_astra_audits_per_pr=1; no Round-2+ loops)."
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
@@ -962,6 +1112,12 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
                 header_bits.append(vitals_banner)
         except Exception:  # noqa: BLE001
             pass
+    astra_banner = build_astra_pass1_banner(ws_root)
+    if astra_banner:
+        header_bits.append(astra_banner)
+    board_drift_banner = format_board_audit_digest(_read_board_audit_cache(ws_root))
+    if board_drift_banner:
+        header_bits.append(board_drift_banner)
     header_prefix = "\n".join(header_bits)
 
     # Fail closed if `.ops/MISSION.json` is missing or unreadable!

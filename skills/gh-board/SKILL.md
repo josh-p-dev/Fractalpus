@@ -59,3 +59,7 @@ fractalpus bus retire --conversation-id <cid> --archive
 - **Peer-Swarm:** `github.peer_swarms` flags `owner:<peer>` below `min_ready_feature_tickets` and blocks poaching/launches under threshold.
 - **Close Evidence Gate:** `cmd_close` validates `--comment` via `validate_close_evidence` before mutating GitHub, requiring a PR URL, `PR #<num>`, commit SHA, or receipt keyword (`pytest`, `self-test`, `verified`, `receipt`, `merged`). Use `--allow-no-evidence` only for meta/duplicate closes.
 - **Mega-Epic Close Guard:** For `type:mega-epic` issues, `cmd_close` also runs `validate_mega_epic_close`, requiring strategic-outcome evidence (`ADOPTED`, `MEASURED_BENEFIT`, `strategic outcome`, `north star`, or `human-approved`) in `--comment` unless `--approve-mega-epic-close` is passed.
+
+## Board Health & Scar Sync
+- **Cached Board-Health Check:** `python scripts/org_vitals.py --check-board` updates `.ops/board_audit_cache.json` (`board_audit_cache.v1`) and emits `BOARD_STALE_IN_PROGRESS` / `BOARD_MEGA_EPIC_STARVED` alarms. `hooks/session_start.py` reads `.ops/board_audit_cache.json` directly with zero subprocess/network calls.
+- **Astra Failure-to-Gate Scar Sync:** `python scripts/invoke_astra_portable.py --gh-issue <N> [--rsi-epic <M>]` posts a concise structured receipt comment (`verdict`, `effort`, session ID, top findings) to the bound GitHub Issue (auto-detects `ticket_issue` from active shift card; fail-open offline).

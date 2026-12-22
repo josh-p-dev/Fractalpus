@@ -1,4 +1,4 @@
-# Fractalpus (`2.11.0`)
+# Fractalpus (`2.11.1`)
 
 > **Stop babysitting one rambling AI chat.** Fractalpus turns any repo into a self-organizing coding team with clear ownership, automatic context recovery, built-in safety rails, and real PR receipts — so vibe coders and coding agents ship bigger changes without stepping on each other's files.
 >
@@ -7,8 +7,8 @@
 ## Quickstart (Native `fractalpus` CLI)
 
 ```bash
-# Pinned v2.11.0 release wheel (recommended one-liner)
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.11.0/fractalpus-2.11.0-py3-none-any.whl
+# Pinned v2.11.1 release wheel (recommended one-liner)
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v2.11.1/fractalpus-2.11.1-py3-none-any.whl
 # Or track main directly:
 # pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy

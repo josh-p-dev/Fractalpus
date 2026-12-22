@@ -141,3 +141,32 @@ Whenever any FSM state fails to satisfy its exit condition, the release train ha
 | Release Train Unit Tests | **Implemented & Verified** | Covers FSM transitions, `--dry-run` / `--execute` / `--json` contracts, and rollback receipt emission (tracked in sibling lane). |
 | End-to-End L1 Integration (`L2-A` + `L2-B`) | **Pending Integration** | Waiting on final L1 merge combining `L2-A` and `L2-B` release train lanes. |
 | Live Release Publication (`vX.Y.Z`) | **Pending Integration** | Not yet executed against a live tag until L1 integration merges and passes CI. |
+
+---
+
+## 8. Release Train Status CLI (`scripts/release_train.py`)
+
+`scripts/release_train.py` is a pure-stdlib, read-only status and readiness inspector built alongside `fractalpus/release_train.py` without duplicating FSM logic.
+
+### CLI Flags
+
+| Flag | Description |
+| :--- | :--- |
+| `--json` | Emit machine-readable JSON output. |
+| `--repo-root` | Path to the repository root to inspect. |
+| `--base-ref` | Base Git ref to compare against for unreleased changes. |
+| `--latest-tag` | Override the latest release tag used as the baseline. |
+| `--output` | Atomically write the JSON report to a file path (stdout still emits JSON when `--json` is set, or the text summary otherwise). |
+
+### Output Sections
+
+- `oldest_verified_fix_missing` — Identifies the oldest verified fix commit not yet included in the latest release tag.
+- `unreleased_user_facing_age` — Reports the age of the oldest unreleased user-facing change relative to the baseline tag.
+- `readiness_and_blockers` — Summarizes release readiness status and any active blockers preventing a cut.
+- `artifact_identity` — Captures identifying metadata for the target release artifact and baseline commit.
+
+### Example Command
+
+```bash
+python scripts/release_train.py --json
+```

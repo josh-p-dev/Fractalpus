@@ -34,6 +34,7 @@ def test_summary_text_single_line(
         "l2_model=",
         "l3_model=",
         "layers=",
+        "model_lock_active=",
         "overrides_count=",
         "worker_model=",
     ):
@@ -62,6 +63,7 @@ def test_summary_json_compact_sorted(
         "l2_model",
         "l3_model",
         "layers",
+        "model_lock_active",
         "overrides_count",
         "worker_model",
     }
@@ -163,6 +165,7 @@ def test_summary_json_isolated_mode_subprocess(tmp_path: Path) -> None:
         "l2_model",
         "l3_model",
         "layers",
+        "model_lock_active",
         "overrides_count",
         "worker_model",
     }

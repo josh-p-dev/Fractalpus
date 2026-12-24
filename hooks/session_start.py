@@ -1249,6 +1249,95 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
     if staleness_banner:
         body = f"{staleness_banner}\n\n{body}"
 
+    # F-1 / F-9: Durable bus inbox consumption (atomic mark delivered)
+    cid = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+    if cid:
+        inbox_dir = ws_root / ".ops" / "bus_inbox"
+        if inbox_dir.is_dir():
+            inbox_lines: list[str] = []
+            now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for msg_path in sorted(inbox_dir.glob(f"{cid}_*.json")):
+                try:
+                    msg_data = json.loads(msg_path.read_text(encoding="utf-8-sig", errors="replace"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(msg_data, dict) or str(msg_data.get("status") or "").lower() != "unread":
+                    continue
+                sender = str(msg_data.get("from") or msg_data.get("sender") or "bus").strip()
+                subj = str(msg_data.get("subject") or msg_data.get("kind") or msg_path.name).strip()
+                snippet = str(msg_data.get("body") or msg_data.get("message") or "").strip().replace("\n", " ")[:240]
+                inbox_lines.append(f"- [{sender}] {subj}: {snippet}" if snippet else f"- [{sender}] {subj}")
+                msg_data["status"] = "delivered"
+                msg_data["delivered_utc"] = now_utc
+                try:
+                    fd, tmp_name = tempfile.mkstemp(prefix=".inbox_", suffix=".tmp", dir=str(inbox_dir))
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            json.dump(msg_data, fh, indent=2)
+                        os.replace(tmp_name, msg_path)
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                except OSError:
+                    pass
+            if inbox_lines:
+                header_bits.append("[DURABLE BUS INBOX]\n" + "\n".join(inbox_lines))
+
+    # F-1 / F-9: Active bus watches re-arming
+    watches_path = ws_root / ".ops" / "bus_watches.json"
+    if watches_path.is_file():
+        try:
+            raw_watches = json.loads(watches_path.read_text(encoding="utf-8-sig", errors="replace"))
+            watch_list = raw_watches.get("watches", []) if isinstance(raw_watches, dict) else (raw_watches if isinstance(raw_watches, list) else [])
+            rearm_lines: list[str] = []
+            for w in watch_list:
+                if not isinstance(w, dict):
+                    continue
+                w_status = str(w.get("status") or "active").strip().lower()
+                if w_status not in ("active", "pending", "armed", ""):
+                    continue
+                w_cid = str(w.get("conversation_id") or w.get("cid") or "").strip()
+                w_id = str(w.get("id") or w.get("watch_id") or "").strip()
+                if w_cid:
+                    rearm_lines.append(f"- fractalpus bus watch --cid {w_cid}")
+                elif w_id:
+                    rearm_lines.append(f"- fractalpus bus watch --id {w_id}")
+                else:
+                    rearm_lines.append("- fractalpus bus watch")
+            if rearm_lines:
+                header_bits.append("[ACTIVE BUS WATCHES]\n" + "\n".join(rearm_lines))
+        except Exception:  # noqa: BLE001
+            pass
+
+    # F-1 / F-9: Compact 1-line capability/config-skew & SmartScript hint (degrades cleanly)
+    try:
+        if org_vitals is not None and hasattr(org_vitals, "format_compact_hint"):
+            hint = str(org_vitals.format_compact_hint(ws_root) or "").strip()
+            if hint:
+                header_bits.append(hint)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # F-5 / F-17: Bootstrap-to-Official-L0 auto-spawn & archive directive for interactive chats
+    try:
+        _, card_source, _ = pcp_engine.resolve_shift_card(
+            conversation_id=cid,
+            artifact_dir=payload.get("artifactDirectoryPath"),
+            cwd=ws_root,
+        )
+        if card_source == "interactive_default" and not any("[STRATEGIC PORTFOLIO" in b for b in header_bits):
+            header_bits.append(
+                '[BOOTSTRAP-TO-OFFICIAL-L0] Interactive chat has no bus-created L0 shift card. '
+                'Upon receiving a substantive mission from the user: '
+                '(1) immediately say "Got it — spawning an official pinned [L0] to own this mission", '
+                '(2) spawn a real bus-created pinned [L0] via `fractalpus bus launch-one --level L0 ...` carrying the full mission, and '
+                '(3) retire/archive this bootstrap chat after `[HANDOFF_ACK]`.'
+            )
+    except Exception:  # noqa: BLE001
+        pass
+
     msg = "\n".join(header_bits) + "\n\n" + body
     return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 

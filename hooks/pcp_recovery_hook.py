@@ -1131,7 +1131,68 @@ def _resolve_shift_card_with_worktree_fallback(
     return card, card_source, card_path
 
 
+def _consume_bus_inbox(payload: dict[str, Any]) -> str:
+    """Read and atomically mark delivered unread .ops/bus_inbox/<cid>_*.json messages."""
+    conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+    if not conv_id:
+        return ""
+    ws = pcp_engine.resolve_workspace_root(payload.get("cwd"), payload.get("workspacePaths"))
+    if ws is None:
+        return ""
+    inbox_dir = ws / ".ops" / "bus_inbox"
+    if not inbox_dir.is_dir():
+        return ""
+    inbox_lines: list[str] = []
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for msg_path in sorted(inbox_dir.glob(f"{conv_id}_*.json")):
+        try:
+            msg_data = json.loads(msg_path.read_text(encoding="utf-8-sig", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(msg_data, dict) or str(msg_data.get("status") or "").lower() != "unread":
+            continue
+        sender = str(msg_data.get("from") or msg_data.get("sender") or "bus").strip()
+        subj = str(msg_data.get("subject") or msg_data.get("kind") or msg_path.name).strip()
+        snippet = str(msg_data.get("body") or msg_data.get("message") or "").strip().replace("\n", " ")[:240]
+        inbox_lines.append(f"- [{sender}] {subj}: {snippet}" if snippet else f"- [{sender}] {subj}")
+        msg_data["status"] = "delivered"
+        msg_data["delivered_utc"] = now_utc
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix=".inbox_", suffix=".tmp", dir=str(inbox_dir))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(msg_data, fh, indent=2)
+                os.replace(tmp_name, msg_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    if not inbox_lines:
+        return ""
+    return "[DURABLE BUS INBOX]\n" + "\n".join(inbox_lines)
+
+
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
+    inbox_msg = _consume_bus_inbox(payload)
+    res = _handle_pre_invocation_pcp(payload)
+    if inbox_msg:
+        if not res:
+            return {
+                "injectSteps": [{"systemMessage": {"systemMessage": inbox_msg}}],
+                "terminationBehavior": "",
+            }
+        steps = res.get("injectSteps")
+        if isinstance(steps, list) and steps and isinstance(steps[0], dict):
+            sm = steps[0].get("systemMessage")
+            if isinstance(sm, dict) and isinstance(sm.get("systemMessage"), str):
+                sm["systemMessage"] = sm["systemMessage"] + "\n\n" + inbox_msg
+    return res
+
+
+def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
     transcript_path = payload.get("transcriptPath")
     if not isinstance(transcript_path, str) or not transcript_path.strip():
         return {}

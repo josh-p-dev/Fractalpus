@@ -116,7 +116,12 @@ def resolve_parent_conversation_id(done_path: Path, done_data: dict[str, Any]) -
     return ""
 
 
-def build_done_message(done_path: Path, done_data: dict[str, Any]) -> str:
+def build_done_message(
+    done_path: Path,
+    done_data: dict[str, Any],
+    *,
+    audit_result: Mapping[str, Any] | None = None,
+) -> str:
     """Format a compact `[DONE]` wake-up notification for the parent conversation."""
     slot = str(done_data.get("slot") or "").strip() or done_path.parent.name
     cid = str(done_data.get("conversation_id") or "").strip() or "unknown"
@@ -131,6 +136,9 @@ def build_done_message(done_path: Path, done_data: dict[str, Any]) -> str:
     ]
     if deliverable:
         parts.append(f"deliverable_path={deliverable}")
+    if isinstance(audit_result, Mapping) and audit_result.get("claims_match_receipts") is False:
+        audit_status = str(audit_result.get("status") or "mismatch").strip()
+        parts.append(f"WARNING=claims_match_receipts_false(status={audit_status})")
     return " | ".join(parts)
 
 
@@ -630,7 +638,20 @@ def handle_post_tool_use(
                 if done_data is not None:
                     parent_cid = resolve_parent_conversation_id(target_path, done_data)
                     if parent_cid:
-                        message = build_done_message(target_path, done_data)
+                        audit_result: dict[str, Any] | None = None
+                        try:
+                            audit_result = _maybe_audit_done_receipt(
+                                target_path,
+                                done_data,
+                                timeout_s=_DONE_AUDIT_TIMEOUT_S,
+                            )
+                        except Exception:  # noqa: BLE001
+                            audit_result = None
+                        message = build_done_message(
+                            target_path,
+                            done_data,
+                            audit_result=audit_result,
+                        )
                         sender = notify_fn or _default_notify
                         try:
                             sender(parent_cid, message)
@@ -640,14 +661,6 @@ def handle_post_tool_use(
                                 file=sys.stderr,
                             )
                             return False
-                        try:
-                            _maybe_audit_done_receipt(
-                                target_path,
-                                done_data,
-                                timeout_s=_DONE_AUDIT_TIMEOUT_S,
-                            )
-                        except Exception:  # noqa: BLE001
-                            pass
                         return True
 
     _dispatch_optional_tool_output_filter(payload)

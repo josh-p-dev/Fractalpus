@@ -294,5 +294,6 @@
   },
   "federated_tablets": {
     "export_enabled": false
-  }
+  },
+  "constraints": []
 }

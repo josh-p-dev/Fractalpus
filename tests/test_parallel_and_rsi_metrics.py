@@ -333,8 +333,12 @@ class TestParallelLaunchAndApplyPlan(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             org_bus.validate_sniper_scope([])
+        self.assertEqual(
+            org_bus.validate_sniper_scope(["a.py", "b.py", "c.py"]),
+            ["a.py", "b.py", "c.py"],
+        )
         with self.assertRaises(ValueError):
-            org_bus.validate_sniper_scope(["a.py", "b.py", "c.py"])
+            org_bus.validate_sniper_scope(["a.py", "b.py", "c.py", "d.py"])
 
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)

@@ -35,7 +35,7 @@ fractalpus install --mode copy
 fractalpus init --auto  # zero-config setup in your current repo
 fractalpus doctor</code></pre>
       <blockquote>
-        <strong>For Agents Reading This Repo:</strong> Start with <a href="docs/AGENT-ONBOARDING-INTERVIEW.md"><code>docs/AGENT-ONBOARDING-INTERVIEW.md</code></a> for the interactive setup &amp; capability interview. Also see <a href="llms.txt"><code>llms.txt</code></a> for the compact machine contract, or <a href="docs/AGENT-SETUP.md"><code>docs/AGENT-SETUP.md</code></a> for schema &amp; cross-OS setup.
+        <strong>For Agents Reading This Repo:</strong> Start with <a href="docs/AGENT-ONBOARDING-INTERVIEW.md"><code>docs/AGENT-ONBOARDING-INTERVIEW.md</code></a> for the interactive setup &amp; capability interview, ending with a <strong>Session Zero</strong> handoff to the user's first official pinned <code>[L0]</code>. Also see <a href="llms.txt"><code>llms.txt</code></a> for the compact machine contract, or <a href="docs/AGENT-SETUP.md"><code>docs/AGENT-SETUP.md</code></a> for schema &amp; cross-OS setup.
       </blockquote>
     </td>
   </tr>

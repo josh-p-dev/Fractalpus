@@ -1,6 +1,7 @@
 # Fractalpus — Agent Onboarding & Lifecycle Interview Router
 
 > **Purpose:** This is the canonical **thin, DRY, bidirectional router** for any AI agent (Antigravity, Codex, Claude Code, Cursor, or custom harness) helping a user install, configure, tune, or upgrade Fractalpus.
+> **Generator of Emergent Behavior, NOT a Cookie-Cutter Menu:** Both **this onboarding interview** and the **Session Zero L0 handoff** are **generators of emergent behavior**, never fixed boilerplate. **Never recite canned prompts or cookie-cutter menus.** Dynamically generate every prompt, recommendation, and Session Zero campaign idea from the **live repo context** (greenfield vs. mature, tech stack, open issues/TODOs, test/CI health, git state) and the **user's preferences and goals**.
 > **Golden Rule:** **Never duplicate feature descriptions.** Route on-demand to the canonical docs: [`CAPABILITIES-AND-ROADMAP.md`](CAPABILITIES-AND-ROADMAP.md), [`PEER-REVIEWERS.md`](PEER-REVIEWERS.md), [`JEV-SETUP.md`](JEV-SETUP.md), [`AGENT-SETUP.md`](AGENT-SETUP.md), [`UPGRADE-AND-MIGRATION.md`](UPGRADE-AND-MIGRATION.md), [`../CHANGELOG.md`](../CHANGELOG.md), and [`../fractalpus.config.json`](../fractalpus.config.json).
 
 ---
@@ -57,6 +58,13 @@ Once the user confirms their path, execute end-to-end without making them copy-p
 2. Run `fractalpus init-org` (or `fractalpus init --auto`) and apply `.ops/fractalpus.json` overrides (plus peer-reviewer enablement if chosen).
 3. Verify with `fractalpus doctor --json` and `fractalpus capabilities --json`.
 4. Report a **crisp 5-line ready-to-roll summary** (installed version, active preset/models, board binding, doctor status, and next command).
+
+### Final Step: "Session Zero" Handoff to First Official Pinned L0
+
+Once `fractalpus doctor --json` and `fractalpus capabilities --json` pass:
+1. **Spawn the first official pinned L0** (`fractalpus bus launch-one --level L0 ...`) with a **Session Zero (D&D-style campaign kickoff)** brief carrying the user's newly configured preferences (preset/models, board binding, peer-reviewers/Jev choices, and repo hygiene).
+2. **Open with requirements gathering:** That first L0 opens with a warm, open-ended **Session Zero** before launching any campaign — e.g., *"Your Fractalpus organization is ready! Welcome to Session Zero — what would you like us to build or tackle first? We can hunt bugs in your repo, run an architecture overhaul, build a new feature or app from scratch, or anything else you have in mind. Let's establish your goal, priorities, and guardrails before kicking off Campaign 1."*
+3. **Hand off & retire:** Once the pinned L0 is live, tell the user to switch to their new pinned `[L0]` chat and cleanly retire the onboarding chat (`fractalpus bus retire --archive` or equivalent).
 
 ---
 

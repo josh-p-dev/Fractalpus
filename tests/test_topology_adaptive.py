@@ -64,7 +64,7 @@ def _edit_payload(
 # 1. Read-only role exemption (researcher / investigator / skeptic)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("role", ["researcher", "investigator", "skeptic"])
+@pytest.mark.parametrize("role", ["researcher", "investigator", "skeptic", "verifier"])
 @pytest.mark.parametrize("level", ["L1", "L2"])
 def test_readonly_roles_allowed_over_8_readonly_commands(
     tmp_path: Path, role: str, level: str
@@ -84,7 +84,7 @@ def test_readonly_roles_allowed_over_8_readonly_commands(
         assert res.get("decision") == "allow", (role, level, i, res)
 
 
-@pytest.mark.parametrize("role", ["researcher", "investigator", "skeptic"])
+@pytest.mark.parametrize("role", ["researcher", "investigator", "skeptic", "verifier"])
 def test_readonly_roles_still_blocked_on_shell_file_write_bypass(
     tmp_path: Path, role: str
 ) -> None:
@@ -250,6 +250,31 @@ def test_provenance_expired_constraint_emits_alarm(tmp_path: Path) -> None:
     assert "SUPERSEDED_CONSTRAINT" not in codes, codes
 
 
+@pytest.mark.parametrize("level", ["L1", "L2"])
+def test_bus_control_subcommands_exempt_from_unbranched_hard_block(
+    tmp_path: Path, level: str
+) -> None:
+    _write_ops_config(tmp_path, {"topology": {"l2_enforce_mode": "strict"}})
+    art = tmp_path / f"art_bus_{level}"
+    cmds = [
+        "fractalpus bus watch --conv-id c1 --timeout 5",
+        "fractalpus bus inbox --conv-id c1",
+        "fractalpus bus send --to c1 --msg ping",
+        "fractalpus bus validate --kind done --file DONE.json",
+        "fractalpus bus retire --conv-id c1 --archive",
+        "fractalpus bus status",
+        "fractalpus bus done --conv-id c1",
+        "fractalpus bus watch --conv-id c2 --timeout 5",
+        "fractalpus bus inbox --conv-id c2",
+        "fractalpus bus send --to c2 --msg pong",
+    ]
+    for i, cmd in enumerate(cmds):
+        res = guard.handle_payload(
+            _cmd_payload(tmp_path, art, cmd, level=level, role="builder")
+        )
+        assert res.get("decision") == "allow", (level, i, cmd, res)
+
+
 def test_provenance_superseded_constraint_emits_alarm(tmp_path: Path) -> None:
     _write_shift(
         tmp_path / ".ops" / "shifts",
@@ -304,3 +329,28 @@ def test_provenance_valid_unexpired_unsuperseded_emits_no_alarm(tmp_path: Path) 
     codes = [a.get("code") for a in alarms]
     assert "EXPIRED_CONSTRAINT" not in codes, codes
     assert "SUPERSEDED_CONSTRAINT" not in codes, codes
+
+
+@pytest.mark.parametrize("level", ["L1", "L2"])
+def test_bus_control_subcommands_exempt_from_unbranched_hard_block(
+    tmp_path: Path, level: str
+) -> None:
+    _write_ops_config(tmp_path, {"topology": {"l2_enforce_mode": "strict"}})
+    art = tmp_path / f"art_bus_{level}"
+    cmds = [
+        "fractalpus bus watch --conv-id c1 --timeout 5",
+        "fractalpus bus inbox --conv-id c1",
+        "fractalpus bus send --to c1 --msg ping",
+        "fractalpus bus validate --kind done --file DONE.json",
+        "fractalpus bus retire --conv-id c1 --archive",
+        "fractalpus bus status",
+        "fractalpus bus done --conv-id c1",
+        "fractalpus bus watch --conv-id c2 --timeout 5",
+        "fractalpus bus inbox --conv-id c2",
+        "fractalpus bus send --to c2 --msg pong",
+    ]
+    for i, cmd in enumerate(cmds):
+        res = guard.handle_payload(
+            _cmd_payload(tmp_path, art, cmd, level=level, role="builder")
+        )
+        assert res.get("decision") == "allow", (level, i, cmd, res)

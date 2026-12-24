@@ -4762,7 +4762,22 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
         stale_detected = True
         stale_detail = f"schema_version mismatch: config={schema_ver} != lock={lock_schema_ver}"
 
-    scripts_dir = plugin_root / "scripts"
+    def _probe_subsystem(candidates: tuple[str, ...]) -> bool:
+        import importlib.util as _ilu
+
+        search_dirs = [plugin_root / "scripts", plugin_root / "hooks"]
+        fallback_root = Path(__file__).resolve().parent.parent
+        if fallback_root != plugin_root:
+            search_dirs.extend([fallback_root / "scripts", fallback_root / "hooks"])
+        for sdir in search_dirs:
+            if any((sdir / c).is_file() for c in candidates):
+                return True
+        for c in candidates:
+            stem = Path(c).stem
+            if _ilu.find_spec(f"fractalpus.{stem}") is not None or _ilu.find_spec(stem) is not None:
+                return True
+        return False
+
     subsystem_specs = {
         "org_bus": ("org_bus.py",),
         "pcp": ("pcp_render.py", "pcp.py"),
@@ -4770,12 +4785,12 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
         "roadmap_sync": ("roadmap_sync.py",),
         "smartscripts": ("smart_scripts.py", "smartscripts.py"),
         "jev_gates": ("jev_gates.py",),
-        "topology_guard": ("topology_guard.py",),
+        "topology_guard": ("topology_guard.py", "fractal_topology_guard.py"),
         "worktree_gc": ("worktree_gc.py",),
     }
     subsystems: dict[str, dict[str, Any]] = {}
     for name, candidates in subsystem_specs.items():
-        avail = any((scripts_dir / c).is_file() for c in candidates)
+        avail = _probe_subsystem(candidates)
         subsystems[name] = {
             "available": avail,
             "enabled": avail,
@@ -7672,7 +7687,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # init
-    p_init = sub.add_parser("init", help="Adapt a repository with .ops/, AGENTS.md, and optional .codex/ hooks.")
+    p_init = sub.add_parser("init", aliases=["init-org"], help="Adapt a repository with .ops/, AGENTS.md, and optional .codex/ hooks.")
     p_init.add_argument(
         "repo_dir",
         nargs="?",

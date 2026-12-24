@@ -83,7 +83,7 @@ _DEFAULT_TOPOLOGY: dict[str, Any] = {
     "l2_enforce_mode": "nudge",
     "adaptive_depth": False,
     "sprint_max_files": 3,
-    "readonly_exempt_roles": ["researcher", "investigator", "skeptic"],
+    "readonly_exempt_roles": ["researcher", "investigator", "skeptic", "verifier"],
     "high_risk_globs": [
         "hooks/**",
         ".github/workflows/**",
@@ -140,7 +140,7 @@ _BUS_LAUNCH_SUBCMD_RE = re.compile(r"\blaunch(?:-[a-z0-9]+)?\b", re.IGNORECASE)
 _ROTATE_SHIFT_RE = re.compile(r"(?:\brotate-shift\b|--rotate-shift\b)", re.IGNORECASE)
 _LAUNCH_SNIPER_RE = re.compile(r"\blaunch-sniper\b", re.IGNORECASE)
 _BUS_CONTROL_SUBCMD_RE = re.compile(
-    r"\b(?:launch(?:-[a-z0-9]+)?|status|watch|validate|retire|rotate-shift|rebind|prune-cards|audit-worktrees)\b",
+    r"\b(?:launch(?:-[a-z0-9]+)?|status|watch|inbox|send|validate|retire|done|rotate-shift|rebind|prune-cards|audit-worktrees)\b",
     re.IGNORECASE,
 )
 _PROMPT_LEVEL_CONTRACT_RE = re.compile(

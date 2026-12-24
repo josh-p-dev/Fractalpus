@@ -1653,21 +1653,17 @@ class TestRsiMetrics(unittest.TestCase):
                 text_out,
             )
 
-            # 4. --format html emits self-contained HTML with no external http(s) URLs.
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                rc = rsi_metrics.main(["--ops-dir", str(ops), "--format", "html"])
-            self.assertEqual(rc, 0)
-            html_out = buf.getvalue()
-            self.assertIn("<!DOCTYPE html>", html_out)
-            self.assertIn("<svg", html_out)
-            self.assertIn("<details", html_out)
-            self.assertNotIn("http://", html_out)
-            self.assertNotIn("https://", html_out)
+            # 4. --format html is stripped (Borax strip) and must be rejected with exit code 2.
+            self.assertFalse(hasattr(rsi_metrics, "render_html"))
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    rsi_metrics.main(["--ops-dir", str(ops), "--format", "html"])
+            self.assertEqual(ctx.exception.code, 2)
 
             # 5. Conflicting flags return exit code 2.
             for bad_args in (
-                ["--ops-dir", str(ops), "--json", "--format", "html"],
+                ["--ops-dir", str(ops), "--json", "--format", "text"],
                 ["--ops-dir", str(ops), "--markdown", "--format", "text"],
             ):
                 err_buf = io.StringIO()

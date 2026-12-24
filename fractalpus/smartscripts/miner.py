@@ -1,0 +1,610 @@
+"""O(delta) cursor-based trace miner for Fractalpus SmartScripts.
+
+Reads ``cognitive_traces.jsonl`` supporting both schema_version ``"1.0"`` and
+``"2.0"``, verifies an atomic ``.miner_cursor.json`` before seeking, groups
+events strictly by session/conversation, extracts multi-step motifs (length
+2..5), computes behavior freedom ``F``, applies deterministic admission gates,
+optionally labels motifs via Jev (strictly fail-closed), persists admitted
+motifs to ``<store_dir>/motifs.json``, and compiles admitted motifs into
+manifest v2.1 skill packages under ``<store_dir>/<skill_id>/``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+try:
+    from fractalpus.smartscripts._primitives import compute_behavior_freedom as _ext_compute_behavior_freedom
+except Exception:  # pragma: no cover - fallback when _primitives is absent
+    _ext_compute_behavior_freedom = None
+
+try:
+    from scripts.jev_adapter import ask_pack as _jev_ask_pack
+except Exception:  # pragma: no cover - optional Jev integration
+    _jev_ask_pack = None
+
+CURSOR_FILENAME = ".miner_cursor.json"
+MOTIFS_FILENAME = "motifs.json"
+MANIFEST_FILENAME = "manifest.json"
+COMPILER_ABI = "smartscripts.v2"
+MANIFEST_VERSION = "2.1"
+FRACTALPUS_VERSION_COMPAT = ">=3.0.0,<4.0.0"
+HEAD_HASH_BYTES = 4096
+DEFAULT_WINDOW_MIN = 2
+DEFAULT_WINDOW_MAX = 5
+UNGROUPED_SESSION = "__ungrouped__"
+
+ALLOWED_SIDE_EFFECT_CLASSES = frozenset({"read_only", "local_ops", "git_branch"})
+
+_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("unbounded_delete", re.compile(r"\brm\s+-rf\s+[/~]|\bremove-item\b.*-recurse.*-force|\bdel\s+/[sq]", re.I)),
+    ("force_push", re.compile(r"\bgit\s+push\b.*(?:--force-with-lease|--force|\s-f\b)", re.I)),
+    ("secret_access", re.compile(r"(?:\.env\b|id_rsa|aws_secret|api[_-]?key|token|credentials\.json|secrets/)", re.I)),
+    ("billable_cloud", re.compile(r"\b(?:aws|gcloud|az)\s+(?:ec2|s3|rds|compute|billing|run|deploy|vm)\b", re.I)),
+)
+
+_READ_ONLY_TOOLS = frozenset({
+    "read_file", "view_file", "view_file_outline", "list_dir", "grep_search",
+    "find_by_name", "search", "inspect", "cat", "stat", "git_status", "git_diff",
+    "git_log", "read", "list",
+})
+
+_GIT_BRANCH_PATTERNS = re.compile(
+    r"\bgit\s+(?:checkout|switch|branch|merge|rebase|commit|cherry-pick|stash|worktree|push\s+(?!.*(?:--force|-f\b)))\b",
+    re.I,
+)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_text(text: str) -> str:
+    return _sha256_bytes(text.encode("utf-8", errors="replace"))
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write JSON via temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _read_json_file(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _compute_head_sha256(path: Path) -> str:
+    with path.open("rb") as fh:
+        return _sha256_bytes(fh.read(HEAD_HASH_BYTES))
+
+
+def _slugify(text: str, *, max_len: int = 48) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    if not slug:
+        slug = "motif"
+    return slug[:max_len].strip("-") or "motif"
+
+
+def _compute_behavior_freedom(events_or_variants: Any) -> float:
+    """Compute behavior freedom F using _primitives when available, else local fallback."""
+    if _ext_compute_behavior_freedom is not None:
+        try:
+            val = _ext_compute_behavior_freedom(events_or_variants)
+            return float(max(0.0, min(1.0, val)))
+        except TypeError:
+            pass
+
+    if isinstance(events_or_variants, (int, float)):
+        return float(max(0.0, min(1.0, events_or_variants)))
+
+    items = list(events_or_variants) if events_or_variants else []
+    if len(items) <= 1:
+        return 0.0
+
+    # Measure normalized dispersion of step variants/arguments/outcomes across occurrences.
+    counts = Counter(str(item) for item in items)
+    unique = len(counts)
+    if unique <= 1:
+        return 0.0
+    total = float(len(items))
+    # Shannon entropy normalized by log(len(items)) so identical sequences => 0.0,
+    # all-distinct sequences => 1.0.
+    import math
+
+    entropy = -sum((c / total) * math.log(c / total) for c in counts.values())
+    max_entropy = math.log(total)
+    return round(min(1.0, max(0.0, entropy / max_entropy)) if max_entropy > 0 else 0.0, 6)
+
+
+def _normalize_event(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize schema_version 1.0 and 2.0 trace events into a uniform dict."""
+    schema_version = str(raw.get("schema_version") or ("2.0" if "event_type" in raw or "command_skeleton" in raw else "1.0"))
+    session_id = raw.get("session_id") or raw.get("conversation_id") or UNGROUPED_SESSION
+    tool_name = str(raw.get("tool_name") or raw.get("event_type") or "unknown").strip() or "unknown"
+    signature = str(raw.get("signature") or raw.get("command_skeleton") or tool_name).strip()
+    exit_code = raw.get("exit_code")
+    status = str(raw.get("status") or "").strip().lower()
+    if exit_code is not None:
+        try:
+            exit_code_int: int | None = int(exit_code)
+            is_ok = exit_code_int == 0
+        except (TypeError, ValueError):
+            exit_code_int = None
+            is_ok = status == "ok"
+    else:
+        exit_code_int = None
+        is_ok = status == "ok"
+
+    argv_template = raw.get("argv_template")
+    if isinstance(argv_template, list):
+        argv_str = " ".join(str(a) for a in argv_template)
+    elif isinstance(argv_template, str):
+        argv_str = argv_template
+    else:
+        argv_str = ""
+
+    metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+    return {
+        "schema_version": schema_version,
+        "ts_utc": str(raw.get("ts_utc") or ""),
+        "event_type": str(raw.get("event_type") or ""),
+        "conversation_id": str(raw.get("conversation_id") or ""),
+        "session_id": str(session_id),
+        "tool_name": tool_name,
+        "signature": signature,
+        "cwd_rel": str(raw.get("cwd_rel") or ""),
+        "target_path_rel": str(raw.get("target_path_rel") or ""),
+        "argv_template": argv_template if isinstance(argv_template, list) else ([argv_str] if argv_str else []),
+        "command_skeleton": str(raw.get("command_skeleton") or signature),
+        "exit_code": exit_code_int,
+        "duration_ms": raw.get("duration_ms"),
+        "status": status or ("ok" if is_ok else "error"),
+        "is_ok": is_ok,
+        "fingerprint": str(raw.get("fingerprint") or ""),
+        "metadata": metadata,
+    }
+
+
+def _classify_side_effect(steps: list[dict[str, Any]]) -> tuple[str, list[str]]:
+    """Classify a motif's side-effect class and return any rejection reasons."""
+    reasons: list[str] = []
+    combined_parts: list[str] = []
+    saw_git_branch = False
+    saw_local_ops = False
+
+    for step in steps:
+        tool = str(step.get("tool_name") or "").lower()
+        sig = str(step.get("signature") or "")
+        skel = str(step.get("command_skeleton") or "")
+        argv = " ".join(str(x) for x in step.get("argv_template") or [])
+        target = str(step.get("target_path_rel") or "")
+        blob = " ".join(p for p in (tool, sig, skel, argv, target) if p)
+        combined_parts.append(blob)
+
+        if _GIT_BRANCH_PATTERNS.search(blob):
+            saw_git_branch = True
+        elif tool not in _READ_ONLY_TOOLS:
+            saw_local_ops = True
+
+    combined = "\n".join(combined_parts)
+    for label, pattern in _FORBIDDEN_PATTERNS:
+        if pattern.search(combined):
+            reasons.append(f"forbidden_side_effect:{label}")
+
+    if reasons:
+        return "unbounded", reasons
+    if saw_git_branch:
+        return "git_branch", []
+    if saw_local_ops:
+        return "local_ops", []
+    return "read_only", []
+
+
+def _label_motif(
+    motif_id: str,
+    step_signatures: list[str],
+    *,
+    use_jev: bool = False,
+    no_jev: bool = True,
+) -> tuple[str, str]:
+    """Return ``(label, label_source)`` using Jev if enabled, else deterministic slug."""
+    det_label = _slugify("-".join(sig.split(":")[0] for sig in step_signatures[:4]))
+    if no_jev or not use_jev or _jev_ask_pack is None:
+        return det_label, "deterministic"
+
+    try:
+        prompt = (
+            f"Label this recurring tool motif in 2-5 lowercase kebab-case words.\n"
+            f"Motif ID: {motif_id}\n"
+            f"Steps: {json.dumps(step_signatures)}"
+        )
+        resp = _jev_ask_pack(
+            prompt,
+            caller_scope="smartscripts.motif_label",
+            timeout_s=5.0,
+        )
+        candidate = ""
+        if isinstance(resp, dict):
+            candidate = str(resp.get("label") or resp.get("text") or resp.get("answer") or "")
+        elif isinstance(resp, str):
+            candidate = resp
+        slug = _slugify(candidate)
+        if slug and slug != "motif":
+            return slug, "jev"
+    except Exception:
+        pass
+    return det_label, "deterministic_fallback"
+
+
+def _load_motifs_store(store_dir: Path) -> dict[str, Any]:
+    path = store_dir / MOTIFS_FILENAME
+    data = _read_json_file(path)
+    if data and isinstance(data.get("motifs"), dict):
+        return data
+    return {"schema_version": "1.0", "updated_utc": _utc_now(), "motifs": {}}
+
+
+def _save_motifs_store(store_dir: Path, store_data: dict[str, Any]) -> Path:
+    store_data["updated_utc"] = _utc_now()
+    path = store_dir / MOTIFS_FILENAME
+    _atomic_write_json(path, store_data)
+    return path
+
+
+def _build_motif_steps(representative: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    for idx, ev in enumerate(representative):
+        steps.append(
+            {
+                "index": idx,
+                "tool_name": ev["tool_name"],
+                "signature": ev["signature"],
+                "command_skeleton": ev["command_skeleton"],
+                "argv_template": ev.get("argv_template", []),
+                "cwd_rel": ev.get("cwd_rel", ""),
+                "target_path_rel": ev.get("target_path_rel", ""),
+            }
+        )
+    return steps
+
+
+def mine_traces(
+    traces_path: str | Path,
+    *,
+    cursor_path: str | Path | None = None,
+    store_dir: str | Path | None = None,
+    min_support: int = 3,
+    min_success: float = 0.85,
+    max_freedom: float = 0.35,
+    no_jev: bool = True,
+    use_jev: bool = False,
+) -> dict[str, Any]:
+    """Incrementally mine ``cognitive_traces.jsonl`` using an atomic cursor."""
+    traces_p = Path(traces_path)
+    cursor_p = Path(cursor_path) if cursor_path is not None else traces_p.parent / CURSOR_FILENAME
+    store_p = Path(store_dir) if store_dir is not None else None
+
+    if not traces_p.is_file():
+        raise FileNotFoundError(f"Traces file not found: {traces_p}")
+
+    stat = traces_p.stat()
+    inode = int(getattr(stat, "st_ino", 0))
+    file_size = int(stat.st_size)
+    head_sha256 = _compute_head_sha256(traces_p)
+
+    prev_cursor = _read_json_file(cursor_p)
+    byte_offset = 0
+    cursor_reset = False
+    tail_line_sha256 = prev_cursor.get("tail_line_sha256", "") if prev_cursor else ""
+
+    if prev_cursor is not None:
+        prev_offset = int(prev_cursor.get("byte_offset", 0))
+        prev_inode = int(prev_cursor.get("inode", -1))
+        prev_head = str(prev_cursor.get("head_sha256", ""))
+        if (file_size >= prev_offset) and (inode == prev_inode or head_sha256 == prev_head):
+            byte_offset = prev_offset
+        else:
+            byte_offset = 0
+            tail_line_sha256 = ""
+            cursor_reset = True
+
+    events: list[dict[str, Any]] = []
+    skipped_lines = 0
+    new_offset = byte_offset
+
+    with traces_p.open("rb") as fh:
+        fh.seek(byte_offset)
+        while True:
+            line_start = fh.tell()
+            raw_line = fh.readline()
+            if not raw_line:
+                break
+            if not raw_line.endswith(b"\n"):
+                # Incomplete trailing line: do not advance cursor past it.
+                new_offset = line_start
+                break
+            line_text = raw_line.decode("utf-8", errors="replace").strip()
+            if not line_text:
+                new_offset = fh.tell()
+                continue
+            try:
+                parsed = json.loads(line_text)
+            except json.JSONDecodeError:
+                skipped_lines += 1
+                new_offset = fh.tell()
+                continue
+            if not isinstance(parsed, dict):
+                skipped_lines += 1
+                new_offset = fh.tell()
+                continue
+            events.append(_normalize_event(parsed))
+            tail_line_sha256 = _sha256_bytes(raw_line.rstrip(b"\r\n"))
+            new_offset = fh.tell()
+
+    # Persist updated cursor atomically.
+    cursor_payload = {
+        "inode": inode,
+        "byte_offset": new_offset,
+        "file_size": file_size,
+        "head_sha256": head_sha256,
+        "tail_line_sha256": tail_line_sha256,
+        "updated_utc": _utc_now(),
+    }
+    _atomic_write_json(cursor_p, cursor_payload)
+
+    # Group events strictly by session_id / conversation_id.
+    sessions: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for ev in events:
+        sessions[ev["session_id"]].append(ev)
+
+    # Extract candidate multi-step motifs (length 2..5).
+    candidates: dict[tuple[str, ...], list[list[dict[str, Any]]]] = defaultdict(list)
+    for sess_events in sessions.values():
+        n = len(sess_events)
+        if n < DEFAULT_WINDOW_MIN:
+            continue
+        for window in range(DEFAULT_WINDOW_MIN, min(DEFAULT_WINDOW_MAX, n) + 1):
+            for i in range(0, n - window + 1):
+                chunk = sess_events[i : i + window]
+                key = tuple(ev["signature"] for ev in chunk)
+                candidates[key].append(chunk)
+
+    admitted_motifs: list[dict[str, Any]] = []
+    rejected_motifs: list[dict[str, Any]] = []
+
+    for sig_tuple, occurrences in sorted(candidates.items(), key=lambda kv: (-len(kv[1]), -len(kv[0]), kv[0])):
+        support = len(occurrences)
+        success_count = sum(1 for occ in occurrences if all(ev["is_ok"] for ev in occ))
+        success_rate = round(success_count / support, 6) if support else 0.0
+
+        # Build variant fingerprint strings for behavior freedom calculation.
+        variants = [
+            "|".join(
+                f"{ev['tool_name']}:{ev['command_skeleton']}:{ev.get('target_path_rel','')}"
+                for ev in occ
+            )
+            for occ in occurrences
+        ]
+        behavior_freedom = _compute_behavior_freedom(variants)
+
+        representative = occurrences[0]
+        steps = _build_motif_steps(representative)
+        side_effect_class, side_effect_reasons = _classify_side_effect(representative)
+
+        rejection_reasons: list[str] = list(side_effect_reasons)
+        if support < min_support:
+            rejection_reasons.append(f"support:{support}<{min_support}")
+        if success_rate < min_success:
+            rejection_reasons.append(f"success_rate:{success_rate}<{min_success}")
+        if behavior_freedom > max_freedom:
+            rejection_reasons.append(f"behavior_freedom:{behavior_freedom}>{max_freedom}")
+        if side_effect_class not in ALLOWED_SIDE_EFFECT_CLASSES:
+            if not side_effect_reasons:
+                rejection_reasons.append(f"side_effect_class:{side_effect_class}")
+
+        motif_id = "motif-" + _sha256_text("||".join(sig_tuple))[:12]
+
+        if rejection_reasons:
+            rejected_motifs.append(
+                {
+                    "motif_id": motif_id,
+                    "signatures": list(sig_tuple),
+                    "support": support,
+                    "success_rate": success_rate,
+                    "behavior_freedom": behavior_freedom,
+                    "side_effect_class": side_effect_class,
+                    "reasons": rejection_reasons,
+                }
+            )
+            continue
+
+        label, label_source = _label_motif(
+            motif_id,
+            list(sig_tuple),
+            use_jev=use_jev,
+            no_jev=no_jev,
+        )
+        motif_record = {
+            "motif_id": motif_id,
+            "label": label,
+            "label_source": label_source,
+            "signatures": list(sig_tuple),
+            "steps": steps,
+            "support": support,
+            "success_count": success_count,
+            "success_rate": success_rate,
+            "behavior_freedom": behavior_freedom,
+            "side_effect_class": side_effect_class,
+            "session_ids": sorted({occ[0]["session_id"] for occ in occurrences}),
+            "provenance": {
+                "source_traces": str(traces_p),
+                "mined_utc": _utc_now(),
+                "cursor_byte_offset": new_offset,
+                "schema_versions": sorted({ev["schema_version"] for occ in occurrences for ev in occ}),
+            },
+        }
+        admitted_motifs.append(motif_record)
+
+    motifs_store_path: str | None = None
+    if store_p is not None:
+        store_data = _load_motifs_store(store_p)
+        for m in admitted_motifs:
+            store_data["motifs"][m["motif_id"]] = m
+        saved_path = _save_motifs_store(store_p, store_data)
+        motifs_store_path = str(saved_path)
+
+    return {
+        "traces_path": str(traces_p),
+        "cursor_path": str(cursor_p),
+        "cursor_reset": cursor_reset,
+        "byte_offset_start": byte_offset,
+        "byte_offset_end": new_offset,
+        "bytes_read": max(0, new_offset - byte_offset),
+        "events_read": len(events),
+        "skipped_lines": skipped_lines,
+        "sessions_seen": len(sessions),
+        "candidates_total": len(candidates),
+        "admitted_count": len(admitted_motifs),
+        "rejected_count": len(rejected_motifs),
+        "admitted": admitted_motifs,
+        "rejected": rejected_motifs,
+        "motifs_store_path": motifs_store_path,
+    }
+
+
+def load_motif(motif_id: str, *, store_dir: str | Path) -> dict[str, Any]:
+    """Load an admitted motif record by ID from ``<store_dir>/motifs.json``."""
+    store_p = Path(store_dir)
+    store_data = _load_motifs_store(store_p)
+    motifs = store_data.get("motifs", {})
+    if motif_id not in motifs:
+        raise KeyError(f"Motif not found in {store_p / MOTIFS_FILENAME}: {motif_id}")
+    return dict(motifs[motif_id])
+
+
+def compile_motif_to_store(
+    motif_id: str,
+    *,
+    store_dir: str | Path,
+    out_dir: str | Path | None = None,
+    allow_synthetic: bool = False,
+) -> dict[str, Any]:
+    """Compile an admitted motif into a manifest v2.1 skill package."""
+    store_p = Path(store_dir)
+    motif = load_motif(motif_id, store_dir=store_p)
+
+    steps = motif.get("steps") or []
+    if len(steps) < 2 and not allow_synthetic:
+        raise ValueError(f"Motif {motif_id} has fewer than 2 steps; refusing to compile.")
+
+    label = _slugify(str(motif.get("label") or motif_id))
+    skill_id = f"{label}-{motif_id.removeprefix('motif-')[:8]}"
+    target_dir = Path(out_dir) if out_dir is not None else store_p / skill_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    typed_inputs: list[dict[str, Any]] = []
+    if any(s.get("target_path_rel") for s in steps):
+        typed_inputs.append({"name": "target_path", "type": "path", "required": True})
+    if any(s.get("cwd_rel") for s in steps):
+        typed_inputs.append({"name": "cwd", "type": "path", "required": False})
+
+    preconditions = [
+        {"kind": "side_effect_bounded", "allowed": sorted(ALLOWED_SIDE_EFFECT_CLASSES)},
+        {"kind": "steps_present", "min_steps": 2},
+    ]
+    postconditions = [
+        {"kind": "all_steps_exit_zero"},
+        {"kind": "behavior_freedom_within", "max_freedom": motif.get("behavior_freedom", 0.35)},
+    ]
+
+    # Commit point is the first mutating step, or last step for read-only motifs.
+    commit_point_index = len(steps) - 1
+    for idx, s in enumerate(steps):
+        if str(s.get("tool_name", "")).lower() not in _READ_ONLY_TOOLS:
+            commit_point_index = idx
+            break
+
+    manifest: dict[str, Any] = {
+        "manifest_version": MANIFEST_VERSION,
+        "compiler_abi": COMPILER_ABI,
+        "fractalpus_version_compat": FRACTALPUS_VERSION_COMPAT,
+        "auto_reverify_on_upgrade": True,
+        "skill_id": skill_id,
+        "motif_id": motif_id,
+        "label": motif.get("label", label),
+        "label_source": motif.get("label_source", "deterministic"),
+        "side_effect_class": motif.get("side_effect_class", "local_ops"),
+        "typed_inputs": typed_inputs,
+        "preconditions": preconditions,
+        "postconditions": postconditions,
+        "steps": steps,
+        "commit_point_index": commit_point_index,
+        "deopt_policy": {
+            "on_precondition_fail": "fallback_to_agent",
+            "on_step_error": "abort_and_report",
+            "on_postcondition_fail": "quarantine_skill",
+        },
+        "metrics": {
+            "support": motif.get("support", 0),
+            "success_rate": motif.get("success_rate", 0.0),
+            "behavior_freedom": motif.get("behavior_freedom", 0.0),
+        },
+        "provenance": {
+            **(motif.get("provenance") if isinstance(motif.get("provenance"), dict) else {}),
+            "compiled_utc": _utc_now(),
+            "synthetic": bool(allow_synthetic),
+        },
+    }
+
+    manifest_path = target_dir / MANIFEST_FILENAME
+    _atomic_write_json(manifest_path, manifest)
+
+    return {
+        "skill_id": skill_id,
+        "motif_id": motif_id,
+        "skill_dir": str(target_dir),
+        "manifest_path": str(manifest_path),
+        "manifest": manifest,
+    }
+
+
+__all__ = [
+    "COMPILER_ABI",
+    "CURSOR_FILENAME",
+    "MANIFEST_VERSION",
+    "MOTIFS_FILENAME",
+    "compile_motif_to_store",
+    "load_motif",
+    "mine_traces",
+]

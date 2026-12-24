@@ -52,14 +52,36 @@ def _compile_echo_skill(
                 tokens_used=50,
                 output_parser=lambda out: {"greeting": out.strip()},
             )
+            rec.run_shell(
+                [sys.executable, "-c", "print('done')"],
+                tokens_used=50,
+                output_parser=lambda out: {"status": out.strip()},
+            )
 
+    default_preconditions = [
+        SkillCondition(
+            name="msg_present",
+            field_path="inputs.msg",
+            operator="equals",
+            expected="hello",
+        )
+    ]
+    default_postconditions = [
+        SkillCondition(
+            name="msg_echoed",
+            field_path="inputs.msg",
+            operator="equals",
+            expected="hello",
+        )
+    ]
     store_dir = tmp_path / "smartscripts"
     compiler = SmartScriptCompiler(min_verified_runs=2)
     manifest, _ = compiler.compile_from_wal(
         wal_path,
         skill_id,
         out_dir=store_dir,
-        postconditions=postconditions or [],
+        preconditions=default_preconditions,
+        postconditions=postconditions if postconditions is not None else default_postconditions,
     )
     store = SmartScriptStore(store_dir)
     runtime = SmartScriptRuntime(store_dir=store_dir, ledger_path=tmp_path / "ledger.jsonl")

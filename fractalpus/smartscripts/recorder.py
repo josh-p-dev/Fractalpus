@@ -18,7 +18,9 @@ import copy
 import hashlib
 import json
 import os
+import re
 import subprocess
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -26,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from fractalpus.skill_compiler import (
+from fractalpus.smartscripts._primitives import (
     TrajectoryStep,
     VerificationReceipt,
     WorkflowTrajectory,
@@ -71,6 +73,48 @@ CAPABILITY_LEDGER_STATES: frozenset[str] = frozenset(
 
 _LOCK_MAX_RETRIES = 50
 _LOCK_RETRY_SLEEP_S = 0.02
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "REDACTED"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{16,}"), "REDACTED"),
+    (re.compile(r"\bghp_[A-Za-z0-9]{16,}"), "REDACTED"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}"), "REDACTED"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{8,}"), "REDACTED"),
+    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1REDACTED"),
+    (re.compile(r"(?i)\b(AWS_SECRET(?:_ACCESS_KEY)?\s*[=:]\s*)[^\s'\"]+"), r"\1REDACTED"),
+    (re.compile(r"(?i)\b([A-Z0-9_]*(?:_TOKEN|_KEY|_SECRET)\s*=\s*)[^\s'\"]+"), r"\1REDACTED"),
+    (re.compile(r"(?i)\b(password\s*[=:]\s*)[^\s'\"]+"), r"\1REDACTED"),
+)
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(?:^|_)(?:token|key|secret|password|passwd|auth|authorization|api_key|apikey|access_key|aws_secret)$"
+)
+
+
+def _redact_text(text: str) -> str:
+    if not text:
+        return text
+    result = text
+    for pat, repl in _SECRET_PATTERNS:
+        result = pat.sub(repl, result)
+    return result
+
+
+def _redact_obj(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return _redact_text(obj)
+    if isinstance(obj, dict):
+        redacted: dict[Any, Any] = {}
+        for k, v in obj.items():
+            if isinstance(k, str) and _SENSITIVE_KEY_RE.search(k) and isinstance(v, str) and v:
+                redacted[k] = "REDACTED"
+            else:
+                redacted[k] = _redact_obj(v)
+        return redacted
+    if isinstance(obj, list):
+        return [_redact_obj(item) for item in obj]
+    if isinstance(obj, tuple):
+        return tuple(_redact_obj(item) for item in obj)
+    return obj
 
 
 def _utc_now_iso() -> str:
@@ -737,7 +781,7 @@ class TrajectoryRecorder:
             timestamp_utc=ended_utc,
         )
 
-        atomic_append_jsonl(self.wal_path, trajectory.to_dict())
+        atomic_append_jsonl(self.wal_path, _redact_obj(trajectory.to_dict()))
         self._finished = True
         self._trajectory = trajectory
         return trajectory
@@ -760,11 +804,25 @@ def _save_session_data(
 ) -> Path:
     path = _session_file_path(session_dir, session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(".session.json.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, sort_keys=True, default=str)
-        fh.flush()
-    os.replace(tmp_path, path)
+    redacted = _redact_obj(data)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(redacted, fh, indent=2, sort_keys=True, default=str)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return path
 
 

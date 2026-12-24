@@ -14,6 +14,7 @@ Pure Python 3.10+ stdlib implementation providing:
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -26,12 +27,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from fractalpus.skill_compiler import (
+from fractalpus.smartscripts._primitives import (
+    PIC_K_MAX,
+    TRACE_MAX_ABORTS,
+    PolymorphicInlineCache,
     SkillCondition,
+    TraceAbortTracker,
     _evaluate_condition,
     _matches_param_type,
     _strict_equal,
     _utc_now_iso,
+    build_non_replay_receipt,
+    classify_step_effect,
+    compute_commit_point_index,
+    evaluate_deopt_disposition,
 )
 from fractalpus.smartscripts.compiler import (
     SmartScriptManifest,
@@ -39,6 +48,7 @@ from fractalpus.smartscripts.compiler import (
     validate_step_safety,
 )
 from fractalpus.smartscripts.recorder import (
+    PROVENANCE_SYNTHETIC,
     atomic_append_jsonl,
     emit_capability_ledger_event,
 )
@@ -50,7 +60,14 @@ __all__ = [
     "SmartScriptStore",
     "SmartScriptExecutionReceipt",
     "SmartScriptRuntime",
+    "update_capability_index",
+    "shadow_verify_skill",
+    "retire_skill",
+    "get_skill_status",
 ]
+
+QUARANTINE_FAILURE_THRESHOLD = 3
+_TRIVIAL_NOOP_COMMANDS = frozenset({"echo", "true", "pass", ":", "nop"})
 
 _VERSION_MANIFEST_RE = re.compile(r"^v(\d+)\.manifest\.json$")
 _PLACEHOLDER_RE = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_.-]*)\}\}")
@@ -83,6 +100,94 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def _resolve_repo_root(store_dir: Path, repo_root: Path | str | None = None) -> Path:
+    """Resolve repo root for `.ops/rsi/events.jsonl` without escaping sandboxes."""
+    if repo_root is not None:
+        return Path(repo_root)
+    resolved = store_dir.resolve()
+    if resolved.name == "smartscripts" and resolved.parent.name == ".ops":
+        return resolved.parent.parent
+    return resolved.parent
+
+
+def _append_rsi_deopt_event(
+    store_dir: Path,
+    *,
+    skill_id: str,
+    deopt_code: str,
+    failed_assertion: str,
+    stderr_excerpt: str,
+    falsifying_receipt: str,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Append a structured deopt bailout event to `<repo_root>/.ops/rsi/events.jsonl`."""
+    root = _resolve_repo_root(store_dir, repo_root)
+    events_path = root / ".ops" / "rsi" / "events.jsonl"
+    idempotency_key = hashlib.sha256(
+        f"{skill_id}|{deopt_code}|{failed_assertion}|{falsifying_receipt}".encode("utf-8")
+    ).hexdigest()
+    payload = {
+        "skill_id": skill_id,
+        "deopt_code": deopt_code,
+        "failed_assertion": failed_assertion,
+        "stderr_excerpt": stderr_excerpt[:512],
+        "falsifying_receipt": falsifying_receipt,
+    }
+    try:
+        from fractalpus.rsi.events import append_event
+
+        return append_event(
+            events_path,
+            event="smartscript.deopt_bailout",
+            source="fractalpus.smartscripts.runtime",
+            payload=payload,
+            idempotency_key=idempotency_key,
+        )
+    except (ImportError, TypeError, AttributeError):
+        event_obj: dict[str, Any] = {
+            "schema_version": "1.0",
+            "event_id": f"evt-{uuid.uuid4().hex[:12]}",
+            "idempotency_key": idempotency_key,
+            "event": "smartscript.deopt_bailout",
+            "ts_utc": _utc_now_iso(),
+            "source": "fractalpus.smartscripts.runtime",
+            "payload": payload,
+        }
+        events_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_append_jsonl(events_path, event_obj)
+        return event_obj
+
+
+def _read_health_file(skill_dir: Path) -> dict[str, Any]:
+    """Read `health.json` if present, returning a normalized dict."""
+    health_path = skill_dir / "health.json"
+    if not health_path.is_file():
+        return {}
+    try:
+        data = json.loads(health_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _is_trivial_noop_step(step: SmartScriptStep) -> bool:
+    """Return True if a step is a trivial no-op command (`echo`, `true`, `pass`, `:`, `nop`)."""
+    if step.step_kind == "shell":
+        argv = step.params.get("argv") if isinstance(step.params, dict) else None
+        if isinstance(argv, list) and argv:
+            cmd = os.path.basename(str(argv[0])).strip().lower()
+            if cmd in _TRIVIAL_NOOP_COMMANDS:
+                return True
+        action = str(step.action or "").strip().lower()
+        if action in _TRIVIAL_NOOP_COMMANDS:
+            return True
+    elif step.step_kind == "python_callable":
+        action = str(step.action or "").strip().lower()
+        if action in _TRIVIAL_NOOP_COMMANDS:
+            return True
+    return False
 
 
 def _discover_versions(skill_path: Path) -> list[int]:
@@ -384,9 +489,15 @@ class SmartScriptExecutionReceipt:
     latency_ms: float = 0.0
     tokens_used: int = 0
     baseline_tokens_saved: int = 0
+    execution_id: str | None = None
+    parent_event_id: str | None = None
+    provenance: str | None = None
+    ledger_path: str | None = None
+    tokens_saved_est: int = 0
+    deopt_payload: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "receipt_id": self.receipt_id,
             "timestamp_utc": self.timestamp_utc,
             "skill_id": self.skill_id,
@@ -406,7 +517,15 @@ class SmartScriptExecutionReceipt:
             "latency_ms": self.latency_ms,
             "tokens_used": self.tokens_used,
             "baseline_tokens_saved": self.baseline_tokens_saved,
+            "execution_id": self.execution_id,
+            "parent_event_id": self.parent_event_id,
+            "provenance": self.provenance,
+            "ledger_path": self.ledger_path,
+            "tokens_saved_est": self.tokens_saved_est,
         }
+        if self.deopt_payload is not None:
+            payload["deopt_payload"] = copy.deepcopy(self.deopt_payload)
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SmartScriptExecutionReceipt:
@@ -446,6 +565,16 @@ class SmartScriptExecutionReceipt:
             latency_ms=float(data.get("latency_ms", 0.0)),
             tokens_used=int(data.get("tokens_used", 0)),
             baseline_tokens_saved=int(data.get("baseline_tokens_saved", 0)),
+            execution_id=data.get("execution_id"),
+            parent_event_id=data.get("parent_event_id"),
+            provenance=data.get("provenance"),
+            ledger_path=data.get("ledger_path"),
+            tokens_saved_est=int(data.get("tokens_saved_est", data.get("baseline_tokens_saved", 0))),
+            deopt_payload=(
+                copy.deepcopy(data["deopt_payload"])
+                if data.get("deopt_payload") is not None
+                else None
+            ),
         )
 
 
@@ -490,6 +619,8 @@ class SmartScriptRuntime:
             if ledger_path is not None
             else self.store.store_dir.parent / "capability_ledger.jsonl"
         )
+        self.pic_cache = PolymorphicInlineCache(k_max=PIC_K_MAX)
+        self.abort_tracker = TraceAbortTracker(max_aborts=TRACE_MAX_ABORTS)
 
     def render_step_params(
         self,
@@ -837,14 +968,28 @@ class SmartScriptRuntime:
         provenance: str | None = None,
         ledger_path: Path | str | None = None,
     ) -> SmartScriptExecutionReceipt:
+        target_ledger = Path(ledger_path) if ledger_path is not None else self.ledger_path
+        if execution_id is not None:
+            receipt.execution_id = execution_id
+        if parent_event_id is not None:
+            receipt.parent_event_id = parent_event_id
+        if provenance is not None:
+            receipt.provenance = provenance
+        if receipt.ledger_path is None:
+            receipt.ledger_path = str(target_ledger)
+        if receipt.tokens_saved_est <= 0 and receipt.baseline_tokens_saved > 0:
+            receipt.tokens_saved_est = int(receipt.baseline_tokens_saved)
+        elif receipt.tokens_saved_est <= 0 and receipt.success:
+            receipt.tokens_saved_est = max(1, int(receipt.baseline_tokens_saved))
+
         self.receipt_log_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_append_jsonl(self.receipt_log_path, receipt.to_dict())
         if receipt.execution_mode != "dry_run" and receipt.success:
-            target_ledger = Path(ledger_path) if ledger_path is not None else self.ledger_path
             detail: dict[str, Any] = {
                 "receipt_id": receipt.receipt_id,
                 "execution_mode": receipt.execution_mode,
                 "version": receipt.version,
+                "tokens_saved_est": receipt.tokens_saved_est,
             }
             kwargs: dict[str, Any] = {
                 "capability_id": receipt.skill_id,
@@ -852,15 +997,173 @@ class SmartScriptRuntime:
                 "kind": "smartscript",
                 "detail": detail,
             }
-            if execution_id is not None:
-                kwargs["execution_id"] = execution_id
-            if parent_event_id is not None:
-                kwargs["parent_event_id"] = parent_event_id
-            if provenance is not None:
-                kwargs["provenance"] = provenance
+            if receipt.execution_id is not None:
+                kwargs["execution_id"] = receipt.execution_id
+            if receipt.parent_event_id is not None:
+                kwargs["parent_event_id"] = receipt.parent_event_id
+            if receipt.provenance is not None:
+                kwargs["provenance"] = receipt.provenance
             ev = emit_capability_ledger_event(target_ledger, **kwargs)
             self._last_effective_event_id = ev.get("event_id")
         return receipt
+
+    def _update_health_on_failure(
+        self,
+        skill_id: str,
+        version: int,
+        reason: str,
+        *,
+        manifest: SmartScriptManifest | None = None,
+        manifest_path: Path | None = None,
+    ) -> tuple[str, int, bool]:
+        """Update `health.json`, `active.json`, and `manifest` on unhealed failure.
+
+        Returns ``(health_transition, consecutive_failures, auto_rolled_back)``.
+        """
+        sdir = self.store.skill_dir(skill_id)
+        if not sdir.is_dir():
+            return "healthy->degraded", 1, False
+
+        active_path = sdir / "active.json"
+        active_data: dict[str, Any] = {}
+        if active_path.is_file():
+            try:
+                active_data = json.loads(active_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                active_data = {}
+
+        health_path = sdir / "health.json"
+        health = _read_health_file(sdir)
+        prev_state = str(
+            health.get("health_state")
+            or active_data.get("health_state")
+            or "healthy"
+        )
+        consecutive = int(health.get("consecutive_failures", 0)) + 1
+        if prev_state == "healthy":
+            new_state = "degraded"
+        elif consecutive >= QUARANTINE_FAILURE_THRESHOLD:
+            new_state = "quarantined"
+        else:
+            new_state = prev_state
+
+        health_transition = f"{prev_state}->{new_state}"
+        auto_rolled_back = False
+
+        health_payload: dict[str, Any] = {
+            **health,
+            "skill_id": skill_id,
+            "version": version,
+            "health_state": new_state,
+            "degraded": new_state in ("degraded", "quarantined"),
+            "consecutive_failures": consecutive,
+            "last_failure_reason": reason,
+            "last_failure_utc": _utc_now_iso(),
+        }
+        _atomic_write_json(health_path, health_payload)
+
+        if manifest is not None and manifest_path is not None and manifest_path.is_file():
+            try:
+                manifest.degraded = new_state in ("degraded", "quarantined")
+                if hasattr(manifest, "consecutive_failures"):
+                    setattr(manifest, "consecutive_failures", consecutive)
+                manifest_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest_raw["degraded"] = bool(manifest.degraded)
+                manifest_raw["consecutive_failures"] = consecutive
+                _atomic_write_json(manifest_path, manifest_raw)
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        if active_path.is_file():
+            active_data["health_state"] = new_state
+            active_data["consecutive_failures"] = consecutive
+            _atomic_write_json(active_path, active_data)
+
+        if new_state == "quarantined":
+            prev_version = active_data.get("previous_version")
+            if prev_version is not None and int(prev_version) != int(version):
+                try:
+                    self.store.rollback(
+                        skill_id,
+                        int(prev_version),
+                        reason=f"auto_quarantine_after_{consecutive}_failures",
+                    )
+                    auto_rolled_back = True
+                except (FileNotFoundError, ValueError):
+                    auto_rolled_back = False
+
+        try:
+            update_capability_index(self.store.store_dir)
+        except Exception:
+            pass
+
+        return health_transition, consecutive, auto_rolled_back
+
+    def _emit_deopt_bailout(
+        self,
+        *,
+        skill_id: str,
+        version: int,
+        failed_step_index: int | None,
+        commit_point_index: int | None,
+        failed_assertion: str,
+        stdout_excerpt: str,
+        stderr_excerpt: str,
+        health_transition: str,
+        consecutive_failures: int,
+        manifest: SmartScriptManifest | None = None,
+        repo_root: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Build the frozen Cross-Organ DEOPT_BAILOUT / POST_COMMIT_DEOPT payload."""
+        step_idx = int(failed_step_index) if failed_step_index is not None else 0
+        deopt_code = evaluate_deopt_disposition(step_idx, commit_point_index)
+        non_replay = deopt_code == "POST_COMMIT_DEOPT"
+
+        try:
+            self.abort_tracker.record_abort(skill_id)
+        except Exception:
+            pass
+
+        payload: dict[str, Any] = {
+            "event": "smartscript.deopt_bailout",
+            "skill_id": skill_id,
+            "version": version,
+            "deopt_code": deopt_code,
+            "failed_assertion": failed_assertion,
+            "stdout_excerpt": stdout_excerpt[:512],
+            "stderr_excerpt": stderr_excerpt[:512],
+            "health_transition": health_transition,
+            "consecutive_failures": consecutive_failures,
+            "system2_fallback": True,
+            "fallback_triggered": True,
+            "non_replay": non_replay,
+        }
+        if non_replay:
+            try:
+                nr = build_non_replay_receipt(
+                    skill_id=skill_id,
+                    failed_step_index=step_idx,
+                    commit_point_index=commit_point_index,
+                    reason=failed_assertion,
+                )
+                if isinstance(nr, dict):
+                    payload["non_replay_receipt"] = nr
+            except Exception:
+                pass
+
+        falsifying_hash = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        _append_rsi_deopt_event(
+            self.store.store_dir,
+            skill_id=skill_id,
+            deopt_code=deopt_code,
+            failed_assertion=failed_assertion,
+            stderr_excerpt=stderr_excerpt,
+            falsifying_receipt=falsifying_hash,
+            repo_root=repo_root,
+        )
+        return payload
 
     def _make_failure_receipt(
         self,
@@ -875,6 +1178,11 @@ class SmartScriptRuntime:
         step_outputs: list[dict[str, Any]] | None = None,
         outputs: dict[str, Any] | None = None,
         tokens_used: int = 0,
+        execution_id: str | None = None,
+        parent_event_id: str | None = None,
+        provenance: str | None = None,
+        ledger_path: Path | str | None = None,
+        deopt_payload: dict[str, Any] | None = None,
     ) -> SmartScriptExecutionReceipt:
         receipt = SmartScriptExecutionReceipt(
             receipt_id=uuid.uuid4().hex,
@@ -896,8 +1204,20 @@ class SmartScriptRuntime:
             latency_ms=(time.perf_counter() - t_start) * 1000.0,
             tokens_used=tokens_used,
             baseline_tokens_saved=0,
+            execution_id=execution_id,
+            parent_event_id=parent_event_id,
+            provenance=provenance,
+            ledger_path=str(ledger_path) if ledger_path is not None else str(self.ledger_path),
+            tokens_saved_est=0,
+            deopt_payload=deopt_payload,
         )
-        return self._record_receipt(receipt)
+        return self._record_receipt(
+            receipt,
+            execution_id=execution_id,
+            parent_event_id=parent_event_id,
+            provenance=provenance,
+            ledger_path=ledger_path,
+        )
 
     def run(
         self,
@@ -910,6 +1230,8 @@ class SmartScriptRuntime:
         execution_id: str | None = None,
         provenance: str | None = None,
         ledger_path: Path | str | None = None,
+        require_live_provenance: bool = False,
+        repo_root: Path | str | None = None,
     ) -> SmartScriptExecutionReceipt:
         """Execute a compiled SmartScript through the full guarded pipeline."""
         t_start = time.perf_counter()
@@ -932,7 +1254,7 @@ class SmartScriptRuntime:
 
         # 1. Load manifest & script
         try:
-            manifest, _, script_path = self.store.load_manifest(skill_id, version)
+            manifest, manifest_path, script_path = self.store.load_manifest(skill_id, version)
         except (FileNotFoundError, ValueError) as exc:
             return self._make_failure_receipt(
                 skill_id=skill_id,
@@ -941,9 +1263,60 @@ class SmartScriptRuntime:
                 fallback_reason="load_failed",
                 t_start=t_start,
                 error_details={"message": f"{type(exc).__name__}: {exc}"},
+                execution_id=exec_id,
+                parent_event_id=invoked_event_id,
+                provenance=provenance,
+                ledger_path=target_ledger,
+            )
+
+        # 1b. Read health.json and enforce quarantine before running
+        sdir = self.store.skill_dir(manifest.skill_id)
+        health = _read_health_file(sdir)
+        health_state = str(health.get("health_state") or "healthy")
+        if health_state == "quarantined":
+            return self._make_failure_receipt(
+                skill_id=manifest.skill_id,
+                version=manifest.version,
+                workflow_name=manifest.workflow_name,
+                fallback_reason="health_quarantined",
+                t_start=t_start,
+                error_details={
+                    "health_state": health_state,
+                    "consecutive_failures": int(health.get("consecutive_failures", 0)),
+                    "last_failure_reason": health.get("last_failure_reason", ""),
+                },
+                execution_id=exec_id,
+                parent_event_id=invoked_event_id,
+                provenance=provenance,
+                ledger_path=target_ledger,
+            )
+
+        # 1c. Enforce NC-RSI-2: reject PROVENANCE_SYNTHETIC for live execution
+        effective_provenance = provenance or manifest.provenance
+        if require_live_provenance and (
+            manifest.provenance == PROVENANCE_SYNTHETIC
+            or provenance == PROVENANCE_SYNTHETIC
+        ):
+            return self._make_failure_receipt(
+                skill_id=manifest.skill_id,
+                version=manifest.version,
+                workflow_name=manifest.workflow_name,
+                fallback_reason="synthetic_provenance_rejected",
+                t_start=t_start,
+                error_details={
+                    "policy": "NC-RSI-2",
+                    "manifest_provenance": manifest.provenance,
+                    "run_provenance": provenance,
+                },
+                execution_id=exec_id,
+                parent_event_id=invoked_event_id,
+                provenance=effective_provenance,
+                ledger_path=target_ledger,
             )
 
         baseline_tokens = sum(int(s.avg_tokens_used) for s in manifest.steps)
+        step_effects = [classify_step_effect(s) for s in manifest.steps]
+        commit_point_index = compute_commit_point_index(manifest.steps)
 
         # 2. Check enabled and rollback_disabled
         if not manifest.enabled:
@@ -1186,7 +1559,19 @@ class SmartScriptRuntime:
                         step_outputs=step_outputs,
                         outputs=aggregate_outputs,
                         tokens_used=total_tokens,
+                        execution_id=exec_id,
+                        parent_event_id=invoked_event_id,
+                        provenance=effective_provenance,
+                        ledger_path=target_ledger,
                     )
+
+                health_transition, consecutive_failures, _ = self._update_health_on_failure(
+                    manifest.skill_id,
+                    manifest.version,
+                    str(result.get("error_message", "step_failed")),
+                    manifest=manifest,
+                    manifest_path=manifest_path,
+                )
 
                 return self._make_failure_receipt(
                     skill_id=manifest.skill_id,
@@ -1199,10 +1584,32 @@ class SmartScriptRuntime:
                         "exit_code": result.get("exit_code"),
                         "error_message": result.get("error_message", ""),
                         "stderr": result.get("stderr", ""),
+                        "step_effect": (
+                            step_effects[step.step_index]
+                            if step.step_index < len(step_effects)
+                            else None
+                        ),
                     },
                     step_outputs=step_outputs,
                     outputs=aggregate_outputs,
                     tokens_used=total_tokens,
+                    execution_id=exec_id,
+                    parent_event_id=invoked_event_id,
+                    provenance=effective_provenance,
+                    ledger_path=target_ledger,
+                    deopt_payload=self._emit_deopt_bailout(
+                        skill_id=manifest.skill_id,
+                        version=manifest.version,
+                        failed_step_index=step.step_index,
+                        commit_point_index=commit_point_index,
+                        failed_assertion=str(result.get("error_message", "step_failed")),
+                        stdout_excerpt=str(result.get("stdout", "")),
+                        stderr_excerpt=str(result.get("stderr", "")),
+                        health_transition=health_transition,
+                        consecutive_failures=consecutive_failures,
+                        manifest=manifest,
+                        repo_root=repo_root,
+                    ),
                 )
 
         executed_event_id: str | None = None
@@ -1434,3 +1841,255 @@ class SmartScriptRuntime:
             "outputs": copy.deepcopy(receipt.outputs),
             "ledger_path": str(target_ledger),
         }
+
+
+# ---------------------------------------------------------------------------
+# Module-level lifecycle helpers
+# ---------------------------------------------------------------------------
+
+
+def update_capability_index(
+    store_dir: Path | str,
+    *,
+    fractalpus_version: str = "3.0.0",
+) -> dict[str, Any]:
+    """Rebuild `<store_dir>/capability_index.json` excluding degraded/quarantined/retired skills."""
+    root = Path(store_dir)
+    store = SmartScriptStore(root, include_builtin=False)
+    entries: list[dict[str, Any]] = []
+    if root.is_dir():
+        for skill in store.list_skills():
+            sid = str(skill["skill_id"])
+            sdir = root / sid
+            health = _read_health_file(sdir)
+            h_state = str(health.get("health_state") or "healthy")
+            if (
+                not skill.get("enabled", False)
+                or skill.get("rollback_disabled", False)
+                or skill.get("degraded", False)
+                or h_state in ("degraded", "quarantined", "retired")
+            ):
+                continue
+            entries.append(
+                {
+                    "skill_id": sid,
+                    "workflow_name": skill.get("workflow_name", sid),
+                    "active_version": skill.get("active_version"),
+                    "provenance": skill.get("provenance", ""),
+                    "step_count": skill.get("step_count", 0),
+                    "health_state": h_state,
+                }
+            )
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "fractalpus_version": fractalpus_version,
+        "updated_utc": _utc_now_iso(),
+        "skills": entries,
+    }
+    _atomic_write_json(root / "capability_index.json", payload)
+    return payload
+
+
+def shadow_verify_skill(
+    skill_id: str,
+    *,
+    store_dir: Path | str = ".ops/smartscripts",
+    version: int | None = None,
+    fixtures: list[dict[str, Any]] | None = None,
+    auto_activate: bool = False,
+    allow_synthetic: bool = False,
+    check_shadowing: bool = True,
+) -> dict[str, Any]:
+    """Validate a SmartScript against AG-RSI-1 and NC-RSI-2 before activation."""
+    root = Path(store_dir)
+    store = SmartScriptStore(root, include_builtin=False)
+    try:
+        manifest, _, script_path = store.load_manifest(skill_id, version)
+    except (FileNotFoundError, ValueError) as exc:
+        return {"skill_id": skill_id, "verified": False, "reason": f"load_failed: {exc}"}
+
+    ok, integrity_reason = manifest.verify_integrity(script_path)
+    if not ok:
+        return {"skill_id": skill_id, "verified": False, "reason": f"integrity_failed: {integrity_reason}"}
+
+    # NC-RSI-2: reject synthetic provenance unless explicitly allowed
+    if not allow_synthetic and manifest.provenance == PROVENANCE_SYNTHETIC:
+        return {
+            "skill_id": skill_id,
+            "verified": False,
+            "reason": "synthetic_provenance_rejected",
+            "policy": "NC-RSI-2",
+        }
+
+    # AG-RSI-1: reject steps < 2, trivial no-op commands, or missing pre/postconditions
+    if len(manifest.steps) < 2:
+        return {
+            "skill_id": skill_id,
+            "verified": False,
+            "reason": "insufficient_steps",
+            "policy": "AG-RSI-1",
+            "step_count": len(manifest.steps),
+        }
+    if any(_is_trivial_noop_step(s) for s in manifest.steps):
+        return {
+            "skill_id": skill_id,
+            "verified": False,
+            "reason": "trivial_noop_step_rejected",
+            "policy": "AG-RSI-1",
+        }
+    if not manifest.preconditions or not manifest.postconditions:
+        return {
+            "skill_id": skill_id,
+            "verified": False,
+            "reason": "missing_pre_or_postconditions",
+            "policy": "AG-RSI-1",
+        }
+
+    if check_shadowing:
+        try:
+            from .fleet_ops import FLEET_SKILL_IDS
+
+            if skill_id in FLEET_SKILL_IDS:
+                return {
+                    "skill_id": skill_id,
+                    "verified": False,
+                    "reason": "shadows_builtin_fleet_skill",
+                }
+        except ImportError:
+            pass
+
+    fixture_results: list[dict[str, Any]] = []
+    if fixtures:
+        rt = SmartScriptRuntime(root)
+        for idx, fx in enumerate(fixtures):
+            fx_inputs = fx.get("inputs", {}) if isinstance(fx, dict) else {}
+            fx_expected = fx.get("expected_outputs") if isinstance(fx, dict) else None
+            rec = rt.run(
+                skill_id,
+                fx_inputs,
+                version=manifest.version,
+                auto_heal=False,
+                dry_run=False,
+                provenance=manifest.provenance,
+            )
+            matched = bool(rec.success) and (
+                fx_expected is None
+                or all(k in rec.outputs and rec.outputs[k] == v for k, v in fx_expected.items())
+            )
+            fixture_results.append({"index": idx, "passed": matched, "receipt_id": rec.receipt_id})
+            if not matched:
+                return {
+                    "skill_id": skill_id,
+                    "version": manifest.version,
+                    "verified": False,
+                    "reason": f"fixture_{idx}_failed",
+                    "fixtures": fixture_results,
+                }
+
+    if auto_activate:
+        sdir = store.skill_dir(skill_id)
+        active_path = sdir / "active.json"
+        existing: dict[str, Any] = {}
+        if active_path.is_file():
+            try:
+                existing = json.loads(active_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                existing = {}
+        prev_v = existing.get("active_version")
+        versions = sorted(set(_discover_versions(sdir)) | set(existing.get("versions", [])) | {manifest.version})
+        updated: dict[str, Any] = {
+            **existing,
+            "skill_id": skill_id,
+            "active_version": manifest.version,
+            "previous_version": prev_v if prev_v != manifest.version else existing.get("previous_version"),
+            "versions": versions,
+            "health_state": "healthy",
+            "consecutive_failures": 0,
+        }
+        _atomic_write_json(active_path, updated)
+        update_capability_index(root)
+
+    return {
+        "skill_id": skill_id,
+        "version": manifest.version,
+        "verified": True,
+        "reason": "ok",
+        "auto_activated": auto_activate,
+        "fixtures": fixture_results,
+    }
+
+
+def retire_skill(
+    skill_id: str,
+    *,
+    store_dir: Path | str = ".ops/smartscripts",
+    reason: str = "",
+) -> dict[str, Any]:
+    """Mark a skill as retired, persist `health.json`, and strip it from `capability_index.json`."""
+    root = Path(store_dir)
+    store = SmartScriptStore(root, include_builtin=False)
+    sdir = store.skill_dir(skill_id)
+    if not sdir.is_dir():
+        return {"skill_id": skill_id, "retired": False, "reason": "skill_not_found"}
+
+    health = _read_health_file(sdir)
+    health.update(
+        {
+            "skill_id": skill_id,
+            "health_state": "retired",
+            "degraded": True,
+            "retired_reason": reason,
+            "retired_utc": _utc_now_iso(),
+        }
+    )
+    _atomic_write_json(sdir / "health.json", health)
+
+    active_path = sdir / "active.json"
+    if active_path.is_file():
+        try:
+            active_data = json.loads(active_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            active_data = {"skill_id": skill_id}
+        active_data["health_state"] = "retired"
+        _atomic_write_json(active_path, active_data)
+
+    update_capability_index(root)
+    return {"skill_id": skill_id, "retired": True, "reason": reason}
+
+
+def get_skill_status(
+    skill_id: str | None = None,
+    *,
+    store_dir: Path | str = ".ops/smartscripts",
+) -> dict[str, Any]:
+    """Return status dict for a single skill or all skills in `store_dir`."""
+    root = Path(store_dir)
+    store = SmartScriptStore(root, include_builtin=False)
+    if skill_id is not None:
+        sdir = store.skill_dir(skill_id)
+        if not sdir.is_dir():
+            return {"skill_id": skill_id, "exists": False}
+        health = _read_health_file(sdir)
+        active_path = sdir / "active.json"
+        active_data: dict[str, Any] = {}
+        if active_path.is_file():
+            try:
+                active_data = json.loads(active_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                active_data = {}
+        return {
+            "skill_id": skill_id,
+            "exists": True,
+            "active_version": active_data.get("active_version"),
+            "previous_version": active_data.get("previous_version"),
+            "versions": _discover_versions(sdir),
+            "health_state": str(health.get("health_state") or active_data.get("health_state") or "healthy"),
+            "consecutive_failures": int(health.get("consecutive_failures", 0)),
+            "degraded": bool(health.get("degraded", False)),
+        }
+
+    skills = [
+        get_skill_status(str(s["skill_id"]), store_dir=root)
+        for s in store.list_skills()
+    ]
+    return {"store_dir": str(root), "count": len(skills), "skills": skills}

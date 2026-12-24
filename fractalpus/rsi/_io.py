@@ -1,0 +1,237 @@
+"""Pure-stdlib atomic I/O, cross-platform file locking, safe JSONL, and hashing helpers."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import tempfile
+import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+@contextmanager
+def file_lock(path: Path | str, timeout_s: float = 5.0) -> Iterator[Path]:
+    """Acquire an exclusive advisory lock on a sibling ``.lock`` file.
+
+    Uses ``msvcrt.locking`` on Windows (ensuring byte 0 exists before locking)
+    and ``fcntl.flock`` on POSIX. Raises ``TimeoutError`` if the lock cannot be
+    acquired within ``timeout_s``.
+    """
+    lock_path = Path(str(path) + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    locked = False
+    try:
+        if os.name == "nt":
+            try:
+                if os.fstat(fd).st_size == 0:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    os.write(fd, b"\0")
+            except OSError:
+                pass
+
+        while True:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except (OSError, PermissionError) as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out after {timeout_s:.2f}s waiting for file lock: {lock_path}"
+                    ) from exc
+                sleep_s = min(remaining, 0.01 + 0.03 * random.random())
+                time.sleep(sleep_s)
+
+        yield lock_path
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def atomic_write_text(path: Path | str, text: str) -> Path:
+    """Atomically write UTF-8 text to ``path`` using temp file + fsync + replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(text)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, str(target))
+        tmp_path = None
+        return target
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def atomic_write_json(path: Path | str, payload: Mapping[str, Any]) -> Path:
+    """Atomically write canonical readable UTF-8 JSON with trailing newline."""
+    text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    return atomic_write_text(path, text)
+
+
+def read_jsonl_safe(
+    path: Path | str,
+    *,
+    tail_bytes: int | None = None,
+) -> list[dict[str, Any]]:
+    """Read JSON dict records from a JSONL file, skipping blank/malformed lines.
+
+    If ``tail_bytes`` is provided and smaller than the file size, seeks from the
+    end and discards the first (potentially truncated) line so returned entries
+    are always complete lines.
+    """
+    target = Path(path)
+    if not target.exists():
+        return []
+    try:
+        size = target.stat().st_size
+    except OSError:
+        return []
+    if size == 0:
+        return []
+
+    try:
+        with target.open("rb") as fh:
+            if tail_bytes is not None and tail_bytes > 0 and size > tail_bytes:
+                start = size - tail_bytes
+                fh.seek(start)
+                raw = fh.read()
+                if start > 0:
+                    nl_idx = raw.find(b"\n")
+                    if nl_idx == -1:
+                        return []
+                    raw = raw[nl_idx + 1 :]
+            else:
+                raw = fh.read()
+    except OSError:
+        return []
+
+    records: list[dict[str, Any]] = []
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            decoded = line.decode("utf-8")
+            parsed = json.loads(decoded)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(parsed, dict):
+            records.append(parsed)
+    return records
+
+
+def append_jsonl_locked(
+    path: Path | str,
+    record: Mapping[str, Any],
+    *,
+    max_line_bytes: int = 16384,
+    idempotency_key: str | None = None,
+    timeout_s: float = 5.0,
+) -> bool:
+    """Append a single canonical JSONL record under an exclusive file lock.
+
+    Raises ``ValueError`` if the serialized UTF-8 line exceeds ``max_line_bytes``.
+    If ``idempotency_key`` is non-empty and an existing entry already carries
+    that ``idempotency_key``, returns ``False`` without appending.
+    """
+    target = Path(path)
+    payload = dict(record)
+    if idempotency_key and "idempotency_key" not in payload:
+        payload["idempotency_key"] = idempotency_key
+    serialized = (
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        + "\n"
+    )
+    line_bytes = serialized.encode("utf-8")
+    if len(line_bytes) > max_line_bytes:
+        raise ValueError(
+            f"JSONL line exceeds max_line_bytes ({len(line_bytes)} > {max_line_bytes})"
+        )
+
+    with file_lock(target, timeout_s=timeout_s):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if idempotency_key:
+            for existing in read_jsonl_safe(target):
+                if existing.get("idempotency_key") == idempotency_key:
+                    return False
+        with target.open("ab") as fh:
+            fh.write(line_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+    return True
+
+
+def sha256_bytes(data: bytes) -> str:
+    """Return lowercase hex SHA-256 digest of ``data``."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path | str) -> str:
+    """Return lowercase hex SHA-256 digest of a file streamed in 64KB chunks."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sha256_canonical_json(obj: Any) -> str:
+    """Return SHA-256 hex digest of canonical compact sorted-key UTF-8 JSON."""
+    payload = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+    return sha256_bytes(payload)
+
+
+def utc_now_iso() -> str:
+    """Return current UTC timestamp formatted as ``YYYY-MM-DDTHH:MM:SSZ``."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

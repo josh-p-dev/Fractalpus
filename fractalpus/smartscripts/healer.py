@@ -13,11 +13,13 @@ import json
 import os
 import sys
 import tempfile
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Sequence
 
-from fractalpus.skill_compiler import _evaluate_condition, _utc_now_iso
+from fractalpus.smartscripts._primitives import _evaluate_condition, _utc_now_iso
 from fractalpus.smartscripts.compiler import (
     SmartScriptManifest,
     SmartScriptStep,
@@ -33,6 +35,7 @@ __all__ = [
     "RepairProposal",
     "HealResult",
     "RepairStrategy",
+    "propose_deterministic_repair",
     "SelfHealingEngine",
     "main",
 ]
@@ -108,6 +111,67 @@ RepairStrategy = Callable[[StepFailureContext, SmartScriptManifest], RepairPropo
 # ---------------------------------------------------------------------------
 
 
+_HEALTH_LOCKS_GUARD = threading.Lock()
+_HEALTH_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_health_lock(skill_dir: Path) -> threading.Lock:
+    key = str(skill_dir.resolve())
+    with _HEALTH_LOCKS_GUARD:
+        lock = _HEALTH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _HEALTH_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _health_lock(skill_dir: Path) -> Iterator[None]:
+    """Acquire both an in-process thread lock and a best-effort cross-process file lock."""
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = skill_dir / ".health.lock"
+    tlock = _get_health_lock(skill_dir)
+    with tlock:
+        fh = None
+        locked = False
+        try:
+            fh = open(lock_path, "a+b")
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                locked = True
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                locked = True
+        except OSError:
+            pass
+        try:
+            yield
+        finally:
+            if fh is not None:
+                if locked:
+                    try:
+                        if os.name == "nt":
+                            import msvcrt
+
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+
 def _health_path(skill_dir: Path) -> Path:
     return skill_dir / "health.json"
 
@@ -136,6 +200,8 @@ def _save_health_atomic(skill_dir: Path, payload: dict[str, Any]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_name, target)
     except Exception:
         try:
@@ -143,6 +209,138 @@ def _save_health_atomic(skill_dir: Path, payload: dict[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def _apply_flag_hints_to_params(
+    params: dict[str, Any],
+    flag_hints: dict[str, str],
+    haystack: str,
+) -> tuple[dict[str, Any], list[dict[str, str]], dict[str, Any]]:
+    """Apply flag_hints to ``params['argv']`` (shell steps) or string/list-of-string
+    parameter values (e.g. ``python_callable`` steps) without mutating ``params``.
+    """
+    new_params = copy.deepcopy(params)
+    applied: list[dict[str, str]] = []
+    diff: dict[str, Any] = {}
+    if not flag_hints:
+        return new_params, applied, diff
+
+    argv = new_params.get("argv")
+    if isinstance(argv, list) and all(isinstance(a, str) for a in argv):
+        new_argv = list(argv)
+        for bad, replacement in flag_hints.items():
+            if not bad:
+                continue
+            changed = False
+            for idx, token in enumerate(new_argv):
+                if token == bad:
+                    new_argv[idx] = replacement
+                    changed = True
+                elif bad in token:
+                    new_argv[idx] = token.replace(bad, replacement)
+                    changed = True
+            if changed:
+                applied.append({"from": bad, "to": replacement})
+        if applied:
+            new_params["argv"] = new_argv
+            diff["params.argv"] = {"old": argv, "new": new_argv}
+        return new_params, applied, diff
+
+    # Non-shell steps (e.g. python_callable): inspect string and list[str] param values
+    for key, val in list(new_params.items()):
+        if isinstance(val, str):
+            updated = val
+            for bad, replacement in flag_hints.items():
+                if not bad:
+                    continue
+                if bad in updated and (not haystack or bad in haystack or bad in val):
+                    updated = updated.replace(bad, replacement)
+                    applied.append({"field": key, "from": bad, "to": replacement})
+            if updated != val:
+                new_params[key] = updated
+                diff[f"params.{key}"] = {"old": val, "new": updated}
+        elif isinstance(val, list) and all(isinstance(a, str) for a in val):
+            updated_list = list(val)
+            list_changed = False
+            for bad, replacement in flag_hints.items():
+                if not bad:
+                    continue
+                for idx, token in enumerate(updated_list):
+                    if token == bad:
+                        updated_list[idx] = replacement
+                        list_changed = True
+                        applied.append({"field": key, "from": bad, "to": replacement})
+                    elif bad in token:
+                        updated_list[idx] = token.replace(bad, replacement)
+                        list_changed = True
+                        applied.append({"field": key, "from": bad, "to": replacement})
+            if list_changed:
+                new_params[key] = updated_list
+                diff[f"params.{key}"] = {"old": val, "new": updated_list}
+
+    return new_params, applied, diff
+
+
+def propose_deterministic_repair(
+    failure_ctx: StepFailureContext,
+    *,
+    flag_hints: dict[str, str] | None = None,
+    strategy_name: str = "deterministic_repair",
+) -> RepairProposal | None:
+    """Shared deterministic 0-token repair helper for both shell and python_callable steps.
+
+    Attempts, in order:
+    1. Apply ``flag_hints`` to ``params['argv']`` or string/list-of-string params.
+    2. Bump ``timeout_s`` on timeout-like errors.
+    3. Bump ``retry_max`` (and ``retry_backoff_s``) on transient-like errors.
+    """
+    patched = copy.deepcopy(failure_ctx.failed_step)
+    changes: dict[str, Any] = {}
+    reasons: list[str] = []
+    haystack = f"{failure_ctx.error_message}\n{failure_ctx.stderr}"
+    haystack_lower = haystack.lower()
+
+    if flag_hints and isinstance(patched.params, dict):
+        new_params, applied, param_diff = _apply_flag_hints_to_params(
+            patched.params, flag_hints, haystack
+        )
+        if applied:
+            patched.params = new_params
+            changes.update(param_diff)
+            changes["hints"] = applied
+            reasons.append(f"repaired drifted flag(s) via flag_hints ({len(applied)} rule(s))")
+
+    if any(hint in haystack_lower for hint in _TIMEOUT_HINTS):
+        old_t = float(patched.timeout_s)
+        if old_t < _MAX_TIMEOUT_S:
+            new_t = min(max(old_t * 2.0, old_t + 30.0), _MAX_TIMEOUT_S)
+            if new_t > old_t:
+                patched.timeout_s = new_t
+                changes["timeout_s"] = {"old": old_t, "new": new_t}
+                reasons.append(f"bumped timeout_s from {old_t} to {new_t}")
+
+    if any(hint in haystack_lower for hint in _TRANSIENT_HINTS):
+        old_r = int(patched.retry_max)
+        if old_r < _MAX_RETRY_MAX:
+            new_r = min(old_r + 1, _MAX_RETRY_MAX)
+            old_b = float(patched.retry_backoff_s)
+            new_b = max(old_b, _MIN_RETRY_BACKOFF_S)
+            patched.retry_max = new_r
+            patched.retry_backoff_s = new_b
+            changes["retry_max"] = {"old": old_r, "new": new_r}
+            changes["retry_backoff_s"] = {"old": old_b, "new": new_b}
+            reasons.append(f"bumped retry_max from {old_r} to {new_r}")
+
+    if not changes:
+        return None
+
+    return RepairProposal(
+        patched_step=patched,
+        reason="; ".join(reasons),
+        patch_diff=changes,
+        repair_tokens_used=0,
+        strategy_name=strategy_name,
+    )
 
 
 def _merge_outputs(step_outputs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -198,24 +396,25 @@ class SelfHealingEngine:
         version: int,
         error_message: str,
     ) -> None:
-        health = _load_health(skill_dir, skill_id)
-        v_key = str(version)
-        entry = health["versions"].get(v_key)
-        if not isinstance(entry, dict):
-            entry = {
-                "consecutive_failures": 0,
-                "degraded": False,
-                "last_failure_utc": "",
-                "last_error": "",
-            }
-        count = int(entry.get("consecutive_failures", 0)) + 1
-        entry["consecutive_failures"] = count
-        entry["degraded"] = count >= self.max_consecutive_failures
-        entry["last_failure_utc"] = _utc_now_iso()
-        entry["last_error"] = str(error_message)
-        health["skill_id"] = skill_id
-        health["versions"][v_key] = entry
-        _save_health_atomic(skill_dir, health)
+        with _health_lock(skill_dir):
+            health = _load_health(skill_dir, skill_id)
+            v_key = str(version)
+            entry = health["versions"].get(v_key)
+            if not isinstance(entry, dict):
+                entry = {
+                    "consecutive_failures": 0,
+                    "degraded": False,
+                    "last_failure_utc": "",
+                    "last_error": "",
+                }
+            count = int(entry.get("consecutive_failures", 0)) + 1
+            entry["consecutive_failures"] = count
+            entry["degraded"] = count >= self.max_consecutive_failures
+            entry["last_failure_utc"] = _utc_now_iso()
+            entry["last_error"] = str(error_message)
+            health["skill_id"] = skill_id
+            health["versions"][v_key] = entry
+            _save_health_atomic(skill_dir, health)
 
     def _reset_health(
         self,
@@ -223,18 +422,19 @@ class SelfHealingEngine:
         skill_id: str,
         version: int,
     ) -> None:
-        health = _load_health(skill_dir, skill_id)
-        v_key = str(version)
-        entry = health["versions"].get(v_key)
-        if not isinstance(entry, dict):
-            entry = {}
-        entry["consecutive_failures"] = 0
-        entry["degraded"] = False
-        entry["last_failure_utc"] = str(entry.get("last_failure_utc", ""))
-        entry["last_error"] = str(entry.get("last_error", ""))
-        health["skill_id"] = skill_id
-        health["versions"][v_key] = entry
-        _save_health_atomic(skill_dir, health)
+        with _health_lock(skill_dir):
+            health = _load_health(skill_dir, skill_id)
+            v_key = str(version)
+            entry = health["versions"].get(v_key)
+            if not isinstance(entry, dict):
+                entry = {}
+            entry["consecutive_failures"] = 0
+            entry["degraded"] = False
+            entry["last_failure_utc"] = str(entry.get("last_failure_utc", ""))
+            entry["last_error"] = str(entry.get("last_error", ""))
+            health["skill_id"] = skill_id
+            health["versions"][v_key] = entry
+            _save_health_atomic(skill_dir, health)
 
     def _propose_deterministic_timeout_bump(
         self,

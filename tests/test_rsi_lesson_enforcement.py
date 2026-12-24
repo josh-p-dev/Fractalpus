@@ -904,3 +904,117 @@ def test_offline_synthetic_receipt_does_not_mutate_sequential_evidence(
     assert result["resurrected"] is False
     assert registry["lessons"][reg.RETAINED_PRINCIPLE_ID]["sequential_evidence"] == seq_before
 
+
+def test_prune_registry_rules_mdl_writes_to_verdict_history(
+    live_receipt: tuple[Path, str],
+) -> None:
+    receipt_path, expected_sha256 = live_receipt
+    registry = _bootstrap_default(receipt_path, expected_sha256)
+    candidate_id = "candidate_mdl_prune_v1"
+    registry["lessons"][candidate_id] = {
+        "lesson_id": candidate_id,
+        "status": "active_incumbent",
+        "eval_only_archived": False,
+        "evidence_class": "live_blind_transfer",
+        "exclusion_reason": None,
+        "verdict_epoch": 1,
+        "policy_revision": 1,
+        "decision_timestamp_utc": "2026-01-01T00:00:00Z",
+        "source_receipt_sha256": expected_sha256,
+        "source_receipt_path": str(receipt_path),
+        "text": "Bloated rule with zero marginal gain.",
+        "text_sha256": reg.sha256_text("Bloated rule with zero marginal gain."),
+        "domain_tags": sorted(reg.DEFAULT_DOMAIN_TAGS),
+        "sequential_evidence": reg.default_sequential_evidence(),
+    }
+    history_len_before = len(registry["verdict_history"])
+    assert "history" not in registry
+
+    decisions = reg.prune_registry_rules_mdl(
+        registry,
+        full_loss=1.0,
+        rule_evals=[
+            {"rule_id": candidate_id, "tokens": 500, "loss_without_rule": 1.0},
+            {"rule_id": reg.INCUMBENT_LESSON_ID, "tokens": 500, "loss_without_rule": 1.0},
+        ],
+        lambda_tokens=0.001,
+    )
+
+    assert "history" not in registry
+    assert len(registry["verdict_history"]) == history_len_before + 1
+    entry = registry["verdict_history"][-1]
+    assert entry["lesson_id"] == candidate_id
+    assert entry["action"] == "quarantine"
+    assert entry["reason"] == "loo_mdl_prune"
+    assert entry["policy_revision"] == registry["lessons"][candidate_id]["policy_revision"]
+    assert entry["verdict_epoch"] == registry["lessons"][candidate_id]["verdict_epoch"]
+    assert "marginal_delta" in entry
+    assert registry["lessons"][candidate_id]["status"] == "quarantined"
+    assert registry["lessons"][reg.INCUMBENT_LESSON_ID]["status"] == "active_incumbent"
+
+    by_id = {d["rule_id"]: d for d in decisions}
+    assert by_id[candidate_id]["action"] == "quarantine"
+    assert by_id[reg.INCUMBENT_LESSON_ID]["reason"] == "protected_incumbent"
+
+
+def test_resolve_context_manifest_bi_temporal_ttl_filtering(
+    live_receipt: tuple[Path, str],
+) -> None:
+    receipt_path, expected_sha256 = live_receipt
+    registry = _bootstrap_default(receipt_path, expected_sha256)
+    base_tags = sorted(reg.DEFAULT_DOMAIN_TAGS)
+
+    def _add_lesson(lid: str, **extra: object) -> None:
+        text = f"Lesson text for {lid}."
+        item = {
+            "lesson_id": lid,
+            "status": "active_incumbent",
+            "eval_only_archived": False,
+            "evidence_class": "live_blind_transfer",
+            "exclusion_reason": None,
+            "verdict_epoch": 1,
+            "policy_revision": 1,
+            "decision_timestamp_utc": "2026-01-01T00:00:00Z",
+            "source_receipt_sha256": expected_sha256,
+            "source_receipt_path": str(receipt_path),
+            "text": text,
+            "text_sha256": reg.sha256_text(text),
+            "domain_tags": list(base_tags),
+            "sequential_evidence": reg.default_sequential_evidence(),
+        }
+        item.update(extra)
+        registry["lessons"][lid] = item
+
+    _add_lesson("lesson_superseded", superseded_by="lesson_active_window")
+    _add_lesson("lesson_future", valid_from="2027-01-01T00:00:00Z")
+    _add_lesson("lesson_expired", valid_to="2025-12-31T23:59:59Z")
+    _add_lesson(
+        "lesson_active_window",
+        valid_from="2026-01-01T00:00:00Z",
+        valid_to="2026-12-31T23:59:59Z",
+        superseded_by="",
+    )
+
+    manifest = reg.resolve_context_manifest(
+        registry,
+        domain=reg.DEFAULT_DOMAIN,
+        tags=base_tags,
+        worker_generation="gen_bitemporal_test",
+        now_utc="2026-06-15T12:00:00Z",
+    )
+
+    injected_ids = {item["lesson_id"] for item in manifest["injected_lessons"]}
+    excluded_map = {item["lesson_id"]: item for item in manifest["excluded_lessons"]}
+
+    assert reg.INCUMBENT_LESSON_ID in injected_ids
+    assert "lesson_active_window" in injected_ids
+    assert "lesson_superseded" not in injected_ids
+    assert "lesson_future" not in injected_ids
+    assert "lesson_expired" not in injected_ids
+
+    assert excluded_map["lesson_superseded"]["exclusion_reason"] == "superseded"
+    assert excluded_map["lesson_future"]["exclusion_reason"] == "not_yet_valid"
+    assert excluded_map["lesson_expired"]["exclusion_reason"] == "expired"
+    assert excluded_map[reg.RETAINED_PRINCIPLE_ID]["exclusion_reason"] == "enforced_live_revert"
+
+

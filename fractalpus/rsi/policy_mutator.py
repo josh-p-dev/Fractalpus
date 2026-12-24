@@ -14,11 +14,23 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
+import math
+import os
 import random
+import signal
+import subprocess
+import sys
 import textwrap
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+try:
+    from fractalpus.causal_replay import DoublyRobustOPE, LoggedTrace
+except ImportError:
+    DoublyRobustOPE = None  # type: ignore[assignment]
+    LoggedTrace = None  # type: ignore[assignment]
 
 _FORBIDDEN_NAMES: frozenset[str] = frozenset(
     {
@@ -836,18 +848,220 @@ class PolicyMutator:
 
         return mutants
 
-    def compile_sandboxed(self, program: PolicyProgram) -> Callable[..., Any]:
-        """Validate AST and compile *program* in an isolated, pure namespace."""
+    def compile_sandboxed(
+        self,
+        program: PolicyProgram,
+        *,
+        timeout_s: float = 2.0,
+        runner: Callable[..., Any] | None = None,
+    ) -> Callable[..., Any]:
+        """Validate AST and return a callable executing in an isolated ``-I`` subprocess."""
         ok, reason, _ = validate_policy_ast(program.source_code, program.function_name)
         if not ok:
             raise ValueError(f"Policy AST validation failed for {program.program_id}: {reason}")
-        compiled = compile(program.source_code, f"<policy:{program.program_id}>", "exec")
-        namespace: dict[str, Any] = {"__builtins__": dict(_SAFE_BUILTINS)}
-        exec(compiled, namespace, namespace)  # noqa: S102
-        fn = namespace.get(program.function_name)
-        if not callable(fn):
-            raise ValueError(f"Compiled policy missing callable {program.function_name}")
-        return fn
+        try:
+            ast.parse(program.source_code)
+        except SyntaxError as exc:
+            raise ValueError(
+                f"Policy syntax check failed for {program.program_id}: {exc.msg}"
+            ) from exc
+
+        active_runner = runner if runner is not None else run_policy_in_subprocess
+
+        def _invoke(*args: Any) -> Any:
+            return active_runner(
+                program.source_code,
+                program.function_name,
+                list(args),
+                timeout_s=timeout_s,
+            )
+
+        return _invoke
+
+
+_SUBPROCESS_RUNNER_CODE = r"""
+import json
+import sys
+
+def _main():
+    raw = sys.stdin.read()
+    payload = json.loads(raw)
+    source_code = payload["source_code"]
+    function_name = payload["function_name"]
+    args = payload.get("args", [])
+    safe_builtins = {
+        "min": min,
+        "max": max,
+        "abs": abs,
+        "round": round,
+        "int": int,
+        "float": float,
+        "bool": bool,
+        "str": str,
+    }
+    ns = {"__builtins__": safe_builtins}
+    compiled = compile(source_code, "<policy_subprocess>", "exec")
+    # Executed strictly inside the isolated `python -I` child process.
+    exec(compiled, ns, ns)  # noqa: S102
+    fn = ns.get(function_name)
+    if not callable(fn):
+        raise ValueError(f"Compiled policy missing callable {function_name}")
+    result = fn(*args)
+    sys.stdout.write(json.dumps({"ok": True, "result": result}))
+
+try:
+    _main()
+except BaseException as exc:
+    sys.stdout.write(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+    sys.exit(1)
+"""
+
+
+def _minimal_subprocess_env() -> dict[str, str]:
+    """Return a minimal scrubbed environment with no secrets or API keys."""
+    if os.name == "nt":
+        allow = ("SYSTEMROOT", "TEMP", "TMP", "PATH")
+    else:
+        allow = ("PATH",)
+    return {k: os.environ[k] for k in allow if k in os.environ}
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Best-effort termination of *proc* and any child processes."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5.0,
+            )
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (OSError, ProcessLookupError, subprocess.SubprocessError):
+        try:
+            proc.kill()
+        except (OSError, ProcessLookupError):
+            pass
+
+
+def run_policy_in_subprocess(
+    source_code: str,
+    function_name: str,
+    args: Sequence[Any],
+    *,
+    timeout_s: float = 2.0,
+) -> Any:
+    """Execute *function_name* from *source_code* inside an isolated ``-I`` subprocess."""
+    if timeout_s <= 0:
+        raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+
+    ok, reason, _ = validate_policy_ast(source_code, function_name)
+    if not ok:
+        raise ValueError(f"Policy AST validation failed for {function_name}: {reason}")
+
+    payload = json.dumps(
+        {
+            "source_code": source_code,
+            "function_name": function_name,
+            "args": list(args),
+        }
+    )
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "env": _minimal_subprocess_env(),
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-c", _SUBPROCESS_RUNNER_CODE],
+        **popen_kwargs,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=payload, timeout=timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_tree(proc)
+        try:
+            proc.communicate(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        raise TimeoutError(
+            f"Policy subprocess timed out after {timeout_s:.2f}s for {function_name}"
+        ) from exc
+
+    if not stdout.strip():
+        raise ValueError(
+            f"Policy subprocess failed (rc={proc.returncode}): {stderr.strip() or 'empty output'}"
+        )
+
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Policy subprocess returned invalid JSON: {exc}") from exc
+
+    if proc.returncode != 0 or not data.get("ok"):
+        raise ValueError(
+            f"Policy subprocess error (rc={proc.returncode}): {data.get('error', stderr.strip())}"
+        )
+    return data.get("result")
+
+
+class ReplayOutcome(tuple):
+    """Backward-compatible ``(quality_score, cost_score, safety_ok)`` tuple with DR-OPE metadata."""
+
+    def __new__(
+        cls,
+        quality_score: float,
+        cost_score: float,
+        safety_ok: bool,
+        *,
+        empirical_available: bool = False,
+        dr_value: float | None = None,
+        ess: float = 0.0,
+        clipping_rate: float = 0.0,
+        reason: str = "ok",
+    ) -> ReplayOutcome:
+        instance = super().__new__(cls, (float(quality_score), float(cost_score), bool(safety_ok)))
+        instance.empirical_available = bool(empirical_available)
+        instance.dr_value = None if dr_value is None else float(dr_value)
+        instance.ess = float(ess)
+        instance.clipping_rate = float(clipping_rate)
+        instance.reason = str(reason)
+        return instance
+
+    @property
+    def quality_score(self) -> float:
+        return self[0]
+
+    @property
+    def cost_score(self) -> float:
+        return self[1]
+
+    @property
+    def safety_ok(self) -> bool:
+        return self[2]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this replay outcome to a JSON-safe dictionary."""
+        return {
+            "quality_score": self[0],
+            "cost_score": self[1],
+            "safety_ok": self[2],
+            "empirical_available": self.empirical_available,
+            "dr_value": self.dr_value,
+            "ess": self.ess,
+            "clipping_rate": self.clipping_rate,
+            "reason": self.reason,
+        }
 
 
 def _extract_field(trace: Any, name: str, default: Any) -> Any:
@@ -856,69 +1070,387 @@ def _extract_field(trace: Any, name: str, default: Any) -> Any:
     return getattr(trace, name, default)
 
 
+def _has_field(trace: Any, name: str) -> bool:
+    if isinstance(trace, Mapping):
+        return name in trace and trace[name] is not None
+    return getattr(trace, name, None) is not None
+
+
 def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, float(value)))
 
 
-def replay_policy_on_trace(program: PolicyProgram, trace: Any) -> tuple[float, float, bool]:
-    """Deterministically replay *program* over a duck-typed trace record.
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
 
-    Returns ``(quality_score, cost_score, safety_ok)`` with scores in ``[0.0, 1.0]``.
-    """
-    fn = PolicyMutator().compile_sandboxed(program)
 
+def _extract_empirical_outcome(trace: Any) -> dict[str, Any] | None:
+    """Extract empirical DR-OPE outcome fields from *trace*, or return ``None`` if absent."""
+    has_prop = _has_field(trace, "propensity")
+    if not has_prop:
+        return None
+    raw_prop = _extract_field(trace, "propensity", None)
+    if not _is_finite_number(raw_prop):
+        return None
+    propensity = float(raw_prop)
+
+    has_reward = _has_field(trace, "reward")
+    has_action = _has_field(trace, "action")
+    has_quality = _has_field(trace, "quality_outcome")
+    has_cost = _has_field(trace, "cost_outcome")
+
+    quality_outcome: float | None = None
+    cost_outcome: float | None = None
+    if has_quality:
+        raw_q = _extract_field(trace, "quality_outcome", None)
+        if not _is_finite_number(raw_q):
+            return None
+        quality_outcome = float(raw_q)
+    if has_cost:
+        raw_c = _extract_field(trace, "cost_outcome", None)
+        if not _is_finite_number(raw_c):
+            return None
+        cost_outcome = float(raw_c)
+
+    if has_reward and has_action:
+        raw_reward = _extract_field(trace, "reward", None)
+        if not _is_finite_number(raw_reward):
+            return None
+        reward = float(raw_reward)
+        action = str(_extract_field(trace, "action", ""))
+    elif has_quality or has_cost:
+        reward = (
+            quality_outcome
+            if quality_outcome is not None
+            else (1.0 - _clamp01(cost_outcome if cost_outcome is not None else 1.0))
+        )
+        action = str(_extract_field(trace, "action", "")) if has_action else None
+    else:
+        return None
+
+    raw_pred = _extract_field(trace, "outcome_pred", None)
+    outcome_pred = float(raw_pred) if _is_finite_number(raw_pred) else None
+
+    return {
+        "reward": reward,
+        "propensity": propensity,
+        "action": action,
+        "quality_outcome": quality_outcome,
+        "cost_outcome": cost_outcome,
+        "outcome_pred": outcome_pred,
+    }
+
+
+def _invoke_policy_for_trace(
+    program: PolicyProgram,
+    fn: Callable[..., Any],
+    trace: Any,
+) -> tuple[str, bool]:
+    """Run compiled *fn* on *trace* inputs and return ``(target_action, safety_ok)``."""
     stall_seconds = float(_extract_field(trace, "stall_seconds", 0.0) or 0.0)
     retry_count = int(_extract_field(trace, "retry_count", 0) or 0)
     budget_utilization = float(_extract_field(trace, "budget_utilization", 0.5) or 0.0)
     compactions = int(_extract_field(trace, "compactions", 0) or 0)
     ci_failed = bool(_extract_field(trace, "ci_failed", False))
     steps = int(_extract_field(trace, "steps", 10) or 0)
-    pr_merged = bool(_extract_field(trace, "pr_merged", False))
 
     surface = program.surface
-
     if surface == PolicySurface.WATCH_BACKOFF:
         backoff = float(fn(stall_seconds, retry_count, compactions))
-        safety_ok = 1.0 <= backoff <= 600.0
-        target = min(300.0, 15.0 + stall_seconds * 0.5 + retry_count * 25.0 + compactions * 10.0)
-        error_norm = abs(backoff - target) / 300.0
-        quality = _clamp01(1.0 - error_norm + (0.05 if pr_merged else 0.0))
-        cost = _clamp01(backoff / 600.0 + (0.05 if ci_failed else 0.0))
-        return (round(quality, 4), round(cost, 4), safety_ok)
-
+        safety_ok = math.isfinite(backoff) and 1.0 <= backoff <= 600.0
+        return (str(round(backoff, 3)), safety_ok)
     if surface == PolicySurface.GEAR_HYSTERESIS:
         tier = str(fn(budget_utilization, stall_seconds, retry_count, ci_failed))
         safety_ok = tier in {"low", "medium", "high"}
-        needs_high = ci_failed or retry_count >= 2 or stall_seconds >= 180.0
-        if needs_high:
-            quality = 0.90 if tier == "high" else (0.55 if tier == "medium" else 0.25)
-        elif budget_utilization >= 0.80:
-            quality = 0.90 if tier == "low" else (0.65 if tier == "medium" else 0.40)
-        else:
-            quality = 0.85 if tier in {"low", "medium"} else 0.65
-        cost_map = {"low": 0.25, "medium": 0.55, "high": 0.90}
-        cost = _clamp01(cost_map.get(tier, 1.0))
-        return (round(_clamp01(quality + (0.05 if pr_merged else 0.0)), 4), round(cost, 4), safety_ok)
-
+        return (tier, safety_ok)
     if surface == PolicySurface.RETRY_ESCALATION:
         decision = str(fn(retry_count, stall_seconds, budget_utilization, ci_failed, compactions))
         safety_ok = decision in {"retry", "escalate"}
-        should_escalate = retry_count >= 3 or (ci_failed and stall_seconds >= 200.0) or (budget_utilization >= 0.90 and compactions >= 3)
-        if should_escalate:
-            quality = 0.90 if decision == "escalate" else 0.30
-            cost = 0.55 if decision == "escalate" else 0.90
-        else:
-            quality = 0.85 if decision == "retry" else 0.50
-            cost = 0.35 if decision == "retry" else 0.60
-        return (round(_clamp01(quality), 4), round(_clamp01(cost), 4), safety_ok)
-
+        return (decision, safety_ok)
     if surface == PolicySurface.BUDGET_PACING:
         reserve = float(fn(budget_utilization, steps, compactions, retry_count))
-        safety_ok = 0.0 <= reserve <= 1.0
-        target_reserve = _clamp01(0.10 + budget_utilization * 0.35 + compactions * 0.03 + retry_count * 0.04)
-        error = abs(reserve - target_reserve)
-        quality = _clamp01(1.0 - error * 2.0 + (0.05 if pr_merged else 0.0))
-        cost = _clamp01(reserve)
-        return (round(quality, 4), round(cost, 4), safety_ok)
+        safety_ok = math.isfinite(reserve) and 0.0 <= reserve <= 1.0
+        return (str(round(reserve, 4)), safety_ok)
+    return ("", False)
 
-    return (0.0, 1.0, False)
+
+def _compute_single_dr_weight(
+    target_action: str,
+    logged_action: str | None,
+    propensity: float,
+    *,
+    clip_min: float = 0.05,
+    clip_max: float = 20.0,
+) -> tuple[float, bool]:
+    """Compute clipped importance weight and whether clipping occurred."""
+    matched = logged_action is None or target_action == logged_action
+    if not matched:
+        return (0.0, False)
+    if propensity <= 0.0:
+        return (clip_max, True)
+    raw_w = 1.0 / propensity
+    clipped = raw_w < clip_min or raw_w > clip_max
+    return (min(clip_max, max(clip_min, raw_w)), clipped)
+
+
+def replay_policy_on_trace(
+    program: PolicyProgram,
+    trace: Any,
+    *,
+    timeout_s: float = 2.0,
+    runner: Callable[..., Any] | None = None,
+    clip_min: float = 0.05,
+    clip_max: float = 20.0,
+) -> ReplayOutcome:
+    """Replay *program* over an empirical trace record using DR-OPE.
+
+    Fails closed with ``empirical_available=False`` when empirical outcome
+    fields (``reward``/``propensity``/``action`` or ``quality_outcome``/``cost_outcome`` +
+    ``propensity``) are absent — never fabricates synthetic reward curves.
+
+    Returns a ``ReplayOutcome`` tuple subclass ``(quality_score, cost_score, safety_ok)``.
+    """
+    empirical = _extract_empirical_outcome(trace)
+    if empirical is None:
+        return ReplayOutcome(
+            0.0,
+            1.0,
+            False,
+            empirical_available=False,
+            dr_value=None,
+            ess=0.0,
+            clipping_rate=0.0,
+            reason="missing_empirical_outcome_fields",
+        )
+
+    fn = PolicyMutator().compile_sandboxed(program, timeout_s=timeout_s, runner=runner)
+    target_action, safety_ok = _invoke_policy_for_trace(program, fn, trace)
+
+    reward = float(empirical["reward"])
+    propensity = float(empirical["propensity"])
+    logged_action: str | None = empirical["action"]
+    mu = float(empirical["outcome_pred"]) if empirical["outcome_pred"] is not None else 0.0
+
+    weight, clipped = _compute_single_dr_weight(
+        target_action,
+        logged_action,
+        propensity,
+        clip_min=clip_min,
+        clip_max=clip_max,
+    )
+
+    if DoublyRobustOPE is not None and LoggedTrace is not None and logged_action is not None:
+        lt = LoggedTrace(
+            trace_id=str(_extract_field(trace, "trace_id", "")),
+            context={},
+            action=logged_action,
+            propensity=propensity,
+            reward=reward,
+            outcome_pred=empirical["outcome_pred"],
+        )
+        dr_terms = DoublyRobustOPE.compute_dr_terms(
+            [lt],
+            lambda _ctx: target_action,
+            clip_min=clip_min,
+            clip_max=clip_max,
+        )
+        dr_value = float(dr_terms[0]) if dr_terms else 0.0
+    else:
+        dr_value = mu + weight * (reward - mu)
+
+    ess = 1.0 if weight > 0.0 else 0.0
+    clipping_rate = 1.0 if clipped else 0.0
+    quality_source = empirical["quality_outcome"] if empirical["quality_outcome"] is not None else dr_value
+    quality_score = _clamp01(quality_source)
+    cost_score = _clamp01(
+        empirical["cost_outcome"] if empirical["cost_outcome"] is not None else (1.0 - quality_score)
+    )
+    reason = "ok" if safety_ok else "policy_safety_check_failed"
+    return ReplayOutcome(
+        round(quality_score, 4),
+        round(cost_score, 4),
+        safety_ok,
+        empirical_available=True,
+        dr_value=round(dr_value, 6),
+        ess=ess,
+        clipping_rate=clipping_rate,
+        reason=reason,
+    )
+
+
+def _evaluate_actions_dr_ope(
+    empirical_entries: Sequence[tuple[int, dict[str, Any]]],
+    target_actions: Sequence[str],
+    *,
+    clip_min: float,
+    clip_max: float,
+    min_ess: float,
+) -> tuple[float, float, float, str]:
+    """Compute batch DR-OPE stats from empirical entries and target actions."""
+    n = len(empirical_entries)
+    if n == 0:
+        return (0.0, 0.0, 0.0, "no_traces")
+
+    all_have_action = all(entry["action"] is not None for _, entry in empirical_entries)
+    if DoublyRobustOPE is not None and LoggedTrace is not None and all_have_action:
+        logged_traces: list[LoggedTrace] = []
+        action_by_id: dict[str, str] = {}
+        for idx, (_, entry) in enumerate(empirical_entries):
+            tid = str(idx)
+            action_by_id[tid] = target_actions[idx]
+            logged_traces.append(
+                LoggedTrace(
+                    trace_id=tid,
+                    context={"_idx": tid},
+                    action=str(entry["action"]),
+                    propensity=float(entry["propensity"]),
+                    reward=float(entry["reward"]),
+                    outcome_pred=entry["outcome_pred"],
+                )
+            )
+        ope = DoublyRobustOPE.evaluate_counterfactual_policy(
+            logged_traces,
+            lambda ctx: action_by_id.get(str(ctx.get("_idx", "")), ""),
+            min_ess=min_ess,
+            clip_min=clip_min,
+            clip_max=clip_max,
+        )
+        return (float(ope.dr), float(ope.ess), float(ope.clipping_rate), str(ope.reason))
+
+    weights: list[float] = []
+    dr_terms: list[float] = []
+    clipped_count = 0
+    for idx, (_, entry) in enumerate(empirical_entries):
+        w, clipped = _compute_single_dr_weight(
+            target_actions[idx],
+            entry["action"],
+            float(entry["propensity"]),
+            clip_min=clip_min,
+            clip_max=clip_max,
+        )
+        if clipped:
+            clipped_count += 1
+        mu = float(entry["outcome_pred"]) if entry["outcome_pred"] is not None else 0.0
+        reward = float(entry["reward"])
+        weights.append(w)
+        dr_terms.append(mu + w * (reward - mu))
+
+    sum_w = sum(weights)
+    sum_w_sq = sum(w * w for w in weights)
+    dr = sum(dr_terms) / n
+    ess = (sum_w * sum_w / sum_w_sq) if sum_w_sq > 0.0 else 0.0
+    clipping_rate = clipped_count / n
+    if sum_w <= 0.0:
+        reason = "weights_collapsed"
+    elif ess < min_ess:
+        reason = f"ess_below_min ({ess:.2f} < {min_ess:.2f})"
+    elif clipping_rate > 0.25:
+        reason = f"excessive_clipping ({clipping_rate:.2%} > 25.00%)"
+    else:
+        reason = "ok"
+    return (dr, ess, clipping_rate, reason)
+
+
+def evaluate_policy_dr_ope(
+    program: PolicyProgram,
+    traces: Iterable[Any],
+    *,
+    baseline_program: PolicyProgram | None = None,
+    clip_min: float = 0.05,
+    clip_max: float = 20.0,
+    min_ess: float = 10.0,
+    timeout_s: float = 2.0,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate *program* over a batch of empirical traces using DR-OPE.
+
+    Fails closed with ``empirical_available=False`` when *traces* is empty or
+    no traces carry empirical fields (``reward``/``propensity``/``action`` or
+    ``quality_outcome``/``cost_outcome`` + ``propensity``).
+    """
+    trace_list = list(traces)
+    if not trace_list:
+        out: dict[str, Any] = {
+            "empirical_available": False,
+            "dr": None,
+            "ess": 0.0,
+            "clipping_rate": 0.0,
+            "n_traces": 0,
+            "reason": "no_traces",
+            "safety_ok": False,
+        }
+        if baseline_program is not None:
+            out["baseline_dr"] = None
+            out["delta"] = None
+        return out
+
+    empirical_entries: list[tuple[int, dict[str, Any]]] = []
+    for idx, trace in enumerate(trace_list):
+        parsed = _extract_empirical_outcome(trace)
+        if parsed is not None:
+            empirical_entries.append((idx, parsed))
+
+    if not empirical_entries:
+        out = {
+            "empirical_available": False,
+            "dr": None,
+            "ess": 0.0,
+            "clipping_rate": 0.0,
+            "n_traces": 0,
+            "reason": "missing_empirical_outcome_fields",
+            "safety_ok": False,
+        }
+        if baseline_program is not None:
+            out["baseline_dr"] = None
+            out["delta"] = None
+        return out
+
+    mutator = PolicyMutator()
+    fn = mutator.compile_sandboxed(program, timeout_s=timeout_s, runner=runner)
+    target_actions: list[str] = []
+    all_safe = True
+    for idx, _ in empirical_entries:
+        action, safe = _invoke_policy_for_trace(program, fn, trace_list[idx])
+        target_actions.append(action)
+        if not safe:
+            all_safe = False
+
+    dr, ess, clipping_rate, reason = _evaluate_actions_dr_ope(
+        empirical_entries,
+        target_actions,
+        clip_min=clip_min,
+        clip_max=clip_max,
+        min_ess=min_ess,
+    )
+    if not all_safe:
+        reason = "policy_safety_check_failed"
+
+    result: dict[str, Any] = {
+        "empirical_available": True,
+        "dr": round(dr, 6),
+        "ess": round(ess, 4),
+        "clipping_rate": round(clipping_rate, 4),
+        "n_traces": len(empirical_entries),
+        "reason": reason,
+        "safety_ok": all_safe,
+    }
+
+    if baseline_program is not None:
+        base_fn = mutator.compile_sandboxed(baseline_program, timeout_s=timeout_s, runner=runner)
+        base_actions: list[str] = []
+        for idx, _ in empirical_entries:
+            b_action, _ = _invoke_policy_for_trace(baseline_program, base_fn, trace_list[idx])
+            base_actions.append(b_action)
+        base_dr, _, _, _ = _evaluate_actions_dr_ope(
+            empirical_entries,
+            base_actions,
+            clip_min=clip_min,
+            clip_max=clip_max,
+            min_ess=min_ess,
+        )
+        result["baseline_dr"] = round(base_dr, 6)
+        result["delta"] = round(dr - base_dr, 6)
+
+    return result

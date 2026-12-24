@@ -1328,8 +1328,10 @@ class TestAstraPass1Regressions:
         )
         assert trial.verdict == "promote"
 
-        orig_append = ee._append_jsonl
-        orig_write = ee._write_active_rules_state
+        from fractalpus.rsi import lineage as rsi_lineage
+
+        orig_append = rsi_lineage._append_jsonl
+        orig_write = rsi_lineage._write_active_rules_state
 
         # 1. Verify strict ordering: promotions.jsonl append before _write_active_rules_state
         call_order: list[str] = []
@@ -1342,8 +1344,8 @@ class TestAstraPass1Regressions:
             call_order.append("write_active_rules_state")
             orig_write(state_dir, state)
 
-        monkeypatch.setattr(ee, "_append_jsonl", tracked_append)
-        monkeypatch.setattr(ee, "_write_active_rules_state", tracked_write)
+        monkeypatch.setattr(rsi_lineage, "_append_jsonl", tracked_append)
+        monkeypatch.setattr(rsi_lineage, "_write_active_rules_state", tracked_write)
 
         holdout_receipt = _make_bound_holdout_receipt(prop, trial)
         order_dir = tmp_path / "wal_order"
@@ -1361,8 +1363,8 @@ class TestAstraPass1Regressions:
         def fail_append(path: Path, record: dict) -> None:
             raise RuntimeError("injected_append_failure")
 
-        monkeypatch.setattr(ee, "_append_jsonl", fail_append)
-        monkeypatch.setattr(ee, "_write_active_rules_state", orig_write)
+        monkeypatch.setattr(rsi_lineage, "_append_jsonl", fail_append)
+        monkeypatch.setattr(rsi_lineage, "_write_active_rules_state", orig_write)
 
         fail_log_dir = tmp_path / "wal_fail_log"
         with pytest.raises(RuntimeError, match="injected_append_failure"):
@@ -1380,8 +1382,8 @@ class TestAstraPass1Regressions:
         def fail_write(state_dir: Path, state: dict) -> None:
             raise RuntimeError("injected_write_failure")
 
-        monkeypatch.setattr(ee, "_append_jsonl", orig_append)
-        monkeypatch.setattr(ee, "_write_active_rules_state", fail_write)
+        monkeypatch.setattr(rsi_lineage, "_append_jsonl", orig_append)
+        monkeypatch.setattr(rsi_lineage, "_write_active_rules_state", fail_write)
 
         fail_state_dir = tmp_path / "wal_fail_state"
         with pytest.raises(RuntimeError, match="injected_write_failure"):

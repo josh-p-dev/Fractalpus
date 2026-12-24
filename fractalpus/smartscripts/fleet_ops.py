@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from fractalpus.quorum_policy import FreshnessGate, FreshnessStatus
-from fractalpus.skill_compiler import InputParamSpec, SkillCondition, _utc_now_iso
+from fractalpus.smartscripts._primitives import InputParamSpec, SkillCondition, _utc_now_iso
 from fractalpus.smartscripts.compiler import (
     SmartScriptManifest,
     SmartScriptStep,
@@ -38,6 +38,7 @@ from fractalpus.smartscripts.healer import (
     RepairStrategy,
     SelfHealingEngine,
     StepFailureContext,
+    propose_deterministic_repair,
 )
 from fractalpus.smartscripts.runtime import (
     SmartScriptExecutionReceipt,
@@ -200,8 +201,6 @@ def _check_pr_ci_and_head(
     try:
         payload = json.loads(out)
     except json.JSONDecodeError as exc:
-        if not expected_head_sha.strip() and out.strip() == "ok":
-            return None, "ok"
         return (
             {
                 "exit_code": 1,
@@ -1510,47 +1509,9 @@ def build_fleet_repair_callback(
         merged_hints.update(flag_hints)
 
     def _repair(ctx: StepFailureContext, manifest: SmartScriptManifest) -> RepairProposal | None:
-        patched = copy.deepcopy(ctx.failed_step)
-        changes: dict[str, Any] = {}
-        reasons: list[str] = []
-
-        # 1. Repair drifted flags in argv or params
-        if isinstance(patched.params, dict):
-            argv = patched.params.get("argv")
-            if isinstance(argv, list):
-                new_argv = [merged_hints.get(str(tok), str(tok)) for tok in argv]
-                if new_argv != argv:
-                    patched.params["argv"] = new_argv
-                    changes["argv"] = {"from": argv, "to": new_argv}
-                    reasons.append("repaired drifted flag(s) via flag_hints")
-
-        # 2. Bump timeout on timeout-like errors
-        err_blob = f"{ctx.error_message} {ctx.stderr}".lower()
-        if any(tok in err_blob for tok in ("timeout", "timed out", "timeoutexpired")):
-            old_t = float(patched.timeout_s)
-            new_t = min(600.0, max(old_t * 2.0, 30.0))
-            if new_t > old_t:
-                patched.timeout_s = new_t
-                changes["timeout_s"] = {"from": old_t, "to": new_t}
-                reasons.append("bumped timeout_s")
-
-        # 3. Bump retry_max on transient-like errors
-        if any(tok in err_blob for tok in ("connection", "rate limit", "temporarily unavailable", "locked", "busy")):
-            old_r = int(patched.retry_max)
-            new_r = min(3, old_r + 1)
-            if new_r > old_r:
-                patched.retry_max = new_r
-                changes["retry_max"] = {"from": old_r, "to": new_r}
-                reasons.append("bumped retry_max")
-
-        if not changes:
-            return None
-
-        return RepairProposal(
-            patched_step=patched,
-            reason="; ".join(reasons),
-            patch_diff=changes,
-            repair_tokens_used=0,
+        return propose_deterministic_repair(
+            ctx,
+            flag_hints=merged_hints,
             strategy_name="fleet_deterministic_repair",
         )
 

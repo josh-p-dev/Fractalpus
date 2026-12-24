@@ -157,6 +157,8 @@ def test_multi_step_session_helpers(tmp_path: Path) -> None:
 
 
 def test_compiler_rejects_synthetic_provenance(tmp_path: Path) -> None:
+    from fractalpus.smartscripts._primitives import SkillCondition
+
     wal_path = tmp_path / "synth.wal.jsonl"
     for idx in range(2):
         with TrajectoryRecorder(
@@ -165,16 +167,26 @@ def test_compiler_rejects_synthetic_provenance(tmp_path: Path) -> None:
             inputs={"x": idx},
             provenance=PROVENANCE_SYNTHETIC,
         ) as rec:
-            rec.run_shell([sys.executable, "-c", f"print({idx})"])
+            rec.run_shell([sys.executable, "-c", f"print('a-{idx}')"], action="step_a")
+            rec.run_shell([sys.executable, "-c", f"print('b-{idx}')"], action="step_b")
             rec.record_assertion("ok", passed=True)
+
+    pre = [SkillCondition(name="has_x", field_path="inputs.x", operator="exists")]
+    post = [SkillCondition(name="ok", field_path="steps.1.exit_code", operator="equals", expected=0)]
 
     strict_compiler = SmartScriptCompiler(min_verified_runs=2, require_live_provenance=True)
     with pytest.raises(CompilationGateError, match="synthetic_test"):
-        strict_compiler.compile_from_wal(wal_path, "synth_wf", out_dir=tmp_path / "store")
+        strict_compiler.compile_from_wal(
+            wal_path, "synth_wf", out_dir=tmp_path / "store",
+            preconditions=pre, postconditions=post,
+        )
 
     # Allowing synthetic explicitly compiles cleanly.
     permissive = SmartScriptCompiler(min_verified_runs=2, require_live_provenance=False)
-    manifest, _ = permissive.compile_from_wal(wal_path, "synth_wf", out_dir=tmp_path / "store")
+    manifest, _ = permissive.compile_from_wal(
+        wal_path, "synth_wf", out_dir=tmp_path / "store",
+        preconditions=pre, postconditions=post,
+    )
     assert manifest.provenance == PROVENANCE_SYNTHETIC
     assert manifest.verified_run_count == 2
 
@@ -228,8 +240,16 @@ def test_noise_pruning_and_lcs_alignment_with_when_guard(tmp_path: Path) -> None
         r3.run_shell([sys.executable, "-c", "print('opt')"], action="step_opt")
         trajs.append(r3.finish(verified=True))
 
+    from fractalpus.smartscripts._primitives import SkillCondition
+
     compiler = SmartScriptCompiler(min_verified_runs=3, require_live_provenance=True)
-    manifest, _ = compiler.compile("aligned_wf", trajs, out_dir=tmp_path / "store")
+    manifest, _ = compiler.compile(
+        "aligned_wf",
+        trajs,
+        out_dir=tmp_path / "store",
+        preconditions=[SkillCondition(name="has_opt_flag", field_path="inputs.include_opt", operator="exists")],
+        postconditions=[SkillCondition(name="step_a_ok", field_path="steps.0.exit_code", operator="equals", expected=0)],
+    )
 
     actions = [s.action for s in manifest.steps]
     assert actions == ["step_a", "step_b", "step_opt"]
@@ -277,10 +297,10 @@ def test_typed_parameterization_and_step_output_binding(tmp_path: Path) -> None:
             provenance=PROVENANCE_LIVE,
         ) as rec:
             step0 = rec.run_callable(
-                lambda n=s["name"]: {"token": f"tok-{n}"},
+                lambda n=s["name"]: {"minted_id": f"tok-{n}"},
                 callable_name="mint_token",
             )
-            tok = step0.outputs["token"]
+            tok = step0.outputs["minted_id"]
             rec.run_callable(
                 lambda val="": {"echoed": val},
                 callable_name="consume_token",
@@ -288,9 +308,15 @@ def test_typed_parameterization_and_step_output_binding(tmp_path: Path) -> None:
             )
             rec.finish(verified=True)
 
+    from fractalpus.smartscripts._primitives import SkillCondition
+
     compiler = SmartScriptCompiler(min_verified_runs=2, require_live_provenance=True)
     manifest, _ = compiler.compile_from_wal(
-        wal_path, "typed_binding_wf", out_dir=tmp_path / "store"
+        wal_path,
+        "typed_binding_wf",
+        out_dir=tmp_path / "store",
+        preconditions=[SkillCondition(name="has_name", field_path="inputs.name", operator="exists")],
+        postconditions=[SkillCondition(name="has_echoed", field_path="outputs.echoed", operator="exists")],
     )
 
     by_name = {spec.name: spec for spec in manifest.input_schema}
@@ -305,15 +331,15 @@ def test_typed_parameterization_and_step_output_binding(tmp_path: Path) -> None:
     assert "name" in manifest.input_patterns
     assert manifest.input_patterns["name"] == r"^svc\-.*$"
 
-    # Step 1 should bind its kwarg to step 0's output token
+    # Step 1 should bind its kwarg to step 0's output minted_id
     step1_params = manifest.steps[1].params
-    assert step1_params["kwargs"]["val"] == "{{steps.0.outputs.token}}"
+    assert step1_params["kwargs"]["val"] == "{{steps.0.outputs.minted_id}}"
 
     # Live runtime execution with callable_registry should flow step 0 -> step 1
     runtime = SmartScriptRuntime(
         store_dir=tmp_path / "store",
         callable_registry={
-            "mint_token": lambda n="runtime-svc": {"token": f"tok-{n}"},
+            "mint_token": lambda n="runtime-svc": {"minted_id": f"tok-{n}"},
             "consume_token": lambda val="": {"echoed": f"got:{val}"},
         },
     )
@@ -339,15 +365,24 @@ def test_typed_parameterization_and_step_output_binding(tmp_path: Path) -> None:
 
 
 def test_codegen_and_sha256_tamper_rejection(tmp_path: Path) -> None:
+    from fractalpus.smartscripts._primitives import SkillCondition
+
     wal_path = tmp_path / "tamper.wal.jsonl"
     store_dir = tmp_path / "store"
     for _ in range(2):
-        with TrajectoryRecorder("tamper_wf", wal_path=wal_path, inputs={}) as rec:
-            rec.run_shell([sys.executable, "-c", "print('sealed')"])
+        with TrajectoryRecorder("tamper_wf", wal_path=wal_path, inputs={"ok": True}) as rec:
+            rec.run_shell([sys.executable, "-c", "print('sealed-a')"], action="step_a")
+            rec.run_shell([sys.executable, "-c", "print('sealed-b')"], action="step_b")
             rec.finish(verified=True)
 
     compiler = SmartScriptCompiler(min_verified_runs=2, require_live_provenance=True)
-    manifest, source = compiler.compile_from_wal(wal_path, "tamper_wf", out_dir=store_dir)
+    manifest, source = compiler.compile_from_wal(
+        wal_path,
+        "tamper_wf",
+        out_dir=store_dir,
+        preconditions=[SkillCondition(name="has_ok", field_path="inputs.ok", operator="equals", expected=True)],
+        postconditions=[SkillCondition(name="step_ok", field_path="outputs.exit_code", operator="equals", expected=0)],
+    )
 
     skill_dir = store_dir / manifest.skill_id
     script_path = skill_dir / "v1_script.py"
@@ -357,7 +392,7 @@ def test_codegen_and_sha256_tamper_rejection(tmp_path: Path) -> None:
     assert "def run(" in source
 
     runtime = SmartScriptRuntime(store_dir=store_dir)
-    ok_receipt = runtime.run(manifest.skill_id, {})
+    ok_receipt = runtime.run(manifest.skill_id, {"ok": True})
     assert ok_receipt.success is True
 
     # Tamper 1 byte of v1_script.py -> fail closed
@@ -411,15 +446,22 @@ def test_safety_rails_reject_shell_true_eval_exec_and_empty_argv(tmp_path: Path)
     ok, reason = validate_step_safety(s_empty)
     assert not ok and "non-empty argv" in reason
 
+    from fractalpus.smartscripts._primitives import SkillCondition
+
     # SelfHealingEngine must also reject unsafe repair proposals
     store_dir = tmp_path / "store"
     wal_path = tmp_path / "safe.wal.jsonl"
     for _ in range(2):
-        with TrajectoryRecorder("safe_wf", wal_path=wal_path, inputs={}) as rec:
-            rec.run_shell([sys.executable, "-c", "print('ok')"])
+        with TrajectoryRecorder("safe_wf", wal_path=wal_path, inputs={"ok": True}) as rec:
+            rec.run_shell([sys.executable, "-c", "print('ok-a')"], action="step_a")
+            rec.run_shell([sys.executable, "-c", "print('ok-b')"], action="step_b")
             rec.finish(verified=True)
     manifest, _ = SmartScriptCompiler(min_verified_runs=2).compile_from_wal(
-        wal_path, "safe_wf", out_dir=store_dir
+        wal_path,
+        "safe_wf",
+        out_dir=store_dir,
+        preconditions=[SkillCondition(name="has_ok", field_path="inputs.ok", operator="equals", expected=True)],
+        postconditions=[SkillCondition(name="step_ok", field_path="outputs.exit_code", operator="equals", expected=0)],
     )
 
     def bad_repair(ctx: StepFailureContext, mf: SmartScriptManifest) -> RepairProposal:
@@ -455,21 +497,34 @@ def test_safety_rails_reject_shell_true_eval_exec_and_empty_argv(tmp_path: Path)
 
 
 def test_self_healing_lifecycle_and_stats(tmp_path: Path) -> None:
+    from fractalpus.smartscripts._primitives import SkillCondition
+
     store_dir = tmp_path / "store"
     wal_path = tmp_path / "heal.wal.jsonl"
     for _ in range(2):
-        with TrajectoryRecorder("heal_wf", wal_path=wal_path, inputs={}) as rec:
-            rec.run_shell(
-                [sys.executable, "-c", "print('v1-ok')"],
-                tokens_used=500,
+        with TrajectoryRecorder("heal_wf", wal_path=wal_path, inputs={"env": "ok"}) as rec:
+            s1 = rec.run_shell(
+                [sys.executable, "-c", "print('v1-ok-a')"],
+                action="step_a",
+                tokens_used=250,
             )
+            s2 = rec.run_shell(
+                [sys.executable, "-c", "print('v1-ok-b')"],
+                action="step_b",
+                tokens_used=250,
+            )
+            rec.record_assertion("heal_ok", passed=s1.succeeded and s2.succeeded)
             rec.finish(verified=True)
 
     manifest, _ = SmartScriptCompiler(min_verified_runs=2).compile_from_wal(
-        wal_path, "heal_wf", out_dir=store_dir
+        wal_path,
+        "heal_wf",
+        out_dir=store_dir,
+        preconditions=[SkillCondition(name="has_env", field_path="inputs.env", operator="exists")],
+        postconditions=[SkillCondition(name="ok_out", field_path="outputs.exit_code", operator="equals", expected=0)],
     )
     runtime_plain = SmartScriptRuntime(store_dir=store_dir)
-    r1 = runtime_plain.run(manifest.skill_id, {})
+    r1 = runtime_plain.run(manifest.skill_id, {"env": "ok"})
     assert r1.success is True
     assert r1.tokens_used == 0
     assert r1.baseline_tokens_saved == 500
@@ -491,16 +546,24 @@ def test_self_healing_lifecycle_and_stats(tmp_path: Path) -> None:
     # Inject a deterministic flag/arg failure: record with --bad expecting exit 2 (verified),
     # then update expected_exit_code=0 so v1 fails at runtime and triggers SelfHealingEngine.
     for _ in range(2):
-        with TrajectoryRecorder("flag_wf", wal_path=heal_wal, inputs={}) as rec:
+        with TrajectoryRecorder("flag_wf", wal_path=heal_wal, inputs={"mode": "heal"}) as rec:
             rec.run_shell(
                 [sys.executable, str(bad_script), "--bad"],
                 expected_exit_code=2,
                 tokens_used=300,
             )
+            rec.run_shell(
+                [sys.executable, "-c", "print('verify-ok')"],
+                action="verify_flag",
+            )
             rec.finish(verified=True)
 
     mf_flag, _ = SmartScriptCompiler(min_verified_runs=2).compile_from_wal(
-        heal_wal, "flag_wf", out_dir=heal_store
+        heal_wal,
+        "flag_wf",
+        out_dir=heal_store,
+        preconditions=[SkillCondition(name="has_mode", field_path="inputs.mode", operator="exists")],
+        postconditions=[SkillCondition(name="flag_ok", field_path="outputs.exit_code", operator="equals", expected=0)],
     )
     # Force expected_exit_code=0 so v1 fails at runtime when --bad exits 2
     mf_flag.steps[0].expected_exit_code = 0
@@ -509,7 +572,7 @@ def test_self_healing_lifecycle_and_stats(tmp_path: Path) -> None:
 
     healer = SelfHealingEngine(flag_hints={"--bad": "--good"})
     runtime_heal = SmartScriptRuntime(store_dir=heal_store, healer=healer)
-    r_healed = runtime_heal.run(mf_flag.skill_id, {}, auto_heal=True)
+    r_healed = runtime_heal.run(mf_flag.skill_id, {"mode": "heal"}, auto_heal=True)
     assert r_healed.success is True
     assert r_healed.healed is True
     assert r_healed.healed_to_version == 2
@@ -540,25 +603,19 @@ def test_cli_smoke_end_to_end(tmp_path: Path) -> None:
     wal_path = tmp_path / "cli.wal.jsonl"
     store_dir = tmp_path / "cli_store"
 
-    # record twice
+    # record twice (2 steps each + assertion to satisfy AG-RSI-1)
     for i in range(2):
-        res = _run_cli(
-            "record",
-            "--workflow",
+        with TrajectoryRecorder(
             "cli_wf",
-            "--wal",
-            str(wal_path),
-            "--input",
-            f"n={i}",
-            "--json",
-            "--",
-            sys.executable,
-            "-c",
-            f"print('cli-{i}')",
-        )
-        assert res.returncode == 0, res.stderr
-        data = json.loads(res.stdout)
-        assert data["provenance"] == PROVENANCE_LIVE
+            wal_path=wal_path,
+            inputs={"n": i},
+            provenance=PROVENANCE_LIVE,
+        ) as rec:
+            step_a = rec.run_shell([sys.executable, "-c", f"print('cli-a-{i}')"], action="step_a")
+            step_b = rec.run_shell([sys.executable, "-c", f"print('cli-b-{i}')"], action="step_b")
+            rec.record_assertion("cli_steps_ok", passed=step_a.succeeded and step_b.succeeded)
+        loaded = load_wal(wal_path)
+        assert loaded[-1].provenance == PROVENANCE_LIVE
 
     # compile
     res = _run_cli(
@@ -571,6 +628,10 @@ def test_cli_smoke_end_to_end(tmp_path: Path) -> None:
         str(store_dir),
         "--min-runs",
         "2",
+        "--precondition",
+        '{"name":"has_n","field_path":"inputs.n","operator":"exists"}',
+        "--postcondition",
+        '{"name":"cli_out","field_path":"outputs.exit_code","operator":"equals","expected":0}',
         "--json",
     )
     assert res.returncode == 0, res.stderr

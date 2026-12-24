@@ -6,24 +6,27 @@ Pure Python 3.10+ stdlib implementation.
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import json
 import os
 import pprint
 import re
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from fractalpus.skill_compiler import (
+from fractalpus.smartscripts._primitives import (
     CompilationGateError,
     InputParamSpec,
     SkillCondition,
     _infer_type_name,
     _slugify,
     _strict_equal,
+    compute_commit_point_index,
 )
 
 __all__ = [
@@ -36,11 +39,67 @@ __all__ = [
 ]
 
 _FORBIDDEN_ACTION_RE = re.compile(r"\b(eval|exec)\s*\(")
+_FORBIDDEN_AST_CALLS: frozenset[str] = frozenset({"eval", "exec", "compile", "__import__"})
+_FORBIDDEN_AST_IMPORTS: frozenset[str] = frozenset({"ctypes", "pickle", "marshal", "pty", "socket"})
+_TRIVIAL_NOOP_COMMANDS: frozenset[str] = frozenset({"echo", "true", "pass", ":", "nop"})
+_DEFAULT_DEOPT_POLICY: dict[str, Any] = {
+    "degrade_after": 1,
+    "max_consecutive_failures": 3,
+    "rollback_to_previous": True,
+}
 _DEFAULT_CUL_FALLBACK_TIERS: list[str] = [
     "tier1_direct_api",
     "tier2_dom_accessibility",
     "tier3_vision_fallback",
 ]
+
+
+def _atomic_write_text(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _validate_generated_script_ast(source: str) -> None:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        raise CompilationGateError(f"Generated script failed AST parse: {exc}") from exc
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root in _FORBIDDEN_AST_IMPORTS:
+                    raise CompilationGateError(f"Generated script contains forbidden import: {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = (node.module or "").split(".", 1)[0]
+            if mod in _FORBIDDEN_AST_IMPORTS:
+                raise CompilationGateError(f"Generated script contains forbidden import from: {node.module}")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_AST_CALLS:
+                raise CompilationGateError(f"Generated script contains forbidden call: {node.func.id}()")
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {"eval", "exec", "system"}:
+                raise CompilationGateError(f"Generated script contains forbidden attribute call: .{node.func.attr}()")
+            for kw in node.keywords:
+                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    raise CompilationGateError("Generated script contains forbidden shell=True")
 
 
 def _utc_now_iso() -> str:
@@ -136,7 +195,13 @@ class SmartScriptManifest:
     parent_version: int | None = None
     heal_reason: str = ""
     heal_patch: dict[str, Any] | None = None
-    schema_version: str = "2.0"
+    schema_version: str = "2.1"
+    manifest_schema_version: str = "2.1"
+    compiler_abi: str = "smartscripts.v2"
+    fractalpus_version_compat: str = ">=3.0.0,<4.0.0"
+    auto_reverify_on_upgrade: bool = True
+    commit_point_index: int | None = None
+    deopt_policy: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(_DEFAULT_DEOPT_POLICY))
     input_schema: list[InputParamSpec] = field(default_factory=list)
     input_patterns: dict[str, str] = field(default_factory=dict)
     preconditions: list[SkillCondition] = field(default_factory=list)
@@ -156,7 +221,7 @@ class SmartScriptManifest:
     manifest_sha256: str = ""
 
     def compute_sha256(self) -> str:
-        content = {
+        content: dict[str, Any] = {
             "skill_id": self.skill_id,
             "workflow_name": self.workflow_name,
             "version": int(self.version),
@@ -175,6 +240,13 @@ class SmartScriptManifest:
             "script_filename": self.script_filename,
             "script_sha256": self.script_sha256,
         }
+        if str(self.manifest_schema_version) >= "2.1" and str(self.schema_version) >= "2.1":
+            content["manifest_schema_version"] = str(self.manifest_schema_version)
+            content["compiler_abi"] = str(self.compiler_abi)
+            content["fractalpus_version_compat"] = str(self.fractalpus_version_compat)
+            content["auto_reverify_on_upgrade"] = bool(self.auto_reverify_on_upgrade)
+            content["commit_point_index"] = self.commit_point_index
+            content["deopt_policy"] = copy.deepcopy(self.deopt_policy)
         return _sha256_hex(_canonical_json(content))
 
     def verify_integrity(self, script_path: Path | str | None = None) -> tuple[bool, str]:
@@ -209,6 +281,14 @@ class SmartScriptManifest:
             "heal_reason": str(self.heal_reason),
             "heal_patch": copy.deepcopy(self.heal_patch),
             "schema_version": str(self.schema_version),
+            "manifest_schema_version": str(self.manifest_schema_version),
+            "compiler_abi": str(self.compiler_abi),
+            "fractalpus_version_compat": str(self.fractalpus_version_compat),
+            "auto_reverify_on_upgrade": bool(self.auto_reverify_on_upgrade),
+            "commit_point_index": (
+                int(self.commit_point_index) if self.commit_point_index is not None else None
+            ),
+            "deopt_policy": copy.deepcopy(self.deopt_policy),
             "input_schema": [s.to_dict() for s in self.input_schema],
             "input_patterns": dict(self.input_patterns),
             "preconditions": [c.to_dict() for c in self.preconditions],
@@ -233,6 +313,15 @@ class SmartScriptManifest:
         if not isinstance(data, dict):
             raise ValueError("SmartScriptManifest must be a dict")
         raw_parent = data.get("parent_version")
+        raw_schema_ver = str(data.get("schema_version", "2.0"))
+        raw_manifest_schema_ver = str(data.get("manifest_schema_version", raw_schema_ver))
+        raw_commit_pt = data.get("commit_point_index")
+        raw_deopt = data.get("deopt_policy")
+        deopt_policy = (
+            copy.deepcopy(raw_deopt)
+            if isinstance(raw_deopt, dict)
+            else copy.deepcopy(_DEFAULT_DEOPT_POLICY)
+        )
         return cls(
             skill_id=str(data["skill_id"]),
             workflow_name=str(data["workflow_name"]),
@@ -240,7 +329,15 @@ class SmartScriptManifest:
             parent_version=int(raw_parent) if raw_parent is not None else None,
             heal_reason=str(data.get("heal_reason", "")),
             heal_patch=copy.deepcopy(data.get("heal_patch")),
-            schema_version=str(data.get("schema_version", "2.0")),
+            schema_version=raw_schema_ver,
+            manifest_schema_version=raw_manifest_schema_ver,
+            compiler_abi=str(data.get("compiler_abi", "smartscripts.v2")),
+            fractalpus_version_compat=str(
+                data.get("fractalpus_version_compat", ">=3.0.0,<4.0.0")
+            ),
+            auto_reverify_on_upgrade=bool(data.get("auto_reverify_on_upgrade", True)),
+            commit_point_index=int(raw_commit_pt) if raw_commit_pt is not None else None,
+            deopt_policy=deopt_policy,
             input_schema=[InputParamSpec.from_dict(s) for s in data.get("input_schema") or []],
             input_patterns={str(k): str(v) for k, v in (data.get("input_patterns") or {}).items()},
             preconditions=[SkillCondition.from_dict(c) for c in data.get("preconditions") or []],
@@ -262,12 +359,9 @@ class SmartScriptManifest:
 
     def save(self, path: Path | str) -> Path:
         target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
-            json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
+        return _atomic_write_text(
+            target, json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n"
         )
-        return target
 
     @classmethod
     def load(cls, path: Path | str) -> SmartScriptManifest:
@@ -304,7 +398,11 @@ def validate_step_safety(step: SmartScriptStep) -> tuple[bool, str]:
     return True, "ok"
 
 
-def generate_script_source(manifest: SmartScriptManifest) -> str:
+def generate_script_source(
+    manifest: SmartScriptManifest,
+    *,
+    store_dir: Path | str | None = None,
+) -> str:
     """Emit a readable, standalone, auditable Python module for the manifest."""
     for step in manifest.steps:
         ok, reason = validate_step_safety(step)
@@ -317,6 +415,8 @@ def generate_script_source(manifest: SmartScriptManifest) -> str:
         "version": int(manifest.version),
         "parent_version": manifest.parent_version,
         "schema_version": manifest.schema_version,
+        "manifest_schema_version": manifest.manifest_schema_version,
+        "compiler_abi": manifest.compiler_abi,
         "provenance": manifest.provenance,
         "verified_run_count": int(manifest.verified_run_count),
         "source_trajectory_ids": list(manifest.source_trajectory_ids),
@@ -336,6 +436,7 @@ def generate_script_source(manifest: SmartScriptManifest) -> str:
     if not cul_tiers:
         cul_tiers = list(_DEFAULT_CUL_FALLBACK_TIERS)
 
+    default_store_dir = str(store_dir) if store_dir is not None else None
     lines = [
         f'"""Auto-generated SmartScript for workflow {manifest.workflow_name!r} (v{manifest.version}).',
         "",
@@ -349,6 +450,7 @@ def generate_script_source(manifest: SmartScriptManifest) -> str:
         "",
         f"SKILL_ID: str = {manifest.skill_id!r}",
         f"VERSION: int = {int(manifest.version)}",
+        f"DEFAULT_STORE_DIR: str | None = {default_store_dir!r}",
         f"MANIFEST_META: dict[str, Any] = {pprint.pformat(manifest_meta, sort_dicts=True)}",
         f"INPUT_SCHEMA: list[dict[str, Any]] = {pprint.pformat(input_schema, sort_dicts=True)}",
         f"PRECONDITIONS: list[dict[str, Any]] = {pprint.pformat(preconditions, sort_dicts=True)}",
@@ -357,17 +459,28 @@ def generate_script_source(manifest: SmartScriptManifest) -> str:
         f"CUL_FALLBACK_TIERS: list[str] = {pprint.pformat(cul_tiers)}",
         "",
         "",
-        "def run(inputs: dict[str, Any], *, runtime: Any = None) -> dict[str, Any]:",
-        '    """Execute this SmartScript using the provided SmartScriptRuntime or default."""',
+        "def run(",
+        "    inputs: dict[str, Any],",
+        "    *,",
+        "    runtime: Any = None,",
+        "    store_dir: str | None = None,",
+        ") -> dict[str, Any]:",
+        '    """Execute this SmartScript using the provided SmartScriptRuntime or store-aware default."""',
+        "    resolved_store_dir = store_dir if store_dir is not None else DEFAULT_STORE_DIR",
         "    if runtime is None:",
         "        from fractalpus.smartscripts.runtime import SmartScriptRuntime",
         "",
-        "        runtime = SmartScriptRuntime()",
+        "        if resolved_store_dir is not None:",
+        "            runtime = SmartScriptRuntime(store_dir=resolved_store_dir)",
+        "        else:",
+        "            runtime = SmartScriptRuntime()",
         "    receipt = runtime.run(SKILL_ID, inputs, version=VERSION)",
         "    return receipt.to_dict()",
         "",
     ]
-    return "\n".join(lines)
+    source = "\n".join(lines)
+    _validate_generated_script_ast(source)
+    return source
 
 
 # ---------------------------------------------------------------------------
@@ -406,7 +519,9 @@ def _update_active_json(
         "versions": versions,
         "history": history,
     }
-    active_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _atomic_write_text(
+        active_path, json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    )
     return active_path
 
 
@@ -445,7 +560,7 @@ def _write_version_artifacts(
     manifest.script_sha256 = _sha256_hex(script_source)
     manifest.manifest_sha256 = manifest.compute_sha256()
 
-    script_path.write_text(script_source, encoding="utf-8")
+    _atomic_write_text(script_path, script_source)
     manifest.save(manifest_path)
     _update_active_json(
         skill_dir,
@@ -678,6 +793,7 @@ class SmartScriptCompiler:
         self,
         min_verified_runs: int = 2,
         require_live_provenance: bool = True,
+        enforce_ag_rsi_1: bool = True,
     ) -> None:
         if type(min_verified_runs) is bool or not isinstance(min_verified_runs, int) or min_verified_runs < 1:
             raise ValueError(
@@ -685,6 +801,7 @@ class SmartScriptCompiler:
             )
         self.min_verified_runs = min_verified_runs
         self.require_live_provenance = bool(require_live_provenance)
+        self.enforce_ag_rsi_1 = bool(enforce_ag_rsi_1)
 
     def prune_noise_steps(self, steps: Sequence[Any]) -> list[Any]:
         """Prune transient failed-then-retried noise steps before alignment."""
@@ -817,6 +934,8 @@ class SmartScriptCompiler:
             modality = str(getattr(ref, "modality", step_kind))
             cul_tiers = list(_DEFAULT_CUL_FALLBACK_TIERS) if step_kind == "cul_action" else []
 
+            retry_max = max(int(getattr(s, "retry_max", 0)) for s in present_steps)
+            retry_backoff_s = max(float(getattr(s, "retry_backoff_s", 0.25)) for s in present_steps)
             compiled = SmartScriptStep(
                 step_index=out_idx,
                 step_kind=step_kind,
@@ -825,8 +944,8 @@ class SmartScriptCompiler:
                 params=compiled_params,
                 expected_exit_code=int(getattr(ref, "expected_exit_code", 0)),
                 timeout_s=float(getattr(ref, "timeout_s", 60.0)),
-                retry_max=0,
-                retry_backoff_s=0.25,
+                retry_max=retry_max,
+                retry_backoff_s=retry_backoff_s,
                 optional=optional,
                 when=when_cond,
                 cul_fallback_tiers=cul_tiers,
@@ -837,6 +956,45 @@ class SmartScriptCompiler:
             if not ok:
                 raise CompilationGateError(f"Workflow failed step safety check: {reason}")
             compiled_steps.append(compiled)
+
+        # Emit optional steps discovered in non-base trajectories.
+        for _sig in sorted(extra_steps_by_sig.keys()):
+            group = extra_steps_by_sig[_sig]
+            present_flags = [s is not None for s in group]
+            present_steps = [s for s in group if s is not None]
+            if not present_steps:
+                continue
+            ref = present_steps[0]
+            when_cond = _infer_when_condition(trajectories, present_flags)
+            avg_latency = sum(float(getattr(s, "latency_ms", 0.0)) for s in present_steps) / len(present_steps)
+            avg_tokens = int(
+                round(sum(int(getattr(s, "tokens_used", 0)) for s in present_steps) / len(present_steps))
+            )
+            step_kind = str(getattr(ref, "step_kind", getattr(ref, "modality", "shell")))
+            modality = str(getattr(ref, "modality", step_kind))
+            cul_tiers = list(_DEFAULT_CUL_FALLBACK_TIERS) if step_kind == "cul_action" else []
+            retry_max = max(int(getattr(s, "retry_max", 0)) for s in present_steps)
+            retry_backoff_s = max(float(getattr(s, "retry_backoff_s", 0.25)) for s in present_steps)
+            opt_compiled = SmartScriptStep(
+                step_index=len(compiled_steps),
+                step_kind=step_kind,
+                modality=modality,
+                action=str(ref.action),
+                params=copy.deepcopy(ref.params),
+                expected_exit_code=int(getattr(ref, "expected_exit_code", 0)),
+                timeout_s=float(getattr(ref, "timeout_s", 60.0)),
+                retry_max=retry_max,
+                retry_backoff_s=retry_backoff_s,
+                optional=True,
+                when=when_cond,
+                cul_fallback_tiers=cul_tiers,
+                avg_latency_ms=avg_latency,
+                avg_tokens_used=avg_tokens,
+            )
+            ok, reason = validate_step_safety(opt_compiled)
+            if not ok:
+                raise CompilationGateError(f"Workflow failed optional step safety check: {reason}")
+            compiled_steps.append(opt_compiled)
 
         return compiled_steps
 
@@ -866,7 +1024,7 @@ class SmartScriptCompiler:
             prov = str(getattr(traj, "provenance", "") or "")
             if self.require_live_provenance and prov != "live_execution":
                 raise CompilationGateError(
-                    f"Workflow {workflow_name!r} rejected trajectory {tid!r}: "
+                    f"NC-RSI-2: Workflow {workflow_name!r} rejected trajectory {tid!r}: "
                     f"provenance {prov!r} is not allowed when require_live_provenance=True"
                 )
             if traj.verification.is_deterministically_verified():
@@ -880,8 +1038,35 @@ class SmartScriptCompiler:
 
         input_schema, input_patterns = self._infer_input_schema(workflow_name, verified)
         compiled_steps = self._align_and_compile_steps(verified)
+        if self.enforce_ag_rsi_1:
+            if len(compiled_steps) < 2:
+                raise CompilationGateError(
+                    f"AG-RSI-1: Workflow {workflow_name!r} rejected: requires >= 2 steps, got {len(compiled_steps)}"
+                )
+            for st in compiled_steps:
+                action_base = Path(str(st.action)).name.lower()
+                if action_base in _TRIVIAL_NOOP_COMMANDS:
+                    raise CompilationGateError(
+                        f"AG-RSI-1: Workflow {workflow_name!r} rejected trivial no-op step action {st.action!r}"
+                    )
+                if st.step_kind == "shell":
+                    argv = (st.params or {}).get("argv") or []
+                    if argv and Path(str(argv[0])).name.lower() in _TRIVIAL_NOOP_COMMANDS:
+                        raise CompilationGateError(
+                            f"AG-RSI-1: Workflow {workflow_name!r} rejected trivial no-op shell command {argv[0]!r}"
+                        )
+            if not preconditions:
+                raise CompilationGateError(
+                    f"AG-RSI-1: Workflow {workflow_name!r} rejected: preconditions are required"
+                )
+            if not postconditions:
+                raise CompilationGateError(
+                    f"AG-RSI-1: Workflow {workflow_name!r} rejected: postconditions are required"
+                )
+
         skill_id = _slugify(workflow_name)
         provenance = str(getattr(verified[0], "provenance", "live_execution"))
+        commit_point_index = compute_commit_point_index(compiled_steps)
 
         manifest = SmartScriptManifest(
             skill_id=skill_id,
@@ -890,7 +1075,13 @@ class SmartScriptCompiler:
             parent_version=int(parent_version) if parent_version is not None else None,
             heal_reason=str(heal_reason),
             heal_patch=copy.deepcopy(heal_patch),
-            schema_version="2.0",
+            schema_version="2.1",
+            manifest_schema_version="2.1",
+            compiler_abi="smartscripts.v2",
+            fractalpus_version_compat=">=3.0.0,<4.0.0",
+            auto_reverify_on_upgrade=True,
+            commit_point_index=commit_point_index,
+            deopt_policy=copy.deepcopy(_DEFAULT_DEOPT_POLICY),
             input_schema=input_schema,
             input_patterns=input_patterns,
             preconditions=copy.deepcopy(preconditions) if preconditions else [],
@@ -907,7 +1098,7 @@ class SmartScriptCompiler:
             compiled_at_utc=_utc_now_iso(),
             script_filename=f"v{int(version)}_script.py",
         )
-        script_source = generate_script_source(manifest)
+        script_source = generate_script_source(manifest, store_dir=out_dir)
         manifest.script_sha256 = _sha256_hex(script_source)
         manifest.manifest_sha256 = manifest.compute_sha256()
 

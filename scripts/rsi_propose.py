@@ -19,6 +19,7 @@ import datetime as _dt
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -1511,7 +1512,13 @@ def mine_ops_dir(ops_dir: Path | str) -> dict[str, Any]:
         rel = _rel_posix(path, root)
         if _is_graveyard_name(path):
             artifact_stats["graveyard_files"] += 1
-            rows, _ = _safe_load_jsonl(path, root, malformed_files, warnings)
+            if graveyard_graph is not None and hasattr(graveyard_graph, "_materialize_graveyard_scars"):
+                try:
+                    rows = graveyard_graph._materialize_graveyard_scars(path)
+                except Exception:
+                    rows, _ = _safe_load_jsonl(path, root, malformed_files, warnings)
+            else:
+                rows, _ = _safe_load_jsonl(path, root, malformed_files, warnings)
             artifact_stats["graveyard_entries"] += len(rows)
             for row in rows:
                 existing_scars.append(row)
@@ -1522,7 +1529,7 @@ def mine_ops_dir(ops_dir: Path | str) -> dict[str, Any]:
                             mast_code=mc,
                             signature=f"graveyard_recurrence:{mc}",
                             title=f"Graveyard scar pattern {mc} ({MAST_CODES[mc]})",
-                            receipt=f"{rel}: {_short_text(str(row.get('title') or row.get('id') or ''), 100)}",
+                            receipt=f"{rel}: {_short_text(str(row.get('symptom_pattern') or row.get('title') or row.get('summary') or row.get('scar_id') or row.get('id') or ''), 100)}",
                             source_file=rel,
                             severity="P1",
                         )
@@ -1691,18 +1698,26 @@ def _bounded_scar(scar: dict[str, Any], limit: int = _SCAR_SAFE_TARGET_CHARS) ->
     out = dict(scar)
     out["owned_globs"] = list(out.get("owned_globs") or [])
     while len(_scar_json_line(out)) >= limit or len(json.dumps(out, ensure_ascii=False)) >= MAX_SCAR_LINE_CHARS:
-        if len(out["remediation"]) > 40:
+        if len(out.get("antibody_advice") or "") > 40:
+            out["antibody_advice"] = _short_text(out["antibody_advice"], max(30, len(out["antibody_advice"]) - 25))
+        elif len(out["remediation"]) > 40:
             out["remediation"] = _short_text(out["remediation"], max(30, len(out["remediation"]) - 25))
         elif len(out["falsifying_receipt"]) > 40:
             out["falsifying_receipt"] = _short_text(out["falsifying_receipt"], max(30, len(out["falsifying_receipt"]) - 25))
+        elif len(out.get("symptom_pattern") or "") > 30:
+            out["symptom_pattern"] = _short_text(out["symptom_pattern"], max(20, len(out["symptom_pattern"]) - 20))
         elif len(out["title"]) > 30:
             out["title"] = _short_text(out["title"], max(20, len(out["title"]) - 20))
         elif len(out["owned_globs"]) > 1:
             out["owned_globs"].pop()
         else:
             out["title"] = _short_text(out["title"], 20)
+            if "symptom_pattern" in out:
+                out["symptom_pattern"] = _short_text(str(out["symptom_pattern"]), 20)
             out["falsifying_receipt"] = _short_text(out["falsifying_receipt"], 20)
             out["remediation"] = _short_text(out["remediation"], 20)
+            if "antibody_advice" in out:
+                out["antibody_advice"] = _short_text(str(out["antibody_advice"]), 20)
             break
     if len(_scar_json_line(out)) >= MAX_SCAR_LINE_CHARS:
         raise ValueError(f"Unable to bound scar line below {MAX_SCAR_LINE_CHARS} chars: {out.get('id')}")
@@ -1727,16 +1742,23 @@ def build_scars(
         receipts = list(f.get("receipts") or [])
         first_receipt = receipts[0] if receipts else f"mined:{sig}"
         scar_id = f"scar-{_slugify(sig, 24)}-{_stable_hash8(sig + '|' + mc)}"
+        title_txt = _short_text(str(f.get("title") or sig), 100)
+        remediation_txt = _short_text(str(meta["remediation"]), 160)
         scar = {
             "id": scar_id,
-            "title": _short_text(str(f.get("title") or sig), 100),
+            "scar_id": scar_id,
+            "title": title_txt,
+            "symptom_pattern": title_txt,
             "mast_code": mc,
             "receipt_verified": bool(receipts),
             "falsifying_receipt": _short_text(first_receipt, 160),
             "valid_from": now_iso,
             "valid_to": None,
+            "superseded_by": None,
+            "antibody_state": "active",
             "owned_globs": list(meta["epic_globs"])[:2],
-            "remediation": _short_text(str(meta["remediation"]), 160),
+            "remediation": remediation_txt,
+            "antibody_advice": remediation_txt,
             "frequency": int(f.get("frequency") or 1),
         }
         scars.append(_bounded_scar(scar))
@@ -3693,6 +3715,19 @@ def compile_wave_guards(
     ]
 
 
+def _parse_valid_e_value(raw_e: Any) -> float | None:
+    """Parse a guard/scar e_value strictly. Returns None (fail-closed) when invalid."""
+    if raw_e is None or isinstance(raw_e, bool):
+        return None
+    try:
+        val = float(raw_e)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return val
+
+
 def run_wave_guards(
     wave_data: dict[str, Any] | list[dict[str, Any]],
     *,
@@ -3724,15 +3759,12 @@ def run_wave_guards(
     for g in eff_guards:
         if not isinstance(g, dict):
             continue
-        raw_e = g.get("e_value", 1.0)
-        try:
-            e_val = float(raw_e) if raw_e is not None and not isinstance(raw_e, bool) else 1.0
-        except (TypeError, ValueError):
-            e_val = 1.0
+        e_val = _parse_valid_e_value(g.get("e_value"))
 
         is_quarantined = (
             bool(g.get("quarantined"))
             or str(g.get("status") or "").strip().lower() == "quarantined"
+            or e_val is None
             or e_val >= 20.0
         )
         if is_quarantined:
@@ -3899,15 +3931,12 @@ def run_prepush_guards(
     for g in eff_guards:
         if not isinstance(g, dict):
             continue
-        raw_e = g.get("e_value", 1.0)
-        try:
-            e_val = float(raw_e) if raw_e is not None and not isinstance(raw_e, bool) else 1.0
-        except (TypeError, ValueError):
-            e_val = 1.0
+        e_val = _parse_valid_e_value(g.get("e_value"))
 
         is_quarantined = (
             bool(g.get("quarantined"))
             or str(g.get("status") or "").strip().lower() == "quarantined"
+            or e_val is None
             or e_val >= 20.0
         )
         if is_quarantined:
@@ -4097,10 +4126,19 @@ def get_compiled_guards_vitals(
     expired_count = 0
 
     for g in built_in:
-        exp_dt = _parse_iso_utc(g.get("expires_utc"))
-        if bool(g.get("quarantined")) or str(g.get("status") or "").lower() == "quarantined":
+        exp_dt = _parse_iso_utc(g.get("expires_utc") or g.get("valid_to"))
+        e_val = _parse_valid_e_value(g.get("e_value"))
+        st_v1 = str(g.get("status") or "").strip().lower()
+        st_v2 = str(g.get("antibody_state") or "").strip().lower()
+        if (
+            bool(g.get("quarantined"))
+            or st_v1 == "quarantined"
+            or st_v2 == "quarantined"
+            or e_val is None
+            or e_val >= 20.0
+        ):
             quarantined_count += 1
-        elif exp_dt is not None and exp_dt < now_dt:
+        elif bool(g.get("superseded_by")) or (exp_dt is not None and exp_dt < now_dt):
             expired_count += 1
         else:
             active_count += 1
@@ -4110,16 +4148,22 @@ def get_compiled_guards_vitals(
         try:
             scars = graveyard_graph._materialize_graveyard_scars(gy_path)
             for scar in scars:
-                st = str(scar.get("status") or "active").strip().lower()
-                raw_e = scar.get("e_value", 1.0)
-                try:
-                    e_val = float(raw_e) if raw_e is not None and not isinstance(raw_e, bool) else 1.0
-                except (TypeError, ValueError):
-                    e_val = 1.0
-                exp_dt = _parse_iso_utc(scar.get("expires_utc"))
-                if bool(scar.get("quarantined")) or st == "quarantined" or e_val >= 20.0:
+                st_v1 = str(scar.get("status") or "").strip().lower()
+                st_v2 = str(scar.get("antibody_state") or "").strip().lower()
+                st = st_v2 or st_v1 or "active"
+                e_val = _parse_valid_e_value(scar.get("e_value"))
+                exp_dt = _parse_iso_utc(scar.get("expires_utc") or scar.get("valid_to"))
+                superseded = bool(scar.get("superseded_by"))
+                _ = scar.get("trigger_matcher")  # v2.0 compatible optional field
+                if (
+                    bool(scar.get("quarantined"))
+                    or st == "quarantined"
+                    or st_v1 == "quarantined"
+                    or e_val is None
+                    or e_val >= 20.0
+                ):
                     quarantined_count += 1
-                elif exp_dt is not None and exp_dt < now_dt:
+                elif superseded or (exp_dt is not None and exp_dt < now_dt):
                     expired_count += 1
                 elif st == "active":
                     active_count += 1

@@ -208,3 +208,154 @@ def test_launch_command_uses_valid_sniper_cli_flags() -> None:
     assert "--sniper-file " in cmd
     assert "--note " not in cmd
 
+
+def _load_triage_module():
+    spec = importlib.util.spec_from_file_location("ci_failure_triage_ext", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_parse_pytest_failures_extracts_nodeids_summaries_and_hints() -> None:
+    """parse_pytest_failures extracts FAILED nodeids, summaries, E hints, and repro commands."""
+    mod = _load_triage_module()
+    log_text = (
+        "=================================== FAILURES ===================================\n"
+        "__________________________________ test_alpha __________________________________\n"
+        "    def test_alpha():\n"
+        ">       assert 1 == 2\n"
+        "E       AssertionError: assert 1 == 2\n"
+        "E       assert 1 == 2\n"
+        "tests/test_alpha.py:12: AssertionError\n"
+        "=========================== short test summary info ============================\n"
+        "FAILED tests/test_alpha.py::test_alpha - AssertionError: assert 1 == 2\n"
+        "FAILED tests/test_beta.py::TestSuite::test_two - ValueError: bad input\n"
+    )
+    parsed = mod.parse_pytest_failures(log_text)
+    assert parsed["failure_count"] == 2
+    assert parsed["nodeids"] == [
+        "tests/test_alpha.py::test_alpha",
+        "tests/test_beta.py::TestSuite::test_two",
+    ]
+    first = parsed["failures"][0]
+    assert first["nodeid"] == "tests/test_alpha.py::test_alpha"
+    assert "assert 1 == 2" in first["summary"]
+    assert any("AssertionError" in h for h in first["hints"])
+    assert first["repro_command"] == "pytest tests/test_alpha.py::test_alpha -q"
+
+
+def test_cli_ingest_graveyard_creates_jsonl_and_index(tmp_path: Path) -> None:
+    """--stdin --ingest-graveyard --repo-root creates graveyard.jsonl and compiled index."""
+    log_text = (
+        "FAILED tests/test_sample.py::test_boom - AssertionError: assert 1 == 2\n"
+        '  File "tests/test_sample.py", line 42, in test_boom\n'
+    )
+    proc = _run_cli(
+        "--stdin",
+        "--format",
+        "json",
+        "--ingest-graveyard",
+        "--repo-root",
+        str(tmp_path),
+        stdin_text=log_text,
+    )
+    assert proc.returncode == 0, f"Unexpected exit {proc.returncode}: stderr={proc.stderr!r}"
+    payload = json.loads(proc.stdout)
+    ing = payload["ingestion"]
+    assert ing["scar_id"].startswith("scar-")
+    assert ing["fingerprint"].startswith("sha256:") and len(ing["fingerprint"]) == 71
+    assert ing["falsifying_receipt"].startswith("sha256:") and len(ing["falsifying_receipt"]) == 71
+    assert ing["hit_count"] == 1
+    assert ing["antibody_state"] == "active"
+    assert ing["index_compiled"] is True
+    assert ing["nodeids"] == ["tests/test_sample.py::test_boom"]
+    assert ing["failure_count"] == 1
+
+    gy_path = tmp_path / ".ops" / "graveyard.jsonl"
+    idx_path = tmp_path / ".ops" / "graveyard_scars_index.json"
+    assert gy_path.is_file()
+    assert idx_path.is_file()
+
+    records = [json.loads(line) for line in gy_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(records) == 1
+    assert records[0]["schema_version"] == "2.0"
+    assert records[0]["fingerprint"] == ing["fingerprint"]
+    assert records[0]["falsifying_receipt"] == ing["falsifying_receipt"]
+
+    idx = json.loads(idx_path.read_text(encoding="utf-8"))
+    assert idx["schema_version"] == "2.0"
+    assert idx["active_count"] == 1
+    assert idx["max_active_cap"] == 200
+    assert "run_command" in idx["by_tool"]
+    assert ing["scar_id"] in idx["by_tool"]["run_command"]
+
+
+def test_cli_ingest_graveyard_dedups_and_promotes_on_repeat(tmp_path: Path) -> None:
+    """Running twice with the same failure deduplicates scar_id, increments hit_count to 2, and activates."""
+    log_text = "scripts/foo.py:12:1: F401 'os' imported but unused\n"
+    first_proc = _run_cli(
+        "--stdin",
+        "--format",
+        "json",
+        "--ingest-graveyard",
+        "--repo-root",
+        str(tmp_path),
+        stdin_text=log_text,
+    )
+    assert first_proc.returncode == 0, f"stderr={first_proc.stderr!r}"
+    first_ing = json.loads(first_proc.stdout)["ingestion"]
+    assert first_ing["hit_count"] == 1
+    assert first_ing["antibody_state"] == "candidate"
+
+    second_proc = _run_cli(
+        "--stdin",
+        "--format",
+        "json",
+        "--ingest-graveyard",
+        "--repo-root",
+        str(tmp_path),
+        stdin_text=log_text,
+    )
+    assert second_proc.returncode == 0, f"stderr={second_proc.stderr!r}"
+    second_ing = json.loads(second_proc.stdout)["ingestion"]
+    assert second_ing["scar_id"] == first_ing["scar_id"]
+    assert second_ing["fingerprint"] == first_ing["fingerprint"]
+    assert second_ing["falsifying_receipt"] == first_ing["falsifying_receipt"]
+    assert second_ing["hit_count"] == 2
+    assert second_ing["antibody_state"] == "active"
+
+    gy_path = tmp_path / ".ops" / "graveyard.jsonl"
+    records = [json.loads(line) for line in gy_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(records) == 2
+    assert records[1]["event"] == "hit"
+    assert records[1]["hit_count"] == 2
+    assert records[1]["antibody_state"] == "active"
+
+    idx = json.loads((tmp_path / ".ops" / "graveyard_scars_index.json").read_text(encoding="utf-8"))
+    assert idx["active_count"] == 1
+    assert idx["scars"][0]["scar_id"] == first_ing["scar_id"]
+    assert idx["scars"][0]["hit_count"] == 2
+
+
+def test_fingerprint_and_receipt_determinism() -> None:
+    """compute_fingerprint normalizes line numbers/hex tokens and produces deterministic sha256 hashes."""
+    mod = _load_triage_module()
+    fp1 = mod.compute_fingerprint(
+        'File "scripts/a.py", line 12 at 0xdeadbeef id 123456',
+        file_globs=["scripts/a.py"],
+        tools=["run_command"],
+        symbols=["ValueError"],
+    )
+    fp2 = mod.compute_fingerprint(
+        'File "scripts/a.py", line 99 at 0xcafebabe id 987654',
+        file_globs=["scripts/a.py"],
+        tools=["run_command"],
+        symbols=["ValueError"],
+    )
+    assert fp1.startswith("sha256:") and len(fp1) == 71
+    assert fp1 == fp2
+    receipt = mod.compute_falsifying_receipt("AssertionError:  boom\n")
+    assert receipt.startswith("sha256:") and len(receipt) == 71
+    assert receipt == mod.compute_falsifying_receipt("AssertionError: boom")
+

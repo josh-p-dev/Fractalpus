@@ -35,6 +35,10 @@ from .runtime import (
     SmartScriptExecutionReceipt,
     SmartScriptRuntime,
     SmartScriptStore,
+    get_skill_status,
+    retire_skill,
+    shadow_verify_skill,
+    update_capability_index,
 )
 
 __all__ = [
@@ -62,6 +66,10 @@ __all__ = [
     "SmartScriptStore",
     "SmartScriptExecutionReceipt",
     "SmartScriptRuntime",
+    "update_capability_index",
+    "shadow_verify_skill",
+    "retire_skill",
+    "get_skill_status",
     # healer
     "StepFailureContext",
     "RepairProposal",
@@ -98,5 +106,23 @@ try:
             "run_fleet_script",
         ]
     )
+except ImportError:
+    pass
+
+try:
+    from . import miner as _miner  # noqa: F401
+    for _sym in getattr(_miner, "__all__", ()):
+        if _sym not in globals():
+            globals()[_sym] = getattr(_miner, _sym)
+            __all__.append(_sym)
+except ImportError:
+    pass
+
+try:
+    from . import graduation as _graduation  # noqa: F401
+    for _sym in getattr(_graduation, "__all__", ()):
+        if _sym not in globals():
+            globals()[_sym] = getattr(_graduation, _sym)
+            __all__.append(_sym)
 except ImportError:
     pass

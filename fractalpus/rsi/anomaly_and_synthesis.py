@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -88,10 +89,7 @@ class AdaptiveAnomalyDetector:
         self._cooldowns: dict[str, float] = {}
 
     def _mode_at(self, now: float) -> str:
-        if (
-            self._sample_count >= self.warmup_min_samples
-            or (now - self._started_at) >= self.warmup_min_seconds
-        ):
+        if self._sample_count >= self.warmup_min_samples:
             return "adaptive"
         return "fallback"
 
@@ -140,6 +138,9 @@ class AdaptiveAnomalyDetector:
         if now < self._cooldowns.get(event_type, float("-inf")):
             return None
 
+        if self._sample_count < self.warmup_min_samples:
+            return None
+
         active_mode = self._mode_at(now)
         if active_mode == "fallback":
             score = float(count)
@@ -153,12 +154,10 @@ class AdaptiveAnomalyDetector:
             )
         else:
             samples = list(self._baseline.get(event_type, ()))
-            if samples:
-                mean = statistics.fmean(samples)
-                raw_std = statistics.pstdev(samples) if len(samples) >= 2 else 0.0
-            else:
-                mean = 0.0
-                raw_std = 0.0
+            if not samples:
+                return None
+            mean = statistics.fmean(samples)
+            raw_std = statistics.pstdev(samples) if len(samples) >= 2 else 0.0
             std = max(raw_std, 1.0)
             z = (count - mean) / std
             score = z
@@ -189,6 +188,7 @@ class AdaptiveAnomalyDetector:
         return {
             "mode": self._mode_at(now),
             "sample_count": self._sample_count,
+            "warmup_complete": self._sample_count >= self.warmup_min_samples,
             "elapsed_s": now - self._started_at,
             "warmup_min_samples": self.warmup_min_samples,
             "warmup_min_seconds": self.warmup_min_seconds,
@@ -222,9 +222,15 @@ def _is_symlink_or_junction(path: Path) -> bool:
 class ProposalSynthesizer:
     """Writes strictly advisory RSI proposal JSON files inside .ops/rsi_proposals/."""
 
-    def __init__(self, repo_root: str | Path) -> None:
+    def __init__(
+        self,
+        repo_root: str | Path,
+        *,
+        ttl_seconds: float = 86400.0,
+    ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.proposals_dir = self.repo_root / ".ops" / "rsi_proposals"
+        self.ttl_seconds = float(ttl_seconds)
 
     def _resolve_and_verify_proposals_dir(self, *, create: bool) -> Path:
         ops_dir = self.repo_root / ".ops"
@@ -256,29 +262,87 @@ class ProposalSynthesizer:
             )
         return proposals_root
 
+    def _find_active_dedup(
+        self,
+        proposals_root: Path,
+        dedup_key: str,
+        now: float,
+    ) -> Path | None:
+        if not proposals_root.exists():
+            return None
+        for entry in proposals_root.iterdir():
+            if entry.name.startswith(".") or not entry.name.endswith(".json"):
+                continue
+            if _is_symlink_or_junction(entry):
+                continue
+            try:
+                resolved = entry.resolve()
+                if resolved.parent != proposals_root or not resolved.is_relative_to(
+                    proposals_root
+                ):
+                    continue
+                if not resolved.is_file():
+                    continue
+                data = json.loads(resolved.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                if data.get("dedup_key") != dedup_key:
+                    continue
+                expires_at = data.get("expires_at")
+                if expires_at is None or float(expires_at) > now:
+                    return resolved
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+        return None
+
     def synthesize(
         self,
         symbol: str,
         anomaly: AnomalyEvent | dict[str, Any],
         *,
         recommendation: str = "",
+        ttl_seconds: float | None = None,
+        dedup_key: str | None = None,
     ) -> Path:
         validate_identifier(symbol)
 
         proposals_root = self._resolve_and_verify_proposals_dir(create=True)
-        filename = f"{symbol}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.json"
+        now = time.time()
+        effective_ttl = float(self.ttl_seconds if ttl_seconds is None else ttl_seconds)
+        anomaly_data = anomaly.to_dict() if isinstance(anomaly, AnomalyEvent) else dict(anomaly)
+
+        if dedup_key is None:
+            raw_key = "|".join(
+                (
+                    symbol,
+                    str(anomaly_data.get("event_type", "")),
+                    str(anomaly_data.get("baseline_mode", "")),
+                    str(recommendation),
+                )
+            )
+            effective_dedup_key = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        else:
+            effective_dedup_key = str(dedup_key)
+
+        existing = self._find_active_dedup(proposals_root, effective_dedup_key, now)
+        if existing is not None:
+            return existing
+
+        filename = f"{symbol}_{int(now * 1000)}_{uuid.uuid4().hex[:8]}.json"
         target_path = (proposals_root / filename).resolve()
         if target_path.parent != proposals_root or not target_path.is_relative_to(
             proposals_root
         ):
             raise ValueError(f"Refusing to write proposal outside {proposals_root}")
 
-        anomaly_data = anomaly.to_dict() if isinstance(anomaly, AnomalyEvent) else dict(anomaly)
         payload: dict[str, Any] = {
             "advisory_only": True,
             "auto_commit": False,
             "symbol": symbol,
-            "created_at": time.time(),
+            "created_at": now,
+            "ttl_seconds": effective_ttl,
+            "expires_at": now + effective_ttl,
+            "dedup_key": effective_dedup_key,
             "anomaly": anomaly_data,
             "recommendation": str(recommendation),
         }
@@ -306,7 +370,7 @@ class ProposalSynthesizer:
 
         return target_path
 
-    def list_proposals(self) -> list[dict[str, Any]]:
+    def list_proposals(self, *, include_expired: bool = False) -> list[dict[str, Any]]:
         ops_dir = self.repo_root / ".ops"
         if (
             not self.proposals_dir.exists()
@@ -319,6 +383,7 @@ class ProposalSynthesizer:
         if not proposals_root.exists():
             return []
 
+        now = time.time()
         items: list[tuple[float, dict[str, Any]]] = []
         for entry in proposals_root.iterdir():
             if entry.name.startswith(".") or not entry.name.endswith(".json"):
@@ -336,6 +401,10 @@ class ProposalSynthesizer:
                 data = json.loads(resolved.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     continue
+                if not include_expired:
+                    expires_at = data.get("expires_at")
+                    if expires_at is not None and float(expires_at) <= now:
+                        continue
                 sort_key = float(data.get("created_at", resolved.stat().st_mtime))
                 items.append((sort_key, data))
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
@@ -343,3 +412,42 @@ class ProposalSynthesizer:
 
         items.sort(key=lambda pair: pair[0], reverse=True)
         return [data for _, data in items]
+
+    def prune_expired(self, *, now: float | None = None) -> int:
+        ops_dir = self.repo_root / ".ops"
+        if (
+            not self.proposals_dir.exists()
+            and not _is_symlink_or_junction(self.proposals_dir)
+            and not _is_symlink_or_junction(ops_dir)
+        ):
+            return 0
+
+        proposals_root = self._resolve_and_verify_proposals_dir(create=False)
+        if not proposals_root.exists():
+            return 0
+
+        cutoff = time.time() if now is None else float(now)
+        removed = 0
+        for entry in list(proposals_root.iterdir()):
+            if entry.name.startswith(".") or not entry.name.endswith(".json"):
+                continue
+            if _is_symlink_or_junction(entry):
+                continue
+            try:
+                resolved = entry.resolve()
+                if resolved.parent != proposals_root or not resolved.is_relative_to(
+                    proposals_root
+                ):
+                    continue
+                if not resolved.is_file():
+                    continue
+                data = json.loads(resolved.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                expires_at = data.get("expires_at")
+                if expires_at is not None and float(expires_at) <= cutoff:
+                    resolved.unlink()
+                    removed += 1
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+        return removed

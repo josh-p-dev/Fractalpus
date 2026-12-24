@@ -35,10 +35,6 @@ from fractalpus.blackboard_g1 import (
     CausalScar,
     StigmergicBlackboard,
 )
-from fractalpus.closed_loop_org_benchmark import (
-    run_closed_loop_org_benchmark,
-    run_fault_injection_suite,
-)
 from fractalpus.cognitive_profiler import (
     BindingClassification,
     CognitiveProfiler,
@@ -1852,64 +1848,160 @@ def _run_stage_cul_pool(ops_dir: Path, live_mode: bool) -> EngineStageReceipt:
     )
 
 
-def _run_stage_closed_loop_org_benchmark(
+def _run_stage_rsi_empirical_checks(
     repo_path: Path,
     ops_path: Path,
     live_mode: bool,
 ) -> EngineStageReceipt:
     t0 = time.perf_counter()
-    bench_report = run_closed_loop_org_benchmark(
-        repo_root=repo_path,
-        ops_dir=ops_path,
-        waves=3,
-        budget_cap_usd=10.0,
-        live_mode=live_mode,
-    )
-    fault_report = run_fault_injection_suite()
+
+    # 1. TelemetryMiner check (never fabricates records; reports parse_errors).
+    miner_ok = False
+    parse_errors = 0
+    records_mined = 0
+    miner_error: str | None = None
+    try:
+        from fractalpus.rsi.telemetry_miner import TelemetryMiner
+
+        miner = TelemetryMiner(repo_root=repo_path)
+        run_dirs = [ops_path] if ops_path.is_dir() else []
+        bundle = miner.mine_run_dirs(run_dirs)
+        miner_ok = True
+        parse_errors = int(getattr(bundle, "parse_errors", 0))
+        records_mined = len(bundle.records)
+    except Exception as exc:
+        miner_error = f"{exc.__class__.__name__}: {exc}"
+
+    # 2. AdaptiveAnomalyDetector warmup fail-closed check.
+    warmup_fail_closed_ok = False
+    detector_error: str | None = None
+    try:
+        from fractalpus.rsi.anomaly_and_synthesis import AdaptiveAnomalyDetector
+
+        detector = AdaptiveAnomalyDetector(warmup_min_samples=5, min_count_floor=1)
+        warmup_events = [
+            detector.observe("dogfood_warmup_probe", timestamp=1000.0 + i)
+            for i in range(4)
+        ]
+        warmup_fail_closed_ok = all(ev is None for ev in warmup_events)
+    except Exception as exc:
+        detector_error = f"{exc.__class__.__name__}: {exc}"
+
+    # 3. PolicyMutator AST validation + empirical DR-OPE fail-closed check.
+    ast_validation_ok = False
+    baseline_ast_ok = False
+    forbidden_import_rejected = False
+    dr_ope_fail_closed_ok = False
+    policy_error: str | None = None
+    try:
+        from fractalpus.rsi.policy_mutator import (
+            PolicyMutator,
+            PolicySurface,
+            replay_policy_on_trace,
+            validate_policy_ast,
+        )
+
+        mutator = PolicyMutator()
+        baselines = mutator.default_baselines()
+        watch_prog = baselines[PolicySurface.WATCH_BACKOFF]
+        baseline_ast_ok, _, _ = validate_policy_ast(
+            watch_prog.source_code,
+            watch_prog.function_name,
+        )
+        bad_ast_ok, _, _ = validate_policy_ast(
+            "import os\ndef watch_backoff_seconds(s, r, c):\n    return 1.0\n",
+            "watch_backoff_seconds",
+        )
+        forbidden_import_rejected = not bad_ast_ok
+        ast_validation_ok = bool(baseline_ast_ok and forbidden_import_rejected)
+
+        replay_res = replay_policy_on_trace(
+            watch_prog,
+            {"stall_seconds": 30.0, "retry_count": 1, "compactions": 0},
+        )
+        dr_ope_fail_closed_ok = getattr(replay_res, "empirical_available", None) is False
+    except Exception as exc:
+        policy_error = f"{exc.__class__.__name__}: {exc}"
+
+    # 4. immutable_rails negative control (honestly report unchecked if unavailable).
+    immutable_rails_checked = False
+    immutable_rails_blocked_ok = False
+    try:
+        from fractalpus.rsi import immutable_rails
+
+        immutable_rails_checked = True
+        try:
+            immutable_rails.check_path_immutable("hooks/guard_universal_safety.py")
+        except immutable_rails.ImmutableRailViolation:
+            immutable_rails_blocked_ok = True
+    except ImportError:
+        immutable_rails_checked = False
+        immutable_rails_blocked_ok = False
+
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-    def _get(obj: Any, key: str, default: Any = None) -> Any:
-        if isinstance(obj, Mapping):
-            return obj.get(key, default)
-        return getattr(obj, key, default)
-
-    bench_ok = bool(
-        _get(bench_report, "overall_status", None) in ("PASSED", "ok")
-        and _get(bench_report, "unit_verified", False)
+    ok = bool(
+        miner_ok
+        and warmup_fail_closed_ok
+        and ast_validation_ok
+        and dr_ope_fail_closed_ok
+        and (not immutable_rails_checked or immutable_rails_blocked_ok)
     )
-    fault_ok = bool(_get(fault_report, "all_rejected", False))
-    ok = bench_ok and fault_ok
+    has_live_telemetry = bool(
+        live_mode
+        and (
+            (ops_path / COGNITIVE_TRACE_FILENAME).is_file()
+            or records_mined > 0
+        )
+    )
     evidence_class: EvidenceClass = (
-        "live_local_os_or_fs" if live_mode else "synthetic_smoke"
+        "live_local_os_or_fs" if has_live_telemetry else "synthetic_smoke"
     )
-    live_verified = bool(ok and live_mode)
+    live_verified = bool(ok and evidence_class == "live_local_os_or_fs")
 
+    errors = [e for e in (miner_error, detector_error, policy_error) if e]
     return EngineStageReceipt(
-        engine_id="closed_loop_org_benchmark",
-        stage_name="Closed-Loop Org Benchmark & Fault Injection",
+        engine_id="rsi_empirical_checks",
+        stage_name="RSI Empirical Fail-Closed Checks",
         status="ok" if ok else "degraded",
         unit_verified=ok,
         live_verified=live_verified,
         latency_ms=elapsed_ms,
         metrics={
-            "waves": 3,
-            "budget_cap_usd": 10.0,
-            "benchmark_ok": bench_ok,
-            "fault_injection_ok": fault_ok,
+            "miner_ok": miner_ok,
+            "parse_errors": parse_errors,
+            "records_mined": records_mined,
+            "warmup_fail_closed_ok": warmup_fail_closed_ok,
+            "baseline_ast_ok": baseline_ast_ok,
+            "forbidden_import_rejected": forbidden_import_rejected,
+            "ast_validation_ok": ast_validation_ok,
+            "dr_ope_fail_closed_ok": dr_ope_fail_closed_ok,
+            "immutable_rails_checked": immutable_rails_checked,
+            "immutable_rails_blocked_ok": immutable_rails_blocked_ok,
         },
         measured_benefit={
-            "benchmark_ok": int(bench_ok),
-            "fault_injection_ok": int(fault_ok),
+            "miner_ok": int(miner_ok),
+            "parse_errors": parse_errors,
+            "records_mined": records_mined,
+            "warmup_fail_closed_ok": int(warmup_fail_closed_ok),
+            "ast_validation_ok": int(ast_validation_ok),
+            "dr_ope_fail_closed_ok": int(dr_ope_fail_closed_ok),
+            "immutable_rails_checked": int(immutable_rails_checked),
+            "immutable_rails_blocked_ok": int(immutable_rails_blocked_ok),
         },
         modeled_benefit={
-            "is_modeled": True,
-            "assumptions": "Closed-loop org benchmark and fault-injection suite.",
+            "is_modeled": False,
+            "assumptions": "Direct empirical RSI fail-closed checks; zero modeled uplift.",
             "estimated_tokens_saved": 0,
         },
+        error="; ".join(errors) if errors else None,
         evidence_class=evidence_class,
         synthetic_smoke_ok=ok,
         provenance_summary=(
-            f"live_mode={live_mode}; benchmark_ok={bench_ok}; fault_injection_ok={fault_ok}."
+            f"live_mode={live_mode}; records_mined={records_mined}; parse_errors={parse_errors}; "
+            f"warmup_fail_closed_ok={warmup_fail_closed_ok}; ast_validation_ok={ast_validation_ok}; "
+            f"dr_ope_fail_closed_ok={dr_ope_fail_closed_ok}; "
+            f"immutable_rails_checked={immutable_rails_checked}; "
+            f"immutable_rails_blocked_ok={immutable_rails_blocked_ok}."
         ),
     )
 
@@ -1990,18 +2082,18 @@ def run_self_host_dogfood_cycle(
     for stage in stages:
         validate_stage_honesty(stage)
 
-    closed_loop_stage = _run_stage_safely(
-        "closed_loop_org_benchmark",
-        "Closed-Loop Org Benchmark & Fault Injection",
-        lambda: _run_stage_closed_loop_org_benchmark(repo_path, ops_path, live_mode),
+    rsi_empirical_stage = _run_stage_safely(
+        "rsi_empirical_checks",
+        "RSI Empirical Fail-Closed Checks",
+        lambda: _run_stage_rsi_empirical_checks(repo_path, ops_path, live_mode),
     )
-    validate_stage_honesty(closed_loop_stage)
-    closed_loop_summary = {
-        "status": closed_loop_stage.status,
-        "unit_verified": closed_loop_stage.unit_verified,
-        "live_verified": closed_loop_stage.live_verified,
-        "evidence_class": closed_loop_stage.evidence_class,
-        "metrics": closed_loop_stage.metrics,
+    validate_stage_honesty(rsi_empirical_stage)
+    rsi_empirical_summary = {
+        "status": rsi_empirical_stage.status,
+        "unit_verified": rsi_empirical_stage.unit_verified,
+        "live_verified": rsi_empirical_stage.live_verified,
+        "evidence_class": rsi_empirical_stage.evidence_class,
+        "metrics": rsi_empirical_stage.metrics,
     }
 
     statuses = {s.status for s in stages}
@@ -2019,7 +2111,7 @@ def run_self_host_dogfood_cycle(
         "stages_ok": sum(1 for s in stages if s.status == "ok"),
         "stages_total": len(stages),
         "by_stage": {s.engine_id: s.measured_benefit for s in stages},
-        "closed_loop_org_benchmark": closed_loop_summary,
+        "rsi_empirical_checks": rsi_empirical_summary,
     }
     modeled_benefit = {
         "is_modeled": True,
@@ -2036,7 +2128,7 @@ def run_self_host_dogfood_cycle(
         "live_verified": live_verified,
         "synthetic_smoke_ok": all(s.synthetic_smoke_ok for s in stages),
         "evidence_classes": {s.engine_id: s.evidence_class for s in stages},
-        "closed_loop_org_benchmark": closed_loop_summary,
+        "rsi_empirical_checks": rsi_empirical_summary,
         "merged": False,
         "notes": (
             "Synthetic, mock, and degraded stages never report live_verified=True. "

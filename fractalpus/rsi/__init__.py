@@ -1,29 +1,85 @@
+"""Fractalpus RSI package with lazy PEP 562 exports."""
+
 from __future__ import annotations
 
-from .anomaly_and_synthesis import (
-    IDENTIFIER_RE,
-    AdaptiveAnomalyDetector,
-    AnomalyEvent,
-    ProposalSynthesizer,
-    validate_identifier,
-)
-from .telemetry_miner import (
-    FrictionBottleneck,
-    MASTTag,
-    SanitizedTraceRecord,
-    TelemetryMiner,
-    TraceBundle,
+import importlib
+from typing import Any
+
+_SUBMODULES: tuple[str, ...] = (
+    "_io",
+    "events",
+    "immutable_rails",
+    "lineage",
+    "consult",
+    "harvest",
+    "retire",
+    "adapter",
+    "cli",
 )
 
-__all__ = [
-    "IDENTIFIER_RE",
-    "validate_identifier",
-    "AnomalyEvent",
-    "AdaptiveAnomalyDetector",
-    "ProposalSynthesizer",
-    "MASTTag",
-    "SanitizedTraceRecord",
-    "FrictionBottleneck",
-    "TraceBundle",
-    "TelemetryMiner",
-]
+_SYMBOL_MAP: dict[str, tuple[str, str]] = {
+    # Existing anomaly_and_synthesis exports
+    "IDENTIFIER_RE": (".anomaly_and_synthesis", "IDENTIFIER_RE"),
+    "validate_identifier": (".anomaly_and_synthesis", "validate_identifier"),
+    "AnomalyEvent": (".anomaly_and_synthesis", "AnomalyEvent"),
+    "AdaptiveAnomalyDetector": (".anomaly_and_synthesis", "AdaptiveAnomalyDetector"),
+    "ProposalSynthesizer": (".anomaly_and_synthesis", "ProposalSynthesizer"),
+    # Existing telemetry_miner exports
+    "MASTTag": (".telemetry_miner", "MASTTag"),
+    "SanitizedTraceRecord": (".telemetry_miner", "SanitizedTraceRecord"),
+    "FrictionBottleneck": (".telemetry_miner", "FrictionBottleneck"),
+    "TraceBundle": (".telemetry_miner", "TraceBundle"),
+    "TelemetryMiner": (".telemetry_miner", "TelemetryMiner"),
+    # events
+    "EVENTS_SCHEMA_VERSION": (".events", "EVENTS_SCHEMA_VERSION"),
+    "default_events_path": (".events", "default_events_path"),
+    "make_event": (".events", "make_event"),
+    "emit_event": (".events", "emit_event"),
+    "read_events": (".events", "read_events"),
+    # immutable_rails
+    "IMMUTABLE_RAIL_EXIT_CODE": (".immutable_rails", "IMMUTABLE_RAIL_EXIT_CODE"),
+    "ImmutableRailViolation": (".immutable_rails", "ImmutableRailViolation"),
+    "check_path_immutable": (".immutable_rails", "check_path_immutable"),
+    "check_config_mutation": (".immutable_rails", "check_config_mutation"),
+    "check_diff_immutable": (".immutable_rails", "check_diff_immutable"),
+    "assert_mutation_allowed": (".immutable_rails", "assert_mutation_allowed"),
+    "build_sha256_manifest": (".immutable_rails", "build_sha256_manifest"),
+    "verify_sha256_manifest": (".immutable_rails", "verify_sha256_manifest"),
+    # lineage
+    "LINEAGE_SCHEMA_VERSION": (".lineage", "LINEAGE_SCHEMA_VERSION"),
+    "EvoTraceRejector": (".lineage", "EvoTraceRejector"),
+    "record_lineage_entry": (".lineage", "record_lineage_entry"),
+    "read_lineage": (".lineage", "read_lineage"),
+    "MapElitesArchive3D": (".lineage", "MapElitesArchive3D"),
+    # consult
+    "consult_context": (".consult", "consult_context"),
+    "enrich_launch_brief": (".consult", "enrich_launch_brief"),
+    # harvest
+    "harvest_wave": (".harvest", "harvest_wave"),
+    # retire
+    "audit_retirements": (".retire", "audit_retirements"),
+    # adapter
+    "on_launch_brief": (".adapter", "on_launch_brief"),
+    "on_retire_closeout": (".adapter", "on_retire_closeout"),
+}
+
+__all__ = [*_SUBMODULES, *_SYMBOL_MAP.keys()]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _SUBMODULES:
+        module = importlib.import_module(f".{name}", __name__)
+        globals()[name] = module
+        return module
+    spec = _SYMBOL_MAP.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        module = importlib.import_module(mod_name, __name__)
+        value = getattr(module, attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(__all__))

@@ -269,7 +269,7 @@ def prune_registry_rules_mdl(
     ]
     decisions = ef.loo_mdl_prune(full_loss=full_loss, rules=eval_objs, lambda_tokens=lambda_tokens)
     lessons = registry.get("lessons", {})
-    history = registry.setdefault("history", [])
+    history = registry.setdefault("verdict_history", [])
     quarantined_any = False
     out_decisions: list[dict[str, Any]] = []
     for decision in decisions:
@@ -299,8 +299,14 @@ def prune_registry_rules_mdl(
                     "lesson_id": decision.rule_id,
                     "action": "quarantine",
                     "reason": "loo_mdl_prune",
+                    "verdict": "quarantine",
+                    "evidence_class": "loo_mdl_prune",
+                    "accepted": True,
+                    "rejected_reason": None,
+                    "resulting_status": "quarantined",
                     "policy_revision": new_rev,
                     "verdict_epoch": new_epoch,
+                    "decision_timestamp_utc": utc_now_iso(),
                     "marginal_delta": decision.marginal_delta,
                 }
             )
@@ -740,6 +746,24 @@ def ingest_verdict_receipt(
     }
 
 
+def _parse_utc_timestamp(ts: Any) -> _dt.datetime | None:
+    """Parse an ISO-8601 UTC timestamp string into a timezone-aware datetime."""
+    if not isinstance(ts, str):
+        return None
+    raw = ts.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = _dt.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=_dt.timezone.utc)
+    return parsed.astimezone(_dt.timezone.utc)
+
+
 def resolve_context_manifest(
     registry: dict[str, Any],
     domain: str,
@@ -747,11 +771,13 @@ def resolve_context_manifest(
     worker_generation: str,
     eval_only_arm: bool = False,
     out_path: str | os.PathLike[str] | None = None,
+    now_utc: str | None = None,
 ) -> dict[str, Any]:
     """Resolve matching lessons from *registry* into an auditable context manifest."""
     query_tags = sorted(set(tags))
     match_set = set(query_tags) | {domain}
     lessons = registry.get("lessons", {})
+    now_dt = _parse_utc_timestamp(now_utc) or _dt.datetime.now(_dt.timezone.utc)
 
     injected: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
@@ -763,19 +789,38 @@ def resolve_context_manifest(
             continue
 
         status = entry.get("status")
+        exclusion_reason = entry.get("exclusion_reason")
+        temporal_excluded = False
+
+        superseded_by = entry.get("superseded_by")
+        if superseded_by is not None and str(superseded_by).strip():
+            exclusion_reason = "superseded"
+            temporal_excluded = True
+        else:
+            valid_from_dt = _parse_utc_timestamp(entry.get("valid_from"))
+            valid_to_dt = _parse_utc_timestamp(entry.get("valid_to"))
+            if valid_from_dt is not None and valid_from_dt > now_dt:
+                exclusion_reason = "not_yet_valid"
+                temporal_excluded = True
+            elif valid_to_dt is not None and valid_to_dt < now_dt:
+                exclusion_reason = "expired"
+                temporal_excluded = True
+
         record = {
             "lesson_id": lesson_id,
             "text": entry.get("text", ""),
             "text_sha256": entry.get("text_sha256", ""),
             "status": status,
             "evidence_class": entry.get("evidence_class"),
-            "exclusion_reason": entry.get("exclusion_reason"),
+            "exclusion_reason": exclusion_reason,
             "source_receipt_sha256": entry.get("source_receipt_sha256"),
             "verdict_epoch": entry.get("verdict_epoch"),
             "policy_revision": entry.get("policy_revision"),
         }
 
-        if eval_only_arm:
+        if temporal_excluded:
+            excluded.append(record)
+        elif eval_only_arm:
             if status in ("active_incumbent", "reverted", "candidate_eval_only"):
                 injected.append(record)
             else:

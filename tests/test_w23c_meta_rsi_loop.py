@@ -14,8 +14,8 @@ import pytest
 from fractalpus.anytime_scientist import AnytimeConfig, AnytimeScientist
 from fractalpus.causal_replay import LoggedTrace
 import fractalpus.evolve_engine as evolve_engine
-import fractalpus.meta_rsi_loop as meta_rsi_mod
-from fractalpus.meta_rsi_loop import (
+import fractalpus.rsi.loop as meta_rsi_mod
+from fractalpus.rsi.loop import (
     MetaRSIConfig,
     MetaRSICycleReport,
     MetaRSILoop,

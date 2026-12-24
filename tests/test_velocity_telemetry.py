@@ -152,3 +152,113 @@ def test_cli_formats_output_and_errors(
 
     rc = vt.main([])
     assert rc != 0
+
+
+def test_compute_ewma_and_validation() -> None:
+    assert vt.compute_ewma([]) == 0.0
+    assert vt.compute_ewma([10.0, 20.0, 30.0], span_alpha=0.5) == 22.5
+    with pytest.raises(ValueError):
+        vt.compute_ewma([1.0, 2.0], span_alpha=0.0)
+    with pytest.raises(ValueError):
+        vt.compute_ewma([1.0, 2.0], span_alpha=1.5)
+
+
+def test_telemetry_v1_1_snapshot_and_summary_keys() -> None:
+    records = [
+        {
+            "ci_status": "pass",
+            "merged": True,
+            "ci_duration_s": 100.0,
+            "contention_ratio": 0.1,
+            "coherency_ratio": 0.05,
+            "sojourn_time_s": 50.0,
+        },
+        {
+            "ci_status": "fail",
+            "merged": False,
+            "ci_duration_s": 200.0,
+            "rework": True,
+            "rollback": True,
+            "contention_ratio": 0.3,
+            "coherency_ratio": 0.15,
+            "sojourn_time_s": 120.0,
+        },
+    ]
+    snap = vt.compute_telemetry_v1_1(
+        records,
+        ewma_alpha=0.5,
+        budget_headroom=0.4,
+        risk_tier="R2",
+    )
+    snap_dict = snap.to_dict()
+    for key in (
+        "alpha_hat",
+        "beta_hat",
+        "p90_ci_s",
+        "first_pass_ci",
+        "rework_rate",
+        "rollback_rate",
+        "budget_headroom",
+        "risk_tier",
+        "sojourn_time_s",
+    ):
+        assert key in snap_dict
+    assert snap_dict["alpha_hat"] == 0.2
+    assert snap_dict["beta_hat"] == 0.1
+    assert snap_dict["budget_headroom"] == 0.4
+    assert snap_dict["risk_tier"] == "R2"
+    assert snap_dict["sojourn_time_s"] == 120.0
+
+    summary = vt.summarize_records(records)
+    assert summary["telemetry_version"] == "1.1"
+    for key in (
+        "total_records",
+        "merge_count",
+        "pass_count",
+        "fail_count",
+        "unknown_count",
+        "pass_rate",
+        "fail_rate",
+        "ci_duration_median_s",
+        "ci_duration_p90_s",
+        "gear_shift",
+        "alpha_hat",
+        "beta_hat",
+        "p90_ci_s",
+        "first_pass_ci",
+        "rework_rate",
+        "rollback_rate",
+        "budget_headroom",
+        "risk_tier",
+    ):
+        assert key in summary
+
+
+def test_evaluate_telemetry_and_adapt_end_to_end() -> None:
+    from scripts import gear_shifting as gs
+
+    ctrl = gs.AdaptiveGearController(
+        initial_gear="cruise",
+        dwell_up_tasks=3,
+        cooldown_up_s=0.0,
+    )
+    degraded_records = [
+        {
+            "ci_status": "fail",
+            "merged": False,
+            "ci_duration_s": 220.0,
+            "rework": True,
+            "contention_ratio": 0.2,
+            "coherency_ratio": 0.05,
+        }
+        for _ in range(3)
+    ]
+    out1 = vt.evaluate_telemetry_and_adapt(degraded_records, ctrl, now_s=100.0)
+    assert out1["decision"]["shifted"] is False
+    out2 = vt.evaluate_telemetry_and_adapt(degraded_records, ctrl, now_s=200.0)
+    assert out2["decision"]["shifted"] is False
+    out3 = vt.evaluate_telemetry_and_adapt(degraded_records, ctrl, now_s=300.0)
+    assert out3["decision"]["shifted"] is True
+    assert out3["decision"]["from_gear"] == "cruise"
+    assert out3["decision"]["to_gear"] == "high"
+    assert out3["snapshot"]["schema_version"] == "1.1"

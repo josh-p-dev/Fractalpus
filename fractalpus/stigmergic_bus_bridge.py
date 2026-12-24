@@ -14,6 +14,7 @@ import tempfile
 import time
 from typing import Any, Callable, Literal, Mapping, Sequence
 
+from fractalpus import storage_io
 from fractalpus.budget.ledger import InsufficientBudgetError
 from fractalpus.stigmergy_compiler import (
     CompiledFSMWorkflow,
@@ -54,6 +55,7 @@ class BridgeLaunchResult:
     claim_key: str | None
     pheromone_signal: PheromoneSignal | None
     bandit_state_path: Path
+    fallback_reason: str | None = None
 
 
 def _resolve_bandit_path(ops_dir: Path, bandit_state_path: str | Path | None) -> Path:
@@ -85,7 +87,7 @@ class StigmergicBusBridge:
         ops_dir: str | Path,
         repo_id: str = "fractalpus",
         enabled: bool = True,
-        use_jev: bool = False,
+        use_jev: bool = True,
         telemetry_path: str | Path | None = None,
     ) -> None:
         self.ops_dir = Path(ops_dir)
@@ -105,12 +107,9 @@ class StigmergicBusBridge:
         if self.telemetry_path is None:
             return
         try:
-            self.telemetry_path.parent.mkdir(parents=True, exist_ok=True)
-            line = json.dumps(event, sort_keys=True) + "\n"
-            with self.telemetry_path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
-        except (OSError, TimeoutError):
-            pass
+            storage_io.locked_append_jsonl(self.telemetry_path, event)
+        except (OSError, TimeoutError) as exc:
+            sys.stderr.write(f"[stigmergic_bus_bridge] telemetry write failed: {exc}\n")
 
     def pre_launch_route_and_claim(
         self,
@@ -126,7 +125,11 @@ class StigmergicBusBridge:
         bandit_state_path: str | Path | None = None,
         claim_ttl_s: float = 60.0,
     ) -> BridgeLaunchResult:
-        """Route topology, attempt F-gate zero-token FSM bypass, and claim task."""
+        """Route topology, attempt F-gate zero-token FSM bypass, and claim task.
+
+        When ``use_jev=False``, Jev is disabled deterministically and
+        ``fallback_reason`` is always ``None``.
+        """
         state_path = _resolve_bandit_path(self.ops_dir, bandit_state_path)
         if not self.enabled:
             return BridgeLaunchResult(
@@ -136,16 +139,39 @@ class StigmergicBusBridge:
                 claim_key=None,
                 pheromone_signal=None,
                 bandit_state_path=state_path,
+                fallback_reason=None,
             )
 
         bandit = self._load_bandit_fail_open(state_path)
-        decision = route_topology(task_spec, bandit_state=bandit, use_jev=self.use_jev)
-
         key = task_key or (
             str(task_spec.get("task_id") or task_spec.get("id") or "default_task")
             if isinstance(task_spec, Mapping)
             else "default_task"
         )
+
+        fallback_reason: str | None = None
+        if self.use_jev:
+            try:
+                decision = route_topology(task_spec, bandit_state=bandit, use_jev=True)
+                fallback_reason = decision.fallback_reason
+            except (InsufficientBudgetError, LeakageError):
+                raise
+            except Exception as exc:
+                decision = route_topology(task_spec, bandit_state=bandit, use_jev=False)
+                fallback_reason = f"jev_error:{type(exc).__name__}:{exc}"
+            if fallback_reason is not None:
+                self._append_telemetry(
+                    {
+                        "ts": time.time(),
+                        "event": "jev_fallback",
+                        "repo_id": self.repo_id,
+                        "task_key": key,
+                        "fallback_reason": fallback_reason,
+                    }
+                )
+        else:
+            decision = route_topology(task_spec, bandit_state=bandit, use_jev=False)
+            fallback_reason = None
 
         pheromone_signal: PheromoneSignal | None = None
         try:
@@ -193,6 +219,7 @@ class StigmergicBusBridge:
             claim_key=claim_key,
             pheromone_signal=pheromone_signal,
             bandit_state_path=state_path,
+            fallback_reason=fallback_reason,
         )
 
     def on_watch_tick(
@@ -292,6 +319,7 @@ def _run_self_test() -> int:
         assert res.decision is not None
         assert res.claim_key == "task_alpha"
         assert not res.fsm_bypassed
+        assert res.fallback_reason is None or isinstance(res.fallback_reason, str)
 
         watched = bridge.on_watch_tick(["task_alpha"])
         assert "task_alpha" in watched

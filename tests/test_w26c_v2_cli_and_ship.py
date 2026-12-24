@@ -355,5 +355,5 @@ def test_helium_eco_default_lock() -> None:
     assert eco_models["l0"] == ["gemini-4-neon-high"]
     assert eco_models["l1"] == ["gemini-helium-high"]
     assert eco_models["l2"] == ["gemini-helium-medium"]
-    assert eco_models["l3"] == ["gemini-helium-medium"]
+    assert eco_models["l3"] == ["gemini-helium-low"]
     assert eco_models["worker"] == ["gemini-helium-low"]

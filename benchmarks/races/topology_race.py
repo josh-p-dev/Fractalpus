@@ -28,7 +28,7 @@ import sys
 import time
 from typing import Any, Callable
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 TOPOLOGIES: tuple[str, ...] = (
     "fractalpus_4tier",
@@ -121,6 +121,14 @@ class DecisionLease(AbstractContextManager["DecisionLease"]):
         self.decision: str | None = None
         self.events: list[LeaseEvent] = []
         self._step = 0
+        self.steps_elapsed = 0
+
+    @property
+    def is_expired(self) -> bool:
+        return self.steps_elapsed >= self.ttl_steps
+
+    def advance_step(self, n: int = 1) -> None:
+        self.steps_elapsed += max(0, n)
 
     def __enter__(self) -> "DecisionLease":
         self._record("lease_acquired", self.owner, f"affected={self.affected}, ttl={self.ttl_steps}")
@@ -144,13 +152,17 @@ class DecisionLease(AbstractContextManager["DecisionLease"]):
         )
 
     def transfer(self, new_owner: str, reason: str, evidence_rank: int) -> bool:
-        """Transfer lease only if council active and evidence is at least as strong."""
+        """Transfer lease only if council active, unexpired, and evidence is at least as strong."""
         if not self.active or self.council_dissolved:
             self._record("transfer_rejected", new_owner, f"council_closed:{reason}", evidence_rank)
+            return False
+        if self.is_expired:
+            self._record("lease_expired", new_owner, f"ttl_exceeded:{self.steps_elapsed}/{self.ttl_steps}:{reason}", evidence_rank)
             return False
         if evidence_rank < self.evidence_rank:
             self._record("transfer_rejected", new_owner, f"weaker_evidence:{reason}", evidence_rank)
             return False
+        self.steps_elapsed += 1
         self.former_owners.append(self.owner)
         old_owner = self.owner
         self.owner = new_owner
@@ -159,13 +171,17 @@ class DecisionLease(AbstractContextManager["DecisionLease"]):
         return True
 
     def submit_decision(self, actor: str, decision: str, evidence_rank: int = 1) -> bool:
-        """Accept decision only from current owner; reject late former owners."""
+        """Accept decision only from current owner within TTL; reject late former owners."""
         if self.council_dissolved or not self.active:
             self._record("late_decision_rejected", actor, f"council_dissolved:{decision}", evidence_rank)
+            return False
+        if self.is_expired:
+            self._record("lease_expired", actor, f"ttl_exceeded:{self.steps_elapsed}/{self.ttl_steps}:{decision}", evidence_rank)
             return False
         if actor != self.owner:
             self._record("late_decision_rejected", actor, f"not_current_owner:{decision}", evidence_rank)
             return False
+        self.steps_elapsed += 1
         self.decision = decision
         self.evidence_rank = max(self.evidence_rank, evidence_rank)
         self._record("decision_accepted", actor, decision, evidence_rank)
@@ -337,7 +353,7 @@ def _run_rehearsal_1389_1404(topology: str, authority_transfer: bool) -> dict[st
         steps_to_discover = 3
     else:  # heterarchy
         discovered = True
-        repaired = authority_transfer or True
+        repaired = bool(authority_transfer)
         delivered_shorter = True
         steps_to_discover = 2 if authority_transfer else 4
 
@@ -839,6 +855,7 @@ def run_race(
     evidence_mode = "live" if (all_results and all(r.evidence_mode == "live" for r in all_results)) else "simulated"
     return {
         "schema_version": "topology_race.v1",
+        "mode": "sim_regression",
         "run_id": run_id,
         "seed": seed,
         "budget": budget,
@@ -864,6 +881,7 @@ def build_feedback_payload(report: dict[str, Any]) -> dict[str, Any]:
     winner = standings[0]["topology"] if standings else "unknown"
     return {
         "schema_version": "octopus_feedback.v1",
+        "mode": "sim_regression",
         "source": "topology_race",
         "run_id": report["run_id"],
         "seed": report["seed"],

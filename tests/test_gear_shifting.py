@@ -555,3 +555,211 @@ def test_gear_shifting_main_format_table_clamped_and_override(
     assert "overdrive" in out_override
     assert "explicit_override" in out_override
 
+
+def test_gear_index_removed_and_fanout_caps() -> None:
+    assert not hasattr(gs, "GEAR_INDEX")
+    caps = {g: gs.DEFAULT_GEARS[g]["fanout_cap"] for g in ("eco", "cruise", "high", "overdrive")}
+    assert caps == {"eco": 3, "cruise": 5, "high": 8, "overdrive": 10}
+
+
+def test_usl_n_peak_and_edge_cases() -> None:
+    assert gs.usl_n_peak(0.10, 0.05) == 4
+    assert gs.usl_n_peak(0.10, 0.0, min_n=1, max_n=10) == 10
+    assert gs.usl_n_peak(0.10, -0.05, min_n=1, max_n=8) == 8
+    assert gs.usl_n_peak(1.0, 0.05, min_n=2, max_n=10) == 2
+    assert gs.usl_n_peak(1.5, 0.05, min_n=2, max_n=10) == 2
+    assert gs.usl_n_peak(0.0, 0.001, min_n=1, max_n=6) == 6
+    assert gs.usl_n_peak(0.99, 0.5, min_n=3, max_n=10) == 3
+
+
+def test_codel_standing_queue_burst_immunity() -> None:
+    det = gs.CoDelQueueDetector(target_s=180.0, interval_s=600.0)
+    assert det.update(200.0, 0.0) is False
+    assert det.update(200.0, 300.0) is False
+    assert det.update(200.0, 599.0) is False
+    assert det.dropping is False
+
+    # Sustained sojourn >= 180.0s for >= 600.0s triggers drop.
+    assert det.update(200.0, 600.0) is True
+    assert det.dropping is True
+
+    # Dropping below target resets state cleanly.
+    assert det.update(100.0, 610.0) is False
+    assert det.first_above_time_s is None
+    assert det.dropping is False
+
+
+def test_aimd_deadband_anti_windup_and_drop() -> None:
+    # Deadband [144.0, 180.0) holds steady.
+    assert gs.aimd_concurrency_step(4, 144.0, n_peak=8, min_n=1, max_n=10) == 4
+    assert gs.aimd_concurrency_step(4, 179.9, n_peak=8, min_n=1, max_n=10) == 4
+
+    # Below 144.0 increments +1, clamped to min(max_n, n_peak) (anti-windup).
+    assert gs.aimd_concurrency_step(4, 100.0, n_peak=8, min_n=1, max_n=10) == 5
+    assert gs.aimd_concurrency_step(6, 100.0, n_peak=6, min_n=1, max_n=10) == 6
+    assert gs.aimd_concurrency_step(8, 100.0, n_peak=10, min_n=1, max_n=8) == 8
+
+    # codel_drop=True halves current_n with floor(0.5 * current_n), clamped to min_n.
+    assert gs.aimd_concurrency_step(7, 200.0, n_peak=8, codel_drop=True, min_n=1, max_n=10) == 3
+    assert gs.aimd_concurrency_step(1, 200.0, n_peak=8, codel_drop=True, min_n=1, max_n=10) == 1
+
+    # Brief burst: sojourn >= 180.0 with codel_drop=False holds steady.
+    assert gs.aimd_concurrency_step(5, 250.0, n_peak=8, codel_drop=False, min_n=1, max_n=10) == 5
+
+
+def test_adaptive_gear_controller_asymmetric_hysteresis_and_r3_floor() -> None:
+    ctrl = gs.AdaptiveGearController(
+        cfg=_base_cfg(),
+        initial_gear="cruise",
+        cooldown_up_s=600.0,
+        cooldown_down_s=1200.0,
+        dwell_up_tasks=3,
+        dwell_down_tasks=6,
+    )
+    degraded = {
+        "first_pass_ci": 0.60,
+        "rework_rate": 0.40,
+        "rollback_rate": 0.10,
+        "p90_ci_s": 210.0,
+    }
+    # Dwell gating: first 2 tasks hold, 3rd shifts up 1 step (cruise -> high).
+    assert ctrl.evaluate(degraded, now_s=100.0)["shifted"] is False
+    assert ctrl.evaluate(degraded, now_s=110.0)["shifted"] is False
+    res_up = ctrl.evaluate(degraded, now_s=120.0)
+    assert res_up["shifted"] is True
+    assert res_up["from_gear"] == "cruise"
+    assert res_up["to_gear"] == "high"
+    assert res_up["direction"] == "up"
+
+    healthy = {
+        "first_pass_ci": 0.95,
+        "rework_rate": 0.05,
+        "rollback_rate": 0.0,
+        "p90_ci_s": 60.0,
+    }
+    # Dwell/cooldown gating for down shift: 5 tasks or before cooldown hold.
+    for i in range(5):
+        assert ctrl.evaluate(healthy, now_s=1400.0 + i)["shifted"] is False
+    res_down = ctrl.evaluate(healthy, now_s=1405.0)
+    assert res_down["shifted"] is True
+    assert res_down["from_gear"] == "high"
+    assert res_down["to_gear"] == "cruise"
+    assert res_down["direction"] == "down"
+
+    # Budget headroom < 0.15 shifts down for non-R3, but R3 holds cruise floor.
+    ctrl_r3 = gs.AdaptiveGearController(
+        cfg=_base_cfg(),
+        initial_gear="cruise",
+        dwell_down_tasks=1,
+        cooldown_down_s=0.0,
+    )
+    res_r3 = ctrl_r3.evaluate(
+        healthy,
+        now_s=100.0,
+        budget_headroom=0.10,
+        risk_tier="R3",
+    )
+    assert res_r3["shifted"] is False
+    assert res_r3["gear"] == "cruise"
+    assert res_r3["reason"] == "r3_floor_hold"
+
+    res_non_r3 = ctrl_r3.evaluate(
+        {"first_pass_ci": 0.80, "rework_rate": 0.20, "rollback_rate": 0.0, "p90_ci_s": 100.0},
+        now_s=200.0,
+        budget_headroom=0.10,
+        risk_tier="R1",
+    )
+    assert res_non_r3["shifted"] is True
+    assert res_non_r3["from_gear"] == "cruise"
+    assert res_non_r3["to_gear"] == "eco"
+
+
+def test_adaptive_gear_controller_anti_flap_latch() -> None:
+    ctrl = gs.AdaptiveGearController(
+        cfg=_base_cfg(),
+        initial_gear="cruise",
+        cooldown_up_s=0.0,
+        cooldown_down_s=0.0,
+        dwell_up_tasks=1,
+        dwell_down_tasks=1,
+        flap_window_s=3600.0,
+        flap_max_shifts=3,
+        flap_hold_s=1800.0,
+    )
+    degraded = {"first_pass_ci": 0.50, "rework_rate": 0.50, "rollback_rate": 0.10, "p90_ci_s": 250.0}
+    healthy = {"first_pass_ci": 0.95, "rework_rate": 0.05, "rollback_rate": 0.0, "p90_ci_s": 60.0}
+
+    assert ctrl.evaluate(degraded, now_s=100.0)["to_gear"] == "high"
+    assert ctrl.evaluate(healthy, now_s=200.0)["to_gear"] == "cruise"
+    res3 = ctrl.evaluate(degraded, now_s=300.0)
+    assert res3["flap_hold_active"] is True
+    assert res3["reason"] == gs.GEAR_FLAP_HOLD_REASON
+    assert res3["gear"] == "high"
+
+    # Refuses to shift during the 1800s hold window.
+    res_held = ctrl.evaluate(healthy, now_s=1000.0)
+    assert res_held["shifted"] is False
+    assert res_held["flap_hold_active"] is True
+    assert res_held["reason"] == gs.GEAR_FLAP_HOLD_REASON
+    assert res_held["gear"] == "high"
+
+
+def test_adaptive_gear_controller_ttl_override_and_persistence(tmp_path: Path) -> None:
+    transitions_path = tmp_path / "transitions.jsonl"
+    state_path = tmp_path / "gear_state.json"
+    ctrl = gs.AdaptiveGearController(
+        cfg=_base_cfg(),
+        initial_gear="cruise",
+        transitions_path=transitions_path,
+        state_path=state_path,
+    )
+    with pytest.raises(ValueError):
+        ctrl.set_override("high", reason="", ttl_s=300.0, now_s=1000.0)
+    with pytest.raises(ValueError):
+        ctrl.set_override("high", reason="   ", ttl_s=300.0, now_s=1000.0)
+    with pytest.raises(ValueError):
+        ctrl.set_override("high", reason="incident", ttl_s=0.0, now_s=1000.0)
+    with pytest.raises(ValueError):
+        ctrl.set_override("high", reason="incident", ttl_s=-10.0, now_s=1000.0)
+
+    ev = ctrl.set_override("overdrive", reason="urgent hotfix", ttl_s=600.0, now_s=1000.0)
+    assert ev.expires_at_utc is not None
+
+    # Active override holds before expiry.
+    held = ctrl.evaluate({"first_pass_ci": 0.99, "p90_ci_s": 30.0}, now_s=1599.0)
+    assert held["override_active"] is True
+    assert held["gear"] == "overdrive"
+
+    # Auto-expires at or after expiry back to adaptive control.
+    expired = ctrl.evaluate({"first_pass_ci": 0.99, "p90_ci_s": 30.0}, now_s=1600.0)
+    assert expired["override_active"] is False
+    assert expired["gear"] == "cruise"
+
+    # Validate transitions JSONL schema.
+    lines = transitions_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+    required_fields = {
+        "schema_version",
+        "event_id",
+        "scope",
+        "from_gear",
+        "to_gear",
+        "direction",
+        "trigger_source",
+        "trigger_metrics",
+        "hysteresis_window",
+        "cooldown_until_utc",
+        "reversible_override",
+        "reason",
+        "expires_at_utc",
+        "previous_policy_version",
+    }
+    assert required_fields.issubset(record.keys())
+
+    # Validate state JSON is readable and reflects the persisted override.
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["scope"] == "org"
+    assert state["current_gear"] == "cruise"
+    assert state["override_gear"] == "overdrive"
+

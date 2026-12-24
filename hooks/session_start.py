@@ -1322,7 +1322,7 @@ def build_session_injection(payload: dict[str, Any]) -> dict[str, Any]:
                     header_line = f"- [{ ' | '.join(meta_parts) }] {subj}"
 
                     if len(body_text) <= 4000:
-                        entry = f"{header_line}\n{body_text}" if body_text else header_line
+                        entry = f"- [{sender}] {subj}: {body_text}" if body_text else f"- [{sender}] {subj}"
                         msg_data["status"] = "delivered"
                         msg_data["delivered_utc"] = now_utc
                     else:

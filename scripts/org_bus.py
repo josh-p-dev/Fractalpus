@@ -1327,7 +1327,7 @@ def read_durable_inbox(
             if str(data.get("conversation_id") or "").strip() != clean_cid:
                 continue
             raw_st = str(data.get("status") or "").strip().lower()
-            allowed_states = _DURABLE_PENDING_STATES if ack else _DURABLE_SCAN_STATES
+            allowed_states = _DURABLE_PENDING_STATES if (ack and full) else _DURABLE_SCAN_STATES
             if raw_st not in allowed_states:
                 continue
             entry = dict(data)

@@ -35,6 +35,17 @@ def _fake_jev_live(_payload: dict, _questions: list[dict]) -> dict:
     }
 
 
+def _fake_router_live(_payload: dict, _questions: list[dict]) -> SimpleNamespace:
+    return SimpleNamespace(
+        status="ok",
+        answer={"choice": "static_http"},
+        call_id="test-route-1",
+        input_sha256="b" * 64,
+        latency_ms=1.0,
+        cost_usd_est=0.0,
+    )
+
+
 def _static_ok_payload(url: str, *, text: str = "Fast benchmark latency p95 12ms.", is_spa_shell: bool = False) -> dict:
     return {
         "url": url,
@@ -215,6 +226,7 @@ def test_honesty_label_matrix(monkeypatch) -> None:
         scout_mode="auto",
         jev_live=True,
         jev_fn=_fake_jev_live,
+        router_fn=_fake_router_live,
         resolver=lambda _h: ["93.184.216.34"],
         robots_fetcher=_allow_all_robots,
     )

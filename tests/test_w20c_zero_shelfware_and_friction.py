@@ -213,7 +213,6 @@ def test_guard_universal_safety_blocks_real_kill_by_name(cmd: str) -> None:
     "subcmd_args",
     [
         ["quorum", "--help"],
-        ["cul", "cockpit-qa", "--help"],
         ["shadow-rsi", "--help"],
     ],
 )

@@ -298,6 +298,23 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "fail_open": True,
         "allow_shared_cache": False,
     },
+    "peer_reviewers": {
+        "max_passes_per_pr": 1,
+        "skip_trivial_under_files": 4,
+        "auto_leverage_when_enabled": True,
+        "codex": {
+            "enabled": False,
+            "cli": "codex",
+            "default_model": "gpt-5.3-codex",
+            "effort": "auto",
+        },
+        "claude_code": {
+            "enabled": False,
+            "cli": "claude",
+            "default_model": "claude-opus-4-6",
+            "effort": "auto",
+        },
+    },
 }
 
 
@@ -1678,6 +1695,40 @@ def resolve_jev_config(
                 budget["verify_order"] = _coerce_bool(
                     budget_ov["verify_order"], budget["verify_order"]
                 )
+    return base
+
+
+def resolve_peer_reviewers_config(
+    cwd: Path | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return normalized `peer_reviewers` config dict.
+
+    Merges defaults with `fractalpus.config.json` and `.ops/fractalpus.json`
+    (deep-merging nested `codex` and `claude_code` dicts).
+    Peer-reviewer models (e.g. `claude-opus-4-6`) are NEVER checked against
+    `banned_models`, which only governs local orchestration `models.*` / `gears.*`.
+    """
+    loaded = cfg if cfg is not None else load_config(cwd)
+    base = copy.deepcopy(_FALLBACK_DEFAULTS["peer_reviewers"])
+    ov = loaded.get("peer_reviewers")
+    if isinstance(ov, dict):
+        for key in ("max_passes_per_pr", "skip_trivial_under_files"):
+            if key in ov:
+                base[key] = _coerce_int_min(ov[key], base[key], 0)
+        if "auto_leverage_when_enabled" in ov:
+            base["auto_leverage_when_enabled"] = _coerce_bool(
+                ov["auto_leverage_when_enabled"], base["auto_leverage_when_enabled"]
+            )
+        for provider in ("codex", "claude_code"):
+            prov_ov = ov.get(provider)
+            if isinstance(prov_ov, dict):
+                prov_base = base[provider]
+                if "enabled" in prov_ov:
+                    prov_base["enabled"] = _coerce_bool(prov_ov["enabled"], prov_base["enabled"])
+                for str_key in ("cli", "default_model", "effort"):
+                    if str_key in prov_ov and isinstance(prov_ov[str_key], str) and prov_ov[str_key].strip():
+                        prov_base[str_key] = prov_ov[str_key].strip()
     return base
 
 

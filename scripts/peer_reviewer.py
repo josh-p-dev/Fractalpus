@@ -1,0 +1,789 @@
+"""Unified Peer Reviewer Abstraction for Fractalpus.
+
+Provides cross-family programmatic peer review consultation (Claude Code / Codex Astra)
+at high-leverage architectural, PR review, security/concurrency, and root-cause forensics
+boundaries.
+
+Guarantees:
+  1. Provider selection: auto | claude-code | codex (with claude_code alias normalized).
+  2. Graceful degradation: never crash or block if disabled or CLI is unavailable.
+  3. Anti-slop hard cap: max_passes_per_pr = 1 enforced via .ops/peer_review_ledger.jsonl.
+  4. Trivial diff auto-skip: diffs under skip_trivial_under_files or doc-only are skipped.
+  5. Clean config separation: configured in .ops/fractalpus.json (never touches banned_models).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib
+import importlib.util as _importlib_util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+_THIS_DIR = Path(__file__).resolve().parent
+
+# Fallback defaults if config_loader is unavailable
+_DEFAULT_CONFIG = {
+    "max_passes_per_pr": 1,
+    "skip_trivial_under_files": 4,
+    "auto_leverage_when_enabled": True,
+    "codex": {
+        "enabled": False,
+        "cli": "codex",
+        "default_model": "gpt-5.3-codex",
+        "effort": "auto",
+    },
+    "claude_code": {
+        "enabled": False,
+        "cli": "claude",
+        "default_model": "claude-opus-4-6",
+        "effort": "auto",
+    },
+}
+
+SUPPORTED_PROVIDERS = ("claude-code", "codex")
+VALID_PROVIDER_INPUTS = ("auto", "claude-code", "claude_code", "claude", "codex")
+
+
+def _load_sibling(name: str) -> Any | None:
+    """Safely load a sibling module by name across various import environments."""
+    try:
+        from scripts._sibling_loader import load_sibling_module  # type: ignore
+        return load_sibling_module(name)
+    except Exception:
+        pass
+
+    try:
+        return importlib.import_module(f"scripts.{name}")
+    except ImportError:
+        pass
+
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        pass
+
+    file_path = _THIS_DIR / f"{name}.py"
+    if file_path.is_file():
+        spec = _importlib_util.spec_from_file_location(name, file_path)
+        if spec and spec.loader:
+            mod = _importlib_util.module_from_spec(spec)
+            sys.modules.setdefault(name, mod)
+            spec.loader.exec_module(mod)
+            return mod
+
+    return None
+
+
+def _get_config_loader() -> Any | None:
+    return _load_sibling("config_loader")
+
+
+def _get_claude_portable() -> Any | None:
+    return _load_sibling("invoke_claude_portable")
+
+
+def _get_astra_portable() -> Any | None:
+    return _load_sibling("invoke_astra_portable")
+
+
+def normalize_provider(name: str) -> str:
+    """Normalize provider name string to canonical 'auto', 'claude-code', or 'codex'.
+
+    Normalizes 'claude_code' and 'claude' to 'claude-code'.
+    Raises ValueError for unknown providers.
+    """
+    cleaned = (name or "").strip().lower()
+    if cleaned in ("claude_code", "claude-code", "claude"):
+        return "claude-code"
+    if cleaned == "codex":
+        return "codex"
+    if cleaned == "auto":
+        return "auto"
+    raise ValueError(
+        f"Unknown peer review provider: {name!r}. Expected 'auto', 'claude-code', or 'codex'."
+    )
+
+
+def _can_discover_codex() -> bool:
+    """Check if codex CLI is discoverable via env var, PATH, or local app data."""
+    env_p = os.environ.get("CODEX_CLI_PATH", "").strip()
+    if env_p and Path(env_p).is_file():
+        return True
+    if shutil.which("codex"):
+        return True
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        codex_bin_dir = Path(local_app_data) / "OpenAI" / "Codex" / "bin"
+        if codex_bin_dir.is_dir():
+            for p in codex_bin_dir.glob("*/codex.exe"):
+                if p.is_file():
+                    return True
+    return False
+
+
+def _can_discover_claude() -> bool:
+    """Check if claude CLI is discoverable via env var or PATH."""
+    env_p = os.environ.get("CLAUDE_CLI_PATH", "").strip()
+    if env_p and Path(env_p).is_file():
+        return True
+    if shutil.which("claude"):
+        return True
+    return False
+
+
+def detect_peer_reviewers(cwd: Path | None = None) -> dict[str, Any]:
+    """Detect configured peer review providers, binary availability, and caps.
+
+    Returns:
+    {
+      "max_passes_per_pr": int,
+      "skip_trivial_under_files": int,
+      "auto_leverage_when_enabled": bool,
+      "providers": {
+        "codex": {
+          "enabled": bool,
+          "cli": str,
+          "cli_available": bool,
+          "available": bool,
+          "default_model": str,
+          "effort": str,
+        },
+        "claude_code": {
+          "enabled": bool,
+          "cli": str,
+          "cli_available": bool,
+          "available": bool,
+          "default_model": str,
+          "effort": str,
+        },
+      },
+      "any_enabled": bool,
+      "any_available": bool,
+      "preferred_provider": str | None,
+      "invoke_hint": str,
+    }
+    """
+    eff_cwd = (cwd or Path.cwd()).resolve()
+    cfg: dict[str, Any] = {}
+    cfg_loader = _get_config_loader()
+    if cfg_loader and hasattr(cfg_loader, "resolve_peer_reviewers_config"):
+        try:
+            cfg = cfg_loader.resolve_peer_reviewers_config(eff_cwd)
+        except Exception:
+            cfg = {}
+
+    max_passes = int(cfg.get("max_passes_per_pr", _DEFAULT_CONFIG["max_passes_per_pr"]))
+    skip_trivial = int(cfg.get("skip_trivial_under_files", _DEFAULT_CONFIG["skip_trivial_under_files"]))
+    auto_leverage = bool(cfg.get("auto_leverage_when_enabled", _DEFAULT_CONFIG["auto_leverage_when_enabled"]))
+
+    codex_cfg = cfg.get("codex") if isinstance(cfg.get("codex"), dict) else {}
+    claude_cfg = cfg.get("claude_code") if isinstance(cfg.get("claude_code"), dict) else {}
+
+    # Codex info
+    codex_enabled = bool(codex_cfg.get("enabled", _DEFAULT_CONFIG["codex"]["enabled"]))
+    codex_cli = str(codex_cfg.get("cli", _DEFAULT_CONFIG["codex"]["cli"]))
+    codex_cli_available = bool(shutil.which(codex_cli)) or (Path(codex_cli).is_file() and os.access(codex_cli, os.X_OK))
+    codex_available = codex_cli_available or _can_discover_codex()
+    codex_model = str(codex_cfg.get("default_model", _DEFAULT_CONFIG["codex"]["default_model"]))
+    codex_effort = str(codex_cfg.get("effort", _DEFAULT_CONFIG["codex"]["effort"]))
+
+    # Claude Code info
+    claude_enabled = bool(claude_cfg.get("enabled", _DEFAULT_CONFIG["claude_code"]["enabled"]))
+    claude_cli = str(claude_cfg.get("cli", _DEFAULT_CONFIG["claude_code"]["cli"]))
+    claude_cli_available = bool(shutil.which(claude_cli)) or (Path(claude_cli).is_file() and os.access(claude_cli, os.X_OK))
+    claude_available = claude_cli_available or _can_discover_claude()
+    claude_model = str(claude_cfg.get("default_model", _DEFAULT_CONFIG["claude_code"]["default_model"]))
+    claude_effort = str(claude_cfg.get("effort", _DEFAULT_CONFIG["claude_code"]["effort"]))
+
+    providers = {
+        "codex": {
+            "enabled": codex_enabled,
+            "cli": codex_cli,
+            "cli_available": codex_cli_available,
+            "available": codex_available,
+            "default_model": codex_model,
+            "effort": codex_effort,
+        },
+        "claude_code": {
+            "enabled": claude_enabled,
+            "cli": claude_cli,
+            "cli_available": claude_cli_available,
+            "available": claude_available,
+            "default_model": claude_model,
+            "effort": claude_effort,
+        },
+    }
+
+    any_enabled = any(p["enabled"] for p in providers.values())
+    any_available = any(p["available"] for p in providers.values())
+
+    preferred_provider: str | None = None
+    if providers["claude_code"]["enabled"] and providers["claude_code"]["available"]:
+        preferred_provider = "claude-code"
+    elif providers["codex"]["enabled"] and providers["codex"]["available"]:
+        preferred_provider = "codex"
+
+    if preferred_provider:
+        invoke_hint = f"fractalpus peer-review run --provider {preferred_provider}"
+    elif any_available:
+        avail_names = [k for k, v in providers.items() if v["available"]]
+        hint_prov = "claude-code" if "claude_code" in avail_names else "codex"
+        invoke_hint = f"fractalpus peer-review enable {hint_prov}"
+    else:
+        invoke_hint = "Install 'claude' or 'codex' CLI, then run: fractalpus peer-review enable claude-code"
+
+    result = {
+        "max_passes_per_pr": max_passes,
+        "skip_trivial_under_files": skip_trivial,
+        "auto_leverage_when_enabled": auto_leverage,
+        "providers": providers,
+        "any_enabled": any_enabled,
+        "any_available": any_available,
+        "preferred_provider": preferred_provider,
+        "invoke_hint": invoke_hint,
+    }
+
+    # Backward compatibility / convenient top-level provider access
+    result["codex"] = providers["codex"]
+    result["claude_code"] = providers["claude_code"]
+    result["ok"] = True
+    return result
+
+
+def set_peer_reviewer_enabled(
+    cwd: Path,
+    provider: str,
+    enabled: bool,
+    model: str | None = None,
+    effort: str | None = None,
+) -> dict[str, Any]:
+    """Update <cwd>/.ops/fractalpus.json with enabled state and optional model/effort.
+
+    Creates .ops/fractalpus.json if missing, preserving existing keys cleanly.
+    Returns the updated peer_reviewers detection dict.
+    """
+    eff_cwd = Path(cwd).resolve()
+    norm = normalize_provider(provider)
+    if norm == "auto":
+        raise ValueError("Cannot set enabled status for provider 'auto'. Must be 'claude-code' or 'codex'.")
+    provider_key = "claude_code" if norm == "claude-code" else "codex"
+
+    config_path = eff_cwd / ".ops" / "fractalpus.json"
+    data: dict[str, Any] = {}
+    if config_path.is_file():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+
+    peer_rev = data.setdefault("peer_reviewers", {})
+    if not isinstance(peer_rev, dict):
+        peer_rev = {}
+        data["peer_reviewers"] = peer_rev
+
+    prov_cfg = peer_rev.setdefault(provider_key, {})
+    if not isinstance(prov_cfg, dict):
+        prov_cfg = {}
+        peer_rev[provider_key] = prov_cfg
+
+    prov_cfg["enabled"] = bool(enabled)
+    if model and model.strip():
+        prov_cfg["default_model"] = model.strip()
+    if effort and effort.strip():
+        prov_cfg["effort"] = effort.strip()
+
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    det = detect_peer_reviewers(eff_cwd)
+    det["ok"] = True
+    det["provider"] = norm
+    det["provider_key"] = provider_key
+    det["enabled"] = bool(enabled)
+    return det
+
+
+def _collect_git_diff(
+    cwd: Path,
+    *,
+    base: str | None = None,
+) -> tuple[list[str], str]:
+    """Collect changed files and unified diff from git safely with empty fallback."""
+    if not (cwd / ".git").exists():
+        return [], ""
+
+    def _run_git(git_args: list[str]) -> subprocess.CompletedProcess[str] | None:
+        try:
+            return subprocess.run(
+                ["git", *git_args],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    if base:
+        names_res = _run_git(["diff", "--name-only", f"{base}...HEAD"])
+        diff_res = _run_git(["diff", f"{base}...HEAD"])
+    else:
+        names_res = _run_git(["diff", "--name-only", "HEAD"])
+        diff_res = _run_git(["diff", "HEAD"])
+        if names_res is None or names_res.returncode != 0:
+            names_res = _run_git(["diff", "--name-only"])
+            diff_res = _run_git(["diff"])
+
+    files = [
+        line.strip()
+        for line in ((names_res.stdout if names_res and names_res.returncode == 0 else "") or "").splitlines()
+        if line.strip()
+    ]
+    diff_text = (diff_res.stdout if diff_res and diff_res.returncode == 0 else "") or ""
+
+    if not base:
+        untracked_res = _run_git(["ls-files", "--others", "--exclude-standard"])
+        if untracked_res is not None and untracked_res.returncode == 0 and untracked_res.stdout:
+            seen = set(files)
+            for line in untracked_res.stdout.splitlines():
+                item = line.strip()
+                if item and item not in seen:
+                    files.append(item)
+                    seen.add(item)
+
+    if not base and not files:
+        for ref in ("origin/main", "main"):
+            fb_names = _run_git(["diff", "--name-only", f"{ref}...HEAD"])
+            if fb_names is not None and fb_names.returncode == 0 and fb_names.stdout.strip():
+                fb_diff = _run_git(["diff", f"{ref}...HEAD"])
+                files = [line.strip() for line in fb_names.stdout.splitlines() if line.strip()]
+                diff_text = (fb_diff.stdout if fb_diff and fb_diff.returncode == 0 else "") or ""
+                break
+
+    return files, diff_text
+
+
+def _count_prior_passes(ledger_path: Path, *, pr: str | None, diff_hash: str | None) -> int:
+    """Count prior completed passes for target pr or diff_hash in ledger."""
+    if not ledger_path.is_file():
+        return 0
+    count = 0
+    try:
+        with open(ledger_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    record = json.loads(stripped)
+                except Exception:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                # Only count successful or completed passes
+                if record.get("exit_code") != 0 and record.get("status") not in ("success", "completed", "ok"):
+                    continue
+                matched = False
+                if pr and str(record.get("pr")) == str(pr):
+                    matched = True
+                elif diff_hash and str(record.get("diff_hash")) == str(diff_hash):
+                    matched = True
+                if matched:
+                    count += 1
+    except OSError:
+        return 0
+    return count
+
+
+def _append_ledger(ledger_path: Path, record: dict[str, Any]) -> None:
+    """Safely append a completed pass record to .ops/peer_review_ledger.jsonl."""
+    try:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(ledger_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+    except OSError:
+        pass
+
+
+def run_peer_review(
+    cwd: Path,
+    *,
+    provider: str = "auto",
+    model: str | None = None,
+    effort: str = "auto",
+    scope: str = "pr",
+    prompt: str | None = None,
+    pr: str | None = None,
+    base: str | None = None,
+    diff_files: Sequence[str] | None = None,
+    diff_hash: str | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+    timeout: int = 300,
+) -> dict[str, Any]:
+    """Execute peer review against target scope with anti-slop caps and graceful fallback.
+
+    Guarantees:
+      - Graceful Degradation: If no enabled+available provider is found, returns
+        status='unavailable_fallback_same_harness', exit_code=0, skipped=True.
+      - Trivial Diff Auto-Skip: If not force and diff has < skip_trivial_under_files
+        or is doc-only, returns status='skipped_trivial_diff', exit_code=0, skipped=True.
+      - Anti-Slop Hard Cap: Enforces max_passes_per_pr = 1 via .ops/peer_review_ledger.jsonl.
+      - Dispatches to invoke_claude_portable (for claude-code) or invoke_astra_portable (for codex).
+      - Appends record to .ops/peer_review_ledger.jsonl on successful non-dry-run completion.
+    """
+    eff_cwd = Path(cwd).resolve()
+    det = detect_peer_reviewers(eff_cwd)
+    max_passes = int(det.get("max_passes_per_pr", 1))
+    skip_trivial_threshold = int(det.get("skip_trivial_under_files", 4))
+
+    norm_provider = normalize_provider(provider)
+    chosen_provider: str | None = None
+
+    if norm_provider == "auto":
+        if det.get("preferred_provider"):
+            chosen_provider = det["preferred_provider"]
+        elif force:
+            if det["providers"]["claude_code"]["available"]:
+                chosen_provider = "claude-code"
+            elif det["providers"]["codex"]["available"]:
+                chosen_provider = "codex"
+    else:
+        chosen_provider = norm_provider
+
+    # 1. Graceful Degradation: No provider found
+    if chosen_provider is None:
+        return {
+            "ok": True,
+            "status": "unavailable_fallback_same_harness",
+            "exit_code": 0,
+            "skipped": True,
+            "reason": "No enabled and available peer reviewer provider found.",
+            "provider": None,
+            "dry_run": dry_run,
+        }
+
+    provider_key = "claude_code" if chosen_provider == "claude-code" else "codex"
+    prov_info = det["providers"].get(provider_key, {})
+
+    # Check enabled state unless forced
+    if not force and not prov_info.get("enabled"):
+        return {
+            "ok": True,
+            "status": "unavailable_fallback_same_harness",
+            "exit_code": 0,
+            "skipped": True,
+            "reason": f"Provider '{chosen_provider}' is not enabled in configuration.",
+            "provider": chosen_provider,
+            "dry_run": dry_run,
+        }
+
+    # Check availability (CLI present or discoverable) unless dry_run
+    if not dry_run and not prov_info.get("available"):
+        return {
+            "ok": True,
+            "status": "unavailable_fallback_same_harness",
+            "exit_code": 0,
+            "skipped": True,
+            "reason": f"Provider '{chosen_provider}' CLI executable is not available on PATH.",
+            "provider": chosen_provider,
+            "dry_run": dry_run,
+        }
+
+    # 2. Collect diff and files
+    files: list[str] = list(diff_files) if diff_files is not None else []
+    diff_text = ""
+    if diff_files is None:
+        files, diff_text = _collect_git_diff(eff_cwd, base=base)
+
+    eff_diff_hash = diff_hash
+    if eff_diff_hash is None:
+        if diff_text:
+            eff_diff_hash = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()[:16]
+        elif files:
+            eff_diff_hash = hashlib.sha256(" ".join(sorted(files)).encode("utf-8")).hexdigest()[:16]
+        else:
+            eff_diff_hash = "empty_diff"
+
+    # 3. Trivial Diff Auto-Skip
+    is_doc_only = bool(files) and all(Path(f).suffix.lower() in {".md", ".txt", ".rst"} for f in files)
+    is_under_threshold = len(files) < skip_trivial_threshold
+
+    if not force and (is_under_threshold or is_doc_only):
+        reason = (
+            f"Diff has {len(files)} file(s) (< {skip_trivial_threshold})"
+            if is_under_threshold
+            else "Diff contains only documentation files (.md, .txt, .rst)"
+        )
+        return {
+            "ok": True,
+            "status": "skipped_trivial_diff",
+            "skipped": True,
+            "exit_code": 0,
+            "reason": reason,
+            "files": files,
+            "diff_hash": eff_diff_hash,
+            "provider": chosen_provider,
+            "dry_run": dry_run,
+        }
+
+    # 4. Anti-Slop Hard Cap
+    ledger_path = eff_cwd / ".ops" / "peer_review_ledger.jsonl"
+    prior_passes = _count_prior_passes(ledger_path, pr=pr, diff_hash=eff_diff_hash)
+    if not force and prior_passes >= max_passes:
+        return {
+            "ok": True,
+            "status": "skipped_max_passes_reached",
+            "skipped": True,
+            "exit_code": 0,
+            "reason": f"Max peer review passes ({max_passes}) already reached for target (found {prior_passes}).",
+            "passes_recorded": prior_passes,
+            "max_passes_per_pr": max_passes,
+            "pr": pr,
+            "diff_hash": eff_diff_hash,
+            "provider": chosen_provider,
+            "dry_run": dry_run,
+        }
+
+    # 5. Resolve model, effort, and review prompt
+    eff_model = model or prov_info.get("default_model") or ("claude-opus-4-6" if chosen_provider == "claude-code" else "gpt-5.3-codex")
+    eff_effort = effort or prov_info.get("effort") or "auto"
+
+    if prompt and prompt.strip():
+        eff_prompt = prompt.strip()
+    else:
+        target_desc = f"PR #{pr}" if pr else f"scope '{scope}'"
+        base_desc = f" against base '{base}'" if base else ""
+        eff_prompt = (
+            f"Perform an independent second-opinion cross-family peer review of {target_desc}{base_desc}. "
+            "Focus strictly on high-leverage architectural correctness, edge cases, state transitions, "
+            "security/concurrency hazards, error handling, contract adherence, and test coverage. "
+            "Cite exact file:line evidence for any identified defects. Do not generate nitpick or cosmetic style comments."
+        )
+
+    # 6. Dry Run Check
+    if dry_run:
+        return {
+            "ok": True,
+            "status": "dry_run",
+            "exit_code": 0,
+            "skipped": False,
+            "dry_run": True,
+            "provider": chosen_provider,
+            "model": eff_model,
+            "effort": eff_effort,
+            "prompt": eff_prompt,
+            "files": files,
+            "diff_hash": eff_diff_hash,
+            "summary": f"[DRY RUN] Peer review via {chosen_provider} ({eff_model}, effort={eff_effort}) for {len(files)} file(s).",
+        }
+
+    # 7. Dispatch
+    t0 = time.monotonic()
+    exit_code = 1
+    output_text: str | None = None
+    summary_text: str | None = None
+    error_msg: str | None = None
+
+    if chosen_provider == "claude-code":
+        claude_mod = _get_claude_portable()
+        if claude_mod is None or not hasattr(claude_mod, "run_claude"):
+            return {
+                "ok": False,
+                "status": "error",
+                "exit_code": 1,
+                "skipped": False,
+                "error": "invoke_claude_portable dispatcher is not available",
+                "provider": chosen_provider,
+                "dry_run": False,
+            }
+
+        try:
+            receipt = claude_mod.run_claude(
+                prompt=eff_prompt,
+                cwd=eff_cwd,
+                model=eff_model,
+                effort=eff_effort if eff_effort != "auto" else None,
+                timeout=timeout,
+                dry_run=False,
+            )
+            exit_code = receipt.exit_code
+            output_text = receipt.result_text
+            summary_text = receipt.result_text
+            error_msg = receipt.error
+        except Exception as exc:
+            exit_code = 1
+            error_msg = f"Failed to dispatch Claude review: {exc}"
+
+    elif chosen_provider == "codex":
+        astra_mod = _get_astra_portable()
+        if astra_mod is None or not hasattr(astra_mod, "main"):
+            return {
+                "ok": False,
+                "status": "error",
+                "exit_code": 1,
+                "skipped": False,
+                "error": "invoke_astra_portable dispatcher is not available",
+                "provider": chosen_provider,
+                "dry_run": False,
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "review_output.md"
+            meta_file = Path(td) / "review_meta.json"
+            argv = [
+                "--cwd", str(eff_cwd),
+                "--model", eff_model,
+                "--effort", eff_effort,
+                "--prompt", eff_prompt,
+                "--timeout", str(timeout),
+                "-o", str(out_file),
+                "--meta-json", str(meta_file),
+            ]
+            if base:
+                argv.extend(["--base", base])
+
+            try:
+                exit_code = astra_mod.main(argv)
+                if out_file.is_file():
+                    output_text = out_file.read_text(encoding="utf-8")
+                    summary_text = output_text
+                if meta_file.is_file():
+                    try:
+                        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                        if isinstance(meta, dict) and meta.get("error"):
+                            error_msg = str(meta["error"])
+                    except Exception:
+                        pass
+            except Exception as exc:
+                exit_code = 1
+                error_msg = f"Failed to dispatch Codex review: {exc}"
+    else:
+        return {
+            "ok": False,
+            "status": "error",
+            "exit_code": 1,
+            "skipped": False,
+            "error": f"Unsupported provider: {chosen_provider}",
+            "provider": chosen_provider,
+        }
+
+    elapsed_s = round(time.monotonic() - t0, 3)
+
+    # 8. Record completed pass in ledger on success
+    if exit_code == 0:
+        ledger_record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "provider": chosen_provider,
+            "model": eff_model,
+            "effort": eff_effort,
+            "pr": pr,
+            "diff_hash": eff_diff_hash,
+            "scope": scope,
+            "files_count": len(files),
+            "files": files,
+            "exit_code": 0,
+            "status": "success",
+            "elapsed_s": elapsed_s,
+        }
+        _append_ledger(ledger_path, ledger_record)
+
+    return {
+        "ok": exit_code == 0,
+        "status": "success" if exit_code == 0 else "failed",
+        "exit_code": exit_code,
+        "skipped": False,
+        "provider": chosen_provider,
+        "model": eff_model,
+        "effort": eff_effort,
+        "elapsed_s": elapsed_s,
+        "summary": summary_text,
+        "output": output_text,
+        "error": error_msg,
+        "pr": pr,
+        "diff_hash": eff_diff_hash,
+        "files": files,
+        "dry_run": False,
+    }
+
+
+def main(argv_in: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for scripts.peer_reviewer."""
+    parser = argparse.ArgumentParser(description="Unified Peer Reviewer Abstraction")
+    parser.add_argument("--status", action="store_true", help="Display peer reviewer detection status.")
+    parser.add_argument("--provider", default="auto", choices=VALID_PROVIDER_INPUTS, help="Target peer review provider.")
+    parser.add_argument("--model", default=None, help="Override default expert model.")
+    parser.add_argument("--effort", default="auto", help="Reasoning effort level (e.g. low, medium, high, auto).")
+    parser.add_argument("--scope", default="pr", help="Review scope (e.g. pr, architecture, commit).")
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview invocation without executing.")
+    parser.add_argument("--json", action="store_true", help="Output result as JSON.")
+    parser.add_argument("--force", action="store_true", help="Bypass enabled check and anti-slop skip caps.")
+    parser.add_argument("--pr", default=None, help="PR identifier/number for ledger tracking.")
+    parser.add_argument("--base", default=None, help="Base branch/ref for diff computation.")
+    parser.add_argument("--prompt", default=None, help="Custom peer review instruction prompt.")
+    parser.add_argument("--cwd", type=Path, default=None, help="Target working directory.")
+
+    args = parser.parse_args(argv_in)
+    cwd = (args.cwd or Path.cwd()).resolve()
+
+    if args.status:
+        result = detect_peer_reviewers(cwd=cwd)
+        if args.json:
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Peer Reviewers Status ({cwd}):")
+            providers = result.get("providers") or {}
+            for name, info in providers.items():
+                if isinstance(info, dict):
+                    print(
+                        f"  {name:12s} enabled={bool(info.get('enabled'))} "
+                        f"available={bool(info.get('available'))} "
+                        f"model={info.get('default_model')} "
+                        f"effort={info.get('effort')}"
+                    )
+            print(f"Preferred Provider : {result.get('preferred_provider')}")
+            print(f"Invoke Hint        : {result.get('invoke_hint')}")
+        return 0
+
+    res = run_peer_review(
+        cwd=cwd,
+        provider=args.provider,
+        model=args.model,
+        effort=args.effort,
+        scope=args.scope,
+        prompt=args.prompt,
+        pr=args.pr,
+        base=args.base,
+        force=bool(args.force),
+        dry_run=bool(args.dry_run),
+    )
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        if res.get("skipped"):
+            print(f"Peer review skipped: {res.get('reason')} (status: {res.get('status')})")
+        elif res.get("ok"):
+            print(f"Peer review succeeded ({res.get('provider')}) in {res.get('elapsed_s')}s.")
+            if res.get("summary"):
+                print("\n" + str(res["summary"]))
+        else:
+            print(f"Peer review failed ({res.get('provider')}): {res.get('error')}", file=sys.stderr)
+
+    return res.get("exit_code", 0) if res.get("ok", True) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1132,7 +1132,7 @@ def _resolve_shift_card_with_worktree_fallback(
 
 
 def _consume_bus_inbox(payload: dict[str, Any]) -> str:
-    """Read and atomically mark delivered unread .ops/bus_inbox/<cid>_*.json messages."""
+    """Read and atomically update .ops/bus_inbox/<cid>_*.json messages (§4 lifecycle, lock-protected)."""
     conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
     if not conv_id:
         return ""
@@ -1142,54 +1142,241 @@ def _consume_bus_inbox(payload: dict[str, Any]) -> str:
     inbox_dir = ws / ".ops" / "bus_inbox"
     if not inbox_dir.is_dir():
         return ""
-    inbox_lines: list[str] = []
+    inbox_entries: list[str] = []
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    for msg_path in sorted(inbox_dir.glob(f"{conv_id}_*.json")):
+    lock_path = inbox_dir / f".{conv_id}.lock"
+    lock_fd: int | None = None
+    for _ in range(25):
         try:
-            msg_data = json.loads(msg_path.read_text(encoding="utf-8-sig", errors="replace"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(msg_data, dict) or str(msg_data.get("status") or "").lower() != "unread":
-            continue
-        sender = str(msg_data.get("from") or msg_data.get("sender") or "bus").strip()
-        subj = str(msg_data.get("subject") or msg_data.get("kind") or msg_path.name).strip()
-        snippet = str(msg_data.get("body") or msg_data.get("message") or "").strip().replace("\n", " ")[:240]
-        inbox_lines.append(f"- [{sender}] {subj}: {snippet}" if snippet else f"- [{sender}] {subj}")
-        msg_data["status"] = "delivered"
-        msg_data["delivered_utc"] = now_utc
-        try:
-            fd, tmp_name = tempfile.mkstemp(prefix=".inbox_", suffix=".tmp", dir=str(inbox_dir))
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(msg_data, fh, indent=2)
-                os.replace(tmp_name, msg_path)
-            except Exception:
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
+                if time.time() - lock_path.stat().st_mtime > 10.0:
+                    lock_path.unlink()
+                    continue
+            except OSError:
+                pass
+            time.sleep(0.02)
         except OSError:
-            pass
-    if not inbox_lines:
+            break
+    try:
+        msg_files = sorted(inbox_dir.glob(f"{conv_id}_*.json"))
+        loaded_msgs: list[tuple[Path, dict[str, Any]]] = []
+        superseded_ids: set[str] = set()
+        already_handled_keys: set[str] = set()
+        for msg_path in msg_files:
+            try:
+                msg_data = json.loads(msg_path.read_text(encoding="utf-8-sig", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(msg_data, dict):
+                continue
+            loaded_msgs.append((msg_path, msg_data))
+            sup_id = str(msg_data.get("supersedes_id") or "").strip()
+            if sup_id:
+                superseded_ids.add(sup_id)
+            st = str(msg_data.get("status") or "").strip().lower()
+            if st in ("delivered", "acknowledged"):
+                dedup_key = str(msg_data.get("idempotency_key") or msg_data.get("message_id") or msg_data.get("id") or "").strip()
+                if dedup_key:
+                    already_handled_keys.add(dedup_key)
+
+        seen_keys: set[str] = set(already_handled_keys)
+        for msg_path, msg_data in loaded_msgs:
+            st = str(msg_data.get("status") or "").strip().lower()
+            if st not in ("queued", "unread", "notified"):
+                continue
+            msg_id = str(msg_data.get("message_id") or msg_data.get("id") or msg_path.stem).strip()
+            if msg_id in superseded_ids:
+                continue
+            dedup_key = str(msg_data.get("idempotency_key") or msg_id).strip()
+            if dedup_key and dedup_key in seen_keys:
+                continue
+            if dedup_key:
+                seen_keys.add(dedup_key)
+
+            sender = str(msg_data.get("from") or msg_data.get("sender") or "bus").strip()
+            subj = str(msg_data.get("subject") or msg_data.get("kind") or msg_path.name).strip()
+            ts = str(msg_data.get("timestamp") or msg_data.get("created_utc") or "").strip()
+            sup_id = str(msg_data.get("supersedes_id") or "").strip()
+            body_text = str(msg_data.get("body") or msg_data.get("message") or "").strip()
+
+            meta_parts = [f"id={msg_id}", f"from={sender}"]
+            if ts:
+                meta_parts.append(f"ts={ts}")
+            if sup_id:
+                meta_parts.append(f"supersedes={sup_id}")
+            header_line = f"- [{ ' | '.join(meta_parts) }] {subj}"
+
+            if len(body_text) <= 4000:
+                entry = f"{header_line}\n{body_text}" if body_text else header_line
+                msg_data["status"] = "delivered"
+                msg_data["delivered_utc"] = now_utc
+            else:
+                preview = body_text[:400].replace("\n", " ").rstrip()
+                entry = (
+                    f"{header_line}\n"
+                    f"  [TRUNCATED: {len(body_text)} chars > 4000] Preview: {preview}...\n"
+                    f"  File: {msg_path}\n"
+                    f"  Full read & ack: fractalpus bus inbox --cid {conv_id} --full --ack"
+                )
+                msg_data["status"] = "notified"
+                msg_data["notified_utc"] = now_utc
+
+            msg_data["delivery_attempts"] = int(msg_data.get("delivery_attempts") or 0) + 1
+            msg_data["last_surfaced_utc"] = now_utc
+            msg_data["last_surfaced_by"] = "pcp_recovery_hook"
+            inbox_entries.append(entry)
+
+            try:
+                fd, tmp_name = tempfile.mkstemp(prefix=".inbox_", suffix=".tmp", dir=str(inbox_dir))
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        json.dump(msg_data, fh, indent=2)
+                    os.replace(tmp_name, msg_path)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+    if not inbox_entries:
         return ""
-    return "[DURABLE BUS INBOX]\n" + "\n".join(inbox_lines)
+    return "[DURABLE BUS INBOX]\n" + "\n".join(inbox_entries)
+
+
+def _check_bus_watches(payload: dict[str, Any]) -> str:
+    """Best-effort fast watch recovery check on .ops/bus_watches.json (§5)."""
+    ws = pcp_engine.resolve_workspace_root(payload.get("cwd"), payload.get("workspacePaths"))
+    if ws is None:
+        return ""
+    watches_path = ws / ".ops" / "bus_watches.json"
+    if not watches_path.is_file():
+        return ""
+    try:
+        obs_mod = _load_script_module("org_bus_supervisor")
+        restore_fn = getattr(obs_mod, "restore_persisted_watches", None)
+        if callable(restore_fn):
+            restore_fn(ws)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        raw_watches = json.loads(watches_path.read_text(encoding="utf-8-sig", errors="replace"))
+        watch_list = raw_watches.get("watches", []) if isinstance(raw_watches, dict) else (raw_watches if isinstance(raw_watches, list) else [])
+        rearm_lines: list[str] = []
+        for w in watch_list:
+            if not isinstance(w, dict):
+                continue
+            w_status = str(w.get("status") or "active").strip().lower()
+            if w_status not in ("active", "pending", "armed", ""):
+                continue
+            w_cid = str(w.get("conversation_id") or w.get("cid") or "").strip()
+            w_id = str(w.get("id") or w.get("watch_id") or "").strip()
+            if w_cid:
+                rearm_lines.append(f"- fractalpus bus watch --cid {w_cid}")
+            elif w_id:
+                rearm_lines.append(f"- fractalpus bus watch --id {w_id}")
+            else:
+                rearm_lines.append("- fractalpus bus watch")
+        if rearm_lines:
+            return "[ACTIVE BUS WATCHES]\n" + "\n".join(rearm_lines)
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
 
 
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     inbox_msg = _consume_bus_inbox(payload)
+    watches_msg = _check_bus_watches(payload)
+    extra_parts = [p for p in (inbox_msg, watches_msg) if p]
+    extra_msg = "\n\n".join(extra_parts)
     res = _handle_pre_invocation_pcp(payload)
-    if inbox_msg:
+    if extra_msg:
         if not res:
             return {
-                "injectSteps": [{"systemMessage": {"systemMessage": inbox_msg}}],
+                "injectSteps": [{"systemMessage": {"systemMessage": extra_msg}}],
                 "terminationBehavior": "",
             }
         steps = res.get("injectSteps")
         if isinstance(steps, list) and steps and isinstance(steps[0], dict):
             sm = steps[0].get("systemMessage")
             if isinstance(sm, dict) and isinstance(sm.get("systemMessage"), str):
-                sm["systemMessage"] = sm["systemMessage"] + "\n\n" + inbox_msg
+                sm["systemMessage"] = sm["systemMessage"] + "\n\n" + extra_msg
     return res
+
+
+def _build_and_record_capability_hints(
+    ws_root: Path | None,
+    conv_id: str,
+    newest_id: str,
+    task_context: str,
+    state: dict[str, Any],
+) -> str:
+    if ws_root is None:
+        return ""
+    try:
+        try:
+            from fractalpus import capability_discovery as _cap_disc
+        except ImportError:
+            repo_pkg_parent = str(Path(__file__).resolve().parent.parent)
+            if repo_pkg_parent not in sys.path:
+                sys.path.insert(0, repo_pkg_parent)
+            from fractalpus import capability_discovery as _cap_disc
+
+        build_fn = getattr(_cap_disc, "build_action_time_capability_index", None)
+        if not callable(build_fn):
+            return ""
+        try:
+            index = build_fn(ws_root, task_context=task_context)
+        except TypeError:
+            index = build_fn(ws_root)
+        if not isinstance(index, dict):
+            return ""
+
+        record_fn = getattr(_cap_disc, "record_capability_event", None)
+        if callable(record_fn):
+            exec_id = f"pcp:{conv_id}:{newest_id}"
+            recorded = _dedupe_strs(state.get("recorded_capability_execution_ids"))
+            if exec_id not in recorded:
+                try:
+                    record_fn(
+                        ws_root,
+                        stage="discovered",
+                        execution_id=exec_id,
+                        ledger_path=ws_root / ".ops" / "capability_ledger.jsonl",
+                    )
+                except TypeError:
+                    try:
+                        record_fn(ws_root, stage="discovered", execution_id=exec_id)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                recorded.append(exec_id)
+                state["recorded_capability_execution_ids"] = recorded[-32:]
+
+        hints = [
+            str(h).strip()
+            for h in (index.get("decision_hints") or [])
+            if isinstance(h, str) and h.strip()
+        ]
+        if not hints:
+            return ""
+        return "## Situational Capability Hints\n" + "\n".join(f"- {h}" for h in hints[:4])
+    except Exception:
+        return ""
 
 
 def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1309,8 +1496,10 @@ def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
             if ws_root is not None
             else ""
         )
+        task_ctx = str(card.get("slot") or card.get("role") or conv_id) if isinstance(card, dict) else conv_id
+        cap_hints = _build_and_record_capability_hints(ws_root, conv_id, newest_id, task_ctx, state)
         trail = format_compaction_trail(state, max_chars=_MAX_COMPACTION_TRAIL_CHARS)
-        anchor_block = "\n\n".join(part for part in (portfolio_anchor, trail) if part)
+        anchor_block = "\n\n".join(part for part in (portfolio_anchor, cap_hints, trail) if part)
         final_text = _append_compaction_trail(rendered["text"], anchor_block, max_pcp_chars)
 
         if telemetry_changed or uninjected:

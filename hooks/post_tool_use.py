@@ -116,6 +116,41 @@ def resolve_parent_conversation_id(done_path: Path, done_data: dict[str, Any]) -
     return ""
 
 
+_TERMINAL_OUTCOME_MAP: dict[str, tuple[str, str]] = {
+    "completed": ("completed", "completed"),
+    "done": ("completed", "completed"),
+    "partial": ("partial", "partial"),
+    "completed_partial": ("completed_partial", "partial"),
+    "blocked": ("blocked", "blocked"),
+    "blocked_partial": ("blocked_partial", "blocked"),
+    "failed": ("failed", "failed"),
+    "cancelled": ("cancelled", "cancelled"),
+    "canceled": ("cancelled", "cancelled"),
+}
+
+
+def _normalize_terminal_state(done_data: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Return `(terminal_status, outcome_kind, status_provenance)` for `done_data`."""
+    raw_status = str(
+        done_data.get("terminal_status") or done_data.get("status") or ""
+    ).strip().lower()
+    if not raw_status:
+        raw_status = "completed"
+
+    mapped = _TERMINAL_OUTCOME_MAP.get(raw_status)
+    if mapped is not None:
+        terminal_status, default_outcome = mapped
+        provenance = f"{raw_status}->{terminal_status}" if raw_status != terminal_status else ""
+    else:
+        terminal_status = raw_status
+        default_outcome = raw_status
+        provenance = ""
+
+    explicit_outcome = str(done_data.get("outcome_kind") or "").strip().lower()
+    outcome_kind = explicit_outcome or default_outcome
+    return terminal_status, outcome_kind, provenance
+
+
 def build_done_message(
     done_path: Path,
     done_data: dict[str, Any],
@@ -127,18 +162,40 @@ def build_done_message(
     cid = str(done_data.get("conversation_id") or "").strip() or "unknown"
     level = str(done_data.get("level") or "").strip() or "unknown"
     role = str(done_data.get("role") or "").strip() or "unknown"
-    status = str(done_data.get("status") or "").strip() or "completed"
+    terminal_status, outcome_kind, provenance = _normalize_terminal_state(done_data)
     deliverable = str(done_data.get("deliverable_path") or "").strip()
     parts = [
-        f"[DONE] slot={slot} level={level} role={role} status={status}",
+        f"[DONE] slot={slot} level={level} role={role} status={terminal_status}",
+        f"terminal_status={terminal_status}",
+        f"outcome_kind={outcome_kind}",
         f"conversation_id={cid}",
         f"done_path={done_path}",
     ]
+    if provenance:
+        parts.append(f"status_provenance={provenance}")
     if deliverable:
         parts.append(f"deliverable_path={deliverable}")
-    if isinstance(audit_result, Mapping) and audit_result.get("claims_match_receipts") is False:
-        audit_status = str(audit_result.get("status") or "mismatch").strip()
-        parts.append(f"WARNING=claims_match_receipts_false(status={audit_status})")
+    for field in ("error", "blocker", "no_change_rationale", "summary"):
+        val = str(done_data.get(field) or "").strip()
+        if val:
+            compact = " ".join(val.split())
+            if len(compact) > 240:
+                compact = compact[:237] + "..."
+            parts.append(f"{field}={compact}")
+    if isinstance(audit_result, Mapping):
+        if "claims_match_receipts" in audit_result:
+            claims_match = audit_result.get("claims_match_receipts")
+            parts.append(f"claims_match_receipts={claims_match}")
+            if claims_match is False:
+                audit_status = str(audit_result.get("status") or "mismatch").strip()
+                parts.append(f"WARNING=claims_match_receipts_false(status={audit_status})")
+        if "missing_deliverables" in audit_result:
+            missing = audit_result.get("missing_deliverables")
+            if isinstance(missing, (list, tuple)):
+                missing_str = ",".join(str(item) for item in missing) if missing else "none"
+            else:
+                missing_str = str(missing) if missing else "none"
+            parts.append(f"missing_deliverables={missing_str}")
     return " | ".join(parts)
 
 

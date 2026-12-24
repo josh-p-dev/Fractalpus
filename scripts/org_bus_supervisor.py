@@ -135,7 +135,61 @@ _TELEMETRY_BOOL_KEYS: tuple[str, ...] = ("ci_caught", "ci_failed", "ci_passed")
 _STEPS_REASON_RE = re.compile(r"\bsteps\s*=\s*(\d+)\b", re.IGNORECASE)
 
 EVENT_STALL_IDLE = "STALL_IDLE"
-TERMINAL_DONE_STATUSES = frozenset({"completed", "failed", "cancelled"})
+TERMINAL_DONE_STATUSES = frozenset({
+    "completed",
+    "partial",
+    "completed_partial",
+    "blocked",
+    "blocked_partial",
+    "failed",
+    "cancelled",
+})
+TERMINAL_STATUS_ALIASES: dict[str, str] = {"done": "completed"}
+
+
+def classify_terminal_status(
+    raw_status: Any,
+    done_data: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Classify a DONE.json status into canonical terminal_status, outcome_kind, and provenance."""
+    raw = str(raw_status or "").strip().lower()
+    status_normalized_from: str | None = None
+    warning: str | None = None
+    if raw in TERMINAL_STATUS_ALIASES:
+        status_normalized_from = raw
+        terminal_status = TERMINAL_STATUS_ALIASES[raw]
+        warning = f"status '{raw}' normalized to '{terminal_status}'"
+    else:
+        terminal_status = raw
+
+    is_terminal = terminal_status in TERMINAL_DONE_STATUSES
+    if terminal_status == "completed":
+        outcome_kind = "success"
+    elif terminal_status in ("partial", "completed_partial"):
+        outcome_kind = "partial"
+    elif terminal_status in ("blocked", "blocked_partial"):
+        outcome_kind = "blocked"
+    elif terminal_status == "failed":
+        outcome_kind = "failed"
+    elif terminal_status == "cancelled":
+        outcome_kind = "cancelled"
+    else:
+        outcome_kind = "unknown"
+
+    data = done_data if isinstance(done_data, Mapping) else {}
+    summary = str(data.get("blocker") or data.get("error") or data.get("summary") or "").strip()
+    if len(summary) > 240:
+        summary = summary[:237] + "..."
+
+    return {
+        "is_terminal": is_terminal,
+        "terminal_status": terminal_status,
+        "outcome_kind": outcome_kind,
+        "is_success": outcome_kind == "success",
+        "status_normalized_from": status_normalized_from,
+        "warning": warning,
+        "summary": summary,
+    }
 
 
 def format_idle_stall_alert(slot: str, cid: str, idle_seconds: float, stall_seconds: float) -> str:
@@ -215,17 +269,21 @@ def notify_and_maybe_retire_on_done(
     retire_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """On valid terminal DONE.json, push [DONE] to parent and auto-retire if no live children remain."""
-    status = str(done_data.get("status") or "").strip().lower()
+    classified = classify_terminal_status(done_data.get("status"), done_data)
+    status = classified["terminal_status"]
     receipt: dict[str, Any] = {
         "cid": cid,
         "slot": slot,
         "status": status,
+        "terminal_status": status,
+        "outcome_kind": classified["outcome_kind"],
+        "status_normalized_from": classified["status_normalized_from"],
         "notified_parent": False,
         "retired": False,
         "active_children": [],
         "errors": [],
     }
-    if status not in TERMINAL_DONE_STATUSES:
+    if not classified["is_terminal"]:
         receipt["skipped"] = f"non_terminal_status:{status or 'empty'}"
         return receipt
 
@@ -288,6 +346,10 @@ __all__ = [
     # Constants
     "INACTIVE_ENTRY_STATUSES",
     "TERMINAL_SHIFT_STATUSES",
+    "TERMINAL_DONE_STATUSES",
+    "TERMINAL_STATUS_ALIASES",
+    "classify_terminal_status",
+    "restore_persisted_watches",
     "EVENT_STALL_IDLE",
     "EVENT_LOOP_SIGNATURE",
     "EVENT_BLAST_QUARANTINE",
@@ -1066,9 +1128,9 @@ def _default_check_done_minimal(dp: pathlib.Path, *, expected_cid: str, expected
     file_slot = str(data.get("slot") or "").strip()
     if expected_slot and file_slot and file_slot != expected_slot:
         return False, f"INVALID_DONE(slot_mismatch:got={file_slot!r},expected={expected_slot!r})"
-    status = str(data.get("status") or "").strip().lower()
-    if status not in ("completed", "done"):
-        return False, f"INVALID_DONE(invalid_done_status:{status!r})"
+    classified = classify_terminal_status(data.get("status"), data)
+    if not classified["is_terminal"]:
+        return False, f"INVALID_DONE(invalid_done_status:{classified['terminal_status']!r})"
     if expected_cid and file_cid != expected_cid:
         return (False, "STALE_DONE") if file_cid else (False, "INVALID_DONE(missing_conversation_id)")
     return True, "DONE"
@@ -2877,14 +2939,47 @@ def cmd_watch(
             print(f"[{elapsed:6.1f}s] {line}", flush=True)
             last_line = line
 
+        def _build_wake_payload(settled_items: list[tuple[str, str, str]]) -> dict[str, Any]:
+            outcomes: list[dict[str, Any]] = []
+            for s_slot, s_cid, s_tag in settled_items:
+                dp = dp_by_key.get((s_slot, s_cid))
+                ddata = _read_json_dict_quiet(dp) if dp is not None else None
+                if ddata is not None:
+                    cls = classify_terminal_status(ddata.get("status"), ddata)
+                else:
+                    cls = classify_terminal_status("completed" if s_tag == "DONE" else "failed", None)
+                outcomes.append({
+                    "slot": s_slot,
+                    "conversation_id": s_cid,
+                    "tag": s_tag,
+                    "terminal_status": cls["terminal_status"],
+                    "outcome_kind": cls["outcome_kind"],
+                    "status_normalized_from": cls["status_normalized_from"],
+                    "summary": cls["summary"],
+                })
+            all_success = bool(outcomes) and all(o["outcome_kind"] == "success" for o in outcomes)
+            return {
+                "all_success": all_success,
+                "outcomes": outcomes,
+            }
+
         if args.wake_mode == "all" and finished_count == len(entries):
+            _persist_watch_status("settled")
             if idle_no_done:
                 print(f"[WAKE_ALL_INCOMPLETE] Settled with idle_no_done={idle_no_done} all={newly_settled}", flush=True)
                 return 3
-            print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {newly_settled}", flush=True)
+            wake_payload = _build_wake_payload(newly_settled)
+            if wake_payload["all_success"]:
+                print(f"[WAKE_ALL_COMPLETE] All {len(entries)} conversations verified DONE: {newly_settled}", flush=True)
+            else:
+                print(f"[WAKE_ALL_SETTLED] All {len(entries)} conversations settled (non-success outcomes present): {newly_settled}", flush=True)
+            print(f"[WAKE_PAYLOAD] {json.dumps(wake_payload, sort_keys=True)}", flush=True)
             return 0
         if args.wake_mode == "any" and newly_settled:
+            _persist_watch_status("settled")
+            wake_payload = _build_wake_payload(newly_settled)
             print(f"[WAKE_ANY] Settled: {newly_settled}", flush=True)
+            print(f"[WAKE_PAYLOAD] {json.dumps(wake_payload, sort_keys=True)}", flush=True)
             return 0
         if elapsed >= args.max_wait:
             record_supervisor_outcome(
@@ -2906,6 +3001,189 @@ def cmd_watch(
             print(f"[HEARTBEAT] elapsed={hb_elapsed:.1f}s watching={len(entries)}", flush=True)
             last_heartbeat_ts = now_t
         _sleep(args.interval)
+
+
+def _parse_iso_utc_ts(raw: Any) -> float | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
+def restore_persisted_watches(
+    watches_path: pathlib.Path | str | None = None,
+    *,
+    repo_root: pathlib.Path | str | None = None,
+    owner_pid: int | None = None,
+    lease_ttl_seconds: float = 120.0,
+    send_fn: Callable[[str, str], Any] | None = None,
+    inbox_dir: pathlib.Path | str | None = None,
+    check_done_fn: Callable[..., tuple[bool, str]] | None = None,
+    now_utc: float | None = None,
+) -> dict[str, Any]:
+    """Restore active watches from `.ops/bus_watches.json` after restart/interruption.
+
+    Acquires a lock-protected ownership lease (`pid` + `heartbeat_utc`), checks child
+    `DONE.json` terminal states, delivers durable wakeups to parked parent coordinators
+    (via `send_fn` and/or `.ops/bus_inbox/` wake sentinel), and tracks `notified_children`
+    to prevent duplicate notifications.
+    """
+    resolved_root = pathlib.Path(repo_root or ".").resolve()
+    wpath = pathlib.Path(watches_path) if watches_path is not None else (resolved_root / ".ops" / "bus_watches.json")
+    receipt: dict[str, Any] = {
+        "watches_path": str(wpath),
+        "restored": 0,
+        "notified": 0,
+        "skipped_leased": 0,
+        "watches": [],
+        "errors": [],
+    }
+    if not wpath.is_file():
+        return receipt
+
+    pid = int(owner_pid if owner_pid is not None else os.getpid())
+    now_ts = float(now_utc if now_utc is not None else time.time())
+    done_checker = check_done_fn or _default_check_done_minimal
+    resolved_inbox = pathlib.Path(inbox_dir) if inbox_dir is not None else (wpath.parent / "bus_inbox")
+
+    with _card_file_lock(wpath):
+        raw_data = _read_json_dict_quiet(wpath) or {}
+        watches_map = raw_data.get("watches")
+        if not isinstance(watches_map, dict):
+            return receipt
+
+        dirty = False
+        for watch_id, watch_rec in watches_map.items():
+            if not isinstance(watch_rec, dict):
+                continue
+            if str(watch_rec.get("status") or "").strip().lower() != "active":
+                continue
+
+            lease = watch_rec.get("lease")
+            if isinstance(lease, dict):
+                lease_pid = lease.get("pid")
+                hb_ts = _parse_iso_utc_ts(lease.get("heartbeat_utc"))
+                if (
+                    lease_pid is not None
+                    and int(lease_pid) != pid
+                    and hb_ts is not None
+                    and (now_ts - hb_ts) < float(lease_ttl_seconds)
+                ):
+                    receipt["skipped_leased"] += 1
+                    continue
+
+            watch_rec["lease"] = {
+                "pid": pid,
+                "heartbeat_utc": _utc_now_iso(),
+            }
+            dirty = True
+            receipt["restored"] += 1
+
+            entries: list[dict[str, Any]] = []
+            manifest_raw = str(watch_rec.get("manifest_path") or "").strip()
+            if manifest_raw:
+                mpath = pathlib.Path(manifest_raw)
+                if mpath.is_file():
+                    mdata = _read_json_dict_quiet(mpath) or {}
+                    for item in mdata.get("conversations", []):
+                        if isinstance(item, dict):
+                            entries.append(item)
+            if not entries and isinstance(watch_rec.get("entries"), list):
+                entries = [e for e in watch_rec["entries"] if isinstance(e, dict)]
+
+            notified_set = set(str(x) for x in (watch_rec.get("notified_children") or []) if x)
+            parent_cid = str(watch_rec.get("parent_cid") or "").strip()
+            mode = str(watch_rec.get("mode") or "all").strip().lower()
+            settled_count = 0
+            newly_notified: list[str] = []
+
+            for entry in entries:
+                cid = str(entry.get("conversation_id") or "").strip()
+                slot = str(entry.get("slot") or "").strip()
+                raw_dp = str(entry.get("done_sentinel") or "").strip()
+                if not raw_dp and entry.get("output_dir"):
+                    raw_dp = str(pathlib.Path(entry["output_dir"]) / "DONE.json")
+                if not raw_dp:
+                    continue
+                dp = pathlib.Path(raw_dp)
+                try:
+                    done_ok, _ = done_checker(dp, expected_cid=cid, expected_slot=slot)
+                except Exception as exc:
+                    receipt["errors"].append(f"{watch_id}:{cid}:check_done_failed:{exc}")
+                    continue
+
+                if not done_ok:
+                    continue
+                settled_count += 1
+                child_key = cid or slot
+                if child_key in notified_set:
+                    continue
+
+                ddata = _read_json_dict_quiet(dp) or {}
+                cls = classify_terminal_status(ddata.get("status"), ddata)
+                wake_payload = {
+                    "watch_id": watch_id,
+                    "parent_cid": parent_cid,
+                    "slot": slot,
+                    "conversation_id": cid,
+                    "terminal_status": cls["terminal_status"],
+                    "outcome_kind": cls["outcome_kind"],
+                    "status_normalized_from": cls["status_normalized_from"],
+                    "summary": cls["summary"],
+                    "done_sentinel": str(dp),
+                    "recovered_utc": _utc_now_iso(),
+                }
+                wake_msg = (
+                    f"[WATCH_RECOVERY] watch={watch_id} slot={slot} cid={cid} "
+                    f"status={cls['terminal_status']} outcome={cls['outcome_kind']} "
+                    f"summary={cls['summary']}"
+                )
+
+                if parent_cid and send_fn is not None:
+                    try:
+                        send_fn(parent_cid, wake_msg)
+                    except Exception as exc:
+                        receipt["errors"].append(f"{watch_id}:{cid}:send_failed:{exc}")
+
+                if parent_cid:
+                    try:
+                        parent_inbox = resolved_inbox / _safe_cid(parent_cid)
+                        parent_inbox.mkdir(parents=True, exist_ok=True)
+                        sentinel_path = parent_inbox / f"{_safe_cid(watch_id)}_{_safe_cid(child_key)}.json"
+                        _atomic_write_json(sentinel_path, wake_payload)
+                    except Exception as exc:
+                        receipt["errors"].append(f"{watch_id}:{cid}:inbox_write_failed:{exc}")
+
+                notified_set.add(child_key)
+                newly_notified.append(child_key)
+                receipt["notified"] += 1
+
+            if newly_notified:
+                watch_rec["notified_children"] = sorted(notified_set)
+                dirty = True
+
+            if entries and ((mode == "any" and settled_count > 0) or (settled_count >= len(entries))):
+                watch_rec["status"] = "settled"
+                watch_rec["updated_utc"] = _utc_now_iso()
+                dirty = True
+
+            receipt["watches"].append({
+                "watch_id": watch_id,
+                "status": watch_rec.get("status"),
+                "settled_count": settled_count,
+                "total_entries": len(entries),
+                "newly_notified": newly_notified,
+            })
+
+        if dirty:
+            _atomic_write_json(wpath, {"watches": watches_map})
+
+    return receipt
 
 
 # ---------------------------------------------------------------------------

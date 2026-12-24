@@ -430,18 +430,10 @@ def _analyze_repo_graph(
 
         is_test = _is_test_file(rel)
         imports: set[str] = set()
-        has_scripts_path = False
-        has_hooks_path = False
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                if node.value == "scripts":
-                    has_scripts_path = True
-                elif node.value == "hooks":
-                    has_hooks_path = True
         local_bare_lookup: dict[str, str] = {}
-        if has_scripts_path:
+        if "scripts" in source:
             local_bare_lookup.update(scripts_bare_lookup)
-        if has_hooks_path:
+        if "hooks" in source:
             local_bare_lookup.update(hooks_bare_lookup)
 
         def _add_edge(target: str, tag: str) -> None:

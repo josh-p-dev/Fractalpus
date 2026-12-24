@@ -429,11 +429,23 @@ def test_system2_heal_v1_to_v2_and_rollback(
     assert v1_sha_before  # sanity check
 
 
-def test_cli_fleet_run_pre_pr_verify_dry_run(capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_fleet_run_pre_pr_verify_dry_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     from fractalpus.smartscripts.__main__ import main
 
     exit_code = main(
-        ["fleet", "run", "pre-pr-verify", "--dry-run", "--json", "--input", "repo_root=."]
+        [
+            "fleet",
+            "run",
+            "pre-pr-verify",
+            "--dry-run",
+            "--json",
+            "--store-dir",
+            str(tmp_path / "store"),
+            "--input",
+            "repo_root=.",
+        ]
     )
     assert exit_code == 0
     captured = capsys.readouterr()

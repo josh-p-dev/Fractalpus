@@ -1,0 +1,169 @@
+{
+  "pack_id": "specialization-holdout-v1",
+  "schema_version": "1.0.0",
+  "honesty_tag": "unit_verified",
+  "families": [
+    "bugfix_isolation",
+    "security_invariant_audit",
+    "architectural_refactor_spec"
+  ],
+  "tasks": [
+    {
+      "task_id": "spec-bug-001",
+      "family": "bugfix_isolation",
+      "prompt_or_ast": "def merge_sorted_windows(left, right):\n    i = j = 0\n    out = []\n    while i < len(left) and j < len(right):\n        if left[i][0] <= right[j][0]:\n            out.append(left[i]); i += 1\n        else:\n            out.append(right[j]); j += 1\n    return out + left[i:]  # BUG: drops remaining tail of right\n",
+      "difficulty": "medium",
+      "expected_role": "debugger",
+      "witness_solution": "Append remaining elements from both slices: `return out + left[i:] + right[j:]` and add a regression test where `right` has larger trailing timestamps than `left`.",
+      "metadata": {
+        "contamination_canary": "canary-spec-bug-001-a1b2c3d4",
+        "program_sha256": "3113446fabc23c9da1faf2739b4d247c6ddeb91cbb895a85672e5dd20741bdfe",
+        "honesty_tag": "offline_fixture"
+      }
+    },
+    {
+      "task_id": "spec-bug-002",
+      "family": "bugfix_isolation",
+      "prompt_or_ast": "def compute_retry_backoff(attempt, base=0.5, cap=10.0):\n    # BUG: negative attempt returns fractional delay below base\n    delay = base * (2 ** attempt)\n    if delay >= cap:\n        return cap\n    if attempt < 0:\n        return 0.0\n    return delay\n",
+      "difficulty": "medium",
+      "expected_role": "debugger",
+      "witness_solution": "Validate `attempt < 0` before exponentiation so negative exponents do not return fractional delays below `base`, returning `0.0` immediately and clamping `min(cap, base * (2 ** attempt))`.",
+      "metadata": {
+        "contamination_canary": "canary-spec-bug-002-e5f6a7b8",
+        "program_sha256": "a9adfa61124c27009a56faedf5e2216299173e8ceac415ec8e7902f2ac10fc8c",
+        "honesty_tag": "offline_fixture"
+      }
+    },
+    {
+      "task_id": "spec-bug-003",
+      "family": "bugfix_isolation",
+      "prompt_or_ast": "class RingBuffer:\n    def __init__(self, capacity):\n        self.buf = [None] * capacity\n        self.head = self.tail = self.size = 0\n    def push(self, item):\n        self.buf[self.tail] = item\n        self.tail = (self.tail + 1) % len(self.buf)\n        if self.size == len(self.buf):\n            self.head = (self.head + 1) % len(self.buf)\n        self.size += 1  # BUG: size grows unbounded past capacity\n",
+      "difficulty": "hard",
+      "expected_role": "debugger",
+      "witness_solution": "Increment `self.size` only in the `else:` branch when `self.size < len(self.buf)` so `self.size` stays bounded at `capacity` after overwrite.",
+      "metadata": {
+        "contamination_canary": "canary-spec-bug-003-c9d0e1f2",
+        "program_sha256": "ef3515474299515d3307314d46e37f59a3e439f9e8e908287d1b1def71f18155",
+        "honesty_tag": "offline_fixture"
+      }
+    },
+    {
+      "task_id": "spec-bug-004",
+      "family": "bugfix_isolation",
+      "prompt_or_ast": "def parse_kv_stream(lines):\n    result = {}\n    for line in lines:\n        if not line.strip() or line.startswith('#'):\n            continue\n        key, val = line.split('=')  # BUG: fails on values containing '='\n        result[key.strip()] = val.strip()\n    return result\n",
+      "difficulty": "hard",
+      "expected_role": "debugger",
+      "witness_solution": "Use `line.split('=', 1)` to preserve `'='` characters inside values and check `'=' in line` before unpacking.",
+      "metadata": {
+        "contamination_canary": "canary-spec-bug-004-3a4b5c6d",
+        "program_sha256": "54d7709b6efcfd1da3dcdb06dd712f5c0f96867c8a8ff8b929d08d3a8e707d72",
+        "honesty_tag": "offline_fixture"
+      }
+    },
+    {
+      "task_id": "spec-sec-001",
+      "family": "security_invariant_audit",
+      "prompt_or_ast": "import os\ndef read_tenant_artifact(base_dir, rel_path):\n    joined = os.path.join(base_dir, rel_path)\n    if not os.path.exists(joined):\n        raise FileNotFoundError(rel_path)\n    with open(joined, 'r', encoding='utf-8') as fh:\n        return fh.read()\n",
+      "difficulty": "medium",
+      "expected_role": "security_auditor",
+      "witness_solution": "Resolve both paths with `os.path.realpath()` and enforce `os.path.commonpath([base_real, target_real]) == base_real` before opening the file to prevent path traversal and symlink escapes.",
+      "metadata": {
+        "contamination_canary": "canary-spec-sec-001-7e8f9a0b",
+        "program_sha256": "92545ff1933f8f584752d8e72758a4850e329d9a9c24d3c0cd727242fec9e749",
+        "honesty_tag": "offline_fixture"
+      }
+    },
+    {
+      "task_id": "spec-sec-002",
+      "family": "security_invariant_audit",
+      "prompt_or_ast": "import sqlite3\ndef find_user_role(conn, username):\n    query = f\"SELECT role FROM accounts WHERE username = '{username}'\"\n    cur = conn.execute(query)\n    row = cur.fetchone()\n    return row[0] if row else None\n",
+      "difficulty": "medium",
+      "expected_role": "security_auditor",
+      "witness_solution": "Replace string interpolation with parameterized query execution: `conn.execute('SELECT role FROM accounts WHERE username = ?', (username,))`.",
+      "metadata": {
+        "contamination_canary": "canary-spec-sec-002-1c2d3e4f",
+        "program_sha256": "ab78e1dda3c68c0abf1b7ed360372c1eab2ca1e80ee38555269d8f753557677a",
+        "honesty_tag": "offline_fixture"
+      }
+    },
+    {
+      "task_id": "spec-sec-003",
+      "family": "security_invariant_audit",
+      "prompt_or_ast": "import hmac, hashlib\ndef verify_webhook_sig(payload_bytes, secret_bytes, provided_hex):\n    expected = hmac.new(secret_bytes, payload_bytes, hashlib.sha256).hexdigest()\n    if expected == provided_hex:\n        return True\n    return False\n",
+      "difficulty": "hard",
+      "expected_role": "security_auditor",
+      "witness_solution": "Use constant-time comparison `hmac.compare_digest(expected, provided_hex)` after validating that `provided_hex` is a non-empty ASCII string.",
+      "metadata": {
+        "contamination_canary": "canary-spec-sec-003-5a6b7c8d",
+        "program_sha256": "b890e46b9d56009d0945a153fa5ba4dfd834f93df2f7009353818a9f84cf84a5",
+        "honesty_tag": "offline_fixture"
+      }
+    },
+    {
+      "task_id": "spec-sec-004",
+      "family": "security_invariant_audit",
+      "prompt_or_ast": "import subprocess\ndef run_formatter(target_path, extra_flags):\n    cmd = f'black {extra_flags} {target_path}'\n    return subprocess.run(cmd, shell=True, capture_output=True, text=True)\n",
+      "difficulty": "hard",
+      "expected_role": "security_auditor",
+      "witness_solution": "Eliminate `shell=True` and pass an explicit argument vector `['black', *validated_flags, target_path]` validated against an allowlist of flags.",
+      "metadata": {
+        "contamination_canary": "canary-spec-sec-004-9e0f1a2b",
+        "program_sha256": "ad947fdb549b1022bed486cb0c17a4b2bf44d542657964574595625ec9637362",
+        "honesty_tag": "offline_fixture"
+      }
+    },
+    {
+      "task_id": "spec-arch-001",
+      "family": "architectural_refactor_spec",
+      "prompt_or_ast": "SPEC: Split monolithic `EvalRunner` class (which loads JSON packs,\nexecutes sandboxes, computes Wilson intervals, and formats Markdown)\ninto cohesive single-responsibility modules with pure functions.\nInvariant: existing CLI flags and JSON output schema must remain identical.\n",
+      "difficulty": "medium",
+      "expected_role": "architect",
+      "witness_solution": "Extract `pack_loader.py`, `sandbox_exec.py`, `stats_wilson.py`, and `report_render.py` behind a thin `EvalRunner` facade with snapshot tests confirming byte-identical JSON output.",
+      "metadata": {
+        "contamination_canary": "canary-spec-arch-001-3c4d5e6f",
+        "program_sha256": "137cda99d0f674691a67eac24aef957a4d1e17f2d4bbff3b220717ada687ae7d",
+        "honesty_tag": "offline_fixture"
+      }
+    },
+    {
+      "task_id": "spec-arch-002",
+      "family": "architectural_refactor_spec",
+      "prompt_or_ast": "SPEC: Replace implicit global mutable registry `_HANDLERS = {}`\nwith an explicit dependency-injected `HandlerRegistry` instance passed\nthrough dispatcher constructors.\nInvariant: parallel unit tests must not share registered handler state.\n",
+      "difficulty": "medium",
+      "expected_role": "architect",
+      "witness_solution": "Introduce `HandlerRegistry` with `register()` and `resolve()` methods, default-construct one per dispatcher instance, and remove module-level mutation.",
+      "metadata": {
+        "contamination_canary": "canary-spec-arch-002-7a8b9c0d",
+        "program_sha256": "40a6e5fb262957816269edb60588fc2c6688b00900387f9f19c872626ab42461",
+        "honesty_tag": "offline_fixture"
+      }
+    },
+    {
+      "task_id": "spec-arch-003",
+      "family": "architectural_refactor_spec",
+      "prompt_or_ast": "SPEC: Migrate synchronous multi-step webhook fanout loop into an\nidempotent outbox queue with per-subscriber retry state and dead-letter\nquarantine after 5 consecutive failures.\nInvariant: duplicate delivery attempts must be deduplicated by event_id.\n",
+      "difficulty": "hard",
+      "expected_role": "architect",
+      "witness_solution": "Persist `(event_id, subscriber_id, status, attempts, next_retry_at)` in an outbox table with a UNIQUE constraint on `(event_id, subscriber_id)`, then drive delivery via bounded worker pulls transitioning to `dead_letter` at 5 attempts.",
+      "metadata": {
+        "contamination_canary": "canary-spec-arch-003-1e2f3a4b",
+        "program_sha256": "c6ac61a6b1bc92230981716d3f30f7a991dd8b1d29be8afbaa771524a0f92af5",
+        "honesty_tag": "offline_fixture"
+      }
+    },
+    {
+      "task_id": "spec-arch-004",
+      "family": "architectural_refactor_spec",
+      "prompt_or_ast": "SPEC: Introduce a versioned schema adapter layer between v1 and v2\ncheckpoint payloads so readers accept both formats without breaking\nin-flight rollouts or requiring stop-the-world migration.\nInvariant: unknown future major versions must fail closed with explicit error.\n",
+      "difficulty": "hard",
+      "expected_role": "architect",
+      "witness_solution": "Add `normalize_checkpoint(payload)` dispatching on `schema_version`: upgrade `1.x` via explicit field mapping, pass through `2.x`, and raise `UnsupportedSchemaVersionError` for any other major version.",
+      "metadata": {
+        "contamination_canary": "canary-spec-arch-004-5c6d7e8f",
+        "program_sha256": "4ef87b1ecfd6b9fbe5637c9bec87ac0606857c0d19d9d0ad7bd05fa13dd526e5",
+        "honesty_tag": "offline_fixture"
+      }
+    }
+  ],
+  "pack_sha256": "d8c4a9fe83b71f50c2e5809ff115ff9f34418b362cf75a30f16976d9493679d7"
+}

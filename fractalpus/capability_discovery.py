@@ -8,8 +8,11 @@ Pure Python stdlib. Security guarantees:
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import stat
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -97,14 +100,29 @@ _MANAGED_BRIDGE_BODY = """\
 """
 
 
+_JSON_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+
+
 def _read_json_safe(path: Path) -> dict[str, Any]:
-    if not path.is_file():
+    try:
+        st = path.stat()
+    except OSError:
         return {}
+    if not stat.S_ISREG(st.st_mode):
+        return {}
+    cache_key = str(path)
+    cached = _JSON_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return dict(cached[2])
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-        return data if isinstance(data, dict) else {}
+        result = data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
+    if len(_JSON_CACHE) >= 128:
+        _JSON_CACHE.clear()
+    _JSON_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, result)
+    return dict(result)
 
 
 def _detect_repo_signals(repo_root: Path) -> dict[str, Any]:
@@ -307,13 +325,13 @@ def analyze_primitive_gaps(
             "fractalpus doctor",
         )
 
-    # 3. worktree_gc
+    # 3. worktree_gc (implemented in fractalpus/worktree_ops.py)
     if "worktree" in wf_blob or (root / ".ops" / "worktree_gc.json").is_file():
         _add(
             "p2",
             "worktree_gc",
             "configured",
-            "Worktree garbage collection is active or configured.",
+            "Worktree garbage collection (fractalpus/worktree_ops.py) is active or configured.",
             "worktree gc configuration present",
             "fractalpus worktree gc --dry-run",
         )
@@ -322,7 +340,7 @@ def analyze_primitive_gaps(
             "p2",
             "worktree_gc",
             "under_utilized",
-            "Run periodic worktree garbage collection to prevent stale checkout buildup.",
+            "Run periodic worktree garbage collection (fractalpus/worktree_ops.py) to prevent stale checkout buildup.",
             "no worktree gc marker found",
             "fractalpus worktree gc --dry-run",
         )
@@ -466,12 +484,41 @@ def _render_managed_block() -> str:
     return f"{BRIDGE_START}\n{_MANAGED_BRIDGE_BODY.rstrip()}\n{BRIDGE_END}"
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via same-directory temp file, fsync, and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _merge_managed_block(existing: str, *, header: str = "") -> str:
     """Insert or replace the managed bridge block while preserving user content."""
     block = _render_managed_block()
     if BRIDGE_START in existing and BRIDGE_END in existing:
         start_idx = existing.index(BRIDGE_START)
-        end_idx = existing.index(BRIDGE_END) + len(BRIDGE_END)
+        end_marker_idx = existing.index(BRIDGE_END)
+        if end_marker_idx < start_idx:
+            raise ValueError(
+                "Inverted bridge markers detected (BRIDGE_END before BRIDGE_START); "
+                "refusing to splice file."
+            )
+        end_idx = end_marker_idx + len(BRIDGE_END)
         updated = existing[:start_idx] + block + existing[end_idx:]
         return updated if updated.endswith("\n") else updated + "\n"
     if existing.strip():
@@ -572,8 +619,7 @@ def export_harness_bridges(
             status = "up_to_date"
 
         if status != "up_to_date" and not dry_run and not check:
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            target_path.write_text(desired_text, encoding="utf-8")
+            _atomic_write_text(target_path, desired_text)
             actions.append({"harness": h, "path": rel, "status": f"written:{status}"})
         else:
             actions.append({"harness": h, "path": rel, "status": status})
@@ -657,11 +703,11 @@ def _extract_context_tokens(task_context: str | dict[str, Any] | None) -> tuple[
 
 def _read_ledger_summary_fast(ledger_path: Path) -> dict[str, int]:
     summary: dict[str, int] = {state: 0 for state in _LEDGER_STATES}
-    if not ledger_path.is_file():
-        return summary
     try:
         st = ledger_path.stat()
     except OSError:
+        return summary
+    if not stat.S_ISREG(st.st_mode):
         return summary
 
     cache_key = str(ledger_path)
@@ -883,10 +929,12 @@ def build_action_time_capability_index(
 
     # 2. Scan config (fractalpus.config.json + .ops/fractalpus.json override)
     capabilities: dict[str, bool] = {}
+    loaded_cfgs: list[dict[str, Any]] = []
     for cfg_path in (root / "fractalpus.config.json", ops_dir / "fractalpus.json"):
         cfg = _read_json_safe(cfg_path)
         if not cfg:
             continue
+        loaded_cfgs.append(cfg)
         for section_key in ("capabilities", "features"):
             section = cfg.get(section_key)
             if isinstance(section, dict):
@@ -902,16 +950,40 @@ def build_action_time_capability_index(
 
     # 3b. Resolve peer_reviewers config & availability (opt-in auto-leverage)
     peer_cfg: dict[str, Any] = {}
-    if callable(resolve_peer_reviewers_config):
+    has_external_cfg_override = bool(
+        os.environ.get("FRACTALPUS_CONFIG")
+        or os.environ.get("FRACTALPUS_USER_CONFIG")
+        or (ops_dir / "fractalpus.local.json").is_file()
+        or (ops_dir / "ORG_CONFIG.json").is_file()
+    )
+    if has_external_cfg_override and callable(resolve_peer_reviewers_config):
         try:
             res = resolve_peer_reviewers_config(cwd=root)
             if isinstance(res, dict):
                 peer_cfg = res
         except Exception:
             peer_cfg = {}
+    else:
+        for cfg in loaded_cfgs:
+            pr = cfg.get("peer_reviewers")
+            if isinstance(pr, dict):
+                for k, v in pr.items():
+                    if isinstance(v, dict) and isinstance(peer_cfg.get(k), dict):
+                        merged = dict(peer_cfg[k])
+                        merged.update(v)
+                        peer_cfg[k] = merged
+                    else:
+                        peer_cfg[k] = v
 
+    any_peer_enabled = bool(
+        peer_cfg.get("auto_leverage_when_enabled", False)
+        and any(
+            isinstance(peer_cfg.get(provider), dict) and bool(peer_cfg[provider].get("enabled"))
+            for provider in ("claude_code", "codex")
+        )
+    )
     peer_detected: dict[str, Any] = {}
-    if callable(detect_peer_reviewers):
+    if any_peer_enabled and callable(detect_peer_reviewers):
         try:
             det = detect_peer_reviewers(cwd=root)
             if isinstance(det, dict):

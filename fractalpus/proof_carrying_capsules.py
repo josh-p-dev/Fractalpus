@@ -301,7 +301,7 @@ def _eval_ast_sandboxed(
     """Pure-Python bounded AST evaluator with zero builtins/OS/network/file access."""
     steps = 0
 
-    def _eval(cur: ASTNode) -> float:
+    def _eval(cur: Any) -> float:
         nonlocal steps
         steps += 1
         if steps > max_steps:
@@ -319,7 +319,7 @@ def _eval_ast_sandboxed(
             if name not in env:
                 raise KeyError(f"unbound variable: {name}")
             return float(env[name])
-        if op in ("neg", "abs", "sin", "cos", "tanh", "exp", "sqrt"):
+        if op in ("neg", "abs", "sin", "cos", "tanh", "exp", "sqrt", "not"):
             child = args[0] if args else getattr(cur, "left", None)
             val = _eval(child)
             if op == "neg":
@@ -338,7 +338,25 @@ def _eval_ast_sandboxed(
                 if val < 0.0:
                     raise ValueError("sqrt_domain_error")
                 return math.sqrt(val)
-        if op in ("add", "sub", "mul", "div", "min", "max"):
+            if op == "not":
+                return 0.0 if val != 0.0 else 1.0
+        if op in (
+            "add",
+            "sub",
+            "mul",
+            "div",
+            "mod",
+            "min",
+            "max",
+            "eq",
+            "ne",
+            "lt",
+            "le",
+            "gt",
+            "ge",
+            "and",
+            "or",
+        ):
             left = args[0] if len(args) >= 1 else getattr(cur, "left", None)
             right = args[1] if len(args) >= 2 else getattr(cur, "right", None)
             lv = _eval(left)
@@ -353,10 +371,35 @@ def _eval_ast_sandboxed(
                 if abs(rv) < 1e-12:
                     raise ZeroDivisionError("division_by_zero")
                 return lv / rv
+            if op == "mod":
+                if abs(rv) < 1e-12:
+                    raise ZeroDivisionError("modulo_by_zero")
+                return lv % rv
             if op == "min":
                 return min(lv, rv)
             if op == "max":
                 return max(lv, rv)
+            if op == "eq":
+                return 1.0 if lv == rv else 0.0
+            if op == "ne":
+                return 1.0 if lv != rv else 0.0
+            if op == "lt":
+                return 1.0 if lv < rv else 0.0
+            if op == "le":
+                return 1.0 if lv <= rv else 0.0
+            if op == "gt":
+                return 1.0 if lv > rv else 0.0
+            if op == "ge":
+                return 1.0 if lv >= rv else 0.0
+            if op == "and":
+                return 1.0 if (lv != 0.0 and rv != 0.0) else 0.0
+            if op == "or":
+                return 1.0 if (lv != 0.0 or rv != 0.0) else 0.0
+        if op == "if":
+            cond = args[0] if len(args) >= 1 else getattr(cur, "cond", None)
+            then_branch = args[1] if len(args) >= 2 else getattr(cur, "then_branch", None)
+            else_branch = args[2] if len(args) >= 3 else getattr(cur, "else_branch", None)
+            return _eval(then_branch) if _eval(cond) != 0.0 else _eval(else_branch)
         raise ValueError(f"unsupported_ast_op:{op}")
 
     result = _eval(node)
@@ -512,7 +555,6 @@ def verify_and_import_capsule(
     if capsule.signature is None:
         if trust_policy.require_signature:
             return _reject(capsule.capsule_id, "missing_signature")
-        sig_valid = True
     else:
         key_id = str(capsule.signature.get("key_id", ""))
         alg = str(capsule.signature.get("algorithm", ""))
@@ -667,7 +709,13 @@ class CapsuleLedger:
         capsule: ProofCarryingCapsule,
         receipt: CapsuleVerificationReceipt,
     ) -> bool:
-        if receipt.status != "ACCEPTED" or receipt.capsule_id != capsule.capsule_id:
+        if (
+            receipt.status != "ACCEPTED"
+            or receipt.capsule_id != capsule.capsule_id
+            or receipt.leakage_clean is not True
+            or receipt.proof_valid is not True
+            or receipt.signature_valid is not True
+        ):
             return False
         if capsule.capsule_id in self._revoked:
             return False

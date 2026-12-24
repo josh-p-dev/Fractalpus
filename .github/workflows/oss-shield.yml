@@ -32,9 +32,15 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: |
           set +e
-          python -I scripts/oss_shield_check.py --base "origin/${BASE_REF}" --head "${HEAD_SHA}" --json
+          OUTPUT=$(python -I scripts/oss_shield_check.py --base "origin/${BASE_REF}" --head "${HEAD_SHA}" --json)
           EXIT_CODE=$?
+          echo "$OUTPUT"
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-            python -I scripts/oss_shield_check.py --base "origin/${BASE_REF}" --head "${HEAD_SHA}" --markdown >> "$GITHUB_STEP_SUMMARY" || true
+            {
+              echo "### OSS Shield Check"
+              echo '```json'
+              echo "$OUTPUT"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY" || true
           fi
           exit "$EXIT_CODE"

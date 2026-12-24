@@ -120,7 +120,7 @@ def test_report_schema_and_strict_release_gate_mocked(tmp_path: Path):
     fake_wheel = tmp_path / "fractalpus-0.0.0-py3-none-any.whl"
     fake_wheel.write_bytes(b"fake-wheel")
 
-    def fake_run(cmd, *, cwd=None, env=None, timeout=120):
+    def fake_run(cmd, *, cwd=None, env=None, timeout=120, temp_root=None):
         cmd_str = " ".join(str(c) for c in cmd)
         if "-m venv" in cmd_str:
             venv_dir = Path(cmd[-1])
@@ -187,7 +187,7 @@ def test_tool_output_spooled_filter_gate():
 
 
 def _make_fake_run(mod, *, capabilities_ok: bool = True, jev_ok: bool = True, spool_ok: bool = True, smartscript_ok: bool = True):
-    def fake_run(cmd, *, cwd=None, env=None, timeout=120):
+    def fake_run(cmd, *, cwd=None, env=None, timeout=120, temp_root=None):
         cmd_str = " ".join(str(c) for c in cmd)
         if "-m venv" in cmd_str:
             venv_dir = Path(cmd[-1])
@@ -212,6 +212,8 @@ def _make_fake_run(mod, *, capabilities_ok: bool = True, jev_ok: bool = True, sp
         if "jev_gates.audit_done_receipt" in cmd_str:
             if not jev_ok:
                 return subprocess.CompletedProcess(cmd, 1, b"", b"jev_gates missing")
+            if "positive_passed" in cmd_str:
+                return subprocess.CompletedProcess(cmd, 0, b'{"positive_passed": true, "negative_rejected": true}', b"")
             return subprocess.CompletedProcess(cmd, 0, b'{"pos": {"ok": true}, "neg": {"ok": false}}', b"")
         if "filter_tool_output" in cmd_str:
             if not spool_ok:
@@ -273,7 +275,8 @@ def test_mode_cli_flags_and_baseline_json(tmp_path: Path):
     rep_nat = json.loads(out_nat.read_text(encoding="utf-8"))
     assert rep_nat["mode"] == "naturalistic"
     assert rep_nat["mechanistic_results"]["status"] == "skipped"
-    assert rep_nat["naturalistic_results"]["status"] == "passed"
+    assert rep_nat["naturalistic_results"]["status"] == "unverified"
+    assert rep_nat["naturalistic_results"]["telemetry"]["completion_rate"] == 0.0
     assert rep_nat["comparative_telemetry"]["baseline_version"] == "2.14.0"
 
     out_both = tmp_path / "report_both.json"
@@ -285,7 +288,7 @@ def test_mode_cli_flags_and_baseline_json(tmp_path: Path):
     rep_both = json.loads(out_both.read_text(encoding="utf-8"))
     assert rep_both["mode"] == "both"
     assert rep_both["mechanistic_results"]["status"] == "passed"
-    assert rep_both["naturalistic_results"]["status"] == "passed"
+    assert rep_both["naturalistic_results"]["status"] == "unverified"
     assert rep_both["comparative_telemetry"]["control_variables"]["model_config"] == "custom-tier-routing"
     assert rep_both["comparative_telemetry"]["control_variables"]["task_id"] == "nat-custom-002"
     assert rep_both["comparative_telemetry"]["deltas"]["operator_interventions_delta"] == -4
@@ -427,4 +430,31 @@ def test_smartscript_compile_replay_probe_passes_repo_root(tmp_path: Path):
     payload = json.loads(res.stdout.strip())
     assert payload["compiler_ready"] is True
     assert payload["index_type"] == "dict"
+
+
+def test_scrubbed_env_strips_secrets_and_redirects_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_harness()
+    monkeypatch.setenv("JEV_API_KEY", "secret-should-not-leak")
+    monkeypatch.setenv("GH_TOKEN", "ghp_should_not_leak")
+    monkeypatch.setenv("FRACTALPUS_CUSTOM_VAR", "leak")
+    monkeypatch.setenv("PYTHONPATH", "/host/leak")
+
+    clean = mod._scrubbed_env(temp_root=tmp_path)
+    assert "JEV_API_KEY" not in clean
+    assert "GH_TOKEN" not in clean
+    assert "FRACTALPUS_CUSTOM_VAR" not in clean
+    assert "PYTHONPATH" not in clean
+    assert clean["PYTHONNOUSERSITE"] == "1"
+    assert clean["PYTHONUTF8"] == "1"
+    assert clean["HOME"] == str(tmp_path / "home")
+    assert clean["USERPROFILE"] == str(tmp_path / "home")
+
+
+def test_hardening_invariants_source_check():
+    source = SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "--plugins-dir" in source
+    assert "fractalpus.lock.json" in source
+    assert '"bus", "--help"' not in source
+    assert '"bus", "status"' in source
+
 

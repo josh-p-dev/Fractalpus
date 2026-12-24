@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Pure-stdlib AST static scanner for anti-theater and dynamic-import bugs.
 
-Scans ``scripts/`` and ``benchmarks/`` (skipping test files) under
-``--repo-root`` for three classes of defects:
+Scans ``scripts/``, ``benchmarks/``, ``fractalpus/``, and ``hooks/``
+(skipping test files) under ``--repo-root`` for three classes of defects:
 
 1. ``sys_modules_clobber``: calling ``spec_from_file_location(...)`` and
    assigning ``sys.modules[...] = ...`` in the same function/scope without
@@ -28,7 +28,7 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-SCAN_DIRS = ("scripts", "benchmarks")
+SCAN_DIRS = ("scripts", "benchmarks", "fractalpus", "hooks")
 
 
 def _is_test_path(path: Path) -> bool:
@@ -256,7 +256,7 @@ def scan_source(source: str, rel_path: str = "<memory>") -> list[dict[str, Any]]
 
 
 def scan_repo(repo_root: Path) -> dict[str, Any]:
-    """Scan ``scripts/`` and ``benchmarks/`` under ``repo_root``."""
+    """Scan ``scripts/``, ``benchmarks/``, ``fractalpus/``, and ``hooks/`` under ``repo_root``."""
     repo_root = repo_root.resolve()
     files = _iter_target_files(repo_root)
     findings: list[dict[str, Any]] = []
@@ -281,13 +281,19 @@ def scan_repo(repo_root: Path) -> dict[str, Any]:
 
 def _format_text(report: dict[str, Any]) -> str:
     findings = report["findings"]
-    if not findings:
+    parse_errors = report["parse_errors"]
+    if not findings and not parse_errors:
         return f"OK: scanned {report['scanned_files']} files, 0 findings."
     lines = [
-        f"FAIL: scanned {report['scanned_files']} files, {len(findings)} finding(s):",
+        (
+            f"FAIL: scanned {report['scanned_files']} files, "
+            f"{len(findings)} finding(s), {len(parse_errors)} parse error(s):"
+        ),
     ]
     for item in findings:
         lines.append(f"  [{item['rule']}] {item['file']}:{item['line']} - {item['message']}")
+    for err in parse_errors:
+        lines.append(f"  [parse_error] {err['file']} - {err['error']}")
     return "\n".join(lines)
 
 
@@ -305,7 +311,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Exit 1 when any finding is reported.",
+        help="Exit 1 when any finding or parse error is reported.",
     )
     args = parser.parse_args(argv)
 
@@ -315,7 +321,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         print(_format_text(report))
 
-    if args.strict and report["findings"]:
+    if args.strict and (report["findings"] or report["parse_errors"]):
         return 1
     return 0
 

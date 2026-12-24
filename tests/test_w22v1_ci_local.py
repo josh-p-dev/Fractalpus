@@ -16,7 +16,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from fractalpus import ci_local
 
-CLI_SCRIPT = REPO_ROOT / "scripts" / "run_fast_gate_local.py"
+CLI_SCRIPT = REPO_ROOT / "fractalpus" / "ci_local.py"
 
 
 def test_python_isolated_self_test() -> None:

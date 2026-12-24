@@ -1,0 +1,1445 @@
+"""Fractalpus v3 unified read-only health diagnostic & safe repair engine.
+
+Pure Python 3.10+ stdlib only (``python -I`` safe, zero external dependencies,
+zero network calls by default). Strictly read-only unless ``--fix`` is passed
+without ``--dry-run``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import site
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+SCHEMA_VERSION = "1.0"
+COMMAND_NAME = "fractalpus doctor"
+DEFAULT_UPGRADE_LOCK_NAME = "fractalpus-upgrade.lock"
+DEFAULT_STALE_TTL_SECONDS = 600.0
+DEFAULT_WORKTREE_ALERT_THRESHOLD = 20
+
+CHECK_IDS: tuple[str, ...] = (
+    "lock.upgrade_stale",
+    "lock.pip_debris",
+    "lease.ops_expired",
+    "lease.heterarchy_audit",
+    "parity.release_semver",
+    "parity.live_runtime_plugin",
+    "parity.plugin_root_order",
+    "plugin.legacy_conflicts",
+    "hooks.registration",
+    "hooks.hash_runtime",
+    "shifts.orphaned_cards",
+    "worktree.stale_merged",
+    "train.hygiene",
+    "config.schema_valid",
+    "config.banned_models",
+    "config.local_gitignored",
+    "env.path_shim_shadow",
+    "ops.state_files",
+    "smartscripts.integrity",
+    "prereq.toolchains",
+)
+
+_DEBRIS_RE = re.compile(r"^(?:~+ractalpus-.*\.dist-info|~-fractalpus-.*)$", re.IGNORECASE)
+_PYPROJECT_VER_RE = re.compile(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']')
+_HOOK_SCRIPT_RE = re.compile(r"hooks[\\/]+([A-Za-z0-9_.-]+\.py)")
+_DEFAULT_BANNED_MODELS = (
+    "flash_lite",
+    "flash-lite",
+    "claude",
+    "anthropic",
+    "opus",
+    "sonnet",
+    "haiku",
+    "hydrogen",
+    "neon-xhigh",
+)
+
+_MISSION_TEMPLATE: dict[str, Any] = {
+    "schema_version": "1.0",
+    "mission": "Describe the active mission objective.",
+    "status": "active",
+    "updated_at": "",
+}
+_CURRENT_TEMPLATE = (
+    "# Current Mission State\n\n"
+    "- Status: active\n"
+    "- Next action: update this file with the active shift summary.\n"
+)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_iso(value: str) -> datetime | None:
+    try:
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _read_json(path: Path) -> tuple[Any | None, str | None]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig")), None
+    except FileNotFoundError:
+        return None, "missing"
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _make_check(
+    check_id: str,
+    *,
+    severity: str = "INFO",
+    status: str = "ok",
+    fixable: bool = False,
+    fixed: bool = False,
+    destructive: bool = False,
+    symptom: str = "",
+    root_cause: str = "",
+    evidence: dict[str, Any] | None = None,
+    remediation: str = "",
+    duration_ms: float = 0.0,
+) -> dict[str, Any]:
+    return {
+        "id": check_id,
+        "severity": severity,
+        "status": status,
+        "fixable": bool(fixable),
+        "fixed": bool(fixed),
+        "destructive": bool(destructive),
+        "symptom": symptom,
+        "root_cause": root_cause,
+        "evidence": evidence if evidence is not None else {},
+        "remediation": remediation,
+        "duration_ms": round(max(0.0, duration_ms), 3),
+    }
+
+
+def _site_packages_dirs(plugins_dir: Path | None) -> list[Path]:
+    dirs: list[Path] = []
+    if plugins_dir is not None:
+        dirs.append(plugins_dir)
+    try:
+        dirs.extend(Path(p) for p in site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if user_site:
+            dirs.append(Path(user_site))
+    except Exception:
+        pass
+    seen: set[str] = set()
+    out: list[Path] = []
+    for d in dirs:
+        key = str(d).lower() if sys.platform == "win32" else str(d)
+        if key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Individual checks (20 total)
+# ---------------------------------------------------------------------------
+
+
+def _check_lock_upgrade_stale(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "lock.upgrade_stale"
+    lock_path = Path(os.environ.get("FRACTALPUS_UPGRADE_LOCK") or (Path(tempfile.gettempdir()) / DEFAULT_UPGRADE_LOCK_NAME))
+    if not lock_path.exists():
+        return _make_check(cid, severity="WARN", status="ok", symptom="No upgrade lock present.", evidence={"lock_path": str(lock_path)})
+
+    now = time.time()
+    data, err = _read_json(lock_path)
+    meta = data if isinstance(data, dict) else {}
+    pid = meta.get("pid") if isinstance(meta.get("pid"), int) and not isinstance(meta.get("pid"), bool) else None
+    started_at = meta.get("started_at")
+    if isinstance(started_at, (int, float)) and not isinstance(started_at, bool):
+        age = max(0.0, now - float(started_at))
+    else:
+        try:
+            age = max(0.0, now - lock_path.stat().st_mtime)
+        except OSError:
+            age = 0.0
+
+    stale = False
+    reason = ""
+    if pid is not None and pid != os.getpid() and not _is_pid_alive(pid):
+        stale = True
+        reason = f"holder pid {pid} is not running"
+    elif age >= DEFAULT_STALE_TTL_SECONDS:
+        stale = True
+        reason = f"lock age {age:.1f}s >= {DEFAULT_STALE_TTL_SECONDS:.0f}s"
+
+    ev = {"lock_path": str(lock_path), "pid": pid, "age_seconds": round(age, 1), "stale": stale, "parse_error": err}
+    if not stale:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="warn",
+            fixable=False,
+            symptom=f"Active upgrade lock held by live PID {pid}.",
+            root_cause="Another fractalpus upgrade is running.",
+            evidence=ev,
+            remediation="Wait for the active upgrade to finish before retrying.",
+        )
+
+    if ctx["apply_fix"]:
+        try:
+            lock_path.unlink()
+            return _make_check(
+                cid,
+                severity="WARN",
+                status="fixed",
+                fixable=True,
+                fixed=True,
+                symptom=f"Removed stale upgrade lock ({reason}).",
+                root_cause=reason,
+                evidence=ev,
+                remediation="",
+            )
+        except OSError as exc:
+            ev["unlink_error"] = str(exc)
+
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="warn",
+        fixable=True,
+        symptom=f"Stale upgrade lock detected ({reason}).",
+        root_cause=reason,
+        evidence=ev,
+        remediation="fractalpus doctor --fix --check lock.upgrade_stale",
+    )
+
+
+def _check_lock_pip_debris(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "lock.pip_debris"
+    debris: list[Path] = []
+    for sp_dir in _site_packages_dirs(ctx.get("plugins_dir")):
+        if not sp_dir.is_dir():
+            continue
+        try:
+            entries = list(sp_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_dir() and _DEBRIS_RE.match(entry.name):
+                debris.append(entry)
+
+    if not debris:
+        return _make_check(cid, severity="WARN", status="ok", symptom="No pip debris directories found.")
+
+    removed: list[str] = []
+    remaining: list[str] = []
+    if ctx["apply_fix"]:
+        for entry in debris:
+            try:
+                shutil.rmtree(entry)
+                removed.append(str(entry))
+            except OSError:
+                remaining.append(str(entry))
+        if not remaining:
+            return _make_check(
+                cid,
+                severity="WARN",
+                status="fixed",
+                fixable=True,
+                fixed=True,
+                symptom=f"Removed {len(removed)} pip debris directorie(s).",
+                root_cause="Interrupted pip install/upgrade left temp dist-info directories.",
+                evidence={"removed": removed},
+            )
+    else:
+        remaining = [str(p) for p in debris]
+
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="warn",
+        fixable=True,
+        symptom=f"Found {len(remaining)} pip debris directorie(s).",
+        root_cause="Interrupted pip install/upgrade left temp dist-info directories.",
+        evidence={"debris": remaining, "removed": removed},
+        remediation="fractalpus doctor --fix --check lock.pip_debris",
+    )
+
+
+def _check_lease_ops_expired(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "lease.ops_expired"
+    leases_dir = repo_root / ".ops" / "leases"
+    if not leases_dir.is_dir():
+        return _make_check(cid, severity="WARN", status="ok", symptom="No .ops/leases directory present.")
+
+    now = _utc_now()
+    expired: list[tuple[Path, dict[str, Any]]] = []
+    active_count = 0
+    for path in sorted(leases_dir.glob("*.json")):
+        data, err = _read_json(path)
+        if err or not isinstance(data, dict):
+            continue
+        if data.get("status") != "active":
+            continue
+        exp = _parse_iso(str(data.get("expires_at", "")))
+        if exp is not None and exp <= now:
+            expired.append((path, data))
+        else:
+            active_count += 1
+
+    if not expired:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="ok",
+            symptom=f"No expired active leases ({active_count} active).",
+            evidence={"active_count": active_count},
+        )
+
+    if ctx["apply_fix"]:
+        fixed_ids: list[str] = []
+        for path, data in expired:
+            updated = dict(data)
+            updated["status"] = "expired"
+            updated["expired_at"] = now.isoformat().replace("+00:00", "Z")
+            try:
+                _atomic_write_json(path, updated)
+                fixed_ids.append(str(data.get("lease_id") or path.stem))
+            except OSError:
+                continue
+        if len(fixed_ids) == len(expired):
+            return _make_check(
+                cid,
+                severity="WARN",
+                status="fixed",
+                fixable=True,
+                fixed=True,
+                symptom=f"Marked {len(fixed_ids)} expired lease(s) as expired.",
+                root_cause="Lease passed expires_at while status remained active.",
+                evidence={"fixed_leases": fixed_ids, "active_count": active_count},
+            )
+
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="warn",
+        fixable=True,
+        symptom=f"Found {len(expired)} expired active lease(s).",
+        root_cause="Lease passed expires_at while status remained active.",
+        evidence={"expired_leases": [p.name for p, _ in expired], "active_count": active_count},
+        remediation="fractalpus doctor --fix --check lease.ops_expired",
+    )
+
+
+def _check_lease_heterarchy_audit(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "lease.heterarchy_audit"
+    ops_dir = repo_root / ".ops"
+    if not ops_dir.is_dir():
+        return _make_check(cid, severity="INFO", status="ok", symptom="No .ops directory to audit.")
+
+    files = sorted(ops_dir.glob("heterarchy*.jsonl"))
+    leases_dir = ops_dir / "leases"
+    if leases_dir.is_dir():
+        files.extend(sorted(leases_dir.glob("*.jsonl")))
+
+    if not files:
+        return _make_check(cid, severity="INFO", status="ok", symptom="No heterarchy/lease JSONL logs found.")
+
+    total_lines = 0
+    bad_lines = 0
+    for path in files:
+        try:
+            for line in path.read_text(encoding="utf-8-sig").splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                total_lines += 1
+                try:
+                    json.loads(stripped)
+                except ValueError:
+                    bad_lines += 1
+        except OSError:
+            continue
+
+    return _make_check(
+        cid,
+        severity="INFO",
+        status="ok",
+        symptom=f"Audited {len(files)} JSONL file(s): {total_lines} lines, {bad_lines} malformed.",
+        evidence={"files": [p.name for p in files], "total_lines": total_lines, "bad_lines": bad_lines},
+    )
+
+
+def _check_parity_release_semver(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "parity.release_semver"
+    versions: dict[str, str] = {}
+
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            m = _PYPROJECT_VER_RE.search(pyproject.read_text(encoding="utf-8"))
+            if m:
+                versions["pyproject.toml"] = m.group(1).strip()
+        except OSError:
+            pass
+
+    for rel in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "plugin.json"):
+        p = repo_root / rel
+        if p.is_file():
+            data, err = _read_json(p)
+            if not err and isinstance(data, dict) and isinstance(data.get("version"), str):
+                versions[rel] = data["version"].strip()
+
+    if len(versions) <= 1:
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="ok",
+            symptom="Release SemVer parity skipped/ok (<=1 manifest found).",
+            evidence={"versions": versions},
+        )
+
+    unique = set(versions.values())
+    if len(unique) == 1:
+        ver = next(iter(unique))
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="ok",
+            symptom=f"Release SemVer matches across {len(versions)} manifest(s) ({ver}).",
+            evidence={"versions": versions},
+        )
+
+    return _make_check(
+        cid,
+        severity="ERROR",
+        status="error",
+        fixable=False,
+        symptom=f"Release SemVer mismatch: {versions}",
+        root_cause="Version bump was not applied consistently across all release manifests.",
+        evidence={"versions": versions},
+        remediation="Align version strings across all manifests (or run scripts/check_release_parity.py).",
+    )
+
+
+def _check_parity_live_runtime_plugin(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "parity.live_runtime_plugin"
+    plugins_dir: Path | None = ctx.get("plugins_dir")
+    targets = ["fractalpus.config.json", "hooks.json"]
+    if plugins_dir is None or not plugins_dir.is_dir():
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="ok",
+            symptom="No external plugins_dir specified; skipping 3-way runtime parity check.",
+            evidence={"plugins_dir": str(plugins_dir) if plugins_dir else None},
+        )
+
+    mismatches: dict[str, dict[str, str]] = {}
+    for rel in targets:
+        repo_f = repo_root / rel
+        plug_f = plugins_dir / rel
+        if repo_f.is_file() and plug_f.is_file():
+            h_repo = _sha256_file(repo_f)
+            h_plug = _sha256_file(plug_f)
+            if h_repo != h_plug:
+                mismatches[rel] = {"repo": h_repo[:12], "plugin": h_plug[:12]}
+
+    if not mismatches:
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="ok",
+            symptom="Repo and plugin directory SHA-256 parity matches.",
+            evidence={"plugins_dir": str(plugins_dir)},
+        )
+
+    return _make_check(
+        cid,
+        severity="ERROR",
+        status="error",
+        fixable=False,
+        symptom=f"SHA-256 drift detected in {len(mismatches)} file(s): {', '.join(mismatches)}.",
+        root_cause="Installed plugin copy differs from repository checkout.",
+        evidence={"mismatches": mismatches, "plugins_dir": str(plugins_dir)},
+        remediation="fractalpus upgrade",
+    )
+
+
+def _check_parity_plugin_root_order(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "parity.plugin_root_order"
+    resolved_paths: str | None = None
+    resolved_loader: str | None = None
+    try:
+        from fractalpus import _paths
+
+        resolved_paths = str(_paths.get_plugin_root())
+    except Exception:
+        pass
+    try:
+        loader_path = repo_root / "scripts" / "config_loader.py"
+        if loader_path.is_file():
+            resolved_loader = str(repo_root)
+    except Exception:
+        pass
+
+    if resolved_paths and resolved_loader:
+        try:
+            same = Path(resolved_paths).resolve() == Path(resolved_loader).resolve()
+        except OSError:
+            same = resolved_paths == resolved_loader
+        if not same:
+            return _make_check(
+                cid,
+                severity="WARN",
+                status="warn",
+                fixable=False,
+                symptom="Plugin root resolution differs from repo scripts/config_loader location.",
+                root_cause="Multiple Fractalpus installations or FRACTALPUS_ROOT override active.",
+                evidence={"_paths_root": resolved_paths, "repo_root": resolved_loader},
+                remediation="Verify FRACTALPUS_ROOT / PLUGIN_ROOT env vars point to the intended checkout.",
+            )
+
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="ok",
+        symptom="Plugin root resolution order is consistent.",
+        evidence={"_paths_root": resolved_paths, "repo_root": resolved_loader},
+    )
+
+
+def _check_plugin_legacy_conflicts(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "plugin.legacy_conflicts"
+    conflicts: list[str] = []
+    scan_dirs: list[Path] = []
+    if ctx.get("plugins_dir") is not None:
+        scan_dirs.append(ctx["plugins_dir"])
+    for base in scan_dirs:
+        if not base.is_dir():
+            continue
+        try:
+            for entry in base.iterdir():
+                if "megaultraswarm" in entry.name.lower():
+                    conflicts.append(str(entry))
+        except OSError:
+            continue
+
+    if not conflicts:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="ok",
+            destructive=False,
+            symptom="No legacy megaultraswarm plugin conflicts detected.",
+        )
+
+    if ctx["apply_fix"] and not ctx["yes"]:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="confirm_required",
+            fixable=True,
+            destructive=True,
+            symptom=f"Found {len(conflicts)} legacy plugin conflict(s); removal requires --yes.",
+            root_cause="Legacy megaultraswarm installation coexists with Fractalpus.",
+            evidence={"conflicts": conflicts},
+            remediation="fractalpus doctor --fix --yes --check plugin.legacy_conflicts",
+        )
+
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="confirm_required" if ctx["yes"] is False else "warn",
+        fixable=True,
+        destructive=True,
+        symptom=f"Found {len(conflicts)} legacy plugin conflict(s).",
+        root_cause="Legacy megaultraswarm installation coexists with Fractalpus.",
+        evidence={"conflicts": conflicts},
+        remediation="fractalpus doctor --fix --yes --check plugin.legacy_conflicts",
+    )
+
+
+def _collect_hook_commands(hooks_json: dict[str, Any]) -> list[tuple[str, bool, str]]:
+    out: list[tuple[str, bool, str]] = []
+    for name, entry in hooks_json.items():
+        if not isinstance(entry, dict):
+            continue
+        enabled = bool(entry.get("enabled", True))
+        for _event, items in entry.items():
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if isinstance(item.get("command"), str):
+                    out.append((name, enabled, item["command"]))
+                nested = item.get("hooks")
+                if isinstance(nested, list):
+                    for sub in nested:
+                        if isinstance(sub, dict) and isinstance(sub.get("command"), str):
+                            out.append((name, enabled, sub["command"]))
+    return out
+
+
+def _check_hooks_registration(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "hooks.registration"
+    hooks_dir = repo_root / "hooks"
+    hooks_file = repo_root / "hooks.json"
+    if not hooks_dir.is_dir() and not hooks_file.is_file():
+        return _make_check(cid, severity="ERROR", status="ok", symptom="No hooks/ or hooks.json present.")
+    if not hooks_file.is_file():
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="error",
+            symptom="hooks/ exists but hooks.json is missing.",
+            root_cause="Missing hook registration manifest.",
+            remediation="Restore hooks.json at the repository root.",
+        )
+
+    data, err = _read_json(hooks_file)
+    if err or not isinstance(data, dict):
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="error",
+            symptom=f"hooks.json is invalid JSON ({err}).",
+            root_cause="Malformed hooks.json.",
+            remediation="Fix JSON syntax in hooks.json.",
+        )
+
+    registered: set[str] = set()
+    disabled: list[str] = []
+    for name, enabled, cmd in _collect_hook_commands(data):
+        for m in _HOOK_SCRIPT_RE.finditer(cmd):
+            registered.add(m.group(1))
+            if not enabled:
+                disabled.append(f"{name}:{m.group(1)}")
+
+    on_disk = (
+        sorted(p.name for p in hooks_dir.glob("*.py") if not p.name.startswith("_"))
+        if hooks_dir.is_dir()
+        else []
+    )
+    missing = [name for name in on_disk if name not in registered]
+    if missing or disabled:
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="error",
+            symptom=f"Hook registration issue: missing={missing}, disabled={disabled}",
+            root_cause="One or more hook scripts are not registered/enabled in hooks.json.",
+            evidence={"missing": missing, "disabled": disabled, "registered": sorted(registered)},
+            remediation="Register and enable all hooks/*.py entries in hooks.json.",
+        )
+
+    return _make_check(
+        cid,
+        severity="ERROR",
+        status="ok",
+        symptom=f"All {len(on_disk)} hook script(s) registered and enabled.",
+        evidence={"count": len(on_disk)},
+    )
+
+
+def _check_hooks_hash_runtime(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "hooks.hash_runtime"
+    hooks_file = repo_root / "hooks.json"
+    if not hooks_file.is_file():
+        return _make_check(cid, severity="ERROR", status="ok", symptom="No hooks.json present.")
+
+    data, err = _read_json(hooks_file)
+    if err or not isinstance(data, dict):
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="error",
+            symptom=f"hooks.json cannot be parsed ({err}).",
+            root_cause="Malformed hooks.json.",
+            remediation="Fix JSON syntax in hooks.json.",
+        )
+
+    checked: set[str] = set()
+    missing_files: list[str] = []
+    syntax_errors: dict[str, str] = {}
+    for _name, _enabled, cmd in _collect_hook_commands(data):
+        for m in _HOOK_SCRIPT_RE.finditer(cmd):
+            script_name = m.group(1)
+            if script_name in checked:
+                continue
+            checked.add(script_name)
+            path = repo_root / "hooks" / script_name
+            if not path.is_file():
+                missing_files.append(script_name)
+                continue
+            try:
+                src = path.read_text(encoding="utf-8")
+                ast.parse(src, filename=str(path))
+            except SyntaxError as exc:
+                syntax_errors[script_name] = f"line {exc.lineno}: {exc.msg}"
+            except OSError as exc:
+                syntax_errors[script_name] = str(exc)
+
+    if missing_files or syntax_errors:
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="error",
+            symptom=f"Hook runtime issue: missing={missing_files}, syntax_errors={list(syntax_errors)}",
+            root_cause="Registered hook script is missing or fails AST syntax check.",
+            evidence={"missing_files": missing_files, "syntax_errors": syntax_errors},
+            remediation="Restore missing hook files and fix any Python syntax errors.",
+        )
+
+    return _make_check(
+        cid,
+        severity="ERROR",
+        status="ok",
+        symptom=f"Verified {len(checked)} registered hook script(s) exist and parse cleanly.",
+        evidence={"checked": sorted(checked)},
+    )
+
+
+def _check_shifts_orphaned_cards(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "shifts.orphaned_cards"
+    shifts_dir = repo_root / ".ops" / "shifts"
+    if not shifts_dir.is_dir():
+        return _make_check(cid, severity="WARN", status="ok", symptom="No .ops/shifts directory present.")
+
+    orphaned: list[str] = []
+    for path in sorted(shifts_dir.glob("*.json")):
+        data, err = _read_json(path)
+        if err or not isinstance(data, dict):
+            continue
+        if data.get("status") == "active" and data.get("orphaned") is True:
+            orphaned.append(path.name)
+
+    if not orphaned:
+        return _make_check(cid, severity="WARN", status="ok", symptom="No orphaned active shift cards found.")
+
+    if ctx["apply_fix"] and not ctx["yes"]:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="confirm_required",
+            fixable=True,
+            destructive=True,
+            symptom=f"Found {len(orphaned)} orphaned shift card(s); cleanup requires --yes.",
+            root_cause="Shift card remained marked active after parent exited.",
+            evidence={"orphaned": orphaned},
+            remediation="fractalpus doctor --fix --yes --check shifts.orphaned_cards",
+        )
+
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="warn",
+        fixable=True,
+        destructive=True,
+        symptom=f"Found {len(orphaned)} orphaned shift card(s).",
+        root_cause="Shift card remained marked active after parent exited.",
+        evidence={"orphaned": orphaned},
+        remediation="fractalpus doctor --fix --yes --check shifts.orphaned_cards",
+    )
+
+
+def _check_worktree_stale_merged(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "worktree.stale_merged"
+    # Lazy import to avoid circular/parallel build dependency on worktree_ops.py.
+    try:
+        from fractalpus import worktree_ops  # type: ignore[import-not-found]
+    except ImportError:
+        worktree_ops = None
+
+    if ctx["apply_fix"] and worktree_ops is not None:
+        try:
+            res = worktree_ops.gc_worktrees(
+                repo_root=repo_root,
+                apply=True,
+                stale_hours=24,
+                max_remove=10,
+                prune=True,
+            )
+            return _make_check(
+                cid,
+                severity="WARN",
+                status="fixed",
+                fixable=True,
+                fixed=True,
+                symptom="Executed bounded worktree GC via worktree_ops.",
+                evidence=res if isinstance(res, dict) else {"result": res},
+            )
+        except Exception as exc:
+            return _make_check(
+                cid,
+                severity="WARN",
+                status="warn",
+                symptom=f"worktree_ops check failed gracefully: {exc}",
+                evidence={"error": str(exc)},
+                remediation="Run `git worktree list` to inspect worktrees manually.",
+            )
+
+    # Fast read-only count via `git worktree list --porcelain` (never runs full GC scan).
+    linked_count = 0
+    try:
+        proc = subprocess.run(
+            ["git", "worktree", "list", "--porcelain"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            entries = [line for line in proc.stdout.splitlines() if line.startswith("worktree ")]
+            linked_count = max(0, len(entries) - 1)
+    except Exception:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="ok",
+            symptom="worktree_ops unavailable and git worktree query skipped.",
+            evidence={"worktree_ops_available": worktree_ops is not None},
+        )
+
+    ev: dict[str, Any] = {
+        "linked_worktrees": linked_count,
+        "worktree_ops_available": worktree_ops is not None,
+    }
+    if worktree_ops is None:
+        ev["fallback"] = True
+
+    if linked_count > DEFAULT_WORKTREE_ALERT_THRESHOLD:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="warn",
+            fixable=worktree_ops is not None,
+            symptom=f"High linked worktree count ({linked_count} > {DEFAULT_WORKTREE_ALERT_THRESHOLD}).",
+            root_cause="Accumulated linked worktrees.",
+            evidence=ev,
+            remediation="fractalpus doctor --fix --check worktree.stale_merged" if worktree_ops is not None else "git worktree prune",
+        )
+
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="ok",
+        symptom=f"Linked worktree count healthy ({linked_count}).",
+        evidence=ev,
+    )
+
+
+def _check_train_hygiene(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "train.hygiene"
+    ops_dir = repo_root / ".ops"
+    found: list[str] = []
+    if ops_dir.is_dir():
+        for pattern in ("*train*.lock", "*train*.wal"):
+            found.extend(p.name for p in sorted(ops_dir.glob(pattern)))
+    if not found:
+        return _make_check(cid, severity="WARN", status="ok", symptom="No stale train lock or WAL files found.")
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="warn",
+        fixable=False,
+        symptom=f"Found {len(found)} train lock/WAL file(s): {', '.join(found)}.",
+        root_cause="Previous merge-train or release-train run did not clean up lock/WAL artifacts.",
+        evidence={"files": found},
+        remediation="Verify no train is active, then remove stale files under .ops/.",
+    )
+
+
+def _check_config_schema_valid(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "config.schema_valid"
+    errors: dict[str, str] = {}
+    checked: list[str] = []
+    for rel in ("fractalpus.config.json", ".ops/fractalpus.json"):
+        path = repo_root / rel
+        if not path.is_file():
+            continue
+        checked.append(rel)
+        data, err = _read_json(path)
+        if err:
+            errors[rel] = err
+        elif not isinstance(data, dict):
+            errors[rel] = "top-level JSON value must be an object"
+
+    if errors:
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="error",
+            fixable=False,
+            symptom=f"Invalid config JSON: {errors}",
+            root_cause="Syntax error or non-object top-level structure in config file.",
+            evidence={"errors": errors, "checked": checked},
+            remediation="Fix the JSON syntax/structure in the reported config file(s).",
+        )
+
+    return _make_check(
+        cid,
+        severity="ERROR",
+        status="ok",
+        symptom=f"Validated {len(checked)} config file(s).",
+        evidence={"checked": checked},
+    )
+
+
+def _check_config_banned_models(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "config.banned_models"
+    violations: list[dict[str, str]] = []
+    for rel in (".ops/fractalpus.json", ".ops/fractalpus.local.json"):
+        path = repo_root / rel
+        if not path.is_file():
+            continue
+        data, err = _read_json(path)
+        if err or not isinstance(data, dict):
+            continue
+        if "banned_models" in data and data["banned_models"] is None:
+            violations.append({"file": rel, "field": "banned_models", "value": "null"})
+        models = data.get("models")
+        if isinstance(models, dict):
+            for tier, val in models.items():
+                if val is None:
+                    violations.append({"file": rel, "field": f"models.{tier}", "value": "null"})
+                elif isinstance(val, str):
+                    low = val.lower()
+                    if any(b in low for b in _DEFAULT_BANNED_MODELS):
+                        violations.append({"file": rel, "field": f"models.{tier}", "value": val})
+
+    if violations:
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="error",
+            fixable=False,
+            symptom=f"Found {len(violations)} banned model or null override(s).",
+            root_cause="Config overrides reference a banned model or set banned_models/tier to null.",
+            evidence={"violations": violations},
+            remediation="Remove banned model or null overrides from .ops/fractalpus*.json.",
+        )
+
+    return _make_check(cid, severity="ERROR", status="ok", symptom="No banned model or null overrides detected.")
+
+
+def _check_config_local_gitignored(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "config.local_gitignored"
+    local_cfg = repo_root / ".ops" / "fractalpus.local.json"
+    if not local_cfg.is_file():
+        return _make_check(cid, severity="WARN", status="ok", symptom="No .ops/fractalpus.local.json present.")
+
+    gitignore = repo_root / ".gitignore"
+    entry = ".ops/fractalpus.local.json"
+    covered = False
+    if gitignore.is_file():
+        try:
+            lines = [line.strip() for line in gitignore.read_text(encoding="utf-8").splitlines()]
+            covered = any(line == entry or line == "/.ops/fractalpus.local.json" or line == ".ops/" for line in lines)
+        except OSError:
+            pass
+
+    if covered:
+        return _make_check(cid, severity="WARN", status="ok", symptom=".ops/fractalpus.local.json is covered by .gitignore.")
+
+    if ctx["apply_fix"]:
+        try:
+            existing = gitignore.read_text(encoding="utf-8") if gitignore.is_file() else ""
+            sep = "" if (not existing or existing.endswith("\n")) else "\n"
+            gitignore.write_text(f"{existing}{sep}{entry}\n", encoding="utf-8")
+            return _make_check(
+                cid,
+                severity="WARN",
+                status="fixed",
+                fixable=True,
+                fixed=True,
+                symptom=f"Appended {entry} to .gitignore.",
+                root_cause="Local override config existed without a .gitignore entry.",
+                evidence={"gitignore": str(gitignore)},
+            )
+        except OSError as exc:
+            return _make_check(
+                cid,
+                severity="WARN",
+                status="warn",
+                fixable=True,
+                symptom=f"Failed to update .gitignore: {exc}",
+                remediation=f"Add `{entry}` to .gitignore manually.",
+            )
+
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="warn",
+        fixable=True,
+        symptom=".ops/fractalpus.local.json is not listed in .gitignore.",
+        root_cause="Missing .gitignore entry risks committing local overrides.",
+        evidence={"gitignore": str(gitignore)},
+        remediation="fractalpus doctor --fix --check config.local_gitignored",
+    )
+
+
+def _check_env_path_shim_shadow(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "env.path_shim_shadow"
+    path_env = os.environ.get("PATH", "")
+    candidates = ("fractalpus.exe", "fractalpus.cmd", "fractalpus.bat", "fractalpus") if os.name == "nt" else ("fractalpus",)
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw_dir in path_env.split(os.pathsep):
+        if not raw_dir:
+            continue
+        d = Path(raw_dir)
+        for name in candidates:
+            p = d / name
+            if p.is_file():
+                key = str(p).lower() if sys.platform == "win32" else str(p)
+                if key not in seen:
+                    seen.add(key)
+                    found.append(str(p))
+
+    if len(found) > 1:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="warn",
+            fixable=False,
+            symptom=f"Multiple fractalpus executables found on PATH ({len(found)}).",
+            root_cause="Shadowed PATH shim may invoke an outdated Fractalpus version.",
+            evidence={"executables": found},
+            remediation="Remove duplicate/stale fractalpus shims from PATH.",
+        )
+
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="ok",
+        symptom="No PATH shim shadowing detected.",
+        evidence={"executables": found},
+    )
+
+
+def _check_ops_state_files(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "ops.state_files"
+    ops_dir = repo_root / ".ops"
+    mission = ops_dir / "MISSION.json"
+    current = ops_dir / "CURRENT.md"
+    missing: list[str] = []
+    if not mission.is_file():
+        missing.append(".ops/MISSION.json")
+    if not current.is_file():
+        missing.append(".ops/CURRENT.md")
+
+    if not missing:
+        return _make_check(cid, severity="WARN", status="ok", symptom=".ops/MISSION.json and .ops/CURRENT.md are present.")
+
+    if ctx["apply_fix"]:
+        created: list[str] = []
+        ops_dir.mkdir(parents=True, exist_ok=True)
+        if not mission.is_file():
+            tpl = dict(_MISSION_TEMPLATE)
+            tpl["updated_at"] = _utc_now().isoformat().replace("+00:00", "Z")
+            _atomic_write_json(mission, tpl)
+            created.append(".ops/MISSION.json")
+        if not current.is_file():
+            current.write_text(_CURRENT_TEMPLATE, encoding="utf-8")
+            created.append(".ops/CURRENT.md")
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="fixed",
+            fixable=True,
+            fixed=True,
+            symptom=f"Scaffolded missing state file(s): {', '.join(created)}.",
+            root_cause="Required .ops state files were absent.",
+            evidence={"created": created},
+        )
+
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="warn",
+        fixable=True,
+        symptom=f"Missing .ops state file(s): {', '.join(missing)}.",
+        root_cause="Repository .ops state directory is not initialized.",
+        evidence={"missing": missing},
+        remediation="fractalpus doctor --fix --check ops.state_files",
+    )
+
+
+def _check_smartscripts_integrity(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "smartscripts.integrity"
+    ss_dir = repo_root / ".ops" / "smartscripts"
+    if not ss_dir.is_dir():
+        return _make_check(cid, severity="ERROR", status="ok", symptom="No .ops/smartscripts directory present.")
+
+    drifted: list[str] = []
+    degraded: list[str] = []
+    checked = 0
+    for manifest in sorted(ss_dir.glob("*/v1.manifest.json")):
+        checked += 1
+        data, err = _read_json(manifest)
+        if err or not isinstance(data, dict):
+            drifted.append(f"{manifest.parent.name}:invalid_manifest")
+            continue
+        if data.get("degraded") is True:
+            degraded.append(manifest.parent.name)
+        expected = data.get("sha256") or data.get("script_sha256")
+        script_path = manifest.parent / "v1_script.py"
+        if isinstance(expected, str) and expected.strip():
+            if not script_path.is_file():
+                drifted.append(f"{manifest.parent.name}:missing_script")
+            elif _sha256_file(script_path).lower() != expected.strip().lower():
+                drifted.append(f"{manifest.parent.name}:sha256_mismatch")
+
+    if drifted or degraded:
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="error",
+            fixable=False,
+            symptom=f"SmartScript integrity failure: drifted={drifted}, degraded={degraded}",
+            root_cause="Manifest SHA-256 mismatch or degraded flag set.",
+            evidence={"checked": checked, "drifted": drifted, "degraded": degraded},
+            remediation="Regenerate or restore the affected SmartScript manifest and script.",
+        )
+
+    return _make_check(
+        cid,
+        severity="ERROR",
+        status="ok",
+        symptom=f"Verified {checked} SmartScript manifest(s).",
+        evidence={"checked": checked},
+    )
+
+
+def _check_prereq_toolchains(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "prereq.toolchains"
+    py_ok = sys.version_info >= (3, 10)
+    git_bin = shutil.which("git")
+    gh_bin = shutil.which("gh")
+    ev = {
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "git": git_bin,
+        "gh": gh_bin,
+    }
+    if not py_ok or not git_bin:
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="error",
+            fixable=False,
+            symptom=f"Missing/outdated required toolchain (python>=3.10: {py_ok}, git: {bool(git_bin)}).",
+            root_cause="Required runtime prerequisite is absent or too old.",
+            evidence=ev,
+            remediation="Install Python 3.10+ and git.",
+        )
+    if not gh_bin:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="warn",
+            fixable=False,
+            symptom="Optional GitHub CLI (`gh`) not found on PATH.",
+            root_cause="gh is not installed or not on PATH.",
+            evidence=ev,
+            remediation="Install GitHub CLI (`gh`) for PR/board automation.",
+        )
+    return _make_check(
+        cid,
+        severity="INFO",
+        status="ok",
+        symptom="All required and optional toolchains detected (python, git, gh).",
+        evidence=ev,
+    )
+
+
+_CHECK_REGISTRY = {
+    "lock.upgrade_stale": _check_lock_upgrade_stale,
+    "lock.pip_debris": _check_lock_pip_debris,
+    "lease.ops_expired": _check_lease_ops_expired,
+    "lease.heterarchy_audit": _check_lease_heterarchy_audit,
+    "parity.release_semver": _check_parity_release_semver,
+    "parity.live_runtime_plugin": _check_parity_live_runtime_plugin,
+    "parity.plugin_root_order": _check_parity_plugin_root_order,
+    "plugin.legacy_conflicts": _check_plugin_legacy_conflicts,
+    "hooks.registration": _check_hooks_registration,
+    "hooks.hash_runtime": _check_hooks_hash_runtime,
+    "shifts.orphaned_cards": _check_shifts_orphaned_cards,
+    "worktree.stale_merged": _check_worktree_stale_merged,
+    "train.hygiene": _check_train_hygiene,
+    "config.schema_valid": _check_config_schema_valid,
+    "config.banned_models": _check_config_banned_models,
+    "config.local_gitignored": _check_config_local_gitignored,
+    "env.path_shim_shadow": _check_env_path_shim_shadow,
+    "ops.state_files": _check_ops_state_files,
+    "smartscripts.integrity": _check_smartscripts_integrity,
+    "prereq.toolchains": _check_prereq_toolchains,
+}
+
+
+def _compute_exit_code(checks: list[dict[str, Any]], *, fix: bool, yes: bool, live_probes: dict[str, Any] | None) -> int:
+    has_error = any(c["status"] == "error" for c in checks)
+    has_confirm = any(c["status"] == "confirm_required" for c in checks)
+    has_warn = any(c["status"] == "warn" for c in checks)
+
+    if live_probes is not None and not live_probes.get("ok", True):
+        has_error = True
+
+    if fix and not yes and has_confirm:
+        return 3
+    if has_error:
+        return 2
+    if has_confirm:
+        return 3
+    if has_warn:
+        return 1
+    return 0
+
+
+def run_doctor(
+    repo_root: Path | str | None = None,
+    *,
+    fix: bool = False,
+    dry_run: bool = False,
+    yes: bool = False,
+    check: str | None = None,
+    verify_live: bool = False,
+    plugins_dir: Path | str | None = None,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """Run Fractalpus diagnostic checks and return a structured report dict."""
+    t0 = time.perf_counter()
+    root = Path(repo_root) if repo_root is not None else Path.cwd()
+    plug_dir = Path(plugins_dir) if plugins_dir is not None else None
+    mode = "fix" if fix else "check"
+    apply_fix = bool(fix and not dry_run)
+
+    if check is not None and check not in _CHECK_REGISTRY:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "command": COMMAND_NAME,
+            "mode": mode,
+            "dry_run": bool(dry_run),
+            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            "exit_code": 2,
+            "summary": {"ok": 0, "warn": 0, "error": 1, "confirm_required": 0, "fixed": 0},
+            "checks": [
+                _make_check(
+                    check,
+                    severity="ERROR",
+                    status="error",
+                    symptom=f"Unknown check ID: {check!r}",
+                    root_cause="Check ID is not registered in CHECK_IDS.",
+                    evidence={"valid_checks": list(CHECK_IDS)},
+                    remediation="Run `fractalpus doctor --json` to list all valid check IDs.",
+                )
+            ],
+        }
+
+    selected_ids = (check,) if check is not None else CHECK_IDS
+    ctx = {
+        "apply_fix": apply_fix,
+        "yes": bool(yes),
+        "plugins_dir": plug_dir,
+        "verbose": bool(verbose),
+    }
+
+    checks: list[dict[str, Any]] = []
+    for cid in selected_ids:
+        ct0 = time.perf_counter()
+        result = _CHECK_REGISTRY[cid](root, ctx)
+        result["duration_ms"] = round((time.perf_counter() - ct0) * 1000.0, 3)
+        checks.append(result)
+
+    live_probes_result: dict[str, Any] | None = None
+    if verify_live:
+        try:
+            from fractalpus import live_probes as _lp  # type: ignore[import-not-found]
+
+            live_probes_result = _lp.run_live_probes(repo_root=root)
+            if not isinstance(live_probes_result, dict):
+                live_probes_result = {"ok": bool(live_probes_result), "result": live_probes_result}
+        except ImportError:
+            live_probes_result = {
+                "ok": False,
+                "available": False,
+                "error": "fractalpus.live_probes module is not installed",
+            }
+        except Exception as exc:
+            live_probes_result = {"ok": False, "available": True, "error": str(exc)}
+
+    summary = {"ok": 0, "warn": 0, "error": 0, "confirm_required": 0, "fixed": 0}
+    for c in checks:
+        st = c["status"]
+        if st in summary:
+            summary[st] += 1
+
+    exit_code = _compute_exit_code(checks, fix=fix, yes=yes, live_probes=live_probes_result)
+    report: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "command": COMMAND_NAME,
+        "mode": mode,
+        "dry_run": bool(dry_run),
+        "duration_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        "exit_code": exit_code,
+        "summary": summary,
+        "checks": checks,
+    }
+    if verify_live:
+        report["live_probes"] = live_probes_result
+    return report
+
+
+def _marker(status: str) -> str:
+    return {
+        "ok": "[OK]",
+        "warn": "[WARN]",
+        "error": "[ERR]",
+        "fixed": "[FIX]",
+        "confirm_required": "[CONFIRM]",
+    }.get(status, "[INFO]")
+
+
+def _use_color() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    return bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+
+def _colorize(text: str, status: str, enabled: bool) -> str:
+    if not enabled:
+        return text
+    codes = {"ok": "32", "fixed": "36", "warn": "33", "confirm_required": "35", "error": "31"}
+    code = codes.get(status)
+    return f"\033[{code}m{text}\033[0m" if code else text
+
+
+def format_human(report: dict[str, Any], *, verbose: bool = False) -> str:
+    """Format a doctor report dict for human readers."""
+    color = _use_color()
+    lines: list[str] = [f"Fractalpus Doctor ({report.get('mode', 'check')})"]
+    for c in report.get("checks", []):
+        st = str(c.get("status", "ok"))
+        tag = _colorize(_marker(st), st, color)
+        lines.append(f"{tag} {c['id']}: {c.get('symptom', '')}")
+        if st != "ok" and c.get("remediation"):
+            lines.append(f"  Fix: {c['remediation']}")
+        elif verbose and c.get("root_cause"):
+            lines.append(f"  Cause: {c['root_cause']}")
+
+    s = report.get("summary", {})
+    lines.append(
+        "Summary: "
+        f"ok={s.get('ok', 0)} warn={s.get('warn', 0)} error={s.get('error', 0)} "
+        f"confirm={s.get('confirm_required', 0)} fixed={s.get('fixed', 0)} "
+        f"(exit={report.get('exit_code', 0)}, {report.get('duration_ms', 0.0):.1f}ms)"
+    )
+    return "\n".join(lines)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="fractalpus doctor", description="Fractalpus health diagnostics.")
+    parser.add_argument("--fix", action="store_true", help="Apply safe, non-destructive repairs.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview actions without writing to disk.")
+    parser.add_argument("--yes", action="store_true", help="Confirm destructive repairs.")
+    parser.add_argument("--check", default=None, help="Run a single check ID.")
+    parser.add_argument("--verify-live", action="store_true", help="Run optional live probes.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON report.")
+    parser.add_argument("--verbose", action="store_true", help="Include additional diagnostic details.")
+    parser.add_argument("--repo", default=None, help="Repository root path (default: cwd).")
+    parser.add_argument("--plugins-dir", default=None, help="Optional plugins/site-packages directory.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    report = run_doctor(
+        args.repo,
+        fix=args.fix,
+        dry_run=args.dry_run,
+        yes=args.yes,
+        check=args.check,
+        verify_live=args.verify_live,
+        plugins_dir=args.plugins_dir,
+        verbose=args.verbose,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_human(report, verbose=args.verbose))
+    return int(report["exit_code"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

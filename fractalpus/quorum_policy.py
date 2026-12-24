@@ -59,6 +59,26 @@ _TYPING_MODULES = frozenset({"typing", "typing_extensions"})
 _ABC_MODULES = frozenset({"abc"})
 
 
+def _canonical_model_family(raw: str) -> str:
+    """Normalize a model identifier to its canonical model-family prefix."""
+    text = raw.strip().lower()
+    if text.startswith("gemini"):
+        return "gemini"
+    if text.startswith("gpt"):
+        return "gpt"
+    if text.startswith("claude") or text.startswith("anthropic"):
+        return "claude"
+    if text.startswith("llama"):
+        return "llama"
+    if text.startswith("mistral"):
+        return "mistral"
+    if text.startswith("qwen"):
+        return "qwen"
+    if text.startswith("deepseek"):
+        return "deepseek"
+    return re.split(r"[-_:/\s]", text, maxsplit=1)[0]
+
+
 class FreshnessStatus(str, Enum):
     """Outcome status for :class:`FreshnessGate` checks."""
 
@@ -246,7 +266,7 @@ class QuorumBallot:
             votes_snapshot = tuple(self._votes.values())
 
         model_families = frozenset(
-            vote.model_family.strip().lower() for vote in votes_snapshot
+            _canonical_model_family(vote.model_family) for vote in votes_snapshot
         )
         tallies: dict[str, int] = {}
         for vote in votes_snapshot:

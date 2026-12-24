@@ -1,5 +1,7 @@
 # Fractalpus (`2.14.0`)
 
+> **For Agents Reading This Repo:** Start with [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/AGENT-ONBOARDING-INTERVIEW.md) to run the interactive onboarding interview. See also [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md), [`docs/JEV-SETUP.md`](docs/JEV-SETUP.md), and [`docs/UPGRADE-AND-MIGRATION.md`](docs/UPGRADE-AND-MIGRATION.md).
+
 > **Stop babysitting one rambling AI chat.** Fractalpus turns any repo into a self-organizing coding team with clear ownership, automatic context recovery, built-in safety rails, and real PR receipts — so vibe coders and coding agents ship bigger changes without stepping on each other's files.
 >
 > Portable, zero-dependency, config-driven multi-level agent organization OS (*Octopus fractalis agenticus*). Pure Python 3.10+ stdlib (`schema_version: "1.0"`). Enforces strict 4-tier `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Subagents` topology (`L4+` rejected/hard-blocked), 5x9 DRY `/pcp` post-compaction prompts, GitHub Epics/Sub-Issues shared memory, lossless shift handoffs, and RSI cockpit telemetry.

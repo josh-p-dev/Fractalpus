@@ -1,0 +1,73 @@
+# Fractalpus — Agent Onboarding & Lifecycle Interview Router
+
+> **Purpose:** This is the canonical **thin, DRY, bidirectional router** for any AI agent (Antigravity, Codex, Claude Code, Cursor, or custom harness) helping a user install, configure, tune, or upgrade Fractalpus.
+> **Golden Rule:** **Never duplicate feature descriptions.** Route on-demand to the canonical docs: [`CAPABILITIES-AND-ROADMAP.md`](CAPABILITIES-AND-ROADMAP.md), [`PEER-REVIEWERS.md`](PEER-REVIEWERS.md), [`JEV-SETUP.md`](JEV-SETUP.md), [`AGENT-SETUP.md`](AGENT-SETUP.md), [`UPGRADE-AND-MIGRATION.md`](UPGRADE-AND-MIGRATION.md), [`../CHANGELOG.md`](../CHANGELOG.md), and [`../fractalpus.config.json`](../fractalpus.config.json).
+
+---
+
+## Phase 0 — Auto-Inspect First (Don't Ask What You Can Detect)
+
+**Before asking the user a single question**, inspect their environment and repository silently so you only ask about genuine preferences:
+
+1. **OS & Shell:** Windows (PowerShell 5.1+ vs 7+) vs POSIX (macOS/Linux).
+2. **Python & `pip`:** `python --version` / `python3 --version` (require 3.10+) and `pip` availability.
+3. **Git State:** `git remote get-url origin` (public vs private visibility, personal vs org GitHub account), and whether `main` is unborn (`git rev-parse --verify HEAD`).
+4. **GitHub CLI (`gh`):** `gh auth status` (authenticated account, repo/project scopes).
+5. **Installed Peer CLIs & Keys:** Check `claude --version`, `codex --version`, and whether `GEMINI_API_KEY` is already set in the environment (never print or log secret values).
+6. **Existing Fractalpus State:** Check for `.ops/fractalpus.json`, `.ops/fractalpus.lock.json`, and `fractalpus --version`.
+
+---
+
+## Phase 1 — Day-1 Branching Interview
+
+Present a brief summary of what Phase 0 detected, then offer **3 clear paths**:
+- **A) Quick Recommended Setup** *(defaults to Balanced tiering, auto-detected GitHub board, and safe `.ops/` hygiene)*
+- **B) Customize Setup** *(walk through the 4 decisions below)*
+- **C) Explore Capabilities** *(point to [`CAPABILITIES-AND-ROADMAP.md`](CAPABILITIES-AND-ROADMAP.md) and [`../fractalpus.config.json`](../fractalpus.config.json) before committing)*
+
+### Decision 1: Model Tiering & Budget Philosophy
+Explain clearly why **atomized fast/low-cost workers** (e.g., Helium/Hydrogen Low) paired with **medium/high coordinators** deliver massive uplift over burning frontier models everywhere:
+- **Balanced (Recommended):** High/Medium coordinators + Low-cost atomic workers (`balanced` preset).
+- **High-Throughput / Value:** Maximum worker parallelism at minimal token cost (`budget-fast` preset).
+- **Frontier Research:** Frontier-heavy reasoning for complex architecture/research (`frontier-heavy` preset).
+- **Custom:** User-specified tier slugs in `.ops/fractalpus.json` (see [`AGENT-SETUP.md`](AGENT-SETUP.md)).
+
+### Decision 2: Cross-Family Second-Opinion Peer Review (Optional)
+If Phase 0 detected `claude` or `codex` CLIs (or the user has those subscriptions), offer a **low-pressure pitch**:
+- 1-pass cap, minimal usage, and multiplies fast Antigravity models with an independent second opinion.
+- Link to [`PEER-REVIEWERS.md`](PEER-REVIEWERS.md) for setup and configuration.
+
+### Decision 3: Jev System-1 Reflex Engine (Optional)
+- Optional fast-path perception/reflex engine for zero-token or low-latency routing.
+- Link to [`JEV-SETUP.md`](JEV-SETUP.md) for installation and wiring.
+
+### Decision 4: Edge Cases & Repo Hygiene
+Handle automatically based on Phase 0 findings, and link to [`AGENT-SETUP.md`](AGENT-SETUP.md) for details:
+- **Private vs. Public Repos:** `.ops/` gitignore policy, `fractalpus oss-shield`, and zero-secret safety.
+- **GitHub Issues / Project v2:** Bind `github.repo` when `gh` is authenticated; otherwise default to local-first.
+- **Unborn `main`:** Pass `--bootstrap-main` if `HEAD` does not exist yet.
+- **Windows:** Configure `safe.directory` if needed, use `--mode copy` for plugin install, and enforce UTF-8 without BOM.
+
+---
+
+## Phase 2 — Agentic Execution & Verification
+
+Once the user confirms their path, execute end-to-end without making them copy-paste boilerplate:
+1. `pip install` (or upgrade) Fractalpus and sync the plugin (`fractalpus install --mode copy` on Windows).
+2. Run `fractalpus init-org` (or `fractalpus init --auto`) and apply `.ops/fractalpus.json` overrides (plus peer-reviewer enablement if chosen).
+3. Verify with `fractalpus doctor --json` and `fractalpus capabilities --json`.
+4. Report a **crisp 5-line ready-to-roll summary** (installed version, active preset/models, board binding, doctor status, and next command).
+
+---
+
+## Phase 3 — Day-2+ Bidirectional Lifecycle Playbook (6 Weeks Later!)
+
+When a returning user asks an ongoing operational question, route directly using this table:
+
+| User Request | Agent Action & Canonical Target |
+| :--- | :--- |
+| *"What new features have been added since I installed this?"* | Compare installed version (`.ops/fractalpus.lock.json` / `fractalpus status`) against [`../CHANGELOG.md`](../CHANGELOG.md) + [`CAPABILITIES-AND-ROADMAP.md`](CAPABILITIES-AND-ROADMAP.md). |
+| *"Make my org cheaper without sacrificing quality"* | Inspect `.ops/fractalpus.json` + routing telemetry (`fractalpus metrics`); recommend atomized tiering (`l1`/`l2` medium, `worker`/`l3_subagent` low). |
+| *"Why does my executive keep rotating?"* | Inspect `shift_budgets` in `.ops/fractalpus.json` (and [`../fractalpus.config.json`](../fractalpus.config.json)) + `hooks/shift_staleness_guard.py`; explain trigger thresholds and tune cleanly. |
+| *"What capabilities am I not taking advantage of?"* | Run `fractalpus capabilities --json`, diff against `.ops/fractalpus.json`, and offer 1-click enablement with links to [`CAPABILITIES-AND-ROADMAP.md`](CAPABILITIES-AND-ROADMAP.md). |
+| *"Upgrade me and preserve my preferences"* | Follow [`UPGRADE-AND-MIGRATION.md`](UPGRADE-AND-MIGRATION.md) (`fractalpus upgrade` + `fractalpus doctor --json`). |

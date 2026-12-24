@@ -1,3 +1,5 @@
+**Paste `https://github.com/josh-p-dev/Fractalpus` into your agent and tell it what you want to build (or 'Set this up for me').**
+
 <table>
   <tr>
     <td width="320" align="center" valign="middle">
@@ -33,7 +35,7 @@ fractalpus install --mode copy
 fractalpus init --auto  # zero-config setup in your current repo
 fractalpus doctor</code></pre>
       <blockquote>
-        <strong>For AI Agents:</strong> Read <a href="llms.txt"><code>llms.txt</code></a> for the compact machine contract, or <a href="docs/AGENT-SETUP.md"><code>docs/AGENT-SETUP.md</code></a> for schema &amp; cross-OS setup.
+        <strong>For Agents Reading This Repo:</strong> Start with <a href="docs/AGENT-ONBOARDING-INTERVIEW.md"><code>docs/AGENT-ONBOARDING-INTERVIEW.md</code></a> for the interactive setup &amp; capability interview. Also see <a href="llms.txt"><code>llms.txt</code></a> for the compact machine contract, or <a href="docs/AGENT-SETUP.md"><code>docs/AGENT-SETUP.md</code></a> for schema &amp; cross-OS setup.
       </blockquote>
     </td>
   </tr>

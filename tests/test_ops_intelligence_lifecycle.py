@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -25,10 +26,18 @@ from fractalpus.smartscripts.recorder import (
     CAPABILITY_LEDGER_STATES,
     emit_capability_ledger_event,
 )
-from scripts.jev_gates import (
-    audit_done_receipt,
-    summarize_jev_value,
-)
+def _load_jev_gates():
+    path = Path(__file__).resolve().parents[1] / "scripts" / "jev_gates.py"
+    spec = importlib.util.spec_from_file_location("jev_gates", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_jev_gates = _load_jev_gates()
+audit_done_receipt = _jev_gates.audit_done_receipt
+summarize_jev_value = _jev_gates.summarize_jev_value
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:

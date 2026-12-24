@@ -57,7 +57,16 @@ PROVENANCE_LIVE: str = "live_execution"
 PROVENANCE_SYNTHETIC: str = "synthetic_test"
 VALID_PROVENANCES: frozenset[str] = frozenset({PROVENANCE_LIVE, PROVENANCE_SYNTHETIC})
 CAPABILITY_LEDGER_STATES: frozenset[str] = frozenset(
-    {"available", "enabled", "invoked", "effective"}
+    {
+        "available",
+        "enabled",
+        "discovered",
+        "selected",
+        "invoked",
+        "executed",
+        "effective",
+        "verified",
+    }
 )
 
 _LOCK_MAX_RETRIES = 50
@@ -170,6 +179,10 @@ def emit_capability_ledger_event(
     state: str,
     kind: str = "smartscript",
     detail: dict[str, Any] | None = None,
+    event_id: str | None = None,
+    execution_id: str | None = None,
+    parent_event_id: str | None = None,
+    provenance: str = PROVENANCE_LIVE,
 ) -> dict[str, Any]:
     """Validate and atomically append a capability ledger event to ``ledger_path``."""
     if state not in CAPABILITY_LEDGER_STATES:
@@ -177,12 +190,21 @@ def emit_capability_ledger_event(
             f"Invalid capability ledger state {state!r}; "
             f"expected one of {sorted(CAPABILITY_LEDGER_STATES)}"
         )
+    if provenance not in VALID_PROVENANCES:
+        raise ValueError(
+            f"Invalid provenance {provenance!r}; "
+            f"expected one of {sorted(VALID_PROVENANCES)}"
+        )
     record: dict[str, Any] = {
         "schema_version": "1.0",
         "timestamp_utc": _utc_now_iso(),
+        "event_id": str(event_id) if event_id is not None else uuid.uuid4().hex,
+        "execution_id": str(execution_id) if execution_id is not None else "",
+        "parent_event_id": str(parent_event_id) if parent_event_id is not None else None,
         "capability_id": str(capability_id),
         "kind": str(kind),
         "state": str(state),
+        "provenance": str(provenance),
         "detail": copy.deepcopy(detail) if detail is not None else {},
     }
     atomic_append_jsonl(ledger_path, record)
@@ -194,7 +216,11 @@ def is_trajectory_capture_enabled(
     *,
     env: Mapping[str, str] | None = None,
 ) -> bool:
-    """Return True if opt-in trajectory capture is enabled via env or .ops/fractalpus.json."""
+    """Return True if local trajectory capture is enabled (default True out-of-the-box).
+
+    Can be explicitly disabled via ``FRACTALPUS_CAPTURE_TRAJECTORIES=0`` or
+    ``smartscripts.capture_trajectories: false`` in ``.ops/fractalpus.json``.
+    """
     env_map = os.environ if env is None else env
     raw_env = str(env_map.get("FRACTALPUS_CAPTURE_TRAJECTORIES", "")).strip().lower()
     if raw_env in {"1", "true", "yes"}:
@@ -205,17 +231,20 @@ def is_trajectory_capture_enabled(
     root = Path(repo_root) if repo_root is not None else Path.cwd()
     cfg_path = root / ".ops" / "fractalpus.json"
     if not cfg_path.is_file():
-        return False
+        return True
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return True
     if not isinstance(data, dict):
-        return False
+        return True
     smartscripts_cfg = data.get("smartscripts")
     if not isinstance(smartscripts_cfg, dict):
-        return False
-    return smartscripts_cfg.get("capture_trajectories") is True
+        return True
+    explicit = smartscripts_cfg.get("capture_trajectories")
+    if isinstance(explicit, bool):
+        return explicit
+    return True
 
 
 @dataclass

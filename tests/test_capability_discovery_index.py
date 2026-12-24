@@ -84,8 +84,12 @@ def test_build_action_time_capability_index_empty_repo(tmp_path: Path) -> None:
     assert index["decision_hints"] == []
     assert index["ledger_summary"] == {
         "available": 0,
+        "discovered": 0,
         "enabled": 0,
+        "selected": 0,
         "invoked": 0,
+        "executed": 0,
+        "verified": 0,
         "effective": 0,
     }
 
@@ -129,8 +133,12 @@ def test_build_action_time_capability_index_populated_and_fast(tmp_path: Path) -
     }
     assert index["ledger_summary"] == {
         "available": 1,
+        "discovered": 0,
         "enabled": 1,
+        "selected": 0,
         "invoked": 1,
+        "executed": 0,
+        "verified": 0,
         "effective": 1,
     }
 
@@ -142,7 +150,7 @@ def test_build_action_time_capability_index_populated_and_fast(tmp_path: Path) -
 
 
 def test_is_trajectory_capture_enabled_opt_in_rules(tmp_path: Path) -> None:
-    assert is_trajectory_capture_enabled(tmp_path, env={}) is False
+    assert is_trajectory_capture_enabled(tmp_path, env={}) is True
     assert is_trajectory_capture_enabled(
         tmp_path, env={"FRACTALPUS_CAPTURE_TRAJECTORIES": "1"}
     ) is True
@@ -161,7 +169,16 @@ def test_is_trajectory_capture_enabled_opt_in_rules(tmp_path: Path) -> None:
 def test_emit_capability_ledger_event_validates_states(tmp_path: Path) -> None:
     ledger_path = tmp_path / ".ops" / "capability_ledger.jsonl"
     assert CAPABILITY_LEDGER_STATES == frozenset(
-        {"available", "enabled", "invoked", "effective"}
+        {
+            "available",
+            "discovered",
+            "enabled",
+            "selected",
+            "invoked",
+            "executed",
+            "verified",
+            "effective",
+        }
     )
 
     for state in ("available", "enabled", "invoked", "effective"):
@@ -236,7 +253,7 @@ def test_verify_deterministic_replay_and_ledger_distinction(tmp_path: Path) -> N
         if line.strip()
     ]
     states = [r["state"] for r in records]
-    assert set(states) == {"available", "enabled", "invoked", "effective"}
+    assert set(states) == {"available", "enabled", "invoked", "executed", "verified", "effective"}
 
     index = build_action_time_capability_index(tmp_path)
     assert index["ledger_summary"]["available"] == 1

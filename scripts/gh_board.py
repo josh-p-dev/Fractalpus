@@ -1068,8 +1068,11 @@ def ensure_plan_labels(
     """Verify (and optionally idempotently create) every label required by a wave plan."""
     run = runner or run_gh
     req = _normalize_plan_labels(required_labels)
-    raw = run(["api", "--paginate", f"repos/{repo}/labels"])
-    existing_items = _parse_paginated_json_list(raw)
+    raw = run(["label", "list", "-R", repo, "--limit", "500", "--json", "name"])
+    existing_items = json.loads(raw or "[]")
+    if len(existing_items) >= 500:
+        raw = run(["api", "--paginate", f"repos/{repo}/labels"])
+        existing_items = _parse_paginated_json_list(raw)
     existing_names: set[str] = set()
     for item in existing_items:
         if isinstance(item, dict) and item.get("name"):
@@ -2877,13 +2880,40 @@ def _fetch_audit_data(
     repo: str,
     *,
     merged_limit: int = 100,
-    use_cursor_pagination: bool = True,
+    use_cursor_pagination: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    del use_cursor_pagination
-    issues = fetch_paginated_issues(repo)
-    open_prs = _parse_paginated_json_list(
-        run_gh(["api", "--paginate", f"repos/{repo}/pulls?state=open&per_page=100"])
+    def _list_issues() -> list[dict[str, Any]]:
+        return json.loads(
+            run_gh([
+                "issue", "list", "-R", repo, "--state", "open", "--limit", "200",
+                "--json", "number,title,body,labels,state,createdAt,updatedAt,url",
+            ]) or "[]"
+        )
+
+    if use_cursor_pagination:
+        try:
+            issues = fetch_paginated_issues(repo)
+        except Exception:
+            issues = _enrich_native_parent_links(repo, _list_issues())
+    else:
+        issues = _list_issues()
+        if len(issues) >= 200:
+            try:
+                issues = fetch_paginated_issues(repo)
+            except Exception:
+                issues = _enrich_native_parent_links(repo, issues)
+        else:
+            issues = _enrich_native_parent_links(repo, issues)
+    open_prs = json.loads(
+        run_gh([
+            "pr", "list", "-R", repo, "--state", "open", "--limit", "100",
+            "--json", "number,title,body,headRefName,url,closingIssuesReferences",
+        ]) or "[]"
     )
+    if len(open_prs) >= 100:
+        open_prs = _parse_paginated_json_list(
+            run_gh(["api", "--paginate", f"repos/{repo}/pulls?state=open&per_page=100"])
+        )
     merged_prs = json.loads(
         run_gh([
             "pr", "list", "-R", repo, "--state", "merged", "--limit", str(merged_limit),

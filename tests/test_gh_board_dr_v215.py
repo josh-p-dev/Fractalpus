@@ -248,6 +248,8 @@ def test_ensure_plan_labels_uses_paginate(monkeypatch: pytest.MonkeyPatch) -> No
 
     def fake_run_gh(args: list[str], stdin_text: str | None = None) -> str:
         seen_cmds.append(args)
+        if args[:2] == ["label", "list"]:
+            return json.dumps([{"name": f"lbl-{i}"} for i in range(500)])
         if args[:2] == ["api", "--paginate"]:
             return '[{"name": "status:ready"}]\n[{"name": "type:task"}]'
         return ""
@@ -264,15 +266,17 @@ def test_ensure_plan_labels_uses_paginate(monkeypatch: pytest.MonkeyPatch) -> No
 def test_fetch_audit_data_uses_paginated_issues_and_pulls(monkeypatch: pytest.MonkeyPatch) -> None:
     mod = _load_gh_board()
     monkeypatch.setattr(mod, "fetch_paginated_issues", lambda repo: [{"number": 10, "labels": []}])
-    monkeypatch.setattr(
-        mod,
-        "run_gh",
-        lambda args, stdin_text=None: '[{"number": 100}]\n[{"number": 101}]'
-        if "--paginate" in args
-        else "[]",
-    )
 
-    res = mod._fetch_audit_data("acme/demo")
+    def fake_run_gh(args: list[str], stdin_text: str | None = None) -> str:
+        if args[:2] == ["pr", "list"]:
+            return json.dumps([{"number": i} for i in range(100)])
+        if "--paginate" in args:
+            return '[{"number": 100}]\n[{"number": 101}]'
+        return "[]"
+
+    monkeypatch.setattr(mod, "run_gh", fake_run_gh)
+
+    res = mod._fetch_audit_data("acme/demo", use_cursor_pagination=True)
     issues, prs = res[0], res[1]
     assert len(issues) == 1
     assert [p["number"] for p in prs] == [100, 101]

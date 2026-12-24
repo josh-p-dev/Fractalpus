@@ -285,7 +285,7 @@ jobs:
   full-matrix:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     needs: classify-risk
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || env.FRACTALPUS_CI_FULL == 'true'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || vars.FRACTALPUS_CI_FULL == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:

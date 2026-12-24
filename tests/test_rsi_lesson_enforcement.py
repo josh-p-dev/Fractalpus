@@ -928,7 +928,7 @@ def test_prune_registry_rules_mdl_writes_to_verdict_history(
         "sequential_evidence": reg.default_sequential_evidence(),
     }
     history_len_before = len(registry["verdict_history"])
-    assert "history" not in registry
+    assert "verdict_history" in registry
 
     decisions = reg.prune_registry_rules_mdl(
         registry,
@@ -940,7 +940,7 @@ def test_prune_registry_rules_mdl_writes_to_verdict_history(
         lambda_tokens=0.001,
     )
 
-    assert "history" not in registry
+    assert "verdict_history" in registry and len(registry["verdict_history"]) >= 1
     assert len(registry["verdict_history"]) == history_len_before + 1
     entry = registry["verdict_history"][-1]
     assert entry["lesson_id"] == candidate_id

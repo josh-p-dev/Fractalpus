@@ -4665,6 +4665,41 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
             f"advisory: hygiene check error ({type(exc).__name__}: {exc})",
         )
 
+    # 8. Optional external peer reviewers (never FAIL when disabled or unavailable)
+    try:
+        pr_mod = _load_script_module("peer_reviewer", plugin_root=plugin_root)
+        detect_fn = getattr(pr_mod, "detect_peer_reviewers", None) if pr_mod is not None else None
+        if callable(detect_fn):
+            pr_info = detect_fn(cwd=repo_dir)
+            if isinstance(pr_info, dict):
+                providers = pr_info.get("providers") or {}
+                enabled_names = [
+                    name for name, pdata in providers.items()
+                    if isinstance(pdata, dict) and pdata.get("enabled")
+                ]
+                avail_names = [
+                    name for name, pdata in providers.items()
+                    if isinstance(pdata, dict) and pdata.get("available")
+                ]
+                if enabled_names:
+                    add_check(
+                        "peer_reviewers",
+                        "PASS",
+                        f"enabled: {', '.join(enabled_names)} (available: {', '.join(avail_names) or 'none'})",
+                    )
+                else:
+                    add_check(
+                        "peer_reviewers",
+                        "PASS",
+                        f"optional peer reviewers disabled (available: {', '.join(avail_names) or 'none'})",
+                    )
+            else:
+                add_check("peer_reviewers", "PASS", "peer_reviewer available (status unknown)")
+        else:
+            add_check("peer_reviewers", "PASS", "optional peer_reviewer module not present (disabled)")
+    except Exception as exc:  # noqa: BLE001
+        add_check("peer_reviewers", "PASS", f"optional peer_reviewer check skipped ({type(exc).__name__}: {exc})")
+
     has_fail = any(c["status"] == "FAIL" for c in checks)
     return {
         "ok": not has_fail,
@@ -4787,6 +4822,7 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
         "jev_gates": ("jev_gates.py",),
         "topology_guard": ("topology_guard.py", "fractal_topology_guard.py"),
         "worktree_gc": ("worktree_gc.py",),
+        "peer_reviewers": ("peer_reviewer.py",),
     }
     subsystems: dict[str, dict[str, Any]] = {}
     for name, candidates in subsystem_specs.items():
@@ -4797,6 +4833,43 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
             "host_supported": True,
             "reason": "module present" if avail else "script not found",
         }
+
+    peer_reviewers_summary: dict[str, Any] = {
+        "available": subsystems["peer_reviewers"]["available"],
+        "enabled": False,
+        "reason": "peer_reviewer module not present" if not subsystems["peer_reviewers"]["available"] else "disabled",
+        "providers": {},
+        "invoke_hint": "fractalpus peer-review run --scope pr",
+    }
+    try:
+        pr_mod = _load_script_module("peer_reviewer", plugin_root=plugin_root)
+        detect_fn = getattr(pr_mod, "detect_peer_reviewers", None) if pr_mod is not None else None
+        if callable(detect_fn):
+            pr_info = detect_fn(cwd=repo_dir)
+            if isinstance(pr_info, dict):
+                providers = pr_info.get("providers") or {}
+                enabled_any = bool(
+                    pr_info.get("enabled")
+                    or any(isinstance(p, dict) and p.get("enabled") for p in providers.values())
+                )
+                avail_any = bool(
+                    subsystems["peer_reviewers"]["available"]
+                    or any(isinstance(p, dict) and p.get("available") for p in providers.values())
+                )
+                reason = str(
+                    pr_info.get("reason")
+                    or ("enabled" if enabled_any else "disabled")
+                )
+                peer_reviewers_summary = {
+                    "available": avail_any,
+                    "enabled": enabled_any,
+                    "reason": reason,
+                    "providers": providers,
+                    "invoke_hint": "fractalpus peer-review run --scope pr",
+                }
+    except Exception:
+        pass
+    subsystems["peer_reviewers"].update(peer_reviewers_summary)
 
     is_win = os.name == "nt"
     safe_dir_ok = True
@@ -4825,6 +4898,7 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
         "stale_checkout_detected": stale_detected,
         "stale_checkout_detail": stale_detail,
         "subsystems": subsystems,
+        "peer_reviewers": peer_reviewers_summary,
         "windows_env": {
             "os": _platform.system(),
             "is_windows": is_win,
@@ -8504,7 +8578,151 @@ def build_parser() -> argparse.ArgumentParser:
     p_discover.add_argument("--out", default="", help="Optional output file path (written as UTF-8 without BOM).")
     p_discover.set_defaults(func=cmd_discover)
 
+    p_pr = sub.add_parser("peer-review", help="Configure and run external cross-family peer reviewers.")
+    pr_sub = p_pr.add_subparsers(dest="peer_review_command", required=True)
+
+    p_pr_enable = pr_sub.add_parser("enable", help="Enable a peer reviewer provider in .ops/fractalpus.json.")
+    p_pr_enable.add_argument("provider", choices=["claude-code", "codex"], help="Peer reviewer provider.")
+    p_pr_enable.add_argument("--model", default=None, help="Optional default model override.")
+    p_pr_enable.add_argument("--effort", default=None, help="Optional default effort override.")
+    p_pr_enable.add_argument("--repo", default=None, help="Target repository directory (default: cwd).")
+    p_pr_enable.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_pr_enable.set_defaults(func=cmd_peer_review_enable)
+
+    p_pr_disable = pr_sub.add_parser("disable", help="Disable a peer reviewer provider in .ops/fractalpus.json.")
+    p_pr_disable.add_argument("provider", choices=["claude-code", "codex"], help="Peer reviewer provider.")
+    p_pr_disable.add_argument("--repo", default=None, help="Target repository directory (default: cwd).")
+    p_pr_disable.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_pr_disable.set_defaults(func=cmd_peer_review_disable)
+
+    p_pr_status = pr_sub.add_parser("status", help="Show peer reviewer configuration and CLI availability.")
+    p_pr_status.add_argument("--repo", default=None, help="Target repository directory (default: cwd).")
+    p_pr_status.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_pr_status.set_defaults(func=cmd_peer_review_status)
+
+    p_pr_run = pr_sub.add_parser("run", help="Run an external cross-family peer review.")
+    p_pr_run.add_argument("--provider", choices=["auto", "claude-code", "codex"], default="auto", help="Provider.")
+    p_pr_run.add_argument("--model", default=None, help="Model override.")
+    p_pr_run.add_argument(
+        "--effort",
+        choices=["auto", "low", "medium", "high", "xhigh"],
+        default="auto",
+        help="Reasoning effort.",
+    )
+    p_pr_run.add_argument(
+        "--scope",
+        choices=["pr", "plan", "forensics", "diff"],
+        default="pr",
+        help="Review scope.",
+    )
+    p_pr_run.add_argument("--prompt", default=None, help="Custom review prompt.")
+    p_pr_run.add_argument("--pr", default=None, help="PR number or URL.")
+    p_pr_run.add_argument("--base", default=None, help="Base branch/ref for diff.")
+    p_pr_run.add_argument("--force", action="store_true", help="Run even if disabled in config.")
+    p_pr_run.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview command without running.")
+    p_pr_run.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_pr_run.add_argument("--repo", default=None, help="Target repository directory (default: cwd).")
+    p_pr_run.set_defaults(func=cmd_peer_review_run)
+
     return parser
+
+
+def _load_peer_reviewer_module() -> Any | None:
+    return _load_script_module("peer_reviewer", plugin_root=find_plugin_root())
+
+
+def cmd_peer_review_enable(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    mod = _load_peer_reviewer_module()
+    if mod is None or not callable(getattr(mod, "set_peer_reviewer_enabled", None)):
+        payload = {"ok": False, "error": "peer_reviewer module is not available"}
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=2))
+        else:
+            print(payload["error"], file=sys.stderr)
+        return 1
+    result = mod.set_peer_reviewer_enabled(
+        repo_dir,
+        args.provider,
+        True,
+        model=args.model,
+        effort=args.effort,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Enabled peer reviewer '{args.provider}' in {repo_dir}")
+    return 0 if result.get("ok", True) else 1
+
+
+def cmd_peer_review_disable(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    mod = _load_peer_reviewer_module()
+    if mod is None or not callable(getattr(mod, "set_peer_reviewer_enabled", None)):
+        payload = {"ok": False, "error": "peer_reviewer module is not available"}
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=2))
+        else:
+            print(payload["error"], file=sys.stderr)
+        return 1
+    result = mod.set_peer_reviewer_enabled(repo_dir, args.provider, False)
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Disabled peer reviewer '{args.provider}' in {repo_dir}")
+    return 0 if result.get("ok", True) else 1
+
+
+def cmd_peer_review_status(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    mod = _load_peer_reviewer_module()
+    if mod is None or not callable(getattr(mod, "detect_peer_reviewers", None)):
+        payload = {"ok": False, "error": "peer_reviewer module is not available"}
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=2))
+        else:
+            print(payload["error"], file=sys.stderr)
+        return 1
+    result = mod.detect_peer_reviewers(cwd=repo_dir)
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        providers = result.get("providers") or {}
+        for name, info in providers.items():
+            if isinstance(info, dict):
+                print(f"{name:12s} enabled={bool(info.get('enabled'))} available={bool(info.get('available'))}")
+    return 0
+
+
+def cmd_peer_review_run(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    mod = _load_peer_reviewer_module()
+    if mod is None or not callable(getattr(mod, "run_peer_review", None)):
+        payload = {"ok": False, "error": "peer_reviewer module is not available"}
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=2))
+        else:
+            print(payload["error"], file=sys.stderr)
+        return 1
+    result = mod.run_peer_review(
+        cwd=repo_dir,
+        provider=args.provider,
+        model=args.model,
+        effort=args.effort,
+        scope=args.scope,
+        prompt=args.prompt,
+        pr=args.pr,
+        base=args.base,
+        force=bool(args.force),
+        dry_run=bool(args.dry_run),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        summary = result.get("summary") or result.get("output") or result.get("error") or ""
+        if summary:
+            print(summary)
+    return 0 if result.get("ok", True) else 1
 
 
 def cmd_discover(args: argparse.Namespace) -> int:

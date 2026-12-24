@@ -295,5 +295,22 @@
   "federated_tablets": {
     "export_enabled": false
   },
+  "peer_reviewers": {
+    "max_passes_per_pr": 1,
+    "skip_trivial_under_files": 4,
+    "auto_leverage_when_enabled": true,
+    "codex": {
+      "enabled": false,
+      "cli": "codex",
+      "default_model": "gpt-5.3-codex",
+      "effort": "auto"
+    },
+    "claude_code": {
+      "enabled": false,
+      "cli": "claude",
+      "default_model": "claude-opus-4-6",
+      "effort": "auto"
+    }
+  },
   "constraints": []
 }

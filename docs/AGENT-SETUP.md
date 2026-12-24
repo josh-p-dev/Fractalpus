@@ -185,6 +185,7 @@ Fractalpus `v2.3.0` exposes **42 top-level `fractalpus` commands**. Always invok
 | `fractalpus models` | `set`, `show` | View merged effective model config/overrides or atomically update tier slugs and bans |
 | `fractalpus onboard` | `[--repo <dir>] [options]` | Guided `<30s` cold onboarding and repository readiness workflow |
 | `fractalpus oss-shield` | `[--repo <dir>] [--json] [options]` | Run OSS hygiene and zero-leakage shield checks |
+| `fractalpus peer-review` | `enable\|disable\|status\|run [--harness claude-code\|codex] [--pr <num>] [--json]` | Run unified cross-harness PR peer reviews (`scripts/peer_reviewer.py`) |
 | `fractalpus preset` | `[--list] <balanced\|frontier-heavy\|budget-fast> [--repo <dir>]` | List or apply curated model and shift-budget presets |
 | `fractalpus profile` | `[--ledger <path>] [--json]` | Inspect cognitive trace profiler ledger and spend summaries |
 | `fractalpus script` | `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` | Record, compile, run, list, inspect, heal, rollback, and stat SmartScripts |
@@ -311,7 +312,7 @@ L0 (org_bus:L1) -> L1 (org_bus:L2) -> L2 (org_bus:L3) -> Top-Level Mode A L3 -> 
 
 - **Core Orchestration & Tiers:** `init-org`, `upgrade`, `l0`, `l1`, `l2`, `l3`, `chief-of-staff`, `/ops-delegate`
 - **Planning, Board & Recovery:** `research-plan`, `gh-board`, `pcp`, `shift-handoff`, `rsi-loop`
-- **Computer Use & Adversarial QA:** `cul`, `astra-sniper`, `borax-party`
+- **Computer Use & Adversarial QA:** `cul`, `astra-sniper`, `borax-party`, `peer-reviewer`
 
 ### RSI Ethos
 

@@ -16,6 +16,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+try:
+    from scripts.peer_reviewer import detect_peer_reviewers
+except ImportError:
+    detect_peer_reviewers = None  # type: ignore[assignment]
+
+try:
+    from scripts.config_loader import resolve_peer_reviewers_config
+except ImportError:
+    resolve_peer_reviewers_config = None  # type: ignore[assignment]
+
 BRIDGE_START = "<!-- FRACTALPUS:BRIDGE:START -->"
 BRIDGE_END = "<!-- FRACTALPUS:BRIDGE:END -->"
 
@@ -890,6 +900,58 @@ def build_action_time_capability_index(
     # 3. Summarize .ops/capability_ledger.jsonl (tail-bounded + mtime/size cached)
     ledger_summary = _read_ledger_summary_fast(ops_dir / "capability_ledger.jsonl")
 
+    # 3b. Resolve peer_reviewers config & availability (opt-in auto-leverage)
+    peer_cfg: dict[str, Any] = {}
+    if callable(resolve_peer_reviewers_config):
+        try:
+            res = resolve_peer_reviewers_config(cwd=root)
+            if isinstance(res, dict):
+                peer_cfg = res
+        except Exception:
+            peer_cfg = {}
+
+    peer_detected: dict[str, Any] = {}
+    if callable(detect_peer_reviewers):
+        try:
+            det = detect_peer_reviewers(cwd=root)
+            if isinstance(det, dict):
+                peer_detected = det
+        except Exception:
+            peer_detected = {}
+
+    active_peer_reviewers: list[str] = []
+    if peer_cfg.get("auto_leverage_when_enabled", False):
+        for provider in ("claude_code", "codex"):
+            p_cfg = peer_cfg.get(provider)
+            p_det = peer_detected.get(provider)
+            is_enabled = isinstance(p_cfg, dict) and bool(p_cfg.get("enabled"))
+            is_available = isinstance(p_det, dict) and bool(
+                p_det.get("available") or p_det.get("binary_available")
+            )
+            if is_enabled and is_available:
+                active_peer_reviewers.append(provider)
+
+    ledger_events_emitted = 0
+    if active_peer_reviewers:
+        exec_id = f"capidx_{uuid.uuid4().hex[:12]}"
+        for provider in active_peer_reviewers:
+            try:
+                evt = record_capability_event(
+                    root,
+                    stage="discovered",
+                    capability_id=f"peer_reviewer:{provider}",
+                    execution_id=exec_id,
+                    provenance={
+                        "provider": provider,
+                        "auto_leverage_when_enabled": True,
+                        "source": "build_action_time_capability_index",
+                    },
+                )
+                if evt.get("emitted"):
+                    ledger_events_emitted += 1
+            except OSError:
+                pass
+
     # 4. Situational relevance ranking when task_context is provided
     ranked_capabilities: list[dict[str, Any]] = []
     ctx_tokens, ctx_blob = _extract_context_tokens(task_context)
@@ -940,6 +1002,19 @@ def build_action_time_capability_index(
 
     # 5. Build structured hints (capped at max_hints) & compact prompt_block (<= 600 chars)
     hints: list[dict[str, Any]] = []
+    for provider in active_peer_reviewers:
+        if len(hints) >= max_hints:
+            break
+        hints.append(
+            {
+                "id": f"peer_reviewer:{provider}",
+                "kind": "peer_reviewer",
+                "title": f"Peer Reviewer ({provider})",
+                "invoke_hint": f"peer_reviewer:{provider} (arch/PR/security/forensics)",
+                "relevance": 10.0,
+                "status": "enabled",
+            }
+        )
     if ranked_capabilities:
         for item in ranked_capabilities[: max(0, max_hints)]:
             kind = item["kind"]
@@ -1019,6 +1094,12 @@ def build_action_time_capability_index(
             f"invoked={ledger_summary['invoked']}, "
             f"effective={ledger_summary['effective']}"
         )
+    if active_peer_reviewers:
+        decision_hints.append(
+            f"Peer reviewers ({', '.join(active_peer_reviewers)}) enabled & available: "
+            "leverage at architectural planning, PR review, security/concurrency verification, "
+            "and root-cause forensics decision boundaries."
+        )
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
@@ -1026,7 +1107,7 @@ def build_action_time_capability_index(
         "elapsed_ms": elapsed_ms,
         "hints": hints,
         "prompt_block": prompt_block,
-        "ledger_events_emitted": 0,
+        "ledger_events_emitted": ledger_events_emitted,
         "smartscripts": smartscripts,
         "capabilities": capabilities,
         "decision_hints": decision_hints,

@@ -578,6 +578,36 @@
         "attribution_mode": { "type": "string", "enum": ["off", "commit", "pr_and_issue"], "default": "pr_and_issue" },
         "require_disjoint_ownership": { "type": "boolean", "default": true }
       }
+    },
+    "peer_reviewers": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "External cross-model peer reviewer CLI configuration (e.g. Codex, Claude Code). Models here are independent of local orchestration banned_models.",
+      "properties": {
+        "max_passes_per_pr": { "type": "integer", "minimum": 0, "default": 1 },
+        "skip_trivial_under_files": { "type": "integer", "minimum": 0, "default": 4 },
+        "auto_leverage_when_enabled": { "type": "boolean", "default": true },
+        "codex": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "cli": { "type": "string", "minLength": 1, "default": "codex" },
+            "default_model": { "type": "string", "minLength": 1, "default": "gpt-5.3-codex" },
+            "effort": { "type": "string", "minLength": 1, "default": "auto" }
+          }
+        },
+        "claude_code": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "cli": { "type": "string", "minLength": 1, "default": "claude" },
+            "default_model": { "type": "string", "minLength": 1, "default": "claude-opus-4-6" },
+            "effort": { "type": "string", "minLength": 1, "default": "auto" }
+          }
+        }
+      }
     }
   }
 }

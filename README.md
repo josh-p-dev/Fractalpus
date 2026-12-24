@@ -20,6 +20,7 @@
         <a href="#normal-ai-chat-vs-fractalpus"><strong>Why Use It</strong></a> &middot;
         <a href="#60-second-quickstart"><strong>Quickstart</strong></a> &middot;
         <a href="#default-models-budgets--unlimited-fan-out"><strong>Defaults</strong></a> &middot;
+        <a href="#cross-family-peer-reviewers"><strong>Peer Reviewers</strong></a> &middot;
         <a href="#contributing--join-the-builders"><strong>Contribute</strong></a> &middot;
         <a href="#upgrading--auto-upgrading">Upgrading</a> &middot;
         <a href="#deep-tech-architecture">Architecture</a> &middot;
@@ -71,6 +72,21 @@ Fresh `fractalpus init --auto` setups now ship with sensible, field-tested defau
 
 - **No artificial concurrency caps:** `max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, and `max_subagents_per_l3` all default to `null` (**unlimited** — bounded naturally by disjoint file ownership and your host/quota).
 - **Per-tier rotation hygiene (`shift_budgets.by_level`):** Keep `L0` alive long enough to hold multi-shift strategy (`yellow_turns: 300`, `red_turns: 450`) without weakening context hygiene on `L1`/`L2`/`L3`/worker execution lanes (`yellow_turns: 150`, `red_turns: 240`).
+
+---
+
+## Cross-Family Peer Reviewers
+
+**Run fast, inexpensive subscription models for high-throughput Fractalpus orchestration — and consult external expert models (Claude Code / ChatGPT Codex CLI) at key boundaries.**
+
+- **The multiplier effect:** Let your primary swarm handle parallel coding, testing, and coordination at full speed, while Fractalpus programmatically consults an independent cross-family reviewer (e.g., Claude Opus / Astra via Claude Code or ChatGPT Codex CLI) on high-leverage PRs, architecture changes, security/concurrency diffs, and root-cause forensics.
+- **Dead-simple enablement:** Tell your agent `"enable Claude Code peer review"` (or `"enable Codex peer review"`), or run one command:
+  ```bash
+  fractalpus peer-review enable claude-code   # or: fractalpus peer-review enable codex
+  ```
+- **100% optional, zero reminders, anti-slop capped:** Strongly recommended if you already have those subscriptions, never required (gracefully degrades to same-harness verification if unavailable). Once enabled, Fractalpus surfaces it automatically at decision boundaries (`capabilities --json`), enforces `max_passes_per_pr = 1`, and skips trivial `< 4`-file or doc-only diffs.
+
+👉 Read the full guide: [`docs/PEER-REVIEWERS.md`](docs/PEER-REVIEWERS.md)
 
 ---
 
@@ -402,7 +418,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 
 ---
 
-## 16 Bundled Skills
+## 17 Bundled Skills
 
 | Skill | Purpose |
 | :--- | :--- |
@@ -418,6 +434,7 @@ Every shift feeds telemetry into `scripts/rsi_metrics.py`, `scripts/graveyard_gr
 | `/l3` | Scoped Mode A execution lead (`models.l3`, native `/swarm` atomic subagents, verifier split) |
 | `/ops-delegate` | Delegate bounded ops bookkeeping to `chief_of_staff` via `fractalpus bus launch-one` |
 | `/pcp` | DRY 5&times;8 Post-Compaction Prompt engine (`init` / `pin` / `render` / `inspect`) |
+| `/peer-reviewer` | Cross-family peer review via Claude Code or Codex CLI (`fractalpus peer-review`, `max_passes_per_pr = 1`) |
 | `/research-plan` | 2-Phase cheap-scout to falsifiable disjoint `plan.md` protocol |
 | `/rsi-loop` | Closed-loop operational RSI (`Observe -> Diagnose -> Patch -> Verify`) across waves |
 | `/shift-handoff` | Green/Yellow/Red staleness rubric + lossless `SHIFT_HANDOFF.md`/`.json` handshake |

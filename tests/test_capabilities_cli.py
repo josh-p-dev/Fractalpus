@@ -240,7 +240,7 @@ def test_capabilities_downstream_repo_without_scripts_dir(tmp_path: Path) -> Non
     (downstream / ".ops" / "fractalpus.json").write_text(json.dumps({"schema_version": "2"}), encoding="utf-8")
     assert not (downstream / "scripts").exists()
 
-    # Even if a caller passes a plugin_root without scripts/, _PLUGIN_ROOT / importlib fallback resolves all 8.
+    # Even if a caller passes a plugin_root without scripts/, _PLUGIN_ROOT / importlib fallback resolves all 9.
     caps = fractalpus_cli._collect_capabilities(downstream, downstream)
     expected = {
         "org_bus",
@@ -251,6 +251,7 @@ def test_capabilities_downstream_repo_without_scripts_dir(tmp_path: Path) -> Non
         "jev_gates",
         "topology_guard",
         "worktree_gc",
+        "peer_reviewers",
     }
     assert set(caps["subsystems"].keys()) == expected
     for name, info in caps["subsystems"].items():

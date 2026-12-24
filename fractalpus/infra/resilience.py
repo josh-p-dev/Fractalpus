@@ -216,12 +216,40 @@ def _extract_status_code(exc: BaseException) -> int | None:
     return None
 
 
+def _parse_retry_after_value(val: object) -> float | None:
+    if _is_finite_number(val) and float(val) >= 0.0:
+        return float(val)
+    if isinstance(val, str) and val.strip():
+        raw = val.strip()
+        try:
+            num = float(raw)
+            if math.isfinite(num) and num >= 0.0:
+                return num
+        except ValueError:
+            pass
+        try:
+            from email.utils import parsedate_to_datetime
+            dt = parsedate_to_datetime(raw)
+            if dt is not None:
+                return max(0.0, dt.timestamp() - time.time())
+        except Exception:
+            pass
+    return None
+
+
 def _extract_retry_after(exc: BaseException) -> float | None:
     """Extract a numeric retry-after hint in seconds from an exception."""
     for attr in ("retry_after_s", "retry_after"):
-        val = getattr(exc, attr, None)
-        if _is_finite_number(val) and float(val) >= 0.0:
-            return float(val)
+        parsed = _parse_retry_after_value(getattr(exc, attr, None))
+        if parsed is not None:
+            return parsed
+    for container in (exc, getattr(exc, "response", None)):
+        headers = getattr(container, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            for key in ("Retry-After", "retry-after"):
+                parsed = _parse_retry_after_value(headers.get(key))
+                if parsed is not None:
+                    return parsed
     return None
 
 

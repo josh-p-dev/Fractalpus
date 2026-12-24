@@ -130,10 +130,7 @@
     "max_parallel_l3_per_l2": null,
     "max_subagents_per_l3": null,
     "l2_direct_edit_soft_limit": 0,
-    "l2_enforce_mode": "strict",
-    "adaptive_depth": false,
-    "sprint_max_files": 3,
-    "readonly_exempt_roles": ["researcher", "investigator", "skeptic"]
+    "l2_enforce_mode": "strict"
   },
   "planning": {
     "enabled": true,

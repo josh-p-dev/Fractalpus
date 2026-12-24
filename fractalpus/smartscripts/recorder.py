@@ -24,7 +24,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from fractalpus.skill_compiler import (
     TrajectoryStep,
@@ -37,7 +37,10 @@ __all__ = [
     "PROVENANCE_LIVE",
     "PROVENANCE_SYNTHETIC",
     "VALID_PROVENANCES",
+    "CAPABILITY_LEDGER_STATES",
     "atomic_append_jsonl",
+    "emit_capability_ledger_event",
+    "is_trajectory_capture_enabled",
     "load_wal",
     "RecordedStep",
     "RecordedTrajectory",
@@ -53,6 +56,9 @@ VALID_STEP_KINDS: frozenset[str] = frozenset(
 PROVENANCE_LIVE: str = "live_execution"
 PROVENANCE_SYNTHETIC: str = "synthetic_test"
 VALID_PROVENANCES: frozenset[str] = frozenset({PROVENANCE_LIVE, PROVENANCE_SYNTHETIC})
+CAPABILITY_LEDGER_STATES: frozenset[str] = frozenset(
+    {"available", "enabled", "invoked", "effective"}
+)
 
 _LOCK_MAX_RETRIES = 50
 _LOCK_RETRY_SLEEP_S = 0.02
@@ -155,6 +161,61 @@ def atomic_append_jsonl(path: Path | str, payload: dict[str, Any]) -> None:
                     pass
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def emit_capability_ledger_event(
+    ledger_path: Path | str,
+    *,
+    capability_id: str,
+    state: str,
+    kind: str = "smartscript",
+    detail: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate and atomically append a capability ledger event to ``ledger_path``."""
+    if state not in CAPABILITY_LEDGER_STATES:
+        raise ValueError(
+            f"Invalid capability ledger state {state!r}; "
+            f"expected one of {sorted(CAPABILITY_LEDGER_STATES)}"
+        )
+    record: dict[str, Any] = {
+        "schema_version": "1.0",
+        "timestamp_utc": _utc_now_iso(),
+        "capability_id": str(capability_id),
+        "kind": str(kind),
+        "state": str(state),
+        "detail": copy.deepcopy(detail) if detail is not None else {},
+    }
+    atomic_append_jsonl(ledger_path, record)
+    return record
+
+
+def is_trajectory_capture_enabled(
+    repo_root: Path | str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True if opt-in trajectory capture is enabled via env or .ops/fractalpus.json."""
+    env_map = os.environ if env is None else env
+    raw_env = str(env_map.get("FRACTALPUS_CAPTURE_TRAJECTORIES", "")).strip().lower()
+    if raw_env in {"1", "true", "yes"}:
+        return True
+    if raw_env in {"0", "false", "no"}:
+        return False
+
+    root = Path(repo_root) if repo_root is not None else Path.cwd()
+    cfg_path = root / ".ops" / "fractalpus.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    smartscripts_cfg = data.get("smartscripts")
+    if not isinstance(smartscripts_cfg, dict):
+        return False
+    return smartscripts_cfg.get("capture_trajectories") is True
 
 
 @dataclass

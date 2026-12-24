@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -588,4 +589,126 @@ def export_harness_bridges(
         "drifted": drifted,
         "missing": missing,
         "actions": actions,
+    }
+
+
+def build_action_time_capability_index(repo_root: Path | str) -> dict[str, Any]:
+    """Build a fast (<50ms), pure-stdlib action-time capability & SmartScript index.
+
+    Scans ``<repo_root>/.ops/smartscripts/``, ``<repo_root>/fractalpus.config.json``,
+    ``<repo_root>/.ops/fractalpus.json``, and ``<repo_root>/.ops/capability_ledger.jsonl``
+    without heavy imports, secret reads, or machine-local path leakage.
+    """
+    t0 = time.perf_counter()
+    root = Path(repo_root).expanduser().resolve()
+    ops_dir = root / ".ops"
+
+    # 1. Scan .ops/smartscripts/
+    smartscripts: list[dict[str, Any]] = []
+    smartscripts_dir = ops_dir / "smartscripts"
+    if smartscripts_dir.is_dir():
+        for entry in sorted(smartscripts_dir.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            skill_id = entry.name
+            active = _read_json_safe(entry / "active.json")
+            active_version = active.get("active_version", active.get("version"))
+            manifest: dict[str, Any] = {}
+            if active_version is not None:
+                ver_num = str(active_version).lstrip("v")
+                manifest = _read_json_safe(entry / f"v{ver_num}.manifest.json")
+
+            has_active = bool(active)
+            degraded = bool(
+                active.get("degraded", manifest.get("degraded", False))
+                or active.get("status") == "degraded"
+                or manifest.get("status") == "degraded"
+            )
+            enabled = bool(active.get("enabled", manifest.get("enabled", has_active)))
+            status = "degraded" if degraded else ("enabled" if enabled else "disabled")
+            smartscripts.append(
+                {
+                    "skill_id": skill_id,
+                    "active_version": active_version,
+                    "enabled": enabled,
+                    "degraded": degraded,
+                    "status": status,
+                }
+            )
+
+    # 2. Scan config (fractalpus.config.json + .ops/fractalpus.json override)
+    capabilities: dict[str, bool] = {}
+    for cfg_path in (root / "fractalpus.config.json", ops_dir / "fractalpus.json"):
+        cfg = _read_json_safe(cfg_path)
+        if not cfg:
+            continue
+        for section_key in ("capabilities", "features"):
+            section = cfg.get(section_key)
+            if isinstance(section, dict):
+                for k, v in section.items():
+                    if isinstance(v, bool):
+                        capabilities[str(k)] = v
+        for k, v in cfg.items():
+            if isinstance(v, bool):
+                capabilities[str(k)] = v
+
+    # 3. Summarize .ops/capability_ledger.jsonl
+    ledger_summary: dict[str, int] = {
+        "available": 0,
+        "enabled": 0,
+        "invoked": 0,
+        "effective": 0,
+    }
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+    if ledger_path.is_file():
+        try:
+            with ledger_path.open("r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    state = rec.get("state") or rec.get("status")
+                    if isinstance(state, str) and state in ledger_summary:
+                        ledger_summary[state] += 1
+        except OSError:
+            pass
+
+    # 4. Build compact decision-boundary hints
+    decision_hints: list[str] = []
+    enabled_scripts = [s["skill_id"] for s in smartscripts if s["enabled"] and not s["degraded"]]
+    degraded_scripts = [s["skill_id"] for s in smartscripts if s["degraded"]]
+    if enabled_scripts:
+        decision_hints.append(
+            f"SmartScripts active ({len(enabled_scripts)}): {', '.join(enabled_scripts[:5])}"
+        )
+    if degraded_scripts:
+        decision_hints.append(
+            f"Degraded SmartScripts ({len(degraded_scripts)}): {', '.join(degraded_scripts[:5])}"
+        )
+    enabled_caps = sorted(k for k, v in capabilities.items() if v)
+    if enabled_caps:
+        decision_hints.append(f"Enabled capabilities: {', '.join(enabled_caps[:6])}")
+    if any(ledger_summary.values()):
+        decision_hints.append(
+            "Capability ledger: "
+            f"available={ledger_summary['available']}, "
+            f"enabled={ledger_summary['enabled']}, "
+            f"invoked={ledger_summary['invoked']}, "
+            f"effective={ledger_summary['effective']}"
+        )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "schema_version": "1.0",
+        "elapsed_ms": elapsed_ms,
+        "smartscripts": smartscripts,
+        "capabilities": capabilities,
+        "decision_hints": decision_hints,
+        "ledger_summary": ledger_summary,
     }

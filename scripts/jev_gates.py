@@ -988,20 +988,111 @@ def build_done_audit_questions() -> list[dict[str, Any]]:
     ]
 
 
-def _local_done_audit_heuristic(done_payload: Mapping[str, Any]) -> dict[str, Any]:
+def _check_expected_deliverables(
+    done_payload: Mapping[str, Any],
+    *,
+    expected_deliverables: Sequence[str] | None = None,
+    pcp_card: Mapping[str, Any] | None = None,
+    base_dir: str | Path | None = None,
+) -> list[str]:
+    """Return list of missing expected deliverable paths, or [] if all exist or justified."""
+    raw_deliverables: Sequence[Any] | None = expected_deliverables
+    if raw_deliverables is None:
+        candidate = done_payload.get("expected_deliverables")
+        if isinstance(candidate, Sequence) and not isinstance(candidate, (str, bytes)):
+            raw_deliverables = candidate
+    if raw_deliverables is None and pcp_card is not None:
+        candidate = pcp_card.get("expected_deliverables")
+        if isinstance(candidate, Sequence) and not isinstance(candidate, (str, bytes)):
+            raw_deliverables = candidate
+    if not raw_deliverables:
+        return []
+
+    deliverables = [str(p) for p in raw_deliverables if str(p).strip()]
+    if not deliverables:
+        return []
+
+    if done_payload.get("no_change_justified") is True:
+        for key in ("rationale", "no_change_rationale", "reason"):
+            val = done_payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return []
+
+    missing: list[str] = []
+    for p_str in deliverables:
+        p = Path(p_str)
+        target = (Path(base_dir) / p) if (base_dir is not None and not p.is_absolute()) else p
+        if not target.exists():
+            missing.append(p_str)
+    return missing
+
+
+def _local_done_audit_heuristic(
+    done_payload: Mapping[str, Any],
+    *,
+    expected_deliverables: Sequence[str] | None = None,
+    pcp_card: Mapping[str, Any] | None = None,
+    base_dir: str | Path | None = None,
+) -> dict[str, Any]:
     """Offline fallback heuristic for DONE.json receipt auditing."""
     status = str(done_payload.get("status", "")).lower()
-    has_receipt = bool(
-        done_payload.get("pytest_exit_code") is not None
-        or done_payload.get("live_smoke_receipt")
+
+    pytest_exit_code = done_payload.get("pytest_exit_code")
+    verification = done_payload.get("verification")
+    tests_passed = done_payload.get("tests_passed")
+    tests_failed = done_payload.get("tests_failed")
+
+    has_failing_tests = False
+    if pytest_exit_code is not None and pytest_exit_code != 0:
+        has_failing_tests = True
+    if isinstance(verification, Mapping):
+        v_exit = verification.get("exit_code")
+        v_failed = verification.get("failed")
+        if (v_exit is not None and v_exit != 0) or (v_failed is not None and v_failed > 0):
+            has_failing_tests = True
+    if tests_failed is not None and tests_failed > 0:
+        has_failing_tests = True
+
+    has_passing_test_receipt = False
+    if pytest_exit_code == 0 and not isinstance(pytest_exit_code, bool):
+        has_passing_test_receipt = True
+    if isinstance(verification, Mapping):
+        v_exit = verification.get("exit_code")
+        v_passed = verification.get("passed")
+        v_failed = verification.get("failed")
+        if (v_exit == 0 and not isinstance(v_exit, bool)) or (
+            v_passed is not None and v_passed > 0 and (v_failed is None or v_failed == 0)
+        ):
+            has_passing_test_receipt = True
+    if tests_passed is not None and tests_passed > 0 and (tests_failed is None or tests_failed == 0):
+        has_passing_test_receipt = True
+
+    has_other_receipt = bool(
+        done_payload.get("live_smoke_receipt")
         or done_payload.get("verification_receipt")
         or done_payload.get("deliverable_path")
+        or done_payload.get("deliverable_sha256")
+        or done_payload.get("git_sha")
+        or done_payload.get("pr_url")
     )
+    has_receipt = (not has_failing_tests) and (has_passing_test_receipt or has_other_receipt)
+
+    missing_deliverables = _check_expected_deliverables(
+        done_payload,
+        expected_deliverables=expected_deliverables,
+        pcp_card=pcp_card,
+        base_dir=base_dir,
+    )
+    if missing_deliverables:
+        claims_score = 0.15
+    else:
+        claims_score = 0.85 if (status == "completed" and has_receipt) else 0.25
+
     claims_live = bool(done_payload.get("live_verified") is True)
     has_live_receipt = bool(done_payload.get("live_smoke_receipt"))
     unit_only_claiming_live = claims_live and not has_live_receipt
     return {
-        "claims_match_receipts": 0.85 if (status == "completed" and has_receipt) else 0.25,
+        "claims_match_receipts": claims_score,
         "unit_only_claiming_live": 0.90 if unit_only_claiming_live else 0.05,
     }
 
@@ -1009,6 +1100,9 @@ def _local_done_audit_heuristic(done_payload: Mapping[str, Any]) -> dict[str, An
 def audit_done_receipt(
     done_payload: Mapping[str, Any],
     *,
+    expected_deliverables: Sequence[str] | None = None,
+    pcp_card: Mapping[str, Any] | None = None,
+    base_dir: str | Path | None = None,
     live: bool = False,
     transport: Callable[..., Any] | None = None,
     model: str = jev_adapter.DEFAULT_MODEL,
@@ -1021,7 +1115,18 @@ def audit_done_receipt(
         receipts=done_payload,
     )
     questions = build_done_audit_questions()
-    heuristic = _local_done_audit_heuristic(done_payload)
+    missing_deliverables = _check_expected_deliverables(
+        done_payload,
+        expected_deliverables=expected_deliverables,
+        pcp_card=pcp_card,
+        base_dir=base_dir,
+    )
+    heuristic = _local_done_audit_heuristic(
+        done_payload,
+        expected_deliverables=expected_deliverables,
+        pcp_card=pcp_card,
+        base_dir=base_dir,
+    )
 
     if not live and transport is None:
         result = {
@@ -1037,8 +1142,9 @@ def audit_done_receipt(
             "estimated_usd_cost": 0.0,
             "state_digest": jev_adapter.compute_state_digest(state),
             "verdicts": heuristic,
-            "claims_match_receipts": heuristic["claims_match_receipts"] >= 0.70,
+            "claims_match_receipts": heuristic["claims_match_receipts"] >= 0.70 and not missing_deliverables,
             "unit_only_claiming_live": heuristic["unit_only_claiming_live"] >= 0.70,
+            "missing_deliverables": missing_deliverables,
         }
         _append_routing_ledger_record(ledger_path, {
             "record_type": "jev_gate_call",
@@ -1077,8 +1183,9 @@ def audit_done_receipt(
             "estimated_usd_cost": usd_cost,
             "state_digest": decision.state_digest,
             "verdicts": heuristic,
-            "claims_match_receipts": heuristic["claims_match_receipts"] >= 0.70,
+            "claims_match_receipts": heuristic["claims_match_receipts"] >= 0.70 and not missing_deliverables,
             "unit_only_claiming_live": heuristic["unit_only_claiming_live"] >= 0.70,
+            "missing_deliverables": missing_deliverables,
         }
         _append_routing_ledger_record(ledger_path, {
             "record_type": "jev_gate_call",
@@ -1099,6 +1206,7 @@ def audit_done_receipt(
         "claims_match_receipts": float(answers.get("claims_match_receipts", {}).get("noul", heuristic["claims_match_receipts"])),
         "unit_only_claiming_live": float(answers.get("unit_only_claiming_live", {}).get("noul", heuristic["unit_only_claiming_live"])),
     }
+    claims_match_ok = verdicts["claims_match_receipts"] >= 0.70 and not missing_deliverables
     result = {
         "gate": "done_audit",
         "mode": "live" if live else "transport",
@@ -1112,8 +1220,9 @@ def audit_done_receipt(
         "estimated_usd_cost": usd_cost,
         "state_digest": decision.state_digest,
         "verdicts": verdicts,
-        "claims_match_receipts": verdicts["claims_match_receipts"] >= 0.70,
+        "claims_match_receipts": claims_match_ok,
         "unit_only_claiming_live": verdicts["unit_only_claiming_live"] >= 0.70,
+        "missing_deliverables": missing_deliverables,
     }
     _append_routing_ledger_record(ledger_path, {
         "record_type": "jev_gate_call",

@@ -21,6 +21,66 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/guard_universal_safety.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/guard_universal_safety.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/guard_universal_safety.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/guard_universal_safety.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/guard_universal_safety.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/guard_universal_safety.py",
+            "timeout": 5
+          }
+        ]
       }
     ]
   },
@@ -116,6 +176,26 @@
       },
       {
         "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/shift_staleness_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "schedule",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/shift_staleness_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "send_message",
         "hooks": [
           {
             "type": "command",
@@ -465,6 +545,71 @@
       }
     ]
   },
+  "fractalpus-dogfood-telemetry-pre": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/dogfood_telemetry_hook.py --event pre",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/dogfood_telemetry_hook.py --event pre",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/dogfood_telemetry_hook.py --event pre",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/dogfood_telemetry_hook.py --event pre",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/dogfood_telemetry_hook.py --event pre",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/dogfood_telemetry_hook.py --event pre",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
   "fractalpus-wire-lexicon-guard": {
     "enabled": true,
     "PreToolUse": [
@@ -474,21 +619,6 @@
           {
             "type": "command",
             "command": "python ./hooks/wire_lexicon_guard.py",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
-  "fractalpus-tool-output-spooled-filter": {
-    "enabled": true,
-    "PostToolUse": [
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/tool_output_spooled_filter.py",
             "timeout": 5
           }
         ]

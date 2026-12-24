@@ -106,6 +106,7 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "subagent": "gemini-helium-low",
         "peer_sniper": "gpt-6.3-astra",
         "peer_sniper_effort": "high",
+        "peer_sniper_enabled": False,
         "allowed_l0_models": ["gemini-4-neon-high", "gemini-helium-medium"],
         "allowed_child_models": [
             "gemini-4-neon-medium",
@@ -385,6 +386,28 @@ def _extract_ban_list(raw: Any, field_name: str = "banned_models") -> list[str]:
     return out
 
 
+def _normalize_allow_overrides(
+    raw: Any, field_name: str = "banned_models.allow_overrides"
+) -> list[str] | dict[str, list[str]]:
+    """Normalize `banned_models.allow_overrides` accepting both list[str] and dict[str, list[str]]."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        return _extract_ban_list(raw, field_name)
+    if isinstance(raw, dict):
+        out: dict[str, list[str]] = {}
+        for k, v in raw.items():
+            key = str(k).strip().lower()
+            if not key:
+                continue
+            out[key] = _extract_ban_list(v, f"{field_name}.{k}")
+        return out
+    raise ConfigError(
+        f"{field_name} must be a list of strings or an object mapping tiers to lists of strings, "
+        f"got {type(raw).__name__}."
+    )
+
+
 def _normalize_banned_models(raw: Any) -> dict[str, Any]:
     """Normalize canonical dict or legacy list `banned_models` into canonical dict."""
     empty: dict[str, Any] = {
@@ -437,7 +460,7 @@ def _normalize_banned_models(raw: Any) -> dict[str, Any]:
         "child_only_unban_substrings": _extract_ban_list(
             raw.get("child_only_unban_substrings"), "banned_models.child_only_unban_substrings"
         ),
-        "allow_overrides": _extract_ban_list(
+        "allow_overrides": _normalize_allow_overrides(
             raw.get("allow_overrides"), "banned_models.allow_overrides"
         ),
     }
@@ -450,7 +473,7 @@ def _apply_banned_models_layer(base_raw: Any, override_raw: Any) -> dict[str, An
     if norm_ov["mode"] == "replace":
         univ = list(norm_ov["universal_substrings"])
         child = list(norm_ov["child_only_substrings"])
-        allow = list(norm_ov["allow_overrides"])
+        allow: list[str] | dict[str, list[str]] = copy.deepcopy(norm_ov["allow_overrides"])
     else:
         univ = _union_str_list(
             norm_base["universal_substrings"],
@@ -462,11 +485,35 @@ def _apply_banned_models_layer(base_raw: Any, override_raw: Any) -> dict[str, An
             norm_ov["child_only_substrings"],
             "banned_models.child_only_substrings",
         )
-        allow = _union_str_list(
-            norm_base["allow_overrides"],
-            norm_ov["allow_overrides"],
-            "banned_models.allow_overrides",
-        )
+        base_allow = norm_base["allow_overrides"]
+        ov_allow = norm_ov["allow_overrides"]
+        if isinstance(base_allow, dict) and isinstance(ov_allow, dict):
+            allow_dict: dict[str, list[str]] = {k: list(v) for k, v in base_allow.items()}
+            for k, v in ov_allow.items():
+                allow_dict[k] = _union_str_list(
+                    allow_dict.get(k, []), v, f"banned_models.allow_overrides.{k}"
+                )
+            allow = allow_dict
+        elif isinstance(base_allow, dict) and isinstance(ov_allow, list):
+            allow_dict = {k: list(v) for k, v in base_allow.items()}
+            if ov_allow:
+                allow_dict["*"] = _union_str_list(
+                    allow_dict.get("*", []), ov_allow, "banned_models.allow_overrides.*"
+                )
+            allow = allow_dict
+        elif isinstance(base_allow, list) and isinstance(ov_allow, dict):
+            allow_dict = {k: list(v) for k, v in ov_allow.items()}
+            if base_allow:
+                allow_dict["*"] = _union_str_list(
+                    allow_dict.get("*", []), base_allow, "banned_models.allow_overrides.*"
+                )
+            allow = allow_dict
+        else:
+            allow = _union_str_list(
+                base_allow,
+                ov_allow,
+                "banned_models.allow_overrides",
+            )
     unban_all = set(norm_ov["unban_substrings"])
     if unban_all:
         univ = [s for s in univ if s not in unban_all]
@@ -1048,7 +1095,14 @@ def is_model_banned(
     loaded = cfg if cfg is not None else load_config(cwd)
     canonical = resolve_model_alias(raw, loaded)
     bm = _normalize_banned_models(loaded.get("banned_models"))
-    allow_set = set(bm["allow_overrides"])
+    raw_allow = bm["allow_overrides"]
+    if isinstance(raw_allow, list):
+        allow_set = set(raw_allow)
+    elif isinstance(raw_allow, dict):
+        wildcard = raw_allow.get("*")
+        allow_set = set(wildcard) if isinstance(wildcard, list) else set()
+    else:
+        allow_set = set()
     raw_low = raw.lower()
     canon_low = canonical.lower()
     if raw_low in allow_set or canon_low in allow_set:
@@ -2185,6 +2239,24 @@ def validate_effective_config(cfg: dict[str, Any]) -> dict[str, Any]:
         check_cfg["banned_models"] = bm_copy
 
     def _check_model(path: str, model_val: Any, *, allow_l0: bool) -> None:
+        if model_val is None:
+            return
+        if isinstance(model_val, (list, tuple)):
+            for idx, item in enumerate(model_val):
+                item_path = f"{path}[{idx}]"
+                if item is None:
+                    continue
+                if isinstance(item, (str, list, tuple)):
+                    _check_model(item_path, item, allow_l0=allow_l0)
+                else:
+                    contradictions.append(
+                        {"path": item_path, "model": item, "reason": "invalid_model_type"}
+                    )
+                    errors.append(
+                        f"Invalid model entry at {item_path}: expected string or nested list/tuple, "
+                        f"got {type(item).__name__}"
+                    )
+            return
         if not isinstance(model_val, str) or not model_val.strip():
             return
         banned, matched_sub = is_model_banned(model_val, allow_l0=allow_l0, cfg=check_cfg)
@@ -2206,11 +2278,16 @@ def validate_effective_config(cfg: dict[str, Any]) -> dict[str, Any]:
                     return
                 allow_ov = bm_raw.get("allow_overrides")
                 if isinstance(allow_ov, dict):
-                    tier_key = path.rsplit(".", 1)[-1]
+                    base_path = path.split("[", 1)[0]
+                    tier_key = base_path.rsplit(".", 1)[-1].strip().lower()
                     allowed_for_tier = allow_ov.get(tier_key)
-                    if isinstance(allowed_for_tier, (list, tuple)) and any(
-                        str(m).strip().lower() == model_low for m in allowed_for_tier
-                    ):
+                    allowed_wild = allow_ov.get("*")
+                    candidates: list[Any] = []
+                    if isinstance(allowed_for_tier, (list, tuple)):
+                        candidates.extend(allowed_for_tier)
+                    if isinstance(allowed_wild, (list, tuple)):
+                        candidates.extend(allowed_wild)
+                    if any(str(m).strip().lower() == model_low for m in candidates):
                         return
             reason = f"banned_substring:{matched_sub}"
             contradictions.append({"path": path, "model": model_val, "reason": reason})
@@ -2253,12 +2330,12 @@ def validate_effective_config(cfg: dict[str, Any]) -> dict[str, Any]:
             gear_models = gear_cfg.get("models")
             if not isinstance(gear_models, dict):
                 continue
-            _check_model(f"gears.{gear_name}.models.l0", gear_models.get("l0"), allow_l0=True)
-            for tier in child_tiers:
+            for tier_key, tier_val in gear_models.items():
+                tier_low = str(tier_key).strip().lower()
                 _check_model(
-                    f"gears.{gear_name}.models.{tier}",
-                    gear_models.get(tier),
-                    allow_l0=False,
+                    f"gears.{gear_name}.models.{tier_key}",
+                    tier_val,
+                    allow_l0=(tier_low == "l0"),
                 )
 
     # Operational caps validation

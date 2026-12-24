@@ -9,6 +9,7 @@ accepted samples are collected.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -17,9 +18,17 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
+import tempfile
 import threading
-from typing import Any, Mapping, Sequence
+import time
+from typing import Any, Iterator, Mapping, Sequence
 import warnings
+
+if sys.platform == "win32":
+    import msvcrt
+else:  # pragma: no cover - POSIX branch
+    import fcntl
 
 from fractalpus.eval_firewall import SymmetricEProcess
 
@@ -31,7 +40,9 @@ __all__ = [
     "OutcomeLabel",
     "SymmetricEProcess",
     "ThresholdUpdateResult",
+    "brier_score",
     "check_saturation_confidence",
+    "ece_10bin",
     "evaluate_paired_eprocess",
     "fit_bradley_terry_elo",
     "fit_irt_2pl",
@@ -87,6 +98,157 @@ def _is_valid_confidence(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
     return math.isfinite(value) and 0.0 <= value <= 1.0
+
+
+def _validate_probability_outcomes(
+    predictions: Sequence[float],
+    outcomes: Sequence[int | float],
+) -> tuple[list[float], list[float]]:
+    """Validate non-empty, equal-length probability predictions and binary outcomes."""
+    n_pred = len(predictions)
+    n_out = len(outcomes)
+    if n_pred == 0:
+        raise ValueError("predictions and outcomes must be non-empty.")
+    if n_pred != n_out:
+        raise ValueError(
+            f"predictions and outcomes must have equal length, got {n_pred} and {n_out}."
+        )
+
+    preds: list[float] = []
+    for idx, p in enumerate(predictions):
+        if isinstance(p, bool):
+            raise ValueError(f"predictions[{idx}] must be a numeric probability, not bool.")
+        if not isinstance(p, (int, float)):
+            raise ValueError(
+                f"predictions[{idx}] must be a float in [0.0, 1.0], got {type(p).__name__}."
+            )
+        try:
+            pf = float(p)
+        except OverflowError as exc:
+            raise ValueError(f"predictions[{idx}] must be finite.") from exc
+        if not math.isfinite(pf) or not (0.0 <= pf <= 1.0):
+            raise ValueError(f"predictions[{idx}] must be finite and in [0.0, 1.0], got {p!r}.")
+        preds.append(pf)
+
+    ys: list[float] = []
+    for idx, y in enumerate(outcomes):
+        if isinstance(y, bool):
+            raise ValueError(f"outcomes[{idx}] must be 0 or 1, not bool.")
+        if not isinstance(y, (int, float)):
+            raise ValueError(
+                f"outcomes[{idx}] must be 0 or 1, got {type(y).__name__}."
+            )
+        try:
+            yf = float(y)
+        except OverflowError as exc:
+            raise ValueError(f"outcomes[{idx}] must be finite.") from exc
+        if not math.isfinite(yf) or yf not in (0.0, 1.0):
+            raise ValueError(f"outcomes[{idx}] must be 0 or 1, got {y!r}.")
+        ys.append(yf)
+
+    return preds, ys
+
+
+def brier_score(
+    predictions: Sequence[float],
+    outcomes: Sequence[int | float],
+) -> float:
+    """Compute the mean squared error (Brier score) for probability predictions."""
+    preds, ys = _validate_probability_outcomes(predictions, outcomes)
+    return sum((p - y) ** 2 for p, y in zip(preds, ys)) / len(preds)
+
+
+def ece_10bin(
+    predictions: Sequence[float],
+    outcomes: Sequence[int | float],
+    n_bins: int = 10,
+) -> dict[str, Any]:
+    """Compute Expected Calibration Error across equal-width bins in [0.0, 1.0]."""
+    if isinstance(n_bins, bool) or not isinstance(n_bins, int) or n_bins < 1:
+        raise ValueError(f"n_bins must be an integer >= 1, got {n_bins!r}.")
+    preds, ys = _validate_probability_outcomes(predictions, outcomes)
+    n = len(preds)
+
+    bin_preds: list[list[float]] = [[] for _ in range(n_bins)]
+    bin_ys: list[list[float]] = [[] for _ in range(n_bins)]
+    for p, y in zip(preds, ys):
+        idx = n_bins - 1 if p == 1.0 else min(n_bins - 1, int(p * n_bins))
+        bin_preds[idx].append(p)
+        bin_ys[idx].append(y)
+
+    ece = 0.0
+    bins: list[dict[str, Any]] = []
+    for i in range(n_bins):
+        lower = i / n_bins
+        upper = (i + 1) / n_bins
+        count = len(bin_preds[i])
+        if count == 0:
+            bins.append(
+                {
+                    "bin_idx": i,
+                    "lower": lower,
+                    "upper": upper,
+                    "count": 0,
+                    "mean_pred": None,
+                    "empirical_rate": None,
+                    "abs_gap": None,
+                }
+            )
+            continue
+        mean_pred = sum(bin_preds[i]) / count
+        empirical_rate = sum(bin_ys[i]) / count
+        abs_gap = abs(mean_pred - empirical_rate)
+        ece += (count / n) * abs_gap
+        bins.append(
+            {
+                "bin_idx": i,
+                "lower": lower,
+                "upper": upper,
+                "count": count,
+                "mean_pred": mean_pred,
+                "empirical_rate": empirical_rate,
+                "abs_gap": abs_gap,
+            }
+        )
+
+    return {"ece": ece, "n": n, "bins": bins}
+
+
+@contextmanager
+def _advisory_file_lock(lock_path: Path, timeout: float = 2.0) -> Iterator[None]:
+    """Acquire a cross-process advisory lock using a sidecar lock file."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock_handle:
+        fd = lock_handle.fileno()
+        acquired = False
+        try:
+            if sys.platform == "win32":
+                deadline = time.monotonic() + timeout
+                delay = 0.005
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        acquired = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out acquiring lock {lock_path} after {timeout:.2f}s."
+                            )
+                        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+                        delay = min(delay * 2.0, 0.05)
+            else:  # pragma: no cover - POSIX branch
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                acquired = True
+            yield
+        finally:
+            if acquired:
+                if sys.platform == "win32":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:  # pragma: no cover - POSIX branch
+                    fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def _parse_outcome(outcome: OutcomeLabel | str) -> OutcomeLabel:
@@ -240,6 +402,7 @@ class CalibrationStore:
             raise ValueError("min_samples must be an integer >= 1.")
 
         self.jsonl_path: Path = Path(jsonl_path)
+        self._lock_path: Path = Path(f"{self.jsonl_path}.lock")
         self.baseline_threshold: float = baseline_f
         self.min_samples: int = min_samples
         self.current_threshold: float = baseline_f
@@ -291,7 +454,7 @@ class CalibrationStore:
         )
 
         line = json.dumps(entry.to_dict(), allow_nan=False, separators=(",", ":"))
-        with self._lock:
+        with self._lock, _advisory_file_lock(self._lock_path):
             self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
             if self.jsonl_path.exists() and self.jsonl_path.stat().st_size > 0:
                 with self.jsonl_path.open("rb+") as raw_handle:
@@ -308,35 +471,76 @@ class CalibrationStore:
 
         return entry
 
+    def _read_records_unlocked(self, include_suspicious: bool = False) -> list[CalibrationRecord]:
+        """Read records assuming both thread and advisory file locks are already held."""
+        self.last_skipped_lines = []
+        if not self.jsonl_path.exists():
+            return []
+        records: list[CalibrationRecord] = []
+        with self.jsonl_path.open("r", encoding="utf-8") as handle:
+            for lineno, line in enumerate(handle, start=1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    payload = json.loads(stripped)
+                    rec = CalibrationRecord.from_dict(payload)
+                except (json.JSONDecodeError, ValueError, TypeError, OverflowError) as exc:
+                    self.last_skipped_lines.append((lineno, str(exc)))
+                    warnings.warn(
+                        f"Skipping corrupted JSONL line {lineno} in {self.jsonl_path}: {exc}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    continue
+                if include_suspicious or (
+                    rec.status == CalibrationStatus.ACCEPTED
+                    and _is_valid_confidence(rec.confidence)
+                ):
+                    records.append(rec)
+        return records
+
+    def _atomic_write_jsonl_unlocked(self, records: Sequence[CalibrationRecord]) -> None:
+        """Atomically rewrite the JSONL store via same-dir temp file + fsync + os.replace."""
+        self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.jsonl_path.parent,
+                prefix=f".{self.jsonl_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                for rec in records:
+                    line = json.dumps(rec.to_dict(), allow_nan=False, separators=(",", ":"))
+                    tmp.write(f"{line}\n")
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, self.jsonl_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    def compact(self, *, keep_suspicious: bool = False) -> int:
+        """Rewrite the JSONL store atomically, dropping corrupted (and optionally suspicious) lines."""
+        with self._lock, _advisory_file_lock(self._lock_path):
+            if not self.jsonl_path.exists():
+                return 0
+            records = self._read_records_unlocked(include_suspicious=keep_suspicious)
+            self._atomic_write_jsonl_unlocked(records)
+            return len(records)
+
     def load_records(self, include_suspicious: bool = False) -> list[CalibrationRecord]:
         """Load records from the JSONL store, filtering out suspicious entries by default."""
-        with self._lock:
-            self.last_skipped_lines = []
-            if not self.jsonl_path.exists():
-                return []
-            records: list[CalibrationRecord] = []
-            with self.jsonl_path.open("r", encoding="utf-8") as handle:
-                for lineno, line in enumerate(handle, start=1):
-                    stripped = line.strip()
-                    if not stripped:
-                        continue
-                    try:
-                        payload = json.loads(stripped)
-                        rec = CalibrationRecord.from_dict(payload)
-                    except (json.JSONDecodeError, ValueError, TypeError, OverflowError) as exc:
-                        self.last_skipped_lines.append((lineno, str(exc)))
-                        warnings.warn(
-                            f"Skipping corrupted JSONL line {lineno} in {self.jsonl_path}: {exc}",
-                            RuntimeWarning,
-                            stacklevel=2,
-                        )
-                        continue
-                    if include_suspicious or (
-                        rec.status == CalibrationStatus.ACCEPTED
-                        and _is_valid_confidence(rec.confidence)
-                    ):
-                        records.append(rec)
-            return records
+        with self._lock, _advisory_file_lock(self._lock_path):
+            return self._read_records_unlocked(include_suspicious=include_suspicious)
 
     def compute_threshold(
         self, evaluator_id: str | None = None

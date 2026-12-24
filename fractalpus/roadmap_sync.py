@@ -28,6 +28,7 @@ __all__ = [
     "export_roadmap",
     "filter_claimable_tickets",
     "list_claimable_tickets",
+    "load_offline_board_cache",
 ]
 
 GhRunner = Callable[..., str]
@@ -1030,3 +1031,86 @@ def list_claimable_tickets(
         label=label,
         include_in_progress=include_in_progress,
     )
+
+
+def load_offline_board_cache(
+    repo_root: Path | None = None,
+    *,
+    cache_path: Path | None = None,
+    max_bytes: int = 2 * 1024 * 1024,
+) -> dict[str, Any]:
+    """Load optional offline board audit cache without network or subprocess calls.
+
+    Reads ``cache_path`` (defaulting to ``<repo_root or cwd>/.ops/board_audit_cache.json``)
+    and returns a normalized dict. Missing, corrupt, oversized, or malformed files
+    gracefully fall back to an empty payload with ``ok: False``.
+    """
+    base = Path(repo_root) if repo_root is not None else Path.cwd()
+    target = Path(cache_path) if cache_path is not None else (base / ".ops" / "board_audit_cache.json")
+
+    def _empty(reason: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "available": False,
+            "path": str(target),
+            "reason": reason,
+            "generated_at": None,
+            "issues": [],
+            "milestones": [],
+            "dropped_entries": 0,
+        }
+
+    try:
+        if not target.is_file():
+            return _empty("missing")
+        if max_bytes > 0 and target.stat().st_size > max_bytes:
+            return _empty("oversized")
+        raw = target.read_text(encoding="utf-8-sig")
+    except OSError:
+        return _empty("read_error")
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return _empty("invalid_json")
+
+    if not isinstance(payload, dict):
+        return _empty("invalid_schema")
+
+    dropped = 0
+    raw_issues = payload.get("issues", [])
+    issues: list[dict[str, Any]] = []
+    if isinstance(raw_issues, list):
+        for item in raw_issues:
+            if isinstance(item, dict):
+                issues.append(dict(item))
+            else:
+                dropped += 1
+    elif raw_issues is not None:
+        dropped += 1
+
+    raw_milestones = payload.get("milestones", [])
+    milestones: list[dict[str, Any]] = []
+    if isinstance(raw_milestones, list):
+        for item in raw_milestones:
+            if isinstance(item, dict):
+                milestones.append(dict(item))
+            else:
+                dropped += 1
+    elif raw_milestones is not None:
+        dropped += 1
+
+    generated_at = payload.get("generated_at")
+    if not isinstance(generated_at, str):
+        generated_at = None
+
+    return {
+        "ok": True,
+        "available": True,
+        "path": str(target),
+        "reason": "ok",
+        "generated_at": generated_at,
+        "issues": issues,
+        "milestones": milestones,
+        "dropped_entries": dropped,
+    }

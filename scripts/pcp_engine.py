@@ -370,6 +370,7 @@ _LEVEL_TOKEN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 _ROLE_TOKEN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("chief_of_staff", ("chief_of_staff", "chief-of-staff", "chief of staff", "cos")),
+    ("mutation_verifier", ("mutation_verifier", "mutation-verifier", "mutation")),
     ("verifier", ("verifier", "verify", "verification", "validator", "validate")),
     ("integrator", ("integrator", "integrate", "integration", "consolidator", "consolidate", "merge_lead", "merge-lead")),
     ("skeptic", ("skeptic", "audit", "auditor", "redteam", "red-team", "red_team", "qa")),
@@ -1069,6 +1070,7 @@ def render_pcp(
     checkpoint_step: int | None = None,
     rotation_threshold: int | None = None,
     output_format: str = "markdown",
+    overlay: Any = None,
 ) -> dict[str, Any]:
     proot = plugin_root or resolve_plugin_root()
     ws = workspace_root or resolve_workspace_root(card.get("workspace_root") or None)
@@ -1119,6 +1121,41 @@ def render_pcp(
         (lbl, config_loader.render_template_vars(txt, cwd=ws, cfg=active_cfg), pri)
         for lbl, txt, pri in layer_blocks
     ]
+
+    # Optional validated role overlay (fail closed via RoleBoundaryFirewall).
+    raw_overlay = overlay if overlay is not None else card.get("role_overlay")
+    overlay_receipt_sha256 = ""
+    if raw_overlay is not None:
+        role_overlay = _load_sibling("role_overlay")
+        if isinstance(raw_overlay, dict):
+            raw_tags = raw_overlay.get("tags", ())
+            tags_val: Any = tuple(raw_tags) if isinstance(raw_tags, list) else raw_tags
+            ov = role_overlay.RoleOverlay(
+                role=raw_overlay.get("role", ""),
+                instructions=raw_overlay.get("instructions", ""),
+                max_chars=raw_overlay.get("max_chars", role_overlay.DEFAULT_MAX_OVERLAY_CHARS),
+                version=raw_overlay.get("version", "1.0"),
+                tags=tags_val,
+            )
+        else:
+            ov = raw_overlay
+        if not isinstance(ov, role_overlay.RoleOverlay):
+            raise role_overlay.OverlayValidationError("overlay must be a RoleOverlay instance or dict")
+        if isinstance(ov.max_chars, bool) or not isinstance(ov.max_chars, int) or ov.max_chars <= 0:
+            raise role_overlay.OverlayValidationError("overlay.max_chars must be a positive int (not bool)")
+        if ov.max_chars > role_overlay.HARD_MAX_OVERLAY_CHARS:
+            raise role_overlay.OverlayValidationError(
+                f"overlay.max_chars exceeds hard limit ({ov.max_chars} > {role_overlay.HARD_MAX_OVERLAY_CHARS})"
+            )
+        effective_max_chars = min(ov.max_chars, role_overlay.HARD_MAX_OVERLAY_CHARS)
+        if not isinstance(ov.instructions, str) or len(ov.instructions) > effective_max_chars:
+            raise role_overlay.OverlayValidationError(
+                f"overlay.instructions exceeds max_chars ({len(ov.instructions) if isinstance(ov.instructions, str) else 'invalid'} > {effective_max_chars})"
+            )
+        fw_receipt = role_overlay.RoleBoundaryFirewall().enforce(ov)
+        overlay_receipt_sha256 = fw_receipt.receipt_sha256
+        overlay_text, _ = role_overlay.compose_overlay("", ov)
+        layer_blocks.append((f"overlay:{ov.role.strip()}", overlay_text, 2))
 
     # Build strictly bounded priority tail: Active Shift Context + Clamped Pins + Rotation Trigger
     ctx_lines = ["## Active Shift Context (Verify On Disk Before Acting)"]
@@ -1253,8 +1290,11 @@ def render_pcp(
         else:
             full_text = full_text[:max_pcp_chars]
 
+    prompt_sha256 = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
     return {
         "text": full_text,
+        "prompt_sha256": prompt_sha256,
+        "overlay_receipt_sha256": overlay_receipt_sha256,
         "level": level_disp,
         "role": role_key,
         "slot": slot_disp,
@@ -1454,6 +1494,7 @@ def cmd_render(args: argparse.Namespace) -> int:
                 "rotation_triggered": res["rotation_triggered"],
                 "checkpoint_count": res["checkpoint_count"],
                 "dropped_pins": res["dropped_pins"],
+                "prompt_sha256": res["prompt_sha256"],
             }
             print(json.dumps(summary_payload, separators=(",", ":"), sort_keys=True))
         else:

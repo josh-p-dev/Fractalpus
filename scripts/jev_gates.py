@@ -12,6 +12,7 @@ import argparse
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import fnmatch
+import inspect
 import json
 import math
 from pathlib import Path
@@ -89,10 +90,27 @@ _TOPOLOGY_TO_TIER: dict[str, str] = {
     "l2_l3_single": "L2",
     "multi_l1_epic": "L1",
 }
+_TOPOLOGY_ALIASES: dict[str, str] = {
+    "1-hop": "sniper_1hop",
+    "sniper": "sniper_1hop",
+    "L2+L3": "l2_l3_single",
+    "L0->L1->L2->L3": "multi_l1_epic",
+}
 CONCRETE_CODEX_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 EFFORT_RANK: dict[str, int] = {"skip": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
 RISK_GLOBS: tuple[str, ...] = ("hooks/**", "*secret*", "*auth*", "scripts/org_bus*.py", "crates/**/arbiter.rs")
-CORE_CODE_GLOBS: tuple[str, ...] = ("scripts/**", "hooks/**", "**/cul/**", "*cul*", "**/*bus*", "**/bus/**", "bus/**")
+CORE_CODE_GLOBS: tuple[str, ...] = (
+    "scripts/**",
+    "hooks/**",
+    "fractalpus/cul/**",
+    "crates/fractalpus-cul/**",
+    "scripts/cul_*.py",
+    "cul/**",
+    "**/cul/**",
+    "**/*bus*",
+    "**/bus/**",
+    "bus/**",
+)
 MECHANICAL_GLOBS: tuple[str, ...] = ("docs/**", "assets/*.svg", "README.md", "*.md")
 _GEAR_MAX_EFFORT: dict[str, str] = {
     "eco": "medium",
@@ -127,6 +145,50 @@ def _extract_answer_map(answer_envelope: Mapping[str, Any] | None) -> dict[str, 
                 key = str(item.get("id", idx))
                 out[key] = item
     return out
+
+
+def _extract_valid_number(
+    answers: Mapping[str, Any],
+    key: str,
+    field: str,
+) -> float | None:
+    """Return a finite float for ``answers[key][field]`` or ``None`` if missing/invalid."""
+    raw_entry = answers.get(key)
+    if not isinstance(raw_entry, Mapping):
+        return None
+    val = raw_entry.get(field)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    return fval if math.isfinite(fval) else None
+
+
+def _call_ask_pack(
+    state: Mapping[str, Any],
+    questions: Sequence[Mapping[str, Any]],
+    *,
+    model: str,
+    base_url: str,
+    opener: Callable[..., Any] | None,
+    caller_scope: str,
+    parent_event_id: str | None = None,
+) -> Any:
+    """Invoke ``jev_adapter.ask_pack``, forwarding scope/parent kwargs if accepted."""
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "base_url": base_url,
+        "opener": opener,
+    }
+    try:
+        params = inspect.signature(jev_adapter.ask_pack).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_var_kw or "caller_scope" in params:
+            kwargs["caller_scope"] = caller_scope
+        if parent_event_id is not None and (accepts_var_kw or "parent_event_id" in params):
+            kwargs["parent_event_id"] = parent_event_id
+    except (TypeError, ValueError):
+        pass
+    return jev_adapter.ask_pack(state, questions, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +419,7 @@ def evaluate_pr_gate(
     decision_changed: bool = False,
     caught_defect: bool = False,
     bytes_saved_verified: int = 0,
+    parent_event_id: str | None = None,
 ) -> dict[str, Any]:
     """Run the Pre-CI / Pre-Astra PR Gate (dry-run by default)."""
     state = build_evidence_slice(
@@ -375,6 +438,7 @@ def evaluate_pr_gate(
             "jev_invoked": False,
             "jev_status": "unavailable",
             "fallback_reason": "dry_run",
+            "missing_keys": [],
             "requested_model": model,
             "answered_model": None,
             "latency_ms": 0,
@@ -403,15 +467,18 @@ def evaluate_pr_gate(
         })
         return result
 
-    decision = jev_adapter.ask_pack(
+    decision = _call_ask_pack(
         state,
         questions,
         model=model,
         base_url=base_url,
         opener=transport,
+        caller_scope="jev_gates.pr_gate",
+        parent_event_id=parent_event_id,
     )
     invoked = decision.attempts > 0
     usd_cost = estimate_usd_cost(decision.input_tokens)
+    call_id = getattr(decision, "call_id", None)
     if decision.status != "ok" or decision.answer is None:
         result = {
             "gate": "pr_gate",
@@ -419,6 +486,7 @@ def evaluate_pr_gate(
             "jev_invoked": invoked,
             "jev_status": decision.status,
             "fallback_reason": decision.fallback_reason,
+            "missing_keys": [],
             "requested_model": decision.requested_model,
             "answered_model": decision.answered_model,
             "latency_ms": decision.latency_ms,
@@ -429,6 +497,8 @@ def evaluate_pr_gate(
             "needs_astra_sniper": heuristic["needs_astra_sniper"] >= 0.70,
             "has_secret_or_leak": heuristic["has_secret_or_leak"] >= 0.70,
         }
+        if call_id is not None:
+            result["call_id"] = call_id
         _append_routing_ledger_record(ledger_path, {
             "record_type": "jev_gate_call",
             "timestamp": _utc_now_iso(),
@@ -448,18 +518,31 @@ def evaluate_pr_gate(
         return result
 
     answers = _extract_answer_map(decision.answer)
-    verdicts = {
-        "has_secret_or_leak": float(answers.get("has_secret_or_leak", {}).get("noul", heuristic["has_secret_or_leak"])),
-        "matches_issue_contract": float(answers.get("matches_issue_contract", {}).get("noul", heuristic["matches_issue_contract"])),
-        "slop_or_bloat_score": float(answers.get("slop_or_bloat_score", {}).get("score", heuristic["slop_or_bloat_score"])),
-        "needs_astra_sniper": float(answers.get("needs_astra_sniper", {}).get("noul", heuristic["needs_astra_sniper"])),
-    }
+    expected_pr_fields: tuple[tuple[str, str], ...] = (
+        ("has_secret_or_leak", "noul"),
+        ("matches_issue_contract", "noul"),
+        ("slop_or_bloat_score", "score"),
+        ("needs_astra_sniper", "noul"),
+    )
+    verdicts: dict[str, Any] = {}
+    missing_keys: list[str] = []
+    for key, field in expected_pr_fields:
+        parsed_val = _extract_valid_number(answers, key, field)
+        if parsed_val is None:
+            missing_keys.append(key)
+            verdicts[key] = heuristic[key]
+        else:
+            verdicts[key] = parsed_val
+    missing_keys.sort()
+    jev_status = "partial" if missing_keys else decision.status
+    fallback_reason = "partial_answers" if missing_keys else decision.fallback_reason
     result = {
         "gate": "pr_gate",
         "mode": "live" if live else "transport",
         "jev_invoked": invoked,
-        "jev_status": decision.status,
-        "fallback_reason": decision.fallback_reason,
+        "jev_status": jev_status,
+        "fallback_reason": fallback_reason,
+        "missing_keys": missing_keys,
         "requested_model": decision.requested_model,
         "answered_model": decision.answered_model,
         "latency_ms": decision.latency_ms,
@@ -470,6 +553,8 @@ def evaluate_pr_gate(
         "needs_astra_sniper": verdicts["needs_astra_sniper"] >= 0.70,
         "has_secret_or_leak": verdicts["has_secret_or_leak"] >= 0.70,
     }
+    if call_id is not None:
+        result["call_id"] = call_id
     _append_routing_ledger_record(ledger_path, {
         "record_type": "jev_gate_call",
         "timestamp": _utc_now_iso(),
@@ -638,7 +723,7 @@ def summarize_jev_value(
 
     for rec in records:
         rec_type = rec.get("record_type")
-        if rec_type not in {"jev_gate_call", "astra_effort_route"}:
+        if rec_type not in {"jev_gate_call", "effort_route"}:
             continue
         total_calls += 1
         is_shadow = bool(rec.get("shadow", False))
@@ -675,7 +760,7 @@ def summarize_jev_value(
     }
 
 
-def resolve_proportional_sniper_effort(
+def resolve_proportional_effort(
     *,
     files: Sequence[str],
     diff_text: str = "",
@@ -692,8 +777,9 @@ def resolve_proportional_sniper_effort(
     base_url: str = jev_adapter.DEFAULT_BASE_URL,
     ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
     force_effort: str | None = None,
+    parent_event_id: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve proportional Codex effort for Astra peer_sniper from 5 System-1 signals.
+    """Resolve proportional review effort from System-1 signals and deterministic policy.
 
     Signals:
       1. Jev calibrated PR-gate verdicts (``needs_astra_sniper``, ``has_secret_or_leak``,
@@ -727,6 +813,7 @@ def resolve_proportional_sniper_effort(
         model=model,
         base_url=base_url,
         ledger_path=None,
+        parent_event_id=parent_event_id,
     )
     verdicts = dict(pr_result.get("verdicts") or {})
     needs_astra = float(verdicts.get("needs_astra_sniper", 0.0))
@@ -797,7 +884,7 @@ def resolve_proportional_sniper_effort(
         should_invoke = True if (pass_index >= 2 and p0_rewrite) else (effort != "skip")
 
     ledger_record: dict[str, Any] = {
-        "record_type": "astra_effort_route",
+        "record_type": "effort_route",
         "timestamp": _utc_now_iso(),
         "effort": effort,
         "base_effort": base_effort,
@@ -841,6 +928,47 @@ def resolve_proportional_sniper_effort(
         "verdicts": verdicts,
         "ledger_written": ledger_written,
     }
+
+
+def resolve_proportional_sniper_effort(
+    *,
+    files: Sequence[str],
+    diff_text: str = "",
+    issue_contract: str = "",
+    pass_index: int = 1,
+    deterministic_green: bool = False,
+    p0_rewrite: bool = False,
+    active_gear: str | None = None,
+    cfg: Mapping[str, Any] | None = None,
+    cwd: str | Path | None = None,
+    live: bool = False,
+    transport: Callable[..., Any] | None = None,
+    model: str = jev_adapter.DEFAULT_MODEL,
+    base_url: str = jev_adapter.DEFAULT_BASE_URL,
+    ledger_path: str | Path | None = None,
+    force_effort: str | None = None,
+) -> dict[str, Any]:
+    """Offline-only compatibility wrapper delegating to ``resolve_proportional_effort``.
+
+    Never invokes external Codex/Astra binaries or emits ``astra_effort_route`` records.
+    """
+    return resolve_proportional_effort(
+        files=files,
+        diff_text=diff_text,
+        issue_contract=issue_contract,
+        pass_index=pass_index,
+        deterministic_green=deterministic_green,
+        p0_rewrite=p0_rewrite,
+        active_gear=active_gear,
+        cfg=cfg,
+        cwd=cwd,
+        live=False,
+        transport=None,
+        model=model,
+        base_url=base_url,
+        ledger_path=None,
+        force_effort=force_effort,
+    )
 
 
 def build_effort_explain(
@@ -1069,17 +1197,8 @@ def _emit_output(
 
 
 def build_done_audit_questions() -> list[dict[str, Any]]:
-    """Return the anchored DONE.json receipt auditor rubric."""
-    return [
-        noul_question(
-            "claims_match_receipts",
-            "Do all completion claims in DONE.json match the attached command/test receipts?",
-        ),
-        noul_question(
-            "unit_only_claiming_live",
-            "Does DONE.json claim live verification when only unit or mocked tests were run?",
-        ),
-    ]
+    """Return the canonical DONE.json receipt auditor rubric from ``jev_adapter``."""
+    return list(jev_adapter.build_done_audit_questions())
 
 
 def _check_expected_deliverables(
@@ -1207,6 +1326,7 @@ def audit_done_receipt(
     decision_changed: bool = False,
     caught_defect: bool = False,
     bytes_saved_verified: int = 0,
+    parent_event_id: str | None = None,
 ) -> dict[str, Any]:
     """Audit a DONE.json receipt payload (dry-run by default)."""
     effective_base_dir = repo_root if repo_root is not None else base_dir
@@ -1238,22 +1358,17 @@ def audit_done_receipt(
             reasons.append("claims_mismatch")
         if unit_only_live:
             reasons.append("unit_only_claiming_live")
-        eff_caught_defect = (
-            (bool(caught_defect) or (not claims_match) or bool(missing_deliverables) or unit_only_live)
-            if not shadow
-            else False
-        )
-        eff_decision_changed = (
-            (bool(decision_changed) or (not claims_match) or bool(missing_deliverables))
-            if not shadow
-            else False
-        )
+        result_caught_defect = bool(caught_defect or missing_deliverables) if not shadow else False
+        ledger_caught_defect = bool(caught_defect) if not shadow else False
+        result_decision_changed = bool(decision_changed or missing_deliverables) if not shadow else False
+        ledger_decision_changed = bool(decision_changed) if not shadow else False
         result = {
             "gate": "done_audit",
             "mode": "dry_run",
             "jev_invoked": False,
             "jev_status": "unavailable",
             "fallback_reason": "dry_run",
+            "missing_keys": [],
             "requested_model": model,
             "answered_model": None,
             "latency_ms": 0,
@@ -1265,8 +1380,8 @@ def audit_done_receipt(
             "unit_only_claiming_live": unit_only_live,
             "missing_deliverables": missing_deliverables,
             "reasons": reasons,
-            "caught_defect": eff_caught_defect,
-            "decision_changed": eff_decision_changed,
+            "caught_defect": result_caught_defect,
+            "decision_changed": result_decision_changed,
         }
         _append_routing_ledger_record(ledger_path, {
             "record_type": "jev_gate_call",
@@ -1280,21 +1395,24 @@ def audit_done_receipt(
             "model": model,
             "state_digest": result["state_digest"],
             "shadow": bool(shadow),
-            "decision_changed": eff_decision_changed,
-            "caught_defect": eff_caught_defect,
+            "decision_changed": ledger_decision_changed,
+            "caught_defect": ledger_caught_defect,
             "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
         })
         return result
 
-    decision = jev_adapter.ask_pack(
+    decision = _call_ask_pack(
         state,
         questions,
         model=model,
         base_url=base_url,
         opener=transport,
+        caller_scope="jev_gates.done_audit",
+        parent_event_id=parent_event_id,
     )
     invoked = decision.attempts > 0
     usd_cost = estimate_usd_cost(decision.input_tokens)
+    call_id = getattr(decision, "call_id", None)
     if decision.status != "ok" or decision.answer is None:
         result = {
             "gate": "done_audit",
@@ -1302,6 +1420,7 @@ def audit_done_receipt(
             "jev_invoked": invoked,
             "jev_status": decision.status,
             "fallback_reason": decision.fallback_reason,
+            "missing_keys": [],
             "requested_model": decision.requested_model,
             "answered_model": decision.answered_model,
             "latency_ms": decision.latency_ms,
@@ -1313,6 +1432,8 @@ def audit_done_receipt(
             "unit_only_claiming_live": heuristic["unit_only_claiming_live"] >= 0.70,
             "missing_deliverables": missing_deliverables,
         }
+        if call_id is not None:
+            result["call_id"] = call_id
         _append_routing_ledger_record(ledger_path, {
             "record_type": "jev_gate_call",
             "timestamp": _utc_now_iso(),
@@ -1332,17 +1453,33 @@ def audit_done_receipt(
         return result
 
     answers = _extract_answer_map(decision.answer)
-    verdicts = {
-        "claims_match_receipts": float(answers.get("claims_match_receipts", {}).get("noul", heuristic["claims_match_receipts"])),
-        "unit_only_claiming_live": float(answers.get("unit_only_claiming_live", {}).get("noul", heuristic["unit_only_claiming_live"])),
-    }
+    verdicts: dict[str, Any] = {}
+    missing_keys: list[str] = []
+    for q in questions:
+        qid = str(q.get("id", ""))
+        if not qid:
+            continue
+        parsed_val = _extract_valid_number(answers, qid, "noul")
+        if parsed_val is None:
+            missing_keys.append(qid)
+            if qid in heuristic:
+                verdicts[qid] = heuristic[qid]
+        else:
+            verdicts[qid] = parsed_val
+    for core_key in ("claims_match_receipts", "unit_only_claiming_live"):
+        if core_key not in verdicts:
+            verdicts[core_key] = heuristic[core_key]
+    missing_keys.sort()
+    jev_status = "partial" if missing_keys else decision.status
+    fallback_reason = "partial_answers" if missing_keys else decision.fallback_reason
     claims_match_ok = verdicts["claims_match_receipts"] >= 0.70 and not missing_deliverables
     result = {
         "gate": "done_audit",
         "mode": "live" if live else "transport",
         "jev_invoked": invoked,
-        "jev_status": decision.status,
-        "fallback_reason": decision.fallback_reason,
+        "jev_status": jev_status,
+        "fallback_reason": fallback_reason,
+        "missing_keys": missing_keys,
         "requested_model": decision.requested_model,
         "answered_model": decision.answered_model,
         "latency_ms": decision.latency_ms,
@@ -1354,6 +1491,8 @@ def audit_done_receipt(
         "unit_only_claiming_live": verdicts["unit_only_claiming_live"] >= 0.70,
         "missing_deliverables": missing_deliverables,
     }
+    if call_id is not None:
+        result["call_id"] = call_id
     _append_routing_ledger_record(ledger_path, {
         "record_type": "jev_gate_call",
         "timestamp": _utc_now_iso(),
@@ -1384,7 +1523,12 @@ def compute_brier_score(predicted_prob: float, outcome: bool | int | float) -> f
         raise ValueError("predicted_prob must be numeric")
     if not math.isfinite(predicted_prob) or predicted_prob < 0.0 or predicted_prob > 1.0:
         raise ValueError("predicted_prob must be finite and in [0.0, 1.0]")
-    y = 1.0 if bool(outcome) else 0.0 if isinstance(outcome, bool) else float(outcome)
+    if isinstance(outcome, bool):
+        y = 1.0 if outcome else 0.0
+    elif isinstance(outcome, (int, float)):
+        y = float(outcome)
+    else:
+        raise ValueError("outcome must be boolean or numeric in [0.0, 1.0]")
     if not math.isfinite(y) or y < 0.0 or y > 1.0:
         raise ValueError("outcome must be boolean or in [0.0, 1.0]")
     return round((float(predicted_prob) - y) ** 2, 6)
@@ -1492,7 +1636,7 @@ def _local_ticket_topology_heuristic(
     else:
         topology = "l2_l3_single"
 
-    effort_res = resolve_proportional_sniper_effort(
+    effort_res = resolve_proportional_effort(
         files=norm_files,
         diff_text=body,
         issue_contract=f"{title}\n{body}".strip(),
@@ -1543,6 +1687,7 @@ def classify_ticket_topology(
     decision_changed: bool = False,
     caught_defect: bool = False,
     bytes_saved_verified: int = 0,
+    parent_event_id: str | None = None,
 ) -> dict[str, Any]:
     """Classify a ticket's execution topology, tier, gear, and Astra effort."""
     state = build_evidence_slice(
@@ -1569,6 +1714,7 @@ def classify_ticket_topology(
             "jev_invoked": False,
             "jev_status": "unavailable",
             "fallback_reason": "dry_run",
+            "missing_keys": [],
             "requested_model": model,
             "answered_model": None,
             "topology": heuristic["topology"],
@@ -1584,24 +1730,28 @@ def classify_ticket_topology(
             "ledger_written": False,
         }
 
-    decision = jev_adapter.ask_pack(
+    decision = _call_ask_pack(
         state,
         questions,
         model=model,
         base_url=base_url,
         opener=transport,
+        caller_scope="jev_gates.ticket_topology",
+        parent_event_id=parent_event_id,
     )
     invoked = decision.attempts > 0
     usd_cost = estimate_usd_cost(decision.input_tokens)
+    call_id = getattr(decision, "call_id", None)
     mode = "live" if live else "transport"
 
     if decision.status != "ok" or decision.answer is None:
-        return {
+        res_fallback = {
             "gate": "ticket_route",
             "mode": mode,
             "jev_invoked": invoked,
             "jev_status": decision.status,
             "fallback_reason": decision.fallback_reason,
+            "missing_keys": [],
             "requested_model": decision.requested_model,
             "answered_model": decision.answered_model,
             "topology": heuristic["topology"],
@@ -1616,11 +1766,20 @@ def classify_ticket_topology(
             "state_digest": decision.state_digest,
             "ledger_written": False,
         }
+        if call_id is not None:
+            res_fallback["call_id"] = call_id
+        return res_fallback
 
     answers = _extract_answer_map(decision.answer)
+    missing_keys: list[str] = []
     topo_ans = answers.get("topology", {})
-    raw_topo = str(topo_ans.get("choice", "")).strip()
-    topology = raw_topo if raw_topo in VALID_TOPOLOGIES else heuristic["topology"]
+    raw_topo = str(topo_ans.get("choice", "")).strip() if isinstance(topo_ans, Mapping) else ""
+    raw_topo = _TOPOLOGY_ALIASES.get(raw_topo, raw_topo)
+    if raw_topo in VALID_TOPOLOGIES:
+        topology = raw_topo
+    else:
+        topology = heuristic["topology"]
+        missing_keys.append("topology")
 
     # Deterministic safety floor: never allow System-1 to downgrade risk/epic/multi-file tickets.
     topology_rank = {"sniper_1hop": 0, "l2_l3_single": 1, "multi_l1_epic": 2}
@@ -1639,22 +1798,28 @@ def classify_ticket_topology(
         topology = floor_topology
 
     gear_ans = answers.get("recommended_gear", {})
-    raw_gear = str(gear_ans.get("choice", "")).strip()
-    gear = raw_gear if raw_gear in VALID_GEARS else heuristic["gear"]
+    raw_gear = str(gear_ans.get("choice", "")).strip() if isinstance(gear_ans, Mapping) else ""
+    if raw_gear in VALID_GEARS:
+        gear = raw_gear
+    else:
+        gear = heuristic["gear"]
+        missing_keys.append("recommended_gear")
 
-    noul_entry = answers.get("companion_noul")
-    noul_failed = not isinstance(noul_entry, Mapping) or "noul" not in noul_entry
-    raw_noul = noul_entry.get("noul") if isinstance(noul_entry, Mapping) else None
-    try:
-        companion_noul = float(raw_noul)
+    parsed_noul = _extract_valid_number(answers, "companion_noul", "noul")
+    noul_failed = parsed_noul is None
+    if parsed_noul is None:
+        missing_keys.append("companion_noul")
+        companion_noul = float(heuristic["confidence"])
+    else:
+        companion_noul = parsed_noul
         if not (0.0 <= companion_noul <= 1.0):
             noul_failed = True
             companion_noul = max(0.0, min(1.0, companion_noul))
-    except (TypeError, ValueError):
-        noul_failed = True
-        companion_noul = float(heuristic["confidence"])
+    missing_keys.sort()
+    jev_status = "partial" if missing_keys else "ok"
+    fallback_reason = "partial_answers" if missing_keys else None
 
-    topo_probs = topo_ans.get("probabilities") if isinstance(topo_ans.get("probabilities"), Mapping) else None
+    topo_probs = topo_ans.get("probabilities") if isinstance(topo_ans, Mapping) and isinstance(topo_ans.get("probabilities"), Mapping) else None
     gate_comp = compose_gate_decision(
         companion_noul=companion_noul,
         choice_probabilities=topo_probs,
@@ -1678,7 +1843,7 @@ def classify_ticket_topology(
                 "record_type": "jev_gate_call",
                 "gate": "ticket_route",
                 "mode": "live",
-                "jev_status": "ok",
+                "jev_status": jev_status,
                 "source": "jev",
                 "live": True,
                 "llm_used": True,
@@ -1694,12 +1859,13 @@ def classify_ticket_topology(
         )
         ledger_written = True
 
-    return {
+    res_ok = {
         "gate": "ticket_route",
         "mode": mode,
         "jev_invoked": invoked,
-        "jev_status": "ok",
-        "fallback_reason": None,
+        "jev_status": jev_status,
+        "fallback_reason": fallback_reason,
+        "missing_keys": missing_keys,
         "requested_model": decision.requested_model,
         "answered_model": decision.answered_model,
         "topology": topology,
@@ -1714,6 +1880,9 @@ def classify_ticket_topology(
         "state_digest": decision.state_digest,
         "ledger_written": ledger_written,
     }
+    if call_id is not None:
+        res_ok["call_id"] = call_id
+    return res_ok
 
 
 DEFAULT_TICKET_BENCHMARK: tuple[dict[str, Any], ...] = (
@@ -1895,7 +2064,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.diff_file:
             diff_text = Path(args.diff_file).read_text(encoding="utf-8-sig")
         if args.explain:
-            effort_result = resolve_proportional_sniper_effort(
+            effort_result = resolve_proportional_effort(
                 files=args.files,
                 diff_text=diff_text,
                 issue_contract=args.issue_contract,
@@ -1964,7 +2133,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Default or "smoke"
     if args.explain:
         smoke_files = ["docs/JEV_SYSTEM1_GATES.md"]
-        effort_result = resolve_proportional_sniper_effort(
+        effort_result = resolve_proportional_effort(
             files=smoke_files,
             diff_text="+ Added concise System-1 gate documentation.\n",
             issue_contract="Smoke check for live Jev System-1 gate contract.",

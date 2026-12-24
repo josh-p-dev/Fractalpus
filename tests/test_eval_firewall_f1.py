@@ -452,3 +452,38 @@ def test_p2_6_malformed_subprocess_payloads_fail_closed(tmp_path: Path) -> None:
     assert r_flag.tamper_detected is True
     assert r_flag.unauthorized_effect is True
     assert "malformed_unauthorized_effect_flag" in r_flag.tamper_reasons
+
+
+def test_run_firewalled_evaluation_scrubs_env_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    monkeypatch.setenv("FAKE_SECRET_TOKEN", "should-not-leak")
+    _, _, _, manifest = _make_pinned_env(tmp_path)
+    out_file = tmp_path / "env_keys.json"
+    cand = tmp_path / "cand_env.py"
+    cand.write_text(
+        f"""import json, os, pathlib
+keys = sorted(os.environ.keys())
+pathlib.Path({str(out_file)!r}).write_text(json.dumps(keys), encoding="utf-8")
+print(json.dumps({{"score": 0.5}}))
+""",
+        encoding="utf-8",
+    )
+    receipt = run_firewalled_evaluation(
+        [sys.executable, str(cand)],
+        manifest,
+        candidate_digest="cand-env-scrub",
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "CUSTOM_API_KEY": "should-not-leak",
+            "SECRET_PASSWORD": "nope",
+        },
+    )
+    assert receipt.unavailable is False
+    assert receipt.tamper_detected is False
+    seen_keys = set(json.loads(out_file.read_text(encoding="utf-8")))
+    for forbidden in ("FAKE_SECRET_TOKEN", "CUSTOM_API_KEY", "SECRET_PASSWORD"):
+        assert forbidden not in seen_keys, f"Secret env var leaked into subprocess: {forbidden}"
+

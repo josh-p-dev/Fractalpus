@@ -78,7 +78,10 @@ def test_spool_filter_lossless_sha256_spool_over_4kb(tmp_path: Path) -> None:
 
 def test_hooks_json_registers_tool_output_spooled_filter() -> None:
     hooks_cfg = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
-    entry = hooks_cfg.get("fractalpus-tool-output-spooled-filter")
+    # NC-W1 single-fire: no standalone duplicate registration in hooks.json;
+    # delegated via hooks/post_tool_use.py on PostToolUse run_command.
+    assert "fractalpus-tool-output-spooled-filter" not in hooks_cfg
+    entry = hooks_cfg.get("fractalpus-post-tool-use-done")
     assert isinstance(entry, dict)
     assert entry.get("enabled") is True
     post_hooks = entry.get("PostToolUse")
@@ -90,7 +93,9 @@ def test_hooks_json_registers_tool_output_spooled_filter() -> None:
         for h in run_cmd_matchers
         for inner in (h.get("hooks") or [])
     ]
-    assert any("tool_output_spooled_filter.py" in cmd for cmd in commands)
+    assert any("post_tool_use.py" in cmd for cmd in commands)
+    post_tool_src = (REPO_ROOT / "hooks" / "post_tool_use.py").read_text(encoding="utf-8")
+    assert "tool_output_spooled_filter.py" in post_tool_src
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +236,7 @@ def test_wire_guard_blocks_typo_uuid_with_exact_hint(
 
     # Close typo match (prefix / edit distance)
     typo_payload = {
+        "cwd": str(tmp_path),
         "hook_event_name": "PreToolUse",
         "tool_name": "send_message",
         "tool_input": {
@@ -238,14 +244,21 @@ def test_wire_guard_blocks_typo_uuid_with_exact_hint(
             "Message": "!FWP1@abc|DONE|x=0",
         },
     }
-    res = wire_guard.evaluate_hook_payload(typo_payload, mode="audit", audit_path=tmp_path / "audit.jsonl")
-    assert res["decision"] == "block"
-    assert res["exit_code"] == 2
+    res_audit = wire_guard.evaluate_hook_payload(typo_payload, mode="audit", audit_path=tmp_path / "audit.jsonl")
+    assert res_audit["decision"] == "allow"
+    assert res_audit["exit_code"] == 0
+    assert real_parent in res_audit["reason"]
+    assert "slot=L2-Builder" in res_audit["reason"]
+
+    res = wire_guard.evaluate_hook_payload(typo_payload, mode="1", audit_path=tmp_path / "audit.jsonl")
+    assert res["decision"] == "deny"
+    assert res["exit_code"] == 0
     assert real_parent in res["reason"]
     assert "slot=L2-Builder" in res["reason"]
 
     # Completely different UUID from a known caller falls back to caller's parent_conversation_id
     caller_payload = {
+        "cwd": str(tmp_path),
         "hook_event_name": "PreToolUse",
         "conversation_id": child_cid,
         "tool_name": "send_message",
@@ -254,9 +267,9 @@ def test_wire_guard_blocks_typo_uuid_with_exact_hint(
             "Message": "!FWP1@abc|DONE|x=0",
         },
     }
-    res_caller = wire_guard.evaluate_hook_payload(caller_payload, mode="audit", audit_path=tmp_path / "audit.jsonl")
-    assert res_caller["decision"] == "block"
-    assert res_caller["exit_code"] == 2
+    res_caller = wire_guard.evaluate_hook_payload(caller_payload, mode="1", audit_path=tmp_path / "audit.jsonl")
+    assert res_caller["decision"] == "deny"
+    assert res_caller["exit_code"] == 0
     assert real_parent in res_caller["reason"]
     assert "slot=L2-Builder" in res_caller["reason"]
 

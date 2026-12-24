@@ -1064,5 +1064,158 @@ class TestAstraP1P2Fixes(unittest.TestCase):
             self.assertNotIn(winreg_canary, blob)
 
 
+class TestW1WatchRoutingTelemetryAndDiagnostics(unittest.TestCase):
+    """Tests for caller_scope, parent_event_id, telemetry preservation, and diagnostics."""
+
+    def test_preserves_call_id_model_tokens_on_delivery_state_and_ledger(self) -> None:
+        fake_decision = SimpleNamespace(
+            status="ok",
+            answer={"answers": {"w_tel__q1": {"choice": "yes"}}},
+            call_id="call-watch-123",
+            answered_model="jev-answered-v2",
+            requested_model="jev-req-v1",
+            input_tokens=42,
+            output_tokens=17,
+            attempts=1,
+            verification_state="not_requested",
+            fallback_reason=None,
+        )
+        captured_kwargs: dict = {}
+
+        def fake_ask_pack(
+            *,
+            state,
+            questions,
+            model,
+            caller_scope=None,
+            verify_order=False,
+            rubric_version=None,
+            max_retries=None,
+            parent_event_id=None,
+        ):
+            captured_kwargs.update(
+                {
+                    "caller_scope": caller_scope,
+                    "parent_event_id": parent_event_id,
+                }
+            )
+            return fake_decision
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "watch_tel.json"
+            ledger_path = Path(tmp) / "routing_ledger.jsonl"
+            svc = jev_watch.WatchService(
+                state_path,
+                config_loader_fn=_live_config_loader,
+                wake_callback=lambda d: {"status": "dispatched", "dispatch_id": "cb-1"},
+                ledger_path=ledger_path,
+            )
+            svc.register(_make_spec("w_tel"))
+            with mock.patch.object(jev_adapter, "ask_pack", new=fake_ask_pack):
+                deliveries = svc.ingest_event(
+                    {
+                        "id": "ev-99",
+                        "evidence_source": "log://events",
+                        "evidence_revision": "rev-99",
+                        "parent_event_id": "parent-ev-10",
+                        "text": "deployment succeeded",
+                    },
+                    live=True,
+                )
+
+            self.assertEqual(captured_kwargs["caller_scope"], "jev_watch")
+            self.assertEqual(captured_kwargs["parent_event_id"], "parent-ev-10")
+            self.assertEqual(len(deliveries), 1)
+            d = deliveries[0]
+            self.assertEqual(d.call_id, "call-watch-123")
+            self.assertEqual(d.model, "jev-answered-v2")
+            self.assertEqual(d.input_tokens, 42)
+            self.assertEqual(d.output_tokens, 17)
+
+            persisted = json.loads(state_path.read_text(encoding="utf-8"))
+            rec = persisted["deliveries"][d.delivery_id]
+            self.assertEqual(rec["call_id"], "call-watch-123")
+            self.assertEqual(rec["model"], "jev-answered-v2")
+            self.assertEqual(rec["input_tokens"], 42)
+            self.assertEqual(rec["output_tokens"], 17)
+
+            ledger_entries = [
+                json.loads(line)
+                for line in ledger_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(ledger_entries), 1)
+            self.assertEqual(ledger_entries[0]["event"], "wake_dispatch")
+            self.assertEqual(ledger_entries[0]["call_id"], "call-watch-123")
+            self.assertEqual(ledger_entries[0]["model"], "jev-answered-v2")
+            self.assertEqual(ledger_entries[0]["input_tokens"], 42)
+            self.assertEqual(ledger_entries[0]["output_tokens"], 17)
+
+    def test_parent_event_id_defaults_to_event_id_and_mapping_telemetry_preserved(self) -> None:
+        captured: dict = {}
+
+        def fake_transport(payload: dict) -> dict:
+            captured.update(payload)
+            return {
+                "answers": {"w_map__q1": {"choice": "yes"}},
+                "call_id": "call-map-1",
+                "model": "jev-map-model",
+                "usage": {"input_tokens": 15, "output_tokens": 6},
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "watch_map.json"
+            svc = jev_watch.WatchService(state_path)
+            svc.register(_make_spec("w_map"))
+            deliveries = svc.ingest_event(
+                {
+                    "id": 7,
+                    "evidence_source": "log://events",
+                    "evidence_revision": "rev-7",
+                    "text": "check",
+                },
+                transport=fake_transport,
+            )
+
+            self.assertEqual(captured["caller_scope"], "jev_watch")
+            self.assertEqual(captured["parent_event_id"], "7")
+            self.assertEqual(len(deliveries), 1)
+            self.assertEqual(deliveries[0].call_id, "call-map-1")
+            self.assertEqual(deliveries[0].model, "jev-map-model")
+            self.assertEqual(deliveries[0].input_tokens, 15)
+            self.assertEqual(deliveries[0].output_tokens, 6)
+
+    def test_load_state_and_resolve_config_emit_warnings_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_json_path = Path(tmp) / "bad_json.json"
+            bad_json_path.write_text("{not valid json", encoding="utf-8")
+            with self.assertLogs(level="WARNING") as cm_json:
+                svc_bad = jev_watch.WatchService(bad_json_path)
+            self.assertTrue(any("load_state" in line for line in cm_json.output))
+            self.assertEqual(svc_bad._diagnostics[0]["stage"], "load_state")
+
+            non_dict_path = Path(tmp) / "non_dict.json"
+            non_dict_path.write_text("[1, 2, 3]", encoding="utf-8")
+            with self.assertLogs(level="WARNING") as cm_list:
+                svc_list = jev_watch.WatchService(non_dict_path)
+            self.assertTrue(any("expected dict JSON" in line for line in cm_list.output))
+            self.assertEqual(svc_list._diagnostics[0]["stage"], "load_state")
+
+            def bad_loader() -> dict:
+                raise RuntimeError("Bearer secret-cfg-token failure")
+
+            svc_cfg = jev_watch.WatchService(
+                Path(tmp) / "cfg_state.json",
+                config_loader_fn=bad_loader,
+            )
+            with self.assertLogs(level="WARNING") as cm_cfg:
+                resolved = svc_cfg._resolve_config()
+            self.assertEqual(resolved, {})
+            self.assertTrue(any("resolve_config" in line for line in cm_cfg.output))
+            self.assertFalse(any("secret-cfg-token" in line for line in cm_cfg.output))
+            self.assertEqual(svc_cfg._diagnostics[-1]["stage"], "resolve_config")
+            self.assertNotIn("secret-cfg-token", svc_cfg._diagnostics[-1]["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

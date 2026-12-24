@@ -39,6 +39,8 @@ desktop.ini
 *.log
 *.tmp
 tmp/
+.codex-attachments/
+.worktrees/
 
 # Rust build artifacts
 target/

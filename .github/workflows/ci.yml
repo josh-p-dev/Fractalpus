@@ -7,7 +7,18 @@ on:
     tags:
       - 'v*'
   pull_request:
+  schedule:
+    - cron: "0 6 * * *"
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Run full cross-OS/Python matrix (Tier 2)"
+        required: false
+        type: boolean
+        default: true
+
+env:
+  FRACTALPUS_CI_FULL: ${{ vars.FRACTALPUS_CI_FULL || 'false' }}
 
 permissions:
   contents: read
@@ -24,6 +35,8 @@ jobs:
     outputs:
       full_matrix_required: ${{ steps.classify.outputs.full_matrix_required }}
       pytest_targets: ${{ steps.classify.outputs.pytest_targets }}
+      shard_matrix: ${{ steps.classify.outputs.shard_matrix }}
+      shard_count: ${{ steps.classify.outputs.shard_count }}
     steps:
       - name: Checkout repository (full history for PR diff)
         if: github.event_name == 'pull_request'
@@ -36,6 +49,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
 
       - name: Determine CI scope
         id: classify
@@ -43,12 +57,41 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.sha }}
+          INPUT_FULL: ${{ inputs.full_matrix }}
         run: |
-          if [ "$EVENT_NAME" = "pull_request" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$FRACTALPUS_CI_FULL" != "true" ]; then
             python -B scripts/ci_router.py --select-tests --base "$BASE_SHA" --head "$HEAD_SHA" --github-output "$GITHUB_OUTPUT"
+            COUNT=$(python3 - <<'PY'
+          import os
+          from pathlib import Path
+          out = Path(os.environ["GITHUB_OUTPUT"]).read_text(encoding="utf-8")
+          targets_line = ""
+          for line in out.splitlines():
+              if line.startswith("pytest_targets="):
+                  targets_line = line.split("=", 1)[1].strip()
+          targets = targets_line.split() if targets_line else ["tests"]
+          files = set()
+          for t in targets:
+              p = Path(t)
+              if p.is_dir():
+                  files.update(str(f) for f in p.rglob("test_*.py"))
+              elif p.is_file():
+                  files.add(str(p))
+          print(len(files))
+          PY
+          )
+            if [ "${COUNT:-0}" -le 10 ]; then
+              echo "shard_count=1" >> "$GITHUB_OUTPUT"
+              echo "shard_matrix=[1]" >> "$GITHUB_OUTPUT"
+            else
+              echo "shard_count=4" >> "$GITHUB_OUTPUT"
+              echo "shard_matrix=[1,2,3,4]" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "full_matrix_required=true" >> "$GITHUB_OUTPUT"
             echo "pytest_targets=tests" >> "$GITHUB_OUTPUT"
+            echo "shard_count=4" >> "$GITHUB_OUTPUT"
+            echo "shard_matrix=[1,2,3,4]" >> "$GITHUB_OUTPUT"
           fi
 
   fast-gate-static:
@@ -59,6 +102,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -85,10 +130,11 @@ jobs:
         run: python -B hooks/guard_universal_safety.py --self-test
 
       - name: Run Borax stub audit
-        run: python -B scripts/borax_stub_audit.py --repo-root . --fail-on-p0
+        # Wave-2 W2-CLI restores --strict once doctor/live_probes/status_reader/worktree_ops and rsi/anomaly_and_synthesis are wired
+        run: python -B scripts/borax_stub_audit.py --fail-on-p0 --json
 
       - name: Run anti-theater guard (strict)
-        run: PYTHONPATH="" python scripts/anti_theater_guard.py --repo-root . --format text --strict
+        run: PYTHONPATH="" python -B scripts/anti_theater_guard.py --strict --format json
 
       - name: Run ci-local incremental & elegance preflight (advisory)
         continue-on-error: true
@@ -162,14 +208,14 @@ jobs:
           PY
 
   fast-gate-tests:
-    name: Fast gate tests (shard ${{ matrix.shard }}/4)
+    name: Fast gate tests (shard ${{ matrix.shard }}/${{ needs.classify-risk.outputs.shard_count }})
     needs: classify-risk
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: ${{ fromJson(needs.classify-risk.outputs.shard_matrix || '[1]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -181,12 +227,13 @@ jobs:
           cache: pip
 
       - name: Install Fractalpus and dev dependencies
-        run: python -m pip install -e ".[dev]" pytest-xdist
+        run: python -m pip install -e ".[dev]"
 
-      - name: Run selected pytest suite (shard ${{ matrix.shard }}/4)
+      - name: Run selected pytest suite (shard ${{ matrix.shard }}/${{ needs.classify-risk.outputs.shard_count }})
         env:
           PYTEST_TARGETS: ${{ needs.classify-risk.outputs.pytest_targets }}
           SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.classify-risk.outputs.shard_count }}
         run: |
           python3 - <<'PY'
           import os
@@ -197,6 +244,7 @@ jobs:
           raw_targets = os.environ.get("PYTEST_TARGETS", "").strip()
           targets = raw_targets.split() if raw_targets else ["tests"]
           shard = int(os.environ.get("SHARD", "1"))
+          shard_count = max(1, int(os.environ.get("SHARD_COUNT", "1")))
 
           files = set()
           for target in targets:
@@ -207,9 +255,9 @@ jobs:
                   files.add(str(p))
 
           sorted_files = sorted(files)
-          shard_files = sorted_files[shard - 1 :: 4]
+          shard_files = sorted_files[shard - 1 :: shard_count]
           if not shard_files:
-              print(f"Shard {shard}/4 has 0 test files; skipping gracefully.")
+              print(f"Shard {shard}/{shard_count} has 0 test files; skipping gracefully.")
               sys.exit(0)
 
           cmd = ["pytest", "-n", "auto", "--dist", "worksteal", "-q", *shard_files]
@@ -237,7 +285,7 @@ jobs:
   full-matrix:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     needs: classify-risk
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || vars.FRACTALPUS_CI_FULL == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:

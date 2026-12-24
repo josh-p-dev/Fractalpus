@@ -148,3 +148,78 @@ def test_cli_json_text_and_strict_exit_codes(tmp_path: Path):
     payload = json.loads(res_strict_json.stdout)
     assert payload["finding_count"] == 1
     assert payload["findings"][0]["rule"] == "hardcoded_ablation_stub"
+
+
+def test_scan_includes_fractalpus_and_hooks(tmp_path: Path):
+    pkg_dir = tmp_path / "fractalpus"
+    hooks_dir = tmp_path / "hooks"
+    pkg_dir.mkdir()
+    hooks_dir.mkdir()
+    (pkg_dir / "stub_engine.py").write_text(
+        'def run_ablation():\n    return {"passed": False, "score": 0.0}\n',
+        encoding="utf-8",
+    )
+    (hooks_dir / "bad_hook.py").write_text(
+        'def report():\n    return {"focus_theft_events": 0}\n',
+        encoding="utf-8",
+    )
+
+    report = anti_theater_guard.scan_repo(tmp_path)
+    files = {f["file"] for f in report["findings"]}
+    assert "fractalpus/stub_engine.py" in files
+    assert "hooks/bad_hook.py" in files
+
+
+def test_strict_fails_on_parse_error(tmp_path: Path):
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "broken.py").write_text("def broken(:\n", encoding="utf-8")
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--repo-root",
+            str(tmp_path),
+            "--format",
+            "json",
+            "--strict",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 1
+    payload = json.loads(res.stdout)
+    assert len(payload["parse_errors"]) == 1
+    assert payload["parse_errors"][0]["file"] == "scripts/broken.py"
+
+
+def test_nc_6_2_hardcoded_ablation_stub_strict_exit_1(tmp_path: Path):
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "_neg_ctrl_stub.py").write_text(
+        "def run_ablation(): return {'passed': False, 'score': 0.0}\n",
+        encoding="utf-8",
+    )
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--repo-root",
+            str(tmp_path),
+            "--format",
+            "json",
+            "--strict",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 1
+    payload = json.loads(res.stdout)
+    assert any(
+        f["rule"] == "hardcoded_ablation_stub" and f["file"] == "scripts/_neg_ctrl_stub.py"
+        for f in payload["findings"]
+    )

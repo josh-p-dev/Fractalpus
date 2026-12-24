@@ -354,3 +354,157 @@ def test_default_output_unchanged(tmp_path: Path) -> None:
     assert "sha256_after" in data
     assert "occurrences_found" in data
     assert data["status"] == "baseline_failed"
+
+
+def test_generate_ast_mutants_covers_all_fault_classes() -> None:
+    """AST generator produces comparison, boolop, bool_const, arithmetic, return, and branch mutants."""
+    if str(SCRIPT_PATH.parent.parent) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_PATH.parent.parent))
+    from scripts import mutation_check
+
+    src = (
+        "def check(a, b):\n"
+        '    """Docstring."""\n'
+        "    if a == b and True:\n"
+        "        return a + b\n"
+        "    return False\n"
+    )
+    mutants = mutation_check.generate_ast_mutants(src)
+    kinds = {m["kind"] for m in mutants}
+    assert "comparison" in kinds
+    assert "boolop" in kinds
+    assert "bool_const" in kinds
+    assert "arithmetic" in kinds
+    assert "return" in kinds
+    assert "branch" in kinds
+
+
+def test_comment_or_docstring_only_mutation_skipped(tmp_path: Path) -> None:
+    """Comment/docstring-only edits are AST-equivalent and never counted as killed."""
+    src = tmp_path / "doc_mod.py"
+    src.write_text(
+        'def f(x):\n    """Original doc."""\n    return x + 1\n',
+        encoding="utf-8",
+    )
+    sha_orig = _sha256(src)
+    cmd = f'"{sys.executable}" -c "import sys; sys.exit(0)"'
+
+    proc, data = _invoke_mutation_check(
+        src,
+        "Original doc.",
+        "Changed doc.",
+        cmd,
+        cwd=tmp_path,
+    )
+
+    assert proc.returncode == 2
+    assert data["status"] == "equivalent_mutant"
+    assert data["killed"] is False
+    assert data["survived"] is False
+    assert data["restored"] is True
+    assert _sha256(src) == sha_orig
+
+
+def test_syntax_error_is_never_counted_as_killed(tmp_path: Path) -> None:
+    """A mutant introducing SyntaxError is rejected as invalid_syntax, never killed."""
+    src = tmp_path / "calc.py"
+    src.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    sha_orig = _sha256(src)
+    cmd = f'"{sys.executable}" -c "import sys; sys.exit(0)"'
+
+    proc, data = _invoke_mutation_check(
+        src,
+        "return a + b",
+        "return a + (",
+        cmd,
+        cwd=tmp_path,
+    )
+
+    assert proc.returncode == 2
+    assert data["status"] == "invalid_syntax"
+    assert data["killed"] is False
+    assert data["survived"] is False
+    assert data["restored"] is True
+    assert _sha256(src) == sha_orig
+
+
+def test_timeout_kills_process_tree_and_restores(tmp_path: Path) -> None:
+    """Timed-out test command kills the process tree, restores file, and returns timeout."""
+    src = tmp_path / "slow.py"
+    src.write_text("def val():\n    return 1\n", encoding="utf-8")
+    sha_orig = _sha256(src)
+    cmd = f'"{sys.executable}" -c "import time; time.sleep(30)"'
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--file",
+            str(src),
+            "--find",
+            "return 1",
+            "--replace",
+            "return 2",
+            "--cmd",
+            cmd,
+            "--timeout",
+            "0.5",
+            "--cwd",
+            str(tmp_path),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    data = json.loads(proc.stdout)
+    assert proc.returncode == 2
+    assert data["status"] == "timeout"
+    assert data["killed"] is False
+    assert data["survived"] is False
+    assert data["restored"] is True
+    assert _sha256(src) == sha_orig
+
+
+def test_ast_cli_mode_kills_mutants(tmp_path: Path) -> None:
+    """--ast mode runs AST fault mutants, kills them, and restores the source file."""
+    src = tmp_path / "ops.py"
+    src.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    test_file = tmp_path / "test_ops.py"
+    test_file.write_text(
+        "from ops import add\n"
+        "def test_add():\n"
+        "    assert add(2, 3) == 5\n"
+        "    assert add(1, 0) == 1\n",
+        encoding="utf-8",
+    )
+    sha_orig = _sha256(src)
+    cmd = f'"{sys.executable}" -m pytest "{test_file}" -q'
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--file",
+            str(src),
+            "--ast",
+            "--max-mutants",
+            "3",
+            "--cmd",
+            cmd,
+            "--cwd",
+            str(tmp_path),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    data = json.loads(proc.stdout)
+    assert proc.returncode == 0
+    assert data["status"] == "killed"
+    assert data["killed"] is True
+    assert data["killed_count"] == 3
+    assert data["restored"] is True
+    assert _sha256(src) == sha_orig

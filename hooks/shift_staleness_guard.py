@@ -24,15 +24,15 @@ import time
 from pathlib import Path
 from typing import Any
 
-_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+_HOOKS_DIR = Path(__file__).resolve().parent
 
 
-def _load_script_module(module_name: str) -> Any:
-    """Load a module from `_SCRIPTS_DIR` without mutating `sys.path`."""
+def _load_sibling_module(module_name: str) -> Any:
+    """Load a sibling module from `_HOOKS_DIR` without mutating `sys.path`."""
     cached = sys.modules.get(module_name)
     if cached is not None:
         return cached
-    module_path = _SCRIPTS_DIR / f"{module_name}.py"
+    module_path = _HOOKS_DIR / f"{module_name}.py"
     spec = importlib.util.spec_from_file_location(module_name, module_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load {module_name} from {module_path}")
@@ -46,8 +46,14 @@ def _load_script_module(module_name: str) -> Any:
     return module
 
 
-config_loader = _load_script_module("config_loader")
-pcp_engine = _load_script_module("pcp_engine")
+try:
+    from hooks import _hook_envelope, _shell_split
+except ImportError:
+    _hook_envelope = _load_sibling_module("_hook_envelope")
+    _shell_split = _load_sibling_module("_shell_split")
+
+config_loader = _hook_envelope.load_script_module("config_loader")
+pcp_engine = _hook_envelope.load_script_module("pcp_engine")
 
 DEFAULT_THRESHOLDS = config_loader.resolve_shift_budgets()
 
@@ -143,12 +149,22 @@ def _find_transcript_path(payload: dict[str, Any]) -> str | None:
     return p if isinstance(p, str) and p.strip() else None
 
 
+def _resolve_conv_id(payload: dict[str, Any]) -> str:
+    """Resolve conversation/session identifier consistently across hook handlers."""
+    cid = str(
+        payload.get("conversationId")
+        or payload.get("session_id")
+        or payload.get("conversation_id")
+        or ""
+    ).strip()
+    return cid or "default"
+
+
 def _state_path(payload: dict[str, Any]) -> Path:
     art = payload.get("artifactDirectoryPath")
     if isinstance(art, str) and art.strip():
         return Path(art) / "scratch" / ".fractalpus_shift_state.json"
-    cid = str(payload.get("conversationId") or "default").strip() or "default"
-    safe = "".join(ch for ch in cid if ch.isalnum() or ch in ("-", "_"))[:64] or "default"
+    safe = _hook_envelope.safe_cid(_resolve_conv_id(payload))
     return Path(tempfile.gettempdir()) / f"fractalpus_shift_state_{safe}.json"
 
 
@@ -413,12 +429,58 @@ def _is_allowed_command_segment(segment: str) -> bool:
     return False
 
 
+def _has_unquoted_single_ampersand(segment: str) -> bool:
+    """Return True if segment contains an unquoted '&' outside single/double quotes."""
+    n = len(segment)
+    i = 0
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = segment[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and segment[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch in ("\\", "`") and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch in ("\\", "`") and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "&":
+            return True
+        i += 1
+    return False
+
+
 def _is_allowed_command(command: str) -> bool:
     """Ensure every segment of a compound command (split by &&, ;, ||, |, &, \n) is allowlisted."""
     if not command or not command.strip():
         return True
-    parts = re.split(r"&&|\|\||[;&|\n]", command)
+    parts = _shell_split.split_shell_segments(command)
     for part in parts:
+        _, ok = _shell_split.tokenize_shell_segment(part)
+        if not ok:
+            return False
+        if _has_unquoted_single_ampersand(part):
+            return False
         if not _is_allowed_command_segment(part):
             return False
     return True
@@ -426,14 +488,19 @@ def _is_allowed_command(command: str) -> bool:
 
 def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     """PreToolUse hook: allows at GREEN/YELLOW, HARD-BLOCKS non-handoff actions at RED."""
-    tool_name, tool_args, _flavor = _extract_tool_info(payload)
+    event = _hook_envelope.parse_hook_event(
+        payload, default_event=_hook_envelope.EventType.PRE_TOOL_USE
+    )
+    tool_name = str(event.tool_name or "").strip()
+    tool_args = event.tool_input if isinstance(event.tool_input, dict) else {}
     if not tool_name:
         return {}
+    tool_name_lower = tool_name.lower()
 
     caller_level = _resolve_conversation_level(payload)
     thresholds = _load_thresholds(payload.get("cwd"), level=caller_level)
 
-    conv_id = str(payload.get("conversationId") or payload.get("session_id") or "default")
+    conv_id = _resolve_conv_id(payload)
     sf = _state_path(payload)
     state: dict[str, Any] = {}
     try:
@@ -467,23 +534,23 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
     # At RED: check if operation is an allowlisted drain or handoff action
     # 1. read_file
-    if tool_name == "read_file":
+    if tool_name_lower == "read_file":
         return {}
 
     # 2. manage_task list / status
-    if tool_name == "manage_task":
+    if tool_name_lower == "manage_task":
         action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
         if action in ("list", "status"):
             return {}
 
     # 3. swarm status / kill
-    if tool_name == "swarm":
+    if tool_name_lower == "swarm":
         action = str(tool_args.get("action") or tool_args.get("Action") or "").strip().lower()
         if action in ("status", "kill"):
             return {}
 
     # 4. File mutating tools (allowed strictly on handoff/continuity files)
-    if tool_name in (
+    if tool_name_lower in (
         "edit_file",
         "write_file",
         "replace_file_content",
@@ -502,7 +569,7 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
             return {}
 
     # 5. Safe command execution
-    if tool_name in ("run_command", "bash", "execute_command"):
+    if tool_name_lower in ("run_command", "bash", "execute_command"):
         cmd = (
             tool_args.get("CommandLine")
             or tool_args.get("command")
@@ -521,14 +588,12 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         "drain swarm (swarm status/kill), write handoff continuity files (.ops/shifts/*/SHIFT_HANDOFF.*, "
         ".ops/CURRENT.md), and run safe inspection/rotation commands (git status/diff, fractalpus bus rotate/launch-one)."
     )
-    return {
-        "decision": "deny",
-        "reason": reason_msg,
-        "hookSpecificOutput": {
-            "permissionDecision": "deny",
-            "permissionReason": reason_msg,
-        },
-    }
+    return _hook_envelope.format_hook_response(
+        decision="deny",
+        reason=reason_msg,
+        harness=event.harness,
+        event_type=_hook_envelope.EventType.PRE_TOOL_USE,
+    )
 
 
 def handle_pre_invocation(payload: dict[str, Any], now: float | None = None) -> dict[str, Any]:
@@ -539,7 +604,7 @@ def handle_pre_invocation(payload: dict[str, Any], now: float | None = None) -> 
     caller_level = _resolve_conversation_level(payload)
     thresholds = _load_thresholds(payload.get("cwd"), level=caller_level)
 
-    conv_id = str(payload.get("conversationId") or "default")
+    conv_id = _resolve_conv_id(payload)
     sf = _state_path(payload)
     state: dict[str, Any] = {}
     try:
@@ -742,14 +807,13 @@ def main() -> None:
     if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
         raise SystemExit(_run_self_test())
     try:
-        raw = sys.stdin.read().lstrip("\ufeff")
-        if not raw.strip():
-            sys.stdout.write("{}")
+        payload = _hook_envelope.read_stdin_json(default=None)
+        if not payload:
+            _hook_envelope.emit_response({})
             return
-        payload = json.loads(raw)
-        sys.stdout.write(json.dumps(handle_payload(payload)))
+        _hook_envelope.emit_response(handle_payload(payload))
     except Exception:
-        sys.stdout.write("{}")
+        _hook_envelope.emit_response({})
 
 
 if __name__ == "__main__":

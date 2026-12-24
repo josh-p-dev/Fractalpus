@@ -212,24 +212,32 @@ def test_select_impacted_tests_scoped_ci_router_selects_only_related_tests() -> 
 
 
 @pytest.mark.parametrize(
-    "changed_file",
+    ("changed_file", "expect_full_matrix"),
     [
-        "docs/overview.md",
-        "assets/banner.svg",
-        "skills/demo/SKILL.md",
-        "rules/core.md",
-        "pcp/default.md",
+        ("docs/overview.md", False),
+        ("assets/banner.svg", False),
+        ("skills/demo/SKILL.md", True),
+        ("rules/core.md", True),
+        ("pcp/default.md", False),
     ],
 )
-def test_select_impacted_tests_docs_and_assets_include_showcase_test(changed_file: str) -> None:
+def test_select_impacted_tests_docs_and_assets_include_showcase_test(
+    changed_file: str,
+    expect_full_matrix: bool,
+) -> None:
     result = ci_router.select_impacted_tests(ROOT, [changed_file])
-    assert result["full_matrix_required"] is False
-    assert "tests/test_svg_readme_showcase.py" in result["pytest_targets"]
+    assert result["full_matrix_required"] is expect_full_matrix
+    if expect_full_matrix:
+        # Unmapped/fail-closed non-Python assets trigger incremental_ci fallback to full suite.
+        assert result["pytest_targets"] == ["tests"]
+    else:
+        assert "tests/test_svg_readme_showcase.py" in result["pytest_targets"]
 
 
 def test_select_impacted_tests_unmatched_scoped_file_falls_back_to_tests() -> None:
     result = ci_router.select_impacted_tests(ROOT, ["some_unmatched_dir/notes.txt"])
-    assert result["full_matrix_required"] is False
+    # Unmapped non-Python assets trigger incremental_ci's fail-closed fallback.
+    assert result["full_matrix_required"] is True
     assert result["pytest_targets"] == ["tests"]
 
 
@@ -314,17 +322,18 @@ def test_ci_workflow_slim_job_gating_and_caching() -> None:
     assert "fast-gate" in jobs
     assert "name: Fast gate (ubuntu-latest / Python 3.12)" in jobs["fast-gate"]
     assert "fast-gate-tests" in jobs
-    assert "pytest-xdist" in jobs["fast-gate-tests"]
+    assert ".[dev]" in jobs["fast-gate-tests"]
+    assert "pytest-xdist" in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert '"pytest", "-n", "auto", "--dist", "worksteal", "-q"' in jobs["fast-gate-tests"]
 
     # 2. PR windows-fast-gate job removed (Windows coverage lives in full-matrix on tags/dispatch)
     assert "windows-fast-gate" not in jobs
 
-    # 3. full-matrix strictly gated to workflow_dispatch or v* tags
+    # 3. full-matrix strictly gated to schedule, workflow_dispatch, v* tags, or FRACTALPUS_CI_FULL
     assert "full-matrix" in jobs
     full_matrix = jobs["full-matrix"]
     assert (
-        "if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')"
+        "if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || vars.FRACTALPUS_CI_FULL == 'true'"
         in full_matrix
     )
     assert "github.event_name == 'push'" not in full_matrix

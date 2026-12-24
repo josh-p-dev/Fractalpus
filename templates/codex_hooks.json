@@ -1,37 +1,59 @@
 {
+  "_delegated_hooks": {
+    "tool_output_spooled_filter.py": "delegated_via post_tool_use.py (single-fire; no duplicate PostToolUse Bash entry)"
+  },
   "hooks": {
-    "PreToolUse": [
+    "SessionStart": [
       {
-        "matcher": "Bash",
+        "matcher": "",
         "hooks": [
           {
             "type": "command",
-            "command": "python -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'guard_universal_safety.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\" || python3 -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'guard_universal_safety.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
+            "command": "python -B -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'session_start.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
             "timeout": 5
           }
         ]
-      },
+      }
+    ],
+    "UserPromptSubmit": [
       {
-        "matcher": "Edit|Write|MultiEdit",
+        "matcher": "",
         "hooks": [
           {
             "type": "command",
-            "command": "python -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'fractal_topology_guard.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\" || python3 -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'fractal_topology_guard.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
+            "command": "python -B -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'pcp_recovery_hook.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Edit|Write|MultiEdit|apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'guard_universal_safety.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
             "timeout": 5
           },
           {
             "type": "command",
-            "command": "python -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'symbol_guard_hook.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\" || python3 -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'symbol_guard_hook.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
+            "command": "python -B -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'fractal_topology_guard.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "python -B -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'dogfood_telemetry_hook.py','--event','pre']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
             "timeout": 5
           }
         ]
       },
       {
-        "matcher": "apply_patch",
+        "matcher": "Bash|send_message|schedule",
         "hooks": [
           {
             "type": "command",
-            "command": "python -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'symbol_guard_hook.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\" || python3 -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'symbol_guard_hook.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
+            "command": "python -B -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'shift_staleness_guard.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
             "timeout": 5
           }
         ]
@@ -41,7 +63,17 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'wire_lexicon_guard.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\" || python3 -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'wire_lexicon_guard.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
+            "command": "python -B -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'wire_lexicon_guard.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'symbol_guard_hook.py','--event','pre']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
             "timeout": 5
           }
         ]
@@ -49,22 +81,32 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit",
+        "matcher": "Edit|Write|MultiEdit|apply_patch",
         "hooks": [
           {
             "type": "command",
-            "command": "python -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'dogfood_telemetry_hook.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\" || python3 -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'dogfood_telemetry_hook.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
+            "command": "python -B -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'symbol_guard_hook.py','--event','post']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
             "timeout": 5
           }
         ]
       },
       {
-        "matcher": "Bash",
+        "matcher": "Bash|Edit|Write|MultiEdit|apply_patch",
         "hooks": [
           {
             "type": "command",
-            "command": "python -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'dogfood_telemetry_hook.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\" || python3 -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'dogfood_telemetry_hook.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
+            "command": "python -B -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'dogfood_telemetry_hook.py','--event','post']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
             "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|apply_patch|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B -c \"import pathlib,runpy,sys;p=next((d/'.codex'/'run_hook.py' for d in [pathlib.Path.cwd(),*pathlib.Path.cwd().parents] if (d/'.codex'/'run_hook.py').is_file()),None);(setattr(sys,'argv',[str(p),'post_tool_use.py']) or runpy.run_path(str(p),run_name='__main__')) if p else (sys.stderr.write('fractalpus: missing .codex/run_hook.py from '+str(pathlib.Path.cwd())+'\\n') and sys.stdout.write('{}'))\"",
+            "timeout": 10
           }
         ]
       }

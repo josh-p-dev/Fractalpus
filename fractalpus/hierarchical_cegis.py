@@ -52,7 +52,7 @@ def _lazy_verify_ast_node_safety(node: ASTNode, input_vars: Sequence[str]) -> bo
 
     if isinstance(res, bool):
         return res
-    for attr in ("safe", "is_safe", "verified", "all_passed", "ok"):
+    for attr in ("proved", "safe", "is_safe", "verified", "all_passed", "ok"):
         if hasattr(res, attr):
             return bool(getattr(res, attr))
     return bool(res)

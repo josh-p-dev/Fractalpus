@@ -27,7 +27,7 @@ except ModuleNotFoundError:
     _mod = _importlib_util.module_from_spec(_spec)
     _spec.loader.exec_module(_mod)
     load_sibling_module = _mod.load_sibling_module
-from scripts.worktree_gc import gc_worktrees, main, remove_worktree_safe
+from fractalpus.worktree_ops import gc_worktrees, main, remove_worktree_safe
 
 _HOOK_PATH = Path(__file__).resolve().parent.parent / "hooks" / "fractal_topology_guard.py"
 
@@ -232,7 +232,7 @@ def test_l1_unbranched_cmd_steps_still_increments_and_blocks_non_exempt(
 
 
 # ---------------------------------------------------------------------------
-# Wave 26-B Bug #5 tests: worktree_gc
+# Wave 26-B Bug #5 tests: worktree_ops (fail-closed)
 # ---------------------------------------------------------------------------
 
 
@@ -271,8 +271,9 @@ class TestRemoveWorktreeSafe:
         wt = _add_worktree(repo, tmp_path / "wt_clean", "feat-clean")
         assert wt.exists()
 
-        res = remove_worktree_safe(wt, repo_root=repo, dry_run=False, force=True)
+        res = remove_worktree_safe(wt, repo_root=repo, dry_run=False)
         assert res["removed"] is True
+        assert res["ok"] is True
         assert not wt.exists()
 
     def test_dry_run_leaves_worktree_intact(self, tmp_path: Path) -> None:
@@ -282,27 +283,22 @@ class TestRemoveWorktreeSafe:
 
         res = remove_worktree_safe(wt, repo_root=repo, dry_run=True)
         assert res.get("dry_run") is True
+        assert res.get("removed") is False
         assert wt.exists()
 
     def test_repo_root_protection(self, tmp_path: Path) -> None:
         repo = _init_repo(tmp_path)
         res = remove_worktree_safe(repo, repo_root=repo, dry_run=False)
         assert res["removed"] is False
-        assert "repo_root" in str(res.get("error", "")).lower() or "primary" in str(res.get("error", "")).lower()
+        assert res["ok"] is False
+        assert res["reason_code"] == "protected_main"
         assert repo.exists()
 
-    def test_transient_permission_error_retry_backoff(self, tmp_path: Path) -> None:
+    def test_transient_permission_error_retry_backoff_fails_closed(self, tmp_path: Path) -> None:
         repo = _init_repo(tmp_path)
         wt = _add_worktree(repo, tmp_path / "wt_retry", "feat-retry")
 
-        calls = {"rmtree": 0}
-        real_rmtree = __import__("shutil").rmtree
-
-        def flaky_rmtree(path, *args, **kwargs):
-            calls["rmtree"] += 1
-            return real_rmtree(path, *args, **kwargs)
-
-        from scripts.worktree_gc import _run_git as real_run_git
+        from fractalpus.worktree_ops import _run_git as real_run_git
 
         def selective_run_git(cmd, *args, **kwargs):
             if "worktree" in cmd and "remove" in cmd:
@@ -310,37 +306,27 @@ class TestRemoveWorktreeSafe:
             return real_run_git(cmd, *args, **kwargs)
 
         with (
-            patch("scripts.worktree_gc.time.sleep") as mock_sleep,
-            patch("scripts.worktree_gc.shutil.rmtree", side_effect=flaky_rmtree),
-            patch("scripts.worktree_gc._run_git", side_effect=selective_run_git),
+            patch("fractalpus.worktree_ops.time.sleep") as mock_sleep,
+            patch("fractalpus.worktree_ops._run_git", side_effect=selective_run_git),
         ):
             res = remove_worktree_safe(wt, repo_root=repo, dry_run=False, max_retries=3)
 
-        assert res["removed"] is True
-        assert calls["rmtree"] == 1
+        assert res["removed"] is False
+        assert res["ok"] is False
+        assert wt.exists()
         assert mock_sleep.call_count == 2
         delays = [c.args[0] for c in mock_sleep.call_args_list]
         assert delays[1] > delays[0]
-
-    def test_readonly_file_attribute_clearing(self, tmp_path: Path) -> None:
-        repo = _init_repo(tmp_path)
-        wt = _add_worktree(repo, tmp_path / "wt_ro", "feat-ro")
-        ro_file = wt / "readonly.txt"
-        ro_file.write_text("locked\n", encoding="utf-8")
-        os.chmod(ro_file, stat.S_IREAD)
-
-        res = remove_worktree_safe(wt, repo_root=repo, dry_run=False, force=True)
-        assert res["removed"] is True
-        assert not wt.exists()
 
     def test_git_worktree_prune_called(self, tmp_path: Path) -> None:
         repo = _init_repo(tmp_path)
         wt = _add_worktree(repo, tmp_path / "wt_prune", "feat-prune")
 
-        with patch("scripts.worktree_gc.subprocess.run", wraps=subprocess.run) as mock_run:
-            res = remove_worktree_safe(wt, repo_root=repo, dry_run=False, force=True)
+        with patch("fractalpus.worktree_ops.subprocess.run", wraps=subprocess.run) as mock_run:
+            res = remove_worktree_safe(wt, repo_root=repo, dry_run=False, prune=True)
 
         assert res["removed"] is True
+        assert res["pruned"] is True
         prune_calls = [
             c for c in mock_run.call_args_list
             if len(c.args) > 0 and isinstance(c.args[0], (list, tuple)) and "prune" in c.args[0]
@@ -354,9 +340,10 @@ class TestRemoveWorktreeSafe:
         keep = unregistered / "keep.txt"
         keep.write_text("keep\n", encoding="utf-8")
 
-        res = remove_worktree_safe(unregistered, repo_root=repo, dry_run=False, force=True)
+        res = remove_worktree_safe(unregistered, repo_root=repo, dry_run=False)
         assert res["removed"] is False
         assert res.get("ok") is False
+        assert res["reason_code"] == "unregistered_worktree"
         assert unregistered.exists()
         assert keep.exists()
 
@@ -376,47 +363,35 @@ class TestRemoveWorktreeSafe:
                 capture_output=True,
             )
 
-        res = remove_worktree_safe(link_path, repo_root=repo, dry_run=False, force=True)
+        res = remove_worktree_safe(link_path, repo_root=repo, dry_run=False)
         assert res["removed"] is False
         assert res.get("ok") is False
+        assert res["reason_code"] == "symlink_or_reparse"
         assert wt.exists()
         assert keep.exists()
 
-    def test_dirty_worktree_refusal_non_force(self, tmp_path: Path) -> None:
+    def test_dirty_worktree_refusal(self, tmp_path: Path) -> None:
         repo = _init_repo(tmp_path)
         wt = _add_worktree(repo, tmp_path / "wt_dirty_refuse", "feat-dirty-refuse")
         dirty = wt / "dirty.txt"
         dirty.write_text("dirty\n", encoding="utf-8")
 
-        from scripts.worktree_gc import _run_git as real_run_git
-
-        def selective_run_git(cmd, *args, **kwargs):
-            if "worktree" in cmd and "remove" in cmd:
-                return subprocess.CompletedProcess(
-                    ["git"], 1, "", "fatal: contains modified or untracked files"
-                )
-            return real_run_git(cmd, *args, **kwargs)
-
-        with (
-            patch("scripts.worktree_gc.shutil.rmtree") as mock_rmtree,
-            patch("scripts.worktree_gc._run_git", side_effect=selective_run_git),
-        ):
-            res = remove_worktree_safe(wt, repo_root=repo, dry_run=False, force=False)
-
+        res = remove_worktree_safe(wt, repo_root=repo, dry_run=False)
         assert res["removed"] is False
         assert res.get("ok") is False
-        assert mock_rmtree.call_count == 0
+        assert res["reason_code"] == "dirty_tree"
         assert wt.exists()
         assert dirty.exists()
 
-    def test_locked_worktree_refusal_non_force(self, tmp_path: Path) -> None:
+    def test_locked_worktree_refusal(self, tmp_path: Path) -> None:
         repo = _init_repo(tmp_path)
         wt = _add_worktree(repo, tmp_path / "wt_locked_refuse", "feat-locked-refuse")
         _git(repo, "worktree", "lock", "--reason", "in use", str(wt))
 
-        res = remove_worktree_safe(wt, repo_root=repo, dry_run=False, force=False)
+        res = remove_worktree_safe(wt, repo_root=repo, dry_run=False)
         assert res["removed"] is False
         assert res.get("ok") is False
+        assert res["reason_code"] == "worktree_locked"
         assert wt.exists()
 
 
@@ -426,14 +401,14 @@ class TestGcWorktrees:
         wt_root = tmp_path / "worktrees"
         wt_root.mkdir()
 
-        # 1. Merged clean worktree -> should be removed
+        # 1. Merged clean worktree -> should be removed when dry_run=False
         wt_merged = _add_worktree(repo, wt_root / "wt_merged", "feat-merged")
 
-        # 2. Dirty uncommitted worktree -> should be skipped with reason
+        # 2. Dirty uncommitted worktree -> should be skipped with dirty_tree
         wt_dirty = _add_worktree(repo, wt_root / "wt_dirty", "feat-dirty")
         (wt_dirty / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
 
-        # 3. Unmerged commit worktree -> skipped when merged_only=True, removed when merged_only=False
+        # 3. Unmerged commit worktree -> ALWAYS skipped even if merged_only=False (fail-closed)
         wt_unmerged = _add_worktree(repo, wt_root / "wt_unmerged", "feat-unmerged")
         (wt_unmerged / "unmerged.txt").write_text("new commit\n", encoding="utf-8")
         _git(wt_unmerged, "add", "unmerged.txt")
@@ -445,12 +420,15 @@ class TestGcWorktrees:
             worktree_root=wt_root,
             merged_only=True,
             dry_run=True,
+            stale_hours=0,
+            no_cooldown=True,
         )
         assert wt_merged.exists()
         assert wt_dirty.exists()
         assert wt_unmerged.exists()
         assert repo.exists()
-        assert dry_report is not None
+        assert dry_report["removed"] == []
+        assert dry_report["candidate_count"] == 1
 
         # Real run with merged_only=True
         report_merged_only = gc_worktrees(
@@ -458,22 +436,26 @@ class TestGcWorktrees:
             worktree_root=wt_root,
             merged_only=True,
             dry_run=False,
+            stale_hours=0,
+            no_cooldown=True,
         )
         assert not wt_merged.exists()
         assert wt_dirty.exists()
         assert wt_unmerged.exists()
         assert repo.exists()
         skipped = report_merged_only.get("skipped", [])
-        assert any(s.get("reason") for s in skipped)
+        assert any(s.get("reason_code") == "dirty_tree" for s in skipped)
 
-        # Real run with merged_only=False -> removes unmerged clean worktree
+        # Real run with merged_only=False -> STILL skips unmerged clean worktree (fail-closed)
         gc_worktrees(
             repo_root=repo,
             worktree_root=wt_root,
             merged_only=False,
             dry_run=False,
+            stale_hours=0,
+            no_cooldown=True,
         )
-        assert not wt_unmerged.exists()
+        assert wt_unmerged.exists()
         assert wt_dirty.exists()
         assert repo.exists()
 
@@ -487,6 +469,8 @@ class TestGcWorktrees:
             worktree_root=tmp_path / "scoped",
             merged_only=True,
             dry_run=False,
+            stale_hours=0,
+            no_cooldown=True,
         )
         assert not wt_in_scope.exists()
         assert wt_out_scope.exists()
@@ -508,12 +492,14 @@ class TestGcWorktrees:
             worktree_root=wt_root,
             merged_only=True,
             dry_run=False,
+            stale_hours=0,
+            no_cooldown=True,
         )
         assert wt_locked_plain.exists()
         assert wt_locked_reason.exists()
         skipped = report.get("skipped", [])
-        locked_reasons = [s.get("reason", "") for s in skipped if "locked" in str(s.get("reason", "")).lower()]
-        assert len(locked_reasons) >= 2
+        locked_codes = [s.get("reason_code") for s in skipped if s.get("reason_code") == "worktree_locked"]
+        assert len(locked_codes) >= 2
 
 
 class TestCliMain:
@@ -521,12 +507,15 @@ class TestCliMain:
         repo = _init_repo(tmp_path)
         _add_worktree(repo, tmp_path / "wt_cli", "feat-cli")
 
-        exit_code = main(["--repo", str(repo), "--dry-run", "--json"])
+        exit_code = main(["--repo", str(repo), "--dry-run", "--stale-hours", "0", "--json"])
         assert exit_code == 0
 
         captured = capsys.readouterr()
         data = json.loads(captured.out)
-        assert isinstance(data, dict)
+        assert data["schema_version"] == "1.0"
+        assert data["dry_run"] is True
+        assert data["removed"] == []
+        assert data["candidate_count"] == 1
 
     def test_cli_summary_compact_output(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -545,7 +534,13 @@ class TestCliMain:
         _git(wt_unmerged, "commit", "-m", "unmerged work")
 
         exit_code = main(
-            ["--repo", str(repo), "--worktree-root", str(wt_root), "--dry-run", "--summary"]
+            [
+                "--repo", str(repo),
+                "--worktree-root", str(wt_root),
+                "--dry-run",
+                "--stale-hours", "0",
+                "--summary",
+            ]
         )
         assert exit_code == 0
 
@@ -553,25 +548,23 @@ class TestCliMain:
         lines = captured.out.strip().splitlines()
         assert len(lines) == 1
         line = lines[0]
-        assert "[DRY-RUN]" in line
-        assert "clean=1" in line
-        assert "stale=1" in line
-        assert "dirty=1" in line
-        assert "reclaimable=1" in line
-        assert "errors=0" in line
+        assert line == "[DRY-RUN] clean=1 stale=1 dirty=1 reclaimable=1 errors=0"
 
         assert wt_clean.exists()
         assert wt_dirty.exists()
         assert wt_unmerged.exists()
 
-    def test_cli_default_output_unchanged(
+    def test_cli_default_output_honest_dry_run(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         repo = _init_repo(tmp_path)
         _add_worktree(repo, tmp_path / "wt_default", "feat-default")
 
-        exit_code = main(["--repo", str(repo), "--dry-run"])
+        exit_code = main(["--repo", str(repo), "--dry-run", "--stale-hours", "0"])
         assert exit_code == 0
 
         captured = capsys.readouterr()
-        assert captured.out.strip() == "[DRY-RUN] ok=True removed=1 skipped=0 pruned=False errors=0"
+        out = captured.out.strip()
+        assert "[DRY-RUN]" in out
+        assert "removed=0" in out
+        assert "candidates=1" in out

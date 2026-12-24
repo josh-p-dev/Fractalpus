@@ -130,6 +130,11 @@ def _init_fixture_env(
         _write_bytes(runtime_root / rel, content)
         _write_bytes(plugin_dir / rel, content)
 
+    if not (plugin_dir / "hooks").exists():
+        (plugin_dir / "hooks").mkdir(parents=True, exist_ok=True)
+    if not (plugin_dir / "hooks.json").exists():
+        _write_bytes(plugin_dir / "hooks.json", b'{"hooks": {}}\n')
+
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "initial commit")
     commit_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
@@ -504,6 +509,55 @@ def test_stale_plugin_file(tmp_path: Path) -> None:
     assert entry["repo_sha256"] == entry["runtime_sha256"]
 
 
+def test_plugin_root_fallback_resolution_for_wheel_assets(tmp_path: Path) -> None:
+    files = {
+        "fractalpus/__init__.py": b"__version__ = '0.1.0'\n",
+        "hooks.json": b'{"hooks": {"pre": []}}\n',
+        "hooks/fractal_topology_guard.py": b"print('guard')\n",
+    }
+    repo, runtime_root, plugin_dir, _ = _init_fixture_env(tmp_path, files=files)
+    # Move plugin assets inside site-packages/fractalpus/_plugin_root/ to simulate a wheel install.
+    (runtime_root / "hooks.json").unlink()
+    (runtime_root / "hooks/fractal_topology_guard.py").unlink()
+    _write_bytes(runtime_root / "fractalpus/_plugin_root/hooks.json", files["hooks.json"])
+    _write_bytes(
+        runtime_root / "fractalpus/_plugin_root/hooks/fractal_topology_guard.py",
+        files["hooks/fractal_topology_guard.py"],
+    )
+
+    proc, receipt = _run_verifier(
+        repo=repo,
+        runtime_root=runtime_root,
+        plugin_dir=plugin_dir,
+        out_path=tmp_path / "ACTIVATION_RECEIPT.json",
+    )
+
+    assert proc.returncode == 0
+    _assert_receipt_schema(receipt)
+    assert receipt["activated_live"] is True
+    assert all(f["status"] == "matched" for f in receipt["files"])
+
+
+def test_missing_hook_surface_fails_closed(tmp_path: Path) -> None:
+    repo, runtime_root, plugin_dir, _ = _init_fixture_env(tmp_path)
+    (plugin_dir / "hooks.json").unlink()
+
+    proc, receipt = _run_verifier(
+        repo=repo,
+        runtime_root=runtime_root,
+        plugin_dir=plugin_dir,
+        out_path=tmp_path / "ACTIVATION_RECEIPT.json",
+    )
+
+    assert proc.returncode == 1
+    _assert_receipt_schema(receipt)
+    assert receipt["activated_live"] is False
+    assert receipt["hook_surface"]["hooks_json_exists"] is False
+    assert "missing_hook_surface" in receipt["failure_reasons"]
+    assert "stale_plugin_hooks" in receipt["failure_categories"]
+
+
+
 def test_user_config_valid_redacts_secret_sentinel(tmp_path: Path) -> None:
     repo, runtime_root, plugin_dir, _ = _init_fixture_env(tmp_path)
     sentinel = "SENTINEL_SECRET_VALUE_98765"
@@ -778,3 +832,52 @@ def test_crlf_vs_lf_mismatch_not_masked(tmp_path: Path) -> None:
     assert entry["status"] == "stale_plugin"
     assert entry["repo_sha256"] != entry["plugin_sha256"]
     assert entry["repo_sha256"] == entry["runtime_sha256"]
+
+
+def test_plugin_root_fallback_resolution_for_wheel_assets(tmp_path: Path) -> None:
+    files = {
+        "fractalpus/__init__.py": b"__version__ = '0.1.0'\n",
+        "hooks.json": b'{"hooks": {"pre": []}}\n',
+        "hooks/fractal_topology_guard.py": b"print('guard')\n",
+    }
+    repo, runtime_root, plugin_dir, _ = _init_fixture_env(tmp_path, files=files)
+    # Move plugin assets inside site-packages/fractalpus/_plugin_root/ to simulate a wheel install.
+    (runtime_root / "hooks.json").unlink()
+    (runtime_root / "hooks/fractal_topology_guard.py").unlink()
+    _write_bytes(runtime_root / "fractalpus/_plugin_root/hooks.json", files["hooks.json"])
+    _write_bytes(
+        runtime_root / "fractalpus/_plugin_root/hooks/fractal_topology_guard.py",
+        files["hooks/fractal_topology_guard.py"],
+    )
+
+    proc, receipt = _run_verifier(
+        repo=repo,
+        runtime_root=runtime_root,
+        plugin_dir=plugin_dir,
+        out_path=tmp_path / "ACTIVATION_RECEIPT.json",
+    )
+
+    assert proc.returncode == 0
+    _assert_receipt_schema(receipt)
+    assert receipt["activated_live"] is True
+    assert all(f["status"] == "matched" for f in receipt["files"])
+
+
+def test_missing_hook_surface_fails_closed(tmp_path: Path) -> None:
+    repo, runtime_root, plugin_dir, _ = _init_fixture_env(tmp_path)
+    (plugin_dir / "hooks.json").unlink()
+
+    proc, receipt = _run_verifier(
+        repo=repo,
+        runtime_root=runtime_root,
+        plugin_dir=plugin_dir,
+        out_path=tmp_path / "ACTIVATION_RECEIPT.json",
+    )
+
+    assert proc.returncode == 1
+    _assert_receipt_schema(receipt)
+    assert receipt["activated_live"] is False
+    assert receipt["hook_surface"]["hooks_json_exists"] is False
+    assert "missing_hook_surface" in receipt["failure_reasons"]
+    assert "stale_plugin_hooks" in receipt["failure_categories"]
+

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -117,3 +118,37 @@ def test_isolated_mode_help_and_window_summary_json(tmp_path: Path) -> None:
     payload = json.loads(lines[0])
     assert payload["active_count"] == 3
     assert payload["graveyard_count"] == 1
+
+
+def test_summary_consistent_after_concurrent_append_and_compact(
+    tmp_path: Path, capsys
+) -> None:
+    ledger_path = tmp_path / "rolling_ledger.jsonl"
+    ledger = rolling_ledger.RollingLedger(ledger_path=ledger_path, budget_tokens=10_000)
+    errors: list[BaseException] = []
+
+    def _worker(idx: int) -> None:
+        try:
+            for i in range(6):
+                entry_type = "dead_end" if i % 2 == 0 else "receipt"
+                ledger.append(entry_type, f"t{idx}-item{i}", auto_compact=True)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+
+    assert errors == []
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    rc = rolling_ledger.main(
+        ["--ledger", str(ledger_path), "window", "--summary", "--json"]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["active_count"] == 12
+    assert payload["graveyard_count"] == 12
+    assert payload["by_type"]["receipt"] == 12

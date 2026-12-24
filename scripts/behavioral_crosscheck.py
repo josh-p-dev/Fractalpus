@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import inspect
 import json
 import math
 import os
@@ -172,16 +173,53 @@ def _parse_jev_scores(raw: str | dict[str, Any], probe_ids: Sequence[str]) -> di
     return scores
 
 
+_CALLER_SCOPE = "merge_train.crosscheck"
+_DEFAULT_INPUT_USD_PER_MTOK = 0.04
+
+
 def _load_jev_adapter() -> Any | None:
+    """Load `jev_adapter` cleanly whether imported as `behavioral_crosscheck` or `scripts.behavioral_crosscheck`."""
     try:
         from scripts import jev_adapter  # type: ignore[import-not-found]
         return jev_adapter
     except ImportError:
+        pass
+    try:
+        import jev_adapter  # type: ignore[import-not-found,no-redef]
+        return jev_adapter
+    except ImportError:
+        pass
+    return _load_sibling_loader().try_load_sibling_module(
+        "jev_adapter",
+        base_dir=Path(__file__).resolve().parent,
+    )
+
+
+def _is_jev_configured(jev_adapter_mod: Any, repo_root: Path | None = None) -> bool:
+    """Check whether Jev is configured, resolving repo-local config relative to `repo_root` when available."""
+    is_cfg = getattr(jev_adapter_mod, "is_configured", None)
+    if callable(is_cfg):
         try:
-            import jev_adapter  # type: ignore[import-not-found,no-redef]
-            return jev_adapter
-        except ImportError:
-            return None
+            sig = inspect.signature(is_cfg)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if repo_root is not None and (has_var_kw or "local_config_path" in params):
+                local_cfg = Path(repo_root) / ".ops" / "fractalpus.local.json"
+                return bool(is_cfg(local_config_path=local_cfg))
+        except (TypeError, ValueError):
+            pass
+        if is_cfg():
+            return True
+    if repo_root is not None:
+        local_cfg = Path(repo_root) / ".ops" / "fractalpus.local.json"
+        resolve_fn = getattr(jev_adapter_mod, "resolve_api_key", None)
+        if local_cfg.is_file() and callable(resolve_fn):
+            try:
+                key, _source = resolve_fn(local_config_path=local_cfg)
+                return key is not None
+            except (TypeError, ValueError, OSError):
+                return False
+    return False
 
 
 def _build_jev_transport(
@@ -215,19 +253,45 @@ def _build_jev_transport(
             }
             for p in probes
         ]
-        return jev_adapter_mod.ask_pack(state, questions, timeout_s=timeout_s)
+        call_kwargs: dict[str, Any] = {"timeout_s": timeout_s}
+        try:
+            sig = inspect.signature(jev_adapter_mod.ask_pack)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if has_var_kw or "caller_scope" in params:
+                call_kwargs["caller_scope"] = _CALLER_SCOPE
+        except (TypeError, ValueError):
+            call_kwargs["caller_scope"] = _CALLER_SCOPE
+        return jev_adapter_mod.ask_pack(state, questions, **call_kwargs)
 
     return _transport
 
 
 def _extract_estimated_cost_usd(raw_decision: Any) -> float | None:
     answer = getattr(raw_decision, "answer", None)
+    usage: dict[str, Any] | None = None
     if isinstance(answer, dict):
-        usage = answer.get("usage")
-        if isinstance(usage, dict):
-            val = usage.get("estimated_usd_cost")
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
-                return float(val)
+        raw_usage = answer.get("usage")
+        if isinstance(raw_usage, dict):
+            usage = raw_usage
+            for key in ("estimated_usd_cost", "usd_cost", "cost_usd"):
+                val = usage.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                    return float(val)
+    input_tokens = getattr(raw_decision, "input_tokens", None)
+    if input_tokens is None and usage is not None:
+        for key in ("input_tokens", "prompt_tokens"):
+            candidate = usage.get(key)
+            if candidate is not None:
+                input_tokens = candidate
+                break
+    if (
+        isinstance(input_tokens, (int, float))
+        and not isinstance(input_tokens, bool)
+        and math.isfinite(input_tokens)
+        and input_tokens >= 0
+    ):
+        return round((float(input_tokens) / 1_000_000.0) * _DEFAULT_INPUT_USD_PER_MTOK, 8)
     return None
 
 
@@ -266,6 +330,9 @@ def _order_probes(
         parsed = _parse_jev_scores(raw, probe_ids)
         mode: RankingSource = "jev_file"
         fallback_reason: str | None = None
+    elif jev_rank and len(probes) <= 1:
+        reason = fallback_reason_hint or ("single_probe_skipped" if len(probes) == 1 else "no_probes")
+        return list(probes), {pid: None for pid in probe_ids}, "fixture", reason, meta
     elif jev_rank and transport is not None:
         t0 = time.monotonic()
         try:
@@ -648,6 +715,7 @@ def run_crosscheck(
     require_live_ranking: bool = False,
     ledger_path: Path | None = None,
     timeout_s: int = 120,
+    fast_fail: bool = False,
 ) -> dict[str, Any]:
     repo = Path(repo_root) if repo_root is not None else Path.cwd()
     effective_ledger = (
@@ -683,11 +751,13 @@ def run_crosscheck(
 
     effective_transport = transport
     fallback_reason_hint: str | None = None
-    if jev_rank and jev_answers_path is None and effective_transport is None:
+    if jev_rank and jev_answers_path is None and len(probes) <= 1:
+        fallback_reason_hint = "single_probe_skipped" if len(probes) == 1 else "no_probes"
+    elif jev_rank and jev_answers_path is None and effective_transport is None:
         jev_adapter_mod = _load_jev_adapter()
         if jev_adapter_mod is None:
             fallback_reason_hint = "transport_unavailable"
-        elif not jev_adapter_mod.is_configured():
+        elif not _is_jev_configured(jev_adapter_mod, repo):
             fallback_reason_hint = "jev_api_key_missing"
         else:
             effective_transport = _build_jev_transport(
@@ -895,6 +965,9 @@ def run_crosscheck(
                     }
                 )
 
+                if fast_fail and interaction_only:
+                    break
+
             if saw_env_error:
                 verdict = "inconclusive_env_error"
                 inconclusive_reason = (
@@ -1084,6 +1157,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional override path for routing_ledger.jsonl receipts",
     )
     parser.add_argument("--advisory", action="store_true", help="Return exit 0 on completed runs")
+    parser.add_argument(
+        "--fast-fail",
+        action="store_true",
+        help="Stop executing remaining probes after the first confirmed interaction",
+    )
     parser.add_argument("--json", action="store_true", help="Print structured JSON verdict")
     parser.add_argument(
         "--summary",
@@ -1124,6 +1202,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_live_ranking=args.require_live_ranking,
             ledger_path=args.ledger_path,
             timeout_s=args.timeout_s,
+            fast_fail=args.fast_fail,
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)

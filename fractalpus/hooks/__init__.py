@@ -13,7 +13,7 @@ def get_hook_path(name: str) -> Path:
     if not name or "/" in name or "\\" in name or name in (".", "..") or Path(name).name != name:
         raise ValueError(f"Invalid hook name: {name!r}")
     filename = name if name.endswith(".py") else f"{name}.py"
-    if filename.startswith("."):
+    if filename.startswith((".", "_")):
         raise ValueError(f"Invalid hook name: {name!r}")
     return get_hooks_dir() / filename
 

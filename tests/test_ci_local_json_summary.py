@@ -5,7 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from fractalpus.ci_local import RECEIPT_SCHEMA_VERSION, build_json_summary, main
+from fractalpus.ci_local import (
+    RECEIPT_SCHEMA_VERSION,
+    build_json_summary,
+    main,
+    run_fast_gate,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -28,8 +33,8 @@ def test_build_json_summary_passing_receipt() -> None:
         "status": "pass",
         "total_duration_seconds": 1.235,
         "stages": [
-            {"name": "lint", "passed": True, "returncode": 0, "duration_seconds": 0.123},
-            {"name": "pytest", "passed": True, "returncode": 0, "duration_seconds": 1.111},
+            {"name": "lint", "passed": True, "exit_code": 0, "duration_seconds": 0.123},
+            {"name": "pytest", "passed": True, "exit_code": 0, "duration_seconds": 1.111},
         ],
     }
 
@@ -53,9 +58,20 @@ def test_build_json_summary_failing_receipt() -> None:
     assert summary["stages"][1] == {
         "name": "pytest",
         "passed": False,
-        "returncode": 1,
+        "exit_code": 1,
         "duration_seconds": 2.0,
     }
+
+
+def test_build_json_summary_from_real_dry_run_receipt() -> None:
+    receipt = run_fast_gate(repo_root=REPO_ROOT, base_ref="HEAD", dry_run=True)
+    summary = build_json_summary(receipt)
+    assert summary["passed"] is True
+    assert summary["status"] == "pass"
+    assert len(summary["stages"]) > 0
+    for stage in summary["stages"]:
+        assert stage["passed"] is True
+        assert stage["exit_code"] == 0
 
 
 def test_build_json_summary_changed_payload_without_steps() -> None:

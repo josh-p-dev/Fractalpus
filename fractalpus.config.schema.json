@@ -31,6 +31,11 @@
           "enum": ["low", "medium", "high", "xhigh", "max"],
           "default": "high"
         },
+        "peer_sniper_enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Explicit toggle for external cross-harness peer_sniper audits."
+        },
         "allowed_l0_models": {
           "type": "array",
           "items": { "type": "string" }

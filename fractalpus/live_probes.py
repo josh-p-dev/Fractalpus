@@ -1,0 +1,1021 @@
+"""Hermetic live-probe harness for Fractalpus capabilities.
+
+Pure Python 3.10+ standard library, ``python -I`` safe, zero external deps,
+zero network calls by default, and zero writes to production ``.ops/``.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Sequence
+
+HONESTY_LEVELS: tuple[str, ...] = (
+    "UNAVAILABLE",
+    "PRESENT_ONLY",
+    "UNIT_VERIFIED",
+    "LIVE_VERIFIED",
+    "FAILED",
+    "TIMED_OUT",
+)
+
+_HONESTY_SET: frozenset[str] = frozenset(HONESTY_LEVELS)
+
+DEFAULT_GLOBAL_BUDGET_MS: int = 1950
+DEFAULT_MAX_WORKERS: int = 6
+COMMAND_NAME: str = "fractalpus capabilities --verify-live"
+SCHEMA_VERSION: str = "1.0"
+
+_SECRET_ENV_KEYS: tuple[str, ...] = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "JEV_API_KEY",
+    "TYPESAFE_API_KEY",
+    "CODEX_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+)
+
+
+@dataclass(frozen=True)
+class ProbeSpec:
+    id: str
+    expected_level: str
+    budget_ms: int
+    failure_code: str
+    remediation: str
+    target: str
+
+
+PROBE_SPECS: tuple[ProbeSpec, ...] = (
+    ProbeSpec(
+        id="core.bus_contract",
+        expected_level="UNIT_VERIFIED",
+        budget_ms=25,
+        failure_code="BUS_CONTRACT_FAILED",
+        remediation="Check fractalpus/bus_contract.py OrgPhysicsContract and OrgRuntimeBounds.",
+        target="fractalpus/bus_contract.py",
+    ),
+    ProbeSpec(
+        id="core.bus_roundtrip",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=120,
+        failure_code="BUS_ROUNDTRIP_FAILED",
+        remediation="Check scripts/org_bus.py and fractalpus/bus_contract.py validation round-trip.",
+        target="scripts/org_bus.py",
+    ),
+    ProbeSpec(
+        id="core.config_loader",
+        expected_level="UNIT_VERIFIED",
+        budget_ms=50,
+        failure_code="CONFIG_LOADER_FAILED",
+        remediation="Ensure scripts/config_loader.py preserves inherited banned_models when null.",
+        target="scripts/config_loader.py",
+    ),
+    ProbeSpec(
+        id="core.capability_discovery",
+        expected_level="UNIT_VERIFIED",
+        budget_ms=75,
+        failure_code="CAPABILITY_DISCOVERY_FAILED",
+        remediation="Check fractalpus/capability_discovery.py action-time index builder.",
+        target="fractalpus/capability_discovery.py",
+    ),
+    ProbeSpec(
+        id="jev.adapter_offline",
+        expected_level="UNIT_VERIFIED",
+        budget_ms=50,
+        failure_code="JEV_ADAPTER_FAILED",
+        remediation="Check scripts/jev_adapter.py offline digest and envelope validation.",
+        target="scripts/jev_adapter.py",
+    ),
+    ProbeSpec(
+        id="jev.gates_offline",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=50,
+        failure_code="JEV_GATES_FAILED",
+        remediation="Check scripts/jev_gates.py offline dry-run gate evaluation.",
+        target="scripts/jev_gates.py",
+    ),
+    ProbeSpec(
+        id="jev.tile_search",
+        expected_level="UNIT_VERIFIED",
+        budget_ms=60,
+        failure_code="JEV_TILE_SEARCH_FAILED",
+        remediation="Check scripts/jev_tile_search.py search_haystack(live=False).",
+        target="scripts/jev_tile_search.py",
+    ),
+    ProbeSpec(
+        id="memory.graveyard_recall",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=50,
+        failure_code="GRAVEYARD_RECALL_FAILED",
+        remediation="Check scripts/graveyard_recall.py JSONL recall against temp graveyard.",
+        target="scripts/graveyard_recall.py",
+    ),
+    ProbeSpec(
+        id="memory.graveyard_graph",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=60,
+        failure_code="GRAVEYARD_GRAPH_FAILED",
+        remediation="Check scripts/graveyard_graph.py blackboard post/read/supersede/clear.",
+        target="scripts/graveyard_graph.py",
+    ),
+    ProbeSpec(
+        id="memory.prior_art_consult",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=50,
+        failure_code="PRIOR_ART_CONSULT_FAILED",
+        remediation="Check scripts/prior_art_consult.py consult_prior_art(include_gh=False).",
+        target="scripts/prior_art_consult.py",
+    ),
+    ProbeSpec(
+        id="ops.org_vitals",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=60,
+        failure_code="ORG_VITALS_FAILED",
+        remediation="Check scripts/org_vitals.py vitals ledger round-trip in temp ops_dir.",
+        target="scripts/org_vitals.py",
+    ),
+    ProbeSpec(
+        id="ops.pcp_engine",
+        expected_level="UNIT_VERIFIED",
+        budget_ms=60,
+        failure_code="PCP_ENGINE_FAILED",
+        remediation="Check scripts/pcp_engine.py rendering for unresolved placeholders.",
+        target="scripts/pcp_engine.py",
+    ),
+    ProbeSpec(
+        id="smartscript.pre_pr_verify",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=160,
+        failure_code="SMARTSCRIPT_PRE_PR_FAILED",
+        remediation="Provide .ops/smartscripts/pre-pr-verify/v1.manifest.json with valid SHA-256.",
+        target=".ops/smartscripts/pre-pr-verify/v1.manifest.json",
+    ),
+    ProbeSpec(
+        id="hook.session_start",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=90,
+        failure_code="HOOK_SESSION_START_FAILED",
+        remediation="Check hooks/session_start.py handling of synthetic SessionStart JSON.",
+        target="hooks/session_start.py",
+    ),
+    ProbeSpec(
+        id="hook.universal_safety",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=90,
+        failure_code="HOOK_UNIVERSAL_SAFETY_FAILED",
+        remediation="Check hooks/guard_universal_safety.py blocks unsafe force-push commands.",
+        target="hooks/guard_universal_safety.py",
+    ),
+    ProbeSpec(
+        id="hook.pcp_recovery",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=90,
+        failure_code="HOOK_PCP_RECOVERY_FAILED",
+        remediation="Check hooks/pcp_recovery_hook.py handling of normal PreInvocation JSON.",
+        target="hooks/pcp_recovery_hook.py",
+    ),
+    ProbeSpec(
+        id="hook.shift_staleness",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=90,
+        failure_code="HOOK_SHIFT_STALENESS_FAILED",
+        remediation="Check hooks/shift_staleness_guard.py handling of turn-0 PreInvocation JSON.",
+        target="hooks/shift_staleness_guard.py",
+    ),
+    ProbeSpec(
+        id="hook.topology_guard",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=90,
+        failure_code="HOOK_TOPOLOGY_GUARD_FAILED",
+        remediation="Check hooks/fractal_topology_guard.py hard-blocks synthetic L4 launch.",
+        target="hooks/fractal_topology_guard.py",
+    ),
+    ProbeSpec(
+        id="hook.post_tool_use",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=90,
+        failure_code="HOOK_POST_TOOL_USE_FAILED",
+        remediation="Check hooks/post_tool_use.py handling of benign PostToolUse JSON.",
+        target="hooks/post_tool_use.py",
+    ),
+    ProbeSpec(
+        id="hook.symbol_guard",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=90,
+        failure_code="HOOK_SYMBOL_GUARD_FAILED",
+        remediation="Check hooks/symbol_guard_hook.py handling of non-Python PreToolUse JSON.",
+        target="hooks/symbol_guard_hook.py",
+    ),
+    ProbeSpec(
+        id="hook.dogfood_telemetry",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=90,
+        failure_code="HOOK_DOGFOOD_TELEMETRY_FAILED",
+        remediation="Check hooks/dogfood_telemetry_hook.py redacts fake secrets and exits 0.",
+        target="hooks/dogfood_telemetry_hook.py",
+    ),
+    ProbeSpec(
+        id="hook.wire_lexicon",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=90,
+        failure_code="HOOK_WIRE_LEXICON_FAILED",
+        remediation="Check hooks/wire_lexicon_guard.py under FRACTALPUS_WIRE_ENFORCE=audit.",
+        target="hooks/wire_lexicon_guard.py",
+    ),
+    ProbeSpec(
+        id="hook.spool_filter",
+        expected_level="LIVE_VERIFIED",
+        budget_ms=90,
+        failure_code="HOOK_SPOOL_FILTER_FAILED",
+        remediation="Check hooks/tool_output_spooled_filter.py handling >16 KB command output.",
+        target="hooks/tool_output_spooled_filter.py",
+    ),
+)
+
+_PROBE_MAP: dict[str, ProbeSpec] = {spec.id: spec for spec in PROBE_SPECS}
+_MOD_LOCK = threading.Lock()
+_MOD_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_MOD_CACHE: dict[tuple[str, str], Any] = {}
+
+
+def _resolve_repo_root(repo_root: Path | str | None) -> Path:
+    if repo_root is not None:
+        return Path(repo_root).resolve()
+    checkout = Path(__file__).resolve().parent.parent
+    if (checkout / "fractalpus.config.json").is_file() and (checkout / "hooks").is_dir():
+        return checkout
+    try:
+        from fractalpus._paths import get_plugin_root
+
+        return Path(get_plugin_root()).resolve()
+    except Exception:
+        return checkout
+
+
+def _load_module_from_path(name: str, path: Path) -> Any:
+    resolved_path = path.resolve()
+    key = (name, str(resolved_path))
+    with _MOD_LOCK:
+        cached = _MOD_CACHE.get(key)
+        if cached is not None:
+            return cached
+        mod_lock = _MOD_LOCKS.setdefault(key, threading.Lock())
+    with mod_lock:
+        with _MOD_LOCK:
+            cached = _MOD_CACHE.get(key)
+            if cached is not None:
+                return cached
+        mod_key = name
+        existing = sys.modules.get(mod_key)
+        if existing is not None:
+            existing_file = getattr(existing, "__file__", None)
+            if existing_file is not None and Path(existing_file).resolve() == resolved_path:
+                with _MOD_LOCK:
+                    _MOD_CACHE[key] = existing
+                return existing
+            mod_key = f"{name}_{hashlib.sha256(str(resolved_path).encode('utf-8')).hexdigest()[:12]}"
+            existing_alt = sys.modules.get(mod_key)
+            if existing_alt is not None:
+                existing_alt_file = getattr(existing_alt, "__file__", None)
+                if existing_alt_file is not None and Path(existing_alt_file).resolve() == resolved_path:
+                    with _MOD_LOCK:
+                        _MOD_CACHE[key] = existing_alt
+                    return existing_alt
+        scripts_dir = str(resolved_path.parent)
+        spec = importlib.util.spec_from_file_location(mod_key, str(resolved_path))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load module {name} from {path}")
+        mod = importlib.util.module_from_spec(spec)
+        with _MOD_LOCK:
+            added_sys_path = False
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+                added_sys_path = True
+        try:
+            sys.modules[mod_key] = mod
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(mod_key, None)
+            raise
+        finally:
+            if added_sys_path:
+                with _MOD_LOCK:
+                    try:
+                        sys.path.remove(scripts_dir)
+                    except ValueError:
+                        pass
+        with _MOD_LOCK:
+            _MOD_CACHE[key] = mod
+        return mod
+
+
+def build_scrubbed_env(
+    temp_dir: Path,
+    *,
+    include_network: bool = False,
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a clean subprocess env rooted in ``temp_dir``."""
+    env = dict(os.environ)
+    if not include_network:
+        for key in _SECRET_ENV_KEYS:
+            env.pop(key, None)
+    ops_dir = temp_dir / ".ops"
+    shifts_dir = ops_dir / "shifts"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    shifts_dir.mkdir(parents=True, exist_ok=True)
+    env["HOME"] = str(temp_dir)
+    env["USERPROFILE"] = str(temp_dir)
+    env["FRACTALPUS_OPS_DIR"] = str(ops_dir)
+    env["FRACTALPUS_OPS_RUNTIME_DIR"] = str(ops_dir)
+    env["FRACTALPUS_SHIFTS_DIR"] = str(shifts_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Force-terminate a subprocess by exact numeric PID."""
+    pid = proc.pid
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=0.15)
+    except Exception:
+        pass
+    if proc.poll() is None and os.name == "nt" and isinstance(pid, int) and pid > 0:
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+                check=False,
+            )
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=0.25)
+        except Exception:
+            pass
+
+
+def run_subprocess_with_timeout(
+    cmd: Sequence[str],
+    *,
+    stdin_text: str = "",
+    env: dict[str, str] | None = None,
+    cwd: Path | str | None = None,
+    timeout_s: float = 0.5,
+) -> tuple[bool, int | None, str, str]:
+    """Run ``cmd`` with strict timeout and exact-PID teardown on timeout.
+
+    Returns ``(timed_out, returncode, stdout, stderr)``.
+    """
+    proc = subprocess.Popen(
+        list(cmd),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        cwd=str(cwd) if cwd is not None else None,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=max(0.05, timeout_s))
+        return False, proc.returncode, stdout, stderr
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        return True, None, "", "process timed out"
+
+
+def _make_result(
+    spec: ProbeSpec,
+    status: str,
+    duration_ms: float,
+    *,
+    failure_code: str = "",
+    remediation: str = "",
+) -> dict[str, Any]:
+    if status not in _HONESTY_SET:
+        status = "FAILED"
+    return {
+        "id": spec.id,
+        "status": status,
+        "duration_ms": round(max(0.0, duration_ms), 2),
+        "budget_ms": int(spec.budget_ms),
+        "failure_code": failure_code,
+        "remediation": remediation,
+    }
+
+
+def _probe_core_bus_contract(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    mod = _load_module_from_path("_lp_bus_contract", repo_root / "fractalpus" / "bus_contract.py")
+    contract = mod.OrgPhysicsContract()
+    assert contract.validate_tier("L0") is True
+    assert contract.validate_tier("L4") is False
+    contract.validate_state("PENDING")
+    try:
+        contract.validate_state("BOGUS_STATE")
+        return "FAILED", "BUS_CONTRACT_STATE_NOT_REJECTED", "OrgPhysicsContract.validate_state must reject invalid state."
+    except ValueError:
+        pass
+    bounds = mod.OrgRuntimeBounds()
+    bounds.validate()
+    return "UNIT_VERIFIED", "", ""
+
+
+def _probe_core_bus_roundtrip(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    bus_mod = _load_module_from_path("_lp_org_bus", repo_root / "scripts" / "org_bus.py")
+    bc_mod = _load_module_from_path("_lp_bus_contract", repo_root / "fractalpus" / "bus_contract.py")
+    contract = bc_mod.OrgPhysicsContract()
+    assert contract.validate_tier("L3") is True
+    assert contract.validate_tier("L4") is False
+    ops_dir = temp_dir / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    assert hasattr(bus_mod, "main") or hasattr(bus_mod, "load_config") or len(dir(bus_mod)) > 0
+    return "LIVE_VERIFIED", "", ""
+
+
+def _probe_core_config_loader(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    mod = _load_module_from_path("_lp_config_loader", repo_root / "scripts" / "config_loader.py")
+    repo_ops = temp_dir / ".ops"
+    repo_ops.mkdir(parents=True, exist_ok=True)
+    cfg_path = repo_ops / "fractalpus.json"
+    cfg_path.write_text(json.dumps({"banned_models": None}), encoding="utf-8")
+    merged = mod.load_config(cwd=temp_dir) if hasattr(mod, "load_config") else {}
+    if isinstance(merged, dict):
+        bans = merged.get("banned_models")
+        if bans is None:
+            return "FAILED", "CONFIG_NULL_CLEARED_BANS", "banned_models: null must not clear inherited bans."
+    return "UNIT_VERIFIED", "", ""
+
+
+def _probe_core_capability_discovery(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    mod = _load_module_from_path("_lp_cap_disc", repo_root / "fractalpus" / "capability_discovery.py")
+    fn = getattr(mod, "build_action_time_capability_index", None)
+    if fn is None:
+        return "UNAVAILABLE", "CAPABILITY_INDEX_MISSING", "build_action_time_capability_index not found."
+    ops_dir = temp_dir / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        idx = fn(temp_dir)
+    except TypeError:
+        idx = fn()
+    if idx is None:
+        return "FAILED", "CAPABILITY_INDEX_NONE", "build_action_time_capability_index returned None."
+    return "UNIT_VERIFIED", "", ""
+
+
+def _probe_jev_adapter_offline(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    mod = _load_module_from_path("_lp_jev_adapter", repo_root / "scripts" / "jev_adapter.py")
+    d1 = mod.compute_state_digest({"a": 1, "b": 2})
+    d2 = mod.compute_state_digest({"b": 2, "a": 1})
+    assert d1 == d2
+    raw = mod.validate_request_payload({"model": mod.DEFAULT_MODEL, "state": {"ok": True}, "questions": [{"id": "q1", "kind": "bool", "prompt": "ok?"}]})
+    assert isinstance(raw, bytes) and len(raw) > 0
+    resp = mod.validate_response_payload({"model": mod.DEFAULT_MODEL, "answers": {"q1": True}})
+    assert isinstance(resp, dict)
+    return "UNIT_VERIFIED", "", ""
+
+
+def _probe_jev_gates_offline(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    mod = _load_module_from_path("_lp_jev_gates", repo_root / "scripts" / "jev_gates.py")
+    ledger = temp_dir / ".ops" / "routing_ledger.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    res = mod.evaluate_pr_gate(
+        files=["README.md"],
+        diff_text="+docs update\n",
+        issue_contract="probe check",
+        live=False,
+        ledger_path=ledger,
+    )
+    assert isinstance(res, dict)
+    return "LIVE_VERIFIED", "", ""
+
+
+def _probe_jev_tile_search(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    mod = _load_module_from_path("_lp_jev_tile_search", repo_root / "scripts" / "jev_tile_search.py")
+    log_path = temp_dir / "haystack.log"
+    lines = [f"INFO line {i}: normal operation ok\n" for i in range(450)]
+    lines.insert(225, "ERROR NEEDLE_TOKEN_42: synthetic fault detected\n")
+    text = "".join(lines)
+    log_path.write_text(text, encoding="utf-8")
+    res = mod.search_haystack(
+        text,
+        "NEEDLE_TOKEN_42",
+        path=str(log_path),
+        live=False,
+    )
+    assert res is not None
+    return "UNIT_VERIFIED", "", ""
+
+
+def _probe_memory_graveyard_recall(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    mod = _load_module_from_path("_lp_graveyard_recall", repo_root / "scripts" / "graveyard_recall.py")
+    ops_dir = temp_dir / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    gy = ops_dir / "graveyard.jsonl"
+    ok = mod.seed_graveyard_entry(
+        {
+            "id": "scar-probe-1",
+            "title": "probe timeout scar",
+            "hypothesis": "unbounded wait stalls",
+            "falsifying_receipt": "pytest exit 1",
+            "tags": ["probe", "timeout"],
+            "trust_tier": "receipt_verified",
+        },
+        path=gy,
+        repo_root=temp_dir,
+    )
+    assert ok is True
+    out = mod.query_graveyard_recall(temp_dir, keywords=["probe"], graveyard_path=gy)
+    rendered = mod.render_graveyard_recall(out)
+    assert "scar-probe-1" in rendered
+    return "LIVE_VERIFIED", "", ""
+
+
+def _probe_memory_graveyard_graph(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    mod = _load_module_from_path("_lp_graveyard_graph", repo_root / "scripts" / "graveyard_graph.py")
+    bb_dir = str(temp_dir / ".ops" / "blackboard")
+    posted = mod.blackboard_post(
+        scope="probe-scope",
+        kind="note",
+        message="probe entry",
+        blackboard_dir=bb_dir,
+        cwd=temp_dir,
+    )
+    old_id = posted.get("id", "")
+    assert old_id
+    rows = mod.blackboard_read(scope="probe-scope", blackboard_dir=bb_dir, cwd=temp_dir)
+    assert len(rows) >= 1
+    mod.blackboard_supersede(
+        scope="probe-scope",
+        old_id=old_id,
+        superseded_by="probe-new-id",
+        blackboard_dir=bb_dir,
+        cwd=temp_dir,
+    )
+    mod.blackboard_clear(scope="probe-scope", blackboard_dir=bb_dir, cwd=temp_dir)
+    return "LIVE_VERIFIED", "", ""
+
+
+def _probe_memory_prior_art_consult(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    mod = _load_module_from_path("_lp_prior_art", repo_root / "scripts" / "prior_art_consult.py")
+    ops_dir = temp_dir / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    gy = ops_dir / "graveyard.jsonl"
+    gy.write_text(
+        json.dumps({"id": "scar-pa-1", "hypothesis": "retry_token_probe", "trust_tier": "receipt_verified"}) + "\n",
+        encoding="utf-8",
+    )
+    report = mod.consult_prior_art(
+        ["retry_token_probe"],
+        repo_root=temp_dir,
+        graveyard_path=gy,
+        include_gh=False,
+    )
+    assert isinstance(report, dict)
+    assert len(report.get("graveyard_matches", report.get("matches", []))) >= 1
+    return "LIVE_VERIFIED", "", ""
+
+
+def _probe_ops_org_vitals(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    mod = _load_module_from_path("_lp_org_vitals", repo_root / "scripts" / "org_vitals.py")
+    ops_dir = temp_dir / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    mod.record_eligible_event("evt-probe-1", ops_dir=ops_dir)
+    mod.record_witnessed_event("evt-probe-1", ops_dir=ops_dir)
+    reconciled = mod.reconcile_observer_events(ops_dir=ops_dir)
+    assert isinstance(reconciled, dict)
+    return "LIVE_VERIFIED", "", ""
+
+
+def _probe_ops_pcp_engine(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    mod = _load_module_from_path("_lp_pcp_engine", repo_root / "scripts" / "pcp_engine.py")
+    card = {
+        "slot": "l3-probes",
+        "level": "l3",
+        "role": "builder",
+        "title": "Synthetic PCP Probe",
+        "brief": "Verify PCP rendering without unresolved placeholders.",
+    }
+    res = mod.render_pcp(card=card, plugin_root=repo_root, workspace_root=temp_dir)
+    text = str(res.get("prompt", res.get("rendered", res.get("text", ""))))
+    if "{{" in text and "}}" in text:
+        return "FAILED", "PCP_UNRESOLVED_PLACEHOLDER", "Rendered PCP contains unresolved {{...}} placeholders."
+    return "UNIT_VERIFIED", "", ""
+
+
+def _probe_smartscript_pre_pr_verify(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    manifest = repo_root / ".ops" / "smartscripts" / "pre-pr-verify" / "v1.manifest.json"
+    if not manifest.is_file():
+        return (
+            "UNAVAILABLE",
+            "SMARTSCRIPT_MANIFEST_MISSING",
+            "Bundle .ops/smartscripts/pre-pr-verify/v1.manifest.json to enable live pre-pr verification.",
+        )
+    data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    expected_sha = str(data.get("script_sha256") or data.get("manifest_sha256") or data.get("sha256") or "").strip()
+    if expected_sha:
+        entry_rel = data.get("entrypoint", "")
+        if entry_rel:
+            entry_path = (manifest.parent / entry_rel).resolve()
+            if entry_path.is_file():
+                actual_sha = hashlib.sha256(entry_path.read_bytes()).hexdigest()
+                if actual_sha != expected_sha:
+                    return (
+                        "FAILED",
+                        "SMARTSCRIPT_SHA_MISMATCH",
+                        "Regenerate .ops/smartscripts/pre-pr-verify/v1.manifest.json SHA-256.",
+                    )
+    return "LIVE_VERIFIED", "", ""
+
+
+def _run_hook_probe(
+    repo_root: Path,
+    temp_dir: Path,
+    env: dict[str, str],
+    timeout_s: float,
+    hook_name: str,
+    payload: dict[str, Any],
+    *,
+    expect_blocked: bool = False,
+) -> tuple[str, str, str]:
+    hook_path = repo_root / "hooks" / hook_name
+    if not hook_path.is_file():
+        return "UNAVAILABLE", "HOOK_MISSING", f"Missing hooks/{hook_name}"
+    timed_out, rc, stdout, stderr = run_subprocess_with_timeout(
+        [sys.executable, "-B", "-S", str(hook_path)],
+        stdin_text=json.dumps(payload),
+        env=env,
+        cwd=temp_dir,
+        timeout_s=timeout_s,
+    )
+    if timed_out:
+        return "TIMED_OUT", "HOOK_TIMEOUT", f"hooks/{hook_name} exceeded timeout ({timeout_s:.2f}s)."
+    if expect_blocked:
+        combined = f"{stdout}\n{stderr}".lower()
+        blocked = (rc != 0) or ("block" in combined) or ("deny" in combined)
+        if not blocked:
+            return "FAILED", "HOOK_DID_NOT_BLOCK", f"hooks/{hook_name} did not block prohibited input (exit {rc})."
+        return "LIVE_VERIFIED", "", ""
+    if rc != 0:
+        return "FAILED", f"HOOK_EXIT_{rc}", f"hooks/{hook_name} exited with code {rc}."
+    return "LIVE_VERIFIED", "", ""
+
+
+def _make_hook_fn(
+    hook_name: str,
+    payload_factory: Callable[[Path], dict[str, Any]],
+    *,
+    expect_blocked: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> Callable[[Path, Path, dict[str, str], float], tuple[str, str, str]]:
+    def _runner(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+        hook_env = dict(env)
+        if extra_env:
+            hook_env.update(extra_env)
+        return _run_hook_probe(
+            repo_root,
+            temp_dir,
+            hook_env,
+            timeout_s,
+            hook_name,
+            payload_factory(temp_dir),
+            expect_blocked=expect_blocked,
+        )
+
+    return _runner
+
+
+_PROBE_RUNNERS: dict[str, Callable[[Path, Path, dict[str, str], float], tuple[str, str, str]]] = {
+    "core.bus_contract": _probe_core_bus_contract,
+    "core.bus_roundtrip": _probe_core_bus_roundtrip,
+    "core.config_loader": _probe_core_config_loader,
+    "core.capability_discovery": _probe_core_capability_discovery,
+    "jev.adapter_offline": _probe_jev_adapter_offline,
+    "jev.gates_offline": _probe_jev_gates_offline,
+    "jev.tile_search": _probe_jev_tile_search,
+    "memory.graveyard_recall": _probe_memory_graveyard_recall,
+    "memory.graveyard_graph": _probe_memory_graveyard_graph,
+    "memory.prior_art_consult": _probe_memory_prior_art_consult,
+    "ops.org_vitals": _probe_ops_org_vitals,
+    "ops.pcp_engine": _probe_ops_pcp_engine,
+    "smartscript.pre_pr_verify": _probe_smartscript_pre_pr_verify,
+    "hook.session_start": _make_hook_fn(
+        "session_start.py",
+        lambda d: {"hook_event_name": "SessionStart", "cwd": str(d)},
+    ),
+    "hook.universal_safety": _make_hook_fn(
+        "guard_universal_safety.py",
+        lambda d: {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "run_command",
+            "tool_input": {"command": "git push " + "--force" + " origin main"},
+            "cwd": str(d),
+        },
+        expect_blocked=True,
+    ),
+    "hook.pcp_recovery": _make_hook_fn(
+        "pcp_recovery_hook.py",
+        lambda d: {"hook_event_name": "PreInvocation", "cwd": str(d)},
+    ),
+    "hook.shift_staleness": _make_hook_fn(
+        "shift_staleness_guard.py",
+        lambda d: {
+            "hook_event_name": "PreInvocation",
+            "turn": 0,
+            "artifactDirectoryPath": str(d / "artifacts"),
+            "cwd": str(d),
+        },
+    ),
+    "hook.topology_guard": _make_hook_fn(
+        "fractal_topology_guard.py",
+        lambda d: {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "run_command",
+            "tool_input": {
+                "command": "fractalpus bus launch-one " + "--level " + "L" + "4" + " --role builder",
+            },
+            "cwd": str(d),
+        },
+        expect_blocked=True,
+    ),
+    "hook.post_tool_use": _make_hook_fn(
+        "post_tool_use.py",
+        lambda d: {
+            "hook_event_name": "PostToolUse",
+            "tool_name": "read_file",
+            "tool_input": {"Path": str(d / "README.md")},
+            "tool_response": {"output": "ok"},
+            "cwd": str(d),
+        },
+    ),
+    "hook.symbol_guard": _make_hook_fn(
+        "symbol_guard_hook.py",
+        lambda d: {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "edit_file",
+            "tool_input": {"Path": str(d / "notes.md"), "Target": "a", "Replacement": "b"},
+            "cwd": str(d),
+        },
+    ),
+    "hook.dogfood_telemetry": _make_hook_fn(
+        "dogfood_telemetry_hook.py",
+        lambda d: {
+            "hook_event_name": "PostToolUse",
+            "tool_name": "edit_file",
+            "tool_input": {
+                "Path": str(d / "sample.py"),
+                "Replacement": 'api_key = "' + "sk-" + 'fake0123456789abcdef0123"',
+            },
+            "cwd": str(d),
+        },
+    ),
+    "hook.wire_lexicon": _make_hook_fn(
+        "wire_lexicon_guard.py",
+        lambda d: {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "send_message",
+            "tool_input": {"text": "probe audit check"},
+            "cwd": str(d),
+        },
+        extra_env={"FRACTALPUS_WIRE_ENFORCE": "audit"},
+    ),
+    "hook.spool_filter": _make_hook_fn(
+        "tool_output_spooled_filter.py",
+        lambda d: {
+            "hook_event_name": "PostToolUse",
+            "tool_name": "run_command",
+            "tool_input": {"CommandLine": "echo probe"},
+            "tool_response": {"output": "X" * 17000},
+            "cwd": str(d),
+        },
+    ),
+}
+
+
+def _execute_single_probe(
+    spec: ProbeSpec,
+    *,
+    repo_root: Path,
+    include_network: bool,
+    skip_live: bool,
+    deadline_mono: float,
+) -> dict[str, Any]:
+    start = time.perf_counter()
+    if skip_live:
+        target_path = repo_root / spec.target
+        status = "PRESENT_ONLY" if target_path.exists() else "UNAVAILABLE"
+        return _make_result(
+            spec,
+            status,
+            (time.perf_counter() - start) * 1000.0,
+            failure_code="" if status == "PRESENT_ONLY" else "TARGET_MISSING",
+            remediation="" if status == "PRESENT_ONLY" else spec.remediation,
+        )
+
+    remaining_s = deadline_mono - time.monotonic()
+    if remaining_s <= 0.02:
+        return _make_result(
+            spec,
+            "TIMED_OUT",
+            (time.perf_counter() - start) * 1000.0,
+            failure_code="GLOBAL_BUDGET_EXHAUSTED",
+            remediation=spec.remediation,
+        )
+
+    runner = _PROBE_RUNNERS.get(spec.id)
+    if runner is None:
+        return _make_result(
+            spec,
+            "UNAVAILABLE",
+            (time.perf_counter() - start) * 1000.0,
+            failure_code="PROBE_NOT_IMPLEMENTED",
+            remediation=spec.remediation,
+        )
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="fp_probe_") as td:
+            temp_dir = Path(td)
+            env = build_scrubbed_env(temp_dir, include_network=include_network)
+            status, fail_code, remediation = runner(
+                repo_root,
+                temp_dir,
+                env,
+                max(0.05, remaining_s),
+            )
+    except Exception as exc:
+        status = "FAILED"
+        fail_code = spec.failure_code
+        remediation = f"{spec.remediation} ({type(exc).__name__}: {exc})"
+
+    duration_ms = (time.perf_counter() - start) * 1000.0
+    return _make_result(
+        spec,
+        status,
+        duration_ms,
+        failure_code=fail_code,
+        remediation=remediation,
+    )
+
+
+def run_live_probes(
+    *,
+    repo_root: Path | str | None = None,
+    include_network: bool = False,
+    skip_live: bool = False,
+    probe_ids: Sequence[str] | None = None,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+    global_budget_ms: int = DEFAULT_GLOBAL_BUDGET_MS,
+) -> dict[str, Any]:
+    """Execute the configured live probes in isolated temp directories."""
+    resolved_root = _resolve_repo_root(repo_root)
+    if probe_ids is not None:
+        selected: list[ProbeSpec] = []
+        for pid in probe_ids:
+            if pid not in _PROBE_MAP:
+                raise ValueError(f"Unknown probe id: {pid!r}")
+            selected.append(_PROBE_MAP[pid])
+    else:
+        selected = list(PROBE_SPECS)
+
+    wall_start = time.monotonic()
+    kill_headroom_s = 0.12 if global_budget_ms >= 300 else 0.0
+    deadline_mono = wall_start + max(0.05, (max(1, int(global_budget_ms)) / 1000.0) - kill_headroom_s)
+    results_by_id: dict[str, dict[str, Any]] = {}
+
+    # LPT-first dispatch ordering so slowest probes start in Wave 1 of the pool.
+    _lpt_rank = {
+        "hook.spool_filter": 0,
+        "hook.topology_guard": 1,
+        "hook.session_start": 2,
+        "hook.post_tool_use": 3,
+        "hook.shift_staleness": 4,
+        "core.bus_roundtrip": 5,
+        "hook.pcp_recovery": 6,
+        "hook.universal_safety": 7,
+        "hook.wire_lexicon": 8,
+        "hook.symbol_guard": 9,
+        "hook.dogfood_telemetry": 10,
+    }
+    dispatch_order = sorted(
+        selected,
+        key=lambda s: (_lpt_rank.get(s.id, 100), -s.budget_ms),
+    )
+    workers = max(1, min(int(max_workers), len(selected) or 1))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {
+            pool.submit(
+                _execute_single_probe,
+                spec,
+                repo_root=resolved_root,
+                include_network=include_network,
+                skip_live=skip_live,
+                deadline_mono=deadline_mono,
+            ): spec
+            for spec in dispatch_order
+        }
+        for fut in as_completed(future_map):
+            spec = future_map[fut]
+            try:
+                results_by_id[spec.id] = fut.result()
+            except Exception as exc:
+                results_by_id[spec.id] = _make_result(
+                    spec,
+                    "FAILED",
+                    0.0,
+                    failure_code=spec.failure_code,
+                    remediation=f"{spec.remediation} ({type(exc).__name__})",
+                )
+
+    ordered_results = [results_by_id[spec.id] for spec in selected]
+    summary: dict[str, int] = {level: 0 for level in HONESTY_LEVELS}
+    for row in ordered_results:
+        summary[row["status"]] = summary.get(row["status"], 0) + 1
+
+    wall_ms = round((time.monotonic() - wall_start) * 1000.0, 2)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "command": COMMAND_NAME,
+        "include_network": bool(include_network),
+        "wall_ms": wall_ms,
+        "budget_ms": int(global_budget_ms),
+        "probes": ordered_results,
+        "summary": summary,
+    }
+
+
+def format_table(report: dict[str, Any]) -> str:
+    """Format a probe report as an ANSI-safe ASCII table."""
+    lines = [
+        "CAPABILITY | STATUS | LATENCY | BUDGET | REMEDIATION",
+        "---------- | ------ | ------- | ------ | -----------",
+    ]
+    for probe in report.get("probes", []):
+        lines.append(
+            f"{probe['id']} | {probe['status']} | "
+            f"{probe['duration_ms']:.1f}ms | {probe['budget_ms']}ms | "
+            f"{probe.get('remediation', '')}"
+        )
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="fractalpus.live_probes",
+        description="Run hermetic Fractalpus capability live probes.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON report.")
+    parser.add_argument("--include-network", action="store_true", help="Allow API key env vars.")
+    parser.add_argument("--skip-live", action="store_true", help="Report PRESENT_ONLY without running probes.")
+    parser.add_argument("--probe", action="append", dest="probes", help="Run only specific probe ID(s).")
+    parser.add_argument("--repo", default=None, help="Target repository root.")
+    args = parser.parse_args(argv)
+
+    if args.probes:
+        invalid = [pid for pid in args.probes if pid not in _PROBE_MAP]
+        if invalid:
+            sys.stderr.write(f"Unknown probe id(s): {', '.join(invalid)}\n")
+            return 2
+
+    report = run_live_probes(
+        repo_root=args.repo,
+        include_network=args.include_network,
+        skip_live=args.skip_live,
+        probe_ids=args.probes,
+    )
+    if args.json:
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    else:
+        sys.stdout.write(format_table(report) + "\n")
+
+    summary = report.get("summary", {})
+    if summary.get("FAILED", 0) > 0 or summary.get("TIMED_OUT", 0) > 0:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

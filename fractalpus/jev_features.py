@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import zlib
 from collections import defaultdict, deque
+from dataclasses import asdict, dataclass
 from typing import Any
 
 ROUTING_CONTEXT_DIM = 7
@@ -216,6 +217,214 @@ def extract_topology_features(task: dict[str, Any]) -> dict[str, float]:
         "cognitive_depth": cd_norm,
         "dependency_fanout": df_norm,
     }
+
+
+def _has_cycle(nodes: list[str], edges: list[tuple[str, str]]) -> bool:
+    """Detect directed cycles using Kahn's algorithm residual check.
+
+    Self-loops (u == v) count as a cycle.
+    """
+    if not edges:
+        return False
+    all_nodes: set[str] = set(nodes)
+    adj: dict[str, list[str]] = defaultdict(list)
+    in_deg: dict[str, int] = {n: 0 for n in all_nodes}
+    for u, v in edges:
+        if u == v:
+            return True
+        if u not in all_nodes:
+            all_nodes.add(u)
+            in_deg[u] = 0
+        if v not in all_nodes:
+            all_nodes.add(v)
+            in_deg[v] = 0
+        adj[u].append(v)
+        in_deg[v] += 1
+
+    queue: deque[str] = deque(n for n in all_nodes if in_deg[n] == 0)
+    visited = 0
+    while queue:
+        u = queue.popleft()
+        visited += 1
+        for v in adj[u]:
+            in_deg[v] -= 1
+            if in_deg[v] == 0:
+                queue.append(v)
+    return visited < len(all_nodes)
+
+
+def _risk_tier_from_score(risk_score: float) -> str:
+    if risk_score >= 0.80:
+        return "R3"
+    if risk_score >= 0.55:
+        return "R2"
+    if risk_score >= 0.25:
+        return "R1"
+    return "R0"
+
+
+@dataclass(frozen=True)
+class RoutingFeatureVectorV1:
+    """Versioned System-1 routing feature vector (schema v1.0)."""
+
+    complexity_score: float
+    risk_score: float
+    risk_tier: str
+    fan_in_norm: float
+    fan_out_norm: float
+    has_cycle: bool
+    modality: str
+    hist_first_pass_ci: float
+    cost_per_merged_pr_usd: float
+    failure_streak: int
+    budget_headroom_ratio: float
+    schema_version: str = "1.0"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize feature vector to a JSON-compatible dictionary."""
+        return asdict(self)
+
+    def to_context_vector(self) -> list[float]:
+        """Return 7-dim normalized context vector for LinUCB."""
+        return [
+            self.risk_score,
+            self.complexity_score,
+            self.fan_in_norm,
+            self.fan_out_norm,
+            _clamp01(self.failure_streak / 5.0),
+            self.budget_headroom_ratio,
+            1.0,
+        ]
+
+
+def _resolve_risk_score(task: dict[str, Any], topo: dict[str, float]) -> float:
+    for key in ("risk", "risk_score"):
+        raw = task.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return _clamp01(float(raw))
+    risk_str = str(task.get("risk_level") or task.get("severity") or "").strip().lower()
+    if risk_str == "critical":
+        return 0.95
+    if risk_str == "high":
+        return 0.8
+    if risk_str == "medium":
+        return 0.5
+    if risk_str == "low":
+        return 0.2
+    return _clamp01(0.5 * topo["coupling_score"] + 0.5 * topo["cognitive_depth"])
+
+
+def extract_routing_feature_vector(task: dict[str, Any]) -> RoutingFeatureVectorV1:
+    """Extract a versioned RoutingFeatureVectorV1 from a task specification dict."""
+    if not isinstance(task, dict):
+        raise TypeError(f"task must be a dict, got {type(task).__name__}")
+
+    topo = extract_topology_features(task)
+    nodes, edges = _parse_graph(task)
+
+    # complexity_score
+    raw_cx = task.get("complexity_score")
+    if raw_cx is None:
+        raw_cx = task.get("complexity")
+    if isinstance(raw_cx, (int, float)) and not isinstance(raw_cx, bool):
+        complexity_score = _clamp01(float(raw_cx))
+    elif isinstance(raw_cx, str) and raw_cx.strip().lower() in {
+        "low": 0.25,
+        "medium": 0.5,
+        "high": 0.8,
+        "critical": 0.95,
+    }:
+        complexity_score = {
+            "low": 0.25,
+            "medium": 0.5,
+            "high": 0.8,
+            "critical": 0.95,
+        }[raw_cx.strip().lower()]
+    else:
+        complexity_score = _clamp01(0.5 * topo["cognitive_depth"] + 0.5 * topo["file_count"])
+
+    # risk_score & risk_tier
+    risk_score = _resolve_risk_score(task, topo)
+    risk_tier = _risk_tier_from_score(risk_score)
+
+    # fan_in_norm / fan_out_norm
+    in_deg: dict[str, int] = defaultdict(int)
+    out_deg: dict[str, int] = defaultdict(int)
+    for u, v in edges:
+        if u != v:
+            out_deg[u] += 1
+            in_deg[v] += 1
+
+    raw_fi = task.get("fan_in_norm")
+    if isinstance(raw_fi, (int, float)) and not isinstance(raw_fi, bool):
+        fan_in_norm = _clamp01(float(raw_fi))
+    else:
+        max_in = float(max(in_deg.values(), default=0))
+        fan_in_norm = _clamp01(max_in / 5.0)
+
+    raw_fo = task.get("fan_out_norm")
+    if isinstance(raw_fo, (int, float)) and not isinstance(raw_fo, bool):
+        fan_out_norm = _clamp01(float(raw_fo))
+    else:
+        max_out = float(max(out_deg.values(), default=0))
+        fan_out_norm = _clamp01(max_out / 5.0)
+
+    # has_cycle
+    raw_cycle = task.get("has_cycle")
+    if isinstance(raw_cycle, bool):
+        has_cycle = raw_cycle
+    else:
+        has_cycle = _has_cycle(nodes, edges)
+
+    # modality
+    modality_raw = task.get("modality")
+    modality = str(modality_raw).strip() if modality_raw else "cli_api"
+    if not modality:
+        modality = "cli_api"
+
+    # hist_first_pass_ci
+    raw_ci = task.get("hist_first_pass_ci")
+    if isinstance(raw_ci, (int, float)) and not isinstance(raw_ci, bool):
+        hist_first_pass_ci = _clamp01(float(raw_ci))
+    else:
+        hist_first_pass_ci = 0.8
+
+    # cost_per_merged_pr_usd
+    raw_cost = task.get("cost_per_merged_pr_usd")
+    if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+        cost_per_merged_pr_usd = max(0.0, float(raw_cost))
+    else:
+        cost_per_merged_pr_usd = 0.0
+
+    # failure_streak
+    raw_fs = task.get("failure_streak")
+    if raw_fs is None:
+        raw_fs = task.get("failures", task.get("retries"))
+    if isinstance(raw_fs, (int, float)) and not isinstance(raw_fs, bool):
+        failure_streak = max(0, int(raw_fs))
+    else:
+        failure_streak = 0
+
+    # budget_headroom_ratio
+    raw_bh = task.get("budget_headroom_ratio")
+    if isinstance(raw_bh, (int, float)) and not isinstance(raw_bh, bool):
+        budget_headroom_ratio = _clamp01(float(raw_bh))
+    else:
+        budget_headroom_ratio = 1.0
+
+    return RoutingFeatureVectorV1(
+        complexity_score=complexity_score,
+        risk_score=risk_score,
+        risk_tier=risk_tier,
+        fan_in_norm=fan_in_norm,
+        fan_out_norm=fan_out_norm,
+        has_cycle=has_cycle,
+        modality=modality,
+        hist_first_pass_ci=hist_first_pass_ci,
+        cost_per_merged_pr_usd=cost_per_merged_pr_usd,
+        failure_streak=failure_streak,
+        budget_headroom_ratio=budget_headroom_ratio,
+    )
 
 
 def extract_routing_context_vector(task: dict[str, Any]) -> list[float]:

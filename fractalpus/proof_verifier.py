@@ -1378,7 +1378,9 @@ class NSVIFConstraintChecker:
                         seen[f] = owner
 
             elif c.kind == "zero_forbidden_paths":
-                paths: Sequence[str] = context.get("paths", ())
+                paths: Sequence[str] = tuple(context.get("paths", ())) + tuple(
+                    context.get("touched_paths", ())
+                )
                 forbidden = tuple(c.params.get("forbidden_substrings", ()))
                 for p in paths:
                     for bad in forbidden:
@@ -1391,7 +1393,9 @@ class NSVIFConstraintChecker:
                             violations.append(NSVIFViolation(c.name, w.detail, w))
 
             elif c.kind == "zero_banned_models":
-                models: Sequence[str] = context.get("models", ())
+                models: Sequence[str] = tuple(context.get("models", ())) + tuple(
+                    context.get("models_used", ())
+                )
                 banned = {str(m).lower() for m in c.params.get("banned_models", ())}
                 for m in models:
                     if str(m).lower() in banned:
@@ -1403,14 +1407,15 @@ class NSVIFConstraintChecker:
                         violations.append(NSVIFViolation(c.name, w.detail, w))
 
             elif c.kind == "budget_non_negative":
-                if "budget" in context and float(context["budget"]) < 0.0:
-                    b = float(context["budget"])
-                    w = CounterexampleWitness(
-                        "budget_non_negative",
-                        {"budget": b},
-                        f"Budget {b} < 0",
-                    )
-                    violations.append(NSVIFViolation(c.name, w.detail, w))
+                for bkey in ("budget", "budget_remaining"):
+                    if bkey in context and float(context[bkey]) < 0.0:
+                        b = float(context[bkey])
+                        w = CounterexampleWitness(
+                            "budget_non_negative",
+                            {bkey: b},
+                            f"Budget {bkey}={b} < 0",
+                        )
+                        violations.append(NSVIFViolation(c.name, w.detail, w))
 
         return NSVIFReport(
             passed=len(violations) == 0,

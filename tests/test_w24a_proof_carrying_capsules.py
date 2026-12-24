@@ -19,7 +19,9 @@ from fractalpus.proof_carrying_capsules import (
     CapsuleKeyring,
     CapsuleLedger,
     CapsuleTrustPolicy,
+    CapsuleVerificationReceipt,
     ProofCarryingCapsule,
+    _eval_ast_sandboxed,
     build_proof_capsule,
     sign_proof_capsule,
     verify_and_import_capsule,
@@ -396,6 +398,100 @@ class TestProofCarryingCapsulesAdversarial(unittest.TestCase):
             self.assertEqual(unpacked_prim.primitive_id, "affine_2x_plus_1")
             self.assertEqual(unpacked_prim.arity, 1)
             self.assertEqual(unpacked_prim.body, body)
+
+    def test_admit_verified_rejects_forged_all_false_receipt(self) -> None:
+        signed, _ = _build_signed_capsule()
+        ledger = CapsuleLedger()
+        forged = CapsuleVerificationReceipt(
+            status="ACCEPTED",
+            capsule_id=signed.capsule_id,
+            reject_reason="",
+            latency_ms=0.1,
+            witness_pass_count=0,
+            witness_total_count=0,
+            leakage_clean=False,
+            signature_valid=False,
+            proof_valid=False,
+            verified_utc="2026-01-01T00:00:00Z",
+        )
+        self.assertFalse(ledger.admit_verified(signed, forged))
+
+        for bad_flag in ("leakage_clean", "proof_valid", "signature_valid"):
+            kwargs = {
+                "status": "ACCEPTED",
+                "capsule_id": signed.capsule_id,
+                "reject_reason": "",
+                "latency_ms": 0.1,
+                "witness_pass_count": 3,
+                "witness_total_count": 3,
+                "leakage_clean": True,
+                "signature_valid": True,
+                "proof_valid": True,
+                "verified_utc": "2026-01-01T00:00:00Z",
+            }
+            kwargs[bad_flag] = False
+            single_bad = CapsuleVerificationReceipt(**kwargs)
+            self.assertFalse(
+                ledger.admit_verified(signed, single_bad),
+                f"admit_verified must reject receipt with {bad_flag}=False",
+            )
+
+    def test_unsigned_capsule_signature_valid_is_false(self) -> None:
+        capsule = build_proof_capsule(
+            publisher_id="publisher-alpha",
+            primitives=[_make_sample_primitive()],
+            proof_certificate=_make_sample_certificate(),
+            expiry_utc="2099-01-01T00:00:00Z",
+        )
+        policy = CapsuleTrustPolicy(require_signature=False)
+        receipt, _ = verify_and_import_capsule(capsule, policy)
+        self.assertFalse(receipt.signature_valid)
+
+    def test_sandbox_handles_uppercase_mod_cmp_if_ops(self) -> None:
+        deadline = time.perf_counter_ns() + 1_000_000_000
+        env = {"x": 7.0, "y": 3.0}
+
+        mod_node = ASTNode("MOD", (ASTNode("VAR", ("x",)), ASTNode("VAR", ("y",))))
+        self.assertEqual(_eval_ast_sandboxed(mod_node, env, max_steps=64, deadline_ns=deadline), 1.0)
+
+        mod_zero = ASTNode("MOD", (ASTNode("VAR", ("x",)), ASTNode("CONST", (0,))))
+        with self.assertRaises(ZeroDivisionError):
+            _eval_ast_sandboxed(mod_zero, env, max_steps=64, deadline_ns=deadline)
+
+        gt_node = ASTNode("GT", (ASTNode("VAR", ("x",)), ASTNode("VAR", ("y",))))
+        lt_node = ASTNode("LT", (ASTNode("VAR", ("x",)), ASTNode("VAR", ("y",))))
+        eq_node = ASTNode("EQ", (ASTNode("VAR", ("x",)), ASTNode("VAR", ("x",))))
+        self.assertEqual(_eval_ast_sandboxed(gt_node, env, max_steps=64, deadline_ns=deadline), 1.0)
+        self.assertEqual(_eval_ast_sandboxed(lt_node, env, max_steps=64, deadline_ns=deadline), 0.0)
+        self.assertEqual(_eval_ast_sandboxed(eq_node, env, max_steps=64, deadline_ns=deadline), 1.0)
+
+        and_node = ASTNode("AND", (gt_node, eq_node))
+        or_node = ASTNode("OR", (lt_node, eq_node))
+        not_node = ASTNode("NOT", (lt_node,))
+        self.assertEqual(_eval_ast_sandboxed(and_node, env, max_steps=64, deadline_ns=deadline), 1.0)
+        self.assertEqual(_eval_ast_sandboxed(or_node, env, max_steps=64, deadline_ns=deadline), 1.0)
+        self.assertEqual(_eval_ast_sandboxed(not_node, env, max_steps=64, deadline_ns=deadline), 1.0)
+
+        if_node = ASTNode("IF", (gt_node, ASTNode("CONST", (10,)), ASTNode("CONST", (20,))))
+        self.assertEqual(_eval_ast_sandboxed(if_node, env, max_steps=64, deadline_ns=deadline), 10.0)
+
+    def test_nsvif_constraint_checker_key_aliases(self) -> None:
+        from fractalpus.proof_verifier import NSVIFConstraintChecker
+
+        checker = NSVIFConstraintChecker()
+        res_path = checker.check({"touched_paths": [".env"]})
+        res_model = checker.check({"models_used": ["opus"]})
+        res_budget = checker.check({"budget_remaining": -1.0})
+
+        for label, res in (
+            ("touched_paths", res_path),
+            ("models_used", res_model),
+            ("budget_remaining", res_budget),
+        ):
+            self.assertFalse(res.passed if hasattr(res, "passed") else res["passed"], f"Expected violation for {label}")
+            violations = res.violations if hasattr(res, "violations") else res["violations"]
+            self.assertGreaterEqual(len(violations), 1, f"Expected >=1 violation for {label}")
+
 
 
 if __name__ == "__main__":

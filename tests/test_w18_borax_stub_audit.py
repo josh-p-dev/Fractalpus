@@ -182,6 +182,91 @@ class TestDeadShelfwareEngine:
         assert entries["fractalpus/dyn_mod.py"].status == "WIRED_LIVE"
         assert entries["fractalpus/unused_mod.py"].status == "DEAD_SHELFWARE"
 
+    def test_pep517_build_backend_entrypoint_wired_live(self, tmp_path: Path) -> None:
+        _write(tmp_path, "fractalpus/__init__.py", "")
+        _write(
+            tmp_path,
+            "fractalpus/_build_backend.py",
+            "def build_wheel(wheel_directory: str) -> str:\n    return ''\n",
+        )
+        _write(
+            tmp_path,
+            "pyproject.toml",
+            (
+                "[build-system]\n"
+                'requires = ["setuptools"]\n'
+                'build-backend = "fractalpus._build_backend"\n'
+                'backend-path = ["."]\n'
+            ),
+        )
+
+        report = run_borax_stub_audit(tmp_path)
+        alarms = _alarms_by_class(report, "DEAD_SHELFWARE_ENGINE")
+        assert not any("_build_backend.py" in a.path for a in alarms)
+        entries = {e.path: e for e in report.wiring_scorecard}
+        assert entries["fractalpus/_build_backend.py"].status == "WIRED_LIVE"
+
+    def test_pep517_build_backend_object_suffix_wired_live(self, tmp_path: Path) -> None:
+        _write(tmp_path, "fractalpus/__init__.py", "")
+        _write(tmp_path, "fractalpus/backend.py", "class Backend:\n    pass\n")
+        _write(
+            tmp_path,
+            "pyproject.toml",
+            (
+                "[build-system]\n"
+                'build-backend = "fractalpus.backend:Backend"\n'
+            ),
+        )
+
+        report = run_borax_stub_audit(tmp_path)
+        alarms = _alarms_by_class(report, "DEAD_SHELFWARE_ENGINE")
+        assert not any("backend.py" in a.path for a in alarms)
+        entries = {e.path: e for e in report.wiring_scorecard}
+        assert entries["fractalpus/backend.py"].status == "WIRED_LIVE"
+
+    def test_pep517_backend_path_escape_ignored_safely(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _write(tmp_path, "outside_backend.py", "def build() -> None:\n    pass\n")
+        _write(repo, "fractalpus/__init__.py", "")
+        _write(repo, "fractalpus/orphan.py", "def unused() -> int:\n    return 1\n")
+        _write(
+            repo,
+            "pyproject.toml",
+            (
+                "[build-system]\n"
+                'build-backend = "outside_backend"\n'
+                'backend-path = [".."]\n'
+            ),
+        )
+
+        report = run_borax_stub_audit(repo)
+        entries = {e.path: e for e in report.wiring_scorecard}
+        assert entries["fractalpus/orphan.py"].status == "DEAD_SHELFWARE"
+        assert not any("outside_backend.py" in e.path for e in report.wiring_scorecard)
+
+    def test_unreferenced_module_stays_dead_shelfware_with_pyproject(self, tmp_path: Path) -> None:
+        _write(tmp_path, "fractalpus/__init__.py", "")
+        _write(tmp_path, "fractalpus/_build_backend.py", "def build() -> int:\n    return 0\n")
+        _write(tmp_path, "fractalpus/unreferenced.py", "def idle() -> int:\n    return 1\n")
+        _write(
+            tmp_path,
+            "pyproject.toml",
+            (
+                "[build-system]\n"
+                'build-backend = "fractalpus._build_backend"\n'
+                'backend-path = ["."]\n'
+            ),
+        )
+
+        report = run_borax_stub_audit(tmp_path)
+        alarms = _alarms_by_class(report, "DEAD_SHELFWARE_ENGINE")
+        assert not any("_build_backend.py" in a.path for a in alarms)
+        assert any("unreferenced.py" in a.path for a in alarms)
+        entries = {e.path: e for e in report.wiring_scorecard}
+        assert entries["fractalpus/_build_backend.py"].status == "WIRED_LIVE"
+        assert entries["fractalpus/unreferenced.py"].status == "DEAD_SHELFWARE"
+
 
 # ---------------------------------------------------------------------------
 # 2. STUB_HANDLER_IN_PROD
@@ -560,3 +645,43 @@ def test_live_repo_train_autopilot_wired_live() -> None:
     report = run_borax_stub_audit(REPO_ROOT)
     entries = {e.path: e for e in report.wiring_scorecard}
     assert entries["fractalpus/train_autopilot.py"].status == "WIRED_LIVE"
+
+
+def test_nc_6_1_neg_ctrl_orphan_strict_exit_1(tmp_path: Path) -> None:
+    _write(tmp_path, "fractalpus/__init__.py", "")
+    _write(tmp_path, "fractalpus/core.py", "def ok() -> int:\n    return 0\n")
+    _write(tmp_path, "fractalpus/_neg_ctrl_orphan.py", "def unused() -> int:\n    return 1\n")
+    _write(tmp_path, "scripts/fractalpus_cli.py", "from fractalpus.core import ok\nok()\n")
+
+    proc = _run_cli(tmp_path, "--json", "--strict")
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert any(
+        a["alarm_class"] == "DEAD_SHELFWARE_ENGINE"
+        and a["path"] == "fractalpus/_neg_ctrl_orphan.py"
+        for a in payload["alarms"]
+    )
+
+
+def test_strict_fails_on_syntax_error(tmp_path: Path) -> None:
+    _write(tmp_path, "fractalpus/__init__.py", "")
+    _write(tmp_path, "fractalpus/broken.py", "def broken(:\n")
+
+    proc = _run_cli(tmp_path, "--json", "--strict")
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert payload["summary"]["parse_error_count"] == 1
+    assert payload["summary"]["parse_errors"][0]["path"] == "fractalpus/broken.py"
+
+
+def test_removed_blanket_stem_exclusions(tmp_path: Path) -> None:
+    _write(tmp_path, "fractalpus/__init__.py", "")
+    _write(tmp_path, "fractalpus/errors.py", "class MyError(Exception): pass\n")
+    _write(tmp_path, "fractalpus/self_host_dogfood.py", "def run() -> int: return 0\n")
+    _write(tmp_path, "fractalpus/_build_backend.py", "def build() -> int: return 0\n")
+
+    report = run_borax_stub_audit(tmp_path)
+    paths = {e.path for e in report.wiring_scorecard}
+    assert "fractalpus/errors.py" in paths
+    assert "fractalpus/self_host_dogfood.py" in paths
+    assert "fractalpus/_build_backend.py" in paths

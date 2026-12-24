@@ -1,4 +1,4 @@
-"""Focused tests for scripts/worktree_gc.py summary formatting and CLI output."""
+"""Focused tests for fractalpus.worktree_ops summary formatting and CLI output."""
 
 from __future__ import annotations
 
@@ -9,12 +9,9 @@ from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS_DIR = REPO_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+from fractalpus import worktree_ops
 
-import worktree_gc
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _sample_result(*, dry_run: bool = True, ok: bool = True) -> dict:
@@ -32,15 +29,15 @@ def _sample_result(*, dry_run: bool = True, ok: bool = True) -> dict:
 
 
 def test_format_summary_dry_run_and_gc_text_contract() -> None:
-    dry_run_line = worktree_gc._format_summary(_sample_result(dry_run=True))
+    dry_run_line = worktree_ops._format_summary(_sample_result(dry_run=True))
     assert dry_run_line == "[DRY-RUN] clean=1 stale=1 dirty=1 reclaimable=1 errors=0"
 
-    gc_line = worktree_gc._format_summary(_sample_result(dry_run=False))
+    gc_line = worktree_ops._format_summary(_sample_result(dry_run=False))
     assert gc_line == "[GC] clean=1 stale=1 dirty=1 reclaimable=1 errors=0"
 
 
 def test_build_summary_payload_fields() -> None:
-    payload = worktree_gc._build_summary_payload(_sample_result(dry_run=True, ok=True))
+    payload = worktree_ops._build_summary_payload(_sample_result(dry_run=True, ok=True))
     assert payload == {
         "mode": "DRY-RUN",
         "ok": True,
@@ -57,9 +54,9 @@ def test_main_dry_run_summary_json(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     sample = _sample_result(dry_run=True, ok=True)
-    monkeypatch.setattr(worktree_gc, "gc_worktrees", lambda *args, **kwargs: sample)
+    monkeypatch.setattr(worktree_ops, "gc_worktrees", lambda *args, **kwargs: sample)
 
-    exit_code = worktree_gc.main(["--dry-run", "--summary", "--json"])
+    exit_code = worktree_ops.main(["--dry-run", "--summary", "--json"])
     assert exit_code == 0
 
     captured = capsys.readouterr()
@@ -85,9 +82,9 @@ def test_main_dry_run_summary_text(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     sample = _sample_result(dry_run=True, ok=True)
-    monkeypatch.setattr(worktree_gc, "gc_worktrees", lambda *args, **kwargs: sample)
+    monkeypatch.setattr(worktree_ops, "gc_worktrees", lambda *args, **kwargs: sample)
 
-    exit_code = worktree_gc.main(["--dry-run", "--summary"])
+    exit_code = worktree_ops.main(["--dry-run", "--summary"])
     assert exit_code == 0
 
     captured = capsys.readouterr()
@@ -96,7 +93,7 @@ def test_main_dry_run_summary_text(
 
 def test_cli_help_isolated_python() -> None:
     proc = subprocess.run(
-        [sys.executable, "-I", "scripts/worktree_gc.py", "--help"],
+        [sys.executable, "-I", "fractalpus/worktree_ops.py", "--help"],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -105,3 +102,7 @@ def test_cli_help_isolated_python() -> None:
     assert proc.returncode == 0, proc.stderr
     assert "--summary" in proc.stdout
     assert "--json" in proc.stdout
+    assert "--apply" in proc.stdout
+    assert "--stale-hours" in proc.stdout
+    assert "--max-remove" in proc.stdout
+    assert "--cooldown-minutes" in proc.stdout

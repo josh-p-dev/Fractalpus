@@ -12,13 +12,14 @@ import argparse
 import importlib
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -268,23 +269,50 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
     return raw
 
 
-def _read_jsonl_objects(path: Path) -> list[dict[str, Any]]:
-    """Read valid JSON object lines from a JSONL file (missing/corrupt lines ignored)."""
+def _read_jsonl_objects(
+    path: Path,
+    *,
+    max_tail_bytes: int | None = 256 * 1024,
+) -> list[dict[str, Any]]:
+    """Read valid JSON object lines from a JSONL file (missing/corrupt lines ignored).
+
+    By default, bounds reads to the trailing ``max_tail_bytes`` (256 KiB) and
+    discards a partial first line when seeking mid-file. Pass
+    ``max_tail_bytes=None`` to read the entire file.
+    """
     records: list[dict[str, Any]] = []
     try:
         if not path.is_file():
             return records
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    item = json.loads(stripped)
-                except (ValueError, TypeError):
-                    continue
-                if isinstance(item, dict):
-                    records.append(item)
+        if max_tail_bytes is not None:
+            if max_tail_bytes <= 0:
+                return records
+            file_size = path.stat().st_size
+            if file_size > max_tail_bytes:
+                with path.open("rb") as handle:
+                    handle.seek(file_size - max_tail_bytes)
+                    raw = handle.read()
+                if b"\n" in raw:
+                    raw = raw.split(b"\n", 1)[1]
+                else:
+                    return records
+                lines: Sequence[str] = raw.decode("utf-8", errors="replace").splitlines()
+            else:
+                with path.open("r", encoding="utf-8", errors="replace") as handle:
+                    lines = handle.read().splitlines()
+        else:
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                lines = handle.read().splitlines()
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                item = json.loads(stripped)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(item, dict):
+                records.append(item)
     except OSError:
         return []
     return records
@@ -869,13 +897,33 @@ def _is_valid_jev_routing_row(
     ranking_source = str(rec.get("ranking_source") or "").strip().lower()
     if ranking_source in _INVALID_JEV_SOURCES:
         return False
-    return (
+    schema_version = str(rec.get("schema_version") or "").strip()
+    is_jev_event = bool(event) and (event.startswith("jev") or "jev_" in event)
+    has_jev_provenance = (
         source == "jev"
         or ranking_source == "jev_live"
         or rec.get("llm_used") is True
         or rec.get("live") is True
-        or status in _VALID_JEV_STATUSES
-        or nested_status in _VALID_JEV_STATUSES
+        or is_jev_event
+        or schema_version == "3.0.0"
+    )
+    if not has_jev_provenance:
+        return False
+    if (
+        source == "jev"
+        or ranking_source == "jev_live"
+        or rec.get("llm_used") is True
+        or rec.get("live") is True
+        or schema_version == "3.0.0"
+    ):
+        return True
+    return (
+        is_jev_event
+        and (
+            not status
+            or status in _VALID_JEV_STATUSES
+            or nested_status in _VALID_JEV_STATUSES
+        )
     )
 
 
@@ -1453,6 +1501,7 @@ def _resolve_proportional_effort_state(overlay: Mapping[str, Any]) -> tuple[bool
     models_cfg = overlay.get("models") if isinstance(overlay.get("models"), Mapping) else {}
     prop_cfg = overlay.get("proportional_effort")
     gear_shifting_cfg = overlay.get("gear_shifting")
+    jev_cfg = overlay.get("jev")
     jev_gates_cfg = overlay.get("jev_gates")
 
     # Explicit opt-out takes precedence over heuristics.
@@ -1479,6 +1528,11 @@ def _resolve_proportional_effort_state(overlay: Mapping[str, Any]) -> tuple[bool
     if isinstance(gear_shifting_cfg, Mapping) and (
         gear_shifting_cfg.get("enabled") is True
         or str(gear_shifting_cfg.get("mode") or "").strip().lower() in {"auto", "proportional"}
+    ):
+        return True, False
+    if isinstance(jev_cfg, Mapping) and (
+        jev_cfg.get("enabled") is True
+        or str(jev_cfg.get("effort") or jev_cfg.get("mode") or "").strip().lower() == "auto"
     ):
         return True, False
     if isinstance(jev_gates_cfg, Mapping) and (
@@ -2457,7 +2511,7 @@ def _check_cul_outcomes(
         outcomes_path = root / outcomes_path
 
     exists = outcomes_path.is_file()
-    records = _read_jsonl_objects(outcomes_path) if exists else []
+    records = _read_jsonl_objects(outcomes_path, max_tail_bytes=None) if exists else []
     count = len(records)
 
     success_count = 0
@@ -2905,7 +2959,7 @@ def _derive_health_state(
     *,
     jev_cfg: Mapping[str, Any],
     jev_live_check: Mapping[str, Any],
-    astra_check: Mapping[str, Any],
+    astra_check: Mapping[str, Any] | None = None,
     config_keys_check: Mapping[str, Any],
     observer: Mapping[str, Any],
     topology_check: Mapping[str, Any] | None = None,
@@ -2923,13 +2977,14 @@ def _derive_health_state(
     if isinstance(cul_check, Mapping) and cul_check.get("status") == "alarm":
         return "degraded"
 
-    any_required = bool(jev_live_check.get("required")) or bool(astra_check.get("required"))
+    astra_map = astra_check if isinstance(astra_check, Mapping) else {}
+    any_required = bool(jev_live_check.get("required")) or bool(astra_map.get("required"))
     if jev_cfg.get("enabled") is False and not any_required:
         return "disabled"
 
     if (
         jev_live_check.get("status") == "alarm"
-        or astra_check.get("status") == "alarm"
+        or astra_map.get("status") == "alarm"
         or config_keys_check.get("status") == "alarm"
     ):
         return "degraded"
@@ -2944,7 +2999,7 @@ def _derive_health_state(
 
     if obs_state == "healthy":
         return "healthy"
-    if int(jev_live_check.get("receipt_count", 0)) > 0 or int(astra_check.get("receipt_count", 0)) > 0:
+    if int(jev_live_check.get("receipt_count", 0)) > 0 or int(astra_map.get("receipt_count", 0)) > 0:
         return "healthy"
     return "no_opportunity"
 
@@ -3200,6 +3255,538 @@ def check_registry_worktree_hygiene(
     }
 
 
+JEV_OUTCOMES_FILENAME = "jev_outcomes.jsonl"
+JEV_THRESHOLDS_FILENAME = "jev_thresholds.json"
+CANONICAL_JEV_LABELS: tuple[str, ...] = (
+    "reread_spool_occurred",
+    "defect_confirmed_fixed",
+    "audit_false_positive",
+    "merge_regression",
+)
+_CALIBRATION_ADVISORY_MIN_N = 10
+_CALIBRATION_AUTOTUNE_MIN_N = 20
+_CALIBRATION_IMPROVEMENT_MIN = 0.02
+_CALIBRATION_REQUIRED_WINDOWS = 2
+_CALIBRATION_MAX_STEP_DELTA = 0.05
+_CALIBRATION_THRESHOLD_MIN = 0.25
+_CALIBRATION_THRESHOLD_MAX = 0.85
+_CALIBRATION_ROLLBACK_DEGRADATION = 0.05
+_CALIBRATION_ROLLBACK_WINDOW = 20
+_CALIBRATION_DEFAULT_THRESHOLD = 0.50
+_CALIBRATION_EXPIRY_DAYS = 30
+_CALIBRATION_MAX_QUARANTINE_SAMPLES = 20
+
+
+def _import_evolve_calibration() -> tuple[Any, Any, Any]:
+    """Import ``brier_score``, ``ece_10bin``, ``CalibrationStore`` robustly."""
+    mod: Any = None
+    try:
+        mod = importlib.import_module("fractalpus.evolve_calibration")
+    except ImportError:
+        repo_root = Path(__file__).resolve().parent.parent
+        mod_path = repo_root / "fractalpus" / "evolve_calibration.py"
+        if mod_path.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "fractalpus._evolve_calibration_fallback", mod_path
+                )
+                if spec is not None and spec.loader is not None:
+                    loaded = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(loaded)
+                    mod = loaded
+            except Exception:
+                mod = None
+    brier_fn = getattr(mod, "brier_score", None) if mod is not None else None
+    ece_fn = getattr(mod, "ece_10bin", None) if mod is not None else None
+    store_cls = getattr(mod, "CalibrationStore", None) if mod is not None else None
+    return brier_fn, ece_fn, store_cls
+
+
+def _fallback_brier_score(probs: Sequence[float], labels: Sequence[int]) -> float:
+    """Mean squared error between predicted probabilities and binary labels."""
+    if not probs or len(probs) != len(labels):
+        return 0.0
+    return sum((float(p) - float(y)) ** 2 for p, y in zip(probs, labels)) / len(probs)
+
+
+def _fallback_ece_10bin(
+    probs: Sequence[float],
+    labels: Sequence[int],
+) -> tuple[float, list[dict[str, Any]]]:
+    """Compute 10-bin Expected Calibration Error and reliability diagram bins."""
+    n = len(probs)
+    bins: list[dict[str, Any]] = []
+    for b in range(10):
+        lo = b / 10.0
+        hi = (b + 1) / 10.0
+        if b == 9:
+            idxs = [i for i, p in enumerate(probs) if lo <= p <= hi]
+        else:
+            idxs = [i for i, p in enumerate(probs) if lo <= p < hi]
+        count = len(idxs)
+        if count == 0:
+            bins.append(
+                {
+                    "bin": b,
+                    "low": round(lo, 2),
+                    "high": round(hi, 2),
+                    "count": 0,
+                    "avg_prob": None,
+                    "avg_label": None,
+                    "gap": 0.0,
+                }
+            )
+        else:
+            avg_p = sum(probs[i] for i in idxs) / count
+            avg_y = sum(labels[i] for i in idxs) / count
+            bins.append(
+                {
+                    "bin": b,
+                    "low": round(lo, 2),
+                    "high": round(hi, 2),
+                    "count": count,
+                    "avg_prob": round(avg_p, 6),
+                    "avg_label": round(avg_y, 6),
+                    "gap": round(abs(avg_p - avg_y), 6),
+                }
+            )
+    ece = sum((b["count"] / n) * b["gap"] for b in bins) if n > 0 else 0.0
+    return round(ece, 6), bins
+
+
+def _normalize_ece_result(
+    raw: Any,
+    probs: Sequence[float],
+    labels: Sequence[int],
+) -> tuple[float, list[dict[str, Any]]]:
+    """Normalize ``ece_10bin`` output whether float, ``(ece, bins)`` tuple, or dict."""
+    if isinstance(raw, tuple) and len(raw) == 2:
+        ece_val, bins_val = raw
+        if (
+            not isinstance(ece_val, bool)
+            and isinstance(ece_val, (int, float))
+            and math.isfinite(float(ece_val))
+        ):
+            return round(float(ece_val), 6), (
+                list(bins_val) if isinstance(bins_val, Sequence) else []
+            )
+    if isinstance(raw, Mapping):
+        ece_val = raw.get("ece", 0.0)
+        bins_val = raw.get("bins", [])
+        if (
+            not isinstance(ece_val, bool)
+            and isinstance(ece_val, (int, float))
+            and math.isfinite(float(ece_val))
+        ):
+            return round(float(ece_val), 6), (
+                list(bins_val) if isinstance(bins_val, Sequence) else []
+            )
+    if (
+        not isinstance(raw, bool)
+        and isinstance(raw, (int, float))
+        and math.isfinite(float(raw))
+    ):
+        _, bins_val = _fallback_ece_10bin(probs, labels)
+        return round(float(raw), 6), bins_val
+    return _fallback_ece_10bin(probs, labels)
+
+
+def _validate_outcome_probability(raw: Any) -> tuple[float | None, str | None]:
+    """Validate predicted probability; reject ``bool`` FIRST, then NaN/Inf/non-numeric/out-of-range."""
+    if isinstance(raw, bool):
+        return None, "probability_is_bool"
+    if not isinstance(raw, (int, float)):
+        return None, f"probability_non_numeric:{type(raw).__name__}"
+    try:
+        val = float(raw)
+    except OverflowError:
+        return None, "probability_overflow"
+    if not math.isfinite(val):
+        return None, f"probability_non_finite:{val}"
+    if val < 0.0 or val > 1.0:
+        return None, f"probability_out_of_range:{val}"
+    return val, None
+
+
+def _validate_outcome_label(raw: Any) -> tuple[int | None, str | None]:
+    """Validate ground-truth binary label ``y_true`` in ``{0, 1}`` (rejecting ``bool``)."""
+    if isinstance(raw, bool):
+        return None, "y_true_is_bool"
+    if not isinstance(raw, (int, float)):
+        return None, f"y_true_non_numeric:{type(raw).__name__}"
+    try:
+        val = float(raw)
+    except OverflowError:
+        return None, "y_true_overflow"
+    if not math.isfinite(val):
+        return None, f"y_true_non_finite:{val}"
+    if val not in (0.0, 1.0):
+        return None, f"y_true_not_binary:{raw}"
+    return int(val), None
+
+
+def _suggest_calibrated_threshold(
+    probs: Sequence[float],
+    labels: Sequence[int],
+) -> float:
+    """Select threshold in ``[0.25, 0.85]`` maximizing Youden's J (ties -> nearest 0.50)."""
+    best_t = _CALIBRATION_DEFAULT_THRESHOLD
+    best_j = -1.0
+    pos_total = sum(labels)
+    neg_total = len(labels) - pos_total
+    if pos_total == 0 or neg_total == 0:
+        return best_t
+    step = 0.05
+    cand = _CALIBRATION_THRESHOLD_MIN
+    while cand <= _CALIBRATION_THRESHOLD_MAX + 1e-9:
+        t = round(cand, 2)
+        tp = sum(1 for p, y in zip(probs, labels) if p >= t and y == 1)
+        fp = sum(1 for p, y in zip(probs, labels) if p >= t and y == 0)
+        tpr = tp / pos_total
+        fpr = fp / neg_total
+        j = tpr - fpr
+        if j > best_j + 1e-9 or (
+            abs(j - best_j) <= 1e-9
+            and abs(t - _CALIBRATION_DEFAULT_THRESHOLD)
+            < abs(best_t - _CALIBRATION_DEFAULT_THRESHOLD)
+        ):
+            best_j = j
+            best_t = t
+        cand += step
+    return max(_CALIBRATION_THRESHOLD_MIN, min(_CALIBRATION_THRESHOLD_MAX, best_t))
+
+
+def _check_jev_calibration(
+    ops_dir: Path,
+    *,
+    now_ts: float | None = None,
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """Evaluate Jev outcome calibration over ``.ops/jev_outcomes.jsonl`` (schema v3.0.0)."""
+    brier_fn, ece_fn, _store_cls = _import_evolve_calibration()
+    compute_brier = brier_fn if callable(brier_fn) else _fallback_brier_score
+    evolve_imported = callable(brier_fn) and callable(ece_fn)
+
+    outcomes_path = ops_dir / JEV_OUTCOMES_FILENAME
+    thresholds_path = ops_dir / JEV_THRESHOLDS_FILENAME
+    exists = outcomes_path.is_file()
+    rows = _read_jsonl_objects(outcomes_path) if exists else []
+
+    now_val = float(now_ts) if now_ts is not None else time.time()
+    expiry_iso = (
+        datetime.fromtimestamp(now_val, tz=timezone.utc)
+        + timedelta(days=_CALIBRATION_EXPIRY_DAYS)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    valid_count = 0
+    quarantined_count = 0
+    quarantined_samples: list[dict[str, Any]] = []
+    grouped: dict[tuple[str, str], tuple[list[float], list[int]]] = {}
+
+    for idx, rec in enumerate(rows):
+        raw_p = rec.get("p")
+        if "p" not in rec:
+            for alt_key in ("prob", "predicted_prob", "confidence"):
+                if alt_key in rec:
+                    raw_p = rec.get(alt_key)
+                    break
+        p_val, p_err = _validate_outcome_probability(raw_p)
+        if p_err is not None or p_val is None:
+            quarantined_count += 1
+            if len(quarantined_samples) < _CALIBRATION_MAX_QUARANTINE_SAMPLES:
+                quarantined_samples.append(
+                    {
+                        "row_index": idx,
+                        "status": "SUSPICIOUS",
+                        "reason": p_err or "invalid_probability",
+                    }
+                )
+            continue
+
+        raw_y = rec.get("y_true")
+        y_val, y_err = _validate_outcome_label(raw_y)
+        if y_err is not None or y_val is None:
+            quarantined_count += 1
+            if len(quarantined_samples) < _CALIBRATION_MAX_QUARANTINE_SAMPLES:
+                quarantined_samples.append(
+                    {
+                        "row_index": idx,
+                        "status": "SUSPICIOUS",
+                        "reason": y_err or "invalid_y_true",
+                    }
+                )
+            continue
+
+        caller_scope = (
+            str(rec.get("caller_scope") or rec.get("scope") or "default").strip()
+            or "default"
+        )
+        label_type = (
+            str(rec.get("label_type") or rec.get("label_name") or "unknown").strip()
+            or "unknown"
+        )
+        key = (caller_scope, label_type)
+        bucket = grouped.setdefault(key, ([], []))
+        bucket[0].append(p_val)
+        bucket[1].append(y_val)
+        valid_count += 1
+
+    existing_thresholds_doc = _read_json_object(thresholds_path) or {}
+    raw_entries = existing_thresholds_doc.get("thresholds")
+    threshold_entries: dict[str, dict[str, Any]] = (
+        {
+            str(k): dict(v)
+            for k, v in raw_entries.items()
+            if isinstance(v, Mapping)
+        }
+        if isinstance(raw_entries, Mapping)
+        else {}
+    )
+
+    groups_out: dict[str, dict[str, Any]] = {}
+    advisories: list[dict[str, Any]] = []
+    tuned_keys: list[str] = []
+    rolled_back_keys: list[str] = []
+    thresholds_dirty = False
+    alarms: list[dict[str, str]] = []
+
+    for (caller_scope, label_type), (probs, labels) in sorted(grouped.items()):
+        n = len(probs)
+        key_str = f"{caller_scope}:{label_type}"
+        try:
+            raw_brier = compute_brier(probs, labels)
+            brier = round(float(raw_brier), 6)
+        except Exception:
+            brier = round(_fallback_brier_score(probs, labels), 6)
+
+        if callable(ece_fn):
+            try:
+                raw_ece = ece_fn(probs, labels)
+                ece, reliability_bins = _normalize_ece_result(raw_ece, probs, labels)
+            except Exception:
+                ece, reliability_bins = _fallback_ece_10bin(probs, labels)
+        else:
+            ece, reliability_bins = _fallback_ece_10bin(probs, labels)
+
+        suggested = _suggest_calibrated_threshold(probs, labels)
+        advisory_eligible = n >= _CALIBRATION_ADVISORY_MIN_N
+        autotune_eligible = n >= _CALIBRATION_AUTOTUNE_MIN_N
+
+        existing = dict(threshold_entries.get(key_str, {}))
+        current_threshold = existing.get("threshold", _CALIBRATION_DEFAULT_THRESHOLD)
+        if (
+            isinstance(current_threshold, bool)
+            or not isinstance(current_threshold, (int, float))
+            or not math.isfinite(float(current_threshold))
+        ):
+            current_threshold = _CALIBRATION_DEFAULT_THRESHOLD
+        current_threshold = max(
+            _CALIBRATION_THRESHOLD_MIN,
+            min(_CALIBRATION_THRESHOLD_MAX, float(current_threshold)),
+        )
+        baseline_threshold = existing.get("baseline_threshold", current_threshold)
+        if (
+            isinstance(baseline_threshold, bool)
+            or not isinstance(baseline_threshold, (int, float))
+            or not math.isfinite(float(baseline_threshold))
+        ):
+            baseline_threshold = current_threshold
+        baseline_threshold = max(
+            _CALIBRATION_THRESHOLD_MIN,
+            min(_CALIBRATION_THRESHOLD_MAX, float(baseline_threshold)),
+        )
+
+        tuned = bool(existing.get("tuned", False))
+        rolled_back = False
+
+        if advisory_eligible:
+            advisories.append(
+                {
+                    "key": key_str,
+                    "caller_scope": caller_scope,
+                    "label_type": label_type,
+                    "n": n,
+                    "brier_score": brier,
+                    "ece": ece,
+                    "current_threshold": round(current_threshold, 4),
+                    "suggested_threshold": round(suggested, 4),
+                }
+            )
+
+        if autotune_eligible:
+            tuned_at_n_raw = existing.get("tuned_at_n")
+            post_base_raw = existing.get("post_tune_baseline_brier")
+            # Auto-rollback if rolling Brier degrades > 0.05 over the next 20 outcomes.
+            if (
+                tuned
+                and not isinstance(tuned_at_n_raw, bool)
+                and isinstance(tuned_at_n_raw, (int, float))
+                and not isinstance(post_base_raw, bool)
+                and isinstance(post_base_raw, (int, float))
+                and n >= int(tuned_at_n_raw) + _CALIBRATION_ROLLBACK_WINDOW
+            ):
+                start_idx = int(tuned_at_n_raw)
+                end_idx = start_idx + _CALIBRATION_ROLLBACK_WINDOW
+                post_brier = _fallback_brier_score(
+                    probs[start_idx:end_idx],
+                    labels[start_idx:end_idx],
+                )
+                degradation = post_brier - float(post_base_raw)
+                if degradation > _CALIBRATION_ROLLBACK_DEGRADATION:
+                    rolled_back = True
+                    tuned = False
+                    threshold_entries[key_str] = {
+                        "threshold": round(baseline_threshold, 4),
+                        "baseline_threshold": round(baseline_threshold, 4),
+                        "tuned": False,
+                        "rolled_back": True,
+                        "consecutive_improved_windows": 0,
+                        "last_window_brier": round(post_brier, 6),
+                        "provenance": {
+                            "reason": (
+                                f"auto_rollback: rolling Brier degraded "
+                                f"{degradation:.4f} > {_CALIBRATION_ROLLBACK_DEGRADATION} "
+                                f"over {_CALIBRATION_ROLLBACK_WINDOW} outcomes"
+                            ),
+                            "expiry": expiry_iso,
+                            "superseded_by": None,
+                        },
+                    }
+                    rolled_back_keys.append(key_str)
+                    thresholds_dirty = True
+                    current_threshold = baseline_threshold
+
+            if not rolled_back:
+                half = _CALIBRATION_AUTOTUNE_MIN_N // 2
+                prev_win_probs = probs[-(2 * half) : -half]
+                prev_win_labels = labels[-(2 * half) : -half]
+                curr_win_probs = probs[-half:]
+                curr_win_labels = labels[-half:]
+                prev_brier = _fallback_brier_score(prev_win_probs, prev_win_labels)
+                curr_brier = _fallback_brier_score(curr_win_probs, curr_win_labels)
+                improvement = prev_brier - curr_brier
+
+                consec_raw = existing.get("consecutive_improved_windows", 0)
+                consec = (
+                    int(consec_raw)
+                    if isinstance(consec_raw, int) and not isinstance(consec_raw, bool)
+                    else 0
+                )
+                if improvement >= _CALIBRATION_IMPROVEMENT_MIN:
+                    consec += 1
+                else:
+                    consec = 0
+
+                if consec >= _CALIBRATION_REQUIRED_WINDOWS:
+                    delta = max(
+                        -_CALIBRATION_MAX_STEP_DELTA,
+                        min(_CALIBRATION_MAX_STEP_DELTA, suggested - current_threshold),
+                    )
+                    new_threshold = round(
+                        max(
+                            _CALIBRATION_THRESHOLD_MIN,
+                            min(_CALIBRATION_THRESHOLD_MAX, current_threshold + delta),
+                        ),
+                        4,
+                    )
+                    threshold_entries[key_str] = {
+                        "threshold": new_threshold,
+                        "baseline_threshold": round(baseline_threshold, 4),
+                        "tuned": True,
+                        "rolled_back": False,
+                        "tuned_at_n": n,
+                        "post_tune_baseline_brier": round(curr_brier, 6),
+                        "consecutive_improved_windows": consec,
+                        "last_window_brier": round(curr_brier, 6),
+                        "provenance": {
+                            "reason": (
+                                f"auto_tuned: Brier improved {improvement:.4f} >= "
+                                f"{_CALIBRATION_IMPROVEMENT_MIN} across {consec} "
+                                f"consecutive windows (delta={new_threshold - current_threshold:+.4f})"
+                            ),
+                            "expiry": expiry_iso,
+                            "superseded_by": None,
+                        },
+                    }
+                    tuned_keys.append(key_str)
+                    thresholds_dirty = True
+                    current_threshold = new_threshold
+                    tuned = True
+                elif key_str in threshold_entries:
+                    updated_entry = dict(threshold_entries[key_str])
+                    updated_entry["consecutive_improved_windows"] = consec
+                    updated_entry["last_window_brier"] = round(curr_brier, 6)
+                    threshold_entries[key_str] = updated_entry
+
+        groups_out[key_str] = {
+            "caller_scope": caller_scope,
+            "label_type": label_type,
+            "is_canonical_label": label_type in CANONICAL_JEV_LABELS,
+            "n": n,
+            "brier_score": brier,
+            "ece": ece,
+            "reliability_diagram": reliability_bins,
+            "advisory_eligible": advisory_eligible,
+            "autotune_eligible": autotune_eligible,
+            "current_threshold": round(current_threshold, 4),
+            "suggested_threshold": round(suggested, 4),
+            "tuned": tuned,
+            "rolled_back": rolled_back,
+        }
+
+    if thresholds_dirty:
+        payload = {
+            "schema_version": "3.0.0",
+            "updated_at": datetime.fromtimestamp(now_val, tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+            "thresholds": dict(sorted(threshold_entries.items())),
+        }
+        try:
+            thresholds_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = thresholds_path.with_name(
+                f".{thresholds_path.name}.{os.getpid()}.tmp"
+            )
+            tmp_path.write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, thresholds_path)
+        except OSError:
+            thresholds_dirty = False
+
+    if not exists or len(rows) == 0:
+        status = "no_opportunity"
+    elif quarantined_count > 0:
+        status = "advisory"
+    elif advisories:
+        status = "advisory"
+    else:
+        status = "ok"
+
+    return (
+        {
+            "status": status,
+            "schema_version": "3.0.0",
+            "outcomes_path": str(outcomes_path),
+            "outcomes_exists": exists,
+            "thresholds_path": str(thresholds_path),
+            "total_rows": len(rows),
+            "valid_count": valid_count,
+            "quarantined_count": quarantined_count,
+            "quarantine_status": "SUSPICIOUS" if quarantined_count > 0 else "CLEAN",
+            "quarantined_samples": quarantined_samples,
+            "canonical_labels": list(CANONICAL_JEV_LABELS),
+            "groups": groups_out,
+            "advisories": advisories,
+            "tuned_keys": tuned_keys,
+            "rolled_back_keys": rolled_back_keys,
+            "thresholds_updated": thresholds_dirty,
+            "evolve_calibration_imported": evolve_imported,
+        },
+        alarms,
+    )
+
+
 def run_vitals(
     *,
     repo_root: Path | str | None = None,
@@ -3214,7 +3801,14 @@ def run_vitals(
     ops_dir = root / ".ops"
 
     overlay = load_raw_jev_overlay(repo_root=root, config_path=config_path)
-    jev_cfg = overlay.get("jev") if isinstance(overlay.get("jev"), Mapping) else {}
+    jev_raw = overlay.get("jev")
+    jev_gates_raw = overlay.get("jev_gates")
+    if isinstance(jev_raw, Mapping) and jev_raw:
+        jev_cfg = jev_raw
+    elif isinstance(jev_gates_raw, Mapping):
+        jev_cfg = jev_gates_raw
+    else:
+        jev_cfg = {}
     cul_cfg = overlay.get("cul") if isinstance(overlay.get("cul"), Mapping) else {}
     gear_state = overlay.get("gear_state") if isinstance(overlay.get("gear_state"), Mapping) else {}
     github_cfg = overlay.get("github") if isinstance(overlay.get("github"), Mapping) else {}
@@ -3251,18 +3845,8 @@ def run_vitals(
     backlog_check, backlog_alarms = _check_backlog_queue(ops_dir, github_cfg)
     alarms.extend(backlog_alarms)
 
-    extra_astra_dirs = _resolve_extra_astra_dirs(overlay)
-    proportional_active, explicitly_non_proportional = _resolve_proportional_effort_state(overlay)
-    astra_check, astra_alarms = _check_astra_coverage(
-        ops_dir,
-        active_gear,
-        extra_dirs=extra_astra_dirs,
-        proportional_effort=proportional_active,
-        explicitly_non_proportional=explicitly_non_proportional,
-        ephemeral_worktree=ephemeral_worktree,
-        cold_day1_repo=cold_day1_repo,
-    )
-    alarms.extend(astra_alarms)
+    jev_calibration_check, jev_calibration_alarms = _check_jev_calibration(ops_dir)
+    alarms.extend(jev_calibration_alarms)
 
     compiled_guards_check = _check_compiled_code_guards(root)
 
@@ -3308,7 +3892,6 @@ def run_vitals(
     health_state = _derive_health_state(
         jev_cfg=jev_cfg,
         jev_live_check=jev_live_check,
-        astra_check=astra_check,
         config_keys_check=config_keys_check,
         observer=observer,
         topology_check=topo_check,
@@ -3337,10 +3920,10 @@ def run_vitals(
         "remediation_hints": dict(sorted(remediation_hints.items())),
         "checks": {
             "jev_live": jev_live_check,
+            "jev_calibration": jev_calibration_check,
             "config_keys": config_keys_check,
             "showcase_sync": showcase_check,
             "backlog_queue": backlog_check,
-            "astra_coverage": astra_check,
             "compiled_code_guards": compiled_guards_check,
             "topology_parallelism": topo_check,
             "cul_outcomes": cul_check,
@@ -3348,7 +3931,14 @@ def run_vitals(
             "compounding_hooks_unwired": compounding_hooks_check,
             "borax_stub_audit": borax_stub_audit_check,
             "registry_worktree_hygiene": hygiene_check,
+            "astra_coverage": {
+                "status": "disabled",
+                "required": False,
+                "retired": True,
+                "reason": "v3.0.0_external_astra_purged",
+            },
         },
+        "jev_calibration": jev_calibration_check,
         "borax_stub_audit": borax_stub_audit_check,
         "cul": cul_check,
         "cul_outcomes_count": cul_check["cul_outcomes_count"],

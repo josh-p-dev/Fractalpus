@@ -166,12 +166,12 @@ def _private_func() -> int:
 
 
 def test_audit_changed_elegance_strict_vs_non_strict(tmp_path: Path) -> None:
-    """audit_changed_elegance returns ok=True when non-strict and ok=False when strict on P1."""
+    """audit_changed_elegance fails closed on SyntaxError even when strict=False."""
     bad = _write_py(tmp_path / "bad.py", "def broken(:\n    pass\n")
 
     non_strict = audit_changed_elegance(tmp_path, files=[bad], strict=False)
     assert non_strict["p1_count"] == 1
-    assert non_strict["ok"] is True
+    assert non_strict["ok"] is False
 
     strict = audit_changed_elegance(tmp_path, files=[bad], strict=True)
     assert strict["p1_count"] == 1
@@ -179,7 +179,7 @@ def test_audit_changed_elegance_strict_vs_non_strict(tmp_path: Path) -> None:
 
 
 def test_cli_main_json_strict_and_files(tmp_path: Path, capsys) -> None:
-    """CLI main supports --json, --strict, and --files with proper exit codes."""
+    """CLI main supports --json, --strict, and --files; SyntaxError exits 1 even without --strict."""
     clean = _write_py(
         tmp_path / "ok.py",
         'def ok() -> int:\n    """Return one."""\n    return 1\n',
@@ -193,9 +193,9 @@ def test_cli_main_json_strict_and_files(tmp_path: Path, capsys) -> None:
     assert payload_clean["p1_count"] == 0
 
     exit_non_strict = main(["--repo", str(tmp_path), "--json", "--files", str(bad)])
-    assert exit_non_strict == 0
+    assert exit_non_strict == 1
     payload_non_strict = json.loads(capsys.readouterr().out)
-    assert payload_non_strict["ok"] is True
+    assert payload_non_strict["ok"] is False
     assert payload_non_strict["p1_count"] == 1
 
     exit_strict = main(["--repo", str(tmp_path), "--json", "--strict", "--files", str(bad)])
@@ -203,3 +203,29 @@ def test_cli_main_json_strict_and_files(tmp_path: Path, capsys) -> None:
     payload_strict = json.loads(capsys.readouterr().out)
     assert payload_strict["ok"] is False
     assert payload_strict["p1_count"] == 1
+
+
+def test_audit_changed_elegance_git_error_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    """Non-zero git returncode and OSError fail closed with git_error P1 finding."""
+    import subprocess
+    from unittest.mock import MagicMock
+
+    bad_proc = MagicMock(returncode=128, stdout="", stderr="fatal: not a git repository")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: bad_proc)
+    res_rc = audit_changed_elegance(tmp_path, files=None, strict=False)
+    assert res_rc["ok"] is False
+    assert res_rc["elegance_score"] == 0
+    assert res_rc["p1_count"] >= 1
+    rules_rc = [f["rule"] for r in res_rc["files"] for f in r["findings"]]
+    assert "git_error" in rules_rc
+
+    def _raise_oserror(*args, **kwargs):
+        raise OSError("git executable not found")
+
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    res_os = audit_changed_elegance(tmp_path, files=None, strict=False)
+    assert res_os["ok"] is False
+    assert res_os["elegance_score"] == 0
+    assert res_os["p1_count"] >= 1
+    rules_os = [f["rule"] for r in res_os["files"] for f in r["findings"]]
+    assert "git_error" in rules_os

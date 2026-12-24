@@ -20,6 +20,7 @@ fires right after a tool result!):
 from __future__ import annotations
 
 import contextlib
+import glob as _glob
 import importlib.util
 import json
 import os
@@ -28,16 +29,53 @@ import re
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+_HOOKS_DIR = Path(__file__).resolve().parent
+_SCRIPTS_DIR = _HOOKS_DIR.parent / "scripts"
+_HOOK_ENVELOPE_MOD: Any = None
+_PCP_ENGINE_MOD: Any = None
+
+
+def _get_hook_envelope() -> Any:
+    """Lazy-load sibling `hooks/_hook_envelope.py` without requiring PYTHONPATH."""
+    global _HOOK_ENVELOPE_MOD
+    if _HOOK_ENVELOPE_MOD is not None:
+        return _HOOK_ENVELOPE_MOD
+    existing = sys.modules.get("_hook_envelope")
+    if existing is not None:
+        _HOOK_ENVELOPE_MOD = existing
+        return existing
+    env_path = _HOOKS_DIR / "_hook_envelope.py"
+    if not env_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("_hook_envelope", env_path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["_hook_envelope"] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop("_hook_envelope", None)
+            return None
+        _HOOK_ENVELOPE_MOD = module
+        return module
+    except Exception:
+        return None
 
 
 def _load_script_module(name: str) -> Any:
-    """Load a sibling script module without mutating sys.path."""
+    """Load a sibling script module via `_hook_envelope` when available, else directly."""
+    env = _get_hook_envelope()
+    if env is not None:
+        loader = getattr(env, "load_script_module", None)
+        if callable(loader):
+            return loader(name)
     existing = sys.modules.get(name)
     if existing is not None:
         return existing
@@ -55,7 +93,39 @@ def _load_script_module(name: str) -> Any:
     return module
 
 
-pcp_engine = _load_script_module("pcp_engine")
+def _get_pcp_engine() -> Any:
+    """Lazy-load `scripts/pcp_engine.py` on first use (never at import time)."""
+    global _PCP_ENGINE_MOD
+    if _PCP_ENGINE_MOD is not None:
+        return _PCP_ENGINE_MOD
+    _PCP_ENGINE_MOD = _load_script_module("pcp_engine")
+    return _PCP_ENGINE_MOD
+
+
+def _redact_diag(text: str, max_len: int = 240) -> str:
+    env = _get_hook_envelope()
+    if env is not None:
+        redact_fn = getattr(env, "redact_secret_text", None)
+        if callable(redact_fn):
+            try:
+                return str(redact_fn(text, max_len=max_len))
+            except Exception:
+                pass
+    one_line = " ".join(str(text).split())
+    return one_line[:max_len]
+
+
+def _emit_response(payload: dict[str, Any], *, flush: bool = True) -> None:
+    env = _get_hook_envelope()
+    if env is not None:
+        emit_fn = getattr(env, "emit_response", None)
+        if callable(emit_fn):
+            emit_fn(payload, flush=flush)
+            return
+    sys.stdout.write(json.dumps(payload))
+    if flush:
+        sys.stdout.flush()
+
 
 SCHEMA_VERSION = "1.2"
 _MAX_PENDING_CI_CHECKS = 64
@@ -69,6 +139,9 @@ _ATOMIC_REPLACE_ATTEMPTS = 5
 _ATOMIC_REPLACE_BASE_SLEEP = 0.05
 _WIN_SHARING_ERRS: frozenset[int] = frozenset({5, 32, 33})
 _MAX_STATE_INT = 10_000_000_000
+_MAX_TELEMETRY_SCAN_BYTES = 2 * 1024 * 1024
+_WATCH_RESTORE_COOLDOWN_S = 60.0
+_INBOX_LOCK_TIMEOUT_S = 0.15
 
 _COMMAND_TOOL_NAMES: frozenset[str] = frozenset({
     "run_command",
@@ -119,8 +192,91 @@ _PATCH_TARGET_RE = re.compile(r"^\*\*\*\s+(?:Add File|Update File|Delete File|Mo
 
 
 def _safe_cid(conversation_id: str) -> str:
+    env = _get_hook_envelope()
+    if env is not None:
+        fn = getattr(env, "safe_cid", None)
+        if callable(fn):
+            try:
+                return str(fn(conversation_id))
+            except Exception:
+                pass
     cid = str(conversation_id or "default").strip() or "default"
     return "".join(ch for ch in cid if ch.isalnum() or ch in ("-", "_"))[:64] or "default"
+
+
+def _extract_conv_id(payload: dict[str, Any]) -> str:
+    env = _get_hook_envelope()
+    if env is not None:
+        parse_fn = getattr(env, "parse_hook_event", None)
+        event_enum = getattr(env, "EventType", None)
+        if callable(parse_fn) and event_enum is not None:
+            try:
+                ev = parse_fn(payload, default_event=event_enum.PRE_INVOCATION)
+                for attr in ("conversation_id", "session_id"):
+                    val = getattr(ev, attr, "")
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+            except Exception:
+                pass
+    for key in ("conversationId", "conversation_id", "session_id"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_transcript_path(payload: dict[str, Any]) -> str:
+    env = _get_hook_envelope()
+    if env is not None:
+        parse_fn = getattr(env, "parse_hook_event", None)
+        event_enum = getattr(env, "EventType", None)
+        if callable(parse_fn) and event_enum is not None:
+            try:
+                ev = parse_fn(payload, default_event=event_enum.PRE_INVOCATION)
+                val = getattr(ev, "transcript_path", "")
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            except Exception:
+                pass
+    for key in ("transcriptPath", "transcript_path"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _detect_harness(payload: dict[str, Any]) -> Any:
+    env = _get_hook_envelope()
+    if env is not None:
+        detect_fn = getattr(env, "detect_harness", None)
+        if callable(detect_fn):
+            try:
+                return detect_fn(payload)
+            except Exception:
+                pass
+    return None
+
+
+def _format_system_message(payload: dict[str, Any], message: str) -> dict[str, Any]:
+    env = _get_hook_envelope()
+    if env is not None:
+        fmt_fn = getattr(env, "format_hook_response", None)
+        event_enum = getattr(env, "EventType", None)
+        harness_enum = getattr(env, "Harness", None)
+        if callable(fmt_fn) and event_enum is not None and harness_enum is not None:
+            harness = _detect_harness(payload) or harness_enum.ANTIGRAVITY
+            try:
+                return fmt_fn(
+                    harness=harness,
+                    event_type=event_enum.PRE_INVOCATION,
+                    system_message=message,
+                )
+            except Exception:
+                pass
+    return {
+        "injectSteps": [{"systemMessage": {"systemMessage": message}}],
+        "terminationBehavior": "",
+    }
 
 
 def _is_int_not_bool(val: Any) -> bool:
@@ -174,7 +330,7 @@ def _unwrap_arg_str(val: Any) -> str:
 
 
 def _primary_and_fallback_state_files(payload: dict[str, Any]) -> list[Path]:
-    safe_cid = _safe_cid(str(payload.get("conversationId") or "default"))
+    safe_cid = _safe_cid(_extract_conv_id(payload) or "default")
     out: list[Path] = []
     art = payload.get("artifactDirectoryPath")
     if isinstance(art, str) and art.strip():
@@ -361,7 +517,7 @@ def _load_state(paths: list[Path], conv_id: str, transcript_path: str) -> dict[s
 
 
 @contextlib.contextmanager
-def _state_rmw_lock(state_paths: list[Path], conv_id: str, timeout_s: float = 5.0) -> Iterator[None]:
+def _state_rmw_lock(state_paths: list[Path], conv_id: str, timeout_s: float = 0.5) -> Iterator[None]:
     """Best-effort cross-process advisory lock for state RMW serialization."""
     _ = state_paths
     lock_path = Path(tempfile.gettempdir()) / f"fractalpus_pcp_lock_{_safe_cid(conv_id)}.lock"
@@ -560,12 +716,19 @@ def _scan_telemetry_delta(
     """
     if end_offset <= start_offset:
         return True
+    effective_start = start_offset
+    if (end_offset - start_offset) > _MAX_TELEMETRY_SCAN_BYTES:
+        effective_start = end_offset - _MAX_TELEMETRY_SCAN_BYTES
     try:
         with Path(transcript_path).open("rb") as fh:
-            fh.seek(start_offset)
-            chunk = fh.read(end_offset - start_offset)
+            fh.seek(effective_start)
+            chunk = fh.read(end_offset - effective_start)
     except OSError:
         return False
+    if effective_start > start_offset:
+        nl_idx = chunk.find(b"\n")
+        if nl_idx != -1:
+            chunk = chunk[nl_idx + 1 :]
     if not chunk:
         return True
 
@@ -805,8 +968,15 @@ def format_strategic_portfolio_anchor(
 
     heading = "[STRATEGIC PORTFOLIO ANCHOR]"
     try:
-        raw = cache_path.read_text(encoding="utf-8")
-        data = json.loads(raw)
+        env = _get_hook_envelope()
+        if env is not None and callable(getattr(env, "read_json_file", None)):
+            data = env.read_json_file(cache_path, default=None)
+            if data is None:
+                raw = cache_path.read_text(encoding="utf-8-sig")
+                data = json.loads(raw)
+        else:
+            raw = cache_path.read_text(encoding="utf-8-sig")
+            data = json.loads(raw)
     except Exception:
         msg = f"{heading}\n- Warning: `.ops/mega_epics_cache.json` is corrupt/unreadable."
         return _trim_with_ellipsis(msg, max_chars) if len(msg) > max_chars else msg
@@ -818,8 +988,7 @@ def format_strategic_portfolio_anchor(
     cache_repo = data.get("repo")
     if isinstance(cache_repo, str) and cache_repo.strip():
         try:
-            import config_loader  # noqa: E402
-
+            config_loader = _load_script_module("config_loader")
             configured_repo = config_loader.resolve_github_repo(cfg=config_loader.load_config(repo_root))
         except Exception:
             configured_repo = ""
@@ -1102,7 +1271,8 @@ def _resolve_shift_card_with_worktree_fallback(
     ws_paths: list[str] | None,
 ) -> tuple[dict[str, Any], str, Path | None]:
     """Resolve shift card, falling back to primary repo root when linked worktree lacks sentinel."""
-    card, card_source, card_path = pcp_engine.resolve_shift_card(
+    pe = _get_pcp_engine()
+    card, card_source, card_path = pe.resolve_shift_card(
         conversation_id=conv_id,
         artifact_dir=art_path,
         cwd=cwd,
@@ -1111,12 +1281,12 @@ def _resolve_shift_card_with_worktree_fallback(
     if str(card.get("done_sentinel") or "").strip():
         return card, card_source, card_path
 
-    ws_root = pcp_engine.resolve_workspace_root(cwd, ws_paths)
-    primary_ws = pcp_engine.resolve_primary_repo_root(ws_root)
+    ws_root = pe.resolve_workspace_root(cwd, ws_paths)
+    primary_ws = pe.resolve_primary_repo_root(ws_root)
     if primary_ws is None or (ws_root is not None and _norm_fs_path(str(primary_ws)) == _norm_fs_path(str(ws_root))):
         return card, card_source, card_path
 
-    retry_card, retry_source, retry_path = pcp_engine.resolve_shift_card(
+    retry_card, retry_source, retry_path = pe.resolve_shift_card(
         conversation_id=conv_id,
         artifact_dir=art_path,
         cwd=str(primary_ws),
@@ -1131,22 +1301,30 @@ def _resolve_shift_card_with_worktree_fallback(
     return card, card_source, card_path
 
 
-def _consume_bus_inbox(payload: dict[str, Any]) -> str:
-    """Read and atomically update .ops/bus_inbox/<cid>_*.json messages (§4 lifecycle, lock-protected)."""
-    conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+def _noop_commit() -> None:
+    return None
+
+
+def _collect_bus_inbox(payload: dict[str, Any]) -> tuple[str, Callable[[], None]]:
+    """Read .ops/bus_inbox/<cid>_*.json messages and return (text, deferred_commit_fn)."""
+    conv_id = _extract_conv_id(payload)
     if not conv_id:
-        return ""
-    ws = pcp_engine.resolve_workspace_root(payload.get("cwd"), payload.get("workspacePaths"))
+        return "", _noop_commit
+    pe = _get_pcp_engine()
+    ws = pe.resolve_workspace_root(payload.get("cwd"), payload.get("workspacePaths"))
     if ws is None:
-        return ""
+        return "", _noop_commit
     inbox_dir = ws / ".ops" / "bus_inbox"
     if not inbox_dir.is_dir():
-        return ""
+        return "", _noop_commit
+    safe_cid = _safe_cid(conv_id)
     inbox_entries: list[str] = []
+    pending_writes: list[tuple[Path, dict[str, Any]]] = []
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    lock_path = inbox_dir / f".{conv_id}.lock"
+    lock_path = inbox_dir / f".{safe_cid}.lock"
     lock_fd: int | None = None
-    for _ in range(25):
+    deadline = time.monotonic() + _INBOX_LOCK_TIMEOUT_S
+    while True:
         try:
             lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
@@ -1157,11 +1335,13 @@ def _consume_bus_inbox(payload: dict[str, Any]) -> str:
                     continue
             except OSError:
                 pass
-            time.sleep(0.02)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
         except OSError:
             break
     try:
-        msg_files = sorted(inbox_dir.glob(f"{conv_id}_*.json"))
+        msg_files = sorted(inbox_dir.glob(f"{_glob.escape(safe_cid)}_*.json"))
         loaded_msgs: list[tuple[Path, dict[str, Any]]] = []
         superseded_ids: set[str] = set()
         already_handled_keys: set[str] = set()
@@ -1228,20 +1408,7 @@ def _consume_bus_inbox(payload: dict[str, Any]) -> str:
             msg_data["last_surfaced_utc"] = now_utc
             msg_data["last_surfaced_by"] = "pcp_recovery_hook"
             inbox_entries.append(entry)
-
-            try:
-                fd, tmp_name = tempfile.mkstemp(prefix=".inbox_", suffix=".tmp", dir=str(inbox_dir))
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        json.dump(msg_data, fh, indent=2)
-                    os.replace(tmp_name, msg_path)
-                except Exception:
-                    try:
-                        os.unlink(tmp_name)
-                    except OSError:
-                        pass
-            except OSError:
-                pass
+            pending_writes.append((msg_path, msg_data))
     finally:
         if lock_fd is not None:
             try:
@@ -1252,38 +1419,95 @@ def _consume_bus_inbox(payload: dict[str, Any]) -> str:
                 lock_path.unlink()
             except OSError:
                 pass
+
     if not inbox_entries:
-        return ""
-    return "[DURABLE BUS INBOX]\n" + "\n".join(inbox_entries)
+        return "", _noop_commit
+
+    def _commit() -> None:
+        for msg_path, msg_data in pending_writes:
+            try:
+                _atomic_write_json(msg_path, msg_data)
+            except OSError:
+                pass
+
+    return "[DURABLE BUS INBOX]\n" + "\n".join(inbox_entries), _commit
+
+
+def _consume_bus_inbox(payload: dict[str, Any]) -> str:
+    """Backwards-compatible wrapper that collects and immediately commits durable bus inbox updates."""
+    msg, commit_fn = _collect_bus_inbox(payload)
+    commit_fn()
+    return msg
 
 
 def _check_bus_watches(payload: dict[str, Any]) -> str:
     """Best-effort fast watch recovery check on .ops/bus_watches.json (§5)."""
-    ws = pcp_engine.resolve_workspace_root(payload.get("cwd"), payload.get("workspacePaths"))
+    pe = _get_pcp_engine()
+    resolve_fn = getattr(pe, "resolve_workspace_root", None)
+    if callable(resolve_fn):
+        ws = resolve_fn(payload.get("cwd"), payload.get("workspacePaths"))
+    else:
+        cwd_val = payload.get("cwd")
+        ws = Path(str(cwd_val)).resolve() if cwd_val else None
     if ws is None:
         return ""
     watches_path = ws / ".ops" / "bus_watches.json"
     if not watches_path.is_file():
         return ""
     try:
-        obs_mod = _load_script_module("org_bus_supervisor")
-        restore_fn = getattr(obs_mod, "restore_persisted_watches", None)
-        if callable(restore_fn):
-            restore_fn(ws)
-    except Exception:  # noqa: BLE001
-        pass
+        current_mtime = watches_path.stat().st_mtime
+    except OSError:
+        return ""
+    now_ts = time.time()
+    marker_path = Path(tempfile.gettempdir()) / f"fractalpus_watch_restore_{_safe_cid(ws.name)}.json"
+    skip_restore = False
+    if marker_path.is_file():
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8-sig"))
+            if isinstance(marker, dict):
+                last_checked = float(marker.get("checked_at") or 0.0)
+                last_mtime = float(marker.get("mtime") or -1.0)
+                if (now_ts - last_checked) < _WATCH_RESTORE_COOLDOWN_S and last_mtime == current_mtime:
+                    skip_restore = True
+        except Exception:
+            pass
+    if not skip_restore:
+        try:
+            obs_mod = _load_script_module("org_bus_supervisor")
+            restore_fn = getattr(obs_mod, "restore_persisted_watches", None)
+            if callable(restore_fn):
+                try:
+                    res = restore_fn(watches_path=watches_path, repo_root=ws)
+                except TypeError:
+                    res = restore_fn(ws)
+                _ = isinstance(res, (dict, list))
+            _atomic_write_json(marker_path, {"checked_at": now_ts, "mtime": current_mtime})
+        except Exception:  # noqa: BLE001
+            pass
     try:
         raw_watches = json.loads(watches_path.read_text(encoding="utf-8-sig", errors="replace"))
-        watch_list = raw_watches.get("watches", []) if isinstance(raw_watches, dict) else (raw_watches if isinstance(raw_watches, list) else [])
+        watch_items: list[tuple[str, dict[str, Any]]] = []
+        if isinstance(raw_watches, dict):
+            inner = raw_watches.get("watches")
+            if isinstance(inner, dict):
+                for key, val in inner.items():
+                    if isinstance(val, dict):
+                        watch_items.append((str(key), val))
+            elif isinstance(inner, list):
+                for val in inner:
+                    if isinstance(val, dict):
+                        watch_items.append(("", val))
+        elif isinstance(raw_watches, list):
+            for val in raw_watches:
+                if isinstance(val, dict):
+                    watch_items.append(("", val))
         rearm_lines: list[str] = []
-        for w in watch_list:
-            if not isinstance(w, dict):
-                continue
+        for fallback_id, w in watch_items:
             w_status = str(w.get("status") or "active").strip().lower()
             if w_status not in ("active", "pending", "armed", ""):
                 continue
             w_cid = str(w.get("conversation_id") or w.get("cid") or "").strip()
-            w_id = str(w.get("id") or w.get("watch_id") or "").strip()
+            w_id = str(w.get("id") or w.get("watch_id") or fallback_id).strip()
             if w_cid:
                 rearm_lines.append(f"- fractalpus bus watch --cid {w_cid}")
             elif w_id:
@@ -1297,23 +1521,54 @@ def _check_bus_watches(payload: dict[str, Any]) -> str:
     return ""
 
 
-def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
-    inbox_msg = _consume_bus_inbox(payload)
+def _append_extra_within_budget(base_text: str, extra_msg: str, max_chars: int) -> str:
+    """Append extra_msg (inbox + watches) to base_text while respecting max_chars."""
+    if not extra_msg:
+        return base_text[:max_chars] if max_chars > 0 and len(base_text) > max_chars else base_text
+    if max_chars <= 0:
+        return ""
+    if not base_text:
+        return extra_msg[:max_chars] if len(extra_msg) > max_chars else extra_msg
+    combined = f"{base_text}\n\n{extra_msg}"
+    if len(combined) <= max_chars:
+        return combined
+    # Preserve SHIFT_ROTATION_TRIGGER if present in base_text, plus extra_msg.
+    return _append_compaction_trail(base_text, extra_msg, max_chars)
+
+
+def handle_pre_invocation_with_commit(payload: dict[str, Any]) -> tuple[dict[str, Any], Callable[[], None]]:
+    if not isinstance(payload, dict):
+        return {}, _noop_commit
+    inbox_msg, commit_inbox = _collect_bus_inbox(payload)
     watches_msg = _check_bus_watches(payload)
     extra_parts = [p for p in (inbox_msg, watches_msg) if p]
     extra_msg = "\n\n".join(extra_parts)
     res = _handle_pre_invocation_pcp(payload)
-    if extra_msg:
-        if not res:
-            return {
-                "injectSteps": [{"systemMessage": {"systemMessage": extra_msg}}],
-                "terminationBehavior": "",
-            }
-        steps = res.get("injectSteps")
-        if isinstance(steps, list) and steps and isinstance(steps[0], dict):
-            sm = steps[0].get("systemMessage")
-            if isinstance(sm, dict) and isinstance(sm.get("systemMessage"), str):
-                sm["systemMessage"] = sm["systemMessage"] + "\n\n" + extra_msg
+    if not extra_msg:
+        return res, _noop_commit
+    pe = _get_pcp_engine()
+    max_pcp_chars = int(getattr(pe, "MAX_PCP_CHARS", 8192))
+    if not res:
+        msg = _append_extra_within_budget("", extra_msg, max_pcp_chars)
+        return _format_system_message(payload, msg), commit_inbox
+    steps = res.get("injectSteps")
+    if isinstance(steps, list) and steps and isinstance(steps[0], dict):
+        sm = steps[0].get("systemMessage")
+        if isinstance(sm, dict) and isinstance(sm.get("systemMessage"), str):
+            sm["systemMessage"] = _append_extra_within_budget(sm["systemMessage"], extra_msg, max_pcp_chars)
+            return res, commit_inbox
+    hso = res.get("hookSpecificOutput")
+    if isinstance(hso, dict) and isinstance(hso.get("additionalContext"), str):
+        merged = _append_extra_within_budget(hso["additionalContext"], extra_msg, max_pcp_chars)
+        hso["additionalContext"] = merged
+        res["systemMessage"] = merged
+        return res, commit_inbox
+    return res, commit_inbox
+
+
+def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
+    res, commit_fn = handle_pre_invocation_with_commit(payload)
+    commit_fn()
     return res
 
 
@@ -1377,21 +1632,22 @@ def _build_and_record_capability_hints(
 
 
 def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
-    transcript_path = payload.get("transcriptPath")
-    if not isinstance(transcript_path, str) or not transcript_path.strip():
+    transcript_path = _extract_transcript_path(payload)
+    if not transcript_path:
         return {}
 
-    conv_id = str(payload.get("conversationId") or "").strip()
+    conv_id = _extract_conv_id(payload)
     art_dir = payload.get("artifactDirectoryPath")
     art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
 
+    pe = _get_pcp_engine()
     state_paths = _primary_and_fallback_state_files(payload)
     with _state_rmw_lock(state_paths, conv_id):
         state = _load_state(state_paths, conv_id, transcript_path)
 
         prev_offset = _sanitize_nonneg_int(state.get("last_offset"), 0)
         known_ids = _dedupe_strs(state.get("checkpoint_ids"))
-        scan = pcp_engine.scan_transcript_checkpoints(
+        scan = pe.scan_transcript_checkpoints(
             transcript_path,
             last_offset=prev_offset,
             known_ids=known_ids,
@@ -1475,10 +1731,10 @@ def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
 
         ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
         cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
-        ws_root = pcp_engine.resolve_workspace_root(cwd, ws_paths)
+        ws_root = pe.resolve_workspace_root(cwd, ws_paths)
 
         card, card_source, _ = _resolve_shift_card_with_worktree_fallback(conv_id, art_path, cwd, ws_paths)
-        rendered = pcp_engine.render_pcp(
+        rendered = pe.render_pcp(
             card=card,
             card_source=card_source,
             workspace_root=ws_root,
@@ -1487,7 +1743,7 @@ def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
             output_format="markdown",
         )
 
-        max_pcp_chars = int(getattr(pcp_engine, "MAX_PCP_CHARS", 8192))
+        max_pcp_chars = int(getattr(pe, "MAX_PCP_CHARS", 8192))
         portfolio_anchor = (
             format_strategic_portfolio_anchor(ws_root, max_chars=_MAX_PORTFOLIO_ANCHOR_CHARS)
             if ws_root is not None
@@ -1510,13 +1766,11 @@ def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
             state["rotation_triggered_at_count"] = len(all_ids)
         _save_state(state_paths, state)
 
-        return {
-            "injectSteps": [{"systemMessage": {"systemMessage": final_text}}],
-            "terminationBehavior": "",
-        }
+        return _format_system_message(payload, final_text)
 
 
 def _run_self_test() -> int:
+    pe = _get_pcp_engine()
     with tempfile.TemporaryDirectory() as td:
         root = Path(td) / "demo_repo"
         (root / ".ops" / "pcp").mkdir(parents=True)
@@ -1527,7 +1781,7 @@ def _run_self_test() -> int:
         tr = Path(td) / "transcript.jsonl"
         cid = "conv-pcp-test-1"
 
-        pcp_engine.mint_shift_card(
+        pe.mint_shift_card(
             conversation_id=cid,
             level="L1",
             role="coordinator",
@@ -1603,7 +1857,7 @@ def _run_self_test() -> int:
         tr_trail = Path(td) / "transcript_trail.jsonl"
         cid_trail = "conv-pcp-trail-1"
         art_trail = Path(td) / "art_trail"
-        pcp_engine.mint_shift_card(
+        pe.mint_shift_card(
             conversation_id=cid_trail,
             level="L2",
             role="builder",
@@ -1647,7 +1901,7 @@ def _run_self_test() -> int:
         }
         r_trail = handle_pre_invocation(trail_payload)
         msg_trail = r_trail["injectSteps"][0]["systemMessage"]["systemMessage"]
-        max_pcp = int(getattr(pcp_engine, "MAX_PCP_CHARS", 8192))
+        max_pcp = int(getattr(pe, "MAX_PCP_CHARS", 8192))
         assert len(msg_trail) <= max_pcp, f"Exceeded MAX_PCP_CHARS: {len(msg_trail)} > {max_pcp}"
         assert "## Anchored Compaction Trail" in msg_trail, msg_trail
         assert "src/mod_00.py" in msg_trail, msg_trail
@@ -1704,18 +1958,25 @@ def main() -> None:
     if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
         raise SystemExit(_run_self_test())
     try:
-        stdin_buf = getattr(sys.stdin, "buffer", None)
-        if stdin_buf is not None:
-            raw = stdin_buf.read().decode("utf-8-sig", errors="replace")
+        env = _get_hook_envelope()
+        if env is not None and callable(getattr(env, "read_stdin_json", None)):
+            payload = env.read_stdin_json(default=None)
         else:
-            raw = sys.stdin.read().lstrip("\ufeff")
-        if not raw.strip():
-            sys.stdout.write("{}")
+            stdin_buf = getattr(sys.stdin, "buffer", None)
+            if stdin_buf is not None:
+                raw = stdin_buf.read().decode("utf-8-sig", errors="replace")
+            else:
+                raw = sys.stdin.read().lstrip("\ufeff")
+            payload = json.loads(raw) if raw.strip() else None
+        if not isinstance(payload, dict):
+            _emit_response({}, flush=True)
             return
-        payload = json.loads(raw)
-        sys.stdout.write(json.dumps(handle_pre_invocation(payload)))
-    except Exception:
-        sys.stdout.write("{}")
+        res, commit_fn = handle_pre_invocation_with_commit(payload)
+        _emit_response(res, flush=True)
+        commit_fn()
+    except Exception as exc:
+        sys.stderr.write(f"[pcp_recovery_hook] {_redact_diag(f'{type(exc).__name__}: {exc}')}\n")
+        _emit_response({}, flush=True)
 
 
 if __name__ == "__main__":

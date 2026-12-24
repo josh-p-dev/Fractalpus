@@ -15,6 +15,7 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import inspect
 import json
 import math
 from pathlib import Path
@@ -73,6 +74,8 @@ except ImportError:
 DEFAULT_MODEL = jev_adapter.DEFAULT_MODEL
 DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
 DEFAULT_INPUT_USD_PER_MTOK = 0.04
+DEFAULT_MAX_SECONDS = 2.5
+DEFAULT_CALLER_SCOPE = "jev_tile_search"
 MAX_QUESTION_CONTEXT_CHARS = 24000
 MAX_REQUEST_CONTEXT_CHARS = 48000
 DEFAULT_TILE_MAX_CHARS = 12000
@@ -102,7 +105,7 @@ class SearchBudget:
         self,
         max_requests: int = 16,
         max_tokens: int = 64000,
-        max_seconds: float = 30.0,
+        max_seconds: float = DEFAULT_MAX_SECONDS,
     ) -> None:
         self.max_requests = max(0, int(max_requests))
         self.max_tokens = max(0, int(max_tokens))
@@ -114,6 +117,11 @@ class SearchBudget:
 
     def elapsed_seconds(self) -> float:
         return time.monotonic() - self._start
+
+    def remaining_seconds(self) -> float | None:
+        if self.max_seconds <= 0:
+            return None
+        return max(0.0, self.max_seconds - self.elapsed_seconds())
 
     def exhausted_reason(self) -> str | None:
         with self._lock:
@@ -444,6 +452,51 @@ def _build_stage1_questions(
     return questions
 
 
+def _call_ask_pack(
+    state: Mapping[str, Any],
+    questions: Sequence[Mapping[str, Any]],
+    *,
+    model: str,
+    opener: Callable[..., Any] | None,
+    caller_scope: str = DEFAULT_CALLER_SCOPE,
+    parent_event_id: str | None = None,
+    receipt_ledger_path: Path | str | None = None,
+    timeout_s: float | None = None,
+) -> Any:
+    """Invoke ``jev_adapter.ask_pack`` forwarding only kwargs its signature accepts."""
+    ask_fn = jev_adapter.ask_pack
+    candidate_kwargs: dict[str, Any] = {
+        "model": model,
+        "long_context": False,
+        "opener": opener,
+        "caller_scope": caller_scope,
+    }
+    if timeout_s is not None:
+        candidate_kwargs["timeout_s"] = max(0.0, float(timeout_s))
+    if parent_event_id is not None:
+        candidate_kwargs["parent_event_id"] = parent_event_id
+    if receipt_ledger_path is not None:
+        candidate_kwargs["receipt_ledger_path"] = receipt_ledger_path
+
+    try:
+        sig = inspect.signature(ask_fn)
+        has_var_kw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if has_var_kw:
+            kwargs = candidate_kwargs
+        else:
+            kwargs = {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+    except (ValueError, TypeError):
+        kwargs = {
+            "model": model,
+            "long_context": False,
+            "opener": opener,
+        }
+
+    return ask_fn(state, questions, **kwargs)
+
+
 def _screen_tile(
     tile: Tile,
     query: str,
@@ -452,11 +505,28 @@ def _screen_tile(
     *,
     model: str,
     opener: Callable[..., Any] | None,
+    caller_scope: str = DEFAULT_CALLER_SCOPE,
+    parent_event_id: str | None = None,
+    receipt_ledger_path: Path | str | None = None,
+    timeout_s: float | None = None,
+    deadline_mono: float | None = None,
     stage: int = 1,
 ) -> tuple[Tile, float, bool, str | None]:
     """Screen a single tile with Jev noul questions while respecting SearchBudget."""
+    if deadline_mono is not None and time.monotonic() >= deadline_mono:
+        return tile, 0.0, True, "max_seconds_exhausted"
     if not budget.try_consume(requests=1, tokens=0):
         return tile, 0.0, True, budget.exhausted_reason() or "budget_exhausted"
+
+    effective_timeout: float | None = None
+    if timeout_s is not None:
+        effective_timeout = max(0.0, float(timeout_s))
+    rem_budget = budget.remaining_seconds()
+    if rem_budget is not None:
+        effective_timeout = rem_budget if effective_timeout is None else min(effective_timeout, rem_budget)
+    if deadline_mono is not None:
+        rem_deadline = max(0.0, deadline_mono - time.monotonic())
+        effective_timeout = rem_deadline if effective_timeout is None else min(effective_timeout, rem_deadline)
 
     state = {
         "path": tile.path,
@@ -465,21 +535,26 @@ def _screen_tile(
         "text": tile.text[:MAX_QUESTION_CONTEXT_CHARS],
     }
     questions = _build_stage1_questions(query, criteria)
-    decision = jev_adapter.ask_pack(
+    decision = _call_ask_pack(
         state,
         questions,
         model=model,
-        long_context=False,
         opener=opener,
+        caller_scope=caller_scope,
+        parent_event_id=parent_event_id,
+        receipt_ledger_path=receipt_ledger_path,
+        timeout_s=effective_timeout,
     )
-    budget.record_tokens(decision.input_tokens)
-    if decision.status != "ok" or decision.answer is None:
-        return tile, 0.0, False, decision.fallback_reason or decision.status
-    if not _has_valid_noul_answer(decision.answer, "has_relevant_match"):
+    budget.record_tokens(getattr(decision, "input_tokens", None))
+    status = getattr(decision, "status", None)
+    answer = getattr(decision, "answer", None)
+    if status != "ok" or answer is None:
+        return tile, 0.0, False, getattr(decision, "fallback_reason", None) or status
+    if not _has_valid_noul_answer(answer, "has_relevant_match"):
         return tile, 0.0, False, "invalid_response"
 
-    rel_score = _extract_noul_value(decision.answer, "has_relevant_match", 0.0)
-    noise_score = _extract_noul_value(decision.answer, "is_noise_only", 0.0)
+    rel_score = _extract_noul_value(answer, "has_relevant_match", 0.0)
+    noise_score = _extract_noul_value(answer, "is_noise_only", 0.0)
     combined = max(0.0, min(1.0, rel_score * (1.0 - 0.5 * noise_score)))
     return tile, combined, False, None
 
@@ -493,6 +568,12 @@ def search_haystack(
     criteria: Mapping[str, str] | None = None,
     model: str = DEFAULT_MODEL,
     opener: Callable[..., Any] | None = None,
+    transport: Callable[..., Any] | None = None,
+    caller_scope: str = DEFAULT_CALLER_SCOPE,
+    parent_event_id: str | None = None,
+    receipt_ledger_path: Path | str | None = None,
+    deadline_s: float | None = None,
+    timeout_s: float | None = None,
     live: bool | None = None,
     threshold: float = 0.5,
     abstention_threshold: float = 0.3,
@@ -507,7 +588,27 @@ def search_haystack(
     ``path:Lstart-Lend`` citations. Irrelevant haystacks fail closed with
     ``status="no_match"`` and ``abstained=True``.
     """
-    active_budget = budget if budget is not None else SearchBudget()
+    t0 = time.monotonic()
+    if budget is not None:
+        active_budget = budget
+    else:
+        if deadline_s is not None:
+            default_secs = max(0.0, float(deadline_s))
+        elif timeout_s is not None:
+            default_secs = max(0.0, float(timeout_s))
+        else:
+            default_secs = DEFAULT_MAX_SECONDS
+        active_budget = SearchBudget(max_seconds=default_secs)
+
+    deadline_mono: float | None = None
+    if deadline_s is not None:
+        deadline_mono = t0 + max(0.0, float(deadline_s))
+    if active_budget.max_seconds > 0:
+        budget_deadline = active_budget._start + active_budget.max_seconds
+        deadline_mono = budget_deadline if deadline_mono is None else min(deadline_mono, budget_deadline)
+
+    effective_opener = opener if opener is not None else transport
+
     if not text or not text.strip():
         return TileSearchResult(
             status="no_match",
@@ -523,7 +624,7 @@ def search_haystack(
         )
 
     tiles = tile_text(text, path=path, max_chars=max_chars, overlap_chars=overlap_chars)
-    should_call = bool(live) if live is not None else (opener is not None or jev_adapter.is_configured())
+    should_call = bool(live) if live is not None else (effective_opener is not None or jev_adapter.is_configured())
 
     if not should_call:
         det = extract_deterministic_matches(text, query, path=path, top_k=top_k)
@@ -550,19 +651,43 @@ def search_haystack(
 
     max_workers = min(4, max(1, len(tiles)))
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = [
-            pool.submit(
-                _screen_tile,
-                tile,
-                query,
-                criteria,
-                active_budget,
-                model=model,
-                opener=opener,
-                stage=1,
+        futures = []
+        for tile in tiles:
+            if deadline_mono is not None and time.monotonic() >= deadline_mono:
+                budget_exhausted = True
+                reason = "max_seconds_exhausted"
+                if fallback_reason is None:
+                    fallback_reason = reason
+                tiles_failed += 1
+                if reason not in failed_reasons:
+                    failed_reasons.append(reason)
+                continue
+            pre_reason = active_budget.exhausted_reason()
+            if pre_reason is not None:
+                budget_exhausted = True
+                if fallback_reason is None:
+                    fallback_reason = pre_reason
+                tiles_failed += 1
+                if pre_reason not in failed_reasons:
+                    failed_reasons.append(pre_reason)
+                continue
+            futures.append(
+                pool.submit(
+                    _screen_tile,
+                    tile,
+                    query,
+                    criteria,
+                    active_budget,
+                    model=model,
+                    opener=effective_opener,
+                    caller_scope=caller_scope,
+                    parent_event_id=parent_event_id,
+                    receipt_ledger_path=receipt_ledger_path,
+                    timeout_s=timeout_s,
+                    deadline_mono=deadline_mono,
+                    stage=1,
+                )
             )
-            for tile in tiles
-        ]
         for fut in as_completed(futures):
             tile, score, exhausted, err = fut.result()
             if exhausted:
@@ -672,6 +797,22 @@ def search_haystack(
     citations: list[Citation] = []
     tiles_zoomed = 0
     for hit_tile, s1_score in candidates:
+        if deadline_mono is not None and time.monotonic() >= deadline_mono:
+            budget_exhausted = True
+            reason = "max_seconds_exhausted"
+            if fallback_reason is None:
+                fallback_reason = reason
+            if reason not in failed_reasons:
+                failed_reasons.append(reason)
+            break
+        pre_reason = active_budget.exhausted_reason()
+        if pre_reason is not None:
+            budget_exhausted = True
+            if fallback_reason is None:
+                fallback_reason = pre_reason
+            if pre_reason not in failed_reasons:
+                failed_reasons.append(pre_reason)
+            break
         sub_max = max(256, min(1800, max_chars // 4))
         sub_tiles = tile_text(hit_tile.text, path=hit_tile.path, max_chars=sub_max, overlap_chars=120)
         if len(sub_tiles) <= 1:
@@ -706,7 +847,12 @@ def search_haystack(
                 None,
                 active_budget,
                 model=model,
-                opener=opener,
+                opener=effective_opener,
+                caller_scope=caller_scope,
+                parent_event_id=parent_event_id,
+                receipt_ledger_path=receipt_ledger_path,
+                timeout_s=timeout_s,
+                deadline_mono=deadline_mono,
                 stage=2,
             )
             tiles_zoomed += 1
@@ -917,7 +1063,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--query", "-q", required=True, help="Query terms or question to locate")
     parser.add_argument("--max-requests", "--budget-requests", dest="max_requests", type=int, default=16, help="Max Jev API requests")
     parser.add_argument("--max-tokens", "--budget-tokens", dest="max_tokens", type=int, default=64000, help="Max input tokens")
-    parser.add_argument("--max-seconds", "--budget-seconds", dest="max_seconds", type=float, default=30.0, help="Max wall-clock seconds")
+    parser.add_argument("--max-seconds", "--budget-seconds", dest="max_seconds", type=float, default=DEFAULT_MAX_SECONDS, help="Max wall-clock seconds")
     parser.add_argument("--top-k", type=int, default=5, help="Max citations to return")
     parser.add_argument("--ledger", default=None, help="Path to routing_ledger.jsonl (default: <repo>/.ops/routing_ledger.jsonl)")
     parser.add_argument("--offline", action="store_true", help="Force deterministic offline mode")
@@ -962,19 +1108,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         total_requests = 0
         total_tokens = 0
         total_tiles_scanned = 0
-        total_tiles_total = 0
-        status = "ok"
+        total_tiles_zoomed = 0
+        total_tiles_failed = 0
+        total_tiles_succeeded = 0
+        all_failed_reasons: list[str] = []
+        any_budget_exhausted = False
         fallback_reason: str | None = None
         for rel, ftext in repo_files:
             rem_req = max(0, budget.max_requests - total_requests)
             rem_tok = max(0, budget.max_tokens - total_tokens)
-            if rem_req <= 0 or rem_tok <= 0:
-                status = "budget_exhausted"
+            rem_sec = max(0.0, budget.max_seconds - (time.monotonic() - t0)) if budget.max_seconds > 0 else 0.0
+            if rem_req <= 0 or rem_tok <= 0 or (budget.max_seconds > 0 and rem_sec <= 0.0):
+                any_budget_exhausted = True
+                if not fallback_reason:
+                    if rem_req <= 0:
+                        fallback_reason = "max_requests_exhausted"
+                    elif rem_tok <= 0:
+                        fallback_reason = "max_tokens_exhausted"
+                    else:
+                        fallback_reason = "max_seconds_exhausted"
                 break
             sub_budget = SearchBudget(
                 max_requests=rem_req,
                 max_tokens=rem_tok,
-                max_seconds=max(0.0, budget.max_seconds - (time.monotonic() - t0)),
+                max_seconds=rem_sec,
             )
             sub_res = search_haystack(
                 ftext,
@@ -988,23 +1145,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             total_requests += sub_res.requests_used
             total_tokens += sub_res.tokens_used
             total_tiles_scanned += sub_res.tiles_scanned
-            total_tiles_total += sub_res.tiles_total
+            total_tiles_zoomed += sub_res.tiles_zoomed
+            total_tiles_failed += sub_res.tiles_failed
+            total_tiles_succeeded += sub_res.tiles_succeeded
+            for r in sub_res.failed_reasons:
+                if r not in all_failed_reasons:
+                    all_failed_reasons.append(r)
             if sub_res.fallback_reason and not fallback_reason:
                 fallback_reason = sub_res.fallback_reason
-            if sub_res.status == "budget_exhausted":
-                status = "budget_exhausted"
+            if sub_res.budget_exhausted:
+                any_budget_exhausted = True
                 break
-        all_citations.sort(key=lambda c: (-c.score, c.path, c.line_start))
-        result = SearchResult(
-            query=args.query,
+        all_citations.sort(key=lambda c: (-c.score, c.path, c.start_line))
+        top_citations = list(all_citations[: max(1, args.top_k)])
+        status = "ok" if top_citations else "no_match"
+        result = TileSearchResult(
             status=status,
-            citations=tuple(all_citations[: max(1, args.top_k)]),
-            tiles_total=total_tiles_total,
+            query=args.query,
+            citations=top_citations,
             tiles_scanned=total_tiles_scanned,
+            tiles_zoomed=total_tiles_zoomed,
+            budget_exhausted=any_budget_exhausted,
+            fallback_reason=fallback_reason,
             requests_used=total_requests,
             tokens_used=total_tokens,
-            elapsed_seconds=round(time.monotonic() - t0, 4),
-            fallback_reason=fallback_reason,
+            abstained=not bool(top_citations),
+            tiles_failed=total_tiles_failed,
+            tiles_succeeded=total_tiles_succeeded,
+            failed_reasons=all_failed_reasons,
+            partial_coverage=(total_tiles_failed > 0 and total_tiles_succeeded > 0),
         )
         default_ledger = repo_path / DEFAULT_LEDGER_PATH
     else:

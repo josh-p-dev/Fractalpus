@@ -65,6 +65,7 @@ def _ask(
     opener: Any,
     **kwargs: Any,
 ) -> adapter.JevDecision:
+    kwargs.setdefault("emit_receipt", False)
     return adapter.ask_pack(
         state,
         questions,
@@ -430,8 +431,11 @@ def test_single_option_choice_is_unverifiable() -> None:
     assert decision.answer.get("review_needed") is True
 
 
-def test_consuming_gates_respect_unverified_and_review_needed() -> None:
+def test_consuming_gates_respect_unverified_and_review_needed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Req 11: Routing fallback, shadow_judge, and done_audit enforce verification_state."""
+    monkeypatch.setattr(adapter, "append_receipt", lambda *_a, **_kw: {})
     # classify_routing_fallback must fall back to local when disagreed/review_needed.
     unverified_decision = adapter.JevDecision(
         status="ok",

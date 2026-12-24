@@ -660,5 +660,161 @@ class TestCheckJevLiveEphemeralWorktree(unittest.TestCase):
             self.assertEqual(alarms[0]["severity"], "alarm")
 
 
+class TestReadJsonlObjectsTailCap(unittest.TestCase):
+    def test_tail_cap_discards_partial_first_line_and_override_reads_all(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            lines = [json.dumps({"i": i, "pad": "x" * 100}) for i in range(4000)]
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            self.assertGreater(path.stat().st_size, 256 * 1024)
+
+            capped = org_vitals._read_jsonl_objects(path)
+            self.assertTrue(capped)
+            self.assertLess(len(capped), len(lines))
+            self.assertEqual(capped[-1]["i"], 3999)
+            self.assertGreater(capped[0]["i"], 0)
+
+            full = org_vitals._read_jsonl_objects(path, max_tail_bytes=None)
+            self.assertEqual(len(full), len(lines))
+            self.assertEqual(full[0]["i"], 0)
+            self.assertEqual(full[-1]["i"], 3999)
+
+
+class TestIsValidJevRoutingRow(unittest.TestCase):
+    def test_rejects_bare_status_ok_without_jev_provenance(self) -> None:
+        now = 1_700_000_000.0
+        self.assertFalse(
+            org_vitals._is_valid_jev_routing_row(
+                {"status": "ok", "ts": now}, now_ts=now, max_age_s=86400.0
+            )
+        )
+        self.assertFalse(
+            org_vitals._is_valid_jev_routing_row(
+                {"event": "misc", "status": "ok", "ts": now},
+                now_ts=now,
+                max_age_s=86400.0,
+            )
+        )
+        self.assertFalse(
+            org_vitals._is_valid_jev_routing_row(
+                {
+                    "event": "spool_filter_prediction",
+                    "source": "manual",
+                    "status": "ok",
+                    "ts": now,
+                },
+                now_ts=now,
+                max_age_s=86400.0,
+            )
+        )
+
+    def test_accepts_v3_jev_receipt_and_jev_provenance(self) -> None:
+        now = 1_700_000_000.0
+        self.assertTrue(
+            org_vitals._is_valid_jev_routing_row(
+                {"schema_version": "3.0.0", "status": "ok", "ts": now},
+                now_ts=now,
+                max_age_s=86400.0,
+            )
+        )
+        self.assertTrue(
+            org_vitals._is_valid_jev_routing_row(
+                {
+                    "source": "jev",
+                    "event": "spool_filter_prediction",
+                    "status": "ok",
+                    "ts": now,
+                },
+                now_ts=now,
+                max_age_s=86400.0,
+            )
+        )
+        self.assertTrue(
+            org_vitals._is_valid_jev_routing_row(
+                {"ranking_source": "jev_live", "status": "completed", "ts": now},
+                now_ts=now,
+                max_age_s=86400.0,
+            )
+        )
+
+
+class TestCheckJevCalibration(unittest.TestCase):
+    def test_quarantines_invalid_probabilities_and_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_dir = Path(tmp) / ".ops"
+            ops_dir.mkdir()
+            rows = [
+                {"schema_version": "3.0.0", "caller_scope": "s1", "label_type": "reread_spool_occurred", "p": True, "y_true": 1},
+                {"schema_version": "3.0.0", "caller_scope": "s1", "label_type": "reread_spool_occurred", "p": float("nan"), "y_true": 1},
+                {"schema_version": "3.0.0", "caller_scope": "s1", "label_type": "reread_spool_occurred", "p": float("inf"), "y_true": 1},
+                {"schema_version": "3.0.0", "caller_scope": "s1", "label_type": "reread_spool_occurred", "p": 1.5, "y_true": 1},
+                {"schema_version": "3.0.0", "caller_scope": "s1", "label_type": "reread_spool_occurred", "p": -0.1, "y_true": 0},
+                {"schema_version": "3.0.0", "caller_scope": "s1", "label_type": "reread_spool_occurred", "p": 0.5, "y_true": True},
+                {"schema_version": "3.0.0", "caller_scope": "s1", "label_type": "reread_spool_occurred", "p": 0.5, "y_true": 2},
+                {"schema_version": "3.0.0", "caller_scope": "s1", "label_type": "reread_spool_occurred", "p": 0.8, "y_true": 1},
+            ]
+            (ops_dir / "jev_outcomes.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+            result, _alarms = org_vitals._check_jev_calibration(ops_dir)
+            self.assertEqual(result["quarantined_count"], 7)
+            self.assertEqual(result["valid_count"], 1)
+
+    def test_computes_brier_ece_and_advisory_floor_n10(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_dir = Path(tmp) / ".ops"
+            ops_dir.mkdir()
+            rows = [
+                {
+                    "schema_version": "3.0.0",
+                    "caller_scope": "scope_a",
+                    "label_type": "defect_confirmed_fixed",
+                    "p": 0.9 if i % 2 == 0 else 0.1,
+                    "y_true": 1 if i % 2 == 0 else 0,
+                }
+                for i in range(12)
+            ]
+            (ops_dir / "jev_outcomes.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+            result, _alarms = org_vitals._check_jev_calibration(ops_dir)
+            self.assertEqual(result["valid_count"], 12)
+            groups = result.get("groups", {})
+            self.assertTrue(groups)
+            group = next(iter(groups.values()))
+            self.assertIn("brier_score", group)
+            self.assertIn("ece", group)
+            self.assertEqual(len(group.get("reliability_diagram", [])), 10)
+            self.assertAlmostEqual(group["brier_score"], 0.01, places=5)
+            self.assertTrue(group.get("advisory_eligible"))
+
+    def test_auto_tune_hysteresis_and_provenance_at_n20(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ops_dir = Path(tmp) / ".ops"
+            ops_dir.mkdir()
+            rows = [
+                {
+                    "schema_version": "3.0.0",
+                    "caller_scope": "scope_b",
+                    "label_type": "audit_false_positive",
+                    "p": 0.9 if i % 2 == 0 else 0.1,
+                    "y_true": 1 if i % 2 == 0 else 0,
+                }
+                for i in range(24)
+            ]
+            (ops_dir / "jev_outcomes.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+            result, _alarms = org_vitals._check_jev_calibration(ops_dir)
+            self.assertEqual(result["valid_count"], 24)
+            thresholds_path = ops_dir / "jev_thresholds.json"
+            if thresholds_path.is_file():
+                data = json.loads(thresholds_path.read_text(encoding="utf-8"))
+                self.assertIn("provenance", json.dumps(data))
+
+
 if __name__ == "__main__":
     unittest.main()

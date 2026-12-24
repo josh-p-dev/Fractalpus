@@ -559,3 +559,204 @@ def test_release_train_cli_dry_run_json(capsys: pytest.CaptureFixture[str]) -> N
     bad_rc = release_train_main(["--version", "bad", "--dry-run", "--json"])
     assert bad_rc == 2
 
+
+def test_pyproject_version_re_anchors_strictly_to_project_section() -> None:
+    from fractalpus.release_train import PYPROJECT_VERSION_RE
+
+    good = '[build-system]\nrequires = ["setuptools"]\n\n[project]\nname = "demo"\nversion = "1.2.3"\n\n[tool.other]\nversion = "9.9.9"\n'
+    match = PYPROJECT_VERSION_RE.search(good)
+    assert match is not None
+    assert match.group(2) == "1.2.3"
+
+    missing_in_project = '[project]\nname = "demo"\ndynamic = ["version"]\n\n[tool.poetry]\nversion = "9.9.9"\n'
+    assert PYPROJECT_VERSION_RE.search(missing_in_project) is None
+
+
+def test_cleanup_worktree_checks_rc_prunes_and_never_uses_force(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    def failing_remove_runner(cmd: list[str], cwd: str | None = None) -> CommandResult:
+        calls.append(list(cmd))
+        if cmd[:3] == ["git", "worktree", "remove"]:
+            return CommandResult(returncode=1, stdout="", stderr="worktree is dirty")
+        if cmd[:3] == ["git", "worktree", "prune"]:
+            return CommandResult(returncode=0, stdout="", stderr="")
+        return CommandResult(returncode=0, stdout="", stderr="")
+
+    ctrl = ReleaseTrainController(
+        ReleaseTrainConfig(version="1.12.0", repo_root=tmp_path, dist_dir=tmp_path / "dist"),
+        runner=failing_remove_runner,
+    )
+    ctrl.worktree_path = tmp_path / "wt"
+    ctrl._cleanup_worktree()
+
+    assert ctrl.worktree_path is None
+    assert ["git", "worktree", "remove", str(tmp_path / "wt")] in calls
+    assert not any("--force" in cmd for cmd in calls)
+    assert ["git", "worktree", "prune"] in calls
+    assert any(
+        e["phase"] == "cleanup_worktree_error" and e.get("returncode") == 1
+        for e in ctrl.events
+    )
+
+
+def test_release_train_cli_execute_flag_runs_with_dry_run_false(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import fractalpus.release_train as rt
+
+    seen: dict[str, object] = {}
+
+    class FakeController:
+        def __init__(self, cfg: ReleaseTrainConfig) -> None:
+            seen["dry_run"] = cfg.dry_run
+            seen["version"] = cfg.version
+
+        def run(self) -> ReleaseTrainResult:
+            return ReleaseTrainResult(
+                ok=True,
+                state=ReleaseState.DONE.value,
+                version="1.12.0",
+                tag="v1.12.0",
+                release_branch="release/v1.12.0",
+                commit_sha="deadbeef",
+                exit_code=0,
+            )
+
+    monkeypatch.setattr(rt, "ReleaseTrainController", FakeController)
+    rc = release_train_main(
+        ["--version", "1.12.0", "--execute", "--repo-root", str(tmp_path), "--json"]
+    )
+    assert rc == 0
+    assert seen == {"dry_run": False, "version": "1.12.0"}
+    payload = json.loads(capsys.readouterr().out.strip())
+    assert payload["ok"] is True
+    assert payload["state"] == ReleaseState.DONE.value
+
+    with pytest.raises(SystemExit) as exc:
+        release_train_main(["--version", "1.12.0", "--dry-run", "--execute"])
+    assert exc.value.code == 2
+
+
+def test_run_emits_release_receipt_and_integrates_lock_wal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    import fractalpus.release_train as rt
+
+    repo = tmp_path / "repo"
+    dist = tmp_path / "dist"
+    _make_repo_skeleton(repo, version="1.12.0")
+    runner = RecordingRunner(dist_dir=dist, version="1.12.0")
+
+    events_log: list[str] = []
+    wal_entries: list[dict[str, object]] = []
+    checkpoints: list[dict[str, object]] = []
+
+    fake_ts = types.SimpleNamespace(
+        LOCK_HELD_EXIT_CODE=75,
+        acquire_train_lock=lambda ops_dir, scope, run_id: (
+            events_log.append(f"acquire:{scope}")
+            or {"lock_path": ops_dir / "locks" / "test.lock", "owner_token": "tok-1"}
+        ),
+        release_train_lock=lambda lock_path, owner_token: events_log.append(
+            f"release:{owner_token}"
+        ),
+        append_wal_entry=lambda run_dir, entry: wal_entries.append(dict(entry)),
+        write_checkpoint=lambda run_dir, state: checkpoints.append(dict(state)),
+    )
+    monkeypatch.setattr(rt, "_load_train_state", lambda: fake_ts)
+
+    cfg = ReleaseTrainConfig(
+        version="1.12.0",
+        repo_root=repo,
+        dist_dir=dist,
+        dry_run=False,
+        skip_canary=True,
+    )
+    res = ReleaseTrainController(cfg, runner=runner).run()
+
+    assert res.ok is True
+    assert res.exit_code == 0
+    assert res.release_receipt_path is not None
+    receipt_path = Path(res.release_receipt_path)
+    assert receipt_path.name == "release_receipt.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["state"] == ReleaseState.DONE.value
+    assert receipt["version"] == "1.12.0"
+    assert events_log == ["acquire:release:1.12.0", "release:tok-1"]
+    assert len(wal_entries) == 6
+    assert len(checkpoints) == 6
+    assert checkpoints[-1]["state"] == ReleaseState.DONE.value
+
+
+def test_run_returns_lock_held_exit_code_and_writes_rollback_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    import fractalpus.release_train as rt
+
+    class FakeLockHeldError(RuntimeError):
+        exit_code = 75
+
+    def raise_held(*args, **kwargs):
+        raise FakeLockHeldError("lock already held by pid 1234")
+
+    fake_ts = types.SimpleNamespace(
+        LOCK_HELD_EXIT_CODE=75,
+        acquire_train_lock=raise_held,
+        release_train_lock=lambda *a, **kw: None,
+        append_wal_entry=lambda *a, **kw: None,
+        write_checkpoint=lambda *a, **kw: None,
+    )
+    monkeypatch.setattr(rt, "_load_train_state", lambda: fake_ts)
+
+    repo = tmp_path / "repo"
+    dist = tmp_path / "dist"
+    _make_repo_skeleton(repo, version="1.12.0")
+    res = ReleaseTrainController(
+        ReleaseTrainConfig(version="1.12.0", repo_root=repo, dist_dir=dist, dry_run=False)
+    ).run()
+    assert res.ok is False
+    assert res.exit_code == 75
+    assert res.rollback_receipt_path is not None
+    assert Path(res.rollback_receipt_path).name == "release_rollback_receipt.json"
+
+
+def test_run_cmd_default_timeout_and_timeout_expired(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import fractalpus.release_train as rt
+
+    seen_timeouts: list[float | None] = []
+
+    def fake_default_runner(cmd, cwd=None, timeout=None):
+        seen_timeouts.append(timeout)
+        if "slow" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout or 1.0)
+        return CommandResult(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(rt, "_default_runner", fake_default_runner)
+    ctrl = ReleaseTrainController(
+        ReleaseTrainConfig(
+            version="1.12.0",
+            repo_root=tmp_path,
+            dist_dir=tmp_path / "dist",
+            command_timeout=12.5,
+        ),
+        runner=fake_default_runner,
+    )
+    ok_res = ctrl._run_cmd(["echo", "fast"])
+    assert ok_res.returncode == 0
+    assert seen_timeouts[-1] == 12.5
+
+    timeout_res = ctrl._run_cmd(["echo", "slow"])
+    assert timeout_res.returncode == 124
+    assert "timed out" in timeout_res.stderr
+

@@ -190,6 +190,7 @@ class TestNamespaceAndScopeIsolation(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-bearer-token"}, clear=True):
             with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                kwargs.setdefault("emit_receipt", False)
                 res = jev_adapter.ask_pack(state, questions=questions, **kwargs)
         return res, calls
 
@@ -324,7 +325,7 @@ class TestPreLookupValidationAndNonPoisoning(unittest.TestCase):
         }
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
             with mock.patch("urllib.request.urlopen") as m_open:
-                res = jev_adapter.ask_pack(bad_state, questions=questions, cache=poison_cache)
+                res = jev_adapter.ask_pack(bad_state, questions=questions, cache=poison_cache, emit_receipt=False)
                 m_open.assert_not_called()
         self.assertEqual(res.status, "invalid")
         self.assertFalse(res.cache_hit)
@@ -381,7 +382,7 @@ class TestPreLookupValidationAndNonPoisoning(unittest.TestCase):
                 cache: dict = {}
                 with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
                     with mock.patch("urllib.request.urlopen", side_effect=responses):
-                        jev_adapter.ask_pack(state, questions=questions, cache=cache, **extra_kwargs)
+                        jev_adapter.ask_pack(state, questions=questions, cache=cache, emit_receipt=False, **extra_kwargs)
                 self.assertEqual(cache, {}, f"case {label} must not poison cache")
 
     def test_corrupted_or_mismatched_cached_entries_are_rejected(self):
@@ -432,6 +433,7 @@ class TestPreLookupValidationAndNonPoisoning(unittest.TestCase):
                             questions=questions,
                             cache=cache,
                             caller_scope="scope-ok",
+                            emit_receipt=False,
                         )
                 self.assertEqual(m_open.call_count, 1, f"{label} must not be treated as cache hit")
                 self.assertFalse(res.cache_hit)
@@ -446,14 +448,14 @@ class TestPreLookupValidationAndNonPoisoning(unittest.TestCase):
                 "urllib.request.urlopen",
                 return_value=_FakeHTTPResponse(json.dumps(_ok_systemone_payload())),
             ):
-                r1 = jev_adapter.ask_pack(state, questions=questions, cache=cache)
+                r1 = jev_adapter.ask_pack(state, questions=questions, cache=cache, emit_receipt=False)
                 self.assertFalse(r1.cache_hit)
-                r2 = jev_adapter.ask_pack(state, questions=questions, cache=cache)
+                r2 = jev_adapter.ask_pack(state, questions=questions, cache=cache, emit_receipt=False)
                 self.assertTrue(r2.cache_hit)
                 snapshot = copy.deepcopy(r2.answer)
                 assert r2.answer is not None
                 r2.answer["mutated"] = True
-                r3 = jev_adapter.ask_pack(state, questions=questions, cache=cache)
+                r3 = jev_adapter.ask_pack(state, questions=questions, cache=cache, emit_receipt=False)
 
         self.assertTrue(r3.cache_hit)
         self.assertEqual(r3.answer, snapshot)
@@ -509,17 +511,19 @@ class TestConsumerGates(unittest.TestCase):
                 {"status": "done", "receipts": ["pytest passed"]},
                 live=False,
                 transport=fake_disagreed_transport,
+                emit_receipt=False,
             )
         for field in ("verification_state", "judgment_key", "cache_hit", "review_needed"):
             self.assertIn(field, audit_res)
 
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
-            shadow_res = jev_adapter.shadow_judge(
-                {"task": "route"},
-                kind="recommend",
-                live=False,
-                transport=fake_disagreed_transport,
-            )
+            with mock.patch.object(jev_adapter, "append_receipt", return_value={}):
+                shadow_res = jev_adapter.shadow_judge(
+                    {"task": "route"},
+                    kind="recommend",
+                    live=False,
+                    transport=fake_disagreed_transport,
+                )
         for field in ("verification_state", "judgment_key", "cache_hit", "review_needed"):
             self.assertIn(field, shadow_res)
 

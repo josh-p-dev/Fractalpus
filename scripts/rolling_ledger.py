@@ -10,12 +10,27 @@ Pure Python standard library implementation with no external dependencies.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import json
+import os
 import sys
+import tempfile
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import msvcrt  # type: ignore[import-not-found]
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 def _load_sibling_loader() -> Any:
     """Load `scripts/_sibling_loader.py` without mutating `sys.path`."""
@@ -97,22 +112,111 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return entries
 
 
-def _write_jsonl(path: Path, entries: list[dict[str, Any]]) -> None:
-    """Overwrite a JSONL file atomically via direct write (creating parent dirs)."""
+_DEFAULT_LOCK_TIMEOUT_S = 2.0
+_LOCK_RETRY_INTERVAL_S = 0.01
+
+
+def _lock_path_for(path: Path) -> Path:
+    """Return the sidecar advisory lock file path for ``path``."""
+    return path.with_name(f"{path.name}.lock")
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path, timeout_s: float = _DEFAULT_LOCK_TIMEOUT_S) -> Iterator[None]:
+    """Acquire an advisory cross-process sidecar lock for ``path``."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="\n") as handle:
-        for entry in entries:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    lock_path = _lock_path_for(path)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+    locked = False
+    try:
+        if msvcrt is not None:
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK, None):
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out acquiring lock for {path} after {timeout_s:.2f}s"
+                        ) from exc
+                    time.sleep(_LOCK_RETRY_INTERVAL_S)
+        elif fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                if msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                elif fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
-def _append_jsonl(path: Path, entries: list[dict[str, Any]]) -> None:
-    """Append entries to a JSONL file (creating parent dirs if needed)."""
+def _write_jsonl_unlocked(path: Path, entries: list[dict[str, Any]]) -> None:
+    """Atomically replace ``path`` via temp file + fsync + ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            for entry in entries:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _write_jsonl(path: Path, entries: list[dict[str, Any]]) -> None:
+    """Overwrite a JSONL file atomically under a cross-process sidecar lock."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _file_lock(path):
+        _write_jsonl_unlocked(path, entries)
+
+
+def _append_jsonl_unlocked(path: Path, entries: list[dict[str, Any]]) -> None:
+    """Append entries to a JSONL file with flush + fsync (caller holds lock)."""
     if not entries:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8", newline="\n") as handle:
         for entry in entries:
             handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _append_jsonl(path: Path, entries: list[dict[str, Any]]) -> None:
+    """Append entries to a JSONL file under a cross-process sidecar lock."""
+    if not entries:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _file_lock(path):
+        _append_jsonl_unlocked(path, entries)
 
 
 class RollingLedger:
@@ -175,46 +279,50 @@ class RollingLedger:
     def compact(self, budget_tokens: int | None = None) -> dict[str, int]:
         """Evict dead ends and oldest non-pinned overflow entries to the graveyard."""
         budget = self.budget_tokens if budget_tokens is None else int(budget_tokens)
-        entries = self.load_active()
         now = _utc_now_iso()
 
-        kept: list[dict[str, Any]] = []
-        evicted: list[dict[str, Any]] = []
-
-        # Pass 1: Evict all dead_end entries unconditionally.
-        for item in entries:
-            if item.get("type") == "dead_end":
-                evicted_item = dict(item)
-                evicted_item["evicted_reason"] = "dead_end"
-                evicted_item["evicted_at"] = now
-                evicted.append(evicted_item)
-            else:
-                kept.append(item)
-
-        # Pass 2: Enforce token budget by evicting oldest non-pinned entries first.
+        # Pass 2 helper: enforce token budget by evicting oldest non-pinned entries first.
         def _item_tokens(item: dict[str, Any]) -> int:
             raw = item.get("tokens")
             if isinstance(raw, int) and raw >= 0:
                 return raw
             return entry_tokens(item)
 
-        total_tokens = sum(_item_tokens(item) for item in kept)
-        while total_tokens > budget:
-            drop_idx = next(
-                (i for i, item in enumerate(kept) if not item.get("pinned", False)),
-                None,
-            )
-            if drop_idx is None:
-                # Only pinned entries remain; keep them intact.
-                break
-            dropped = kept.pop(drop_idx)
-            total_tokens -= _item_tokens(dropped)
-            evicted_item = dict(dropped)
-            evicted_item["evicted_reason"] = "budget_overflow"
-            evicted_item["evicted_at"] = now
-            evicted.append(evicted_item)
+        kept: list[dict[str, Any]] = []
+        evicted: list[dict[str, Any]] = []
+        total_tokens = 0
 
-        _write_jsonl(self.ledger_path, kept)
+        with _file_lock(self.ledger_path):
+            entries = self.load_active()
+
+            # Pass 1: Evict all dead_end entries unconditionally.
+            for item in entries:
+                if item.get("type") == "dead_end":
+                    evicted_item = dict(item)
+                    evicted_item["evicted_reason"] = "dead_end"
+                    evicted_item["evicted_at"] = now
+                    evicted.append(evicted_item)
+                else:
+                    kept.append(item)
+
+            total_tokens = sum(_item_tokens(item) for item in kept)
+            while total_tokens > budget:
+                drop_idx = next(
+                    (i for i, item in enumerate(kept) if not item.get("pinned", False)),
+                    None,
+                )
+                if drop_idx is None:
+                    # Only pinned entries remain; keep them intact.
+                    break
+                dropped = kept.pop(drop_idx)
+                total_tokens -= _item_tokens(dropped)
+                evicted_item = dict(dropped)
+                evicted_item["evicted_reason"] = "budget_overflow"
+                evicted_item["evicted_at"] = now
+                evicted.append(evicted_item)
+
+            _write_jsonl_unlocked(self.ledger_path, kept)
+
         _append_jsonl(self.graveyard_path, evicted)
         return {
             "kept": len(kept),

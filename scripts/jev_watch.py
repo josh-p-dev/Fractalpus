@@ -19,6 +19,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -175,6 +176,10 @@ class WakeDelivery:
     verification_state: str
     acked: bool
     created_utc: str
+    call_id: str | None = None
+    model: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
     def __repr__(self) -> str:
         raw = (
@@ -183,7 +188,9 @@ class WakeDelivery:
             f"evidence_revision={self.evidence_revision!r}, outcome={self.outcome!r}, "
             f"transition={self.transition!r}, answer={self.answer!r}, "
             f"verification_state={self.verification_state!r}, acked={self.acked!r}, "
-            f"created_utc={self.created_utc!r})"
+            f"created_utc={self.created_utc!r}, call_id={self.call_id!r}, "
+            f"model={self.model!r}, input_tokens={self.input_tokens!r}, "
+            f"output_tokens={self.output_tokens!r})"
         )
         return _redact_text(raw)
 
@@ -406,6 +413,18 @@ def _delivery_from_record(rec: Mapping[str, Any]) -> WakeDelivery:
         verification_state=str(rec["verification_state"]),
         acked=bool(rec["acked"]),
         created_utc=str(rec["created_utc"]),
+        call_id=str(rec["call_id"]) if rec.get("call_id") is not None else None,
+        model=str(rec["model"]) if rec.get("model") is not None else None,
+        input_tokens=(
+            rec["input_tokens"]
+            if isinstance(rec.get("input_tokens"), int) and not isinstance(rec.get("input_tokens"), bool)
+            else None
+        ),
+        output_tokens=(
+            rec["output_tokens"]
+            if isinstance(rec.get("output_tokens"), int) and not isinstance(rec.get("output_tokens"), bool)
+            else None
+        ),
     )
 
 
@@ -450,23 +469,54 @@ def _normalize_ask_pack_response(
         redacted_fallback = _redact_text(str(fallback_reason)) if fallback_reason is not None else None
         if status is not None and status != "ok":
             return None, _redact_text(str(redacted_fallback or status))
+        call_id = getattr(resp, "call_id", None)
+        answered_model = getattr(resp, "answered_model", None)
+        resp_model = answered_model or getattr(resp, "model", None) or getattr(resp, "requested_model", None)
+        input_tokens = getattr(resp, "input_tokens", None)
+        output_tokens = getattr(resp, "output_tokens", None)
         answer = getattr(resp, "answer", None)
         if answer is None:
-            return {"status": str(status or "ok"), "verification_state": ver_state}, ver_state
+            empty_norm: dict[str, Any] = {"status": str(status or "ok"), "verification_state": ver_state}
+            if call_id is not None:
+                empty_norm["call_id"] = call_id
+            if resp_model is not None:
+                empty_norm["model"] = resp_model
+            if answered_model is not None:
+                empty_norm["answered_model"] = answered_model
+            if input_tokens is not None:
+                empty_norm["input_tokens"] = input_tokens
+            if output_tokens is not None:
+                empty_norm["output_tokens"] = output_tokens
+            return empty_norm, ver_state
         if isinstance(answer, Mapping):
             normalized = dict(answer)
             normalized.setdefault("status", str(status or "ok"))
-            answered_model = getattr(resp, "answered_model", None)
+            if call_id is not None:
+                normalized.setdefault("call_id", call_id)
+            if resp_model is not None:
+                normalized.setdefault("model", resp_model)
             if answered_model is not None:
                 normalized.setdefault("answered_model", answered_model)
-            input_tokens = getattr(resp, "input_tokens", None)
             if input_tokens is not None:
                 normalized.setdefault("input_tokens", input_tokens)
+            if output_tokens is not None:
+                normalized.setdefault("output_tokens", output_tokens)
             normalized.setdefault("verification_state", ver_state)
             if redacted_fallback is not None:
                 normalized.setdefault("fallback_reason", redacted_fallback)
             return normalized, ver_state
-        return {"answers": answer, "verification_state": ver_state}, ver_state
+        list_norm: dict[str, Any] = {"answers": answer, "verification_state": ver_state}
+        if call_id is not None:
+            list_norm["call_id"] = call_id
+        if resp_model is not None:
+            list_norm["model"] = resp_model
+        if answered_model is not None:
+            list_norm["answered_model"] = answered_model
+        if input_tokens is not None:
+            list_norm["input_tokens"] = input_tokens
+        if output_tokens is not None:
+            list_norm["output_tokens"] = output_tokens
+        return list_norm, ver_state
     return {"answers": resp}, _redact_text(default_state)
 
 
@@ -611,17 +661,27 @@ class WatchService:
         self._wake_callback = wake_callback
         self._config_loader_fn = config_loader_fn
         self._ledger_path = Path(ledger_path) if ledger_path is not None else None
+        self._diagnostics: list[dict[str, Any]] = []
         self._lock = threading.RLock()
         self._state = self._load_state()
+
+    def _record_diagnostic(self, stage: str, error: Exception | str) -> None:
+        msg = _redact_text(str(error))
+        self._diagnostics.append({"stage": stage, "error": msg, "utc": _utc_now_iso()})
+        logging.warning("jev_watch %s error: %s", stage, msg)
 
     def _load_state(self) -> dict[str, Any]:
         if not self.state_path.exists():
             return _empty_state()
         try:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError) as exc:
+            self._record_diagnostic("load_state", f"{type(exc).__name__}: {exc}")
             return _empty_state()
         if not isinstance(data, dict):
+            self._record_diagnostic(
+                "load_state", f"expected dict JSON, got {type(data).__name__}"
+            )
             return _empty_state()
         base = _empty_state()
         base.update(data)
@@ -671,13 +731,15 @@ class WatchService:
             try:
                 cfg = self._config_loader_fn()
                 return cfg if isinstance(cfg, dict) else {}
-            except Exception:
+            except Exception as exc:
+                self._record_diagnostic("resolve_config", f"{type(exc).__name__}: {exc}")
                 return {}
         if _config_loader is not None and hasattr(_config_loader, "resolve_jev_config"):
             try:
                 cfg = _config_loader.resolve_jev_config()
                 return cfg if isinstance(cfg, dict) else {}
-            except Exception:
+            except Exception as exc:
+                self._record_diagnostic("resolve_config", f"{type(exc).__name__}: {exc}")
                 return {}
         return {}
 
@@ -869,6 +931,10 @@ class WatchService:
         answer: dict[str, Any] | None,
         verification_state: str,
         cursor: str,
+        call_id: str | None = None,
+        model: str | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
     ) -> WakeDelivery | None:
         watch_id = str(watch["watch_id"])
         dedup_key = f"{watch_id}|{evidence_revision}|{transition}"
@@ -896,6 +962,10 @@ class WatchService:
             "acked_at_utc": None,
             "wake_latency_ms": None,
             "ack_latency_ms": None,
+            "call_id": call_id,
+            "model": model,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
         }
         self._state["deliveries"][delivery_id] = rec
         self._state["dedup_keys"].append(dedup_key)
@@ -912,15 +982,19 @@ class WatchService:
         model: str,
         verify_order: bool,
         rubric_version: str | None,
-        caller_scope: str,
+        caller_scope: str = "jev_watch",
         transport: Callable[..., Any] | None,
         live: bool,
         max_retries: int | None = None,
+        parent_event_id: str | None = None,
     ) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
         """Dispatch a coalesced ask_pack call and return (normalized_resp, ver_state, meta)."""
         meta: dict[str, Any] = {
             "attempts": 0,
+            "call_id": None,
+            "model": None,
             "input_tokens": None,
+            "output_tokens": None,
             "retries": 0,
             "review_needed": False,
         }
@@ -938,6 +1012,8 @@ class WatchService:
             }
             if max_retries is not None:
                 payload["max_retries"] = max_retries
+            if parent_event_id is not None:
+                payload["parent_event_id"] = parent_event_id
             if (
                 ("text" not in param_names and "questions" not in param_names)
                 and (
@@ -967,12 +1043,39 @@ class WatchService:
                     kwargs["caller_scope"] = caller_scope
                 if max_retries is not None and "max_retries" in sig.parameters:
                     kwargs["max_retries"] = max_retries
+                if parent_event_id is not None and "parent_event_id" in sig.parameters:
+                    kwargs["parent_event_id"] = parent_event_id
                 resp = transport(**kwargs)
             meta["attempts"] = 1
             if isinstance(resp, Mapping):
                 norm = dict(resp)
+                usage = norm.get("usage") if isinstance(norm.get("usage"), Mapping) else {}
+                call_id_val = norm.get("call_id")
+                if call_id_val is not None:
+                    meta["call_id"] = str(call_id_val)
+                model_val = norm.get("answered_model") or norm.get("model") or norm.get("requested_model")
+                if model_val is not None:
+                    meta["model"] = str(model_val)
+                in_tok = norm.get("input_tokens") if norm.get("input_tokens") is not None else usage.get("input_tokens")
+                if isinstance(in_tok, int) and not isinstance(in_tok, bool):
+                    meta["input_tokens"] = in_tok
+                out_tok = norm.get("output_tokens") if norm.get("output_tokens") is not None else usage.get("output_tokens")
+                if isinstance(out_tok, int) and not isinstance(out_tok, bool):
+                    meta["output_tokens"] = out_tok
                 meta["review_needed"] = bool(norm.get("review_needed") is True)
                 return norm, "transport", meta
+            call_id_val = getattr(resp, "call_id", None)
+            if call_id_val is not None:
+                meta["call_id"] = str(call_id_val)
+            model_val = getattr(resp, "answered_model", None) or getattr(resp, "model", None) or getattr(resp, "requested_model", None)
+            if model_val is not None:
+                meta["model"] = str(model_val)
+            in_tok = getattr(resp, "input_tokens", None)
+            if isinstance(in_tok, int) and not isinstance(in_tok, bool):
+                meta["input_tokens"] = in_tok
+            out_tok = getattr(resp, "output_tokens", None)
+            if isinstance(out_tok, int) and not isinstance(out_tok, bool):
+                meta["output_tokens"] = out_tok
             return {"answers": resp}, "transport", meta
 
         if not live:
@@ -997,6 +1100,8 @@ class WatchService:
             kwargs["rubric_version"] = rubric_version
         if max_retries is not None and "max_retries" in sig.parameters:
             kwargs["max_retries"] = max_retries
+        if parent_event_id is not None and "parent_event_id" in sig.parameters:
+            kwargs["parent_event_id"] = parent_event_id
 
         try:
             resp = ask_fn(**kwargs)
@@ -1011,9 +1116,34 @@ class WatchService:
             meta["attempts"] = max(0, attempts_val)
         else:
             meta["attempts"] = 1 if norm_resp is not None else 0
+        call_id_val = getattr(resp, "call_id", None)
+        if call_id_val is None and isinstance(norm_resp, Mapping):
+            call_id_val = norm_resp.get("call_id")
+        if call_id_val is not None:
+            meta["call_id"] = str(call_id_val)
+        model_val = (
+            getattr(resp, "answered_model", None)
+            or getattr(resp, "model", None)
+            or getattr(resp, "requested_model", None)
+        )
+        if model_val is None and isinstance(norm_resp, Mapping):
+            model_val = (
+                norm_resp.get("answered_model")
+                or norm_resp.get("model")
+                or norm_resp.get("requested_model")
+            )
+        if model_val is not None:
+            meta["model"] = str(model_val)
         input_tokens_val = getattr(resp, "input_tokens", None)
+        if input_tokens_val is None and isinstance(norm_resp, Mapping):
+            input_tokens_val = norm_resp.get("input_tokens")
         if isinstance(input_tokens_val, int) and not isinstance(input_tokens_val, bool):
             meta["input_tokens"] = input_tokens_val
+        output_tokens_val = getattr(resp, "output_tokens", None)
+        if output_tokens_val is None and isinstance(norm_resp, Mapping):
+            output_tokens_val = norm_resp.get("output_tokens")
+        if isinstance(output_tokens_val, int) and not isinstance(output_tokens_val, bool):
+            meta["output_tokens"] = output_tokens_val
         ver_detail = getattr(resp, "verification_detail", None)
         if isinstance(ver_detail, Mapping):
             p1_att = int(ver_detail.get("pass1_attempts") or 0)
@@ -1044,10 +1174,11 @@ class WatchService:
         model: str,
         verify_order: bool,
         rubric_version: str | None,
-        caller_scope: str,
+        caller_scope: str = "jev_watch",
         transport: Callable[..., Any] | None,
         live: bool,
         max_retries: int | None = None,
+        parent_event_id: str | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
         """Dispatch a coalesced ask_pack call via transport or gated live adapter."""
         norm_resp, ver_state, _meta = self._invoke_ask_pack_with_meta(
@@ -1060,6 +1191,7 @@ class WatchService:
             transport=transport,
             live=live,
             max_retries=max_retries,
+            parent_event_id=parent_event_id,
         )
         return norm_resp, ver_state
 
@@ -1069,11 +1201,21 @@ class WatchService:
         *,
         transport: Callable[..., Any] | None = None,
         live: bool = False,
+        parent_event_id: str | None = None,
     ) -> list[WakeDelivery]:
         # Handle integer ID 0 safely — never use bool(event.get("id")).
         if event.get("id") is None:
             raise ValueError("event must include a non-None 'id'")
         event_id = str(event["id"])
+        effective_parent_event_id = (
+            str(parent_event_id)
+            if parent_event_id is not None
+            else (
+                str(event["parent_event_id"])
+                if event.get("parent_event_id") is not None
+                else event_id
+            )
+        )
         evidence_revision = str(event.get("evidence_revision") or event_id)
         evidence_source = str(event.get("evidence_source") or "")
         evidence_ref = str(event.get("evidence_ref") or f"{evidence_source}#{evidence_revision}")
@@ -1264,7 +1406,7 @@ class WatchService:
                         questions, wire_to_owner = _build_wire_pack(active_subgroup)
                         combined_tiles = active_subgroup[0][3]
                         payload_text = "\n".join(t.text for t in combined_tiles) if combined_tiles else text
-                        caller_scope = f"watch:{active_subgroup[0][0]['watch_id']}:{active_subgroup[0][0]['principal']}"
+                        caller_scope = "jev_watch"
 
                         min_rem_req = min(
                             max(
@@ -1291,6 +1433,7 @@ class WatchService:
                                 transport=transport,
                                 live=live,
                                 max_retries=max_allowed_retries,
+                                parent_event_id=effective_parent_event_id,
                             )
                         except Exception as exc:
                             err_msg = _redact_text(str(exc))[:160]
@@ -1298,7 +1441,10 @@ class WatchService:
                             ver_state = f"transport_error:{err_msg}"
                             meta = {
                                 "attempts": 1,
+                                "call_id": None,
+                                "model": None,
                                 "input_tokens": None,
+                                "output_tokens": None,
                                 "retries": 0,
                                 "review_needed": False,
                             }
@@ -1306,7 +1452,10 @@ class WatchService:
                         ver_state = _redact_text(ver_state)
                         actual_attempts = int(meta.get("attempts") or 0)
                         actual_retries = int(meta.get("retries") or 0)
+                        actual_call_id = meta.get("call_id")
+                        actual_model = meta.get("model")
                         actual_input_tokens = meta.get("input_tokens")
+                        actual_output_tokens = meta.get("output_tokens")
                         no_dispatch = resp is None and actual_attempts == 0 and ver_state in _NO_DISPATCH_STATES
 
                         if resp is not None:
@@ -1388,6 +1537,10 @@ class WatchService:
                                     answer=None,
                                     verification_state=ver_state,
                                     cursor=event_id,
+                                    call_id=actual_call_id,
+                                    model=actual_model,
+                                    input_tokens=actual_input_tokens,
+                                    output_tokens=actual_output_tokens,
                                 )
                                 if d is not None:
                                     deliveries_to_emit.append(d)
@@ -1452,6 +1605,10 @@ class WatchService:
                                 answer=primary_answer,
                                 verification_state=ver_state,
                                 cursor=event_id,
+                                call_id=actual_call_id,
+                                model=actual_model,
+                                input_tokens=actual_input_tokens,
+                                output_tokens=actual_output_tokens,
                             )
                             if d is not None:
                                 deliveries_to_emit.append(d)
@@ -1539,6 +1696,10 @@ class WatchService:
                                 "wake_dispatch_receipt": receipt,
                                 "wake_latency_ms": rec["wake_latency_ms"],
                                 "acked": bool(rec.get("acked", False)),
+                                "call_id": rec.get("call_id"),
+                                "model": rec.get("model"),
+                                "input_tokens": rec.get("input_tokens"),
+                                "output_tokens": rec.get("output_tokens"),
                             },
                         )
                 if cb_exc is not None:

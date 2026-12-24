@@ -177,6 +177,162 @@ class TestJevGates(unittest.TestCase):
             live=False,
         )
         self.assertTrue(done_bad["unit_only_claiming_live"])
+        self.assertFalse(done_bad["caught_defect"])
+        self.assertFalse(done_bad["decision_changed"])
+        self.assertEqual(done_bad["missing_keys"], [])
+
+    def test_brier_score_float_outcome_not_coerced_to_bool(self) -> None:
+        self.assertAlmostEqual(jev_gates.compute_brier_score(0.3, 0.3), 0.0, places=6)
+        self.assertAlmostEqual(jev_gates.compute_brier_score(0.8, 0.3), 0.25, places=6)
+        self.assertAlmostEqual(jev_gates.compute_brier_score(0.8, True), 0.04, places=6)
+        self.assertAlmostEqual(jev_gates.compute_brier_score(0.2, False), 0.04, places=6)
+        with self.assertRaises(ValueError):
+            jev_gates.compute_brier_score(0.5, "0.5")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            jev_gates.compute_brier_score(0.5, 1.5)
+        with self.assertRaises(ValueError):
+            jev_gates.compute_brier_score(0.5, float("nan"))
+
+    def test_core_code_globs_tightened_for_cul(self) -> None:
+        self.assertFalse(
+            any(jev_gates.match_glob("docs/calculus.md", g) for g in jev_gates.CORE_CODE_GLOBS)
+        )
+        self.assertTrue(
+            any(jev_gates.match_glob("src/cul/engine.py", g) for g in jev_gates.CORE_CODE_GLOBS)
+        )
+        self.assertTrue(
+            any(jev_gates.match_glob("fractalpus/cul/core.py", g) for g in jev_gates.CORE_CODE_GLOBS)
+        )
+        self.assertTrue(
+            any(jev_gates.match_glob("scripts/cul_runner.py", g) for g in jev_gates.CORE_CODE_GLOBS)
+        )
+
+    def test_done_audit_questions_delegate_to_adapter(self) -> None:
+        qs = jev_gates.build_done_audit_questions()
+        adapter_qs = jev_adapter.build_done_audit_questions()
+        self.assertEqual([q["id"] for q in qs], [q["id"] for q in adapter_qs])
+        self.assertIn("evidence_sufficient", [q["id"] for q in qs])
+
+    def test_partial_live_answers_not_labeled_ok(self) -> None:
+        def pr_partial_opener(req, timeout=5.0):
+            return _FakeHTTPResponse(
+                {
+                    "model": "jev-1.16.0",
+                    "answers": {
+                        "has_secret_or_leak": {"type": "noul", "noul": 0.05},
+                        "slop_or_bloat_score": {"type": "score", "score": 0.5},
+                    },
+                    "usage": {"input_tokens": 50},
+                }
+            )
+
+        with mock.patch.dict("os.environ", {"JEV_API_KEY": "test-placeholder-key"}, clear=False):
+            pr_res = jev_gates.evaluate_pr_gate(
+                files=["scripts/a.py"],
+                diff_text="+ x = 1\n",
+                live=True,
+                transport=pr_partial_opener,
+                ledger_path=None,
+            )
+        self.assertEqual(pr_res["jev_status"], "partial")
+        self.assertEqual(pr_res["fallback_reason"], "partial_answers")
+        self.assertEqual(pr_res["missing_keys"], ["matches_issue_contract", "needs_astra_sniper"])
+
+        def done_partial_opener(req, timeout=5.0):
+            return _FakeHTTPResponse(
+                {
+                    "model": "jev-1.16.0",
+                    "answers": {
+                        "claims_match_receipts": {"type": "noul", "noul": 0.9},
+                    },
+                    "usage": {"input_tokens": 40},
+                }
+            )
+
+        with mock.patch.dict("os.environ", {"JEV_API_KEY": "test-placeholder-key"}, clear=False):
+            done_res = jev_gates.audit_done_receipt(
+                {"status": "completed", "pytest_exit_code": 0},
+                live=True,
+                transport=done_partial_opener,
+                ledger_path=None,
+            )
+        self.assertEqual(done_res["jev_status"], "partial")
+        self.assertEqual(done_res["fallback_reason"], "partial_answers")
+        self.assertEqual(done_res["missing_keys"], ["evidence_sufficient", "unit_only_claiming_live"])
+
+    def test_caller_scope_and_parent_event_id_forwarding(self) -> None:
+        seen: list[dict] = []
+
+        def fake_ask_pack(state, questions, model=None, base_url=None, opener=None, caller_scope=None, parent_event_id=None):
+            seen.append({"caller_scope": caller_scope, "parent_event_id": parent_event_id})
+            return jev_adapter.JevDecision(
+                status="ok",
+                answer={
+                    "answers": {
+                        "has_secret_or_leak": {"noul": 0.05},
+                        "matches_issue_contract": {"noul": 0.9},
+                        "slop_or_bloat_score": {"score": 0.0},
+                        "needs_astra_sniper": {"noul": 0.1},
+                        "claims_match_receipts": {"noul": 0.9},
+                        "unit_only_claiming_live": {"noul": 0.05},
+                        "evidence_sufficient": {"noul": 0.9},
+                    }
+                },
+                requested_model="jev-1.16.0",
+                answered_model="jev-1.16.0",
+                state_digest="abc",
+                latency_ms=10,
+                attempts=1,
+                input_tokens=20,
+                fallback_reason=None,
+            )
+
+        with mock.patch.object(jev_gates.jev_adapter, "ask_pack", side_effect=fake_ask_pack):
+            pr_res = jev_gates.evaluate_pr_gate(
+                files=["README.md"],
+                live=True,
+                parent_event_id="evt-123",
+                ledger_path=None,
+            )
+            done_res = jev_gates.audit_done_receipt(
+                {"status": "completed", "pytest_exit_code": 0},
+                live=True,
+                parent_event_id="evt-456",
+                ledger_path=None,
+            )
+
+        self.assertEqual(pr_res["jev_status"], "ok")
+        self.assertEqual(pr_res["missing_keys"], [])
+        self.assertEqual(done_res["jev_status"], "ok")
+        self.assertEqual(done_res["missing_keys"], [])
+        self.assertEqual(seen[0], {"caller_scope": "jev_gates.pr_gate", "parent_event_id": "evt-123"})
+        self.assertEqual(seen[1], {"caller_scope": "jev_gates.done_audit", "parent_event_id": "evt-456"})
+
+    def test_summarize_jev_value_and_offline_compat_wrapper(self) -> None:
+        summary = jev_gates.summarize_jev_value([
+            {"record_type": "jev_gate_call", "mode": "live", "shadow": False, "estimated_usd_cost": 0.001, "caught_defect": True},
+            {"record_type": "effort_route", "mode": "dry_run", "shadow": False, "estimated_usd_cost": 0.0},
+            {"record_type": "astra_effort_route", "mode": "live", "shadow": False, "estimated_usd_cost": 0.05},
+        ])
+        self.assertEqual(summary["total_calls"], 2)
+        self.assertEqual(summary["live_calls"], 1)
+        self.assertEqual(summary["dry_run_calls"], 1)
+        self.assertEqual(summary["caught_defect"], 1)
+        self.assertAlmostEqual(summary["estimated_usd_cost"], 0.001, places=6)
+
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "should_not_exist.jsonl"
+            res = jev_gates.resolve_proportional_sniper_effort(
+                files=["scripts/a.py"],
+                live=True,
+                transport=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must stay offline")),
+                ledger_path=ledger,
+            )
+            self.assertFalse(res["jev_invoked"])
+            self.assertFalse(res["ledger_written"])
+            self.assertFalse(ledger.exists())
 
     def test_brier_calibration_logging(self) -> None:
         import tempfile

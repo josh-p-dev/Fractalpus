@@ -501,17 +501,16 @@ class TestOrgVitalsMetaRsi(unittest.TestCase):
         self.assertEqual(rep_bad["status"], "alarm")
         self.assertEqual(rep_bad["health_state"], "degraded")
         self.assertEqual(rep_bad["checks"]["jev_live"]["receipt_count"], 0)
-        self.assertEqual(rep_bad["checks"]["astra_coverage"]["receipt_count"], 0)
+        self.assertEqual(rep_bad["checks"]["astra_coverage"]["status"], "disabled")
+        self.assertIs(rep_bad["checks"]["astra_coverage"]["required"], False)
+        self.assertIs(rep_bad["checks"]["astra_coverage"]["retired"], True)
         codes = [a["code"] for a in rep_bad["alarms"]]
-        self.assertEqual(codes.count("SUBSYSTEM_DORMANT"), 2)
+        self.assertEqual(codes.count("SUBSYSTEM_DORMANT"), 1)
+        self.assertNotIn("ASTRA_COVERAGE_ADVISORY", codes)
 
-        # Positive case: real live Jev row + real executed Astra audit -> healthy, 0 alarms.
+        # Positive case: real live Jev row -> healthy, 0 alarms (v3.0.0 disabled astra_coverage tombstone in run_vitals).
         (ops_dir / "routing_ledger.jsonl").write_text(
             json.dumps({"event": "spool_filter_prediction", "source": "jev", "status": "ok", "ts": now}) + "\n",
-            encoding="utf-8",
-        )
-        (ops_dir / "astra_audit.json").write_text(
-            json.dumps({"status": "completed", "verdict": "pass", "passes_used": 1, "ts": now}),
             encoding="utf-8",
         )
         with mock.patch.dict(os.environ, _make_isolated_env(home_dir), clear=True):
@@ -520,7 +519,9 @@ class TestOrgVitalsMetaRsi(unittest.TestCase):
         self.assertEqual(rep_good["health_state"], "healthy")
         self.assertEqual(rep_good["alarms"], [])
         self.assertEqual(rep_good["checks"]["jev_live"]["receipt_count"], 1)
-        self.assertEqual(rep_good["checks"]["astra_coverage"]["receipt_count"], 1)
+        self.assertEqual(rep_good["checks"]["astra_coverage"]["status"], "disabled")
+        self.assertIs(rep_good["checks"]["astra_coverage"]["required"], False)
+        self.assertIs(rep_good["checks"]["astra_coverage"]["retired"], True)
 
     def test_issue_26_done_audit_dedup_watch_key_and_overlay_precedence(self) -> None:
         """#26: done_audit_dedup status filtering, 'watch' key accepted, env/local precedence."""
@@ -954,14 +955,16 @@ class TestOrgVitalsMetaRsi(unittest.TestCase):
         count = org_vitals._count_astra_receipts(ops_dir, now_ts=now, max_age_s=86400.0, extra_dirs=extras)
         self.assertEqual(count, 1)
 
-        # Genuine 0-receipt preservation on high-effort gear (no receipts anywhere).
+        # v3.0.0: astra_coverage is a static disabled tombstone (zero ASTRA_COVERAGE_ADVISORY alarms).
         empty_repo = Path(_tmp.name) / "empty_repo"
         empty_ops = empty_repo / ".ops"
         _write_repo_config(empty_repo, {"gear_state": {"active_gear": "full-effort"}})
         with mock.patch.dict(os.environ, _make_isolated_env(home_dir), clear=True):
             rep = org_vitals.run_vitals(repo_root=empty_repo, fast_local_only=True)
-        self.assertEqual(rep["checks"]["astra_coverage"]["receipt_count"], 0)
-        self.assertEqual(rep["checks"]["astra_coverage"]["status"], "alarm")
+        self.assertEqual(rep["checks"]["astra_coverage"]["status"], "disabled")
+        self.assertIs(rep["checks"]["astra_coverage"]["required"], False)
+        self.assertIs(rep["checks"]["astra_coverage"]["retired"], True)
+        self.assertNotIn("ASTRA_COVERAGE_ADVISORY", [a["code"] for a in rep["alarms"]])
         self.assertIn("SUBSYSTEM_DORMANT", [a["code"] for a in rep["alarms"]])
         self.assertTrue(empty_ops.is_dir())
 

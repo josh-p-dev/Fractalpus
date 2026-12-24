@@ -1,0 +1,232 @@
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import fractalpus_cli
+
+
+def _init_git_repo(repo: Path, *, commit: bool = True) -> None:
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test User"], check=True, capture_output=True)
+    if commit:
+        (repo / "README.md").write_text("# test\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+
+def test_capabilities_json_and_out_utf8_no_bom(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo, commit=True)
+    (repo / ".ops").mkdir()
+    (repo / ".ops" / "fractalpus.json").write_text(json.dumps({"schema_version": "2"}), encoding="utf-8")
+
+    out_file = tmp_path / "caps.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["fractalpus", "capabilities", "--repo", str(repo), "--json", "--out", str(out_file)],
+    )
+    rc = fractalpus_cli.main()
+    assert rc == 0
+    raw = out_file.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf"), "UTF-8 BOM must not be present"
+    assert not raw.startswith(b"\xff\xfe"), "UTF-16LE BOM must not be present"
+    data = json.loads(raw.decode("utf-8"))
+    assert "installed_version" in data
+    assert "subsystems" in data
+    assert "windows_env" in data
+    assert isinstance(data["stale_checkout_detected"], bool)
+
+
+def test_capabilities_stale_checkout_detected(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".ops").mkdir()
+    (repo / ".ops" / "fractalpus.json").write_text(json.dumps({"schema_version": "2"}), encoding="utf-8")
+    (repo / ".ops" / "fractalpus.lock.json").write_text(
+        json.dumps({"installed_version": "0.0.1", "schema_version": "2"}),
+        encoding="utf-8",
+    )
+
+    plugin_root = Path(__file__).resolve().parent.parent
+    caps = fractalpus_cli._collect_capabilities(repo, plugin_root)
+    assert caps["stale_checkout_detected"] is True
+    assert "0.0.1" in caps["stale_checkout_detail"]
+
+
+def test_doctor_unborn_main_and_init_bootstrap_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = tmp_path / "unborn_repo"
+    repo.mkdir()
+    _init_git_repo(repo, commit=False)
+    (repo / ".ops").mkdir()
+    (repo / ".ops" / "fractalpus.json").write_text(json.dumps({"schema_version": "2"}), encoding="utf-8")
+
+    plugin_root = Path(__file__).resolve().parent.parent
+    report = fractalpus_cli._run_doctor_checks(repo, plugin_root.parent)
+    git_head_checks = [c for c in report["checks"] if c["name"] == "git_head"]
+    assert git_head_checks, "expected git_head check in doctor"
+    assert git_head_checks[0]["status"] == "WARN"
+    assert "bootstrap" in git_head_checks[0]["detail"].lower() or "unborn" in git_head_checks[0]["detail"].lower()
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["fractalpus", "init", str(repo), "--bootstrap-main"],
+    )
+    rc = fractalpus_cli.main()
+    assert rc == 0
+    head_check = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    assert head_check.returncode == 0
+
+
+def test_doctor_config_contradictions_pass_and_fail(tmp_path: Path) -> None:
+    plugin_root = Path(__file__).resolve().parent.parent
+
+    # 1. Valid config -> PASS
+    valid_repo = tmp_path / "valid_repo"
+    valid_repo.mkdir()
+    _init_git_repo(valid_repo, commit=True)
+    (valid_repo / ".ops").mkdir()
+    (valid_repo / ".ops" / "fractalpus.json").write_text(json.dumps({"schema_version": "2"}), encoding="utf-8")
+
+    valid_report = fractalpus_cli._run_doctor_checks(valid_repo, plugin_root)
+    valid_checks = [c for c in valid_report["checks"] if c["name"] == "config_contradictions"]
+    assert valid_checks, "expected config_contradictions check in doctor"
+    assert valid_checks[0]["status"] == "PASS"
+
+    # 2. Contradicted config (banned model in tier) -> FAIL
+    bad_repo = tmp_path / "contradiction_repo"
+    bad_repo.mkdir()
+    _init_git_repo(bad_repo, commit=True)
+    (bad_repo / ".ops").mkdir()
+    (bad_repo / ".ops" / "fractalpus.json").write_text(
+        json.dumps({"schema_version": "2", "models": {"l2": "claude-3-opus"}}),
+        encoding="utf-8",
+    )
+
+    bad_report = fractalpus_cli._run_doctor_checks(bad_repo, plugin_root)
+    bad_checks = [c for c in bad_report["checks"] if c["name"] == "config_contradictions"]
+    assert bad_checks, "expected config_contradictions check in doctor"
+    assert bad_checks[0]["status"] == "FAIL"
+    assert "contradiction" in bad_checks[0]["detail"].lower()
+
+
+def test_top_snapshot_and_cli_out_honest_liveness_states(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    now = _dt.datetime(2026, 12, 24, 8, 0, 0, tzinfo=_dt.timezone.utc)
+    recent_iso = (now - _dt.timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+    stale_iso = (now - _dt.timedelta(seconds=2000)).isoformat().replace("+00:00", "Z")
+
+    done_dir = tmp_path / "out_done"
+    done_dir.mkdir()
+    (done_dir / "DONE.json").write_text(json.dumps({"status": "done"}), encoding="utf-8")
+
+    manifest_path = ops_dir / "MANIFEST_test.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "conversations": [
+                    {
+                        "conversation_id": "cid-generating",
+                        "role": "l3",
+                        "status": "running",
+                        "updated_utc": recent_iso,
+                    },
+                    {
+                        "conversation_id": "cid-waiting",
+                        "role": "l2",
+                        "status": "waiting",
+                        "updated_utc": stale_iso,
+                    },
+                    {
+                        "conversation_id": "cid-retrying",
+                        "role": "l3",
+                        "status": "retrying",
+                        "updated_utc": recent_iso,
+                    },
+                    {
+                        "conversation_id": "cid-stalled",
+                        "role": "l3",
+                        "status": "active",
+                        "updated_utc": stale_iso,
+                    },
+                    {
+                        "conversation_id": "cid-done",
+                        "role": "l3",
+                        "output_dir": str(done_dir),
+                        "updated_utc": recent_iso,
+                    },
+                    {
+                        "conversation_id": "cid-retired",
+                        "role": "l3",
+                        "status": "retired",
+                        "updated_utc": recent_iso,
+                    },
+                    {
+                        "conversation_id": "cid-unknown",
+                        "role": "l3",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    snap = fractalpus_cli._collect_top_snapshot(
+        ops_dir,
+        manifest_path=manifest_path,
+        include_all=True,
+        budgets={"stall_seconds": 900},
+        now_dt=now,
+    )
+    by_id = {n["conversation_id"]: (n.get("liveness_state") or n.get("state") or n.get("status")) for n in snap["nodes"]}
+    assert by_id == {
+        "cid-generating": "generating",
+        "cid-waiting": "waiting",
+        "cid-retrying": "retrying",
+        "cid-stalled": "stalled",
+        "cid-done": "done",
+        "cid-retired": "retired",
+        "cid-unknown": "unknown",
+    }
+
+    out_file = tmp_path / "top.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "fractalpus",
+            "top",
+            "--manifest",
+            str(manifest_path),
+            "--all",
+            "--json",
+            "--out",
+            str(out_file),
+        ],
+    )
+    rc = fractalpus_cli.main()
+    assert rc == 0
+    raw = out_file.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    assert not raw.startswith(b"\xff\xfe")
+    parsed = json.loads(raw.decode("utf-8"))
+    assert len(parsed["nodes"]) == 7

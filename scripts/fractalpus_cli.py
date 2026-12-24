@@ -1277,6 +1277,31 @@ def cmd_init(args: argparse.Namespace) -> int:
     ops_dir = repo_dir / ".ops"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
+    is_unborn, _head_detail = _check_unborn_head(repo_dir)
+    if is_unborn:
+        if getattr(args, "bootstrap_main", False):
+            boot_proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "commit", "--allow-empty", "-m", "chore: initial baseline"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            if boot_proc.returncode == 0:
+                print(f"[INIT] created initial baseline commit in {repo_dir}")
+            else:
+                print(
+                    f"[WARN] --bootstrap-main failed in {repo_dir}: {(boot_proc.stderr or boot_proc.stdout).strip()}",
+                    file=sys.stderr,
+                )
+        else:
+            print(
+                f"[WARN] unborn HEAD (0 commits) detected in {repo_dir}; "
+                "run 'git commit --allow-empty -m \"chore: initial baseline\"' (or pass --bootstrap-main)",
+                file=sys.stderr,
+            )
+
     detected_gh = _detect_github_repo(repo_dir)
     project_name = args.project or repo_dir.name
     mission_text = args.mission or f"Ship reliable, tested progress in {project_name} with Fractalpus."
@@ -4086,6 +4111,32 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
     ok_git, git_info = _run_tool_version(["git", "--version"])
     add_check("git", "PASS" if ok_git else "FAIL", git_info)
 
+    # 3b. Unborn HEAD preflight (F-8)
+    is_unborn, head_detail = _check_unborn_head(repo_dir)
+    if is_unborn:
+        add_check(
+            "git_head",
+            "WARN",
+            "unborn HEAD (0 commits); run 'git commit --allow-empty -m \"chore: initial baseline\"' or 'fractalpus init --bootstrap-main'",
+        )
+    elif head_detail == "HEAD commit present":
+        add_check("git_head", "PASS", head_detail)
+
+    # 3c. Compact capability / version-skew check (F-7)
+    try:
+        caps = _collect_capabilities(repo_dir, plugin_root)
+        if caps.get("stale_checkout_detected"):
+            add_check("capabilities_skew", "WARN", str(caps.get("stale_checkout_detail") or "version skew detected"))
+        else:
+            iv = caps.get("installed_version") or {}
+            add_check(
+                "capabilities_skew",
+                "PASS",
+                f"plugin={iv.get('plugin') or 'unknown'} wheel={iv.get('wheel') or 'uninstalled'}",
+            )
+    except Exception as exc:
+        add_check("capabilities_skew", "WARN", f"capability probe failed: {exc}")
+
     # 4. gh CLI
     ok_gh, gh_info = _run_tool_version(["gh", "--version"])
     add_check("gh", "PASS" if ok_gh else "WARN", gh_info)
@@ -4108,6 +4159,47 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
     try:
         eff_cfg = _load_effective_config(repo_dir=repo_dir)
         eff_cfg_for_checks = eff_cfg
+        cfg_loader_eff = _load_script_module("config_loader", plugin_root=plugin_root)
+        validate_eff_fn = getattr(cfg_loader_eff, "validate_effective_config", None) if cfg_loader_eff is not None else None
+        if callable(validate_eff_fn) and isinstance(eff_cfg_for_checks, dict):
+            raw_res = validate_eff_fn(eff_cfg_for_checks)
+            if isinstance(raw_res, dict):
+                is_ok = bool(raw_res.get("ok", True))
+                errors = list(raw_res.get("errors") or [])
+                contradictions = list(raw_res.get("contradictions") or [])
+                warnings = list(raw_res.get("warnings") or [])
+                provenance_issues = list(raw_res.get("provenance_issues") or [])
+                issues: list[str] = [str(e) for e in errors]
+                for c in contradictions:
+                    if isinstance(c, dict):
+                        issues.append(f"{c.get('path')}: {c.get('model')} ({c.get('reason')})")
+                    else:
+                        issues.append(str(c))
+                if not is_ok or issues:
+                    add_check(
+                        "config_contradictions",
+                        "FAIL",
+                        f"{len(issues)} config contradiction(s): {'; '.join(issues[:5])}",
+                    )
+                elif warnings or provenance_issues:
+                    warn_items = [str(w) for w in (warnings + provenance_issues)]
+                    add_check(
+                        "config_contradictions",
+                        "WARN",
+                        f"{len(warn_items)} config warning(s): {'; '.join(warn_items[:5])}",
+                    )
+                else:
+                    add_check("config_contradictions", "PASS", "no tier/role/gear vs banned_models contradictions")
+            else:
+                cfg_contradictions = list(raw_res or [])
+                if cfg_contradictions:
+                    add_check(
+                        "config_contradictions",
+                        "FAIL",
+                        f"{len(cfg_contradictions)} config contradiction(s): {'; '.join(str(x) for x in cfg_contradictions[:5])}",
+                    )
+                else:
+                    add_check("config_contradictions", "PASS", "no tier/role/gear vs banned_models contradictions")
         topo = eff_cfg.get("topology")
         topo_errors: list[str] = []
         l3_topo_summary: list[str] = []
@@ -4582,6 +4674,178 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
     }
 
 
+def _emit_output(text_or_data: Any, out_path: str | Path | None = None) -> None:
+    """Emit text or JSON-serializable data to stdout or UTF-8 (no BOM) file."""
+    if isinstance(text_or_data, str):
+        rendered = text_or_data
+    else:
+        rendered = json.dumps(text_or_data, indent=2)
+    out_str = str(out_path or "").strip() if out_path is not None else ""
+    if out_str:
+        dest = Path(out_str).expanduser()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        content = rendered if rendered.endswith("\n") else rendered + "\n"
+        dest.write_text(content, encoding="utf-8")
+    else:
+        print(rendered)
+
+
+def _check_unborn_head(repo_dir: Path) -> tuple[bool, str]:
+    """Return (is_unborn, detail) for a git repository."""
+    try:
+        wt = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        if wt.returncode != 0 or wt.stdout.strip().lower() != "true":
+            return False, "not a git work tree"
+        head = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        if head.returncode != 0:
+            return True, "unborn HEAD (0 commits)"
+        return False, "HEAD commit present"
+    except Exception as exc:
+        return False, f"git check failed: {exc}"
+
+
+def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
+    """Collect installed/repo versions, stale-checkout status, subsystems, and Windows env."""
+    import importlib.metadata as _ilm
+    import platform as _platform
+
+    try:
+        wheel_ver = _ilm.version("fractalpus")
+    except Exception:
+        wheel_ver = ""
+    plugin_ver = get_plugin_version(plugin_root)
+
+    ops_dir = repo_dir / ".ops"
+    cfg_path = ops_dir / "fractalpus.json"
+    lock_path = ops_dir / "fractalpus.lock.json"
+    schema_ver = ""
+    lock_ver = ""
+    lock_schema_ver = ""
+    eff_cfg: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            eff_cfg = _read_json(cfg_path)
+            schema_ver = str(eff_cfg.get("schema_version") or "").strip()
+        except Exception:
+            eff_cfg = {}
+    if lock_path.is_file():
+        try:
+            ldata = _read_json(lock_path)
+            lock_ver = str(ldata.get("installed_version") or "").strip()
+            lock_schema_ver = str(ldata.get("schema_version") or "").strip()
+        except Exception:
+            pass
+
+    stale_detected = False
+    stale_detail = "aligned"
+    if lock_ver and plugin_ver and lock_ver != plugin_ver:
+        stale_detected = True
+        stale_detail = f"lockfile installed_version={lock_ver} != plugin={plugin_ver}"
+    elif wheel_ver and plugin_ver and wheel_ver != plugin_ver:
+        stale_detected = True
+        stale_detail = f"installed wheel={wheel_ver} != plugin checkout={plugin_ver}"
+    elif schema_ver and lock_schema_ver and schema_ver != lock_schema_ver:
+        stale_detected = True
+        stale_detail = f"schema_version mismatch: config={schema_ver} != lock={lock_schema_ver}"
+
+    scripts_dir = plugin_root / "scripts"
+    subsystem_specs = {
+        "org_bus": ("org_bus.py",),
+        "pcp": ("pcp_render.py", "pcp.py"),
+        "gh_board": ("gh_board.py",),
+        "roadmap_sync": ("roadmap_sync.py",),
+        "smartscripts": ("smart_scripts.py", "smartscripts.py"),
+        "jev_gates": ("jev_gates.py",),
+        "topology_guard": ("topology_guard.py",),
+        "worktree_gc": ("worktree_gc.py",),
+    }
+    subsystems: dict[str, dict[str, Any]] = {}
+    for name, candidates in subsystem_specs.items():
+        avail = any((scripts_dir / c).is_file() for c in candidates)
+        subsystems[name] = {
+            "available": avail,
+            "enabled": avail,
+            "host_supported": True,
+            "reason": "module present" if avail else "script not found",
+        }
+
+    is_win = os.name == "nt"
+    safe_dir_ok = True
+    if is_win and shutil.which("git"):
+        try:
+            st = subprocess.run(
+                ["git", "-C", str(repo_dir), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+            if st.returncode != 0 and "dubious ownership" in (st.stderr or "").lower():
+                safe_dir_ok = False
+        except Exception:
+            pass
+
+    return {
+        "installed_version": {"wheel": wheel_ver, "plugin": plugin_ver},
+        "repo_config_version": {
+            "schema_version": schema_ver,
+            "lock_version": lock_ver,
+            "lock_schema_version": lock_schema_ver,
+        },
+        "stale_checkout_detected": stale_detected,
+        "stale_checkout_detail": stale_detail,
+        "subsystems": subsystems,
+        "windows_env": {
+            "os": _platform.system(),
+            "is_windows": is_win,
+            "python_utf8": sys.getdefaultencoding(),
+            "powershell_hint": (
+                "PowerShell 5.1 '>' uses UTF-16LE BOM; use --out <path> for UTF-8 (no BOM)"
+                if is_win
+                else ""
+            ),
+            "safe_directory_ok": safe_dir_ok,
+            "symlinks_supported": hasattr(os, "symlink"),
+            "git_available": shutil.which("git") is not None,
+        },
+    }
+
+
+def cmd_capabilities(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).expanduser().resolve() if getattr(args, "repo", None) else Path.cwd().resolve()
+    plugin_root = find_plugin_root()
+    payload = _collect_capabilities(repo_dir, plugin_root)
+    out_path = getattr(args, "out", None)
+    if getattr(args, "json", False):
+        _emit_output(payload, out_path)
+    else:
+        iv = payload["installed_version"]
+        lines = [
+            f"Fractalpus capabilities (plugin={iv['plugin']}, wheel={iv['wheel'] or 'uninstalled'})",
+            f"Stale checkout: {payload['stale_checkout_detected']} ({payload['stale_checkout_detail']})",
+            "Subsystems:",
+        ]
+        for sname, sinfo in payload["subsystems"].items():
+            lines.append(f"  {sname:16s} available={sinfo['available']} enabled={sinfo['enabled']} ({sinfo['reason']})")
+        _emit_output("\n".join(lines), out_path)
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     plugins_dir = Path(args.plugins_dir).expanduser().resolve() if args.plugins_dir else _default_plugins_parent_dir()
@@ -4607,15 +4871,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         result["fixed_actions"] = fixed_actions
     checks = result["checks"]
     ok = bool(result["ok"])
+    out_path = getattr(args, "out", None)
     if args.json:
-        print(json.dumps(result, indent=2))
+        _emit_output(result, out_path)
     else:
-        for c in checks:
-            print(f"[{c['status']:4s}] {c['name']:18s} - {c['detail']}")
+        lines = [f"[{c['status']:4s}] {c['name']:18s} - {c['detail']}" for c in checks]
         if fixed_actions:
             for act in fixed_actions:
-                print(f"[FIX ] {act}")
-        print("Result:", "OK" if ok else "FAIL")
+                lines.append(f"[FIX ] {act}")
+        lines.append(f"Result: {'OK' if ok else 'FAIL'}")
+        _emit_output("\n".join(lines), out_path)
     return 0 if ok else 1
 
 
@@ -5188,6 +5453,7 @@ def _collect_top_snapshot(
         # Read manifest_telemetry_<cid>.json if present in output_dir.
         steps: int | None = None
         compactions: int | None = None
+        telem_row: dict[str, Any] = {}
         if out_dir_str:
             telem_path = Path(out_dir_str) / f"manifest_telemetry_{cid}.json"
             if telem_path.is_file():
@@ -5195,6 +5461,7 @@ def _collect_top_snapshot(
                 if tdata:
                     for trow in tdata.get("conversations") or []:
                         if isinstance(trow, dict) and str(trow.get("conversation_id") or "") == cid:
+                            telem_row = trow
                             raw_steps = trow.get("steps")
                             if isinstance(raw_steps, int) and not isinstance(raw_steps, bool):
                                 steps = raw_steps
@@ -5213,6 +5480,50 @@ def _collect_top_snapshot(
         age_label = _format_age_short(ts_ref, now_dt=ref_now)
         budget_pill = _compute_budget_pill(steps, age_hours, budgets)
 
+        # Honest liveness state (F-15):
+        # generating | waiting | retrying | stalled | done | retired | unknown
+        raw_status = str(node.get("status") or "").strip().lower()
+        raw_telem_state = str(telem_row.get("state") or telem_row.get("status") or "").strip().lower()
+        stall_sec = 900
+        if isinstance(budgets, dict):
+            raw_stall = budgets.get("stall_seconds")
+            if isinstance(raw_stall, (int, float)) and raw_stall > 0:
+                stall_sec = int(raw_stall)
+        active_window_sec = 120
+        has_retry_signal = bool(
+            raw_status in ("retrying", "backoff", "rate_limited")
+            or raw_telem_state in ("retrying", "backoff", "rate_limited")
+            or node.get("retrying")
+            or telem_row.get("retrying")
+            or telem_row.get("rate_limited")
+            or telem_row.get("backpressure")
+        )
+        has_waiting_signal = bool(
+            raw_status in ("waiting", "parked", "idle")
+            or raw_telem_state in ("waiting", "parked", "idle")
+            or node.get("waiting_on")
+            or node.get("watches")
+            or node.get("has_active_children")
+        )
+        if done_path is not None or raw_status == "done":
+            honest_status = "done"
+        elif is_retired or raw_status in _RETIRED_STATUSES:
+            honest_status = "retired"
+        elif has_retry_signal:
+            honest_status = "retrying"
+        elif raw_status in ("generating", "running", "working") or raw_telem_state in ("generating", "running", "working"):
+            honest_status = "generating"
+        elif has_waiting_signal:
+            honest_status = "waiting"
+        elif age_seconds is not None and age_seconds > stall_sec:
+            honest_status = "stalled"
+        elif age_seconds is not None and age_seconds <= active_window_sec:
+            honest_status = "generating"
+        elif age_seconds is not None:
+            honest_status = "waiting"
+        else:
+            honest_status = "unknown"
+
         enriched = {
             "conversation_id": cid,
             "short_id": cid[:8],
@@ -5225,7 +5536,7 @@ def _collect_top_snapshot(
             "ticket_issue": str(node.get("ticket_issue") or ""),
             "pr_number": node.get("pr_number"),
             "pr_url": str(node.get("pr_url") or ""),
-            "status": str(node.get("status") or ("done" if is_retired else "active")),
+            "status": honest_status,
             "retired": is_retired,
             "steps": steps,
             "compactions": compactions,
@@ -5352,9 +5663,9 @@ def cmd_top(args: argparse.Namespace) -> int:
             budgets=eff_cfg_budgets if isinstance(eff_cfg_budgets, dict) else {},
         )
         if as_json:
-            print(json.dumps(snap, indent=2))
+            _emit_output(snap, getattr(args, "out", None))
         else:
-            print(_render_top_tree(snap))
+            _emit_output(_render_top_tree(snap), getattr(args, "out", None))
 
     if watch_sec is None:
         _emit_once()
@@ -7378,6 +7689,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--preset", help="Optional preset name from examples/ to apply to .ops/fractalpus.json.")
     p_init.add_argument("--airgap", action="store_true", help="Configure airgap privacy mode, default-off tablet export, Helium eco gear, and repo-isolated .ops/ paths.")
     p_init.add_argument("--codex-hooks", action="store_true", help="Also stamp .codex/hooks.json and .codex/run_hook.py.")
+    p_init.add_argument("--bootstrap-main", dest="bootstrap_main", action="store_true", help="If inside a git repo with unborn HEAD (0 commits), create an initial empty baseline commit.")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing stamped files.")
     p_init.set_defaults(func=cmd_init)
 
@@ -7544,7 +7856,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
     p_doctor.add_argument("--fix", action="store_true", help="Auto-fix lockfile version drift and orphaned staging dirs.")
     p_doctor.add_argument("--json", action="store_true", help="Output JSON.")
+    p_doctor.add_argument("--out", default="", help="Optional output file path (written as UTF-8 without BOM).")
     p_doctor.set_defaults(func=cmd_doctor)
+
+    # capabilities
+    p_caps = sub.add_parser("capabilities", help="Report installed/repo versions, stale-checkout status, subsystems, and Windows env.")
+    p_caps.add_argument("--repo", default=".", help="Repository directory to inspect (default: .).")
+    p_caps.add_argument("--json", action="store_true", help="Output JSON.")
+    p_caps.add_argument("--out", default="", help="Optional output file path (written as UTF-8 without BOM).")
+    p_caps.set_defaults(func=cmd_capabilities)
 
     # metrics
     p_metrics = sub.add_parser("metrics", help="Aggregate empirical cross-wave RSI telemetry from ops artifacts.")
@@ -7571,6 +7891,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_top.add_argument("--watch", type=float, default=None, help="Refresh interval in seconds (> 0).")
     p_top.add_argument("--all", action="store_true", help="Include retired/completed conversations.")
     p_top.add_argument("--json", action="store_true", help="Emit structured JSON snapshot.")
+    p_top.add_argument("--out", default="", help="Optional output file path (written as UTF-8 without BOM).")
     p_top.set_defaults(func=cmd_top)
 
     # cul
@@ -8165,6 +8486,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_discover.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview bridge actions without writing files.")
     p_discover.add_argument("--check", action="store_true", help="Verify bridge drift; exit 2 if missing or drifted.")
     p_discover.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_discover.add_argument("--out", default="", help="Optional output file path (written as UTF-8 without BOM).")
     p_discover.set_defaults(func=cmd_discover)
 
     return parser
@@ -8201,16 +8523,20 @@ def cmd_discover(args: argparse.Namespace) -> int:
     env_probe = probe_environment(repo_dir)
     gaps = analyze_primitive_gaps(repo_dir, env_probe=env_probe)
     payload = {"environment": env_probe, "gaps": gaps}
+    out_path = getattr(args, "out", None)
     if args.json:
-        print(json.dumps(payload, indent=2))
+        _emit_output(payload, out_path)
     else:
-        print(f"Fractalpus discovery for {env_probe['repo_name']}:")
-        print(f"  harnesses : {', '.join(env_probe['detected_harnesses']) or '(none)'}")
-        print(f"  toolchains: {', '.join(env_probe['available_toolchains']) or '(none)'}")
-        print(f"  languages : {', '.join(env_probe['repo_signals']['languages']) or '(none)'}")
-        print("Primitive gaps:")
+        lines = [
+            f"Fractalpus discovery for {env_probe['repo_name']}:",
+            f"  harnesses : {', '.join(env_probe['detected_harnesses']) or '(none)'}",
+            f"  toolchains: {', '.join(env_probe['available_toolchains']) or '(none)'}",
+            f"  languages : {', '.join(env_probe['repo_signals']['languages']) or '(none)'}",
+            "Primitive gaps:",
+        ]
         for g in gaps:
-            print(f"  [{g['priority'].upper()}] {g['primitive']:22s} ({g['status']}) -> {g['recommended_command']}")
+            lines.append(f"  [{g['priority'].upper()}] {g['primitive']:22s} ({g['status']}) -> {g['recommended_command']}")
+        _emit_output("\n".join(lines), out_path)
     return 0
 
 

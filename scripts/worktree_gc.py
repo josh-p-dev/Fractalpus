@@ -59,19 +59,87 @@ def _norm_path(path: str | Path) -> str:
     return os.path.normcase(os.path.realpath(os.fspath(path)))
 
 
+def ensure_scoped_safe_directory(
+    path: Path | str,
+    *,
+    runner: Any = subprocess.run,
+) -> dict[str, Any]:
+    """Ensure a single resolved POSIX path is registered in git safe.directory."""
+    raw_path = os.fspath(path)
+    if str(path).strip() == "*" or str(raw_path).strip() == "*":
+        return {
+            "ok": False,
+            "path": "*",
+            "added": False,
+            "already_present": False,
+            "error": "Refusing wildcard '*' in safe.directory",
+        }
+
+    normalized = Path(path).resolve().as_posix()
+    existing_res = runner(
+        ["git", "config", "--global", "--get-all", "safe.directory"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    existing_lines = [
+        line.strip()
+        for line in (existing_res.stdout or "").splitlines()
+        if line.strip()
+    ]
+    if normalized in existing_lines:
+        return {
+            "ok": True,
+            "path": normalized,
+            "added": False,
+            "already_present": True,
+            "error": None,
+        }
+
+    add_res = runner(
+        ["git", "config", "--global", "--add", "safe.directory", normalized],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return {
+        "ok": add_res.returncode == 0,
+        "path": normalized,
+        "added": add_res.returncode == 0,
+        "already_present": False,
+        "error": None if add_res.returncode == 0 else (add_res.stderr or add_res.stdout).strip(),
+    }
+
+
 def _run_git(
     args: list[str],
     *,
     cwd: str | Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a git command and return CompletedProcess with captured text output."""
-    return subprocess.run(
+    cwd_str = os.fspath(cwd) if cwd is not None else None
+    res = subprocess.run(
         ["git", *args],
-        cwd=os.fspath(cwd) if cwd is not None else None,
+        cwd=cwd_str,
         capture_output=True,
         text=True,
         check=False,
     )
+    if (
+        cwd is not None
+        and res.returncode == 128
+        and "dubious ownership" in (res.stderr or "").lower()
+    ):
+        safe_res = ensure_scoped_safe_directory(cwd)
+        if safe_res.get("ok"):
+            return subprocess.run(
+                ["git", *args],
+                cwd=cwd_str,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+    return res
 
 
 def _handle_remove_readonly(func: Any, path: str, _exc: Any) -> None:

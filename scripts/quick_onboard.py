@@ -187,6 +187,7 @@ def quick_onboard_repo(
     target_schema: str = "2.0",
     dry_run: bool = False,
     init_git: bool = False,
+    bootstrap_main: bool = False,
 ) -> dict[str, Any]:
     """Onboard a repository to Fractalpus idempotently using pure Python stdlib."""
     if target_schema not in VALID_SCHEMAS:
@@ -255,6 +256,38 @@ def quick_onboard_repo(
         if proc.returncode != 0:
             warnings.append(f"git init failed (exit {proc.returncode}): {proc.stderr.strip()}")
 
+    head_unborn = False
+    bootstrapped_main = False
+    if (repo_root / ".git").exists():
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if head_proc.returncode != 0:
+            head_unborn = True
+            if bootstrap_main and not dry_run:
+                commit_proc = subprocess.run(
+                    ["git", "commit", "--allow-empty", "-m", "chore: initial baseline"],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if commit_proc.returncode == 0:
+                    bootstrapped_main = True
+                    head_unborn = False
+                else:
+                    warnings.append(
+                        f"git commit --allow-empty failed (exit {commit_proc.returncode}): {commit_proc.stderr.strip()}"
+                    )
+            else:
+                warnings.append(
+                    'WARN: unborn HEAD (0 commits); run: git commit --allow-empty -m "chore: initial baseline"'
+                )
+
     doctor_ok, doctor_warnings = _run_doctor(repo_root, planned_contents, dry_run=dry_run)
     warnings.extend(doctor_warnings)
 
@@ -276,6 +309,8 @@ def quick_onboard_repo(
         "schema_version": effective_schema,
         "created_files": created_files,
         "doctor_ok": doctor_ok,
+        "head_unborn": head_unborn,
+        "bootstrapped_main": bootstrapped_main,
         "warnings": warnings,
         "dry_run": dry_run,
         "repo_root": str(repo_root),
@@ -294,6 +329,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dry-run", action="store_true", help="Plan onboarding without writing files")
     parser.add_argument("--init-git", action="store_true", help="Run git init if .git is absent")
+    parser.add_argument(
+        "--bootstrap-main",
+        action="store_true",
+        help="Create an initial empty baseline commit if HEAD is unborn",
+    )
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     parser.add_argument("--summary", action="store_true", help="Output compact single-line summary")
     return parser
@@ -307,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
         target_schema=args.target_schema,
         dry_run=args.dry_run,
         init_git=args.init_git,
+        bootstrap_main=args.bootstrap_main,
     )
     if args.summary:
         summary_payload = {

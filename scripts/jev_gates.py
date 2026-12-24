@@ -1358,8 +1358,10 @@ def audit_done_receipt(
             reasons.append("claims_mismatch")
         if unit_only_live:
             reasons.append("unit_only_claiming_live")
-        eff_caught_defect = bool(caught_defect) if not shadow else False
-        eff_decision_changed = bool(decision_changed) if not shadow else False
+        result_caught_defect = bool(caught_defect or missing_deliverables) if not shadow else False
+        ledger_caught_defect = bool(caught_defect) if not shadow else False
+        result_decision_changed = bool(decision_changed or missing_deliverables) if not shadow else False
+        ledger_decision_changed = bool(decision_changed) if not shadow else False
         result = {
             "gate": "done_audit",
             "mode": "dry_run",
@@ -1378,8 +1380,8 @@ def audit_done_receipt(
             "unit_only_claiming_live": unit_only_live,
             "missing_deliverables": missing_deliverables,
             "reasons": reasons,
-            "caught_defect": eff_caught_defect,
-            "decision_changed": eff_decision_changed,
+            "caught_defect": result_caught_defect,
+            "decision_changed": result_decision_changed,
         }
         _append_routing_ledger_record(ledger_path, {
             "record_type": "jev_gate_call",
@@ -1393,8 +1395,8 @@ def audit_done_receipt(
             "model": model,
             "state_digest": result["state_digest"],
             "shadow": bool(shadow),
-            "decision_changed": eff_decision_changed,
-            "caught_defect": eff_caught_defect,
+            "decision_changed": ledger_decision_changed,
+            "caught_defect": ledger_caught_defect,
             "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
         })
         return result

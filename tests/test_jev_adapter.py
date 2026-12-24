@@ -844,12 +844,12 @@ class TestJevAdapterV3Upgrades(_IsolatedEnvTestCase):
             "answers": {"q1": {"noul": 0.8}},
         }
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
-            with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(json.dumps(payload))):
-                res = jev_adapter.ask_pack(
-                    {"k": "v"},
-                    [{"id": "q1", "type": "noul", "prompt": "?"}],
-                    receipt_ledger_path=ledger,
-                )
+            res = jev_adapter.ask_pack(
+                {"k": "v"},
+                [{"id": "q1", "type": "noul", "prompt": "?"}],
+                opener=lambda req, timeout=None: _FakeHTTPResponse(json.dumps(payload)),
+                receipt_ledger_path=ledger,
+            )
         self.assertEqual(res.input_tokens, 100)
         self.assertEqual(res.output_tokens, 25)
         self.assertTrue(res.receipt_emitted)
@@ -866,13 +866,17 @@ class TestJevAdapterV3Upgrades(_IsolatedEnvTestCase):
         for code in (400, 413, 422):
             with self.subTest(code=code):
                 err = _make_http_error(code, body=json.dumps({"error": long_detail}))
+
+                def _raise_err(req, timeout=None, _err=err):
+                    raise _err
+
                 with mock.patch.dict(os.environ, {"JEV_API_KEY": secret}, clear=True):
-                    with mock.patch("urllib.request.urlopen", side_effect=err):
-                        res = jev_adapter.ask_pack(
-                            {"err": code},
-                            [{"id": "q1", "type": "noul", "prompt": "?"}],
-                            receipt_ledger_path=ledger,
-                        )
+                    res = jev_adapter.ask_pack(
+                        {"err": code},
+                        [{"id": "q1", "type": "noul", "prompt": "?"}],
+                        opener=_raise_err,
+                        receipt_ledger_path=ledger,
+                    )
                 self.assertEqual(res.status, "invalid")
                 self.assertEqual(res.attempts, 1)
                 self.assertIsNotNone(res.http_error_summary)
@@ -901,20 +905,20 @@ class TestJevAdapterV3Upgrades(_IsolatedEnvTestCase):
 
         seen_bodies = []
 
-        def fake_urlopen(req, timeout=None):
+        def fake_opener(req, timeout=None):
             seen_bodies.append(json.loads(req.data.decode("utf-8")))
             return _FakeHTTPResponse(json.dumps(_ok_systemone_payload()))
 
         ledger = self._tmp_home_path / "vision.jsonl"
         state = {"task": "inspect"}
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
-            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
-                res = jev_adapter.ask_pack(
-                    state,
-                    [{"id": "q1", "type": "noul", "prompt": "?"}],
-                    assets={"frame_0": png_bytes},
-                    receipt_ledger_path=ledger,
-                )
+            res = jev_adapter.ask_pack(
+                state,
+                [{"id": "q1", "type": "noul", "prompt": "?"}],
+                assets={"frame_0": png_bytes},
+                opener=fake_opener,
+                receipt_ledger_path=ledger,
+            )
 
         self.assertEqual(res.status, "ok")
         self.assertEqual(len(seen_bodies), 1)
@@ -949,10 +953,12 @@ class TestJevAdapterV3Upgrades(_IsolatedEnvTestCase):
                 "answers": {"q1": {"noul": 0.9}},
             }
         )
+        def fake_opener(req, timeout=None):
+            return _FakeHTTPResponse(resp_body)
+
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
-            with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(resp_body)):
-                r1 = jev_adapter.ask_pack(state, qs, cache=cache, receipt_ledger_path=ledger)
-                r2 = jev_adapter.ask_pack(state, qs, cache=cache, receipt_ledger_path=ledger)
+            r1 = jev_adapter.ask_pack(state, qs, cache=cache, opener=fake_opener, receipt_ledger_path=ledger)
+            r2 = jev_adapter.ask_pack(state, qs, cache=cache, opener=fake_opener, receipt_ledger_path=ledger)
 
         self.assertFalse(r1.cache_hit)
         self.assertTrue(r2.cache_hit)
@@ -992,14 +998,19 @@ class TestJevAdapterV3Upgrades(_IsolatedEnvTestCase):
                 )
             ),
         ]
+        resp_iter = iter(responses)
+
+        def fake_opener(req, timeout=None):
+            return next(resp_iter)
+
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
-            with mock.patch("urllib.request.urlopen", side_effect=responses):
-                res = jev_adapter.ask_pack(
-                    {"vo": 1},
-                    [{"id": "q1", "type": "choice", "criteria": ["a", "b"]}],
-                    verify_order=True,
-                    receipt_ledger_path=ledger,
-                )
+            res = jev_adapter.ask_pack(
+                {"vo": 1},
+                [{"id": "q1", "type": "choice", "criteria": ["a", "b"]}],
+                verify_order=True,
+                opener=fake_opener,
+                receipt_ledger_path=ledger,
+            )
 
         self.assertEqual(res.verification_state, "verified")
         rows = self._read_ledger(ledger)
@@ -1043,14 +1054,14 @@ class TestJevAdapterV3Upgrades(_IsolatedEnvTestCase):
     def test_require_receipt_ledger_fail_closed(self):
         ledger = self._tmp_home_path / "fail_closed.jsonl"
         with mock.patch.dict(os.environ, {"JEV_API_KEY": "fake-key"}, clear=True):
-            with mock.patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(json.dumps(_ok_systemone_payload()))):
-                with mock.patch.object(jev_adapter, "append_receipt", side_effect=OSError("disk full")):
-                    res = jev_adapter.ask_pack(
-                        {"fc": 1},
-                        [{"id": "q1", "type": "noul", "prompt": "?"}],
-                        receipt_ledger_path=ledger,
-                        require_receipt_ledger=True,
-                    )
+            with mock.patch.object(jev_adapter, "append_receipt", side_effect=OSError("disk full")):
+                res = jev_adapter.ask_pack(
+                    {"fc": 1},
+                    [{"id": "q1", "type": "noul", "prompt": "?"}],
+                    opener=lambda req, timeout=None: _FakeHTTPResponse(json.dumps(_ok_systemone_payload())),
+                    receipt_ledger_path=ledger,
+                    require_receipt_ledger=True,
+                )
 
         self.assertEqual(res.status, "unavailable")
         self.assertIsNone(res.answer)

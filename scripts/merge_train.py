@@ -73,13 +73,25 @@ def _load_fractalpus_submodule(submodule: str) -> Any:
     repo_root = Path(__file__).resolve().parent.parent
     pkg_dir = repo_root / "fractalpus"
     if (pkg_dir / f"{submodule}.py").is_file():
-        repo_root_str = str(repo_root)
-        if not sys.path or sys.path[0] != repo_root_str:
-            if repo_root_str in sys.path:
-                sys.path.remove(repo_root_str)
-            sys.path.insert(0, repo_root_str)
         pkg_mod = sys.modules.get("fractalpus")
-        if pkg_mod is not None:
+        pkg_dir_str = str(pkg_dir)
+        if pkg_mod is None:
+            init_path = pkg_dir / "__init__.py"
+            if init_path.is_file():
+                spec = _importlib_util.spec_from_file_location(
+                    "fractalpus",
+                    init_path,
+                    submodule_search_locations=[pkg_dir_str],
+                )
+                if spec is not None and spec.loader is not None:
+                    pkg_mod = _importlib_util.module_from_spec(spec)
+                    sys.modules["fractalpus"] = pkg_mod
+                    try:
+                        spec.loader.exec_module(pkg_mod)
+                    except Exception:
+                        sys.modules.pop("fractalpus", None)
+                        raise
+        else:
             pkg_file = getattr(pkg_mod, "__file__", None)
             try:
                 same_pkg = bool(pkg_file) and Path(pkg_file).resolve().parent == pkg_dir.resolve()
@@ -87,7 +99,6 @@ def _load_fractalpus_submodule(submodule: str) -> Any:
                 same_pkg = False
             if not same_pkg:
                 pkg_path = getattr(pkg_mod, "__path__", None)
-                pkg_dir_str = str(pkg_dir)
                 if pkg_path is not None and pkg_dir_str not in pkg_path:
                     if isinstance(pkg_path, list):
                         pkg_path.insert(0, pkg_dir_str)

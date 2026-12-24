@@ -3931,6 +3931,12 @@ def run_vitals(
             "compounding_hooks_unwired": compounding_hooks_check,
             "borax_stub_audit": borax_stub_audit_check,
             "registry_worktree_hygiene": hygiene_check,
+            "astra_coverage": {
+                "status": "disabled",
+                "required": False,
+                "retired": True,
+                "reason": "v3.0.0_external_astra_purged",
+            },
         },
         "jev_calibration": jev_calibration_check,
         "borax_stub_audit": borax_stub_audit_check,

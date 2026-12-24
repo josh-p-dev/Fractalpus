@@ -26,7 +26,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0"]
+dev = ["pytest>=7.0", "pytest-xdist>=3.0"]
 
 [project.scripts]
 fractalpus = "fractalpus.cli:main"
@@ -37,6 +37,7 @@ include-package-data = false
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["fractalpus*"]
+exclude = ["benchmarks*", "tests*"]
 
 [tool.setuptools.data-files]
 "share/fractalpus" = [

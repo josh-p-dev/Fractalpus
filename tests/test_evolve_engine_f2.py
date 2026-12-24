@@ -95,6 +95,7 @@ def _make_bound_holdout_receipt(proposal, trial_receipt):
         proposal_id=proposal.proposal_id,
         proposal_digest=proposal.proposal_digest,
         trial_digest=trial_receipt.trial_digest,
+        evaluator=lambda _task: True,
     )
 
 

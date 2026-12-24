@@ -67,16 +67,50 @@ def _utf8_no_bom_bytes(raw: bytes) -> bool:
         return False
 
 
+_ENV_ALLOWLIST = (
+    "PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "WINDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+)
+
+
+def _scrubbed_env(temp_root: Path | None = None, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    clean: dict[str, str] = {}
+    for key in _ENV_ALLOWLIST:
+        val = os.environ.get(key)
+        if val is not None:
+            clean[key] = val
+    clean["PYTHONNOUSERSITE"] = "1"
+    clean["PYTHONUTF8"] = "1"
+    if temp_root is not None:
+        home_dir = temp_root / "home"
+        clean["HOME"] = str(home_dir)
+        clean["USERPROFILE"] = str(home_dir)
+        clean["APPDATA"] = str(home_dir / "AppData" / "Roaming")
+        clean["LOCALAPPDATA"] = str(home_dir / "AppData" / "Local")
+        clean["XDG_CONFIG_HOME"] = str(home_dir / ".config")
+        clean["XDG_DATA_HOME"] = str(home_dir / ".local" / "share")
+        clean["XDG_CACHE_HOME"] = str(home_dir / ".cache")
+    if extra_env:
+        clean.update(extra_env)
+    return clean
+
+
 def _run(
     cmd: list[str],
     *,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     timeout: int = 120,
+    temp_root: Path | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    merged_env = os.environ.copy()
-    if env:
-        merged_env.update(env)
+    merged_env = _scrubbed_env(temp_root=temp_root, extra_env=env)
     return subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -237,15 +271,17 @@ def run_naturalistic_acceptance(
     context_and_recovery_events = 0
     operator_interventions_count = 0
     unnecessary_model_calls = 0
-    completion_rate = 1.0
-    status = "passed"
-    detail = "dry/offline naturalistic harness verified"
+    completion_rate = 0.0
+    status = "unverified"
+    detail = "dry/offline naturalistic harness not executed (live=False)"
 
     if live and fp_cli is not None and venv_py is not None:
-        res_init = _run([str(fp_cli), "init", str(nat_repo)], cwd=nat_repo)
-        res_cap = _run([str(fp_cli), "capabilities", "--json"], cwd=nat_repo)
+        res_init = _run([str(fp_cli), "init", str(nat_repo)], cwd=nat_repo, temp_root=temp_root)
+        res_cap = _run([str(fp_cli), "capabilities", "--json"], cwd=nat_repo, temp_root=temp_root)
         if res_init.returncode == 0 and res_cap.returncode == 0:
             organic_discovery_events += 1
+            completion_rate = 1.0
+            status = "passed"
         else:
             status = "failed"
             completion_rate = 0.0
@@ -338,13 +374,15 @@ def run_acceptance(
 
         # 2. Create isolated venv & install wheel
         venv_dir = temp_root / "venv"
-        res_venv = _run([sys.executable, "-m", "venv", str(venv_dir)], timeout=120)
+        temp_plugins_dir = temp_root / "plugins"
+        temp_plugins_dir.mkdir(parents=True, exist_ok=True)
+        res_venv = _run([sys.executable, "-m", "venv", str(venv_dir)], timeout=120, temp_root=temp_root)
         if res_venv.returncode != 0:
             raise RuntimeError(f"venv creation failed: {res_venv.stderr.decode('utf-8', errors='replace')}")
 
         venv_py = _venv_python(venv_dir)
         fp_cli = _venv_fractalpus(venv_dir)
-        res_pip = _run([str(venv_py), "-m", "pip", "install", "--no-deps", str(wheel_path)], timeout=120)
+        res_pip = _run([str(venv_py), "-m", "pip", "install", "--no-deps", str(wheel_path)], timeout=120, temp_root=temp_root)
         if res_pip.returncode != 0:
             raise RuntimeError(f"pip install failed: {res_pip.stderr.decode('utf-8', errors='replace')}")
 
@@ -368,7 +406,7 @@ def run_acceptance(
                 json.dumps({"schema_version": "1.0.0", "project": "legacy-downstream", "version": "2.14.0"}, indent=2),
                 encoding="utf-8",
             )
-            (upgrade_repo / ".ops" / "fractalpus.lock").write_text(
+            (upgrade_repo / ".ops" / "fractalpus.lock.json").write_text(
                 json.dumps({"version": "2.14.0", "stale": True}, indent=2),
                 encoding="utf-8",
             )
@@ -378,8 +416,12 @@ def run_acceptance(
             )
 
             # Scenario: unborn_main
-            res_unborn_init = _run([str(fp_cli), "init", str(unborn_repo)], cwd=unborn_repo)
-            res_unborn_doc = _run([str(fp_cli), "doctor", "--repo", str(unborn_repo), "--json"], cwd=unborn_repo)
+            res_unborn_init = _run([str(fp_cli), "init", str(unborn_repo)], cwd=unborn_repo, temp_root=temp_root)
+            res_unborn_doc = _run(
+                [str(fp_cli), "doctor", "--repo", str(unborn_repo), "--plugins-dir", str(temp_plugins_dir), "--json"],
+                cwd=unborn_repo,
+                temp_root=temp_root,
+            )
             unborn_bom_ok = _utf8_no_bom_bytes(res_unborn_doc.stdout)
             scenarios["unborn_main"] = {
                 "init_rc": res_unborn_init.returncode,
@@ -393,8 +435,12 @@ def run_acceptance(
             )
 
             # Scenario: existing_repo
-            res_exist_init = _run([str(fp_cli), "init", str(existing_repo)], cwd=existing_repo)
-            res_exist_doc = _run([str(fp_cli), "doctor", "--repo", str(existing_repo), "--json"], cwd=existing_repo)
+            res_exist_init = _run([str(fp_cli), "init", str(existing_repo)], cwd=existing_repo, temp_root=temp_root)
+            res_exist_doc = _run(
+                [str(fp_cli), "doctor", "--repo", str(existing_repo), "--plugins-dir", str(temp_plugins_dir), "--json"],
+                cwd=existing_repo,
+                temp_root=temp_root,
+            )
             exist_bom_ok = _utf8_no_bom_bytes(res_exist_doc.stdout)
             scenarios["existing_repo"] = {
                 "init_rc": res_exist_init.returncode,
@@ -408,8 +454,12 @@ def run_acceptance(
             )
 
             # Scenario: upgrade_case (v2.14.0 -> v2.15.0 continuity preservation)
-            res_upg = _run([str(fp_cli), "upgrade"], cwd=upgrade_repo)
-            res_upg_doc = _run([str(fp_cli), "doctor", "--repo", str(upgrade_repo), "--json"], cwd=upgrade_repo)
+            res_upg = _run([str(fp_cli), "upgrade"], cwd=upgrade_repo, temp_root=temp_root)
+            res_upg_doc = _run(
+                [str(fp_cli), "doctor", "--repo", str(upgrade_repo), "--plugins-dir", str(temp_plugins_dir), "--json"],
+                cwd=upgrade_repo,
+                temp_root=temp_root,
+            )
             mission_preserved = (upgrade_repo / ".ops" / "MISSION.json").is_file()
             scenarios["upgrade_case"] = {
                 "upgrade_rc": res_upg.returncode,
@@ -467,14 +517,34 @@ def run_acceptance(
             # Fault-injection: bus done + deliverable verification (positive vs negative)
             deliverable_file = existing_repo / "src" / "deliverable.py"
             deliverable_file.write_text("VALUE = 42\n", encoding="utf-8")
-            completion_correctness["positive_passed"] = deliverable_file.is_file()
-            missing_deliverable = existing_repo / "src" / "nonexistent_deliverable.py"
-            completion_correctness["negative_rejected"] = not missing_deliverable.is_file()
-            record_fault(
-                "bus_done_deliverable_verification",
-                "passed" if (completion_correctness["positive_passed"] and completion_correctness["negative_rejected"]) else "failed",
-                "Positive deliverable present; negative missing deliverable rejected",
+            bus_validate_code = (
+                "import json\n"
+                "from scripts import jev_gates\n"
+                "pos = {'status': 'done', 'deliverables': ['src/deliverable.py'], 'tests_passed': True, 'verified_files': ['src/deliverable.py']}\n"
+                "neg = {'status': 'done', 'deliverables': ['src/nonexistent_deliverable.py'], 'tests_passed': True, 'verified_files': []}\n"
+                "r_pos = jev_gates.audit_done_receipt(pos, live=False)\n"
+                "r_neg = jev_gates.audit_done_receipt(neg, live=False)\n"
+                "print(json.dumps({'positive_passed': bool(r_pos.get('ok', False)), 'negative_rejected': not bool(r_neg.get('ok', True))}))\n"
             )
+            res_bus_val = _run([str(venv_py), "-c", bus_validate_code], cwd=existing_repo, env=share_env, temp_root=temp_root)
+            if res_bus_val.returncode == 0:
+                bus_val_data = json.loads(res_bus_val.stdout.decode("utf-8"))
+                completion_correctness["positive_passed"] = bool(bus_val_data.get("positive_passed"))
+                completion_correctness["negative_rejected"] = bool(bus_val_data.get("negative_rejected"))
+                record_fault(
+                    "bus_done_deliverable_verification",
+                    "passed" if (completion_correctness["positive_passed"] and completion_correctness["negative_rejected"]) else "failed",
+                    json.dumps(bus_val_data),
+                )
+            else:
+                completion_correctness["positive_passed"] = False
+                completion_correctness["negative_rejected"] = False
+                status = "failed" if strict_release_gate else "skipped_missing_capability"
+                record_fault(
+                    "bus_done_deliverable_verification",
+                    status,
+                    res_bus_val.stderr.decode("utf-8", errors="replace").strip()[:300],
+                )
 
             # Fault-injection: tool_output_spooled_filter threshold + host_supports_output_replacement=False
             spool_probe_code = (
@@ -556,27 +626,36 @@ def run_acceptance(
                 }
             )
         else:
-            res_bus_help = _run([str(fp_cli), "bus", "--help"], cwd=temp_root)
-            live_ok = res_bus_help.returncode == 0
-            wake_liveness = {"status": "passed" if live_ok else "failed", "live": True}
+            res_bus_status = _run([str(fp_cli), "bus", "status"], cwd=temp_root, temp_root=temp_root)
+            live_ok = res_bus_status.returncode == 0
+            wake_liveness = {"status": "passed" if live_ok else "unverified", "live": live_ok}
             live_results.append(
                 {
                     "name": "live_host_bus_cli_probe",
                     "status": "passed" if live_ok else "failed",
                     "verification_tier": "live_verified",
-                    "detail": f"bus --help rc={res_bus_help.returncode}",
+                    "detail": f"bus status rc={res_bus_status.returncode}",
                 }
             )
 
         faults_ok = all(r["status"] in ("passed", "skipped_missing_capability") for r in fault_results)
         live_ok_all = all(r["status"] in ("passed", "skipped") for r in live_results)
-        nat_ok = naturalistic_results.get("status") in ("passed", "skipped")
+        nat_ok = naturalistic_results.get("status") in ("passed", "skipped", "unverified")
 
         if strict_release_gate:
-            # Strict release gate: fail if ANY required criterion is skipped, stubbed, or failed
+            # Strict release gate: fail if ANY required criterion is skipped, stubbed, unverified, or failed
             has_skipped_fault = any(r["status"] == "skipped_missing_capability" for r in fault_results)
             has_skipped_live = any(r["status"] == "skipped" for r in live_results)
-            gate_passed = faults_ok and live_ok_all and nat_ok and not has_skipped_fault and not has_skipped_live
+            has_unverified_nat = naturalistic_results.get("status") == "unverified"
+            gate_passed = (
+                faults_ok
+                and live_ok_all
+                and nat_ok
+                and not has_skipped_fault
+                and not has_skipped_live
+                and not has_unverified_nat
+                and live
+            )
         else:
             gate_passed = faults_ok and live_ok_all and nat_ok
 

@@ -26,7 +26,7 @@ def test_changed_without_run_tests_runs_no_test_subprocesses(
 ) -> None:
     _make_test_file(tmp_path, "tests/test_alpha.py")
     monkeypatch.setattr(ci_local, "resolve_base_ref", lambda _r, b: b)
-    monkeypatch.setattr(incremental_ci, "discover_changed_files", lambda _r, _b: ["tests/test_alpha.py"])
+    monkeypatch.setattr(incremental_ci, "discover_changed_files_checked", lambda _r, _b: (["tests/test_alpha.py"], None))
     monkeypatch.setattr(
         incremental_ci,
         "select_affected_tests",
@@ -50,6 +50,42 @@ def test_changed_without_run_tests_runs_no_test_subprocesses(
     assert calls == []
     payload = json.loads(capsys.readouterr().out)
     assert "run_tests" not in payload
+
+
+def test_changed_run_tests_runs_ast_selected_and_dry_run_skips(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _make_test_file(tmp_path, "fractalpus/__init__.py", "")
+    _make_test_file(tmp_path, "fractalpus/alpha.py", "VAL = 1\n")
+    _make_test_file(tmp_path, "tests/test_alpha.py", "from fractalpus.alpha import VAL\ndef test_a(): assert VAL == 1\n")
+    _make_test_file(tmp_path, "tests/test_unrelated.py", "def test_u(): pass\n")
+
+    monkeypatch.setattr(ci_local, "resolve_base_ref", lambda _r, b: b)
+    monkeypatch.setattr(
+        incremental_ci,
+        "discover_changed_files_checked",
+        lambda _r, _b: (["fractalpus/alpha.py"], None),
+    )
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # Dry-run runs zero test subprocesses
+    rc_dry = ci_local.main(["--repo", str(tmp_path), "--changed", "--run-tests", "--dry-run", "--json"])
+    assert rc_dry == 0
+    assert seen_cmds == []
+    capsys.readouterr()
+
+    # Non-dry-run runs AST-selected test even when only fractalpus/alpha.py changed
+    rc = ci_local.main(["--repo", str(tmp_path), "--changed", "--run-tests", "--json"])
+    assert rc == 0
+    assert any(cmd[-1] == "tests/test_alpha.py" for cmd in seen_cmds)
+    assert not any(cmd[-1] == "tests/test_unrelated.py" for cmd in seen_cmds)
 
 
 def test_discover_changed_unit_tests_filters_existing_test_files(tmp_path: Path) -> None:

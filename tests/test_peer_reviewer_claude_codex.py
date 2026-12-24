@@ -1,13 +1,11 @@
-"""Tests for Claude Code & Codex peer reviewer integration, CLI, anti-slop guardrails,
-action-time capability discovery, capabilities, and doctor checks.
+"""Tests for peer reviewer integration (Codex parity, CLI, anti-slop guardrails,
+action-time capability discovery, capabilities, and doctor checks).
 """
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -20,118 +18,7 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 
 import fractalpus.capability_discovery as capability_discovery
 import scripts.fractalpus_cli as fractalpus_cli
-import scripts.invoke_claude_portable as invoke_claude_portable
 import scripts.peer_reviewer as peer_reviewer
-
-
-# ---------------------------------------------------------------------------
-# 1. Claude Code CLI invocation (scripts/invoke_claude_portable.py)
-# ---------------------------------------------------------------------------
-
-
-def test_claude_build_argv_and_dry_run(tmp_path: Path) -> None:
-    exe = Path("/usr/local/bin/claude")
-    argv = invoke_claude_portable.build_claude_argv(
-        claude_exe=exe,
-        prompt="Review this PR",
-        model="claude-opus-4-6",
-        effort="high",
-        allowed_tools="Read,Grep",
-        max_turns=5,
-    )
-    assert argv[:7] == [
-        str(exe),
-        "-p",
-        "Review this PR",
-        "--output-format",
-        "json",
-        "--model",
-        "claude-opus-4-6",
-    ]
-    assert "--effort" in argv and argv[argv.index("--effort") + 1] == "high"
-    assert "--allowedTools" in argv and argv[argv.index("--allowedTools") + 1] == "Read,Grep"
-    assert "--max-turns" in argv and argv[argv.index("--max-turns") + 1] == "5"
-
-    receipt = invoke_claude_portable.run_claude(
-        prompt="Review this PR",
-        cwd=tmp_path,
-        model="claude-opus-4-6",
-        dry_run=True,
-    )
-    assert receipt.dry_run is True
-    assert receipt.exit_code == 0
-    assert "-p" in receipt.argv
-    assert "--output-format" in receipt.argv
-    assert "--model" in receipt.argv
-
-
-def test_claude_json_output_parsing_and_fallback() -> None:
-    json_out = json.dumps(
-        {
-            "result": "LGTM with 1 edge case",
-            "session_id": "sess-123",
-            "total_cost_usd": 0.042,
-            "usage": {"input_tokens": 100, "output_tokens": 50},
-        }
-    )
-    res, sid, cost, usage = invoke_claude_portable._parse_claude_json_output(json_out)
-    assert res == "LGTM with 1 edge case"
-    assert sid == "sess-123"
-    assert cost == pytest.approx(0.042)
-    assert usage == {"input_tokens": 100, "output_tokens": 50}
-
-    # Fallback on non-JSON stdout
-    raw_res, raw_sid, raw_cost, raw_usage = invoke_claude_portable._parse_claude_json_output(
-        "plain text output"
-    )
-    assert raw_res == "plain text output"
-    assert raw_sid is None
-    assert raw_cost is None
-    assert raw_usage is None
-
-
-def test_claude_subprocess_timeout_nonzero_and_missing_cli(tmp_path: Path) -> None:
-    fake_exe = tmp_path / "claude"
-    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
-
-    # Timeout handling
-    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="claude", timeout=5)):
-        receipt = invoke_claude_portable.run_claude(
-            prompt="Review",
-            cwd=tmp_path,
-            claude_exe=str(fake_exe),
-            timeout=5,
-        )
-    assert receipt.exit_code == 124
-    assert receipt.error is not None and "timed out" in receipt.error
-
-    # Non-zero exit handling
-    proc_fail = MagicMock(returncode=2, stdout="", stderr="invalid model")
-    with patch("subprocess.run", return_value=proc_fail):
-        receipt = invoke_claude_portable.run_claude(
-            prompt="Review",
-            cwd=tmp_path,
-            claude_exe=str(fake_exe),
-        )
-    assert receipt.exit_code == 2
-    assert receipt.error == "invalid model"
-
-    # Missing CLI error handling
-    with patch("shutil.which", return_value=None), patch.dict("os.environ", {"CLAUDE_CLI_PATH": ""}):
-        with pytest.raises(FileNotFoundError):
-            invoke_claude_portable.discover_claude_exe(None)
-
-
-def test_claude_forbidden_path_pattern_enforcement(tmp_path: Path) -> None:
-    env_file = tmp_path / ".env"
-    env_file.write_text("SECRET=123\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="forbidden pattern"):
-        invoke_claude_portable.run_claude(
-            prompt="Check .env",
-            cwd=tmp_path,
-            output_path=env_file,
-            dry_run=True,
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +263,14 @@ def test_action_time_capability_index_peer_reviewer_hint(tmp_path: Path) -> None
         },
     }
     (tmp_path / ".ops" / "fractalpus.json").write_text(
-        json.dumps({"peer_reviewers": {"claude_code": {"enabled": True}}}),
+        json.dumps(
+            {
+                "peer_reviewers": {
+                    "auto_leverage_when_enabled": True,
+                    "claude_code": {"enabled": True},
+                }
+            }
+        ),
         encoding="utf-8",
     )
     with patch.object(capability_discovery, "detect_peer_reviewers", return_value=enabled_det):

@@ -16,7 +16,20 @@ import time
 from pathlib import Path
 from typing import Any
 
-RECEIPT_SCHEMA_VERSION = "1.0"
+if __name__ == "__main__":
+    _repo_root = str(Path(__file__).resolve().parent.parent)
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+
+from fractalpus.incremental_ci import (
+    discover_changed_files,
+    discover_changed_files_checked,
+    is_full_suite_env_enabled,
+    normalize_repo_path,
+)
+
+RECEIPT_SCHEMA_VERSION = "2.0"
+SUPPORTED_RECEIPT_SCHEMA_VERSIONS = ("1.0", "2.0")
 
 PCP_REGRESSION_TESTS = (
     "tests/test_research_and_planning.py",
@@ -75,30 +88,8 @@ def resolve_base_ref(repo_root: Path, requested_base: str | None = None) -> str:
 
 
 def collect_changed_files(repo_root: Path, base_ref: str) -> list[str]:
-    """Collect changed files from base...HEAD, working-tree modified, and untracked."""
-    commands = [
-        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
-        ["git", "diff", "--name-only"],
-        ["git", "ls-files", "--others", "--exclude-standard"],
-    ]
-    seen: set[str] = set()
-    changed: list[str] = []
-    for cmd in commands:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            continue
-        for raw_line in proc.stdout.splitlines():
-            norm = raw_line.strip().replace("\\", "/")
-            if norm and norm not in seen:
-                seen.add(norm)
-                changed.append(norm)
-    return changed
+    """Collect changed files from base...HEAD, staged, working-tree modified, and untracked."""
+    return discover_changed_files(repo_root, base_ref=base_ref)
 
 
 def _load_ci_router(repo_root: Path) -> Any:
@@ -112,7 +103,7 @@ def _load_ci_router(repo_root: Path) -> Any:
 
 
 def _is_pcp_level_file(path_str: str) -> bool:
-    norm = path_str.replace("\\", "/").lstrip("./")
+    norm = normalize_repo_path(path_str)
     return norm.startswith("pcp/levels/") and norm.endswith(".md")
 
 
@@ -122,12 +113,20 @@ def select_tests_with_pcp_rule(
     force_all: bool = False,
 ) -> dict[str, Any]:
     """Select impacted pytest targets using ci_router + PCP regression rule."""
-    if force_all:
+    env_full, env_reason = is_full_suite_env_enabled()
+    if force_all or env_full:
+        reason = (
+            f"Full suite forced by {env_reason}."
+            if env_full
+            else "--all specified; running full tests suite."
+        )
         return {
             "full_matrix_required": True,
-            "reason": "--all specified; running full tests suite.",
+            "reason": reason,
             "changed_files": changed_files,
             "pytest_targets": ["tests"],
+            "kill_switch_active": True,
+            "fail_closed_reason": env_reason if env_full else "force_all",
         }
 
     ci_router = _load_ci_router(repo_root)
@@ -235,7 +234,7 @@ def load_elegance_baseline(
         }
 
     py_files = [
-        f.replace("\\", "/").lstrip("./")
+        normalize_repo_path(f)
         for f in (changed_files or [])
         if f.endswith(".py")
     ]
@@ -305,14 +304,18 @@ def apply_elegance_baseline(
 
 
 def discover_changed_unit_tests(repo_root: Path, changed_files: list[str]) -> list[str]:
-    """Return existing changed unit test files matching tests/test_*.py."""
+    """Return existing changed unit test files matching tests/**/test_*.py or tests/**/*_test.py."""
     seen: set[str] = set()
     targets: list[str] = []
     for raw in changed_files:
-        norm = raw.replace("\\", "/").lstrip("./")
+        norm = normalize_repo_path(raw)
         if norm in seen:
             continue
-        if norm.startswith("tests/test_") and norm.endswith(".py") and (repo_root / norm).is_file():
+        name = norm.rsplit("/", 1)[-1]
+        is_unit = norm.startswith("tests/") and (
+            (name.startswith("test_") and name.endswith(".py")) or name.endswith("_test.py")
+        )
+        if is_unit and (repo_root / norm).is_file():
             seen.add(norm)
             targets.append(norm)
     return targets
@@ -411,11 +414,11 @@ def load_receipt(path: str | Path) -> tuple[dict[str, Any] | None, str | None]:
     if not isinstance(data, dict):
         return None, "baseline receipt JSON must be an object"
     schema_version = data.get("schema_version")
-    if schema_version != RECEIPT_SCHEMA_VERSION:
+    if schema_version not in SUPPORTED_RECEIPT_SCHEMA_VERSIONS:
         return (
             None,
             f"unsupported baseline receipt schema_version: {schema_version!r} "
-            f"(expected {RECEIPT_SCHEMA_VERSION!r})",
+            f"(expected one of {SUPPORTED_RECEIPT_SCHEMA_VERSIONS!r})",
         )
     return data, None
 
@@ -777,6 +780,7 @@ def run_fast_gate(
                     "name": step["name"],
                     "command": cmd,
                     "exit_code": 0,
+                    "passed": True,
                     "duration_seconds": 0.0,
                     "dry_run": True,
                 }
@@ -793,6 +797,7 @@ def run_fast_gate(
                 "name": step["name"],
                 "command": cmd,
                 "exit_code": proc.returncode,
+                "passed": proc.returncode == 0,
                 "duration_seconds": elapsed,
                 "dry_run": False,
             }
@@ -809,6 +814,7 @@ def run_fast_gate(
                     "name": "elegance_gate",
                     "command": cmd,
                     "exit_code": 0,
+                    "passed": True,
                     "duration_seconds": 0.0,
                     "dry_run": True,
                 }
@@ -839,6 +845,7 @@ def run_fast_gate(
                     "name": "elegance_gate",
                     "command": cmd,
                     "exit_code": exit_code,
+                    "passed": exit_code == 0,
                     "duration_seconds": elapsed,
                     "dry_run": False,
                 }
@@ -856,8 +863,11 @@ def run_fast_gate(
 
     total_duration = round(time.monotonic() - total_start, 3)
     requested_base = base_ref or ""
+    raw_total = selection.get("total_tests")
+    raw_ratio = selection.get("selection_ratio")
     receipt: dict[str, Any] = {
         "schema_version": RECEIPT_SCHEMA_VERSION,
+        "mode": "dry_run" if dry_run else "fast_gate",
         "repo_root": str(repo_root),
         "requested_base_ref": requested_base,
         "base_ref": resolved_base,
@@ -865,6 +875,17 @@ def run_fast_gate(
         "workflow": workflow_meta,
         "changed_files": changed_files,
         "pytest_targets": pytest_targets,
+        "selected_tests": list(selection.get("selected_tests") or pytest_targets),
+        "total_tests": len(pytest_targets) if raw_total is None else int(raw_total),
+        "selection_ratio": 0.0 if raw_ratio is None else float(raw_ratio),
+        "full_suite": bool(selection.get("full_matrix_required", False)),
+        "fail_closed_reason": selection.get("fail_closed_reason"),
+        "kill_switch_active": bool(selection.get("kill_switch_active", False)),
+        "selection_reasons": dict(selection.get("selection_reasons") or {}),
+        "graph_hash": str(selection.get("graph_hash", "")),
+        "cache_key": str(selection.get("cache_key", "")),
+        "cache_hit": bool(selection.get("cache_hit", False)),
+        "deleted_tests": list(selection.get("deleted_tests") or []),
         "selection_reason": selection.get("reason", ""),
         "xdist_available": has_xdist(),
         "dry_run": dry_run,
@@ -1021,19 +1042,28 @@ def run_self_test() -> int:
         tmp_root = Path(tmp)
         (tmp_root / "tests").mkdir()
         (tmp_root / "scripts").mkdir()
+        (tmp_root / "pcp" / "levels").mkdir(parents=True)
+        (tmp_root / "pcp" / "levels" / "L0.md").write_text("# L0\n", encoding="utf-8")
         for t in PCP_REGRESSION_TESTS:
             (tmp_root / t).write_text("", encoding="utf-8")
+        (tmp_root / "scripts" / "ci_router.py").write_text(
+            "def select_impacted_tests(repo_root, changed_files):\n"
+            "    return {'full_matrix_required': False, 'reason': 'stub', 'pytest_targets': ['tests/test_other.py']}\n",
+            encoding="utf-8",
+        )
 
-        repo_root = Path(__file__).resolve().parent.parent
-        sel = select_tests_with_pcp_rule(repo_root, ["pcp/levels/L0.md"])
+        sel = select_tests_with_pcp_rule(tmp_root, ["pcp/levels/L0.md"])
         for pcp_test in PCP_REGRESSION_TESTS:
             assert pcp_test in sel["pytest_targets"], f"Missing PCP test {pcp_test}"
 
-        steps = build_fast_gate_steps(repo_root, ["tests/test_research_and_planning.py"])
+        steps = build_fast_gate_steps(tmp_root, ["tests/test_research_and_planning.py"])
         assert len(steps) == 6, f"Expected 6 steps, got {len(steps)}"
 
-        wf = parse_ci_workflow(repo_root / ".github" / "workflows" / "ci.yml")
-        assert wf["exists"] is True, "Expected .github/workflows/ci.yml to exist"
+        repo_root = Path(__file__).resolve().parent.parent
+        ci_yml = repo_root / ".github" / "workflows" / "ci.yml"
+        if ci_yml.is_file():
+            wf = parse_ci_workflow(ci_yml)
+            assert wf["exists"] is True, "Expected .github/workflows/ci.yml to exist"
 
     print("ci_local self-test: OK")
     return 0
@@ -1041,16 +1071,22 @@ def run_self_test() -> int:
 
 def build_json_summary(data: dict[str, Any]) -> dict[str, Any]:
     """Build a compact, deterministic single-line JSON summary dict."""
-    passed = bool(data.get("passed", data.get("status") == "pass"))
+    passed = bool(data.get("passed", data.get("status") in ("pass", "dry_run")))
     stages: list[dict[str, Any]] = []
     for s in data.get("steps") or []:
         if not isinstance(s, dict):
             continue
+        exit_code = s["exit_code"] if "exit_code" in s else s.get("returncode")
+        step_passed = (
+            (exit_code == 0)
+            if exit_code is not None
+            else bool(s.get("passed", False))
+        )
         stages.append(
             {
                 "name": str(s.get("name", "")),
-                "passed": bool(s.get("passed", False)),
-                "returncode": s.get("returncode"),
+                "passed": step_passed,
+                "exit_code": exit_code,
                 "duration_seconds": round(float(s.get("duration_seconds", 0.0) or 0.0), 3),
             }
         )
@@ -1241,18 +1277,30 @@ def main(argv: list[str] | None = None) -> int:
 
     repo_root = Path(args.repo).resolve()
     if args.changed:
-        from fractalpus.incremental_ci import discover_changed_files, select_affected_tests
+        from fractalpus import incremental_ci
 
         resolved_base = resolve_base_ref(repo_root, args.base)
         requested_base = args.base or ""
-        changed = discover_changed_files(repo_root, resolved_base)
-        selection = select_affected_tests(repo_root, changed, force_all=args.all)
+        changed, base_ref_error = incremental_ci.discover_changed_files_checked(
+            repo_root, resolved_base
+        )
+        select_kwargs: dict[str, Any] = {"force_all": args.all}
+        if base_ref_error is not None:
+            select_kwargs["base_ref_error"] = base_ref_error
+        selection = incremental_ci.select_affected_tests(
+            repo_root,
+            changed,
+            **select_kwargs,
+        )
         payload = {
             "schema_version": RECEIPT_SCHEMA_VERSION,
+            "mode": "dry_run" if args.dry_run else "select_only",
             "repo_root": str(repo_root),
             "requested_base_ref": requested_base,
             "base_ref": resolved_base,
             "base_ref_fallback": bool(requested_base.strip() and resolved_base != requested_base.strip()),
+            "steps": [],
+            "dry_run": bool(args.dry_run),
             **selection,
         }
         exit_code = 0
@@ -1275,16 +1323,17 @@ def main(argv: list[str] | None = None) -> int:
                 baseline_info = load_elegance_baseline(repo_root, args.baseline, changed)
                 elegance_summary = apply_elegance_baseline(elegance_summary, baseline_info)
             payload["elegance"] = elegance_summary
-        if args.run_tests:
+        if args.run_tests and not args.dry_run:
             rt_summary = run_changed_unit_tests(
                 repo_root,
-                changed,
+                selection["selected_tests"],
                 timeout_seconds=args.test_timeout,
             )
             payload["run_tests"] = rt_summary
             if not rt_summary["ok"]:
                 exit_code = 1
-        payload["status"] = "pass" if exit_code == 0 else "fail"
+        payload["passed"] = exit_code == 0
+        payload["status"] = "dry_run" if args.dry_run else ("pass" if exit_code == 0 else "fail")
         if args.compare_receipt:
             payload, comp_ok = apply_receipt_comparison(payload, args.compare_receipt)
             if not comp_ok:
@@ -1367,4 +1416,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    _repo_root = str(Path(__file__).resolve().parent.parent)
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
     raise SystemExit(main())

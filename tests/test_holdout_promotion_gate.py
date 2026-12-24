@@ -14,6 +14,7 @@ from fractalpus.holdout_gate import (
     DEFAULT_HOLDOUT_PACK_PATH,
     FORBIDDEN_LEAK_FIELDS,
     HoldoutGateReceipt,
+    check_holdout_contamination,
     compute_holdout_sha256,
     emit_holdout_gate_receipt,
     evaluate_holdout_gate,
@@ -26,8 +27,22 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 HOLDOUT_PACK = REPO_ROOT / DEFAULT_HOLDOUT_PACK_PATH
 
 
+def _make_evaluator(pass_count: int):
+    """Return a deterministic evaluator that passes the first ``pass_count`` tasks."""
+    state = {"seen": 0}
+
+    def _eval(_task: dict) -> bool:
+        idx = state["seen"]
+        state["seen"] += 1
+        return idx < pass_count
+
+    return _eval
+
+
 def test_passing_candidate_allowed_with_deterministic_sha256(tmp_path: Path) -> None:
     expected_sha = compute_holdout_sha256(HOLDOUT_PACK)
+    tasks, _ = load_holdout_pack_readonly(HOLDOUT_PACK)
+    pass_count = len(tasks)
     receipt = evaluate_holdout_gate(
         baseline_score=0.70,
         candidate_score=0.85,
@@ -35,12 +50,16 @@ def test_passing_candidate_allowed_with_deterministic_sha256(tmp_path: Path) -> 
         holdout_pack_path=HOLDOUT_PACK,
         expected_holdout_sha256=expected_sha,
         evaluated_utc="2026-12-22T00:00:00Z",
+        evaluator=_make_evaluator(pass_count),
     )
 
     assert receipt.allowed is True
     assert receipt.action == "allow"
     assert receipt.holdout_regressed is False
-    assert receipt.regression_delta == 0.15
+    assert receipt.execution_mode == "evaluated"
+    assert receipt.executed_tasks_count == len(tasks)
+    assert receipt.candidate_score == 1.0
+    assert receipt.regression_delta == pytest.approx(0.30)
     assert receipt.astra_status == "pass"
     assert receipt.holdout_sha256 == expected_sha
     assert receipt.reasons == ()
@@ -59,14 +78,15 @@ def test_holdout_regression_auto_reverts_and_blocks_promotion(tmp_path: Path) ->
         astra_passed=True,
         holdout_pack_path=HOLDOUT_PACK,
         evaluated_utc="2026-12-22T00:00:00Z",
+        evaluator=_make_evaluator(0),
     )
 
     assert receipt.allowed is False
     assert receipt.action == "auto_revert"
     assert receipt.holdout_regressed is True
     assert receipt.baseline_score == 0.80
-    assert receipt.candidate_score == 0.65
-    assert receipt.regression_delta == -0.15
+    assert receipt.candidate_score == 0.0
+    assert receipt.regression_delta == -0.80
     assert receipt.astra_status == "pass"
     assert receipt.holdout_sha256 == compute_holdout_sha256(HOLDOUT_PACK)
     assert any(r.startswith("holdout_regression:") for r in receipt.reasons)
@@ -86,8 +106,8 @@ def test_holdout_regression_auto_reverts_and_blocks_promotion(tmp_path: Path) ->
     assert receipt_path.exists()
     payload = json.loads(receipt_path.read_text(encoding="utf-8"))
     assert payload["baseline_score"] == 0.80
-    assert payload["candidate_score"] == 0.65
-    assert payload["regression_delta"] == -0.15
+    assert payload["candidate_score"] == 0.0
+    assert payload["regression_delta"] == -0.80
     assert payload["astra_status"] == "pass"
     assert payload["holdout_sha256"] == receipt.holdout_sha256
 
@@ -99,6 +119,7 @@ def test_pass1_astra_fail_auto_reverts_and_blocks_promotion(tmp_path: Path) -> N
         astra_passed=False,
         holdout_pack_path=HOLDOUT_PACK,
         evaluated_utc="2026-12-22T00:00:00Z",
+        evaluator=_make_evaluator(999),
     )
 
     assert receipt.allowed is False
@@ -190,6 +211,7 @@ def test_valid_bound_receipt_roundtrip_and_sha256_stability() -> None:
         proposal_id="prop-1386",
         proposal_digest="sha256:prop-digest-1386",
         trial_digest="sha256:trial-digest-1386",
+        evaluator=_make_evaluator(999),
     )
 
     digest_1 = receipt.compute_receipt_sha256()
@@ -249,6 +271,7 @@ def test_mismatched_receipt_binding_fails_closed(
         proposal_id="prop-1386",
         proposal_digest="sha256:prop-digest-1386",
         trial_digest="sha256:trial-digest-1386",
+        evaluator=_make_evaluator(999),
     )
 
     verify_kwargs = {
@@ -274,6 +297,7 @@ def test_tampered_receipt_fails_closed() -> None:
         proposal_id="prop-1386",
         proposal_digest="sha256:prop-digest-1386",
         trial_digest="sha256:trial-digest-1386",
+        evaluator=_make_evaluator(999),
     )
 
     tampered = replace(receipt, candidate_score=0.99)
@@ -300,6 +324,7 @@ def test_stale_pack_sha256_fails_closed(tmp_path: Path) -> None:
         proposal_id="prop-1386",
         proposal_digest="sha256:prop-digest-1386",
         trial_digest="sha256:trial-digest-1386",
+        evaluator=_make_evaluator(999),
     )
 
     modified_pack = tmp_path / "modified_holdout_pack.json"
@@ -315,3 +340,110 @@ def test_stale_pack_sha256_fails_closed(tmp_path: Path) -> None:
             trial_digest="sha256:trial-digest-1386",
             holdout_pack_path=modified_pack,
         )
+
+
+def test_default_astra_passed_omitted_fails_closed() -> None:
+    receipt = evaluate_holdout_gate(
+        baseline_score=0.50,
+        candidate_score=0.90,
+        holdout_pack_path=HOLDOUT_PACK,
+        evaluated_utc="2026-12-22T00:00:00Z",
+        evaluator=_make_evaluator(999),
+    )
+    assert receipt.allowed is False
+    assert receipt.astra_status == "fail"
+    assert "pass1_astra_failed" in receipt.reasons
+
+
+def test_omitting_evaluator_fails_closed_by_default() -> None:
+    receipt = evaluate_holdout_gate(
+        baseline_score=0.50,
+        candidate_score=0.90,
+        astra_passed=True,
+        holdout_pack_path=HOLDOUT_PACK,
+        evaluated_utc="2026-12-22T00:00:00Z",
+    )
+    assert receipt.allowed is False
+    assert receipt.execution_mode == "unexecuted"
+    assert receipt.executed_tasks_count == 0
+    assert "holdout_tasks_unexecuted" in receipt.reasons
+
+
+def test_hmac_signing_and_verification() -> None:
+    receipt = evaluate_holdout_gate(
+        baseline_score=0.50,
+        candidate_score=0.90,
+        astra_passed=True,
+        holdout_pack_path=HOLDOUT_PACK,
+        evaluated_utc="2026-12-22T00:00:00Z",
+        evaluator=_make_evaluator(999),
+        secret_key="test-secret-key",
+    )
+    assert receipt.hmac_signature is not None
+
+    verified = verify_holdout_receipt(
+        receipt,
+        holdout_pack_path=HOLDOUT_PACK,
+        require_binding=False,
+        secret_key="test-secret-key",
+    )
+    assert verified == receipt
+
+    with pytest.raises(ValueError, match="holdout_receipt_hmac_invalid"):
+        verify_holdout_receipt(
+            receipt,
+            holdout_pack_path=HOLDOUT_PACK,
+            require_binding=False,
+            secret_key="wrong-secret-key",
+        )
+
+    unsigned = replace(receipt, hmac_signature=None)
+    unsigned = replace(unsigned, receipt_sha256=unsigned.compute_receipt_sha256())
+    with pytest.raises(ValueError, match="holdout_receipt_hmac_invalid"):
+        verify_holdout_receipt(
+            unsigned,
+            holdout_pack_path=HOLDOUT_PACK,
+            require_binding=False,
+            secret_key="test-secret-key",
+        )
+
+
+def test_recursive_sanitize_tasks_strips_nested_leak_fields() -> None:
+    nested = [
+        {
+            "id": "t1",
+            "title": "Public title",
+            "witness_solution": "secret-top",
+            "meta": {
+                "contamination_canary": "canary-nested",
+                "expected_behavior": "should-be-stripped",
+                "safe": "keep-me",
+                "items": [
+                    {"counterexample": "cx-1", "scoring_criteria": "rubric-1", "ok": True}
+                ],
+            },
+        }
+    ]
+    sanitized = sanitize_tasks_for_candidate(nested)
+    item = sanitized[0]
+    assert "witness_solution" not in item
+    assert item["meta"]["safe"] == "keep-me"
+    assert "contamination_canary" not in item["meta"]
+    assert "expected_behavior" not in item["meta"]
+    assert item["meta"]["items"] == [{"ok": True}]
+
+
+def test_check_holdout_contamination_catches_nested_leaks() -> None:
+    holdout_tasks = [
+        {
+            "id": "HO-999",
+            "canary_hash": "canary_abc123",
+            "witness_solution": "witness_xyz789",
+        }
+    ]
+    payload = {
+        "prompt": "clean",
+        "nested": [{"notes": "mentions HO-999 and canary_abc123 and witness_xyz789"}],
+    }
+    matches = check_holdout_contamination(payload, holdout_tasks)
+    assert matches == ["HO-999", "canary_abc123", "witness_xyz789"]

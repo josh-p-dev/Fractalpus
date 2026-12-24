@@ -23,6 +23,9 @@ DEFAULT_ALPHA = 0.05
 DEFAULT_E_PROCESS_P1 = 0.75
 _LOG_EXP_CAP = 700.0
 _EXACT_MCNEMAR_COMB_LIMIT = 1000
+_ALLOWED_SUBPROCESS_ENV_KEYS = frozenset(
+    {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME"}
+)
 
 
 # ---------------------------------------------------------------------------
@@ -324,8 +327,9 @@ def run_firewalled_evaluation(
             candidate_strictly_better=False,
         )
 
-    proc_env = dict(env) if env is not None else {
-        k: v for k, v in os.environ.items() if k in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME")
+    source_env = env if env is not None else os.environ
+    proc_env = {
+        k: v for k, v in source_env.items() if k.upper() in _ALLOWED_SUBPROCESS_ENV_KEYS
     }
 
     with tempfile.TemporaryDirectory(prefix="fractalpus_eval_fw_") as tmp_dir:

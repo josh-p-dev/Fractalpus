@@ -192,3 +192,14 @@ def test_invention_synthesizer_public_wiring() -> None:
 
     assert inv_synth.LibraryCompressor is LibraryCompressor
     assert inv_synth.HierarchicalCEGISSynthesizer is HierarchicalCEGISSynthesizer
+
+
+def test_lazy_verify_ast_node_safety_respects_proved_flag() -> None:
+    from fractalpus.hierarchical_cegis import _lazy_verify_ast_node_safety
+
+    unsafe_node = ASTNode("MOD", (ASTNode("VAR", ("x",)), ASTNode("VAR", ("d",))))
+    assert _lazy_verify_ast_node_safety(unsafe_node, ["x", "d"]) is False
+
+    safe_node = ASTNode("ADD", (ASTNode("VAR", ("x",)), ASTNode("CONST", (1,))))
+    assert _lazy_verify_ast_node_safety(safe_node, ["x"]) is True
+

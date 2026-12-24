@@ -24,6 +24,11 @@ import re
 import sys
 from typing import Any
 
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ImportError:
+    tomllib = None
+
 def _load_sibling_loader() -> Any:
     """Load `scripts/_sibling_loader.py` without mutating `sys.path`."""
     try:
@@ -82,9 +87,6 @@ EXCLUDED_MODULE_STEMS: frozenset[str] = frozenset(
     {
         "__init__",
         "__main__",
-        "_build_backend",
-        "errors",
-        "self_host_dogfood",
     }
 )
 
@@ -210,11 +212,19 @@ def _is_test_path(rel_posix: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py")
 
 
-def _parse_python(path: Path) -> ast.Module | None:
+def _parse_python(
+    path: Path,
+    *,
+    errors: list[dict[str, str]] | None = None,
+    repo_root: Path | None = None,
+) -> ast.Module | None:
     try:
         source = path.read_text(encoding="utf-8", errors="replace")
         return ast.parse(source, filename=str(path))
-    except (OSError, SyntaxError, ValueError):
+    except (OSError, SyntaxError, ValueError) as exc:
+        if errors is not None:
+            rel = _rel_posix(repo_root, path) if repo_root is not None else path.as_posix()
+            errors.append({"path": rel, "error": f"{type(exc).__name__}: {exc}"})
         return None
 
 
@@ -450,6 +460,165 @@ def _discover_registered_hooks(repo_root: Path) -> tuple[list[Path], set[str]]:
     return hook_files, registered
 
 
+def _parse_build_system_fallback(text: str) -> dict[str, Any]:
+    """Minimal stdlib TOML fallback for [build-system] on Python < 3.11."""
+    in_section = False
+    section_lines: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            header = stripped.split("#", 1)[0].strip()
+            in_section = header == "[build-system]"
+            continue
+        if in_section:
+            section_lines.append(raw_line)
+
+    if not section_lines:
+        return {}
+
+    def _strip_comment(line: str) -> str:
+        in_quote: str | None = None
+        escaped = False
+        for idx, ch in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_quote == '"':
+                escaped = True
+                continue
+            if in_quote is not None:
+                if ch == in_quote:
+                    in_quote = None
+                continue
+            if ch in ('"', "'"):
+                in_quote = ch
+            elif ch == "#":
+                return line[:idx]
+        return line
+
+    def _unquote(token: str) -> str | None:
+        token = token.strip()
+        if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'"):
+            return token[1:-1]
+        return None
+
+    result: dict[str, Any] = {}
+    i = 0
+    while i < len(section_lines):
+        cleaned = _strip_comment(section_lines[i]).strip()
+        i += 1
+        if not cleaned or "=" not in cleaned:
+            continue
+        key, val = cleaned.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if key == "build-backend":
+            parsed = _unquote(val)
+            if parsed is not None:
+                result["build-backend"] = parsed
+        elif key == "backend-path":
+            if not val.startswith("["):
+                continue
+            buf = val
+            while "]" not in buf and i < len(section_lines):
+                buf += " " + _strip_comment(section_lines[i]).strip()
+                i += 1
+            if "]" not in buf:
+                continue
+            inner = buf[1 : buf.index("]")].strip()
+            paths: list[str] = []
+            if inner:
+                for item in inner.split(","):
+                    item = item.strip()
+                    if not item:
+                        continue
+                    parsed = _unquote(item)
+                    if parsed is not None:
+                        paths.append(parsed)
+            result["backend-path"] = paths
+    return result
+
+
+def _discover_pep517_backend_entrypoints(repo_root: Path) -> list[Path]:
+    """Return PEP 517 build-backend module files declared in pyproject.toml."""
+    pyproject = repo_root / "pyproject.toml"
+    if not pyproject.is_file():
+        return []
+
+    try:
+        raw_bytes = pyproject.read_bytes()
+    except OSError:
+        return []
+
+    build_system: Any
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(raw_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return []
+        build_system = data.get("build-system") if isinstance(data, dict) else None
+    else:
+        try:
+            build_system = _parse_build_system_fallback(raw_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return []
+
+    if not isinstance(build_system, dict):
+        return []
+
+    build_backend = build_system.get("build-backend")
+    if not isinstance(build_backend, str) or not build_backend.strip():
+        return []
+
+    module_name = build_backend.split(":", 1)[0].strip()
+    if not module_name or module_name.startswith("."):
+        return []
+    parts = module_name.split(".")
+    if not all(part.isidentifier() for part in parts):
+        return []
+
+    raw_backend_paths = build_system.get("backend-path")
+    resolved_root = repo_root.resolve()
+    search_dirs: list[Path] = []
+    if isinstance(raw_backend_paths, list) and raw_backend_paths:
+        for entry in raw_backend_paths:
+            if not isinstance(entry, str) or not entry.strip():
+                continue
+            try:
+                base = (resolved_root / entry).resolve()
+                base.relative_to(resolved_root)
+            except (OSError, ValueError):
+                continue
+            if base.is_dir():
+                search_dirs.append(base)
+    else:
+        search_dirs.append(resolved_root)
+
+    entrypoints: list[Path] = []
+    seen: set[Path] = set()
+    for base in search_dirs:
+        candidates = (
+            base.joinpath(*parts).with_suffix(".py"),
+            base.joinpath(*parts, "__init__.py"),
+        )
+        for cand in candidates:
+            if not cand.is_file():
+                continue
+            try:
+                resolved_cand = cand.resolve()
+                rel = resolved_cand.relative_to(resolved_root).as_posix()
+            except (OSError, ValueError):
+                continue
+            if _is_test_path(rel):
+                continue
+            if resolved_cand not in seen:
+                seen.add(resolved_cand)
+                entrypoints.append(resolved_cand)
+    return entrypoints
+
+
 def _discover_entrypoints(repo_root: Path) -> list[Path]:
     """Return real production entrypoint Python files."""
     entrypoints: list[Path] = []
@@ -464,6 +633,9 @@ def _discover_entrypoints(repo_root: Path) -> list[Path]:
 
     add(repo_root / "scripts" / "fractalpus_cli.py")
     add(repo_root / "fractalpus" / "cli.py")
+
+    for p in _discover_pep517_backend_entrypoints(repo_root):
+        add(p)
 
     scripts_dir = repo_root / "scripts"
     if scripts_dir.is_dir():
@@ -957,10 +1129,11 @@ def run_borax_stub_audit(repo_root: Path) -> BoraxAuditReport:
         )
 
     # Parse all production modules (and excluded bridge modules for BFS traversal) once
+    parse_errors: list[dict[str, str]] = []
     module_trees: dict[str, ast.Module] = {}
     module_deps: dict[str, set[str]] = {}
     for mod_name, mod_path in {**bridge_modules, **script_modules, **modules}.items():
-        tree = _parse_python(mod_path)
+        tree = _parse_python(mod_path, errors=parse_errors, repo_root=root)
         if tree is None:
             module_deps[mod_name] = set()
             continue
@@ -1119,6 +1292,8 @@ def run_borax_stub_audit(repo_root: Path) -> BoraxAuditReport:
         "p0_count": p0_count,
         "p1_count": p1_count,
         "alarms_by_class": by_class,
+        "parse_error_count": len(parse_errors),
+        "parse_errors": parse_errors,
     }
 
     return BoraxAuditReport(
@@ -1251,9 +1426,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p0 = report.summary["p0_count"]
     p1 = report.summary["p1_count"]
+    parse_error_count = report.summary.get("parse_error_count", 0)
     if args.fail_on_p0 and p0 > 0:
         return 1
-    if args.strict and (p0 > 0 or p1 > 0):
+    if args.strict and (p0 > 0 or p1 > 0 or parse_error_count > 0):
         return 1
     return 0
 

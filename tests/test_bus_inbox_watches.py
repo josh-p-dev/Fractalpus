@@ -292,3 +292,85 @@ def test_cmd_watch_stalled_coordinator_recovery_detection(
         assert rec["data"]["children_busy"] is True
     else:
         assert rec["data"]["unread_wakes"] == 1
+
+
+def test_watch_default_heartbeat_and_line_buffering(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    watch_p = sub.add_parser("watch")
+    obs.add_watch_cli_args(watch_p)
+    parsed_default = parser.parse_args(["watch", "--all-active"])
+    assert parsed_default.heartbeat_sec == 30.0
+    parsed_disabled = parser.parse_args(["watch", "--all-active", "--heartbeat-sec", "0"])
+    assert parsed_disabled.heartbeat_sec == 0.0
+
+    reconfigure_calls: list[dict] = []
+
+    class _FakeStream:
+        def reconfigure(self, **kwargs: object) -> None:
+            reconfigure_calls.append(kwargs)
+
+    # Spy on reconfigure without breaking capsys capture by wrapping sys.stdout/stderr
+    orig_stdout_reconf = getattr(sys.stdout, "reconfigure", None)
+    orig_stderr_reconf = getattr(sys.stderr, "reconfigure", None)
+    if callable(orig_stdout_reconf):
+        monkeypatch.setattr(sys.stdout, "reconfigure", lambda **kw: reconfigure_calls.append({"stream": "stdout", **kw}))
+    else:
+        monkeypatch.setattr(sys, "stdout", _FakeStream())
+    if callable(orig_stderr_reconf):
+        monkeypatch.setattr(sys.stderr, "reconfigure", lambda **kw: reconfigure_calls.append({"stream": "stderr", **kw}))
+    else:
+        monkeypatch.setattr(sys, "stderr", _FakeStream())
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps({"conversations": [{"slot": "s1", "conversation_id": "cid-hb-1"}]}),
+        encoding="utf-8",
+    )
+
+    now = [0.0]
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_sleep(sec: float) -> None:
+        now[0] += sec
+
+    args = argparse.Namespace(
+        manifest=str(manifest),
+        registry_json="",
+        all_active=False,
+        slots="",
+        wake_mode="all",
+        interval=15.0,
+        max_wait=35.0,
+        only_done=False,
+        include_retired=False,
+        max_restarts=0,
+        shifts_dir="",
+        swarm_idle_grace=0.0,
+        stall_seconds=999.0,
+        loop_threshold=3,
+        ring_buffer_size=10,
+        events_out="",
+        calibration_out="",
+        strict_contract=False,
+        summary=False,
+    )
+
+    rc = obs.cmd_watch(
+        args,
+        get_conv_state_fn=lambda cid: "RUNNING",
+        has_recent_activity_fn=lambda cid, **kw: True,
+        active_children_fn=lambda cid, sdir=None: [],
+        check_done_fn=lambda e, **kw: (False, "not_done"),
+        sleep_fn=fake_sleep,
+        monotonic_fn=fake_monotonic,
+        scan_inbox_fn=lambda: {},
+    )
+    assert rc == 2
+    assert any(c.get("line_buffering") is True for c in reconfigure_calls)
+    out = capsys.readouterr().out
+    assert "[HEARTBEAT]" in out

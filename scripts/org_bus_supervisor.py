@@ -2176,7 +2176,7 @@ def add_watch_cli_args(parser: argparse.ArgumentParser) -> None:
     manifest_group.add_argument("--manifest", action=_ManifestCompatAction, default="", help="Manifest JSON path with conversations list (repeatable)")
     manifest_group.add_argument("--registry-json", action=_ManifestCompatAction, default="", help="Registry JSON path (repeatable; parity with --manifest)")
     parser.add_argument("--all-active", action="store_true", help="Scan all active shift cards (including standalone launch-sniper chats)")
-    parser.add_argument("--heartbeat-sec", type=float, default=0.0, help="Emit a lightweight [HEARTBEAT] line every N seconds when no child settles (0 disables)")
+    parser.add_argument("--heartbeat-sec", type=float, default=30.0, help="Emit a lightweight [HEARTBEAT] line every N seconds when no child settles (default: 30; 0 disables)")
     parser.add_argument("--slots", default="")
     parser.add_argument("--wake-mode", choices=["all", "any"], default="all")
     parser.add_argument("--interval", type=float, default=15.0)
@@ -2257,6 +2257,11 @@ def cmd_watch(
     pivot_controllers: dict[str, PivotController] | None = None,
     calibration_store: CalibrationStore | None = None,
 ) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(line_buffering=True)
+        except Exception:
+            pass
     manifest_list = _coerce_path_list(getattr(args, "manifest", None))
     registry_list = _coerce_path_list(getattr(args, "registry_json", None))
     all_active = bool(getattr(args, "all_active", False))
@@ -2393,7 +2398,8 @@ def cmd_watch(
     stall_recovery_notified_keys: set[tuple[str, str]] = set()
     restarted_tx_watermarks: dict[tuple[str, str], dict[str, tuple[int, int]]] = {}
     t0 = _monotonic()
-    heartbeat_sec = max(0.0, float(getattr(args, "heartbeat_sec", 0.0) or 0.0))
+    raw_hb = getattr(args, "heartbeat_sec", 30.0)
+    heartbeat_sec = max(0.0, float(30.0 if raw_hb is None else raw_hb))
     last_heartbeat_ts = t0
     for e in entries:
         last_progress[(e["slot"], e["conversation_id"])] = t0

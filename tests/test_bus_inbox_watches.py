@@ -346,6 +346,7 @@ def test_watch_default_heartbeat_and_line_buffering(
         wake_mode="all",
         interval=15.0,
         max_wait=35.0,
+        heartbeat_sec=parsed_default.heartbeat_sec,
         only_done=False,
         include_retired=False,
         max_restarts=0,

@@ -2398,8 +2398,7 @@ def cmd_watch(
     stall_recovery_notified_keys: set[tuple[str, str]] = set()
     restarted_tx_watermarks: dict[tuple[str, str], dict[str, tuple[int, int]]] = {}
     t0 = _monotonic()
-    raw_hb = getattr(args, "heartbeat_sec", 30.0)
-    heartbeat_sec = max(0.0, float(30.0 if raw_hb is None else raw_hb))
+    heartbeat_sec = max(0.0, float(getattr(args, "heartbeat_sec", 0.0) or 0.0))
     last_heartbeat_ts = t0
     for e in entries:
         last_progress[(e["slot"], e["conversation_id"])] = t0
@@ -2902,10 +2901,10 @@ def cmd_watch(
             )
             print(f"[TIMEOUT] Reached max_wait={args.max_wait}s ({finished_count}/{len(entries)} settled)", flush=True)
             return 2
-        if heartbeat_sec > 0.0 and (_monotonic() - last_heartbeat_ts) >= heartbeat_sec:
-            hb_elapsed = _monotonic() - t0
+        if heartbeat_sec > 0.0 and (now_t - last_heartbeat_ts) >= heartbeat_sec:
+            hb_elapsed = now_t - t0
             print(f"[HEARTBEAT] elapsed={hb_elapsed:.1f}s watching={len(entries)}", flush=True)
-            last_heartbeat_ts = _monotonic()
+            last_heartbeat_ts = now_t
         _sleep(args.interval)
 
 

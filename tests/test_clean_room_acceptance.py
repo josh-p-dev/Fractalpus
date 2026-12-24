@@ -400,3 +400,31 @@ def test_naturalistic_acceptance_and_comparative_telemetry_schema(tmp_path: Path
         "completion_rate_delta",
         "unnecessary_model_calls_delta",
     }.issubset(comp["deltas"].keys())
+
+
+def test_smartscript_compile_replay_probe_passes_repo_root(tmp_path: Path):
+    source = SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "build_action_time_capability_index(Path('.').resolve())" in source
+
+    probe = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "from fractalpus.smartscripts.compiler import SmartScriptCompiler\n"
+        "from fractalpus.capability_discovery import build_action_time_capability_index\n"
+        "c = SmartScriptCompiler(min_verified_runs=1)\n"
+        "idx = build_action_time_capability_index(Path('.').resolve())\n"
+        "print(json.dumps({'compiler_ready': c is not None, 'index_type': type(idx).__name__}))\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    payload = json.loads(res.stdout.strip())
+    assert payload["compiler_ready"] is True
+    assert payload["index_type"] == "dict"
+

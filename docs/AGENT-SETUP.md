@@ -4,6 +4,8 @@
 
 This guide is for both human maintainers and autonomous AI agents (Antigravity, Codex, Claude Code, Cursor, or custom harnesses) installing, configuring, and verifying **Fractalpus `v2.14.0`** (*Octopus fractalis agenticus*).
 
+> **For Agents Reading This Repo:** If a user asks you to set up, onboard, configure, tune, or upgrade Fractalpus in their repository, **follow [`AGENT-ONBOARDING-INTERVIEW.md`](AGENT-ONBOARDING-INTERVIEW.md) first**. It provides the Phase 0 auto-inspection checklist, Day-1 branching setup interview, and Day-2+ lifecycle routing table, linking back here only for deep schema/CLI details.
+
 > **Flagship docs:** [`../README.md`](../README.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`FRONTIER-RESEARCH.md`](FRONTIER-RESEARCH.md) · [`../llms.txt`](../llms.txt) (ultra-compact machine manifest).
 
 ---
@@ -344,9 +346,9 @@ All fields are validated by [`../fractalpus.config.schema.json`](../fractalpus.c
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `l0` | `string` | `"gemini-4-neon-high"` | Executive coordinator model (**Central Mantle**) |
-| `l1` | `string` | `"gemini-helium-high"` | Domain lead / shift lead model (**Primary Arms**) |
-| `l2` | `string` | `"gemini-helium-medium"` | Coordination & execution lead model (**Sub-Branches**) |
-| `l3` | `string` | `"gemini-helium-medium"` | Mode A scoped `L3` execution & verification lead model |
+| `l1` | `string` | `"gemini-4-neon-medium"` | Domain lead / shift lead model (**Primary Arms**; or `gemini-4-neon-high`) |
+| `l2` | `string` | `"gemini-helium-medium"` | Coordination & execution lead model (**Sub-Branches**; geared `high -> low`) |
+| `l3` | `string` | `"gemini-helium-low"` | Mode A scoped `L3` execution & verification lead model (geared `high -> low`) |
 | `l3_subagent` | `string` | `"gemini-helium-low"` | Default atomic subagent model spawned by `L3` (`L4` leaf) |
 | `worker` | `string` | `"gemini-helium-low"` | Default leaf `/swarm` worker model (`L4` leaf) |
 | `subagent` | `string` | `"gemini-helium-low"` | Default leaf subagent model (`L4` leaf) |
@@ -521,10 +523,10 @@ fractalpus preset budget-fast --repo /path/to/your-repo
 fractalpus models set \
   --l0 gemini-4-neon-high \
   --l1 gemini-4-neon-medium \
-  --l2 gemini-helium-high \
-  --l3 gemini-helium-medium \
-  --l3-subagent gemini-helium-medium \
-  --worker gemini-helium-medium \
+  --l2 gemini-helium-medium \
+  --l3 gemini-helium-low \
+  --l3-subagent gemini-helium-low \
+  --worker gemini-helium-low \
   --ban legacy-model
 
 # Show final merged effective configuration

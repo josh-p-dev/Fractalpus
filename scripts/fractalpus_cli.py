@@ -3824,6 +3824,8 @@ def cmd_preset(args: argparse.Namespace) -> int:
     preset_data = _read_json(preset_path)
     base = _read_json(target) if target.is_file() else _load_base_config(plugin_root)
     merged = _deep_merge(base, preset_data)
+    preset_label = preset_path.stem
+    merged["preset"] = preset_label[len("preset-") :] if preset_label.startswith("preset-") else preset_label
     ban_check_cfg = _build_ban_check_config(
         plugin_root,
         merged,
@@ -4815,7 +4817,7 @@ def _collect_capabilities(repo_dir: Path, plugin_root: Path) -> dict[str, Any]:
 
     subsystem_specs = {
         "org_bus": ("org_bus.py",),
-        "pcp": ("pcp_render.py", "pcp.py"),
+        "pcp": ("pcp_engine.py", "pcp_render.py", "pcp.py"),
         "gh_board": ("gh_board.py",),
         "roadmap_sync": ("roadmap_sync.py",),
         "smartscripts": ("smart_scripts.py", "smartscripts.py"),

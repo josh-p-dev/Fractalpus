@@ -46,6 +46,7 @@ class TestCiWorkflowRunTests(unittest.TestCase):
         cmd = run_match.group(1)
 
         self.assertNotIn("--dry-run", cmd)
+        self.assertNotIn("--run-tests", cmd)
 
         branch_match = re.match(
             r"if git rev-parse --verify --quiet origin/main >/dev/null;\s*then\s+(.+?);\s*else\s+(.+?);\s*fi$",
@@ -58,8 +59,10 @@ class TestCiWorkflowRunTests(unittest.TestCase):
 
         for branch in (with_origin, fallback):
             self.assertIn("fractalpus ci-local --changed --elegance", branch)
-            self.assertIn("--run-tests", branch)
+            self.assertNotIn("--run-tests", branch)
             self.assertIn("--github-summary", branch)
+            self.assertIn("--json", branch)
+            self.assertIn("--output-json", branch)
             self.assertNotIn("--dry-run", branch)
 
         self.assertIn("--baseline origin/main", with_origin)

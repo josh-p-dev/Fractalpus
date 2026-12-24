@@ -56,7 +56,7 @@ class TestCiWorkflowJsonReceipt(unittest.TestCase):
 
         for branch in (with_origin, fallback):
             self.assertIn("fractalpus ci-local --changed --elegance", branch)
-            self.assertIn("--run-tests", branch)
+            self.assertNotIn("--run-tests", branch)
             self.assertIn("--github-summary", branch)
             self.assertIn("--json", branch)
             self.assertNotIn("--dry-run", branch)

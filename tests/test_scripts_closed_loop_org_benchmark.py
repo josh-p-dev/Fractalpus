@@ -187,6 +187,8 @@ def test_run_comparison_v2_11_0_vs_head(tmp_path: Path) -> None:
     else:
         repo_dir = tmp_path / "shallow_repo"
         shutil.copytree(REPO_ROOT / "fractalpus", repo_dir / "fractalpus")
+        if (REPO_ROOT / "benchmarks").is_dir():
+            shutil.copytree(REPO_ROOT / "benchmarks", repo_dir / "benchmarks")
         subprocess.run(["git", "init", str(repo_dir)], capture_output=True, text=True, check=True)
         subprocess.run(
             ["git", "-C", str(repo_dir), "config", "user.email", "ci@example.com"],

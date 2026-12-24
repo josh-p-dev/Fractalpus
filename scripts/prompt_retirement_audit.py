@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import datetime as _dt
 import io
 import json
 import re
@@ -117,6 +118,7 @@ _PATH_RE = re.compile(
 )
 _IDENT_RE = re.compile(r"\b(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|[a-z]+(?:[A-Z][a-z0-9]+)+)\b")
 _WORD_RE = re.compile(r"[a-z0-9][a-z0-9_.-]*")
+_EXPIRY_RE = re.compile(r"\bExpiry:\s*(\d{4}-\d{2}-\d{2})", re.IGNORECASE)
 
 
 def _posix_rel(path: Path, root: Path) -> str:
@@ -496,6 +498,74 @@ def audit_repo(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def find_expired_rules(
+    repo_root: Path,
+    today_utc: _dt.date | None = None,
+) -> list[dict[str, Any]]:
+    """Scan prompt files in ``repo_root`` for expired ``Expiry: YYYY-MM-DD`` rules."""
+    root = Path(repo_root).resolve()
+    ref_date = today_utc or _dt.datetime.now(_dt.timezone.utc).date()
+    expired: list[dict[str, Any]] = []
+
+    for prompt_path in _discover_prompt_files(root):
+        lines = _safe_read_lines(prompt_path)
+        if lines is None:
+            continue
+        rel_path = _posix_rel(prompt_path, root)
+        in_fence = False
+        for line_no, raw_line in enumerate(lines, start=1):
+            if _FENCE_RE.match(raw_line):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            match = _EXPIRY_RE.search(raw_line)
+            if not match:
+                continue
+            expiry_str = match.group(1)
+            try:
+                expiry_date = _dt.date.fromisoformat(expiry_str)
+            except ValueError:
+                continue
+            if expiry_date < ref_date:
+                expired.append(
+                    {
+                        "prompt_file": rel_path,
+                        "line_number": line_no,
+                        "expiry_date": expiry_str,
+                        "rule_text": " ".join(raw_line.strip().split()),
+                    }
+                )
+
+    expired.sort(key=lambda r: (r["prompt_file"], r["line_number"], r["expiry_date"]))
+    return expired
+
+
+def emit_retire_patches(
+    expired_rules: list[dict[str, Any]],
+    patch_dir: Path,
+) -> list[str]:
+    """Write non-mutating unified-diff patch proposals for each expired rule."""
+    patch_dir.mkdir(parents=True, exist_ok=True)
+    emitted: list[str] = []
+
+    for rule in expired_rules:
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", rule["prompt_file"]).strip("_")
+        patch_path = patch_dir / f"retire_{safe_name}_L{rule['line_number']}.patch"
+        diff_lines = [
+            f"--- a/{rule['prompt_file']}",
+            f"+++ b/{rule['prompt_file']}",
+            f"@@ -{rule['line_number']},1 +{rule['line_number']},0 @@",
+            f"-{rule['rule_text']}",
+            f"# Proposed retirement: expired on {rule['expiry_date']} (read-only proposal)",
+            "",
+        ]
+        patch_path.write_text("\n".join(diff_lines), encoding="utf-8")
+        emitted.append(str(patch_path))
+
+    return emitted
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     """Render an audit report dict as a deterministic Markdown summary."""
     summary = report["summary"]
@@ -565,6 +635,21 @@ def main(argv: list[str] | None = None) -> int:
         help="Output format (default: both).",
     )
     parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Alias for --format json.",
+    )
+    parser.add_argument(
+        "--ops-dir",
+        default="",
+        help="Operations directory for emitted retirement patches (default: <repo-root>/.ops).",
+    )
+    parser.add_argument(
+        "--emit-patches",
+        action="store_true",
+        help="Emit read-only retirement patch proposals for expired Expiry: rules.",
+    )
+    parser.add_argument(
         "--output",
         default=None,
         help="Optional output file path. Writes to stdout when omitted.",
@@ -572,6 +657,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     repo_root = Path(args.repo_root)
+    fmt = "json" if args.json else args.format
     if args.output:
         out_path = Path(args.output)
         resolved_out = out_path.resolve()
@@ -584,7 +670,26 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     report = audit_repo(repo_root)
-    rendered = _render_output(report, args.format)
+    exit_code = 0
+
+    if args.emit_patches:
+        expired_rules = find_expired_rules(repo_root)
+        base_ops = Path(args.ops_dir) if args.ops_dir else (repo_root / ".ops")
+        patch_dir = base_ops / "rsi" / "retire_patches"
+        ok = True
+        patches_emitted: list[str] = []
+        try:
+            patches_emitted = emit_retire_patches(expired_rules, patch_dir)
+        except OSError as exc:
+            print(f"Failed to emit retirement patches: {exc}", file=sys.stderr)
+            ok = False
+            exit_code = 1
+        report["ok"] = ok
+        report["expired_count"] = len(expired_rules)
+        report["expired_rules"] = expired_rules
+        report["patches_emitted"] = patches_emitted
+
+    rendered = _render_output(report, fmt)
 
     if args.output:
         out_path = Path(args.output)
@@ -593,7 +698,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(rendered, end="")
 
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

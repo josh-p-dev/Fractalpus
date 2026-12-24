@@ -386,7 +386,7 @@ class TestDraftActions:
         def _forbid_run(*args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError("subprocess.run must not be called in dry-run mode")
 
-        monkeypatch.setattr("scripts.astra_scar_harvester.subprocess.run", _forbid_run)
+        monkeypatch.setattr("scripts.scar_harvester.subprocess.run", _forbid_run)
 
         rc = main(
             [
@@ -459,7 +459,7 @@ class TestDraftActions:
             return SimpleNamespace(returncode=0, stdout="{}", stderr="")
 
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr("scripts.astra_scar_harvester.subprocess.run", _fake_run)
+        monkeypatch.setattr("scripts.scar_harvester.subprocess.run", _fake_run)
 
         rc = main(
             [
@@ -488,7 +488,7 @@ class TestDraftActions:
         def _boom(*args, **kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError("subprocess.run must never be invoked for --a")
 
-        monkeypatch.setattr("scripts.astra_scar_harvester.subprocess.run", _boom)
+        monkeypatch.setattr("scripts.scar_harvester.subprocess.run", _boom)
         with pytest.raises(SystemExit) as exc_info:
             main(
                 [
@@ -571,7 +571,7 @@ class TestDraftActions:
             return SimpleNamespace(returncode=1, stdout="", stderr="boom")
 
         monkeypatch.chdir(tmp_path)
-        monkeypatch.setattr("scripts.astra_scar_harvester.subprocess.run", _fake_run)
+        monkeypatch.setattr("scripts.scar_harvester.subprocess.run", _fake_run)
 
         rc = main(
             [

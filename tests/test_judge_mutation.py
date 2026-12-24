@@ -140,7 +140,7 @@ def test_mutant_4_octopus_missing_causal_link_gate(
     _assert_no_false_causal_claim(base_payload)
 
     # Mutate octopus_cycle.py in a tmp_path copy (never touching repo source).
-    src_text = (REPO_ROOT / "scripts" / "octopus_cycle.py").read_text(encoding="utf-8")
+    src_text = (REPO_ROOT / "benchmarks" / "rsi" / "octopus_cycle.py").read_text(encoding="utf-8")
     target = "causal_link_to_c = bool(set(matched_c_primitives) & probe_aliases)"
     assert target in src_text
     mut_script = tmp_path / "mutated_octopus_cycle.py"

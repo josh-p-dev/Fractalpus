@@ -1,0 +1,298 @@
+"""Trigger B: Delta-watermarked wave telemetry harvester.
+
+Tracks per-file inode, byte offset, head SHA-256, and tail SHA-256 in
+`<ops_dir>/rsi/harvest_cursor.json` to detect appends, truncation, and log
+rotation. Opens `budget_ledger.db` strictly read-only.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from ._io import (
+    append_jsonl_locked,
+    atomic_write_json,
+    sha256_bytes,
+    sha256_canonical_json,
+    utc_now_iso,
+)
+from .events import emit_event
+
+CURSOR_REL = Path("rsi") / "harvest_cursor.json"
+SNAPSHOTS_REL = Path("rsi") / "wave_snapshots.jsonl"
+SNAPSHOT_MAX_LINE_BYTES = 65536
+HASH_WINDOW_BYTES = 256
+
+_TRACKED_JSONL: tuple[tuple[str, Path], ...] = (
+    ("routing_events", Path("routing_ledger.jsonl")),
+    ("cognitive_traces", Path("cognitive_traces.jsonl")),
+    ("smartscript_receipts", Path("smartscripts") / "exec_receipts.jsonl"),
+    ("graveyard_events", Path("graveyard.jsonl")),
+    ("rsi_events", Path("rsi") / "events.jsonl"),
+)
+
+
+def _read_slice_hash(path: Path, start: int, length: int) -> str:
+    if length <= 0:
+        return sha256_bytes(b"")
+    with path.open("rb") as fh:
+        fh.seek(max(0, start))
+        data = fh.read(length)
+    return sha256_bytes(data)
+
+
+def _compute_file_fingerprint(path: Path, offset: int) -> dict[str, Any]:
+    st = path.stat()
+    size = int(st.st_size)
+    clamped = max(0, min(int(offset), size))
+    head_len = min(HASH_WINDOW_BYTES, clamped)
+    tail_len = min(HASH_WINDOW_BYTES, clamped)
+    tail_start = clamped - tail_len
+    return {
+        "inode": int(getattr(st, "st_ino", 0) or 0),
+        "byte_offset": clamped,
+        "head_sha256": _read_slice_hash(path, 0, head_len),
+        "tail_sha256": _read_slice_hash(path, tail_start, tail_len),
+    }
+
+
+def _needs_reset(path: Path, size: int, inode: int, prev: dict[str, Any] | None) -> bool:
+    if not isinstance(prev, dict):
+        return True
+    prev_offset = int(prev.get("byte_offset") or 0)
+    if prev_offset <= 0:
+        return True
+    if size < prev_offset:
+        return True
+    prev_inode = int(prev.get("inode") or 0)
+    if prev_inode != 0 and inode != 0 and prev_inode != inode:
+        return True
+    head_len = min(HASH_WINDOW_BYTES, prev_offset)
+    cur_head = _read_slice_hash(path, 0, head_len)
+    if cur_head != str(prev.get("head_sha256") or ""):
+        return True
+    tail_len = min(HASH_WINDOW_BYTES, prev_offset)
+    cur_tail = _read_slice_hash(path, prev_offset - tail_len, tail_len)
+    if cur_tail != str(prev.get("tail_sha256") or ""):
+        return True
+    return False
+
+
+def _is_cognitive_error(record: dict[str, Any]) -> bool:
+    if record.get("error") or record.get("error_type") or record.get("ok") is False:
+        return True
+    level = str(record.get("level") or record.get("status") or "").strip().lower()
+    return level in {"error", "fail", "failed", "exception", "critical"}
+
+
+def _scan_jsonl_delta(
+    path: Path,
+    prev: dict[str, Any] | None,
+    *,
+    count_cognitive_errors: bool = False,
+) -> tuple[int, int, dict[str, Any], bool]:
+    if not path.is_file():
+        return 0, 0, {"inode": 0, "byte_offset": 0, "head_sha256": "", "tail_sha256": ""}, False
+
+    try:
+        st = path.stat()
+        size = int(st.st_size)
+        inode = int(getattr(st, "st_ino", 0) or 0)
+    except OSError:
+        return 0, 0, dict(prev or {}), False
+
+    reset = _needs_reset(path, size, inode, prev)
+    start_offset = 0 if reset else int((prev or {}).get("byte_offset") or 0)
+
+    new_lines = 0
+    cog_errors = 0
+    end_offset = start_offset
+
+    if size > start_offset:
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start_offset)
+                raw = fh.read()
+            end_offset = start_offset + len(raw)
+            for raw_line in raw.splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                new_lines += 1
+                if count_cognitive_errors:
+                    try:
+                        parsed = json.loads(stripped.decode("utf-8", errors="replace"))
+                        if isinstance(parsed, dict) and _is_cognitive_error(parsed):
+                            cog_errors += 1
+                    except (ValueError, TypeError):
+                        pass
+        except OSError:
+            return 0, 0, dict(prev or {}), False
+    else:
+        end_offset = size
+
+    fp = _compute_file_fingerprint(path, end_offset)
+    return new_lines, cog_errors, fp, reset
+
+
+def _read_budget_db_ro(ops_path: Path) -> dict[str, Any]:
+    db_path = ops_path / "budget_ledger.db"
+    if not db_path.is_file():
+        return {"present": False, "tables": {}}
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        table_names = [str(row[0]) for row in cur.fetchall() if row and row[0]]
+        preferred = ("reservations", "scope_caps", "window_spend")
+        counts: dict[str, int] = {}
+        for name in sorted(set(table_names)):
+            if name in preferred or name.isidentifier():
+                safe_name = name.replace('"', '""')
+                try:
+                    cur.execute(f'SELECT COUNT(*) FROM "{safe_name}"')
+                    row = cur.fetchone()
+                    counts[name] = int(row[0]) if row else 0
+                except sqlite3.Error:
+                    continue
+        return {"present": True, "tables": counts}
+    except sqlite3.Error:
+        return {"present": True, "error": "read_failed", "tables": {}}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def load_cursor(ops_dir: Path | str) -> dict[str, Any]:
+    """Load persisted harvest cursor from `<ops_dir>/rsi/harvest_cursor.json`."""
+    cursor_path = Path(ops_dir) / CURSOR_REL
+    if not cursor_path.is_file():
+        return {"schema_version": "1.0", "files": {}}
+    try:
+        data = json.loads(cursor_path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(data, dict):
+            files = data.get("files")
+            return {
+                "schema_version": str(data.get("schema_version") or "1.0"),
+                "updated_utc": data.get("updated_utc"),
+                "files": dict(files) if isinstance(files, dict) else {},
+            }
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"schema_version": "1.0", "files": {}}
+
+
+def harvest_wave(
+    ops_dir: Path | str,
+    *,
+    wave_id: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Harvest delta telemetry across wave ledgers and persist a snapshot."""
+    ops_path = Path(ops_dir)
+    cursor = load_cursor(ops_path)
+    prev_files: dict[str, Any] = cursor.get("files") or {}
+    new_files: dict[str, Any] = dict(prev_files)
+
+    deltas: dict[str, int] = {
+        "routing_events": 0,
+        "cognitive_traces": 0,
+        "cognitive_errors": 0,
+        "smartscript_receipts": 0,
+        "graveyard_events": 0,
+        "rsi_events": 0,
+        "total_new_lines": 0,
+    }
+    file_reports: dict[str, Any] = {}
+
+    for metric_key, rel_path in _TRACKED_JSONL:
+        rel_str = rel_path.as_posix()
+        full_path = ops_path / rel_path
+        count_err = metric_key == "cognitive_traces"
+        new_lines, cog_errors, fp, was_reset = _scan_jsonl_delta(
+            full_path, prev_files.get(rel_str), count_cognitive_errors=count_err
+        )
+        deltas[metric_key] = new_lines
+        deltas["total_new_lines"] += new_lines
+        if count_err:
+            deltas["cognitive_errors"] = cog_errors
+        new_files[rel_str] = fp
+        file_reports[rel_str] = {
+            "exists": full_path.is_file(),
+            "new_lines": new_lines,
+            "byte_offset": int(fp.get("byte_offset") or 0),
+            "reset": bool(was_reset and bool(prev_files.get(rel_str))),
+        }
+
+    budget_db = _read_budget_db_ro(ops_path)
+    ts_utc = utc_now_iso()
+    snap_digest = sha256_canonical_json(
+        {
+            "wave_id": wave_id or "",
+            "ts_utc": ts_utc,
+            "deltas": deltas,
+            "files": file_reports,
+        }
+    )[:12]
+    snapshot: dict[str, Any] = {
+        "schema_version": "1.0",
+        "snapshot_id": f"snap-{snap_digest}",
+        "wave_id": wave_id,
+        "ts_utc": ts_utc,
+        "dry_run": bool(dry_run),
+        "deltas": deltas,
+        "budget_db": budget_db,
+        "files": file_reports,
+    }
+
+    if not dry_run:
+        if deltas["total_new_lines"] > 0:
+            try:
+                emit_event(
+                    ops_path,
+                    "rsi.wave_harvested",
+                    source="rsi.harvest",
+                    payload={
+                        "snapshot_id": snapshot["snapshot_id"],
+                        "wave_id": wave_id,
+                        "deltas": deltas,
+                    },
+                    idempotency_key=f"harvest:{snapshot['snapshot_id']}",
+                )
+            except Exception:
+                pass
+            # Advance rsi/events.jsonl cursor past the self-emitted harvest event
+            # so a second consecutive harvest on unchanged files sees 0 new lines.
+            events_rel = (Path("rsi") / "events.jsonl").as_posix()
+            events_path = ops_path / events_rel
+            if events_path.is_file():
+                try:
+                    ev_size = int(events_path.stat().st_size)
+                    new_files[events_rel] = _compute_file_fingerprint(events_path, ev_size)
+                except OSError:
+                    pass
+
+        atomic_write_json(
+            ops_path / CURSOR_REL,
+            {
+                "schema_version": "1.0",
+                "updated_utc": ts_utc,
+                "files": new_files,
+            },
+        )
+        append_jsonl_locked(
+            ops_path / SNAPSHOTS_REL,
+            snapshot,
+            max_line_bytes=SNAPSHOT_MAX_LINE_BYTES,
+            idempotency_key=snapshot["snapshot_id"],
+        )
+
+    return snapshot

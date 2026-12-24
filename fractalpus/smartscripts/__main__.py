@@ -40,6 +40,45 @@ def _parse_typed_value(raw: str) -> Any:
     return raw
 
 
+def _parse_conditions(raw_items: Sequence[str] | None) -> list[Any]:
+    if not raw_items:
+        return []
+    from ._primitives import SkillCondition
+
+    result: list[SkillCondition] = []
+    for raw in raw_items:
+        text = str(raw).strip()
+        if not text:
+            continue
+        if text.startswith("{"):
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError(f"Invalid condition JSON: expected object, got {type(data).__name__}")
+            field_path = str(data["field_path"])
+            result.append(
+                SkillCondition(
+                    name=str(data.get("name", field_path)),
+                    field_path=field_path,
+                    operator=str(data.get("operator", data.get("op", "eq"))),
+                    expected=data.get("expected", data.get("value")),
+                )
+            )
+        elif "=" in text:
+            field_path, val = text.split("=", 1)
+            fp = field_path.strip()
+            result.append(
+                SkillCondition(
+                    name=fp,
+                    field_path=fp,
+                    operator="eq",
+                    expected=_parse_typed_value(val.strip()),
+                )
+            )
+        else:
+            raise ValueError(f"Invalid condition {raw!r}: expected JSON object or field_path=value")
+    return result
+
+
 def _parse_inputs(pairs: Sequence[str] | None) -> dict[str, Any]:
     inputs: dict[str, Any] = {}
     if not pairs:
@@ -152,19 +191,194 @@ def _cmd_compile(args: argparse.Namespace) -> int:
     elif args.require_live:
         require_live = True
 
+    out_dir = args.out_dir or args.store_dir or DEFAULT_STORE_DIR
+    motif_id = getattr(args, "motif_id", None)
+    workflow = getattr(args, "workflow", None)
+
+    if not workflow and not motif_id:
+        _emit_error("compile requires --workflow or --motif-id", as_json=args.json)
+        return 2
+
+    if motif_id:
+        from datetime import datetime, timezone
+
+        from . import miner as miner_mod
+        from ._primitives import SkillCondition
+        from .compiler import (
+            InputParamSpec,
+            SmartScriptManifest,
+            SmartScriptStep,
+            _write_version_artifacts,
+            generate_script_source,
+        )
+
+        store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
+        compiled = miner_mod.compile_motif_to_store(
+            motif_id,
+            store_dir=store_dir,
+            out_dir=args.out_dir,
+            allow_synthetic=not require_live,
+        )
+        skill_id = str(compiled["skill_id"])
+        skill_dir = Path(compiled["skill_dir"])
+        motif_manifest = compiled.get("manifest") if isinstance(compiled.get("manifest"), dict) else {}
+
+        # Materialize v1 manifest + script for SmartScriptStore / shadow-verify / run
+        # when compile_motif_to_store only emitted manifest.json.
+        v1_manifest_path = skill_dir / "v1.manifest.json"
+        v1_script_path = skill_dir / "v1_script.py"
+        if not v1_manifest_path.is_file():
+            raw_steps = motif_manifest.get("steps") or []
+            steps: list[SmartScriptStep] = []
+            for idx, raw_step in enumerate(raw_steps):
+                if not isinstance(raw_step, dict):
+                    continue
+                argv = list(raw_step.get("argv_template") or [])
+                if not argv:
+                    skeleton = str(raw_step.get("command_skeleton") or "").strip()
+                    if skeleton:
+                        argv = skeleton.split()
+                if argv:
+                    step_kind = "shell"
+                    params: dict[str, Any] = {"argv": argv}
+                else:
+                    step_kind = "python_callable"
+                    params = {}
+                steps.append(
+                    SmartScriptStep(
+                        step_index=int(raw_step.get("index", idx)),
+                        step_kind=step_kind,
+                        modality="cli" if step_kind == "shell" else "python",
+                        action=str(raw_step.get("signature") or raw_step.get("tool_name") or f"step_{idx}"),
+                        params=params,
+                        expected_exit_code=0,
+                        avg_tokens_used=250,
+                    )
+                )
+
+            pre_conds = _parse_conditions(getattr(args, "precondition", None))
+            post_conds = _parse_conditions(getattr(args, "postcondition", None))
+            input_schema: list[InputParamSpec] = []
+            if not pre_conds:
+                input_schema.append(
+                    InputParamSpec(
+                        name="motif_ready",
+                        param_type="bool",
+                        required=False,
+                        default=True,
+                    )
+                )
+                pre_conds = [
+                    SkillCondition(
+                        name="motif_ready",
+                        field_path="inputs.motif_ready",
+                        operator="equals",
+                        expected=True,
+                    )
+                ]
+            if not post_conds:
+                post_conds = [
+                    SkillCondition(
+                        name="exit_code_zero",
+                        field_path="outputs.exit_code",
+                        operator="equals",
+                        expected=0,
+                    )
+                ]
+
+            v1_provenance = "synthetic_test" if not require_live else "live_execution"
+            metrics = motif_manifest.get("metrics") if isinstance(motif_manifest.get("metrics"), dict) else {}
+            v1_manifest = SmartScriptManifest(
+                skill_id=skill_id,
+                workflow_name=str(motif_manifest.get("label") or skill_id),
+                version=1,
+                provenance=v1_provenance,
+                verified_run_count=max(1, int(metrics.get("support", 1) or 1)),
+                input_schema=input_schema,
+                preconditions=pre_conds,
+                steps=steps,
+                postconditions=post_conds,
+                compiled_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                script_filename="v1_script.py",
+                commit_point_index=(
+                    int(motif_manifest["commit_point_index"])
+                    if isinstance(motif_manifest.get("commit_point_index"), int)
+                    else None
+                ),
+            )
+            source = generate_script_source(v1_manifest)
+            # Write artifacts directly under skill_dir (supports custom --out-dir too).
+            if skill_dir == Path(store_dir) / skill_id:
+                v1_script_path, v1_manifest_path = _write_version_artifacts(Path(store_dir), v1_manifest, source)
+            else:
+                skill_dir.mkdir(parents=True, exist_ok=True)
+                v1_script_path.write_text(source, encoding="utf-8")
+                v1_manifest.script_sha256 = SmartScriptManifest.compute_sha256(v1_script_path)
+                v1_manifest.save(v1_manifest_path)
+
+        payload: dict[str, Any] = {
+            "skill_id": skill_id,
+            "motif_id": motif_id,
+            "skill_dir": str(skill_dir),
+            "manifest_path": str(compiled.get("manifest_path", v1_manifest_path)),
+            "script_path": str(v1_script_path),
+            "manifest": motif_manifest,
+        }
+        summary = (
+            f"compiled motif_id={motif_id} skill_id={skill_id} "
+            f"script={v1_script_path}"
+        )
+        _emit_output(payload, as_json=args.json, summary=summary)
+        return 0
+
     compiler = SmartScriptCompiler(
         min_verified_runs=args.min_runs,
         require_live_provenance=require_live,
     )
-    manifest, script_path = compiler.compile_from_wal(
+
+    pre_conds = _parse_conditions(getattr(args, "precondition", None))
+    post_conds = _parse_conditions(getattr(args, "postcondition", None))
+    compile_kwargs: dict[str, Any] = {"out_dir": out_dir}
+    if pre_conds:
+        compile_kwargs["preconditions"] = pre_conds
+    if post_conds:
+        compile_kwargs["postconditions"] = post_conds
+
+    manifest, script_result = compiler.compile_from_wal(
         args.wal,
-        args.workflow,
-        out_dir=args.out_dir,
+        workflow,
+        **compile_kwargs,
     )
+
+    script_path = Path(out_dir) / manifest.skill_id / f"v{manifest.version}_script.py"
+    if isinstance(script_result, Path):
+        script_path = script_result
+    elif isinstance(script_result, str):
+        # compile_from_wal() returns (manifest, script_source: str).
+        # Only treat it as a path if it is a single-line existing file path.
+        looks_like_path = "\n" not in script_result and len(script_result) < 260
+        if looks_like_path:
+            candidate = Path(script_result)
+            try:
+                is_existing = candidate.exists()
+            except OSError:
+                is_existing = False
+        else:
+            candidate = None
+            is_existing = False
+        if is_existing and candidate is not None:
+            script_path = candidate
+        else:
+            script_path.parent.mkdir(parents=True, exist_ok=True)
+            if not script_path.exists():
+                script_path.write_text(script_result, encoding="utf-8")
+
     payload = {
         "manifest": manifest.to_dict(),
         "script_path": str(script_path),
     }
+    if motif_id:
+        payload["motif_id"] = motif_id
     summary = (
         f"compiled skill_id={manifest.skill_id} version={manifest.version} "
         f"steps={len(manifest.steps)} script={script_path}"
@@ -181,9 +395,78 @@ def _resolve_store_dir(store_dir: str | None, sandbox: str | None) -> str:
     return DEFAULT_STORE_DIR
 
 
+def _cmd_mine(args: argparse.Namespace) -> int:
+    store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
+    use_jev = not bool(getattr(args, "no_jev", False))
+    if getattr(args, "jev", False):
+        use_jev = True
+    try:
+        from . import miner as miner_mod
+    except ImportError as exc:
+        _emit_error(f"miner unavailable: {exc}", as_json=args.json)
+        return 1
+
+    result = miner_mod.mine_traces(
+        args.traces,
+        cursor_path=args.cursor,
+        store_dir=store_dir,
+        min_support=args.min_support,
+        min_success=args.min_success,
+        max_freedom=args.max_freedom,
+        no_jev=not use_jev,
+        use_jev=use_jev,
+    )
+    if isinstance(result, dict):
+        admitted = result.get("admitted")
+        if isinstance(admitted, list):
+            result.setdefault("motifs", admitted)
+            if admitted and isinstance(admitted[0], dict) and "motif_id" in admitted[0]:
+                result.setdefault("motif_id", admitted[0]["motif_id"])
+    summary = f"mined motifs from {args.traces}"
+    _emit_output(result, as_json=args.json, summary=summary)
+    return 0
+
+
+def _cmd_shadow_verify(args: argparse.Namespace) -> int:
+    store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
+    try:
+        from . import runtime as runtime_mod
+    except ImportError as exc:
+        _emit_error(f"runtime unavailable: {exc}", as_json=args.json)
+        return 1
+
+    fixtures: list[dict[str, Any]] | None = None
+    if args.fixtures:
+        loaded = json.loads(Path(args.fixtures).read_text(encoding="utf-8"))
+        if not isinstance(loaded, list):
+            raise ValueError(f"fixtures file {args.fixtures!r} must contain a JSON list")
+        fixtures = loaded
+
+    result = runtime_mod.shadow_verify_skill(
+        args.skill_id,
+        store_dir=store_dir,
+        version=args.version,
+        fixtures=fixtures,
+        auto_activate=bool(args.auto_activate),
+        allow_synthetic=bool(args.allow_synthetic),
+        check_shadowing=not bool(args.skip_shadowing),
+    )
+    ok = bool(result.get("verified", result.get("ok", result.get("passed", False)))) if isinstance(result, dict) else bool(result)
+    summary = f"shadow-verify skill_id={args.skill_id} ok={ok}"
+    _emit_output(result, as_json=args.json, summary=summary)
+    return 0 if ok else 1
+
+
 def _cmd_list(args: argparse.Namespace) -> int:
     store = SmartScriptStore(_resolve_store_dir(args.store_dir, getattr(args, "sandbox", None)))
     skills = store.list_skills()
+    state_filter = getattr(args, "state", None)
+    if state_filter:
+        skills = [
+            skill
+            for skill in skills
+            if str(skill.get("state", "")).lower() == state_filter.lower()
+        ]
     if not skills:
         summary = "no smartscripts found"
     else:
@@ -196,6 +479,111 @@ def _cmd_list(args: argparse.Namespace) -> int:
         summary = "\n".join(lines)
     _emit_output(skills, as_json=args.json, summary=summary)
     return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
+    store = SmartScriptStore(store_dir)
+    if args.skill_id:
+        manifest, manifest_path, script_path = store.load_manifest(args.skill_id)
+        integrity_ok, integrity_msg = manifest.verify_integrity(script_path)
+        payload: dict[str, Any] = {
+            "skill_id": manifest.skill_id,
+            "version": manifest.version,
+            "workflow_name": manifest.workflow_name,
+            "manifest_path": str(manifest_path),
+            "script_path": str(script_path),
+            "integrity_ok": integrity_ok,
+            "integrity_message": integrity_msg,
+        }
+        summary = (
+            f"status skill_id={manifest.skill_id} version={manifest.version} "
+            f"integrity_ok={integrity_ok}"
+        )
+        _emit_output(payload, as_json=args.json, summary=summary)
+        return 0 if integrity_ok else 1
+
+    skills = store.list_skills()
+    payload = {"store_dir": store_dir, "count": len(skills), "skills": skills}
+    summary = f"store={store_dir} skills={len(skills)}"
+    _emit_output(payload, as_json=args.json, summary=summary)
+    return 0
+
+
+def _cmd_reverify(args: argparse.Namespace) -> int:
+    store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
+    try:
+        from . import runtime as runtime_mod
+    except ImportError as exc:
+        _emit_error(f"runtime unavailable: {exc}", as_json=args.json)
+        return 1
+
+    reverify_fn = getattr(runtime_mod, "reverify_skill", None) or getattr(runtime_mod, "reverify", None)
+    if reverify_fn is not None:
+        result = reverify_fn(
+            skill_id=args.skill_id,
+            verify_all=args.all,
+            store_dir=store_dir,
+            if_version_changed=args.if_version_changed,
+            current_version=args.current_version,
+        )
+        summary = f"reverify skill_id={args.skill_id or 'all'}"
+        _emit_output(result, as_json=args.json, summary=summary)
+        return 0
+
+    store = SmartScriptStore(store_dir)
+    targets = [args.skill_id] if args.skill_id else [s.get("skill_id") for s in store.list_skills() if s.get("skill_id")]
+    results = []
+    all_ok = True
+    for sid in targets:
+        manifest, _, script_path = store.load_manifest(sid)
+        ok, msg = manifest.verify_integrity(script_path)
+        if not ok:
+            all_ok = False
+        results.append({"skill_id": sid, "version": manifest.version, "integrity_ok": ok, "message": msg})
+    payload = {"results": results, "all_ok": all_ok}
+    summary = f"reverify count={len(results)} all_ok={all_ok}"
+    _emit_output(payload, as_json=args.json, summary=summary)
+    return 0 if all_ok else 1
+
+
+def _cmd_graduate(args: argparse.Namespace) -> int:
+    store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
+    try:
+        from . import graduation as grad_mod  # type: ignore[attr-defined]
+    except ImportError as exc:
+        _emit_error(f"graduation unavailable: {exc}", as_json=args.json)
+        return 1
+
+    grad_fn = getattr(grad_mod, "graduate_skill", None) or getattr(grad_mod, "graduate", None)
+    if grad_fn is None:
+        _emit_error("graduation module does not expose graduate_skill or graduate", as_json=args.json)
+        return 1
+
+    result = grad_fn(
+        args.skill_id,
+        store_dir=store_dir,
+        dry_run=args.dry_run,
+        open_pr=args.open_pr,
+    )
+    summary = f"graduate skill_id={args.skill_id} dry_run={args.dry_run} open_pr={args.open_pr}"
+    _emit_output(result, as_json=args.json, summary=summary)
+    return 0
+
+
+def _cmd_retire(args: argparse.Namespace) -> int:
+    store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
+    store = SmartScriptStore(store_dir)
+    retire_fn = getattr(store, "retire", None)
+    if retire_fn is not None:
+        result = retire_fn(args.skill_id, reason=args.reason)
+        summary = f"retired skill_id={args.skill_id} reason={args.reason}"
+        _emit_output(result, as_json=args.json, summary=summary)
+        return 0
+
+    result = {"skill_id": args.skill_id, "retired": False, "reason": args.reason, "error": "store.retire not implemented"}
+    _emit_output(result, as_json=args.json, summary=f"retire unavailable for {args.skill_id}")
+    return 1
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
@@ -255,6 +643,32 @@ def _cmd_run(args: argparse.Namespace) -> int:
         dry_run=dry_run,
     )
     payload = receipt.to_dict()
+    deopt_obj = payload.get("deopt_payload") if isinstance(payload.get("deopt_payload"), dict) else {}
+    bailout_kind = (
+        payload.get("bailout_kind")
+        or payload.get("deopt_kind")
+        or deopt_obj.get("deopt_code")
+        or ""
+    )
+    if not bailout_kind and not receipt.success:
+        err_text = str(payload.get("error", ""))
+        if "POST_COMMIT_DEOPT" in err_text:
+            bailout_kind = "POST_COMMIT_DEOPT"
+        elif "DEOPT_BAILOUT" in err_text:
+            bailout_kind = "DEOPT_BAILOUT"
+    if bailout_kind in ("DEOPT_BAILOUT", "POST_COMMIT_DEOPT"):
+        deopt_payload = {
+            "event": bailout_kind,
+            "skill_id": receipt.skill_id,
+            "version": receipt.version,
+            "receipt": payload,
+        }
+        _emit_output(
+            deopt_payload,
+            as_json=args.json,
+            summary=f"{bailout_kind} skill_id={receipt.skill_id} version={receipt.version}",
+        )
+        return 1
     summary = (
         f"run skill_id={receipt.skill_id} version={receipt.version} "
         f"success={receipt.success} healed={receipt.healed} "
@@ -287,7 +701,15 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 
 
 def _cmd_heal(args: argparse.Namespace) -> int:
-    rest = list(args.rest)
+    rest = list(getattr(args, "rest", []))
+    if not rest and getattr(args, "skill_id", None):
+        rest.append(args.skill_id)
+    if getattr(args, "store_dir", None):
+        rest.extend(["--store-dir", args.store_dir])
+    if getattr(args, "jev", None) is True:
+        rest.append("--jev")
+    elif getattr(args, "jev", None) is False:
+        rest.append("--no-jev")
     if getattr(args, "json", False) and "--json" not in rest:
         rest.append("--json")
     return healer_main(rest)
@@ -420,18 +842,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_finish.set_defaults(func=_cmd_record_finish)
 
+    # mine
+    p_mine = subparsers.add_parser(
+        "mine",
+        help="Mine recurring motifs from execution traces.",
+        parents=[json_parent],
+    )
+    p_mine.add_argument("--traces", default=DEFAULT_WAL_PATH, help="Traces/WAL JSONL path.")
+    p_mine.add_argument("--cursor", default=None, help="Optional cursor state path.")
+    p_mine.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_mine.add_argument("--min-support", type=int, default=2, help="Minimum motif support count.")
+    p_mine.add_argument("--min-success", type=float, default=0.8, help="Minimum motif success rate.")
+    p_mine.add_argument("--max-freedom", type=float, default=0.35, help="Maximum behavior freedom threshold.")
+    jev_group = p_mine.add_mutually_exclusive_group()
+    jev_group.add_argument("--jev", action="store_true", default=False, help="Enable JEV scoring.")
+    jev_group.add_argument("--no-jev", action="store_true", default=False, help="Disable JEV scoring.")
+    p_mine.set_defaults(func=_cmd_mine)
+
     # compile
     p_compile = subparsers.add_parser(
         "compile",
         help="Compile recorded trajectories for a workflow into a SmartScript.",
         parents=[json_parent],
     )
-    p_compile.add_argument("--workflow", required=True, help="Workflow name.")
+    p_compile.add_argument("--workflow", default=None, help="Workflow name.")
+    p_compile.add_argument("--motif-id", default=None, help="Mined motif ID to compile.")
     p_compile.add_argument("--wal", default=DEFAULT_WAL_PATH, help="WAL JSONL path.")
     p_compile.add_argument(
         "--out-dir",
         default=None,
-        help="Output store directory (defaults to compiler default).",
+        help="Output store directory (defaults to --store-dir).",
+    )
+    p_compile.add_argument(
+        "--store-dir",
+        default=DEFAULT_STORE_DIR,
+        help="SmartScript store directory.",
     )
     prov_group = p_compile.add_mutually_exclusive_group()
     prov_group.add_argument(
@@ -452,13 +897,47 @@ def build_parser() -> argparse.ArgumentParser:
         default=2,
         help="Minimum verified runs required to compile.",
     )
+    p_compile.add_argument(
+        "--precondition",
+        action="append",
+        default=[],
+        metavar="SPEC",
+        help="Precondition as JSON object or field_path=value (repeatable).",
+    )
+    p_compile.add_argument(
+        "--postcondition",
+        action="append",
+        default=[],
+        metavar="SPEC",
+        help="Postcondition as JSON object or field_path=value (repeatable).",
+    )
     p_compile.set_defaults(func=_cmd_compile)
+
+    # shadow-verify
+    p_shadow = subparsers.add_parser(
+        "shadow-verify",
+        help="Shadow-verify a compiled SmartScript before activation.",
+        parents=[json_parent],
+    )
+    p_shadow.add_argument("skill_id", help="Skill ID to shadow-verify.")
+    p_shadow.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_shadow.add_argument("--version", type=int, default=None, help="Specific version number.")
+    p_shadow.add_argument("--fixtures", default=None, help="Optional fixtures JSON path.")
+    p_shadow.add_argument("--auto-activate", action="store_true", default=False, help="Activate on pass.")
+    p_shadow.add_argument("--allow-synthetic", action="store_true", default=False, help="Allow synthetic provenance.")
+    p_shadow.add_argument("--skip-shadowing", action="store_true", default=False, help="Skip shadow execution.")
+    p_shadow.set_defaults(func=_cmd_shadow_verify)
 
     # list
     p_list = subparsers.add_parser(
         "list",
         help="List compiled SmartScripts in the store.",
         parents=[json_parent],
+    )
+    p_list.add_argument(
+        "--state",
+        default=None,
+        help="Optional lifecycle state filter.",
     )
     p_list.add_argument(
         "--store-dir",
@@ -471,6 +950,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional sandbox repo root path.",
     )
     p_list.set_defaults(func=_cmd_list)
+
+    # status
+    p_status = subparsers.add_parser(
+        "status",
+        help="Show status for a SmartScript or the store.",
+        parents=[json_parent],
+    )
+    p_status.add_argument("skill_id", nargs="?", default=None, help="Optional skill ID.")
+    p_status.add_argument(
+        "--store-dir",
+        default=DEFAULT_STORE_DIR,
+        help="SmartScript store directory.",
+    )
+    p_status.add_argument(
+        "--sandbox",
+        default=None,
+        help="Optional sandbox repo root path.",
+    )
+    p_status.set_defaults(func=_cmd_status)
 
     # inspect
     p_inspect = subparsers.add_parser(
@@ -600,10 +1098,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_heal = subparsers.add_parser(
         "heal",
         help="Run a SmartScript with SelfHealingEngine enabled.",
-        add_help=False,
+        parents=[json_parent],
     )
+    p_heal.add_argument("skill_id", nargs="?", default=None, help="Skill ID to heal.")
+    p_heal.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    heal_jev_group = p_heal.add_mutually_exclusive_group()
+    heal_jev_group.add_argument("--jev", dest="jev", action="store_true", default=None, help="Enable JEV healing.")
+    heal_jev_group.add_argument("--no-jev", dest="jev", action="store_false", default=None, help="Disable JEV healing.")
     p_heal.add_argument("rest", nargs=argparse.REMAINDER)
     p_heal.set_defaults(func=_cmd_heal)
+
+    # reverify
+    p_reverify = subparsers.add_parser(
+        "reverify",
+        help="Re-verify one or all SmartScripts.",
+        parents=[json_parent],
+    )
+    p_reverify.add_argument("skill_id", nargs="?", default=None, help="Optional skill ID.")
+    p_reverify.add_argument("--all", action="store_true", default=False, help="Reverify all skills.")
+    p_reverify.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_reverify.add_argument("--if-version-changed", action="store_true", default=False, help="Only reverify when version changed.")
+    p_reverify.add_argument("--current-version", default=None, help="Current target version string.")
+    p_reverify.set_defaults(func=_cmd_reverify)
+
+    # graduate
+    p_graduate = subparsers.add_parser(
+        "graduate",
+        help="Graduate a verified SmartScript.",
+        parents=[json_parent],
+    )
+    p_graduate.add_argument("skill_id", help="Skill ID to graduate.")
+    p_graduate.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_graduate.add_argument("--dry-run", action="store_true", default=False, help="Preview graduation without writing.")
+    p_graduate.add_argument("--open-pr", action="store_true", default=False, help="Open a PR for graduated script.")
+    p_graduate.set_defaults(func=_cmd_graduate)
+
+    # retire
+    p_retire = subparsers.add_parser(
+        "retire",
+        help="Retire a SmartScript from active use.",
+        parents=[json_parent],
+    )
+    p_retire.add_argument("skill_id", help="Skill ID to retire.")
+    p_retire.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="SmartScript store directory.")
+    p_retire.add_argument("--reason", default="operator_retired", help="Retirement reason string.")
+    p_retire.set_defaults(func=_cmd_retire)
 
     # fleet
     p_fleet = subparsers.add_parser(

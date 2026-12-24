@@ -1,43 +1,53 @@
 """Meta-RSI Loop: closed-loop telemetry mining, policy mutation, anytime-valid
 statistical gating, dual-lane verification (Lane A coevolution + Lane B benchmark),
-and shadow PR proposal emission with frozen SHA-256 baseline and rollback guard.
+immutable safety rail enforcement, and shadow PR proposal emission with frozen
+SHA-256 baseline and rollback guard.
 
 Pure Python 3.10+ standard library implementation (`python -I` compatible).
 """
 
 from __future__ import annotations
 
+import argparse
 import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
-import tempfile
+import sys
 from typing import Any, Mapping, Sequence
 
-from fractalpus.anytime_scientist import (
-    AnytimeConfig,
-    AnytimeScientist,
-    BettingEProcess,
-)
-from fractalpus.eval_firewall import SymmetricEProcess
-from fractalpus.stigmergic_bus_bridge import StigmergicBusBridge
-
-# Optional / future modules wired with clean deterministic fallbacks.
 try:
-    from fractalpus.telemetry_miner import TelemetryMiner  # type: ignore[import-not-found]
+    from fractalpus.rsi.experiment import (
+        AnytimeConfig,
+        AnytimeScientist,
+        BettingEProcess,
+    )
+except ImportError:
+    from fractalpus.anytime_scientist import (  # type: ignore[no-redef]
+        AnytimeConfig,
+        AnytimeScientist,
+        BettingEProcess,
+    )
+
+from fractalpus.eval_firewall import SymmetricEProcess
+
+# Optional modules wired with clean deterministic fallbacks (also monkeypatchable).
+try:
+    from fractalpus.rsi.telemetry_miner import TelemetryMiner
 except ImportError:
     TelemetryMiner = None  # type: ignore[assignment,misc]
 
 try:
-    from fractalpus.policy_mutator import PolicyMutator  # type: ignore[import-not-found]
+    from fractalpus.rsi.policy_mutator import PolicyMutator
 except ImportError:
     PolicyMutator = None  # type: ignore[assignment,misc]
 
 try:
-    from fractalpus.coevolution_forge import (  # type: ignore[import-not-found]
+    from benchmarks.rsi.coevolution_forge import (  # type: ignore[import-not-found]
         AnchoredCoevolutionForge,
         AnchorOracleSpec,
     )
@@ -46,7 +56,7 @@ except ImportError:
     AnchorOracleSpec = None  # type: ignore[assignment,misc]
 
 try:
-    from fractalpus.stigmergic_bus_bridge import (  # type: ignore[import-not-found]
+    from fractalpus.stigmergic_bus_bridge import (  # type: ignore[attr-defined]
         CalibratedBenchmarkConfig,
         run_calibrated_mega_m_benchmark,
     )
@@ -61,6 +71,10 @@ __all__ = [
     "MetaRSICycleReport",
     "MetaRSILoop",
     "compute_policy_sha256",
+    "AnchoredCoevolutionForge",
+    "AnchorOracleSpec",
+    "CalibratedBenchmarkConfig",
+    "run_calibrated_mega_m_benchmark",
 ]
 
 
@@ -69,7 +83,7 @@ def _utc_now_iso() -> str:
 
 
 def compute_policy_sha256(policy: Mapping[str, Any]) -> str:
-    """Compute a deterministic SHA-256 hex digest of a serialized policy mapping."""
+    """Compute a deterministic canonical SHA-256 hex digest of a policy mapping."""
     encoded = json.dumps(
         dict(policy),
         sort_keys=True,
@@ -90,6 +104,59 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
     return f if math.isfinite(f) else default
 
 
+def _extract_candidate_target_paths(candidate: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(candidate, Mapping):
+        return []
+    raw = candidate.get("target_paths")
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    if isinstance(raw, (list, tuple)):
+        return [str(p).strip() for p in raw if str(p).strip()]
+    return []
+
+
+def _emit_rsi_event(
+    ops_dir: Path | None,
+    event_type: str,
+    payload: Mapping[str, Any],
+) -> None:
+    if ops_dir is None:
+        return
+    try:
+        from fractalpus.rsi.events import emit_event, make_event
+
+        event = make_event(event_type, dict(payload))
+        emit_event(ops_dir, event)
+    except Exception:
+        return
+
+
+def _maybe_jev_critique(
+    candidate_policy: Mapping[str, Any],
+    *,
+    no_jev: bool = True,
+) -> dict[str, Any] | None:
+    """Optional lazy Jev critique adapter with fail-closed deterministic fallback.
+
+    Never makes external Claude/Codex API calls. When ``no_jev=True`` (default),
+    returns ``None`` immediately without importing anything.
+    """
+    if no_jev:
+        return None
+    try:
+        from scripts import jev_adapter  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    critique_fn = getattr(jev_adapter, "critique_policy", None)
+    if not callable(critique_fn):
+        return None
+    try:
+        res = critique_fn(dict(candidate_policy))
+        return dict(res) if isinstance(res, Mapping) else None
+    except Exception:
+        return None
+
+
 @dataclass(frozen=True)
 class MetaRSIConfig:
     """Frozen configuration for MetaRSILoop.
@@ -108,6 +175,8 @@ class MetaRSIConfig:
     forge_population_size: int = 4
     regression_tolerance: float = 0.0
     seed: int = 42
+    no_jev: bool = True
+    target_paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.auto_merge is not False:
@@ -160,17 +229,25 @@ class ShadowPRProposalPacket:
     status: str = "PROPOSED"
     created_utc: str = field(default_factory=_utc_now_iso)
     packet_sha256: str = ""
+    candidate_sha256: str = ""
 
     def __post_init__(self) -> None:
         if self.auto_merge is not False:
             raise ValueError(
                 "ShadowPRProposalPacket invariant violated: auto_merge must always be False"
             )
+        if not self.candidate_sha256:
+            object.__setattr__(
+                self,
+                "candidate_sha256",
+                compute_policy_sha256(self.candidate_policy),
+            )
         if not self.packet_sha256:
             payload = {
                 "proposal_id": self.proposal_id,
                 "cycle_id": self.cycle_id,
                 "baseline_sha256": self.baseline_sha256,
+                "candidate_sha256": self.candidate_sha256,
                 "candidate_id": self.candidate_id,
                 "candidate_policy": self.candidate_policy,
                 "diff_keys": list(self.diff_keys),
@@ -192,6 +269,7 @@ class ShadowPRProposalPacket:
             "proposal_id": self.proposal_id,
             "cycle_id": self.cycle_id,
             "baseline_sha256": self.baseline_sha256,
+            "candidate_sha256": self.candidate_sha256,
             "candidate_id": self.candidate_id,
             "candidate_policy": dict(self.candidate_policy),
             "diff_keys": list(self.diff_keys),
@@ -237,16 +315,23 @@ class MetaRSICycleReport:
     rollback_reason: str = ""
     proposal_packet: ShadowPRProposalPacket | None = None
     provenance_sha256: str = ""
+    candidate_sha256: str = ""
 
     def __post_init__(self) -> None:
         if self.auto_merge is not False:
             raise ValueError(
                 "MetaRSICycleReport invariant violated: auto_merge must always be False"
             )
+        if not self.candidate_sha256:
+            if self.proposal_packet is not None:
+                object.__setattr__(self, "candidate_sha256", self.proposal_packet.candidate_sha256)
+            else:
+                object.__setattr__(self, "candidate_sha256", self.baseline_sha256)
         if not self.provenance_sha256:
             payload = {
                 "cycle_id": self.cycle_id,
                 "baseline_sha256": self.baseline_sha256,
+                "candidate_sha256": self.candidate_sha256,
                 "mined_signal_count": self.mined_signal_count,
                 "mutation_candidate_count": self.mutation_candidate_count,
                 "selected_candidate_id": self.selected_candidate_id,
@@ -267,6 +352,7 @@ class MetaRSICycleReport:
         return {
             "cycle_id": self.cycle_id,
             "baseline_sha256": self.baseline_sha256,
+            "candidate_sha256": self.candidate_sha256,
             "mined_signal_count": self.mined_signal_count,
             "mutation_candidate_count": self.mutation_candidate_count,
             "prescreen_used_fallback": self.prescreen_used_fallback,
@@ -292,9 +378,9 @@ class MetaRSILoop:
     """Closed-loop Meta-RSI orchestrator.
 
     Pipeline:
-      TelemetryMiner -> PolicyMutator -> AnytimeScientist (DR-OPE + BettingEProcess
-      + SymmetricEProcess) -> Lane A (AnchoredCoevolutionForge | CoevolutionForge)
-      -> Lane B (run_calibrated_mega_m_benchmark | StigmergicBusBridge)
+      TelemetryMiner -> PolicyMutator -> ImmutableRails check
+      -> AnytimeScientist (DR-OPE + BettingEProcess + SymmetricEProcess)
+      -> Lane A (AnchoredCoevolutionForge) -> Lane B (run_calibrated_mega_m_benchmark)
       -> ShadowPRProposalPacket (auto_merge=False, rollback_trigger on regression).
     """
 
@@ -325,15 +411,53 @@ class MetaRSILoop:
         """Return a deep copy of the frozen baseline policy."""
         return copy.deepcopy(self._baseline_policy)
 
+    def check_mutation_allowed(
+        self,
+        target_paths: Sequence[Path | str],
+        *,
+        diff_text: str = "",
+        deleted_paths: Sequence[Path | str] = (),
+        repo_root: Path | str | None = None,
+    ) -> None:
+        """Enforce immutable safety rails; raises ``ImmutableRailViolation`` on violation.
+
+        Fails closed if ``fractalpus.rsi.immutable_rails`` cannot be imported.
+        """
+        from fractalpus.rsi.immutable_rails import assert_mutation_allowed
+
+        assert_mutation_allowed(
+            target_paths,
+            diff_text=diff_text,
+            deleted_paths=deleted_paths,
+            repo_root=repo_root,
+            ops_dir=self._ops_dir,
+        )
+
     def _mine_telemetry(
         self,
         telemetry_records: Sequence[Mapping[str, Any]],
     ) -> list[dict[str, Any]]:
         if TelemetryMiner is not None:
-            miner = TelemetryMiner()
-            if hasattr(miner, "mine"):
-                mined = miner.mine(telemetry_records)
-                return [dict(item) if isinstance(item, Mapping) else {"signal": str(item)} for item in mined]
+            try:
+                miner = TelemetryMiner()
+                if hasattr(miner, "mine") and callable(miner.mine):
+                    mined = miner.mine(telemetry_records)
+                    return [
+                        dict(item) if isinstance(item, Mapping) else {"signal": str(item)}
+                        for item in mined
+                    ]
+                if hasattr(miner, "extract_bottlenecks") and callable(miner.extract_bottlenecks):
+                    bottlenecks = miner.extract_bottlenecks(telemetry_records)
+                    if bottlenecks:
+                        return [
+                            b.to_dict() if hasattr(b, "to_dict") else {"signal": str(b)}
+                            for b in bottlenecks
+                        ]
+            except TypeError:
+                pass
+            except Exception:
+                pass
+
         # Deterministic fallback: extract records with non-zero delta or failure signals.
         signals: list[dict[str, Any]] = []
         for idx, rec in enumerate(telemetry_records):
@@ -363,10 +487,66 @@ class MetaRSILoop:
         signals: Sequence[Mapping[str, Any]],
     ) -> list[dict[str, Any]]:
         if PolicyMutator is not None:
-            mutator = PolicyMutator()
-            if hasattr(mutator, "mutate"):
-                candidates = mutator.mutate(self._baseline_policy, signals)
-                return [dict(c) if isinstance(c, Mapping) else {"candidate_id": str(c), "policy": dict(self._baseline_policy)} for c in candidates]
+            try:
+                mutator = PolicyMutator()
+                mutate_fn = getattr(mutator, "mutate", None)
+                if callable(mutate_fn):
+                    params = inspect.signature(mutate_fn).parameters
+                    # Case A: Real PolicyMutator API using PolicyProgram from default_baselines()
+                    if "seed" in params and hasattr(mutator, "default_baselines"):
+                        baselines = mutator.default_baselines()
+                        if isinstance(baselines, Mapping) and baselines:
+                            candidates: list[dict[str, Any]] = []
+                            for step_idx, (_surface, program) in enumerate(baselines.items()):
+                                children = mutate_fn(
+                                    program,
+                                    seed=self.config.seed,
+                                    step=step_idx,
+                                )
+                                for child in children:
+                                    child_dict = (
+                                        child.to_dict()
+                                        if hasattr(child, "to_dict")
+                                        else {"program_id": str(child)}
+                                    )
+                                    policy_map = dict(self._baseline_policy)
+                                    if isinstance(child_dict.get("params"), Mapping):
+                                        policy_map.update(child_dict["params"])
+                                    diff_keys = tuple(sorted(
+                                        k for k in policy_map
+                                        if policy_map.get(k) != self._baseline_policy.get(k)
+                                    ))
+                                    candidates.append(
+                                        {
+                                            "candidate_id": str(
+                                                child_dict.get(
+                                                    "program_id",
+                                                    f"{self.config.cycle_id}-cand-{len(candidates)}",
+                                                )
+                                            ),
+                                            "policy": policy_map,
+                                            "expected_delta": 0.0,
+                                            "diff_keys": diff_keys,
+                                            "surface": str(child_dict.get("surface", "")),
+                                        }
+                                    )
+                            if candidates:
+                                return candidates
+                    else:
+                        # Case B: Custom/mocked PolicyMutator expecting (baseline_policy, signals)
+                        raw_candidates = mutate_fn(self._baseline_policy, signals)
+                        return [
+                            dict(c)
+                            if isinstance(c, Mapping)
+                            else {
+                                "candidate_id": str(c),
+                                "policy": dict(self._baseline_policy),
+                            }
+                            for c in raw_candidates
+                        ]
+            except Exception:
+                pass
+
         # Deterministic fallback: propose a single candidate adjusting mean delta if signals exist.
         if not signals:
             return []
@@ -405,18 +585,20 @@ class MetaRSILoop:
     ) -> tuple[str, float, str, bool]:
         if AnchoredCoevolutionForge is not None and AnchorOracleSpec is not None:
             try:
-                from fractalpus.coevolution_forge import ForgeConfig
+                try:
+                    from benchmarks.rsi.coevolution_forge import ForgeConfig
+                except ImportError:
+                    from fractalpus.coevolution_forge import ForgeConfig  # type: ignore[import-not-found]
 
                 forge_cfg = ForgeConfig(
                     generations=self.config.forge_generations,
                     population_size=self.config.forge_population_size,
                     seed=self.config.seed,
                 )
+                # Always anchor the oracle spec to the frozen baseline SHA-256.
                 oracle_spec = AnchorOracleSpec(
                     oracle_id=f"{self.config.cycle_id}-anchor",
-                    sha256_digest=compute_policy_sha256(
-                        candidate_policy if candidate_policy is not None else self._baseline_policy
-                    ),
+                    sha256_digest=self.baseline_sha256,
                 )
                 forge = AnchoredCoevolutionForge(config=forge_cfg, oracle_spec=oracle_spec)
                 result = forge.run()
@@ -437,7 +619,10 @@ class MetaRSILoop:
                 cfg = CalibratedBenchmarkConfig(seed=self.config.seed)
                 res = run_calibrated_mega_m_benchmark(cfg)
                 if isinstance(res, Mapping):
-                    score = _safe_float(res.get("accuracy", res.get("score", res.get("pass_rate", 0.0))), 0.0)
+                    score = _safe_float(
+                        res.get("accuracy", res.get("score", res.get("pass_rate", 0.0))),
+                        0.0,
+                    )
                     verdict = str(res.get("verdict", "UNKNOWN"))
                     cost_reduced = bool(res.get("cost_reduced", False))
                 else:
@@ -489,6 +674,9 @@ class MetaRSILoop:
         *,
         baseline_score: float = 0.0,
         observations: Sequence[float] | None = None,
+        target_paths: Sequence[Path | str] | None = None,
+        diff_text: str = "",
+        no_jev: bool | None = None,
     ) -> MetaRSICycleReport:
         """Execute one closed Meta-RSI cycle and return a MetaRSICycleReport."""
         if telemetry_records is None:
@@ -497,6 +685,8 @@ class MetaRSILoop:
             records = list(telemetry_records.records)
         else:
             records = list(telemetry_records)
+
+        effective_no_jev = self.config.no_jev if no_jev is None else bool(no_jev)
 
         # Step 1: Mine telemetry signals
         signals = self._mine_telemetry(records)
@@ -520,8 +710,82 @@ class MetaRSILoop:
             if selected is not None
             else dict(self._baseline_policy)
         )
-        expected_delta = _safe_float(selected.get("estimated_delta", 0.0)) if selected is not None else 0.0
+        candidate_sha256 = compute_policy_sha256(candidate_policy)
+        expected_delta = (
+            _safe_float(selected.get("estimated_delta", 0.0)) if selected is not None else 0.0
+        )
         diff_keys = tuple(selected.get("diff_keys", ())) if selected is not None else ()
+
+        # Optional lazy Jev critique (disabled by default via no_jev=True)
+        _ = _maybe_jev_critique(candidate_policy, no_jev=effective_no_jev)
+
+        # Step 3b: Enforce immutable safety rails before running promotion lanes
+        paths_to_check: list[str] = [str(p) for p in self.config.target_paths]
+        if target_paths is not None:
+            paths_to_check.extend(str(p) for p in target_paths)
+        paths_to_check.extend(_extract_candidate_target_paths(selected))
+
+        immutable_violation_reason = ""
+        if paths_to_check or diff_text:
+            try:
+                self.check_mutation_allowed(paths_to_check, diff_text=diff_text)
+            except Exception as exc:
+                immutable_violation_reason = f"immutable_rail_violation:{exc}"
+                _emit_rsi_event(
+                    self._ops_dir,
+                    "rsi.mutation_rejected_immutable",
+                    {
+                        "cycle_id": self.config.cycle_id,
+                        "candidate_id": selected_id,
+                        "target_paths": paths_to_check,
+                        "reason": immutable_violation_reason,
+                    },
+                )
+
+        if immutable_violation_reason:
+            packet: ShadowPRProposalPacket | None = None
+            if selected_id is not None:
+                packet = ShadowPRProposalPacket(
+                    proposal_id=f"shadow-pr-{self.config.cycle_id}-{selected_id}",
+                    cycle_id=self.config.cycle_id,
+                    baseline_sha256=self.baseline_sha256,
+                    candidate_sha256=candidate_sha256,
+                    candidate_id=selected_id,
+                    candidate_policy=candidate_policy,
+                    diff_keys=diff_keys,
+                    expected_delta=expected_delta,
+                    scientist_verdict="INCONCLUSIVE",
+                    e_value=1.0,
+                    symmetric_e_value=1.0,
+                    lane_a_pass_rate=0.0,
+                    lane_a_backend="skipped_immutable_rail",
+                    lane_b_score=0.0,
+                    lane_b_backend="skipped_immutable_rail",
+                    auto_merge=False,
+                    rollback_trigger=True,
+                    rollback_reason=immutable_violation_reason,
+                    status="REJECTED_IMMUTABLE",
+                )
+            return MetaRSICycleReport(
+                cycle_id=self.config.cycle_id,
+                baseline_sha256=self.baseline_sha256,
+                candidate_sha256=candidate_sha256,
+                mined_signal_count=len(signals),
+                mutation_candidate_count=len(candidates),
+                prescreen_used_fallback=prescreen_fallback,
+                selected_candidate_id=selected_id,
+                scientist_verdict="INCONCLUSIVE",
+                e_value=1.0,
+                symmetric_e_value=1.0,
+                lane_a_backend="skipped_immutable_rail",
+                lane_a_pass_rate=0.0,
+                lane_b_backend="skipped_immutable_rail",
+                lane_b_score=0.0,
+                auto_merge=False,
+                rollback_trigger=True,
+                rollback_reason=immutable_violation_reason,
+                proposal_packet=packet,
+            )
 
         # Run BettingEProcess + SymmetricEProcess on observations
         betting_proc = BettingEProcess(mu0=0.0, bounds=self.config.value_bounds)
@@ -552,7 +816,7 @@ class MetaRSILoop:
         sym_e_value = math.exp(min(700.0, sym_proc.promotion_log_e))
         verdict = sci_receipt.verdict
 
-        # Step 4: Lane A (AnchoredCoevolutionForge)
+        # Step 4: Lane A (AnchoredCoevolutionForge anchored to baseline_sha256)
         lane_a_backend, lane_a_pass_rate, lane_a_status, lane_a_drift_alarm = self._run_lane_a(
             candidate_policy
         )
@@ -573,14 +837,14 @@ class MetaRSILoop:
             rollback_reason = (
                 f"lane_b_regression:{lane_b_score:.6f}<{baseline_score:.6f}"
             )
-        elif expected_delta < -self.config.regression_tolerance and self.config.regression_tolerance >= 0.0:
-            if expected_delta < -abs(self.config.regression_tolerance):
-                rollback_trigger = True
-                rollback_reason = f"negative_expected_delta:{expected_delta:.6f}"
+        elif expected_delta < -abs(self.config.regression_tolerance):
+            rollback_trigger = True
+            rollback_reason = f"negative_expected_delta:{expected_delta:.6f}"
 
         lane_a_ok = lane_a_status == "completed" and not lane_a_drift_alarm
         lane_b_ok = lane_b_verdict in ("LIVE_VERIFIED", "MEASURED_BENEFIT") or (
-            lane_b_score + self.config.regression_tolerance >= baseline_score and lane_b_cost_reduced
+            lane_b_score + self.config.regression_tolerance >= baseline_score
+            and lane_b_cost_reduced
         )
         can_propose = (
             not rollback_trigger
@@ -594,12 +858,13 @@ class MetaRSILoop:
             else ("PROPOSED" if can_propose else "REJECTED")
         )
 
-        packet: ShadowPRProposalPacket | None = None
+        packet = None
         if selected_id is not None:
             packet = ShadowPRProposalPacket(
                 proposal_id=f"shadow-pr-{self.config.cycle_id}-{selected_id}",
                 cycle_id=self.config.cycle_id,
                 baseline_sha256=self.baseline_sha256,
+                candidate_sha256=candidate_sha256,
                 candidate_id=selected_id,
                 candidate_policy=candidate_policy,
                 diff_keys=diff_keys,
@@ -620,6 +885,7 @@ class MetaRSILoop:
         return MetaRSICycleReport(
             cycle_id=self.config.cycle_id,
             baseline_sha256=self.baseline_sha256,
+            candidate_sha256=candidate_sha256,
             mined_signal_count=len(signals),
             mutation_candidate_count=len(candidates),
             prescreen_used_fallback=prescreen_fallback,
@@ -636,3 +902,296 @@ class MetaRSILoop:
             rollback_reason=rollback_reason,
             proposal_packet=packet,
         )
+
+    def consult_preflight(
+        self,
+        *,
+        repo_root: Path | str,
+        slot: str = "",
+        level: str = "",
+        role: str = "",
+        owned_globs: Sequence[str] | str = (),
+        tags: Sequence[str] | str = (),
+        brief_text: str = "",
+        wave_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Build pre-flight organism context via ``fractalpus.rsi.consult``."""
+        from fractalpus.rsi.consult import consult_context
+
+        return consult_context(
+            repo_root=repo_root,
+            ops_dir=self._ops_dir,
+            slot=slot,
+            level=level,
+            role=role,
+            owned_globs=owned_globs,
+            tags=tags,
+            brief_text=brief_text,
+            wave_id=wave_id,
+        )
+
+    def enrich_brief(
+        self,
+        *,
+        repo_root: Path | str,
+        slot: str,
+        level: str,
+        role: str,
+        owned_globs: Sequence[str] | str,
+        tags: Sequence[str] | str,
+        brief_text: str,
+        wave_id: str | None = None,
+    ) -> str:
+        """Enrich a launch brief via ``fractalpus.rsi.adapter`` (fail-open)."""
+        from fractalpus.rsi.adapter import on_launch_brief
+
+        if self._ops_dir is None:
+            return brief_text
+        return on_launch_brief(
+            repo_root=repo_root,
+            ops_dir=self._ops_dir,
+            slot=slot,
+            level=level,
+            role=role,
+            owned_globs=owned_globs,
+            tags=tags,
+            brief_text=brief_text,
+            wave_id=wave_id,
+        )
+
+    def harvest_telemetry(
+        self,
+        *,
+        wave_id: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Harvest delta-watermarked wave telemetry via ``fractalpus.rsi.harvest``."""
+        from fractalpus.rsi.harvest import harvest_wave
+
+        if self._ops_dir is None:
+            raise ValueError("ops_dir is required for harvest_telemetry")
+        return harvest_wave(self._ops_dir, wave_id=wave_id, dry_run=dry_run)
+
+    def audit_staleness(
+        self,
+        *,
+        repo_root: Path | str,
+        emit_patches: bool = False,
+        dry_run: bool = False,
+        stale_days: int = 30,
+    ) -> dict[str, Any]:
+        """Run read-only rule/SmartScript retirement audit via ``fractalpus.rsi.retire``."""
+        from fractalpus.rsi.retire import audit_retirements
+
+        if self._ops_dir is None:
+            raise ValueError("ops_dir is required for audit_staleness")
+        return audit_retirements(
+            repo_root=repo_root,
+            ops_dir=self._ops_dir,
+            emit_patches=emit_patches,
+            dry_run=dry_run,
+            stale_days=stale_days,
+        )
+
+    def closeout_wave(
+        self,
+        *,
+        repo_root: Path | str,
+        wave_id: str | None = None,
+        retire_every_n: int = 3,
+        emit_patches: bool = True,
+    ) -> dict[str, Any]:
+        """Run wave harvest and periodic retirement audit via ``fractalpus.rsi.adapter``."""
+        from fractalpus.rsi.adapter import on_retire_closeout
+
+        if self._ops_dir is None:
+            raise ValueError("ops_dir is required for closeout_wave")
+        return on_retire_closeout(
+            repo_root=repo_root,
+            ops_dir=self._ops_dir,
+            wave_id=wave_id,
+            retire_every_n=retire_every_n,
+            emit_patches=emit_patches,
+        )
+
+    def reflect_failures(
+        self,
+        failures: Sequence[Mapping[str, Any]],
+        base_candidate: Any,
+        *,
+        max_pcp_chars: int = 8192,
+        repo_root: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Run failure-driven GEPA reflection and Pareto selection."""
+        from fractalpus.rsi.reflective_mutator import (
+            gepa_reflect,
+            pareto_frontier,
+        )
+
+        reflected = gepa_reflect(
+            failures,
+            base_candidate,
+            no_jev=self.config.no_jev,
+            max_pcp_chars=max_pcp_chars,
+            ops_dir=self._ops_dir,
+            repo_root=repo_root,
+        )
+        frontier = pareto_frontier([base_candidate, reflected], max_pcp_chars=max_pcp_chars)
+        return {
+            "candidate": reflected,
+            "frontier": frontier,
+        }
+
+    def find_promotable_helpers(
+        self,
+        *,
+        min_disjoint_tasks: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Detect promotable ephemeral helpers via ``fractalpus.rsi.ephemeral_promoter``."""
+        from fractalpus.rsi.ephemeral_promoter import detect_promotable_helpers
+
+        if self._ops_dir is None:
+            return []
+        return detect_promotable_helpers(
+            self._ops_dir,
+            min_disjoint_tasks=min_disjoint_tasks,
+        )
+
+    def check_autopr_eligibility(
+        self,
+        target_paths: Sequence[str],
+        *,
+        diff_text: str = "",
+        ci_passed: bool = False,
+        eval_firewall_passed: bool = False,
+        repo_root: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate Tier-2 auto-PR gate eligibility via ``fractalpus.rsi.autopr``."""
+        from fractalpus.rsi.autopr import (
+            evaluate_tier2_autopr_gate,
+            is_tier2_allowlisted,
+        )
+
+        allowlisted = {p: is_tier2_allowlisted(p) for p in target_paths}
+        gate = evaluate_tier2_autopr_gate(
+            target_paths,
+            diff_text=diff_text,
+            ci_passed=ci_passed,
+            eval_firewall_passed=eval_firewall_passed,
+            repo_root=repo_root,
+            ops_dir=self._ops_dir,
+        )
+        return {
+            "allowlisted": allowlisted,
+            "gate": gate,
+        }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fractalpus.rsi.loop",
+        description="Run a single closed-loop Meta-RSI cycle (offline, no auto-merge).",
+    )
+    parser.add_argument(
+        "--action",
+        choices=("cycle", "consult", "harvest", "retire", "closeout", "helpers", "autopr-check"),
+        default="cycle",
+        help="Action to run (default: cycle).",
+    )
+    parser.add_argument(
+        "--ops-dir",
+        type=str,
+        default=None,
+        help="Optional .ops directory for telemetry/state actions.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=str,
+        default=".",
+        help="Repository root path (default: '.').",
+    )
+    parser.add_argument(
+        "--wave-id",
+        type=str,
+        default=None,
+        help="Optional wave identifier.",
+    )
+    parser.add_argument(
+        "--target-path",
+        action="append",
+        default=[],
+        help="Target path for autopr-check (repeatable).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Run harvest/retire without mutating state.",
+    )
+    parser.add_argument(
+        "--cycle-id",
+        type=str,
+        default="meta-rsi-cli",
+        help="Cycle identifier.",
+    )
+    parser.add_argument(
+        "--alpha",
+        type=float,
+        default=0.05,
+        help="Anytime-valid e-process significance level (default: 0.05).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic PRNG seed (default: 42).",
+    )
+    parser.add_argument(
+        "--no-jev",
+        action="store_true",
+        default=True,
+        help="Disable optional Jev critique adapter (default: True).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    cfg = MetaRSIConfig(
+        cycle_id=args.cycle_id,
+        alpha=args.alpha,
+        seed=args.seed,
+        no_jev=bool(args.no_jev),
+    )
+    loop = MetaRSILoop(config=cfg, ops_dir=args.ops_dir)
+    if args.action == "consult":
+        result = loop.consult_preflight(repo_root=args.repo_root, wave_id=args.wave_id)
+        print(json.dumps(result))
+        return 0
+    if args.action == "harvest":
+        result = loop.harvest_telemetry(wave_id=args.wave_id, dry_run=bool(args.dry_run))
+        print(json.dumps(result))
+        return 0
+    if args.action == "retire":
+        result = loop.audit_staleness(repo_root=args.repo_root, dry_run=bool(args.dry_run))
+        print(json.dumps(result))
+        return 0
+    if args.action == "closeout":
+        result = loop.closeout_wave(repo_root=args.repo_root, wave_id=args.wave_id)
+        print(json.dumps(result))
+        return 0
+    if args.action == "helpers":
+        print(json.dumps(loop.find_promotable_helpers()))
+        return 0
+    if args.action == "autopr-check":
+        result = loop.check_autopr_eligibility(args.target_path, repo_root=args.repo_root)
+        print(json.dumps(result))
+        return 0
+    report = loop.run_cycle([])
+    print(json.dumps(report.to_dict()))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

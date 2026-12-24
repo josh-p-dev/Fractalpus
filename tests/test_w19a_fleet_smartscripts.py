@@ -268,6 +268,8 @@ def test_live_execution_all_six_rituals(
             return 0, "feat/live-rituals\n", ""
         if argv[:3] == ["git", "rev-parse", "HEAD"]:
             return 0, "abc1234\n", ""
+        if argv[:3] == ["gh", "pr", "view"]:
+            return 0, json.dumps({"headRefOid": "abc1234", "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]}), ""
         if argv[:3] == ["git", "status", "--porcelain"]:
             return 0, "", ""
         return 0, "ok\n", ""

@@ -199,6 +199,7 @@ def test_experiment_scientist_prereg_blind_eval_and_sanitization(tmp_path: Path)
     assert loaded["sanitized"] is True
 
     cli_out = tmp_path / "cli_receipt.json"
+    # Anti-theater guard: omitting --baseline/--candidate fails closed (synthetic fallback disabled)
     rc = scientist_main(["--output", str(cli_out), "--hypothesis-id", "hyp-cli-01"])
-    assert rc == 0
-    assert cli_out.exists()
+    assert rc == 2
+    assert not cli_out.exists()

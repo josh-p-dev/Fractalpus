@@ -1094,7 +1094,7 @@ def test_cli_models_show_and_status_display_role_overrides(
 
 
 def test_public_repo_hygiene_scanner() -> None:
-    skip_dirs = {".git", "__pycache__", ".pytest_cache", ".venv"}
+    skip_dirs = {".git", ".ops", "__pycache__", ".pytest_cache", ".venv"}
     text_exts = {
         ".py",
         ".json",

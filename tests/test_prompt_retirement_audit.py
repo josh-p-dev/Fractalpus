@@ -319,3 +319,50 @@ def test_output_refuses_to_overwrite_prompt_file(tmp_path: Path):
     )
     assert proc.returncode != 0
     assert prompt.read_text(encoding="utf-8") == original
+
+
+def test_emit_patches_json_flag_detects_expired_rules_without_mutation(tmp_path: Path):
+    repo_root = tmp_path / "repo"
+    ops_dir = tmp_path / "custom_ops"
+    repo_root.mkdir(parents=True)
+    prompt = repo_root / "AGENTS.md"
+    original = (
+        "# Rules\n"
+        "- Temporary workaround for parser bug. Expiry: 2020-01-01\n"
+        "- Active rule with future expiry. Expiry: 2099-12-31\n"
+        "```markdown\n"
+        "- Ignored fenced expired rule. Expiry: 2019-01-01\n"
+        "```\n"
+    )
+    prompt.write_text(original, encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--repo-root",
+            str(repo_root),
+            "--ops-dir",
+            str(ops_dir),
+            "--emit-patches",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["expired_count"] >= 1
+    assert payload["expired_count"] == 1
+    assert payload["patches_emitted"]
+    expected_dir = (ops_dir / "rsi" / "retire_patches").resolve()
+    for patch_file in payload["patches_emitted"]:
+        patch_path = Path(patch_file).resolve()
+        assert patch_path.is_file()
+        assert patch_path.parent == expected_dir
+        assert "2020-01-01" in patch_path.read_text(encoding="utf-8")
+
+    assert prompt.read_text(encoding="utf-8") == original
+

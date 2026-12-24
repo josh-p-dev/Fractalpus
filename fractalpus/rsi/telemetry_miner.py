@@ -40,7 +40,34 @@ _TOKEN_RE = re.compile(
 _KV_SECRET_RE = re.compile(
     r"(?i)\b(token|api_key|apikey|secret|password|passwd)\s*([=:])\s*([^\s,;\"']+)"
 )
-_PRIVATE_REPO_RE = re.compile(r"\bjosh-p-dev/Fractalpus(?:-[A-Za-z0-9_.-]+)?\b", re.IGNORECASE)
+_MAX_PARSE_ERROR_SAMPLES = 20
+
+
+def _derive_repo_name_from_root(repo_root: Path | None) -> str | None:
+    if repo_root is None:
+        return None
+    git_config = repo_root / ".git" / "config"
+    if git_config.is_file():
+        try:
+            text = git_config.read_text(encoding="utf-8", errors="ignore")
+            match = re.search(
+                r"url\s*=\s*(?:git@[^:]+:|https?://[^/]+/)([^/\s]+/[^/\s]+?)(?:\.git)?\s*$",
+                text,
+                re.MULTILINE,
+            )
+            if match:
+                return match.group(1)
+        except OSError:
+            pass
+    name = repo_root.name.strip()
+    return name if name else None
+
+
+def _compile_repo_re(repo_name: str | None) -> re.Pattern[str] | None:
+    if not repo_name or not repo_name.strip():
+        return None
+    escaped = re.escape(repo_name.strip())
+    return re.compile(rf"\b{escaped}(?:-[A-Za-z0-9_.-]+)?\b", re.IGNORECASE)
 
 
 def _utc_now_iso() -> str:
@@ -90,12 +117,21 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
     return default
 
 
-def _read_json_safe(path: Path) -> dict[str, Any]:
+def _read_json_safe(
+    path: Path,
+    error_sink: list[str] | None = None,
+) -> dict[str, Any]:
     try:
         raw = path.read_text(encoding="utf-8")
         data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        if not isinstance(data, dict):
+            if error_sink is not None:
+                error_sink.append(f"{path.name}: expected JSON object, got {type(data).__name__}")
+            return {}
+        return data
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if error_sink is not None:
+            error_sink.append(f"{path.name}: {type(exc).__name__}: {exc}")
         return {}
 
 
@@ -225,6 +261,8 @@ class TraceBundle:
     bottlenecks: tuple[FrictionBottleneck, ...]
     created_utc: str
     sanitized: bool = True
+    parse_errors: int = 0
+    parse_error_samples: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.sanitized is not True:
@@ -238,6 +276,8 @@ class TraceBundle:
             "bottlenecks": [b.to_dict() for b in self.bottlenecks],
             "created_utc": self.created_utc,
             "sanitized": self.sanitized,
+            "parse_errors": self.parse_errors,
+            "parse_error_samples": list(self.parse_error_samples),
         }
 
     @classmethod
@@ -255,15 +295,34 @@ class TraceBundle:
             ),
             created_utc=str(data.get("created_utc", _utc_now_iso())),
             sanitized=bool(data.get("sanitized", True)),
+            parse_errors=_safe_int(data.get("parse_errors", 0)),
+            parse_error_samples=tuple(
+                str(x) for x in data.get("parse_error_samples", ())
+            ),
         )
 
 
 class TelemetryMiner:
     """Mines Fractalpus run directories into sanitized trace bundles."""
 
+    def __init__(
+        self,
+        repo_root: str | Path | None = None,
+        repo_name: str | None = None,
+    ) -> None:
+        self.repo_root = Path(repo_root).resolve() if repo_root is not None else None
+        self.repo_name = (
+            repo_name.strip()
+            if isinstance(repo_name, str) and repo_name.strip()
+            else _derive_repo_name_from_root(self.repo_root)
+        )
+        self._repo_re = _compile_repo_re(self.repo_name)
+        self.parse_errors: int = 0
+        self.parse_error_samples: list[str] = []
+
     @staticmethod
-    def sanitize_text(text: str) -> str:
-        """Strip home paths, workspace paths, tokens/secrets, and private repo names."""
+    def sanitize_text(text: str, repo_name: str | None = None) -> str:
+        """Strip home paths, workspace paths, tokens/secrets, and optional repo names."""
         if not text:
             return ""
         cleaned = _WIN_HOME_RE.sub("<HOME>", text)
@@ -271,8 +330,19 @@ class TelemetryMiner:
         cleaned = _WORKSPACE_RE.sub("<WORKSPACE>", cleaned)
         cleaned = _TOKEN_RE.sub("<REDACTED>", cleaned)
         cleaned = _KV_SECRET_RE.sub(r"\1\2<REDACTED>", cleaned)
-        cleaned = _PRIVATE_REPO_RE.sub("<REPO>", cleaned)
+        repo_re = _compile_repo_re(repo_name)
+        if repo_re is not None:
+            cleaned = repo_re.sub("<REPO>", cleaned)
         return cleaned
+
+    def _sanitize_instance_text(self, text: str) -> str:
+        return self.sanitize_text(text, repo_name=self.repo_name)
+
+    def _record_parse_errors(self, raw_errors: Sequence[str]) -> None:
+        for err in raw_errors:
+            self.parse_errors += 1
+            if len(self.parse_error_samples) < _MAX_PARSE_ERROR_SAMPLES:
+                self.parse_error_samples.append(self._sanitize_instance_text(err))
 
     @classmethod
     def _assign_mast_tags(
@@ -478,38 +548,51 @@ class TelemetryMiner:
         return cls.sanitize_text(summary), cls._sanitize_value(details)
 
     def _mine_leaf_dir(self, leaf_dir: Path, wave_name: str) -> SanitizedTraceRecord | None:
-        done_data = _read_json_safe(leaf_dir / "DONE.json") if (leaf_dir / "DONE.json").is_file() else {}
-        pcp_data = _read_json_safe(leaf_dir / "pcp_card.json") if (leaf_dir / "pcp_card.json").is_file() else {}
+        errors: list[str] = []
+        done_data = _read_json_safe(leaf_dir / "DONE.json", error_sink=errors) if (leaf_dir / "DONE.json").is_file() else {}
+        pcp_data = _read_json_safe(leaf_dir / "pcp_card.json", error_sink=errors) if (leaf_dir / "pcp_card.json").is_file() else {}
 
         telemetry_files = sorted(leaf_dir.glob("manifest_telemetry_*.json"))
-        telemetry_data = _read_json_safe(telemetry_files[0]) if telemetry_files else {}
+        telemetry_data = _read_json_safe(telemetry_files[0], error_sink=errors) if telemetry_files else {}
+
+        if errors:
+            self._record_parse_errors(errors)
 
         if not done_data and not pcp_data and not telemetry_data:
             return None
 
-        conv_entry: dict[str, Any] = {}
-        convs = telemetry_data.get("conversations")
-        if isinstance(convs, list) and convs and isinstance(convs[0], dict):
-            conv_entry = convs[0]
+        convs_raw = telemetry_data.get("conversations")
+        conv_entries: list[dict[str, Any]] = (
+            [c for c in convs_raw if isinstance(c, dict)]
+            if isinstance(convs_raw, list)
+            else []
+        )
+        first_conv: dict[str, Any] = conv_entries[0] if conv_entries else {}
 
         conv_id = (
             done_data.get("conversation_id")
             or pcp_data.get("conversation_id")
-            or conv_entry.get("conversation_id")
+            or first_conv.get("conversation_id")
             or leaf_dir.name
         )
-        trace_id = self.sanitize_text(str(conv_id))
-        wave = self.sanitize_text(wave_name)
-        level = self.sanitize_text(str(done_data.get("level") or pcp_data.get("level") or "unknown"))
-        role = self.sanitize_text(str(done_data.get("role") or pcp_data.get("role") or "unknown"))
-        model_tier = self.sanitize_text(str(done_data.get("model") or pcp_data.get("model") or "unknown"))
-        status = self.sanitize_text(str(done_data.get("status") or "unknown"))
-        gear = self.sanitize_text(str(done_data.get("gear") or pcp_data.get("gear") or "default"))
+        trace_id = self._sanitize_instance_text(str(conv_id))
+        wave = self._sanitize_instance_text(wave_name)
+        level = self._sanitize_instance_text(str(done_data.get("level") or pcp_data.get("level") or "unknown"))
+        role = self._sanitize_instance_text(str(done_data.get("role") or pcp_data.get("role") or "unknown"))
+        model_tier = self._sanitize_instance_text(str(done_data.get("model") or pcp_data.get("model") or "unknown"))
+        status = self._sanitize_instance_text(str(done_data.get("status") or "unknown"))
+        gear = self._sanitize_instance_text(str(done_data.get("gear") or pcp_data.get("gear") or "default"))
 
-        steps = _safe_int(conv_entry.get("steps", done_data.get("steps", 0)))
-        ops_steps = _safe_int(conv_entry.get("ops_steps", done_data.get("ops_steps", 0)))
-        strategy_steps = _safe_int(conv_entry.get("strategy_steps", done_data.get("strategy_steps", 0)))
-        compactions = _safe_int(conv_entry.get("compactions", done_data.get("compactions", 0)))
+        if conv_entries:
+            steps = sum(_safe_int(c.get("steps", 0)) for c in conv_entries)
+            ops_steps = sum(_safe_int(c.get("ops_steps", 0)) for c in conv_entries)
+            strategy_steps = sum(_safe_int(c.get("strategy_steps", 0)) for c in conv_entries)
+            compactions = sum(_safe_int(c.get("compactions", 0)) for c in conv_entries)
+        else:
+            steps = _safe_int(done_data.get("steps", 0))
+            ops_steps = _safe_int(done_data.get("ops_steps", 0))
+            strategy_steps = _safe_int(done_data.get("strategy_steps", 0))
+            compactions = _safe_int(done_data.get("compactions", 0))
 
         ci_passed = _safe_int(done_data.get("ci_passed", 0))
         ci_failed = _safe_int(done_data.get("ci_failed", 0))
@@ -569,13 +652,15 @@ class TelemetryMiner:
         max_records: int = 500,
     ) -> TraceBundle:
         """Mine run directories into a deterministic, sanitized TraceBundle."""
+        self.parse_errors = 0
+        self.parse_error_samples = []
         records: list[SanitizedTraceRecord] = []
         source_run_ids: list[str] = []
 
         for raw_dir in sorted((Path(d) for d in run_dirs), key=lambda p: p.name):
             if not raw_dir.is_dir():
                 continue
-            source_run_ids.append(self.sanitize_text(raw_dir.name))
+            source_run_ids.append(self._sanitize_instance_text(raw_dir.name))
             candidate_dirs: set[Path] = set()
             for pattern in ("DONE.json", "pcp_card.json", "manifest_telemetry_*.json"):
                 for match in raw_dir.rglob(pattern):
@@ -630,4 +715,6 @@ class TelemetryMiner:
             bottlenecks=tuple(bottlenecks),
             created_utc=_utc_now_iso(),
             sanitized=True,
+            parse_errors=self.parse_errors,
+            parse_error_samples=tuple(self.parse_error_samples),
         )

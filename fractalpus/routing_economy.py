@@ -5,15 +5,35 @@ Pure Python 3.10+ standard library implementation (`python -I` compatible, `<1ms
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from enum import Enum
+import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
-from typing import Any, Callable, Mapping, Sequence
+import time
+from typing import Any, Callable, Iterator, Mapping, Sequence
+
+logger = logging.getLogger(__name__)
+
+LAST_CONTEXT_FALLBACK_REASON: str | None = None
+CONTEXT_FALLBACK_COUNT: int = 0
+
+try:
+    from fractalpus.storage_io import (
+        atomic_write_json as _sio_atomic_write_json,
+        file_lock as _sio_file_lock,
+        locked_append_jsonl as _sio_locked_append_jsonl,
+        sha256_canonical as _sio_sha256_canonical,
+    )
+    _HAS_STORAGE_IO = True
+except ImportError:
+    _HAS_STORAGE_IO = False
 
 try:
     from fractalpus.causal_replay import OPEResult
@@ -112,56 +132,23 @@ DEFAULT_ARMS: tuple[ArmSpec, ...] = (
         max_passes_per_pr=1,
     ),
     ArmSpec(
+        arm_id="gemini_helium_high",
+        harness=HarnessKind.GEMINI,
+        model_or_tool="gemini-helium-high",
+        cost_units=0.9,
+        base_quality=0.84,
+        min_risk_floor=0.20,
+        max_risk_ceiling=0.95,
+        effort="high",
+        max_passes_per_pr=1,
+    ),
+    ArmSpec(
         arm_id="gemini_neon_high",
         harness=HarnessKind.GEMINI,
         model_or_tool="gemini-4-neon-high",
         cost_units=1.5,
         base_quality=0.88,
         min_risk_floor=0.30,
-        max_risk_ceiling=1.0,
-        effort="high",
-        max_passes_per_pr=1,
-    ),
-    ArmSpec(
-        arm_id="gemini_neon_xhigh",
-        harness=HarnessKind.GEMINI,
-        model_or_tool="gemini-4-neon-xhigh",
-        cost_units=3.0,
-        base_quality=0.93,
-        min_risk_floor=0.50,
-        max_risk_ceiling=1.0,
-        effort="xhigh",
-        max_passes_per_pr=1,
-    ),
-    ArmSpec(
-        arm_id="astra_low",
-        harness=HarnessKind.ASTRA,
-        model_or_tool="gpt-6.3-astra",
-        cost_units=1.0,
-        base_quality=0.82,
-        min_risk_floor=0.25,
-        max_risk_ceiling=0.90,
-        effort="low",
-        max_passes_per_pr=1,
-    ),
-    ArmSpec(
-        arm_id="astra_medium",
-        harness=HarnessKind.ASTRA,
-        model_or_tool="gpt-6.3-astra",
-        cost_units=2.0,
-        base_quality=0.90,
-        min_risk_floor=0.45,
-        max_risk_ceiling=1.0,
-        effort="medium",
-        max_passes_per_pr=1,
-    ),
-    ArmSpec(
-        arm_id="astra_high",
-        harness=HarnessKind.ASTRA,
-        model_or_tool="gpt-6.3-astra",
-        cost_units=4.0,
-        base_quality=0.96,
-        min_risk_floor=0.65,
         max_risk_ceiling=1.0,
         effort="high",
         max_passes_per_pr=1,
@@ -275,7 +262,66 @@ def _dot(u: Sequence[float], v: Sequence[float]) -> float:
     return sum(ui * vi for ui, vi in zip(u, v))
 
 
+def _sha256_canonical(payload: Any) -> str:
+    if _HAS_STORAGE_IO:
+        return _sio_sha256_canonical(payload)
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def _file_lock(path: Path, timeout_s: float = 10.0, stale_s: float = 60.0) -> Iterator[None]:
+    """Cross-process Windows-safe lockfile using O_CREAT | O_EXCL with stale recovery."""
+    if _HAS_STORAGE_IO:
+        with _sio_file_lock(path, timeout_s=timeout_s, stale_s=stale_s):
+            yield
+        return
+
+    path = Path(path)
+    lock_path = path.with_name(f"{path.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + float(timeout_s)
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, f"{os.getpid()} {time.time():.6f}\n".encode("ascii"))
+            except OSError:
+                pass
+            break
+        except FileExistsError:
+            try:
+                stat = lock_path.stat()
+                if (time.time() - stat.st_mtime) > float(stale_s):
+                    try:
+                        os.unlink(lock_path)
+                    except OSError:
+                        pass
+                    continue
+            except OSError:
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for lock {lock_path}")
+            time.sleep(0.01)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(lock_path)
+        except OSError:
+            pass
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    if _HAS_STORAGE_IO:
+        _sio_atomic_write_json(path, payload)
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -290,6 +336,20 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def _locked_append_jsonl(path: Path, payload: Mapping[str, Any]) -> None:
+    if _HAS_STORAGE_IO:
+        _sio_locked_append_jsonl(path, payload)
+        return
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(dict(payload), sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
+    with _file_lock(path):
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.flush()
+            os.fsync(handle.fileno())
 
 
 def _sqlite_write_state(path: Path, key: str, payload: Mapping[str, Any]) -> None:
@@ -464,7 +524,8 @@ class DiscountedLinUCB:
         if target.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
             _sqlite_write_state(target, "discounted_linucb", payload)
         else:
-            _atomic_write_json(target, payload)
+            with _file_lock(target):
+                _atomic_write_json(target, payload)
 
     @classmethod
     def load(cls, path: str | Path) -> DiscountedLinUCB:
@@ -474,8 +535,48 @@ class DiscountedLinUCB:
             if data is None:
                 raise FileNotFoundError(f"No discounted_linucb state in {target}")
             return cls.from_dict(data)
-        data = json.loads(target.read_text(encoding="utf-8"))
+        with _file_lock(target):
+            data = json.loads(target.read_text(encoding="utf-8"))
         return cls.from_dict(data)
+
+    def locked_update(
+        self,
+        path: str | Path,
+        arm_id: str,
+        x: Sequence[float],
+        reward: float,
+    ) -> None:
+        """Atomically load, update, and persist bandit state under a cross-process lock."""
+        target = Path(path)
+        with _file_lock(target):
+            if target.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
+                data = _sqlite_read_state(target, "discounted_linucb")
+                if data is not None:
+                    loaded = self.from_dict(data)
+                    self.dim = loaded.dim
+                    self.alpha = loaded.alpha
+                    self.l2_reg = loaded.l2_reg
+                    self.gamma = loaded.gamma
+                    self._A = loaded._A
+                    self._b = loaded._b
+                    self._A_inv = loaded._A_inv
+                    self._theta = loaded._theta
+                self.update(arm_id, x, reward)
+                _sqlite_write_state(target, "discounted_linucb", self.to_dict())
+            else:
+                if target.is_file():
+                    data = json.loads(target.read_text(encoding="utf-8"))
+                    loaded = self.from_dict(data)
+                    self.dim = loaded.dim
+                    self.alpha = loaded.alpha
+                    self.l2_reg = loaded.l2_reg
+                    self.gamma = loaded.gamma
+                    self._A = loaded._A
+                    self._b = loaded._b
+                    self._A_inv = loaded._A_inv
+                    self._theta = loaded._theta
+                self.update(arm_id, x, reward)
+                _atomic_write_json(target, self.to_dict())
 
 
 class LagrangianBudgetDual:
@@ -517,11 +618,38 @@ class LagrangianBudgetDual:
         self.lambda_dual = max(0.0, min(self.max_lambda, self.lambda_dual + self.lr * grad))
         return self.lambda_dual
 
+    @property
+    def total_budget_usd(self) -> float:
+        return self.total_budget
+
+    @property
+    def spent_usd(self) -> float:
+        return max(0.0, self.total_budget - self.remaining_budget)
+
     def record_spend(self, cost_units: float) -> float:
         """Record actual spend and update remaining budget + dual."""
         spent = max(0.0, float(cost_units))
         self.remaining_budget = max(0.0, self.remaining_budget - spent)
         return self.update_dual(spent)
+
+    def record_spend_usd(self, actual_usd: float) -> float:
+        """Record actual spend in USD and update remaining budget + dual."""
+        return self.record_spend(actual_usd)
+
+    def record_commit_receipt(self, receipt: Any) -> float:
+        """Consume actual_usd from a CommitReceipt object or mapping and update dual."""
+        if hasattr(receipt, "actual_usd"):
+            raw = getattr(receipt, "actual_usd")
+        elif isinstance(receipt, Mapping) and "actual_usd" in receipt:
+            raw = receipt["actual_usd"]
+        else:
+            raise ValueError("receipt must provide an 'actual_usd' attribute or key")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"receipt.actual_usd must be a finite number, got {raw!r}")
+        actual = float(raw)
+        if not math.isfinite(actual) or actual < 0.0:
+            raise ValueError(f"receipt.actual_usd must be finite and >= 0, got {actual!r}")
+        return self.record_spend_usd(actual)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -640,6 +768,7 @@ class PromotionGate:
 
 def _extract_context(task: Any, dim: int = 7) -> tuple[tuple[float, ...], float]:
     """Extract 7-dim context vector and risk score from task."""
+    global LAST_CONTEXT_FALLBACK_REASON, CONTEXT_FALLBACK_COUNT
     if isinstance(task, (list, tuple)) and len(task) == dim:
         vec = tuple(float(v) for v in task)
         risk = max(0.0, min(1.0, vec[0]))
@@ -654,8 +783,13 @@ def _extract_context(task: Any, dim: int = 7) -> tuple[tuple[float, ...], float]
             vec = vec + (0.0,) * (dim - len(vec))
         risk = float(task.get("risk", vec[0])) if isinstance(task, Mapping) else float(vec[0])
         return vec, max(0.0, min(1.0, risk))
-    except Exception:
-        pass
+    except Exception as exc:
+        CONTEXT_FALLBACK_COUNT += 1
+        LAST_CONTEXT_FALLBACK_REASON = f"{type(exc).__name__}: {exc}"
+        logger.warning(
+            "jev_features.extract_routing_context_vector failed; using fallback context: %s",
+            LAST_CONTEXT_FALLBACK_REASON,
+        )
 
     if isinstance(task, Mapping):
         risk = float(task.get("risk", 0.5))
@@ -735,17 +869,16 @@ class RoutingEconomy:
         shadow = self.mode == "shadow"
 
         if not allowed:
-            fallback = self.arms[0]
             return RoutingDecision(
-                arm_id=fallback.arm_id,
-                harness=fallback.harness,
-                model_or_tool=fallback.model_or_tool,
+                arm_id="",
+                harness=HarnessKind.LOCAL_JEV,
+                model_or_tool="",
                 ucb_score=0.0,
-                lagrangian_utility=-lam * fallback.cost_units,
-                expected_cost=fallback.cost_units,
+                lagrangian_utility=0.0,
+                expected_cost=0.0,
                 lambda_dual=lam,
                 shadow_mode=shadow,
-                fallback_reason="no_allowed_arms",
+                fallback_reason="no_allowed_arms_fail_closed",
                 context_vector=ctx,
             )
 
@@ -778,15 +911,21 @@ class RoutingEconomy:
         task: Any,
         arm_id: str,
         quality: float,
-        cost_units: float,
+        cost_units: float | None = None,
         *,
+        actual_usd: float | None = None,
         propensity: float = 1.0,
     ) -> None:
         """Update bandit and Lagrangian dual with observed outcome."""
         del propensity  # Reserved for logged IPS/DR-OPE trace consumers.
         ctx, _ = _extract_context(task, dim=self.bandit.dim)
         self.bandit.update(arm_id, ctx, float(quality))
-        self.dual.record_spend(float(cost_units))
+        spend = (
+            actual_usd
+            if actual_usd is not None
+            else (cost_units if cost_units is not None else 0.0)
+        )
+        self.dual.record_spend_usd(float(spend))
 
     def try_promote_shadow(
         self,
@@ -805,6 +944,8 @@ class RoutingEconomy:
         )
         if decision.promoted:
             self.mode = "active"
+            if self.state_path is not None:
+                self.save(self.state_path)
         return decision
 
     def to_dict(self) -> dict[str, Any]:
@@ -821,7 +962,8 @@ class RoutingEconomy:
         if target.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
             _sqlite_write_state(target, "routing_economy", payload)
         else:
-            _atomic_write_json(target, payload)
+            with _file_lock(target):
+                _atomic_write_json(target, payload)
 
     def load(self, path: str | Path) -> None:
         target = Path(path)
@@ -830,7 +972,8 @@ class RoutingEconomy:
             if data is None:
                 raise FileNotFoundError(f"No routing_economy state in {target}")
         else:
-            data = json.loads(target.read_text(encoding="utf-8"))
+            with _file_lock(target):
+                data = json.loads(target.read_text(encoding="utf-8"))
         self.mode = str(data.get("mode", self.mode))
         if "arms" in data and isinstance(data["arms"], list):
             self.arms = tuple(ArmSpec.from_dict(a) for a in data["arms"])
@@ -838,3 +981,133 @@ class RoutingEconomy:
             self.bandit = DiscountedLinUCB.from_dict(data["bandit"])
         if "dual" in data and isinstance(data["dual"], Mapping):
             self.dual = LagrangianBudgetDual.from_dict(data["dual"])
+
+
+@dataclass(frozen=True)
+class RoutingDecisionReceiptV1:
+    """Frozen schema receipt for a routing decision (arch_collective_iq.md §4.1)."""
+
+    schema_version: str = "1.0"
+    receipt_id: str = ""
+    policy_version: str = ""
+    policy_mode: str = "shadow"
+    conversation_id: str = ""
+    budget_reservation_id: str = ""
+    input_features: dict[str, Any] = field(default_factory=dict)
+    active_gear: str = "cruise"
+    jev_signals: dict[str, Any] = field(default_factory=dict)
+    candidates: list[dict[str, Any]] = field(default_factory=list)
+    selected: dict[str, Any] = field(default_factory=dict)
+    reason_codes: list[str] = field(default_factory=list)
+    peer_sniper_enabled: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.peer_sniper_enabled:
+            sel = dict(self.selected) if isinstance(self.selected, Mapping) else {}
+            sel.setdefault("external_peer_sniper", False)
+            object.__setattr__(self, "selected", sel)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "receipt_id": self.receipt_id,
+            "policy_version": self.policy_version,
+            "policy_mode": self.policy_mode,
+            "conversation_id": self.conversation_id,
+            "budget_reservation_id": self.budget_reservation_id,
+            "input_features": dict(self.input_features),
+            "active_gear": self.active_gear,
+            "jev_signals": dict(self.jev_signals),
+            "candidates": [dict(c) for c in self.candidates],
+            "selected": dict(self.selected),
+            "reason_codes": list(self.reason_codes),
+            "peer_sniper_enabled": bool(self.peer_sniper_enabled),
+        }
+
+    def content_sha256(self) -> str:
+        return _sha256_canonical(self.to_dict())
+
+
+@dataclass(frozen=True)
+class TierOutcomeLedgerEntryV1:
+    """Frozen schema entry for a routing tier outcome (arch_collective_iq.md §4.1)."""
+
+    schema_version: str = "1.0"
+    entry_id: str = ""
+    receipt_id: str = ""
+    conversation_id: str = ""
+    budget_reservation_id: str = ""
+    pr_number: int | None = None
+    commit_sha: str = ""
+    policy_version: str = ""
+    active_gear: str = "cruise"
+    model: str = ""
+    level: str = ""
+    role: str = ""
+    risk_tier: str = "R1"
+    modality: str = "cli_api"
+    first_pass_ci: bool = False
+    rework_rounds: int = 0
+    merged: bool = False
+    rolled_back: bool = False
+    colmad_passed: bool = False
+    holdout_passed: bool = False
+    token_estimate: int = 0
+    wall_seconds: float = 0.0
+    actual_usd: float = 0.0
+    cost_per_merged_pr_usd: float = 0.0
+    context_vector: tuple[float, ...] = ()
+    reward_scalar: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "entry_id": self.entry_id,
+            "receipt_id": self.receipt_id,
+            "conversation_id": self.conversation_id,
+            "budget_reservation_id": self.budget_reservation_id,
+            "pr_number": self.pr_number,
+            "commit_sha": self.commit_sha,
+            "policy_version": self.policy_version,
+            "active_gear": self.active_gear,
+            "model": self.model,
+            "level": self.level,
+            "role": self.role,
+            "risk_tier": self.risk_tier,
+            "modality": self.modality,
+            "first_pass_ci": bool(self.first_pass_ci),
+            "rework_rounds": int(self.rework_rounds),
+            "merged": bool(self.merged),
+            "rolled_back": bool(self.rolled_back),
+            "colmad_passed": bool(self.colmad_passed),
+            "holdout_passed": bool(self.holdout_passed),
+            "token_estimate": int(self.token_estimate),
+            "wall_seconds": float(self.wall_seconds),
+            "actual_usd": float(self.actual_usd),
+            "cost_per_merged_pr_usd": float(self.cost_per_merged_pr_usd),
+            "context_vector": [float(v) for v in self.context_vector],
+            "reward_scalar": float(self.reward_scalar),
+        }
+
+    def content_sha256(self) -> str:
+        return _sha256_canonical(self.to_dict())
+
+
+def emit_routing_decision_receipt(
+    path: str | Path,
+    receipt: RoutingDecisionReceiptV1,
+) -> dict[str, Any]:
+    """Append a RoutingDecisionReceiptV1 as a canonical JSONL line under a cross-process lock."""
+    payload = receipt.to_dict()
+    _locked_append_jsonl(Path(path), payload)
+    return payload
+
+
+def emit_tier_outcome_entry(
+    path: str | Path,
+    entry: TierOutcomeLedgerEntryV1,
+) -> dict[str, Any]:
+    """Append a TierOutcomeLedgerEntryV1 as a canonical JSONL line under a cross-process lock."""
+    payload = entry.to_dict()
+    _locked_append_jsonl(Path(path), payload)
+    return payload

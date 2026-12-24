@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import random
 import subprocess
@@ -12,8 +13,15 @@ from typing import Any
 
 import pytest
 
+import fractalpus.jev_features as jev_features_mod
+import fractalpus.routing_economy as routing_economy_mod
+from fractalpus.budget.ledger import BudgetLedger
 from fractalpus.causal_replay import LoggedTrace, evaluate_routing_policy_dr_ope
-from fractalpus.jev_features import ROUTING_CONTEXT_DIM, extract_routing_context_vector
+from fractalpus.jev_features import (
+    ROUTING_CONTEXT_DIM,
+    extract_routing_context_vector,
+    extract_routing_feature_vector,
+)
 from fractalpus.modality_router import ModalityRouteRequest, ModalityRouter
 from fractalpus.routing_economy import (
     DEFAULT_ARMS,
@@ -22,10 +30,15 @@ from fractalpus.routing_economy import (
     HarnessKind,
     LagrangianBudgetDual,
     PromotionGate,
+    RoutingDecisionReceiptV1,
     RoutingEconomy,
+    TierOutcomeLedgerEntryV1,
+    _extract_context,
+    emit_routing_decision_receipt,
+    emit_tier_outcome_entry,
     filter_allowed_arms,
 )
-from fractalpus.topology_router import route_topology
+from fractalpus.topology_router import LinUCBBandit, route_topology
 
 
 # ---------------------------------------------------------------------------
@@ -197,11 +210,31 @@ def test_filter_allowed_arms_banned_and_astra_cap() -> None:
     assert "gemini_neon_high" not in allowed_ids
     assert "gemini_neon_xhigh" not in allowed_ids
     assert "local_jev_rule" in allowed_ids
-    assert any(a.harness == HarnessKind.ASTRA for a in allowed)
 
-    # Astra 1-pass PR cap: when astra_passes_used >= 1, all Astra arms are filtered out
+    # Astra 1-pass PR cap: test explicitly with custom ArmSpec entries using HarnessKind.ASTRA
+    custom_arms = list(DEFAULT_ARMS) + [
+        ArmSpec(
+            arm_id="custom_astra_sniper",
+            harness=HarnessKind.ASTRA,
+            model_or_tool="astra-custom-audit",
+            cost_units=1.0,
+            base_quality=0.92,
+            min_risk_floor=0.5,
+            max_risk_ceiling=1.0,
+            max_passes_per_pr=1,
+        )
+    ]
+    allowed_with_astra = filter_allowed_arms(
+        custom_arms,
+        banned_substrings=("neon-high", "neon_high", "neon-xhigh", "neon_xhigh"),
+        is_child=True,
+        max_astra_audits_per_pr=1,
+        astra_passes_used=0,
+    )
+    assert any(a.harness == HarnessKind.ASTRA for a in allowed_with_astra)
+
     allowed_after_astra = filter_allowed_arms(
-        DEFAULT_ARMS,
+        custom_arms,
         banned_substrings=("neon-high", "neon_high", "neon-xhigh", "neon_xhigh"),
         is_child=True,
         max_astra_audits_per_pr=1,
@@ -398,3 +431,214 @@ def test_seeded_pareto_simulation_benchmark() -> None:
     assert econ_cost < strong_cost * 0.75
     assert avg_econ_qual >= avg_strong_qual * 0.90
     assert not math.isnan(econ_cost) and not math.isnan(static_cost)
+
+
+# ---------------------------------------------------------------------------
+# 8. v3-w1 Collective IQ unit & negative-control tests
+# ---------------------------------------------------------------------------
+
+
+def test_default_arms_clean_neon_helium() -> None:
+    models = {a.model_or_tool for a in DEFAULT_ARMS}
+    arm_ids = {a.arm_id for a in DEFAULT_ARMS}
+    for banned in ("gemini-4-neon-xhigh", "gpt-6.3-astra"):
+        assert all(banned not in m for m in models)
+        assert all(banned not in aid for aid in arm_ids)
+    expected_models = {
+        "local_jev_rule",
+        "gemini-helium-low",
+        "gemini-helium-medium",
+        "gemini-helium-high",
+        "gemini-4-neon-high",
+    }
+    assert expected_models.issubset(models)
+
+
+def test_empty_allowed_arms_fail_closed() -> None:
+    ban_all = tuple(a.arm_id for a in DEFAULT_ARMS)
+    econ = RoutingEconomy(banned_substrings=ban_all, mode="active")
+    dec = econ.select_arm({"risk": 0.5, "file_count": 3})
+    assert dec.fallback_reason == "no_allowed_arms_fail_closed"
+    assert dec.arm_id == ""
+    assert dec.model_or_tool == ""
+    assert dec.expected_cost == 0.0
+
+
+def test_extract_context_error_records_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+    before_count = routing_economy_mod.CONTEXT_FALLBACK_COUNT
+
+    def _boom(_task: dict[str, Any]) -> list[float]:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(jev_features_mod, "extract_routing_context_vector", _boom)
+    vec, risk = _extract_context({"risk": 0.4}, dim=7)
+    assert len(vec) == 7
+    assert risk == pytest.approx(0.4)
+    assert routing_economy_mod.CONTEXT_FALLBACK_COUNT == before_count + 1
+    assert routing_economy_mod.LAST_CONTEXT_FALLBACK_REASON is not None
+    assert "RuntimeError" in routing_economy_mod.LAST_CONTEXT_FALLBACK_REASON
+    assert "boom" in routing_economy_mod.LAST_CONTEXT_FALLBACK_REASON
+
+
+def test_try_promote_shadow_gates_and_persists_active(tmp_path: Path) -> None:
+    state_path = tmp_path / "econ_state.json"
+    econ = RoutingEconomy(state_path=state_path, mode="shadow")
+
+    traces_good = [
+        LoggedTrace(
+            trace_id=f"promo-{i}",
+            context={"risk": 0.5, "idx": i},
+            action="gemini_helium_medium",
+            reward=0.9,
+            propensity=0.5,
+            outcome_pred=0.85,
+        )
+        for i in range(30)
+    ]
+
+    # Reject when ess < 20
+    res_low_ess = econ.try_promote_shadow(
+        traces_good[:5],
+        candidate_policy=lambda _ctx: "gemini_helium_medium",
+        baseline_value=0.4,
+        min_ess=20.0,
+    )
+    assert res_low_ess.promoted is False
+    assert econ.mode == "shadow"
+    assert not state_path.exists()
+
+    # Reject when ci_low <= baseline_value
+    res_bad_ci = econ.try_promote_shadow(
+        traces_good,
+        candidate_policy=lambda _ctx: "gemini_helium_medium",
+        baseline_value=0.95,
+        min_ess=20.0,
+    )
+    assert res_bad_ci.promoted is False
+    assert econ.mode == "shadow"
+
+    # Promote when valid and persist active mode
+    res_ok = econ.try_promote_shadow(
+        traces_good,
+        candidate_policy=lambda _ctx: "gemini_helium_medium",
+        baseline_value=0.4,
+        min_ess=20.0,
+    )
+    assert res_ok.promoted is True
+    assert econ.mode == "active"
+    assert state_path.is_file()
+
+    reloaded = RoutingEconomy(state_path=state_path, mode="shadow")
+    assert reloaded.mode == "active"
+
+
+def test_discounted_linucb_locked_update_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "locked_bandit.json"
+    ctx = [0.2, 0.3, 0.4, 0.1, 0.5, 0.6, 1.0]
+    b1 = DiscountedLinUCB(dim=7, arms=["a1", "a2"])
+    b1.locked_update(path, "a1", ctx, 0.9)
+    b1.locked_update(path, "a2", ctx, 0.2)
+
+    loaded = DiscountedLinUCB.load(path)
+    assert loaded.score(ctx) == pytest.approx(b1.score(ctx))
+
+
+def test_usd_budget_dual_and_budget_ledger_integration(tmp_path: Path) -> None:
+    ledger = BudgetLedger(tmp_path / "budget.db")
+    ledger.set_cap_usd("wave-1", 10.0)
+    handle = ledger.reserve("agent-a", "wave-1", 3.0, cap_usd=10.0)
+    receipt = ledger.commit(handle.reservation_id, actual_usd=1.25)
+
+    snap = ledger.snapshot("wave-1", cap_usd=10.0)
+    assert snap.spent_usd == pytest.approx(1.25)
+
+    econ = RoutingEconomy(total_budget=100.0, mode="active")
+    econ.dual.record_commit_receipt(receipt)
+    assert econ.dual.spent_usd == pytest.approx(1.25)
+    assert econ.dual.total_budget_usd == pytest.approx(100.0)
+
+    econ.record_outcome({"risk": 0.2}, "gemini_helium_low", quality=0.9, actual_usd=0.75)
+    assert econ.dual.spent_usd == pytest.approx(2.0)
+
+    with pytest.raises(ValueError):
+        econ.dual.record_commit_receipt({"wrong_key": 1.0})
+
+
+def test_frozen_schemas_and_cycle_detection(tmp_path: Path) -> None:
+    # Cycle detection & risk_tier mapping
+    cyclic = extract_routing_feature_vector({"edges": [("a", "b"), ("b", "a")], "risk": 0.1})
+    assert cyclic.has_cycle is True
+    assert cyclic.risk_tier == "R0"
+    assert len(cyclic.to_context_vector()) == 7
+
+    self_loop = extract_routing_feature_vector({"edges": [("a", "a")], "risk": 0.3})
+    assert self_loop.has_cycle is True
+    assert self_loop.risk_tier == "R1"
+
+    dag = extract_routing_feature_vector({"edges": [("a", "b"), ("b", "c")], "risk": 0.6})
+    assert dag.has_cycle is False
+    assert dag.risk_tier == "R2"
+
+    r3 = extract_routing_feature_vector({"edges": [], "risk": 0.9})
+    assert r3.risk_tier == "R3"
+
+    # RoutingDecisionReceiptV1
+    receipt = RoutingDecisionReceiptV1(receipt_id="rcpt-1", policy_version="v1")
+    assert receipt.peer_sniper_enabled is False
+    assert receipt.selected["external_peer_sniper"] is False
+    rcpt_path = tmp_path / "receipts.jsonl"
+    emitted_rcpt = emit_routing_decision_receipt(rcpt_path, receipt)
+    assert emitted_rcpt["receipt_id"] == "rcpt-1"
+    lines = rcpt_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["receipt_id"] == "rcpt-1"
+
+    # TierOutcomeLedgerEntryV1
+    required_fields = (
+        "entry_id",
+        "receipt_id",
+        "conversation_id",
+        "budget_reservation_id",
+        "pr_number",
+        "commit_sha",
+        "policy_version",
+        "active_gear",
+        "model",
+        "level",
+        "role",
+        "risk_tier",
+        "modality",
+        "first_pass_ci",
+        "rework_rounds",
+        "merged",
+        "rolled_back",
+        "colmad_passed",
+        "holdout_passed",
+        "token_estimate",
+        "wall_seconds",
+        "actual_usd",
+        "cost_per_merged_pr_usd",
+        "context_vector",
+        "reward_scalar",
+    )
+    entry = TierOutcomeLedgerEntryV1(entry_id="ent-1", receipt_id="rcpt-1", actual_usd=0.5)
+    entry_path = tmp_path / "outcomes.jsonl"
+    emitted_entry = emit_tier_outcome_entry(entry_path, entry)
+    for field_name in required_fields:
+        assert field_name in emitted_entry
+    out_lines = entry_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(out_lines) == 1
+    assert json.loads(out_lines[0])["entry_id"] == "ent-1"
+
+
+def test_topology_router_linucb_delegates_to_discounted_linucb(tmp_path: Path) -> None:
+    bandit = LinUCBBandit()
+    assert isinstance(bandit._kernel, DiscountedLinUCB)
+    vec = [0.2, 0.3, 0.4, 0.5, 1.0]
+    bandit.update("single_agent", vec, 0.9)
+    scores = bandit.score(vec)
+    assert "single_agent" in scores
+    save_path = tmp_path / "topo_bandit.json"
+    bandit.save(save_path)
+    loaded = LinUCBBandit.load(save_path)
+    assert loaded.score(vec) == pytest.approx(scores)

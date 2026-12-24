@@ -16,6 +16,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
+# Ensure repo root is on sys.path so `from fractalpus import storage_io`
+# always resolves even when invoked directly as a script.
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from fractalpus import storage_io
+
 # Ensure sibling scripts/ module can be imported whether run as
 # `python scripts/race_to_router_ingest.py` or imported under pytest.
 try:
@@ -53,15 +61,38 @@ def _load_json_arg(raw: str) -> Any:
     return json.loads(raw)
 
 
+def _validate_evidence_mode(payload: dict[str, Any], path: Path) -> None:
+    """Fail closed if evidence_mode is explicitly present and not 'live'."""
+    if "evidence_mode" not in payload:
+        return
+    mode = payload["evidence_mode"]
+    if mode != "live":
+        raise IngestError(
+            f"non-live evidence_mode {mode!r} in {path}: only 'live' evidence may be ingested"
+        )
+
+
 def load_race_outcomes(race_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Read per-topology trace.json files from `race_dir`.
 
     Returns `(outcomes, metadata)` where `outcomes` maps topology name to
     `{"elapsed_seconds": float, "passed": bool}`. Fails closed if `race_dir`
-    does not exist or contains zero valid `trace.json` entries.
+    does not exist, contains any non-live `evidence_mode`, or contains zero
+    valid `trace.json` entries.
     """
     if not race_dir.exists() or not race_dir.is_dir():
         raise IngestError(f"race directory does not exist or is not a directory: {race_dir}")
+
+    for meta_name in ("race_report.json", "race_meta.json"):
+        meta_path = race_dir / meta_name
+        if not meta_path.is_file():
+            continue
+        try:
+            meta_payload = json.loads(meta_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise IngestError(f"invalid JSON in {meta_path}: {exc}") from exc
+        if isinstance(meta_payload, dict):
+            _validate_evidence_mode(meta_payload, meta_path)
 
     outcomes: dict[str, dict[str, Any]] = {}
     sources: dict[str, str] = {}
@@ -82,6 +113,8 @@ def load_race_outcomes(race_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[
 
         if not isinstance(trace, dict):
             raise IngestError(f"trace.json must be a JSON object: {trace_path}")
+
+        _validate_evidence_mode(trace, trace_path)
 
         topo = str(trace.get("topology") or child.name)
         if topo not in TOPOLOGIES:
@@ -192,9 +225,7 @@ def _rewrite_ledger_replacing(ledger_path: Path, task_id: str, entry: dict[str, 
     kept = [rec for rec in existing if str(rec.get("task_id", "")) != task_id]
     kept.append(entry)
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    with ledger_path.open("w", encoding="utf-8") as fh:
-        for rec in kept:
-            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    storage_io.locked_rewrite_jsonl(ledger_path, kept)
 
 
 def ingest_race(
@@ -220,15 +251,7 @@ def ingest_race(
             notes=notes,
         )
 
-    existing = load_ledger(ledger_path)
-    has_duplicate = any(str(rec.get("task_id", "")) == resolved_task_id for rec in existing)
-    if has_duplicate and not allow_overwrite:
-        raise IngestError(
-            f"duplicate task_id {resolved_task_id!r} already exists in {ledger_path}; "
-            "pass --allow-overwrite to replace it"
-        )
-
-    if has_duplicate and allow_overwrite:
+    if allow_overwrite:
         entry = _build_entry(
             task_id=resolved_task_id,
             features=features,
@@ -238,13 +261,21 @@ def ingest_race(
         _rewrite_ledger_replacing(ledger_path, resolved_task_id, entry)
         return entry
 
-    return record_outcome(
-        ledger_path,
-        task_id=resolved_task_id,
-        features=features,
-        outcomes=outcomes,
-        notes=notes,
-    )
+    with storage_io.file_lock(ledger_path):
+        existing = load_ledger(ledger_path)
+        has_duplicate = any(str(rec.get("task_id", "")) == resolved_task_id for rec in existing)
+        if has_duplicate:
+            raise IngestError(
+                f"duplicate task_id {resolved_task_id!r} already exists in {ledger_path}; "
+                "pass --allow-overwrite to replace it"
+            )
+        return record_outcome(
+            ledger_path,
+            task_id=resolved_task_id,
+            features=features,
+            outcomes=outcomes,
+            notes=notes,
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:

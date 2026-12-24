@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -22,6 +23,75 @@ _FAIL_SYNONYMS = {
     "timed_out",
     "cancelled",
 }
+
+
+_FALSE_TOKENS = {"", "0", "false", "no", "n", "off", "none", "null"}
+
+
+@dataclass(frozen=True)
+class VelocitySnapshotV1_1:
+    """Immutable Telemetry v1.1 snapshot consumed by adaptive controllers."""
+
+    alpha_hat: float
+    beta_hat: float
+    p90_ci_s: float
+    first_pass_ci: float
+    rework_rate: float
+    rollback_rate: float
+    total_records: int
+    budget_headroom: float | None = None
+    risk_tier: str | None = None
+    sojourn_time_s: float | None = None
+    schema_version: str = "1.1"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "alpha_hat": self.alpha_hat,
+            "beta_hat": self.beta_hat,
+            "p90_ci_s": self.p90_ci_s,
+            "first_pass_ci": self.first_pass_ci,
+            "rework_rate": self.rework_rate,
+            "rollback_rate": self.rollback_rate,
+            "total_records": self.total_records,
+            "budget_headroom": self.budget_headroom,
+            "risk_tier": self.risk_tier,
+            "sojourn_time_s": self.sojourn_time_s,
+            "schema_version": self.schema_version,
+        }
+
+
+def compute_ewma(values: list[float], span_alpha: float = 0.3) -> float:
+    """Compute exponentially weighted moving average over values."""
+    if not (0.0 < span_alpha <= 1.0):
+        raise ValueError(f"span_alpha must be in (0.0, 1.0], got {span_alpha}")
+    if not values:
+        return 0.0
+    ema = float(values[0])
+    for v in values[1:]:
+        ema = span_alpha * float(v) + (1.0 - span_alpha) * ema
+    return round(float(ema), 6)
+
+
+def _coerce_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return not math.isnan(float(value)) and float(value) != 0.0
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSE_TOKENS
+    return bool(value)
+
+
+def _parse_ratio(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(num) or math.isinf(num):
+        return None
+    return max(0.0, min(1.0, num))
 
 
 def _parse_duration_seconds(value: Any, *, divisor: float = 1.0) -> float | None:
@@ -88,10 +158,79 @@ def normalize_record(raw: dict[str, Any]) -> dict[str, Any]:
                     ci_duration_s = parsed
                     break
 
+    rework_rounds: float | None = None
+    for key in ("rework_rounds", "retries"):
+        if key in raw and raw[key] is not None:
+            parsed = _parse_duration_seconds(raw[key], divisor=1.0)
+            if parsed is not None:
+                rework_rounds = parsed
+                break
+
+    if "first_pass_ci" in raw and raw["first_pass_ci"] is not None:
+        first_pass = _coerce_bool(raw["first_pass_ci"])
+    elif "first_pass" in raw and raw["first_pass"] is not None:
+        first_pass = _coerce_bool(raw["first_pass"])
+    elif "rework_rounds" in raw and raw["rework_rounds"] is not None:
+        parsed_rounds = _parse_duration_seconds(raw["rework_rounds"], divisor=1.0)
+        first_pass = parsed_rounds == 0.0 and ci_status == "pass"
+    else:
+        first_pass = ci_status == "pass"
+
+    rework = any(
+        _coerce_bool(raw[key])
+        for key in ("rework", "retried", "required_rework")
+        if key in raw and raw[key] is not None
+    ) or (rework_rounds is not None and rework_rounds > 0.0)
+
+    rollback = any(
+        _coerce_bool(raw[key])
+        for key in ("rolled_back", "rollback", "reverted")
+        if key in raw and raw[key] is not None
+    )
+
+    contention_ratio: float | None = None
+    for key in ("contention_ratio", "queue_wait_ratio", "lock_wait_ratio"):
+        if key in raw:
+            parsed_ratio = _parse_ratio(raw[key])
+            if parsed_ratio is not None:
+                contention_ratio = parsed_ratio
+                break
+    if contention_ratio is None and "queue_wait_s" in raw and ci_duration_s is not None and ci_duration_s > 0.0:
+        queue_wait_s = _parse_duration_seconds(raw["queue_wait_s"], divisor=1.0)
+        if queue_wait_s is not None:
+            contention_ratio = min(1.0, queue_wait_s / ci_duration_s)
+
+    coherency_ratio: float | None = None
+    for key in ("coherency_ratio", "rebase_conflict_ratio", "rework_conflict_ratio"):
+        if key in raw:
+            parsed_ratio = _parse_ratio(raw[key])
+            if parsed_ratio is not None:
+                coherency_ratio = parsed_ratio
+                break
+    if coherency_ratio is None and "rebase_conflicts" in raw and "total_files" in raw:
+        conflicts = _parse_duration_seconds(raw["rebase_conflicts"], divisor=1.0)
+        total_files = _parse_duration_seconds(raw["total_files"], divisor=1.0)
+        if conflicts is not None and total_files is not None and total_files > 0.0:
+            coherency_ratio = max(0.0, min(1.0, conflicts / total_files))
+
+    sojourn_time_s: float | None = None
+    for key in ("sojourn_time_s", "queue_wait_s", "wait_time_s"):
+        if key in raw:
+            parsed_sojourn = _parse_duration_seconds(raw[key], divisor=1.0)
+            if parsed_sojourn is not None:
+                sojourn_time_s = parsed_sojourn
+                break
+
     return {
         "merged": merged,
         "ci_status": ci_status,
         "ci_duration_s": ci_duration_s,
+        "first_pass": first_pass,
+        "rework": rework,
+        "rollback": rollback,
+        "contention_ratio": contention_ratio,
+        "coherency_ratio": coherency_ratio,
+        "sojourn_time_s": sojourn_time_s,
     }
 
 
@@ -176,6 +315,125 @@ def percentile(values: list[float], p: float) -> float | None:
     return round(float(interp), 3)
 
 
+def _compute_snapshot_from_normalized(
+    normalized: list[dict[str, Any]],
+    *,
+    ewma_alpha: float = 0.3,
+    budget_headroom: float | None = None,
+    risk_tier: str | None = None,
+) -> VelocitySnapshotV1_1:
+    contention_values = [
+        rec["contention_ratio"]
+        for rec in normalized
+        if rec["contention_ratio"] is not None
+    ]
+    alpha_hat = compute_ewma(contention_values, span_alpha=ewma_alpha)
+
+    coherency_values = [
+        rec["coherency_ratio"]
+        for rec in normalized
+        if rec["coherency_ratio"] is not None
+    ]
+    beta_hat = compute_ewma(coherency_values, span_alpha=ewma_alpha)
+
+    durations = [
+        rec["ci_duration_s"]
+        for rec in normalized
+        if rec["ci_duration_s"] is not None
+    ]
+    p90_ci_s = float(percentile(durations, 90.0) or 0.0)
+
+    total_records = len(normalized)
+    known_ci = [rec for rec in normalized if rec["ci_status"] in ("pass", "fail")]
+    first_pass_pool = known_ci if known_ci else normalized
+    if first_pass_pool:
+        first_pass_ci = round(
+            sum(1 for rec in first_pass_pool if rec["first_pass"]) / len(first_pass_pool),
+            4,
+        )
+    else:
+        first_pass_ci = 0.0
+
+    if total_records > 0:
+        rework_rate = round(
+            sum(1 for rec in normalized if rec["rework"]) / total_records,
+            4,
+        )
+        rollback_rate = round(
+            sum(1 for rec in normalized if rec["rollback"]) / total_records,
+            4,
+        )
+    else:
+        rework_rate = 0.0
+        rollback_rate = 0.0
+
+    sojourn_values = [
+        rec["sojourn_time_s"]
+        for rec in normalized
+        if rec["sojourn_time_s"] is not None
+    ]
+    sojourn_time_s = sojourn_values[-1] if sojourn_values else p90_ci_s
+
+    return VelocitySnapshotV1_1(
+        alpha_hat=alpha_hat,
+        beta_hat=beta_hat,
+        p90_ci_s=p90_ci_s,
+        first_pass_ci=first_pass_ci,
+        rework_rate=rework_rate,
+        rollback_rate=rollback_rate,
+        total_records=total_records,
+        budget_headroom=budget_headroom,
+        risk_tier=risk_tier,
+        sojourn_time_s=sojourn_time_s,
+    )
+
+
+def compute_telemetry_v1_1(
+    records: list[dict[str, Any]],
+    *,
+    ewma_alpha: float = 0.3,
+    budget_headroom: float | None = None,
+    risk_tier: str | None = None,
+) -> VelocitySnapshotV1_1:
+    """Compute a Telemetry v1.1 snapshot from raw CI/merge records."""
+    normalized = [normalize_record(rec) for rec in records]
+    return _compute_snapshot_from_normalized(
+        normalized,
+        ewma_alpha=ewma_alpha,
+        budget_headroom=budget_headroom,
+        risk_tier=risk_tier,
+    )
+
+
+def evaluate_telemetry_and_adapt(
+    records: list[dict[str, Any]],
+    controller: Any,
+    *,
+    now_s: float | None = None,
+    ewma_alpha: float = 0.3,
+    budget_headroom: float | None = None,
+    risk_tier: str | None = None,
+) -> dict[str, Any]:
+    """Compute Telemetry v1.1 snapshot and evaluate it through an adaptive controller."""
+    snapshot = compute_telemetry_v1_1(
+        records,
+        ewma_alpha=ewma_alpha,
+        budget_headroom=budget_headroom,
+        risk_tier=risk_tier,
+    )
+    snapshot_dict = snapshot.to_dict()
+    decision = controller.evaluate(
+        snapshot_dict,
+        now_s=now_s,
+        risk_tier=risk_tier,
+        budget_headroom=budget_headroom,
+        alpha_hat=snapshot.alpha_hat,
+        beta_hat=snapshot.beta_hat,
+        sojourn_time_s=snapshot.sojourn_time_s,
+    )
+    return {"snapshot": snapshot_dict, "decision": decision}
+
+
 def summarize_records(
     records: list[dict[str, Any]],
     *,
@@ -187,6 +445,7 @@ def summarize_records(
 ) -> dict[str, Any]:
     """Summarize normalized records and compute a gear_shift recommendation."""
     normalized = [normalize_record(rec) for rec in records]
+    snapshot = _compute_snapshot_from_normalized(normalized)
 
     total_records = len(normalized)
     merge_count = sum(1 for rec in normalized if rec["merged"])
@@ -234,6 +493,15 @@ def summarize_records(
         "ci_duration_median_s": ci_duration_median_s,
         "ci_duration_p90_s": ci_duration_p90_s,
         "gear_shift": gear_shift,
+        "telemetry_version": "1.1",
+        "alpha_hat": snapshot.alpha_hat,
+        "beta_hat": snapshot.beta_hat,
+        "p90_ci_s": snapshot.p90_ci_s,
+        "first_pass_ci": snapshot.first_pass_ci,
+        "rework_rate": snapshot.rework_rate,
+        "rollback_rate": snapshot.rollback_rate,
+        "budget_headroom": snapshot.budget_headroom,
+        "risk_tier": snapshot.risk_tier,
     }
 
 

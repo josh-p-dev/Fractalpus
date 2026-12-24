@@ -13,6 +13,7 @@ Implements Epic E / Sub-Issue #181:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import copy
 from datetime import datetime, timezone
 import fnmatch
@@ -23,7 +24,10 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Mapping, Sequence
+import tempfile
+import time
+from typing import Any, Iterator, Mapping, Sequence
+import uuid
 
 def _load_sibling_loader() -> Any:
     """Load `scripts/_sibling_loader.py` without mutating `sys.path` or adding non-stdlib imports."""
@@ -49,8 +53,17 @@ _se_mod = _load_sibling_module("summary_emitter", base_dir=Path(__file__).resolv
 emit_summary = _se_mod.emit_summary
 
 GEAR_ORDER: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
-GEAR_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(GEAR_ORDER)}
 GEAR_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+CODEL_W_TARGET_S: float = 180.0
+CODEL_T_INTERVAL_S: float = 600.0
+DEFAULT_COOLDOWN_UP_S: float = 600.0
+DEFAULT_COOLDOWN_DOWN_S: float = 1200.0
+DEFAULT_DWELL_UP_TASKS: int = 3
+DEFAULT_DWELL_DOWN_TASKS: int = 6
+DEFAULT_FLAP_WINDOW_S: float = 3600.0
+DEFAULT_FLAP_MAX_SHIFTS: int = 3
+DEFAULT_FLAP_HOLD_S: float = 1800.0
+GEAR_FLAP_HOLD_REASON: str = "GEAR_FLAP_HOLD"
 DEFAULT_GEAR_RANKS: dict[str, int] = {
     "eco": 10,
     "cruise": 20,
@@ -82,6 +95,7 @@ DEFAULT_GEARS: dict[str, dict[str, Any]] = {
             "confidence_min": 0.85,
         },
         "max_escalation_pct": 5,
+        "fanout_cap": 3,
         "rationale": "Quota-stretch default: keep children on helium-low and escalate only critical hooks/secrets/contracts (<5%) to peer_sniper.",
     },
     "cruise": {
@@ -105,6 +119,7 @@ DEFAULT_GEARS: dict[str, dict[str, Any]] = {
             "confidence_min": 0.80,
         },
         "max_escalation_pct": 15,
+        "fanout_cap": 5,
         "rationale": "Balanced default: L0/L1 on helium-medium, L2/L3/worker on helium-low with auto-shift up on elevated 0.50-0.79 risk or repeated failures.",
     },
     "high": {
@@ -128,6 +143,7 @@ DEFAULT_GEARS: dict[str, dict[str, Any]] = {
             "confidence_min": 0.90,
         },
         "max_escalation_pct": 35,
+        "fanout_cap": 8,
         "rationale": "High-velocity complex work: upper bucket on L1/L2, tighter Jev PR/receipt gates, and proactive peer_sniper audits on core changes.",
     },
     "overdrive": {
@@ -151,6 +167,7 @@ DEFAULT_GEARS: dict[str, dict[str, Any]] = {
             "confidence_min": 1.0,
         },
         "max_escalation_pct": 100,
+        "fanout_cap": 10,
         "rationale": "Max capability within banned_models for hardest architecture/proof sprints (explicit human opt-in).",
     },
 }
@@ -345,6 +362,7 @@ def find_banned_substring(
     cfg: dict[str, Any] | None = None,
     *,
     allow_l0: bool = False,
+    tier: str | None = None,
 ) -> str | None:
     """Return the first matching banned substring for *model*, or ``None``."""
     model_l = str(model or "").strip().lower()
@@ -361,11 +379,36 @@ def find_banned_substring(
     bm = (cfg or {}).get("banned_models")
     if not isinstance(bm, dict):
         return None
-    allow_overrides = {
-        str(item).strip().lower()
-        for item in (bm.get("allow_overrides") or [])
-        if str(item).strip()
-    }
+    raw_overrides = bm.get("allow_overrides")
+    allow_overrides: set[str] = set()
+    if isinstance(raw_overrides, dict):
+        if tier is not None:
+            tier_vals = raw_overrides.get(str(tier).strip().lower())
+            if isinstance(tier_vals, str):
+                s = tier_vals.strip().lower()
+                if s:
+                    allow_overrides.add(s)
+            elif isinstance(tier_vals, (list, tuple, set)):
+                for item in tier_vals:
+                    s = str(item).strip().lower()
+                    if s:
+                        allow_overrides.add(s)
+        else:
+            for tier_vals in raw_overrides.values():
+                if isinstance(tier_vals, str):
+                    s = tier_vals.strip().lower()
+                    if s:
+                        allow_overrides.add(s)
+                elif isinstance(tier_vals, (list, tuple, set)):
+                    for item in tier_vals:
+                        s = str(item).strip().lower()
+                        if s:
+                            allow_overrides.add(s)
+    elif isinstance(raw_overrides, (list, tuple, set)):
+        for item in raw_overrides:
+            s = str(item).strip().lower()
+            if s:
+                allow_overrides.add(s)
     if model_l in allow_overrides:
         return None
     universal = bm.get("universal_substrings") or []
@@ -444,7 +487,7 @@ def filter_models_for_tier(
     allow_l0 = str(tier).strip().lower() in ("l0", "peer_sniper")
     allowed: list[str] = []
     for model in candidates:
-        if find_banned_substring(model, cfg, allow_l0=allow_l0) is None:
+        if find_banned_substring(model, cfg, allow_l0=allow_l0, tier=tier) is None:
             allowed.append(model)
     return allowed
 
@@ -639,6 +682,649 @@ def _assert_not_plugin_ledger_path(
     return target
 
 
+def _try_import_storage_io() -> Any | None:
+    """Attempt to import canonical ``fractalpus.storage_io`` if available."""
+    try:
+        from fractalpus import storage_io  # type: ignore[import-not-found]
+        return storage_io
+    except ImportError:
+        return None
+
+
+@contextmanager
+def _file_lock(
+    path: Path | str,
+    timeout_s: float = 10.0,
+    stale_s: float = 30.0,
+) -> Iterator[None]:
+    """Acquire an advisory lockfile using ``O_CREAT|O_EXCL`` with stale lock cleanup."""
+    sio = _try_import_storage_io()
+    if sio is not None and hasattr(sio, "file_lock"):
+        with sio.file_lock(path, timeout_s=timeout_s, stale_s=stale_s):
+            yield
+        return
+
+    target = Path(path)
+    lock_path = Path(f"{target}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    fd: int | None = None
+    try:
+        while True:
+            try:
+                fd = os.open(
+                    str(lock_path),
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                )
+                payload = f"{os.getpid()}:{time.time():.6f}\n".encode("ascii", errors="ignore")
+                os.write(fd, payload)
+                break
+            except FileExistsError:
+                try:
+                    age = time.time() - lock_path.stat().st_mtime
+                    if age > stale_s:
+                        lock_path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    continue
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out acquiring lock for {target}")
+                time.sleep(0.01)
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _atomic_write_json(path: Path | str, payload: Mapping[str, Any]) -> None:
+    """Atomically write JSON to *path* using temp file + fsync + ``os.replace``."""
+    sio = _try_import_storage_io()
+    if sio is not None and hasattr(sio, "atomic_write_json"):
+        sio.atomic_write_json(path, payload)
+        return
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(encoded)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(target))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _locked_append_jsonl(path: Path | str, record: Mapping[str, Any]) -> None:
+    """Append a single JSONL record to *path* under ``_file_lock`` with ``fsync``."""
+    sio = _try_import_storage_io()
+    if sio is not None and hasattr(sio, "locked_append_jsonl"):
+        sio.locked_append_jsonl(path, record)
+        return
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, sort_keys=True) + "\n"
+    with _file_lock(target):
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+
+def usl_n_peak(alpha: float, beta: float, min_n: int = 1, max_n: int = 10) -> int:
+    """Compute USL optimal concurrency ceiling ``floor(sqrt((1 - alpha) / beta))``."""
+    lo = int(min_n)
+    hi = int(max_n)
+    if lo > hi:
+        raise ValueError(f"invalid concurrency bounds: min_n={lo} > max_n={hi}")
+    beta_f = float(beta)
+    alpha_f = float(alpha)
+    if beta_f <= 0.0:
+        return hi
+    if alpha_f >= 1.0:
+        return lo
+    raw = math.floor(math.sqrt(max(0.0, (1.0 - alpha_f) / beta_f)))
+    return max(lo, min(hi, int(raw)))
+
+
+class CoDelQueueDetector:
+    """Controlled Delay (CoDel) standing-queue detector for dispatch latency."""
+
+    def __init__(
+        self,
+        target_s: float = CODEL_W_TARGET_S,
+        interval_s: float = CODEL_T_INTERVAL_S,
+    ) -> None:
+        self.target_s = float(target_s)
+        self.interval_s = float(interval_s)
+        self.first_above_time_s: float | None = None
+        self.dropping: bool = False
+
+    def reset(self) -> None:
+        """Clear standing-queue tracking state."""
+        self.first_above_time_s = None
+        self.dropping = False
+
+    def update(self, sojourn_time_s: float, now_s: float) -> bool:
+        """Update detector with observed sojourn time and return whether to drop."""
+        if float(sojourn_time_s) < self.target_s:
+            self.reset()
+            return False
+        now_f = float(now_s)
+        if self.first_above_time_s is None:
+            self.first_above_time_s = now_f
+            return False
+        if (now_f - self.first_above_time_s) >= self.interval_s:
+            self.dropping = True
+            return True
+        return False
+
+
+def aimd_concurrency_step(
+    current_n: int,
+    sojourn_time_s: float,
+    *,
+    n_peak: int,
+    codel_drop: bool = False,
+    min_n: int = 1,
+    max_n: int = 10,
+    target_s: float = CODEL_W_TARGET_S,
+) -> int:
+    """Advance concurrency by one AIMD step bounded by ``[min_n, min(max_n, n_peak)]``."""
+    lo = int(min_n)
+    hi = int(max_n)
+    ceil_n = max(lo, min(hi, int(n_peak)))
+    cur = int(current_n)
+    if codel_drop:
+        return max(lo, min(ceil_n, math.floor(0.5 * cur)))
+    sojourn = float(sojourn_time_s)
+    if sojourn >= 0.8 * float(target_s):
+        return max(lo, min(ceil_n, cur))
+    return min(ceil_n, max(lo, cur) + 1)
+
+
+class GearTransitionEventV1:
+    """Structured audit event emitted on gear shifts and overrides."""
+
+    __slots__ = (
+        "event_id",
+        "scope",
+        "from_gear",
+        "to_gear",
+        "direction",
+        "trigger_source",
+        "trigger_metrics",
+        "hysteresis_window",
+        "cooldown_until_utc",
+        "reversible_override",
+        "reason",
+        "expires_at_utc",
+        "previous_policy_version",
+        "schema_version",
+    )
+
+    def __init__(
+        self,
+        event_id: str,
+        scope: str,
+        from_gear: str,
+        to_gear: str,
+        direction: str,
+        trigger_source: str,
+        trigger_metrics: dict[str, Any],
+        hysteresis_window: dict[str, Any],
+        cooldown_until_utc: str | None,
+        reversible_override: bool,
+        reason: str,
+        expires_at_utc: str | None,
+        previous_policy_version: str,
+        schema_version: str = "1.0",
+    ) -> None:
+        object.__setattr__(self, "event_id", event_id)
+        object.__setattr__(self, "scope", scope)
+        object.__setattr__(self, "from_gear", from_gear)
+        object.__setattr__(self, "to_gear", to_gear)
+        object.__setattr__(self, "direction", direction)
+        object.__setattr__(self, "trigger_source", trigger_source)
+        object.__setattr__(self, "trigger_metrics", trigger_metrics)
+        object.__setattr__(self, "hysteresis_window", hysteresis_window)
+        object.__setattr__(self, "cooldown_until_utc", cooldown_until_utc)
+        object.__setattr__(self, "reversible_override", reversible_override)
+        object.__setattr__(self, "reason", reason)
+        object.__setattr__(self, "expires_at_utc", expires_at_utc)
+        object.__setattr__(self, "previous_policy_version", previous_policy_version)
+        object.__setattr__(self, "schema_version", schema_version)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"cannot delete field {name!r}")
+
+    def __repr__(self) -> str:
+        fields = ", ".join(f"{name}={getattr(self, name)!r}" for name in self.__slots__)
+        return f"{type(self).__name__}({fields})"
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, GearTransitionEventV1):
+            return NotImplemented
+        return all(getattr(self, name) == getattr(other, name) for name in self.__slots__)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return {
+            "event_id": self.event_id,
+            "scope": self.scope,
+            "from_gear": self.from_gear,
+            "to_gear": self.to_gear,
+            "direction": self.direction,
+            "trigger_source": self.trigger_source,
+            "trigger_metrics": copy.deepcopy(self.trigger_metrics),
+            "hysteresis_window": copy.deepcopy(self.hysteresis_window),
+            "cooldown_until_utc": self.cooldown_until_utc,
+            "reversible_override": self.reversible_override,
+            "reason": self.reason,
+            "expires_at_utc": self.expires_at_utc,
+            "previous_policy_version": self.previous_policy_version,
+            "schema_version": self.schema_version,
+        }
+
+
+def _utc_iso(ts_s: float) -> str:
+    return datetime.fromtimestamp(float(ts_s), tz=timezone.utc).isoformat()
+
+
+def _validate_override_args(reason: str, ttl_s: float) -> tuple[str, float]:
+    norm_reason = str(reason if reason is not None else "").strip()
+    if not norm_reason:
+        raise ValueError("override reason must be a non-empty string")
+    try:
+        ttl_f = float(ttl_s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"override ttl_s must be a positive finite number, got {ttl_s!r}") from exc
+    if not math.isfinite(ttl_f) or ttl_f <= 0.0:
+        raise ValueError(f"override ttl_s must be a positive finite number, got {ttl_s!r}")
+    return norm_reason, ttl_f
+
+
+class AdaptiveGearController:
+    """Closed-loop CoDel + AIMD + USL gear and concurrency controller."""
+
+    def __init__(
+        self,
+        *,
+        cfg: dict[str, Any] | None = None,
+        scope: str = "org",
+        initial_gear: str = "cruise",
+        policy_version: str = "v3.0.0",
+        transitions_path: Path | str | None = None,
+        state_path: Path | str | None = None,
+        cooldown_up_s: float = DEFAULT_COOLDOWN_UP_S,
+        cooldown_down_s: float = DEFAULT_COOLDOWN_DOWN_S,
+        dwell_up_tasks: int = DEFAULT_DWELL_UP_TASKS,
+        dwell_down_tasks: int = DEFAULT_DWELL_DOWN_TASKS,
+        flap_window_s: float = DEFAULT_FLAP_WINDOW_S,
+        flap_max_shifts: int = DEFAULT_FLAP_MAX_SHIFTS,
+        flap_hold_s: float = DEFAULT_FLAP_HOLD_S,
+    ) -> None:
+        self.cfg: dict[str, Any] = cfg if cfg is not None else {}
+        self.scope: str = normalize_scope(scope)
+        self.current_gear: str = validate_gear_name(initial_gear, cfg=self.cfg)
+        self.policy_version: str = str(policy_version)
+        self.transitions_path: Path | None = Path(transitions_path) if transitions_path is not None else None
+        self.state_path: Path | None = Path(state_path) if state_path is not None else None
+        self.cooldown_up_s: float = float(cooldown_up_s)
+        self.cooldown_down_s: float = float(cooldown_down_s)
+        self.dwell_up_tasks: int = int(dwell_up_tasks)
+        self.dwell_down_tasks: int = int(dwell_down_tasks)
+        self.flap_window_s: float = float(flap_window_s)
+        self.flap_max_shifts: int = int(flap_max_shifts)
+        self.flap_hold_s: float = float(flap_hold_s)
+
+        self.codel = CoDelQueueDetector()
+        self.last_shift_s: float | None = None
+        self.dwell_tasks: int = 0
+        self.transition_history: list[tuple[float, str, str]] = []
+        self.flap_hold_until_s: float | None = None
+        self.override_gear: str | None = None
+        self.override_reason: str | None = None
+        self.override_expires_s: float | None = None
+        self.concurrency: int = self._fanout_cap(self.current_gear)
+
+    def _fanout_cap(self, gear: str) -> int:
+        catalog = get_gears_catalog(self.cfg)
+        raw_cap = (catalog.get(gear) or {}).get("fanout_cap", 5)
+        try:
+            cap = int(raw_cap)
+        except (TypeError, ValueError):
+            cap = 5
+        return max(1, cap)
+
+    def _persist_event(self, event: GearTransitionEventV1) -> None:
+        if self.transitions_path is not None:
+            _locked_append_jsonl(self.transitions_path, event.to_dict())
+
+    def _persist_state(self) -> None:
+        if self.state_path is None:
+            return
+        payload: dict[str, Any] = {
+            "scope": self.scope,
+            "current_gear": self.current_gear,
+            "policy_version": self.policy_version,
+            "concurrency": self.concurrency,
+            "last_shift_s": self.last_shift_s,
+            "dwell_tasks": self.dwell_tasks,
+            "flap_hold_until_s": self.flap_hold_until_s,
+            "override_gear": self.override_gear,
+            "override_reason": self.override_reason,
+            "override_expires_s": self.override_expires_s,
+            "transition_history": [
+                {"ts_s": ts, "from_gear": fg, "to_gear": tg}
+                for ts, fg, tg in self.transition_history
+            ],
+        }
+        _atomic_write_json(self.state_path, payload)
+
+    def set_override(
+        self,
+        gear: str,
+        *,
+        reason: str,
+        ttl_s: float,
+        now_s: float | None = None,
+        actor_slot: str = "human",
+    ) -> GearTransitionEventV1:
+        """Set a time-bounded manual override requiring non-empty *reason* and positive *ttl_s*."""
+        target = validate_gear_name(gear, cfg=self.cfg)
+        norm_reason, ttl_f = _validate_override_args(reason, ttl_s)
+        now_f = float(time.time() if now_s is None else now_s)
+        expires_s = now_f + ttl_f
+        expires_iso = _utc_iso(expires_s)
+        prev_gear = self.current_gear
+
+        self.override_gear = target
+        self.override_reason = norm_reason
+        self.override_expires_s = expires_s
+
+        event = GearTransitionEventV1(
+            event_id=f"gte_{uuid.uuid4().hex[:12]}",
+            scope=self.scope,
+            from_gear=prev_gear,
+            to_gear=target,
+            direction="override",
+            trigger_source=f"override:{actor_slot}",
+            trigger_metrics={"ttl_s": ttl_f},
+            hysteresis_window={
+                "dwell_tasks": self.dwell_tasks,
+                "cooldown_up_s": self.cooldown_up_s,
+                "cooldown_down_s": self.cooldown_down_s,
+            },
+            cooldown_until_utc=None,
+            reversible_override=True,
+            reason=norm_reason,
+            expires_at_utc=expires_iso,
+            previous_policy_version=self.policy_version,
+        )
+        self._persist_event(event)
+        self._persist_state()
+        return event
+
+    def clear_override(
+        self,
+        *,
+        now_s: float | None = None,
+        reason: str = "manual_clear",
+    ) -> None:
+        """Clear any active manual gear override."""
+        _ = now_s
+        _ = reason
+        self.override_gear = None
+        self.override_reason = None
+        self.override_expires_s = None
+        self._persist_state()
+
+    def evaluate(
+        self,
+        metrics: Mapping[str, Any],
+        *,
+        now_s: float | None = None,
+        risk_tier: str | None = None,
+        budget_headroom: float | None = None,
+        alpha_hat: float = 0.0,
+        beta_hat: float = 0.0,
+        sojourn_time_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate metrics, update CoDel/AIMD/USL concurrency, and apply hysteresis-gated gear shifts."""
+        now_f = float(time.time() if now_s is None else now_s)
+
+        # Auto-expire override when TTL elapses.
+        if self.override_gear is not None and self.override_expires_s is not None:
+            if now_f >= self.override_expires_s:
+                self.override_gear = None
+                self.override_reason = None
+                self.override_expires_s = None
+
+        sojourn_raw = (
+            sojourn_time_s
+            if sojourn_time_s is not None
+            else metrics.get("sojourn_time_s", metrics.get("p90_ci_s", 0.0))
+        )
+        sojourn_f = float(sojourn_raw or 0.0)
+        codel_drop = self.codel.update(sojourn_f, now_f)
+
+        active_gear = self.override_gear if self.override_gear is not None else self.current_gear
+        cap = self._fanout_cap(active_gear)
+        n_peak = usl_n_peak(alpha_hat, beta_hat, min_n=1, max_n=cap)
+        self.concurrency = aimd_concurrency_step(
+            self.concurrency,
+            sojourn_f,
+            n_peak=n_peak,
+            codel_drop=codel_drop,
+            min_n=1,
+            max_n=cap,
+        )
+
+        # If manual override is active, hold override gear.
+        if self.override_gear is not None:
+            return {
+                "gear": self.override_gear,
+                "from_gear": self.current_gear,
+                "to_gear": self.override_gear,
+                "shifted": False,
+                "direction": "hold",
+                "reason": "override_active",
+                "concurrency": self.concurrency,
+                "n_peak": n_peak,
+                "codel_drop": codel_drop,
+                "override_active": True,
+                "flap_hold_active": False,
+                "event": None,
+            }
+
+        # If anti-flap hold is active, hold latched gear.
+        if self.flap_hold_until_s is not None and now_f < self.flap_hold_until_s:
+            return {
+                "gear": self.current_gear,
+                "from_gear": self.current_gear,
+                "to_gear": self.current_gear,
+                "shifted": False,
+                "direction": "hold",
+                "reason": GEAR_FLAP_HOLD_REASON,
+                "concurrency": self.concurrency,
+                "n_peak": n_peak,
+                "codel_drop": codel_drop,
+                "override_active": False,
+                "flap_hold_active": True,
+                "event": None,
+            }
+
+        self.dwell_tasks += 1
+        order = get_gear_order(self.cfg)
+        cur_idx = order.index(self.current_gear)
+
+        first_pass_ci = float(metrics.get("first_pass_ci", 1.0))
+        rework_rate = float(metrics.get("rework_rate", 0.0))
+        rollback_rate = float(metrics.get("rollback_rate", 0.0))
+        p90_ci_s = float(metrics.get("p90_ci_s", 0.0))
+        bh_raw = budget_headroom if budget_headroom is not None else metrics.get("budget_headroom")
+        bh = float(bh_raw) if bh_raw is not None else None
+        rt = str(risk_tier if risk_tier is not None else metrics.get("risk_tier", "")).strip().upper()
+
+        up_reasons: list[str] = []
+        if first_pass_ci < 0.72:
+            up_reasons.append("first_pass_ci_low")
+        if rework_rate > 0.35:
+            up_reasons.append("rework_rate_high")
+        if rollback_rate > 0.05:
+            up_reasons.append("rollback_rate_high")
+        if p90_ci_s > 180.0:
+            up_reasons.append("p90_ci_s_high")
+        if codel_drop:
+            up_reasons.append("codel_drop")
+
+        down_reasons: list[str] = []
+        if first_pass_ci >= 0.88 and rework_rate <= 0.12 and rollback_rate == 0.0 and p90_ci_s <= 90.0:
+            down_reasons.append("healthy_sustained")
+        if bh is not None and bh < 0.15 and rt != "R3":
+            down_reasons.append("budget_headroom_low")
+
+        up_cooldown_ok = (
+            self.last_shift_s is None or (now_f - self.last_shift_s) >= self.cooldown_up_s
+        )
+        down_cooldown_ok = (
+            self.last_shift_s is None or (now_f - self.last_shift_s) >= self.cooldown_down_s
+        )
+
+        from_gear = self.current_gear
+        to_gear = from_gear
+        direction = "hold"
+        reason = "within_deadband"
+        trigger_source = "none"
+
+        if up_reasons and cur_idx < len(order) - 1:
+            if up_cooldown_ok and self.dwell_tasks >= self.dwell_up_tasks:
+                to_gear = order[cur_idx + 1]
+                direction = "up"
+                reason = ",".join(up_reasons)
+                trigger_source = "codel" if codel_drop and len(up_reasons) == 1 else "metrics"
+            else:
+                reason = "up_hysteresis_hold"
+        elif down_reasons and cur_idx > 0:
+            candidate = order[cur_idx - 1]
+            r3_blocked = rt == "R3" and "cruise" in order and order.index(candidate) < order.index("cruise")
+            if r3_blocked:
+                reason = "r3_floor_hold"
+            elif down_cooldown_ok and self.dwell_tasks >= self.dwell_down_tasks:
+                to_gear = candidate
+                direction = "down"
+                reason = ",".join(down_reasons)
+                trigger_source = "budget" if "budget_headroom_low" in down_reasons else "metrics"
+            else:
+                reason = "down_hysteresis_hold"
+
+        event: GearTransitionEventV1 | None = None
+        flap_hold_active = False
+        shifted = to_gear != from_gear
+        if shifted:
+            self.current_gear = to_gear
+            self.last_shift_s = now_f
+            self.dwell_tasks = 0
+            self.transition_history.append((now_f, from_gear, to_gear))
+            cutoff = now_f - self.flap_window_s
+            recent = [item for item in self.transition_history if item[0] >= cutoff]
+            self.transition_history = recent
+
+            cooldown_until_utc = _utc_iso(
+                now_f + (self.cooldown_up_s if direction == "up" else self.cooldown_down_s)
+            )
+            if len(recent) >= self.flap_max_shifts:
+                self.flap_hold_until_s = now_f + self.flap_hold_s
+                latched = max(
+                    (g for _, fg, tg in recent for g in (fg, tg)),
+                    key=lambda g: order.index(g),
+                )
+                self.current_gear = latched
+                to_gear = latched
+                reason = GEAR_FLAP_HOLD_REASON
+                flap_hold_active = True
+                cooldown_until_utc = _utc_iso(self.flap_hold_until_s)
+
+            new_cap = self._fanout_cap(self.current_gear)
+            n_peak = usl_n_peak(alpha_hat, beta_hat, min_n=1, max_n=new_cap)
+            self.concurrency = max(1, min(new_cap, n_peak, self.concurrency))
+
+            event = GearTransitionEventV1(
+                event_id=f"gte_{uuid.uuid4().hex[:12]}",
+                scope=self.scope,
+                from_gear=from_gear,
+                to_gear=to_gear,
+                direction=direction,
+                trigger_source=trigger_source,
+                trigger_metrics={
+                    "first_pass_ci": first_pass_ci,
+                    "rework_rate": rework_rate,
+                    "rollback_rate": rollback_rate,
+                    "p90_ci_s": p90_ci_s,
+                    "sojourn_time_s": sojourn_f,
+                    "budget_headroom": bh,
+                    "risk_tier": rt,
+                    "codel_drop": codel_drop,
+                    "alpha_hat": float(alpha_hat),
+                    "beta_hat": float(beta_hat),
+                },
+                hysteresis_window={
+                    "cooldown_up_s": self.cooldown_up_s,
+                    "cooldown_down_s": self.cooldown_down_s,
+                    "dwell_up_tasks": self.dwell_up_tasks,
+                    "dwell_down_tasks": self.dwell_down_tasks,
+                    "flap_window_s": self.flap_window_s,
+                    "flap_max_shifts": self.flap_max_shifts,
+                    "flap_hold_s": self.flap_hold_s,
+                },
+                cooldown_until_utc=cooldown_until_utc,
+                reversible_override=False,
+                reason=reason,
+                expires_at_utc=None,
+                previous_policy_version=self.policy_version,
+            )
+            self._persist_event(event)
+            self._persist_state()
+
+        return {
+            "gear": self.current_gear,
+            "from_gear": from_gear,
+            "to_gear": to_gear,
+            "shifted": shifted,
+            "direction": direction,
+            "reason": reason,
+            "concurrency": self.concurrency,
+            "n_peak": n_peak,
+            "codel_drop": codel_drop,
+            "override_active": False,
+            "flap_hold_active": flap_hold_active,
+            "event": event,
+        }
+
+
 def append_gear_ledger_entry(
     ledger_path: Path | str,
     *,
@@ -666,11 +1352,7 @@ def append_gear_ledger_entry(
         "confidence": float(confidence) if confidence is not None else None,
     }
     p = _assert_not_plugin_ledger_path(ledger_path, cwd=cwd, plugin_root=plugin_root)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(entry, sort_keys=True) + "\n"
-    with open(p, "a", encoding="utf-8") as fh:
-        fh.write(line)
-        fh.flush()
+    _locked_append_jsonl(p, entry)
     return entry
 
 
@@ -956,6 +1638,11 @@ def _summarize_gear_result(result: Mapping[str, Any]) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for inspecting or explaining gear resolution."""
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    is_set_subcmd = bool(argv_list and argv_list[0] == "set")
+    if is_set_subcmd:
+        argv_list = argv_list[1:]
+
     parser = argparse.ArgumentParser(prog="gear_shifting")
     parser.add_argument("--explain", action="store_true")
     parser.add_argument("--config")
@@ -964,6 +1651,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--path")
     parser.add_argument("--requested-gear")
     parser.add_argument("--override", action="store_true")
+    parser.add_argument("--reason", help="Non-empty reason for manual override or gear set.")
+    parser.add_argument("--ttl", type=float, help="Override TTL in seconds (> 0).")
     parser.add_argument(
         "--format",
         choices=("json", "table"),
@@ -971,7 +1660,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Output format: 'json' (default, machine-readable) or 'table' (aligned human-readable summary).",
     )
     parser.add_argument("--summary", action="store_true", help="Emit compact single-line JSON summary (<2KB).")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(argv_list)
+
+    if is_set_subcmd or (args.override and args.ttl is not None):
+        _validate_override_args(args.reason or "", args.ttl if args.ttl is not None else -1.0)
 
     cfg: dict[str, Any] = {}
     if args.config:

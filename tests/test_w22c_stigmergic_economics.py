@@ -3,9 +3,7 @@
 Covers:
 1. StigmergicBusBridge: pre_launch_route_and_claim, F-gate zero-token FSM bypass
    (fsm_bypassed=True), on_watch_tick, post_retire_settle, fail-open on I/O,
-   fail-closed on InsufficientBudgetError & LeakageError.
-   (Note: fractalpus/stigmergic_bus_bridge.py is not yet on disk; tests target
-   the frozen contract and skip cleanly via pytest.importorskip until landed.)
+   fail-closed on InsufficientBudgetError & LeakageError, and Jev default/fallback.
 2. LinUCBBandit.save atomicity & route_topology auto-loading get_default_state_path().
 3. PheromoneBlackboard._acquire_lock stale-lock PID/mtime recovery & lock-safe sense().
 4. BudgetLedger.commit eff_cap overage re-check raising InsufficientBudgetError.
@@ -48,10 +46,9 @@ from fractalpus.topology_router import (
 
 
 def _import_bridge():
-    return pytest.importorskip(
-        "fractalpus.stigmergic_bus_bridge",
-        reason="fractalpus.stigmergic_bus_bridge not yet on disk",
-    )
+    import fractalpus.stigmergic_bus_bridge as bridge_mod
+
+    return bridge_mod
 
 
 class TestStigmergicBusBridge:
@@ -167,6 +164,87 @@ class TestStigmergicBusBridge:
                     agent_id="worker-1",
                     task_key="task-a",
                 )
+
+    def test_default_use_jev_is_true(self, tmp_path: Path):
+        mod = _import_bridge()
+        bridge = mod.StigmergicBusBridge(ops_dir=tmp_path)
+        assert bridge.use_jev is True
+
+    def test_use_jev_true_offline_populates_fallback_reason_and_logs_telemetry(
+        self, tmp_path: Path
+    ):
+        mod = _import_bridge()
+        telemetry = tmp_path / "telemetry.jsonl"
+        bridge = mod.StigmergicBusBridge(
+            ops_dir=tmp_path,
+            use_jev=True,
+            telemetry_path=telemetry,
+        )
+        offline_decision = mod.TopologyDecision(
+            topology="single_agent",
+            arm_id="single_agent",
+            confidence=0.5,
+            ucb_scores={"single_agent": 0.5},
+            dag_shape="parallel",
+            density_penalty=0.0,
+            jev_used=False,
+            fallback_reason="jev_unavailable",
+            features={},
+        )
+        with patch.object(mod, "route_topology", return_value=offline_decision):
+            res = bridge.pre_launch_route_and_claim(
+                {"files": ["a.py"], "edges": []},
+                agent_id="worker-1",
+                task_key="task-jev-offline",
+            )
+        assert res.fallback_reason == "jev_unavailable"
+        assert telemetry.is_file()
+        events = [
+            json.loads(line)
+            for line in telemetry.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert any(ev.get("fallback_reason") == res.fallback_reason for ev in events)
+
+    def test_use_jev_true_runtime_error_falls_back_cleanly(self, tmp_path: Path):
+        mod = _import_bridge()
+        telemetry = tmp_path / "telemetry.jsonl"
+        bridge = mod.StigmergicBusBridge(
+            ops_dir=tmp_path,
+            use_jev=True,
+            telemetry_path=telemetry,
+        )
+        real_route = mod.route_topology
+
+        def _route_side_effect(task_spec, *, bandit_state=None, use_jev=False):
+            if use_jev:
+                raise RuntimeError("jev boom")
+            return real_route(task_spec, bandit_state=bandit_state, use_jev=False)
+
+        with patch.object(mod, "route_topology", side_effect=_route_side_effect):
+            res = bridge.pre_launch_route_and_claim(
+                {"files": ["a.py"], "edges": []},
+                agent_id="worker-1",
+                task_key="task-jev-err",
+            )
+        assert res.decision is not None
+        assert res.fallback_reason is not None
+        assert "jev_error:RuntimeError" in res.fallback_reason
+
+    def test_use_jev_false_is_deterministic_with_none_fallback_reason(
+        self, tmp_path: Path
+    ):
+        mod = _import_bridge()
+        bridge = mod.StigmergicBusBridge(
+            ops_dir=tmp_path,
+            use_jev=False,
+        )
+        res = bridge.pre_launch_route_and_claim(
+            {"files": ["a.py"], "edges": []},
+            agent_id="worker-1",
+            task_key="task-jev-off",
+        )
+        assert res.fallback_reason is None
 
 
 # ---------------------------------------------------------------------------

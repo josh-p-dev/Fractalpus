@@ -1,6 +1,6 @@
 # W26-D: `web_asset_contract` Proof-Carrying Capsule
 
-**Epic:** `#365` | **Ticket:** `#693` | **Sub-Issues:** `#697` (Contract + Capsule), `#698` (Tests + Live Cockpit v2 Dogfood + Docs)
+**Epic:** `#365` | **Ticket:** `#693` | **Sub-Issues:** `#697` (Contract + Capsule), `#698` (Tests + Dogfood + Docs)
 
 `web_asset_contract` is a pure Python 3.10+ stdlib-only contract verifier and W24-A Proof-Carrying Capsule for validating static web assets, MIME types, and route allowlists across HTML/CSS entrypoints and localhost servers.
 
@@ -63,26 +63,9 @@ Implemented in `fractalpus/contracts/web_asset_contract.py` (re-exported via `fr
 
 ---
 
-## 2. Live Fractalpus Cockpit v2 Receipt
+## 2. Retired Legacy Dashboard Surface Receipt
 
-Executed `run_web_asset_contract_capsule(html_sources=[render_cockpit_html()])` against Fractalpus Cockpit v2:
-
-```json
-{
-  "capsule_receipt": null,
-  "ok": true,
-  "report": {
-    "allowlist_violations": [],
-    "checked_count": 0,
-    "extracted_assets": [],
-    "findings": [],
-    "http_errors": [],
-    "mime_mismatches": [],
-    "missing_assets": [],
-    "ok": true
-  }
-}
-```
+The legacy dashboard surface targeted in the original W26-D dogfood was removed in `v3.0.0`. `web_asset_contract` remains available for offline and localhost validation of static HTML/CSS entrypoints (for example, static HTML docs or local asset servers).
 
 ---
 

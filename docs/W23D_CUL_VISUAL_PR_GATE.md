@@ -20,7 +20,7 @@
 
 ### Box Z — Authorized Zero-Stealth CUL + Jev Coarse-to-Fine Pyramid
 - **Fail-closed kill-switch**: Checks `FRACTALPUS_CUL_KILL_SWITCH` and `.ops/cul_kill_switch`, raising `KillSwitchError` immediately when active.
-- **Owned-window DXGI capture**: Uses `NativeBridge` origin validation and Rust DXGI `cul_cli.exe` (`live_cockpit_qa.probe_rust_dxgi_cul`) for authorized, zero-stealth window capture.
+- **Owned-window DXGI capture**: Uses `NativeBridge` origin validation and Rust DXGI `cul_cli.exe` (`native_probe.probe_rust_dxgi_cul`) for authorized, zero-stealth window capture.
 - **`JevVisualPyramid` selective escalation**: Escalates changed regions of interest (ROIs) to a Tier-3 VLM **only** when local confidence is below `confidence_threshold` **and** `paid_budget_usd > 0` (with `allow_tier3_vlm=True`).
 
 ---
@@ -84,10 +84,10 @@
 1. A module-level function delegating to `fractalpus.cul.visual_pr_gate.run_visual_pr_gate`.
 2. A method on `CulSessionPool` that checks pool kill-switch state before delegating.
 
-### `live_cockpit_qa --pr-verify`
-`fractalpus/cul/live_cockpit_qa.py` provides `run_pr_verify_qa(baseline, candidate, ...)` and CLI flags:
+### `native_probe --pr-verify`
+`fractalpus/cul/native_probe.py` provides `run_pr_verify_qa(baseline, candidate, ...)` and CLI flags:
 ```bash
-python -m fractalpus.cul.live_cockpit_qa --pr-verify --baseline <baseline_path> --candidate <candidate_path>
+python -m fractalpus.cul.native_probe --pr-verify --baseline <baseline_path> --candidate <candidate_path>
 ```
 Optional `--cul-bin` and `--hwnd` flags enable `probe_rust_dxgi_cul` integration for `live_dxgi` verification.
 

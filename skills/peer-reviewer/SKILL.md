@@ -12,12 +12,12 @@ Dispatch scoped, single-pass PR peer reviews across **`claude-code`** and **`cod
 
 ## 1. Configuration (`.ops/fractalpus.json`)
 
-Configure enabled peer-review harnesses under `peer_reviewers` in `.ops/fractalpus.json`. This section is **separate from `banned_models`** so cross-harness peer reviewers (e.g., `claude-code` or `codex`) can be opted in without altering primary orchestration model bans:
+Configure enabled peer-review harnesses under `peer_reviewers` in `.ops/fractalpus.json`. External peer reviewers (`claude_code` / `codex`) default to `enabled: false` (strictly opt-in only, zero silent external API calls). This section is **separate from `banned_models`** so cross-harness peer reviewers can be opted in without altering primary orchestration model bans:
 
 ```json
 {
   "peer_reviewers": {
-    "enabled": true,
+    "enabled": false,
     "harnesses": ["claude-code", "codex"],
     "max_passes_per_pr": 1
   }

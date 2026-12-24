@@ -38,7 +38,17 @@
     },
     "status": {
       "type": "string",
-      "enum": ["completed", "blocked", "handoff_requested"],
+      "enum": [
+        "completed",
+        "partial",
+        "completed_partial",
+        "blocked",
+        "blocked_partial",
+        "failed",
+        "cancelled",
+        "done",
+        "handoff_requested"
+      ],
       "description": "Terminal status of the shift."
     },
     "conversation_id": {
@@ -63,6 +73,18 @@
     "summary": {
       "type": "string"
     },
+    "verification_tier": {
+      "type": "string",
+      "enum": ["unit_verified", "live_verified"]
+    },
+    "delegation_mode": {
+      "type": "string",
+      "enum": ["direct_sniper", "mode_a", "mode_b", "hybrid", "none"]
+    },
+    "l3_children_count": {
+      "type": "integer",
+      "minimum": 0
+    },
     "l3_subagents_count": {
       "type": "integer",
       "minimum": 0
@@ -70,7 +92,56 @@
     "independent_verifier_used": {
       "type": "boolean"
     },
-    "delegation_mode": {
+    "activated_live": {
+      "type": "boolean"
+    },
+    "capability_accounting": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["removed_capability"],
+        "properties": {
+          "removed_capability": {
+            "type": "string",
+            "minLength": 1
+          },
+          "new_home": {
+            "type": "string",
+            "minLength": 1
+          },
+          "retired_reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "anyOf": [
+          { "required": ["new_home"] },
+          { "required": ["retired_reason"] }
+        ]
+      }
+    },
+    "schema_version": {
+      "type": ["integer", "string"]
+    },
+    "pr_url": {
+      "type": "string"
+    },
+    "commit_sha": {
+      "type": "string"
+    },
+    "head_sha": {
+      "type": "string"
+    },
+    "merge_sha": {
+      "type": "string"
+    },
+    "sha": {
+      "type": "string"
+    },
+    "pr_sha": {
+      "type": "string"
+    },
+    "gh_comment_url": {
       "type": "string"
     }
   },

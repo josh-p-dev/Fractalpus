@@ -10,11 +10,15 @@ Update tiers in one command:
 ```bash
 fractalpus models set --l0 <model> --l1 <model> --l2 <model> --worker <model>
 ```
+Strict 4-tier org topology: `L0 -> L1 -> L2 -> L3 -> atomic subagents`.
 - **L0 (`{{MODEL_L0}}`):** Portfolio strategy, ground-truth checks, and cross-shift coordination.
-- **L1 (`{{MODEL_L1}}`):** Domain lead owning a coherent workstream and dispatching L2/worker lanes.
-- **L2 (`{{MODEL_L2}}`):** Feature coordinator / reviewer driving scoped branches to merged PRs.
-- **Workers (`{{MODEL_WORKER}}`):** Disjoint file authors, investigators, and verifiers.
-- **Banned (universal):** `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`
+- **L1 (`{{MODEL_L1}}`):** Domain lead owning a coherent workstream and dispatching L2 lanes.
+- **L2 (`{{MODEL_L2}}`):** Feature coordinator / reviewer driving scoped branches to merged PRs and dispatching L3 shifts.
+- **L3 (`gemini-helium-medium`):** Scoped shift executor managing atomic subagents.
+- **Workers (`{{MODEL_WORKER}}`):** Atomic subagents — disjoint file authors, investigators, and verifiers.
+- **Banned (universal, `banned_models.universal_substrings`):** `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`
+- **Banned (child-only, `banned_models.child_only_substrings`):** `carbon, neon-xhigh`
+- **Peer Sniper / Full Jeverage:** `peer_sniper_enabled: false` by default (Full Jeverage — no silent external Claude/Codex API calls).
 - **Topology Caps:** `max_parallel_l1=unlimited`, `max_parallel_l2_per_l1=unlimited`, `max_workers_per_l2=unlimited`
 
 ### Core Engineering Laws

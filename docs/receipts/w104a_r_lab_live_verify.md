@@ -27,7 +27,7 @@ Total: **10** | Graduated: **10** | Partial: **0** | Pending: **0**
 | R4 | Autonomous Failure-to-Regression-Test Synthesizer | `graduated` | `scripts/ci_failure_repro_draft.py` | - | `tests/test_ci_failure_repro_draft.py` |
 | R5 | Self-Healing CI / Fast Gate Runtime Optimizer | `graduated` | `scripts/run_fast_gate_local.py`, `scripts/ci_router.py` | - | `tests/test_ci_router.py` |
 | R6 | Multi-Desktop Parallel Browser Farms | `graduated` | `scripts/cul_cdp_multitab_bench.py`, `scripts/cul_hwnd_scaling_bench.py` | - | `tests/test_cul_cdp_multitab_bench.py` |
-| R7 | Swarm Cockpit Visual Diff & Latency Oracle | `graduated` | `scripts/north_star_cul_demo.py`, `scripts/live_activation_verify.py` | - | `tests/test_live_activation_verify.py` |
+| R7 | Visual Diff & Latency Oracle *(retired legacy dashboard surface removed in v3.0.0)* | `graduated` | `scripts/north_star_cul_demo.py`, `scripts/live_activation_verify.py` | - | `tests/test_live_activation_verify.py` |
 | R8 | Adaptive Gear-Shifting from Real Velocity Telemetry | `graduated` | `scripts/gear_shifting.py`, `scripts/velocity_telemetry.py` | - | `tests/test_gear_shifting.py`, `tests/test_velocity_telemetry.py` |
 | R9 | Prior-Art Pyramid + Graveyard Auto-Consult | `graduated` | `scripts/prior_art_consult.py`, `scripts/graveyard_graph.py` | - | `tests/test_prior_art_consult.py` |
 | R10 | Superhuman Foom Lab Graduation Tracker | `graduated` | `scripts/r_lab_status.py` | - | `tests/test_r_lab_status.py` |
@@ -57,7 +57,7 @@ Total: **10** | Graduated: **10** | Partial: **0** | Pending: **0**
 | `scripts/prior_art_consult.py` | `0` | `usage: prior_art_consult.py [-h] [--keywords KEYWORDS] [--repo-root REPO_ROOT]` |
 | `scripts/graveyard_graph.py` | `0` | `usage: graveyard_graph.py [-h] {read} ...` |
 | `scripts/browser_farm_plan.py` | `0` | `usage: browser_farm_plan [-h] {plan,cleanup} ...` |
-| `scripts/cockpit_latency_diff.py` | `0` | `usage: cockpit_latency_diff.py [-h] --before BEFORE --after AFTER` |
+| *(legacy latency diff script retired in v3.0.0)* | n/a | *(removed)* |
 
 ## 3. Conclusion
 

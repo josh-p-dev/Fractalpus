@@ -6,9 +6,10 @@ description: >-
   and Verify compounding ROI.
 ---
 
-# `/rsi-loop` — Operational RSI
+# `/rsi-loop` — Operational RSI (v3.0.0 Living RSI)
 
-Convert wave friction into small upgrades in `pcp/roles/`, `skills/`, `hooks/`, and tests. Canonical invariants: `pcp/base.md`, `rules/AGENTS.md`.
+Convert wave friction into small upgrades in `pcp/roles/`, `skills/`, `hooks/`, and tests using **Living RSI** (Immutable Rails, Graveyard v2, SmartScripts JIT v3.0, Empirical GEPA/AutoPR). Canonical invariants: `pcp/base.md`, `rules/AGENTS.md`.
+All claims require full **Jeverage hash-chained receipts** (`peer_sniper_enabled: false` default — zero silent external Claude/Codex API calls; `/astra-sniper` strictly opt-in). Quick health checks use the dad-mode CLI: `fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live.
 
 ## 1. Ethos
 *Creed:* **"Friction is a gift."** · **"Physics, not wishes."** · **"There's a guy for that."** · **"Reduce, Reuse, Recycle."**

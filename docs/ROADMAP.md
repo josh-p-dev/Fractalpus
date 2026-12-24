@@ -55,7 +55,6 @@ flowchart LR
     I415["#415: (Epic F-3) Immutable World-Physics Contract, Overwrite-Proof Pivot FSM, Fail-Closed Diverse QuorumBallot & CalibrationStore"]
     I416["#416: (Epic B-3) SQLite WAL FTS5/BM25F UI ElementStore, Framed Stdio NativeBridge & Tier-Isolated PoolScheduler"]
     I417["#417: (Epic G-3) Non-Overwriting RoleOverlay, O(1)-Delta Bounded Memory Rollups, Leave-One-Out BaselineScorer & Ephemeral BlindExcerpt"]
-    I418["#418: (Epic A-2) Zero-Bloat Localhost Live Swarm Cockpit (SSE + WAL Vitals + 409 Rollback Guard) & Warm-Up Adaptive RSI Anomaly Recommender"]
     I419["#419: (Epic J-3) Active Executable Tablets (C5) Harness & Paired Live AlchemyGrid-N Falsification Experiment"]
     I420["#420: (Epic D-2) Wave 17 Consumer UX, Board Hygiene & Profiler/JIT RSI Polish"]
     I422["#422: (C-2.1) Incremental SQLite WAL AST Call Graph, BM25F Clarity Index & Impact Engine (scripts/repo_graph.py)"]
@@ -71,11 +70,9 @@ flowchart LR
     I432["#432: (M-3.1) Durable SQLite-WAL Reserve/Commit/Rollback BudgetLedger (fractalpus/budget/ledger.py)"]
     I433["#433: (M-3.2) Lock-Safe 3-Class Circuit Breaker Registry (fractalpus/infra/resilience.py)"]
     I434["#434: (J-3.2) Paired Live Non-Ceiling AlchemyGrid-N Trial Execution (C5 Active Executable Tablets)"]
-    I435["#435: (A-2.1) Cockpit Core: Async Event Bus, SQLite WAL State Index & Controls"]
     I436["#436: (M-3.3) Falsifiable Acceptance Tests & Architecture Docs for Epic M-3"]
     I437["#437: (J-3.3) Independent Evaluator Re-Grade & Holm-Bonferroni Verdict for J-3 (C5 vs B0/B1/C2/C4)"]
     I438["#438: (A-2.2) Warm-Up Adaptive RSI Anomaly Detector & Proposal Synthesizer"]
-    I439["#439: (A-2.3) Loopback HTTP+SSE Server, Zero-Bloat UI, Docs & Falsifiable Acceptance Tests"]
     I440["#440: (Epic A-3) Live Self-Hosting Dogfood Loop — Wire v1.8.0 Cognitive Profiler, Causal Graveyard, WAL Skill Compiler, Federated Tablets, fractalpus evolve & Live cul_pool Into Our Own Fleet"]
     I441["#441: (G-3a) Pure RoleOverlay & Leave-One-Out BaselineScorer"]
     I442["#442: (G-3b) O(1)-Delta Bounded Memory Rollups & Ephemeral BlindExcerpt"]
@@ -90,7 +87,6 @@ flowchart LR
     I462["#462: (Release) Fractalpus v1.9.0 — The Agent-Native Control Plane (Synced Docs, Clean Wheel Release & Cold Consumer Walkthrough)"]
     I463["#463: (Epic C-4) Live 15ms repo_graph + symbol_guard Pre-Edit Builder Hook Integration & Live Proof"]
     I464["#464: (Epic M-4) Live Control-Plane Wiring: org_bus BudgetLedger/CircuitBreakers, O(1) memory_rollup Shifts & World-Contract/Pivot Supervisor"]
-    I465["#465: (Epic A-4) Live Swarm Cockpit Fleet Telemetry Bridge, Active-Fleet Live Boot, Live cul_pool Visual QA & Signed Wave 17/18 Tablets"]
     I466["#466: (Epic C-5) Live Gen-3/4 FractalWire Shadow Fleet Bridge & Live-LLM Multi-Hop 3-Arm Benchmark (B0 vs B1 vs C3)"]
     I467["#467: (Epic H-3) Canonical Tuple AST Retrieval Schema (Drop C2 Hints; Keep StaticMethodCompiler) & Pre-Calibrated Live Invention Trial"]
     I468["#468: (Epic K-3) Non-Ceiling 2nd-Order Recursion (gen_0 Pre-Calibrated 0.30-0.55) & Wider MAP-Elites Descriptors Live Trial"]
@@ -111,9 +107,6 @@ flowchart LR
     I484["#484: (K-3.1) Non-Ceiling Multi-Constraint Domain, 3D MAP-Elites & Pre-Freeze gen_0 Calibration Engine"]
     I485["#485: (H-3.4) Independent Blind Verifier, Exact McNemar and Bootstrap 95pct CI, Final Honest Verdict and Hygiene Gate"]
     I486["#486: (K-3.2) Matched-Budget Live 2nd-Order Recursion Trial (gen_0-gen_1-gen_2 vs Best-of-N) & Honest Report"]
-    I487["#487: (W18-C.1) Fleet Telemetry Bridge, /api/stream SSE Alias & fractalpus cockpit serve CLI"]
-    I488["#488: (W18-C.2) Live cul_pool Cockpit Visual QA (ElementStore BM25F), Signed Tablets Helper & Docs"]
-    I489["#489: (W18-C.3) Live Active-Fleet Cockpit Boot, Live cul_pool QA Proof, Signed Tablets Receipt & Tests"]
     I490["#490: (Epic E-3) Flagship README, Animated SVGs & Architecture/Research Docs Overhaul (v1.9.0+ Control Plane & Grand Experiment Showcase)"]
     I491["#491: (E-3.1) Refresh all 6 existing animated SVGs to v1.9.0+ Control Plane"]
     I492["#492: (E-3.2) Create 3 brand-new flagship animated SVGs (Control Plane, FractalWire 4-Gen, Honesty Ladder)"]
@@ -173,7 +166,6 @@ flowchart LR
     I568["#568: W20-B2: DGM Shadow RSI v2 Daemon, Autonomous Experiment Scientist, Docs & Tests"]
     I569["#569: (W20-D.1) CEGIS/SyGuS Invention Synthesizer & Hash-Pinned Capsule Archive"]
     I570["#570: (W20-D.2) Blind Held-Out Transfer Eval (H-4 + J-6), Report & Tests"]
-    I571["#571: W20-C1: Borax AST Tracer, Proxy Shims, CLI Mounts (quorum, cul cockpit-qa, shadow-rsi) & Docs"]
     I572["#572: W20-C2: Live Friction Fixes (merge-closeout CI/SHA + FreshnessGate, org_bus rebind/UUID, guard_universal_safety) & Regression Tests"]
     I577["#577: W21-A: Causal Agent Replay & Counterfactual Off-Policy RSI (SCM + DR-OPE + Vouch Contracts)"]
     I578["#578: W21-B: Proof-Carrying Neuro-Symbolic Policy & Capsule Verifier (Abstract Interpretation + NSVIF + Regime-Precondition Gating)"]
@@ -209,7 +201,6 @@ flowchart LR
     I605["#605: feat(w23a): zero-touch autonomous release train on release/vX.Y.Z branches (zero main mutex)"]
     M2 --> I605
     I606["#606: W22-A.1: Wake-Sleep LibraryCompressor (fractalpus/library_compressor.py)"]
-    I607["#607: feat(w23b): Live Web Cockpit v2 (real-time DAG, Pareto economics & PR merge radar) + cold polyglot onboarding"]
     M2 --> I607
     I608["#608: W22-A.2: ShinkaEvolve HierarchicalCEGISSynthesizer + invention_synthesizer.py wiring"]
     I609["#609: feat(w23c): 2nd-order Meta-RSI autonomous loop (AnytimeScientist + CoevolutionForge + StigmergicBusBridge)"]
@@ -273,14 +264,12 @@ flowchart LR
 - [#415](https://github.com/josh-p-dev/Fractalpus/issues/415) [Epic F-3] Immutable World-Physics Contract, Overwrite-Proof Pivot FSM, Fail-Closed Diverse QuorumBallot & CalibrationStore (status:in-review)
 - [#416](https://github.com/josh-p-dev/Fractalpus/issues/416) [Epic B-3] SQLite WAL FTS5/BM25F UI ElementStore, Framed Stdio NativeBridge & Tier-Isolated PoolScheduler (status:in-review)
 - [#417](https://github.com/josh-p-dev/Fractalpus/issues/417) [Epic G-3] Non-Overwriting RoleOverlay, O(1)-Delta Bounded Memory Rollups, Leave-One-Out BaselineScorer & Ephemeral BlindExcerpt (status:in-review)
-- [#418](https://github.com/josh-p-dev/Fractalpus/issues/418) [Epic A-2] Zero-Bloat Localhost Live Swarm Cockpit (SSE + WAL Vitals + 409 Rollback Guard) & Warm-Up Adaptive RSI Anomaly Recommender (status:in-review)
 - [#419](https://github.com/josh-p-dev/Fractalpus/issues/419) [Epic J-3] Active Executable Tablets (C5) Harness & Paired Live AlchemyGrid-N Falsification Experiment (status:in-review)
 - [#420](https://github.com/josh-p-dev/Fractalpus/issues/420) [Epic D-2] Wave 17 Consumer UX, Board Hygiene & Profiler/JIT RSI Polish (status:in-review)
 - [#440](https://github.com/josh-p-dev/Fractalpus/issues/440) [Epic A-3] Live Self-Hosting Dogfood Loop — Wire v1.8.0 Cognitive Profiler, Causal Graveyard, WAL Skill Compiler, Federated Tablets, fractalpus evolve & Live cul_pool Into Our Own Fleet (status:in-review)
 - [#447](https://github.com/josh-p-dev/Fractalpus/issues/447) [Epic C-3] FractalWire (FWP) — Tokenizer-Calibrated, Losslessly Interpretable Evolving Agent-Native Wire Protocol, Antigravity Enforcement Hook & Paired Token/Fidelity Benchmark (status:in-review)
 - [#463](https://github.com/josh-p-dev/Fractalpus/issues/463) [Epic C-4] Live <15ms repo_graph + symbol_guard Pre-Edit Builder Hook Integration & Live Proof (status:in-review)
 - [#464](https://github.com/josh-p-dev/Fractalpus/issues/464) [Epic M-4] Live Control-Plane Wiring: org_bus BudgetLedger/CircuitBreakers, O(1) memory_rollup Shifts & World-Contract/Pivot Supervisor (status:in-review)
-- [#465](https://github.com/josh-p-dev/Fractalpus/issues/465) [Epic A-4] Live Swarm Cockpit Fleet Telemetry Bridge, Active-Fleet Live Boot, Live cul_pool Visual QA & Signed Wave 17/18 Tablets (status:in-review)
 - [#466](https://github.com/josh-p-dev/Fractalpus/issues/466) [Epic C-5] Live Gen-3/4 FractalWire Shadow Fleet Bridge & Live-LLM Multi-Hop 3-Arm Benchmark (B0 vs B1 vs C3) (status:in-review)
 - [#467](https://github.com/josh-p-dev/Fractalpus/issues/467) [Epic H-3] Canonical Tuple AST Retrieval Schema (Drop C2 Hints; Keep StaticMethodCompiler) & Pre-Calibrated Live Invention Trial (status:in-review)
 - [#468](https://github.com/josh-p-dev/Fractalpus/issues/468) [Epic K-3] Non-Ceiling 2nd-Order Recursion (gen_0 Pre-Calibrated 0.30-0.55) & Wider MAP-Elites Descriptors Live Trial (status:in-review)
@@ -342,11 +331,9 @@ flowchart LR
 - [#432](https://github.com/josh-p-dev/Fractalpus/issues/432) [M-3.1] Durable SQLite-WAL Reserve/Commit/Rollback BudgetLedger (fractalpus/budget/ledger.py) (status:in-review)
 - [#433](https://github.com/josh-p-dev/Fractalpus/issues/433) [M-3.2] Lock-Safe 3-Class Circuit Breaker Registry (fractalpus/infra/resilience.py) (status:in-review)
 - [#434](https://github.com/josh-p-dev/Fractalpus/issues/434) [J-3.2] Paired Live Non-Ceiling AlchemyGrid-N Trial Execution (C5 Active Executable Tablets) (status:in-review)
-- [#435](https://github.com/josh-p-dev/Fractalpus/issues/435) [A-2.1] Cockpit Core: Async Event Bus, SQLite WAL State Index & Controls (status:in-review)
 - [#436](https://github.com/josh-p-dev/Fractalpus/issues/436) [M-3.3] Falsifiable Acceptance Tests & Architecture Docs for Epic M-3 (status:in-review)
 - [#437](https://github.com/josh-p-dev/Fractalpus/issues/437) [J-3.3] Independent Evaluator Re-Grade & Holm-Bonferroni Verdict for J-3 (C5 vs B0/B1/C2/C4) (status:in-review)
 - [#438](https://github.com/josh-p-dev/Fractalpus/issues/438) [A-2.2] Warm-Up Adaptive RSI Anomaly Detector & Proposal Synthesizer (status:in-review)
-- [#439](https://github.com/josh-p-dev/Fractalpus/issues/439) [A-2.3] Loopback HTTP+SSE Server, Zero-Bloat UI, Docs & Falsifiable Acceptance Tests (status:in-review)
 - [#441](https://github.com/josh-p-dev/Fractalpus/issues/441) [G-3a] Pure RoleOverlay & Leave-One-Out BaselineScorer (status:in-review)
 - [#442](https://github.com/josh-p-dev/Fractalpus/issues/442) [G-3b] O(1)-Delta Bounded Memory Rollups & Ephemeral BlindExcerpt (status:in-review)
 - [#443](https://github.com/josh-p-dev/Fractalpus/issues/443) [G-3c] Epic G-3 Acceptance Tests, Docs & Public Hygiene Gate (status:in-review)
@@ -372,9 +359,6 @@ flowchart LR
 - [#484](https://github.com/josh-p-dev/Fractalpus/issues/484) [K-3.1] Non-Ceiling Multi-Constraint Domain, 3D MAP-Elites & Pre-Freeze gen_0 Calibration Engine (status:in-review)
 - [#485](https://github.com/josh-p-dev/Fractalpus/issues/485) [H-3.4] Independent Blind Verifier, Exact McNemar and Bootstrap 95pct CI, Final Honest Verdict and Hygiene Gate (status:in-review)
 - [#486](https://github.com/josh-p-dev/Fractalpus/issues/486) [K-3.2] Matched-Budget Live 2nd-Order Recursion Trial (gen_0->gen_1->gen_2 vs Best-of-N) & Honest Report (status:in-review)
-- [#487](https://github.com/josh-p-dev/Fractalpus/issues/487) [W18-C.1] Fleet Telemetry Bridge, /api/stream SSE Alias & fractalpus cockpit serve CLI (status:in-review)
-- [#488](https://github.com/josh-p-dev/Fractalpus/issues/488) [W18-C.2] Live cul_pool Cockpit Visual QA (ElementStore BM25F), Signed Tablets Helper & Docs (status:in-review)
-- [#489](https://github.com/josh-p-dev/Fractalpus/issues/489) [W18-C.3] Live Active-Fleet Cockpit Boot, Live cul_pool QA Proof, Signed Tablets Receipt & Tests (status:in-review)
 - [#491](https://github.com/josh-p-dev/Fractalpus/issues/491) [E-3.1] Refresh all 6 existing animated SVGs to v1.9.0+ Control Plane (status:in-review)
 - [#492](https://github.com/josh-p-dev/Fractalpus/issues/492) [E-3.2] Create 3 brand-new flagship animated SVGs (Control Plane, FractalWire 4-Gen, Honesty Ladder) (status:in-review)
 - [#493](https://github.com/josh-p-dev/Fractalpus/issues/493) [E-3.3] Overhaul flagship docs (README, ARCHITECTURE, FRONTIER-RESEARCH, AGENT-SETUP, llms.txt) (status:in-review)
@@ -417,7 +401,6 @@ flowchart LR
 - [#568](https://github.com/josh-p-dev/Fractalpus/issues/568) W20-B2: DGM Shadow RSI v2 Daemon, Autonomous Experiment Scientist, Docs & Tests (status:in-review)
 - [#569](https://github.com/josh-p-dev/Fractalpus/issues/569) [W20-D.1] CEGIS/SyGuS Invention Synthesizer & Hash-Pinned Capsule Archive (status:in-review)
 - [#570](https://github.com/josh-p-dev/Fractalpus/issues/570) [W20-D.2] Blind Held-Out Transfer Eval (H-4 + J-6), Report & Tests (status:in-review)
-- [#571](https://github.com/josh-p-dev/Fractalpus/issues/571) W20-C1: Borax AST Tracer, Proxy Shims, CLI Mounts (quorum, cul cockpit-qa, shadow-rsi) & Docs (status:in-review)
 - [#572](https://github.com/josh-p-dev/Fractalpus/issues/572) W20-C2: Live Friction Fixes (merge-closeout CI/SHA + FreshnessGate, org_bus rebind/UUID, guard_universal_safety) & Regression Tests (status:in-review)
 - [#582](https://github.com/josh-p-dev/Fractalpus/issues/582) W21-D.1: Stigmergic Workflow Compiler Core & Unit Tests (status:in-review)
 - [#583](https://github.com/josh-p-dev/Fractalpus/issues/583) W21-D.2: Paired Dual Benchmark & Stigmergy Compiler Docs (status:in-review)
@@ -439,7 +422,6 @@ flowchart LR
 - [#604](https://github.com/josh-p-dev/Fractalpus/issues/604) feat(w22v3): adaptive Tier-S/M/L topology guard, parallel async bus RPC & token/turn shift watchdog (status:in-progress)
 - [#605](https://github.com/josh-p-dev/Fractalpus/issues/605) feat(w23a): zero-touch autonomous release train on release/vX.Y.Z branches (zero main mutex) (status:ready)
 - [#606](https://github.com/josh-p-dev/Fractalpus/issues/606) W22-A.1: Wake-Sleep LibraryCompressor (fractalpus/library_compressor.py)
-- [#607](https://github.com/josh-p-dev/Fractalpus/issues/607) feat(w23b): Live Web Cockpit v2 (real-time DAG, Pareto economics & PR merge radar) + cold polyglot onboarding (status:ready)
 - [#608](https://github.com/josh-p-dev/Fractalpus/issues/608) W22-A.2: ShinkaEvolve HierarchicalCEGISSynthesizer + invention_synthesizer.py wiring
 - [#609](https://github.com/josh-p-dev/Fractalpus/issues/609) feat(w23c): 2nd-order Meta-RSI autonomous loop (AnytimeScientist + CoevolutionForge + StigmergicBusBridge) (status:ready)
 - [#610](https://github.com/josh-p-dev/Fractalpus/issues/610) feat(w23d): CUL v2 visual PR verification — Rust DXGI + Jev visual pyramid in automated acceptance gates (status:ready)

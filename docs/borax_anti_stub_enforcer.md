@@ -16,7 +16,6 @@ The enforcer operates across two complementary layers:
      - `fractalpus/cli.py`
      - `scripts/org_bus*.py`
      - registered `hooks/*.py` (referenced in `hooks.json` / `.claude-plugin/hooks.json`, or transitively imported by a registered hook)
-     - `fractalpus/cockpit/*.py`
    - Scans Python production code and entrypoints for active `NotImplementedError` raises and stub/placeholder handler dicts, and scans Rust source under `crates/fractalpus-cul/src` (after stripping comments and `#[cfg(test)]` blocks) for mock-only `*Client` traits.
    - Scans dogfood/benchmark modules for `live_verified` claims paired with synthetic fixture markers without provenance guards.
    - Cross-checks `hooks/*.py` against `hooks.json` and `.claude-plugin/hooks.json`, including transitive helper imports from registered hooks.
@@ -166,4 +165,4 @@ None. `fractalpus/self_host_dogfood.py` gates `live_verified` with `evidence_cla
 - **Core compounding engines (5 P0 `DEAD_SHELFWARE_ENGINE`):** `blackboard_g1`, `cognitive_profiler`, `federated_tablets`, `skill_compiler`, `trace_jit` — wire into live CLI/org entrypoints (W18-A..M compounding wiring lanes).
 - **Production Rust stub (1 P0 `STUB_HANDLER_IN_PROD`):** `VisionClient` in `crates/fractalpus-cul/src/perception/vision_adapter.rs` — add a non-mock production `impl VisionClient` or remove mock-only fallback from production builds.
 - **Unregistered hooks (2 P1 `HOOK_UNREGISTERED_IN_MANIFEST`):** `hooks/dogfood_telemetry_hook.py` and `hooks/wire_lexicon_guard.py` — register in `hooks.json` / `.claude-plugin/hooks.json` or remove if superseded.
-- **Remaining shelfware modules (17 P1 `DEAD_SHELFWARE_ENGINE`):** `budget.ledger`, `bus_contract`, `config_loader`, `cul.*`, `cul_pool`, `evolve_calibration`, `gh_board`, `infra.resilience`, `migrations`, `modality_router`, `org_bus`, `pivot_controller`, `quorum_policy`, `wire_protocol` — wire into live production entrypoints (`fractalpus/cli.py`, `scripts/org_bus*.py`, or `fractalpus/cockpit/*`) or prune dead code under W18-A..M.
+- **Remaining shelfware modules (17 P1 `DEAD_SHELFWARE_ENGINE`):** `budget.ledger`, `bus_contract`, `config_loader`, `cul.*`, `cul_pool`, `evolve_calibration`, `gh_board`, `infra.resilience`, `migrations`, `modality_router`, `org_bus`, `pivot_controller`, `quorum_policy`, `wire_protocol` — wire into live production entrypoints (`fractalpus/cli.py` or `scripts/org_bus*.py`) or prune dead code under W18-A..M.

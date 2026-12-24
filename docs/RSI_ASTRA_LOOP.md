@@ -1,6 +1,8 @@
 # Operational RSI — Astra Borax Hunt & Challenger Tournament
 
 > **Scope:** Additive `--astra-borax-hunt` / `--mode challenger` workflow on `scripts/rsi_propose.py`, disposable `git worktree` lifecycle, zero-leak cleanup guarantees, trust boundary, fail-closed receipt verification, exit codes, JSON schema, and offline/CI stubbing.
+>
+> **Strict Opt-In Default (`peer_sniper_enabled: false`):** External `peer_sniper`, Codex, and Claude Code invocations are **disabled by default** in `fractalpus.config.json` (`models.peer_sniper_enabled: false`, `peer_reviewers.codex.enabled: false`, `peer_reviewers.claude_code.enabled: false`). There are **zero silent external API calls** — `--astra-borax-hunt` / `--mode challenger` runs only when explicitly requested (or stubbed offline via `--challenger-cmd`).
 
 ## 1. Additive CLI Flags (`scripts/rsi_propose.py`)
 

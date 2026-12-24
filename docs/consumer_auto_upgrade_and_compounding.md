@@ -77,7 +77,7 @@ flowchart LR
 Every `SessionStart` appends `build_compounding_heartbeat()` (`_COMPOUNDING_HEARTBEAT`, a single fixed-budget line `<= 220` characters) on both active and fail-closed `MISSION.json` paths, outside `CURRENT.md` truncation:
 
 ```text
-[COMPOUNDING ACTIVE] symbol_guard | dogfood_telemetry/graveyard scars | BudgetLedger | CUL visual-qa | Swarm Cockpit
+[COMPOUNDING ACTIVE] symbol_guard | dogfood_telemetry/graveyard scars | BudgetLedger | CUL visual-qa
 ```
 
 | Heartbeat Capability | Codebase Component | Role Surfaced at Boot |
@@ -86,7 +86,6 @@ Every `SessionStart` appends `build_compounding_heartbeat()` (`_COMPOUNDING_HEAR
 | `dogfood_telemetry` / graveyard scars | `hooks/dogfood_telemetry_hook.py` | Fail-open tool telemetry & repeat-mistake scar advisories |
 | `BudgetLedger` | `fractalpus.budget` | Atomic SQLite-backed spend reservation & window accounting |
 | `CUL visual-qa` | `CUL` (Computer Use Layer) | Isolated visual verification capability (`visual-qa` is a W18 heartbeat label) |
-| `Swarm Cockpit` | `fractalpus/cockpit/` | Live swarm observability & coordination surface |
 
 Keeping the heartbeat under `220` characters keeps `SessionStart` injection compact while making active org capabilities immediately visible after session start or compaction.
 

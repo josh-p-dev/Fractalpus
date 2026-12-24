@@ -2,6 +2,8 @@
 
 Operational reference for the integrated System-1 Jev pre-screen and System-2 Astra audit gate in `scripts/merge_train.py`, dispatched via `scripts/invoke_astra_portable.py`.
 
+> **Strict Opt-In Default (`peer_sniper_enabled: false`):** External `peer_sniper`, Codex, and Claude Code invocations are **disabled by default** in `fractalpus.config.json` (`models.peer_sniper_enabled: false`, `peer_reviewers.codex.enabled: false`, `peer_reviewers.claude_code.enabled: false`). Zero silent external API calls are made unless explicitly enabled or opted in via CLI flags (`--astra-audit`) or stubbed offline via `--astra-cmd`.
+
 ## CLI Flags
 
 ### `scripts/merge_train.py run`

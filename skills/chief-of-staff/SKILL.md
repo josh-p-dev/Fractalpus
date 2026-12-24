@@ -7,6 +7,8 @@ description: DRY chief_of_staff charter (L0–L3): ops setup, gh dumps, board sy
 
 Role: `pcp/roles/chief_of_staff.md` (`allow_at_levels`: `["L0","L1","L2","L3"]`). Shared rules: `pcp/base.md`, `rules/AGENTS.md`.
 
+> **v3.0.0 Mandate:** Zero Web Cockpit UI — operate through Dad-mode CLI (`fractalpus status`, `fractalpus doctor --fix`, and the capabilities command with --verify-live), Living RSI loops, and Full Jeverage hash-chained receipts.
+
 ## 1. 4-Tier Invocation
 `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`.
 - **L0:** `fractalpus bus launch-one --level L1 --role chief_of_staff --auto-role-layer` (no native `/swarm` workers).

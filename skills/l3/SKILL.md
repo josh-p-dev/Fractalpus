@@ -30,9 +30,12 @@ Universal laws live in `pcp/base.md` and `rules/AGENTS.md`.
 - Rebind: `fractalpus bus rebind --manifest <manifest> --parent-cid <NEW_L2_CID>` (`--dry-run`, `--no-notify`).
 
 ## 4. Closeout Sequence
-1. Check real receipts (`git status`, `git diff --stat`, exit codes, verifier output).
-2. Write `deliverable.md` FIRST (changed files, receipts, open tensions, `/rsi-loop` notes).
+1. Check real receipts (`git status`, `git diff --stat`, exit codes, verifier output with `PYTHONPATH="" JEV_API_KEY=""` verifier parity).
+2. Write `deliverable.md` FIRST (changed files, Jeverage hash-chained receipts, open tensions, `/rsi-loop` notes; `peer_sniper_enabled: false` default — `/astra-sniper` strictly opt-in).
 3. Kill all workers: `swarm{action:"kill"}`.
-4. Write atomic `DONE.json` SECOND (`slot`, `status`, `conversation_id`, `deliverable_path`, `completed_utc`, `l3_children_count: 0`, `l3_subagents_count >= 1`, `independent_verifier_used`, `delegation_mode`, `open_tensions`; `"gh_issue_updated": true` if bound).
+4. Write atomic `DONE.json` SECOND (`slot`, `status`, `conversation_id`, `deliverable_path`, `completed_utc`, `l3_children_count: 0`, `l3_subagents_count >= 1`, `independent_verifier_used`, `delegation_mode`, `done_sentinel`, `verification_tier`, `open_tensions`; `"gh_issue_updated": true` if bound):
+   - `delegation_mode: "mode_b"` (allowed values: `direct_sniper|mode_a|mode_b|hybrid|none`)
+   - `done_sentinel`: literal absolute path to the completion sentinel file
+   - `verification_tier`: allowed values `unit_verified|live_verified`
 5. Validate: `fractalpus bus validate --kind done --file <output_dir>/DONE.json`.
 6. `send_message` parent L2; parent runs `fractalpus bus retire --conversation-id <L3_CID> --archive`.

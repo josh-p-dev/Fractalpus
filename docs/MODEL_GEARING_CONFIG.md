@@ -19,9 +19,20 @@ Layers are loaded and merged from lowest to highest precedence (later layers ove
 
 > **User config override:** Setting `$FRACTALPUS_USER_CONFIG` overrides the user config file paths (`~/.config/fractalpus/config.json` and `~/.fractalpus/config.json`).
 
-## 2. Mutable `banned_models`
+## 2. Opt-In `peer_sniper`, Allowlists & Mutable `banned_models`
 
-`banned_models` supports merge-or-replace semantics and explicit unban/override lists so operators can safely opt into restricted models without editing plugin defaults.
+By default in `fractalpus.config.json` and `fractalpus/config_loader.py`, external peer-sniper and cross-family reviewers are **strictly opt-in and disabled**:
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `models.peer_sniper_enabled` | `boolean` | `false` | Master switch for `peer_sniper` escalation (`gpt-6.3-astra`). Disabled by default — zero silent external API calls. |
+| `models.allowed_l0_models` | `string[]` | see `fractalpus.config.json` | Allowed model IDs for L0 portfolio coordination. |
+| `models.allowed_child_models` | `string[]` | see `fractalpus.config.json` | Allowed model IDs for L1/L2/L3/worker child tiers (`gemini-4-neon-high/medium/low`, `gemini-helium-high/medium/low`). |
+| `models.allowed_peer_sniper_models` | `string[]` | `["gpt-6.3-astra"]` | Allowed model IDs when `peer_sniper_enabled` is explicitly set to `true`. |
+| `peer_reviewers.codex.enabled` | `boolean` | `false` | Opt-in toggle for external Codex CLI peer reviews. |
+| `peer_reviewers.claude_code.enabled` | `boolean` | `false` | Opt-in toggle for external Claude Code CLI peer reviews. |
+
+`banned_models` supports merge-or-replace semantics and explicit unban/override lists so operators can safely opt into restricted models without editing plugin defaults. Default `universal_substrings` include `flash_lite`, `flash-lite`, `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, `hydrogen`; default `child_only_substrings` include `carbon`, `neon-xhigh`.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -39,7 +50,7 @@ Layers are loaded and merged from lowest to highest precedence (later layers ove
 
 ## 3. Custom `gears`, `gear_state`, and `gear_order`
 
-Operators and repos can define custom gears alongside the built-in ladder (`eco`, `cruise`, `high`, `overdrive`).
+Operators and repos can define custom gears alongside the built-in ladder (`eco`, `cruise`, `high`, `overdrive`) configured in `fractalpus.config.json` and `scripts/gear_shifting.py` (`MODEL_TIERS = ("l0", "l1", "l2", "l3", "worker", "peer_sniper")`). Default `gear_state` in `fractalpus.config.json` is `"default": "eco"`, `"min_gear": "eco"`, `"max_gear": "high"`.
 
 ### Slug Rules & Rank Defaults
 

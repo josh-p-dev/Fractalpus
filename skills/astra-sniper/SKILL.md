@@ -8,6 +8,8 @@ description: >-
 
 # `/astra-sniper` — Cross-Harness Peer Sniper
 
+> **v3.0.0 Opt-In Default:** `peer_sniper_enabled: false` by default — zero silent external Claude/Codex API calls. `/astra-sniper` is strictly opt-in, and every run emits Full Jeverage hash-chained receipts.
+
 Pair strict 4-tier orchestration (`L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents`) with cross-harness verification (`models.peer_sniper` via `codex exec`). Canonical rules: `pcp/base.md`, `rules/AGENTS.md`.
 
 > **Unified Peer-Review Parity:** For unified `claude-code` + `codex` PR peer reviews (`fractalpus peer-review` / `scripts/peer_reviewer.py`, `peer_reviewers` config in `.ops/fractalpus.json`, `< 4`-file / doc-only auto-skip, and graceful degradation), see `/peer-reviewer` (`skills/peer-reviewer/SKILL.md`). Use `/astra-sniper` for Codex-specific deep forensics, multimodal QA (`-i <image>`), and isolated `--mode challenger` worktrees.

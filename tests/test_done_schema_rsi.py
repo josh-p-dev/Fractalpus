@@ -155,3 +155,35 @@ def test_cmd_status_skips_rpc_when_card_has_status(tmp_path: pathlib.Path, monke
     assert len(rows) == 1
     assert rows[0]["conversation_id"] == "cid-known"
     assert rows[0]["run_state"] == "completed"
+
+
+def test_done_schema_enums_match_org_bus_constants() -> None:
+    schema_path = REPO_ROOT / "schemas" / "done.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    props = schema["properties"]
+    assert set(props["status"]["enum"]) == set(org_bus.VALID_DONE_STATUSES)
+    assert set(props["verification_tier"]["enum"]) == set(org_bus.VALID_VERIFICATION_TIERS)
+    assert set(props["delegation_mode"]["enum"]) == set(org_bus.VALID_DELEGATION_MODES)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"status": "not_a_real_status"},
+        {"verification_tier": "rumored_verified"},
+        {"delegation_mode": "yolo_mode"},
+        {"l3_children_count": -1},
+        {"l3_subagents_count": -2},
+        {"independent_verifier_used": "yes"},
+        {"activated_live": "true"},
+        {"capability_accounting": [{"new_home": "somewhere"}]},
+        {"capability_accounting": [{"removed_capability": "old_thing"}]},
+        {"capability_accounting": "not-a-list"},
+    ],
+)
+def test_validate_done_rejects_invalid_enum_and_typed_fields(
+    tmp_path: pathlib.Path, overrides: dict
+) -> None:
+    done_path, _ = _write_valid_done(tmp_path, **overrides)
+    errs = org_bus.validate_json_packet(done_path, "done", strict=True)
+    assert errs, f"Expected validation error for overrides={overrides!r}"

@@ -2,6 +2,14 @@
 
 Offline visualization and verification tooling for **Cross-Agent Transfer (`cul`)** traces using the `trace-v1` and `predict-v1` wire contracts.
 
+## MAX CUL v3 Runtime Summary
+
+The Python CUL control plane (`fractalpus/cul/`) provides:
+- **Visual QA & Vision Pyramid:** `jev_vision_pyramid.py`, `visual_pr_gate.py`, `ab_diff_runner.py`, and `counterfactual_harness.py` (with `W23D_CUL_VISUAL_PR_GATE.md` and `CUL_COUNTERFACTUAL_GAUNTLET.md`).
+- **Deterministic-First Routing & IPC:** `element_store.py`, `native_bridge.py`, `pool_scheduler.py`, `modality_router.py`, `cdp_channel.py`, and `culd_client.py`.
+- **Web RAG Scout Pipeline:** `scripts/cul_research_scout.py` -> `scripts/cul_jev_parser.py` for multi-tab CDP research and offline-safe Jev semantic compression.
+- **Preserved Static Offline Lab:** `docs/cul/Fractalpus-CUL-Lab.html` runs strictly offline under a zero-network CSP (`default-src 'none'; connect-src 'none'`). No background server or live daemon is required.
+
 ## 1. Quick Verification Commands
 
 Run from the repository root:

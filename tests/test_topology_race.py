@@ -1,4 +1,4 @@
-"""Tests for scripts/topology_race.py (Addendum V, Epic #1227)."""
+"""Tests for benchmarks/races/topology_race.py (Addendum V, Epic #1227)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,9 @@ import subprocess
 import sys
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = REPO_ROOT / "scripts" / "topology_race.py"
+SCRIPT = REPO_ROOT / "benchmarks" / "races" / "topology_race.py"
 
+sys.path.insert(0, str(REPO_ROOT / "benchmarks" / "races"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import topology_race  # noqa: E402
 
@@ -24,6 +25,7 @@ def test_all_three_routes_and_anonymized_scorecard(tmp_path: Path) -> None:
         budget=200,
         disable_authority_transfer=False,
     )
+    assert report["mode"] == "sim_regression"
     assert report["evidence_mode"] == "simulated"
     assert report["heats_executed"] == 9
     assert report["heats_skipped"] == 0
@@ -180,10 +182,12 @@ def test_cli_feedback_json_and_pythonpath_empty(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
     assert data["schema_version"] == "topology_race.v1"
+    assert data["mode"] == "sim_regression"
     assert data["evidence_mode"] == "simulated"
     assert feedback_path.is_file()
     fb = json.loads(feedback_path.read_text(encoding="utf-8"))
     assert fb["schema_version"] == "octopus_feedback.v1"
+    assert fb["mode"] == "sim_regression"
     assert fb["simulator_role"] == "hypothesis_generator"
     assert "failure_reasons_by_topology" in fb
     assert "rehearsal_1389_1404" in fb["rehearsal_scenarios"]
@@ -324,3 +328,40 @@ def test_run_race_respects_direct_sys_modules_monkeypatch(tmp_path: Path, monkey
         assert m_row["elapsed_seconds"] > b_row["elapsed_seconds"]
         assert m_row["total_cost"] > b_row["total_cost"]
         assert m_row["failure_reasons"]
+
+
+def test_old_scripts_path_removed() -> None:
+    assert not (REPO_ROOT / "scripts" / "topology_race.py").exists()
+    assert SCRIPT.is_file()
+
+
+def test_rehearsal_1389_1404_authority_transfer_required_for_heterarchy() -> None:
+    without_transfer = topology_race._run_rehearsal_1389_1404(
+        "heterarchy", authority_transfer=False
+    )
+    assert without_transfer["repaired_dependency"] is False
+    assert without_transfer["test_passes_after_repair"] is False
+
+    with_transfer = topology_race._run_rehearsal_1389_1404(
+        "heterarchy", authority_transfer=True
+    )
+    assert with_transfer["repaired_dependency"] is True
+    assert with_transfer["test_passes_after_repair"] is True
+
+
+def test_decision_lease_ttl_steps_enforced() -> None:
+    with topology_race.DecisionLease(
+        question="ttl_check",
+        owner="worker_a",
+        affected=["worker_a", "worker_b"],
+        ttl_steps=2,
+    ) as lease:
+        assert lease.is_expired is False
+        lease.advance_step(2)
+        assert lease.is_expired is True
+        assert lease.transfer("worker_b", "late_transfer", evidence_rank=2) is False
+        assert lease.submit_decision("worker_a", "late_decision", evidence_rank=2) is False
+        expired_events = [ev for ev in lease.events if ev.event == "lease_expired"]
+        assert len(expired_events) == 2
+        assert lease.decision is None
+    assert lease.council_dissolved is True

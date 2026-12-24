@@ -43,6 +43,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fnmatch
 import json
 import math
@@ -51,10 +52,15 @@ import re
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    from fractalpus import storage_io as _storage_io  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover
+    _storage_io = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Frozen contract constants
@@ -532,9 +538,11 @@ def record_outcome(
 
     line = json.dumps(record, allow_nan=False, sort_keys=True) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8", newline="\n") as handle:
-        handle.write(line)
-        handle.flush()
+    with _file_lock(path):
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(line)
+            handle.flush()
+            os.fsync(handle.fileno())
 
     return record
 
@@ -1209,22 +1217,113 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Atomically write UTF-8 text via temp file + ``os.replace``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
-            handle.flush()
-        os.replace(str(tmp_path), str(path))
-    except Exception:
+@contextlib.contextmanager
+def _file_lock(path: Path, timeout_s: float = 5.0, stale_s: float = 30.0) -> Iterator[None]:
+    """Cross-process exclusive lockfile with storage_io delegation and pure-stdlib fallback."""
+    if _storage_io is not None and hasattr(_storage_io, "file_lock"):
+        with _storage_io.file_lock(path, timeout_s=timeout_s):
+            yield
+        return
+    lock_path = path.with_name(f"{path.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    fd: int | None = None
+    while True:
         try:
-            tmp_path.unlink(missing_ok=True)
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()} {time.time():.6f}".encode("utf-8"))
+            break
+        except FileExistsError:
+            try:
+                if (time.time() - lock_path.stat().st_mtime) > stale_s:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out acquiring lock: {lock_path}")
+            time.sleep(0.01)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink(missing_ok=True)
         except OSError:
             pass
-        raise
+
+
+def get_discounted_linucb_kernel(
+    dim: int = 7,
+    alpha: float = 1.0,
+    l2_reg: float = 1.0,
+    gamma: float = 0.98,
+    arms: Sequence[Any] | None = None,
+) -> Any:
+    """Lazily construct a ``fractalpus.routing_economy.DiscountedLinUCB`` kernel."""
+    try:
+        from fractalpus.routing_economy import DiscountedLinUCB
+    except ImportError:
+        try:
+            from scripts._sibling_loader import (
+                load_sibling_module as _load_sibling_module,
+            )
+        except ImportError:
+            try:
+                from _sibling_loader import (  # type: ignore[no-redef]
+                    load_sibling_module as _load_sibling_module,
+                )
+            except ImportError:
+                import importlib.util
+
+                _sl_path = Path(__file__).resolve().parent / "_sibling_loader.py"
+                _sl_spec = importlib.util.spec_from_file_location("scripts._sibling_loader", _sl_path)
+                if _sl_spec is None or _sl_spec.loader is None:
+                    raise ImportError(f"Unable to load _sibling_loader from {_sl_path}")
+                _sl_mod = importlib.util.module_from_spec(_sl_spec)
+                sys.modules.setdefault("scripts._sibling_loader", _sl_mod)
+                _sl_spec.loader.exec_module(_sl_mod)
+                _load_sibling_module = _sl_mod.load_sibling_module
+        _routing_economy_mod = _load_sibling_module(
+            "routing_economy",
+            base_dir=Path(__file__).resolve().parents[1] / "fractalpus",
+            cache_name="fractalpus.routing_economy",
+        )
+        DiscountedLinUCB = _routing_economy_mod.DiscountedLinUCB
+    return DiscountedLinUCB(
+        dim=dim,
+        alpha=alpha,
+        l2_reg=l2_reg,
+        gamma=gamma,
+        arms=arms,
+    )
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text via storage_io or temp file + fsync + os.replace."""
+    if _storage_io is not None and hasattr(_storage_io, "atomic_write_text"):
+        _storage_io.atomic_write_text(path, content)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _file_lock(path):
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(str(tmp_path), str(path))
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
 
 def _coerce_non_neg_int(value: Any) -> int | None:
@@ -1368,9 +1467,11 @@ def record_dispatch_outcome(
 
     line = json.dumps(record, allow_nan=False, sort_keys=True) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8", newline="\n") as handle:
-        handle.write(line)
-        handle.flush()
+    with _file_lock(path):
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(line)
+            handle.flush()
+            os.fsync(handle.fileno())
 
     return record
 

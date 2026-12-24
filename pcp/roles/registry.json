@@ -1,0 +1,12 @@
+{
+  "schema_version": "1.0",
+  "max_active_emergent_overlays": 12,
+  "default_max_overlay_chars": 800,
+  "hard_overlay_char_bounds": [100, 1200],
+  "core_roles": ["architect", "builder", "chief_of_staff", "coordinator", "integrator", "mutation_verifier", "researcher", "skeptic", "verifier"],
+  "emergent_overlay_schema": {
+    "required_fields": ["proposal_id", "overlay_id", "version", "state", "base_role_affinity", "applicability_task_families", "non_applicability_bounds", "instructions", "instructions_sha256", "boundary_firewall_receipt_sha256", "reason", "expiry_utc"],
+    "allowed_states": ["PROPOSED", "SHADOW_EVAL", "QUALIFIED", "ACTIVE", "REFINED", "MERGED", "RETIRED"]
+  },
+  "emergent_overlays": []
+}

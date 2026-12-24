@@ -172,8 +172,8 @@ def test_cli_models_set_and_show_l3_tiers(tmp_path: Path) -> None:
     show_json = _run_cli("models", "show", "--repo", str(repo), "--json")
     assert show_json.returncode == 0, show_json.stdout + show_json.stderr
     payload = json.loads(show_json.stdout)
-    assert payload["models"]["l3"] == "gemini-helium-medium"
-    assert payload["models"]["l3_subagent"] == "gemini-helium-medium"
+    assert payload["models"]["l3"] == "gemini-helium-low"
+    assert payload["models"]["l3_subagent"] == "gemini-helium-low"
 
     # Human show also prints both tiers
     show_txt = _run_cli("models", "show", "--repo", str(repo))

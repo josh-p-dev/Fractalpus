@@ -17,7 +17,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -44,6 +43,33 @@ def _load_sibling_loader() -> Any:
 _load_sibling_module = _load_sibling_loader().load_sibling_module
 _se_mod = _load_sibling_module("summary_emitter", base_dir=Path(__file__).resolve().parent)
 _emit_summary = _se_mod.emit_summary
+
+
+def _load_storage_io() -> Any:
+    """Load ``fractalpus.storage_io`` safely, including under ``python -I``."""
+    try:
+        from fractalpus import storage_io as mod
+
+        return mod
+    except ImportError:
+        existing = sys.modules.get("_fractalpus_storage_io")
+        if existing is not None:
+            return existing
+        storage_io_path = Path(__file__).resolve().parents[1] / "fractalpus" / "storage_io.py"
+        spec = _importlib_util.spec_from_file_location("_fractalpus_storage_io", storage_io_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load storage_io from {storage_io_path}")
+        mod = _importlib_util.module_from_spec(spec)
+        sys.modules["_fractalpus_storage_io"] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop("_fractalpus_storage_io", None)
+            raise
+        return mod
+
+
+_storage_io = _load_storage_io()
 
 DEFAULT_DAILY_RETAIN = 45
 DEFAULT_WEEKLY_RETAIN = 16
@@ -86,29 +112,8 @@ def _scope_paths(scope_id: str, base_dir: str | Path) -> tuple[Path, Path, Path,
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    """Atomically write raw bytes to ``target`` via a sibling temp file."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
-            tmp_path = tmp_file.name
-            tmp_file.write(data)
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-        os.replace(tmp_path, target)
-        tmp_path = None
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    """Atomically write raw bytes to ``target`` via ``fractalpus.storage_io``."""
+    _storage_io.atomic_write_bytes(target, data)
 
 
 def _serialize_compact(obj: Any) -> bytes:
@@ -326,8 +331,8 @@ def _enforce_max_bytes(rollup: dict[str, Any], max_rollup_bytes: int) -> bytes:
     if len(payload) <= max_rollup_bytes:
         return payload
 
-    # Final fallback for extremely small byte caps.
-    for key in ("entries", "daily", "weekly", "scope_id"):
+    # Final fallback for extremely small byte caps (always preserve scope_id).
+    for key in ("entries", "daily", "weekly"):
         if len(payload) <= max_rollup_bytes:
             return payload
         rollup.pop(key, None)
@@ -360,11 +365,8 @@ def append_episode(
         "tags": _normalize_tags(episode.get("tags")),
     }
 
-    scope_dir, episodes_path, _, _ = _scope_paths(safe_scope, base_dir)
-    scope_dir.mkdir(parents=True, exist_ok=True)
-    line = _serialize_compact(record) + b"\n"
-    with open(episodes_path, "ab") as handle:
-        handle.write(line)
+    _, episodes_path, _, _ = _scope_paths(safe_scope, base_dir)
+    _storage_io.locked_append_jsonl(episodes_path, record)
 
     return record
 
@@ -403,96 +405,97 @@ def compact_incremental(
 
     _, episodes_path, cursor_path, rollup_path = _scope_paths(safe_scope, base_dir)
 
-    rollup_data = _load_json_dict(rollup_path)
-    if rollup_data is not None:
-        if rollup_data.get("scope_id") != safe_scope:
-            raise ValueError(
-                f"rollup scope_id mismatch: expected {safe_scope!r}, got {rollup_data.get('scope_id')!r}"
-            )
-        raw_offset = rollup_data.get("byte_offset", 0)
-        if isinstance(raw_offset, int) and not isinstance(raw_offset, bool) and raw_offset >= 0:
-            byte_offset = raw_offset
+    with _storage_io.file_lock(rollup_path):
+        rollup_data = _load_json_dict(rollup_path)
+        if rollup_data is not None:
+            if rollup_data.get("scope_id") != safe_scope:
+                raise ValueError(
+                    f"rollup scope_id mismatch: expected {safe_scope!r}, got {rollup_data.get('scope_id')!r}"
+                )
+            raw_offset = rollup_data.get("byte_offset", 0)
+            if isinstance(raw_offset, int) and not isinstance(raw_offset, bool) and raw_offset >= 0:
+                byte_offset = raw_offset
+            else:
+                byte_offset = 0
+            rollup: dict[str, Any] = {
+                "scope_id": safe_scope,
+                "byte_offset": byte_offset,
+                "daily": rollup_data["daily"] if isinstance(rollup_data.get("daily"), dict) else {},
+                "weekly": rollup_data["weekly"] if isinstance(rollup_data.get("weekly"), dict) else {},
+                "entries": rollup_data["entries"] if isinstance(rollup_data.get("entries"), list) else [],
+            }
         else:
             byte_offset = 0
-        rollup: dict[str, Any] = {
-            "scope_id": safe_scope,
-            "byte_offset": byte_offset,
-            "daily": rollup_data["daily"] if isinstance(rollup_data.get("daily"), dict) else {},
-            "weekly": rollup_data["weekly"] if isinstance(rollup_data.get("weekly"), dict) else {},
-            "entries": rollup_data["entries"] if isinstance(rollup_data.get("entries"), list) else [],
-        }
-    else:
-        byte_offset = 0
-        rollup = _empty_rollup(safe_scope)
+            rollup = _empty_rollup(safe_scope)
 
-    bytes_read = 0
-    new_records = 0
-    new_offset = byte_offset
+        bytes_read = 0
+        new_records = 0
+        new_offset = byte_offset
 
-    if episodes_path.is_file():
-        with open(episodes_path, "rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            file_size = handle.tell()
-            if file_size < byte_offset:
-                byte_offset = 0
-                new_offset = 0
-                rollup = _empty_rollup(safe_scope)
+        if episodes_path.is_file():
+            with open(episodes_path, "rb") as handle:
+                handle.seek(0, os.SEEK_END)
+                file_size = handle.tell()
+                if file_size < byte_offset:
+                    byte_offset = 0
+                    new_offset = 0
+                    rollup = _empty_rollup(safe_scope)
 
-            handle.seek(byte_offset)
-            raw = handle.read()
-            bytes_read = len(raw)
+                handle.seek(byte_offset)
+                raw = handle.read()
+                bytes_read = len(raw)
 
-        last_nl = raw.rfind(b"\n")
-        if last_nl != -1:
-            complete_chunk = raw[: last_nl + 1]
-            new_offset = byte_offset + last_nl + 1
-            for raw_line in complete_chunk.splitlines():
-                if not raw_line.strip():
-                    continue
-                try:
-                    parsed = json.loads(raw_line.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    continue
-                if not isinstance(parsed, dict):
-                    continue
-                try:
-                    ts = _parse_utc_timestamp(parsed.get("timestamp"))
-                except ValueError:
-                    continue
+            last_nl = raw.rfind(b"\n")
+            if last_nl != -1:
+                complete_chunk = raw[: last_nl + 1]
+                new_offset = byte_offset + last_nl + 1
+                for raw_line in complete_chunk.splitlines():
+                    if not raw_line.strip():
+                        continue
+                    try:
+                        parsed = json.loads(raw_line.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(parsed, dict):
+                        continue
+                    try:
+                        ts = _parse_utc_timestamp(parsed.get("timestamp"))
+                    except ValueError:
+                        continue
 
-                ts_iso = ts.isoformat()
-                ts_epoch = ts.timestamp()
-                summary = _extract_summary(parsed)
-                tags = _normalize_tags(parsed.get("tags"))
+                    ts_iso = ts.isoformat()
+                    ts_epoch = ts.timestamp()
+                    summary = _extract_summary(parsed)
+                    tags = _normalize_tags(parsed.get("tags"))
 
-                day_key = f"{ts.year:04d}-{ts.month:02d}-{ts.day:02d}"
-                iso = ts.isocalendar()
-                week_key = f"{iso.year:04d}-W{iso.week:02d}"
+                    day_key = f"{ts.year:04d}-{ts.month:02d}-{ts.day:02d}"
+                    iso = ts.isocalendar()
+                    week_key = f"{iso.year:04d}-W{iso.week:02d}"
 
-                _merge_bucket(rollup["daily"], day_key, ts_iso, summary, tags)
-                _merge_bucket(rollup["weekly"], week_key, ts_iso, summary, tags)
-                rollup["entries"].append(
-                    {
-                        "timestamp": ts_iso,
-                        "timestamp_epoch": ts_epoch,
-                        "summary": _truncate_text(summary, _ENTRY_SUMMARY_MAX_CHARS),
-                        "tags": tags,
-                    }
-                )
-                new_records += 1
+                    _merge_bucket(rollup["daily"], day_key, ts_iso, summary, tags)
+                    _merge_bucket(rollup["weekly"], week_key, ts_iso, summary, tags)
+                    rollup["entries"].append(
+                        {
+                            "timestamp": ts_iso,
+                            "timestamp_epoch": ts_epoch,
+                            "summary": _truncate_text(summary, _ENTRY_SUMMARY_MAX_CHARS),
+                            "tags": tags,
+                        }
+                    )
+                    new_records += 1
 
-    rollup["daily"] = _trim_buckets(rollup["daily"], daily_retain)
-    rollup["weekly"] = _trim_buckets(rollup["weekly"], weekly_retain)
-    rollup["entries"].sort(key=lambda item: float(item.get("timestamp_epoch", 0.0)))
+        rollup["daily"] = _trim_buckets(rollup["daily"], daily_retain)
+        rollup["weekly"] = _trim_buckets(rollup["weekly"], weekly_retain)
+        rollup["entries"].sort(key=lambda item: float(item.get("timestamp_epoch", 0.0)))
 
-    rollup["byte_offset"] = new_offset
-    payload = _enforce_max_bytes(rollup, max_rollup_bytes)
+        rollup["byte_offset"] = new_offset
+        payload = _enforce_max_bytes(rollup, max_rollup_bytes)
 
-    _atomic_write_bytes(rollup_path, payload)
-    _atomic_write_bytes(
-        cursor_path,
-        _serialize_compact({"scope_id": safe_scope, "byte_offset": new_offset}),
-    )
+        _storage_io.atomic_write_bytes(rollup_path, payload)
+        _atomic_write_bytes(
+            cursor_path,
+            _serialize_compact({"scope_id": safe_scope, "byte_offset": new_offset}),
+        )
 
     daily_out = rollup.get("daily")
     weekly_out = rollup.get("weekly")
@@ -600,6 +603,54 @@ def recall_budgeted(
             break
 
     return results
+
+
+def build_capsule_from_rollup(
+    scope_id: str,
+    *,
+    wave_id: str,
+    git_head_sha: str,
+    covered_files: list[str | Path] = (),
+    base_dir: str | Path = ".ops/memory_rollups",
+    capsule_base_dir: str | Path | None = None,
+    blackboard_pointers: list[str] = (),
+    max_invariants: int = 8,
+    ttl_seconds: float = 86400.0,
+) -> Any:
+    """Build a shift capsule from the most recent rollup entries for ``scope_id``."""
+    safe_scope = _validate_scope_id(scope_id)
+    _, _, _, rollup_path = _scope_paths(safe_scope, base_dir)
+    rollup_data = _load_json_dict(rollup_path)
+    invariants: list[dict[str, Any]] = []
+    if (
+        rollup_data is not None
+        and rollup_data.get("scope_id") == safe_scope
+        and max_invariants > 0
+    ):
+        raw_entries = rollup_data.get("entries")
+        if isinstance(raw_entries, list):
+            recent = [entry for entry in raw_entries if isinstance(entry, dict)][-max_invariants:]
+            for entry in recent:
+                invariants.append(
+                    {
+                        "text": str(entry.get("summary", "")),
+                        "depends_on": [],
+                        "stale": False,
+                    }
+                )
+
+    from fractalpus import shift_capsule
+
+    return shift_capsule.build_shift_capsule(
+        scope_id=safe_scope,
+        wave_id=wave_id,
+        git_head_sha=git_head_sha,
+        covered_files=covered_files,
+        base_dir=capsule_base_dir,
+        invariants=invariants,
+        blackboard_pointers=blackboard_pointers,
+        ttl_seconds=ttl_seconds,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

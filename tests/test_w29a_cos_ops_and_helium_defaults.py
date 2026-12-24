@@ -107,13 +107,40 @@ def test_fractalpus_config_json_helium_defaults() -> None:
         assert models[key] == "gemini-helium-low", f"models[{key!r}] != gemini-helium-low"
 
     assert cfg["gear_state"]["default"] == "eco"
-    for gear in ("eco", "cruise", "high", "overdrive"):
+    expected_gears = {
+        "eco": {
+            "l0": ["gemini-4-neon-high"],
+            "l1": ["gemini-helium-high"],
+            "l2": ["gemini-helium-medium"],
+            "l3": ["gemini-helium-low"],
+            "worker": ["gemini-helium-low"],
+        },
+        "cruise": {
+            "l0": ["gemini-4-neon-high"],
+            "l1": ["gemini-helium-high"],
+            "l2": ["gemini-helium-medium"],
+            "l3": ["gemini-helium-medium"],
+            "worker": ["gemini-helium-low"],
+        },
+        "high": {
+            "l0": ["gemini-4-neon-xhigh"],
+            "l1": ["gemini-4-neon-high"],
+            "l2": ["gemini-helium-high"],
+            "l3": ["gemini-helium-medium"],
+            "worker": ["gemini-helium-medium"],
+        },
+        "overdrive": {
+            "l0": ["gemini-4-neon-xhigh"],
+            "l1": ["gemini-4-neon-high"],
+            "l2": ["gemini-4-neon-high"],
+            "l3": ["gemini-helium-high"],
+            "worker": ["gemini-helium-medium"],
+        },
+    }
+    for gear, expected in expected_gears.items():
         g_models = cfg["gears"][gear]["models"]
-        assert g_models["l0"] == ["gemini-4-neon-high"]
-        assert g_models["l1"] == ["gemini-helium-high"]
-        assert g_models["l2"] == ["gemini-helium-medium"]
-        assert g_models["l3"] == ["gemini-helium-medium"]
-        assert g_models["worker"] == ["gemini-helium-low"]
+        for tier, expected_models in expected.items():
+            assert g_models[tier] == expected_models, f"gears[{gear!r}].models[{tier!r}] != {expected_models!r}"
 
     assert "hydrogen" in cfg["banned_models"]["universal_substrings"]
 

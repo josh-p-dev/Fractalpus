@@ -5,20 +5,29 @@ Pure Python stdlib implementation (compatible with `python -I`).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
 import sys
 import tempfile
+import time
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+from fractalpus.routing_economy import DiscountedLinUCB
 
 try:
     from fractalpus.routing_economy import RoutingEconomy
 except ImportError:  # pragma: no cover
     RoutingEconomy = None  # type: ignore[assignment,misc]
+
+try:
+    from fractalpus import storage_io as _storage_io  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover
+    _storage_io = None  # type: ignore[assignment]
 
 ARMS: tuple[str, ...] = (
     "single_agent",
@@ -54,73 +63,74 @@ class TopologyDecision:
         return asdict(self)
 
 
-def _solve_linear_system(matrix: list[list[float]], rhs: list[float]) -> list[float]:
-    """Solve A * x = b using Gauss-Jordan elimination with partial pivoting."""
-    n = len(rhs)
-    aug = [list(matrix[i]) + [rhs[i]] for i in range(n)]
-
-    for col in range(n):
-        pivot_row = max(range(col, n), key=lambda r: abs(aug[r][col]))
-        if abs(aug[pivot_row][col]) < 1e-12:
-            aug[pivot_row][col] = 1e-12
-        if pivot_row != col:
-            aug[col], aug[pivot_row] = aug[pivot_row], aug[col]
-
-        pivot = aug[col][col]
-        for j in range(col, n + 1):
-            aug[col][j] /= pivot
-
-        for r in range(n):
-            if r != col and aug[r][col] != 0.0:
-                factor = aug[r][col]
-                for j in range(col, n + 1):
-                    aug[r][j] -= factor * aug[col][j]
-
-    return [aug[i][n] for i in range(n)]
-
-
-def _invert_matrix(matrix: list[list[float]]) -> list[list[float]]:
-    """Invert a square matrix using Gauss-Jordan elimination."""
-    n = len(matrix)
-    aug = [
-        list(matrix[i]) + [1.0 if i == j else 0.0 for j in range(n)]
-        for i in range(n)
-    ]
-
-    for col in range(n):
-        pivot_row = max(range(col, n), key=lambda r: abs(aug[r][col]))
-        if abs(aug[pivot_row][col]) < 1e-12:
-            aug[pivot_row][col] = 1e-12
-        if pivot_row != col:
-            aug[col], aug[pivot_row] = aug[pivot_row], aug[col]
-
-        pivot = aug[col][col]
-        for j in range(2 * n):
-            aug[col][j] /= pivot
-
-        for r in range(n):
-            if r != col and aug[r][col] != 0.0:
-                factor = aug[r][col]
-                for j in range(2 * n):
-                    aug[r][j] -= factor * aug[col][j]
-
-    return [row[n:] for row in aug]
+@contextlib.contextmanager
+def _file_lock(path: Path, timeout_s: float = 5.0, stale_s: float = 30.0) -> Iterator[None]:
+    """Cross-process exclusive lockfile with storage_io delegation and pure-stdlib fallback."""
+    if _storage_io is not None and hasattr(_storage_io, "file_lock"):
+        with _storage_io.file_lock(path, timeout_s=timeout_s):
+            yield
+        return
+    lock_path = path.with_name(f"{path.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()} {time.time():.6f}".encode("utf-8"))
+            break
+        except FileExistsError:
+            try:
+                if (time.time() - lock_path.stat().st_mtime) > stale_s:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out acquiring lock: {lock_path}")
+            time.sleep(0.01)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
-def _dot(a: list[float], b: list[float]) -> float:
-    return sum(x * y for x, y in zip(a, b))
-
-
-def _mat_vec(mat: list[list[float]], vec: list[float]) -> list[float]:
-    return [_dot(row, vec) for row in mat]
-
-
-def _identity(n: int, scale: float = 1.0) -> list[list[float]]:
-    return [[scale if i == j else 0.0 for j in range(n)] for i in range(n)]
+def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
+    """Write JSON atomically via storage_io or mkstemp+fsync+os.replace fallback."""
+    if _storage_io is not None and hasattr(_storage_io, "atomic_write_json"):
+        _storage_io.atomic_write_json(target, data)
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 class LinUCBBandit:
-    """Online LinUCB contextual multi-armed bandit (pure Python stdlib)."""
+    """Online LinUCB contextual multi-armed bandit delegating to DiscountedLinUCB."""
 
     def __init__(
         self,
@@ -132,37 +142,48 @@ class LinUCBBandit:
         self.alpha = float(alpha)
         self.l2_reg = float(l2_reg)
         self.arms = tuple(arms)
-        self.A: dict[str, list[list[float]]] = {
-            arm: _identity(FEATURE_DIM, self.l2_reg) for arm in self.arms
-        }
-        self.b: dict[str, list[float]] = {
-            arm: [0.0] * FEATURE_DIM for arm in self.arms
-        }
+        self._kernel = DiscountedLinUCB(
+            dim=FEATURE_DIM,
+            alpha=self.alpha,
+            l2_reg=self.l2_reg,
+            gamma=1.0,
+            arms=self.arms,
+        )
         self.pulls: dict[str, int] = {arm: 0 for arm in self.arms}
+
+    @property
+    def A(self) -> dict[str, list[list[float]]]:
+        return self._kernel._A
+
+    @A.setter
+    def A(self, value: dict[str, list[list[float]]]) -> None:
+        self._kernel._A = value
+        for arm in value:
+            if arm in self._kernel._b:
+                self._kernel._recompute_cache(arm)
+
+    @property
+    def b(self) -> dict[str, list[float]]:
+        return self._kernel._b
+
+    @b.setter
+    def b(self, value: dict[str, list[float]]) -> None:
+        self._kernel._b = value
+        for arm in value:
+            if arm in self._kernel._A:
+                self._kernel._recompute_cache(arm)
 
     def score(self, x: list[float]) -> dict[str, float]:
         """Compute LinUCB score for each arm given feature vector x."""
-        scores: dict[str, float] = {}
-        for arm in self.arms:
-            a_inv = _invert_matrix(self.A[arm])
-            theta = _solve_linear_system(self.A[arm], self.b[arm])
-            mean = _dot(theta, x)
-            ax = _mat_vec(a_inv, x)
-            var = max(0.0, _dot(x, ax))
-            scores[arm] = mean + self.alpha * math.sqrt(var)
-        return scores
+        self._kernel.alpha = self.alpha
+        scores = self._kernel.score(x)
+        return {arm: scores[arm] for arm in self.arms if arm in scores}
 
     def update(self, arm_id: str, x: list[float], reward: float) -> None:
         """Update ridge regression parameters for the chosen arm."""
-        if arm_id not in self.A:
+        if arm_id not in self._kernel._A:
             raise ValueError(f"Unknown arm_id: {arm_id!r}")
-        r = float(reward)
-        a_mat = self.A[arm_id]
-        b_vec = self.b[arm_id]
-        for i in range(FEATURE_DIM):
-            b_vec[i] += r * x[i]
-            for j in range(FEATURE_DIM):
-                a_mat[i][j] += x[i] * x[j]
+        self._kernel.update(arm_id, x, reward)
         self.pulls[arm_id] = self.pulls.get(arm_id, 0) + 1
 
     def to_dict(self) -> dict[str, Any]:
@@ -171,32 +192,51 @@ class LinUCBBandit:
             "alpha": self.alpha,
             "l2_reg": self.l2_reg,
             "arms": list(self.arms),
-            "A": self.A,
-            "b": self.b,
-            "pulls": self.pulls,
+            "A": {arm: [row[:] for row in self._kernel._A[arm]] for arm in self.arms if arm in self._kernel._A},
+            "b": {arm: self._kernel._b[arm][:] for arm in self.arms if arm in self._kernel._b},
+            "pulls": dict(self.pulls),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LinUCBBandit:
-        """Restore bandit state from a dictionary."""
-        arms = tuple(data.get("arms", ARMS))
+        """Restore bandit state from a dictionary (legacy or kernel schema)."""
+        arms_raw = data.get("arms", ARMS)
+        if isinstance(arms_raw, dict):
+            arms = tuple(arms_raw.keys())
+        else:
+            arms = tuple(arms_raw)
         bandit = cls(
             alpha=float(data.get("alpha", 1.0)),
             l2_reg=float(data.get("l2_reg", 1.0)),
             arms=arms,
         )
-        if "A" in data:
-            bandit.A = {
+        if "A" in data and isinstance(data["A"], dict):
+            bandit._kernel._A = {
                 arm: [[float(v) for v in row] for row in data["A"][arm]]
                 for arm in arms
                 if arm in data["A"]
             }
-        if "b" in data:
-            bandit.b = {
+        elif isinstance(arms_raw, dict):
+            bandit._kernel._A = {
+                arm: [[float(v) for v in row] for row in arms_raw[arm]["A"]]
+                for arm in arms
+                if isinstance(arms_raw.get(arm), dict) and "A" in arms_raw[arm]
+            }
+        if "b" in data and isinstance(data["b"], dict):
+            bandit._kernel._b = {
                 arm: [float(v) for v in data["b"][arm]]
                 for arm in arms
                 if arm in data["b"]
             }
+        elif isinstance(arms_raw, dict):
+            bandit._kernel._b = {
+                arm: [float(v) for v in arms_raw[arm]["b"]]
+                for arm in arms
+                if isinstance(arms_raw.get(arm), dict) and "b" in arms_raw[arm]
+            }
+        for arm in arms:
+            if arm in bandit._kernel._A and arm in bandit._kernel._b:
+                bandit._kernel._recompute_cache(arm)
         if "pulls" in data:
             bandit.pulls = {
                 arm: int(data["pulls"].get(arm, 0)) for arm in arms
@@ -204,36 +244,22 @@ class LinUCBBandit:
         return bandit
 
     def save(self, path: str | Path) -> Path:
-        """Persist bandit state to JSON file atomically."""
+        """Persist bandit state to JSON file atomically under a cross-process lock."""
         target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(self.to_dict(), indent=2)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, target)
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        with _file_lock(target):
+            _atomic_write_json(target, self.to_dict())
         return target
 
     @classmethod
     def load(cls, path: str | Path) -> LinUCBBandit:
-        """Load bandit state from JSON file, or return fresh bandit if missing."""
+        """Load bandit state from JSON file under a lock, or return fresh bandit if missing."""
         target = Path(path)
         if not target.is_file():
             return cls()
-        data = json.loads(target.read_text(encoding="utf-8"))
+        with _file_lock(target):
+            if not target.is_file():
+                return cls()
+            data = json.loads(target.read_text(encoding="utf-8"))
         return cls.from_dict(data)
 
 

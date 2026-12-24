@@ -16,7 +16,9 @@ from scripts.config_loader import (
     DEFAULT_OPERATIONAL_CAPS,
     ConfigError,
     _FALLBACK_DEFAULTS,
+    _normalize_banned_models,
     get_operational_caps,
+    load_config,
     validate_constraint_provenance,
     validate_effective_config,
 )
@@ -217,3 +219,130 @@ def test_operational_caps_defaults_merging_and_bounds() -> None:
     for bad_val in (0, -1, True, "5", 1.5, None):
         with pytest.raises(ConfigError):
             get_operational_caps({"operational_caps": {"max_sniper_files": bad_val}})
+
+
+def test_universal_ban_in_gear_model_list() -> None:
+    for banned in ("claude-sonnet-4", "flash_lite"):
+        cfg = _clean_config()
+        cfg["gears"]["eco"]["models"]["worker"] = ["gemini-helium-low", banned]
+        res = validate_effective_config(cfg)
+        assert res["ok"] is False
+        assert any("gears.eco.models.worker" in c["path"] for c in res["contradictions"])
+
+
+def test_child_only_ban_in_gear_model_lists_and_l0_allowed() -> None:
+    def _cfg_with_high_gear() -> dict[str, Any]:
+        cfg = _clean_config()
+        cfg["banned_models"]["child_only_substrings"] = ["neon-xhigh", "carbon"]
+        cfg["gears"]["high"] = {
+            "models": {
+                "l0": ["gemini-4-neon-xhigh"],
+                "l1": ["gemini-helium-high"],
+                "l2": ["gemini-helium-medium"],
+                "l3": ["gemini-helium-low"],
+                "worker": ["gemini-helium-low"],
+                "native_verifier": ["gemini-helium-low"],
+            }
+        }
+        return cfg
+
+    # Allowed in gears.high.models.l0 list
+    cfg_ok = _cfg_with_high_gear()
+    res_ok = validate_effective_config(cfg_ok)
+    assert res_ok["ok"] is True
+
+    # Denied in l2, l3, native_verifier lists
+    for tier in ("l2", "l3", "native_verifier"):
+        for banned in ("gemini-4-neon-xhigh", "carbon"):
+            cfg_bad = _cfg_with_high_gear()
+            cfg_bad["gears"]["high"]["models"][tier] = ["gemini-helium-low", banned]
+            res_bad = validate_effective_config(cfg_bad)
+            assert res_bad["ok"] is False
+            assert any(f"gears.high.models.{tier}" in c["path"] for c in res_bad["contradictions"])
+
+
+def test_unexpected_gear_tier_key_with_banned_model_list_fails() -> None:
+    cfg = _clean_config()
+    cfg["gears"]["eco"]["models"]["custom_tier"] = ["claude-sonnet-4"]
+    res = validate_effective_config(cfg)
+    assert res["ok"] is False
+    assert any("gears.eco.models.custom_tier" in c["path"] for c in res["contradictions"])
+
+
+def test_nested_list_and_tuple_in_gear_model_fails() -> None:
+    for nested in ([["gemini-helium-low", "claude-sonnet-4"]], (("gemini-helium-low", "flash_lite"),)):
+        cfg = _clean_config()
+        cfg["gears"]["eco"]["models"]["worker"] = nested
+        res = validate_effective_config(cfg)
+        assert res["ok"] is False
+        assert any("gears.eco.models.worker" in c["path"] for c in res["contradictions"])
+
+
+def test_allow_overrides_list_and_dict_forms_accepted() -> None:
+    # list[str] form
+    norm_list = _normalize_banned_models({"allow_overrides": ["claude-3-opus", "flash_lite"]})
+    assert norm_list is not None
+    cfg_list = _clean_config()
+    cfg_list["banned_models"]["allow_overrides"] = ["claude-3-opus", "flash_lite"]
+    res_list = validate_effective_config(cfg_list)
+    assert res_list["ok"] is True
+    assert res_list["errors"] == []
+    assert res_list["contradictions"] == []
+
+    # dict[str, list[str]] form
+    norm_dict = _normalize_banned_models({"allow_overrides": {"l2": ["claude-3-opus"]}})
+    assert norm_dict is not None
+    cfg_dict = _clean_config()
+    cfg_dict["banned_models"]["allow_overrides"] = {"l2": ["claude-3-opus"]}
+    res_dict = validate_effective_config(cfg_dict)
+    assert res_dict["ok"] is True
+    assert res_dict["errors"] == []
+    assert res_dict["contradictions"] == []
+
+
+def test_repo_fractalpus_config_contract() -> None:
+    cfg = load_config(REPO_ROOT / "fractalpus.config.json")
+    res = validate_effective_config(cfg)
+    assert res["ok"] is True
+    assert res["errors"] == []
+    assert res["contradictions"] == []
+
+    gear_names = ("eco", "cruise", "high", "overdrive")
+    gears = cfg["gears"]
+    model_tuples = set()
+    fanout_caps = []
+    for name in gear_names:
+        gear = gears[name]
+        models = gear["models"]
+        tuple_key = tuple(
+            (k, tuple(v) if isinstance(v, (list, tuple)) else v)
+            for k, v in sorted(models.items())
+        )
+        model_tuples.add(tuple_key)
+        fanout_caps.append(gear["fanout_cap"])
+
+    assert len(model_tuples) == 4
+    assert fanout_caps == [3, 5, 8, 10]
+
+    assert cfg["cul"]["enabled"] is True
+    assert cfg["jev"]["live_hooks"]["done_audit"] is True
+    assert cfg["models"]["peer_sniper_enabled"] is False
+
+    child_tiers = ("l1", "l2", "l3", "worker", "native_verifier")
+
+    def _contains_neon_xhigh(val: Any) -> bool:
+        if isinstance(val, str):
+            return "gemini-4-neon-xhigh" in val
+        if isinstance(val, (list, tuple)):
+            return any(_contains_neon_xhigh(item) for item in val)
+        return False
+
+    for tier in child_tiers:
+        if tier in cfg["models"]:
+            assert not _contains_neon_xhigh(cfg["models"][tier]), f"neon-xhigh found in models.{tier}"
+        for name in gear_names:
+            gear_models = gears[name]["models"]
+            if tier in gear_models:
+                assert not _contains_neon_xhigh(gear_models[tier]), (
+                    f"neon-xhigh found in gears.{name}.models.{tier}"
+                )

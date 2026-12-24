@@ -490,6 +490,7 @@ def test_done_audit_disabled_when_jev_enabled_false(tmp_path: Path, monkeypatch)
 
 def test_done_audit_rejects_string_true(tmp_path: Path, monkeypatch) -> None:
     """#11: string 'true' in done_audit must NOT enable auditing (strict bool only)."""
+    monkeypatch.setattr(post_tool_use, "_resolve_plugin_root", lambda: tmp_path)
     _, done = _setup_done_audit_env(
         tmp_path, monkeypatch, {"jev": {"enabled": True, "live_hooks": {"done_audit": "true"}}}
     )

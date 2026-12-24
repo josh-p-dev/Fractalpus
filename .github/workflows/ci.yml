@@ -130,8 +130,7 @@ jobs:
         run: python -B hooks/guard_universal_safety.py --self-test
 
       - name: Run Borax stub audit
-        # Wave-2 W2-CLI restores --strict once doctor/live_probes/status_reader/worktree_ops and rsi/anomaly_and_synthesis are wired
-        run: python -B scripts/borax_stub_audit.py --fail-on-p0 --json
+        run: python -B scripts/borax_stub_audit.py --strict --json
 
       - name: Run anti-theater guard (strict)
         run: PYTHONPATH="" python -B scripts/anti_theater_guard.py --strict --format json

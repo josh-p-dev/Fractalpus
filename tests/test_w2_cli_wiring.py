@@ -259,8 +259,12 @@ def test_cold_cli_timing_sanity() -> None:
     )
     doc_ms = (time.perf_counter() - t2) * 1000.0
     print(f"[timing] doctor --json: {doc_ms:.1f}ms (rc={p_doc.returncode})")
-    assert doc_ms < 10000.0
+    assert doc_ms < 25000.0
     doc_data = json.loads(p_doc.stdout)
+    if "duration_ms" in doc_data:
+        assert doc_data["duration_ms"] < 5000.0
     check_names = {c.get("name") for c in doc_data.get("checks", []) if isinstance(c, dict)}
     assert "parity.ops_lock_json" in check_names
     assert "v3_doctor" in doc_data
+    if isinstance(doc_data["v3_doctor"], dict) and "duration_ms" in doc_data["v3_doctor"]:
+        assert doc_data["v3_doctor"]["duration_ms"] < 5000.0

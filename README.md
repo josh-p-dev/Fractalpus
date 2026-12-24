@@ -411,7 +411,7 @@ Key new nested v3 surfaces:
 | `fractalpus vitals` | `[--assert-live]`, `[--strict-advisory]`, `[--json]`, `[--repo-root <path>]`, `[--config <path>]` | Organizational vitals, anti-dormancy, and `borax_stub_audit` checker (`--assert-live` emits `CRITICAL` on `p0_count > 0`) ([`docs/META_RSI_VITALS.md`](docs/META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](docs/borax_anti_stub_enforcer.md)) |
 | `fractalpus watch` | `<subcmd>` | Standing evidence watch and idempotent wake CLI backed by `jev_watch` |
 | `fractalpus wire` | `protocol`, `bridge` | Run wire protocol (`wire_protocol`) or shadow fleet bridge (`wire_fleet_bridge`) commands |
-| `fractalpus worktree` | `gc`, `[subcmd]`, `[options]` | Manage isolated agent git worktrees (`fractalpus worktree gc` prunes stale worktrees) |
+| `fractalpus worktree` (alias: `fractalpus worktrees`) | `gc`, `[subcmd]`, `[options]` | Manage isolated agent git worktrees (`fractalpus worktree gc` prunes stale worktrees) |
 | `fractalpus quorum` | `[--json]` | Run quorum consensus and voting checks |
 | `fractalpus shadow-rsi` | `[--json]` | Run shadow RSI cycle and telemetry checks |
 | `fractalpus experiment-scientist` | `--baseline <path> --candidate <path> --output <path>` | Run pre-registered, paired randomized blind evaluation with anytime-valid `SymmetricEProcess` |

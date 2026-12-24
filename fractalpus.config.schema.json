@@ -108,6 +108,11 @@
       "properties": {
         "yellow_steps": { "type": "integer", "minimum": 1 },
         "red_steps": { "type": "integer", "minimum": 1 },
+        "yellow_turns": { "type": "integer", "minimum": 1 },
+        "red_turns": { "type": "integer", "minimum": 1 },
+        "yellow_context_pct": { "type": "number", "minimum": 0, "maximum": 1 },
+        "red_context_pct": { "type": "number", "minimum": 0, "maximum": 1 },
+        "context_window_tokens": { "type": "integer", "minimum": 1 },
         "yellow_age_hours": { "type": "number", "minimum": 0 },
         "red_age_hours": { "type": "number", "minimum": 0 },
         "yellow_transcript_mb": { "type": "number", "minimum": 0 },
@@ -117,7 +122,48 @@
         "max_pcp_chars": { "type": "integer", "minimum": 512 },
         "max_single_pin_chars": { "type": "integer", "minimum": 40 },
         "max_pins_block_chars": { "type": "integer", "minimum": 120 },
-        "max_current_chars": { "type": "integer", "minimum": 256 }
+        "max_current_chars": { "type": "integer", "minimum": 256 },
+        "by_level": {
+          "type": "object",
+          "description": "Optional per-tier shift budget overrides keyed case-insensitively by L0, L1, L2, L3, or worker.",
+          "additionalProperties": false,
+          "properties": {
+            "L0": { "type": "object", "additionalProperties": true },
+            "l0": { "type": "object", "additionalProperties": true },
+            "L1": { "type": "object", "additionalProperties": true },
+            "l1": { "type": "object", "additionalProperties": true },
+            "L2": { "type": "object", "additionalProperties": true },
+            "l2": { "type": "object", "additionalProperties": true },
+            "L3": { "type": "object", "additionalProperties": true },
+            "l3": { "type": "object", "additionalProperties": true },
+            "worker": { "type": "object", "additionalProperties": true }
+          },
+          "patternProperties": {
+            "^([Ll][0-3]|[Ww][Oo][Rr][Kk][Ee][Rr])$": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "yellow_steps": { "type": "integer", "minimum": 1 },
+                "red_steps": { "type": "integer", "minimum": 1 },
+                "yellow_turns": { "type": "integer", "minimum": 1 },
+                "red_turns": { "type": "integer", "minimum": 1 },
+                "yellow_context_pct": { "type": "number", "minimum": 0, "maximum": 1 },
+                "red_context_pct": { "type": "number", "minimum": 0, "maximum": 1 },
+                "context_window_tokens": { "type": "integer", "minimum": 1 },
+                "yellow_age_hours": { "type": "number", "minimum": 0 },
+                "red_age_hours": { "type": "number", "minimum": 0 },
+                "yellow_transcript_mb": { "type": "number", "minimum": 0 },
+                "red_transcript_mb": { "type": "number", "minimum": 0 },
+                "pcp_rotation_compactions": { "type": "integer", "minimum": 1 },
+                "red_compactions": { "type": "integer", "minimum": 1 },
+                "max_pcp_chars": { "type": "integer", "minimum": 512 },
+                "max_single_pin_chars": { "type": "integer", "minimum": 40 },
+                "max_pins_block_chars": { "type": "integer", "minimum": 120 },
+                "max_current_chars": { "type": "integer", "minimum": 256 }
+              }
+            }
+          }
+        }
       }
     },
     "paths": {

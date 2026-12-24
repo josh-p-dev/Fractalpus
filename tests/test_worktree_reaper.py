@@ -181,3 +181,45 @@ def test_max_remove_rejects_negative(tmp_path: Path) -> None:
     proc = _run_reaper(["--repo-root", str(repo), "--apply", "--max-remove", "-1"])
     assert proc.returncode != 0
     assert "non-negative" in proc.stderr.lower()
+
+
+def test_protects_current_linked_worktree_and_cwd(tmp_path: Path) -> None:
+    repo, wt_dir = _init_repo(tmp_path)
+    active_wt = wt_dir / "active-self"
+    stale_wt = wt_dir / "stale-merged"
+    _git(["worktree", "add", "-b", "feat/active-self", str(active_wt), "main"], cwd=repo)
+    _git(["worktree", "add", "-b", "feat/stale-merged", str(stale_wt), "main"], cwd=repo)
+
+    # Invoke from inside the linked worktree without --repo-root
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--apply", "--json"],
+        cwd=str(active_wt),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+
+    assert active_wt.exists()
+    assert not stale_wt.exists()
+    assert report["counts"]["removed"] == 1
+    protected_paths = {Path(item["path"]).resolve(): item["reason"] for item in report["protected"]}
+    assert active_wt.resolve() in protected_paths
+    assert protected_paths[active_wt.resolve()] == "current_repo_root"
+
+    # Also verify protecting cwd when --repo-root points to the main repo
+    sub_dir = active_wt / "nested"
+    sub_dir.mkdir()
+    proc_cwd = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--repo-root", str(repo), "--dry-run", "--json"],
+        cwd=str(sub_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_cwd.returncode == 0, proc_cwd.stderr
+    report_cwd = json.loads(proc_cwd.stdout)
+    protected_cwd = {Path(item["path"]).resolve(): item["reason"] for item in report_cwd["protected"]}
+    assert active_wt.resolve() in protected_cwd
+    assert protected_cwd[active_wt.resolve()] == "current_working_directory"

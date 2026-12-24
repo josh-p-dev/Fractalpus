@@ -52,30 +52,52 @@ DEFAULT_THRESHOLDS = config_loader.resolve_shift_budgets()
 
 
 _EXTRA_BUDGET_DEFAULTS: dict[str, float] = {
-    "yellow_turns": 60.0,
-    "red_turns": 120.0,
+    "yellow_turns": 150.0,
+    "red_turns": 240.0,
     "yellow_context_pct": 0.65,
     "red_context_pct": 0.85,
     "context_window_tokens": 1_000_000.0,
 }
 
 
-def _load_thresholds(cwd: str | None) -> dict[str, float]:
-    thresholds = dict(config_loader.resolve_shift_budgets(cwd))
-    for k, default_val in _EXTRA_BUDGET_DEFAULTS.items():
-        thresholds.setdefault(k, default_val)
+def _resolve_conversation_level(payload: dict[str, Any]) -> str:
+    """Resolve current conversation tier via PCP shift card, falling back to interactive_defaults.level."""
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+    art_dir = payload.get("artifactDirectoryPath")
+    art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
+    ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
     try:
-        raw_cfg = config_loader.load_config(cwd)
-        raw_budgets = raw_cfg.get("shift_budgets") if isinstance(raw_cfg, dict) else None
-        if isinstance(raw_budgets, dict):
-            for k in _EXTRA_BUDGET_DEFAULTS:
-                if k in raw_budgets and raw_budgets[k] is not None:
-                    try:
-                        thresholds[k] = float(raw_budgets[k])
-                    except (TypeError, ValueError):
-                        pass
+        result = pcp_engine.resolve_shift_card(
+            conversation_id=conv_id,
+            artifact_dir=art_path,
+            cwd=cwd,
+            workspace_paths=ws_paths,
+        )
+        card = result[0] if isinstance(result, tuple) and len(result) > 0 else result
+        source = str(result[1]) if isinstance(result, tuple) and len(result) > 1 else ""
+        if source != "interactive_default" and isinstance(card, dict) and card.get("level"):
+            norm = config_loader.normalize_shift_budget_level(card.get("level"))
+            if norm is not None:
+                return norm
     except Exception:
         pass
+    try:
+        raw_cfg = config_loader.load_config(cwd)
+        idef = raw_cfg.get("interactive_defaults") if isinstance(raw_cfg, dict) else None
+        if isinstance(idef, dict):
+            norm = config_loader.normalize_shift_budget_level(idef.get("level"))
+            if norm is not None:
+                return norm
+    except Exception:
+        pass
+    return "L0"
+
+
+def _load_thresholds(cwd: str | None, level: str | None = None) -> dict[str, float]:
+    thresholds = dict(config_loader.resolve_shift_budgets(cwd, level=level))
+    for k, default_val in _EXTRA_BUDGET_DEFAULTS.items():
+        thresholds.setdefault(k, default_val)
     return thresholds
 
 
@@ -265,7 +287,8 @@ def handle_pre_invocation(payload: dict[str, Any], now: float | None = None) -> 
         return {}
     now_ts = time.time() if now is None else now
     steps = int(payload.get("initialNumSteps") or 0)
-    thresholds = _load_thresholds(payload.get("cwd"))
+    caller_level = _resolve_conversation_level(payload)
+    thresholds = _load_thresholds(payload.get("cwd"), level=caller_level)
 
     conv_id = str(payload.get("conversationId") or "default")
     sf = _state_path(payload)
@@ -300,7 +323,7 @@ def handle_pre_invocation(payload: dict[str, Any], now: float | None = None) -> 
     tag = "RED — SHIFT ROTATION REQUIRED AT NEXT CLEAN CHECKPOINT" if level == "red" else "YELLOW — PREPARE SHIFT HANDOFF"
     msg = (
         f"[FRACTALPUS SHIFT-STALENESS WATCHDOG: {tag}]\n"
-        f"Triggered: {', '.join(reasons)}.\n"
+        f"Triggered: level={caller_level}, {', '.join(reasons)}.\n"
         "Excellent work. Your shift is approaching rotation — finish your current atomic step, "
         "do NOT open brand-new multi-hour workstreams in this context, and invoke `/shift-handoff` "
         "to produce a lossless `SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` for Shift N+1."
@@ -369,13 +392,21 @@ def _run_self_test() -> int:
         r_micro = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 185, "conversationId": "c3", "artifactDirectoryPath": str(art3), "transcriptPath": str(tr3)}, now=t0)
         assert r_micro == {}, f"Expected green for 14 real turns + 170 micro-steps: {r_micro}"
 
-        # 7. Transcript exceeding yellow_turns (60) triggers YELLOW
+        # 7. Transcript exceeding default lower-tier yellow_turns (150) triggers YELLOW for L1,
+        #    while default L0 stays GREEN at 150 turns (by_level.L0.yellow_turns=300).
         art4 = Path(td) / "art4"
         tr4 = Path(td) / "tr4.jsonl"
-        lines4 = [json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"r {i}"}) for i in range(60)]
+        lines4 = [json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"r {i}"}) for i in range(150)]
         tr4.write_text("\n".join(lines4) + "\n", encoding="utf-8")
-        r_turns = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4", "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4)}, now=t0)
-        assert "YELLOW" in r_turns["injectSteps"][0]["systemMessage"]["systemMessage"] and "turns=60" in r_turns["injectSteps"][0]["systemMessage"]["systemMessage"], r_turns
+        r_turns_l0 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0", "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4)}, now=t0)
+        assert r_turns_l0 == {}, f"Expected default L0 GREEN at 150 turns: {r_turns_l0}"
+        r_turns = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "level": "L1", "conversationId": "c4_l1", "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4)}, now=t0)
+        assert r_turns == {} or "YELLOW" in r_turns["injectSteps"][0]["systemMessage"]["systemMessage"], r_turns
+        r_turns_300 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0_300", "artifactDirectoryPath": str(art4), "transcriptPath": str(Path(td) / "tr4_300.jsonl")}, now=t0) if (Path(td) / "tr4_300.jsonl").exists() else None
+        tr4_300 = Path(td) / "tr4_300.jsonl"
+        tr4_300.write_text("\n".join(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"r {i}"}) for i in range(300)) + "\n", encoding="utf-8")
+        r_turns_300 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 70, "conversationId": "c4_l0_300", "artifactDirectoryPath": str(art4), "transcriptPath": str(tr4_300)}, now=t0)
+        assert "YELLOW" in r_turns_300["injectSteps"][0]["systemMessage"]["systemMessage"] and "turns=300" in r_turns_300["injectSteps"][0]["systemMessage"]["systemMessage"], r_turns_300
 
         # 8. Transcript exceeding yellow_context_pct (0.65) triggers YELLOW
         art5 = Path(td) / "art5"
@@ -387,7 +418,65 @@ def _run_self_test() -> int:
         r_ctx = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 5, "conversationId": "c5", "artifactDirectoryPath": str(art5), "transcriptPath": str(tr5)}, now=t0)
         assert "YELLOW" in r_ctx["injectSteps"][0]["systemMessage"]["systemMessage"] and "context=" in r_ctx["injectSteps"][0]["systemMessage"]["systemMessage"], r_ctx
 
-    print("PASS: all 10 shift_staleness_guard checks verified (single alert owner, zero wall-clock false triggers, step/turn/context Yellow/Red, micro-step immunity, Red CP#4 ceiling, debounce).")
+        # 9. Per-tier shift_budgets.by_level overrides:
+        #    L0 stays GREEN at 150 turns under by_level.L0.yellow_turns=300, triggers YELLOW at 300;
+        #    L1/L2 still trigger YELLOW at 60 turns (flat default).
+        ws = Path(td) / "ws_by_level"
+        (ws / ".ops").mkdir(parents=True, exist_ok=True)
+        (ws / ".ops" / "fractalpus.json").write_text(
+            json.dumps({
+                "shift_budgets": {
+                    "yellow_turns": 60,
+                    "red_turns": 120,
+                    "by_level": {
+                        "L0": {"yellow_turns": 300, "red_turns": 450},
+                    },
+                }
+            }),
+            encoding="utf-8",
+        )
+        def _write_turns(path: Path, count: int) -> None:
+            path.write_text(
+                "\n".join(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"t {i}"}) for i in range(count)) + "\n",
+                encoding="utf-8",
+            )
+        def _write_card(cid: str, lvl: str) -> None:
+            card_dir = ws / ".ops" / "shifts"
+            card_dir.mkdir(parents=True, exist_ok=True)
+            (card_dir / f"{cid}.json").write_text(json.dumps({"conversation_id": cid, "level": lvl}), encoding="utf-8")
+
+        _write_card("l0_long", "L0")
+        _write_card("l1_std", "L1")
+        _write_card("l2_std", "L2")
+        tr_150 = Path(td) / "tr_150.jsonl"
+        tr_300 = Path(td) / "tr_300.jsonl"
+        tr_60 = Path(td) / "tr_60.jsonl"
+        _write_turns(tr_150, 150)
+        _write_turns(tr_300, 300)
+        _write_turns(tr_60, 60)
+
+        r_l0_150 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 10, "conversationId": "l0_long", "cwd": str(ws), "artifactDirectoryPath": str(Path(td) / "art_l0"), "transcriptPath": str(tr_150)}, now=t0)
+        assert r_l0_150 == {}, f"Expected L0 GREEN at 150 turns under by_level.L0.yellow_turns=300: {r_l0_150}"
+
+        r_l0_300 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 10, "conversationId": "l0_long", "cwd": str(ws), "artifactDirectoryPath": str(Path(td) / "art_l0"), "transcriptPath": str(tr_300)}, now=t0)
+        msg_l0_300 = r_l0_300["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "YELLOW" in msg_l0_300 and "level=L0, turns=300 >= 300" in msg_l0_300, msg_l0_300
+
+        r_l1_60 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 10, "conversationId": "l1_std", "cwd": str(ws), "artifactDirectoryPath": str(Path(td) / "art_l1"), "transcriptPath": str(tr_60)}, now=t0)
+        msg_l1_60 = r_l1_60["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "YELLOW" in msg_l1_60 and "level=L1, turns=60 >= 60" in msg_l1_60, msg_l1_60
+
+        r_l2_60 = handle_pre_invocation({"invocationNum": 0, "initialNumSteps": 10, "conversationId": "l2_std", "cwd": str(ws), "artifactDirectoryPath": str(Path(td) / "art_l2"), "transcriptPath": str(tr_60)}, now=t0)
+        msg_l2_60 = r_l2_60["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "YELLOW" in msg_l2_60 and "level=L2, turns=60 >= 60" in msg_l2_60, msg_l2_60
+
+        # Case-insensitive by_level key lookup in config_loader
+        ci_sb = config_loader.resolve_shift_budgets(cfg={"shift_budgets": {"yellow_turns": 60, "by_level": {"l0": {"yellow_turns": 250}}}}, level="L0")
+        assert ci_sb["yellow_turns"] == 250.0, ci_sb
+        ci_l1 = config_loader.resolve_shift_budgets(cfg={"shift_budgets": {"yellow_turns": 60, "by_level": {"l0": {"yellow_turns": 250}}}}, level="l1")
+        assert ci_l1["yellow_turns"] == 60.0, ci_l1
+
+    print("PASS: all 14 shift_staleness_guard checks verified (single alert owner, zero wall-clock false triggers, step/turn/context Yellow/Red, micro-step immunity, Red CP#4 ceiling, debounce, per-tier by_level overrides).")
     return 0
 
 

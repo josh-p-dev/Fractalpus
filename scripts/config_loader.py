@@ -88,16 +88,16 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
     "schema_version": "1.0",
     "org_name": "Fractalpus",
     "models": {
-        "l0": "gemini-helium-medium",
-        "l1": "gemini-helium-low",
-        "l2": "gemini-helium-low",
-        "l3": "gemini-helium-low",
+        "l0": "gemini-4-neon-high",
+        "l1": "gemini-helium-high",
+        "l2": "gemini-helium-medium",
+        "l3": "gemini-helium-medium",
         "l3_subagent": "gemini-helium-low",
         "worker": "gemini-helium-low",
         "subagent": "gemini-helium-low",
         "peer_sniper": "gpt-6.3-astra",
         "peer_sniper_effort": "high",
-        "allowed_l0_models": ["gemini-helium-medium", "gemini-4-neon-high"],
+        "allowed_l0_models": ["gemini-4-neon-high", "gemini-helium-medium"],
         "allowed_child_models": [
             "gemini-4-neon-medium",
             "gemini-4-neon-low",
@@ -125,6 +125,11 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
     "shift_budgets": {
         "yellow_steps": 160,
         "red_steps": 280,
+        "yellow_turns": 150,
+        "red_turns": 240,
+        "yellow_context_pct": 0.65,
+        "red_context_pct": 0.85,
+        "context_window_tokens": 1_000_000,
         "yellow_age_hours": 4.0,
         "red_age_hours": 8.0,
         "yellow_transcript_mb": 4.0,
@@ -1120,17 +1125,88 @@ def resolve_paths(
     return base
 
 
+_VALID_SHIFT_BUDGET_LEVELS: dict[str, str] = {
+    "l0": "L0",
+    "l1": "L1",
+    "l2": "L2",
+    "l3": "L3",
+    "worker": "worker",
+}
+
+
+def normalize_shift_budget_level(level: Any) -> str | None:
+    """Normalize a tier key to canonical ``L0``, ``L1``, ``L2``, ``L3``, or ``worker``."""
+    if not isinstance(level, str):
+        return None
+    return _VALID_SHIFT_BUDGET_LEVELS.get(level.strip().lower())
+
+
+def validate_shift_budgets_by_level(raw_budgets: Any) -> list[str]:
+    """Validate optional ``shift_budgets.by_level`` overrides and return error strings."""
+    if not isinstance(raw_budgets, dict):
+        return []
+    by_level = raw_budgets.get("by_level")
+    if by_level is None:
+        return []
+    if not isinstance(by_level, dict):
+        return ["shift_budgets.by_level must be an object"]
+    allowed_keys = set(_FALLBACK_DEFAULTS["shift_budgets"].keys())
+    errors: list[str] = []
+    for raw_lvl, tier_ov in by_level.items():
+        norm_lvl = normalize_shift_budget_level(raw_lvl)
+        if norm_lvl is None:
+            errors.append(
+                f"shift_budgets.by_level has unknown level key {raw_lvl!r} "
+                "(expected L0, L1, L2, L3, or worker)"
+            )
+            continue
+        if not isinstance(tier_ov, dict):
+            errors.append(f"shift_budgets.by_level.{raw_lvl} must be an object")
+            continue
+        for k, v in tier_ov.items():
+            if k not in allowed_keys:
+                errors.append(f"shift_budgets.by_level.{raw_lvl}.{k} is not a recognized shift_budgets key")
+            elif not isinstance(v, (int, float)) or isinstance(v, bool):
+                errors.append(f"shift_budgets.by_level.{raw_lvl}.{k} must be a number")
+    return errors
+
+
+_DEFAULT_SHIFT_BUDGETS_BY_LEVEL: dict[str, dict[str, float]] = {
+    "L0": {
+        "yellow_turns": 300.0,
+        "red_turns": 450.0,
+    },
+}
+
+
 def resolve_shift_budgets(
     cwd: str | Path | None = None,
     cfg: dict[str, Any] | None = None,
+    level: str | None = None,
 ) -> dict[str, float]:
     loaded = cfg if cfg is not None else load_config(cwd)
-    base = dict(_FALLBACK_DEFAULTS["shift_budgets"])
+    base = {k: float(v) for k, v in _FALLBACK_DEFAULTS["shift_budgets"].items()}
     ov = loaded.get("shift_budgets")
     if isinstance(ov, dict):
         for k in base:
             if k in ov and isinstance(ov[k], (int, float)) and not isinstance(ov[k], bool):
                 base[k] = float(ov[k])
+    norm_level = normalize_shift_budget_level(level)
+    if norm_level is not None:
+        matched_tier = False
+        by_level = ov.get("by_level") if isinstance(ov, dict) else None
+        if isinstance(by_level, dict):
+            for raw_lvl, tier_ov in by_level.items():
+                if normalize_shift_budget_level(raw_lvl) == norm_level and isinstance(tier_ov, dict):
+                    matched_tier = True
+                    for k in base:
+                        if k in tier_ov and isinstance(tier_ov[k], (int, float)) and not isinstance(tier_ov[k], bool):
+                            base[k] = float(tier_ov[k])
+                    break
+        if not matched_tier and norm_level in _DEFAULT_SHIFT_BUDGETS_BY_LEVEL:
+            for k, v in _DEFAULT_SHIFT_BUDGETS_BY_LEVEL[norm_level].items():
+                if k in base:
+                    base[k] = float(v)
     return base
 
 

@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.14.0] - 2026-12-22
+
+Recommended defaults & builder-ready release shipping tiered model defaults, unlimited default fan-out caps, per-tier `shift_budgets.by_level` overrides, overhauled README/agent docs inviting builders & contributors, plus CI anti-theater enforcement, worktree-reaper safety, judge mutation testing, CUL anti-theater fixes, and Race #1/#2 router calibration.
+
+### Added
+- **Per-Tier `shift_budgets.by_level` Overrides (`#1456`, `b88f681`):** Added `by_level` override support (case-insensitive `L0`, `L1`, `L2`, `L3`, `worker`) across `scripts/config_loader.py`, `fractalpus.config.schema.json`, `scripts/fractalpus_cli.py` (`doctor` validation), and `hooks/shift_staleness_guard.py` (level-aware alert banner & self-tests).
+- **CI Anti-Theater Guard (`#1424`, `#1434`):** Wired `scripts/anti_theater_guard.py --strict` into CI `Fast gate`.
+- **Judge Mutation Testing Suite (`#1442`, `#1448`):** Added `tests/test_judge_mutation.py` proving 5/5 mutation kill-rate against disabled core mechanisms.
+- **Race-to-Router Ingest & Calibration (`#1428`, `#1429`, `#1439`, `#1455`):** Added `scripts/dispatch_topology_router.py`, `scripts/heterarchy_replay.py`, `scripts/race_to_router_ingest.py`, and calibrated `rule_coupled_medium_risk_4tier` from the real Race #1 + Race #2 crossover.
+- **Worktree Reaper `--max-remove` & Self-Removal Protection (`#1423`, `#1440`, `#1447`):** Added bounded reaping and protected `current_repo_root` / `cwd` from self-removal.
+
+### Changed
+- **Recommended Default Model Tiers:** Updated canonical `fractalpus.config.json` (and fallbacks) to `l0: gemini-4-neon-high`, `l1: gemini-helium-high`, `l2: gemini-helium-medium`, `l3: gemini-helium-medium`, and `l3_subagent`/`worker`/`subagent: gemini-helium-low`.
+- **Default Turn Budgets:** Set lower-tier defaults to `yellow_turns: 150` / `red_turns: 240` and `by_level.L0` to `yellow_turns: 300` / `red_turns: 450`.
+- **Unlimited Default Fan-Out Limits:** Confirmed `max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, and `max_subagents_per_l3` default to `null` (unlimited).
+- **README & Agent Docs Overhaul:** Updated `README.md`, `docs/AGENT-SETUP.md`, and `llms.txt` for `v2.14.0` with a clear defaults table and a builder/contributor invitation section.
+
+### Fixed
+- **CUL Anti-Theater Fixes (`#1450`, `#1454`):** Removed hardcoded `foreground_interference=0`, fake `time.sleep(0.03)`, and false `"live_verified"` labels; added `verification_level`.
+- **Forbidden `sys.path.insert` Removals (`#1435`, `#1453`):** Cleaned `scripts/graveyard_recall.py` and `scripts/race_to_router_ingest.py`.
+- **Version Bump:** Bumped package and plugin version from `2.13.0` to `2.14.0`.
+
 ## [2.13.0] - 2026-12-21
 
 Minor release spanning 33 merged PRs since `v2.12.0`, shipping the Addendum IV Octopus Cycle integrator CLI, Addendum V `--topology heterarchy` with `DecisionLease` and `topology_race.py`, and Addendum VI execution-trace scoring with 3-arch judge mutation tests, real counterfactual ablation, and `live_topology_race.py`.

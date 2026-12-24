@@ -104,10 +104,22 @@ def protected_reason(
     branch: str | None,
     main_root: Path,
     protect_globs: list[str],
+    current_root: Path | None = None,
+    cwd: Path | None = None,
 ) -> str | None:
     """Return a protection reason string if the worktree must never be reaped."""
-    if _norm_path(wt_path) == _norm_path(main_root):
+    wt_norm = _norm_path(wt_path)
+    if wt_norm == _norm_path(main_root):
         return "main_repo_root"
+
+    if current_root is not None and wt_norm == _norm_path(current_root):
+        return "current_repo_root"
+
+    if cwd is not None:
+        cwd_norm = _norm_path(cwd)
+        wt_prefix = wt_norm.rstrip(os.sep) + os.sep
+        if cwd_norm == wt_norm or cwd_norm.startswith(wt_prefix):
+            return "current_working_directory"
 
     name = wt_path.name
     full_str = str(wt_path).replace("\\", "/")
@@ -192,7 +204,14 @@ def sweep_worktrees(
             "detached": bool(rec.get("detached")),
         }
 
-        reason = protected_reason(wt_path, branch, main_root, globs)
+        reason = protected_reason(
+            wt_path,
+            branch,
+            main_root,
+            globs,
+            current_root=repo_root,
+            cwd=Path.cwd(),
+        )
         if reason is not None:
             protected.append({**entry, "reason": reason})
             continue

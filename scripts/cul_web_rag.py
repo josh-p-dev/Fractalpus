@@ -139,7 +139,11 @@ def run_web_rag(
     )
 
     effective_scout_mode = str(scout_result.get("mode") or scout_mode)
-    honesty_label = "live_verified" if effective_scout_mode == "live" else "unit_verified"
+    honesty_label = (
+        "live_verified"
+        if (effective_scout_mode == "live" and int(scout_result.get("urls_succeeded") or 0) > 0)
+        else "unit_verified"
+    )
 
     result: dict[str, Any] = {
         "tool": "cul_web_rag",

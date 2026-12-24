@@ -50,10 +50,10 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
     "schema_version": "1.0",
     "org_name": "Fractalpus",
     "models": {
-        "l0": "gemini-helium-medium",
-        "l1": "gemini-helium-low",
-        "l2": "gemini-helium-low",
-        "l3": "gemini-helium-low",
+        "l0": "gemini-4-neon-high",
+        "l1": "gemini-helium-high",
+        "l2": "gemini-helium-medium",
+        "l3": "gemini-helium-medium",
         "l3_subagent": "gemini-helium-low",
         "worker": "gemini-helium-low",
         "subagent": "gemini-helium-low",
@@ -61,6 +61,7 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "peer_sniper_effort": "high",
         "allowed_l0_models": [
             "gemini-4-neon-xhigh",
+            "gemini-4-neon-high",
             "gemini-helium-medium",
             "gemini-helium-low",
         ],
@@ -94,6 +95,11 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
     "shift_budgets": {
         "yellow_steps": 160,
         "red_steps": 280,
+        "yellow_turns": 150,
+        "red_turns": 240,
+        "yellow_context_pct": 0.65,
+        "red_context_pct": 0.85,
+        "context_window_tokens": 1_000_000,
         "yellow_age_hours": 4.0,
         "red_age_hours": 8.0,
         "yellow_transcript_mb": 4.0,
@@ -104,6 +110,12 @@ _FALLBACK_DEFAULT_CONFIG: dict[str, Any] = {
         "max_single_pin_chars": 400,
         "max_pins_block_chars": 1600,
         "max_current_chars": 4096,
+        "by_level": {
+            "L0": {
+                "yellow_turns": 300,
+                "red_turns": 450,
+            },
+        },
     },
     "paths": {
         "worktree_root": "",
@@ -3982,7 +3994,13 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
         try:
             rcfg = _read_json(repo_cfg_path)
             _get_models_dict(rcfg)
-            add_check("repo_config", "PASS", f"valid ({repo_cfg_path})")
+            cfg_loader = _load_script_module("config_loader", plugin_root=plugin_root)
+            validate_fn = getattr(cfg_loader, "validate_shift_budgets_by_level", None) if cfg_loader is not None else None
+            sb_errors = validate_fn(rcfg.get("shift_budgets")) if callable(validate_fn) else []
+            if sb_errors:
+                add_check("repo_config", "FAIL", f"invalid shift_budgets in {repo_cfg_path}: {'; '.join(sb_errors)}")
+            else:
+                add_check("repo_config", "PASS", f"valid ({repo_cfg_path})")
         except Exception as exc:
             add_check("repo_config", "FAIL", f"invalid JSON in {repo_cfg_path}: {exc}")
     else:

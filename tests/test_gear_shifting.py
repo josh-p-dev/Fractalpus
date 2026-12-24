@@ -321,7 +321,7 @@ def test_live_config_allows_neon_xhigh_for_l0_only() -> None:
     cfg_path = Path(__file__).resolve().parent.parent / "fractalpus.config.json"
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
 
-    assert cfg["models"]["l0"] == "gemini-helium-medium"
+    assert cfg["models"]["l0"] == "gemini-4-neon-high"
     allowed_l0 = cfg["models"]["allowed_l0_models"]
     assert "gemini-4-neon-xhigh" in allowed_l0
     assert "gemini-neon-xhigh" in allowed_l0

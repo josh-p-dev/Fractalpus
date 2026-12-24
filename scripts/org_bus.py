@@ -497,7 +497,16 @@ ALLOWED_CHILD_MODELS = config_loader.resolve_allowed_models(allow_l0=False, cfg=
 ALLOWED_L0_MODELS = config_loader.resolve_allowed_models(allow_l0=True, cfg=_DEFAULT_CFG)
 BANNED_MODEL_SUBSTRINGS = config_loader.resolve_banned_substrings(allow_l0=False, cfg=_DEFAULT_CFG)
 UNIVERSAL_BANNED_SUBSTRINGS = config_loader.resolve_banned_substrings(allow_l0=True, cfg=_DEFAULT_CFG)
-VALID_DONE_STATUSES = frozenset({"completed", "done", "blocked", "handoff_requested"})
+CANONICAL_TERMINAL_STATUSES = frozenset({
+    "completed",
+    "partial",
+    "completed_partial",
+    "blocked",
+    "blocked_partial",
+    "failed",
+    "cancelled",
+})
+VALID_DONE_STATUSES = CANONICAL_TERMINAL_STATUSES | frozenset({"done", "handoff_requested"})
 VALID_TRIGGER_LEVELS = frozenset({"yellow", "red", "phase_boundary", "emergency_recovery"})
 VALID_VERIFICATION_TIERS = frozenset({"unit_verified", "live_verified"})
 
@@ -1169,51 +1178,23 @@ def _parse_http_status(error_text: str) -> int | None:
         return None
 
 
-def write_durable_inbox_sentinel(
-    cid: str,
-    text: str,
-    *,
-    error: str,
-    http_status: int | None = 404,
-    inbox_dir: pathlib.Path | str | None = None,
-) -> pathlib.Path:
-    """Persist an undelivered bus message to the durable file inbox atomically."""
-    clean_cid = str(cid or "").strip()
-    if not clean_cid:
-        raise ValueError("conversation_id must be a non-empty string.")
-    target_dir = _resolve_bus_inbox_dir(inbox_dir)
-    safe_cid = re.sub(r"[^A-Za-z0-9._-]+", "_", clean_cid)[:64] or "default"
-    ts_ns = time.time_ns()
-    rand_hex = os.urandom(4).hex()
-    sentinel_path = target_dir / f"{safe_cid}_{ts_ns}_{rand_hex}.json"
-    payload = {
-        "conversation_id": clean_cid,
-        "message": str(text),
-        "ts_utc": _utc_now_iso(),
-        "transport": "durable_inbox",
-        "http_status": http_status,
-        "error": str(error),
-        "status": "queued",
+DURABLE_MESSAGE_STATES = ("queued", "notified", "delivered", "acknowledged")
+_DURABLE_PENDING_STATES = frozenset({"queued", "unread", "notified", "delivered"})
+_DURABLE_SCAN_STATES = frozenset({"queued", "unread", "notified"})
+
+
+def _durable_inbox_telemetry(target_dir: pathlib.Path, clean_cid: str) -> dict[str, int]:
+    """Count durable inbox messages by lifecycle state for `clean_cid`."""
+    counts = {
+        "queued": 0,
+        "notified": 0,
+        "delivered": 0,
+        "acknowledged": 0,
+        "superseded": 0,
     }
-    _atomic_write_json(sentinel_path, payload)
-    return sentinel_path
-
-
-def read_durable_inbox(
-    cid: str,
-    *,
-    inbox_dir: pathlib.Path | str | None = None,
-    mark_seen: bool = False,
-) -> list[dict[str, Any]]:
-    """Read queued durable inbox sentinels for `cid` (sorted by filename)."""
-    clean_cid = str(cid or "").strip()
-    if not clean_cid:
-        return []
-    target_dir = _resolve_bus_inbox_dir(inbox_dir)
     if not target_dir.is_dir():
-        return []
-    messages: list[dict[str, Any]] = []
-    for p in sorted(target_dir.glob("*.json")):
+        return counts
+    for p in target_dir.glob("*.json"):
         if not p.is_file():
             continue
         try:
@@ -1224,22 +1205,159 @@ def read_durable_inbox(
             continue
         if str(data.get("conversation_id") or "").strip() != clean_cid:
             continue
-        if str(data.get("status") or "").strip().lower() != "queued":
-            continue
-        entry = dict(data)
-        entry["inbox_path"] = str(p)
-        messages.append(entry)
-        if mark_seen:
-            delivered_utc = datetime.now(timezone.utc).isoformat()
-            entry["status"] = "delivered"
-            entry["delivered_utc"] = delivered_utc
-            updated = dict(data)
-            updated["status"] = "delivered"
-            updated["delivered_utc"] = delivered_utc
+        st = str(data.get("status") or "").strip().lower()
+        if st == "unread":
+            st = "queued"
+        if st in counts:
+            counts[st] += 1
+    return counts
+
+
+def write_durable_inbox_sentinel(
+    cid: str,
+    text: str,
+    *,
+    error: str,
+    http_status: int | None = 404,
+    inbox_dir: pathlib.Path | str | None = None,
+    message_id: str | None = None,
+    idempotency_key: str | None = None,
+    supersedes_id: str | None = None,
+) -> pathlib.Path:
+    """Persist an undelivered bus message to the durable file inbox atomically."""
+    clean_cid = str(cid or "").strip()
+    if not clean_cid:
+        raise ValueError("conversation_id must be a non-empty string.")
+    target_dir = _resolve_bus_inbox_dir(inbox_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    safe_cid = re.sub(r"[^A-Za-z0-9._-]+", "_", clean_cid)[:64] or "default"
+    ts_ns = time.time_ns()
+    rand_hex = os.urandom(4).hex()
+    msg_id = str(message_id or "").strip() or f"msg_{ts_ns}_{rand_hex}"
+    idem_key = str(idempotency_key or "").strip()
+    sup_id = str(supersedes_id or "").strip()
+
+    with _manifest_file_lock(target_dir / f".{safe_cid}.inbox.lock"):
+        if idem_key or message_id:
+            for existing in sorted(target_dir.glob("*.json")):
+                if not existing.is_file():
+                    continue
+                try:
+                    edata = json.loads(existing.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError, TypeError):
+                    continue
+                if not isinstance(edata, dict):
+                    continue
+                if str(edata.get("conversation_id") or "").strip() != clean_cid:
+                    continue
+                if idem_key and str(edata.get("idempotency_key") or "").strip() == idem_key:
+                    return existing
+                if message_id and str(edata.get("message_id") or "").strip() == msg_id:
+                    return existing
+
+        if sup_id:
+            sup_utc = _utc_now_iso()
+            for existing in sorted(target_dir.glob("*.json")):
+                if not existing.is_file():
+                    continue
+                try:
+                    edata = json.loads(existing.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError, TypeError):
+                    continue
+                if not isinstance(edata, dict):
+                    continue
+                if str(edata.get("conversation_id") or "").strip() != clean_cid:
+                    continue
+                if str(edata.get("message_id") or "").strip() == sup_id:
+                    est = str(edata.get("status") or "").strip().lower()
+                    if est not in {"acknowledged", "superseded"}:
+                        updated = dict(edata)
+                        updated["status"] = "superseded"
+                        updated["superseded_by"] = msg_id
+                        updated["superseded_utc"] = sup_utc
+                        _atomic_write_json(existing, updated)
+
+        sentinel_path = target_dir / f"{safe_cid}_{ts_ns}_{rand_hex}.json"
+        payload: dict[str, Any] = {
+            "message_id": msg_id,
+            "conversation_id": clean_cid,
+            "message": str(text),
+            "ts_utc": _utc_now_iso(),
+            "transport": "durable_inbox",
+            "http_status": http_status,
+            "error": str(error),
+            "status": "queued",
+        }
+        if idem_key:
+            payload["idempotency_key"] = idem_key
+        if sup_id:
+            payload["supersedes_id"] = sup_id
+        _atomic_write_json(sentinel_path, payload)
+        return sentinel_path
+
+
+def read_durable_inbox(
+    cid: str,
+    *,
+    inbox_dir: pathlib.Path | str | None = None,
+    mark_seen: bool = False,
+    full: bool = False,
+    ack: bool = False,
+    mark_notified: bool = False,
+) -> list[dict[str, Any]]:
+    """Read durable inbox sentinels for `cid` (sorted by filename) with lock-protected lifecycle transitions."""
+    clean_cid = str(cid or "").strip()
+    if not clean_cid:
+        return []
+    target_dir = _resolve_bus_inbox_dir(inbox_dir)
+    if not target_dir.is_dir():
+        return []
+    safe_cid = re.sub(r"[^A-Za-z0-9._-]+", "_", clean_cid)[:64] or "default"
+    messages: list[dict[str, Any]] = []
+    with _manifest_file_lock(target_dir / f".{safe_cid}.inbox.lock"):
+        for p in sorted(target_dir.glob("*.json")):
+            if not p.is_file():
+                continue
             try:
-                _atomic_write_json(p, updated)
-            except OSError:
-                pass
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError, TypeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if str(data.get("conversation_id") or "").strip() != clean_cid:
+                continue
+            raw_st = str(data.get("status") or "").strip().lower()
+            allowed_states = _DURABLE_PENDING_STATES if (ack and full) else _DURABLE_SCAN_STATES
+            if raw_st not in allowed_states:
+                continue
+            entry = dict(data)
+            entry["inbox_path"] = str(p)
+            now_utc = datetime.now(timezone.utc).isoformat()
+            new_status: str | None = None
+            updated = dict(data)
+            if ack:
+                new_status = "acknowledged"
+                if not updated.get("delivered_utc"):
+                    updated["delivered_utc"] = now_utc
+                updated["acknowledged_utc"] = now_utc
+            elif full or mark_seen:
+                new_status = "delivered"
+                updated["delivered_utc"] = now_utc
+            elif mark_notified and raw_st in {"queued", "unread"}:
+                new_status = "notified"
+                updated["notified_utc"] = now_utc
+
+            if new_status is not None:
+                entry["status"] = new_status
+                updated["status"] = new_status
+                for ts_key in ("notified_utc", "delivered_utc", "acknowledged_utc"):
+                    if ts_key in updated:
+                        entry[ts_key] = updated[ts_key]
+                try:
+                    _atomic_write_json(p, updated)
+                except OSError:
+                    pass
+            messages.append(entry)
     return messages
 
 
@@ -1274,7 +1392,7 @@ def scan_durable_inbox(
             continue
         if not isinstance(data, dict):
             continue
-        if str(data.get("status") or "").strip().lower() != "queued":
+        if str(data.get("status") or "").strip().lower() not in _DURABLE_SCAN_STATES:
             continue
         cid = str(data.get("conversation_id") or "").strip()
         if not cid:
@@ -1452,7 +1570,7 @@ def validate_child_model(
 
 # --- Region A (Issue #24): owned_globs overlap guards, composable role routing, sniper scope ---
 
-INACTIVE_ENTRY_STATUSES = frozenset({"completed", "retired", "closed", "failed"})
+INACTIVE_ENTRY_STATUSES = CANONICAL_TERMINAL_STATUSES | frozenset({"retired", "closed"})
 TERMINAL_SHIFT_STATUSES = INACTIVE_ENTRY_STATUSES | frozenset({"done"})
 COMPOSABLE_ROLES: tuple[str, ...] = (
     "coordinator",
@@ -2737,6 +2855,35 @@ def _validate_launch_manifest_schema(manifest: Any) -> dict[str, Any] | None:
     return None
 
 
+def _format_capability_hints_header(
+    repo_root: pathlib.Path | None,
+    *,
+    task_context: str = "",
+) -> str:
+    """Return a compact situational capability-hints header block, or '' on failure/empty."""
+    try:
+        from fractalpus.capability_discovery import build_action_time_capability_index
+    except Exception:
+        return ""
+    root = repo_root or pathlib.Path.cwd()
+    try:
+        try:
+            idx = build_action_time_capability_index(root, task_context=task_context)
+        except TypeError:
+            idx = build_action_time_capability_index(root)
+    except Exception:
+        return ""
+    if not isinstance(idx, dict):
+        return ""
+    hints = [str(h).strip() for h in (idx.get("decision_hints") or []) if str(h).strip()]
+    if not hints:
+        return ""
+    lines = ["## Situational Capability Hints"]
+    for h in hints[:6]:
+        lines.append(f"- {h}")
+    return "\n".join(lines)
+
+
 def cmd_launch(args: argparse.Namespace) -> int:
     spec_path = pathlib.Path(args.manifest).resolve()
     resolved_cwd = pathlib.Path(args.repo_root) if args.repo_root else None
@@ -2895,6 +3042,9 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
             if bool(entry.get("auto_role_layer") or snap_manifest.get("auto_role_layer")):
                 brief_text = build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
+            cap_header = _format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
+            if cap_header:
+                brief_text = f"{cap_header}\n\n{brief_text}"
 
             resolved_model = route_model_for_role(
                 pcp_level,
@@ -3468,6 +3618,9 @@ def cmd_launch_one(args: argparse.Namespace) -> int:
 
     if bool(getattr(args, "auto_role_layer", False)):
         brief_text = build_dry_role_prompt(brief_text, level=pcp_level, role=pcp_role)
+    cap_header = _format_capability_hints_header(resolved_cwd, task_context=brief_text[:500])
+    if cap_header:
+        brief_text = f"{cap_header}\n\n{brief_text}"
     scar_block = format_scars_for_launch(
         resolved_cwd or pathlib.Path.cwd(),
         owned_globs=owned_globs,
@@ -4646,6 +4799,24 @@ def _watch_parent_cid(args: argparse.Namespace) -> int:
 def cmd_watch(args: argparse.Namespace) -> int:
     repo_root_arg = str(getattr(args, "repo_root", "") or "").strip()
     ops_dir_arg = str(getattr(args, "ops_dir", "") or "").strip()
+    if bool(getattr(args, "restore", False)):
+        restore_fn = getattr(org_bus_supervisor, "restore_persisted_watches", None)
+        if restore_fn is None:
+            print(
+                json.dumps({"error": "org_bus_supervisor.restore_persisted_watches is not available"}),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 2
+        result = restore_fn(
+            ops_dir=ops_dir_arg or None,
+            repo_root=repo_root_arg or None,
+        )
+        print(
+            json.dumps(result, indent=2) if isinstance(result, dict) else json.dumps({"restored": result}, indent=2),
+            flush=True,
+        )
+        return 0
     if ops_dir_arg or repo_root_arg:
         watch_ops_dir = (
             pathlib.Path(ops_dir_arg)
@@ -5306,16 +5477,24 @@ def cmd_inbox(args: argparse.Namespace) -> int:
         )
         return 2
     ack = bool(getattr(args, "ack", False))
+    full = bool(getattr(args, "full", False))
     inbox_dir = str(getattr(args, "inbox_dir", "") or "").strip() or None
     warn_msg = _warn_non_uuid_cid(cid, context="cmd_inbox")
-    if ack:
-        messages = consume_durable_inbox(cid, inbox_dir=inbox_dir)
-    else:
-        messages = read_durable_inbox(cid, inbox_dir=inbox_dir, mark_seen=False)
+    messages = read_durable_inbox(
+        cid,
+        inbox_dir=inbox_dir,
+        mark_seen=(full or ack),
+        full=full,
+        ack=ack,
+        mark_notified=(not full and not ack),
+    )
+    telemetry = _durable_inbox_telemetry(_resolve_bus_inbox_dir(inbox_dir), cid)
     payload: dict[str, Any] = {
         "conversation_id": cid,
         "count": len(messages),
+        "full": full,
         "acked": ack,
+        "telemetry": telemetry,
         "messages": messages,
     }
     if warn_msg:
@@ -5970,6 +6149,14 @@ def cmd_done(args: argparse.Namespace) -> int:
         if dp.is_file():
             deliv_sha = hashlib.sha256(dp.read_bytes()).hexdigest()
 
+    raw_status = str(getattr(args, "status", "") or "completed").strip().lower()
+    normalized_from: str | None = None
+    if raw_status == "done":
+        canonical_status = "completed"
+        normalized_from = "done"
+    else:
+        canonical_status = raw_status
+
     completed_utc = datetime.now(timezone.utc).isoformat()
     payload: dict[str, Any] = {
         "schema_version": "1.0",
@@ -5979,7 +6166,7 @@ def cmd_done(args: argparse.Namespace) -> int:
         "level": str(card_data.get("level") or "L3"),
         "role": str(card_data.get("role") or "builder"),
         "model": str(card_data.get("model") or card_data.get("dispatched_model") or "unknown"),
-        "status": str(getattr(args, "status", "") or "done"),
+        "status": canonical_status,
         "deliverable_path": deliv_raw,
         "deliverable_sha256": deliv_sha,
         "completed_utc": completed_utc,
@@ -5990,6 +6177,8 @@ def cmd_done(args: argparse.Namespace) -> int:
             "tests_failed": int(getattr(args, "tests_failed", 0) or 0),
         },
     }
+    if normalized_from is not None:
+        payload["status_normalized_from"] = normalized_from
     exp_delivs = [str(x).strip() for x in (getattr(args, "expected_deliverable", None) or []) if str(x).strip()]
     if exp_delivs:
         payload["expected_deliverables"] = exp_delivs
@@ -6008,12 +6197,18 @@ def cmd_done(args: argparse.Namespace) -> int:
         _atomic_write_json(out_path, payload)
         if shift_card_path is not None and shift_card_path.is_file():
             sc = _read_json_dict_quiet(shift_card_path) or {}
-            sc["status"] = "completed"
+            sc["status"] = canonical_status
+            if normalized_from is not None:
+                sc["status_normalized_from"] = normalized_from
             sc["done_sentinel"] = str(out_path)
             sc["completed_utc"] = completed_utc
             _atomic_write_json(shift_card_path, sc)
 
     report = validate_done_sentinel(out_path, expected_cid=cid, expected_slot=slot, strict=True)
+    if normalized_from is not None:
+        report.setdefault("warnings", []).append(
+            f"status {normalized_from!r} normalized to {canonical_status!r}"
+        )
     ticket_issue = str(card_data.get("ticket_issue") or card_data.get("epic_issue") or "").strip()
     gh_warn = _best_effort_gh_lifecycle_transition(
         pathlib.Path.cwd(),
@@ -6909,6 +7104,7 @@ def main() -> int:
     org_bus_supervisor.add_watch_cli_args(p_watch)
     p_watch.add_argument("--parent-cid", "--parent-id", dest="parent_cid", default="", help="Watch all active children of a parent conversation ID without a manifest")
     p_watch.add_argument("--timeout", dest="max_wait", type=float, default=argparse.SUPPRESS, help="Alias for --max-wait")
+    p_watch.add_argument("--restore", action="store_true", help="Restore persisted watches from supervisor state")
     p_watch.set_defaults(func=cmd_watch)
 
     p_retire = sub.add_parser("retire", allow_abbrev=False)
@@ -6986,7 +7182,8 @@ def main() -> int:
 
     p_inbox = sub.add_parser("inbox", allow_abbrev=False, help="Read or acknowledge queued durable inbox messages")
     p_inbox.add_argument("--cid", "--conversation-id", dest="conversation_id", required=True, help="Target conversation ID")
-    p_inbox.add_argument("--ack", action="store_true", help="Mark queued entries as delivered")
+    p_inbox.add_argument("--full", action="store_true", help="Return full message bodies and mark as delivered")
+    p_inbox.add_argument("--ack", action="store_true", help="Mark queued/delivered entries as acknowledged")
     p_inbox.add_argument("--json", action="store_true", help="Output JSON summary")
     p_inbox.add_argument("--inbox-dir", default="", help="Override durable inbox directory")
     p_inbox.set_defaults(func=cmd_inbox)

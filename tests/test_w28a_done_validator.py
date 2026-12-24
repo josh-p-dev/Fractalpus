@@ -82,7 +82,7 @@ def test_accepted_terminal_statuses(tmp_path: pathlib.Path, status: str) -> None
 
 @pytest.mark.parametrize(
     "status",
-    ["in_progress", "pending", "running", "failed", "error", ""],
+    ["in_progress", "pending", "running", "error", ""],
 )
 def test_rejected_non_terminal_and_error_statuses(tmp_path: pathlib.Path, status: str) -> None:
     deliv = _write_deliverable(tmp_path)

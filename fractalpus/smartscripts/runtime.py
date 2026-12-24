@@ -828,21 +828,38 @@ class SmartScriptRuntime:
                 )
         return True, effective, ""
 
-    def _record_receipt(self, receipt: SmartScriptExecutionReceipt) -> SmartScriptExecutionReceipt:
+    def _record_receipt(
+        self,
+        receipt: SmartScriptExecutionReceipt,
+        *,
+        execution_id: str | None = None,
+        parent_event_id: str | None = None,
+        provenance: str | None = None,
+        ledger_path: Path | str | None = None,
+    ) -> SmartScriptExecutionReceipt:
         self.receipt_log_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_append_jsonl(self.receipt_log_path, receipt.to_dict())
         if receipt.execution_mode != "dry_run" and receipt.success:
-            emit_capability_ledger_event(
-                self.ledger_path,
-                capability_id=receipt.skill_id,
-                state="effective",
-                kind="smartscript",
-                detail={
-                    "receipt_id": receipt.receipt_id,
-                    "execution_mode": receipt.execution_mode,
-                    "version": receipt.version,
-                },
-            )
+            target_ledger = Path(ledger_path) if ledger_path is not None else self.ledger_path
+            detail: dict[str, Any] = {
+                "receipt_id": receipt.receipt_id,
+                "execution_mode": receipt.execution_mode,
+                "version": receipt.version,
+            }
+            kwargs: dict[str, Any] = {
+                "capability_id": receipt.skill_id,
+                "state": "effective",
+                "kind": "smartscript",
+                "detail": detail,
+            }
+            if execution_id is not None:
+                kwargs["execution_id"] = execution_id
+            if parent_event_id is not None:
+                kwargs["parent_event_id"] = parent_event_id
+            if provenance is not None:
+                kwargs["provenance"] = provenance
+            ev = emit_capability_ledger_event(target_ledger, **kwargs)
+            self._last_effective_event_id = ev.get("event_id")
         return receipt
 
     def _make_failure_receipt(
@@ -890,27 +907,28 @@ class SmartScriptRuntime:
         version: int | None = None,
         auto_heal: bool = False,
         dry_run: bool = False,
+        execution_id: str | None = None,
+        provenance: str | None = None,
+        ledger_path: Path | str | None = None,
     ) -> SmartScriptExecutionReceipt:
         """Execute a compiled SmartScript through the full guarded pipeline."""
         t_start = time.perf_counter()
+        exec_id = execution_id or uuid.uuid4().hex
+        target_ledger = Path(ledger_path) if ledger_path is not None else self.ledger_path
 
+        invoked_event_id: str | None = None
         if not dry_run:
-            emit_capability_ledger_event(
-                self.ledger_path,
-                capability_id=skill_id,
-                state="invoked",
-                kind="smartscript",
-                detail={"version": version},
-            )
-
-        if not dry_run:
-            emit_capability_ledger_event(
-                self.ledger_path,
-                capability_id=skill_id,
-                state="invoked",
-                kind="smartscript",
-                detail={"version": version},
-            )
+            invoke_kwargs: dict[str, Any] = {
+                "capability_id": skill_id,
+                "state": "invoked",
+                "kind": "smartscript",
+                "detail": {"version": version},
+                "execution_id": exec_id,
+            }
+            if provenance is not None:
+                invoke_kwargs["provenance"] = provenance
+            invoked_ev = emit_capability_ledger_event(target_ledger, **invoke_kwargs)
+            invoked_event_id = invoked_ev.get("event_id")
 
         # 1. Load manifest & script
         try:
@@ -1187,6 +1205,21 @@ class SmartScriptRuntime:
                     tokens_used=total_tokens,
                 )
 
+        executed_event_id: str | None = None
+        if not dry_run:
+            exec_kwargs: dict[str, Any] = {
+                "capability_id": manifest.skill_id,
+                "state": "executed",
+                "kind": "smartscript",
+                "detail": {"version": manifest.version},
+                "execution_id": exec_id,
+                "parent_event_id": invoked_event_id,
+            }
+            if provenance is not None:
+                exec_kwargs["provenance"] = provenance
+            exec_ev = emit_capability_ledger_event(target_ledger, **exec_kwargs)
+            executed_event_id = exec_ev.get("event_id")
+
         # 7. Check postconditions
         post_ctx: dict[str, Any] = {
             "inputs": effective_inputs,
@@ -1280,7 +1313,13 @@ class SmartScriptRuntime:
             tokens_used=total_tokens,
             baseline_tokens_saved=max(0, baseline_tokens - total_tokens),
         )
-        return self._record_receipt(receipt)
+        return self._record_receipt(
+            receipt,
+            execution_id=exec_id,
+            parent_event_id=executed_event_id,
+            provenance=provenance,
+            ledger_path=target_ledger,
+        )
 
     def get_stats(self) -> dict[str, Any]:
         """Compute aggregate execution statistics from ``receipt_log_path``."""
@@ -1351,14 +1390,17 @@ class SmartScriptRuntime:
     ) -> dict[str, Any]:
         """Run ``skill_id`` deterministically, verify outputs, and record ledger events."""
         target_ledger = Path(ledger_path) if ledger_path is not None else self.ledger_path
-        emit_capability_ledger_event(
-            target_ledger,
-            capability_id=skill_id,
-            state="invoked",
-            kind="smartscript",
-            detail={"mode": "deterministic_replay"},
+        exec_id = uuid.uuid4().hex
+        self._last_effective_event_id = None
+        receipt = self.run(
+            skill_id,
+            inputs or {},
+            auto_heal=False,
+            dry_run=False,
+            execution_id=exec_id,
+            provenance="synthetic_test",
+            ledger_path=target_ledger,
         )
-        receipt = self.run(skill_id, inputs or {}, auto_heal=False, dry_run=False)
         succeeded = bool(receipt.success)
         if expected_outputs is None:
             outputs_match = True
@@ -1372,8 +1414,11 @@ class SmartScriptRuntime:
             emit_capability_ledger_event(
                 target_ledger,
                 capability_id=skill_id,
-                state="effective",
+                state="verified",
                 kind="smartscript",
+                execution_id=exec_id,
+                parent_event_id=getattr(self, "_last_effective_event_id", None),
+                provenance="synthetic_test",
                 detail={
                     "mode": "deterministic_replay",
                     "receipt_id": receipt.receipt_id,
@@ -1381,6 +1426,7 @@ class SmartScriptRuntime:
             )
         return {
             "skill_id": skill_id,
+            "execution_id": exec_id,
             "verified": verified,
             "succeeded": succeeded,
             "outputs_match": outputs_match,

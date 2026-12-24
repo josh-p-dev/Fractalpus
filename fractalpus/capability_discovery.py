@@ -8,8 +8,11 @@ Pure Python stdlib. Security guarantees:
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -592,12 +595,234 @@ def export_harness_bridges(
     }
 
 
-def build_action_time_capability_index(repo_root: Path | str) -> dict[str, Any]:
+_LEDGER_STATES = (
+    "available",
+    "enabled",
+    "discovered",
+    "selected",
+    "invoked",
+    "executed",
+    "effective",
+    "verified",
+)
+_LEDGER_TAIL_BYTES = 262_144  # 256 KB tail-bounded read for <50ms lookup
+_LEDGER_CACHE: dict[str, tuple[int, int, dict[str, int]]] = {}
+_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
+
+
+def _tokenize_context(text: str) -> set[str]:
+    tokens: set[str] = set()
+    for raw in _TOKEN_RE.findall(text.lower()):
+        tokens.add(raw)
+        if "_" in raw:
+            tokens.update(part for part in raw.split("_") if len(part) >= 2)
+    return tokens
+
+
+def _extract_context_tokens(task_context: str | dict[str, Any] | None) -> tuple[set[str], str]:
+    if not task_context:
+        return set(), ""
+    if isinstance(task_context, str):
+        return _tokenize_context(task_context), task_context.lower()
+    if isinstance(task_context, dict):
+        parts: list[str] = []
+        for key in ("task", "goal", "description", "error", "query", "summary"):
+            val = task_context.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val)
+        files = task_context.get("files")
+        if isinstance(files, (list, tuple)):
+            for f in files:
+                if isinstance(f, str) and f.strip():
+                    parts.append(f.replace("/", " ").replace("\\", " ").replace(".", " "))
+        elif isinstance(files, str) and files.strip():
+            parts.append(files.replace("/", " ").replace("\\", " ").replace(".", " "))
+        tags = task_context.get("tags")
+        if isinstance(tags, (list, tuple)):
+            parts.extend(str(t) for t in tags if t)
+        blob = " ".join(parts)
+        return _tokenize_context(blob), blob.lower()
+    return set(), ""
+
+
+def _read_ledger_summary_fast(ledger_path: Path) -> dict[str, int]:
+    summary: dict[str, int] = {state: 0 for state in _LEDGER_STATES}
+    if not ledger_path.is_file():
+        return summary
+    try:
+        st = ledger_path.stat()
+    except OSError:
+        return summary
+
+    cache_key = str(ledger_path)
+    cached = _LEDGER_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return dict(cached[2])
+
+    try:
+        with ledger_path.open("rb") as fh:
+            if st.st_size > _LEDGER_TAIL_BYTES:
+                fh.seek(st.st_size - _LEDGER_TAIL_BYTES)
+                fh.readline()  # discard partial first line
+            raw_bytes = fh.read()
+        for line in raw_bytes.decode("utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            state = rec.get("state") or rec.get("status")
+            if isinstance(state, str) and state in summary:
+                summary[state] += 1
+    except OSError:
+        return summary
+
+    if len(_LEDGER_CACHE) >= 32:
+        _LEDGER_CACHE.clear()
+    _LEDGER_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, dict(summary))
+    return summary
+
+
+def _read_head_text(path: Path, max_bytes: int = 512) -> str:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(max_bytes).decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def _score_capability(
+    capability_id: str,
+    kind: str,
+    status: str,
+    meta_text: str,
+    ctx_tokens: set[str],
+    ctx_blob: str,
+) -> dict[str, Any]:
+    score = 0.0
+    reasons: list[str] = []
+    cap_lower = capability_id.lower()
+    if cap_lower in ctx_blob:
+        score += 5.0
+        reasons.append("exact_id_match")
+
+    id_tokens = _tokenize_context(cap_lower)
+    id_overlap = sorted(id_tokens & ctx_tokens)
+    if id_overlap:
+        score += 2.0 * len(id_overlap)
+        reasons.append(f"id_tokens:{','.join(id_overlap[:4])}")
+
+    meta_tokens = _tokenize_context(meta_text) - id_tokens
+    meta_overlap = sorted(meta_tokens & ctx_tokens)
+    if meta_overlap:
+        score += 1.0 * len(meta_overlap)
+        reasons.append(f"context_tokens:{','.join(meta_overlap[:4])}")
+
+    if status in ("enabled", "available"):
+        score += 0.5
+    elif status in ("degraded", "disabled"):
+        score -= 1.0
+
+    return {
+        "capability_id": capability_id,
+        "kind": kind,
+        "status": status,
+        "relevance_score": round(score, 2),
+        "match_reasons": reasons,
+    }
+
+
+def record_capability_event(
+    repo_root: str | Path,
+    *,
+    stage: str,
+    capability_id: str,
+    execution_id: str,
+    parent_event_id: str | None = None,
+    provenance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Record a single capability lifecycle event with 1-to-1 execution provenance.
+
+    Validates ``stage`` against the 8 canonical states, assigns a distinct ``event_id``,
+    and prevents duplicate ``invoked`` events for the same ``execution_id``.
+    """
+    if stage not in _LEDGER_STATES:
+        raise ValueError(f"Invalid capability ledger stage: {stage!r}")
+    if not capability_id or not execution_id:
+        raise ValueError("capability_id and execution_id must be non-empty")
+
+    root = Path(repo_root).expanduser().resolve()
+    ledger_path = root / ".ops" / "capability_ledger.jsonl"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Never emit duplicate 'invoked' events for one execution_id
+    if stage == "invoked" and ledger_path.is_file():
+        try:
+            with ledger_path.open("rb") as fh:
+                st = fh.seek(0, 2)
+                if st > _LEDGER_TAIL_BYTES:
+                    fh.seek(st - _LEDGER_TAIL_BYTES)
+                    fh.readline()
+                else:
+                    fh.seek(0)
+                for line in fh.read().decode("utf-8", errors="ignore").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if (
+                        isinstance(rec, dict)
+                        and rec.get("execution_id") == execution_id
+                        and (rec.get("stage") == "invoked" or rec.get("state") == "invoked")
+                    ):
+                        return {
+                            **rec,
+                            "emitted": False,
+                            "duplicate": True,
+                        }
+        except OSError:
+            pass
+
+    event_id = f"evt_{uuid.uuid4().hex[:16]}"
+    record: dict[str, Any] = {
+        "schema_version": "1.0",
+        "event_id": event_id,
+        "execution_id": execution_id,
+        "parent_event_id": parent_event_id,
+        "capability_id": capability_id,
+        "stage": stage,
+        "state": stage,
+        "provenance": dict(provenance) if provenance else {},
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    with ledger_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+    _LEDGER_CACHE.pop(str(ledger_path), None)
+    return {**record, "emitted": True, "duplicate": False}
+
+
+def build_action_time_capability_index(
+    repo_root: Path | str,
+    task_context: str | dict[str, Any] | None = None,
+    *,
+    max_hints: int = 6,
+    budget_ms: float = 50.0,
+) -> dict[str, Any]:
     """Build a fast (<50ms), pure-stdlib action-time capability & SmartScript index.
 
     Scans ``<repo_root>/.ops/smartscripts/``, ``<repo_root>/fractalpus.config.json``,
     ``<repo_root>/.ops/fractalpus.json``, and ``<repo_root>/.ops/capability_ledger.jsonl``
     without heavy imports, secret reads, or machine-local path leakage.
+    When ``task_context`` is provided, also scores and ranks skills, SmartScripts,
+    roles, and tools by situational relevance.
     """
     t0 = time.perf_counter()
     root = Path(repo_root).expanduser().resolve()
@@ -605,6 +830,7 @@ def build_action_time_capability_index(repo_root: Path | str) -> dict[str, Any]:
 
     # 1. Scan .ops/smartscripts/
     smartscripts: list[dict[str, Any]] = []
+    smartscripts_meta: dict[str, str] = {}
     smartscripts_dir = ops_dir / "smartscripts"
     if smartscripts_dir.is_dir():
         for entry in sorted(smartscripts_dir.iterdir(), key=lambda p: p.name):
@@ -635,6 +861,15 @@ def build_action_time_capability_index(repo_root: Path | str) -> dict[str, Any]:
                     "status": status,
                 }
             )
+            smartscripts_meta[skill_id] = " ".join(
+                str(x)
+                for x in (
+                    manifest.get("workflow_name", ""),
+                    manifest.get("description", ""),
+                    active.get("description", ""),
+                )
+                if x
+            )
 
     # 2. Scan config (fractalpus.config.json + .ops/fractalpus.json override)
     capabilities: dict[str, bool] = {}
@@ -652,34 +887,116 @@ def build_action_time_capability_index(repo_root: Path | str) -> dict[str, Any]:
             if isinstance(v, bool):
                 capabilities[str(k)] = v
 
-    # 3. Summarize .ops/capability_ledger.jsonl
-    ledger_summary: dict[str, int] = {
-        "available": 0,
-        "enabled": 0,
-        "invoked": 0,
-        "effective": 0,
-    }
-    ledger_path = ops_dir / "capability_ledger.jsonl"
-    if ledger_path.is_file():
-        try:
-            with ledger_path.open("r", encoding="utf-8", errors="ignore") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(rec, dict):
-                        continue
-                    state = rec.get("state") or rec.get("status")
-                    if isinstance(state, str) and state in ledger_summary:
-                        ledger_summary[state] += 1
-        except OSError:
-            pass
+    # 3. Summarize .ops/capability_ledger.jsonl (tail-bounded + mtime/size cached)
+    ledger_summary = _read_ledger_summary_fast(ops_dir / "capability_ledger.jsonl")
 
-    # 4. Build compact decision-boundary hints
+    # 4. Situational relevance ranking when task_context is provided
+    ranked_capabilities: list[dict[str, Any]] = []
+    ctx_tokens, ctx_blob = _extract_context_tokens(task_context)
+    if ctx_tokens:
+        candidates: list[dict[str, Any]] = []
+        for s in smartscripts:
+            sid = s["skill_id"]
+            candidates.append(
+                _score_capability(
+                    sid, "smartscript", s["status"], smartscripts_meta.get(sid, ""), ctx_tokens, ctx_blob
+                )
+            )
+        for cap_name, cap_val in capabilities.items():
+            candidates.append(
+                _score_capability(
+                    cap_name,
+                    "tool",
+                    "enabled" if cap_val else "disabled",
+                    cap_name,
+                    ctx_tokens,
+                    ctx_blob,
+                )
+            )
+        skills_dir = root / ".agents" / "skills"
+        if skills_dir.is_dir():
+            for entry in skills_dir.iterdir():
+                if (time.perf_counter() - t0) * 1000.0 > budget_ms * 0.8:
+                    break
+                if entry.is_dir() and not entry.name.startswith("."):
+                    head = _read_head_text(entry / "SKILL.md")
+                    candidates.append(
+                        _score_capability(entry.name, "skill", "available", head, ctx_tokens, ctx_blob)
+                    )
+        for roles_dir in (root / "pcp" / "roles", ops_dir / "roles"):
+            if roles_dir.is_dir():
+                for entry in roles_dir.iterdir():
+                    if (time.perf_counter() - t0) * 1000.0 > budget_ms * 0.85:
+                        break
+                    if entry.is_file() and entry.suffix in {".md", ".json", ".yaml", ".yml"}:
+                        head = _read_head_text(entry)
+                        candidates.append(
+                            _score_capability(entry.stem, "role", "available", head, ctx_tokens, ctx_blob)
+                        )
+        ranked_capabilities = sorted(
+            candidates,
+            key=lambda item: (-item["relevance_score"], item["capability_id"]),
+        )
+
+    # 5. Build structured hints (capped at max_hints) & compact prompt_block (<= 600 chars)
+    hints: list[dict[str, Any]] = []
+    if ranked_capabilities:
+        for item in ranked_capabilities[: max(0, max_hints)]:
+            kind = item["kind"]
+            cid = item["capability_id"]
+            invoke_hint = (
+                f"smartscript:{cid}"
+                if kind == "smartscript"
+                else (f"skill:{cid}" if kind == "skill" else cid)
+            )
+            hints.append(
+                {
+                    "id": cid,
+                    "kind": kind,
+                    "title": cid,
+                    "invoke_hint": invoke_hint,
+                    "relevance": float(item["relevance_score"]),
+                    "status": "enabled" if item["status"] == "enabled" else "available",
+                }
+            )
+    else:
+        for s in smartscripts:
+            if len(hints) >= max_hints:
+                break
+            if s["enabled"] and not s["degraded"]:
+                hints.append(
+                    {
+                        "id": s["skill_id"],
+                        "kind": "smartscript",
+                        "title": s["skill_id"],
+                        "invoke_hint": f"smartscript:{s['skill_id']}",
+                        "relevance": 1.0,
+                        "status": "enabled",
+                    }
+                )
+        for cap_name in sorted(k for k, v in capabilities.items() if v):
+            if len(hints) >= max_hints:
+                break
+            hints.append(
+                {
+                    "id": cap_name,
+                    "kind": "tool",
+                    "title": cap_name,
+                    "invoke_hint": cap_name,
+                    "relevance": 0.5,
+                    "status": "enabled",
+                }
+            )
+
+    if hints:
+        lines = ["[Capabilities]"]
+        for h in hints:
+            lines.append(f"- {h['kind']}:{h['id']} ({h['status']}) -> {h['invoke_hint']}")
+        prompt_block = "\n".join(lines)[:600]
+    else:
+        prompt_block = ""
+
+    # 6. Build compact decision-boundary hints
     decision_hints: list[str] = []
     enabled_scripts = [s["skill_id"] for s in smartscripts if s["enabled"] and not s["degraded"]]
     degraded_scripts = [s["skill_id"] for s in smartscripts if s["degraded"]]
@@ -707,8 +1024,13 @@ def build_action_time_capability_index(repo_root: Path | str) -> dict[str, Any]:
     return {
         "schema_version": "1.0",
         "elapsed_ms": elapsed_ms,
+        "hints": hints,
+        "prompt_block": prompt_block,
+        "ledger_events_emitted": 0,
         "smartscripts": smartscripts,
         "capabilities": capabilities,
         "decision_hints": decision_hints,
         "ledger_summary": ledger_summary,
+        "ranked_capabilities": ranked_capabilities,
+        "relevant_capabilities": ranked_capabilities,
     }

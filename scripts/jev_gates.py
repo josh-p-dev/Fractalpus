@@ -353,6 +353,10 @@ def evaluate_pr_gate(
     model: str = jev_adapter.DEFAULT_MODEL,
     base_url: str = jev_adapter.DEFAULT_BASE_URL,
     ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
+    shadow: bool = False,
+    decision_changed: bool = False,
+    caught_defect: bool = False,
+    bytes_saved_verified: int = 0,
 ) -> dict[str, Any]:
     """Run the Pre-CI / Pre-Astra PR Gate (dry-run by default)."""
     state = build_evidence_slice(
@@ -392,6 +396,10 @@ def evaluate_pr_gate(
             "estimated_usd_cost": result["estimated_usd_cost"],
             "model": model,
             "state_digest": result["state_digest"],
+            "shadow": bool(shadow),
+            "decision_changed": bool(decision_changed) if not shadow else False,
+            "caught_defect": bool(caught_defect) if not shadow else False,
+            "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
         })
         return result
 
@@ -432,6 +440,10 @@ def evaluate_pr_gate(
             "estimated_usd_cost": result["estimated_usd_cost"],
             "model": decision.answered_model or decision.requested_model,
             "state_digest": result["state_digest"],
+            "shadow": bool(shadow),
+            "decision_changed": bool(decision_changed) if not shadow else False,
+            "caught_defect": bool(caught_defect) if not shadow else False,
+            "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
         })
         return result
 
@@ -469,6 +481,10 @@ def evaluate_pr_gate(
         "estimated_usd_cost": result["estimated_usd_cost"],
         "model": decision.answered_model or decision.requested_model,
         "state_digest": result["state_digest"],
+        "shadow": bool(shadow),
+        "decision_changed": bool(decision_changed) if not shadow else False,
+        "caught_defect": bool(caught_defect) if not shadow else False,
+        "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
     })
     return result
 
@@ -579,6 +595,84 @@ def _append_routing_ledger_record(
         return True
     except OSError:
         return False
+
+
+def summarize_jev_value(
+    records_or_path: Sequence[Mapping[str, Any]] | str | Path = DEFAULT_LEDGER_PATH,
+) -> dict[str, Any]:
+    """Aggregate raw Jev API call counts separately from realized decision outcomes.
+
+    Shadow traffic (``shadow=True``) is counted in ``shadow_calls`` and
+    ``total_calls`` but is strictly excluded from realized outcome metrics
+    (``decision_changed``, ``caught_defect``, ``bytes_saved_verified``) so
+    observational hooks never masquerade as realized benefit.
+    """
+    records: list[Mapping[str, Any]] = []
+    if isinstance(records_or_path, (str, Path)):
+        path = Path(records_or_path)
+        if path.exists():
+            try:
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        parsed = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(parsed, Mapping):
+                        records.append(parsed)
+            except OSError:
+                pass
+    else:
+        records = [r for r in records_or_path if isinstance(r, Mapping)]
+
+    total_calls = 0
+    shadow_calls = 0
+    dry_run_calls = 0
+    live_calls = 0
+    decision_changed = 0
+    caught_defect = 0
+    bytes_saved_verified = 0
+    estimated_usd_cost = 0.0
+
+    for rec in records:
+        rec_type = rec.get("record_type")
+        if rec_type not in {"jev_gate_call", "astra_effort_route"}:
+            continue
+        total_calls += 1
+        is_shadow = bool(rec.get("shadow", False))
+        mode = str(rec.get("mode", ""))
+        if is_shadow:
+            shadow_calls += 1
+        elif mode == "dry_run":
+            dry_run_calls += 1
+        else:
+            live_calls += 1
+
+        cost = rec.get("estimated_usd_cost")
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            estimated_usd_cost += float(cost)
+
+        if not is_shadow:
+            if rec.get("decision_changed") is True:
+                decision_changed += 1
+            if rec.get("caught_defect") is True:
+                caught_defect += 1
+            bsv = rec.get("bytes_saved_verified")
+            if isinstance(bsv, int) and not isinstance(bsv, bool) and bsv > 0:
+                bytes_saved_verified += bsv
+
+    return {
+        "total_calls": total_calls,
+        "live_calls": live_calls,
+        "shadow_calls": shadow_calls,
+        "dry_run_calls": dry_run_calls,
+        "decision_changed": decision_changed,
+        "caught_defect": caught_defect,
+        "bytes_saved_verified": bytes_saved_verified,
+        "estimated_usd_cost": round(estimated_usd_cost, 8),
+    }
 
 
 def resolve_proportional_sniper_effort(
@@ -1099,8 +1193,9 @@ def _local_done_audit_heuristic(
 
 def audit_done_receipt(
     done_payload: Mapping[str, Any],
-    *,
     expected_deliverables: Sequence[str] | None = None,
+    repo_root: str | Path | None = None,
+    *,
     pcp_card: Mapping[str, Any] | None = None,
     base_dir: str | Path | None = None,
     live: bool = False,
@@ -1108,8 +1203,13 @@ def audit_done_receipt(
     model: str = jev_adapter.DEFAULT_MODEL,
     base_url: str = jev_adapter.DEFAULT_BASE_URL,
     ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
+    shadow: bool = False,
+    decision_changed: bool = False,
+    caught_defect: bool = False,
+    bytes_saved_verified: int = 0,
 ) -> dict[str, Any]:
     """Audit a DONE.json receipt payload (dry-run by default)."""
+    effective_base_dir = repo_root if repo_root is not None else base_dir
     state = build_evidence_slice(
         task="done_receipt_audit",
         receipts=done_payload,
@@ -1119,16 +1219,35 @@ def audit_done_receipt(
         done_payload,
         expected_deliverables=expected_deliverables,
         pcp_card=pcp_card,
-        base_dir=base_dir,
+        base_dir=effective_base_dir,
     )
     heuristic = _local_done_audit_heuristic(
         done_payload,
         expected_deliverables=expected_deliverables,
         pcp_card=pcp_card,
-        base_dir=base_dir,
+        base_dir=effective_base_dir,
     )
 
     if not live and transport is None:
+        claims_match = heuristic["claims_match_receipts"] >= 0.70 and not missing_deliverables
+        unit_only_live = heuristic["unit_only_claiming_live"] >= 0.70
+        reasons: list[str] = []
+        if missing_deliverables:
+            reasons.append("missing_deliverables")
+        if not claims_match:
+            reasons.append("claims_mismatch")
+        if unit_only_live:
+            reasons.append("unit_only_claiming_live")
+        eff_caught_defect = (
+            (bool(caught_defect) or (not claims_match) or bool(missing_deliverables) or unit_only_live)
+            if not shadow
+            else False
+        )
+        eff_decision_changed = (
+            (bool(decision_changed) or (not claims_match) or bool(missing_deliverables))
+            if not shadow
+            else False
+        )
         result = {
             "gate": "done_audit",
             "mode": "dry_run",
@@ -1142,9 +1261,12 @@ def audit_done_receipt(
             "estimated_usd_cost": 0.0,
             "state_digest": jev_adapter.compute_state_digest(state),
             "verdicts": heuristic,
-            "claims_match_receipts": heuristic["claims_match_receipts"] >= 0.70 and not missing_deliverables,
-            "unit_only_claiming_live": heuristic["unit_only_claiming_live"] >= 0.70,
+            "claims_match_receipts": claims_match,
+            "unit_only_claiming_live": unit_only_live,
             "missing_deliverables": missing_deliverables,
+            "reasons": reasons,
+            "caught_defect": eff_caught_defect,
+            "decision_changed": eff_decision_changed,
         }
         _append_routing_ledger_record(ledger_path, {
             "record_type": "jev_gate_call",
@@ -1157,6 +1279,10 @@ def audit_done_receipt(
             "estimated_usd_cost": result["estimated_usd_cost"],
             "model": model,
             "state_digest": result["state_digest"],
+            "shadow": bool(shadow),
+            "decision_changed": eff_decision_changed,
+            "caught_defect": eff_caught_defect,
+            "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
         })
         return result
 
@@ -1198,6 +1324,10 @@ def audit_done_receipt(
             "estimated_usd_cost": result["estimated_usd_cost"],
             "model": decision.answered_model or decision.requested_model,
             "state_digest": result["state_digest"],
+            "shadow": bool(shadow),
+            "decision_changed": bool(decision_changed) if not shadow else False,
+            "caught_defect": bool(caught_defect) if not shadow else False,
+            "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
         })
         return result
 
@@ -1235,6 +1365,10 @@ def audit_done_receipt(
         "estimated_usd_cost": result["estimated_usd_cost"],
         "model": decision.answered_model or decision.requested_model,
         "state_digest": result["state_digest"],
+        "shadow": bool(shadow),
+        "decision_changed": bool(decision_changed) if not shadow else False,
+        "caught_defect": bool(caught_defect) if not shadow else False,
+        "bytes_saved_verified": max(0, int(bytes_saved_verified)) if not shadow else 0,
     })
     return result
 
@@ -1405,6 +1539,10 @@ def classify_ticket_topology(
     model: str = jev_adapter.DEFAULT_MODEL,
     base_url: str = jev_adapter.DEFAULT_BASE_URL,
     ledger_path: str | Path | None = DEFAULT_LEDGER_PATH,
+    shadow: bool = False,
+    decision_changed: bool = False,
+    caught_defect: bool = False,
+    bytes_saved_verified: int = 0,
 ) -> dict[str, Any]:
     """Classify a ticket's execution topology, tier, gear, and Astra effort."""
     state = build_evidence_slice(

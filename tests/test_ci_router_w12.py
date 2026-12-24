@@ -314,7 +314,7 @@ def test_ci_workflow_slim_job_gating_and_caching() -> None:
     assert "fast-gate" in jobs
     assert "name: Fast gate (ubuntu-latest / Python 3.12)" in jobs["fast-gate"]
     assert "pytest-xdist" in jobs["fast-gate"]
-    assert "pytest -n auto --dist loadfile -q" in jobs["fast-gate"]
+    assert "pytest -n auto --dist worksteal -q" in jobs["fast-gate"]
 
     # 2. PR windows-fast-gate job removed (Windows coverage lives in full-matrix on tags/dispatch)
     assert "windows-fast-gate" not in jobs

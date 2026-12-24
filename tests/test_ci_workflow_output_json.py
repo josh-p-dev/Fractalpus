@@ -61,8 +61,9 @@ class TestCiWorkflowOutputJson(unittest.TestCase):
         self.assertNotIn("--baseline origin/main", else_branch)
 
         for branch_name, branch in (("then", then_branch), ("else", else_branch)):
-            for flag in ("--changed", "--elegance", "--run-tests", "--github-summary", "--json", "--output-json"):
+            for flag in ("--changed", "--elegance", "--github-summary", "--json", "--output-json"):
                 self.assertIn(flag, branch, f"Missing {flag} in {branch_name} branch")
+            self.assertNotIn("--run-tests", branch, f"Unexpected --run-tests in {branch_name} branch")
             self.assertIn("ci-local-receipt.json", branch, f"Missing receipt filename in {branch_name} branch")
 
 

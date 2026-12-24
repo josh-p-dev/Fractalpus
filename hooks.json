@@ -42,6 +42,88 @@
         "command": "python ./hooks/shift_staleness_guard.py",
         "timeout": 5
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/shift_staleness_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/shift_staleness_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/shift_staleness_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/shift_staleness_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/shift_staleness_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/shift_staleness_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/shift_staleness_guard.py",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./hooks/shift_staleness_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   },
   "fractalpus-topology-guard": {
@@ -382,21 +464,6 @@
           {
             "type": "command",
             "command": "python ./hooks/wire_lexicon_guard.py",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
-  "fractalpus-tool-output-spooled-filter": {
-    "enabled": true,
-    "PostToolUse": [
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./hooks/tool_output_spooled_filter.py",
             "timeout": 5
           }
         ]

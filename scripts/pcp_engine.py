@@ -781,6 +781,47 @@ def resolve_shift_card(
             )
         return resolved_data, source, resolved_path
 
+    # Issue #1446: Bounded 1-level subdir fallback when flat <shifts_dir>/<cid>.json is missing
+    if cid:
+        seen_sdirs: set[str] = set()
+        for source, path, _ in candidates:
+            if not source.endswith("_index"):
+                continue
+            sdir = path.parent
+            sdir_key = _normalize_path_key(sdir)
+            if sdir_key in seen_sdirs or not sdir.is_dir():
+                continue
+            seen_sdirs.add(sdir_key)
+            subdir_matches: list[Path] = []
+            try:
+                subdir_matches.extend(sorted(sdir.glob(f"*/{cid}.json")))
+                subdir_matches.extend(sorted(sdir.glob("*/pcp_card.json")))
+            except OSError:
+                continue
+            for sub_path in subdir_matches:
+                if not sub_path.is_file():
+                    continue
+                data = _read_json_safe(sub_path)
+                if data is None:
+                    continue
+                has_ref = isinstance(data.get("$ref"), str) and bool(data["$ref"].strip())
+                resolved_data, resolved_path, derefed_ok = _dereference_card_ref(data, sub_path)
+                if has_ref and not derefed_ok:
+                    continue
+                if str(resolved_data.get("conversation_id") or "").strip() != cid:
+                    continue
+                if not _card_matches_identity(resolved_data, cid, ws):
+                    continue
+                if ws is not None and not resolved_data.get("workspace_root"):
+                    resolved_data["workspace_root"] = str(ws)
+                if not str(resolved_data.get("model") or "").strip():
+                    eff_lvl = normalize_level(resolved_data.get("level"), default="l1") or "l1"
+                    eff_role = normalize_role(resolved_data.get("role"), default="coordinator")
+                    resolved_data["model"] = _resolve_card_model(
+                        eff_lvl, eff_role, ws=ws, cfg=org_cfg
+                    )
+                return resolved_data, f"{source}_subdir", resolved_path
+
     # Interactive fallback (zero manual setup for manually opened sessions)
     idef = org_cfg.get("interactive_defaults") or {}
     def_lvl = normalize_level(idef.get("level") or org_cfg.get("default_interactive_level"), default="l0") or "l0"

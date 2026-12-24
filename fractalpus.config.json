@@ -130,7 +130,16 @@
     "max_parallel_l3_per_l2": null,
     "max_subagents_per_l3": null,
     "l2_direct_edit_soft_limit": 0,
-    "l2_enforce_mode": "strict"
+    "l2_enforce_mode": "strict",
+    "adaptive_depth": false,
+    "sprint_max_files": 3,
+    "readonly_exempt_roles": ["researcher", "investigator", "skeptic"],
+    "provenance": {
+      "reason": "Enforce strict hierarchical fanout and coordinator edit boundaries to prevent direct code edits at L0/L1 and uncoordinated L2 edits.",
+      "introduced_in": "v2.15.0",
+      "expiry": null,
+      "superseded_by": null
+    }
   },
   "planning": {
     "enabled": true,
@@ -294,5 +303,6 @@
   },
   "federated_tablets": {
     "export_enabled": false
-  }
+  },
+  "constraints": []
 }

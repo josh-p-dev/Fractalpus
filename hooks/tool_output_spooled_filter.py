@@ -1,6 +1,6 @@
 """PostToolUse oversized output keep-filter and lossless SHA-256 disk spool.
 
-When tool output exceeds ``DEFAULT_THRESHOLD_BYTES`` (4KB), writes the full
+When tool output exceeds ``DEFAULT_THRESHOLD_BYTES`` (16KB), writes the full
 raw text to ``.ops/tool_spools/<sha256>.txt``, extracts deterministic receipts
 (exit code, file paths, SHAs, PR URLs, failing assertions), runs a two-stage
 Jev System-1 -> Fast LLM (gemini-helium-low) keep-filter reusing
@@ -55,7 +55,7 @@ jev_adapter = _load_script_module("jev_adapter")
 config_loader = _load_script_module("config_loader")
 org_vitals = _load_script_module("org_vitals")
 
-DEFAULT_THRESHOLD_BYTES = 4096
+DEFAULT_THRESHOLD_BYTES = 16384
 DEFAULT_SPOOL_DIR = Path(".ops") / "tool_spools"
 DEFAULT_LEDGER_PATH = Path(".ops") / "routing_ledger.jsonl"
 DEFAULT_KEEP_CRITERIA = (
@@ -245,6 +245,10 @@ def _load_raw_jev_overlay(
         raw_thresh = jev_raw.get("spool_threshold_bytes")
         if isinstance(raw_thresh, int) and not isinstance(raw_thresh, bool) and raw_thresh > 0:
             merged["spool_threshold_bytes"] = raw_thresh
+        if "host_supports_output_replacement" in jev_raw and isinstance(
+            jev_raw["host_supports_output_replacement"], bool
+        ):
+            merged["host_supports_output_replacement"] = jev_raw["host_supports_output_replacement"]
         raw_hooks = jev_raw.get("live_hooks")
         if isinstance(raw_hooks, Mapping):
             layer_canonical: bool | None = None
@@ -339,6 +343,13 @@ def _resolve_live_filter_settings(
     else:
         threshold_bytes = DEFAULT_THRESHOLD_BYTES
 
+    if isinstance(raw_overlay.get("host_supports_output_replacement"), bool):
+        host_supports_output_replacement = raw_overlay["host_supports_output_replacement"]
+    elif isinstance(jev_cfg.get("host_supports_output_replacement"), bool):
+        host_supports_output_replacement = jev_cfg["host_supports_output_replacement"]
+    else:
+        host_supports_output_replacement = False
+
     configured = (
         transport is not None
         or (
@@ -404,6 +415,8 @@ def _resolve_live_filter_settings(
 
     return {
         "live": live,
+        "hook_enabled": hook_enabled,
+        "host_supports_output_replacement": host_supports_output_replacement,
         "budget": budget,
         "model": model,
         "caller_scope": "hook:tool_output_filter",
@@ -694,12 +707,16 @@ def filter_tool_output(
     llm_summarizer: Callable[[str, Mapping[str, Any]], str] | None = None,
     log_ledger: bool = True,
     reason: str | None = None,
+    host_supports_output_replacement: bool = False,
 ) -> dict[str, Any]:
     """Filter oversized tool output into a lossless spool + compact receipt card."""
     original_bytes = len(raw_text.encode("utf-8"))
     if original_bytes <= threshold_bytes:
         return {
             "spooled": False,
+            "host_replaced": False,
+            "jev_calls": 0,
+            "bytes_saved_verified": 0,
             "text": raw_text,
             "bytes": original_bytes,
             "verdict": "passthrough",
@@ -795,6 +812,9 @@ def filter_tool_output(
         failure_reasons=keep.get("failure_reasons") or (),
     )
     card_bytes = len(card.encode("utf-8"))
+    host_replaced = bool(host_supports_output_replacement)
+    jev_calls = 1 if keep.get("source") == "jev" else 0
+    bytes_saved_verified = max(0, original_bytes - card_bytes) if host_replaced else 0
 
     if log_ledger:
         _append_jsonl(
@@ -807,6 +827,9 @@ def filter_tool_output(
                 "source": keep["source"],
                 "original_bytes": original_bytes,
                 "card_bytes": card_bytes,
+                "host_replaced": host_replaced,
+                "jev_calls": jev_calls,
+                "bytes_saved_verified": bytes_saved_verified,
                 "llm_used": llm_used,
                 "coverage": keep.get("coverage"),
                 "failure_reasons": keep.get("failure_reasons") or [],
@@ -815,6 +838,9 @@ def filter_tool_output(
 
     return {
         "spooled": True,
+        "host_replaced": host_replaced,
+        "jev_calls": jev_calls,
+        "bytes_saved_verified": bytes_saved_verified,
         "spool_path": str(spool_path),
         "sha256": digest,
         "action": action,
@@ -872,6 +898,9 @@ def handle_post_tool_use(payload: Mapping[str, Any]) -> dict[str, Any] | None:
             model=settings["model"],
             caller_scope=settings["caller_scope"],
             reason=settings["reason"],
+            host_supports_output_replacement=bool(
+                settings.get("host_supports_output_replacement", False)
+            ),
         )
     except Exception:
         return None
@@ -897,14 +926,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         raw_text = sys.stdin.read()
 
-    result = filter_tool_output(
-        raw_text,
-        threshold_bytes=args.threshold_bytes,
-        spool_dir=args.spool_dir,
-        ledger_path=args.ledger_path,
-        live=False if args.offline else None,
-    )
-    print(json.dumps(result, indent=2))
+    if not raw_text or not raw_text.strip():
+        return 0
+
+    try:
+        parsed = json.loads(raw_text)
+        payload: Mapping[str, Any] = parsed if isinstance(parsed, Mapping) else {"tool_output": raw_text}
+    except (json.JSONDecodeError, ValueError):
+        payload = {"tool_output": raw_text}
+
+    result = handle_post_tool_use(payload)
+    if result is not None:
+        print(json.dumps(result, indent=2))
     return 0
 
 

@@ -82,6 +82,8 @@ _DEFAULT_TOPOLOGY: dict[str, Any] = {
     "l2_direct_edit_soft_limit": 2,
     "l2_enforce_mode": "nudge",
     "adaptive_depth": False,
+    "sprint_max_files": 3,
+    "readonly_exempt_roles": ["researcher", "investigator", "skeptic"],
     "high_risk_globs": [
         "hooks/**",
         ".github/workflows/**",
@@ -1974,6 +1976,9 @@ def _is_adaptive_sprint_allowed(
         return False
 
     high_risk_globs = list(topo.get("high_risk_globs") or _DEFAULT_TOPOLOGY["high_risk_globs"])
+    sprint_max_files = int(topo.get("sprint_max_files") or _DEFAULT_TOPOLOGY["sprint_max_files"])
+    if len(product_targets) > sprint_max_files:
+        return False
     for g in owned_globs:
         if _matches_any_glob(g, high_risk_globs, ws_root):
             return False
@@ -3334,6 +3339,18 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 )
                 is_exempt_bus = _is_exempt_bus_control_cmd(cmd_text)
                 is_exempt_readonly = _is_exempt_readonly_meta_cmd(cmd_text)
+                raw_role = payload.get("role")
+                if not raw_role:
+                    _card = _resolve_shift_card_dict(payload, ws_root)
+                    if isinstance(_card, dict):
+                        raw_role = _card.get("role")
+                caller_role = str(raw_role or "").strip().lower()
+                readonly_roles = {
+                    str(r).strip().lower()
+                    for r in (topo.get("readonly_exempt_roles") or _DEFAULT_TOPOLOGY["readonly_exempt_roles"])
+                    if str(r).strip()
+                }
+                is_exempt_readonly_role = caller_role in readonly_roles
                 l2_is_del, l2_is_verif = (
                     _is_l3_delegation_call(tool_name, args, l2_enforce_mode=l2_mode)
                     if (level == "L2" and l2_mode != "off")
@@ -3346,8 +3363,8 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 )
                 track_unbranched = (
                     (
-                        (level == "L1" and not is_declared_l1_sniper and not is_cos_ops and not is_exempt_readonly)
-                        or (level == "L2" and not is_l2_sniper and not is_cos_ops and not is_exempt_readonly)
+                        (level == "L1" and not is_declared_l1_sniper and not is_cos_ops and not is_exempt_readonly and not is_exempt_readonly_role)
+                        or (level == "L2" and not is_l2_sniper and not is_cos_ops and not is_exempt_readonly and not is_exempt_readonly_role)
                     )
                     and not is_exempt_bus
                     and not is_child_launch

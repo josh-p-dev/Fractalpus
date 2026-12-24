@@ -183,6 +183,12 @@ ALARM_REMEDIATION_HINTS: dict[str, str] = {
     "SUBSYSTEM_DORMANT": (
         "Enable the subsystem in config and verify recent live receipts under `.ops/`."
     ),
+    "EXPIRED_CONSTRAINT": (
+        "Review and renew or remove the expired constraint in `fractalpus.config.json` / `.ops/fractalpus.json`."
+    ),
+    "SUPERSEDED_CONSTRAINT": (
+        "Remove or archive the superseded constraint in `fractalpus.config.json` / `.ops/fractalpus.json`."
+    ),
     "SHOWCASE_STALE": (
         "Refresh the showcase/docs summary to reflect the latest merged `feat:`/`fix:` commits."
     ),
@@ -2022,6 +2028,8 @@ def _check_topology_parallelism(
         "HOLLOW_TELEPHONE_CHAIN": 0,
         "SERIAL_WATERFALL_WAVE": 0,
         "L3_SOLO_BUILDER": 0,
+        "EXPIRED_CONSTRAINT": 0,
+        "SUPERSEDED_CONSTRAINT": 0,
     }
     findings: list[dict[str, Any]] = []
     alarms: list[dict[str, str]] = []
@@ -2150,12 +2158,27 @@ def _check_topology_parallelism(
         )
 
     # 2. HOLLOW_TELEPHONE_CHAIN
+    def _is_sprint_or_research_record(rec: Mapping[str, Any] | None) -> bool:
+        if not isinstance(rec, Mapping):
+            return False
+        if _is_sniper_record(rec):
+            return True
+        tier_mode = str(
+            rec.get("execution_tier") or rec.get("tier_mode") or rec.get("mode") or ""
+        ).strip().lower()
+        if tier_mode in ("sprint", "sniper"):
+            return True
+        role = str(rec.get("role") or "").strip().lower()
+        if role in ("researcher", "investigator", "skeptic"):
+            return True
+        return False
+
     seen_chains: set[tuple[str, ...]] = set()
     for node_id, rec in node_by_id.items():
         if (
             node_id in retired_node_ids
             or _is_retired_record(rec)
-            or _is_sniper_record(rec)
+            or _is_sprint_or_research_record(rec)
         ):
             continue
         level = _normalize_level(rec.get("level") or rec.get("tier"))
@@ -2181,7 +2204,7 @@ def _check_topology_parallelism(
             if (
                 cur_rec is None
                 or _is_retired_record(cur_rec)
-                or _is_sniper_record(cur_rec)
+                or _is_sprint_or_research_record(cur_rec)
             ):
                 break
             cur_level = _normalize_level(cur_rec.get("level") or cur_rec.get("tier"))
@@ -2215,6 +2238,53 @@ def _check_topology_parallelism(
                         "widths": widths,
                     },
                 )
+
+    # 2b. EXPIRED_CONSTRAINT / SUPERSEDED_CONSTRAINT (F-17 provenance)
+    now_dt = datetime.now(timezone.utc)
+    for cfg_rel in ("fractalpus.config.json", ".ops/fractalpus.json"):
+        cfg_path = repo_root / cfg_rel
+        if not cfg_path.is_file():
+            continue
+        try:
+            cfg_obj = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(cfg_obj, Mapping):
+            continue
+        raw_constraints = cfg_obj.get("constraints")
+        constraint_items: list[tuple[str, Mapping[str, Any]]] = []
+        if isinstance(raw_constraints, list):
+            for idx, item in enumerate(raw_constraints):
+                if isinstance(item, Mapping):
+                    cid = str(item.get("id") or item.get("name") or f"constraints[{idx}]")
+                    constraint_items.append((cid, item))
+        elif isinstance(raw_constraints, Mapping):
+            for cid, item in raw_constraints.items():
+                if isinstance(item, Mapping):
+                    constraint_items.append((str(cid), item))
+        for sec_name, sec_val in cfg_obj.items():
+            if isinstance(sec_val, Mapping) and isinstance(sec_val.get("provenance"), Mapping):
+                constraint_items.append((str(sec_name), sec_val))
+        for cid, item in constraint_items:
+            prov = item.get("provenance") if isinstance(item.get("provenance"), Mapping) else item
+            if not isinstance(prov, Mapping):
+                continue
+            superseded_by = str(prov.get("superseded_by") or "").strip()
+            if superseded_by:
+                _emit_alarm(
+                    "SUPERSEDED_CONSTRAINT",
+                    f"Constraint '{cid}' in {cfg_rel} is superseded by '{superseded_by}'.",
+                    {"constraint": cid, "file": cfg_rel, "superseded_by": superseded_by},
+                )
+            expiry_raw = str(prov.get("expiry") or "").strip()
+            if expiry_raw:
+                exp_ts = _parse_iso_utc(expiry_raw)
+                if exp_ts is not None and exp_ts < now_dt.timestamp():
+                    _emit_alarm(
+                        "EXPIRED_CONSTRAINT",
+                        f"Constraint '{cid}' in {cfg_rel} expired at {expiry_raw}.",
+                        {"constraint": cid, "file": cfg_rel, "expiry": expiry_raw},
+                    )
 
     # 3. SERIAL_WATERFALL_WAVE
     for mpath, mobj in manifest_items:

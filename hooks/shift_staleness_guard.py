@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -54,10 +55,22 @@ DEFAULT_THRESHOLDS = config_loader.resolve_shift_budgets()
 _EXTRA_BUDGET_DEFAULTS: dict[str, float] = {
     "yellow_turns": 150.0,
     "red_turns": 240.0,
+    "yellow_steps": 300.0,
+    "red_steps": 400.0,
     "yellow_context_pct": 0.65,
     "red_context_pct": 0.85,
     "context_window_tokens": 1_000_000.0,
 }
+
+_ALLOWED_FILE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:^|[/\\])\.ops[/\\]CURRENT\.md$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])\.ops[/\\]shifts[/\\][^/\\]+[/\\]SHIFT_HANDOFF\.[^/\\]+$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])\.ops[/\\]shifts[/\\][^/\\]+[/\\]HANDOFF_ACK\.json$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])\.ops[/\\]shifts[/\\][^/\\]+[/\\]brief\.md$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])\.ops[/\\]runs[/\\][^/\\]+[/\\]DONE\.json$", re.IGNORECASE),
+    re.compile(r"(?:^|[/\\])\.ops[/\\]runs[/\\][^/\\]+[/\\]deliverable\.md$", re.IGNORECASE),
+    re.compile(r"\.fractalpus_shift_state", re.IGNORECASE),
+)
 
 
 def _resolve_conversation_level(payload: dict[str, Any]) -> str:
@@ -99,6 +112,29 @@ def _load_thresholds(cwd: str | None, level: str | None = None) -> dict[str, flo
     for k, default_val in _EXTRA_BUDGET_DEFAULTS.items():
         thresholds.setdefault(k, default_val)
     return thresholds
+
+
+def _find_transcript_path(payload: dict[str, Any]) -> str | None:
+    p = payload.get("transcriptPath") or payload.get("transcript_path")
+    if isinstance(p, str) and p.strip() and Path(p).is_file():
+        return p
+    art = payload.get("artifactDirectoryPath")
+    if isinstance(art, str) and art.strip():
+        art_path = Path(art)
+        candidates = [
+            art_path / "transcript.jsonl",
+            art_path / ".system_generated" / "logs" / "transcript.jsonl",
+            art_path.parent / ".system_generated" / "logs" / "transcript.jsonl",
+        ]
+        for c in candidates:
+            if c.is_file():
+                return str(c)
+    cid = str(payload.get("conversationId") or payload.get("session_id") or payload.get("conversation_id") or "").strip()
+    if cid:
+        c = Path.home() / ".gemini" / "antigravity" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if c.is_file():
+            return str(c)
+    return p if isinstance(p, str) and p.strip() else None
 
 
 def _state_path(payload: dict[str, Any]) -> Path:
@@ -164,32 +200,43 @@ def _inspect_transcript(
         stats["has_transcript"] = 1.0
         stats["size_mb"] = st.st_size / (1024.0 * 1024.0)
         prev_path = str(scan_meta.get("transcript_path") or "")
+        prev_fp = str(scan_meta.get("fingerprint") or "")
         same = prev_path == transcript_path
         scan = pcp_engine.scan_transcript_checkpoints(
             p,
             last_offset=int(scan_meta.get("last_offset") or 0) if same else 0,
             known_ids=list(scan_meta.get("checkpoint_ids") or []) if same else [],
-            prev_fingerprint=str(scan_meta.get("fingerprint") or "") if same else "",
+            prev_fingerprint=prev_fp if same else "",
         )
         stats["compactions"] = float(scan["checkpoint_count"])
-        scan_meta = {
-            "transcript_path": transcript_path,
-            "fingerprint": scan["fingerprint"],
-            "last_offset": scan["new_offset"],
-            "checkpoint_ids": scan["checkpoint_ids"],
-        }
 
-        # Streaming line-by-line parse for real model turns & token/byte load
-        planner_responses = 0
-        user_inputs = 0
-        latest_token_total: float | None = None
-        total_text_bytes = 0
-        with p.open("r", encoding="utf-8", errors="replace") as fh:
-            for raw_line in fh:
+        # Incremental byte-offset scan for real model turns & token/byte load
+        prev_turns_offset = int(scan_meta.get("turns_offset") or 0)
+        fp_match = (not prev_fp) or (scan["fingerprint"] == prev_fp)
+        can_resume = same and fp_match and st.st_size >= prev_turns_offset
+        if can_resume:
+            turns_offset = prev_turns_offset
+            planner_responses = int(scan_meta.get("planner_responses") or 0)
+            user_inputs = int(scan_meta.get("user_inputs") or 0)
+            raw_tok = scan_meta.get("latest_token_total")
+            latest_token_total: float | None = float(raw_tok) if isinstance(raw_tok, (int, float)) else None
+            total_text_bytes = int(scan_meta.get("total_text_bytes") or 0)
+        else:
+            turns_offset = 0
+            planner_responses = 0
+            user_inputs = 0
+            latest_token_total = None
+            total_text_bytes = 0
+
+        with p.open("rb") as fh:
+            if turns_offset > 0:
+                fh.seek(turns_offset)
+            for raw_bytes in fh:
+                raw_line = raw_bytes.decode("utf-8", errors="replace")
                 line = raw_line.strip()
                 if not line:
                     continue
-                total_text_bytes += len(raw_line.encode("utf-8", errors="replace"))
+                total_text_bytes += len(raw_bytes)
                 try:
                     rec = json.loads(line)
                 except Exception:
@@ -214,6 +261,19 @@ def _inspect_transcript(
                         latest_token_total = tok_sum
                 elif is_user:
                     user_inputs += 1
+            new_turns_offset = fh.tell()
+
+        scan_meta = {
+            "transcript_path": transcript_path,
+            "fingerprint": scan["fingerprint"],
+            "last_offset": scan["new_offset"],
+            "checkpoint_ids": scan["checkpoint_ids"],
+            "turns_offset": new_turns_offset,
+            "planner_responses": planner_responses,
+            "user_inputs": user_inputs,
+            "latest_token_total": latest_token_total,
+            "total_text_bytes": total_text_bytes,
+        }
 
         real_turns = planner_responses if planner_responses > 0 else user_inputs
         approx_tokens = latest_token_total if latest_token_total is not None else (total_text_bytes / 4.0)
@@ -255,11 +315,12 @@ def evaluate_staleness(
             red_reasons.append(f"context={context_pct * 100:.0f}% >= {red_ctx * 100:.0f}%")
         elif context_pct >= yellow_ctx:
             yellow_reasons.append(f"context={context_pct * 100:.0f}% >= {yellow_ctx * 100:.0f}%")
-    else:
-        if initial_num_steps >= thresholds["red_steps"]:
-            red_reasons.append(f"steps={initial_num_steps} >= {int(thresholds['red_steps'])}")
-        elif initial_num_steps >= thresholds["yellow_steps"]:
-            yellow_reasons.append(f"steps={initial_num_steps} >= {int(thresholds['yellow_steps'])}")
+
+    # Step watchdog is a separate safeguard (not an else clause!)
+    if initial_num_steps >= thresholds["red_steps"]:
+        red_reasons.append(f"steps={initial_num_steps} >= {int(thresholds['red_steps'])}")
+    elif initial_num_steps >= thresholds["yellow_steps"]:
+        yellow_reasons.append(f"steps={initial_num_steps} >= {int(thresholds['yellow_steps'])}")
 
     # Wall-clock session_age intentionally does NOT trigger Yellow/Red rotation:
     # idle/watching/overnight-paused shifts accumulate zero context rot from elapsed time.
@@ -280,6 +341,184 @@ def evaluate_staleness(
     if yellow_reasons:
         return "yellow", yellow_reasons
     return "green", []
+
+
+def _extract_tool_info(payload: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
+    """Extract tool name, arguments, and client flavor (antigravity vs codex)."""
+    if "toolCall" in payload and isinstance(payload.get("toolCall"), dict):
+        tc = payload["toolCall"]
+        name = str(tc.get("name") or "").strip()
+        args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+        return name, args, "antigravity"
+    if "tool_name" in payload:
+        name = str(payload.get("tool_name") or "").strip()
+        args = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+        return name, args, "codex"
+    return "", {}, "antigravity"
+
+
+def _is_allowed_handoff_file(file_path: str) -> bool:
+    """Check if the target path is an explicitly allowed handoff or continuity file."""
+    if not file_path or not str(file_path).strip():
+        return False
+    norm = str(file_path).replace("\\", "/").strip()
+    for pat in _ALLOWED_FILE_PATTERNS:
+        if pat.search(norm):
+            return True
+    return False
+
+
+def _is_allowed_command_segment(segment: str) -> bool:
+    """Validate a single command segment against safe inspection/rotation allowlist."""
+    seg = segment.strip()
+    if not seg:
+        return True
+
+    # 1. git status, diff, rev-parse, branch, log
+    if re.match(r"^git(?:\.exe)?\s+(?:--?[a-zA-Z0-9_=-]+\s+)*(status|diff|rev-parse|branch|log)(?:\s+.*)?$", seg, re.IGNORECASE):
+        return True
+
+    # 2. sync_github_board_status.py
+    if re.search(r"sync_github_board_status\.py", seg, re.IGNORECASE):
+        return True
+
+    # 3. gh issue list, view, comment
+    if re.match(r"^gh(?:\.exe)?\s+issue\s+(list|view|comment)(?:\s+.*)?$", seg, re.IGNORECASE):
+        return True
+
+    # 4. fractalpus board comment, transition
+    if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+board\s+(comment|transition)(?:\s+.*)?$", seg, re.IGNORECASE):
+        return True
+
+    # 5. fractalpus bus status, watch, inbox, rotate, rotate-shift, retire, rebind
+    if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+bus\s+(status|watch|inbox|rotate|rotate-shift|retire|rebind)(?:\s+.*)?$", seg, re.IGNORECASE):
+        return True
+
+    # 6. fractalpus bus launch-one (must specify --handoff-file or --retire-old-cid)
+    if re.match(r"^(?:python3?\s+(?:\S+[/\\])?)?fractalpus(?:\.exe)?\s+bus\s+launch-one\b", seg, re.IGNORECASE):
+        if "--handoff-file" in seg or "--retire-old-cid" in seg:
+            return True
+        return False
+
+    return False
+
+
+def _is_allowed_command(command: str) -> bool:
+    """Ensure every segment of a compound command (split by &&, ;, ||, |, &, \n) is allowlisted."""
+    if not command or not command.strip():
+        return True
+    parts = re.split(r"&&|\|\||[;&|\n]", command)
+    for part in parts:
+        if not _is_allowed_command_segment(part):
+            return False
+    return True
+
+
+def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
+    """PreToolUse hook: allows at GREEN/YELLOW, HARD-BLOCKS non-handoff actions at RED."""
+    tool_name, tool_args, _flavor = _extract_tool_info(payload)
+    if not tool_name:
+        return {}
+
+    caller_level = _resolve_conversation_level(payload)
+    thresholds = _load_thresholds(payload.get("cwd"), level=caller_level)
+
+    conv_id = str(payload.get("conversationId") or payload.get("session_id") or "default")
+    sf = _state_path(payload)
+    state: dict[str, Any] = {}
+    try:
+        if sf.is_file():
+            loaded = json.loads(sf.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                state = loaded
+    except Exception:
+        state = {}
+
+    entry = state.get(conv_id)
+    if not isinstance(entry, dict):
+        entry = {"level": "green"}
+
+    tr_path = _find_transcript_path(payload)
+    steps = int(payload.get("initialNumSteps") or payload.get("step_count") or 0)
+    now_ts = time.time()
+    tstats, scan_meta = _inspect_transcript(tr_path, now_ts, entry)
+    entry["scan"] = scan_meta
+    state[conv_id] = entry
+    _atomic_write(sf, state)
+
+    level, reasons = evaluate_staleness(
+        initial_num_steps=steps,
+        transcript_stats=tstats,
+        thresholds=thresholds,
+    )
+
+    if level != "red":
+        return {}
+
+    # At RED: check if operation is an allowlisted drain or handoff action
+    # 1. read_file
+    if tool_name == "read_file":
+        return {}
+
+    # 2. manage_task list / status
+    if tool_name == "manage_task":
+        action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
+        if action in ("list", "status"):
+            return {}
+
+    # 3. swarm status / kill
+    if tool_name == "swarm":
+        action = str(tool_args.get("action") or tool_args.get("Action") or "").strip().lower()
+        if action in ("status", "kill"):
+            return {}
+
+    # 4. File mutating tools (allowed strictly on handoff/continuity files)
+    if tool_name in (
+        "edit_file",
+        "write_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+    ):
+        target_path = (
+            tool_args.get("Path")
+            or tool_args.get("path")
+            or tool_args.get("file_path")
+            or tool_args.get("filePath")
+            or tool_args.get("target_path")
+            or ""
+        )
+        if _is_allowed_handoff_file(str(target_path)):
+            return {}
+
+    # 5. Safe command execution
+    if tool_name in ("run_command", "bash", "execute_command"):
+        cmd = (
+            tool_args.get("CommandLine")
+            or tool_args.get("command")
+            or tool_args.get("cmd")
+            or ""
+        )
+        if _is_allowed_command(str(cmd)):
+            return {}
+
+    # Hard block everything else at RED
+    reason_msg = (
+        f"[FRACTALPUS SHIFT-STALENESS WATCHDOG: RED — SHIFT ROTATION REQUIRED]\n"
+        f"Tool {tool_name!r} blocked: your shift has reached RED staleness ({', '.join(reasons)}).\n"
+        "Non-handoff product edits, new feature waves, and arbitrary commands are hard-blocked. "
+        "Allowed operations: inspect files (read_file), monitor tasks (manage_task list/status), "
+        "drain swarm (swarm status/kill), write handoff continuity files (.ops/shifts/*/SHIFT_HANDOFF.*, "
+        ".ops/CURRENT.md), and run safe inspection/rotation commands (git status/diff, fractalpus bus rotate/launch-one)."
+    )
+    return {
+        "decision": "deny",
+        "reason": reason_msg,
+        "hookSpecificOutput": {
+            "permissionDecision": "deny",
+            "permissionReason": reason_msg,
+        },
+    }
 
 
 def handle_pre_invocation(payload: dict[str, Any], now: float | None = None) -> dict[str, Any]:
@@ -305,7 +544,8 @@ def handle_pre_invocation(payload: dict[str, Any], now: float | None = None) -> 
     if not isinstance(entry, dict):
         entry = {"level": "green"}
 
-    tstats, scan_meta = _inspect_transcript(payload.get("transcriptPath"), now_ts, entry)
+    tr_path = _find_transcript_path(payload)
+    tstats, scan_meta = _inspect_transcript(tr_path, now_ts, entry)
     entry["scan"] = scan_meta
 
     level, reasons = evaluate_staleness(initial_num_steps=steps, transcript_stats=tstats, thresholds=thresholds)
@@ -480,6 +720,14 @@ def _run_self_test() -> int:
     return 0
 
 
+def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Unified entrypoint dispatching to handle_pre_tool_use or handle_pre_invocation."""
+    event_name = str(payload.get("hook_event_name") or payload.get("hookEventName") or "").strip()
+    if event_name == "PreToolUse" or "toolCall" in payload or "tool_name" in payload:
+        return handle_pre_tool_use(payload)
+    return handle_pre_invocation(payload)
+
+
 def main() -> None:
     if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
         raise SystemExit(_run_self_test())
@@ -489,7 +737,7 @@ def main() -> None:
             sys.stdout.write("{}")
             return
         payload = json.loads(raw)
-        sys.stdout.write(json.dumps(handle_pre_invocation(payload)))
+        sys.stdout.write(json.dumps(handle_payload(payload)))
     except Exception:
         sys.stdout.write("{}")
 

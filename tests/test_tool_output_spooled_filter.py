@@ -123,7 +123,7 @@ _SENTINEL_KEY = "fake-jev-secret-sentinel-12345"
 
 def _oversized_payload(label: str = "contract-e") -> dict:
     body = (
-        (f"INFO {label} routine log line\n" * 240)
+        (f"INFO {label} routine log line\n" * 600)
         + "Command exited with code 1\n"
         + "Commit deadbeef1234\n"
         + "AssertionError: expected ok\n"
@@ -556,7 +556,7 @@ def test_p0a_total_timeout_never_jev_never_evicted(tmp_path: Path, monkeypatch) 
     )
     monkeypatch.setattr(spool.jev_tile_search, "search_haystack", lambda *a, **kw: fake_res)
 
-    raw = ("INFO normal log\n" * 300) + "Command exited with code 0\n"
+    raw = ("INFO normal log\n" * 1200) + "Command exited with code 0\n"
     res = spool.filter_tool_output(
         raw,
         spool_dir=tmp_path / "spools",
@@ -584,7 +584,7 @@ def test_p0a_partial_coverage_failing_cmd_never_evicted(tmp_path: Path, monkeypa
     )
     monkeypatch.setattr(spool.jev_tile_search, "search_haystack", lambda *a, **kw: fake_res)
 
-    raw = ("INFO build output\n" * 300) + "Command exited with code 1\nAssertionError: failed\n"
+    raw = ("INFO build output\n" * 1100) + "Command exited with code 1\nAssertionError: failed\n"
     res = spool.filter_tool_output(
         raw,
         spool_dir=tmp_path / "spools",
@@ -613,7 +613,7 @@ def test_p0a_genuine_abstention_allows_evict_to_graveyard(tmp_path: Path, monkey
     )
     monkeypatch.setattr(spool.jev_tile_search, "search_haystack", lambda *a, **kw: fake_res)
 
-    raw = ("INFO harmless routine log line\n" * 220)
+    raw = ("INFO harmless routine log line\n" * 650)
     res = spool.filter_tool_output(
         raw,
         spool_dir=tmp_path / "spools",
@@ -789,7 +789,7 @@ def test_observer_expected_and_witnessed_only_on_jev_source(tmp_path: Path, monk
     )
     monkeypatch.setattr(spool.jev_tile_search, "search_haystack", lambda *a, **kw: ok_res)
     ops_ok = tmp_path / "ok_ops"
-    raw = "INFO harmless line\n" * 260
+    raw = "INFO harmless line\n" * 1000
     res_ok = spool.filter_tool_output(
         raw,
         spool_dir=ops_ok / "spools",
@@ -838,7 +838,7 @@ def test_real_jev_tile_search_timeout_reasons_propagate(tmp_path: Path, monkeypa
     def _timeout_opener(req, timeout=5.0):
         raise TimeoutError("timed out")
 
-    raw = ("INFO build step\n" * 300) + "Command exited with code 1\nAssertionError: boom\n"
+    raw = ("INFO build step\n" * 1200) + "Command exited with code 1\nAssertionError: boom\n"
     ledger = tmp_path / "ledger.jsonl"
     res = spool.filter_tool_output(
         raw,
@@ -874,7 +874,7 @@ def test_partial_live_success_retains_jev_source_and_partial_coverage(
     )
     monkeypatch.setattr(spool.jev_tile_search, "search_haystack", lambda *a, **kw: fake_res)
 
-    raw = ("INFO routine output\n" * 300) + "Command exited with code 0\n"
+    raw = ("INFO routine output\n" * 1000) + "Command exited with code 0\n"
     res = spool.filter_tool_output(
         raw,
         spool_dir=tmp_path / "spools",
@@ -887,3 +887,119 @@ def test_partial_live_success_retains_jev_source_and_partial_coverage(
     assert res["coverage"]["tiles_failed"] == 1
     assert res["failure_reasons"] == ["timeout"]
     assert res["action"] != "evict_to_graveyard"
+
+
+# ---------------------------------------------------------------------------
+# F-4 tests: main() routing, >=16KB threshold, honest telemetry, done_audit
+# ---------------------------------------------------------------------------
+
+
+def test_main_routes_strictly_through_handle_post_tool_use(monkeypatch, capsys) -> None:
+    """F-4: main() parses stdin JSON and routes strictly through handle_post_tool_use()."""
+    import io
+
+    seen: list[dict] = []
+
+    def _spy_handle(payload):
+        seen.append(dict(payload))
+        return {"spooled": False, "host_replaced": False, "jev_calls": 0, "bytes_saved_verified": 0}
+
+    monkeypatch.setattr(spool, "handle_post_tool_use", _spy_handle)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"tool_name": "run_command", "tool_output": "ok"})))
+
+    rc = spool.main([])
+    assert rc == 0
+    assert len(seen) == 1
+    assert seen[0]["tool_name"] == "run_command"
+    out = json.loads(capsys.readouterr().out)
+    assert out["bytes_saved_verified"] == 0
+
+
+def test_default_threshold_16kb_no_jev_calls_under_16kb(monkeypatch, tmp_path: Path) -> None:
+    """F-4: default threshold >= 16384, hook_enabled defaults False, no Jev calls on <16KB."""
+    assert spool.DEFAULT_THRESHOLD_BYTES >= 16384
+    _isolate_home_and_env(monkeypatch, tmp_path)
+    _patch_config(monkeypatch, {})
+    _patch_jev_adapter(monkeypatch, is_configured=True, has_cache_key_fn=True)
+
+    settings = spool._resolve_live_filter_settings(repo_root=tmp_path)
+    assert settings["hook_enabled"] is False
+    assert settings["live"] is False
+    assert settings["host_supports_output_replacement"] is False
+    assert settings["threshold_bytes"] >= 16384
+
+    search_calls: list[str] = []
+    monkeypatch.setattr(
+        spool.jev_tile_search,
+        "search_haystack",
+        lambda *a, **kw: search_calls.append("called"),
+    )
+
+    small_10kb = "INFO routine output\n" * 500  # ~10KB < 16KB
+    assert len(small_10kb.encode("utf-8")) < 16384
+    assert spool.handle_post_tool_use({"tool_name": "run_command", "tool_output": small_10kb}) is None
+    assert search_calls == []
+
+
+def test_honest_telemetry_host_replaced_false_zero_bytes_saved(tmp_path: Path) -> None:
+    """F-4: host_supports_output_replacement=False emits host_replaced=False, bytes_saved_verified=0."""
+    raw = "INFO routine output\n" * 1000  # > 16KB
+    ledger = tmp_path / "routing_ledger.jsonl"
+    res = spool.filter_tool_output(
+        raw,
+        spool_dir=tmp_path / "spools",
+        ledger_path=ledger,
+        live=False,
+        host_supports_output_replacement=False,
+    )
+    assert res["spooled"] is True
+    assert res["host_replaced"] is False
+    assert res["jev_calls"] == 0
+    assert res["bytes_saved_verified"] == 0
+    entry = json.loads(ledger.read_text(encoding="utf-8").strip())
+    assert entry["host_replaced"] is False
+    assert entry["jev_calls"] == 0
+    assert entry["bytes_saved_verified"] == 0
+
+
+def test_post_tool_use_done_audit_before_notify_and_surfaces_warning(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F-4: post_tool_use runs _maybe_audit_done_receipt BEFORE sender and surfaces mismatch warning."""
+    from hooks import post_tool_use
+
+    done_path = tmp_path / "DONE.json"
+    done_path.write_text(
+        json.dumps(
+            {
+                "slot": "l3-impl-spooler",
+                "conversation_id": "cid-child",
+                "parent_conversation_id": "cid-parent",
+                "level": "L3",
+                "role": "impl",
+                "status": "completed",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    events: list[str] = []
+    sent_messages: list[tuple[str, str]] = []
+
+    def _fake_audit(path, data, *, timeout_s=3.0):
+        events.append("audit")
+        return {"status": "mismatch", "claims_match_receipts": False}
+
+    def _fake_sender(parent_cid: str, message: str):
+        events.append("notify")
+        sent_messages.append((parent_cid, message))
+
+    monkeypatch.setattr(post_tool_use, "_maybe_audit_done_receipt", _fake_audit)
+    payload = {"tool_name": "write_file", "tool_input": {"Path": str(done_path)}}
+    ok = post_tool_use.handle_post_tool_use(payload, notify_fn=_fake_sender)
+
+    assert ok is True
+    assert events == ["audit", "notify"]
+    assert len(sent_messages) == 1
+    assert sent_messages[0][0] == "cid-parent"
+    assert "WARNING=claims_match_receipts_false(status=mismatch)" in sent_messages[0][1]

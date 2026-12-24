@@ -543,7 +543,12 @@ class TestFractalTopologyGuard:
         for lvl in ("L0", "L1"):
             rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0})
             msg = rem["injectSteps"][0]["systemMessage"]["systemMessage"]
-            assert msg.startswith(f"[FRACTAL-TOPOLOGY GUARD] {lvl} | GREEN | delegate via fractalpus bus launch-one --level ")
+            if lvl == "L0":
+                assert msg.startswith("[FRACTAL-TOPOLOGY GUARD] L0 | GREEN | delegate via fractalpus bus launch-one --level ")
+            else:
+                assert msg == (
+                    "[FRACTAL-TOPOLOGY GUARD] L1 | GREEN | >=4 files: launch-one --level L2 | 1-3 files: launch-sniper --sniper-file <f>"
+                )
             assert "\n" not in msg
             assert rem["terminationBehavior"] == ""
             pc = fractal_topology_guard.handle_payload(
@@ -565,7 +570,7 @@ class TestFractalTopologyGuard:
         })
         l2_pulse = l2_rem["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert l2_pulse == (
-            "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | delegate via fractalpus bus launch-one --level L3 (L2->L3 Mode A/B)"
+            "[FRACTAL-TOPOLOGY GUARD] L2 | GREEN | >=4 files: launch-one --level L3 | 1-3 files: launch-sniper --sniper-file <f>"
         )
         assert "\n" not in l2_pulse
         l2_pc = fractal_topology_guard.handle_payload({
@@ -1253,7 +1258,7 @@ class TestFractalTopologyGuard:
         for lvl in ("L0", "L1"):
             rem = fractal_topology_guard.handle_payload({"cwd": cwd, "level": lvl, "invocationNum": 0})
             msg = rem["injectSteps"][0]["systemMessage"]["systemMessage"]
-            assert "fractalpus bus launch-one --level" in msg
+            assert "launch-one --level" in msg
             assert "\n" not in msg
             pc_msg = fractal_topology_guard.handle_payload(
                 {"cwd": cwd, "level": lvl, "invocationNum": 1, "postCompaction": True}
@@ -1270,7 +1275,7 @@ class TestFractalTopologyGuard:
             "invocationNum": 0,
         })
         l2_msg = l2_rem["injectSteps"][0]["systemMessage"]["systemMessage"]
-        assert "fractalpus bus launch-one --level L3" in l2_msg
+        assert "launch-one --level L3" in l2_msg
         assert "python -B scripts/org_bus.py" not in l2_msg
         l2_pc = fractal_topology_guard.handle_payload({
             "cwd": cwd,

@@ -23,9 +23,15 @@ pub mod vision_adapter;
 
 pub use batcher::{
     verify_hypothesis_for_action, BatchGroup, BudgetLimits, BudgetUsage, QueryKind, QueryStatus,
-    RemoteHypothesis, RoutedOutcome, SubscriptionKey, SubscriptionRequest, TileSubscriptionBatcher,
+    RemoteHypothesis, RoutedOutcome, SpeculativeActionBatcher, SpeculativeBatchReport,
+    SpeculativeStep, SpeculativeStepObservation, SpeculativeStepOutcome, SpeculativeStepStatus,
+    SubscriptionKey, SubscriptionRequest, TileSubscriptionBatcher,
 };
-pub use dirty_tiles::{DirtyTileIndex, TileCoord, TileUpdateSummary};
+pub use dirty_tiles::{
+    coalesce_dirty_tiles, compute_dhash_rgba8, hamming_distance, is_perceptually_unchanged,
+    CoalescedDirtyRegion, DirtyTileIndex, TileCoord, TileDiffDecision, TileDiffGate,
+    TileUpdateSummary,
+};
 pub use feature_bank::{
     benchmark_shared_vs_private, AuthorizedVisit, FeatureBank, FeatureBankBenchmark,
     FeatureDescriptor, PrivateApproval,
@@ -37,6 +43,7 @@ pub use snapshot::{
     SurfaceSnapshot, Transform2D,
 };
 pub use vision_adapter::{
-    apply_confidence_gate, dispatch_dirty_tile_batch, LocalMockVisionClient, TileCrop,
-    VisionClient, VisionQuery, VisionQueryStatus, VisionResult, VisionTaskKind,
+    apply_confidence_gate, dispatch_dirty_tile_batch, JevBridgeVisionClient,
+    LocalMockVisionClient, TileCrop, VisionBridgeTransport, VisionClient, VisionQuery,
+    VisionQueryStatus, VisionResult, VisionTaskKind,
 };

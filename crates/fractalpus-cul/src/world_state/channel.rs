@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::state::{ElementId, SurfaceId, WorldState};
+use super::state::{ElementId, SurfaceId, SurfaceRef, WorldState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActionChannelKind {
@@ -19,6 +19,12 @@ pub struct ActionRequest {
     pub expected_revision: u64,
     pub channel: ActionChannelKind,
     pub kind: String,
+}
+
+impl ActionRequest {
+    pub fn surface_ref(&self) -> SurfaceRef {
+        SurfaceRef::from(self.surface_id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

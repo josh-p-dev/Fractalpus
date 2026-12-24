@@ -45,13 +45,29 @@ impl StubDxgiSource {
 
 impl DxgiDuplicationSource for StubDxgiSource {
     fn acquire_frame(&mut self, _surface_id: &str) -> Result<DxgiFrame, PlatformError> {
-        if !self.available {
-            return Err(PlatformError::BackendUnavailable("dxgi_backend_absent"));
-        }
         Err(PlatformError::BackendUnavailable("dxgi_backend_absent"))
     }
 
     fn is_available(&self) -> bool {
         self.available
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stub_dxgi_source_fails_closed() {
+        let mut src = StubDxgiSource::new_unavailable();
+        assert!(!src.is_available());
+        assert_eq!(
+            src.try_grant_display(),
+            Err(PlatformError::DisplayGrantForbidden)
+        );
+        assert_eq!(
+            src.acquire_frame("surface-1"),
+            Err(PlatformError::BackendUnavailable("dxgi_backend_absent"))
+        );
     }
 }

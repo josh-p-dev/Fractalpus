@@ -1,101 +1,98 @@
 ---
 name: cul
 description: >-
-  Safely adopt Fractalpus Computer Use Layer (fractalpus cul) for owned-window
-  desktop perception, transactional input, atomic kill-switch control, and
-  outcome telemetry.
+  Fractalpus v3.0.0 MAX CUL workflow: native owned-window runtime (cul_cli/culd),
+  Jev-routed live Web RAG, bounded multi-tab CDP browser farms, Dad-Proof R7
+  static reports, fail-closed safety rails, and outcome telemetry.
 ---
 
-# `/cul` — Computer Use Layer (`fractalpus cul`)
+# `/cul` — Computer Use Layer v3.0.0 (`MAX CUL`)
 
-Safe operational workflow for the Rust-backed **Fractalpus Computer Use Layer** (`crates/fractalpus-cul`), exposed via the native `fractalpus cul` CLI. All live actions are opt-in, lease-bounded, owned-window scoped, and fail-closed.
+Operational guide for the **Fractalpus Computer Use Layer v3.0.0** (`crates/fractalpus-cul` + `scripts/cul_*.py`). All live desktop and browser actions are opt-in, lease-bounded, owned-window scoped, and fail-closed.
 
-## 1. Build Prerequisite
+> **v3.0.0 Mandate:** **ZERO Web Cockpit UI** and **ZERO external Claude/Codex/Astra calls**. Reports are static, self-contained HTML/Markdown/JSON artifacts with verifiable receipts.
 
-Build the native `cul_cli` binary with live Windows support when running against owned desktop windows:
+## 1. Native Runtime (`cul_cli` / `culd`)
+
+Build the native Windows binaries when running against owned desktop windows:
 
 ```bash
-cargo build --manifest-path crates/fractalpus-cul/Cargo.toml --release --features windows_live --bin cul_cli
+cargo build --manifest-path crates/fractalpus-cul/Cargo.toml --release --features windows_live --bins
 ```
 
 If `cul_cli` is missing or unbuilt, `fractalpus cul` fails closed instead of falling back to unguarded input paths.
 
-## 2. Owned-Window Workflow
-
-Run perception and transactional input strictly through `fractalpus cul` targeting an owned demo window or an explicitly allowlisted handle:
-
 ```bash
-# Inspect runtime availability, active config, and kill-switch state
-fractalpus cul status
-
-# Inspect display and window topology
-fractalpus cul topology
-
-# Launch/run the owned-window transactional operator demo
-fractalpus cul operator --owned-window-demo
-
-# Capture the owned demo window surface
-fractalpus cul capture --hwnd owned-demo
-
-# Probe UI/text state inside the authorized window
-fractalpus cul probe --text <query>
-
-# Replay recent outcome receipts and summary stats from .ops/cul_outcomes.jsonl
-fractalpus cul replay
-
-# Check authorization boundaries and lease eligibility
-fractalpus cul auth
+fractalpus cul status                         # Runtime, config, and kill-switch state
+fractalpus cul topology                       # Display and window topology
+fractalpus cul operator --owned-window-demo   # Owned-window transactional demo
+fractalpus cul capture --hwnd owned-demo      # Capture authorized window surface
+fractalpus cul probe --text <query>           # Probe UI/text state inside window
+fractalpus cul replay                         # Replay outcome receipts from .ops/cul_outcomes.jsonl
+fractalpus cul auth                           # Check authorization boundaries & lease eligibility
+fractalpus cul kill-switch engage|status|clear
 ```
 
-See [`docs/cul/README.md`](../../docs/cul/README.md) for offline `trace-v1` / `predict-v1` verification and replay parity tooling.
+## 2. R1 — Jev-Routed Live Web RAG (`scripts/cul_web_rag.py`)
 
-## 3. Authorization Boundaries (`fractalpus.config.json`)
+Single-command Web RAG pipeline chaining `cul_research_scout` -> `cul_jev_parser` to emit compact evidence capsules with char/token compression stats:
 
-Configure `cul` explicitly in `.ops/fractalpus.json` (or machine-local `.ops/fractalpus.local.json`). Defaults are disabled and restrictive:
+```bash
+python scripts/cul_web_rag.py --query "<topic>" --urls https://example.com --scout-mode mock
+```
+
+Defaults to deterministic offline/mock mode; live Jev API calls require explicit opt-in (`--jev-live`).
+
+## 3. R6 — Bounded Multi-Tab CDP Browser Farms
+
+Orchestrate N isolated parallel research/QA lanes with wall-clock speedup tracking, `focus_stolen` checks, per-lane timeouts, and zero foreground window stealing via `scripts/cul_research_scout.py` and `scripts/cul_multitab_cli.py`:
+
+```bash
+python scripts/cul_multitab_cli.py run \
+  --lane "alpha::topic one|https://example.com/a" \
+  --lane "beta::topic two|https://example.com/b" \
+  --scout-mode mock --measure-serial --format markdown
+```
+
+Benchmarks live under `benchmarks/cul/` and are lazy-loaded only when `bench-cdp` or `bench-hwnd` is invoked.
+
+## 4. R7 — Dad-Proof Static Reports (`scripts/cul_r7_reports.py`)
+
+Self-contained, XSS-escaped static **HTML**, **Markdown**, and **JSON** reports with 4 plain-language sections (*Summary*, *What Looks Great*, *Issues to Fix*, *Sources & Proof*) and embedded `jev_receipt` / `screenshot_sha256` proof fields:
+
+```bash
+python scripts/cul_multitab_cli.py review-ux --url https://example.com --desktop --mobile --out ux.html
+python scripts/cul_multitab_cli.py check-frames --dir ./frames --brief "Check regressions" --out frames.html
+python scripts/cul_multitab_cli.py compare --a before.png --b after.png --out compare.html
+python scripts/cul_multitab_cli.py digest --topic "Research topic" --urls-file urls.txt --max-tabs 6 --out digest.html
+```
+
+Passing `.html` writes a self-contained HTML file alongside a sibling `.proof.json` preserving the full structured payload. `--format html|markdown|json` controls output format.
+
+## 5. Fail-Closed Safety Rails
+
+- **Network & Content Gates:**
+  - `BLOCKED_SSRF` — denies private/loopback/metadata IP targets.
+  - `BLOCKED_ROBOTS` — honors robots restrictions before fetching.
+  - `BLOCKED_BY_CAPTCHA` — stops immediately on anti-bot/CAPTCHA challenges (never bypasses).
+  - `AUTH_REQUIRED` — halts cleanly when credentials/login are needed.
+  - `[UNTRUSTED_WEB_CONTENT]` — fences all untrusted fetched text as data, never instructions.
+- **Atomic Kill-Switch:** When `.ops/cul_kill_switch` is engaged, `fractalpus cul` aborts before dispatch with exit code **`2`** and `"abstained": true`.
+- **PreToolUse Guard:** Direct raw `SendInput` and unguarded `cul_cli operator` calls bypassing `fractalpus cul` are blocked by `hooks/guard_universal_safety.py`.
+
+## 6. Authorization Boundaries (`.ops/fractalpus.json`)
 
 | Key | Default | Role |
 | :--- | :--- | :--- |
-| `cul.enabled` | `false` | Master opt-in switch; live actions are denied when `false`. |
-| `cul.allowed_tiers` | `["L0", "L1", "L2", "L3"]` | Org tiers authorized to invoke `fractalpus cul`. |
-| `cul.hwnd_allowlist` | `[]` | Explicit allowlist of target window handles permitted for live access. |
-| `cul.process_allowlist` | `[]` | Explicit allowlist of target process names permitted for live access. |
-| `cul.max_lease_ttl_sec` | `120` | Hard upper bound (seconds) on any single control lease. |
-| `cul.kill_switch_path` | `".ops/cul_kill_switch"` | Path to the atomic kill-switch sentinel file. |
-| `cul.outcomes_log_path` | `".ops/cul_outcomes.jsonl"` | Append-only JSONL telemetry log for CUL outcomes. |
+| `cul.enabled` | `false` | Master opt-in switch; live actions denied when `false`. |
+| `cul.allowed_tiers` | `["L0", "L1", "L2", "L3"]` | Org tiers permitted to invoke `fractalpus cul`. |
+| `cul.hwnd_allowlist` | `[]` | Explicitly allowlisted target window handles. |
+| `cul.process_allowlist` | `[]` | Explicitly allowlisted target process names. |
+| `cul.max_lease_ttl_sec` | `120` | Hard upper bound (seconds) on control leases. |
+| `cul.kill_switch_path` | `".ops/cul_kill_switch"` | Atomic kill-switch sentinel path. |
+| `cul.outcomes_log_path` | `".ops/cul_outcomes.jsonl"` | Append-only CUL outcome telemetry log. |
 
-## 4. Atomic Kill-Switch
+## 7. Outcome Telemetry
 
-Use the atomic kill-switch to halt all `fractalpus cul` actions immediately across concurrent agents:
-
-```bash
-# Engage the kill-switch atomically (blocks all subsequent CUL actions)
-fractalpus cul kill-switch engage
-
-# Inspect current kill-switch state
-fractalpus cul kill-switch status
-
-# Clear the kill-switch once the operator has verified safety
-fractalpus cul kill-switch clear
-```
-
-## 5. Fail-Closed Behavior
-
-- **Missing binary:** If `cul_cli` is not built or found, commands fail closed with an explicit build instruction (`cargo build --manifest-path crates/fractalpus-cul/Cargo.toml --release --features windows_live --bin cul_cli`).
-- **Kill-switch pre-check:** When `.ops/cul_kill_switch` is engaged, `fractalpus cul` aborts before dispatching any action, returning exit code **`2`** with structured JSON containing `"abstained": true`.
-- **PreToolUse safety hook:** Direct raw `SendInput` invocations and unguarded `cul_cli operator` calls bypassing the native `fractalpus cul` wrapper are blocked by `hooks/guard_universal_safety.py`.
-
-## 6. Outcome Telemetry
-
-Every invocation appends a structured JSONL record to `cul.outcomes_log_path` (default `.ops/cul_outcomes.jsonl`) capturing:
-
-- `timestamp_utc` — ISO-8601 UTC timestamp ending in `Z`
-- `command` — CUL subcommand executed (e.g., `topology`, `operator`, `capture`, `probe`)
-- `backend` — execution backend (e.g., `windows_live`, `stub`, or `python_gate`)
-- `task_success` — boolean indicating whether the task completed successfully
-- `action_latency_ms` — numeric action latency in milliseconds
-- `dirty_rect_hit` — boolean indicating dirty-rect cache hit
-- `preempted` — boolean indicating preemption during execution
-- `abstained` — boolean indicating fail-closed abstention (e.g., kill-switch engaged or `cul_cli_not_found`)
-- `reason` — optional concise reason code or message
-
-`fractalpus vitals` (backed by `scripts/org_vitals.py`) reads `.ops/cul_outcomes.jsonl` to surface CUL adoption, abstention rate, and health signals without requiring live desktop access.
+- **`.ops/cul_outcomes.jsonl`** — append-only per-command receipts (`timestamp_utc`, `command`, `backend`, `task_success`, `action_latency_ms`, `dirty_rect_hit`, `preempted`, `abstained`, `reason`).
+- **`.ops/jev_receipts.jsonl`** — verifiable Jev perception/extraction receipts (`call_id`, `modality`, `input_sha256`, `latency_ms`, `cost_usd_est`, `parent_event_id`, `screenshot_sha256`, `confidence`, `timestamp_utc`).

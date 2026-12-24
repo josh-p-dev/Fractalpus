@@ -1143,3 +1143,315 @@ def test_p1_5_vision_abstention_returns_declined_and_not_success(tmp_path: Path)
     finally:
         pool.close()
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# 16. R7 Visual QA upgrades: dHash short-circuit, v2/v3 signature, provenance
+# ---------------------------------------------------------------------------
+
+
+def _make_gradient_png(width: int = 36, height: int = 32, *, noise: int = 0, invert: bool = False) -> bytes:
+    rgb = bytearray(width * height * 3)
+    for y in range(height):
+        for x in range(width):
+            base = int((x / max(1, width - 1)) * 220)
+            if invert:
+                base = 220 - base
+            val = max(0, min(255, base + (noise if (x + y) % 2 == 0 else -noise)))
+            off = (y * width + x) * 3
+            rgb[off] = val
+            rgb[off + 1] = val
+            rgb[off + 2] = val
+    return encode_png_rgb(width, height, bytes(rgb))
+
+
+def test_dhash_determinism_validation_and_short_circuit() -> None:
+    from fractalpus.cul.jev_vision_pyramid import (
+        compute_dhash_64,
+        dhash_hamming_distance,
+        should_short_circuit_frames,
+    )
+
+    frame_a = _make_gradient_png(36, 32, noise=0)
+    frame_a_noise = _make_gradient_png(36, 32, noise=3)
+    frame_b = _make_gradient_png(36, 32, invert=True)
+
+    # Determinism (stdlib)
+    h1 = compute_dhash_64(frame_a, force_stdlib=True)
+    h2 = compute_dhash_64(frame_a, force_stdlib=True)
+    assert h1 == h2
+    assert len(h1) == 16
+    assert h1 == h1.lower()
+
+    # Hamming validation
+    assert dhash_hamming_distance(h1, h2) == 0
+    for bad in ("", "1234", "g" * 16, "0" * 15, "0" * 17):
+        with pytest.raises(ValueError):
+            dhash_hamming_distance(bad, h1)
+        with pytest.raises(ValueError):
+            dhash_hamming_distance(h1, bad)
+
+    # Exact SHA-256 short-circuit skips dHash
+    skip_exact, reason_exact, meta_exact = should_short_circuit_frames(frame_a, frame_a, force_stdlib=True)
+    assert skip_exact is True
+    assert reason_exact == "exact_sha256_match"
+    assert meta_exact["prev_dhash"] is None
+    assert meta_exact["curr_dhash"] is None
+    assert meta_exact["dhash_hamming"] == 0
+
+    # Near-match AA/noise short-circuit via dHash
+    skip_near, reason_near, meta_near = should_short_circuit_frames(
+        frame_a, frame_a_noise, dhash_max_hamming=4, force_stdlib=True
+    )
+    assert skip_near is True
+    assert reason_near == "dhash_near_match"
+    assert meta_near["prev_sha256"] != meta_near["curr_sha256"]
+    assert meta_near["dhash_hamming"] <= 4
+
+    # Distinct frames do NOT short-circuit
+    skip_diff, reason_diff, meta_diff = should_short_circuit_frames(
+        frame_a, frame_b, dhash_max_hamming=4, force_stdlib=True
+    )
+    assert skip_diff is False
+    assert reason_diff == "frame_changed"
+    assert meta_diff["dhash_hamming"] > 4
+
+
+def test_find_target_prev_image_short_circuit_zero_requests(tmp_path: Path) -> None:
+    frame_a = _make_gradient_png(36, 32, noise=0)
+    frame_a_noise = _make_gradient_png(36, 32, noise=2)
+    calls = {"count": 0}
+
+    def fake_ask_pack(state: Any = None, questions: Any = None, **kwargs: Any) -> dict[str, Any]:
+        calls["count"] += 1
+        return {"answers": {}, "model": "jev-1.16.0"}
+
+    pyramid = JevVisualPyramid(coarse_grid=(1, 1), ask_pack_fn=fake_ask_pack)
+
+    res_exact = pyramid.find_target(frame_a, "Submit", prev_image=frame_a, force_stdlib=True)
+    assert res_exact.abstained is True
+    assert res_exact.abstain_reason == "exact_sha256_match"
+    assert res_exact.requests_made == 0
+    assert res_exact.estimated_cost_usd == 0.0
+    assert res_exact.cost_usd_est == 0.0
+    assert calls["count"] == 0
+
+    res_near = pyramid.find_target(
+        frame_a_noise, "Submit", prev_image=frame_a, dhash_max_hamming=4, force_stdlib=True
+    )
+    assert res_near.abstained is True
+    assert res_near.abstain_reason == "dhash_near_match"
+    assert res_near.requests_made == 0
+    assert res_near.estimated_cost_usd == 0.0
+    assert res_near.cost_usd_est == 0.0
+    assert calls["count"] == 0
+
+
+def test_ask_pack_v2_and_v3_signature_compatibility() -> None:
+    frame = _make_gradient_png(24, 24)
+    v2_seen: list[dict[str, Any]] = []
+
+    # v2: explicit params, NO parent_event_id / conversation_id / **kwargs
+    def fake_v2(
+        state: Any,
+        questions: Any,
+        *,
+        assets: Any = None,
+        enable_images: bool = False,
+        model: str = "",
+        base_url: str = "",
+        timeout_s: float | None = None,
+        max_retries: int = 0,
+        caller_scope: str = "",
+    ) -> dict[str, Any]:
+        v2_seen.append(
+            {
+                "caller_scope": caller_scope,
+                "enable_images": enable_images,
+                "max_retries": max_retries,
+                "assets_len": len(assets or {}),
+            }
+        )
+        return {"answers": {q["id"]: {"noul": 0.1} for q in questions}, "model": "jev-v2"}
+
+    p_v2 = JevVisualPyramid(coarse_grid=(1, 1), ask_pack_fn=fake_v2)
+    res_v2 = p_v2.find_target(
+        frame,
+        "Button",
+        caller_scope="custom.scope",
+        parent_event_id="evt-123",
+        conversation_id="conv-456",
+        force_stdlib=True,
+    )
+    assert res_v2.requests_made == 1
+    assert v2_seen[0]["caller_scope"] == "custom.scope"
+    assert v2_seen[0]["enable_images"] is True
+    assert v2_seen[0]["max_retries"] == 0
+
+    # v3: accepts caller_scope, parent_event_id, conversation_id
+    v3_seen: list[dict[str, Any]] = []
+
+    def fake_v3(
+        state: Any,
+        questions: Any,
+        *,
+        assets: Any = None,
+        enable_images: bool = False,
+        model: str = "",
+        base_url: str = "",
+        timeout_s: float | None = None,
+        max_retries: int = 0,
+        caller_scope: str = "",
+        parent_event_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        v3_seen.append(
+            {
+                "caller_scope": caller_scope,
+                "parent_event_id": parent_event_id,
+                "conversation_id": conversation_id,
+            }
+        )
+        return {"answers": {q["id"]: {"noul": 0.1} for q in questions}, "model": "jev-v3"}
+
+    p_v3 = JevVisualPyramid(coarse_grid=(1, 1), ask_pack_fn=fake_v3)
+    res_v3 = p_v3.find_target(
+        frame,
+        "Button",
+        caller_scope="custom.v3",
+        parent_event_id="evt-789",
+        conversation_id="conv-012",
+        force_stdlib=True,
+    )
+    assert res_v3.requests_made == 1
+    assert v3_seen[0] == {
+        "caller_scope": "custom.v3",
+        "parent_event_id": "evt-789",
+        "conversation_id": "conv-012",
+    }
+
+
+def test_provenance_propagation_and_honest_unknown_cost() -> None:
+    import hashlib
+    from types import SimpleNamespace
+
+    frame = _make_gradient_png(20, 15)
+    step = {"n": 0}
+
+    def fake_with_provenance(state: Any, questions: Any, **kwargs: Any) -> Any:
+        step["n"] += 1
+        if step["n"] == 1:
+            return SimpleNamespace(
+                status="ok",
+                answered_model="jev-1.16.0",
+                answer={"answers": {q["id"]: {"noul": 0.9} for q in questions}},
+                call_id="call-coarse-1",
+                parent_event_id="parent-1",
+                input_tokens=1000,
+                output_tokens=200,
+                latency_ms=42.5,
+                cost_usd_est=0.0012,
+                state_digest="sd-1",
+                judgment_key="jk-1",
+                cache_hit=False,
+                fallback_reason=None,
+                error_code=None,
+            )
+        answers = {}
+        for q in questions:
+            if q["type"] == "box":
+                answers[q["id"]] = {"top": 0.0, "bottom": 0.02, "left": 0.0, "right": 0.02, "confidence": 0.9}
+            else:
+                answers[q["id"]] = {"noul": 0.9}
+        return SimpleNamespace(
+            status="ok",
+            answered_model="jev-1.16.0",
+            answer={"answers": answers},
+            call_id="call-zoom-2",
+            parent_event_id="parent-1",
+            input_tokens=500,
+            output_tokens=100,
+            latency_ms=31.0,
+            cost_usd_est=0.0008,
+            state_digest="sd-2",
+            judgment_key="jk-2",
+            cache_hit=True,
+            fallback_reason=None,
+            error_code=None,
+        )
+
+    pyramid = JevVisualPyramid(
+        coarse_grid=(1, 1),
+        overlap_ratio=0.0,
+        ask_pack_fn=fake_with_provenance,
+        min_tile_side=512,
+    )
+    res = pyramid.find_target(frame, "Icon", force_stdlib=True)
+    assert res.requests_made == 2
+    assert res.call_id == "call-zoom-2"
+    assert res.input_tokens == 1500
+    assert res.output_tokens == 300
+    assert res.cost_usd_est == pytest.approx(0.0020)
+    assert res.estimated_cost_usd == pytest.approx(0.0020)
+    assert len(res.vision_receipts) == 2
+    assert res.vision_receipts[0]["call_id"] == "call-coarse-1"
+    assert res.vision_receipts[1]["cache_hit"] is True
+
+    # Verify image_digests record raw PNG sha256 and padded_from_px metadata
+    assert len(res.image_digests) == 2
+    for digest in res.image_digests:
+        assert digest["width_px"] == 512
+        assert digest["height_px"] == 512
+        assert digest["padded_from_px"] == [20, 15]
+        assert digest["tile_bbox_px"] == [0, 0, 20, 15]
+        assert len(digest["sha256"]) == 64
+        assert digest["bytes"] > 0
+
+    # Verify raw-byte sha256 matches actual base64 asset sent
+    seen_assets: dict[str, bytes] = {}
+
+    def fake_unknown_cost(state: Any, questions: Any, **kwargs: Any) -> dict[str, Any]:
+        for k, v in (kwargs.get("assets") or {}).items():
+            seen_assets[k] = base64.b64decode(v["data_base64"])
+        return {"answers": {q["id"]: {"noul": 0.1} for q in questions}, "model": "jev-test"}
+
+    pyramid_unknown = JevVisualPyramid(coarse_grid=(1, 1), ask_pack_fn=fake_unknown_cost)
+    res_unknown = pyramid_unknown.find_target(frame, "Missing", force_stdlib=True)
+    assert res_unknown.requests_made == 1
+    assert res_unknown.cost_usd_est is None
+    assert res_unknown.estimated_cost_usd == 0.0
+    assert res_unknown.call_id is None
+    digest0 = res_unknown.image_digests[0]
+    assert digest0["sha256"] == hashlib.sha256(seen_assets[digest0["path_or_label"]]).hexdigest()
+    assert digest0["padded_from_px"] is None
+
+
+def test_token_rate_cost_estimate_fallback() -> None:
+    from types import SimpleNamespace
+    from fractalpus.cul.jev_vision_pyramid import (
+        DEFAULT_INPUT_USD_PER_MTOK,
+        DEFAULT_OUTPUT_USD_PER_MTOK,
+    )
+
+    frame = _make_gradient_png(24, 24)
+
+    def fake_tokens_only(state: Any, questions: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(
+            status="ok",
+            answered_model="jev-1.16.0",
+            answer={"answers": {q["id"]: {"noul": 0.1} for q in questions}},
+            call_id="call-tok-1",
+            input_tokens=2_000_000,
+            output_tokens=500_000,
+            cost_usd_est=None,
+        )
+
+    pyramid = JevVisualPyramid(coarse_grid=(1, 1), ask_pack_fn=fake_tokens_only)
+    res = pyramid.find_target(frame, "Button", force_stdlib=True)
+    expected = (
+        2_000_000 * DEFAULT_INPUT_USD_PER_MTOK + 500_000 * DEFAULT_OUTPUT_USD_PER_MTOK
+    ) / 1_000_000.0
+    assert res.cost_usd_est == pytest.approx(expected)
+    assert res.estimated_cost_usd == pytest.approx(expected)
+    assert res.input_tokens == 2_000_000
+    assert res.output_tokens == 500_000

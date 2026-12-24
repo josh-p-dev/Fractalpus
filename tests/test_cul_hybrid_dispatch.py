@@ -15,7 +15,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from fractalpus.cul.cdp_channel import CDPChannelManager
+from fractalpus.cul import hybrid_dispatch as hybrid_dispatch_mod
+from fractalpus.cul.cdp_channel import CDPChannelManager, WebSocketCDPTransport
 from fractalpus.cul.element_store import ElementStore
 from fractalpus.cul.hybrid_dispatch import (
     DEFAULT_VISION_BASELINE_TOKENS,
@@ -26,6 +27,7 @@ from fractalpus.cul.hybrid_dispatch import (
     load_fixture_dispatcher,
     parse_target,
 )
+from fractalpus.cul.jev_vision_pyramid import VisualMatch, VisualPyramidResult
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -222,6 +224,122 @@ class TestHybridDispatcherRoutes:
         assert receipt.ok is True
         assert receipt.focus_theft_events == 3
         assert receipt.to_dict()["focus_theft_events"] == 3
+
+    def test_vision_pyramid_without_image_fails_closed(self) -> None:
+        vision_pyramid = MagicMock()
+        vision_pyramid.find_target = MagicMock()
+
+        dispatcher = HybridDispatcher(vision_pyramid=vision_pyramid)
+        receipt = dispatcher.dispatch(tab="tab-1", target="button:Submit")
+
+        assert receipt.ok is False
+        assert receipt.route_taken == "jev_dirty_tile_fallback"
+        assert receipt.fallback_used is True
+        assert receipt.vlm_tokens_used == 0
+        assert receipt.vlm_token_reduction_pct == 0.0
+        assert receipt.error is not None
+        assert "requires image" in receipt.error
+        vision_pyramid.find_target.assert_not_called()
+
+    def test_vision_pyramid_find_target_match_and_estimate(self) -> None:
+        element_store = MagicMock()
+        vision_pyramid = MagicMock()
+        vision_pyramid.find_target.return_value = VisualPyramidResult(
+            matches=[
+                VisualMatch(
+                    query="button:Submit",
+                    bbox_px=(10, 20, 110, 60),
+                    bbox_norm=(0.1, 0.2, 0.5, 0.6),
+                    confidence=0.92,
+                    noul=0.95,
+                    tile_id="r0c0",
+                )
+            ],
+            abstained=False,
+            abstain_reason=None,
+            tiles_total=4,
+            tiles_pruned=2,
+            prune_ratio=0.5,
+            requests_made=2,
+            latency_ms=42.5,
+            estimated_cost_usd=0.0012,
+            answered_model="jev-test-model",
+            cache_written=True,
+        )
+
+        dispatcher = HybridDispatcher(
+            element_store=element_store,
+            vision_pyramid=vision_pyramid,
+            vision_baseline_tokens=1200,
+        )
+        receipt = dispatcher.dispatch(
+            tab="tab-vis",
+            target="button:Submit",
+            origin="http://127.0.0.1:8765",
+            image=b"\x89PNG\r\n\x1a\nfake",
+            force_vision=True,
+        )
+
+        assert receipt.ok is True
+        assert receipt.route_taken == "jev_dirty_tile_fallback"
+        assert receipt.fallback_used is True
+        assert receipt.vlm_tokens_used == 400
+        assert receipt.vlm_token_reduction_pct < 100.0
+        assert receipt.details["bbox_px"] == [10, 20, 110, 60]
+        assert receipt.details["confidence"] == 0.92
+        assert receipt.details["requests_made"] == 2
+        assert receipt.details["estimated_cost_usd"] == 0.0012
+        assert receipt.details["answered_model"] == "jev-test-model"
+        assert receipt.details["tokens_estimated"] is True
+        vision_pyramid.find_target.assert_called_once_with(
+            b"\x89PNG\r\n\x1a\nfake",
+            "button:Submit",
+            element_store=element_store,
+            app_origin="http://127.0.0.1:8765",
+        )
+
+    def test_vision_pyramid_find_target_abstained_fails_closed(self) -> None:
+        vision_pyramid = MagicMock()
+        vision_pyramid.find_target.return_value = VisualPyramidResult(
+            matches=[],
+            abstained=True,
+            abstain_reason="low_confidence",
+            tiles_total=4,
+            tiles_pruned=0,
+            prune_ratio=0.0,
+            requests_made=1,
+            latency_ms=15.0,
+            estimated_cost_usd=0.0004,
+            answered_model="jev-test-model",
+            cache_written=False,
+        )
+
+        dispatcher = HybridDispatcher(vision_pyramid=vision_pyramid)
+        receipt = dispatcher.dispatch(
+            tab="tab-vis",
+            target="button:Ghost",
+            image=b"\x89PNG\r\n\x1a\nfake",
+        )
+
+        assert receipt.ok is False
+        assert receipt.route_taken == "jev_dirty_tile_fallback"
+        assert receipt.fallback_used is True
+        assert receipt.vlm_tokens_used == 200
+        assert receipt.vlm_token_reduction_pct == 0.0
+        assert receipt.error is not None
+        assert "vision_pyramid abstained: low_confidence" in receipt.error
+
+    def test_modality_router_fails_closed_without_fake_savings(self) -> None:
+        modality_router = MagicMock()
+        modality_router.route = MagicMock()
+
+        dispatcher = HybridDispatcher(modality_router=modality_router)
+        receipt = dispatcher.dispatch(tab="tab-1", target="button:Submit")
+
+        assert receipt.ok is False
+        assert receipt.vlm_token_reduction_pct == 0.0
+        assert receipt.error is not None
+        assert "modality_router" in receipt.error
 
 
 class TestHybridDispatchBenchmarkAndFixture:
@@ -609,3 +727,13 @@ class TestLiveCDPBackend:
         )
         assert proc.returncode != 0
         assert "unrecognized arguments: --native-hwnd" in (proc.stdout + proc.stderr)
+
+    def test_http_discovery_stub_removed_and_uses_websocket_transport(self) -> None:
+        assert not hasattr(hybrid_dispatch_mod, "_HttpDiscoveryCDPTransport")
+        with _MockCDPServer(_MOCK_CDP_TARGETS) as srv:
+            cdp_manager, _cdp_invoker = build_live_cdp_backend(
+                f"http://127.0.0.1:{srv.port}",
+                origin="http://127.0.0.1:8765",
+            )
+        assert isinstance(cdp_manager._transport, WebSocketCDPTransport)
+        assert cdp_manager._transport.ws_url == "ws://127.0.0.1:9222/devtools/page/target-merge-radar"

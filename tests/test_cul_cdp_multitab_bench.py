@@ -1,4 +1,4 @@
-"""Pure-unit tests for scripts/cul_cdp_multitab_bench.py."""
+"""Pure-unit tests for benchmarks/cul/cul_cdp_multitab_bench.py."""
 
 from __future__ import annotations
 
@@ -14,7 +14,13 @@ import pytest
 from fractalpus.cul.cdp_channel import CDPChannelManager, TargetAllowlist
 from fractalpus.cul.errors import KillSwitchError
 
-_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "scripts" / "cul_cdp_multitab_bench.py"
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_SCRIPT_PATH = _REPO_ROOT / "benchmarks" / "cul" / "cul_cdp_multitab_bench.py"
+
+
+def test_old_script_removed() -> None:
+    assert not (_REPO_ROOT / "scripts" / "cul_cdp_multitab_bench.py").exists()
+    assert _SCRIPT_PATH.is_file()
 
 
 def _load_bench_module():

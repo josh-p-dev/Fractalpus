@@ -11,6 +11,10 @@ pub mod dxgi_win;
 pub mod input_win;
 #[cfg(all(windows, feature = "windows_live"))]
 pub mod interrupt_win;
+#[cfg(all(windows, feature = "windows_live"))]
+pub mod uia_win;
+#[cfg(all(windows, feature = "windows_live"))]
+pub mod virtual_desktop_win;
 
 use std::error::Error;
 use std::fmt;
@@ -37,6 +41,10 @@ pub use dxgi_win::{CaptureBackendKind, DirtyRect, PixelCaptureFrame, WinDxgiDupl
 pub use input_win::{WinInputAction, WinInputLease, WinSendInputAdapter};
 #[cfg(all(windows, feature = "windows_live"))]
 pub use interrupt_win::{WinHumanInterruptSource, WinInterruptConfig};
+#[cfg(all(windows, feature = "windows_live"))]
+pub use uia_win::{is_com_uia_available, ComGuard, WinUiaBackend};
+#[cfg(all(windows, feature = "windows_live"))]
+pub use virtual_desktop_win::{ThreadDesktopGuard, WinDesktopHandle, WinVirtualDesktop};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlatformError {

@@ -263,6 +263,8 @@ class HybridDispatcher:
         name: str,
         origin: str,
         reason: str,
+        *,
+        image: bytes | str | Path | None = None,
     ) -> tuple[Any, int]:
         if self.vision_fallback is not None:
             result = self.vision_fallback(
@@ -277,10 +279,60 @@ class HybridDispatcher:
                 tokens = int(result.get("vlm_tokens_used", 0))
                 return result, tokens
             return result, 0
-        if self.vision_pyramid is not None and hasattr(self.vision_pyramid, "search"):
-            return {"source": "vision_pyramid", "reason": reason}, 0
+        if self.vision_pyramid is not None and hasattr(self.vision_pyramid, "find_target"):
+            if image is None:
+                return {
+                    "ok": False,
+                    "error": "vision_pyramid requires image bytes/path for find_target",
+                }, 0
+            res = self.vision_pyramid.find_target(
+                image,
+                target,
+                element_store=self.element_store,
+                app_origin=origin,
+            )
+            requests_made = int(getattr(res, "requests_made", 0) or 0)
+            raw_vlm_tokens = getattr(res, "vlm_tokens_used", None)
+            if raw_vlm_tokens is not None:
+                tokens_used = max(0, int(raw_vlm_tokens))
+                tokens_estimated = False
+            else:
+                in_tok = int(getattr(res, "input_tokens", 0) or 0)
+                out_tok = int(getattr(res, "output_tokens", 0) or 0)
+                if in_tok + out_tok > 0:
+                    tokens_used = in_tok + out_tok
+                    tokens_estimated = False
+                else:
+                    tokens_used = max(1, requests_made) * 200
+                    tokens_estimated = True
+            abstained = bool(getattr(res, "abstained", False))
+            matches = list(getattr(res, "matches", None) or ())
+            if abstained or not matches:
+                abstain_reason = getattr(res, "abstain_reason", None) or "no_matches"
+                return {
+                    "ok": False,
+                    "error": f"vision_pyramid abstained: {abstain_reason}",
+                }, tokens_used
+            top = matches[0]
+            bbox_px = getattr(top, "bbox_px", None)
+            details: dict[str, Any] = {
+                "source": "vision_pyramid",
+                "reason": reason,
+                "bbox_px": list(bbox_px) if isinstance(bbox_px, (tuple, list)) else bbox_px,
+                "confidence": getattr(top, "confidence", None),
+                "requests_made": requests_made,
+                "estimated_cost_usd": getattr(res, "estimated_cost_usd", None),
+                "answered_model": getattr(res, "answered_model", None),
+            }
+            if tokens_estimated:
+                details["tokens_estimated"] = True
+                details["tokens_estimate_note"] = "estimated as max(1, requests_made) * 200"
+            return details, tokens_used
         if self.modality_router is not None and hasattr(self.modality_router, "route"):
-            return {"source": "modality_router", "reason": reason}, 0
+            return {
+                "ok": False,
+                "error": "modality_router produced no executable vision route result",
+            }, 0
         return None, 0
 
     def dispatch(
@@ -289,6 +341,7 @@ class HybridDispatcher:
         tab: str,
         target: str,
         origin: str = "http://127.0.0.1",
+        image: bytes | str | Path | None = None,
         force_vision: bool = False,
         occluded: bool = False,
         canvas: bool = False,
@@ -373,10 +426,12 @@ class HybridDispatcher:
             fallback_reason = bypass_reason
 
         # 4. jev_dirty_tile_fallback
+        vision_tokens_used = 0
         try:
             vis_res, tokens_used = self._try_vision_fallback(
-                tab, target, role, name, origin, fallback_reason
+                tab, target, role, name, origin, fallback_reason, image=image
             )
+            vision_tokens_used = max(0, int(tokens_used))
             focus_theft_events += _extract_focus_theft_events(vis_res)
             if _is_route_success(vis_res):
                 details = {
@@ -394,7 +449,7 @@ class HybridDispatcher:
                     start_ns=start_ns,
                     ok=True,
                     fallback_used=True,
-                    vlm_tokens_used=tokens_used,
+                    vlm_tokens_used=vision_tokens_used,
                     focus_theft_events=focus_theft_events,
                     details=details,
                 )
@@ -407,7 +462,7 @@ class HybridDispatcher:
 
         fallback_configured = (
             self.vision_fallback is not None
-            or (self.vision_pyramid is not None and hasattr(self.vision_pyramid, "search"))
+            or (self.vision_pyramid is not None and hasattr(self.vision_pyramid, "find_target"))
             or (self.modality_router is not None and hasattr(self.modality_router, "route"))
         )
         return self._make_receipt(
@@ -417,7 +472,7 @@ class HybridDispatcher:
             start_ns=start_ns,
             ok=False,
             fallback_used=fallback_configured,
-            vlm_tokens_used=0,
+            vlm_tokens_used=vision_tokens_used,
             focus_theft_events=focus_theft_events,
             error="; ".join(errors) if errors else f"no route matched target {target!r} ({fallback_reason})",
             details={"role": role, "name": name, "origin": origin, "reason": fallback_reason},
@@ -445,17 +500,6 @@ def discover_cdp_targets(
     return data
 
 
-class _HttpDiscoveryCDPTransport:
-    """Placeholder transport when only HTTP ``/json/list`` discovery is active."""
-
-    async def send(self, payload: dict[str, Any]) -> dict[str, Any]:
-        method = payload.get("method", "")
-        raise RuntimeError(
-            f"CDP WebSocket transport is not connected for method {method!r}; "
-            "only HTTP target discovery is active."
-        )
-
-
 def build_live_cdp_backend(
     cdp_url: str = DEFAULT_CDP_URL,
     *,
@@ -465,7 +509,24 @@ def build_live_cdp_backend(
     """Discover live CDP targets and return ``(cdp_manager, cdp_invoker)``."""
     targets = discover_cdp_targets(cdp_url, timeout=timeout)
     allowlist = TargetAllowlist(allowed_origins=[origin])
-    cdp_manager = CDPChannelManager(transport=_HttpDiscoveryCDPTransport(), allowlist=allowlist)
+    ws_url = ""
+    for entry in targets:
+        candidate_ws = str(entry.get("webSocketDebuggerUrl") or "").strip()
+        if candidate_ws:
+            ws_url = candidate_ws
+            break
+    if not ws_url:
+        norm_url = cdp_url.rstrip("/")
+        if norm_url.startswith("https://"):
+            ws_url = "wss://" + norm_url[len("https://") :]
+        elif norm_url.startswith("http://"):
+            ws_url = "ws://" + norm_url[len("http://") :]
+        else:
+            ws_url = norm_url
+    cdp_manager = CDPChannelManager(
+        transport=WebSocketCDPTransport(ws_url, connect_timeout=timeout),
+        allowlist=allowlist,
+    )
     norm_origin = _normalize_origin(origin)
     registered_pages: list[dict[str, Any]] = []
 

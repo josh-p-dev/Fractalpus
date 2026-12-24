@@ -544,6 +544,50 @@ class TestModalityRouterNoSilentFailure:
         with pytest.raises(ModalityRoutingError, match="declined for test"):
             router.route_or_raise(ModalityRouteRequest(task_id="t-2", action="fail"))
 
+    def test_route_or_raise_records_economy_outcome_once(self) -> None:
+        recorded: list[dict[str, Any]] = []
+
+        class _FakeEconomy:
+            def record_outcome(
+                self,
+                task_ctx: dict[str, Any],
+                *,
+                arm_id: str,
+                quality: float,
+                cost_units: float,
+            ) -> None:
+                recorded.append(
+                    {
+                        "task_ctx": task_ctx,
+                        "arm_id": arm_id,
+                        "quality": quality,
+                        "cost_units": cost_units,
+                    }
+                )
+
+        router = ModalityRouter(
+            adapters={
+                ModalityTier.CLI_API: lambda _req: ModalityAttemptResult(
+                    tier=ModalityTier.CLI_API,
+                    outcome=ModalityOutcome.SUCCESS,
+                    payload={"ok": True},
+                    latency_ms=1.0,
+                    cost_units=0.25,
+                )
+            },
+            clock=_FakeClock(),
+            economy=_FakeEconomy(),  # type: ignore[arg-type]
+        )
+        receipt = router.route_or_raise(
+            ModalityRouteRequest(task_id="t-econ-once", action="run", metadata={"k": "v"})
+        )
+        assert receipt.success is True
+        assert len(recorded) == 1
+        assert recorded[0]["task_ctx"]["task_id"] == "t-econ-once"
+        assert recorded[0]["arm_id"] == "local_jev_rule"
+        assert recorded[0]["quality"] == 1.0
+        assert recorded[0]["cost_units"] == pytest.approx(0.25)
+
     def test_validation_errors(self) -> None:
         for bad_num in (-1, math.nan, math.inf, True, "5"):
             with pytest.raises(ValueError):

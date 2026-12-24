@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::dirty_tiles::hamming_distance;
 use super::snapshot::{PerceptionError, Rect, SurfaceSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -444,6 +445,218 @@ pub fn verify_hypothesis_for_action(
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// UFO2-style speculative multi-action batcher
+// ---------------------------------------------------------------------------
+
+/// A single step within a speculative multi-action batch (1..=5 steps).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeculativeStep {
+    pub step_index: usize,
+    pub action: String,
+    pub expected_seat_epoch: u64,
+    pub expected_dhash: Option<u64>,
+    pub max_hamming: u32,
+    pub expected_uia_hash: Option<u64>,
+}
+
+/// Observation returned by the caller-supplied executor after running one step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeculativeStepObservation {
+    pub actual_seat_epoch: u64,
+    pub actual_dhash: u64,
+    pub actual_uia_hash: Option<u64>,
+    pub detail: String,
+}
+
+/// Verification status of a single speculative step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeculativeStepStatus {
+    Verified,
+    EpochDriftBeforeStep,
+    PostConditionFailed,
+}
+
+/// Per-step outcome recorded in [`SpeculativeBatchReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeculativeStepOutcome {
+    pub step_index: usize,
+    pub action: String,
+    pub status: SpeculativeStepStatus,
+    pub detail: String,
+    pub hamming: Option<u32>,
+    pub reason: Option<String>,
+}
+
+/// Report returned by [`SpeculativeActionBatcher::execute_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeculativeBatchReport {
+    pub completed_steps: usize,
+    pub aborted_at_step: Option<usize>,
+    pub abort_reason: Option<String>,
+    pub steps: Vec<SpeculativeStepOutcome>,
+    pub escalated_to_tier3: bool,
+}
+
+/// UFO2-style speculative multi-action batcher supporting 1..=5 steps per batch.
+///
+/// Verifies seat epoch before each step and post-conditions (`seat_epoch`, `dHash`
+/// Hamming threshold, and/or UIA tree hash) after each step. Immediately aborts
+/// remaining actions on the first failure or epoch drift and flags Tier-3 escalation.
+#[derive(Debug, Clone)]
+pub struct SpeculativeActionBatcher {
+    max_batch_len: usize,
+}
+
+impl Default for SpeculativeActionBatcher {
+    fn default() -> Self {
+        Self { max_batch_len: 5 }
+    }
+}
+
+impl SpeculativeActionBatcher {
+    /// Creates a new speculative batcher with `max_batch_len` in `1..=5`.
+    pub fn new(max_batch_len: usize) -> Result<Self, PerceptionError> {
+        if !(1..=5).contains(&max_batch_len) {
+            return Err(PerceptionError::BindingMismatch("max_batch_len_out_of_range"));
+        }
+        Ok(Self { max_batch_len })
+    }
+
+    pub fn max_batch_len(&self) -> usize {
+        self.max_batch_len
+    }
+
+    /// Executes `steps` sequentially, aborting immediately on seat-epoch drift
+    /// or the first failed post-condition.
+    pub fn execute_batch<F>(
+        &self,
+        current_seat_epoch: u64,
+        steps: &[SpeculativeStep],
+        mut exec: F,
+    ) -> Result<SpeculativeBatchReport, PerceptionError>
+    where
+        F: FnMut(usize, &SpeculativeStep) -> SpeculativeStepObservation,
+    {
+        if steps.len() > self.max_batch_len {
+            return Err(PerceptionError::BindingMismatch("batch_len_exceeds_max"));
+        }
+
+        let mut seat_epoch = current_seat_epoch;
+        let mut completed_steps = 0usize;
+        let mut aborted_at_step = None;
+        let mut abort_reason = None;
+        let mut escalated_to_tier3 = false;
+        let mut outcomes = Vec::with_capacity(steps.len());
+
+        for (idx, step) in steps.iter().enumerate() {
+            if step.expected_seat_epoch != seat_epoch {
+                let reason = format!(
+                    "seat_epoch_drift_before_step: expected {}, actual {}",
+                    step.expected_seat_epoch, seat_epoch
+                );
+                outcomes.push(SpeculativeStepOutcome {
+                    step_index: step.step_index,
+                    action: step.action.clone(),
+                    status: SpeculativeStepStatus::EpochDriftBeforeStep,
+                    detail: String::new(),
+                    hamming: None,
+                    reason: Some(reason.clone()),
+                });
+                aborted_at_step = Some(idx);
+                abort_reason = Some(reason);
+                escalated_to_tier3 = true;
+                break;
+            }
+
+            let obs = exec(idx, step);
+
+            if obs.actual_seat_epoch != step.expected_seat_epoch {
+                let reason = format!(
+                    "seat_epoch_drift_after_step: expected {}, actual {}",
+                    step.expected_seat_epoch, obs.actual_seat_epoch
+                );
+                outcomes.push(SpeculativeStepOutcome {
+                    step_index: step.step_index,
+                    action: step.action.clone(),
+                    status: SpeculativeStepStatus::PostConditionFailed,
+                    detail: obs.detail,
+                    hamming: None,
+                    reason: Some(reason.clone()),
+                });
+                aborted_at_step = Some(idx);
+                abort_reason = Some(reason);
+                escalated_to_tier3 = true;
+                break;
+            }
+
+            let mut computed_hamming = None;
+            if let Some(expected_dhash) = step.expected_dhash {
+                let h = hamming_distance(expected_dhash, obs.actual_dhash);
+                computed_hamming = Some(h);
+                if h > step.max_hamming {
+                    let reason = format!(
+                        "dhash_mismatch: hamming {h} > {}",
+                        step.max_hamming
+                    );
+                    outcomes.push(SpeculativeStepOutcome {
+                        step_index: step.step_index,
+                        action: step.action.clone(),
+                        status: SpeculativeStepStatus::PostConditionFailed,
+                        detail: obs.detail,
+                        hamming: Some(h),
+                        reason: Some(reason.clone()),
+                    });
+                    aborted_at_step = Some(idx);
+                    abort_reason = Some(reason);
+                    escalated_to_tier3 = true;
+                    break;
+                }
+            }
+
+            if let Some(expected_uia_hash) = step.expected_uia_hash {
+                if obs.actual_uia_hash != Some(expected_uia_hash) {
+                    let reason = format!(
+                        "uia_hash_mismatch: expected {expected_uia_hash}, actual {:?}",
+                        obs.actual_uia_hash
+                    );
+                    outcomes.push(SpeculativeStepOutcome {
+                        step_index: step.step_index,
+                        action: step.action.clone(),
+                        status: SpeculativeStepStatus::PostConditionFailed,
+                        detail: obs.detail,
+                        hamming: computed_hamming,
+                        reason: Some(reason.clone()),
+                    });
+                    aborted_at_step = Some(idx);
+                    abort_reason = Some(reason);
+                    escalated_to_tier3 = true;
+                    break;
+                }
+            }
+
+            outcomes.push(SpeculativeStepOutcome {
+                step_index: step.step_index,
+                action: step.action.clone(),
+                status: SpeculativeStepStatus::Verified,
+                detail: obs.detail,
+                hamming: computed_hamming,
+                reason: None,
+            });
+            completed_steps += 1;
+            seat_epoch = obs.actual_seat_epoch;
+        }
+
+        Ok(SpeculativeBatchReport {
+            completed_steps,
+            aborted_at_step,
+            abort_reason,
+            steps: outcomes,
+            escalated_to_tier3,
+        })
+    }
 }
 
 #[cfg(test)]

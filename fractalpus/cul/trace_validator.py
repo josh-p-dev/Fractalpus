@@ -1,0 +1,460 @@
+"""Strict v1 NDJSON trace validator and canonical schema constants for CUL.
+
+Pure Python standard library implementation with zero external dependencies and
+zero network access.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Mapping, Sequence
+
+SCHEMA_VERSION = 1
+
+TRACE_KEYS: tuple[str, ...] = (
+    "v",
+    "run",
+    "seq",
+    "t_us",
+    "source",
+    "agent",
+    "task",
+    "seat",
+    "epoch",
+    "scene",
+    "target",
+    "branch",
+    "approval",
+    "kind",
+    "ref",
+    "reason",
+)
+
+VALID_SOURCES: frozenset[str] = frozenset({"sim", "qt", "win_fixture"})
+VALID_KINDS: frozenset[str] = frozenset(
+    {"observe", "approve", "dispatch", "verify", "block", "yield", "transfer"}
+)
+
+CROP_ORIGIN: tuple[int, int] = (3049, 304)
+CROP_WIDTH = 64
+CROP_HEIGHT = 64
+CROP_CHANNELS = 4
+CROP_BYTE_LEN = 16384
+MAX_SAFE_UINT = 9007199254740991
+
+_SLUG_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+_TRACE_KEYS_SET = frozenset(TRACE_KEYS)
+_UTF8_BOM = b"\xef\xbb\xbf"
+
+
+def serialize_trace_v1(events: Sequence[Mapping[str, Any]]) -> str:
+    """Serialize trace events to canonical UTF-8 NDJSON (no BOM, LF-terminated)."""
+    lines: list[str] = []
+    for event in events:
+        if set(event.keys()) != _TRACE_KEYS_SET:
+            missing = sorted(_TRACE_KEYS_SET - set(event.keys()))
+            extra = sorted(set(event.keys()) - _TRACE_KEYS_SET)
+            raise ValueError(
+                f"trace event keys must match TRACE_KEYS exactly; "
+                f"missing={missing}, extra={extra}"
+            )
+        ordered = {k: event[k] for k in TRACE_KEYS}
+        lines.append(
+            json.dumps(ordered, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        )
+    if not lines:
+        return ""
+    return "\n".join(lines) + "\n"
+
+
+def _is_safe_uint(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= MAX_SAFE_UINT
+
+
+def _is_slug(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SLUG_RE.match(value))
+
+
+def _load_json_no_dups(line: str) -> Any:
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON object key: {k!r}")
+            obj[k] = v
+        return obj
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant not allowed: {token!r}")
+
+    return json.loads(
+        line,
+        object_pairs_hook=_pairs_hook,
+        parse_constant=_reject_constant,
+    )
+
+
+def _validation_result(
+    *,
+    valid: bool,
+    gate_passed: bool,
+    error_kind: str | None = None,
+    first_offending_seq: int | None = None,
+    error_message: str | None = None,
+    event_count: int = 0,
+    run: str | None = None,
+    source: str | None = None,
+    verified_effects: int = 0,
+    wrong_effects: int = 0,
+    unresolved_dispatches: int = 0,
+    blocks: int = 0,
+    yields: int = 0,
+    transfers: int = 0,
+) -> dict[str, Any]:
+    return {
+        "valid": valid,
+        "gate_passed": gate_passed,
+        "error_kind": error_kind,
+        "first_offending_seq": first_offending_seq,
+        "error_message": error_message,
+        "event_count": event_count,
+        "run": run,
+        "source": source,
+        "verified_effects": verified_effects,
+        "wrong_effects": wrong_effects,
+        "unresolved_dispatches": unresolved_dispatches,
+        "blocks": blocks,
+        "yields": yields,
+        "transfers": transfers,
+    }
+
+
+def _scope_tuple(event: dict[str, Any]) -> tuple[str, str, int, int, int, str, str]:
+    return (
+        event["task"],
+        event["agent"],
+        event["seat"],
+        event["epoch"],
+        event["scene"],
+        event["target"],
+        event["branch"],
+    )
+
+
+def validate_trace_v1(ndjson_text: str | bytes) -> dict[str, Any]:
+    """Validate canonical v1 NDJSON trace transport and semantic invariants."""
+    if isinstance(ndjson_text, bytes):
+        if ndjson_text.startswith(_UTF8_BOM):
+            return _validation_result(
+                valid=False,
+                gate_passed=False,
+                error_kind="bom",
+                error_message="UTF-8 BOM is not allowed",
+            )
+        try:
+            text = ndjson_text.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            return _validation_result(
+                valid=False,
+                gate_passed=False,
+                error_kind="encoding",
+                error_message=f"invalid UTF-8: {exc}",
+            )
+    elif isinstance(ndjson_text, str):
+        if ndjson_text.startswith("\ufeff"):
+            return _validation_result(
+                valid=False,
+                gate_passed=False,
+                error_kind="bom",
+                error_message="UTF-8 BOM is not allowed",
+            )
+        text = ndjson_text
+    else:
+        return _validation_result(
+            valid=False,
+            gate_passed=False,
+            error_kind="type",
+            error_message="trace input must be str or bytes",
+        )
+
+    if not text:
+        return _validation_result(
+            valid=False,
+            gate_passed=False,
+            error_kind="empty",
+            error_message="trace must contain at least one event",
+        )
+
+    if not text.endswith("\n"):
+        return _validation_result(
+            valid=False,
+            gate_passed=False,
+            error_kind="format",
+            error_message="trace must be newline-terminated",
+        )
+
+    raw_lines = text[:-1].split("\n")
+    events: list[dict[str, Any]] = []
+    run_id: str | None = None
+    source_val: str | None = None
+    prev_t_us: int | None = None
+
+    def _invalid(kind: str, msg: str, seq: int | None = None) -> dict[str, Any]:
+        return _validation_result(
+            valid=False,
+            gate_passed=False,
+            error_kind=kind,
+            first_offending_seq=seq,
+            error_message=msg,
+            event_count=len(events),
+            run=run_id,
+            source=source_val,
+        )
+
+    for line_idx, raw_line in enumerate(raw_lines):
+        if raw_line == "" or raw_line.strip() == "":
+            return _invalid("blank_line", f"blank line at index {line_idx}", line_idx)
+        try:
+            parsed = _load_json_no_dups(raw_line)
+        except ValueError as exc:
+            return _invalid("malformed_json", f"line {line_idx}: {exc}", line_idx)
+        if not isinstance(parsed, dict):
+            return _invalid("schema", f"line {line_idx} must be a JSON object", line_idx)
+        if set(parsed.keys()) != _TRACE_KEYS_SET:
+            return _invalid("schema_keys", f"line {line_idx} keys must match TRACE_KEYS", line_idx)
+
+        if parsed["v"] != SCHEMA_VERSION or type(parsed["v"]) is not int:
+            return _invalid("schema_version", f"line {line_idx} has invalid v", line_idx)
+        if not _is_slug(parsed["run"]):
+            return _invalid("invalid_slug", f"line {line_idx} has invalid run slug", line_idx)
+        if run_id is None:
+            run_id = parsed["run"]
+        elif parsed["run"] != run_id:
+            return _invalid("constant_run", f"line {line_idx} changed run id", line_idx)
+
+        if not _is_safe_uint(parsed["seq"]):
+            return _invalid("invalid_uint", f"line {line_idx} has invalid seq", line_idx)
+        seq = parsed["seq"]
+        if seq != line_idx:
+            return _invalid("seq_order", f"expected seq {line_idx}, got {seq}", seq)
+
+        if not _is_safe_uint(parsed["t_us"]):
+            return _invalid("invalid_uint", f"seq {seq} has invalid t_us", seq)
+        if prev_t_us is not None and parsed["t_us"] < prev_t_us:
+            return _invalid("monotonic_time", f"seq {seq} t_us moved backwards", seq)
+        prev_t_us = parsed["t_us"]
+
+        if parsed["source"] not in VALID_SOURCES:
+            return _invalid("invalid_source", f"seq {seq} has invalid source", seq)
+        if source_val is None:
+            source_val = parsed["source"]
+        elif parsed["source"] != source_val:
+            return _invalid("constant_source", f"seq {seq} changed source", seq)
+
+        for slug_field in ("agent", "task", "target", "branch"):
+            if not _is_slug(parsed[slug_field]):
+                return _invalid(
+                    "invalid_slug",
+                    f"seq {seq} has invalid {slug_field} slug",
+                    seq,
+                )
+
+        for uint_field in ("seat", "epoch", "scene"):
+            if not _is_safe_uint(parsed[uint_field]):
+                return _invalid(
+                    "invalid_uint",
+                    f"seq {seq} has invalid {uint_field}",
+                    seq,
+                )
+
+        if parsed["approval"] is not None and not _is_safe_uint(parsed["approval"]):
+            return _invalid("invalid_uint", f"seq {seq} has invalid approval", seq)
+        if parsed["ref"] is not None and not _is_safe_uint(parsed["ref"]):
+            return _invalid("invalid_uint", f"seq {seq} has invalid ref", seq)
+        if parsed["reason"] is not None and not _is_slug(parsed["reason"]):
+            return _invalid("invalid_slug", f"seq {seq} has invalid reason slug", seq)
+        if parsed["kind"] not in VALID_KINDS:
+            return _invalid("invalid_kind", f"seq {seq} has invalid kind", seq)
+
+        events.append(parsed)
+
+    # Semantic linkage invariants
+    latest_observe: dict[tuple[str, int, int], int] = {}
+    seat_epoch: dict[int, int] = {}
+    approvals: dict[int, dict[str, Any]] = {}
+    dispatches_verified: set[int] = set()
+    dispatches_seen: set[int] = set()
+
+    verified_effects = 0
+    wrong_effects = 0
+    blocks = 0
+    yields = 0
+    transfers = 0
+    first_wrong_seq: int | None = None
+
+    for ev in events:
+        seq = ev["seq"]
+        kind = ev["kind"]
+        ref = ev["ref"]
+        approval = ev["approval"]
+        reason = ev["reason"]
+        seat = ev["seat"]
+        epoch = ev["epoch"]
+        task = ev["task"]
+
+        if kind == "observe":
+            if ref is not None or approval is not None or reason is not None:
+                return _invalid("observe_fields", f"seq {seq} observe must have null ref/approval/reason", seq)
+            if seat in seat_epoch and epoch < seat_epoch[seat]:
+                return _invalid("stale_epoch", f"seq {seq} observe epoch regressed", seq)
+            seat_epoch.setdefault(seat, epoch)
+            latest_observe[(task, seat, epoch)] = seq
+
+        elif kind == "approve":
+            if ref is None or approval is not None or reason is not None:
+                return _invalid("approve_fields", f"seq {seq} approve requires ref and null approval/reason", seq)
+            if ref >= seq:
+                return _invalid("ref_order", f"seq {seq} approve ref must be < seq", seq)
+            obs = events[ref]
+            if obs["kind"] != "observe":
+                return _invalid("ref_kind", f"seq {seq} approve ref must be observe", seq)
+            if _scope_tuple(ev) != _scope_tuple(obs):
+                return _invalid("scope_mismatch", f"seq {seq} approve scope differs from observe {ref}", seq)
+            if seat not in seat_epoch or epoch != seat_epoch[seat]:
+                return _invalid("epoch_mismatch", f"seq {seq} approve epoch does not match seat epoch", seq)
+            if latest_observe.get((task, seat, epoch)) != ref:
+                return _invalid("stale_observe", f"seq {seq} approve ref is not latest observe", seq)
+            approvals[seq] = {
+                "ref": ref,
+                "seat": seat,
+                "epoch": epoch,
+                "scope": _scope_tuple(ev),
+                "used": False,
+                "revoked": False,
+            }
+
+        elif kind == "dispatch":
+            if ref is None or approval is None or reason is not None:
+                return _invalid("dispatch_fields", f"seq {seq} dispatch requires ref and approval and null reason", seq)
+            if ref >= seq or approval >= seq:
+                return _invalid("ref_order", f"seq {seq} dispatch ref/approval must be < seq", seq)
+            obs = events[ref]
+            app = events[approval]
+            if obs["kind"] != "observe":
+                return _invalid("ref_kind", f"seq {seq} dispatch ref must be observe", seq)
+            if app["kind"] != "approve" or app["ref"] != ref:
+                return _invalid("approval_link", f"seq {seq} dispatch approval must link to ref {ref}", seq)
+            grant = approvals.get(approval)
+            if grant is None:
+                return _invalid("approval_missing", f"seq {seq} approval {approval} not found", seq)
+            if grant["used"]:
+                return _invalid("approval_reused", f"seq {seq} approval {approval} already used", seq)
+            if grant["revoked"]:
+                return _invalid("approval_revoked", f"seq {seq} approval {approval} revoked by yield", seq)
+            scope = _scope_tuple(ev)
+            if scope != _scope_tuple(obs) or scope != _scope_tuple(app):
+                return _invalid("scope_mismatch", f"seq {seq} dispatch scope mismatch", seq)
+            if latest_observe.get((task, seat, epoch)) != ref:
+                return _invalid("stale_observe", f"seq {seq} dispatch ref is not latest observe", seq)
+            grant["used"] = True
+            dispatches_seen.add(seq)
+
+        elif kind == "verify":
+            if ref is None or approval is not None or reason is not None:
+                return _invalid("verify_fields", f"seq {seq} verify requires ref and null approval/reason", seq)
+            if ref >= seq:
+                return _invalid("ref_order", f"seq {seq} verify ref must be < seq", seq)
+            disp = events[ref]
+            if disp["kind"] != "dispatch":
+                return _invalid("ref_kind", f"seq {seq} verify ref must be dispatch", seq)
+            if ref in dispatches_verified:
+                return _invalid("duplicate_verify", f"seq {seq} dispatch {ref} already verified", seq)
+            dispatches_verified.add(ref)
+            if ev["target"] != disp["target"]:
+                wrong_effects += 1
+                if first_wrong_seq is None:
+                    first_wrong_seq = seq
+            else:
+                verified_effects += 1
+
+        elif kind == "block":
+            if ref is None or approval is not None or reason is None:
+                return _invalid("block_fields", f"seq {seq} block requires ref and reason and null approval", seq)
+            if ref >= seq:
+                return _invalid("ref_order", f"seq {seq} block ref must be < seq", seq)
+            if events[ref]["kind"] != "observe":
+                return _invalid("ref_kind", f"seq {seq} block ref must be observe", seq)
+            blocks += 1
+
+        elif kind == "yield":
+            if ref is not None or approval is not None or reason is not None:
+                return _invalid("yield_fields", f"seq {seq} yield must have null ref/approval/reason", seq)
+            if seat in seat_epoch and epoch <= seat_epoch[seat]:
+                return _invalid("yield_epoch", f"seq {seq} yield must strictly advance seat epoch", seq)
+            seat_epoch[seat] = epoch
+            for grant in approvals.values():
+                if grant["seat"] == seat and not grant["used"] and grant["epoch"] < epoch:
+                    grant["revoked"] = True
+            yields += 1
+
+        elif kind == "transfer":
+            if ref is None or approval is not None or reason is not None:
+                return _invalid("transfer_fields", f"seq {seq} transfer requires ref and null approval/reason", seq)
+            if ref >= seq:
+                return _invalid("ref_order", f"seq {seq} transfer ref must be < seq", seq)
+            if events[ref]["kind"] != "observe":
+                return _invalid("ref_kind", f"seq {seq} transfer ref must be observe", seq)
+            transfers += 1
+
+    unresolved = len(dispatches_seen - dispatches_verified)
+    if wrong_effects > 0:
+        return _validation_result(
+            valid=True,
+            gate_passed=False,
+            error_kind="wrong_effect",
+            first_offending_seq=first_wrong_seq,
+            error_message=f"{wrong_effects} verify event(s) targeted wrong entity",
+            event_count=len(events),
+            run=run_id,
+            source=source_val,
+            verified_effects=verified_effects,
+            wrong_effects=wrong_effects,
+            unresolved_dispatches=unresolved,
+            blocks=blocks,
+            yields=yields,
+            transfers=transfers,
+        )
+
+    return _validation_result(
+        valid=True,
+        gate_passed=(unresolved == 0),
+        error_kind=None if unresolved == 0 else "unresolved_dispatch",
+        first_offending_seq=None,
+        error_message=None if unresolved == 0 else f"{unresolved} dispatch(es) unverified",
+        event_count=len(events),
+        run=run_id,
+        source=source_val,
+        verified_effects=verified_effects,
+        wrong_effects=wrong_effects,
+        unresolved_dispatches=unresolved,
+        blocks=blocks,
+        yields=yields,
+        transfers=transfers,
+    )
+
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "TRACE_KEYS",
+    "VALID_SOURCES",
+    "VALID_KINDS",
+    "CROP_ORIGIN",
+    "CROP_WIDTH",
+    "CROP_HEIGHT",
+    "CROP_CHANNELS",
+    "CROP_BYTE_LEN",
+    "MAX_SAFE_UINT",
+    "serialize_trace_v1",
+    "validate_trace_v1",
+]

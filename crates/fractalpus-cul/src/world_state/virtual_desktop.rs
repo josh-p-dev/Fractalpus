@@ -192,6 +192,7 @@ pub enum SurfaceError {
         existing_owner: String,
         requested_owner: String,
     },
+    InvalidLeaseTtl(u64),
     LockPoisoned,
 }
 
@@ -226,6 +227,9 @@ impl fmt::Display for SurfaceError {
                 f,
                 "surface ({desktop_id}, {surface_id}) owned by {existing_owner}, cannot release as {requested_owner}"
             ),
+            Self::InvalidLeaseTtl(ttl) => {
+                write!(f, "lease ttl_ms must be greater than zero, got {ttl}")
+            }
             Self::LockPoisoned => f.write_str("multi-surface registry lock is poisoned"),
         }
     }
@@ -567,5 +571,94 @@ impl VirtualDesktopProbe {
         owner: &str,
     ) -> Result<Vec<String>, SurfaceError> {
         self.registry.teardown_owner(desktop_id, owner)
+    }
+}
+
+/// Time-bounded Reason+Expiry lease policy required for isolated virtual desktops.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopLeasePolicy {
+    pub reason: String,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+impl DesktopLeasePolicy {
+    /// Creates a new `DesktopLeasePolicy` with a non-empty `reason` and strictly positive `ttl_ms`.
+    ///
+    /// Uses saturating addition when computing `expires_at_ms`.
+    pub fn new(
+        reason: impl Into<String>,
+        issued_at_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<Self, SurfaceError> {
+        let reason = reason.into();
+        if reason.trim().is_empty() {
+            return Err(SurfaceError::EmptyIdentifier("reason"));
+        }
+        if ttl_ms == 0 {
+            return Err(SurfaceError::InvalidLeaseTtl(ttl_ms));
+        }
+        Ok(Self {
+            reason,
+            issued_at_ms,
+            expires_at_ms: issued_at_ms.saturating_add(ttl_ms),
+        })
+    }
+
+    /// Returns `true` when the lease is expired (fail-closed: `now_ms >= self.expires_at_ms`).
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.expires_at_ms
+    }
+
+    /// Returns the remaining milliseconds before expiry, saturating at `0`.
+    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.expires_at_ms.saturating_sub(now_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_lease_policy_creation_and_expiry_bounds() {
+        let lease = DesktopLeasePolicy::new("isolated test run", 1_000, 500).unwrap();
+        assert_eq!(lease.reason, "isolated test run");
+        assert_eq!(lease.issued_at_ms, 1_000);
+        assert_eq!(lease.expires_at_ms, 1_500);
+        assert!(!lease.is_expired(1_000));
+        assert!(!lease.is_expired(1_499));
+        // Fail-closed boundary: exact expiry timestamp is expired.
+        assert!(lease.is_expired(1_500));
+        assert!(lease.is_expired(2_000));
+        assert_eq!(lease.remaining_ms(1_000), 500);
+        assert_eq!(lease.remaining_ms(1_499), 1);
+        assert_eq!(lease.remaining_ms(1_500), 0);
+        assert_eq!(lease.remaining_ms(2_000), 0);
+    }
+
+    #[test]
+    fn desktop_lease_policy_rejects_empty_reason_and_zero_ttl() {
+        assert_eq!(
+            DesktopLeasePolicy::new("", 100, 50),
+            Err(SurfaceError::EmptyIdentifier("reason"))
+        );
+        assert_eq!(
+            DesktopLeasePolicy::new("   \t\n ", 100, 50),
+            Err(SurfaceError::EmptyIdentifier("reason"))
+        );
+        assert_eq!(
+            DesktopLeasePolicy::new("valid reason", 100, 0),
+            Err(SurfaceError::InvalidLeaseTtl(0))
+        );
+    }
+
+    #[test]
+    fn desktop_lease_policy_saturates_expiry_on_overflow() {
+        let lease = DesktopLeasePolicy::new("max ttl", u64::MAX - 10, 100).unwrap();
+        assert_eq!(lease.expires_at_ms, u64::MAX);
+        assert!(!lease.is_expired(u64::MAX - 1));
+        assert!(lease.is_expired(u64::MAX));
+        assert_eq!(lease.remaining_ms(u64::MAX - 5), 5);
     }
 }

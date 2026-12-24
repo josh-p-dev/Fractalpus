@@ -11,7 +11,6 @@
 //! single uncontended seat is a tie (0 wait overhead, deterministic ordering).
 
 use std::collections::BTreeMap;
-use std::process::ExitCode;
 use std::time::Instant;
 
 use fractalpus_cul::seat::{
@@ -325,6 +324,7 @@ fn diff_bytes(a: &Patch, b: &Patch) -> usize {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 struct TrialResult {
     name: &'static str,
     changed_patch_bytes: usize,
@@ -771,54 +771,6 @@ fn run_sweep(inject_wrong: bool, inject_duplicate: bool) -> (String, bool) {
     (format!("[\n{}\n]", entries.join(",\n")), has_error)
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    let mutate_widget_only = args.iter().any(|a| a == "--mutate-widget-only");
-    let sweep = args.iter().any(|a| a == "--sweep");
-    let inject_wrong = args.iter().any(|a| a == "--sweep-inject-wrong-effect");
-    let inject_duplicate = args.iter().any(|a| a == "--sweep-inject-duplicate-effect");
-
-    if !sweep && (inject_wrong || inject_duplicate) {
-        eprintln!("--sweep-inject-wrong-effect and --sweep-inject-duplicate-effect require --sweep");
-        return ExitCode::from(2);
-    }
-
-    if sweep {
-        let (json, has_error) = run_sweep(inject_wrong, inject_duplicate);
-        println!("{json}");
-        if has_error {
-            eprintln!("cul_identity sweep detected wrong or duplicate effects");
-            return ExitCode::from(1);
-        }
-        return ExitCode::SUCCESS;
-    }
-
-    match run_suite(mutate_widget_only) {
-        Ok(results) => {
-            println!("case,changed_patch_bytes,pixel_only,widget_only,guarded,fresh_y,fresh_record,fresh_count,rebind_stale_rejected,rebind_unguarded");
-            for r in results {
-                println!(
-                    "{},{},{},{},{},{},{},{},{},{}",
-                    r.name,
-                    r.changed_patch_bytes,
-                    r.pixel_effect,
-                    r.widget_effect,
-                    r.guarded_effect,
-                    r.fresh_y,
-                    r.fresh_effect.record,
-                    r.fresh_effect.count,
-                    r.rebind_stale_rejected,
-                    r.rebind_unguarded
-                );
-            }
-            ExitCode::SUCCESS
-        }
-        Err(msg) => {
-            eprintln!("{msg}");
-            ExitCode::from(1)
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

@@ -1431,3 +1431,21 @@ fn seat_actor_epoch_bound_releases_do_not_clear_newer_acquisition() {
 
     actor.shutdown();
 }
+
+#[test]
+fn seat_surface_ref_unification_conversions() {
+    use fractalpus_cul::seat::{SurfaceId as SeatSurfaceId, SurfaceRef as SeatSurfaceRef};
+
+    let sid = SeatSurfaceId::new(3, 0x1234);
+    let sref: SeatSurfaceRef = sid.into();
+    assert_eq!(sref.display_id, 3);
+    assert_eq!(sref.hwnd, 0x1234);
+    assert_eq!(sref.desktop_id, "");
+    assert_eq!(sref.incarnation, 0);
+
+    let round_trip: SeatSurfaceId = (&sref).into();
+    assert_eq!(round_trip, sid);
+
+    let full = fractalpus_cul::SurfaceRef::new("default", 3, 0x1234, 9);
+    assert_eq!(SeatSurfaceId::from(full), sid);
+}

@@ -161,24 +161,30 @@ def test_cul_pool_run_visual_pr_gate(tmp_path: Path) -> None:
     assert r_method.verdict == "PASS"
 
 
-def test_live_cockpit_qa_pr_verify_and_cli(tmp_path: Path) -> None:
-    from fractalpus.cul import live_cockpit_qa
+def test_native_probe_pr_verify_and_cli(tmp_path: Path) -> None:
+    from fractalpus.cul import native_probe
 
     base_ppm = _write_box_ppm(tmp_path / "base.ppm", 16, 16, (10, 10, 10), (2, 2, 4, 4), (220, 180, 40))
-    result = live_cockpit_qa.run_pr_verify_qa(base_ppm, base_ppm, target_label="qa_fn")
+    result = native_probe.run_pr_verify_qa(base_ppm, base_ppm, target_label="qa_fn")
     assert result["verdict"] == "PASS"
 
-    rc = live_cockpit_qa.main(["--pr-verify", "--baseline", str(base_ppm), "--candidate", str(base_ppm)])
+    rc = native_probe.main(["--pr-verify", "--baseline", str(base_ppm), "--candidate", str(base_ppm)])
     assert rc == 0
 
 
 def test_north_star_cul_demo_pr_gate_demo_and_cli() -> None:
+    import importlib.util
     import sys
 
-    repo_root = str(Path(__file__).resolve().parents[1])
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
-    from scripts import north_star_cul_demo
+    repo_root = Path(__file__).resolve().parents[1]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    demo_path = repo_root / "benchmarks" / "cul" / "north_star_cul_demo.py"
+    spec = importlib.util.spec_from_file_location("north_star_cul_demo", demo_path)
+    assert spec is not None and spec.loader is not None
+    north_star_cul_demo = importlib.util.module_from_spec(spec)
+    sys.modules["north_star_cul_demo"] = north_star_cul_demo
+    spec.loader.exec_module(north_star_cul_demo)
 
     summary = north_star_cul_demo.run_pr_gate_demo()
     assert isinstance(summary, dict)
@@ -190,7 +196,7 @@ def test_north_star_cul_demo_pr_gate_demo_and_cli() -> None:
 def test_p1_kill_switch_checked_before_probe_and_skip_cul_bin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from fractalpus.cul import live_cockpit_qa
+    from fractalpus.cul import native_probe
     from fractalpus.cul.visual_pr_gate import KillSwitchError
 
     base_ppm = _write_solid_ppm(tmp_path / "base.ppm", 16, 16, (10, 20, 30))
@@ -200,14 +206,14 @@ def test_p1_kill_switch_checked_before_probe_and_skip_cul_bin(
         probe_calls.append(kwargs)
         return {"capture_ok": True, "kill_switch_engaged": False, "abstained": False}
 
-    monkeypatch.setattr(live_cockpit_qa, "probe_rust_dxgi_cul", _fake_probe)
+    monkeypatch.setattr(native_probe, "probe_rust_dxgi_cul", _fake_probe)
     monkeypatch.setenv("FRACTALPUS_CUL_KILL_SWITCH", "1")
     with pytest.raises(KillSwitchError):
-        live_cockpit_qa.run_pr_verify_qa(base_ppm, base_ppm, cul_bin_path="fake_cul_cli.exe")
+        native_probe.run_pr_verify_qa(base_ppm, base_ppm, cul_bin_path="fake_cul_cli.exe")
     assert len(probe_calls) == 0
 
     monkeypatch.delenv("FRACTALPUS_CUL_KILL_SWITCH", raising=False)
-    rc = live_cockpit_qa.main(
+    rc = native_probe.main(
         ["--pr-verify", "--baseline", str(base_ppm), "--candidate", str(base_ppm), "--cul-bin", "fake.exe", "--skip-cul-bin"]
     )
     assert rc == 0
@@ -217,7 +223,7 @@ def test_p1_kill_switch_checked_before_probe_and_skip_cul_bin(
 def test_p1_failed_capture_or_unprobed_live_dxgi_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from fractalpus.cul import live_cockpit_qa
+    from fractalpus.cul import native_probe
     from fractalpus.cul.visual_pr_gate import VisualPrGate
 
     base_ppm = _write_solid_ppm(tmp_path / "base.ppm", 16, 16, (10, 20, 30))
@@ -225,8 +231,8 @@ def test_p1_failed_capture_or_unprobed_live_dxgi_fails(
     def _failed_probe(**_kwargs: Any) -> dict[str, Any]:
         return {"capture_ok": False, "kill_switch_engaged": True, "abstained": True, "reason": "kill_switch_engaged"}
 
-    monkeypatch.setattr(live_cockpit_qa, "probe_rust_dxgi_cul", _failed_probe)
-    res = live_cockpit_qa.run_pr_verify_qa(base_ppm, base_ppm, cul_bin_path="fake_cul_cli.exe")
+    monkeypatch.setattr(native_probe, "probe_rust_dxgi_cul", _failed_probe)
+    res = native_probe.run_pr_verify_qa(base_ppm, base_ppm, cul_bin_path="fake_cul_cli.exe")
     assert res["passed"] is False
     assert res["verdict"] == "FAIL"
 
@@ -287,7 +293,13 @@ def test_p1_positive_budget_tier3_escalation_and_single_roi_confirmation(tmp_pat
                 answers[qid] = 0.9
             elif q["type"] == "box":
                 answers[qid] = {"boxes": [[18, 18, 10, 10]], "scores": [0.92]}
-        return {"answers": answers, "model": "jev-test"}
+        return {
+            "answers": answers,
+            "model": "jev-test",
+            "input_tokens": 120,
+            "output_tokens": 16,
+            "cost_usd_est": 0.002,
+        }
 
     cfg = VisualPrGateConfig(paid_budget_usd=0.05, allow_tier3_vlm=True, confidence_threshold=0.99)
     receipt = VisualPrGate(cfg).verify_pair(base_ppm, diff_ppm, ask_pack_fn=_recording_ask_pack)
@@ -308,4 +320,190 @@ def test_p1_positive_budget_tier3_escalation_and_single_roi_confirmation(tmp_pat
     assert esc["escalated"] is True
     assert esc["verdict_hint"] in ("FAIL", "WARN")
     assert esc["rois_evaluated"] == 1
+
+
+def _sha256_bytes(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()
+
+
+def _make_pattern_png(width: int, height: int, *, shift_x: int = 0, shift_y: int = 0, fg: tuple[int, int, int] = (240, 200, 40)) -> bytes:
+    from fractalpus.cul.visual_pr_gate import encode_png_rgb
+
+    buf = bytearray()
+    for y in range(height):
+        for x in range(width):
+            if 4 + shift_x <= x < 16 + shift_x and 4 + shift_y <= y < 16 + shift_y:
+                buf.extend(fg)
+            else:
+                buf.extend((20, 24, 32))
+    return encode_png_rgb(width, height, bytes(buf))
+
+
+def test_compute_image_diff_metrics_exact_and_dhash_short_circuit(tmp_path: Path) -> None:
+    from fractalpus.cul.visual_pr_gate import compute_image_diff_metrics, encode_png_rgb
+
+    png_a = _make_pattern_png(32, 32, shift_x=0, shift_y=0)
+    m_exact = compute_image_diff_metrics(png_a, png_a)
+    assert m_exact["exact_match"] is True
+    assert m_exact["short_circuited"] is True
+    assert m_exact["short_circuit_reason"] == "exact_sha256_match"
+    assert m_exact["mutated_tiles_count"] == 0
+    assert m_exact["dhash_hamming"] == 0
+    assert isinstance(m_exact["baseline_dhash"], str) and len(m_exact["baseline_dhash"]) == 16
+
+    # Slightly tweak one pixel so SHA-256 differs but dHash stays within threshold
+    buf = bytearray()
+    for y in range(32):
+        for x in range(32):
+            if 4 <= x < 16 and 4 <= y < 16:
+                buf.extend((239, 200, 40) if (x, y) == (5, 5) else (240, 200, 40))
+            else:
+                buf.extend((20, 24, 32))
+    png_near = encode_png_rgb(32, 32, bytes(buf))
+    m_near = compute_image_diff_metrics(png_a, png_near, dhash_max_hamming=4)
+    assert m_near["exact_match"] is False
+    assert m_near["short_circuited"] is True
+    assert m_near["short_circuit_reason"] == "dhash_near_match"
+    assert m_near["dhash_hamming"] <= 4
+    assert m_near["mutated_tiles_count"] == 0
+
+
+def test_r7_fixed_verdict_emits_v3_outcome_jsonl(tmp_path: Path) -> None:
+    import json
+
+    from fractalpus.cul.visual_pr_gate import verify_r7_before_after
+
+    before_png = _make_pattern_png(32, 32, shift_x=0, fg=(250, 40, 40))
+    after_png = _make_pattern_png(32, 32, shift_x=14, fg=(40, 220, 90))
+    before_sha = _sha256_bytes(before_png)
+    after_sha = _sha256_bytes(after_png)
+    outcomes_file = tmp_path / ".ops" / "jev_outcomes.jsonl"
+
+    res = verify_r7_before_after(
+        before_png,
+        after_png,
+        before_receipt={
+            "call_id": "call-before-1",
+            "image_digests": [before_sha],
+            "verdict": "FAIL",
+        },
+        after_receipt={
+            "call_id": "call-after-2",
+            "parent_event_id": "call-before-1",
+            "image_digests": [after_sha],
+            "verdict": "PASS",
+        },
+        defect_before=True,
+        outcomes_path=outcomes_file,
+        emit_outcome=True,
+        caller_scope="test.r7",
+    )
+    assert res.verdict == "FIXED"
+    assert res.reason == "defect_confirmed_fixed"
+    assert res.provenance_verified is True
+    assert res.outcome_emitted is True
+    assert outcomes_file.exists()
+
+    lines = [ln for ln in outcomes_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    assert rec["schema_version"] == "3.0.0"
+    assert rec["event_type"] == "outcome"
+    assert rec["label_type"] == "defect_confirmed_fixed"
+    assert rec["y_true"] == 1
+    assert rec["call_id"] == "call-before-1"
+    assert rec["after_call_id"] == "call-after-2"
+    assert rec["parent_event_id"] == "call-before-1"
+    assert rec["before_sha256"] == before_sha
+    assert rec["after_sha256"] == after_sha
+
+
+def test_r7_regressed_blank_frame_and_persistent_defect(tmp_path: Path) -> None:
+    from fractalpus.cul.visual_pr_gate import encode_png_rgb, verify_r7_before_after
+
+    before_png = _make_pattern_png(32, 32, shift_x=0, fg=(250, 40, 40))
+    blank_png = encode_png_rgb(32, 32, b"\xff\xff\xff" * (32 * 32))
+    after_changed_png = _make_pattern_png(32, 32, shift_x=14, fg=(250, 40, 40))
+    outcomes_file = tmp_path / "jev_outcomes.jsonl"
+
+    r_blank = verify_r7_before_after(
+        before_png,
+        blank_png,
+        before_receipt={"call_id": "b1", "image_sha256": _sha256_bytes(before_png), "verdict": "FAIL"},
+        after_receipt={"call_id": "a1", "parent_event_id": "b1", "image_sha256": _sha256_bytes(blank_png), "verdict": "PASS"},
+        outcomes_path=outcomes_file,
+    )
+    assert r_blank.verdict == "REGRESSED"
+    assert r_blank.reason == "blank_frame_collapse"
+    assert r_blank.outcome_emitted is False
+
+    r_persist = verify_r7_before_after(
+        before_png,
+        after_changed_png,
+        before_receipt={"call_id": "b2", "image_sha256": _sha256_bytes(before_png), "verdict": "FAIL"},
+        after_receipt={"call_id": "a2", "parent_event_id": "b2", "image_sha256": _sha256_bytes(after_changed_png), "verdict": "FAIL"},
+        outcomes_path=outcomes_file,
+    )
+    assert r_persist.verdict == "REGRESSED"
+    assert r_persist.reason == "defect_persists_or_regressed"
+    assert r_persist.outcome_emitted is False
+    assert not outcomes_file.exists()
+
+
+def test_r7_fail_closed_unverified_provenance(tmp_path: Path) -> None:
+    from fractalpus.cul.visual_pr_gate import verify_r7_before_after
+
+    before_png = _make_pattern_png(32, 32, shift_x=0, fg=(250, 40, 40))
+    after_png = _make_pattern_png(32, 32, shift_x=14, fg=(40, 220, 90))
+    b_sha = _sha256_bytes(before_png)
+    a_sha = _sha256_bytes(after_png)
+    outcomes_file = tmp_path / "jev_outcomes.jsonl"
+
+    cases = [
+        # Missing before_call_id
+        ({"image_digests": [b_sha]}, {"call_id": "a1", "parent_event_id": "b1", "image_digests": [a_sha], "verdict": "PASS"}),
+        # Mismatched parent_event_id
+        ({"call_id": "b1", "image_digests": [b_sha]}, {"call_id": "a1", "parent_event_id": "wrong", "image_digests": [a_sha], "verdict": "PASS"}),
+        # Mismatched SHA-256 digest
+        ({"call_id": "b1", "image_digests": ["0" * 64]}, {"call_id": "a1", "parent_event_id": "b1", "image_digests": [a_sha], "verdict": "PASS"}),
+        # Missing digest in after_receipt
+        ({"call_id": "b1", "image_digests": [b_sha]}, {"call_id": "a1", "parent_event_id": "b1", "verdict": "PASS"}),
+    ]
+    for before_rec, after_rec in cases:
+        res = verify_r7_before_after(
+            before_png,
+            after_png,
+            before_receipt=before_rec,
+            after_receipt=after_rec,
+            outcomes_path=outcomes_file,
+        )
+        assert res.verdict == "UNRESOLVED"
+        assert res.reason == "unverified_provenance"
+        assert res.provenance_verified is False
+        assert res.outcome_emitted is False
+    assert not outcomes_file.exists()
+
+
+def test_r7_clean_pair_negative_control_nc_p4_03(tmp_path: Path) -> None:
+    from fractalpus.cul.visual_pr_gate import verify_r7_before_after
+
+    clean_png = _make_pattern_png(32, 32, shift_x=2, fg=(40, 200, 120))
+    sha = _sha256_bytes(clean_png)
+    outcomes_file = tmp_path / "jev_outcomes.jsonl"
+
+    res = verify_r7_before_after(
+        clean_png,
+        clean_png,
+        before_receipt={"call_id": "c1", "image_digests": [sha], "verdict": "PASS"},
+        after_receipt={"call_id": "c2", "parent_event_id": "c1", "image_digests": [sha], "verdict": "PASS"},
+        defect_before=False,
+        outcomes_path=outcomes_file,
+    )
+    assert res.verdict == "UNRESOLVED"
+    assert res.reason == "clean_pair_no_defect"
+    assert res.provenance_verified is True
+    assert res.outcome_emitted is False
+    assert not outcomes_file.exists()
 

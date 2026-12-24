@@ -6,6 +6,8 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+import json
+import logging
 import math
 import threading
 import time
@@ -39,6 +41,8 @@ __all__ = [
     "CulModalityRouter",
     "make_modality_router_adapters",
 ]
+
+logger = logging.getLogger(__name__)
 
 
 class CulTier(IntEnum):
@@ -577,15 +581,32 @@ class CulModalityRouter:
                                 self.element_store.upsert(
                                     app_origin=normalized_origin,
                                     route_pattern=route_pattern,
-                                    viewport_hash=viewport_hash,
                                     element_key=str(value.get("element_key") or query),
-                                    locator=str(value.get("locator") or ""),
+                                    role_tag=str(value.get("role_tag") or "visual_target"),
+                                    attrs=json.dumps(
+                                        {
+                                            "source": str(value.get("source") or "tier3_vision"),
+                                            "confidence": conf,
+                                        },
+                                        sort_keys=True,
+                                    ),
+                                    visible_text=str(
+                                        value.get("visible_text") or value.get("label") or query
+                                    ),
                                     bbox=(bbox[0], bbox[1], bbox[2], bbox[3]),
-                                    label=str(value.get("label") or query),
-                                    confidence=conf,
+                                    viewport_hash=viewport_hash,
+                                    locator=value.get("locator") or "",
                                 )
-                            except Exception:
-                                pass
+                            except TypeError:
+                                raise
+                            except Exception as exc:
+                                logger.warning(
+                                    "Tier-0 ElementStore write-back failed for origin=%s route=%s query=%r: %s",
+                                    normalized_origin,
+                                    route_pattern,
+                                    query,
+                                    exc,
+                                )
 
                 delta = reported_cost - cost
                 if (

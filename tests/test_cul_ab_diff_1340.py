@@ -602,3 +602,60 @@ class TestAstraP1Regressions:
         assert len(created_ctxs) == 2
         assert len(set(target_ctxs)) == 2
         assert set(disposed_ctxs) == set(target_ctxs)
+
+    def test_dhash_perceptual_short_circuit_and_to_dict_omits_raw_bytes(self) -> None:
+        base = _clean_snapshot(role="baseline")
+        cand = _clean_snapshot(role="candidate")
+        cand.screenshot_sha256 = "different-sha"
+        base.screenshot_dhash = "0f0f0f0f0f0f0f0f"
+        cand.screenshot_dhash = "0f0f0f0f0f0f0f0e"  # hamming distance = 1
+        base.screenshot_png_bytes = b"\x89PNG\r\n\x1a\nstub"
+        assert "screenshot_png_bytes" not in base.to_dict()
+        base.screenshot_png_bytes = None
+
+        receipt = compare_tab_snapshots(base, cand, dhash_max_hamming=4)
+        ss = receipt.checks["screenshot"]
+        assert ss["identical"] is False
+        assert ss["dhash_hamming"] == 1
+        assert ss["perceptual_match"] is True
+        assert ss["short_circuited"] is True
+        assert ss["short_circuit_reason"] == "dhash_near_match"
+        assert ss["baseline_dhash"] == "0f0f0f0f0f0f0f0f"
+        assert ss["candidate_dhash"] == "0f0f0f0f0f0f0f0e"
+
+    def test_compare_delegates_to_compute_image_diff_metrics_for_png_bytes(self) -> None:
+        from fractalpus.cul.jev_vision_pyramid import encode_png_rgb
+
+        def _make_png(box_x: int, fg: tuple[int, int, int]) -> bytes:
+            buf = bytearray()
+            for y in range(32):
+                for x in range(32):
+                    if box_x <= x < box_x + 12 and 4 <= y < 16:
+                        buf.extend(fg)
+                    else:
+                        buf.extend((20, 24, 32))
+            return encode_png_rgb(32, 32, bytes(buf))
+
+        png_a = _make_png(4, (240, 200, 40))
+        png_b = _make_png(4, (240, 200, 40))
+        png_c = _make_png(18, (40, 220, 90))
+
+        base = _clean_snapshot(role="baseline")
+        cand_same = _clean_snapshot(role="candidate")
+        base.screenshot_png_bytes = png_a
+        base.screenshot_bytes = len(png_a)
+        cand_same.screenshot_png_bytes = png_b
+        cand_same.screenshot_bytes = len(png_b)
+        r_same = compare_tab_snapshots(base, cand_same)
+        assert r_same.checks["screenshot"]["short_circuited"] is True
+        assert r_same.checks["screenshot"]["short_circuit_reason"] == "exact_sha256_match"
+        assert "diff_metrics" in r_same.checks["screenshot"]
+        assert "screenshot_png_bytes" not in r_same.baseline_snapshot.to_dict()
+
+        cand_diff = _clean_snapshot(role="candidate")
+        cand_diff.screenshot_sha256 = "cafebabe"
+        cand_diff.screenshot_png_bytes = png_c
+        cand_diff.screenshot_bytes = len(png_c)
+        r_diff = compare_tab_snapshots(base, cand_diff)
+        assert r_diff.checks["screenshot"]["short_circuited"] is False
+        assert r_diff.checks["screenshot"]["diff_metrics"]["mutated_tiles_count"] > 0

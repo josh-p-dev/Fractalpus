@@ -1,5 +1,7 @@
 use std::fmt;
 
+use fractalpus_cul::world_state::SurfaceRef;
+
 /// Dispatch channel used to deliver a window action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActionChannelKind {
@@ -47,6 +49,16 @@ impl RouteRequest {
     pub fn with_foreground_steal_opt_in(mut self) -> Self {
         self.allow_foreground_steal = true;
         self
+    }
+
+    /// Construct a new request from a canonical [`SurfaceRef`].
+    pub fn from_surface_ref(surface_ref: &SurfaceRef, action: impl Into<String>) -> Self {
+        Self::new(surface_ref.hwnd, action)
+    }
+
+    /// View this request's target as a canonical [`SurfaceRef`].
+    pub fn surface_ref(&self) -> SurfaceRef {
+        SurfaceRef::from_hwnd(self.surface_id)
     }
 }
 

@@ -16,8 +16,12 @@ Matches the line-delimited wire protocol in
 
 from __future__ import annotations
 
+import json
 import socket
-from typing import Dict, Optional, TextIO
+import sys
+from typing import Any, BinaryIO, Dict, Optional, TextIO
+
+JSONL_PROTOCOL_VERSION = "1.0"
 
 
 class CuldError(RuntimeError):
@@ -60,29 +64,46 @@ def _parse_ok_kv_str(reply: str, command: str) -> Dict[str, str]:
 
 
 class CuldClient:
-    """Persistent TCP client for ``culd`` with ``TCP_NODELAY`` enabled."""
+    """Persistent TCP or Windows Named Pipe client for ``culd``."""
 
     def __init__(
         self,
         host: str = "127.0.0.1",
         port: int = 0,
         timeout: float = 5.0,
+        pipe_path: Optional[str] = None,
     ) -> None:
         self.host = host
         self.port = port
         self.timeout = timeout
+        self.pipe_path = pipe_path
         self._sock: Optional[socket.socket] = None
         self._reader: Optional[TextIO] = None
+        self._pipe: Optional[BinaryIO] = None
+        self._next_request_id: int = 1
 
     @property
     def connected(self) -> bool:
-        """Return ``True`` when a socket is currently open."""
-        return self._sock is not None
+        """Return ``True`` when a socket or named pipe is currently open."""
+        return self._sock is not None or self._pipe is not None
 
     def connect(self) -> "CuldClient":
-        """Open the persistent TCP connection if not already connected."""
-        if self._sock is not None:
+        """Open the persistent TCP or Windows Named Pipe connection if not already connected."""
+        if self.connected:
             return self
+        if self.pipe_path is not None:
+            if sys.platform != "win32":
+                raise CuldError(
+                    f"Windows named pipe transport is unsupported on {sys.platform!r}: "
+                    f"{self.pipe_path!r}"
+                )
+            try:
+                pipe = open(self.pipe_path, "r+b", buffering=0)
+            except OSError as exc:
+                raise CuldError(f"failed to open named pipe {self.pipe_path!r}: {exc}") from exc
+            self._pipe = pipe
+            return self
+
         sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         try:
             sock.settimeout(self.timeout)
@@ -96,11 +117,13 @@ class CuldClient:
         return self
 
     def close(self) -> None:
-        """Close the reader and underlying socket if open."""
+        """Close the reader, underlying socket, or named pipe if open."""
         reader = self._reader
         sock = self._sock
+        pipe = self._pipe
         self._reader = None
         self._sock = None
+        self._pipe = None
         if reader is not None:
             try:
                 reader.close()
@@ -111,6 +134,11 @@ class CuldClient:
                 sock.close()
             except OSError:
                 pass
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
 
     def __enter__(self) -> "CuldClient":
         return self.connect()
@@ -118,33 +146,123 @@ class CuldClient:
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
+    def _roundtrip_line(self, payload: bytes, label: str) -> str:
+        """Write one line payload and read one line reply over the active transport."""
+        if not self.connected:
+            self.connect()
+        try:
+            if self._pipe is not None:
+                self._pipe.write(payload)
+                self._pipe.flush()
+                raw_line = self._pipe.readline()
+                line = raw_line.decode("utf-8")
+            else:
+                assert self._sock is not None and self._reader is not None
+                self._sock.sendall(payload)
+                line = self._reader.readline()
+        except (OSError, UnicodeDecodeError) as exc:
+            self.close()
+            raise CuldError(f"transport error during {label!r}: {exc}") from exc
+
+        if not line:
+            self.close()
+            raise CuldError(f"unexpected EOF from culd for command {label!r}")
+        return line
+
     def send_command(self, cmd: str) -> str:
         """Send a single line command and return the stripped reply line.
 
         Lazily connects if needed. Raises :class:`CuldError` on EOF,
-        ``ERR ...`` responses, or socket errors (and closes the broken socket
-        so a subsequent call can reconnect cleanly).
+        ``ERR ...`` responses, or socket/IO errors (and closes the broken
+        transport so a subsequent call can reconnect cleanly).
         """
-        if self._sock is None or self._reader is None:
-            self.connect()
-        assert self._sock is not None and self._reader is not None
-
         payload = f"{cmd.strip()}\n".encode("utf-8")
-        try:
-            self._sock.sendall(payload)
-            line = self._reader.readline()
-        except OSError as exc:
-            self.close()
-            raise CuldError(f"socket error during {cmd!r}: {exc}") from exc
-
-        if not line:
-            self.close()
-            raise CuldError(f"unexpected EOF from culd for command {cmd!r}")
-
+        line = self._roundtrip_line(payload, cmd)
         reply = line.strip()
         if reply.startswith("ERR"):
             raise CuldError(reply)
         return reply
+
+    def send_json_rpc(
+        self,
+        method: str,
+        params: Optional[dict[str, Any]] = None,
+        *,
+        request_id: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Send a versioned JSON-lines RPC request and return the parsed reply dict."""
+        if not isinstance(method, str) or not method:
+            raise ValueError(f"method must be a non-empty string, got {method!r}")
+        if request_id is None:
+            req_id = self._next_request_id
+            self._next_request_id += 1
+        else:
+            req_id = request_id
+
+        envelope: dict[str, Any] = {
+            "version": JSONL_PROTOCOL_VERSION,
+            "id": req_id,
+            "method": method,
+            "params": params or {},
+        }
+        payload = (json.dumps(envelope, separators=(",", ":")) + "\n").encode("utf-8")
+        line = self._roundtrip_line(payload, method)
+        try:
+            reply = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise CuldError(f"malformed JSON reply for {method!r}: {exc}") from exc
+
+        if not isinstance(reply, dict):
+            raise CuldError(f"expected JSON object reply for {method!r}, got {type(reply).__name__}")
+        if "id" in reply and reply["id"] != req_id:
+            raise CuldError(
+                f"mismatched reply id for {method!r}: expected {req_id!r}, got {reply['id']!r}"
+            )
+        if "error" in reply and reply["error"] is not None:
+            raise CuldError(f"RPC error for {method!r}: {reply['error']!r}")
+        return reply
+
+    def capture_frame(
+        self,
+        surface_id: Optional[int] = None,
+        *,
+        fmt: str = "png",
+        include_pixels: bool = True,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """Capture a frame via versioned JSON-lines RPC."""
+        if surface_id is not None:
+            if isinstance(surface_id, bool) or not isinstance(surface_id, int) or surface_id < 0:
+                raise ValueError(f"surface_id must be a non-negative int, got {surface_id!r}")
+        params: dict[str, Any] = {
+            "format": fmt,
+            "include_pixels": include_pixels,
+            **extra,
+        }
+        if surface_id is not None:
+            params["surface_id"] = surface_id
+        return self.send_json_rpc("capture_frame", params)
+
+    def dirty_tiles(
+        self,
+        surface_id: Optional[int] = None,
+        *,
+        tile_size: int = 64,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """Query dirty tiles via versioned JSON-lines RPC."""
+        if surface_id is not None:
+            if isinstance(surface_id, bool) or not isinstance(surface_id, int) or surface_id < 0:
+                raise ValueError(f"surface_id must be a non-negative int, got {surface_id!r}")
+        if isinstance(tile_size, bool) or not isinstance(tile_size, int) or tile_size <= 0:
+            raise ValueError(f"tile_size must be a positive int, got {tile_size!r}")
+        params: dict[str, Any] = {
+            "tile_size": tile_size,
+            **extra,
+        }
+        if surface_id is not None:
+            params["surface_id"] = surface_id
+        return self.send_json_rpc("dirty_tiles", params)
 
     def ping(self) -> bool:
         """Send ``PING`` and verify ``PONG``."""
